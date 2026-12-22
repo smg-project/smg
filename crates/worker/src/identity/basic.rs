@@ -498,6 +498,18 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         false
     }
 
+    /// Monotonic failure generation for workers without [`Self::runtime_state`], advanced when a
+    /// transport failure vetoes the worker so a delayed passing probe cannot erase a newer veto.
+    fn transport_failure_generation(&self) -> Option<u64> {
+        None
+    }
+
+    /// Atomically clear an `Unreachable` veto if [`Self::transport_failure_generation`] still
+    /// equals `expected`, returning `true` when the veto cleared.
+    fn clear_unreachable_if_generation(&self, _expected: u64) -> bool {
+        false
+    }
+
     /// Since the worker's last token or completion, while a stream past its first is open; `None`
     /// when none is, or the worker does not track it. The age is that of the last response the
     /// gateway read, not the engine's last production, so a stream whose reader stopped polling

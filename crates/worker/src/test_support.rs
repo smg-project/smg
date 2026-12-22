@@ -804,6 +804,7 @@ struct UnobservableWorker {
     noop_overload_setter: bool,
     panic_on: Option<Arc<AtomicU8>>,
     on_panic_drop: Option<PanicDropHook>,
+    failure_generation: Mutex<u64>,
 }
 
 impl UnobservableWorker {
@@ -834,6 +835,7 @@ pub fn without_runtime_state(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
         noop_overload_setter: false,
         panic_on: None,
         on_panic_drop: None,
+        failure_generation: Mutex::new(0),
     })
 }
 
@@ -847,6 +849,7 @@ pub fn counting_url_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> A
         noop_overload_setter: false,
         panic_on: None,
         on_panic_drop: None,
+        failure_generation: Mutex::new(0),
     })
 }
 
@@ -860,6 +863,7 @@ pub fn count_worker_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> A
         noop_overload_setter: false,
         panic_on: None,
         on_panic_drop: None,
+        failure_generation: Mutex::new(0),
     })
 }
 
@@ -876,6 +880,7 @@ pub fn counting_overload_reads(
         noop_overload_setter: false,
         panic_on: None,
         on_panic_drop: None,
+        failure_generation: Mutex::new(0),
     })
 }
 
@@ -889,6 +894,7 @@ pub fn without_overload_setter(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
         noop_overload_setter: true,
         panic_on: None,
         on_panic_drop: None,
+        failure_generation: Mutex::new(0),
     })
 }
 
@@ -902,6 +908,7 @@ pub fn panicking_reads(worker: Arc<dyn Worker>, mask: Arc<AtomicU8>) -> Arc<dyn 
         noop_overload_setter: false,
         panic_on: Some(mask),
         on_panic_drop: None,
+        failure_generation: Mutex::new(0),
     })
 }
 
@@ -919,6 +926,7 @@ pub fn panicking_reads_with(
         noop_overload_setter: false,
         panic_on: Some(mask),
         on_panic_drop: Some(PanicDropHook(on_drop)),
+        failure_generation: Mutex::new(0),
     })
 }
 
@@ -974,7 +982,33 @@ impl Worker for UnobservableWorker {
     }
 
     fn set_stall(&self, reason: Option<StallReason>) -> bool {
+        if !self.hide_runtime {
+            return self.inner.set_stall(reason);
+        }
+        let mut generation = self.failure_generation.lock();
+        if reason == Some(StallReason::Unreachable) {
+            *generation = generation.wrapping_add(1);
+        }
         self.inner.set_stall(reason)
+    }
+
+    fn transport_failure_generation(&self) -> Option<u64> {
+        if self.hide_runtime {
+            Some(*self.failure_generation.lock())
+        } else {
+            self.inner.transport_failure_generation()
+        }
+    }
+
+    fn clear_unreachable_if_generation(&self, expected: u64) -> bool {
+        if !self.hide_runtime {
+            return self.inner.clear_unreachable_if_generation(expected);
+        }
+        let generation = self.failure_generation.lock();
+        if *generation != expected || self.inner.stall_reason() != Some(StallReason::Unreachable) {
+            return false;
+        }
+        self.inner.set_stall(None)
     }
 
     fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {

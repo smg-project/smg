@@ -8812,7 +8812,7 @@ async fn passing_probe_accepts_runtimeless_replacement_using_effective_revision(
         expected_revision: snap.revision,
         launched_status: snap.status,
         probe_result: Ok(()),
-        probe_contact: None,
+        probe_contact: liveness::contact_failure_seq(&old).map(|seq| (seq, liveness::now_ms())),
         http2_downgraded: false,
     };
     assert_eq!(
@@ -8829,7 +8829,8 @@ async fn passing_probe_accepts_runtimeless_replacement_using_effective_revision(
         expected_revision: snap.revision,
         launched_status: snap.status,
         probe_result: Ok(()),
-        probe_contact: None,
+        probe_contact: liveness::contact_failure_seq(&replacement)
+            .map(|seq| (seq, liveness::now_ms())),
         http2_downgraded: false,
     };
     assert_eq!(
@@ -8841,5 +8842,103 @@ async fn passing_probe_accepts_runtimeless_replacement_using_effective_revision(
         replacement.stall_reason(),
         None,
         "passing probe for live runtimeless replacement must clear Unreachable"
+    );
+}
+
+#[tokio::test]
+async fn delayed_passing_probe_does_not_erase_newer_request_failure_on_runtimeless_replacement() {
+    use crate::{runtime::StallReason, test_support::without_runtime_state};
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let old: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://w-probe-runtimeless-req-fail:1")
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(cfg(1, 1))
+            .build(),
+    );
+    old.set_status(WorkerStatus::Ready);
+    let worker_id = registry.register(old).unwrap();
+
+    let replacement = without_runtime_state(Arc::new(
+        BasicWorkerBuilder::new("grpc://w-probe-runtimeless-req-fail:1")
+            .connection_mode(ConnectionMode::Grpc)
+            .engine_connection(ScriptedAnswers::answering_health(Ok(HealthAnswer {
+                healthy: true,
+                message: String::new(),
+            })))
+            .health_config(cfg(1, 1))
+            .build(),
+    ));
+    replacement.set_status(WorkerStatus::Ready);
+    assert!(registry.replace(&worker_id, replacement.clone()));
+    assert_eq!(
+        registry
+            .snapshot_for_probe(&worker_id)
+            .expect("probe snapshot")
+            .revision,
+        1
+    );
+    assert_eq!(replacement.revision(), 0);
+    assert!(replacement.runtime_state().is_none());
+
+    let config = test_config();
+    let run_one_probe = || {
+        let mut next_check = DeadlineSchedule::new();
+        let now = tokio::time::Instant::now();
+        next_check.insert(worker_id.clone(), now);
+        let mut in_flight = HashSet::new();
+        let mut probes: ProbeFutures = FuturesUnordered::new();
+        let removals = queue_due_probes(
+            &registry,
+            None,
+            &config,
+            &mut next_check,
+            &mut in_flight,
+            &mut probes,
+            now,
+        );
+        assert!(removals.is_empty());
+        probes
+    };
+
+    // Part A: request failure after probe succeeded must invalidate the delayed probe.
+    let mut probes = run_one_probe();
+    let completion = probes.next().await.expect("probe completed");
+    assert!(completion.probe_result.is_ok());
+
+    liveness::on_transport_failure(&replacement, "http request");
+    assert_eq!(replacement.stall_reason(), Some(StallReason::Unreachable));
+
+    let answer = apply_probe_completion(&registry, &*registry, completion, None, None).await;
+    assert_ne!(answer, ProbeAnswer::Stale);
+    assert_eq!(
+        replacement.stall_reason(),
+        Some(StallReason::Unreachable),
+        "delayed passing probe must not erase Unreachable set by a newer request failure on a runtime-less replacement"
+    );
+
+    // Part B: a newer request failure while already Unreachable must invalidate an earlier probe.
+    let mut probes2 = run_one_probe();
+    let completion2 = probes2.next().await.expect("second probe completed");
+    assert!(completion2.probe_result.is_ok());
+
+    liveness::on_transport_failure(&replacement, "http request");
+    let answer2 = apply_probe_completion(&registry, &*registry, completion2, None, None).await;
+    assert_ne!(answer2, ProbeAnswer::Stale);
+    assert_eq!(
+        replacement.stall_reason(),
+        Some(StallReason::Unreachable),
+        "newer request failure while already Unreachable must invalidate an earlier probe on a runtime-less replacement"
+    );
+
+    // Part C: a fresh passing probe after the newer failure must still recover Unreachable.
+    let mut recovery_probes = run_one_probe();
+    let recovery = recovery_probes.next().await.expect("recovery probe");
+    let recovery_answer = apply_probe_completion(&registry, &*registry, recovery, None, None).await;
+    assert_eq!(recovery_answer, ProbeAnswer::Stood(WorkerStatus::Ready));
+    assert_eq!(
+        replacement.stall_reason(),
+        None,
+        "fresh passing probe after request failure must clear Unreachable on a runtime-less replacement"
     );
 }

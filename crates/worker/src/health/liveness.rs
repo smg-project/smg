@@ -653,6 +653,7 @@ pub(crate) fn contact_failure_seq(worker: &Arc<dyn Worker>) -> Option<u64> {
     worker
         .runtime_state()
         .map(|state| state.contact_failure_seq())
+        .or_else(|| worker.transport_failure_generation())
 }
 
 /// A health probe passed: contact, and the end of an unreachable veto, but
@@ -663,33 +664,50 @@ pub(crate) fn contact_failure_seq(worker: &Arc<dyn Worker>) -> Option<u64> {
 /// flapping engine's run a return to service.
 #[cfg(test)]
 pub(crate) fn on_probe_passed(worker: &Arc<dyn Worker>) {
-    on_probe_passed_if_seq(worker, None);
+    let expected = worker
+        .runtime_state()
+        .is_none()
+        .then(|| {
+            worker
+                .transport_failure_generation()
+                .map(|seq| (seq, now_ms()))
+        })
+        .flatten();
+    on_probe_passed_if_seq(worker, expected);
 }
 
 pub(crate) fn on_probe_passed_if_seq(worker: &Arc<dyn Worker>, expected: Option<(u64, u64)>) {
     let state = worker.runtime_state();
-    let state_ref = state.as_deref();
-    if let Some(state) = state_ref {
-        let recorded = match expected {
-            Some((seq, contact_ms)) => state.note_contact_if_failure_seq(seq, contact_ms),
-            None => {
-                state.note_contact();
-                true
+    let Some(state_ref) = state.as_deref() else {
+        if let Some((seq, _)) = expected {
+            if worker.clear_unreachable_if_generation(seq) {
+                apply_stall(
+                    worker,
+                    None,
+                    (Some(StallReason::Unreachable), None),
+                    "probe",
+                    true,
+                );
             }
-        };
-        if !recorded {
-            return;
         }
+        return;
+    };
+    let recorded = match expected {
+        Some((seq, contact_ms)) => state_ref.note_contact_if_failure_seq(seq, contact_ms),
+        None => {
+            state_ref.note_contact();
+            true
+        }
+    };
+    if !recorded {
+        return;
     }
-    if state_ref.map_or_else(
-        || worker.stall_reason() == Some(StallReason::Unreachable),
-        WorkerRuntime::unreachable_or_provisional,
-    ) {
+    if state_ref.unreachable_or_provisional() {
         #[cfg(test)]
         tests::fire_liveness_hook(tests::LivenessHook::ProbeBeforeLivenessLock);
-        let _liveness = state_ref.map(WorkerRuntime::liveness_lock);
-        if stall_reason_of(worker, state_ref) != Some(StallReason::Unreachable)
-            || state_ref.is_some_and(WorkerRuntime::contact_failure_active)
+        let _liveness = state_ref.liveness_lock();
+        if stall_reason_of(worker, Some(state_ref)) != Some(StallReason::Unreachable)
+            || state_ref.contact_failure_active()
         {
             return;
         }
@@ -735,9 +753,6 @@ fn on_contact_failed_on(
         }
         return;
     }
-    if worker.stall_reason() == Some(StallReason::Unreachable) {
-        return;
-    }
     if stalled(Duration::ZERO, stall) {
         set(worker, None, Some(StallReason::Unreachable), what);
     }
@@ -760,18 +775,15 @@ fn on_transport_failure_with(
     let Some(s) = state.as_ref() else {
         return set(worker, None, u, what);
     };
-    let (_queued, state_epoch) = s.begin_request_failure();
+    let (_queued, contact_epoch) = s.begin_request_failure();
     let now = now.unwrap_or_else(now_ms);
     before_lock();
     let liveness = s.liveness_lock();
-    let contact_epoch = s.contact_epoch();
-    if s.contact_state_epoch() != state_epoch {
+    if s.contact_epoch() != contact_epoch {
         return;
     }
     let prev = s.note_request_transport_failure(now, contact_epoch, &liveness);
-    if prev.is_none()
-        && (s.contact_state_epoch() != state_epoch || s.contact_epoch() != contact_epoch)
-    {
+    if prev.is_none() && s.contact_epoch() != contact_epoch {
         return;
     }
     publish_liveness(worker, s);
@@ -7495,9 +7507,15 @@ mod tests {
 
         on_contact_failed_with(&w, "primary transport", Duration::ZERO);
         assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+        assert_eq!(rt.request_failure_ms_for_test(), 0);
 
         thread::sleep(Duration::from_millis(60));
         on_transport_failure(&w, "http request");
+        let failure_ms = rt.request_failure_ms_for_test();
+        assert!(
+            failure_ms > 0,
+            "request failure must pack its failure timestamp"
+        );
 
         thread::sleep(Duration::from_millis(30));
         sweep_trial(&w, (stall, DEFAULT_WEDGE, DEFAULT_STALE), trial);
@@ -7506,8 +7524,9 @@ mod tests {
             Some(StallReason::Unreachable),
             "newer request failure while already Unreachable must refresh the trial release clock"
         );
-        assert!(
-            rt.transport_failure_pending(),
+        assert_eq!(
+            rt.request_failure_ms_for_test(),
+            failure_ms,
             "trial release must not erase a fresh request failure timestamp"
         );
 
@@ -7517,6 +7536,156 @@ mod tests {
             w.stall_reason(),
             None,
             "trial release must still fire once the refreshed trial window elapses"
+        );
+        assert_eq!(rt.request_failure_ms_for_test(), 0);
+    }
+
+    #[test]
+    fn one_contact_paused_between_epoch_updates_cannot_cancel_two_request_failures() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc as std_mpsc,
+        };
+
+        use crate::runtime::tests::CONTACT_BEFORE_LIVENESS_CLEAR_HOOK;
+
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-one-contact-two-req:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        let rt = w.runtime_state().unwrap();
+
+        // Part 1: pausing ordinary contact between contact_state and liveness_word epoch updates
+        // must not cancel queued failure A early and then erase subsequent failure B's veto.
+        let guard = rt.liveness_lock();
+        let captured = Arc::new(AtomicBool::new(false));
+        let captured_bg = Arc::clone(&captured);
+        let w_fail_a = Arc::clone(&w);
+        let fail_a = thread::spawn(move || {
+            on_transport_failure_with(&w_fail_a, "grpc request", None, || {
+                captured_bg.store(true, Ordering::Release);
+            });
+        });
+        while !captured.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+
+        let (paused_tx, paused_rx) = std_mpsc::channel();
+        let (resume_tx, resume_rx) = std_mpsc::channel();
+        let w_contact = Arc::clone(&w);
+        let contact_handle = thread::spawn(move || {
+            CONTACT_BEFORE_LIVENESS_CLEAR_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    paused_tx.send(()).unwrap();
+                    resume_rx.recv().unwrap();
+                }));
+            });
+            on_contact(&w_contact);
+        });
+        paused_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("contact thread must pause before liveness_word clear");
+
+        drop(guard);
+        fail_a.join().expect("failure A thread");
+
+        let a_cancelled = w.stall_reason().is_none();
+        if a_cancelled {
+            on_transport_failure(&w, "grpc request");
+            assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+            let b_ms = rt.request_failure_ms_for_test();
+            assert!(b_ms > 0);
+            resume_tx.send(()).unwrap();
+            contact_handle.join().expect("contact thread");
+            assert_eq!(
+                w.stall_reason(),
+                Some(StallReason::Unreachable),
+                "one contact must not cancel queued failure A and also erase subsequent failure B's veto"
+            );
+            assert_eq!(
+                rt.request_failure_ms_for_test(),
+                b_ms,
+                "one contact must not erase subsequent failure B's packed timestamp after cancelling A"
+            );
+        } else {
+            assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+            assert!(rt.request_failure_ms_for_test() > 0);
+            resume_tx.send(()).unwrap();
+            contact_handle.join().expect("contact thread");
+            assert_eq!(
+                w.stall_reason(),
+                None,
+                "contact must still clear failure A once it crosses the liveness_word boundary"
+            );
+            assert_eq!(rt.request_failure_ms_for_test(), 0);
+        }
+
+        // Part 2: once contact crosses the single liveness_word CAS boundary, queued failure A is
+        // cancelled and a subsequent failure B keeps both its timestamp and its Unreachable veto.
+        on_transport_failure(&w, "grpc request");
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+
+        let guard2 = rt.liveness_lock();
+        let captured2 = Arc::new(AtomicBool::new(false));
+        let captured2_bg = Arc::clone(&captured2);
+        let w_fail_a2 = Arc::clone(&w);
+        let fail_a2 = thread::spawn(move || {
+            on_transport_failure_with(&w_fail_a2, "grpc request", None, || {
+                captured2_bg.store(true, Ordering::Release);
+            });
+        });
+        while !captured2.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+
+        let (paused2_tx, paused2_rx) = std_mpsc::channel();
+        let (resume2_tx, resume2_rx) = std_mpsc::channel();
+        let w_contact2 = Arc::clone(&w);
+        let contact_handle2 = thread::spawn(move || {
+            let paused2_tx = std::cell::RefCell::new(Some(paused2_tx));
+            let resume2_rx = std::cell::RefCell::new(Some(resume2_rx));
+            LIVENESS_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |point| {
+                    if point == LivenessHook::ContactBeforeLivenessLock {
+                        if let Some(tx) = paused2_tx.borrow_mut().take() {
+                            tx.send(()).unwrap();
+                        }
+                        if let Some(rx) = resume2_rx.borrow_mut().take() {
+                            rx.recv().unwrap();
+                        }
+                    }
+                }));
+            });
+            on_contact(&w_contact2);
+            LIVENESS_HOOK.with(|slot| *slot.borrow_mut() = None);
+        });
+        paused2_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("contact thread must pause after liveness_word CAS");
+
+        drop(guard2);
+        fail_a2.join().expect("failure A2 thread");
+        assert_eq!(
+            rt.request_failure_ms_for_test(),
+            0,
+            "queued failure A2 must be cancelled after contact crosses liveness_word CAS"
+        );
+
+        on_transport_failure(&w, "grpc request");
+        let b2_ms = rt.request_failure_ms_for_test();
+        assert!(b2_ms > 0);
+        resume2_tx.send(()).unwrap();
+        contact_handle2.join().expect("contact2 thread");
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Unreachable),
+            "contact completing after failure B2 must not clear B2's Unreachable veto"
+        );
+        assert_eq!(
+            rt.request_failure_ms_for_test(),
+            b2_ms,
+            "contact completing after failure B2 must preserve B2's packed timestamp"
         );
     }
 }

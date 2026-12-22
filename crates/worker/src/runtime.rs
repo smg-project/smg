@@ -1127,6 +1127,7 @@ pub struct WorkerRuntime {
     /// `global_routing_update`, and the collector's slot lock, outside `publish_lock`, `prefill`
     /// and the registry's `workers` map.
     liveness_lock: Mutex<()>,
+    probe_seq_lock: Mutex<()>,
     liveness_signalled: AtomicBool,
     /// Low byte: series table index plus one (0 = none yet), with `BREAKER_OPEN_BIT` when the
     /// breaker is open and `STALE_BIT` on retired/contended marks. High 56 bits: publishing
@@ -1617,6 +1618,7 @@ impl WorkerRuntime {
             liveness_word: AtomicU64::new(0),
             queued_request_failures: AtomicUsize::new(0),
             liveness_lock: Mutex::new(()),
+            probe_seq_lock: Mutex::new(()),
             liveness_signalled: AtomicBool::new(false),
             published_state: AtomicU64::new(0),
             publish_generation: AtomicU64::new(1),
@@ -1856,22 +1858,15 @@ impl WorkerRuntime {
     }
 
     /// Registers a queued request failure, advances probe failure sequencing, and returns the
-    /// `contact_state` epoch visible after it. `SeqCst` orders the increment before the epoch
-    /// read so same-ms tokens stop coalescing.
+    /// `liveness_word` contact epoch visible after it. `SeqCst` orders the increment before the
+    /// epoch load so same-ms tokens stop coalescing.
     pub(crate) fn begin_request_failure(&self) -> (RequestFailureGuard<'_>, u64) {
+        let _seq = self.probe_seq_lock.lock();
         self.queued_request_failures.fetch_add(1, Ordering::SeqCst);
-        let state_epoch =
-            self.contact_state
-                .update(Ordering::SeqCst, Ordering::Acquire, bump_failure_seq)
-                & CONTACT_EPOCH_MASK;
-        (
-            RequestFailureGuard(&self.queued_request_failures),
-            state_epoch,
-        )
-    }
-
-    pub(crate) fn contact_state_epoch(&self) -> u64 {
-        self.contact_state.load(Ordering::Acquire) & CONTACT_EPOCH_MASK
+        self.contact_state
+            .update(Ordering::SeqCst, Ordering::Relaxed, bump_failure_seq);
+        let epoch = self.liveness_word.load(Ordering::SeqCst) & LIVENESS_EPOCH_MASK;
+        (RequestFailureGuard(&self.queued_request_failures), epoch)
     }
 
     pub(crate) fn contact_epoch(&self) -> u64 {
@@ -2869,6 +2864,8 @@ impl WorkerRuntime {
     fn bump_contact_and_clear_failure(&self) {
         self.contact_state
             .update(Ordering::AcqRel, Ordering::Relaxed, advance_epoch_word);
+        #[cfg(test)]
+        tests::fire_contact_before_liveness_clear_hook();
         self.bump_liveness_epoch_and_clear_failure();
         fence(Ordering::SeqCst);
     }
@@ -2899,8 +2896,12 @@ impl WorkerRuntime {
         }
         #[cfg(test)]
         tests::fire_probe_before_liveness_clear_hook();
+        // Under `liveness_lock` and `probe_seq_lock`: a request failure that bumps the seq after
+        // the check below reads its epoch after this clear, rather than losing its CAS to the
+        // clear and being dropped.
         {
             let _liveness = self.liveness_lock();
+            let _seq = self.probe_seq_lock.lock();
             if self
                 .liveness_word
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |w| {
@@ -3833,6 +3834,8 @@ pub(crate) mod tests {
             const { RefCell::new(None) };
         pub(crate) static PROBE_BEFORE_LIVENESS_CLEAR_HOOK: RefCell<Option<Box<dyn FnOnce()>>> =
             const { RefCell::new(None) };
+        pub(crate) static CONTACT_BEFORE_LIVENESS_CLEAR_HOOK: RefCell<Option<Box<dyn FnOnce()>>> =
+            const { RefCell::new(None) };
         pub(crate) static PROMOTE_MONITOR_HOOK: RefCell<Option<Box<dyn FnMut()>>> =
             const { RefCell::new(None) };
         pub(crate) static PROVISIONAL_STALL_HOOK: RefCell<Option<ProvisionalStallHook>> =
@@ -3847,6 +3850,13 @@ pub(crate) mod tests {
 
     pub(super) fn fire_probe_before_liveness_clear_hook() {
         if let Some(hook) = PROBE_BEFORE_LIVENESS_CLEAR_HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    pub(super) fn fire_contact_before_liveness_clear_hook() {
+        if let Some(hook) = CONTACT_BEFORE_LIVENESS_CLEAR_HOOK.with(|slot| slot.borrow_mut().take())
+        {
             hook();
         }
     }
@@ -3901,6 +3911,10 @@ pub(crate) mod tests {
 
         pub(crate) fn failure_queued_for_test(&self) -> bool {
             self.contact_state.load(Ordering::Acquire) & FAILURE_QUEUED_BIT != 0
+        }
+
+        pub(crate) fn request_failure_ms_for_test(&self) -> u64 {
+            self.liveness_word.load(Ordering::Acquire) >> FAILED_MS_SHIFT
         }
     }
 
