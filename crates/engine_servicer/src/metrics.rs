@@ -35,7 +35,7 @@ use std::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
         Arc, OnceLock,
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -49,7 +49,7 @@ use futures::FutureExt;
 use metrics::{Counter, Gauge, Histogram, Key, KeyName, Label, Level, Metadata, Recorder};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 use smg_grpc_client::{vllm_proto as vllm, WorkerMediaFault};
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, time::Instant};
 use tonic::{Code, Status};
 use tracing::{info, warn};
 
@@ -497,7 +497,7 @@ impl ServicerMetrics {
     /// at the first output.
     pub(crate) fn request(
         self: &Arc<Self>,
-        arrival: Instant,
+        arrival: impl Into<Instant>,
         rank: Option<u32>,
         prompt_tokens: u32,
         max_tokens: Option<u32>,
@@ -510,7 +510,7 @@ impl ServicerMetrics {
             }
             handles.request_params_n.record(n.max(1));
         }
-        self.observation(slot, arrival, prompt_tokens, true)
+        self.observation(slot, arrival.into(), prompt_tokens, true)
     }
 
     pub(crate) fn uncounted(self: &Arc<Self>) -> Arc<RequestMetrics> {
