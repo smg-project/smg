@@ -835,6 +835,111 @@ def test_out_of_range_signed_int64_fields_match_rust_bounds_without_raising():
     assert normalizer.counts.dropped == {"malformed": 3}
 
 
+def test_oversized_block_size_preserves_non_main_group_classification():
+    normalizer = kv_relay.Normalizer()
+    main_store = _batch(
+        [
+            _store(
+                [42],
+                [1, 2, 3, 4],
+                group_idx=0,
+                kv_cache_spec_kind="full_attention",
+            )
+        ]
+    )
+    bad_window_store = _batch(
+        [
+            _store(
+                [42],
+                [1, 2, 3, 4],
+                block_size=1 << 63,
+                group_idx=1,
+                kv_cache_spec_kind="sliding_window",
+                kv_cache_spec_sliding_window=128,
+            )
+        ]
+    )
+    kindless_window_remove = _batch(
+        [{"type": "BlockRemoved", "block_hashes": [42], "medium": "GPU", "group_idx": 1}]
+    )
+
+    first = normalizer.normalize_batch(kv_relay.decode_batch(main_store), 1, 0)
+    assert len(first.events) == 1
+    assert normalizer.ranks[0].tiers[TIERS["device"]][42][2] == 1
+
+    second = normalizer.normalize_batch(kv_relay.decode_batch(bad_window_store), 2, 0)
+    assert list(second.events) == []
+    assert normalizer.ranks[0].tiers[TIERS["device"]][42][2] == 1
+
+    third = normalizer.normalize_batch(kv_relay.decode_batch(kindless_window_remove), 3, 0)
+    assert 42 in normalizer.ranks[0].tiers[TIERS["device"]]
+    assert list(third.events) == []
+    assert normalizer.ranks[0].groups[1] is False
+    assert normalizer.ranks[0].tiers[TIERS["device"]][42][2] == 1
+    assert normalizer.counts.forwarded_removed == 0
+    assert normalizer.counts.dropped == {"malformed": 1, "non_main_attention_group": 1}
+
+    gated_malformed = _batch(
+        [
+            _store(
+                [42],
+                [1, 2, 3, 4],
+                block_size=1 << 63,
+                group_idx=2,
+                kv_cache_spec_kind="sliding_window",
+                ownership="kvcr",
+            ),
+            _store(
+                [42],
+                [1, 2, 3, 4],
+                block_size=1 << 63,
+                group_idx=3,
+                kv_cache_spec_kind="sliding_window",
+                medium="UNKNOWN",
+            ),
+            {
+                "type": "BlockRemoved",
+                "block_hashes": "nope",
+                "medium": "GPU",
+                "group_idx": 4,
+                "kv_cache_spec_kind": "sliding_window",
+            },
+        ]
+    )
+    normalizer.normalize_batch(kv_relay.decode_batch(gated_malformed), 4, 0)
+    assert 2 not in normalizer.ranks[0].groups
+    assert 3 not in normalizer.ranks[0].groups
+    assert 4 not in normalizer.ranks[0].groups
+
+
+def test_overflowing_lora_id_marks_vllm_hash_check_unverifiable():
+    normalizer = kv_relay.Normalizer(hash_check="vllm-sha256-cbor")
+    payload = _batch(
+        [
+            _store([10], [1, 2, 3, 4], lora_id=1 << 63, lora_name=None),
+            _store([11], [5, 6, 7, 8], parent_block_hash=10, lora_id=None, lora_name=None),
+        ]
+    )
+    proto = normalizer.normalize_batch(kv_relay.decode_batch(payload), 1, 0)
+    assert len(proto.events) == 2
+    assert not proto.events[0].stored.blocks[0].HasField("lora_id")
+    assert normalizer.counts.hash_checked == 0
+    assert normalizer.counts.hash_mismatch == 0
+    assert normalizer.counts.hash_unverifiable == 2
+    assert normalizer.ranks[0].tiers[TIERS["device"]][10][1] is None
+
+    underflow = kv_relay.parse_event(
+        _store([12], [1, 2, 3, 4], lora_id=-(1 << 63) - 1, lora_name=None)
+    )
+    proto2 = normalizer.normalize_batch(
+        kv_relay.WireBatch(ts=1.5, events=[underflow], dp_rank=0), 2, 0
+    )
+    assert not proto2.events[0].stored.blocks[0].HasField("lora_id")
+    assert normalizer.counts.hash_checked == 0
+    assert normalizer.counts.hash_unverifiable == 3
+    assert normalizer.ranks[0].tiers[TIERS["device"]][12][1] is None
+
+
 def test_out_of_range_multimodal_offset_clamps_proto_and_guards_cbor_hash_check():
     i64_max = (1 << 63) - 1
     i64_min = -(1 << 63)
@@ -917,10 +1022,25 @@ def test_failed_proto_construction_does_not_mutate_normalizer_ranks():
     normalizer.normalize_batch(kv_relay.WireBatch(ts=1.5, events=[good_store], dp_rank=0), 2, 0)
     assert 10 in normalizer.ranks[0].tiers[TIERS["device"]]
 
+    dup_store = kv_relay.WireEvent(
+        kind="BlockStored",
+        block_hashes=[10],
+        token_ids=[1, 2, 3, 4],
+        block_size=4,
+        bigrams=True,
+        lora_id=1 << 63,
+    )
+    with pytest.raises(ValueError):
+        normalizer.normalize_batch(kv_relay.WireBatch(ts=1.5, events=[dup_store], dp_rank=0), 3, 0)
+    assert normalizer.counts.duplicate_stores == 0
+    assert normalizer.counts.bigram_stores == 0
+    assert normalizer.ranks[0].tiers[TIERS["device"]][10][2] == 1
+
     bad_remove = kv_relay.WireEvent(kind="BlockRemoved", block_hashes=[10, 1 << 63], medium="GPU")
     with pytest.raises(ValueError):
-        normalizer.normalize_batch(kv_relay.WireBatch(ts=1.5, events=[bad_remove], dp_rank=0), 3, 0)
+        normalizer.normalize_batch(kv_relay.WireBatch(ts=1.5, events=[bad_remove], dp_rank=0), 4, 0)
     assert 10 in normalizer.ranks[0].tiers[TIERS["device"]]
+    assert normalizer.ranks[0].tiers[TIERS["device"]][10][2] == 1
     assert normalizer.counts.forwarded_removed == 0
 
 

@@ -332,6 +332,7 @@ class WireEvent:
     locality: str | None = None
     ownership: str | None = None
     session_id: str | None = None
+    lora_id_overflow: bool = False
 
 
 @dataclass
@@ -355,13 +356,15 @@ def _event_from_fields(kind: str, raw: dict[str, Any]) -> WireEvent:
     if kind == "BlockStored":
         hashes = _hashes(raw.get("block_hashes"))
         if hashes is None:
-            return WireEvent("malformed", "block_hashes")
+            return WireEvent("malformed", "block_hashes", **tail_parsed)
         tokens = _tokens(raw.get("token_ids"))
         if tokens is None:
-            return WireEvent("malformed", "token_ids")
+            return WireEvent("malformed", "token_ids", **tail_parsed)
         block_size = _signed(raw.get("block_size"))
         if block_size is None:
-            return WireEvent("malformed", "block_size")
+            return WireEvent("malformed", "block_size", **tail_parsed)
+        raw_lora_id = raw.get("lora_id")
+        lora_id = _signed(raw_lora_id)
         return WireEvent(
             kind,
             block_hashes=hashes,
@@ -370,10 +373,15 @@ def _event_from_fields(kind: str, raw: dict[str, Any]) -> WireEvent:
             bigrams=tokens[1] is not None,
             bigram_words=tokens[1],
             block_size=block_size,
-            lora_id=_signed(raw.get("lora_id")),
+            lora_id=lora_id,
             lora_name=_text(raw.get("lora_name")),
             cache_salt=_text(raw.get("cache_salt")),
             extra_keys=_extra_keys(raw.get("extra_keys")),
+            lora_id_overflow=(
+                lora_id is None
+                and isinstance(raw_lora_id, int)
+                and not isinstance(raw_lora_id, bool)
+            ),
             **tail_parsed,
         )
     if kind == "BlockRemoved":
@@ -543,6 +551,15 @@ class Normalizer:
             self._drop("unknown_type", event_id)
             return None
         if event.kind == "malformed":
+            if (
+                event.group_idx is not None
+                and event.kv_cache_spec_kind is not None
+                and event.kv_cache_spec_kind not in MAIN_ATTENTION_KINDS
+                and not _is_residency_agent(event.ownership)
+                and _locality_of(event.locality) is not None
+                and tier_of(event.medium) is not None
+            ):
+                self.ranks.setdefault(rank, _RankState()).groups.setdefault(event.group_idx, False)
             logger.debug("KV event %d field unreadable: %s", event_id, event.missing)
             self._drop("malformed", event_id)
             return None
@@ -734,7 +751,10 @@ class Normalizer:
         else:
             prior = None  # vllm_block applies NONE_HASH itself
         if check == "vllm-sha256-cbor" and (
-            lora_name is not None or event.lora_id is not None or event.bigram_words is not None
+            lora_name is not None
+            or event.lora_id is not None
+            or event.lora_id_overflow
+            or event.bigram_words is not None
         ):
             self.counts.hash_unverifiable += blocks
             return
@@ -917,6 +937,7 @@ def _vllm_hash_keys(keys, index: int):
         elif key[0] == "multimodal":
             if not -(2**64) <= key[2] < 2**64:
                 return _UNVERIFIABLE
+            # Raw wire offset like vLLM cbor2; Rust kv_wire clamps [2**63, 2**64) to i64::MAX.
             tagged.append(("mm", key[1], key[2]))
         elif key[0] == "blob":
             tagged.append(("prompt_embeds", key[1]))
