@@ -838,3 +838,109 @@ fn grpc_plugin_dispatched_only_does_not_size_prefill_sends() {
         );
     }
 }
+
+#[test]
+fn grpc_dispatched_only_wrapper_over_issued_and_dispatched_plugin_does_not_size_prefill_sends() {
+    use smg_grand_central::{
+        document::PolicySpec,
+        engine::{Candidate, Decision, RequestFacts, Scorer, TieBand},
+        plugins::grpc::{GrpcFilter, GrpcScorer},
+        stages::{Lifecycle, StageRegistry},
+    };
+
+    #[derive(Debug)]
+    struct MaskWrapper {
+        inner: GrpcScorer,
+        hears: EventSet,
+    }
+
+    impl Lifecycle for MaskWrapper {
+        fn on_decision_issued(&self, lease: &Lease, decision: &Decision) {
+            self.inner.on_decision_issued(lease, decision);
+        }
+
+        fn on_dispatched(&self, lease: &Lease, target: &Target, side: Side, since_micros: u32) {
+            self.inner.on_dispatched(lease, target, side, since_micros);
+        }
+
+        fn hears(&self) -> EventSet {
+            self.hears
+        }
+
+        fn lasting_part(&self) -> Option<&dyn Lifecycle> {
+            self.inner.lasting_part()
+        }
+    }
+
+    impl Scorer for MaskWrapper {
+        fn name(&self) -> &'static str {
+            "mask-wrapper"
+        }
+
+        fn score(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            self.inner.score(facts, candidates, kept, out)
+        }
+
+        fn needs(&self) -> Needs {
+            self.inner.needs()
+        }
+    }
+
+    let served = TestPlugin::serve();
+    let runtime = runtime();
+    let mut cfg = spec(&served, "both");
+    cfg.needs.prompt_size = true;
+    cfg.observes = EventSet::of([EventKind::Issued, EventKind::Dispatched]);
+    let plugin = Plugin::load(&runtime, cfg).expect("the plugin loads");
+
+    let check = |hears: EventSet| {
+        let mut stages = StageRegistry::builtin();
+        stages
+            .filter_with("both", {
+                let plugin = Arc::clone(&plugin);
+                move |_| Ok(Box::new(GrpcFilter::new(plugin.bind(), None)))
+            })
+            .expect("a free name");
+        stages
+            .scorer_with("mask-wrapper", {
+                let plugin = Arc::clone(&plugin);
+                move |_| {
+                    Ok(Box::new(MaskWrapper {
+                        inner: GrpcScorer::new(plugin.bind(), None),
+                        hears,
+                    }))
+                }
+            })
+            .expect("a free name");
+        let json = r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{
+                "a_prefill":{"filter":["healthy","both"],"pick":"round-robin"},
+                "z_decode":{"filter":["healthy"],"score":["mask-wrapper"],"pick":"best"},
+                "plain":{"filter":["healthy"],"pick":"round-robin"}
+            },
+            "bindings":[
+                {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"a_prefill","decode":"z_decode"}},
+                {"match":{"model":"*"},"profile":"plain"}
+            ]}"#;
+        let doc: PolicySpec = serde_json::from_str(json).expect("valid policy spec");
+        doc.validate_in(&stages, &[])
+            .expect("spec validates")
+            .sizes_prefill_sends()
+    };
+
+    assert!(
+        !check(EventSet::of([EventKind::Dispatched])),
+        "Dispatched-only wrapper over gRPC plugin observing Issued+Dispatched carries no prompt size"
+    );
+    assert!(
+        check(EventSet::of([EventKind::Issued])),
+        "Issued wrapper over gRPC plugin observing Issued+Dispatched carries prompt size"
+    );
+}

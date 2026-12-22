@@ -966,8 +966,8 @@ impl BoundPlugin for PluginBinding {
         self.plugin.observes()
     }
 
-    fn sizes_leases(&self) -> bool {
-        self.needs().prompt_size && self.observes().contains(EventKind::Issued)
+    fn sized_lease_events(&self) -> EventSet {
+        EventSet::NONE.with(EventKind::Issued)
     }
 
     fn plugin_id(&self) -> usize {

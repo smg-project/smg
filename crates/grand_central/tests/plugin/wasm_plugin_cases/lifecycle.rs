@@ -1133,3 +1133,260 @@ fn wasm_reload_rebuilds_decode_profile_when_cached_fallback_stops_forwarding() {
     );
     assert_eq!(plugin_b.stats().observed, 2);
 }
+
+#[cfg(feature = "in-process")]
+#[test]
+fn wasm_quiet_scorer_replacing_fallback_does_not_carry_in_flight_leases() {
+    use std::{sync::atomic::AtomicBool, time::Instant};
+
+    use smg_grand_central::{
+        document::{AppliedSpec, PolicySpec},
+        engine::{
+            InProcess, LendsLists, LentList, ListCell, Request, RequestMaker, Scorer, WorkerLists,
+        },
+        plugins::wasm::{WasmFilter, WasmScorer},
+        stages::StageRegistry,
+        store::GatewayId,
+        tracking::DecisionGuard,
+    };
+    use smg_worker::{identity::basic::Worker, test_support::ready_worker};
+
+    struct Asks<'a> {
+        request: Request<'a>,
+        members: LentList<'a>,
+    }
+
+    impl RequestMaker for Asks<'_> {
+        fn model(&self) -> &str {
+            "m"
+        }
+
+        fn make<'w>(&'w self, _: &'w AppliedSpec) -> Request<'w> {
+            self.request
+        }
+    }
+
+    impl LendsLists for Asks<'_> {
+        fn workers(&self) -> WorkerLists<'_> {
+            WorkerLists::Single(self.members)
+        }
+    }
+
+    let runtime = runtime();
+    let mut cfg_quiet = spec("quiet_outer", guest::record_guest(), mode::LEAST_IN_FLIGHT);
+    cfg_quiet.observes = EventSet::NONE;
+    let quiet = loaded(&runtime, cfg_quiet);
+
+    let lease_events = EventSet::LEASE;
+    let mut cfg_a = spec("plugin_a", guest::record_guest(), mode::LEAST_IN_FLIGHT);
+    cfg_a.needs.prompt_size = true;
+    cfg_a.observes = lease_events;
+    let plugin_a = loaded(&runtime, cfg_a);
+
+    let mut cfg_b = spec("plugin_b", guest::record_guest(), mode::LEAST_IN_FLIGHT);
+    cfg_b.needs.prompt_size = true;
+    cfg_b.observes = lease_events;
+    let plugin_b = loaded(&runtime, cfg_b);
+
+    let use_b = Arc::new(AtomicBool::new(false));
+    let mut stages = StageRegistry::builtin();
+    stages
+        .filter_with("plugin_a", {
+            let plugin_a = Arc::clone(&plugin_a);
+            move |_| Ok(Box::new(WasmFilter::new(plugin_a.bind(), None)))
+        })
+        .expect("a free name");
+    stages
+        .filter_with("plugin_b", {
+            let plugin_b = Arc::clone(&plugin_b);
+            move |_| Ok(Box::new(WasmFilter::new(plugin_b.bind(), None)))
+        })
+        .expect("a free name");
+    stages
+        .scorer_with("quiet_outer", {
+            let quiet = Arc::clone(&quiet);
+            let plugin_a = Arc::clone(&plugin_a);
+            let plugin_b = Arc::clone(&plugin_b);
+            let use_b = Arc::clone(&use_b);
+            move |_| {
+                let fallback: Box<dyn Scorer> = if use_b.load(Ordering::Relaxed) {
+                    Box::new(WasmScorer::new(plugin_b.bind(), None))
+                } else {
+                    Box::new(WasmScorer::new(plugin_a.bind(), None))
+                };
+                Ok(Box::new(WasmScorer::new(quiet.bind(), Some(fallback))))
+            }
+        })
+        .expect("a free name");
+
+    let doc_of = |generation: u64, filter: &str| -> PolicySpec {
+        serde_json::from_str(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+                "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+                "profiles":{{
+                    "a_prefill":{{"filter":["healthy","{filter}"],"pick":"round-robin"}},
+                    "z_decode":{{"filter":["healthy"],"score":["quiet_outer"],"pick":"best"}}
+                }},
+                "bindings":[
+                    {{"match":{{"model":"pd"}},"plan":"pd-pair","profile":{{"prefill":"a_prefill","decode":"z_decode"}}}},
+                    {{"match":{{"model":"*"}},"profile":"z_decode"}}
+                ]}}"#
+        ))
+        .expect("valid policy spec")
+    };
+
+    let list: Arc<[Arc<dyn Worker>]> = (0..2)
+        .map(|at| ready_worker(&format!("http://worker-{at}:8000"), "m"))
+        .collect();
+    let gen1 =
+        AppliedSpec::validate_in(&doc_of(1, "plugin_a"), &stages, &[]).expect("gen 1 validates");
+    let host = InProcess::new(gen1);
+    assert!(
+        host.spec().engine().sizes_prefill_sends(),
+        "gen 1 must size prefill sends via fallback A"
+    );
+
+    let cell = ListCell::default();
+    let asks = Asks {
+        request: Request::of(b"request", facts(1)),
+        members: LentList::of(&list, &cell),
+    };
+    let mut held = DecisionGuard::decide_under(&host, GatewayId::LOCAL, &asks, Instant::now())
+        .expect("a decision");
+    let held_released = DecisionGuard::decide_under(&host, GatewayId::LOCAL, &asks, Instant::now())
+        .expect("second decision");
+    assert_eq!(plugin_a.stats().observed, 2);
+    assert_eq!(plugin_b.stats().observed, 0);
+
+    use_b.store(true, Ordering::Relaxed);
+    let gen2 =
+        AppliedSpec::validate_in(&doc_of(2, "plugin_b"), &stages, &[]).expect("gen 2 validates");
+    host.apply(gen2).expect("gen 2 applies");
+    assert!(
+        host.spec().engine().sizes_prefill_sends(),
+        "gen 2 must size prefill sends via fallback B"
+    );
+
+    assert!(held.take(0).is_some());
+    held.dispatched(Instant::now());
+    drop(held);
+    drop(held_released);
+    assert_eq!(
+        plugin_b.stats().observed,
+        0,
+        "replacement fallback B must not receive A's in-flight dispatch, completion, or release events"
+    );
+
+    let mut held2 = DecisionGuard::decide_under(&host, GatewayId::LOCAL, &asks, Instant::now())
+        .expect("gen 2 decision");
+    assert!(held2.take(0).is_some());
+    held2.dispatched(Instant::now());
+    drop(held2);
+    assert_eq!(plugin_b.stats().observed, 3);
+}
+
+#[test]
+fn wasm_disjoint_wrapper_does_not_size_prefill_sends() {
+    use smg_grand_central::{
+        document::{Needs, PolicySpec},
+        engine::{Candidate, Pick, Scorer, TieBand},
+        plugins::wasm::{WasmFilter, WasmScorer},
+        stages::StageRegistry,
+    };
+
+    #[derive(Debug)]
+    struct DispatchedWrapper(WasmScorer);
+
+    impl Lifecycle for DispatchedWrapper {
+        fn on_decision_issued(&self, lease: &Lease, decision: &Decision) {
+            self.0.on_decision_issued(lease, decision);
+        }
+
+        fn on_dispatched(&self, lease: &Lease, target: &Target, side: Side, since_micros: u32) {
+            self.0.on_dispatched(lease, target, side, since_micros);
+        }
+
+        fn hears(&self) -> EventSet {
+            EventSet::of([EventKind::Dispatched])
+        }
+
+        fn lasting_part(&self) -> Option<&dyn Lifecycle> {
+            self.0.lasting_part()
+        }
+    }
+
+    impl Scorer for DispatchedWrapper {
+        fn name(&self) -> &'static str {
+            "dispatched-wrapper"
+        }
+
+        fn score(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            self.0.score(facts, candidates, kept, out)
+        }
+
+        fn needs(&self) -> Needs {
+            self.0.needs()
+        }
+    }
+
+    let runtime = runtime();
+    let check = |observes: EventSet| {
+        let mut cfg = spec("adapter", guest::record_guest(), mode::KEEP_EVEN);
+        cfg.needs.prompt_size = true;
+        cfg.observes = observes;
+        let plugin = loaded(&runtime, cfg);
+        let mut stages = StageRegistry::builtin();
+        stages
+            .filter_with("adapter", {
+                let plugin = Arc::clone(&plugin);
+                move |_| Ok(Box::new(WasmFilter::new(plugin.bind(), None)))
+            })
+            .expect("a free name");
+        stages
+            .scorer_with("dispatched-wrapper", {
+                let plugin = Arc::clone(&plugin);
+                move |_| {
+                    Ok(Box::new(DispatchedWrapper(WasmScorer::new(
+                        plugin.bind(),
+                        None,
+                    ))))
+                }
+            })
+            .expect("a free name");
+        let json = r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{
+                "a_prefill":{"filter":["healthy","adapter"],"pick":"round-robin"},
+                "z_decode":{"filter":["healthy"],"score":["dispatched-wrapper"],"pick":"best"},
+                "plain":{"filter":["healthy"],"pick":"round-robin"}
+            },
+            "bindings":[
+                {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"a_prefill","decode":"z_decode"}},
+                {"match":{"model":"*"},"profile":"plain"}
+            ]}"#;
+        let doc: PolicySpec = serde_json::from_str(json).expect("valid policy spec");
+        let engine = doc.validate_in(&stages, &[]).expect("spec validates");
+        let sizes = engine.sizes_prefill_sends();
+        let before = plugin.stats().observed;
+        engine.on_decision_issued(&Lease::default(), &Decision::Pick(Pick::default()));
+        engine.on_dispatched(&Lease::default(), &Target::default(), Side::Single, 0);
+        (sizes, plugin.stats().observed - before)
+    };
+
+    assert_eq!(
+        check(EventSet::of([EventKind::Issued])),
+        (false, 0),
+        "Dispatched-only wrapper over Issued-only WASM plugin must neither deliver nor size"
+    );
+    assert_eq!(
+        check(EventSet::of([EventKind::Dispatched])),
+        (true, 1),
+        "Dispatched-only wrapper over Dispatched-only WASM plugin must deliver and size"
+    );
+}

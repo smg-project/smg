@@ -12,6 +12,7 @@ use std::{
 
 use rustc_hash::FxHashMap;
 
+#[cfg(feature = "in-process")]
 use self::builder::SentOf;
 #[cfg(feature = "in-process")]
 use super::{

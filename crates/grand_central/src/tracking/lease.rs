@@ -435,6 +435,10 @@ impl EventSet {
         Self(self.0 | other.0)
     }
 
+    pub(crate) const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
     /// Whether the two sets hold a kind in common.
     #[must_use]
     pub const fn intersects(self, other: Self) -> bool {

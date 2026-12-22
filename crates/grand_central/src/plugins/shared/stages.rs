@@ -47,9 +47,13 @@ pub trait BoundPlugin: DecisionScope + 'static {
     /// The kinds of lifecycle event the plugin's row lists: the adapter that forwards the lifecycle
     /// hands those and no other.
     fn observes(&self) -> EventSet;
+    /// Lease events whose payload carries prompt size on this transport.
+    fn sized_lease_events(&self) -> EventSet {
+        EventSet::LEASE
+    }
     /// Whether any lease event this plugin observes carries the lease's prompt size.
     fn sizes_leases(&self) -> bool {
-        self.needs().prompt_size && self.observes().intersects(EventSet::LEASE)
+        self.needs().prompt_size && self.observes().intersects(self.sized_lease_events())
     }
     /// The same for every binding of one plugin, and distinct between the plugins of one build:
     /// a filter sizes leases only where a scorer or picker forwards them to this id.
@@ -223,8 +227,11 @@ impl<B: BoundPlugin> Lifecycle for Forwards<B> {
         self.observes
     }
 
-    fn forwarded_lease_plugins(&self, _depth: u8, visit: &mut dyn FnMut(usize)) {
-        if self.observes.intersects(EventSet::LEASE) {
+    fn forwarded_lease_plugins(&self, mask: EventSet, _depth: u8, visit: &mut dyn FnMut(usize)) {
+        if mask
+            .intersection(self.observes)
+            .intersects(self.bound.sized_lease_events())
+        {
             visit(self.bound.plugin_id());
         }
     }
@@ -291,9 +298,7 @@ impl<B: BoundPlugin> Filter for PluginFilter<B> {
     }
 
     fn sizes_leases(&self) -> bool {
-        self.fallback
-            .as_ref()
-            .is_some_and(|fallback| fallback.sizes_leases())
+        self.fallback.as_deref().is_some_and(Filter::sizes_leases)
     }
 
     fn sizes_leases_when(&self, forwarded: &dyn Fn(usize) -> bool) -> bool {
@@ -385,11 +390,7 @@ impl<B: BoundPlugin> Scorer for PluginScorer<B> {
     }
 
     fn sizes_leases(&self) -> bool {
-        self.bound.sizes_leases()
-            || self
-                .fallback
-                .as_ref()
-                .is_some_and(|fallback| fallback.sizes_leases())
+        self.bound.sizes_leases() || self.fallback.as_deref().is_some_and(Scorer::sizes_leases)
     }
 
     fn scope(&self) -> Option<&dyn DecisionScope> {
@@ -501,11 +502,7 @@ impl<B: BoundPlugin> Picker for PluginPicker<B> {
     }
 
     fn sizes_leases(&self) -> bool {
-        self.bound.sizes_leases()
-            || self
-                .fallback
-                .as_ref()
-                .is_some_and(|fallback| fallback.sizes_leases())
+        self.bound.sizes_leases() || self.fallback.as_deref().is_some_and(Picker::sizes_leases)
     }
 
     fn scope(&self) -> Option<&dyn DecisionScope> {
@@ -591,17 +588,19 @@ macro_rules! forward_lifecycle {
 
             // The plugin outlives the stage, and a fallback does not.
             fn lasting_part(&self) -> Option<&dyn Lifecycle> {
-                if !self.forwards.observes.is_empty() {
-                    Some(&self.forwards)
-                } else {
-                    self.fallback.as_deref().and_then(Lifecycle::lasting_part)
-                }
+                let part: &dyn Lifecycle = &self.forwards;
+                (!self.forwards.observes.is_empty()).then_some(part)
             }
 
-            fn forwarded_lease_plugins(&self, depth: u8, visit: &mut dyn FnMut(usize)) {
-                self.forwards.forwarded_lease_plugins(depth, visit);
+            fn forwarded_lease_plugins(
+                &self,
+                mask: EventSet,
+                depth: u8,
+                visit: &mut dyn FnMut(usize),
+            ) {
+                self.forwards.forwarded_lease_plugins(mask, depth, visit);
                 if let Some(fallback) = &self.fallback {
-                    fallback.forwarded_lease_plugins(depth, visit);
+                    fallback.forwarded_lease_plugins(mask, depth, visit);
                 }
             }
         }
