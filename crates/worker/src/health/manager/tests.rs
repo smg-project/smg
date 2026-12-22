@@ -6103,6 +6103,298 @@ async fn unmatched_profile_urls_mask_userinfo_without_breaking_dp_ranks() {
     }
 }
 
+#[derive(Debug)]
+struct BystanderWorker {
+    inner: BasicWorker,
+    url_reads: Arc<AtomicUsize>,
+    metadata_reads: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Worker for BystanderWorker {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self.inner.as_any()
+    }
+    fn url(&self) -> &str {
+        self.url_reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.url()
+    }
+    fn api_key(&self) -> Option<&String> {
+        self.inner.api_key()
+    }
+    fn worker_type(&self) -> &WorkerType {
+        self.inner.worker_type()
+    }
+    fn connection_mode(&self) -> &ConnectionMode {
+        self.inner.connection_mode()
+    }
+    fn status(&self) -> WorkerStatus {
+        self.inner.status()
+    }
+    fn revision(&self) -> u64 {
+        self.inner.revision()
+    }
+    fn set_status(&self, status: WorkerStatus) {
+        self.inner.set_status(status);
+    }
+    fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
+        self.inner.runtime_state()
+    }
+    fn inherit_shared_state_from(&self, other: &dyn Worker) -> bool {
+        self.inner.inherit_shared_state_from(other)
+    }
+    fn load(&self) -> usize {
+        self.inner.load()
+    }
+    fn increment_load(&self) {
+        self.inner.increment_load();
+    }
+    fn decrement_load(&self) {
+        self.inner.decrement_load();
+    }
+    fn routing_key_load(&self) -> usize {
+        self.inner.routing_key_load()
+    }
+    fn routing_key_inflight(&self, routing_key: &str) -> usize {
+        self.inner.routing_key_inflight(routing_key)
+    }
+    fn increment_routing_key_load(&self, routing_key: &str) {
+        self.inner.increment_routing_key_load(routing_key);
+    }
+    fn decrement_routing_key_load(&self, routing_key: &str) {
+        self.inner.decrement_routing_key_load(routing_key);
+    }
+    fn processed_requests(&self) -> usize {
+        self.inner.processed_requests()
+    }
+    fn increment_processed(&self) {
+        self.inner.increment_processed();
+    }
+    fn metadata(&self) -> &WorkerMetadata {
+        self.metadata_reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.metadata()
+    }
+    fn circuit_breaker_state(&self) -> CircuitState {
+        self.inner.circuit_breaker_state()
+    }
+    fn circuit_breaker_can_execute(&self) -> bool {
+        self.inner.circuit_breaker_can_execute()
+    }
+    fn record_circuit_breaker_outcome(&self, success: bool) {
+        self.inner.record_circuit_breaker_outcome(success);
+    }
+    fn resilience(&self) -> &ResolvedResilience {
+        self.inner.resilience()
+    }
+    fn http_client(&self) -> Arc<reqwest::Client> {
+        self.inner.http_client()
+    }
+    fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+        self.inner.http_client_handle_if_initialized()
+    }
+    async fn check_health_async(&self) -> WorkerResult<()> {
+        Ok(())
+    }
+    async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+        self.inner.engine_connection().await
+    }
+}
+
+#[tokio::test]
+async fn filtered_profile_does_not_scan_unrelated_workers() {
+    let url_a = spawn_admin_stub(StatusCode::OK).await;
+    let url_reads = Arc::new(AtomicUsize::new(0));
+    let metadata_reads = Arc::new(AtomicUsize::new(0));
+    let bystander = Arc::new(BystanderWorker {
+        inner: BasicWorkerBuilder::new("http://bystander:8000")
+            .connection_mode(ConnectionMode::Http)
+            .dp_config(1, 2)
+            .build(),
+        url_reads: Arc::clone(&url_reads),
+        metadata_reads: Arc::clone(&metadata_reads),
+    });
+
+    let registry = WorkerRegistry::new();
+    registry.register(make_worker(&url_a, 1, 1)).unwrap();
+    let rank1_id = registry.register(bystander).unwrap();
+
+    url_reads.store(0, Ordering::SeqCst);
+    metadata_reads.store(0, Ordering::SeqCst);
+
+    let options = ProfileOptions::default();
+    let started = WorkerManager::start_profile_all(&registry, &options, Some(url_a.as_str())).await;
+    assert_eq!(started.total_workers, 1);
+    assert_eq!(started.successful, vec![url_a.clone()]);
+    assert_eq!(
+        (
+            url_reads.load(Ordering::SeqCst),
+            metadata_reads.load(Ordering::SeqCst),
+        ),
+        (0, 0),
+        "filtered start_profile hit scanned an unrelated worker"
+    );
+
+    let stopped = WorkerManager::stop_profile_all(&registry, Some(url_a.as_str())).await;
+    assert_eq!(stopped.total_workers, 1);
+    assert_eq!(stopped.successful, vec![url_a]);
+    assert_eq!(
+        (
+            url_reads.load(Ordering::SeqCst),
+            metadata_reads.load(Ordering::SeqCst),
+        ),
+        (0, 0),
+        "filtered stop_profile hit scanned an unrelated worker"
+    );
+
+    for (input, expected) in [
+        (
+            "http://bystander:8000@0",
+            "No worker matching url 'http://bystander:8000@0'",
+        ),
+        ("http://other:8000@0", "No worker matching url 'http://***'"),
+    ] {
+        for (label, miss) in [
+            (
+                "start_profile",
+                WorkerManager::start_profile_all(&registry, &options, Some(input)).await,
+            ),
+            (
+                "stop_profile",
+                WorkerManager::stop_profile_all(&registry, Some(input)).await,
+            ),
+        ] {
+            assert_eq!(miss.total_workers, 0, "{label} for {input}");
+            assert_eq!(miss.message, expected, "{label} for {input}");
+            assert_eq!(
+                (
+                    url_reads.load(Ordering::SeqCst),
+                    metadata_reads.load(Ordering::SeqCst),
+                ),
+                (0, 0),
+                "filtered {label} miss for {input} scanned an unrelated worker"
+            );
+        }
+    }
+
+    let rank2_id = registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("http://bystander:8000")
+                .connection_mode(ConnectionMode::Http)
+                .dp_config(2, 3)
+                .build(),
+        ))
+        .unwrap();
+    assert!(registry.remove(&rank1_id).is_some());
+    let still_ranked =
+        WorkerManager::stop_profile_all(&registry, Some("http://bystander:8000@0")).await;
+    assert_eq!(
+        still_ranked.message,
+        "No worker matching url 'http://bystander:8000@0'"
+    );
+
+    assert!(registry.replace(
+        &rank2_id,
+        Arc::new(
+            BasicWorkerBuilder::new("http://bystander:8000@2")
+                .connection_mode(ConnectionMode::Http)
+                .build(),
+        ),
+    ));
+    let unranked_after_replace =
+        WorkerManager::stop_profile_all(&registry, Some("http://bystander:8000@0")).await;
+    assert_eq!(
+        unranked_after_replace.message,
+        "No worker matching url 'http://***'"
+    );
+
+    assert!(registry.replace(
+        &rank2_id,
+        Arc::new(
+            BasicWorkerBuilder::new("http://bystander:8000")
+                .connection_mode(ConnectionMode::Http)
+                .dp_config(2, 3)
+                .build(),
+        ),
+    ));
+    let ranked_again =
+        WorkerManager::stop_profile_all(&registry, Some("http://bystander:8000@0")).await;
+    assert_eq!(
+        ranked_again.message,
+        "No worker matching url 'http://bystander:8000@0'"
+    );
+
+    assert!(registry.remove(&rank2_id).is_some());
+    let after_last_removed =
+        WorkerManager::stop_profile_all(&registry, Some("http://bystander:8000@0")).await;
+    assert_eq!(
+        after_last_removed.message,
+        "No worker matching url 'http://***'"
+    );
+}
+
+#[tokio::test]
+async fn profile_url_filter_trims_whitespace_and_keeps_exact_match() {
+    let url_a = spawn_admin_stub(StatusCode::OK).await;
+    let registry = WorkerRegistry::new();
+    registry.register(make_worker(&url_a, 1, 1)).unwrap();
+    registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("grpc://registeredtok@2130706433")
+                .connection_mode(ConnectionMode::Grpc)
+                .build(),
+        ))
+        .unwrap();
+
+    let options = ProfileOptions::default();
+    let padded = format!("  {url_a}\t ");
+    for (label, result) in [
+        (
+            "start_profile trimmed",
+            WorkerManager::start_profile_all(&registry, &options, Some(&padded)).await,
+        ),
+        (
+            "stop_profile trimmed",
+            WorkerManager::stop_profile_all(&registry, Some(&padded)).await,
+        ),
+    ] {
+        assert_eq!(result.total_workers, 1, "{label}: {}", result.message);
+        assert_eq!(result.successful, vec![url_a.clone()], "{label}");
+        assert!(result.failed.is_empty(), "{label}");
+    }
+
+    let schemeless = url_a.strip_prefix("http://").unwrap();
+    for (input, expected) in [
+        (
+            "  http://absent:1  ",
+            "No worker matching url 'http://absent:1'",
+        ),
+        (
+            "  http://secret@2130706433  ",
+            "No worker matching url 'http://***'",
+        ),
+        ("   ", "No worker matching url '<unparsable address>'"),
+        (
+            schemeless,
+            &format!("No worker matching url '{schemeless}'"),
+        ),
+        ("registeredtok@2130706433", "No worker matching url '***'"),
+    ] {
+        for (label, result) in [
+            (
+                "start_profile miss",
+                WorkerManager::start_profile_all(&registry, &options, Some(input)).await,
+            ),
+            (
+                "stop_profile miss",
+                WorkerManager::stop_profile_all(&registry, Some(input)).await,
+            ),
+        ] {
+            assert_eq!(result.total_workers, 0, "{label} for {input}");
+            assert_eq!(result.message, expected, "{label} for {input}");
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct ProfiledEngine {
     starts: Arc<AtomicUsize>,

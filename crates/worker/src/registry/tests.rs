@@ -6349,3 +6349,82 @@ impl<G: Generation> super::WorkerRegistry<G> {
             .map_or(0, |lock| Arc::strong_count(lock.value()))
     }
 }
+
+#[test]
+fn ranked_dp_bases_track_register_replace_and_remove() {
+    let registry = WorkerRegistry::new();
+    let base = "http://dp-index:8000";
+    assert!(!registry.has_ranked_dp_base(base));
+
+    let plain_id = registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new(base)
+                .connection_mode(ConnectionMode::Http)
+                .build(),
+        ))
+        .unwrap();
+    assert!(!registry.has_ranked_dp_base(base));
+    assert!(registry.ranked_dp_bases.is_empty());
+
+    let rank0_id = registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new(base)
+                .connection_mode(ConnectionMode::Http)
+                .dp_config(0, 2)
+                .build(),
+        ))
+        .unwrap();
+    let rank1_id = registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new(base)
+                .connection_mode(ConnectionMode::Http)
+                .dp_config(1, 2)
+                .build(),
+        ))
+        .unwrap();
+    assert!(registry.has_ranked_dp_base(base));
+    assert_eq!(registry.ranked_dp_bases.get(base).map(|c| *c), Some(2));
+
+    assert!(registry.replace(
+        &rank0_id,
+        Arc::new(
+            BasicWorkerBuilder::new(base)
+                .connection_mode(ConnectionMode::Http)
+                .dp_config(0, 2)
+                .build(),
+        ),
+    ));
+    assert_eq!(registry.ranked_dp_bases.get(base).map(|c| *c), Some(2));
+
+    assert!(registry.remove(&rank0_id).is_some());
+    assert!(registry.has_ranked_dp_base(base));
+    assert_eq!(registry.ranked_dp_bases.get(base).map(|c| *c), Some(1));
+
+    assert!(registry.replace(
+        &rank1_id,
+        Arc::new(
+            BasicWorkerBuilder::new("http://dp-index:8000@1")
+                .connection_mode(ConnectionMode::Http)
+                .build(),
+        ),
+    ));
+    assert!(!registry.has_ranked_dp_base(base));
+    assert!(registry.ranked_dp_bases.is_empty());
+
+    assert!(registry.replace(
+        &rank1_id,
+        Arc::new(
+            BasicWorkerBuilder::new(base)
+                .connection_mode(ConnectionMode::Http)
+                .dp_config(1, 2)
+                .build(),
+        ),
+    ));
+    assert!(registry.has_ranked_dp_base(base));
+    assert_eq!(registry.ranked_dp_bases.get(base).map(|c| *c), Some(1));
+
+    assert!(registry.remove(&rank1_id).is_some());
+    assert!(!registry.has_ranked_dp_base(base));
+    assert!(registry.ranked_dp_bases.is_empty());
+    assert!(registry.remove(&plain_id).is_some());
+}

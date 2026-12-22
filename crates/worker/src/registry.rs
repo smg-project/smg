@@ -406,6 +406,8 @@ pub struct WorkerRegistry<G> {
 
     url_to_id: Arc<DashMap<String, WorkerId, FxBuildHasher>>,
 
+    ranked_dp_bases: DashMap<String, usize, FxBuildHasher>,
+
     worker_mutation_locks: Arc<DashMap<WorkerId, Arc<parking_lot::Mutex<()>>>>,
 
     model_overloaded: Arc<DashMap<String, AtomicUsize, FxBuildHasher>>,
@@ -480,6 +482,7 @@ impl<G: Generation> WorkerRegistry<G> {
             type_workers: Arc::new(DashMap::new()),
             connection_workers: Arc::new(DashMap::with_shard_amount(capped_shards)),
             url_to_id: Arc::new(DashMap::with_hasher(FxBuildHasher)),
+            ranked_dp_bases: DashMap::with_hasher_and_shard_amount(FxBuildHasher, capped_shards),
             worker_mutation_locks: Arc::new(DashMap::with_shard_amount(capped_shards)),
             model_overloaded: Arc::new(DashMap::with_hasher_and_shard_amount(
                 FxBuildHasher,
@@ -629,6 +632,34 @@ impl<G: Generation> WorkerRegistry<G> {
     /// `grpc://` form.
     pub fn get_by_url(&self, url: &str) -> Option<Arc<dyn Worker>> {
         self.resolve_url_to_id(url).and_then(|id| self.get(&id))
+    }
+
+    /// Whether any live ranked DP worker uses `base` as its `dp_base_url`.
+    pub(crate) fn has_ranked_dp_base(&self, base: &str) -> bool {
+        self.ranked_dp_bases.contains_key(base)
+    }
+
+    fn update_ranked_dp_base(&self, old: Option<&dyn Worker>, new: Option<&dyn Worker>) {
+        fn base_of(worker: &dyn Worker) -> Option<&str> {
+            let spec = &worker.metadata().spec;
+            spec.url_is_ranked().then(|| spec.dp_base_url.as_deref())?
+        }
+        let (old_base, new_base) = (old.and_then(base_of), new.and_then(base_of));
+        if old_base == new_base {
+            return;
+        }
+        if let Some(base) = new_base {
+            match self.ranked_dp_bases.get_mut(base) {
+                Some(mut count) => *count += 1,
+                None => *self.ranked_dp_bases.entry(base.to_string()).or_insert(0) += 1,
+            }
+        }
+        if let Some(base) = old_base {
+            self.ranked_dp_bases.remove_if_mut(base, |_, count| {
+                *count = count.saturating_sub(1);
+                *count == 0
+            });
+        }
     }
 
     /// Look up a live worker's id by its URL; a URL without a scheme also matches its `http://` or
@@ -1728,6 +1759,7 @@ impl<G: Generation> WorkerRegistry<G> {
         Metrics::worker_replaced(old_worker.url(), Arc::downgrade(&old_worker));
         self.pool_sizes
             .replaced(old_worker.as_ref(), new_worker.as_ref());
+        self.update_ranked_dp_base(Some(old_worker.as_ref()), Some(new_worker.as_ref()));
 
         new_worker.publish_series();
 
@@ -2323,6 +2355,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 Metrics::clear_pd_admission_window(worker.as_ref(), false);
             }
             self.pool_sizes.left(worker.as_ref());
+            self.update_ranked_dp_base(Some(worker.as_ref()), None);
             if !keep_reservation {
                 self.url_to_id
                     .remove_if(worker.url(), |_, id| id == worker_id);
@@ -2567,6 +2600,7 @@ impl<G: Generation> WorkerRegistry<G> {
         worker.publish_series();
         worker.republish_state();
         self.pool_sizes.entered(worker.as_ref());
+        self.update_ranked_dp_base(left.as_deref(), Some(worker.as_ref()));
 
         Metrics::init_worker_requests(worker.url(), worker.model_id());
 
