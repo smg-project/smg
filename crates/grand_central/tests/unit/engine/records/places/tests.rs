@@ -51,7 +51,7 @@ fn a_place_read_by_id_is_the_place_a_search_of_the_sorted_ids_finds() {
             let map = places.by_id().expect("unique ids expose map");
             assert_eq!(map.len(), ids.len(), "seed {seed}");
             for (&id, place) in ids.iter().zip(0u32..) {
-                assert_eq!(map.get(&id), Some(&place), "seed {seed}, {id:?}");
+                assert_eq!(map.get(id), Some(place), "seed {seed}, {id:?}");
             }
         }
         #[cfg(feature = "controller")]

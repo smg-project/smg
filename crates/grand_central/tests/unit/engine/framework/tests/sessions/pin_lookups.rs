@@ -1,20 +1,14 @@
 use super::*;
+use crate::stages::retired_workers::PoolPlaces;
 
-fn places_of(pool: &[Candidate]) -> FxHashMap<WorkerId, u32> {
-    let mut map = FxHashMap::with_capacity_and_hasher(pool.len(), Default::default());
-    for (at, row) in pool.iter().enumerate() {
-        if map.insert(row.id, at as u32).is_some() {
-            map.clear();
-            break;
-        }
-    }
-    map
+fn places_of(pool: &[Candidate]) -> PoolPlaces {
+    PoolPlaces::of_candidates(pool)
 }
 
 fn decide_keyed_indexed(
     engine: &Engine,
     pool: &[Candidate],
-    places: &FxHashMap<WorkerId, u32>,
+    places: &PoolPlaces,
     generation: u64,
     key: u64,
     now: u64,
@@ -41,7 +35,7 @@ fn decide_keyed_indexed(
 fn place_keyed_indexed(
     engine: &Engine,
     pool: &[Candidate],
-    places: &FxHashMap<WorkerId, u32>,
+    places: &PoolPlaces,
     generation: u64,
     key: u64,
     now: u64,

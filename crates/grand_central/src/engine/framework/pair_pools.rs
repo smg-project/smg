@@ -1,5 +1,3 @@
-use rustc_hash::FxHashMap;
-
 #[cfg(feature = "in-process")]
 use super::pair_classes::PartnerClasses;
 #[cfg(doc)]
@@ -8,9 +6,10 @@ use super::{column_fits, debug_assert_cells, debug_assert_indexed, ClassBits};
 use crate::{
     engine::{
         decision::PairSide,
-        view::{AffinityFacts, Candidate, Phase, RequestFacts, WorkerId},
+        view::{AffinityFacts, Candidate, Phase, RequestFacts},
     },
     load::signals::SignalCells,
+    stages::retired_workers::PoolPlaces,
     Draw,
 };
 
@@ -30,9 +29,9 @@ pub struct PairPools<'a> {
     /// [`Engine::decide_pair`] then skips the whole-list saturation check on a shed.
     pub(crate) part: bool,
     /// `None` when duplicate ids exist.
-    pub(crate) prefill_places: Option<&'a FxHashMap<WorkerId, u32>>,
+    pub(crate) prefill_places: Option<&'a PoolPlaces>,
     /// `None` when duplicate ids exist.
-    pub(crate) decode_places: Option<&'a FxHashMap<WorkerId, u32>>,
+    pub(crate) decode_places: Option<&'a PoolPlaces>,
     #[cfg(feature = "in-process")]
     pub(crate) classes: Option<&'a PartnerClasses>,
 }

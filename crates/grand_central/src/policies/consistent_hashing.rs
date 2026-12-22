@@ -3,7 +3,7 @@
 
 use std::{cell::RefCell, cmp::Ordering, iter, mem, sync::Arc, time::Instant};
 
-use parking_lot::{RwLock, RwLockReadGuard};
+use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
@@ -20,7 +20,7 @@ use crate::{
     },
     stages::{
         lifecycle::Lifecycle,
-        retired_workers::{MembershipAt, RetiredFence, SnapshotPublished},
+        retired_workers::{MembershipAt, RetiredFence, SnapshotHandled},
     },
     tracking::lease::Membership,
     Draw,
@@ -403,36 +403,14 @@ impl Ring {
         }
     }
 
-    fn prune_after_publish(
-        &mut self,
-        ids: &[WorkerId],
-        now: Instant,
-        already_retired: impl Fn(WorkerId) -> bool,
-    ) {
+    pub(crate) fn prune_after_snapshot(&mut self, keep: &FxHashSet<WorkerId>, gone: &[WorkerId]) {
         self.forget_shown();
-        if self.members.is_empty() {
-            return;
+        if !gone.is_empty() {
+            self.prune_gone(keep, gone);
         }
-        let keep: FxHashSet<WorkerId> = ids.iter().copied().collect();
-        let gone = self.gone_outside(&keep);
-        if gone.is_empty() {
-            return;
-        }
-        let extra: Vec<WorkerId> = gone
-            .iter()
-            .copied()
-            .filter(|&id| !already_retired(id))
-            .collect();
-        if !extra.is_empty() {
-            self.fence.edit(true, |w| {
-                w.expire(now);
-                extra.iter().for_each(|&id| w.retire(id, now));
-            });
-        }
-        self.prune_gone(&keep, &gone);
     }
 
-    fn gone_outside(&self, keep: &FxHashSet<WorkerId>) -> Vec<WorkerId> {
+    pub(crate) fn gone_outside(&self, keep: &FxHashSet<WorkerId>) -> Vec<WorkerId> {
         self.members
             .iter()
             .copied()
@@ -597,6 +575,14 @@ impl ConsistentHash {
         self.ring.get_mut().fence = Arc::clone(&fence);
         self.fence = fence;
         self
+    }
+
+    pub(crate) fn fence(&self) -> &Arc<RetiredFence> {
+        &self.fence
+    }
+
+    pub(crate) fn write_ring(&self) -> RwLockWriteGuard<'_, Ring> {
+        self.ring.write()
     }
 
     #[cold]
@@ -906,10 +892,7 @@ impl Lifecycle for ConsistentHash {
                 ring.replace(old, new, now);
             }
             Membership::Snapshot(ids) => {
-                let key = Arc::as_ptr(&self.fence) as usize;
-                if SnapshotPublished::active_for(key) {
-                    ring.prune_after_publish(ids, now, |id| SnapshotPublished::retired(key, id));
-                } else {
+                if !SnapshotHandled::active() {
                     ring.retain_only(ids, now);
                 }
             }
@@ -1091,9 +1074,8 @@ impl Scorer for ConsistentHash {
         Some(Arc::clone(&self.fence))
     }
 
-    fn snapshot_gone(&self, keep: &FxHashSet<WorkerId>, gone: &mut Vec<WorkerId>) {
-        let ring = self.ring.read();
-        gone.extend(ring.members.iter().copied().filter(|id| !keep.contains(id)));
+    fn consistent_hash(&self) -> Option<&ConsistentHash> {
+        Some(self)
     }
 
     fn needs(&self) -> Needs {

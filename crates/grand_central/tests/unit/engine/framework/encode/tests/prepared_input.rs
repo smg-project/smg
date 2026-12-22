@@ -555,7 +555,14 @@ fn epd_carries_preflight_fence_snapshot_into_pair_selection_across_readmission()
 
     let encode_profile = Profile {
         name: "encode".into(),
-        filters: vec![Box::new(Healthy)],
+        filters: vec![
+            Box::new(Healthy),
+            Box::new(AdmitOnce {
+                fence: Arc::clone(&fence),
+                id: prefill.id,
+                fired: Arc::clone(&fired),
+            }),
+        ],
         scorers: vec![WeightedScorer {
             scorer: Box::new(ConsistentHash::new(None).with_fence(Arc::clone(&fence))),
             weight: 1.0,
@@ -573,14 +580,7 @@ fn epd_carries_preflight_fence_snapshot_into_pair_selection_across_readmission()
     };
     let decode_profile = Profile {
         name: "decode".into(),
-        filters: vec![
-            Box::new(Healthy),
-            Box::new(AdmitOnce {
-                fence: Arc::clone(&fence),
-                id: prefill.id,
-                fired: Arc::clone(&fired),
-            }),
-        ],
+        filters: vec![Box::new(Healthy)],
         scorers: vec![
             WeightedScorer {
                 scorer: Box::new(LeastRequests),
@@ -672,10 +672,13 @@ fn epd_carries_preflight_fence_snapshot_into_pair_selection_across_readmission()
 
 #[test]
 fn epd_compatibility_pass_avoids_per_candidate_fence_probes_with_places_index() {
-    use rustc_hash::FxHashMap;
+    use rustc_hash::FxHashSet;
 
     use crate::{
-        stages::{retired_workers::tests::take_probes, Lifecycle as _},
+        stages::{
+            retired_workers::{tests::take_probes, PoolPlaces},
+            Lifecycle as _,
+        },
         tracking::lease::Membership,
     };
 
@@ -701,12 +704,12 @@ fn epd_compatibility_pass_avoids_per_candidate_fence_probes_with_places_index() 
     for d in decodes.iter_mut().step_by(2) {
         d.vision = false;
     }
-    let encode_places: FxHashMap<WorkerId, u32> =
-        encoders.iter().map(|r| (r.id, r.position)).collect();
-    let prefill_places: FxHashMap<WorkerId, u32> =
-        prefills.iter().map(|r| (r.id, r.position)).collect();
-    let decode_places: FxHashMap<WorkerId, u32> =
-        decodes.iter().map(|r| (r.id, r.position)).collect();
+    let encode_places = PoolPlaces::of_candidates(&encoders);
+    let prefill_places = PoolPlaces::of_candidates(&prefills);
+    let decode_places = PoolPlaces::of_candidates(&decodes);
+    engine.register_pool(&encode_places);
+    engine.register_pool(&prefill_places);
+    engine.register_pool(&decode_places);
 
     let keys = [Identity::plain(TEXTS[0])];
     let facts = RequestFacts {
@@ -780,6 +783,33 @@ fn epd_compatibility_pass_avoids_per_candidate_fence_probes_with_places_index() 
         "unrelated retirement must not cause O(P+D) fence probes in EPD compatibility pass"
     );
 
+    // 32 unrelated retirements against 32 indexed rows must also avoid RetiredRows::Scan probes.
+    for i in 1..32u64 {
+        engine.on_membership(&Membership::Removed(WorkerId(999_000 + i)));
+    }
+    let _ = take_probes();
+    let decision = engine.decide_encode_pair(
+        &facts,
+        &PoolFacts::default(),
+        pools,
+        encode,
+        items,
+        &cx,
+        &cx,
+        &cx,
+        &mut scratch,
+        &mut placed,
+    );
+    let probes_32 = take_probes();
+    assert!(
+        decision.pick().is_some(),
+        "disjoint EPD pick with 32 unrelated retirements must succeed"
+    );
+    assert_eq!(
+        probes_32, 0,
+        "32 unrelated retirements against 32 indexed rows must not fall back to O(P+D) fence probes"
+    );
+
     // A single retired decoder in a stale indexed slice also resolves without per-candidate probes.
     let engine_hit = PolicySpec::epd_presets(
         "consistent_hashing",
@@ -789,6 +819,9 @@ fn epd_compatibility_pass_avoids_per_candidate_fence_probes_with_places_index() 
     .expect("epd presets")
     .validate()
     .expect("validates");
+    engine_hit.register_pool(&encode_places);
+    engine_hit.register_pool(&prefill_places);
+    engine_hit.register_pool(&decode_places);
     assert!(engine_hit
         .decide_encode_pair(
             &facts,
@@ -831,5 +864,37 @@ fn epd_compatibility_pass_avoids_per_candidate_fence_probes_with_places_index() 
             .filter_map(|t| Some(t.pair?.decode_id))
             .all(|id| id != retired_decode),
         "retired decoder must be excluded from pick"
+    );
+
+    // 12 in-pool decoder retirements (> INDEX_CAP) use the precomputed bitmask with zero probes.
+    let retired_many: FxHashSet<WorkerId> = decodes[..12].iter().map(|r| r.id).collect();
+    for &id in &retired_many {
+        engine_hit.on_membership(&Membership::Removed(id));
+    }
+    let _ = take_probes();
+    let decision = engine_hit.decide_encode_pair(
+        &facts,
+        &PoolFacts::default(),
+        pools,
+        encode,
+        items,
+        &cx,
+        &cx,
+        &cx,
+        &mut scratch,
+        &mut placed,
+    );
+    let many_probes = take_probes();
+    let pick = decision.pick().expect("remaining vision decoders pick");
+    assert_eq!(
+        many_probes, 0,
+        "12 in-pool decoder retirements must resolve via precomputed bitmask without map probes"
+    );
+    assert!(
+        pick.targets
+            .iter()
+            .filter_map(|t| Some(t.pair?.decode_id))
+            .all(|id| !retired_many.contains(&id)),
+        "all 12 retired decoders must be excluded from pick"
     );
 }

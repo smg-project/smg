@@ -9,10 +9,10 @@
 
 use std::sync::atomic::AtomicU64;
 
-use rustc_hash::FxHashMap;
-
 use super::demands::DemandFacts;
-use crate::{load::signals, policies::consistent_hashing::LentRing};
+use crate::{
+    load::signals, policies::consistent_hashing::LentRing, stages::retired_workers::PoolPlaces,
+};
 
 /// The identity of a candidate, as its host states it. A controller's
 /// membership states a hash of the registration key and the incarnation
@@ -2033,7 +2033,7 @@ pub struct PoolFacts<'a> {
     /// Id-to-row index borrowed from the list's prebuilt map. When present with
     /// length equal to the candidates slice handed beside it, `map[&id] == i`
     /// iff `candidates[i].id == id`; `None` when duplicate ids exist.
-    pub(crate) places: Option<&'a FxHashMap<WorkerId, u32>>,
+    pub(crate) places: Option<&'a PoolPlaces>,
 }
 
 #[cfg(test)]

@@ -2,7 +2,8 @@
 //! draw or a scorer's walk could reach outside those places.
 
 use super::{
-    places, run_single, score_survivors, trace_ordered, Buffers, Engine, Planned, Set, DRAW_BOUND,
+    places, run_single, score_survivors, trace_ordered, Buffers, Engine, Planned, Set, SetFence,
+    DRAW_BOUND,
 };
 use crate::{
     engine::{
@@ -101,19 +102,29 @@ pub(super) fn run_owned(
     let (profile, rows) = (&engine.profiles[at], engine.row_tests[at]);
     let weighted = profile.scorers.first()?;
     let stage = &weighted.scorer;
+    let mut slot = None;
+    let retired = engine.plans[at].resolve_fence(
+        SetFence::Unloaded(pool.places),
+        candidates,
+        None,
+        &mut slot,
+    );
+    let live = |c: &Candidate| !retired.contains_row(c);
     buf.reserve_empty(candidates.len());
     buf.reserve_exclusions(rows, facts.tried, cx.excluded);
     let owned = match rows {
         Some(tests) if tests.masked(cx) => {
-            let mut keep = |c: &Candidate| tests.keeps(facts, c, cx) && !cx.masks(c.position);
+            let mut keep =
+                |c: &Candidate| live(c) && tests.keeps(facts, c, cx) && !cx.masks(c.position);
             buf.own_by(&**stage, facts, pool, candidates, &mut keep)
         }
         Some(tests) => {
-            let mut keep = |c: &Candidate| tests.keeps(facts, c, cx);
+            let mut keep = |c: &Candidate| live(c) && tests.keeps(facts, c, cx);
             buf.own_by(&**stage, facts, pool, candidates, &mut keep)
         }
         None => {
-            let mut keep = |c: &Candidate| profile.filters.iter().all(|f| f.keep(facts, c, cx));
+            let mut keep =
+                |c: &Candidate| live(c) && profile.filters.iter().all(|f| f.keep(facts, c, cx));
             buf.own_by(&**stage, facts, pool, candidates, &mut keep)
         }
     };

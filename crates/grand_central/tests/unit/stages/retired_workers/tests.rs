@@ -16,9 +16,9 @@ pub(crate) fn take_probes() -> usize {
 
 pub(crate) fn snap_gen(fence: &RetiredFence) -> (u64, usize) {
     let ptr = fence
-        .1
+        .snap
         .load()
         .as_deref()
-        .map_or(0, |s| Arc::as_ptr(&s.2) as usize);
-    (fence.0.load(Ordering::Acquire) >> 2, ptr)
+        .map_or(0, |s| Arc::as_ptr(&s.fenced) as usize);
+    (fence.state.load(Ordering::Acquire) >> 2, ptr)
 }

@@ -13,10 +13,12 @@ use crate::{
         framework::{DecisionScope, Filter, Picker, Scorer, TieBand},
         view::{Candidate, Constraints, Phase, RequestFacts, WorkerId},
     },
+    policies::consistent_hashing::ConsistentHash,
     stages::{
         lifecycle::Lifecycle,
         pickers::Best,
         registry::{PluginHold, StageKind},
+        RetiredFence,
     },
     tracking::lease::{
         EventKind, EventSet, Lease, Membership, Outcome, ReleaseReason, Side, Signal,
@@ -379,14 +381,12 @@ impl<B: BoundPlugin> Scorer for PluginScorer<B> {
             .is_some_and(|fallback| fallback.reads_session_pins())
     }
 
-    fn retirement_fence(&self) -> Option<Arc<crate::stages::RetiredFence>> {
+    fn retirement_fence(&self) -> Option<Arc<RetiredFence>> {
         self.fallback.as_ref()?.retirement_fence()
     }
 
-    fn snapshot_gone(&self, keep: &rustc_hash::FxHashSet<WorkerId>, gone: &mut Vec<WorkerId>) {
-        if let Some(fallback) = &self.fallback {
-            fallback.snapshot_gone(keep, gone);
-        }
+    fn consistent_hash(&self) -> Option<&ConsistentHash> {
+        self.fallback.as_deref()?.consistent_hash()
     }
 }
 

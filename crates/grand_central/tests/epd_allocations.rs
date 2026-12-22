@@ -403,3 +403,154 @@ fn an_encode_pair_decision_allocates_nothing_with_an_unrelated_retirement_active
         "warmed PD recovery with an unrelated retirement active allocated {allocated_recovery} times"
     );
 }
+
+#[test]
+fn a_pair_with_distinct_fences_allocates_nothing_while_retired() {
+    use smg_grand_central::{
+        document::Needs,
+        engine::{Binding, Engine, Plan, Profile, WeightedScorer},
+        policies::consistent_hashing::ConsistentHash,
+        stages::{Best, Healthy, Lifecycle as _},
+        tracking::Membership,
+    };
+
+    let beside = Beside::start();
+    // Two distinct ConsistentHash fences (as produced by a partial profile reload keeping prefill
+    // while rebuilding decode).
+    let mut prefill_profile = Profile::of("prefill".into(), Box::new(Best));
+    prefill_profile.filters.push(Box::new(Healthy));
+    prefill_profile
+        .scorers
+        .push(WeightedScorer::of(Box::new(ConsistentHash::new(None)), 1.0));
+    let mut decode_profile = Profile::of("decode".into(), Box::new(Best));
+    decode_profile.filters.push(Box::new(Healthy));
+    decode_profile
+        .scorers
+        .push(WeightedScorer::of(Box::new(ConsistentHash::new(None)), 1.0));
+    let mut binding = Binding::of("*".into(), 0);
+    binding.plan = Plan::PdPair;
+    binding.decode_profile = Some(1);
+    let engine = Engine::new(
+        vec![prefill_profile, decode_profile],
+        vec![binding],
+        1,
+        Needs::default(),
+    );
+    engine.on_membership(&Membership::Removed(WorkerId(999_999)));
+
+    let n = 8u32;
+    let prefills = side(Role::Prefill, 10_000, n);
+    let decodes = side(Role::Decode, 20_000, n);
+    let mut pools = PairPools::default();
+    pools.prefills = &prefills;
+    pools.decodes = &decodes;
+    let mut pool_facts = PoolFacts::default();
+    pool_facts.pool_size = n;
+    pool_facts.generation = 1;
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+
+    let mut decide = |seed: u64| {
+        let mut facts = RequestFacts::default();
+        facts.model = "m";
+        facts.seed = seed;
+        facts.now_micros = 1_000_000;
+        engine
+            .decide_pair(&facts, &pool_facts, pools, &cx, &cx, &mut scratch)
+            .pick()
+            .expect("distinct-fence PD pick");
+    };
+    for seed in 1..=16u64 {
+        decide(seed);
+    }
+    let allocated = beside.allocations_of(|| {
+        for seed in 17..=116u64 {
+            decide(seed);
+        }
+    });
+    assert_eq!(
+        allocated, 0,
+        "warmed PD pass with distinct active fences allocated {allocated} times"
+    );
+
+    // Also pin 3-way EPD with three distinct ConsistentHash fences (encode, prefill, decode).
+    let mut encode_profile = Profile::of("encode".into(), Box::new(Best));
+    encode_profile.filters.push(Box::new(Healthy));
+    encode_profile
+        .scorers
+        .push(WeightedScorer::of(Box::new(ConsistentHash::new(None)), 1.0));
+    let mut prefill_profile = Profile::of("prefill".into(), Box::new(Best));
+    prefill_profile.filters.push(Box::new(Healthy));
+    prefill_profile
+        .scorers
+        .push(WeightedScorer::of(Box::new(ConsistentHash::new(None)), 1.0));
+    let mut decode_profile = Profile::of("decode".into(), Box::new(Best));
+    decode_profile.filters.push(Box::new(Healthy));
+    decode_profile
+        .scorers
+        .push(WeightedScorer::of(Box::new(ConsistentHash::new(None)), 1.0));
+    let mut epd_binding = Binding::of("*".into(), 1);
+    epd_binding.plan = Plan::Epd { encode: 0 };
+    epd_binding.decode_profile = Some(2);
+    let epd_engine = Engine::new(
+        vec![encode_profile, prefill_profile, decode_profile],
+        vec![epd_binding],
+        1,
+        Needs::default(),
+    );
+    epd_engine.on_membership(&Membership::Removed(WorkerId(999_999)));
+
+    let enc_rows = side(Role::Encode, 30_000, n);
+    let enc_facts: Vec<EncoderFacts> = (0..n)
+        .map(|i| {
+            let mut encoder = EncoderFacts::default();
+            encoder.class = 1 + i % 2;
+            encoder.handoff = EncodeHandoff::Push;
+            encoder
+        })
+        .collect();
+    let prefill_classes: Vec<u32> = (0..n).map(|i| 1 + i % 2).collect();
+    let mut encode = EncodePool::default();
+    encode.encoders = &enc_rows;
+    encode.facts = &enc_facts;
+    encode.prefill_classes = &prefill_classes;
+    let mut placed = EncodePlaced::new();
+
+    let mut decide_epd = |seed: u64| {
+        let keys = [Identity::hashed(seed * 16 + 1)];
+        let mut facts = RequestFacts::default();
+        facts.model = "m";
+        facts.media.images = 1;
+        facts.seed = seed;
+        facts.now_micros = 1_000_000;
+        let mut items = EncodeItems::default();
+        items.keys = &keys;
+        epd_engine
+            .decide_encode_pair(
+                &facts,
+                &pool_facts,
+                pools,
+                encode,
+                items,
+                &cx,
+                &cx,
+                &cx,
+                &mut scratch,
+                &mut placed,
+            )
+            .pick()
+            .expect("distinct-fence EPD pick");
+    };
+    for seed in 1..=32u64 {
+        decide_epd(seed);
+    }
+    let allocated_epd = beside.allocations_of(|| {
+        for seed in 33..=132u64 {
+            decide_epd(seed);
+        }
+    });
+    assert_eq!(
+        allocated_epd, 0,
+        "warmed EPD pass with three distinct active fences allocated {allocated_epd} times"
+    );
+}

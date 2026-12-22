@@ -1,12 +1,12 @@
 use rustc_hash::FxHashMap;
 
-use crate::engine::view::WorkerId;
+use crate::{engine::view::WorkerId, stages::retired_workers::PoolPlaces};
 
 /// When two rows carry one id, `unique` is false so [`Self::of_id`], [`Self::by_id`] and
 /// [`Self::ascending`] stay empty while [`Self::first_of_id`] still resolves.
 #[derive(Debug, Default)]
 pub(super) struct Places {
-    by_id: FxHashMap<WorkerId, u32>,
+    by_id: PoolPlaces,
     unique: bool,
     #[cfg(feature = "controller")]
     ascending: Box<[(WorkerId, u32)]>,
@@ -31,7 +31,7 @@ impl Places {
             Box::default()
         };
         Self {
-            by_id,
+            by_id: PoolPlaces::from_map(by_id),
             unique,
             #[cfg(feature = "controller")]
             ascending,
@@ -39,11 +39,11 @@ impl Places {
     }
 
     pub(super) fn of_id(&self, id: WorkerId) -> Option<u32> {
-        self.unique.then(|| self.by_id.get(&id).copied()).flatten()
+        self.unique.then(|| self.by_id.get(id)).flatten()
     }
 
     pub(super) fn first_of_id(&self, id: WorkerId) -> Option<u32> {
-        self.by_id.get(&id).copied()
+        self.by_id.get(id)
     }
 
     /// Whether no id has a unique place: the list is empty, or two of its rows carry one id.
@@ -56,7 +56,7 @@ impl Places {
         &self.ascending
     }
 
-    pub(super) fn by_id(&self) -> Option<&FxHashMap<WorkerId, u32>> {
+    pub(super) fn by_id(&self) -> Option<&PoolPlaces> {
         self.unique.then_some(&self.by_id)
     }
 }

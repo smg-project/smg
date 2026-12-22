@@ -17,9 +17,10 @@ use crate::{
         sticky_sessions::SessionVerdict,
         view::WorkerId,
     },
+    policies::consistent_hashing::ConsistentHash,
     stages::{
         lifecycle::Lifecycle,
-        retired_workers::{MembershipAt, RetiredFence, SnapshotPublished},
+        retired_workers::{MembershipAt, RetiredFence, SnapshotHandled},
     },
     tracking::lease::{
         EventKind, EventSet, Lease, Membership, Outcome, ReleaseReason, Side, Signal,
@@ -865,16 +866,18 @@ impl Engine {
     }
 
     fn membership_snapshot(&self, ids: &[WorkerId]) {
-        let mut fences: Vec<(std::sync::Arc<RetiredFence>, Vec<WorkerId>)> = Vec::new();
-        for plan in &self.plans {
-            for (_, f) in plan.fences() {
-                if !fences.iter().any(|(o, _)| std::sync::Arc::ptr_eq(o, f)) {
-                    fences.push((std::sync::Arc::clone(f), Vec::new()));
-                }
-            }
-        }
+        self.membership_snapshot_with(ids, || {});
+    }
+
+    pub(crate) fn membership_snapshot_with(&self, ids: &[WorkerId], before_publish: impl FnOnce()) {
         let change = Membership::Snapshot(ids);
-        if fences.is_empty() {
+        let mut scorers: Vec<&ConsistentHash> = self
+            .profiles
+            .iter()
+            .flat_map(|p| p.scorers.iter())
+            .filter_map(|w| w.scorer.consistent_hash())
+            .collect();
+        if scorers.is_empty() {
             for profile in &self.profiles {
                 for w in &profile.scorers {
                     w.scorer.on_membership(&change);
@@ -883,31 +886,41 @@ impl Engine {
             }
             return;
         }
+        // Acquire ring write locks in global address order so concurrent snapshots cannot deadlock.
+        scorers.sort_unstable_by_key(|&ch| std::ptr::from_ref(ch) as usize);
+        scorers.dedup_by(|a, b| std::ptr::eq(*a, *b));
         let now = MembershipAt::now();
         let keep: rustc_hash::FxHashSet<WorkerId> = ids.iter().copied().collect();
-        for profile in &self.profiles {
-            for w in &profile.scorers {
-                if let Some(f) = w.scorer.retirement_fence() {
-                    if let Some((_, gone)) = fences
-                        .iter_mut()
-                        .find(|(o, _)| std::sync::Arc::ptr_eq(o, &f))
-                    {
-                        w.scorer.snapshot_gone(&keep, gone);
-                    }
-                }
+        let mut rings: Vec<_> = scorers
+            .into_iter()
+            .map(|ch| (ch, ch.write_ring(), Vec::new()))
+            .collect();
+        let mut fences: Vec<(std::sync::Arc<RetiredFence>, Vec<WorkerId>)> = Vec::new();
+        for (ch, ring, ring_gone) in &mut rings {
+            *ring_gone = ring.gone_outside(&keep);
+            let f = ch.fence();
+            if let Some((_, gone)) = fences
+                .iter_mut()
+                .find(|(o, _)| std::sync::Arc::ptr_eq(o, f))
+            {
+                gone.extend_from_slice(ring_gone);
+            } else {
+                fences.push((std::sync::Arc::clone(f), ring_gone.clone()));
             }
         }
-        let mut published = Vec::with_capacity(fences.len());
+        before_publish();
         for (fence, gone) in &fences {
             fence.edit(!gone.is_empty(), |w| {
                 w.expire(now);
                 gone.iter().for_each(|&id| w.retire(id, now));
                 ids.iter().for_each(|&id| w.admit(id));
             });
-            let set: rustc_hash::FxHashSet<WorkerId> = gone.iter().copied().collect();
-            published.push((std::sync::Arc::as_ptr(fence) as usize, set));
         }
-        let _snap = SnapshotPublished::enter(published);
+        for (_, ring, ring_gone) in &mut rings {
+            ring.prune_after_snapshot(&keep, ring_gone);
+        }
+        drop(rings);
+        let _handled = SnapshotHandled::enter();
         for profile in &self.profiles {
             for w in &profile.scorers {
                 w.scorer.on_membership(&change);

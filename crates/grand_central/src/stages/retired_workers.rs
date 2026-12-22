@@ -1,16 +1,16 @@
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     collections::VecDeque,
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Weak,
     },
     time::{Duration, Instant},
 };
 
 use arc_swap::ArcSwapOption;
 use parking_lot::Mutex;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use crate::engine::view::{Candidate, WorkerId};
 
@@ -18,31 +18,204 @@ use crate::engine::view::{Candidate, WorkerId};
 /// than a worker's re-registration, which may reuse the id.
 pub const RETIRED_WORKER_TTL: Duration = Duration::from_secs(10);
 
-#[derive(Debug)]
-struct FenceSnap(
-    u64,
-    Instant,
-    Arc<FxHashMap<WorkerId, Instant>>,
-    Option<(WorkerId, Instant)>,
-);
+pub(crate) const INDEX_CAP: usize = 8;
 
-/// Shared lock-free retirement fence with O(1) lookup by `WorkerId`.
-#[derive(Debug, Default)]
-pub struct RetiredFence(AtomicU64, ArcSwapOption<FenceSnap>, Mutex<RetiredWorkers>);
+static NEXT_FENCE_ID: AtomicU64 = AtomicU64::new(1);
+#[cfg(any(test, feature = "in-process"))]
+static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
+
+const INLINE_FENCES: usize = 3;
+
+#[derive(Debug)]
+pub(crate) struct PoolPlaces {
+    id: u64,
+    by_id: Arc<FxHashMap<WorkerId, u32>>,
+    slots: [(AtomicU64, AtomicU64); INLINE_FENCES],
+    has_extra: AtomicBool,
+    extra: Mutex<Vec<(u64, u64)>>,
+}
+
+#[cfg(any(test, feature = "in-process"))]
+impl Default for PoolPlaces {
+    fn default() -> Self {
+        Self::from_map(FxHashMap::default())
+    }
+}
+
+impl PoolPlaces {
+    #[cfg(any(test, feature = "in-process"))]
+    pub(crate) fn from_map(by_id: FxHashMap<WorkerId, u32>) -> Self {
+        Self {
+            id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
+            by_id: Arc::new(by_id),
+            slots: std::array::from_fn(|_| (AtomicU64::new(0), AtomicU64::new(0))),
+            has_extra: AtomicBool::new(false),
+            extra: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn of_candidates(rows: &[Candidate]) -> Self {
+        let mut by_id = FxHashMap::with_capacity_and_hasher(rows.len(), Default::default());
+        for (at, row) in rows.iter().enumerate() {
+            if row.position != at as u32 || by_id.insert(row.id, at as u32).is_some() {
+                by_id.clear();
+                break;
+            }
+        }
+        Self::from_map(by_id)
+    }
+
+    #[inline(always)]
+    pub(crate) fn get(&self, id: WorkerId) -> Option<u32> {
+        self.by_id.get(&id).copied()
+    }
+
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.by_id.len()
+    }
+
+    #[cfg(any(test, feature = "in-process"))]
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+    }
+
+    #[inline(always)]
+    fn covered_gen(&self, fence_id: u64) -> Option<u64> {
+        for (f, g) in &self.slots {
+            let cur = f.load(Ordering::Acquire);
+            if cur == fence_id {
+                return Some(g.load(Ordering::Relaxed));
+            }
+            if cur == 0 {
+                return None;
+            }
+        }
+        if !self.has_extra.load(Ordering::Acquire) {
+            return None;
+        }
+        self.extra
+            .lock()
+            .iter()
+            .find(|&&(f, _)| f == fence_id)
+            .map(|&(_, g)| g)
+    }
+
+    #[cfg(any(test, feature = "in-process"))]
+    fn record_fence(&self, fence_id: u64, reg_gen: u64) {
+        let mut extra = self.extra.lock();
+        for (f, g) in &self.slots {
+            let cur = f.load(Ordering::Relaxed);
+            if cur == fence_id {
+                return;
+            }
+            if cur == 0 {
+                g.store(reg_gen, Ordering::Relaxed);
+                f.store(fence_id, Ordering::Release);
+                return;
+            }
+        }
+        if !extra.iter().any(|&(f, _)| f == fence_id) {
+            extra.push((fence_id, reg_gen));
+            self.has_extra.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum PoolMask {
+    One(u32, WorkerId, Instant),
+    Few(Arc<[(u32, WorkerId, Instant)]>),
+    Bits {
+        words: Arc<[u64]>,
+        oldest: Instant,
+        newest: Instant,
+    },
+}
+
+impl PoolMask {
+    fn from_hits(hits: &FxHashMap<u32, (WorkerId, Instant)>, len: u32) -> Option<Self> {
+        let n = hits.len();
+        if n == 0 {
+            return None;
+        }
+        if n == 1 {
+            let (&pos, &(id, at)) = hits.iter().next()?;
+            return Some(Self::One(pos, id, at));
+        }
+        if n <= INDEX_CAP {
+            let mut entries: Vec<(u32, WorkerId, Instant)> =
+                hits.iter().map(|(&pos, &(id, at))| (pos, id, at)).collect();
+            entries.sort_unstable_by_key(|&(pos, _, _)| pos);
+            return Some(Self::Few(entries.into()));
+        }
+        let mut iter = hits.iter();
+        let (&first_pos, &(_, first_at)) = iter.next()?;
+        let mut words = vec![0u64; (len as usize).div_ceil(64)];
+        if let Some(w) = words.get_mut((first_pos >> 6) as usize) {
+            *w |= 1u64 << (first_pos & 63);
+        }
+        let (mut oldest, mut newest) = (first_at, first_at);
+        for (&pos, &(_, at)) in iter {
+            oldest = oldest.min(at);
+            newest = newest.max(at);
+            if let Some(w) = words.get_mut((pos >> 6) as usize) {
+                *w |= 1u64 << (pos & 63);
+            }
+        }
+        Some(Self::Bits {
+            words: words.into(),
+            oldest,
+            newest,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct FenceSnap {
+    gen: u64,
+    fence_id: u64,
+    newest: Instant,
+    fenced: Arc<FxHashMap<WorkerId, Instant>>,
+    sole: Option<(WorkerId, Instant)>,
+    masks: Arc<FxHashMap<u64, PoolMask>>,
+}
+
+/// Shared lock-free retirement fence with O(1) lookup by `WorkerId` and precomputed per-pool masks.
+#[derive(Debug)]
+pub struct RetiredFence {
+    id: u64,
+    state: AtomicU64,
+    snap: ArcSwapOption<FenceSnap>,
+    inner: Mutex<RetiredWorkers>,
+}
+
+impl Default for RetiredFence {
+    fn default() -> Self {
+        Self {
+            id: NEXT_FENCE_ID.fetch_add(1, Ordering::Relaxed),
+            state: AtomicU64::new(0),
+            snap: ArcSwapOption::empty(),
+            inner: Mutex::new(RetiredWorkers::default()),
+        }
+    }
+}
 
 impl std::panic::RefUnwindSafe for RetiredFence {}
 
 impl RetiredFence {
     #[inline(always)]
     pub(crate) fn is_active(&self) -> bool {
-        self.0.load(Ordering::Acquire) & 1 != 0
+        self.state.load(Ordering::Acquire) & 1 != 0
     }
     #[inline(always)]
     pub(crate) fn live(&self) -> Option<LiveFence> {
         self.is_active().then(|| self.load_live()).flatten()
     }
     pub(crate) fn snap_at(&self, now: Instant) -> Option<LiveFence> {
-        let snap = self.is_active().then(|| self.1.load_full())??;
+        let snap = self.is_active().then(|| self.snap.load_full())??;
         Some(LiveFence(snap, now))
     }
     pub(crate) fn is_retired(&self, id: WorkerId, now: Instant) -> bool {
@@ -54,61 +227,144 @@ impl RetiredFence {
     pub(crate) fn retire(&self, id: WorkerId, now: Instant) {
         self.edit(true, |w| w.retire(id, now));
     }
-    pub(crate) fn edit(&self, activate: bool, f: impl FnOnce(&mut RetiredWorkers)) {
-        if !activate && self.0.load(Ordering::Acquire) & 3 == 0 {
+
+    #[cfg(any(test, feature = "in-process"))]
+    pub(crate) fn register_pool(&self, pool: &PoolPlaces) {
+        if pool.covered_gen(self.id).is_some() {
             return;
         }
-        let mut w = self.2.lock();
+        let mut w = self.inner.lock();
+        let active = self.is_active();
+        if w.pools.iter().any(|p| p.id == pool.id) {
+            let gen = if active {
+                (w.gen & !3) | 1
+            } else {
+                (w.gen & !3).wrapping_add(4)
+            };
+            drop(w);
+            return pool.record_fence(self.id, gen);
+        }
+        w.prune_dead_pools();
+        let mut hits = FxHashMap::default();
+        if w.fenced.len() <= pool.by_id.len() {
+            for (&id, &at) in w.fenced.iter() {
+                if let Some(&pos) = pool.by_id.get(&id) {
+                    hits.insert(pos, (id, at));
+                }
+            }
+        } else {
+            for (&id, &pos) in pool.by_id.iter() {
+                if let Some(&at) = w.fenced.get(&id) {
+                    hits.insert(pos, (id, at));
+                }
+            }
+        }
+        let has_hits = !hits.is_empty();
+        w.pools.push(RegisteredPool {
+            id: pool.id,
+            len: pool.len() as u32,
+            by_id: Arc::downgrade(&pool.by_id),
+            hits,
+            dirty: has_hits,
+        });
+        let reg_gen = if !active {
+            (w.gen & !3).wrapping_add(4)
+        } else if !has_hits {
+            (w.gen & !3) | 1
+        } else {
+            w.sync_masks();
+            w.gen = w.gen.wrapping_add(4);
+            match w.fenced.values().copied().max() {
+                Some(newest) => {
+                    let next = (w.gen & !3) | 1;
+                    self.publish_locked(&w, next, newest);
+                    next
+                }
+                None => {
+                    self.snap.store(None);
+                    self.state.store(w.gen & !3, Ordering::Release);
+                    (w.gen & !3).wrapping_add(4)
+                }
+            }
+        };
+        drop(w);
+        pool.record_fence(self.id, reg_gen);
+    }
+
+    pub(crate) fn edit(&self, activate: bool, f: impl FnOnce(&mut RetiredWorkers)) {
+        if !activate && self.state.load(Ordering::Acquire) & 3 == 0 {
+            return;
+        }
+        let mut w = self.inner.lock();
         w.dirty = false;
         f(&mut w);
         if !w.dirty && !(activate && !w.is_empty() && !self.is_active()) {
             return;
         }
+        w.sync_masks();
         w.gen = w.gen.wrapping_add(4);
         let Some(newest) = w.fenced.values().copied().max() else {
-            self.1.store(None);
-            return self.0.store(w.gen & !3, Ordering::Release);
+            self.snap.store(None);
+            return self.state.store(w.gen & !3, Ordering::Release);
         };
         if !activate && !self.is_active() {
             return;
         }
-        let next = (w.gen & !3) | 1;
+        self.publish_locked(&w, (w.gen & !3) | 1, newest);
+    }
+
+    fn publish_locked(&self, w: &RetiredWorkers, next: u64, newest: Instant) {
         let sole = (w.fenced.len() == 1)
             .then(|| w.fenced.iter().next().map(|(&id, &at)| (id, at)))
             .flatten();
-        let snap = FenceSnap(next, newest, Arc::clone(&w.fenced), sole);
-        self.1.store(Some(Arc::new(snap)));
-        self.0.store(next, Ordering::Release);
+        let snap = FenceSnap {
+            gen: next,
+            fence_id: self.id,
+            newest,
+            fenced: Arc::clone(&w.fenced),
+            sole,
+            masks: Arc::clone(&w.masks),
+        };
+        self.snap.store(Some(Arc::new(snap)));
+        self.state.store(next, Ordering::Release);
     }
+
     #[cold]
     pub(crate) fn load_live(&self) -> Option<LiveFence> {
         self.load_live_with(|| {}, Instant::now)
     }
+
     pub(crate) fn load_live_with(
         &self,
         mut hook: impl FnMut(),
         mut clock: impl FnMut() -> Instant,
     ) -> Option<LiveFence> {
         loop {
-            let (now, guard) = (clock(), self.1.load());
+            let (now, guard) = (clock(), self.snap.load());
             hook();
             let s = guard.as_ref()?;
-            if now.saturating_duration_since(s.1) < RETIRED_WORKER_TTL {
+            if now.saturating_duration_since(s.newest) < RETIRED_WORKER_TTL {
                 return Some(LiveFence(Arc::clone(s), now));
             }
-            let (off, a, b) = (s.0.wrapping_add(1), Ordering::AcqRel, Ordering::Acquire);
-            match self.0.compare_exchange(s.0, off, a, b) {
+            let (off, a, b) = (s.gen.wrapping_add(1), Ordering::AcqRel, Ordering::Acquire);
+            match self.state.compare_exchange(s.gen, off, a, b) {
                 Err(c) if c != off && c & 1 == 0 => return None,
                 Err(c) if c != off => continue,
                 _ => {
-                    let prev = self.1.compare_and_swap(&guard, None);
-                    if prev.as_deref().is_none_or(|p| p.0 == s.0) {
+                    let prev = self.snap.compare_and_swap(&guard, None);
+                    if prev.as_deref().is_none_or(|p| p.gen == s.gen) {
                         return None;
                     }
                 }
             }
         }
     }
+}
+
+pub(crate) enum ResolveOutcome<'a> {
+    Hits,
+    Bits(&'a [u64]),
+    Scan,
 }
 
 #[derive(Clone)]
@@ -119,28 +375,26 @@ impl LiveFence {
     pub(crate) fn contains(&self, id: WorkerId) -> bool {
         #[cfg(test)]
         tests::record_probe();
-        if let Some((one, at)) = self.0 .3 {
+        if let Some((one, at)) = self.0.sole {
             return id == one && self.1.saturating_duration_since(at) < RETIRED_WORKER_TTL;
         }
-        let at = self.0 .2.get(&id);
+        let at = self.0.fenced.get(&id);
         at.is_some_and(|&at| self.1.saturating_duration_since(at) < RETIRED_WORKER_TTL)
     }
 
-    pub(crate) fn resolve_into(
-        &self,
-        places: &FxHashMap<WorkerId, u32>,
+    pub(crate) fn resolve_into<'a>(
+        &'a self,
+        places: &PoolPlaces,
         rows: &[Candidate],
         hits: &mut [u32],
         count: &mut usize,
-    ) -> bool {
+    ) -> ResolveOutcome<'a> {
         let cap = hits.len();
-        let mut record = |id: WorkerId, at: Instant| -> bool {
-            if self.1.saturating_duration_since(at) >= RETIRED_WORKER_TTL {
+        let live_at = |at: Instant| self.1.saturating_duration_since(at) < RETIRED_WORKER_TTL;
+        let mut push_hit = |pos: u32, id: WorkerId, at: Instant| -> bool {
+            if !live_at(at) {
                 return true;
             }
-            let Some(&pos) = places.get(&id) else {
-                return true;
-            };
             if !rows
                 .get(pos as usize)
                 .is_some_and(|r| r.id == id && r.position == pos)
@@ -157,22 +411,73 @@ impl LiveFence {
             *count += 1;
             true
         };
-        if let Some((id, at)) = self.0 .3 {
-            return record(id, at);
+        if places
+            .covered_gen(self.0.fence_id)
+            .is_some_and(|reg| (self.0.gen.wrapping_sub(reg) as i64) >= 0)
+        {
+            let Some(mask) = (!self.0.masks.is_empty())
+                .then(|| self.0.masks.get(&places.id))
+                .flatten()
+            else {
+                return ResolveOutcome::Hits;
+            };
+            return match mask {
+                PoolMask::One(pos, id, at) => {
+                    if push_hit(*pos, *id, *at) {
+                        ResolveOutcome::Hits
+                    } else {
+                        ResolveOutcome::Scan
+                    }
+                }
+                PoolMask::Few(entries) => {
+                    if entries.iter().all(|&(p, id, at)| push_hit(p, id, at)) {
+                        ResolveOutcome::Hits
+                    } else {
+                        ResolveOutcome::Scan
+                    }
+                }
+                PoolMask::Bits {
+                    words,
+                    oldest,
+                    newest,
+                } => {
+                    if !live_at(*newest) {
+                        ResolveOutcome::Hits
+                    } else if live_at(*oldest) {
+                        ResolveOutcome::Bits(words)
+                    } else {
+                        ResolveOutcome::Scan
+                    }
+                }
+            };
         }
-        let map = &self.0 .2;
-        if map.len() > cap && map.len() >= rows.len() {
-            return false;
+        let mut record = |id: WorkerId, at: Instant| -> bool {
+            if !live_at(at) {
+                return true;
+            }
+            #[cfg(test)]
+            tests::record_probe();
+            places.get(id).is_none_or(|pos| push_hit(pos, id, at))
+        };
+        if let Some((id, at)) = self.0.sole {
+            return if record(id, at) {
+                ResolveOutcome::Hits
+            } else {
+                ResolveOutcome::Scan
+            };
         }
-        map.iter().all(|(&id, &at)| record(id, at))
+        let map = &self.0.fenced;
+        if map.len() <= cap && map.iter().all(|(&id, &at)| record(id, at)) {
+            ResolveOutcome::Hits
+        } else {
+            ResolveOutcome::Scan
+        }
     }
 }
 
-type PublishedSnapshots = Vec<(usize, FxHashSet<WorkerId>)>;
-
 thread_local! {
     static AT: Cell<Option<Instant>> = const { Cell::new(None) };
-    static SNAPSHOT: RefCell<Option<PublishedSnapshots>> = const { RefCell::new(None) };
+    static SNAPSHOT_HANDLED: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(crate) struct MembershipAt(Option<Instant>);
@@ -192,39 +497,39 @@ impl MembershipAt {
     }
 }
 
-pub(crate) struct SnapshotPublished(Option<PublishedSnapshots>);
+pub(crate) struct SnapshotHandled(bool);
 
-impl Drop for SnapshotPublished {
+impl Drop for SnapshotHandled {
     fn drop(&mut self) {
-        SNAPSHOT.with(|s| *s.borrow_mut() = self.0.take());
+        SNAPSHOT_HANDLED.set(self.0);
     }
 }
 
-impl SnapshotPublished {
-    pub(crate) fn enter(published: PublishedSnapshots) -> Self {
-        Self(SNAPSHOT.with(|s| s.borrow_mut().replace(published)))
+impl SnapshotHandled {
+    pub(crate) fn enter() -> Self {
+        Self(SNAPSHOT_HANDLED.replace(true))
     }
-    pub(crate) fn active_for(key: usize) -> bool {
-        SNAPSHOT.with(|s| {
-            s.borrow()
-                .as_ref()
-                .is_some_and(|v| v.iter().any(|(k, _)| *k == key))
-        })
+    pub(crate) fn active() -> bool {
+        SNAPSHOT_HANDLED.get()
     }
-    pub(crate) fn retired(key: usize, id: WorkerId) -> bool {
-        SNAPSHOT.with(|s| {
-            s.borrow()
-                .as_ref()
-                .and_then(|v| v.iter().find(|(k, _)| *k == key))
-                .is_some_and(|(_, gone)| gone.contains(&id))
-        })
-    }
+}
+
+#[derive(Debug)]
+struct RegisteredPool {
+    id: u64,
+    len: u32,
+    by_id: Weak<FxHashMap<WorkerId, u32>>,
+    hits: FxHashMap<u32, (WorkerId, Instant)>,
+    dirty: bool,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct RetiredWorkers {
     retired: VecDeque<(WorkerId, Instant)>,
     fenced: Arc<FxHashMap<WorkerId, Instant>>,
+    pools: Vec<RegisteredPool>,
+    masks: Arc<FxHashMap<u64, PoolMask>>,
+    masks_pruned: bool,
     gen: u64,
     dirty: bool,
 }
@@ -246,11 +551,63 @@ impl RetiredWorkers {
             .is_some_and(|&at| now.saturating_duration_since(at) < RETIRED_WORKER_TTL)
     }
 
-    pub(crate) fn admit(&mut self, id: WorkerId) {
-        if self.fenced.contains_key(&id) {
-            Arc::make_mut(&mut self.fenced).remove(&id);
-            self.dirty = true;
+    #[cfg(any(test, feature = "in-process"))]
+    fn prune_dead_pools(&mut self) {
+        let before = self.pools.len();
+        self.pools.retain(|p| p.by_id.strong_count() > 0);
+        self.masks_pruned |= self.pools.len() != before;
+    }
+
+    fn visit_pools(&mut self, mut f: impl FnMut(&mut RegisteredPool, &FxHashMap<WorkerId, u32>)) {
+        let mut pruned = false;
+        self.pools.retain_mut(|pool| {
+            let Some(by_id) = pool.by_id.upgrade() else {
+                pruned = true;
+                return false;
+            };
+            f(pool, &by_id);
+            true
+        });
+        self.masks_pruned |= pruned;
+    }
+
+    fn sync_masks(&mut self) {
+        if !self.masks_pruned && !self.pools.iter().any(|p| p.dirty) {
+            return;
         }
+        let masks = Arc::make_mut(&mut self.masks);
+        if self.masks_pruned {
+            let live = &self.pools;
+            masks.retain(|&id, _| live.iter().any(|p| p.id == id));
+            self.masks_pruned = false;
+        }
+        for pool in &mut self.pools {
+            if !pool.dirty {
+                continue;
+            }
+            match PoolMask::from_hits(&pool.hits, pool.len) {
+                Some(mask) => {
+                    masks.insert(pool.id, mask);
+                }
+                None => {
+                    masks.remove(&pool.id);
+                }
+            }
+            pool.dirty = false;
+        }
+    }
+
+    pub(crate) fn admit(&mut self, id: WorkerId) {
+        if !self.fenced.contains_key(&id) {
+            return;
+        }
+        Arc::make_mut(&mut self.fenced).remove(&id);
+        self.dirty = true;
+        self.visit_pools(|pool, by_id| {
+            if let Some(&pos) = by_id.get(&id) {
+                pool.dirty |= pool.hits.remove(&pos).is_some();
+            }
+        });
     }
 
     pub(crate) fn expire(&mut self, now: Instant) {
@@ -262,6 +619,14 @@ impl RetiredWorkers {
             if self.fenced.get(&old) == Some(&at) {
                 Arc::make_mut(&mut self.fenced).remove(&old);
                 self.dirty = true;
+                self.visit_pools(|pool, by_id| {
+                    if let Some(&pos) = by_id.get(&old) {
+                        if pool.hits.get(&pos).is_some_and(|&(_, t)| t == at) {
+                            pool.hits.remove(&pos);
+                            pool.dirty = true;
+                        }
+                    }
+                });
             }
         }
     }
@@ -273,6 +638,12 @@ impl RetiredWorkers {
         }
         Arc::make_mut(&mut self.fenced).insert(id, now);
         self.dirty = true;
+        self.visit_pools(|pool, by_id| {
+            if let Some(&pos) = by_id.get(&id) {
+                pool.hits.insert(pos, (id, now));
+                pool.dirty = true;
+            }
+        });
         // Two callers can read their clocks in one order and get here in the other; inserting by
         // time keeps the list oldest first.
         let behind = self.retired.partition_point(|&(_, at)| at <= now);

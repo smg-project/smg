@@ -1,13 +1,18 @@
 use std::{ops::Deref, slice::Iter};
 
-use rustc_hash::FxHashMap;
-
 use super::{Arc, Buffers, Candidate, Engine, Filter, Profile, WorkerId};
-use crate::stages::retired_workers::{LiveFence, RetiredFence};
+use crate::stages::retired_workers::{
+    LiveFence, PoolPlaces, ResolveOutcome, RetiredFence, INDEX_CAP,
+};
 
 type Fences = Box<[(&'static str, Arc<RetiredFence>)]>;
 
-const INDEX_CAP: usize = 8;
+#[inline(always)]
+fn bit_set(words: &[u64], pos: u32) -> bool {
+    words
+        .get((pos >> 6) as usize)
+        .is_some_and(|&w| (w >> (pos & 63)) & 1 != 0)
+}
 
 #[derive(Clone, Default)]
 pub(super) struct ActiveFences(
@@ -20,25 +25,30 @@ impl ActiveFences {
         if plans.iter().flatten().all(|p| !p.1.has_retired()) {
             return std::array::from_fn(|_| Self::default());
         }
-        let mut first: Option<(&Arc<RetiredFence>, Option<LiveFence>)> = None;
+        let mut inline: [Option<(&Arc<RetiredFence>, Option<LiveFence>)>; N] =
+            std::array::from_fn(|_| None);
+        let mut inline_len = 0usize;
         let mut rest: Vec<(&Arc<RetiredFence>, Option<LiveFence>)> = Vec::new();
         plans.map(|plan| {
             let (mut one, mut more) = (None, Vec::new());
             for &(stage, ref f) in plan.iter().flat_map(|p| &p.1 .4) {
-                let live = match &first {
-                    Some((o, l)) if Arc::ptr_eq(o, f) => l.clone(),
-                    _ => match rest.iter().find(|(o, _)| Arc::ptr_eq(o, f)) {
-                        Some((_, l)) => l.clone(),
-                        None => {
-                            let l = f.live();
-                            if first.is_none() {
-                                first = Some((f, l.clone()));
-                            } else {
-                                rest.push((f, l.clone()));
-                            }
-                            l
+                let live = match inline[..inline_len]
+                    .iter()
+                    .flatten()
+                    .chain(rest.iter())
+                    .find(|(o, _)| Arc::ptr_eq(o, f))
+                {
+                    Some((_, l)) => l.clone(),
+                    None => {
+                        let l = f.live();
+                        if inline_len < N {
+                            inline[inline_len] = Some((f, l.clone()));
+                            inline_len += 1;
+                        } else {
+                            rest.push((f, l.clone()));
                         }
-                    },
+                        l
+                    }
                 };
                 if let Some(l) = live {
                     if one.is_none() {
@@ -60,7 +70,7 @@ impl ActiveFences {
 
     pub(super) fn resolve<'a>(
         &'a self,
-        places: Option<&FxHashMap<WorkerId, u32>>,
+        places: Option<&PoolPlaces>,
         rows: &[Candidate],
     ) -> RetiredRows<'a> {
         let Some((stage, first)) = &self.0 else {
@@ -77,11 +87,26 @@ impl ActiveFences {
         }
         let mut hits = [0u32; INDEX_CAP];
         let mut count = 0usize;
+        let mut bits: Option<&'a [u64]> = None;
         let all = std::iter::once(first).chain(self.1.iter().map(|(_, l)| l));
         for live in all {
-            if !live.resolve_into(map, rows, &mut hits, &mut count) {
-                return RetiredRows::Scan(self);
+            match live.resolve_into(map, rows, &mut hits, &mut count) {
+                ResolveOutcome::Hits => {
+                    if count > 0 && bits.is_some() {
+                        return RetiredRows::Scan(self);
+                    }
+                }
+                ResolveOutcome::Bits(words) => {
+                    if bits.is_some() || count > 0 {
+                        return RetiredRows::Scan(self);
+                    }
+                    bits = Some(words);
+                }
+                ResolveOutcome::Scan => return RetiredRows::Scan(self),
             }
+        }
+        if let Some(words) = bits {
+            return RetiredRows::Bits(stage, words);
         }
         match count {
             0 => RetiredRows::None,
@@ -114,6 +139,7 @@ pub(super) enum RetiredRows<'a> {
     None,
     One(&'static str, u32),
     Few(&'static str, [u32; INDEX_CAP], u8),
+    Bits(&'static str, &'a [u64]),
     Scan(&'a ActiveFences),
 }
 
@@ -125,7 +151,7 @@ impl RetiredRows<'_> {
 
     #[inline(always)]
     pub(super) const fn seeds_omitted(self) -> bool {
-        matches!(self, Self::One(..) | Self::Few(..))
+        matches!(self, Self::One(..) | Self::Few(..) | Self::Bits(..))
     }
 
     #[inline(always)]
@@ -134,6 +160,7 @@ impl RetiredRows<'_> {
             Self::None => false,
             Self::One(_, pos) => row.position == pos,
             Self::Few(_, pos, len) => pos[..usize::from(len)].contains(&row.position),
+            Self::Bits(_, words) => bit_set(words, row.position),
             Self::Scan(fences) => fences.contains(row.id),
         }
     }
@@ -144,6 +171,7 @@ impl RetiredRows<'_> {
             Self::None => false,
             Self::One(_, pos) => at == pos,
             Self::Few(_, pos, len) => pos[..usize::from(len)].contains(&at),
+            Self::Bits(_, words) => bit_set(words, at),
             Self::Scan(fences) => fences.contains(id),
         }
     }
@@ -161,6 +189,10 @@ impl RetiredRows<'_> {
                     from = hit + 1;
                 }
                 buf.keep_rows(from..len);
+                buf.is_empty().then_some(stage)
+            }
+            Self::Bits(stage, words) => {
+                buf.keep_rows((0..len).filter(|&i| !bit_set(words, i)));
                 buf.is_empty().then_some(stage)
             }
             Self::None | Self::Scan(_) => None,
@@ -185,6 +217,10 @@ impl RetiredRows<'_> {
                 });
                 buf.is_empty().then_some(stage)
             }
+            Self::Bits(stage, words) => {
+                buf.retain(|row| !bit_set(words, row));
+                buf.is_empty().then_some(stage)
+            }
             Self::Scan(fences) => fences.prune_scan(rows, buf),
         }
     }
@@ -192,7 +228,7 @@ impl RetiredRows<'_> {
 
 #[derive(Clone, Copy)]
 pub(super) enum SetFence<'a> {
-    Unloaded(Option<&'a FxHashMap<WorkerId, u32>>),
+    Unloaded(Option<&'a PoolPlaces>),
     Resolved(RetiredRows<'a>),
 }
 
@@ -255,6 +291,7 @@ impl StagePlan {
     pub(super) fn share_fences(&mut self, other: &Self) {
         self.4.clone_from(&other.4);
     }
+    #[cfg(any(test, feature = "in-process"))]
     pub(super) fn fences(&self) -> &[(&'static str, Arc<RetiredFence>)] {
         &self.4
     }
@@ -280,7 +317,7 @@ impl StagePlan {
         &self,
         fence: SetFence<'a>,
         rows: &[Candidate],
-        fallback: Option<&FxHashMap<WorkerId, u32>>,
+        fallback: Option<&PoolPlaces>,
         slot: &'a mut Option<ActiveFences>,
     ) -> RetiredRows<'a> {
         match fence {
@@ -333,7 +370,7 @@ impl<'a> Planned<'a> {
         self,
         fence: SetFence<'r>,
         rows: &[Candidate],
-        fallback: Option<&FxHashMap<WorkerId, u32>>,
+        fallback: Option<&PoolPlaces>,
         slot: &'r mut Option<ActiveFences>,
     ) -> RetiredRows<'r> {
         self.1.resolve_fence(fence, rows, fallback, slot)
@@ -394,6 +431,14 @@ impl Engine {
             .get(at)
             .unwrap_or_else(|| plan_at(&self.plans, at));
         Planned::new(&self.profiles[at], plan)
+    }
+    #[cfg(any(test, feature = "in-process"))]
+    pub(crate) fn register_pool(&self, pool: &PoolPlaces) {
+        for plan in &self.plans {
+            for (_, fence) in plan.fences() {
+                fence.register_pool(pool);
+            }
+        }
     }
     #[cfg(feature = "in-process")]
     #[inline(always)]

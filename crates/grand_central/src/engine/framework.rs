@@ -41,14 +41,18 @@ use crate::{
     },
     load::signals::SignalCells,
     policies::{
-        consistent_hashing::LentRing, prefix_hash::HeadRule, random::Random,
+        consistent_hashing::{ConsistentHash, LentRing},
+        prefix_hash::HeadRule,
+        random::Random,
         round_robin::RoundRobin,
     },
     stages::{
         filters::{NotTried, RowTests},
         lifecycle::Lifecycle,
         pickers::{draw_four_alike, push_drawn, push_turn, target_of, Best},
+        retired_workers::PoolPlaces,
         scorers::{FewestSessions, LeastRequests},
+        RetiredFence,
     },
     tracking::{
         dispatch_credit::{DispatchCredit, SentSettings},
@@ -411,12 +415,14 @@ pub trait Scorer: Lifecycle + Debug {
 
     /// Opaque retirement-fence handle when this scorer fences retired workers; read once at build.
     #[doc(hidden)]
-    fn retirement_fence(&self) -> Option<Arc<crate::stages::RetiredFence>> {
+    fn retirement_fence(&self) -> Option<Arc<RetiredFence>> {
         None
     }
 
     #[doc(hidden)]
-    fn snapshot_gone(&self, _keep: &rustc_hash::FxHashSet<WorkerId>, _gone: &mut Vec<WorkerId>) {}
+    fn consistent_hash(&self) -> Option<&ConsistentHash> {
+        None
+    }
 }
 
 /// Two counts over the survivors a picker's narrowing reordered, not a list
@@ -1343,13 +1349,13 @@ impl Buffers {
     fn kept_id(
         &self,
         candidates: &[Candidate],
-        places: Option<&FxHashMap<WorkerId, u32>>,
+        places: Option<&PoolPlaces>,
         id: WorkerId,
         sorted: bool,
     ) -> Option<u32> {
         if let Some(places) = places.filter(|places| places.len() == candidates.len()) {
-            match places.get(&id) {
-                Some(&row) if candidates.get(row as usize).is_some_and(|c| c.id == id) => {
+            match places.get(id) {
+                Some(row) if candidates.get(row as usize).is_some_and(|c| c.id == id) => {
                     return self.keeps_row(row, candidates.len(), sorted).then_some(row);
                 }
                 Some(_) => {}
@@ -2925,7 +2931,7 @@ impl<'a> Set<'a> {
         Self { fold, ..self }
     }
 
-    const fn with_places(self, places: Option<&'a FxHashMap<WorkerId, u32>>) -> Self {
+    const fn with_places(self, places: Option<&'a PoolPlaces>) -> Self {
         Self {
             fence: SetFence::Unloaded(places),
             ..self
@@ -10098,7 +10104,7 @@ impl Engine {
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
         set: Set<'_>,
-        places: Option<&FxHashMap<WorkerId, u32>>,
+        places: Option<&PoolPlaces>,
         cx: &Constraints<'_>,
         counted_full: Option<&mut bool>,
         scratch: &mut Scratch,
@@ -10691,7 +10697,7 @@ impl Engine {
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
         set: Set<'_>,
-        places: Option<&FxHashMap<WorkerId, u32>>,
+        places: Option<&PoolPlaces>,
         cx: &Constraints<'_>,
         keeps: bool,
         counted_full: Option<&mut bool>,
@@ -10786,7 +10792,7 @@ impl Engine {
         (index, profile): (u16, &Profile),
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
-        (prefills, prefill_places): (&[Candidate], Option<&FxHashMap<WorkerId, u32>>),
+        (prefills, prefill_places): (&[Candidate], Option<&PoolPlaces>),
         fence: SetFence<'_>,
         cx: &Constraints<'_>,
         counted_full: Option<&mut bool>,

@@ -3,8 +3,6 @@
 
 use std::sync::atomic::AtomicU64;
 
-use rustc_hash::FxHashMap;
-
 use crate::{
     engine::{
         decision::{DecodePlacing, Pair, Target},
@@ -16,6 +14,7 @@ use crate::{
         },
     },
     policies::consistent_hashing::LentRing,
+    stages::retired_workers::PoolPlaces,
     tracking::lease::{Lease, LeaseId, LeaseKind, Outcome, Side, TransportClass},
 };
 
@@ -73,7 +72,7 @@ wit! {
     Option<AffinityRows<'_>> => "host-only",
     Option<&crate::load::SignalCells> => "host-only",
     Option<&AtomicU64> => "host-only",
-    Option<&FxHashMap<WorkerId, u32>> => "host-only",
+    Option<&PoolPlaces> => "host-only",
     Engines<'_> => "host-only",
     Option<&dyn LentRing> => "host-only",
     Option<&[u64]> => "host-only",

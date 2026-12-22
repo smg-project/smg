@@ -54,6 +54,7 @@ use crate::{
     document::spec::AppliedSpec,
     load::{load_report::sampled_row, signal_values, ReportSignals, SignalCells, SignalColumn},
     policies::{least_load::reserve_decode_waits, round_robin::RoundRobin},
+    stages::retired_workers::PoolPlaces,
 };
 
 /// The fingerprint of the worker's address, so every object registered at one address shares it
@@ -738,6 +739,9 @@ impl PoolRecords {
             .collect();
         let ids: Box<[WorkerId]> = fixed.iter().map(|row| row.id).collect();
         let places = Places::of(&ids);
+        if let Some(index) = places.by_id() {
+            spec.engine().register_pool(index);
+        }
         let (engine_rows, engine_ends) = engines_of(workers, &mut fixed);
         let masks = spec.engine().label_masks();
         let carrying = if masks.is_empty() {
@@ -938,7 +942,7 @@ impl PoolRecords {
         self.places.of_id(id)
     }
 
-    pub(crate) fn places_by_id(&self) -> Option<&FxHashMap<WorkerId, u32>> {
+    pub(crate) fn places_by_id(&self) -> Option<&PoolPlaces> {
         self.places.by_id()
     }
 

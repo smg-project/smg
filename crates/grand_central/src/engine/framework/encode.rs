@@ -3,8 +3,6 @@
 
 use std::ops::Range;
 
-use rustc_hash::FxHashMap;
-
 use super::{
     carries_a_column, column_fits, debug_assert_cells, debug_assert_indexed,
     encode_classes::{number, DecodeClasses, EncoderClasses, EncoderFacts},
@@ -27,7 +25,10 @@ use crate::{
     },
     load::signals::{SignalCell, SignalCells},
     policies::consistent_hashing::{Head, LentRing},
-    stages::filters::{HasCapacity, NotOverloaded},
+    stages::{
+        filters::{HasCapacity, NotOverloaded},
+        retired_workers::PoolPlaces,
+    },
     store::EncodeHandoff,
     Draw,
 };
@@ -53,7 +54,7 @@ pub struct EncodePool<'a> {
     /// `u32::MAX`: none stated; `None` limits none.
     pub(crate) limit: Option<&'a dyn Fn(usize) -> u32>,
     /// `None` when duplicate ids exist.
-    pub(crate) places: Option<&'a FxHashMap<WorkerId, u32>>,
+    pub(crate) places: Option<&'a PoolPlaces>,
 }
 
 /// The encode items of a request and what it asks for them.

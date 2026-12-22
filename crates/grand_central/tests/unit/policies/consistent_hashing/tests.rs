@@ -2395,14 +2395,15 @@ fn ring_learn_uses_time_aware_snapshot_without_cloning_or_republishing_on_partia
 
 #[test]
 fn plain_full_pass_uses_places_index_for_single_removal_and_keeps_folding_on_miss() {
-    use crate::stages::retired_workers::tests::take_probes;
+    use crate::stages::retired_workers::{tests::take_probes, PoolPlaces};
 
     let engine = PolicySpec::preset("consistent_hashing")
         .expect("consistent_hashing preset")
         .validate()
         .expect("validates");
     let rows = addressed(64);
-    let places: FxHashMap<WorkerId, u32> = rows.iter().map(|r| (r.id, r.position)).collect();
+    let places = PoolPlaces::of_candidates(&rows);
+    engine.register_pool(&places);
     let pool = PoolFacts {
         pool_size: rows.len() as u32,
         generation: 1,
@@ -2436,6 +2437,7 @@ fn plain_full_pass_uses_places_index_for_single_removal_and_keeps_folding_on_mis
         .expect("consistent_hashing preset")
         .validate()
         .expect("validates");
+    engine_hit.register_pool(&places);
     let retired_id = rows[0].id;
     engine_hit.on_membership(&Membership::Removed(retired_id));
     let _ = take_probes();
@@ -2453,7 +2455,8 @@ fn plain_full_pass_uses_places_index_for_single_removal_and_keeps_folding_on_mis
 
     // Sole retired worker on indexed plain pass still sheds with consistent-hash.
     let sole = &rows[..1];
-    let sole_places: FxHashMap<WorkerId, u32> = [(sole[0].id, 0)].into_iter().collect();
+    let sole_places = PoolPlaces::of_candidates(sole);
+    engine_hit.register_pool(&sole_places);
     let sole_pool = PoolFacts {
         pool_size: 1,
         generation: 1,
@@ -2642,4 +2645,374 @@ fn pair_snapshot_publishes_union_of_retirements_and_admissions_once_per_shared_f
         }
     });
     assert!(reads.load(Ordering::Acquire) > 0);
+}
+
+#[test]
+fn owned_walk_excludes_retired_fallback_against_one_snapshot() {
+    use crate::{
+        engine::{Binding, Plan, Profile, WeightedScorer},
+        stages::{Best, Healthy},
+    };
+
+    let fence = Arc::new(RetiredFence::default());
+    let scorer = ConsistentHash::new(None).with_fence(Arc::clone(&fence));
+    let profile = Profile {
+        name: "consistent_hashing".into(),
+        filters: vec![Box::new(Healthy)],
+        scorers: vec![WeightedScorer {
+            scorer: Box::new(scorer),
+            weight: 1.0,
+        }],
+        picker: Box::new(Best),
+    };
+    let engine = Engine::new(
+        vec![profile],
+        vec![Binding {
+            model: "*".into(),
+            plan: Plan::Single,
+            profile: 0,
+            decode_profile: None,
+            shadow: None,
+            decode_shadow: None,
+            sessions: None,
+        }],
+        1,
+        Needs::default(),
+    );
+
+    let mut rows = addressed(2);
+    rows.sort_by_key(|r| r.id);
+    for (i, r) in rows.iter_mut().enumerate() {
+        r.position = i as u32;
+    }
+    let (wa, wb) = (rows[0].id, rows[1].id);
+    let engines_one = view::Engines::new(1, &[0], &[1]);
+    let engines_two = view::Engines::new(1, &[0, 1], &[2]);
+
+    // Fence A and learn B into the ring at epoch 1.
+    engine.on_membership(&Membership::Removed(wa));
+    let mut only_b = rows[1];
+    only_b.position = 0;
+    let seeded = decide_pool(&engine, &keyed(7), &[only_b], engines_one, 1);
+    assert_eq!(target_ids(&seeded), [wb]);
+
+    // Publish B's retirement and A's readmission while B still remains indexed in the ring
+    // (the Snapshot window between fence publish and ring prune).
+    let now = Instant::now();
+    fence.edit(true, |w| {
+        w.retire(wb, now);
+        w.admit(wa);
+    });
+
+    // Owned walk at a new epoch over sorted [A, B] learns A, sees both indexed, and must
+    // validate bounded walk candidates against the retirement snapshot so retired B is excluded.
+    let decision = decide_pool(&engine, &keyed(7), &rows, engines_two, 2);
+    assert_eq!(
+        target_ids(&decision),
+        [wa],
+        "owned walk must not return retired fallback worker B during resync"
+    );
+}
+
+#[test]
+fn single_scorer_snapshot_synchronizes_learning_and_publishes_once() {
+    use crate::{
+        engine::{Binding, Plan, Profile, WeightedScorer},
+        stages::{retired_workers::tests::snap_gen, Best, Healthy},
+    };
+
+    let fence = Arc::new(RetiredFence::default());
+    let scorer = ConsistentHash::new(None).with_fence(Arc::clone(&fence));
+    let profile = Profile {
+        name: "consistent_hashing".into(),
+        filters: vec![Box::new(Healthy)],
+        scorers: vec![WeightedScorer {
+            scorer: Box::new(scorer),
+            weight: 1.0,
+        }],
+        picker: Box::new(Best),
+    };
+    let engine = Engine::new(
+        vec![profile],
+        vec![Binding {
+            model: "*".into(),
+            plan: Plan::Single,
+            profile: 0,
+            decode_profile: None,
+            shadow: None,
+            decode_shadow: None,
+            sessions: None,
+        }],
+        1,
+        Needs::default(),
+    );
+
+    let rows = addressed(2);
+    let (wa, wb) = (rows[0].id, rows[1].id);
+    engine.on_membership(&Membership::Removed(wa));
+
+    let ch = engine.profiles()[0].scorers[0]
+        .scorer
+        .consistent_hash()
+        .expect("consistent hash scorer");
+    let (gen_before, _) = snap_gen(&fence);
+    let mut learned_during_snapshot = false;
+    engine.membership_snapshot_with(&[wa], || {
+        if let Some(mut ring) = ch.ring.try_write() {
+            learned_during_snapshot = ring.learn([(wb, rows[1].key)], Instant::now()) > 0;
+        }
+    });
+    let (gen_after, _) = snap_gen(&fence);
+    assert!(
+        !learned_during_snapshot,
+        "concurrent Ring::learn must be serialized against Snapshot collection and publication"
+    );
+    assert_eq!(
+        gen_after.wrapping_sub(gen_before),
+        1,
+        "Snapshot([A]) must never split into two visible fence updates"
+    );
+
+    // Concurrent decide trying to learn B across Snapshot([A]) must never deadlock or split updates.
+    use std::sync::Barrier;
+    engine.on_membership(&Membership::Removed(wa));
+    let (gen_before, _) = snap_gen(&fence);
+    let barrier = Barrier::new(2);
+    let row_b = rows[1];
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut scratch = Scratch::new();
+            let pool = PoolFacts {
+                pool_size: 1,
+                generation: 1,
+                ..PoolFacts::default()
+            };
+            barrier.wait();
+            let _ = engine.decide(
+                &keyed(7),
+                &pool,
+                &[Candidate {
+                    position: 0,
+                    ..row_b
+                }],
+                &Constraints::default(),
+                &mut scratch,
+            );
+        });
+        engine.membership_snapshot_with(&[wa], || {
+            barrier.wait();
+        });
+    });
+    let (gen_after, _) = snap_gen(&fence);
+    assert_eq!(
+        gen_after.wrapping_sub(gen_before),
+        1,
+        "concurrent decide learning B during Snapshot([A]) must still publish once"
+    );
+}
+
+#[test]
+fn indexed_resolution_avoids_unbounded_places_lookups_with_63_unrelated_retirements() {
+    use crate::stages::retired_workers::{tests::take_probes, PoolPlaces, ResolveOutcome};
+
+    let engine = PolicySpec::preset("consistent_hashing")
+        .expect("consistent_hashing preset")
+        .validate()
+        .expect("validates");
+    let rows = addressed(64);
+    let places = PoolPlaces::of_candidates(&rows);
+    engine.register_pool(&places);
+    let pool = PoolFacts {
+        pool_size: rows.len() as u32,
+        generation: 1,
+        places: Some(&places),
+        ..PoolFacts::default()
+    };
+    let req = RequestFacts {
+        model: "m",
+        seed: 7,
+        ..RequestFacts::default()
+    };
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+
+    // 63 unrelated retirements against 64 registered indexed rows.
+    for i in 0..63u64 {
+        engine.on_membership(&Membership::Removed(WorkerId(999_000 + i)));
+    }
+    let _ = take_probes();
+    let decision = engine.decide(&req, &pool, &rows, &cx, &mut scratch);
+    assert!(decision.pick().is_some(), "64 live rows must still pick");
+    let probes = take_probes();
+    assert_eq!(
+        probes, 0,
+        "63 unrelated retirements against 64 indexed rows must not run O(min(retirements, rows)) lookups"
+    );
+
+    // 16 in-pool retirements (> INDEX_CAP) switch to the precomputed bitmask with zero probes.
+    let retired_ids: FxHashSet<WorkerId> = rows[..16].iter().map(|r| r.id).collect();
+    for &id in &retired_ids {
+        engine.on_membership(&Membership::Removed(id));
+    }
+    let _ = take_probes();
+    let decision = engine.decide(&req, &pool, &rows, &cx, &mut scratch);
+    let pick = decision.pick().expect("48 live rows must still pick");
+    assert_eq!(
+        take_probes(),
+        0,
+        "16 in-pool retirements must resolve via precomputed bitmask without map probes"
+    );
+    assert!(
+        pick.targets.iter().all(|t| !retired_ids.contains(&t.id)),
+        "all 16 retired workers must be excluded"
+    );
+
+    // Unregistered pool with 63+ retirements never performs 63 places.get lookups in resolve_into.
+    let fence = engine
+        .profiles()
+        .iter()
+        .flat_map(|p| p.scorers.iter())
+        .find_map(|w| w.scorer.retirement_fence())
+        .expect("fence");
+    let unregistered = PoolPlaces::of_candidates(&rows);
+    let live = fence.live().expect("active fence");
+    let mut hits = [0u32; 8];
+    let mut count = 0usize;
+    let _ = take_probes();
+    let outcome = live.resolve_into(&unregistered, &rows, &mut hits, &mut count);
+    assert!(matches!(outcome, ResolveOutcome::Scan));
+    assert_eq!(
+        take_probes(),
+        0,
+        "unregistered resolve_into must bail before scanning 63+ fenced ids"
+    );
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn in_process_pool_records_precompute_masks_across_63_unrelated_retirements() {
+    use smg_worker::{identity::basic::Worker, test_support::ready_worker};
+
+    use crate::{
+        engine::records::{DecisionClock, Live, PoolRecords},
+        stages::retired_workers::tests::take_probes,
+    };
+
+    let spec = preset_applied("consistent_hashing");
+    let clock = DecisionClock::new();
+    let workers: Vec<Arc<dyn Worker>> = (0..64)
+        .map(|i| ready_worker(&format!("http://10.0.0.{i}:8000"), "m"))
+        .collect();
+    let records = PoolRecords::new(&workers, &spec, &clock);
+    for i in 0..63u64 {
+        spec.engine()
+            .on_membership(&Membership::Removed(WorkerId(999_000 + i)));
+    }
+    let mut buf = Vec::new();
+    let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+    let (rows, pool_facts) = records.write(&workers, &live, &mut buf);
+    let req = RequestFacts {
+        model: "m",
+        seed: 7,
+        ..RequestFacts::default()
+    };
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+    let _ = take_probes();
+    let decision = spec
+        .engine()
+        .decide(&req, &pool_facts, rows, &cx, &mut scratch);
+    assert!(decision.pick().is_some());
+    assert_eq!(
+        take_probes(),
+        0,
+        "PoolRecords built under AppliedSpec must resolve 63 unrelated retirements with zero probes"
+    );
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn mixed_retained_and_rebuilt_pair_fences_both_sides_with_zero_probes() {
+    use crate::{
+        engine::{framework::PairPools, view::Role},
+        stages::retired_workers::{tests::take_probes, PoolPlaces},
+    };
+
+    let mut spec1 =
+        PolicySpec::pair_presets("consistent_hashing", "consistent_hashing").expect("pair presets");
+    spec1.generation = 1;
+    let standing = AppliedSpec::validate(&spec1).expect("standing validates");
+
+    // Partial reload: keep prefill identical, change decode so decode rebuilds with a fresh fence.
+    let mut spec2 = spec1.clone();
+    spec2.generation = 2;
+    spec2
+        .profiles
+        .get_mut("decode")
+        .expect("decode profile")
+        .filter
+        .retain(|entry| entry.name() != "healthy");
+    let mut next = AppliedSpec::validate(&spec2).expect("next validates");
+    next.keep_from(&standing);
+
+    let fences: Vec<Arc<RetiredFence>> = next
+        .engine()
+        .profiles()
+        .iter()
+        .flat_map(|p| p.scorers.iter())
+        .filter_map(|w| w.scorer.retirement_fence())
+        .collect();
+    assert_eq!(fences.len(), 2);
+    assert!(
+        !Arc::ptr_eq(&fences[0], &fences[1]),
+        "mixed retained/rebuilt pair must hold distinct fences across sides"
+    );
+
+    let prefills: Vec<Candidate> = (0..8)
+        .map(|i| {
+            let mut c = Candidate::ready(i, WorkerId(10_000 + u64::from(i)), Role::Prefill);
+            c.pair_class = 1;
+            c.key = 10_000 + i;
+            c
+        })
+        .collect();
+    let decodes: Vec<Candidate> = (0..8)
+        .map(|i| {
+            let mut c = Candidate::ready(i, WorkerId(20_000 + u64::from(i)), Role::Decode);
+            c.pair_class = 1;
+            c.key = 20_000 + i;
+            c
+        })
+        .collect();
+    let prefill_places = PoolPlaces::of_candidates(&prefills);
+    let decode_places = PoolPlaces::of_candidates(&decodes);
+    next.engine().register_pool(&prefill_places);
+    next.engine().register_pool(&decode_places);
+
+    next.engine()
+        .on_membership(&Membership::Removed(WorkerId(999_999)));
+    let mut pools = PairPools::of(&prefills, &decodes);
+    pools.prefill_places = Some(&prefill_places);
+    pools.decode_places = Some(&decode_places);
+    let mut scratch = Scratch::new();
+    let req = RequestFacts {
+        model: "m",
+        seed: 7,
+        ..RequestFacts::default()
+    };
+    let _ = take_probes();
+    let decision = next.engine().decide_pair(
+        &req,
+        &PoolFacts::default(),
+        pools,
+        &Constraints::default(),
+        &Constraints::default(),
+        &mut scratch,
+    );
+    assert!(decision.pick().is_some());
+    assert_eq!(
+        take_probes(),
+        0,
+        "mixed retained/rebuilt pair with registered pools must resolve distinct fences with zero probes"
+    );
 }
