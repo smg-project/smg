@@ -28,9 +28,10 @@ use smg_worker::{
 use tokio::{net::TcpListener, task::JoinSet};
 
 use super::{
-    expiring_queued_rule, load_limit, load_panics::on_worker_load, look, queued_and_sent,
-    worker_id, Admitted, DecisionClock, IncrementalSink, LoadLimitRule, LoadLimits, OwnLimit,
-    QueuedSample, Role, Target, WorkerId, WorkerVerdict, COUNT_ONLY, MAX_AGE, MODEL, QUEUED,
+    expiring_queued_rule, load_limit, load_panics::on_worker_load, look, measure::sizing,
+    queued_and_sent, worker_id, Admitted, DecisionClock, IncrementalSink, LoadLimitRule,
+    LoadLimits, OwnLimit, Part, QueuedSample, Role, Target, WorkerId, WorkerVerdict, COUNT_ONLY,
+    FIRST, MAX_AGE, MODEL, QUEUED,
 };
 use crate::{
     engine::{
@@ -38,7 +39,10 @@ use crate::{
         framework::admission::{DeferredDrops, NOT_READY},
     },
     stages::cost_terms::{CostTerm, LoadField},
-    tracking::dispatch_credit::{DispatchCredit, SentSettings},
+    tracking::{
+        dispatch_credit::{DispatchCredit, SentSettings},
+        Placed,
+    },
 };
 
 const RUNNING: CostTerm = CostTerm::Load(LoadField::Running);
@@ -1943,4 +1947,377 @@ async fn withdrawal_panic_before_expiry_preserves_unexpired_deadline_for_first_p
     );
     monitor.stop().await;
     server.abort_all();
+}
+
+#[test]
+fn reentrant_double_sweep_payload_destructor_stays_bounded_by_release_depth() {
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "batch",
+        (i32::MIN, -1),
+        vec![queued_and_sent(5.0)],
+        COUNT_ONLY,
+        [0],
+    );
+    let admitted = Arc::new(admitted);
+    let limits = admitted.load_limits(0, MODEL).expect("batch");
+    let clock = Arc::new(DecisionClock::new());
+    let t0 = Instant::now();
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mask = Arc::new(AtomicU8::new(0));
+    let hook_admitted = Arc::clone(&admitted);
+    let hook_clock = Arc::clone(&clock);
+    let hook_active = Arc::clone(&active);
+    let hook_peak = Arc::clone(&peak);
+    let hook_calls = Arc::clone(&calls);
+    let on_drop: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let depth = hook_active.fetch_add(1, SeqCst) + 1;
+        hook_peak.fetch_max(depth, SeqCst);
+        let seen = hook_calls.fetch_add(1, SeqCst) + 1;
+        if depth < 32 && seen < 500 {
+            let _ = hook_admitted.swept(&hook_clock, t0 + Duration::from_secs(10));
+            let _ = hook_admitted.swept(&hook_clock, t0 + Duration::from_secs(11));
+        }
+        hook_active.fetch_sub(1, SeqCst);
+    });
+
+    let w0 = panicking_reads_with(ready_worker(&url_of(0), MODEL), Arc::clone(&mask), on_drop);
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+    let ids = [worker_id(&*w0)];
+    admitted.staffed(&limits, 0, (&workers, &ids, None), None, &clock, t0);
+
+    mask.store(PANIC_ROUTING_STATE, SeqCst);
+    let (deferred, faults) = admitted.swept(&clock, t0 + Duration::from_secs(1));
+    assert_eq!(faults, 1);
+    drop(deferred);
+    assert_eq!(
+        peak.load(SeqCst),
+        4,
+        "double-reentrant payload drops must stay within RELEASE_DEPTH"
+    );
+    assert_eq!(
+        calls.load(SeqCst),
+        4,
+        "double-reentrant payload drops must not reset depth or budget between reentries"
+    );
+    assert_eq!(active.load(SeqCst), 0);
+
+    let (deferred2, faults2) = admitted.swept(&clock, t0 + Duration::from_secs(2));
+    assert_eq!(faults2, 1);
+    drop(deferred2);
+    assert_eq!(peak.load(SeqCst), 4);
+    assert_eq!(calls.load(SeqCst), 8);
+    assert_eq!(active.load(SeqCst), 0);
+    mask.store(0, SeqCst);
+}
+
+struct ReenterOnDrop {
+    admitted: Arc<Admitted>,
+    clock: Arc<DecisionClock>,
+    at: Instant,
+    armed: Arc<AtomicBool>,
+    saw_locked: Arc<AtomicBool>,
+    reentered: Arc<AtomicUsize>,
+}
+
+impl Drop for ReenterOnDrop {
+    fn drop(&mut self) {
+        if self.admitted.kept.is_locked() {
+            self.saw_locked.store(true, SeqCst);
+            return;
+        }
+        self.armed.store(false, SeqCst);
+        let _ = self.admitted.swept(&self.clock, self.at);
+        self.reentered.fetch_add(1, SeqCst);
+    }
+}
+
+#[test]
+fn usage_scrape_live_load_panic_payload_drops_after_kept_unlocks() {
+    let mut admitted = Admitted::new(1);
+    let rule = load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None);
+    admitted.admit("live", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    let admitted = Arc::new(admitted);
+    let limits = admitted.load_limits(0, MODEL).expect("live");
+    let clock = Arc::new(DecisionClock::new());
+    let t0 = Instant::now();
+
+    let w0 = ready_worker(&url_of(0), MODEL);
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+    let ids = [worker_id(&*w0)];
+    admitted.staffed(&limits, 0, (&workers, &ids, None), None, &clock, t0);
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let saw_locked = Arc::new(AtomicBool::new(false));
+    let reentered = Arc::new(AtomicUsize::new(0));
+    let hook_admitted = Arc::clone(&admitted);
+    let hook_clock = Arc::clone(&clock);
+    let hook_armed = Arc::clone(&armed);
+    let hook_locked = Arc::clone(&saw_locked);
+    let hook_reentered = Arc::clone(&reentered);
+    let _hook = on_worker_load(move |_| {
+        if hook_armed.load(SeqCst) {
+            panic_any(ReenterOnDrop {
+                admitted: Arc::clone(&hook_admitted),
+                clock: Arc::clone(&hook_clock),
+                at: t0 + Duration::from_secs(2),
+                armed: Arc::clone(&hook_armed),
+                saw_locked: Arc::clone(&hook_locked),
+                reentered: Arc::clone(&hook_reentered),
+            });
+        }
+    });
+
+    let mut uses = Vec::new();
+    admitted.uses(|u| uses.push((u.used, u.ceiling)));
+    assert_eq!(uses, [(10.0, 10.0)]);
+    assert!(
+        !saw_locked.load(SeqCst),
+        "usage scrape panic payload must not drop while kept is locked"
+    );
+    assert_eq!(
+        reentered.load(SeqCst),
+        1,
+        "usage scrape panic payload destructor must re-enter swept cleanly"
+    );
+}
+
+#[test]
+fn recheck_unobservable_live_load_panic_payload_drops_after_kept_unlocks() {
+    let mut admitted = Admitted::new(1);
+    let rule = load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None);
+    admitted.admit("live", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    let admitted = Arc::new(admitted);
+    let limits = admitted.load_limits(0, MODEL).expect("live");
+    let clock = Arc::new(DecisionClock::new());
+    let t0 = Instant::now();
+
+    let w0 = without_runtime_state(ready_worker(&url_of(0), MODEL));
+    let w1 = ready_worker(&url_of(1), MODEL);
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0), Arc::clone(&w1)]);
+    let ids = [worker_id(&*w0), worker_id(&*w1)];
+    admitted.staffed(&limits, 0, (&workers, &ids, None), None, &clock, t0);
+
+    // Part A: unobservable member recheck inside `recheck_unobservable_in_flight`.
+    let armed = Arc::new(AtomicBool::new(true));
+    let saw_locked = Arc::new(AtomicBool::new(false));
+    let reentered = Arc::new(AtomicUsize::new(0));
+    let u0 = url_of(0);
+    let hook_admitted = Arc::clone(&admitted);
+    let hook_clock = Arc::clone(&clock);
+    let hook_armed = Arc::clone(&armed);
+    let hook_locked = Arc::clone(&saw_locked);
+    let hook_reentered = Arc::clone(&reentered);
+    let hook_a = on_worker_load(move |worker| {
+        if worker.url() == u0 && hook_armed.load(SeqCst) {
+            panic_any(ReenterOnDrop {
+                admitted: Arc::clone(&hook_admitted),
+                clock: Arc::clone(&hook_clock),
+                at: t0 + Duration::from_secs(2),
+                armed: Arc::clone(&hook_armed),
+                saw_locked: Arc::clone(&hook_locked),
+                reentered: Arc::clone(&hook_reentered),
+            });
+        }
+    });
+    let _ = admitted.recheck_unobservable_in_flight(&limits);
+    drop(hook_a);
+    assert!(
+        !saw_locked.load(SeqCst),
+        "unobservable recheck panic payload must not drop while kept is locked"
+    );
+    assert_eq!(reentered.load(SeqCst), 1);
+    assert_eq!(
+        admitted
+            .verdicts(&limits, Some(-100))
+            .overloaded(Role::Single, (ids[0], 0)),
+        Some(false)
+    );
+
+    // Part B: stale observable member rejudge inside `recheck_unobservable_in_flight`.
+    limits.mark_unobservable_stale();
+    armed.store(true, SeqCst);
+    saw_locked.store(false, SeqCst);
+    reentered.store(0, SeqCst);
+    let u1 = url_of(1);
+    let hook_admitted = Arc::clone(&admitted);
+    let hook_clock = Arc::clone(&clock);
+    let hook_armed = Arc::clone(&armed);
+    let hook_locked = Arc::clone(&saw_locked);
+    let hook_reentered = Arc::clone(&reentered);
+    let _hook_b = on_worker_load(move |worker| {
+        if worker.url() == u1 && hook_armed.load(SeqCst) {
+            panic_any(ReenterOnDrop {
+                admitted: Arc::clone(&hook_admitted),
+                clock: Arc::clone(&hook_clock),
+                at: t0 + Duration::from_secs(3),
+                armed: Arc::clone(&hook_armed),
+                saw_locked: Arc::clone(&hook_locked),
+                reentered: Arc::clone(&hook_reentered),
+            });
+        }
+    });
+    let _ = admitted.recheck_unobservable_in_flight(&limits);
+    assert!(
+        !saw_locked.load(SeqCst),
+        "stale observable rejudge panic payload must not drop while kept is locked"
+    );
+    assert_eq!(reentered.load(SeqCst), 1);
+    assert_eq!(
+        admitted
+            .verdicts(&limits, Some(-100))
+            .overloaded(Role::Single, (ids[1], 0)),
+        Some(false)
+    );
+}
+
+#[test]
+fn post_turn_rejudge_live_load_panic_payload_drops_after_kept_unlocks() {
+    // Part A: sized-ticket `fits` requests a post-turn recheck (`leave_to_restate`) during
+    // `Held::restate`, and the post-turn `since.rejudged()` load read panics under `kept`.
+    let mut admitted = Admitted::new(1);
+    let rule = load_limit(
+        &[(CostTerm::InFlight, 1.0), (CostTerm::SentTokens, 1.0)],
+        100.0,
+        None,
+    );
+    admitted.admit("sized", (i32::MIN, -1), vec![rule], sizing(COUNT_ONLY), [0]);
+    let admitted = Arc::new(admitted);
+    let limits = admitted.load_limits(0, MODEL).expect("sized");
+    let clock = Arc::new(DecisionClock::new());
+    let t0 = Instant::now();
+
+    let w0 = ready_worker(&url_of(0), MODEL);
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+    let ids = [worker_id(&*w0)];
+    admitted.staffed(&limits, 0, (&workers, &ids, None), None, &clock, t0);
+
+    let fit_result = Arc::new(AtomicBool::new(true));
+    let look_limits = Arc::clone(&limits);
+    let look_fit = Arc::clone(&fit_result);
+    look::on_the_look_step(move || {
+        look_fit.store(
+            look_limits.fits(
+                Part {
+                    tokens: 1,
+                    uncached: 0,
+                },
+                FIRST,
+            ),
+            SeqCst,
+        );
+    });
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let saw_locked = Arc::new(AtomicBool::new(false));
+    let reentered = Arc::new(AtomicUsize::new(0));
+    let hook_admitted = Arc::clone(&admitted);
+    let hook_clock = Arc::clone(&clock);
+    let hook_armed = Arc::clone(&armed);
+    let hook_calls = Arc::clone(&calls);
+    let hook_locked = Arc::clone(&saw_locked);
+    let hook_reentered = Arc::clone(&reentered);
+    let hook_a = on_worker_load(move |_| {
+        if hook_armed.load(SeqCst) && hook_calls.fetch_add(1, SeqCst) == 2 {
+            panic_any(ReenterOnDrop {
+                admitted: Arc::clone(&hook_admitted),
+                clock: Arc::clone(&hook_clock),
+                at: t0 + Duration::from_secs(3),
+                armed: Arc::clone(&hook_armed),
+                saw_locked: Arc::clone(&hook_locked),
+                reentered: Arc::clone(&hook_reentered),
+            });
+        }
+    });
+
+    let (deferred, faults) = admitted.swept(&clock, t0 + Duration::from_secs(1));
+    assert_eq!(faults, 0);
+    assert!(
+        !fit_result.load(SeqCst),
+        "fits during restate turn must defer via leave_to_restate"
+    );
+    assert!(
+        !saw_locked.load(SeqCst),
+        "post-turn rejudge panic payload must not drop while kept is locked"
+    );
+    assert_eq!(
+        reentered.load(SeqCst),
+        0,
+        "deferred post-turn rejudge payload must wait until DeferredDrops drops"
+    );
+    drop(deferred);
+    drop(hook_a);
+    assert!(!saw_locked.load(SeqCst));
+    assert_eq!(reentered.load(SeqCst), 1);
+    assert_eq!(
+        admitted
+            .verdicts(&limits, Some(-100))
+            .overloaded(Role::Single, (ids[0], 0)),
+        Some(false)
+    );
+
+    // Part B: `Since::restated` clears an overload mark and re-checks via `judged()` under `kept`.
+    let mut admitted_b = Admitted::new(1);
+    let rule_b = load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None);
+    admitted_b.admit("clear", (i32::MIN, -1), vec![rule_b], COUNT_ONLY, [0]);
+    let admitted_b = Arc::new(admitted_b);
+    let limits_b = admitted_b.load_limits(0, MODEL).expect("clear");
+    let w_b = without_runtime_state(ready_worker(&url_of(1), MODEL));
+    let workers_b: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w_b)]);
+    let ids_b = [worker_id(&*w_b)];
+    admitted_b.staffed(&limits_b, 0, (&workers_b, &ids_b, None), None, &clock, t0);
+
+    let guard = Placed::from(Arc::clone(&w_b)).guard(None);
+    let _ = admitted_b.swept(&clock, t0 + Duration::from_secs(1));
+    assert_eq!(
+        admitted_b
+            .verdicts(&limits_b, Some(-100))
+            .overloaded(Role::Single, (ids_b[0], 0)),
+        Some(true)
+    );
+    drop(guard);
+
+    let armed_b = Arc::new(AtomicBool::new(true));
+    let calls_b = Arc::new(AtomicUsize::new(0));
+    let saw_locked_b = Arc::new(AtomicBool::new(false));
+    let reentered_b = Arc::new(AtomicUsize::new(0));
+    let hook_admitted_b = Arc::clone(&admitted_b);
+    let hook_clock_b = Arc::clone(&clock);
+    let hook_armed_b = Arc::clone(&armed_b);
+    let hook_calls_b = Arc::clone(&calls_b);
+    let hook_locked_b = Arc::clone(&saw_locked_b);
+    let hook_reentered_b = Arc::clone(&reentered_b);
+    let _hook_b = on_worker_load(move |_| {
+        if hook_armed_b.load(SeqCst) && hook_calls_b.fetch_add(1, SeqCst) == 1 {
+            panic_any(ReenterOnDrop {
+                admitted: Arc::clone(&hook_admitted_b),
+                clock: Arc::clone(&hook_clock_b),
+                at: t0 + Duration::from_secs(4),
+                armed: Arc::clone(&hook_armed_b),
+                saw_locked: Arc::clone(&hook_locked_b),
+                reentered: Arc::clone(&hook_reentered_b),
+            });
+        }
+    });
+
+    let (deferred_b, faults_b) = admitted_b.swept(&clock, t0 + Duration::from_secs(2));
+    assert_eq!(faults_b, 0);
+    assert!(
+        !saw_locked_b.load(SeqCst),
+        "Since::restated judged() panic payload must not drop while kept is locked"
+    );
+    assert_eq!(reentered_b.load(SeqCst), 0);
+    drop(deferred_b);
+    assert!(!saw_locked_b.load(SeqCst));
+    assert_eq!(reentered_b.load(SeqCst), 1);
+    assert_eq!(
+        admitted_b
+            .verdicts(&limits_b, Some(-100))
+            .overloaded(Role::Single, (ids_b[0], 0)),
+        Some(false)
+    );
 }

@@ -29,7 +29,7 @@ use smg_worker::{
 use super::{
     contained,
     limits::{self, Limit, SLACK},
-    release_all, slot, Engine, ADMISSIONS, PHASES, PUTS_OUT,
+    release, release_all, slot, Engine, ADMISSIONS, PHASES, PUTS_OUT,
 };
 use crate::{
     document::spec::{RateLimitBy, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN},
@@ -1180,9 +1180,10 @@ const USAGE_WARNED: u8 = 1;
 const USAGE_FAILED: u8 = 2;
 const USAGE_READ: u8 = 4;
 
+#[derive(Clone, Copy)]
 enum ReadMode<'a> {
     Admit,
-    Restate(&'a mut DeferredPayloads),
+    Restate,
     Usage(&'a AtomicU8),
 }
 
@@ -1191,7 +1192,6 @@ fn read_live_load(
     worker: &dyn Worker,
     panicked: &AtomicBool,
     usage_state: Option<&AtomicU8>,
-    defer: Option<&mut DeferredPayloads>,
 ) -> Option<i64> {
     match catch_unwind(AssertUnwindSafe(|| {
         #[cfg(test)]
@@ -1202,7 +1202,7 @@ fn read_live_load(
         Err(panic) => {
             match usage_state {
                 Some(state) => worker::usage_unread(worker, state, panic),
-                None => worker::unread(worker, panicked, panic, defer),
+                None => worker::unread(worker, panicked, panic),
             }
             None
         }
@@ -1231,11 +1231,15 @@ impl WorkerLoad {
     }
 
     #[inline(always)]
-    fn read_in_flight(&self, mut mode: ReadMode<'_>) -> i64 {
+    fn read_in_flight(&self, mode: ReadMode<'_>) -> i64 {
         let Some(worker) = self.live_worker.as_ref().and_then(Weak::upgrade) else {
             return self.unsent_in_flight.load(SeqCst);
         };
-        let retry = matches!(mode, ReadMode::Restate(_));
+        let retry = matches!(mode, ReadMode::Restate);
+        let usage_state = match mode {
+            ReadMode::Usage(state) => Some(state),
+            ReadMode::Admit | ReadMode::Restate => None,
+        };
         let mut spins = 0_u32;
         loop {
             let was_panicked = self.load_panicked.load(SeqCst);
@@ -1244,13 +1248,7 @@ impl WorkerLoad {
             }
             let epoch = self.tx_epoch.load(SeqCst);
             if self.tx_active.load(SeqCst) == 0 {
-                let (usage_state, defer) = match &mut mode {
-                    ReadMode::Usage(state) => (Some(*state), None),
-                    ReadMode::Restate(payloads) => (None, Some(&mut **payloads)),
-                    ReadMode::Admit => (None, None),
-                };
-                let Some(guards) =
-                    read_live_load(&*worker, &self.load_panicked, usage_state, defer)
+                let Some(guards) = read_live_load(&*worker, &self.load_panicked, usage_state)
                 else {
                     return i64::MAX;
                 };
@@ -1556,6 +1554,98 @@ impl Drop for DeferredPayloads {
     }
 }
 
+thread_local! {
+    static LOAD_DEFER: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    static LOAD_PAYS: RefCell<Vec<Box<dyn Any + Send>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Defers `Worker::load` panic payloads caught under `kept`; declare before `kept.lock()`.
+pub(super) struct LoadDefer(usize, bool);
+
+impl LoadDefer {
+    pub(super) fn enter() -> Self {
+        LOAD_DEFER
+            .try_with(|s| {
+                let (d, l) = s.get();
+                s.set((d + 1, l));
+                Self(l, true)
+            })
+            .unwrap_or(Self(0, false))
+    }
+
+    pub(super) fn take_into(&mut self, payloads: &mut DeferredPayloads) {
+        if !std::mem::replace(&mut self.1, false) {
+            return;
+        }
+        let _ = LOAD_DEFER.try_with(|s| {
+            let (d, l) = s.get();
+            let mut next_l = l;
+            if l > self.0 {
+                let _ = LOAD_PAYS.try_with(|v| {
+                    let mut v = v.borrow_mut();
+                    let from = self.0.min(v.len());
+                    payloads.payloads.extend(v.drain(from..));
+                    if v.is_empty() {
+                        *v = Vec::new();
+                    }
+                    next_l = v.len();
+                });
+            }
+            s.set((d.saturating_sub(1), next_l));
+        });
+    }
+}
+
+impl Drop for LoadDefer {
+    fn drop(&mut self) {
+        if !self.1 {
+            return;
+        }
+        let mut drained = Vec::new();
+        let _ = LOAD_DEFER.try_with(|s| {
+            let (d, l) = s.get();
+            let next_d = d.saturating_sub(1);
+            if next_d == 0 && l > 0 {
+                let _ = LOAD_PAYS.try_with(|v| drained = std::mem::take(&mut *v.borrow_mut()));
+                s.set((0, 0));
+            } else {
+                s.set((next_d, l));
+            }
+        });
+        if !drained.is_empty() {
+            release_all(drained);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn defer_or_release(payload: Box<dyn Any + Send>) {
+    let mut slot = Some(payload);
+    let _ = LOAD_DEFER.try_with(|s| {
+        let (d, l) = s.get();
+        if d > 0 {
+            let _ = LOAD_PAYS.try_with(|v| {
+                if let Some(p) = slot.take() {
+                    v.borrow_mut().push(p);
+                    s.set((d, l + 1));
+                }
+            });
+        }
+    });
+    if let Some(p) = slot {
+        release(p);
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn defer_contained(f: impl FnOnce()) {
+    if let Err(p) = catch_unwind(AssertUnwindSafe(f)) {
+        defer_or_release(p);
+    }
+}
+
 fn caught<T>(read: impl FnOnce() -> T, payloads: &mut DeferredPayloads) -> Option<T> {
     catch_unwind(AssertUnwindSafe(read))
         .map_err(|p| {
@@ -1768,7 +1858,7 @@ impl Held {
             let prev_on = load.on.read();
             let prev_in_flight = if sized_pool && load.live_worker.is_some() {
                 let mode = if try_live {
-                    ReadMode::Restate(payloads)
+                    ReadMode::Restate
                 } else {
                     ReadMode::Admit
                 };
@@ -1843,7 +1933,7 @@ impl Held {
                     0
                 } else {
                     let mode = if try_live {
-                        ReadMode::Restate(payloads)
+                        ReadMode::Restate
                     } else {
                         ReadMode::Admit
                     };
@@ -2846,6 +2936,7 @@ impl Admitted {
         (clock, now): (&DecisionClock, Instant),
         deferred: &mut DeferredDrops,
     ) -> (bool, u64) {
+        let mut load_defer = LoadDefer::enter();
         let mut kept = self.kept.lock();
         let Kept {
             known,
@@ -2909,6 +3000,7 @@ impl Admitted {
         let before = deferred.1.faults;
         let (w, p) = (&mut deferred.0, &mut deferred.1);
         let ok = self.restated(&mut kept, Update::Join(loads), Some(w), p, clock, now);
+        load_defer.take_into(p);
         (ok, deferred.1.faults - before)
     }
 
@@ -2917,6 +3009,7 @@ impl Admitted {
     pub(crate) fn recheck_unobservable_in_flight(&self, load_limits: &LoadLimits) -> bool {
         #[cfg(test)]
         run_the_unobservable_recheck_step(self.kept.is_locked());
+        let _load_defer = LoadDefer::enter();
         let kept = self.kept.lock();
         let stale_gen = load_limits.unobservable_stale_gen();
         let mut reopened = false;
@@ -2946,9 +3039,11 @@ impl Admitted {
         now: Instant,
     ) -> u64 {
         let mut p = DeferredPayloads::default();
+        let mut load_defer = LoadDefer::enter();
         let mut kept = self.kept.lock();
         kept.latest = self.has_load_limits().then(|| Arc::clone(loads));
         let _ = self.restated(&mut kept, Update::Publication, None, &mut p, clock, now);
+        load_defer.take_into(&mut p);
         drop(kept);
         p.faults
     }
@@ -2959,12 +3054,14 @@ impl Admitted {
     pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) -> (DeferredDrops, u64) {
         let mut deferred = DeferredDrops::default();
         {
+            let mut load_defer = LoadDefer::enter();
             let mut kept = self.kept.lock();
             let (w, p) = (&mut deferred.0, &mut deferred.1);
             let _ = self.restated(&mut kept, Update::Sweep, Some(w), p, clock, now);
             for known in &kept.known {
                 known.load_limits.sweep_put_out();
             }
+            load_defer.take_into(p);
         }
         let faults = deferred.1.faults;
         let now_micros = clock.micros(now);
@@ -3211,7 +3308,11 @@ impl Admitted {
         let ctx = (clock, now_micros, &*self.columns);
         let mut cleared = Vec::new();
         let through = if let Some(changed_urls) = incremental {
-            let mut pending = retry.clone();
+            let mut pending = if retry.is_empty() {
+                FxHashSet::default()
+            } else {
+                retry.clone()
+            };
             let mut visit = |key: Key, pend: bool| {
                 let Some(held) = workers.get_mut(&key) else {
                     return;
@@ -3372,6 +3473,7 @@ impl Admitted {
         let now_micros = clock.micros(now);
         let decode = went.pair.map(|pair| (pair.decode_id, pair.decode_dp_rank));
         let mut payloads = DeferredPayloads::default();
+        let mut load_defer = LoadDefer::enter();
         let mut kept = self.kept.lock();
         let Kept {
             known,
@@ -3399,6 +3501,7 @@ impl Admitted {
             }
         }
         self.latched(known);
+        load_defer.take_into(&mut payloads);
         drop(kept);
         (reopened_for_waiters | self.takes_owed(), payloads.faults)
     }
@@ -3724,6 +3827,7 @@ impl Admitted {
     }
 
     pub(crate) fn uses_told(&self, mut each: impl FnMut(AdmissionLoadLimitUse<'_>, bool)) {
+        let _load_defer = LoadDefer::enter();
         let kept = self.kept.lock();
         // A pass that unwound out of the host's `each` skipped the reset at the end: drop its
         // per-pass bits (`> USAGE_WARNED`, since `USAGE_WARNED` is bit 0) before starting.

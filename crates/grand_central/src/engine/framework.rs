@@ -997,11 +997,12 @@ pub(crate) fn release_all(payloads: impl IntoIterator<Item = Box<dyn Any + Send>
             });
         }
     }
-    let Ok(outer) = ACTIVE.try_with(|s| s.get().0 == 0) else {
+    let Ok(entry) = ACTIVE.try_with(|s| s.get().0) else {
         payloads.into_iter().for_each(std::mem::forget);
         return;
     };
-    let _outer = Restore(0, outer);
+    let outer = entry == 0;
+    let _outer = Restore(entry, outer);
     for payload in payloads {
         let mut next = Some(payload);
         let mut nested = !outer;
