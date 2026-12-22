@@ -13,7 +13,7 @@ pub(crate) use hold::Asker;
 #[cfg(feature = "controller")]
 pub(crate) use hold::{take_unfiled, take_would_refuse};
 #[cfg(feature = "controller")]
-pub(crate) use refusal::{note_asked_refusal, take_asked_refusal};
+pub(crate) use refusal::take_asked_refusal;
 #[cfg(feature = "follower")]
 pub use series::{ByHost, WithoutController};
 #[cfg(feature = "controller")]

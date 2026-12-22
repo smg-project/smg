@@ -311,16 +311,8 @@ impl<S> Answers<S> {
             None
         };
         let Some((reason, release)) = stopped else {
-            let block = refusal.as_ref();
-            return wire::decided(
-                id,
-                term,
-                &decision,
-                lease.as_ref(),
-                encode,
-                would_refuse,
-                block,
-            );
+            let r = refusal.as_ref();
+            return wire::decided(id, term, &decision, lease.as_ref(), encode, would_refuse, r);
         };
         if let Some(leased) = lease {
             self.hand.given_up(&leased, release);

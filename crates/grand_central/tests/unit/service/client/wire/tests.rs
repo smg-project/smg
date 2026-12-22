@@ -1504,7 +1504,7 @@ fn a_refusal_block_round_trips_and_enforces_wire_bounds() {
     use http::{HeaderName, HeaderValue, StatusCode};
     use prost::Message as _;
 
-    use crate::{document::spec::RefusalSpec, engine::RefusalBlock};
+    use crate::{document::spec::RefusalSpec, engine::RefusalBlock, tests::logs::CapturedLogs};
 
     let now = Instant::now();
     let shed = Decision::Shed(Shed {
@@ -1618,31 +1618,41 @@ fn a_refusal_block_round_trips_and_enforces_wire_bounds() {
         status: 429,
         headers: Vec::new(),
     }));
-    assert_eq!(
-        decided_asking(&pick_with_refusal, now, Asks::Whole)
-            .expect_err("pick rejects refusal")
-            .path,
-        "refusal"
-    );
+    let (decided, _, kept) = decided_asking(&pick_with_refusal, now, Asks::Whole)
+        .expect("pick with refusal degrades instead of Unread");
+    assert!(matches!(decided.decision, Decision::Pick(_)));
+    assert_eq!(kept, None);
+
+    let mut queue_with_bad_refusal = told(queue, None);
+    queue_with_bad_refusal.refusal = Some(Box::new(proto::RefusalBlock {
+        status: 200,
+        headers: Vec::new(),
+    }));
+    let (decided, _, kept) = decided_asking(&queue_with_bad_refusal, now, Asks::Whole)
+        .expect("queue with malformed refusal keeps ticket");
+    assert!(matches!(decided.decision, Decision::Queue(q) if q.ticket == 42));
+    assert_eq!(kept, None);
 
     let bad_statuses = [0, 199, 200, 399, 600, u32::MAX];
     for status in bad_statuses {
-        let mut msg = told(shed, None);
-        msg.refusal = Some(Box::new(proto::RefusalBlock {
+        let block = proto::RefusalBlock {
             status,
             headers: Vec::new(),
-        }));
+        };
         assert_eq!(
-            decided_asking(&msg, now, Asks::Whole)
-                .expect_err("bad status")
-                .path,
+            super::refusal_block(&block).expect_err("bad status").path,
             "refusal.status",
             "status {status}"
         );
+        let mut msg = told(shed, None);
+        msg.refusal = Some(Box::new(block));
+        let (decided, _, kept) =
+            decided_asking(&msg, now, Asks::Whole).expect("bad status degrades to default refusal");
+        assert!(matches!(decided.decision, Decision::Shed(_)));
+        assert_eq!(kept, None);
     }
 
-    let mut too_many = told(shed, None);
-    too_many.refusal = Some(Box::new(proto::RefusalBlock {
+    let too_many = proto::RefusalBlock {
         status: 429,
         headers: (0..=RefusalSpec::MOST_HEADERS)
             .map(|i| proto::RefusalHeader {
@@ -1650,28 +1660,39 @@ fn a_refusal_block_round_trips_and_enforces_wire_bounds() {
                 value: "1".to_owned(),
             })
             .collect(),
-    }));
+    };
     assert_eq!(
-        decided_asking(&too_many, now, Asks::Whole)
+        super::refusal_block(&too_many)
             .expect_err("too many headers")
             .path,
         "refusal.headers"
     );
+    let mut too_many_msg = told(shed, None);
+    too_many_msg.refusal = Some(Box::new(too_many));
+    let (decided, _, kept) =
+        decided_asking(&too_many_msg, now, Asks::Whole).expect("too many headers degrades");
+    assert!(matches!(decided.decision, Decision::Shed(_)));
+    assert_eq!(kept, None);
 
-    let mut too_large = told(shed, None);
-    too_large.refusal = Some(Box::new(proto::RefusalBlock {
+    let too_large = proto::RefusalBlock {
         status: 429,
         headers: vec![proto::RefusalHeader {
             name: "x-big".to_owned(),
             value: "a".repeat(RefusalSpec::MOST_BYTES - 4),
         }],
-    }));
+    };
     assert_eq!(
-        decided_asking(&too_large, now, Asks::Whole)
+        super::refusal_block(&too_large)
             .expect_err("over byte cap")
             .path,
         "refusal.headers"
     );
+    let mut too_large_msg = told(shed, None);
+    too_large_msg.refusal = Some(Box::new(too_large));
+    let (decided, _, kept) =
+        decided_asking(&too_large_msg, now, Asks::Whole).expect("over byte cap degrades");
+    assert!(matches!(decided.decision, Decision::Shed(_)));
+    assert_eq!(kept, None);
 
     for bad_name in [
         "",
@@ -1684,25 +1705,29 @@ fn a_refusal_block_round_trips_and_enforces_wire_bounds() {
         "connection",
         "transfer-encoding",
     ] {
-        let mut msg = told(shed, None);
-        msg.refusal = Some(Box::new(proto::RefusalBlock {
+        let block = proto::RefusalBlock {
             status: 429,
             headers: vec![proto::RefusalHeader {
                 name: bad_name.to_owned(),
                 value: "ok".to_owned(),
             }],
-        }));
+        };
         assert_eq!(
-            decided_asking(&msg, now, Asks::Whole)
+            super::refusal_block(&block)
                 .expect_err("bad header name")
                 .path,
             "refusal.headers.name",
             "name {bad_name:?}"
         );
+        let mut msg = told(shed, None);
+        msg.refusal = Some(Box::new(block));
+        let (decided, _, kept) =
+            decided_asking(&msg, now, Asks::Whole).expect("bad header name degrades");
+        assert!(matches!(decided.decision, Decision::Shed(_)));
+        assert_eq!(kept, None);
     }
 
-    let mut dup = told(shed, None);
-    dup.refusal = Some(Box::new(proto::RefusalBlock {
+    let dup = proto::RefusalBlock {
         status: 429,
         headers: vec![
             proto::RefusalHeader {
@@ -1714,29 +1739,75 @@ fn a_refusal_block_round_trips_and_enforces_wire_bounds() {
                 value: "2".to_owned(),
             },
         ],
-    }));
+    };
     assert_eq!(
-        decided_asking(&dup, now, Asks::Whole)
+        super::refusal_block(&dup)
             .expect_err("duplicate header")
             .path,
         "refusal.headers.name"
     );
+    let mut dup_msg = told(shed, None);
+    dup_msg.refusal = Some(Box::new(dup));
+    let (decided, _, kept) =
+        decided_asking(&dup_msg, now, Asks::Whole).expect("duplicate header degrades");
+    assert!(matches!(decided.decision, Decision::Shed(_)));
+    assert_eq!(kept, None);
 
     for bad_val in [" lead", "trail ", "\t", "bad\nval", "non-ascii-\u{00ff}"] {
-        let mut msg = told(shed, None);
-        msg.refusal = Some(Box::new(proto::RefusalBlock {
+        let block = proto::RefusalBlock {
             status: 429,
             headers: vec![proto::RefusalHeader {
                 name: "x-val".to_owned(),
                 value: bad_val.to_owned(),
             }],
-        }));
+        };
         assert_eq!(
-            decided_asking(&msg, now, Asks::Whole)
+            super::refusal_block(&block)
                 .expect_err("bad header value")
                 .path,
             "refusal.headers.value",
             "value {bad_val:?}"
         );
+        let mut msg = told(shed, None);
+        msg.refusal = Some(Box::new(block));
+        let (decided, _, kept) =
+            decided_asking(&msg, now, Asks::Whole).expect("bad header value degrades");
+        assert!(matches!(decided.decision, Decision::Shed(_)));
+        assert_eq!(kept, None);
     }
+
+    let logs = CapturedLogs::start();
+    let t0 = now + Duration::from_secs(600);
+    let mut bad_shed = told(shed, None);
+    bad_shed.refusal = Some(Box::new(proto::RefusalBlock {
+        status: 200,
+        headers: Vec::new(),
+    }));
+    assert!(decided_asking(&bad_shed, t0, Asks::Whole).is_ok());
+    assert!(decided_asking(&bad_shed, t0 + Duration::from_secs(1), Asks::Whole).is_ok());
+    let first = logs.text();
+    assert_eq!(
+        first.matches(" WARN ").count(),
+        1,
+        "rate-limited warning emits once per window: {first}"
+    );
+    assert!(first.contains("refusal.status"), "{first}");
+    assert!(first.contains("status out of range"), "{first}");
+
+    assert!(decided_asking(
+        &pick_with_refusal,
+        t0 + Duration::from_secs(61),
+        Asks::Whole
+    )
+    .is_ok());
+    let second = logs.text();
+    assert_eq!(
+        second.matches(" WARN ").count(),
+        2,
+        "warning emits again after cooldown window: {second}"
+    );
+    assert!(
+        second.contains("only a shed or queue carries a refusal block"),
+        "{second}"
+    );
 }

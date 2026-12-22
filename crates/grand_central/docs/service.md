@@ -1070,9 +1070,9 @@ The call takes no principal.
 - A custom `refusal` block on a rate limit, scheduler or `has-capacity` filter crosses on `Decision.refusal` beside a `Shed` or `Queue`.
   Picks and default refusals omit the field.
 
-- The gateway checks the status (400 to 599) and header bounds (at most 64 headers, 8192 bytes, lowercase non-host-owned names, printable ASCII values).
-  When an older controller omits `Decision.refusal`, the gateway uses default status and headers.
-  The gateway also strips its own reserved headers before answering.
+- The gateway checks the block's status (400 to 599) and header bounds.
+  A malformed block, or one on a pick, is dropped with a warning while keeping the decision.
+  Missing or dropped blocks use default status and headers, and gateway-reserved headers are stripped.
 
 - A `Dispatched` on `Session` that names the encode side of a pair's lease says that the request's encode is out.
   While the pair's prefill waits, the controller keeps the lease past its dispatch deadline.

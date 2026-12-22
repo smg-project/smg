@@ -4,6 +4,8 @@ use std::{
 };
 
 use http::{HeaderName, HeaderValue, StatusCode};
+use parking_lot::Mutex;
+use tracing::warn;
 
 use crate::{
     document::spec::RefusalSpec,
@@ -304,16 +306,14 @@ pub(crate) fn decided_asking(
             trace,
         }),
     };
-    let refusal = match (&decision, told.refusal.as_deref()) {
-        (Decision::Pick(_), Some(_)) => {
-            return Err(unread(
-                "refusal",
-                "only a shed or queue carries a refusal block",
-            ));
-        }
-        (_, Some(block)) => Some(refusal_block(block)?),
-        (_, None) => None,
-    };
+    let refusal = told.refusal.as_deref().and_then(|block| {
+        let why = "only a shed or queue carries a refusal block";
+        let res = match decision {
+            Decision::Pick(_) => Err(unread("refusal", why)),
+            _ => refusal_block(block),
+        };
+        res.map_err(|e| warn_bad_refusal(now, e)).ok()
+    });
     let (lease, later) = match decision.pick() {
         Some(pick) => pick_lease(&told.leases, &pick.targets, now, asks)?,
         None if told.leases.is_empty() => (None, false),
@@ -328,39 +328,44 @@ pub(crate) fn decided_asking(
     Ok((decided, later, refusal))
 }
 
+fn warn_bad_refusal(now: Instant, bad: Unread) {
+    static WARNED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = WARNED_AT.lock();
+    if last.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(60)) {
+        return;
+    }
+    *last = Some(now);
+    drop(last);
+    warn!(path = bad.path, why = bad.why, "bad refusal block");
+}
+
 pub(crate) fn refusal_block(told: &proto::RefusalBlock) -> Result<RefusalBlock, Unread> {
     let code: u16 = narrow(told.status, "refusal.status")?;
-    let status = (RefusalSpec::LEAST_STATUS..=RefusalSpec::MOST_STATUS)
-        .contains(&code)
-        .then(|| StatusCode::from_u16(code).ok())
-        .flatten()
-        .ok_or_else(|| unread("refusal.status", "status out of range"))?;
+    let ok = (RefusalSpec::LEAST_STATUS..=RefusalSpec::MOST_STATUS).contains(&code);
+    let status = ok.then(|| StatusCode::from_u16(code).ok()).flatten();
+    let status = status.ok_or_else(|| unread("refusal.status", "status out of range"))?;
     if told.headers.len() > RefusalSpec::MOST_HEADERS {
         return Err(unread("refusal.headers", "too many headers"));
     }
-    let mut bytes = 0usize;
-    let mut headers = Vec::with_capacity(told.headers.len());
-    for entry in &told.headers {
-        let valid_name = RefusalSpec::is_header_name(&entry.name)
-            && !RefusalSpec::KEPT_HEADERS.contains(&entry.name.as_str());
-        let name = valid_name
-            .then(|| HeaderName::from_bytes(entry.name.as_bytes()).ok())
-            .flatten()
-            .ok_or_else(|| unread("refusal.headers.name", "invalid header name"))?;
-        let value = RefusalSpec::is_header_value(&entry.value)
-            .then(|| HeaderValue::from_str(&entry.value).ok())
-            .flatten()
-            .ok_or_else(|| unread("refusal.headers.value", "invalid header value"))?;
-        bytes = bytes
-            .saturating_add(entry.name.len())
-            .saturating_add(entry.value.len());
+    let (mut bytes, mut headers) = (0usize, Vec::with_capacity(told.headers.len()));
+    for e in &told.headers {
+        let ok_n = RefusalSpec::is_header_name(&e.name)
+            && !RefusalSpec::KEPT_HEADERS.contains(&e.name.as_str());
+        let name = ok_n
+            .then(|| HeaderName::from_bytes(e.name.as_bytes()).ok())
+            .flatten();
+        let name = name.ok_or_else(|| unread("refusal.headers.name", "invalid header name"))?;
+        let ok_v = RefusalSpec::is_header_value(&e.value);
+        let value = ok_v.then(|| HeaderValue::from_str(&e.value).ok()).flatten();
+        let value = value.ok_or_else(|| unread("refusal.headers.value", "invalid header value"))?;
+        bytes = bytes.saturating_add(e.name.len().saturating_add(e.value.len()));
         if bytes > RefusalSpec::MOST_BYTES {
             return Err(unread("refusal.headers", "headers exceed byte limit"));
         }
         headers.push((name, value));
     }
     headers.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
-    if headers.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+    if headers.windows(2).any(|p| p[0].0 == p[1].0) {
         return Err(unread("refusal.headers.name", "duplicate header name"));
     }
     Ok(RefusalBlock::from_parts(status, headers.into_boxed_slice()))

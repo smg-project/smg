@@ -34,7 +34,19 @@ script:
         labels: { admission: gate }
         is: 1
   - send: { as: queued, headers: { x-smg-priority: bulk, x-request-id: queue-request } }
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_held
+        labels: { admission: gate }
+        is: 0
   - send: { as: contenders, count: 2, at_once: true, headers: { x-smg-priority: bulk } }
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_held
+        labels: { admission: gate }
+        is: 0
   - send: { as: overloaded, headers: { x-request-id: overload-request } }
   - send: { as: over-budget, headers: { x-request-id: budget-request } }
 

@@ -4,6 +4,8 @@
 use std::collections::BTreeMap;
 
 use super::{check_header_outside, At};
+#[cfg(feature = "controller")]
+use crate::document::spec::PolicySpec;
 use crate::document::spec::{
     Admission, AdmissionMode, AdmissionRateLimit, FilterSpec, ProfileSpec, RefusalSpec, SpecError,
 };
@@ -150,4 +152,41 @@ pub(super) fn check_capacity_refusals(profile: &ProfileSpec, at: &At) -> Result<
 pub(super) fn capacity_written_at(profile: &ProfileSpec, name: &str) -> Option<String> {
     let (i, _) = capacity_refusals(profile).next()?;
     Some(format!("profiles.{name}.filter[{i}].has-capacity.refusal"))
+}
+
+#[cfg(feature = "controller")]
+impl PolicySpec {
+    pub(crate) fn check_gateway_refusal_headers(&self) -> Result<(), SpecError> {
+        const WHY: &str = "a header a refusal may set (the gateway reserves this name)";
+        fn hit(r: &RefusalSpec) -> Option<&String> {
+            const NAMED: &[&str] = &["x-request-id", "request-id", "traceparent", "tracestate"];
+            r.headers.keys().find(|k| {
+                NAMED.contains(&k.as_str())
+                    || k.get(..6).is_some_and(|h| h.eq_ignore_ascii_case("x-smg-"))
+                    || k.starts_with("access-control-")
+            })
+        }
+        let bad = |s, v: &String| Err(At::new(s).bad("headers", v, WHY));
+        for (n, a) in &self.admissions {
+            if self.names_admission(n) {
+                for (i, l) in a.rate_limits.iter().enumerate() {
+                    if let Some(v) = hit(&l.refusal) {
+                        return bad(format!("admissions.{n}.rate_limits[{i}].refusal"), v);
+                    }
+                }
+                if let Some(v) = a.scheduler.as_ref().and_then(|s| hit(&s.refusal)) {
+                    return bad(format!("admissions.{n}.scheduler.refusal"), v);
+                }
+            }
+        }
+        let reached = self.reached_profiles();
+        for (n, p) in self.profiles.iter().filter(|(n, _)| reached(n)) {
+            for (i, r) in capacity_refusals(p) {
+                if let Some(v) = hit(r) {
+                    return bad(format!("profiles.{n}.filter[{i}].has-capacity.refusal"), v);
+                }
+            }
+        }
+        Ok(())
+    }
 }

@@ -332,7 +332,7 @@ impl RouterConfig {
                 .headers
                 .keys()
                 .map(String::as_str)
-                .find(|&name| is_reserved_refusal_header(name))
+                .find(|n| is_reserved_refusal_header(n))
         }
         for (name, admission) in &document.admissions {
             if !document.names_admission(name) {
@@ -638,23 +638,20 @@ fn policy_settings(policy: &PolicyConfig) -> PolicySettings {
 }
 
 pub(crate) fn extend_refusal_headers(headers: &mut HeaderMap, block: &RefusalBlock) {
-    headers.extend(
-        block
-            .headers()
-            .iter()
-            .filter(|(name, _)| !is_reserved_refusal_header(name.as_str()))
-            .cloned(),
-    );
+    for (name, value) in block.headers() {
+        if !is_reserved_refusal_header(name.as_str()) {
+            headers.append(name.clone(), value.clone());
+        }
+    }
 }
 
 fn is_reserved_refusal_header(name: &str) -> bool {
     use crate::middleware::request_id::REQUEST_ID;
-
     matches!(name, "x-request-id" | "traceparent" | "tracestate")
         || name == REQUEST_ID.as_str()
         || name
             .get(..6)
-            .is_some_and(|head| head.eq_ignore_ascii_case("x-smg-"))
+            .is_some_and(|h| h.eq_ignore_ascii_case("x-smg-"))
         || name.starts_with("access-control-")
 }
 

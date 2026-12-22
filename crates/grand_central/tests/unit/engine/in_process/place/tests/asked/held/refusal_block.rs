@@ -162,13 +162,16 @@ async fn a_controllers_wire_refusal_block_populates_the_requests_cell() {
     assert_eq!(read(&kept), Some((503, 1)), "queued ticket carries block");
 
     let kept = Cell::new(None);
+    let lacked = Cell::new(None);
     let mut request = host.request();
     request.refusal_block_kept = Some(&kept);
+    request.refusal_amount_kept = Some(&lacked);
     let bad_wire = Answer::Decision(proto::Decision {
         outcome: Some(Told::Shed(proto::Shed {
             reason: proto::ShedReason::FlowLimit.into(),
             emptied_by: ADMISSION_LIMIT.to_owned(),
             retry_after_secs: 7,
+            amount: proto::LimitAmount::Requests.into(),
             ..proto::Shed::default()
         })),
         refusal: wire_block(200, "x-busy", "bad"),
@@ -176,7 +179,37 @@ async fn a_controllers_wire_refusal_block_populates_the_requests_cell() {
     });
     let (_, asked) = host.asked(&mut peer, &request, bad_wire).await;
     assert!(
-        asked.unavailable().is_some(),
-        "malformed refusal is rejected"
+        asked.unavailable().is_none(),
+        "malformed refusal keeps decision instead of failing open"
     );
+    assert_eq!(
+        asked.place(&request).err(),
+        Some(Unplaced::Shed {
+            reason: ShedReason::FlowLimit,
+            emptied_by: ADMISSION_LIMIT,
+            retry_after_secs: 7,
+            side: None,
+        })
+    );
+    assert_eq!(lacked.get(), Some(LimitAmount::Requests));
+    assert_eq!(read(&kept), None, "malformed refusal block is dropped");
+
+    let kept = Cell::new(None);
+    let mut request = host.request();
+    request.refusal_block_kept = Some(&kept);
+    let queued_bad_wire = Answer::Decision(proto::Decision {
+        outcome: Some(Told::Queue(proto::Queue {
+            ticket: TICKET + 1,
+            max_wait_micros: 10_000,
+        })),
+        refusal: wire_block(200, "x-busy", "bad"),
+        ..proto::Decision::default()
+    });
+    let (_, asked) = host.asked(&mut peer, &request, queued_bad_wire).await;
+    assert!(
+        asked.unavailable().is_none(),
+        "malformed refusal on Queue keeps controller ticket"
+    );
+    assert!(matches!(asked.place(&request), Err(Unplaced::Held(_))));
+    assert_eq!(read(&kept), None, "malformed queued block is dropped");
 }

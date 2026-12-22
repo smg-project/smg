@@ -575,9 +575,7 @@ pub(crate) fn decided(
     if would_refuse.is_some() {
         decision.would_refuse = limit_amount(would_refuse).into();
     }
-    if let Some(block) = refusal {
-        decision.refusal = Some(Box::new(refusal_block(block)));
-    }
+    decision.refusal = refusal.map(|b| Box::new(refusal_block(b)));
     if let Some(leased) = lease {
         let decode = match leased.beside {
             Beside::Decode(session) => Some(session),
@@ -678,18 +676,16 @@ pub(super) fn decision(decision: &Decision) -> proto::Decision {
 }
 
 fn refusal_block(block: &RefusalBlock) -> proto::RefusalBlock {
+    let pair = |(k, v): &(http::HeaderName, http::HeaderValue)| {
+        Some(proto::RefusalHeader {
+            name: k.as_str().into(),
+            value: v.to_str().ok()?.into(),
+        })
+    };
+    let headers = block.headers().iter().filter_map(pair).collect();
     proto::RefusalBlock {
         status: u32::from(block.status().as_u16()),
-        headers: block
-            .headers()
-            .iter()
-            .filter_map(|(name, value)| {
-                Some(proto::RefusalHeader {
-                    name: name.as_str().to_owned(),
-                    value: value.to_str().ok()?.to_owned(),
-                })
-            })
-            .collect(),
+        headers,
     }
 }
 

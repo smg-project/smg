@@ -103,13 +103,13 @@ impl RefusalSpec {
     }
 
     pub(crate) fn is_header_name(name: &str) -> bool {
-        let token =
+        let t =
             |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b"!#$%&'*+-.^_`|~".contains(&b);
-        !name.is_empty() && name.bytes().all(token)
+        !name.is_empty() && name.bytes().all(t)
     }
 
     pub(crate) fn is_header_value(text: &str) -> bool {
-        text.bytes().all(|byte| (b' '..=b'~').contains(&byte))
+        text.bytes().all(|b| (b' '..=b'~').contains(&b))
             && !text.starts_with(' ')
             && !text.ends_with(' ')
     }

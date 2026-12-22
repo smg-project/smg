@@ -1029,9 +1029,7 @@ impl Deciding {
                             }
                             world.front().count_answered(&decision);
                         }
-                        if let Some(block) = world.spec().refusals().overload_for(&decision) {
-                            in_process::note_asked_refusal(block);
-                        }
+                        world.spec().refusals().note_asked_overload(&decision);
                         Ok((term, decision, None))
                     }
                     Ok(Some(lease)) => Ok((

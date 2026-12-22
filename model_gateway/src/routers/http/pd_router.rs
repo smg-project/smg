@@ -53,7 +53,7 @@ use super::{
 };
 use crate::{
     app_context::AppContext,
-    config::types::RetryConfig,
+    config::{policy_document::extend_refusal_headers, types::RetryConfig},
     middleware::{sse_keepalive::names_event_stream, TenantRequestMeta},
     observability::{
         events::{self, Event},
@@ -3615,7 +3615,7 @@ impl RouterTrait for PDRouter {
                                 "no_prefill_servers",
                                 "No available prefill servers to count tokens",
                             );
-                            resp.headers_mut().extend(block.headers().iter().cloned());
+                            extend_refusal_headers(resp.headers_mut(), &block);
                             resp
                         }
                         _ => error::service_unavailable(

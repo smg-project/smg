@@ -668,7 +668,7 @@ An overload refusal under `has-capacity` uses the refusing profile's block.
 
 The status defaults to 429 in a rate limit or scheduler and to 503 in `has-capacity`, even when the block adds headers.
 The status sets the JSON error type and leaves the code, message and retry hint unchanged.
-On bound admissions and reached profiles the gateway rejects `x-smg-*`, `x-request-id`, `request-id`, `traceparent`, `tracestate` and `access-control-*` headers, and strips them from remote answers.
+On bound admissions and reached profiles both the gateway and the standalone controller reject `x-smg-*`, `x-request-id`, `request-id`, `traceparent`, `tracestate` and `access-control-*` headers, and the gateway strips them from remote answers.
 The standalone controller accepts `refusal` blocks and sends them on `Decision.refusal`.
 Older controllers omit that field and the gateway falls back to default status and headers.
 

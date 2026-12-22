@@ -73,7 +73,7 @@ use self::{
 #[doc(inline)]
 pub use crate::service::protocol::{PRINCIPAL_ENTRY, PROTOCOL_FLOOR, PROTOCOL_VERSION};
 use crate::{
-    document::operator::spec_file::SpecFile,
+    document::{operator::spec_file::SpecFile, spec::PolicySpec},
     service::{
         elector::{Elector, Fence},
         protocol::{ANSWER_WAIT, KEEPALIVE},
@@ -251,6 +251,7 @@ impl Controller {
             .counting_no_worker_load()
             .asking_no_controller()
             .stating_places_by_frames()
+            .judged_also_by(PolicySpec::check_gateway_refusal_headers)
     }
 
     /// Validates the configuration, installs the process crypto provider, parses TLS, binds the

@@ -4,8 +4,6 @@ use std::{cell::Cell, sync::Arc};
 
 use http::{HeaderName, HeaderValue, StatusCode};
 
-#[cfg(feature = "controller")]
-use super::place::picked;
 use super::{loaded::Loaded, request::PlaceRequest};
 #[cfg(feature = "controller")]
 use crate::engine::decision::{Decision, ShedReason};
@@ -228,14 +226,17 @@ impl Refusals {
     }
 
     #[cfg(feature = "controller")]
-    pub(crate) fn overload_for(&self, decision: &Decision) -> Option<RefusalBlock> {
-        let Decision::Shed(shed) = decision else {
-            return None;
-        };
-        let ok = shed.reason == ShedReason::Saturated
-            && picked(decision).is_err_and(|u| u.refusal().is_none());
-        let block = ok.then(|| self.by_profile.get(usize::from(shed.trace.profile)))??;
-        (!Arc::ptr_eq(&block.0, &default_overload().0)).then(|| block.clone())
+    #[cold]
+    pub(crate) fn note_asked_overload(&self, decision: &Decision) {
+        let Decision::Shed(s) = decision else { return };
+        let ok = s.reason == ShedReason::Saturated
+            && super::place::picked(decision).is_err_and(|u| u.refusal().is_none());
+        let block = ok.then(|| self.by_profile.get(usize::from(s.trace.profile)));
+        if let Some(Some(b)) =
+            block.filter(|b| !b.is_some_and(|b| Arc::ptr_eq(&b.0, &default_overload().0)))
+        {
+            ASKED_REFUSAL.set(Some(b.clone()));
+        }
     }
 }
 
@@ -355,15 +356,6 @@ pub(super) fn note_asked_scheduler(own: Loaded<'_, '_>, admission: &str) {
 }
 
 #[cfg(feature = "controller")]
-#[cold]
-pub(crate) fn note_asked_refusal(block: RefusalBlock) {
-    ASKED_REFUSAL.set(Some(block));
-}
-
-#[cfg_attr(
-    not(any(test, feature = "controller")),
-    expect(dead_code, reason = "a controller's deciding thread calls it")
-)]
 pub(crate) fn take_asked_refusal() -> Option<RefusalBlock> {
     ASKED_REFUSAL.take()
 }

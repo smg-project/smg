@@ -1087,14 +1087,14 @@ impl<G: Generation> DecodeAsked<'_, G> {
             }
             _ => {
                 let miss = unpicked.unwrap_or(Unplaced::NoWorkers);
-                if matches!(
+                let sat = matches!(
                     miss,
                     Unplaced::Shed {
                         reason: ShedReason::Saturated,
                         ..
                     }
-                ) && miss.refusal().is_none()
-                {
+                );
+                if sat && miss.refusal().is_none() {
                     request.keep_refusal_block(unpicked_block);
                 }
                 Err(miss)
