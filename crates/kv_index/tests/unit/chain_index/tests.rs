@@ -4199,3 +4199,257 @@ fn forwarded_suffix_removal_frees_slab_slot_before_earlier_run_split() {
     assert_eq!(scores(&index, &chain_a), vec![(w, 1)]);
     assert_eq!(scores(&index, &chain_b), vec![(w, 1)]);
 }
+
+#[test]
+fn clearing_deeply_fragmented_chain_runs_on_small_stack() {
+    const LEN: usize = 12_000;
+    const SUFFIXES: usize = LEN / 2;
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("w");
+    let words_before = words_in_use(&index);
+    let mut map = ChainBlockMap::default();
+    let chain: Vec<ContentHash> = (0..LEN).map(|p| content(73, p)).collect();
+    let blocks = blocks_of(&chain);
+    index
+        .apply_stored(w, &blocks, None, &mut map)
+        .expect("store");
+    let even: Vec<SequenceHash> = blocks.iter().step_by(2).map(|b| b.seq_hash).collect();
+    index.apply_removed(w, &even, &mut map);
+    let stats_before = index.stats();
+    assert_eq!(stats_before.runs_live, SUFFIXES + 1);
+    assert_eq!(index.worker_block_count(w), SUFFIXES);
+
+    let (index, map) = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            index.apply_cleared(w, &mut map);
+            (index, map)
+        })
+        .expect("spawn")
+        .join()
+        .expect("join");
+
+    assert!(map.is_empty());
+    assert!(index.is_empty());
+    assert_eq!(index.worker_block_count(w), 0);
+    let stats_after = index.stats();
+    assert_eq!(stats_after.runs_live, 0);
+    assert_eq!(stats_after.runs_died, stats_before.runs_died + SUFFIXES + 1);
+    assert_eq!(stats_after.runs_free, stats_before.runs_free + SUFFIXES + 1);
+    assert_eq!(words_in_use(&index), words_before);
+    assert!(index.debug_blocks().is_empty());
+}
+
+#[test]
+fn forwarded_move_into_same_batch_placement_keeps_both_blocks() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("w");
+    let mut map = ChainBlockMap::default();
+    let mut reference = ReferenceIndexer::new();
+    let x = content(74, 0);
+    let a = StoredBlock {
+        seq_hash: SequenceHash(7401),
+        content_hash: x,
+    };
+    let b = StoredBlock {
+        seq_hash: SequenceHash(7402),
+        content_hash: x,
+    };
+    let c = StoredBlock {
+        seq_hash: SequenceHash(7403),
+        content_hash: x,
+    };
+
+    index
+        .apply_stored(w, &[a, b], None, &mut map)
+        .expect("store ab");
+    reference.apply_stored(w, &[a, b], None).expect("ref ab");
+    index.apply_removed(w, &[a.seq_hash], &mut map);
+    reference.apply_removed(w, &[a.seq_hash]);
+    index
+        .apply_stored(w, &[b, c], None, &mut map)
+        .expect("store bc");
+    reference.apply_stored(w, &[b, c], None).expect("ref bc");
+
+    assert_eq!(scores(&index, &[x, x]), vec![(w, 2)]);
+    assert_eq!(index.worker_block_count(w), 2);
+    assert_eq!(index.current_size(), 2);
+    assert_eq!(index.entry_count(), 2);
+    assert_eq!(map.len(), 2);
+    assert_eq!(index.stats().moved_hashes, 1);
+    assert_eq!(index.debug_blocks(), reference.blocks());
+}
+
+#[test]
+fn batch_move_filter_handles_offsets_multi_hop_and_duplicate_seq_hash() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("w");
+    let mut map = ChainBlockMap::default();
+    let mut reference = ReferenceIndexer::new();
+    let x = content(75, 0);
+    let blk = |seq| StoredBlock {
+        seq_hash: SequenceHash(seq),
+        content_hash: x,
+    };
+
+    let (a, b, c, d, e) = (blk(7501), blk(7502), blk(7503), blk(7504), blk(7505));
+    index
+        .apply_stored(w, &[a, b, c, d], None, &mut map)
+        .expect("store abcd");
+    reference
+        .apply_stored(w, &[a, b, c, d], None)
+        .expect("ref abcd");
+    index
+        .apply_stored(w, &[c, e], Some(a.seq_hash), &mut map)
+        .expect("store ce under a");
+    reference
+        .apply_stored(w, &[c, e], Some(a.seq_hash))
+        .expect("ref ce under a");
+    assert_eq!(scores(&index, &[x, x, x, x]), vec![(w, 4)]);
+    assert_eq!(index.worker_block_count(w), 4);
+    assert_eq!(index.debug_blocks(), reference.blocks());
+
+    index.apply_cleared(w, &mut map);
+    reference.apply_cleared(w);
+
+    let (s0, s1, s2, s3, s4) = (blk(7600), blk(7601), blk(7602), blk(7603), blk(7604));
+    index
+        .apply_stored(w, &[s0, s1, s2], None, &mut map)
+        .expect("store s0..s2");
+    reference
+        .apply_stored(w, &[s0, s1, s2], None)
+        .expect("ref s0..s2");
+    index.apply_removed(w, &[s0.seq_hash], &mut map);
+    reference.apply_removed(w, &[s0.seq_hash]);
+    index
+        .apply_stored(w, &[s1, s2, s3], None, &mut map)
+        .expect("store s1..s3");
+    reference
+        .apply_stored(w, &[s1, s2, s3], None)
+        .expect("ref s1..s3");
+    assert_eq!(scores(&index, &[x, x, x]), vec![(w, 3)]);
+    assert_eq!(index.worker_block_count(w), 3);
+    assert_eq!(index.debug_blocks(), reference.blocks());
+
+    index.apply_cleared(w, &mut map);
+    reference.apply_cleared(w);
+    let (m0, m1, m2, m3, m4) = (blk(7700), blk(7701), blk(7702), blk(7703), blk(7704));
+    index
+        .apply_stored(w, &[m0, m1, m2], None, &mut map)
+        .expect("store m0..m2");
+    reference
+        .apply_stored(w, &[m0, m1, m2], None)
+        .expect("ref m0..m2");
+    index.apply_removed(w, &[m0.seq_hash], &mut map);
+    reference.apply_removed(w, &[m0.seq_hash]);
+    index.apply_removed(w, &[m1.seq_hash], &mut map);
+    reference.apply_removed(w, &[m1.seq_hash]);
+    index
+        .apply_stored(w, &[m2, m3, m4], None, &mut map)
+        .expect("store m2..m4");
+    reference
+        .apply_stored(w, &[m2, m3, m4], None)
+        .expect("ref m2..m4");
+    assert_eq!(scores(&index, &[x, x, x]), vec![(w, 3)]);
+    assert_eq!(index.worker_block_count(w), 3);
+    assert_eq!(index.debug_blocks(), reference.blocks());
+
+    let y = content(75, 1);
+    let moved_out = StoredBlock {
+        seq_hash: m4.seq_hash,
+        content_hash: y,
+    };
+    index
+        .apply_stored(w, &[moved_out], None, &mut map)
+        .expect("move m4");
+    reference
+        .apply_stored(w, &[moved_out], None)
+        .expect("ref move m4");
+    assert_eq!(scores(&index, &[x, x, x]), vec![(w, 2)]);
+    assert_eq!(scores(&index, &[y]), vec![(w, 1)]);
+    assert_eq!(index.debug_blocks(), reference.blocks());
+
+    index.apply_cleared(w, &mut map);
+    reference.apply_cleared(w);
+
+    let dup_a = StoredBlock {
+        seq_hash: s4.seq_hash,
+        content_hash: x,
+    };
+    let dup_b = StoredBlock {
+        seq_hash: s4.seq_hash,
+        content_hash: y,
+    };
+    index
+        .apply_stored(w, &[dup_a, dup_b], None, &mut map)
+        .expect("store dup");
+    reference
+        .apply_stored(w, &[dup_a, dup_b], None)
+        .expect("ref dup");
+    assert_eq!(scores(&index, &[x, y]), vec![]);
+    assert_eq!(index.worker_block_count(w), 1);
+    assert_eq!(index.debug_blocks(), reference.blocks());
+}
+
+#[test]
+fn concurrent_lookup_sees_worker_promoted_from_partial_to_full() {
+    use std::sync::atomic::AtomicBool;
+
+    let index = Arc::new(ChainIndex::with_max_workers(8));
+    let full = index.intern_worker("full").expect("full");
+    let anchor = index.intern_worker("anchor").expect("anchor");
+    let mover = index.intern_worker("mover").expect("mover");
+    let mut full_map = ChainBlockMap::default();
+    let mut anchor_map = ChainBlockMap::default();
+    let mut mover_map = ChainBlockMap::default();
+
+    let chain: Vec<ContentHash> = (0..4).map(|p| content(76, p)).collect();
+    let blocks = blocks_of(&chain);
+    index
+        .apply_stored(full, &blocks, None, &mut full_map)
+        .expect("full");
+    index
+        .apply_stored(anchor, &blocks[..1], None, &mut anchor_map)
+        .expect("anchor");
+    index
+        .apply_stored(mover, &blocks[..2], None, &mut mover_map)
+        .expect("mover prefix");
+
+    let run_id = full_map.get(blocks[0].seq_hash).expect("mapped").run;
+    let done = Arc::new(AtomicBool::new(false));
+    let reader_index = Arc::clone(&index);
+    let reader_done = Arc::clone(&done);
+    let query = chain.clone();
+    let reader = std::thread::spawn(move || {
+        let mut checks = 0usize;
+        while !reader_done.load(Ordering::Relaxed) || checks < 200 {
+            let found = reader_index.find_matches(&query, false);
+            let score = found.scores.get(&mover).copied().unwrap_or(0);
+            assert!(score >= 2, "mover dropped below held prefix: {score}");
+            assert_eq!(found.scores.get(&anchor).copied(), Some(1));
+            checks += 1;
+        }
+    });
+
+    let mut no_version_bumps = 0usize;
+    let tail_hashes = [blocks[2].seq_hash, blocks[3].seq_hash];
+    for _ in 0..400 {
+        let before = index.slab.run(run_id).version.load(Ordering::Relaxed);
+        index
+            .apply_stored(
+                mover,
+                &blocks[2..],
+                Some(blocks[1].seq_hash),
+                &mut mover_map,
+            )
+            .expect("promote");
+        let after = index.slab.run(run_id).version.load(Ordering::Relaxed);
+        if before == after {
+            no_version_bumps += 1;
+        }
+        index.apply_removed(mover, &tail_hashes, &mut mover_map);
+    }
+    done.store(true, Ordering::Relaxed);
+    reader.join().expect("reader");
+    assert!(no_version_bumps > 0);
+}
