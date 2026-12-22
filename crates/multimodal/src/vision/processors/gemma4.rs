@@ -320,6 +320,9 @@ struct Layout {
     grid_w: usize,
 }
 
+// `tests/gemma4_alloc_pins.rs` refuses a batch's layouts by this size.
+const _: () = assert!(size_of::<Layout>() == 4 * size_of::<usize>());
+
 impl Layout {
     fn new(
         source_w: usize,

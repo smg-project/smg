@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::counting_alloc::{counted, Counting};
+use common::counting_alloc::{counted, Counting, LARGE};
 use image::{DynamicImage, RgbImage};
 use llm_multimodal::{
     buffer_pool, configure_parallelism,
@@ -340,20 +340,26 @@ fn gemma4_still_wire_pools_resize_buffers_and_keeps_refusals_and_video_fresh() {
         "refused wire must leave pool empty"
     );
 
-    // Fallible preflight_layouts reservation: refusing 8,192 * 4 * size_of::<usize>() returns
-    // ReserveRefused without aborting or taking any pooled wire buffer.
-    let layout_batch_len = 8_192_usize;
-    let layout_batch = vec![&large; layout_batch_len];
+    // Fallible preflight_layouts reservation: single_row_proc keeps wire below isize::MAX on
+    // 32-bit targets, and zero_w first turns any missed refusal into ShapeError before wire take.
+    let layout_batch_len = LARGE / (4 * size_of::<usize>());
+    let mut layout_batch = vec![&large; layout_batch_len];
+    layout_batch[0] = &zero_w;
     let layout_bytes = layout_batch_len * 4 * size_of::<usize>();
     let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
-    let _refuse_layouts = common::counting_alloc::refuse(layout_bytes);
-    let refused_layouts = processor
-        .preprocess_wire(&layout_batch, EncoderDtype::BFloat16)
-        .expect("bf16");
-    drop(_refuse_layouts);
+    let (refused_layouts, layout_delta) = counted(|| {
+        let _refuse_layouts = common::counting_alloc::refuse(layout_bytes);
+        single_row_proc
+            .preprocess_wire(&layout_batch, EncoderDtype::BFloat16)
+            .expect("bf16")
+    });
     assert!(
         matches!(refused_layouts, Err(TransformError::ReserveRefused(_))),
         "refused preflight_layouts must return ReserveRefused, got {refused_layouts:?}"
+    );
+    assert_eq!(
+        layout_delta.large, 1,
+        "refused preflight_layouts must attempt exactly one LARGE allocation: {layout_delta:?}"
     );
     assert_eq!(
         buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet(),
