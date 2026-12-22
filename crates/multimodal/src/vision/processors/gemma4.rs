@@ -16,8 +16,8 @@ use crate::{
         processor::{PreprocessedEncoderInputs, VideoClipOptions, VisionPreProcessor},
         scratch,
         transforms::{
-            pil_to_filter, resize_bicubic_torch_aa_rgb, resize_rgb_bytes, rgb_bytes, ClipBicubic,
-            ClipResizeScratch, TransformError,
+            pil_to_filter, resize_bicubic_torch_aa_pooled, resize_bicubic_torch_aa_rgb,
+            resize_rgb_bytes, rgb_bytes, ClipBicubic, ClipResizeScratch, TransformError,
         },
     },
 };
@@ -616,41 +616,107 @@ fn write_patches_with_lut(
     written
 }
 
-/// [`BatchEncoder::encode`] straight into the wire: the patches of one image or frame
+struct PooledFrame(Vec<u8>);
+
+impl Drop for PooledFrame {
+    fn drop(&mut self) {
+        #[cfg(target_arch = "x86_64")]
+        if !self.0.is_empty() {
+            buffer_pool::recycle(std::mem::take(&mut self.0));
+        }
+    }
+}
+
+/// Write `data`'s RGB patches into `band` in reading order and zero any trailing padding slots.
+fn write_wire_bands<W: StripWriter>(
+    data: &[u8],
+    layout: &Layout,
+    params: Params,
+    writer: &W,
+    band: &mut [u8],
+) {
+    let run = params.patch * CHANNELS;
+    let run_bytes = run * writer.element_size();
+    let row_bytes = layout.width * CHANNELS;
+    let patch_bytes = params.patch_pixels();
+    let dst_patch_bytes = params.patch * run_bytes;
+    let patch_rows_bytes = layout.grid_w * dst_patch_bytes;
+    let (real_band, pad_band) = band.split_at_mut(layout.grid_h * patch_rows_bytes);
+    let src_strip_bytes = params.patch * row_bytes;
+    if patch_bytes <= PATCH_STACK_BYTES {
+        let mut patch_buf = [0_u8; PATCH_STACK_BYTES];
+        for (dst_strip, src_strip) in real_band
+            .chunks_exact_mut(patch_rows_bytes)
+            .zip(data.chunks_exact(src_strip_bytes))
+        {
+            for (patch_x, dst_patch) in dst_strip.chunks_exact_mut(dst_patch_bytes).enumerate() {
+                let col = patch_x * run;
+                for (dst_row, src_row) in patch_buf[..patch_bytes]
+                    .chunks_exact_mut(run)
+                    .zip(src_strip.chunks_exact(row_bytes))
+                {
+                    dst_row.copy_from_slice(&src_row[col..col + run]);
+                }
+                writer.write_run(dst_patch, &patch_buf[..patch_bytes], 0);
+            }
+        }
+    } else {
+        for (dst_strip, src_strip) in real_band
+            .chunks_exact_mut(patch_rows_bytes)
+            .zip(data.chunks_exact(src_strip_bytes))
+        {
+            for (patch_x, dst_patch) in dst_strip.chunks_exact_mut(dst_patch_bytes).enumerate() {
+                let col = patch_x * run;
+                for (dst_row, src_row) in dst_patch
+                    .chunks_exact_mut(run_bytes)
+                    .zip(src_strip.chunks_exact(row_bytes))
+                {
+                    writer.write_run(dst_row, &src_row[col..col + run], 0);
+                }
+            }
+        }
+    }
+    pad_band.fill(0);
+}
+
+/// [`BatchEncoder::encode`] straight into the wire: the patches of one image
 /// written once in `writer`'s dtype into `band` (the padding patches as
 /// zeros after them) and its positions into `positions`; the soft-token
 /// count. The channels share one table ([`Pixels::one_table`]), so each
-/// patch row's interleaved bytes convert as one run.
-fn encode_wire<F: RgbSource, W: StripWriter>(
-    frame: &F,
+/// patch's interleaved bytes convert as one run.
+fn encode_wire<W: StripWriter>(
+    image: &DynamicImage,
+    layout: &Layout,
     params: Params,
     pixels: &Pixels,
     writer: &W,
     band: &mut [u8],
     positions: &mut [i64],
 ) -> Result<usize, TransformError> {
-    let (source_w, source_h) = frame.dimensions();
+    let (source_w, source_h) = GenericImageView::dimensions(image);
     let (source_w, source_h) = (source_w as usize, source_h as usize);
-    let layout = Layout::new(source_w, source_h, params, pixels)?;
-    let data = layout.pixels(frame.rgb()?, source_w, source_h, pixels.filter)?;
-    let run = params.patch * CHANNELS;
-    let run_bytes = run * writer.element_size();
-    let row_bytes = layout.width * CHANNELS;
-    let mut written = 0;
-    for patch_y in 0..layout.grid_h {
-        for patch_x in 0..layout.grid_w {
-            for dy in 0..params.patch {
-                let source = (patch_y * params.patch + dy) * row_bytes + patch_x * run;
-                writer.write_run(
-                    &mut band[written..written + run_bytes],
-                    &data[source..source + run],
-                    0,
-                );
-                written += run_bytes;
-            }
-        }
+    if (layout.height, layout.width) == (source_h, source_w) {
+        let (_, _, raw) = rgb_bytes(image);
+        write_wire_bands(raw.as_ref(), layout, params, writer, band);
+    } else if pixels.filter == FilterType::CatmullRom {
+        let resized = PooledFrame(
+            resize_bicubic_torch_aa_pooled(image, layout.width as u32, layout.height as u32)
+                .into_rgb8()
+                .into_raw(),
+        );
+        write_wire_bands(&resized.0, layout, params, writer, band);
+    } else {
+        let (_, _, raw) = rgb_bytes(image);
+        let resized = resize_rgb_bytes(
+            raw.as_ref(),
+            source_w as u32,
+            source_h as u32,
+            layout.width as u32,
+            layout.height as u32,
+            pixels.filter,
+        )?;
+        write_wire_bands(resized.as_raw(), layout, params, writer, band);
     }
-    band[written..].fill(0);
     layout.write_positions(positions);
     Ok(layout.num_patches() / (params.pool * params.pool))
 }
@@ -873,24 +939,25 @@ impl Gemma4Processor {
         let wire_len = band_bytes
             .checked_mul(images.len())
             .ok_or_else(|| TransformError::ReserveRefused("Gemma 4 wire size overflow".into()))?;
+        let layouts = preflight_layouts(images, params, &self.pixels)?;
         // A pooled buffer: its bytes are a previous request's until the bands
         // below, padding included, are written.
         let mut wire = buffer_pool::try_take(wire_len).map_err(refused)?;
         let mut positions = vec![0_i64; images.len() * max_patches * 2];
         let mut tokens = Vec::with_capacity(images.len());
-        for ((image, band), positions) in images
+        for (((image, layout), band), positions) in images
             .iter()
+            .zip(&layouts)
             .zip(wire.chunks_exact_mut(band_bytes))
             .zip(positions.chunks_exact_mut(max_patches * 2))
         {
-            tokens.push(encode_wire(
-                *image,
-                params,
-                &self.pixels,
-                writer,
-                band,
-                positions,
-            )?);
+            match encode_wire(image, layout, params, &self.pixels, writer, band, positions) {
+                Ok(n) => tokens.push(n),
+                Err(error) => {
+                    buffer_pool::recycle(wire);
+                    return Err(error);
+                }
+            }
         }
         let encoder_input = EncoderInput::wire(
             wire,
@@ -2011,5 +2078,66 @@ mod tests {
         })
         .join()
         .expect("reuse thread");
+    }
+
+    #[test]
+    fn write_wire_bands_matches_reference_at_single_row_last_band_and_large_patch() {
+        for (patch, grid_w, grid_h, extra_patches) in [(16, 4, 1, 2), (16, 3, 5, 4), (24, 2, 2, 1)]
+        {
+            let params = Params {
+                patch,
+                pool: 1,
+                max_soft_tokens: grid_w * grid_h + extra_patches,
+            };
+            let layout = Layout {
+                height: grid_h * patch,
+                width: grid_w * patch,
+                grid_h,
+                grid_w,
+            };
+            let data: Vec<u8> = (0..layout.height * layout.width * CHANNELS)
+                .map(|i| ((i * 37 + 13) % 251) as u8)
+                .collect();
+            let norm = PixelNorm {
+                scale: 1.0 / 255.0,
+                offset: [0.0; 3],
+                divisor: [1.0; 3],
+                channel_block: 1,
+            };
+            for dtype in [
+                EncoderDtype::Float32,
+                EncoderDtype::Float16,
+                EncoderDtype::BFloat16,
+            ] {
+                let writer = WireWriter::new(&norm, dtype).expect("wire writer");
+                let total_bytes =
+                    params.max_patches() * params.patch_pixels() * writer.element_size();
+                let mut got = vec![0xa5_u8; total_bytes];
+                write_wire_bands(&data, &layout, params, &writer, &mut got);
+
+                let run = patch * CHANNELS;
+                let run_bytes = run * writer.element_size();
+                let row_bytes = layout.width * CHANNELS;
+                let mut expected = vec![0_u8; total_bytes];
+                let mut written = 0;
+                for patch_y in 0..grid_h {
+                    for patch_x in 0..grid_w {
+                        for dy in 0..patch {
+                            let src = (patch_y * patch + dy) * row_bytes + patch_x * run;
+                            writer.write_run(
+                                &mut expected[written..written + run_bytes],
+                                &data[src..src + run],
+                                0,
+                            );
+                            written += run_bytes;
+                        }
+                    }
+                }
+                assert_eq!(
+                    got, expected,
+                    "patch={patch} grid={grid_w}x{grid_h} dtype={dtype:?}"
+                );
+            }
+        }
     }
 }
