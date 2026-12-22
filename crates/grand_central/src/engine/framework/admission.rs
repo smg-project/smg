@@ -796,6 +796,11 @@ impl LoadLimits {
         rule.reads_report() && self.hears_no_report()
     }
 
+    /// Whether a rule with no part leaves its member uncounted.
+    fn uncounts_without_part(&self, rule: &LoadLimitRule) -> bool {
+        !self.counts_nothing(rule) || self.needs_reports_to_hold()
+    }
+
     pub(crate) fn count(&self, priority: i32, judged: Judged) {
         self.counts.count(priority, judged);
     }
@@ -904,6 +909,25 @@ impl LoadLimits {
     fn close(&self, pool: usize) {
         if self.closed_by(&self.pools[pool]) != 0 {
             self.latched();
+        }
+    }
+
+    /// Adds currently closed levels of `pool` without opening levels closed elsewhere.
+    fn close_only(&self, pool: usize) {
+        if self.enforced_queue_pools() & (1 << pool) == 0 {
+            return;
+        }
+        let mut before = self.latch.load(SeqCst);
+        loop {
+            let closed = self.closed_by(&self.pools[pool]);
+            if closed == 0 {
+                return;
+            }
+            let next = (before | closed).wrapping_add(REVISION);
+            match self.latch.compare_exchange(before, next, SeqCst, SeqCst) {
+                Ok(_) => return,
+                Err(now) => before = now,
+            }
         }
     }
 
@@ -1710,7 +1734,7 @@ impl Held {
                 );
                 let Some((used, cap, sends)) = *part else {
                     stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
-                    if !load_limits.counts_nothing(rule) || load_limits.needs_reports_to_hold() {
+                    if load_limits.uncounts_without_part(rule) {
                         is |= uncounted_bit(at) | (was & (entries.every_level() * over_bit(at, 0)));
                     }
                     if rule.reads_report() && report.is_none() {

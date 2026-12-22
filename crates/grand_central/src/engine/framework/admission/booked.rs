@@ -337,6 +337,8 @@ impl LoadLimits {
         if turn & 1 != 0 {
             return rejudge && self.takes_after_restate(load, pool, (level, part), turn);
         }
+        #[cfg(test)]
+        super::tests::run_the_takes_step(load.worker.0);
         let takes = self.takes_rules(load, pool, (level, part), turn);
         let next = load.restating.load(SeqCst);
         if next == turn {

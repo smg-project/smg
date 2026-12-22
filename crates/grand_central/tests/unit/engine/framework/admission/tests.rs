@@ -1156,14 +1156,37 @@ pub(crate) fn clear_set_step() {
     BETWEEN.with(|between| *between.borrow_mut() = None);
 }
 
+type TakesStep = Box<dyn FnMut(WorkerId)>;
+
 thread_local! {
     static AT_THE_REJUDGE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AT_THE_TAKES: RefCell<Option<TakesStep>> = const { RefCell::new(None) };
 }
 
 pub(super) fn run_the_rejudge_step() {
     if let Some(step) = AT_THE_REJUDGE.with(RefCell::take) {
         step();
     }
+}
+
+pub(super) fn run_the_takes_step(worker: WorkerId) {
+    if let Some(mut step) = AT_THE_TAKES.with(RefCell::take) {
+        step(worker);
+        AT_THE_TAKES.with(|at| *at.borrow_mut() = Some(step));
+    }
+}
+
+struct TakesHookGuard;
+
+impl Drop for TakesHookGuard {
+    fn drop(&mut self) {
+        AT_THE_TAKES.with(|at| *at.borrow_mut() = None);
+    }
+}
+
+fn on_takes_step(step: impl FnMut(WorkerId) + 'static) -> TakesHookGuard {
+    AT_THE_TAKES.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+    TakesHookGuard
 }
 
 pub(super) fn at_the_rejudge(step: impl FnOnce() + 'static) {

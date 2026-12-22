@@ -743,9 +743,8 @@ impl EngineConnector for ScriptedConnector {
 /// Test wrapper in six modes: [`without_runtime_state`] (hides `runtime_state`, field-by-field
 /// `routing_state`, `published_available` false), [`counting_url_reads`] (counts `url`),
 /// [`count_worker_reads`] (counts `routing_state`, `published_available`, and `load`),
-/// [`counting_overload_reads`] (hides `runtime_state`; counts `is_overloaded` and answers `true`),
-/// [`without_overload_setter`] (`set_overloaded` returns `false` without reaching the inner),
-/// and [`panicking_readiness`] (panics in `routing_state` and/or `status` while armed).
+/// [`counting_overload_reads`] (hides `runtime_state`; counts `is_overloaded`, answers `true`),
+/// [`without_overload_setter`] (noop setter), and [`panicking_readiness`] (armed panics).
 #[derive(Debug)]
 struct UnobservableWorker {
     inner: Arc<dyn Worker>,
