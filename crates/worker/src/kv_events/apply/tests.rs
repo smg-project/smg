@@ -1,7 +1,7 @@
 use kv_index::{
-    compute_content_hash, compute_request_content_hashes, salt::namespaced_request_content_hashes,
-    ChainBlockMap, ChainIndex, ContentHash, GroupViews, OverlapScores, WorkerIdExhausted,
-    XXH3_SEED,
+    compute_content_hash, compute_request_content_hashes, request_prefix_hashes,
+    salt::namespaced_request_content_hashes, Cap, ChainBlockMap, ChainIndex, ContentHash,
+    GroupViews, OverlapScores, WorkerIdExhausted, XXH3_SEED,
 };
 
 use super::*;
@@ -1549,4 +1549,188 @@ fn a_snapshot_chunk_does_not_observe_event_lag() {
             "only the live batch should observe smg_kv_event_lag_seconds"
         );
     });
+}
+
+#[test]
+fn deferred_group_stores_and_removals_preserve_relative_order() {
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+
+    let main_store = |hash: i64, tokens: &[u32]| {
+        let mut stored = stored_event(hash, tokens);
+        stored.group_idx = Some(0);
+        stored.kv_cache_spec_kind = Some("full_attention".to_string());
+        store_event(stored)
+    };
+    let cleared = || KvCacheEvent {
+        event_id: 1,
+        data: Some(kv_cache_event::Data::Cleared(KvCacheCleared::default())),
+    };
+
+    apply_events(
+        &[
+            group_store(1, Some("sliding_window"), Some(64), &[1]),
+            removal_in(1, 1),
+            group_store(1, Some("sliding_window"), Some(64), &[1]),
+        ],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    let view = wb.groups.clone().expect("the group store makes the view");
+    assert_eq!(view.pending_blocks(), 1);
+    assert_eq!(wb.counters.group_unplaced, 2);
+    assert_eq!(wb.counters.group_removals, 1);
+
+    let prefixes = request_prefix_hashes(&compute_request_content_hashes(&TOKENS, 4));
+    apply_events(&[main_store(1, &TOKENS)], w1, &indexer, &mut wb);
+    assert_eq!(view.retained_blocks(), 1);
+    assert_eq!(view.cap(&prefixes, 1, 4), Cap { depth: 1, by: None });
+
+    apply_events(&[removal_in(1, 1)], w1, &indexer, &mut wb);
+    assert_eq!(view.retained_blocks(), 0);
+    assert_eq!(
+        view.cap(&prefixes, 1, 4),
+        Cap {
+            depth: 0,
+            by: Some(1)
+        }
+    );
+
+    apply_events(
+        &[
+            group_store(1, Some("sliding_window"), Some(64), &[2]),
+            main_store(2, &SECOND),
+        ],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    assert_eq!(view.retained_blocks(), 1);
+    assert_eq!(
+        wb.counters.group_unplaced, 2,
+        "group store stays deferred after main store in the same batch"
+    );
+
+    apply_events(
+        &[
+            group_store(1, Some("sliding_window"), Some(64), &[3]),
+            cleared(),
+        ],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    assert_eq!(
+        (view.pending_blocks(), view.retained_blocks()),
+        (0, 0),
+        "a clear flushes deferred group events before emptying the view"
+    );
+
+    let foreign_cleared = KvCacheEvent {
+        event_id: 2,
+        data: Some(kv_cache_event::Data::Cleared(KvCacheCleared {
+            ownership: Some("kvcr".to_string()),
+        })),
+    };
+    let mut foreign_removal = removed_event(4);
+    foreign_removal.group_idx = Some(1);
+    foreign_removal.ownership = Some("kvcr".to_string());
+    apply_events(
+        &[
+            group_store(1, Some("sliding_window"), Some(64), &[4]),
+            foreign_cleared,
+            main_store(4, &THIRD),
+            remove_event(foreign_removal),
+        ],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    assert_eq!(view.retained_blocks(), 1);
+    assert_eq!(wb.counters.group_unplaced, 3);
+    assert_eq!(wb.counters.foreign_owner, 2);
+
+    let w2 = indexer.intern_worker("http://w2:8000").unwrap();
+    let mut wb2 = WorkerIndexState::default();
+    apply_events(
+        &[
+            window_only_store(0, 1, None, &TOKENS),
+            group_store(0, Some("sliding_window"), Some(64), &[2]),
+            removal_in(0, 2),
+            group_store(0, Some("sliding_window"), Some(64), &[2]),
+            removal_in(0, 1),
+        ],
+        w2,
+        &indexer,
+        &mut wb2,
+    );
+    assert_eq!(wb2.blocks.len(), 0);
+    assert_eq!(wb2.counters.window_only_removals, 2);
+    let view2 = wb2.groups.clone().expect("hybrid view for signal group");
+    assert_eq!(view2.pending_blocks(), 1);
+    apply_events(
+        &[window_only_store(0, 2, None, &SECOND)],
+        w2,
+        &indexer,
+        &mut wb2,
+    );
+    assert_eq!(view2.retained_blocks(), 1);
+    apply_events(&[removal_in(0, 2)], w2, &indexer, &mut wb2);
+    assert_eq!(view2.retained_blocks(), 0);
+}
+
+#[test]
+fn a_restart_over_multiple_signal_groups_refreshes_group_dropped() {
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+
+    apply_events(
+        &[group_store(3, Some("sliding_window"), Some(64), &[999_999])],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    apply_events(
+        &[
+            window_only_store(0, 1, None, &TOKENS),
+            window_only_store(2, 2, None, &SECOND),
+            group_store(3, Some("sliding_window"), Some(64), &[1]),
+        ],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    let view = wb.groups.clone().expect("group view");
+    assert_eq!(view.retained_blocks(), 1);
+
+    const BATCH: i64 = 1 << 16;
+    let waiting_store = |from: i64| {
+        let hashes: Vec<i64> = (from..from + BATCH).collect();
+        group_store(3, Some("sliding_window"), Some(64), &hashes)
+    };
+    let mut from = 1_000_000;
+    let mut filled = false;
+    for _ in 0..64 {
+        let waiting = view.pending_blocks();
+        apply_events(&[waiting_store(from)], w1, &indexer, &mut wb);
+        from += BATCH;
+        if view.pending_blocks() == waiting {
+            filled = true;
+            break;
+        }
+    }
+    assert!(filled);
+    let dropped = view.dropped_blocks();
+    assert_eq!(wb.counters.group_dropped, dropped);
+
+    let mut main = stored_event(10, &THIRD);
+    main.group_idx = Some(1);
+    main.kv_cache_spec_kind = Some("full_attention".to_string());
+    apply_events(&[store_event(main)], w1, &indexer, &mut wb);
+    assert!(!view.is_complete());
+    assert_eq!(view.dropped_blocks(), dropped + 1);
+    assert_eq!(wb.counters.group_dropped, view.dropped_blocks());
 }

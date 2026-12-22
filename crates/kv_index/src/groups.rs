@@ -103,10 +103,13 @@ struct Memberships {
     dropped: u64,
     unnamed: u64,
     incomplete: bool,
-    /// Engines keep up to two copies and remove them separately.
+    /// Extra copies past the first; entries exist only for bits set in `owned`.
     extra_copies: KeyedMap<(SequenceHash, u8), u32>,
+    /// Extra copies past the first; entries exist only for bits set in `pending`.
     pending_extra: KeyedMap<(SequenceHash, u8), u32>,
+    /// Groups each named engine hash holds; `retained[p]` is their union over hashes at `p`.
     owned: KeyedMap<SequenceHash, u16>,
+    /// Owners past the first per `(prefix, group)`; `retained` drops a bit only with the last.
     shared_prefix: KeyedMap<(SequenceHash, u8), u32>,
 }
 
@@ -340,19 +343,8 @@ impl WorkerGroups {
                 }
                 continue;
             };
-            let mut gone = 0u16;
-            for group in bits(mask) {
-                if let Some(extra) = inner.extra_copies.get_mut(&(hash, group as u8)) {
-                    *extra -= 1;
-                    if *extra == 0 {
-                        inner.extra_copies.remove(&(hash, group as u8));
-                    }
-                } else {
-                    gone |= 1 << group;
-                }
-            }
             if let Some(held) = inner.owned.get_mut(&hash) {
-                let dropped = *held & gone;
+                let dropped = dec_extra(&mut inner.extra_copies, hash, *held & mask);
                 *held &= !dropped;
                 if *held == 0 {
                     inner.owned.remove(&hash);

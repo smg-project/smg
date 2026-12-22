@@ -587,6 +587,17 @@ fn pending_duplicate_stores_survive_partial_removal_and_transfer_to_extra_copies
     }
     view.group_removed(1, &[engine(3)]);
     assert_eq!(view.retained_blocks(), 0);
+
+    view.main_stored(None, &[(engine(4), ContentHash(104))]);
+    for _ in 0..(usize::from(COPIES_CAP) + 4) {
+        view.group_stored(1, &[engine(4)]);
+    }
+    for _ in 0..(COPIES_CAP - 1) {
+        view.group_removed(1, &[engine(4)]);
+        assert_eq!(view.retained_blocks(), 1);
+    }
+    view.group_removed(1, &[engine(4)]);
+    assert_eq!(view.retained_blocks(), 0);
 }
 
 #[test]
@@ -756,8 +767,16 @@ fn restarted_respects_pending_cap_for_new_and_existing_hashes() {
     assert_eq!(view.retained_blocks(), 1);
     view.group_removed(1, &[existing]);
     assert_eq!(view.retained_blocks(), 1);
+    assert_eq!(view.cap(&prefixes(1), 1, 16), Cap { depth: 1, by: None });
     view.group_removed(1, &[existing]);
     assert_eq!(view.retained_blocks(), 1);
+    assert_eq!(
+        view.cap(&prefixes(1), 1, 16),
+        Cap {
+            depth: 0,
+            by: Some(1)
+        }
+    );
     view.group_removed(2, &[existing]);
     assert_eq!(view.retained_blocks(), 0);
 }
@@ -801,4 +820,37 @@ fn removing_pending_hash_from_unrelated_group_preserves_pending_and_copies() {
     assert_eq!(view.pending_blocks(), 1);
     view.group_removed(1, &[engine(1)]);
     assert_eq!(view.pending_blocks(), 0);
+}
+
+#[test]
+fn a_main_removal_keeps_the_name_only_for_a_hash_that_owns_a_group_copy() {
+    let view = WorkerGroups::new();
+    view.learn(1, Some(WINDOW), 0);
+    view.main_stored(None, &[(engine(0), ContentHash(100))]);
+    view.main_stored(None, &[(engine(1), ContentHash(100))]);
+    view.group_stored(1, &[engine(1)]);
+
+    view.main_removed(&[engine(0)]);
+    assert_eq!(
+        view.named_blocks(),
+        1,
+        "engine(0) owns no copy, so its name goes"
+    );
+    assert_eq!(
+        view.group_stored(1, &[engine(0)]),
+        (0, 1),
+        "its next group store waits for a main store"
+    );
+    assert_eq!(view.pending_blocks(), 1);
+    assert_eq!(view.retained_blocks(), 1);
+
+    view.main_removed(&[engine(1)]);
+    assert_eq!(
+        view.named_blocks(),
+        1,
+        "engine(1) owns a copy, so its name lingers"
+    );
+    view.group_removed(1, &[engine(1)]);
+    assert_eq!(view.named_blocks(), 0);
+    assert_eq!(view.retained_blocks(), 0);
 }
