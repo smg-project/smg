@@ -1,0 +1,361 @@
+//! AST-verified, fail-closed load-time materialization of loop-indexed
+//! slices of `messages`.
+
+use std::{borrow::Cow, collections::HashSet};
+
+use minijinja::{
+    machinery::{
+        ast::{CallArg, Expr, ForLoop, Macro, Slice, Stmt},
+        parse, WhitespaceConfig,
+    },
+    syntax::SyntaxConfig,
+};
+
+const TEMPLATE_WHITESPACE: WhitespaceConfig = WhitespaceConfig {
+    keep_trailing_newline: false,
+    lstrip_blocks: true,
+    trim_blocks: true,
+};
+
+/// Whole-template binding and usage facts for verifying slice materialization.
+/// Any unsupported construct sets `abort` so the template is left untouched.
+#[derive(Default)]
+struct TemplateFacts<'a> {
+    abort: bool,
+    messages_rebound: bool,
+    slice_assigned_vars: HashSet<&'a str>,
+    disqualified_slice_vars: HashSet<&'a str>,
+    loop_indexed_vars: HashSet<&'a str>,
+    slice_candidates: Vec<(&'a str, usize, usize)>,
+}
+
+impl<'a> TemplateFacts<'a> {
+    fn collect(stmts: &'a [Stmt<'a>]) -> Self {
+        let mut facts = Self::default();
+        facts.visit_stmts(stmts, true, false);
+        facts
+    }
+
+    fn is_materializable_slice_var(&self, name: &str) -> bool {
+        !self.abort
+            && !self.messages_rebound
+            && self.slice_assigned_vars.contains(name)
+            && !self.disqualified_slice_vars.contains(name)
+            && self.loop_indexed_vars.contains(name)
+    }
+
+    fn record_binding(&mut self, name: &'a str, allow_slice: bool) {
+        if name == "messages" {
+            self.messages_rebound = true;
+        }
+        if !allow_slice {
+            self.disqualified_slice_vars.insert(name);
+        }
+    }
+
+    fn bind_target(&mut self, expr: &'a Expr<'a>, in_loop: bool) {
+        match expr {
+            Expr::Var(var) => self.record_binding(var.id, false),
+            Expr::List(list) => {
+                for item in &list.items {
+                    self.bind_target(item, in_loop);
+                }
+            }
+            Expr::GetAttr(get_attr) => self.visit_expr(&get_attr.expr, in_loop, false),
+            _ => self.abort = true,
+        }
+    }
+
+    fn visit_stmts(&mut self, stmts: &'a [Stmt<'a>], top_level: bool, in_loop: bool) {
+        for stmt in stmts {
+            if self.abort {
+                return;
+            }
+            match stmt {
+                Stmt::Template(template) => {
+                    self.visit_stmts(&template.children, top_level, in_loop);
+                }
+                Stmt::EmitExpr(emit) => self.visit_expr(&emit.expr, in_loop, false),
+                Stmt::EmitRaw(_) | Stmt::Continue(_) | Stmt::Break(_) => {}
+                Stmt::Set(set) => {
+                    if let Expr::Var(target) = &set.target {
+                        let valid_slice_rhs = top_level && is_messages_or_const_slice(&set.expr);
+                        self.record_binding(target.id, valid_slice_rhs);
+                        if valid_slice_rhs {
+                            self.slice_assigned_vars.insert(target.id);
+                            if let Expr::Slice(slice) = &set.expr {
+                                let span = slice.span();
+                                self.slice_candidates.push((
+                                    target.id,
+                                    span.start_offset as usize,
+                                    span.end_offset as usize,
+                                ));
+                            }
+                        }
+                    } else {
+                        self.bind_target(&set.target, in_loop);
+                    }
+                    self.visit_expr(&set.expr, in_loop, false);
+                }
+                Stmt::SetBlock(block) => {
+                    self.bind_target(&block.target, in_loop);
+                    if let Some(filter) = &block.filter {
+                        self.visit_expr(filter, in_loop, false);
+                    }
+                    self.visit_stmts(&block.body, false, in_loop);
+                }
+                Stmt::ForLoop(node) => {
+                    let ForLoop {
+                        target,
+                        iter,
+                        filter_expr,
+                        recursive,
+                        body,
+                        else_body,
+                    } = &**node;
+                    if *recursive {
+                        self.abort = true;
+                        return;
+                    }
+                    self.bind_target(target, in_loop);
+                    self.visit_expr(iter, in_loop, true);
+                    if let Some(filter) = filter_expr {
+                        self.visit_expr(filter, true, false);
+                    }
+                    self.visit_stmts(body, false, true);
+                    self.visit_stmts(else_body, false, in_loop);
+                }
+                Stmt::IfCond(if_cond) => {
+                    self.visit_expr(&if_cond.expr, in_loop, false);
+                    self.visit_stmts(&if_cond.true_body, top_level, in_loop);
+                    self.visit_stmts(&if_cond.false_body, top_level, in_loop);
+                }
+                Stmt::Macro(node) => {
+                    let Macro {
+                        name,
+                        args,
+                        defaults,
+                        body,
+                    } = &**node;
+                    self.record_binding(name, false);
+                    for arg in args {
+                        self.bind_target(arg, false);
+                    }
+                    for default in defaults {
+                        self.visit_expr(default, false, false);
+                    }
+                    self.visit_stmts(body, false, false);
+                }
+                // Fail closed on every other statement kind (no wildcard: any new AST
+                // variant added by a dependency bump fails to compile).
+                Stmt::WithBlock(_)
+                | Stmt::AutoEscape(_)
+                | Stmt::FilterBlock(_)
+                | Stmt::CallBlock(_)
+                | Stmt::Do(_)
+                | Stmt::Block(_)
+                | Stmt::Extends(_)
+                | Stmt::Include(_)
+                | Stmt::Import(_)
+                | Stmt::FromImport(_) => {
+                    self.abort = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn visit_call_args(&mut self, args: &'a [CallArg<'a>], in_loop: bool) {
+        for arg in args {
+            match arg {
+                CallArg::Pos(expr)
+                | CallArg::PosSplat(expr)
+                | CallArg::Kwarg(_, expr)
+                | CallArg::KwargSplat(expr) => self.visit_expr(expr, in_loop, false),
+            }
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr<'a>, in_loop: bool, allowed_slice_use: bool) {
+        match expr {
+            Expr::Var(var) => {
+                if !allowed_slice_use {
+                    self.disqualified_slice_vars.insert(var.id);
+                }
+            }
+            Expr::Const(_) => {}
+            Expr::GetAttr(get_attr) => self.visit_expr(&get_attr.expr, in_loop, false),
+            Expr::GetItem(get_item) => {
+                if in_loop && !matches!(get_item.subscript_expr, Expr::Const(_)) {
+                    if let Expr::Var(var) = &get_item.expr {
+                        self.loop_indexed_vars.insert(var.id);
+                    }
+                }
+                self.visit_expr(&get_item.expr, in_loop, true);
+                self.visit_expr(&get_item.subscript_expr, in_loop, false);
+            }
+            Expr::Filter(filter) => {
+                let is_length = filter.name == "length" && filter.args.is_empty();
+                if let Some(target) = &filter.expr {
+                    self.visit_expr(target, in_loop, is_length);
+                }
+                self.visit_call_args(&filter.args, in_loop);
+            }
+            Expr::Slice(slice) => {
+                self.visit_expr(&slice.expr, in_loop, false);
+                for bound in [&slice.start, &slice.stop, &slice.step]
+                    .into_iter()
+                    .flatten()
+                {
+                    self.visit_expr(bound, in_loop, false);
+                }
+            }
+            Expr::UnaryOp(unary) => self.visit_expr(&unary.expr, in_loop, false),
+            Expr::BinOp(binary) => {
+                self.visit_expr(&binary.left, in_loop, false);
+                self.visit_expr(&binary.right, in_loop, false);
+            }
+            Expr::Compare(compare) => {
+                self.visit_expr(&compare.expr, in_loop, false);
+                for op in &compare.ops {
+                    self.visit_expr(&op.expr, in_loop, false);
+                }
+            }
+            Expr::IfExpr(if_expr) => {
+                self.visit_expr(&if_expr.test_expr, in_loop, false);
+                self.visit_expr(&if_expr.true_expr, in_loop, false);
+                if let Some(false_expr) = &if_expr.false_expr {
+                    self.visit_expr(false_expr, in_loop, false);
+                }
+            }
+            Expr::Test(test) => {
+                self.visit_expr(&test.expr, in_loop, false);
+                self.visit_call_args(&test.args, in_loop);
+            }
+            Expr::Call(call) => {
+                self.visit_expr(&call.expr, in_loop, false);
+                self.visit_call_args(&call.args, in_loop);
+            }
+            Expr::List(list) => {
+                for item in &list.items {
+                    self.visit_expr(item, in_loop, false);
+                }
+            }
+            Expr::Map(map) => {
+                for entry in map.keys.iter().chain(&map.values) {
+                    self.visit_expr(entry, in_loop, false);
+                }
+            }
+        }
+    }
+}
+
+fn is_nonneg_int_const(expr: &Expr<'_>) -> bool {
+    matches!(
+        expr,
+        Expr::Const(constant)
+            if constant.value.is_integer()
+                && i64::try_from(constant.value.clone()).is_ok_and(|n| n >= 0)
+    )
+}
+
+fn is_const_nonneg_messages_slice(slice: &Slice<'_>) -> bool {
+    matches!(&slice.expr, Expr::Var(var) if var.id == "messages")
+        && slice.step.is_none()
+        && slice.start.as_ref().is_none_or(is_nonneg_int_const)
+        && slice.stop.as_ref().is_none_or(is_nonneg_int_const)
+}
+
+fn is_messages_or_const_slice(expr: &Expr<'_>) -> bool {
+    match expr {
+        Expr::Var(var) => var.id == "messages",
+        Expr::Slice(slice) => is_const_nonneg_messages_slice(slice),
+        _ => false,
+    }
+}
+
+/// Fast byte prefilter: any eligible `messages[const:const]` slice contains
+/// `messages` followed by optional ASCII whitespace, `[`, and `:` before `]`.
+fn may_slice_messages(template: &str) -> bool {
+    let bytes = template.as_bytes();
+    let needle = b"messages";
+    let mut offset = 0;
+    while let Some(rel) = memchr::memmem::find(&bytes[offset..], needle) {
+        let after = offset + rel + needle.len();
+        let rest = &bytes[after..];
+        let trimmed = rest
+            .iter()
+            .position(|byte| !byte.is_ascii_whitespace())
+            .map_or(&[][..], |index| &rest[index..]);
+        if let Some(inside) = trimmed.strip_prefix(b"[") {
+            for &byte in inside {
+                if byte == b':' {
+                    return true;
+                }
+                if byte == b']' {
+                    break;
+                }
+            }
+        }
+        offset = after;
+    }
+    false
+}
+
+/// Materializes loop-indexed non-negative constant slices of unshadowed
+/// `messages` using an already-parsed AST, returning `None` if untouched.
+pub(super) fn materialize_indexed_slices_from_ast(
+    template: &str,
+    ast: &Stmt<'_>,
+) -> Option<String> {
+    if !may_slice_messages(template) {
+        return None;
+    }
+    let Stmt::Template(root) = ast else {
+        return None;
+    };
+    let facts = TemplateFacts::collect(&root.children);
+    if facts.abort {
+        return None;
+    }
+    let mut splices: Vec<(usize, usize, String)> = Vec::new();
+    for &(target, start, end) in &facts.slice_candidates {
+        if facts.is_materializable_slice_var(target) {
+            if let Some(original) = template.get(start..end) {
+                splices.push((start, end, format!("({original} | list)")));
+            }
+        }
+    }
+    if splices.is_empty() {
+        return None;
+    }
+    splices.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut rewritten = template.to_owned();
+    let mut last_start = usize::MAX;
+    for (start, end, replacement) in splices {
+        if end <= last_start
+            && end <= rewritten.len()
+            && rewritten.is_char_boundary(start)
+            && rewritten.is_char_boundary(end)
+        {
+            rewritten.replace_range(start..end, &replacement);
+            last_start = start;
+        }
+    }
+    Some(rewritten)
+}
+
+/// Parses `template` (when it may slice `messages`) and materializes verified
+/// loop-indexed constant slices of `messages`.
+pub(super) fn materialize_indexed_slices(template: &str) -> Cow<'_, str> {
+    if !may_slice_messages(template) {
+        return Cow::Borrowed(template);
+    }
+    let Ok(ast) = parse(template, "chat", SyntaxConfig, TEMPLATE_WHITESPACE) else {
+        return Cow::Borrowed(template);
+    };
+    match materialize_indexed_slices_from_ast(template, &ast) {
+        Some(rewritten) => Cow::Owned(rewritten),
+        None => Cow::Borrowed(template),
+    }
+}
