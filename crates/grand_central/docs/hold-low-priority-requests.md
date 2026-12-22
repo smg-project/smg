@@ -50,7 +50,6 @@ admissions:
             - name: load.queued
             - name: sent.requests
     scheduler:
-      mode: enforce
       retry_after_s: { min: 10, max: 30 }
       queues:
         - priority: -1
@@ -65,8 +64,7 @@ bindings:
 | Field | Here | What it does |
 |---|---|---|
 | `load_limits` | one load limit of the `single` role | Up to six across all roles. See [Load limits](#load-limits). |
-| `scheduler` | its three words | Its mode, `Retry-After` and queues. Optional: omit it to steer placement without holding requests. |
-| `mode` | `enforce` | Holds requests; `count-only`, the default, only checks and counts. |
+| `scheduler` | its two required words | `Retry-After` and queues; always enforces when written. Optional: omit it to steer placement without holding requests. |
 | `retry_after_s` | 10 to 30 | The range of seconds that a refusal's `Retry-After` is drawn from; each end is from 1 to 65535. |
 | `queues` | one queue | The scheduler lists one to eight queues. |
 | a queue's `priority` | -1 | Here the queue holds every priority below 0. A top queue that leaves it out takes every priority above the others. |
@@ -147,7 +145,6 @@ admissions:
             - name: load.queued
             - name: sent.requests
     scheduler:
-      mode: enforce
       retry_after_s: { min: 10, max: 30 }
       queues:
         - priority: -1
@@ -167,11 +164,10 @@ It reads the sends already made, so two requests decided at the same moment can 
 
 ## Where it runs
 
-An admission's `scheduler` has two modes.
-Under `count-only`, the default, it checks each request and counts what it would hold, and holds nothing.
-Under `enforce` it holds.
+An admission with a `scheduler` always holds requests.
+Omit `scheduler` to steer placement with `load_limits` alone without holding requests.
 
-| Program | `count-only` | `enforce` |
+| Program | Unscheduled `load_limits` | With `scheduler` |
 |---|---|---|
 | An SMG gateway alone | Yes. | Yes, with the gateway's priority scheduler off. |
 | SMG gateways that ask a controller | Yes. | Yes, with each gateway's priority scheduler off. |
@@ -179,7 +175,7 @@ Under `enforce` it holds.
 
 A cap under `"*"` alone needs no tenant declaration from the host.
 
-A queue's `can_preempt` acts under `enforce`, in a program that also waits for the word that puts a placed request out.
+A queue's `can_preempt` acts in a program that waits for the word that puts a placed request out.
 An SMG gateway waits for it, alone and under a controller.
 A program that links the library waits for it where it places through `InProcess::preemptible`.
 It also tells the engine each answer's first byte, and stops a request that is put out at its worker.
@@ -237,7 +233,6 @@ admissions:
             - name: load.queued
             - name: sent.requests
     scheduler:
-      mode: enforce
       retry_after_s: { min: 10, max: 30 }
       queues:
         - priority: 100
@@ -307,7 +302,6 @@ admissions:
             - name: load.queued
             - name: sent.requests
     scheduler:
-      mode: enforce
       retry_after_s: { min: 10, max: 30 }
       size: 500
       queues:
@@ -361,9 +355,8 @@ A streamed prefill-decode request to HTTP workers is put out no more once both w
 Under a controller such a request can still be chosen to be put out: the controller does not hear which requests its gateway waits for.
 Nobody is put out then, and the request that chose it waits on.
 
-Two rules bind the word, and the validator checks the first.
+One rule binds the word, and the validator checks it.
 A queue under it writes `preemptible: before_first_byte` or `always`: where none does, `true` is refused.
-The scheduler's `mode` is `enforce`: under `count-only` every request is placed, and nobody is put out.
 
 A request puts one request out, and only where it is the next of its queue to go.
 Among 32 looked at, the one put out is a request that has sent nothing, then the lowest queue's, then the one placed last.
@@ -396,7 +389,6 @@ admissions:
             - name: load.queued
             - name: sent.requests
     scheduler:
-      mode: enforce
       retry_after_s: { min: 10, max: 30 }
       queues:
         - priority: 100
@@ -573,7 +565,6 @@ admissions:
               multiplier: 10
           reopen_at_percent: 95
     scheduler:
-      mode: enforce
       retry_after_s: { min: 20, max: 60 }
       queues:
         - priority: -1
@@ -589,33 +580,23 @@ bindings:
 The first load limit holds the bands below 0 while every prefill worker has 200,000 prompt tokens, waiting to be computed or just sent.
 The second holds them while every decode worker has 750 per thousand active KV usage, counting each newly sent request as 10.
 
-## Try it in `count-only` first
+## Tune limits before adding a scheduler
 
-1. Write the admission, name it on a binding, and leave the scheduler's `mode` out: it defaults to `count-only`.
-2. Each request in a band that may wait is then checked, counted as `passed` or `would-hold`, and placed at once.
-3. Watch `would-hold`, and each load limit's ratio: [What to watch](#what-to-watch) has the series.
-4. Change `limit` or `headroom_percent` until `would-hold` counts the requests that you mean to hold.
-5. Then write `mode: enforce`.
+1. Write the admission with `load_limits` and omit `scheduler`, then name it on a binding.
+2. Watch each load limit's ratio on live traffic: [What to watch](#what-to-watch) has the series.
+3. Adjust `limit` or `headroom_percent` until the ratio matches the point where low-priority requests should wait.
+4. Then add `scheduler`: a written scheduler holds requests at once.
 
 A request can wait when no worker in a required pool has room under all limits that count sends.
 So the limit to look for is one worker's load at which your interactive requests begin to wait, and you find it on live traffic.
 
-A load limit's ratio shows its workers' loads over their ceilings, added up over the pool, and `would-hold` is counted by admission and band.
+A load limit's ratio shows its workers' loads over their ceilings, added up over the pool.
 A request is judged on each worker by itself, so the ratio can read under 1 while requests wait.
 
 A gateway that runs alone watches its spec file, so each change takes force about a second after the file is written.
 Under a controller, the controller pushes a changed spec, and no gateway restarts.
 
-Three things skew the `count-only` counts:
-
-- `share` is one gateway's part of each worker's ceiling: see [Several gateways](#several-gateways).
-  At the whole `share`, requests that arrive together each find the same workers with capacity, so `would-hold` reads low under a burst.
-  A controller judges at the whole; so does `auto` with no controller, mesh or `--router-selector`.
-- No request waits under `count-only`, so a request that finds a worker with capacity counts as `passed`.
-  Under `enforce` it would wait behind a request already held for its model.
-- Work that `enforce` would have held stays on the workers, and keeps them overloaded for longer.
-
-To go back from `enforce`, write `mode: count-only` again, or take the admission's name off its bindings.
+To stop holding requests, remove `scheduler` from the admission, or take the admission's name off its bindings.
 A gateway that runs alone takes that edit from its spec file, and a controller pushes it.
 Either way the hold ends at once, and each held request's turn comes.
 So as many held requests as the scheduler's cap allows are placed together, and no load limit paces them.

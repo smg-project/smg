@@ -65,7 +65,6 @@ async fn gateway() -> Gateway {
         "admissions": { "batch": {
             "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
             "scheduler": {
-                "mode": "enforce",
                 "retry_after_s": { "min": 3, "max": 3 },
                 "queues": [
                     { "priority": 200, "size": 2, "timeout_ms": 60_000,

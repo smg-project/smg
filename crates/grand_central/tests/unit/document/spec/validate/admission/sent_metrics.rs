@@ -60,7 +60,7 @@ fn a_load_limit_of_the_single_role_or_of_a_pairs_names_the_tokens_left_to_prefil
     }
     #[cfg(feature = "in-process")]
     {
-        let host = StageRegistry::builtin();
+        let host = StageRegistry::builtin().holding_requests();
         let taken = single("single", 1.0).validate_in(&host, &[]);
         assert!(taken.is_ok(), "{:?}", taken.err());
         for role in ["prefill", "decode"] {
@@ -84,7 +84,9 @@ fn a_load_limit_of_the_single_role_or_of_a_pairs_names_the_tokens_left_to_prefil
             let document = single("single", multiplier);
             assert_eq!(refused_field(&document), bad(path, written));
         }
-        let serves = StageRegistry::builtin().reading_no_share();
+        let serves = StageRegistry::builtin()
+            .holding_requests()
+            .reading_no_share();
         let taken = single("single", 1.0).validate_in(&serves, &[]);
         assert!(taken.is_ok(), "under a host that reads no share");
         let refused_in = |document: PolicySpec, host: &StageRegistry| match document
@@ -105,6 +107,7 @@ fn a_load_limit_of_the_single_role_or_of_a_pairs_names_the_tokens_left_to_prefil
         #[cfg(feature = "controller")]
         {
             let frames = StageRegistry::builtin()
+                .holding_requests()
                 .reading_no_share()
                 .stating_places_by_frames();
             for (plan, role) in [
@@ -233,7 +236,10 @@ fn candidate_in_flight_is_validated_by_role_and_host_capability() {
             .expect_err("a refused document")
     };
     assert_eq!(
-        refused_in(&named_single("single", 1.0), &StageRegistry::builtin()),
+        refused_in(
+            &named_single("single", 1.0),
+            &StageRegistry::builtin().holding_requests()
+        ),
         stock_refusal
     );
     assert!(
@@ -249,7 +255,9 @@ fn candidate_in_flight_is_validated_by_role_and_host_capability() {
             stock_refusal
         );
 
-        let counting = StageRegistry::builtin().counting_worker_load();
+        let counting = StageRegistry::builtin()
+            .holding_requests()
+            .counting_worker_load();
         let applied = named_single("single", 1.0)
             .validate_in(&counting, &[])
             .expect("host counts worker load");
@@ -270,6 +278,7 @@ fn candidate_in_flight_is_validated_by_role_and_host_capability() {
         #[cfg(feature = "controller")]
         {
             let frames = StageRegistry::builtin()
+                .holding_requests()
                 .counting_worker_load()
                 .stating_places_by_frames();
             assert_eq!(

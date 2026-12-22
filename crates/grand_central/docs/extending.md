@@ -81,7 +81,7 @@ Over any other it refuses the field as not in this build.
 | `keying_by_binding` | It reads the key by binding through `InProcess::place`, `InProcess::place_overriding`, or `AppliedSpec::key_sources_of` in its own maker. | Beside a match on a request fact, bindings that can take the same request may read different keys through their `sessions` rules. |
 | `asking_by_placing_calls` | It asks the engine by the placing calls alone: `InProcess::place`, `InProcess::place_by`, `InProcess::place_overriding`, `InProcess::place_asked`, `InProcess::place_asked_overriding` and what their answers hand on. No maker of its own makes a request. | What its sum opens: what `keying_by_binding` and `following_first_decisions` open, and what its three words with no call of their own open, below. |
 | `following_first_decisions` | It asks a pair's later decode with what its first decision held. The placing calls do so, and `PairLists::decide` with the pair's target. Over worker ids, `Engine::decide_decode_held` takes its seed. | `canary` on a `pd-pair` or an `epd` binding. |
-| `holding_requests` | It keeps a request that an admission holds, with its connection, until the request's turn. Then it asks the engine again with the ticket. | `mode: enforce` on an admission. The engine over worker lists then holds a request of a held band and answers its ticket (`Unplaced::Held`). |
+| `holding_requests` | It keeps a request that an admission holds, with its connection, until the request's turn. Then it asks the engine again with the ticket. | `scheduler` on an admission. The engine over worker lists then holds a request of a held band and answers its ticket (`Unplaced::Held`). |
 | `answering_refusal_blocks` | It lends each placing call an empty cell, `PlaceRequest::refusal_block_kept`, and answers a refused request by the block that `PlaceRequest::refusal_block` reads: its status, and its headers added. | `refusal` on a rate limit or a scheduler of an admission that a binding names. |
 | `counting_worker_load` | It keeps a `WorkerLoadGuard` on the worker from dispatch until completion (via `Placed::guard` / `Placed::ahead`, `Unsent::ahead` for a pair's prefill, or `Placement::guard` / `Placement::guard_ahead`) for every route sharing the pool. | `candidate.in_flight` in a `single` or `prefill` load limit of an admission that a binding names. |
 | `asking_controller` | It forwards decisions to a standalone controller over the wire. | No field. A load-limited spec keeps its priority table for frames sent before a push. |
@@ -113,7 +113,7 @@ By the first the engine over worker lists keeps a table of holders for each prof
 By the second each request states its place on a lent ring by the profile that decides it: a canary's own, and one of two ring rules for one model.
 By the third it takes each request's estimated uncached tokens, ahead of the request's binding, so a binding matches by `match.uncached_tokens`.
 
-A host that links the library runs an admission under `mode: count-only`, and under `enforce` where its catalog says `holding_requests`.
+A host that links the library runs unscheduled `load_limits` and rate limits under every catalog, and a written `scheduler` where its catalog says `holding_requests`.
 This holds there in this build:
 
 - `InProcess::admission_counts` tells the host each admission's counts, by band and by answer.

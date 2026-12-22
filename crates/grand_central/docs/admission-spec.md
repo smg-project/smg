@@ -10,10 +10,9 @@ The design still turns these words of [The spec](#the-spec), which stand below a
 
 | Here, as main has it | In the target design |
 |---|---|
-| `scheduler.mode` | Removed: a scheduler that is written holds requests. |
 | Under `share: auto`, a gateway running its own spec counts Ready, non-terminating pods under `--router-selector`, otherwise live mesh members once per address. With neither, it takes the whole. | A gateway takes one part in as many as there are gateways. A number still states the part. |
 | [Rate limits](rate-limit.md#the-spec) keep six amounts and their own `mode`. A named tenant may override any amount that its limit states. | Named tenants may override any of the six amounts. Requests with no tenant share one budget. |
-| The two example specs | Their filter `not-overloaded` and their `mode` are main's. |
+| The two example specs | Their filter `not-overloaded` is main's. |
 
 The target design also adds a block `refusal` and a queue's `preemptible`.
 Each queue below reads the request's [priority after its tenant's cap](policy-spec.md#tenants).
@@ -34,12 +33,11 @@ An admission's fields:
 | `load_limits.<role>[].metrics[].multiplier` | What one unit of the value counts. | Above 0, at most 1e15. | 1 |
 | `load_limits.<role>[].headroom_percent` | The percent of the limit kept free: what is left is the worker's ceiling. | A whole number from 0 to 99. | 0 |
 | `load_limits.<role>[].reopen_at_percent` | The percent of its ceiling at which an overloaded worker has capacity again. | A whole number from 1 to 100. | 90 |
-| `scheduler` | Queues for limits that count sends or requests in flight. | Optional; when written, each non-`encode` role under `load_limits` needs a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`. | None |
-| `scheduler.mode` | `count-only` judges and counts. `enforce` also holds. | The two words. | `count-only` |
+| `scheduler` | Queues for limits that count sends or requests in flight; always enforces when written. | Optional; when written, each non-`encode` role under `load_limits` needs a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`. | None |
 | `scheduler.retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`. | 1 to 65535 seconds, `min` at or under `max`. | Required |
 | `scheduler.size` | The most tickets the scheduler holds in one host, over all its queues. | 1 to 65535. | The sum of the queues' sizes, 65535 at the most |
 | `scheduler.queues` | A request's priority picks a queue with its own size and longest wait. [A scheduler by band](admission.md#a-scheduler-by-band) lists a queue's words. | 1 to 8. | Required |
-| `share` | The part of each worker's ceiling one host may use, where several hosts decide alone. Below 1, or where `auto` follows a count, a `count-only` pass stays booked. | Above 0, at most 1, or `auto`: one part of as many as the host counts, and the whole in a host that states no count. | `auto` |
+| `share` | The part of each worker's ceiling one host may use, where several hosts decide alone. | Above 0, at most 1, or `auto`: one part of as many as the host counts, and the whole in a host that states no count. | `auto` |
 | `rate_limits` | Each [limit](rate-limit.md#the-spec) gives each tenant a budget per minute. Set `shared: true` for one budget across the admission. | At most 4. | None |
 
 **An admission states `load_limits`, `rate_limits` or both.**
@@ -131,7 +129,6 @@ admissions:
             - name: load.queued
             - name: sent.requests
     scheduler:
-      mode: enforce
       retry_after_s: { min: 10, max: 30 }
       queues:
         - priority: -1
@@ -175,7 +172,6 @@ admissions:
               multiplier: 10
           reopen_at_percent: 95
     scheduler:
-      mode: enforce
       retry_after_s: { min: 20, max: 60 }
       queues:
         - priority: -1

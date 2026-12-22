@@ -3,6 +3,7 @@ admissions.{}.rate_limits[].tenants.{}.cached_tokens_per_minute
 admissions.{}.rate_limits[].tenants.{}.input_tokens_per_minute
 admissions.{}.rate_limits[].tenants.{}.output_tokens_per_minute
 admissions.{}.rate_limits[].tenants.{}.uncached_tokens_per_minute
+admissions.{}.scheduler.queues[].preemptible = always
 bindings[].canary.profile.{encode}
 bindings[].plan = epd
 bindings[].profile.{encode}

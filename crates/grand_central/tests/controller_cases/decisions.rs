@@ -1252,7 +1252,6 @@ async fn a_served_decide_accepts_a_named_profile_when_the_binding_profile_sets_s
                         }]
                     },
                     "scheduler": {
-                        "mode": "enforce",
                         "retry_after_s": { "min": 1, "max": 5 },
                         "queues": [{ "size": 4, "timeout_ms": 100 }]
                     }
@@ -1706,7 +1705,6 @@ admissions:
         - limit: 8192
           metrics: [{{ name: sent.uncached_tokens }}]
     scheduler:
-      mode: enforce
       retry_after_s: {{ min: 1, max: 2 }}
       queues: [{{ priority: -1, size: 4, timeout_ms: 60000 }}]
 bindings:

@@ -530,17 +530,16 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
                 .or_default()
                 .max_priority = Some(highest);
         }
-        let mode = if run.enforced {
-            r#""mode":"enforce","#
-        } else {
-            ""
-        };
         let block = run.block.words();
         written.push(format!(
             r#""load_limits":{{{}}},
-               "scheduler":{{{mode}{block}"retry_after_s":{{"min":1,"max":2}},{cap}"queues":[{}]}}"#,
+               "scheduler":{{{block}"retry_after_s":{{"min":1,"max":2}},{cap}"queues":[{}]}}"#,
             load_limits.join(","),
-            queues.into_iter().map(|(_, queue)| queue).collect::<Vec<_>>().join(",")
+            queues
+                .into_iter()
+                .map(|(_, queue)| queue)
+                .collect::<Vec<_>>()
+                .join(",")
         ));
     }
     let mut apart = None;
@@ -646,7 +645,7 @@ pub(super) fn validator(
             .holding_labels()
             .following_first_decisions()
             .stating_tenants();
-        if run.enforced {
+        if run.admission.is_some() {
             catalog = catalog.holding_requests();
         }
         if run.block != Block::No {

@@ -2062,7 +2062,7 @@ fn keeping_decode_spec(wait_ms: u32) -> PolicySpec {
                         "metrics":[{{"name":"sent.requests"}}]
                     }}]
                 }},
-                "scheduler":{{"mode":"enforce","retry_after_s":{{"min":3,"max":3}},
+                "scheduler":{{"retry_after_s":{{"min":3,"max":3}},
                     "queues":[{{"priority":0,"size":1,"timeout_ms":{wait_ms}}}]}}}}}},
             "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair",
                 "profile":{{"prefill":"p","decode":"p"}},"admission":"batch",

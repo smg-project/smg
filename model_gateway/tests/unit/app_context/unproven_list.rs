@@ -7,7 +7,7 @@ const HOLDS_LONG: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
     "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
     "admissions":{"batch":{
         "load_limits":{"single":[{"limit":4,"metrics":[{"name":"sent.requests"}]}]},
-        "scheduler":{"mode":"enforce","retry_after_s":{"min":3,"max":3},
+        "scheduler":{"retry_after_s":{"min":3,"max":3},
             "queues":[{"priority":0,"size":4,"timeout_ms":30000}]}}},
     "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#;
 
@@ -15,7 +15,7 @@ const HOLDS_ONE: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
     "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
     "admissions":{"batch":{
         "load_limits":{"single":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
-        "scheduler":{"mode":"enforce","retry_after_s":{"min":3,"max":3},
+        "scheduler":{"retry_after_s":{"min":3,"max":3},
             "queues":[{"priority":0,"size":4,"timeout_ms":30000}]}}},
     "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#;
 
@@ -1576,7 +1576,7 @@ const HOLDS_PD_ONE: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
     "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
     "admissions":{"batch":{
         "load_limits":{"prefill":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
-        "scheduler":{"mode":"enforce","retry_after_s":{"min":3,"max":3},
+        "scheduler":{"retry_after_s":{"min":3,"max":3},
             "queues":[{"priority":0,"size":4,"timeout_ms":30000}]}}},
     "bindings":[{"match":{"model":"*"},"plan":"pd-pair",
         "profile":{"prefill":"p","decode":"p"},"admission":"batch"}]}"#;

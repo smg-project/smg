@@ -279,27 +279,16 @@ fn a_controllers_catalog_takes_limits_and_keeps_one_refusal() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 5 }]);
     let alone = judged(&limiting(false, 1, 0.25, &limits));
     assert!(alone.is_ok(), "limits alone are taken");
-    let lined = |mode: &str| {
-        json!({
-            "load_limits": { "single": [{ "limit": 4.0, "metrics": [{ "name": "sent.requests" }] }] },
-            "scheduler": {
-                "mode": mode,
-                "retry_after_s": { "min": 1, "max": 2 },
-                "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
-            },
-            "rate_limits": limits
-        })
-    };
-    let counted = judged(&admitting(false, 1, &lined("count-only")));
-    assert!(
-        counted.is_ok(),
-        "rate limits beside a load limit under count-only"
-    );
-    let held = judged(&admitting(false, 1, &lined("enforce")));
-    assert!(
-        held.is_ok(),
-        "rate limits beside a load limit under enforce"
-    );
+    let lined = json!({
+        "load_limits": { "single": [{ "limit": 4.0, "metrics": [{ "name": "sent.requests" }] }] },
+        "scheduler": {
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+        },
+        "rate_limits": limits
+    });
+    let held = judged(&admitting(false, 1, &lined));
+    assert!(held.is_ok(), "rate limits beside a scheduled load limit");
     let starved = json!([{ "by": "admission", "tokens_per_minute": 9, "mode": "enforce" }]);
     let told = lacks(
         "admissions.batch.rate_limits[0].mode",

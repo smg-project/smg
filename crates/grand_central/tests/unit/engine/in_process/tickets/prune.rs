@@ -31,7 +31,6 @@ fn adm_spec(generation: u64, admission: &str) -> AppliedSpec {
                     "single": [{ "metrics": [{ "name": "sent.requests", "multiplier": 1.0 }], "limit": 1.0 }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 5 },
                     "queues": [{ "size": 4, "timeout_ms": 1000 }]
                 }
@@ -676,7 +675,6 @@ async fn close_between_waited_attempts_returns_closed_and_removes_ticket() {
                         "single": [{ "metrics": [{ "name": "sent.requests", "multiplier": 1.0 }], "limit": 1.0 }]
                     },
                     "scheduler": {
-                        "mode": "enforce",
                         "retry_after_s": { "min": retry_after, "max": retry_after },
                         "queues": [{ "size": 4, "timeout_ms": 1000 }]
                     }

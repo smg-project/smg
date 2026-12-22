@@ -1187,7 +1187,6 @@ async fn a_streamed_igw_request_is_preempted_before_first_byte_for_a_higher_prio
                     "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 1 },
                     "queues": [
                         { "priority": 0, "size": 4, "timeout_ms": 2000, "preemptible": "before_first_byte" },

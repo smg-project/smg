@@ -107,31 +107,30 @@ fn a_document_that_writes_the_uncached_credit_passes_every_pass_of_a_controllers
 }
 
 #[test]
-fn a_controllers_door_takes_an_admission_under_count_only_and_under_enforce() {
-    let admitting = |mode: &str| {
+fn a_controllers_door_takes_an_admission_with_a_scheduler() {
+    let admitting = |size: u16| {
         let head = "apiVersion: smg.policy/v1\nprofiles:\n  p:\n    pick: random\n";
         let lines = "    load_limits:\n      single:\n        - limit: 4\n";
         let room = "          metrics: [{ name: sent.requests }]\n    scheduler:\n";
-        let mode = format!("      mode: {mode}\n");
         let hint = "      retry_after_s: { min: 1, max: 2 }\n      queues:\n";
-        let queue = "        - priority: -1\n          size: 8\n";
+        let queue = format!("        - priority: -1\n          size: {size}\n");
         let wait = "          timeout_ms: 60000\n";
         let bindings = "bindings:\n  - profile: p\n    admission: batch\n";
-        format!("{head}admissions:\n  batch:\n{lines}{room}{mode}{hint}{queue}{wait}{bindings}")
+        format!("{head}admissions:\n  batch:\n{lines}{room}{hint}{queue}{wait}{bindings}")
     };
     let store = Arc::new(MemoryStore::new());
     let served = Controller::served_catalog(StageRegistry::builtin());
     let door = Generations::new(Arc::clone(&store), Arc::new(served));
-    yaml(&door, admitting("count-only")).expect("an admission under count-only");
+    yaml(&door, admitting(4)).expect("an admission with a scheduler");
     let own = standing(&store);
 
-    let dry = door.dry_run("", admitting("enforce").as_bytes(), Format::Yaml);
+    let dry = door.dry_run("", admitting(8).as_bytes(), Format::Yaml);
     let would = dry.expect("no guard").would_run;
     let would = would.map(|_| ()).map_err(|refused| refused.to_string());
     assert_eq!(would, Ok(()), "the pass takes it");
     assert_eq!(standing(&store), own, "a dry run applies nothing");
 
-    yaml(&door, admitting("enforce")).expect("an admission under enforce");
+    yaml(&door, admitting(8)).expect("an updated admission with a scheduler");
     assert_ne!(
         standing(&store),
         own,

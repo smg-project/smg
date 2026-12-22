@@ -338,12 +338,7 @@ fn a_scheduler_needs_a_load_limit_and_a_sends_limit_stands_alone() {
         }))
     };
     let path = "admissions.held.scheduler";
-    for scheduler in [
-        least()["scheduler"].clone(),
-        json!({ "mode": "enforce" }),
-        json!({ "mode": "count-only" }),
-        json!({}),
-    ] {
+    for scheduler in [least()["scheduler"].clone(), json!({})] {
         let refused = refusal(&alone(scheduler.clone()));
         assert_eq!(refused.field_path(), path, "{scheduler}");
         let words = refused.to_string();
@@ -365,7 +360,7 @@ fn each_word_that_left_the_layout_is_refused_by_its_old_path() {
             json!({ "mode": "count-only" }),
             "mode",
             "count-only",
-            "`scheduler.mode`",
+            "a written `scheduler` always enforces",
         ),
         (
             json!({ "priority": { "max": -1 } }),
@@ -595,7 +590,7 @@ fn a_scheduler_requires_a_send_metric_for_each_non_encode_role() {
     );
     assert!(taken_where_built(
         &both_have_send,
-        &StageRegistry::builtin()
+        &StageRegistry::builtin().holding_requests()
     ));
 
     #[cfg(feature = "in-process")]
@@ -611,7 +606,9 @@ fn a_scheduler_requires_a_send_metric_for_each_non_encode_role() {
             }),
             json!([pair]),
         );
-        let counting = StageRegistry::builtin().counting_worker_load();
+        let counting = StageRegistry::builtin()
+            .holding_requests()
+            .counting_worker_load();
         assert!(prefill_in_flight.validate_in(&counting, &[]).is_ok());
     }
 
@@ -633,7 +630,7 @@ fn a_scheduler_requires_a_send_metric_for_each_non_encode_role() {
     );
     assert!(taken_where_built(
         &epd_with_encode_report,
-        &StageRegistry::builtin()
+        &StageRegistry::builtin().holding_requests()
     ));
 
     let encode_only = document(

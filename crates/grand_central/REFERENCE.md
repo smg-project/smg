@@ -129,14 +129,10 @@ An admission states load limits, rate limits or both.
 An SMG gateway, the standalone service and a host that links the library run one that is on.
 Its queues and counts read the same [priority after the tenant's cap](docs/policy-spec.md#tenants) as the binding.
 
-Under `mode: count-only` the engine judges and counts, and holds no request.
-Under `count-only` at the whole `share` a judged request books no part of a load limit ahead of its send.
-At a `share` under 1, and under `auto` in a host that states its count of hosts, a request that passes keeps its part booked until its send.
-The standalone service judges at the whole `share`, whatever the spec states.
-
-Under `enforce` the engine holds a request, where the host says it holds requests.
-An SMG gateway says so where its priority scheduler is off: its routes keep a held request, with no byte sent, until its turn.
-Beside its priority scheduler it refuses `enforce` by the mode's path, at its start and in a pushed spec.
+A written `scheduler` always enforces and holds requests, where the host says it holds requests.
+An admission with `load_limits` and no `scheduler` steers placement without holding requests.
+An SMG gateway says it holds requests where its priority scheduler is off: its routes keep a held request, with no byte sent, until its turn.
+Beside its priority scheduler it refuses a written `scheduler` by its path, at its start and in a pushed spec.
 Under a controller its route asks the controller again with the ticket, at the turn the controller tells.
 With no answer in time a gateway places no request of a band that its own spec holds, and the request gets the gateway's own ticket.
 A request that has a ticket keeps it: the ticket keeps an ask that is still out, and the gateway asks again where none is.

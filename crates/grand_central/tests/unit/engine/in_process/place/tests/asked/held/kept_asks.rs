@@ -12,7 +12,7 @@ pub(super) fn budget_of(sent: &proto::DecideRequest) -> Duration {
 }
 
 fn holding_for(wait_ms: u32) -> InProcess {
-    let mut document = admitting("enforce");
+    let mut document = admitting();
     let batch = document.admissions.get_mut("batch").expect("the admission");
     let scheduler = batch.scheduler.as_mut().expect("a scheduler");
     scheduler.queues[0].timeout_ms = Some(wait_ms);
@@ -377,7 +377,7 @@ async fn kept_then_spec<'h>(
     let sent = peer.requests.next().await.expect("the ask went out");
     assert_eq!(budget_of(&sent), Duration::from_secs(30), "the longer wait");
     let asked = timeout(PATIENCE, ask).await.expect("its host's wait ends");
-    let mut next = admitting("enforce");
+    let mut next = admitting();
     next.generation = 2;
     let batch = next.admissions.get_mut("batch").expect("the admission");
     let scheduler = batch.scheduler.as_mut().expect("a scheduler");

@@ -25,7 +25,6 @@ admissions:
         - limit: 20
           metrics: [{ name: load.resident_tokens }, { name: sent.tokens }]
     scheduler:
-      mode: enforce
       retry_after_s: { min: 1, max: 5 }
       queues:
         - size: 10

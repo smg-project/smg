@@ -1679,17 +1679,15 @@ impl<'de> Deserialize<'de> for Written {
     }
 }
 
-/// How an admission treats a request of a band it may hold, and how one of
-/// its limits treats a request over its budget.
+/// How a rate limit treats a request over its budget.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
 pub enum AdmissionMode {
-    /// The admission judges each request and counts what it would hold. A
-    /// limit judges each request and counts what it would refuse.
+    /// The limit judges each request and counts what it would refuse.
     #[default]
     CountOnly,
-    /// The admission also holds. A limit also refuses.
+    /// The limit also refuses.
     Enforce,
 }
 
@@ -2175,7 +2173,7 @@ pub struct AdmissionQueue {
     /// placed request of a lower queue (default `false`). The lower queue
     /// says how far that reaches (`preemptible`). Written `true` only where
     /// a queue under it states a `preemptible` other than `never`: with
-    /// none there, nobody could be evicted. It acts under `enforce` alone.
+    /// none there, nobody could be evicted.
     #[serde(default, skip_serializing_if = "is_default")]
     pub can_preempt: bool,
     /// When a higher queue may evict this queue's placed requests.
@@ -2283,10 +2281,6 @@ fn one_priority<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i32
 #[schemars(transform = queues_required)]
 #[non_exhaustive]
 pub struct AdmissionScheduler {
-    /// Whether the admission holds, or judges and counts alone (default
-    /// `count-only`).
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub mode: AdmissionMode,
     /// The range a refusal's retry hint is drawn from, in seconds: `min`
     /// and `max`, each from 1 to 65535, `min` at or under `max`. A
     /// scheduler that leaves it out is refused.
@@ -2386,7 +2380,7 @@ pub struct Admission {
     /// `candidate.in_flight` on `single` or `prefill`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduler: Option<AdmissionScheduler>,
-    /// The word left the layout: it is written `scheduler.mode`. An
+    /// Removed: a written scheduler always holds requests. An
     /// admission that still writes it is refused by this path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "()")]
@@ -2446,18 +2440,12 @@ impl Admission {
         })
     }
 
-    /// Whether the admission may hold a request: its scheduler is under
-    /// `enforce`. An admission that no binding names holds none, whatever
-    /// it states ([`PolicySpec::names_admission`]).
+    /// Whether the admission may hold a request: it writes a scheduler.
+    /// An admission that no binding names holds none, whatever it states
+    /// ([`PolicySpec::names_admission`]).
     #[must_use]
     pub const fn holds(&self) -> bool {
-        matches!(
-            &self.scheduler,
-            Some(AdmissionScheduler {
-                mode: AdmissionMode::Enforce,
-                ..
-            })
-        )
+        self.scheduler.is_some()
     }
 
     /// Whether the admission's part follows the count of hosts that

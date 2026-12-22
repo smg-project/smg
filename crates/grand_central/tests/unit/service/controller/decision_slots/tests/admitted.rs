@@ -29,7 +29,7 @@ pub(crate) fn admitting(role: &str, load_limit: &str, bindings: &str) -> Applied
     let catalog = Controller::served_catalog(StageRegistry::builtin());
     let digest = document.digest().expect("the document digests");
     AppliedSpec::validate_digested(&document, digest, &catalog, &[])
-        .expect("a controller's catalog takes an admission under count-only")
+        .expect("a controller's catalog takes an admission")
 }
 
 /// The controller disables `refusal` even if the registry supports it. It sends no client response.
@@ -87,7 +87,11 @@ fn judged(bed: &Bed) -> [u64; 2] {
         let admitted = admitted.expect("an admission that is on");
         admitted.counts(|count| {
             if count.band == Some(0) {
-                judged[usize::from(count.result == AdmissionResult::WouldHold)] = count.count;
+                match count.result {
+                    AdmissionResult::Passed => judged[0] = count.count,
+                    AdmissionResult::Held => judged[1] = count.count,
+                    _ => {}
+                }
             }
         });
     });
@@ -123,8 +127,10 @@ async fn an_admissions_load_limits_read_each_publication_of_the_load_monitor() {
     );
     task.spawn(frame_loads::tell_engine(store, objects, published, stopped));
 
-    let answer = bed.ask(frame(1, 101)).await;
-    assert!(bed.workers.contains(&picked(&answer)), "{answer:?}");
+    let mut first = frame(1, 101);
+    first.holds_requests = true;
+    let answer = bed.ask(first).await;
+    assert!(matches!(outcome(&answer), Outcome::Queue(_)), "{answer:?}");
     assert_eq!((judged(&bed), counted(&bed)), ([0, 1], 0));
 
     let reports =

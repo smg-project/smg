@@ -1701,7 +1701,7 @@
           ]
         },
         "mode": {
-          "description": "The word left the layout: it is written `scheduler.mode`. An\nadmission that still writes it is refused by this path.",
+          "description": "Removed: a written scheduler always holds requests. An\nadmission that still writes it is refused by this path.",
           "type": "null"
         },
         "priority": {
@@ -1827,15 +1827,15 @@
       "minimum": 1
     },
     "AdmissionMode": {
-      "description": "How an admission treats a request of a band it may hold, and how one of\nits limits treats a request over its budget.",
+      "description": "How a rate limit treats a request over its budget.",
       "oneOf": [
         {
-          "description": "The admission judges each request and counts what it would hold. A\nlimit judges each request and counts what it would refuse.",
+          "description": "The limit judges each request and counts what it would refuse.",
           "type": "string",
           "const": "count-only"
         },
         {
-          "description": "The admission also holds. A limit also refuses.",
+          "description": "The limit also refuses.",
           "type": "string",
           "const": "enforce"
         }
@@ -1964,10 +1964,6 @@
       "description": "A scheduler sets the queues, their combined size and the retry hint.\nOnly a limit that counts sends can hold a request. A request outside\nthe queues' priority bands never waits.",
       "type": "object",
       "properties": {
-        "mode": {
-          "description": "Whether the admission holds, or judges and counts alone (default\n`count-only`).",
-          "$ref": "#/$defs/AdmissionMode"
-        },
         "retry_after_s": {
           "description": "The range a refusal's retry hint is drawn from, in seconds: `min`\nand `max`, each from 1 to 65535, `min` at or under `max`. A\nscheduler that leaves it out is refused.",
           "$ref": "#/$defs/Bounds_for_uint16"
@@ -2082,7 +2078,7 @@
           ]
         },
         "can_preempt": {
-          "description": "Whether a request of the queue's bands that would wait may evict one\nplaced request of a lower queue (default `false`). The lower queue\nsays how far that reaches (`preemptible`). Written `true` only where\na queue under it states a `preemptible` other than `never`: with\nnone there, nobody could be evicted. It acts under `enforce` alone.",
+          "description": "Whether a request of the queue's bands that would wait may evict one\nplaced request of a lower queue (default `false`). The lower queue\nsays how far that reaches (`preemptible`). Written `true` only where\na queue under it states a `preemptible` other than `never`: with\nnone there, nobody could be evicted.",
           "type": "boolean"
         },
         "preemptible": {

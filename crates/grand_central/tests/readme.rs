@@ -104,7 +104,7 @@ const TENANTS: &str = "<!-- a host that states tenants -->";
 const TENANT_DOCUMENTS: usize = 3;
 
 /// The mark before a hold document. It runs under a host that holds requests, as an SMG gateway
-/// does with its priority scheduler off. The stock catalog refuses it at its `scheduler.mode`.
+/// does with its priority scheduler off. The stock catalog refuses it at its `scheduler`.
 const HOLDS: &str = "<!-- a host that holds requests -->";
 
 const HOLD_DOCUMENTS: usize = 6;
@@ -427,7 +427,7 @@ fn a_document_that_holds_runs_under_a_host_that_holds_requests() {
             let words = refusal(&block.body);
             assert!(
                 words.as_deref().is_some_and(|words| words.ends_with(
-                    ".scheduler.mode: an admission in `enforce`, under a host that holds no request is not in this build"
+                    ".scheduler: a scheduler, under a host that holds no request is not in this build"
                 )),
                 "the stock catalog on a document that holds of the {name} says {words:?}"
             );
@@ -445,7 +445,7 @@ fn a_document_that_holds_runs_under_a_host_that_holds_requests() {
             #[cfg(not(feature = "in-process"))]
             assert!(
                 refused.as_deref().is_some_and(|words| words.ends_with(
-                    ".scheduler.mode: an admission in `enforce`, under a host that holds no request is not in this build"
+                    ".scheduler: a scheduler, under a host that holds no request is not in this build"
                 )),
                 "a document that holds of the {name}, in a build without the engine over worker lists, says {refused:?}"
             );

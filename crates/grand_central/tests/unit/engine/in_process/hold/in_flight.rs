@@ -220,7 +220,6 @@ async fn candidate_in_flight_persists_across_policy_reload_and_shared_pools() {
                         "single": [{ "limit": limit, "metrics": [{ "name": "candidate.in_flight" }] }]
                     },
                     "scheduler": {
-                        "mode": "enforce",
                         "retry_after_s": { "min": 1, "max": 2 },
                         "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
                     }
@@ -230,7 +229,6 @@ async fn candidate_in_flight_persists_across_policy_reload_and_shared_pools() {
                         "single": [{ "limit": limit, "metrics": [{ "name": "candidate.in_flight" }] }]
                     },
                     "scheduler": {
-                        "mode": "enforce",
                         "retry_after_s": { "min": 1, "max": 2 },
                         "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
                     }
@@ -2142,7 +2140,6 @@ async fn candidate_in_flight_placement_guard_reconciles_refresh_reloads_and_comb
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{
                         "priority": -1,
@@ -2750,7 +2747,6 @@ async fn candidate_in_flight_ahead_cancel_requests_shared_admission_reconcile_an
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
                 }
@@ -2763,7 +2759,6 @@ async fn candidate_in_flight_ahead_cancel_requests_shared_admission_reconcile_an
                     "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
                 }
@@ -3136,7 +3131,6 @@ async fn candidate_in_flight_live_count_survives_cancel_and_wakes_sibling_after_
                         "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }]
                     },
                     "scheduler": {
-                        "mode": "enforce",
                         "retry_after_s": { "min": 1, "max": 2 },
                         "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
                     }
@@ -3146,7 +3140,6 @@ async fn candidate_in_flight_live_count_survives_cancel_and_wakes_sibling_after_
                         "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }]
                     },
                     "scheduler": {
-                        "mode": "enforce",
                         "retry_after_s": { "min": 1, "max": 2 },
                         "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
                     }
@@ -3229,7 +3222,6 @@ fn two_in_flight_admissions(
                 }]
             },
             "scheduler": {
-                "mode": "enforce",
                 "retry_after_s": { "min": 1, "max": 2 },
                 "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
             }
@@ -3677,7 +3669,6 @@ async fn candidate_in_flight_ahead_races_unleased_guards_and_deferred_restate_wa
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
                 }
@@ -3858,7 +3849,6 @@ async fn candidate_in_flight_unleased_sibling_and_unsent_multi_ahead_preemption(
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
                 }
@@ -4073,7 +4063,6 @@ async fn candidate_in_flight_pre_reload_alone_placements_notify_limit_and_wake_w
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
                 }
@@ -4101,7 +4090,6 @@ async fn candidate_in_flight_pre_reload_alone_placements_notify_limit_and_wake_w
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
                 }
@@ -4259,7 +4247,6 @@ async fn candidate_in_flight_observer_deadlock_freedom_races_and_unobservable_wo
                         "single": [{ "limit": limit_a, "metrics": [{ "name": "candidate.in_flight" }] }]
                     },
                     "scheduler": {
-                        "mode": "enforce",
                         "retry_after_s": { "min": 1, "max": 2 },
                         "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
                     }
@@ -4269,7 +4256,6 @@ async fn candidate_in_flight_observer_deadlock_freedom_races_and_unobservable_wo
                         "single": [{ "limit": limit_b, "metrics": [{ "name": "candidate.in_flight" }] }]
                     },
                     "scheduler": {
-                        "mode": "enforce",
                         "retry_after_s": { "min": 1, "max": 2 },
                         "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
                     }
@@ -4462,7 +4448,6 @@ async fn candidate_in_flight_observer_deadlock_freedom_races_and_unobservable_wo
                             ]
                         },
                         "scheduler": {
-                            "mode": "enforce",
                             "retry_after_s": { "min": 1, "max": 2 },
                             "queues": [{
                                 "priority": -1,
@@ -4478,7 +4463,6 @@ async fn candidate_in_flight_observer_deadlock_freedom_races_and_unobservable_wo
                             "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }]
                         },
                         "scheduler": {
-                            "mode": "enforce",
                             "retry_after_s": { "min": 1, "max": 2 },
                             "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
                         }
@@ -7292,7 +7276,6 @@ fn two_model_spec(model_a: &str, a_limits: Value, model_b: &str, b_limits: Value
             "obs": {
                 "load_limits": a_limits,
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }]
                 }
@@ -7300,7 +7283,6 @@ fn two_model_spec(model_a: &str, a_limits: Value, model_b: &str, b_limits: Value
             "unobs": {
                 "load_limits": b_limits,
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }]
                 }
@@ -7735,7 +7717,6 @@ async fn completion_does_not_grant_starved_first_fit_ticket_while_worker_load_pa
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{
                         "priority": -1,

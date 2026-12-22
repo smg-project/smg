@@ -76,7 +76,9 @@ fn heard(limits: Value) -> PolicySpec {
 }
 
 fn applied(document: &PolicySpec) -> AppliedSpec {
-    let catalog = StageRegistry::builtin().stating_tenants();
+    let catalog = StageRegistry::builtin()
+        .stating_tenants()
+        .holding_requests();
     let applied = AppliedSpec::validate_in(document, &catalog, &[]);
     applied.expect("the document validates")
 }
@@ -767,12 +769,12 @@ fn a_charged_pick_beside_a_load_limit_over_sends_holds_no_lease_and_its_send_is_
     let mut judged = judged.expect("a placement");
     let leased = ids();
     assert!(leased > before, "the load limit's own binding is leased");
-    assert_eq!(super::load_limits_of(engine), [(0.0, 200.0, 2)]);
+    assert_eq!(super::load_limits_of(engine), [(1.0, 200.0, 2)]);
     let mut later = [plain(true), plain(true)];
     assert_eq!(ids(), leased, "neither takes an id");
     let four = [("capped".to_owned(), 0, [4, 0, 0, 0, 0], 1)];
     assert_eq!(capped_of(engine), four, "one charge a pick");
-    let mut sent = 0.0;
+    let mut sent = 1.0;
     for placement in &mut later {
         placement.sent(Side::Single);
         sent += 1.0;

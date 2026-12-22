@@ -12,9 +12,7 @@ use smg_worker::{
 };
 
 use crate::{
-    document::spec::{
-        Admission, AdmissionMode, AppliedSpec, DecodePick, FilterSpec, Override, PolicySpec,
-    },
+    document::spec::{Admission, AppliedSpec, DecodePick, FilterSpec, Override, PolicySpec},
     engine::{
         decision::{Decision, ShedReason, Targets, ADMISSION, ADMISSION_CLOSED},
         decision_engine::{DecisionRefused, HeldDecision, HeldDecode},
@@ -75,7 +73,6 @@ fn holding(
     let written = json!({
         "load_limits": load_limits,
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": queue_size, "timeout_ms": 1000 }],
         },
@@ -126,15 +123,7 @@ fn logging(mut document: PolicySpec, number: u64, load_limits: Value, share: f64
 }
 
 fn log_hosted(document: &PolicySpec) -> &'static InProcess {
-    let catalog = StageRegistry::builtin();
-    let applied = AppliedSpec::validate_in(document, &catalog, &[]);
-    let applied = applied.expect("the document validates");
-    Box::leak(Box::new(InProcess::new(applied)))
-}
-
-/// A controller ignores the spec's `share` and uses the whole limit.
-fn served(document: &PolicySpec) -> &'static InProcess {
-    let catalog = StageRegistry::builtin().reading_no_share();
+    let catalog = StageRegistry::builtin().holding_requests();
     let applied = AppliedSpec::validate_in(document, &catalog, &[]);
     let applied = applied.expect("the document validates");
     Box::leak(Box::new(InProcess::new(applied)))
@@ -243,7 +232,7 @@ fn an_unbooked_requests_words_count_its_send_and_end_no_booking() {
 }
 
 #[test]
-fn a_count_only_admission_at_a_share_under_one_books_a_pass_to_its_send() {
+fn an_admission_at_a_share_under_one_books_a_pass_to_its_send() {
     let load_limits =
         json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = log_hosted(&logging(stock("round_robin"), 1, load_limits, 0.5));
@@ -251,91 +240,34 @@ fn a_count_only_admission_at_a_share_under_one_books_a_pass_to_its_send() {
     let members = PublishedList::new(Arc::clone(&list));
     let place = || {
         let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
-        engine.place(&request).expect("a placement")
+        engine.place(&request)
     };
-    let mut passed = [place(), place(), place(), place()];
-    let mut over = place();
-    let also_over = place();
+    let [mut first, second, third, last] = [
+        place().expect("1"),
+        place().expect("2"),
+        place().expect("3"),
+        place().expect("4"),
+    ];
+    assert!(matches!(place(), Err(Unplaced::Held(_))));
+    assert!(matches!(place(), Err(Unplaced::Held(_))));
     assert_eq!(
         counted(engine, AdmissionResult::Passed),
         4,
         "one a worker: its half of each"
     );
-    assert_eq!(counted(engine, AdmissionResult::WouldHold), 2);
+    assert_eq!(counted(engine, AdmissionResult::Held), 2);
     assert_eq!(
         held(engine),
         (vec![4.0], 4),
         "each pass is on its worker ahead of its send, and no other request"
     );
     assert_eq!(stood(engine), (vec![vec![1.0; 4]], 0));
-    let at = passed
-        .iter()
-        .position(|p| Arc::ptr_eq(&p.worker, &over.worker))
-        .expect("one booking on every worker");
-    passed.swap(0, at);
-    let [shared, mut first, second, last] = passed;
     first.sent(Side::Single);
     assert_eq!(held(engine), (vec![4.0], 3), "a send is read once");
-    over.sent(Side::Single);
-    assert_eq!(held(engine), (vec![5.0], 3), "read at its send alone");
-    // The extra send keeps its worker full even if a booking there ends.
-    drop(shared);
-    assert_eq!(held(engine), (vec![4.0], 2));
-    assert_eq!(stood(engine), (vec![vec![1.0; 4]], 0));
-    let third_over = place();
-    assert_eq!(counted(engine, AdmissionResult::WouldHold), 3);
-    let reopened = Arc::clone(&second.worker);
     drop(second);
-    assert_eq!(held(engine), (vec![3.0], 1), "given up ahead of its send");
-    let fits = place();
-    assert_eq!(counted(engine, AdmissionResult::Passed), 5);
-    assert!(Arc::ptr_eq(&fits.worker, &reopened));
-    drop(last);
-    assert_eq!(held(engine), (vec![3.0], 1));
-    drop((first, over, also_over, third_over, fits));
-    assert_eq!(held(engine), (vec![2.0], 0), "the two sends");
-}
-
-#[test]
-fn a_count_only_admission_at_the_whole_share_books_nothing_behind_its_judgment() {
-    let load_limits =
-        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
-    let engine = log_hosted(&logging(stock("round_robin"), 1, load_limits, 1.0));
-    let list = pool(2);
-    let members = PublishedList::new(Arc::clone(&list));
-    let place = || {
-        let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
-        engine.place(&request).expect("a placement")
-    };
-    let mut burst: Vec<_> = (0..6).map(|_| place()).collect();
-    assert_eq!(
-        counted(engine, AdmissionResult::Passed),
-        6,
-        "each finds both workers with room"
-    );
-    assert_eq!(
-        (held(engine), stood(engine).1),
-        ((vec![0.0], 0), 0),
-        "no part stands on a worker, and no turn is out"
-    );
-    let document = engine.in_force();
-    let admitted = document
-        .spec
-        .engine()
-        .admitted()
-        .expect("an admission is on");
-    assert!(!admitted.holds(), "no word of a lease ends a booking");
-    for placed in burst.iter_mut().take(4) {
-        placed.sent(Side::Single);
-    }
-    assert_eq!(held(engine), (vec![4.0], 0));
-    let late = place();
-    assert_eq!(
-        counted(engine, AdmissionResult::WouldHold),
-        1,
-        "each worker stands at its limit"
-    );
-    drop((burst, late));
+    assert_eq!(held(engine), (vec![3.0], 2), "given up ahead of its send");
+    drop((first, third, last));
+    assert_eq!(held(engine), (vec![1.0], 0), "the one send");
 }
 
 /// A missing key's `entry` would reserve space even when unbooking from a never-used map.
@@ -850,7 +782,7 @@ fn a_pair_books_its_prefill_to_its_send_and_its_decode_to_its_issue() {
 }
 
 #[test]
-fn a_pair_under_count_only_at_a_share_under_one_books_as_under_enforce() {
+fn a_pair_at_a_share_under_one_books_to_its_send() {
     let load_limits = json!({
         "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
         "decode": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
@@ -858,8 +790,8 @@ fn a_pair_under_count_only_at_a_share_under_one_books_as_under_enforce() {
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = log_hosted(&logging(presets, 1, load_limits, 0.5));
     let sides = Sides::two();
-    let place = || engine.place(&sides.request(false)).expect("a placement");
-    let mut first = place();
+    let place = || engine.place(&sides.request(false));
+    let mut first = place().expect("a placement");
     assert_eq!(counted(engine, AdmissionResult::Passed), 1, "judged once");
     assert_eq!(
         held(engine),
@@ -869,72 +801,14 @@ fn a_pair_under_count_only_at_a_share_under_one_books_as_under_enforce() {
     first.sent(Side::Prefill);
     assert_eq!(held(engine), (vec![1.0, 1.0], 0), "the prefill is a send");
 
-    let fitted: Vec<_> = (0..3).map(|_| place()).collect();
+    let fitted: Vec<_> = (0..3).map(|_| place().expect("a placement")).collect();
     assert_eq!(held(engine), (vec![4.0, 4.0], 3));
     assert_eq!(stood(engine).0, [[2.0, 2.0], [2.0, 2.0]]);
-    let over = place();
+    assert!(matches!(place(), Err(Unplaced::Held(_))));
     assert_eq!(counted(engine, AdmissionResult::Passed), 4);
-    assert_eq!(counted(engine, AdmissionResult::WouldHold), 1);
-    assert_eq!(held(engine), (vec![4.0, 5.0], 3), "it books none");
-    drop((first, fitted, over));
-}
-
-fn asked(engine: &InProcess, lists: WorkerLists<'_>, seed: u64) -> Decision {
-    let asker = Asker {
-        ticket: None,
-        wait_left: None,
-        minted_under: 3 << LeaseId::MINTED_UNDER,
-        holds: true,
-        gateway: GatewayId(7),
-        body_tokens: 0,
-    };
-    let mut request = stated();
-    request.facts.priority = -100;
-    request.facts.seed = seed;
-    if matches!(lists, WorkerLists::Pair(_)) {
-        request.facts.phase = Phase::Prefill;
-    }
-    let asks = Asks {
-        members: lists,
-        ..Asks::of(request, None)
-    };
-    let document = engine.in_force();
-    let front = engine.under(&document);
-    let decided = front.decide_without_lease_beside(&asks, Some(&asker), Instant::now(), None);
-    decided.expect("a decision").0
-}
-
-#[test]
-fn a_controllers_single_under_count_only_is_counted_once_and_keeps_no_booking() {
-    let load_limits =
-        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
-    let engine = served(&logging(stock("round_robin"), 1, load_limits, 0.5));
-    let members = PublishedList::new(pool(4));
-    for seed in 1..=6 {
-        let decided = asked(engine, WorkerLists::Single(members.lent()), seed);
-        assert!(decided.pick().is_some(), "no pick: {decided:?}");
-    }
-    assert_eq!(counted(engine, AdmissionResult::Passed), 6, "each once");
-    assert_eq!(counted(engine, AdmissionResult::WouldHold), 0);
-    assert_eq!(held(engine), (vec![0.0], 0), "nothing stays booked");
-}
-
-#[test]
-fn a_controllers_pair_under_count_only_is_counted_once_and_keeps_no_booking() {
-    let load_limits = json!({
-        "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
-        "decode": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
-    });
-    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-    let engine = served(&logging(presets, 1, load_limits, 0.5));
-    let sides = Sides::two();
-    for seed in 1..=6 {
-        let decided = asked(engine, WorkerLists::Pair(sides.lists()), seed);
-        assert!(decided.pick().is_some(), "no pick: {decided:?}");
-    }
-    assert_eq!(counted(engine, AdmissionResult::Passed), 6, "each once");
-    assert_eq!(counted(engine, AdmissionResult::WouldHold), 0);
-    assert_eq!(held(engine), (vec![0.0, 0.0], 0), "nothing stays booked");
+    assert_eq!(counted(engine, AdmissionResult::Held), 1);
+    assert_eq!(held(engine), (vec![4.0, 4.0], 3), "held pair books none");
+    drop((first, fitted));
 }
 
 #[test]
@@ -1535,7 +1409,7 @@ fn the_step_holds_its_callers_word_to_the_load_limits_own() {
         None,
         None,
         now,
-        true,
+        false,
     ));
 }
 
@@ -2079,4 +1953,32 @@ async fn a_worker_read_panic_in_restate_counts_upkeep_fault_publishes_latch_and_
         masks[panicker].store(0, SeqCst);
         drop(place(Some(ticket)).expect("turned request places after sweep"));
     }
+}
+
+#[test]
+fn a_scheduler_without_mode_holds_when_load_limit_is_full() {
+    let mut document = stock("round_robin");
+    let written = json!({
+        "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
+        "scheduler": {
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "size": 4, "timeout_ms": 1000 }],
+        },
+    });
+    let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
+    document.generation = 1;
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let engine = hosted(&document);
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let req = || request(0, 0, None, WorkerLists::Single(members.lent()));
+    let first = engine.place(&req()).expect("first request passes");
+    let second = engine.place(&req());
+    assert!(
+        matches!(second, Err(Unplaced::Held(_))),
+        "second request must be held without scheduler.mode: {:?}",
+        second.map(|_| ())
+    );
+    drop(first);
 }

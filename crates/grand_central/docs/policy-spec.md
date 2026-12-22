@@ -433,9 +433,9 @@ A binding names the admission.
 The validator checks each one's shape.
 One that a binding names is on, and one that no binding names does nothing.
 
-One that is on, with its scheduler in `count-only`, runs in an SMG gateway, in the standalone service and in a host that links the library.
-The engine judges each request of a held band against the load limits and counts it as `passed` or `would-hold`.
-It places the request at once.
+One that is on, with a `scheduler`, holds requests in an SMG gateway (with `--priority-scheduler-enabled` off), in the standalone service and in a host whose catalog says `holding_requests`.
+The engine judges each request of a held band against the load limits and counts it as `passed`, `held`, `full`, `band-full` or `closed`.
+An admission with `load_limits` and no `scheduler` steers placement through `has-capacity` and `not-overloaded` without holding requests.
 
 Each worker is overloaded if any limit for its role closes at the request's priority.
 At every priority, `has-capacity` and `not-overloaded` read that verdict.
@@ -452,15 +452,10 @@ The standalone service charges a request at the ask it decides, by the size the 
 It counts each limit's whole amount, once for every gateway, and reads no `share`.
 A gateway under it still counts what it decides alone, by its `share`.
 
-Under `count-only` at a `share` of 1 a judged request keeps no booking: its part reaches a worker at its send, not at its pick.
-The same holds under `auto` in a host that states no count of hosts.
-So requests that are picked and not yet sent stand on no worker's load, and `would-hold` reads low under a burst.
-[What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) lists what holds in a host that links the library.
-
-Under a scheduler, a `share` under 1 or `auto` with a host count keeps each passing request's booking until its send, as under `enforce`.
+Under a scheduler, each passing request keeps its booking until its send or release.
 An arrival sees earlier picks, but requests that arrive before any pick can pass together.
-Such a spec pays what one that holds requests pays for each word of a lease and for a pair: [Cost](admission.md#cost) has the counts.
 The standalone service judges at the whole `share`, whatever the spec states: a controller judges each worker once for every gateway.
+[What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) lists what holds in a host that links the library.
 
 An admission with no scheduler keeps no booking at any `share`: its sends count at the send, not at the pick.
 
@@ -585,8 +580,7 @@ admissions:                          # at most 16
               multiplier: 1
           headroom_percent: 0        # a whole number, 0 to 99
           reopen_at_percent: 90      # a whole number, 1 to 100
-    scheduler:                       # optional; when written, each non-encode role under load_limits needs a sent. metric, or candidate.in_flight on single or prefill
-      mode: count-only               # count-only | enforce
+    scheduler:                       # optional; when written, always enforces; each non-encode role under load_limits needs a sent. metric, or candidate.in_flight on single or prefill
       retry_after_s:                 # required; the range of a refusal's retry hint, in seconds
         min:
         max:
@@ -609,7 +603,7 @@ admissions:                          # at most 16
 |---|---|---|
 | `load_limits` | Up to six load limits across all roles. | None |
 | `scheduler` | Queues for limits that count sends or requests in flight. | None (optional; requires a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`, per non-`encode` role) |
-| `share` | A host's part of each worker's ceiling and each budget: above 0 to 1, or `auto`. Under 1, or where `auto` follows a count, a `count-only` pass stays booked. | `auto` |
+| `share` | A host's part of each worker's ceiling and each budget: above 0 to 1, or `auto`. | `auto` |
 | `rate_limits` | The rate limits, at most 4. An empty list reads as left out. | None |
 
 A load limit's `sent.` metrics leave out each send whose request ended, where its host tells that end and its profile sets no `sent_ttl_ms` ([The load limits](admission.md#the-load-limits)).
@@ -642,10 +636,10 @@ A limit is a budget for a minute:
 | `refusal` | The answer to a request that the limit refuses: a `status`, and `headers` added as written. | Status 429, no header |
 
 A scheduler holds requests for the limits that count sends.
+A written scheduler always enforces.
 
 | Field | What it holds | Default |
 |---|---|---|
-| `mode` | `count-only` judges and counts. `enforce` also holds. | `count-only` |
 | `retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`, each 1 to 65535 seconds. | Required |
 | `size` | The cap: the most requests held in one host over all the queues, from 1 to 65535. | The sum of the queues' sizes, 65535 at the most |
 | `queues` | From 1 to 8 queues in any list order. The queue with the higher priority goes first. | Required |
@@ -925,7 +919,7 @@ An admission that is on is refused as not in this build in these cases:
 
 - In a build without the `in-process` feature, which holds no engine over worker lists.
 
-- A scheduler's `mode: enforce`, under a host that does not hold requests.
+- A written `scheduler`, under a host that does not hold requests.
 
 - A limit's `mode: enforce`, where an amount times a `share` written as a number is under 1.
 
@@ -968,10 +962,9 @@ bindings:
 
 Here the spec lists one admission, and no binding names it.
 The admission is off, so it changes no decision.
-Its scheduler leaves `mode` out, so once on it would only judge and count: `count-only` is the default.
 
-A binding that names the admission switches it on under every stage catalog.
-Here the scheduler also asks to hold requests, so the stock catalog refuses its `mode`.
+A binding that names the admission switches it on.
+Because its admission writes a `scheduler`, it asks to hold requests, so the stock catalog refuses `scheduler`.
 
 <!-- refused -->
 ```yaml
@@ -990,7 +983,6 @@ admissions:
             - name: load.queued
             - name: sent.requests
     scheduler:
-      mode: enforce
       retry_after_s: { min: 10, max: 30 }
       queues:
         - priority: -1
@@ -1003,11 +995,11 @@ bindings:
 ```
 
 ```text
-admissions.batch.scheduler.mode: an admission in `enforce`, under a host that holds no request is not in this build
+admissions.batch.scheduler: a scheduler, under a host that holds no request is not in this build
 ```
 
 An SMG gateway runs this spec with its priority scheduler off.
-Omit `mode` to run the scheduler in `count-only`, which judges and counts each request without holding it.
+Omit `scheduler` to steer placement with `load_limits` alone without holding requests.
 Its metrics endpoint shows what each admission counts: [Admissions](metrics.md#admissions) lists the ten families.
 
 The standalone service also runs this admission.
@@ -3182,7 +3174,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | `labels` | A list that is not empty, under a host that does not hold labels. | Labels of `view.labels`, each once. |
 | `canary.tenants` | Any value, under a host that states no tenant. | Ids listed in `tenants`, each once. |
 | `override` | `allowed` in a host that hands the engine no name. | See [A request that names its profile](#a-request-that-names-its-profile). |
-| `admissions.NAME.scheduler.mode` | `enforce`, under a host that does not hold requests. | `count-only`. |
+| `admissions.NAME.scheduler` | A written scheduler, under a host that does not hold requests. | Omit `scheduler` to keep unscheduled `load_limits`. |
 | `admissions.NAME.rate_limits` | A limit of an admission that is on, in a build without the `in-process` feature. | See [Admissions](#admissions). |
 | `admissions.NAME.rate_limits[N].shared` | A per-tenant limit in an active admission on a host that cannot state tenants. | `true` for one budget across the admission. |
 | `admissions.NAME.scheduler.queues[N].order` | `tenant-fair` in an admission that is on, under a host that states no tenant. | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`. |

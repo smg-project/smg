@@ -1816,7 +1816,7 @@ A flag passes three steps, each in a release of its own:
 
 ## Count-only
 
-[Hold low-priority requests](hold-low-priority-requests.md#try-it-in-count-only-first) says what `mode: count-only` counts and what skews the counts: the rows below are the design's own.
+[Hold low-priority requests](hold-low-priority-requests.md#tune-limits-before-adding-a-scheduler) explains how to tune limits before adding a scheduler: the rows below are the design's own.
 
 - No ticket is issued and no request waits.
   So a host that cannot hold a request can still run the scheduler in `count-only`.
