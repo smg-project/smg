@@ -230,10 +230,7 @@ macro_rules! impl_subscribe_kv_events {
             &self,
             request: $crate::common_proto::SubscribeKvEventsRequest,
         ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
-            let ch = self
-                .channel
-                .kv_channel(Some(request.start_sequence_number))
-                .await?;
+            let ch = self.channel.kv_channel(Some(!request.loads_only)).await?;
             let request = tonic::Request::new(request);
             let mut client = Self::proto_client(ch)
                 .max_decoding_message_size($crate::KV_EVENT_MAX_DECODING_MESSAGE_SIZE);

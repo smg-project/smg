@@ -6097,12 +6097,12 @@ async fn poll_mode_for_unsuppresses_fallback_poll_when_primary_failed_or_unreach
         "poll_mode_for keeps fresh pushed load suppressed so failed recovery probes do not retire it"
     );
     assert!(
-        liveness::needs_primary_recovery(&worker),
+        liveness::needs_recovery(&worker),
         "transport_failure_pending must request a primary recovery-only probe"
     );
 
     rt.note_contact();
-    assert!(!liveness::needs_primary_recovery(&worker));
+    assert!(!liveness::needs_recovery(&worker));
 
     worker.set_stall(Some(StallReason::Unreachable));
     assert_eq!(
@@ -6110,12 +6110,12 @@ async fn poll_mode_for_unsuppresses_fallback_poll_when_primary_failed_or_unreach
         PollMode::Suppressed
     );
     assert!(
-        liveness::needs_primary_recovery(&worker),
+        liveness::needs_recovery(&worker),
         "StallReason::Unreachable must request a primary recovery-only probe"
     );
 
     worker.set_stall(None);
-    assert!(!liveness::needs_primary_recovery(&worker));
+    assert!(!liveness::needs_recovery(&worker));
 }
 
 #[tokio::test]

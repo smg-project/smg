@@ -188,25 +188,43 @@ fn jittered_delay_ms(step_ms: u64, draw: u64) -> u64 {
     floor + offset
 }
 
-type PrimaryProbe<'a> = (&'a Arc<dyn EngineConnection>, &'a Arc<AtomicU64>);
-
-fn maybe_probe_primary((c, g): PrimaryProbe<'_>, r: &Arc<ArcSwap<EngineRoster>>) {
+fn kv_contact(w: Option<&Arc<dyn Worker>>, g: Option<&Arc<AtomicU64>>, r: &ArcSwap<EngineRoster>) {
+    let Some(g) = g else {
+        w.inspect(|w| liveness::on_contact(w));
+        return;
+    };
+    w.inspect(|w| liveness::on_sibling_contact(w));
     let (now, prev) = (liveness::now_ms().max(1), g.load(Ordering::Acquire));
+    let snap = r.load();
     if prev == u64::MAX
         || (prev != 0 && now.saturating_sub(prev) < 1_000)
-        || !r.load().all().iter().any(liveness::needs_primary_recovery)
+        || !snap.all().iter().any(liveness::needs_recovery)
         || g.compare_exchange(prev, u64::MAX, Ordering::AcqRel, Ordering::Relaxed)
             .is_err()
     {
         return;
     }
-    let (c, r, g) = (Arc::clone(c), Arc::clone(r), Arc::clone(g));
+    let mut targets = snap.all().to_vec();
+    targets.retain(liveness::needs_recovery);
+    let g = Arc::clone(g);
     #[expect(clippy::disallowed_methods, reason = "bounded by SUBSCRIBE_DEADLINE")]
     tokio::spawn(async move {
-        let res = tokio::time::timeout(SUBSCRIBE_DEADLINE, c.get_loads()).await;
-        if res.is_ok_and(|x| x.is_ok()) {
-            r.load().all().iter().for_each(liveness::on_contact);
-        }
+        let d = SUBSCRIBE_DEADLINE;
+        futures::future::join_all(targets.into_iter().map(|w| async move {
+            if let Ok(Ok(Some(c))) = tokio::time::timeout(d, w.engine_connection()).await {
+                let had = w.engine_connection_if_initialized().is_some();
+                let res = tokio::time::timeout(d, c.get_loads()).await;
+                let cur = w.engine_connection_if_initialized();
+                match (had && cur.is_none_or(|x| !Arc::ptr_eq(&x, &c)), res) {
+                    (false, Ok(Ok(_))) => liveness::on_contact(&w),
+                    (false, Ok(Err(e))) if liveness::is_connection_code(e.code()) => {
+                        liveness::on_contact_failed(&w, "primary probe");
+                    }
+                    _ => {}
+                }
+            }
+        }))
+        .await;
         g.store(liveness::now_ms().max(1), Ordering::Release);
     });
 }
@@ -669,21 +687,15 @@ impl Rounds {
         let zmq = *sub.worker.connection_mode() == ConnectionMode::Zmq;
         // ZMQ stays rank-pinned; shared gRPC streams name no rank.
         let dp_rank = zmq.then(|| sub.worker.dp_rank()).flatten();
-        let isolated = match tokio::select! {
-            prepared = backend_client.prepare_kv_events_channel() => prepared,
+        let Ok(isolated) = tokio::select!(
+            p = backend_client.prepare_kv_events_channel() => p.inspect_err(|e| warn!(worker_url = %Endpoint::redacted_str(worker_url), error = %e, "Failed to prepare KV event channel, retrying")),
             _ = &mut *shutdown_rx => return Round::Shutdown,
-        } {
-            Ok(isolated) => isolated,
-            Err(e) => {
-                warn!(worker_url = %Endpoint::redacted_str(worker_url), error = %e, "Failed to prepare KV event channel, retrying");
-                return Round::Backoff;
-            }
+        ) else {
+            return Round::Backoff;
         };
         let gate = Arc::new(AtomicU64::new(0));
-        let recovery = isolated.then_some((&backend_client, &gate));
-        if let Some(p) = recovery {
-            maybe_probe_primary(p, &sub.roster);
-        }
+        let recovery = isolated.then_some(&gate);
+        kv_contact(None, recovery, &sub.roster);
         let subscribed = subscribe_with_deadline(
             backend_client.as_ref(),
             start_seq,
@@ -886,17 +898,11 @@ impl Rounds {
         stream: impl futures::Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin,
         snapshot: &mut Option<SnapshotProgress>,
         shutdown_rx: &mut oneshot::Receiver<()>,
-        recovery: Option<PrimaryProbe<'_>>,
+        recovery: Option<&Arc<AtomicU64>>,
     ) -> Drained {
         let mut applied = false;
         let runtime = sub.worker.runtime_state();
-        let contact = |w: &Arc<dyn Worker>| match recovery {
-            Some(p) => {
-                liveness::on_sibling_contact(w);
-                maybe_probe_primary(p, &sub.roster);
-            }
-            None => liveness::on_contact(w),
-        };
+        let contact = |w: &Arc<dyn Worker>| kv_contact(Some(w), recovery, &sub.roster);
         let on_load = |b: &KvEventBatch, l: &EngineLoad| Self::forward_record(sub, b, l, &contact);
         let result = match sub.role {
             Role::Index { sink, id } => {
@@ -4129,5 +4135,438 @@ mod tests {
             loads_calls.load(Ordering::Acquire) >= 1,
             "primary recovery probe must call get_loads on primary"
         );
+    }
+
+    #[tokio::test]
+    async fn failed_primary_recovery_probe_refreshes_unreachable_cooldown_without_withdrawing_load()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::{
+            connection::engine::{AdminAnswer, HealthAnswer},
+            worker::{ProfileOptions, WorkerLoadResponse},
+        };
+
+        #[derive(Debug)]
+        struct FailingPrimary {
+            status: Arc<Mutex<Status>>,
+            loads_calls: Arc<AtomicUsize>,
+            script: Mutex<Option<Script>>,
+        }
+
+        #[async_trait::async_trait]
+        impl EngineConnection for FailingPrimary {
+            fn carries_admin_calls(&self) -> bool {
+                false
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            async fn health_answer(&self) -> Result<HealthAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn get_loads(&self) -> Result<WorkerLoadResponse, Status> {
+                self.loads_calls.fetch_add(1, Ordering::AcqRel);
+                Err(self.status.lock().unwrap().clone())
+            }
+            async fn flush_cache(&self, _: f32) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn start_profile(&self, _: &ProfileOptions) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn stop_profile(&self) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn model_labels(
+                &self,
+            ) -> Result<std::collections::HashMap<String, String>, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn server_labels(
+                &self,
+            ) -> Result<std::collections::HashMap<String, String>, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn prepare_kv_events_channel(&self) -> Result<bool, Status> {
+                Ok(true)
+            }
+            async fn subscribe_kv_events(
+                &self,
+                start_seq: u64,
+            ) -> Result<tonic::Streaming<KvEventBatch>, Status> {
+                let script = self.script.lock().unwrap().take().expect("script");
+                ScriptedEngine::new(script)
+                    .subscribe_kv_events(start_seq)
+                    .await
+            }
+            async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+        }
+
+        let status = Arc::new(Mutex::new(Status::unavailable("primary refusing")));
+        let loads_calls = Arc::new(AtomicUsize::new(0));
+        let engine = FailingPrimary {
+            status: Arc::clone(&status),
+            loads_calls: Arc::clone(&loads_calls),
+            script: Mutex::new(Some(Script::Stream(vec![Ok(stored_batch(&[(1, 16)]))]))),
+        };
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://iso-fail-probe.invalid:50051")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .health_config(no_health_check())
+                .engine_connection(engine)
+                .build(),
+        );
+        let rt = worker.runtime_state().unwrap();
+        rt.note_transport_failure();
+        worker.set_stall(Some(StallReason::Unreachable));
+
+        // Let the unreachable timer age past the 150 ms trial window before the probe fires.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let sink = Said::default();
+        let avail = parking_lot::Mutex::new(());
+        let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
+        let sub = WorkerSubscription {
+            worker: &worker,
+            worker_url: worker.url(),
+            roster: EngineRoster::single_cell(&worker),
+            role: Role::Index {
+                sink: &sink,
+                id: 101,
+            },
+            model_id: "m",
+            load_sink: None,
+            wake: None,
+            avail: &avail,
+        };
+        let mut backoff = Backoff::new();
+        let _ = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while loads_calls.load(Ordering::Acquire) < 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("recovery probe ran");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        assert!(
+            !rt.try_release_unreachable_trial(Duration::from_millis(150)),
+            "Unavailable from primary recovery probe must refresh unreachable_since so trial cannot release Unreachable"
+        );
+        assert_eq!(worker.stall_reason(), Some(StallReason::Unreachable));
+
+        // A non-connection error (DeadlineExceeded) must NOT refresh unreachable_since.
+        *status.lock().unwrap() = Status::deadline_exceeded("slow primary");
+        let conn = worker
+            .engine_connection_if_initialized()
+            .expect("cached engine");
+        conn.downcast_arc::<FailingPrimary>()
+            .expect("FailingPrimary")
+            .script
+            .lock()
+            .unwrap()
+            .replace(Script::Stream(vec![Ok(stored_batch(&[(2, 16)]))]));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _ = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while loads_calls.load(Ordering::Acquire) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("second recovery probe ran");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            rt.try_release_unreachable_trial(Duration::from_millis(150)),
+            "non-connection DeadlineExceeded must not refresh unreachable_since"
+        );
+    }
+
+    #[tokio::test]
+    async fn detached_recovery_probe_does_not_hold_strong_roster_across_unimplemented_exit() {
+        use tokio::sync::Notify;
+
+        use crate::{
+            connection::engine::{AdminAnswer, HealthAnswer},
+            worker::{ProfileOptions, WorkerLoadResponse},
+        };
+
+        #[derive(Debug)]
+        struct SlowUnimplementedEngine {
+            probe_started: Arc<Notify>,
+            release_probe: Arc<Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl EngineConnection for SlowUnimplementedEngine {
+            fn carries_admin_calls(&self) -> bool {
+                false
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            async fn health_answer(&self) -> Result<HealthAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn get_loads(&self) -> Result<WorkerLoadResponse, Status> {
+                self.probe_started.notify_one();
+                self.release_probe.notified().await;
+                Ok(WorkerLoadResponse::default())
+            }
+            async fn flush_cache(&self, _: f32) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn start_profile(&self, _: &ProfileOptions) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn stop_profile(&self) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn model_labels(
+                &self,
+            ) -> Result<std::collections::HashMap<String, String>, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn server_labels(
+                &self,
+            ) -> Result<std::collections::HashMap<String, String>, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn prepare_kv_events_channel(&self) -> Result<bool, Status> {
+                Ok(true)
+            }
+            async fn subscribe_kv_events(
+                &self,
+                _: u64,
+            ) -> Result<tonic::Streaming<KvEventBatch>, Status> {
+                Err(Status::unimplemented("relay disabled"))
+            }
+            async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
+                Err(Status::unimplemented("relay disabled"))
+            }
+        }
+
+        let probe_started = Arc::new(Notify::new());
+        let release_probe = Arc::new(Notify::new());
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://iso-unimpl-probe.invalid:50051")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .health_config(no_health_check())
+                .engine_connection(SlowUnimplementedEngine {
+                    probe_started: Arc::clone(&probe_started),
+                    release_probe: Arc::clone(&release_probe),
+                })
+                .build(),
+        );
+        worker.runtime_state().unwrap().note_transport_failure();
+        worker.set_stall(Some(StallReason::Unreachable));
+
+        let sink = Said::default();
+        let avail = parking_lot::Mutex::new(());
+        let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
+        let roster = EngineRoster::single_cell(&worker);
+        let sub = WorkerSubscription {
+            worker: &worker,
+            worker_url: worker.url(),
+            roster: Arc::clone(&roster),
+            role: Role::Index {
+                sink: &sink,
+                id: 102,
+            },
+            model_id: "m",
+            load_sink: None,
+            wake: None,
+            avail: &avail,
+        };
+        let mut backoff = Backoff::new();
+        let round = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
+        assert!(matches!(round, Round::Unsupported));
+        // Ensure the background recovery probe has entered its pending GetLoads RPC.
+        tokio::time::timeout(Duration::from_secs(2), probe_started.notified())
+            .await
+            .expect("recovery probe entered get_loads");
+        drop(sub);
+        assert_eq!(
+            Arc::strong_count(&roster),
+            1,
+            "detached recovery probe must not hold a strong Arc clone of roster across pending GetLoads"
+        );
+        release_probe.notify_waiters();
+    }
+
+    #[tokio::test]
+    async fn primary_recovery_probe_verifies_each_affected_rank_independently() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use crate::{
+            connection::engine::{AdminAnswer, HealthAnswer},
+            worker::{ProfileOptions, WorkerLoadResponse},
+        };
+
+        #[derive(Debug)]
+        struct PerRankEngine {
+            loads_ok: Arc<AtomicBool>,
+            loads_calls: Arc<AtomicUsize>,
+            script: Mutex<Option<Script>>,
+        }
+
+        #[async_trait::async_trait]
+        impl EngineConnection for PerRankEngine {
+            fn carries_admin_calls(&self) -> bool {
+                false
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            async fn health_answer(&self) -> Result<HealthAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn get_loads(&self) -> Result<WorkerLoadResponse, Status> {
+                self.loads_calls.fetch_add(1, Ordering::AcqRel);
+                if self.loads_ok.load(Ordering::Acquire) {
+                    Ok(WorkerLoadResponse::default())
+                } else {
+                    Err(Status::unavailable("rank primary down"))
+                }
+            }
+            async fn flush_cache(&self, _: f32) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn start_profile(&self, _: &ProfileOptions) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn stop_profile(&self) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn model_labels(
+                &self,
+            ) -> Result<std::collections::HashMap<String, String>, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn server_labels(
+                &self,
+            ) -> Result<std::collections::HashMap<String, String>, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn prepare_kv_events_channel(&self) -> Result<bool, Status> {
+                Ok(true)
+            }
+            async fn subscribe_kv_events(
+                &self,
+                start_seq: u64,
+            ) -> Result<tonic::Streaming<KvEventBatch>, Status> {
+                let script = self.script.lock().unwrap().take().expect("script");
+                ScriptedEngine::new(script)
+                    .subscribe_kv_events(start_seq)
+                    .await
+            }
+            async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+        }
+
+        let rank0_calls = Arc::new(AtomicUsize::new(0));
+        let rank1_ok = Arc::new(AtomicBool::new(false));
+        let rank1_calls = Arc::new(AtomicUsize::new(0));
+
+        let rank0: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://iso-dp.invalid:50051")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .dp_config(0, 2)
+                .health_config(no_health_check())
+                .engine_connection(PerRankEngine {
+                    loads_ok: Arc::new(AtomicBool::new(true)),
+                    loads_calls: Arc::clone(&rank0_calls),
+                    script: Mutex::new(Some(Script::Stream(vec![Ok(stored_batch(&[(1, 16)]))]))),
+                })
+                .build(),
+        );
+        let rank1: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://iso-dp.invalid:50051")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .dp_config(1, 2)
+                .health_config(no_health_check())
+                .engine_connection(PerRankEngine {
+                    loads_ok: Arc::clone(&rank1_ok),
+                    loads_calls: Arc::clone(&rank1_calls),
+                    script: Mutex::new(None),
+                })
+                .build(),
+        );
+        // Carrier rank0 is healthy; rank1's primary has failed and is Unreachable.
+        rank1.runtime_state().unwrap().note_transport_failure();
+        rank1.set_stall(Some(StallReason::Unreachable));
+
+        let roster = Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers(&[
+            Arc::clone(&rank0),
+            Arc::clone(&rank1),
+        ])));
+        let sink = Said::default();
+        let avail = parking_lot::Mutex::new(());
+        let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
+        let sub = WorkerSubscription {
+            worker: &rank0,
+            worker_url: rank0.url(),
+            roster,
+            role: Role::Index {
+                sink: &sink,
+                id: 103,
+            },
+            model_id: "m",
+            load_sink: None,
+            wake: None,
+            avail: &avail,
+        };
+        let mut backoff = Backoff::new();
+        let _ = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            rank1.stall_reason(),
+            Some(StallReason::Unreachable),
+            "carrier rank0's healthy primary must NOT clear rank1's failed primary"
+        );
+        assert!(
+            rank1_calls.load(Ordering::Acquire) >= 1,
+            "affected rank1's own primary connection must be probed"
+        );
+        assert_eq!(
+            rank0_calls.load(Ordering::Acquire),
+            0,
+            "healthy carrier rank0 does not need a recovery probe"
+        );
+
+        // Once rank1's own primary recovers, the next round's probe clears rank1.
+        rank1_ok.store(true, Ordering::Release);
+        rank0
+            .engine_connection_if_initialized()
+            .unwrap()
+            .downcast_arc::<PerRankEngine>()
+            .unwrap()
+            .script
+            .lock()
+            .unwrap()
+            .replace(Script::Stream(vec![Ok(stored_batch(&[(2, 16)]))]));
+        let _ = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while rank1.stall_reason().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("rank1 recovers once its own primary answers GetLoads");
     }
 }

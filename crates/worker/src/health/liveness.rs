@@ -600,10 +600,10 @@ fn signal_if_demoted(worker: &Arc<dyn Worker>) {
     }
 }
 
-pub(crate) fn needs_primary_recovery(w: &Arc<dyn Worker>) -> bool {
+pub(crate) fn needs_recovery(w: &Arc<dyn Worker>) -> bool {
+    let rt = w.runtime_state();
     w.stall_reason() == Some(StallReason::Unreachable)
-        || w.runtime_state()
-            .is_some_and(|s| s.transport_failure_pending())
+        || rt.is_some_and(|s| s.transport_failure_pending())
 }
 
 fn clear_unreachable_on_contact(worker: &Arc<dyn Worker>, state: Option<&WorkerRuntime>) {
@@ -777,6 +777,9 @@ fn sweep_trial(worker: &Arc<dyn Worker>, b: (Duration, Duration, Duration), tria
         state.map_or(Duration::ZERO, WorkerRuntime::latest_contact_age),
         stale,
     );
+    if let Some(s) = state.filter(|_| records_stopped) {
+        s.note_engine_stall(false);
+    }
     match worker.stall_reason() {
         Some(u @ StallReason::Unreachable) => {
             if let Some(s) = state.filter(|s| {
@@ -1166,7 +1169,9 @@ fn finish_stall(
             }
             // The channel the engine's silence came on is gone with the
             // transport; the next record speaks for the engine again.
-            if reason == StallReason::Unreachable {
+            let keep_stall = cause != "load records stopped"
+                && state.is_some_and(|s| s.has_live_sibling(thresholds().2));
+            if reason == StallReason::Unreachable && !keep_stall {
                 if let Some(state) = state {
                     state.note_engine_stall(false);
                 }
@@ -5394,6 +5399,59 @@ mod tests {
             w.stall_reason(),
             None,
             "once sibling reports engine output resumed during Unreachable, primary recovery readmits"
+        );
+    }
+
+    #[test]
+    fn sibling_stall_during_primary_failure_grace_survives_wedged_to_unreachable_sweep() {
+        let stall = Duration::from_millis(20);
+        let wedge = Duration::from_secs(3);
+        let stale = Duration::from_secs(15);
+        let w = worker();
+        let rt = w.runtime_state().unwrap();
+
+        // Primary transport fails while worker is still within the stall grace period.
+        rt.note_transport_failure();
+        assert_eq!(w.stall_reason(), None);
+
+        // During the grace period, the live isolated sibling reports an engine stall -> Wedged.
+        on_sibling_contact(&w);
+        on_load_report_with(&w, 0, Some(Duration::from_secs(4)), true, None, wedge);
+        assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
+        assert!(rt.engine_stalled());
+
+        // Advance past the primary stall threshold while keeping the sibling live.
+        thread::sleep(Duration::from_millis(30));
+        on_sibling_contact(&w);
+        sweep_with(&w, stall, wedge, stale);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Unreachable),
+            "sweep must transition Wedged -> Unreachable once primary stays silent past stall bound"
+        );
+        assert!(
+            rt.engine_stalled(),
+            "live sibling's engine_stalled verdict must survive Wedged -> Unreachable transition"
+        );
+
+        // Primary recovers BEFORE the next sibling push: must transition to Wedged, not readmit.
+        on_contact(&w);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Wedged),
+            "primary recovery before next sibling push must not readmit a wedged worker"
+        );
+        assert!(rt.engine_stalled());
+
+        // If the sibling also stops (records_stopped), engine_stalled is cleared.
+        rt.note_load_record();
+        rt.note_transport_failure();
+        thread::sleep(Duration::from_millis(30));
+        sweep_with(&w, stall, wedge, Duration::from_millis(15));
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+        assert!(
+            !rt.engine_stalled(),
+            "once sibling records also stop, engine_stalled must clear"
         );
     }
 }

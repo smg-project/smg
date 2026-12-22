@@ -28,7 +28,6 @@ use smg_worker::worker::TransportState;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
-    task::AbortHandle,
     time::{sleep, sleep_until, timeout_at, Instant},
 };
 use tokio_rustls::TlsConnector;
@@ -97,17 +96,15 @@ pub(super) struct End {
     pub(super) confirmed: AtomicBool,
     pub(super) closed: AtomicBool,
     pub(super) failed_reported: AtomicBool,
-    pub(super) peer_addr: OnceLock<std::net::SocketAddr>,
-    driver: OnceLock<AbortHandle>,
+    pub(super) peer_addr: Option<std::net::SocketAddr>,
+    driver: OnceLock<tokio::task::AbortHandle>,
 }
 
 impl End {
     /// Aborts a hook-less sibling driver immediately (hooks would not receive `Failed`).
     pub(super) fn abort_driver(&self) {
         self.closed.store(true, Ordering::Release);
-        if let Some(driver) = self.driver.get() {
-            driver.abort();
-        }
+        self.driver.get().inspect(|d| d.abort());
     }
     /// The error a call reports for `error`, an h2 fault on this connection.
     /// A fault with a frame reason (a GOAWAY, a stream reset, a protocol
@@ -254,14 +251,15 @@ pub(super) async fn connect(
     let port = super::port_of(origin);
     let peer = super::peer_of(origin);
     let deadline = crate::RequestDeadline::after(connect_timeout).at();
-    let socket = timeout_at(deadline, connect_tcp(host, port, connect_timeout, pin))
+    let ip = pin.map(|a| a.ip().to_string());
+    let (host, port) = (
+        ip.as_deref().unwrap_or(host),
+        pin.map_or(port, |a| a.port()),
+    );
+    let socket = timeout_at(deadline, connect_tcp(host, port, connect_timeout))
         .await
         .map_err(|_| DialFailure::timed_out(&peer, connect_timeout))??;
     let addr = socket.peer_addr().ok();
-    let set = |c: Connection| {
-        addr.and_then(|a| c.end.peer_addr.set(a).ok());
-        c
-    };
     if let Some(TlsDial(connector, server_name)) = tls {
         return Box::pin(async {
             let stream = timeout_at(deadline, connector.connect(server_name.clone(), socket))
@@ -272,21 +270,14 @@ pub(super) async fn connect(
                 let err = io::Error::new(io::ErrorKind::InvalidData, "TLS agreed on no ALPN h2");
                 return Err(DialFailure::at(&peer, &err).into());
             }
-            connect_io(stream, peer, Some(deadline), owner)
-                .await
-                .map(set)
+            connect_io(stream, peer, Some(deadline), owner, addr).await
         })
         .await;
     }
-    connect_io(socket, peer, None, owner).await.map(set)
+    connect_io(socket, peer, None, owner, addr).await
 }
 
-async fn connect_tcp(
-    host: &str,
-    port: u16,
-    within: Duration,
-    pin: Option<std::net::SocketAddr>,
-) -> io::Result<TcpStream> {
+async fn connect_tcp(host: &str, port: u16, within: Duration) -> io::Result<TcpStream> {
     // The keep-alive idle time stays the kernel's: setting it needs socket2, kept out of this
     // crate.
     fn socket_for(address: std::net::SocketAddr) -> io::Result<tokio::net::TcpSocket> {
@@ -299,16 +290,13 @@ async fn connect_tcp(
         socket.set_nodelay(true)?;
         Ok(socket)
     }
-    let resolved = pin.map(|a| vec![a]);
     #[cfg(test)]
-    let resolved = resolved.or_else(|| test_hosts::resolve(host));
-    let addresses: Vec<std::net::SocketAddr> = match resolved {
-        Some(addrs) => addrs,
-        None => tokio::net::lookup_host((host, port))
-            .await
-            .map_err(|e| DialFailure::at(&format_args!("{host}:{port}"), &e))?
-            .collect(),
-    };
+    let addresses: Vec<std::net::SocketAddr> = test_hosts::lookup(host, port).await?;
+    #[cfg(not(test))]
+    let addresses: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| DialFailure::at(&format_args!("{host}:{port}"), &e))?
+        .collect();
     let each = within / u32::try_from(addresses.len()).unwrap_or(u32::MAX).max(1);
     let mut last = DialFailure::no_address(host);
     for address in addresses {
@@ -336,6 +324,7 @@ pub(super) async fn connect_io<IO>(
     peer: String,
     verify_by: Option<Instant>,
     owner: Option<Weak<Shared>>,
+    peer_addr: Option<std::net::SocketAddr>,
 ) -> Result<Connection, BoxError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -361,7 +350,10 @@ where
             return Err(DialFailure::tls(&peer, k, w, "TLS verification failed").into());
         }
     }
-    let end = Arc::new(End::default());
+    let end = Arc::new(End {
+        peer_addr,
+        ..End::default()
+    });
     let ended = Arc::clone(&end);
     #[expect(
         clippy::disallowed_methods,
@@ -399,7 +391,7 @@ where
 {
     tokio::time::timeout(timeout, async {
         let io = connector().await.map_err(|e| DialFailure::at(&peer, &e))?;
-        connect_io(io, peer.to_owned(), None, owner).await
+        connect_io(io, peer.to_owned(), None, owner, None).await
     })
     .await
     .map_err(|_| DialFailure::timed_out(&peer, timeout))?
@@ -561,11 +553,18 @@ pub(super) mod test_hosts {
         }
     }
 
-    pub(super) fn resolve(host: &str) -> Option<Vec<SocketAddr>> {
-        HOSTS
+    pub(super) async fn lookup(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        if let Some(addrs) = HOSTS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(host)
             .cloned()
+        {
+            return Ok(addrs);
+        }
+        Ok(tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|e| super::DialFailure::at(&format_args!("{host}:{port}"), &e))?
+            .collect())
     }
 }

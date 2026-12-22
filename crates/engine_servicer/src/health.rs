@@ -2,7 +2,7 @@ use std::{pin::Pin, sync::Arc, time::Duration};
 
 use futures::Stream;
 use smg_grpc_client::INSTANCE_ID_METADATA_KEY;
-use tonic::{metadata, Request, Response, Status};
+use tonic::{Request, Response, Status};
 use tonic_health::pb::{
     health_check_response::ServingStatus, health_server::Health, HealthCheckRequest,
     HealthCheckResponse,
@@ -16,7 +16,7 @@ type HealthWatchStream = Pin<Box<dyn Stream<Item = Result<HealthCheckResponse, S
 pub(crate) struct HealthReporter {
     services: Vec<String>,
     serving: Arc<dyn Fn() -> bool + Send + Sync>,
-    instance_id: metadata::MetadataValue<metadata::Ascii>,
+    instance_id: tonic::metadata::AsciiMetadataValue,
 }
 
 impl HealthReporter {
@@ -24,13 +24,12 @@ impl HealthReporter {
     /// `serving` is evaluated per probe.
     pub(crate) fn new(services: &[&str], serving: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
         use std::{collections::hash_map::RandomState, hash::BuildHasher};
-        let id = format!("{:016x}", RandomState::new().hash_one(0u64))
-            .parse()
-            .unwrap_or_else(|_| metadata::MetadataValue::from_static("0"));
         Self {
             services: services.iter().map(|s| s.to_string()).collect(),
             serving,
-            instance_id: id,
+            instance_id: format!("{:016x}", RandomState::new().hash_one(0u64))
+                .parse()
+                .unwrap_or_else(|_| tonic::metadata::AsciiMetadataValue::from_static("0")),
         }
     }
 

@@ -1954,6 +1954,11 @@ impl WorkerRuntime {
         Self::age_of(primary.max(sibling))
     }
 
+    pub(crate) fn has_live_sibling(&self, stale: Duration) -> bool {
+        let s = self.last_sibling_contact_ms.load(Ordering::Relaxed);
+        s != 0 && (stale.is_zero() || Self::age_of(s) < stale)
+    }
+
     pub fn note_load_record(&self) {
         self.pushed_loads.store(true, Ordering::Relaxed);
     }

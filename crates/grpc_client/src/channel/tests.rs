@@ -3348,5 +3348,5 @@ fn abort_stale_live_panics_on_hooked_primary_in_debug() {
     let dial = EngineDial::default().with_transport_hook(Some(Arc::new(|_| {})));
     let primary = Channel::unconnected_with("grpc://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT, &dial)
         .expect("channel");
-    primary.shared.abort_stale_live(None);
+    primary.shared.abort_stale_live();
 }

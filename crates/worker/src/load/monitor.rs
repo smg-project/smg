@@ -1937,16 +1937,15 @@ impl<G: Generation> WorkerMonitor<G> {
         }
         engines.retain_mut(|answer| {
             answer.engine.retain(|(worker, response)| {
-                let key = Arc::as_ptr(worker).addr();
-                if answer.recovery_only.contains(&key)
-                    && response.as_ref().is_none_or(|load| load.loads.is_empty())
-                {
+                let empty = response.as_ref().is_none_or(|load| load.loads.is_empty());
+                if empty && answer.recovery_only.contains(&Arc::as_ptr(worker).addr()) {
                     return false;
                 }
                 if !self.load_state.is_current_incarnation(worker) {
                     // Failures still name the workers asked.
                     return response.is_none();
                 }
+                let key = Arc::as_ptr(worker).addr();
                 let last = order.last.entry(key).or_default();
                 if answer.completed <= last.answered
                     || (response.is_none() && answer.completed <= last.failed)
@@ -3674,7 +3673,7 @@ impl OpenFetches {
                     .poll_counts
                     .decided(worker.url(), mode, on_connection);
                 if mode == PollMode::Suppressed {
-                    if liveness::needs_primary_recovery(worker) {
+                    if liveness::needs_recovery(worker) {
                         recovery_only.push(Arc::as_ptr(worker).addr());
                         return true;
                     }

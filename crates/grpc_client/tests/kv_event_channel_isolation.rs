@@ -11,7 +11,7 @@ use std::{
     net::{IpAddr, Ipv4Addr},
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, PoisonError,
     },
     task::{Context, Poll},
@@ -174,6 +174,9 @@ struct ServerState {
     hold_kv_stream: AtomicBool,
     reject_get_loads: AtomicBool,
     instance_id: Mutex<Option<String>>,
+    health_calls: AtomicUsize,
+    second_health_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    zero_first_seq: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -195,13 +198,27 @@ impl Service<HttpRequest<Body>> for MockHealth {
     }
 
     fn call(&mut self, _: HttpRequest<Body>) -> Self::Future {
-        let id = self
-            .state
-            .instance_id
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let state = Arc::clone(&self.state);
+        let n = state.health_calls.fetch_add(1, Ordering::AcqRel) + 1;
+        let gate = if n == 2 {
+            state
+                .second_health_gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+        } else {
+            None
+        };
         Box::pin(async move {
+            if let Some((entered_tx, release_rx)) = gate {
+                let _ = entered_tx.send(());
+                let _ = release_rx.await;
+            }
+            let id = state
+                .instance_id
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
             let mut builder = HttpResponse::builder()
                 .status(200)
                 .header("content-type", "application/grpc")
@@ -254,7 +271,6 @@ impl ServerState {
         }
     }
 
-    #[cfg(feature = "engine-port")]
     fn cut_all(&self) {
         let cutters: Vec<_> = self
             .cutters
@@ -292,8 +308,13 @@ impl TrackingEngine {
         self.state.record_with_seq(call, &req, Some(start_seq));
         let asked = req.into_inner();
         let (tx, rx) = mpsc::channel(16);
+        let seq = if self.state.zero_first_seq.load(Ordering::Acquire) {
+            asked.start_sequence_number
+        } else {
+            asked.start_sequence_number + 1
+        };
         let batch = common::KvEventBatch {
-            sequence_number: asked.start_sequence_number + 1,
+            sequence_number: seq,
             load: asked
                 .load_records_before_first_batch
                 .then(|| common::EngineLoad {
@@ -1322,19 +1343,11 @@ async fn isolated_kv_fault_leaves_liveness_clean_whole_engine_drop_arms_unreacha
     );
     assert_eq!(worker.stall_reason(), None);
 
-    // 2. Cut ONLY primary socket while sibling stays alive and keeps sending heartbeats throughout
-    // the cut, and primary GetLoads returns a non-connection error (DeadlineExceeded) so only the
-    // primary transport hook + real liveness sweep can arm transport_failure_pending and Unreachable.
-    let kv_tx = server
-        .state
-        .kv_senders
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .last()
-        .cloned()
-        .expect("live sibling sender");
+    // 2. Cut only primary while sibling keeps sending heartbeats and GetLoads returns
+    // DeadlineExceeded so only the primary transport hook + liveness sweep can arm Unreachable.
+    // Heartbeats use the latest sibling sender since primary redial cycles and re-verifies it.
     let (stop_hb_tx, mut stop_hb_rx) = oneshot::channel::<()>();
-    let hb_tx = kv_tx.clone();
+    let hb_state = Arc::clone(&server.state);
     #[expect(
         clippy::disallowed_methods,
         reason = "test continuous sibling heartbeat"
@@ -1345,19 +1358,27 @@ async fn isolated_kv_fault_leaves_liveness_clean_whole_engine_drop_arms_unreacha
             tokio::select! {
                 _ = &mut stop_hb_rx => break,
                 () = tokio::time::sleep(Duration::from_millis(150)) => {
-                    let _ = hb_tx
-                        .send(Ok(common::KvEventBatch {
-                            sequence_number: seq,
-                            load: Some(common::EngineLoad {
-                                running_requests: 1,
-                                waiting_requests: 0,
-                                load_only: true,
+                    let tx = hb_state
+                        .kv_senders
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .last()
+                        .cloned();
+                    if let Some(tx) = tx {
+                        let _ = tx
+                            .send(Ok(common::KvEventBatch {
+                                sequence_number: seq,
+                                load: Some(common::EngineLoad {
+                                    running_requests: 1,
+                                    waiting_requests: 0,
+                                    load_only: true,
+                                    ..Default::default()
+                                }),
                                 ..Default::default()
-                            }),
-                            ..Default::default()
-                        }))
-                        .await;
-                    seq += 1;
+                            }))
+                            .await;
+                        seq += 1;
+                    }
                 }
             }
         }
@@ -1385,25 +1406,35 @@ async fn isolated_kv_fault_leaves_liveness_clean_whole_engine_drop_arms_unreacha
     .await
     .expect("real liveness sweep must arm Unreachable on primary failure");
 
-    // Push additional event-bearing batches on the surviving sibling stream.
-    for seq in 10..13 {
-        kv_tx
-            .send(Ok(common::KvEventBatch {
-                sequence_number: seq,
-                load: Some(common::EngineLoad {
-                    running_requests: 1,
-                    waiting_requests: 0,
-                    load_only: false,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }))
-            .await
-            .expect("send sibling heartbeat");
-    }
+    // Push additional event-bearing batches on the current live sibling stream (wait for the
+    // collector's re-verified sibling stream if primary redial just cycled it).
+    let before_admitted = sink.admitted.load(Ordering::Acquire);
     tokio::time::timeout(Duration::from_secs(5), async {
-        while sink.admitted.load(Ordering::Acquire) < 5 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        let mut seq = 10u64;
+        while sink.admitted.load(Ordering::Acquire) < before_admitted + 3 {
+            let tx = server
+                .state
+                .kv_senders
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .last()
+                .cloned();
+            if let Some(tx) = tx {
+                let _ = tx
+                    .send(Ok(common::KvEventBatch {
+                        sequence_number: seq,
+                        load: Some(common::EngineLoad {
+                            running_requests: 1,
+                            waiting_requests: 0,
+                            load_only: false,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }))
+                    .await;
+                seq += 1;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
@@ -1626,6 +1657,8 @@ async fn hookless_channel_claims_no_liveness_isolation() {
 #[cfg(feature = "engine-port")]
 #[tokio::test]
 async fn primary_instance_change_resyncs_kv_collector_from_zero() {
+    use std::sync::atomic::AtomicU64;
+
     use smg_grpc_client::engine_port::GrpcConnector;
     use smg_worker::{
         connection::engine::NoConnector,
@@ -1781,4 +1814,564 @@ async fn primary_instance_change_resyncs_kv_collector_from_zero() {
     .expect("inst-b subscription from cursor 0");
 
     collector.stop().await;
+}
+
+#[tokio::test]
+async fn vip_primary_redial_aborts_sibling_stream_and_reverifies_identity() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind vip");
+    let vip_addr = listener.local_addr().expect("vip addr");
+
+    let state_a = Arc::new(ServerState {
+        instance_id: Mutex::new(Some("pod-a".to_owned())),
+        hold_kv_stream: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let state_b = Arc::new(ServerState {
+        instance_id: Mutex::new(Some("pod-b".to_owned())),
+        hold_kv_stream: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let (tx_a, rx_a) = mpsc::channel::<io::Result<CuttableIo<TcpStream>>>(16);
+    let (tx_b, rx_b) = mpsc::channel::<io::Result<CuttableIo<TcpStream>>>(16);
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+
+    let accept_a = Arc::clone(&state_a);
+    let accept_b = Arc::clone(&state_b);
+    #[expect(clippy::disallowed_methods, reason = "test VIP accept loop")]
+    tokio::spawn(async move {
+        let mut idx = 0usize;
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break };
+                    idx += 1;
+                    let (io, cut_tx) = CuttableIo::new(stream, idx);
+                    // Connections 1-2 -> pod A, connection 3 -> pod B, connection 4+ -> pod A.
+                    if idx == 3 {
+                        accept_b.cutters.lock().unwrap_or_else(PoisonError::into_inner).insert(idx, cut_tx);
+                        if tx_b.send(Ok(io)).await.is_err() {
+                            break;
+                        }
+                    } else {
+                        accept_a.cutters.lock().unwrap_or_else(PoisonError::into_inner).insert(idx, cut_tx);
+                        if tx_a.send(Ok(io)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    for (st, rx) in [(Arc::clone(&state_a), rx_a), (Arc::clone(&state_b), rx_b)] {
+        let health = MockHealth {
+            state: Arc::clone(&st),
+        };
+        let engine = TrackingEngine { state: st };
+        #[expect(clippy::disallowed_methods, reason = "test replica server")]
+        tokio::spawn(
+            Server::builder()
+                .add_service(health)
+                .add_service(vllm_proto::vllm_engine_server::VllmEngineServer::new(
+                    engine,
+                ))
+                .serve_with_incoming(ReceiverStream::new(rx)),
+        );
+    }
+
+    let vip_url = format!("grpc://{vip_addr}");
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(|_| {})));
+    let client = VllmEngineClient::connect_with(&vip_url, Arc::new(NoopTraceInjector), &dial)
+        .await
+        .expect("vip connect");
+    client.health_check().await.expect("primary on pod A");
+    assert!(
+        client
+            .prepare_kv_events_channel()
+            .await
+            .expect("prepare on pod A"),
+        "connections 1 and 2 both hit pod A so isolation must succeed"
+    );
+    let mut kv = client.subscribe_kv_events(0).await.expect("kv on pod A");
+    assert_eq!(kv.message().await.unwrap().unwrap().sequence_number, 1);
+
+    // Cut ONLY the primary connection (conn 1), then make one primary call so it redials conn 3 -> pod B.
+    state_a.cut_connection(1);
+    if client.health_check().await.is_err() {
+        client
+            .health_check()
+            .await
+            .expect("primary redials to pod B");
+    }
+    assert!(
+        state_b
+            .calls()
+            .iter()
+            .any(|c| c.call == "vllm HealthCheck" && c.conn_id == 3),
+        "primary must have redialed connection 3 onto pod B"
+    );
+
+    // Sibling stream on pod A MUST end immediately after primary redial instead of streaming pod A.
+    let ended = tokio::time::timeout(Duration::from_secs(2), kv.message())
+        .await
+        .expect("primary redial over same VIP must abort sibling stream on pod A");
+    assert!(
+        matches!(ended, Ok(None) | Err(_)),
+        "aborted sibling stream must end, got {ended:?}"
+    );
+
+    // Next subscription round re-verifies identity: primary is pod B (conn 3), sibling hits pod A (conn 4) -> shared fallback on pod B.
+    assert!(
+        !client
+            .prepare_kv_events_channel()
+            .await
+            .expect("re-verify after VIP redial"),
+        "next round must re-verify smg-instance-id and fall back to shared primary on pod B"
+    );
+    let err = client
+        .subscribe_kv_events(0)
+        .await
+        .expect_err("pod A -> pod B instance change must emit one-shot OutOfRange");
+    assert_eq!(err.code(), Code::OutOfRange);
+    let mut kv_b = client
+        .subscribe_kv_events(0)
+        .await
+        .expect("retry after OutOfRange subscribes on pod B");
+    assert_eq!(kv_b.message().await.unwrap().unwrap().sequence_number, 1);
+    assert!(
+        state_b
+            .calls()
+            .iter()
+            .any(|c| c.call == "vllm SubscribeKvEvents" && c.conn_id == 3),
+        "fallback subscription must run on primary connection 3 to pod B"
+    );
+    let _ = stop_tx.send(());
+}
+
+#[tokio::test]
+async fn peer_change_at_cursor_zero_resyncs_and_loads_only_does_not_consume_flag() {
+    let server = RunningServer::start_with_instance(Some("inst-a".to_owned())).await;
+    server.state.hold_kv_stream.store(true, Ordering::Release);
+    server.state.zero_first_seq.store(true, Ordering::Release);
+
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(|_| {})));
+    let client = VllmEngineClient::connect_with(&server.url, Arc::new(NoopTraceInjector), &dial)
+        .await
+        .expect("connect");
+    client.health_check().await.expect("primary");
+    assert!(client.prepare_kv_events_channel().await.expect("prepare"));
+    let mut kv = client.subscribe_kv_events(0).await.expect("first sub");
+    assert_eq!(kv.message().await.unwrap().unwrap().sequence_number, 0);
+
+    // Swap publisher identity at cursor 0 and cut all sockets.
+    *server
+        .state
+        .instance_id
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some("inst-b".to_owned());
+    server.state.cut_all();
+    let _ = tokio::time::timeout(Duration::from_secs(2), kv.message()).await;
+
+    assert!(
+        client
+            .prepare_kv_events_channel()
+            .await
+            .expect("re-prepare on inst-b"),
+        "re-prepare on inst-b isolates"
+    );
+
+    // A loads-only subscription must NOT consume the KV-event peer-change flag.
+    let mut loads = client
+        .subscribe_load_records()
+        .await
+        .expect("loads-only subscribe succeeds without consuming event peer-change flag");
+    assert!(loads.message().await.unwrap().is_some());
+
+    // Event subscription at cursor 0 MUST still receive one-shot OutOfRange.
+    let err = client.subscribe_kv_events(0).await.expect_err(
+        "publisher change at cursor 0 must still return OutOfRange even after loads-only",
+    );
+    assert_eq!(err.code(), Code::OutOfRange);
+
+    // One-shot: the immediate retry at cursor 0 succeeds against inst-b.
+    let mut kv_b = client
+        .subscribe_kv_events(0)
+        .await
+        .expect("retry at cursor 0 succeeds after one-shot OutOfRange");
+    assert_eq!(kv_b.message().await.unwrap().unwrap().sequence_number, 0);
+    assert!(
+        server
+            .state
+            .calls()
+            .iter()
+            .filter(|c| c.call == "vllm SubscribeKvEvents")
+            .all(|c| c.start_seq == Some(0)),
+        "all cursor-0 subscriptions must send start_seq == 0"
+    );
+}
+
+#[cfg(feature = "engine-port")]
+#[tokio::test]
+async fn collector_resyncs_on_publisher_change_at_cursor_zero() {
+    use smg_grpc_client::engine_port::GrpcConnector;
+    use smg_worker::{
+        connection::engine::NoConnector,
+        identity::{basic::Worker, builder::BasicWorkerBuilder},
+        kv_events::{
+            port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason},
+            KvEventCollector, KvEventFeed, KvEventHost, SubscriptionKind,
+        },
+        registry::{RoutingSnapshot, WorkerRegistry},
+        worker::{ConnectionMode, HealthCheckConfig, RuntimeType, WorkerType},
+    };
+
+    struct ZeroCursorSink {
+        admits: AtomicUsize,
+        resyncs: AtomicUsize,
+    }
+
+    impl KvEventSink for ZeroCursorSink {
+        type Batch = common::KvEventBatch;
+        type Id = usize;
+
+        fn admit(&self, _: usize, _: u16, _: BatchFacts, _: &Self::Batch) -> BatchOutcome {
+            self.admits.fetch_add(1, Ordering::AcqRel);
+            BatchOutcome::Applied
+        }
+        fn reconnected(&self, _: usize) {}
+        fn resync(&self, _: usize, _: Option<u16>, _: ResyncReason) {
+            self.resyncs.fetch_add(1, Ordering::AcqRel);
+        }
+        fn cursor(&self, _: usize, _: u16) -> Option<KvCursor> {
+            (self.admits.load(Ordering::Acquire) > 0).then_some(KvCursor {
+                applied: 0,
+                replay_pending: false,
+                degraded: false,
+            })
+        }
+        fn removed(&self, _: usize) {}
+        fn block_size(&self, _: &str) -> Option<u32> {
+            None
+        }
+        fn set_block_size(&self, _: &str, _: u32) {}
+    }
+
+    struct Host(Arc<ZeroCursorSink>);
+
+    impl KvEventHost for Host {
+        type Sink = ZeroCursorSink;
+        type Ticket = ();
+        fn enroll(&self, _: &Arc<dyn Worker>, _: &str) {}
+        fn open(&self, (): (), _: &Arc<dyn Worker>, _: &str) -> Option<KvEventFeed<Self::Sink>> {
+            Some((Arc::clone(&self.0), 1))
+        }
+    }
+
+    let server = RunningServer::start_with_instance(Some("inst-zero-a".to_owned())).await;
+    server.state.hold_kv_stream.store(true, Ordering::Release);
+    server.state.zero_first_seq.store(true, Ordering::Release);
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::<NoConnector>::new(&server.url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .engine_connector(Arc::new(GrpcConnector))
+            .build(),
+    );
+    let registry = Arc::new(WorkerRegistry::<RoutingSnapshot>::new());
+    registry.register(Arc::clone(&worker)).expect("register");
+    let sink = Arc::new(ZeroCursorSink {
+        admits: AtomicUsize::new(0),
+        resyncs: AtomicUsize::new(0),
+    });
+    let collector = KvEventCollector::new(Arc::new(Host(Arc::clone(&sink))));
+    collector.set_worker_registry(&registry);
+    collector
+        .on_worker_added(&worker, SubscriptionKind::Events)
+        .await;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while sink.admits.load(Ordering::Acquire) < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("batch 0 applied on inst-zero-a");
+
+    // Swap publisher while cursor is still 0 (Live(0)).
+    *server
+        .state
+        .instance_id
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some("inst-zero-b".to_owned());
+    server.state.cut_all();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while sink.resyncs.load(Ordering::Acquire) < 1 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("publisher change at cursor 0 must still trigger collector resync");
+    collector.stop().await;
+}
+
+#[tokio::test]
+async fn prepare_and_subscribe_never_disagree_on_liveness_isolation_across_mid_probe_redial() {
+    // Part A: primary redials mid-probe during prepare_kv_events_channel().
+    // prepare returns Ok(false) -> the subsequent subscribe_kv_events MUST run on primary, not sibling.
+    let server = RunningServer::start().await;
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(|_| {})));
+    let client = VllmEngineClient::connect_with(&server.url, Arc::new(NoopTraceInjector), &dial)
+        .await
+        .expect("connect");
+    client.health_check().await.expect("initial primary conn 1");
+
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    *server
+        .state
+        .second_health_gate
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some((entered_tx, release_rx));
+
+    let prep_client = client.clone();
+    #[expect(clippy::disallowed_methods, reason = "test concurrent prepare")]
+    let prep = tokio::spawn(async move { prep_client.prepare_kv_events_channel().await });
+
+    tokio::time::timeout(Duration::from_secs(2), entered_rx)
+        .await
+        .expect("sibling probe entered")
+        .expect("entered signal");
+
+    // Cut primary conn 1 and redial primary onto a fresh connection while sibling probe is paused.
+    server.state.cut_connection(1);
+    if client.health_check().await.is_err() {
+        client
+            .health_check()
+            .await
+            .expect("primary redials onto new conn");
+    }
+    let redial_conn = server
+        .state
+        .calls()
+        .into_iter()
+        .filter(|c| c.call == "vllm HealthCheck")
+        .map(|c| c.conn_id)
+        .next_back()
+        .expect("redialled health check");
+    assert!(
+        redial_conn > 2,
+        "primary must have redialed past sibling conn 2, got {redial_conn}"
+    );
+
+    let _ = release_tx.send(());
+    match prep.await.expect("prepare task joined") {
+        // Primary redial aborted the paused sibling probe: prepare errors cleanly so no
+        // subscribe runs with a mismatched isolation verdict.
+        Err(_) => {}
+        Ok(isolated) => {
+            assert!(
+                !isolated,
+                "prepare seeing primary redial mid-probe must never report isolated == true"
+            );
+            let mut kv = client.subscribe_kv_events(0).await.expect("subscribe ok");
+            assert_eq!(kv.message().await.unwrap().unwrap().sequence_number, 1);
+            let sub_conn = server
+                .state
+                .calls()
+                .into_iter()
+                .find(|c| c.call == "vllm SubscribeKvEvents")
+                .expect("subscribe recorded")
+                .conn_id;
+            assert_eq!(
+                sub_conn, redial_conn,
+                "when prepare reported isolated == false, subscribe must stay on primary conn {redial_conn}, not flip to sibling conn {sub_conn}"
+            );
+        }
+    }
+
+    // Part A2: prepare returns Ok(false) (VIP conn 1 -> A, conn 2 -> B), then primary redials
+    // before subscribe (conn 3 -> A, conn 4+ -> A where sibling would verify). subscribe MUST stay
+    // on primary conn 3 rather than silently flipping to sibling while isolated == false.
+    let listener0 = TcpListener::bind("127.0.0.1:0").await.expect("bind vip0");
+    let vip0_addr = listener0.local_addr().expect("vip0 addr");
+    let a0 = Arc::new(ServerState {
+        instance_id: Mutex::new(Some("pod-a".to_owned())),
+        ..Default::default()
+    });
+    let b0 = Arc::new(ServerState {
+        instance_id: Mutex::new(Some("pod-b".to_owned())),
+        ..Default::default()
+    });
+    let (tx_a0, rx_a0) = mpsc::channel::<io::Result<CuttableIo<TcpStream>>>(16);
+    let (tx_b0, rx_b0) = mpsc::channel::<io::Result<CuttableIo<TcpStream>>>(16);
+    let (stop0_tx, mut stop0_rx) = oneshot::channel::<()>();
+    let acc_a0 = Arc::clone(&a0);
+    let acc_b0 = Arc::clone(&b0);
+    #[expect(clippy::disallowed_methods, reason = "test VIP accept loop")]
+    tokio::spawn(async move {
+        let mut idx = 0usize;
+        loop {
+            tokio::select! {
+                _ = &mut stop0_rx => break,
+                accepted = listener0.accept() => {
+                    let Ok((stream, _)) = accepted else { break };
+                    idx += 1;
+                    let (io, cut_tx) = CuttableIo::new(stream, idx);
+                    if idx == 2 {
+                        acc_b0.cutters.lock().unwrap_or_else(PoisonError::into_inner).insert(idx, cut_tx);
+                        if tx_b0.send(Ok(io)).await.is_err() {
+                            break;
+                        }
+                    } else {
+                        acc_a0.cutters.lock().unwrap_or_else(PoisonError::into_inner).insert(idx, cut_tx);
+                        if tx_a0.send(Ok(io)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    for (st, rx) in [(Arc::clone(&a0), rx_a0), (Arc::clone(&b0), rx_b0)] {
+        let health = MockHealth {
+            state: Arc::clone(&st),
+        };
+        let engine = TrackingEngine { state: st };
+        #[expect(clippy::disallowed_methods, reason = "test replica server")]
+        tokio::spawn(
+            Server::builder()
+                .add_service(health)
+                .add_service(vllm_proto::vllm_engine_server::VllmEngineServer::new(
+                    engine,
+                ))
+                .serve_with_incoming(ReceiverStream::new(rx)),
+        );
+    }
+    let vip0 = VllmEngineClient::connect_with(
+        &format!("grpc://{vip0_addr}"),
+        Arc::new(NoopTraceInjector),
+        &dial,
+    )
+    .await
+    .expect("vip0 connect");
+    vip0.health_check().await.expect("conn 1 -> pod A");
+    assert!(!vip0
+        .prepare_kv_events_channel()
+        .await
+        .expect("prepare returns false on conn 2 -> pod B"));
+    a0.cut_connection(1);
+    if vip0.health_check().await.is_err() {
+        vip0.health_check()
+            .await
+            .expect("primary redials conn 3 -> pod A");
+    }
+    let mut kv0 = vip0
+        .subscribe_kv_events(0)
+        .await
+        .expect("subscribe on primary");
+    assert_eq!(kv0.message().await.unwrap().unwrap().sequence_number, 1);
+    let sub0_conn = a0
+        .calls()
+        .into_iter()
+        .find(|c| c.call == "vllm SubscribeKvEvents")
+        .expect("vip0 subscribe recorded")
+        .conn_id;
+    assert_eq!(
+        sub0_conn, 3,
+        "after prepare returned false and primary redialed conn 3, subscribe must stay on primary conn 3, not flip to sibling conn {sub0_conn}"
+    );
+    let _ = stop0_tx.send(());
+
+    // Part B: prepare returns Ok(true), then primary redials behind VIP where sibling cannot verify.
+    // subscribe must fail with Unavailable instead of silently running on primary while isolated == true.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind vip");
+    let vip_addr = listener.local_addr().expect("vip addr");
+    let state_a = Arc::new(ServerState {
+        instance_id: Mutex::new(Some("pod-a".to_owned())),
+        ..Default::default()
+    });
+    let state_b = Arc::new(ServerState {
+        instance_id: Mutex::new(Some("pod-b".to_owned())),
+        ..Default::default()
+    });
+    let (tx_a, rx_a) = mpsc::channel::<io::Result<CuttableIo<TcpStream>>>(16);
+    let (tx_b, rx_b) = mpsc::channel::<io::Result<CuttableIo<TcpStream>>>(16);
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    let accept_a = Arc::clone(&state_a);
+    let accept_b = Arc::clone(&state_b);
+    #[expect(clippy::disallowed_methods, reason = "test VIP accept loop")]
+    tokio::spawn(async move {
+        let mut idx = 0usize;
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break };
+                    idx += 1;
+                    let (io, cut_tx) = CuttableIo::new(stream, idx);
+                    // Conns 1, 2, 3 -> pod A (same instance); conn 4 -> pod B (sibling mismatch).
+                    if idx == 4 {
+                        accept_b.cutters.lock().unwrap_or_else(PoisonError::into_inner).insert(idx, cut_tx);
+                        if tx_b.send(Ok(io)).await.is_err() {
+                            break;
+                        }
+                    } else {
+                        accept_a.cutters.lock().unwrap_or_else(PoisonError::into_inner).insert(idx, cut_tx);
+                        if tx_a.send(Ok(io)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    for (st, rx) in [(Arc::clone(&state_a), rx_a), (Arc::clone(&state_b), rx_b)] {
+        let health = MockHealth {
+            state: Arc::clone(&st),
+        };
+        let engine = TrackingEngine { state: st };
+        #[expect(clippy::disallowed_methods, reason = "test replica server")]
+        tokio::spawn(
+            Server::builder()
+                .add_service(health)
+                .add_service(vllm_proto::vllm_engine_server::VllmEngineServer::new(
+                    engine,
+                ))
+                .serve_with_incoming(ReceiverStream::new(rx)),
+        );
+    }
+    let vip_url = format!("grpc://{vip_addr}");
+    let vip_client = VllmEngineClient::connect_with(&vip_url, Arc::new(NoopTraceInjector), &dial)
+        .await
+        .expect("vip connect");
+    vip_client.health_check().await.expect("conn 1 -> pod A");
+    assert!(vip_client
+        .prepare_kv_events_channel()
+        .await
+        .expect("prepare isolated on conn 2 -> pod A"));
+    state_a.cut_connection(1);
+    if vip_client.health_check().await.is_err() {
+        vip_client.health_check().await.expect("conn 3 -> pod A");
+    }
+    let err = vip_client.subscribe_kv_events(0).await.expect_err(
+        "lost sibling after prepare(true) must fail instead of silently subscribing on primary",
+    );
+    assert_eq!(err.code(), Code::Unavailable);
+    assert!(!vip_client
+        .prepare_kv_events_channel()
+        .await
+        .expect("re-prepare sees Shared"));
+    let mut kv2 = vip_client
+        .subscribe_kv_events(0)
+        .await
+        .expect("after re-prepare(false), subscribe on primary succeeds");
+    assert_eq!(kv2.message().await.unwrap().unwrap().sequence_number, 1);
+    let _ = stop_tx.send(());
 }
