@@ -243,6 +243,12 @@ impl CircuitBreaker {
     /// Lock-free unless an open circuit's timeout has passed: that move takes the lock.
     #[inline]
     pub fn state(&self) -> CircuitState {
+        self.check_and_update_state_returning().0
+    }
+
+    /// Same as [`Self::state`], also reporting whether this call moved `Open` to `HalfOpen`.
+    #[inline]
+    pub(crate) fn state_with_transition(&self) -> (CircuitState, bool) {
         self.check_and_update_state_returning()
     }
 
@@ -254,14 +260,14 @@ impl CircuitBreaker {
     }
 
     #[inline]
-    fn check_and_update_state_returning(&self) -> CircuitState {
+    fn check_and_update_state_returning(&self) -> (CircuitState, bool) {
         let (state, entered_ms) = from_routing_word(self.routing.load(Ordering::Acquire));
         if state == CircuitState::Open
             && elapsed(entered_ms, now_ms()) >= self.config.timeout_duration
         {
             return self.put_on_trial_at_timeout();
         }
-        state
+        (state, false)
     }
 
     /// `None` if the circuit is not open or its timeout has passed; moves nothing.
@@ -337,11 +343,15 @@ impl CircuitBreaker {
         cause: Option<&'static str>,
         step: impl FnOnce(&mut Circuit),
     ) -> (Circuit, Circuit) {
+        #[cfg(test)]
+        crate::runtime::summary_hook(16);
         let (read, left) = {
             let mut circuit = self.circuit.lock();
             let read = *circuit;
             step(&mut circuit);
             if circuit.state != read.state {
+                #[cfg(test)]
+                crate::runtime::summary_hook(17);
                 self.routing
                     .store(circuit.routing_word(), Ordering::Release);
             }
@@ -430,17 +440,29 @@ impl CircuitBreaker {
         }
     }
 
+    pub(crate) fn readmit(&self) -> bool {
+        let (read, _) = self.change(Some("health returned"), |circuit| match circuit.state {
+            CircuitState::Open => circuit.enter(CircuitState::HalfOpen, now_ms()),
+            CircuitState::Closed => circuit.failures = 0,
+            CircuitState::HalfOpen => {}
+        });
+        if read.state == CircuitState::Closed {
+            self.publish_counts(None);
+        }
+        read.state == CircuitState::Open
+    }
+
     /// Decided again under the lock: a circuit opened again since the routing read keeps its full
     /// timeout.
-    fn put_on_trial_at_timeout(&self) -> CircuitState {
+    fn put_on_trial_at_timeout(&self) -> (CircuitState, bool) {
         let timeout = self.config.timeout_duration;
-        let (_, left) = self.change(Some("timeout"), |circuit| {
+        let (read, left) = self.change(Some("timeout"), |circuit| {
             let now = now_ms();
             if circuit.timed_out(timeout, now) {
                 circuit.enter(CircuitState::HalfOpen, now);
             }
         });
-        left.state
+        (left.state, left.state != read.state)
     }
 
     /// The circuit's state, failure and success counts, and times since its last failure and move.

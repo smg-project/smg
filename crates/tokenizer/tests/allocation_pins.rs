@@ -7,11 +7,14 @@ mod common;
 
 use std::{collections::BTreeSet, sync::Arc};
 
-use common::counting_alloc::{calls, Counting};
+use common::counting_alloc::{bytes, calls, Counting};
 use llm_tokenizer::{
     cache::L1Cache,
     chat_template::ChatTemplateParams,
-    encoders::kimi_k25_tools::encode_tools_to_typescript,
+    encoders::{
+        kimi_k25_tools::encode_tools_to_typescript,
+        kimi_k3_xtml::{apply_kimi_k3_xtml, apply_kimi_k3_xtml_with_effort_default, KimiXtml},
+    },
     traits::{Encoder, Encoding, PromptEncoding, Tokenizer},
     CacheConfig, CachedTokenizer, HuggingFaceTokenizer, Sequence, StopRules, StopSequenceConfig,
     StopSequenceDecoder, TiktokenTokenizer,
@@ -411,7 +414,7 @@ fn forty_messages() -> Vec<serde_json::Value> {
         .collect()
 }
 
-const PIN_SEGMENTED_ENCODE_CALLS: usize = 829;
+const PIN_SEGMENTED_ENCODE_CALLS: usize = 828;
 
 #[test]
 fn a_segmented_render_of_forty_turns_encodes_its_ids_into_one_buffer() {
@@ -445,10 +448,11 @@ fn a_segmented_render_of_forty_turns_encodes_its_ids_into_one_buffer() {
          every piece of a tag's attributes one of them) allocated {calls} times: the direct \
          encoder's encodes make almost all of it (an ids list per piece; the units live inline), the \
          ids buffer sized up front at one id per three bytes makes one and its regrowths on \
-         this one-id-per-byte vocabulary the rest of its share, and nothing is made per \
+         this one-id-per-byte vocabulary the rest of its share, special_tokens() stays unbuilt on \
+         the direct path, and nothing is made per \
          segment by the segmented encode itself; a list per segment (the checkpoint's cut of \
          a segment shorter than its bounds, or a vector around the text) moves this up by the \
-         segment count (about 760), a tighter or looser sizing rule by the regrowths it saves \
+         segment count (about 760), an eager special_tokens() build by 1, a tighter or looser sizing rule by the regrowths it saves \
          or adds, and a change of the encoder by what its encodes make",
         ids.token_ids().len()
     );
@@ -748,7 +752,7 @@ fn renders_of(tokenizer: &dyn Tokenizer) -> (usize, usize) {
 /// The render of an OpenAI-format template wraps every string content as a
 /// one-item part list first. On a borrowed slice that is a copy of every
 /// message; on a vector the caller hands over it happens in place, the
-/// prompt the same. Today: 172 calls against 97 for the seven messages of
+/// prompt the same. Today: 169 calls against 94 for the seven messages of
 /// a two-turn tool conversation, after a warm-up render; a copy added to
 /// either path moves its count.
 #[test]
@@ -762,7 +766,7 @@ fn an_owned_render_of_an_openai_format_template_wraps_in_place_and_copies_no_mes
     let (borrowed_calls, owned_calls) = renders_of(&tokenizer);
     assert_eq!(
         (borrowed_calls, owned_calls),
-        (172, 97),
+        (169, 94),
         "allocation calls of the borrowed and the owned render of seven messages"
     );
 }
@@ -771,7 +775,7 @@ fn an_owned_render_of_an_openai_format_template_wraps_in_place_and_copies_no_mes
 /// A borrowed slice is converted whole into maps of the template engine,
 /// every field of every message; a vector the caller hands over goes to the
 /// template as it stands, each message an object that owns its JSON and
-/// converts a field when the template reads it. Today: 63 calls against 50 for
+/// converts a field when the template reads it. Today: 63 calls against 47 for
 /// the seven messages of a two-turn tool conversation, after a warm-up
 /// render.
 #[test]
@@ -785,14 +789,14 @@ fn an_owned_render_of_a_string_format_template_converts_only_the_fields_read() {
     let (borrowed_calls, owned_calls) = renders_of(&tokenizer);
     assert_eq!(
         (borrowed_calls, owned_calls),
-        (63, 50),
+        (63, 47),
         "allocation calls of the borrowed and the owned render of seven messages"
     );
 }
 
 /// The gateway renders through the cached wrapper, whose owned entry must
 /// reach the renderer's for the in-place wrap to hold on the serving path.
-/// Today: 172 calls against 97 through the wrapper, as through the renderer.
+/// Today: 169 calls against 94 through the wrapper, as through the renderer.
 #[test]
 fn the_cached_wrappers_owned_render_wraps_in_place_as_the_renderers_does() {
     let (_dir, tokenizer) = parts_template_tokenizer();
@@ -808,7 +812,7 @@ fn the_cached_wrappers_owned_render_wraps_in_place_as_the_renderers_does() {
     let (borrowed_calls, owned_calls) = renders_of(&cached);
     assert_eq!(
         (borrowed_calls, owned_calls),
-        (172, 97),
+        (169, 94),
         "allocation calls of the borrowed and the owned render through the cached wrapper"
     );
 }
@@ -837,45 +841,55 @@ fn a_merge_more_costs_a_load_no_block_for_its_tokens_bytes() {
     );
 }
 
-/// A token and its merge more cost the load of a file whose BPE section says
-/// `byte_fallback` no string, so fewer than one allocator call each: the
-/// section's vocabulary is listed in one buffer, its merges are resolved as
-/// they are read, and the model of the `tokenizers` crate, which holds every
-/// token's text in two maps and every merge as two strings on the way, is
-/// not built (four calls each when it was). The opt-in v1 pipeline keeps the
-/// reader that builds it, so this pin is built without that feature.
+/// Adding 210 marker entries adds <= 16 load allocs (today: 2; vocab in one buffer, merges
+/// resolved on read, lazy model). Off under `tokenizers-v1`, which builds the model at load.
 #[cfg(not(feature = "tokenizers-v1"))]
 #[test]
 fn a_token_more_costs_the_load_of_a_byte_fallback_file_no_string() {
     let folder = tempfile::tempdir().expect("a folder");
-    let pairs: Vec<(String, String)> = ('k'..='t')
-        .flat_map(|x| ('a'..='t').map(move |y| (x.to_string(), y.to_string())))
+    let marker_roots: Vec<(String, String)> = ('m'..='v')
+        .map(|x| ("\u{2581}".to_owned(), x.to_string()))
         .collect();
+    let marker_pairs: Vec<(String, String)> = ('m'..='v')
+        .flat_map(|x| ('a'..='t').map(move |y| (format!("\u{2581}{x}"), y.to_string())))
+        .collect();
+    let added = marker_roots.len() + marker_pairs.len();
     let more: Vec<(&str, &str)> = common::WORD_MARK_MERGES
         .iter()
         .copied()
-        .chain(pairs.iter().map(|(a, b)| (a.as_str(), b.as_str())))
+        .chain(marker_roots.iter().map(|(a, b)| (a.as_str(), b.as_str())))
+        .chain(marker_pairs.iter().map(|(a, b)| (a.as_str(), b.as_str())))
         .collect();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .expect("single-thread rayon pool");
+    // Reuse one file path so template discovery walks the same directory for both loads.
+    let path = folder.path().join("tokenizer.json");
     let load = |merges: &[(&str, &str)]| {
-        let path = folder.path().join(format!("{}.json", merges.len()));
         let file = common::word_mark_bpe(merges)
             .to_string(false)
             .expect("the file's text");
         std::fs::write(&path, file).expect("the file");
-        let path = path.to_str().expect("a path of text");
-        allocations_during(|| HuggingFaceTokenizer::from_file(path).expect("the tokenizer"))
+        let path_str = path.to_str().expect("a path of text");
+        pool.install(|| {
+            allocations_during(|| HuggingFaceTokenizer::from_file(path_str).expect("the tokenizer"))
+        })
     };
+    // Warm one-time process initializers before measuring the difference.
+    let _ = load(&common::WORD_MARK_MERGES);
+    // A caller's rayon pool is the seed's (`vocabulary_seed_proven`), so on a
+    // pool of one thread the seed keys every entry on the counted thread.
     let (_, few) = load(&common::WORD_MARK_MERGES);
     let (ours, many) = load(&more);
+    let diff = many.saturating_sub(few);
     assert!(
-        many < few + pairs.len(),
-        "{} tokens and their merges added {} allocator calls to a load of {few}",
-        pairs.len(),
-        many.saturating_sub(few)
+        diff <= 16,
+        "adding {added} marker-prefixed entries added {diff} load allocations \
+         (few={few}, many={many}); expected <= 16"
     );
     // The model the accessor builds at its first ask is the file's, as
     // `tokenizers` reads it alone.
-    let path = folder.path().join(format!("{}.json", more.len()));
     let file = tokenizers::Tokenizer::from_file(&path).expect("the file by `tokenizers`");
     assert!(
         ours.tokenizers_pipeline().get_model() == file.get_model(),
@@ -991,6 +1005,965 @@ fn a_tool_schema_reference_allocates_the_same_for_a_definition_of_any_size() {
     assert!(
         large < small + 64,
         "64 more references made {small} allocator calls beside a definition of one field, {large} beside one of 256"
+    );
+}
+
+/// Owned Tiktoken rendering wraps parts in place and stores two-field slots inline without reading
+/// unused fields. Today: 472 borrowed against 351 owned/unmarked `_and_controls` on parts, and 92
+/// against 71 on string format.
+#[test]
+fn tiktoken_owned_parts_render_skips_message_clone() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("tiktoken.model"), "YQ== 0\nYg== 1\n").expect("write vocab");
+    let tpl_parts = "{% for m in messages %}<|im_start|>{{ m.role }}\n\
+                     {% for p in m.content %}{{ p.text }}{% endfor %}<|im_end|>\n{% endfor %}";
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        serde_json::json!({
+            "added_tokens_decoder": {
+                "100": { "content": "<|im_start|>", "special": true },
+                "101": { "content": "<|im_end|>", "special": true },
+            },
+            "chat_template": tpl_parts,
+        })
+        .to_string(),
+    )
+    .expect("write config");
+    let tok_parts = TiktokenTokenizer::from_dir(dir.path()).expect("load parts tiktoken");
+
+    let dir_str = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir_str.path().join("tiktoken.model"), "YQ== 0\nYg== 1\n").expect("write vocab");
+    let tpl_str = "{% for m in messages %}{{ m.role }}:{{ m.content }}\n{% endfor %}";
+    std::fs::write(
+        dir_str.path().join("tokenizer_config.json"),
+        serde_json::json!({ "chat_template": tpl_str }).to_string(),
+    )
+    .expect("write config");
+    let tok_str = TiktokenTokenizer::from_dir(dir_str.path()).expect("load str tiktoken");
+
+    let turns20: Vec<serde_json::Value> = (0..20)
+        .map(|i| {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            serde_json::json!({ "role": role, "content": "m".repeat(120) })
+        })
+        .collect();
+
+    let _ = tok_parts
+        .apply_chat_template_with_encoding(&turns20, ChatTemplateParams::default(), None)
+        .expect("warm parts");
+    let (b_out, b_calls) = allocations_during(|| {
+        tok_parts
+            .apply_chat_template_with_encoding(&turns20, ChatTemplateParams::default(), None)
+            .expect("borrowed parts")
+    });
+    let owned_input = turns20.clone();
+    let (o_out, o_calls) = allocations_during(|| {
+        tok_parts
+            .apply_chat_template_with_encoding_owned(
+                owned_input,
+                ChatTemplateParams::default(),
+                None,
+            )
+            .expect("owned parts")
+    });
+    let ctrl_input = turns20.clone();
+    let (c_out, c_calls) = allocations_during(|| {
+        tok_parts
+            .apply_chat_template_with_encoding_and_controls(
+                ctrl_input,
+                ChatTemplateParams::default(),
+                None,
+                &[],
+            )
+            .expect("and_controls unmarked parts")
+    });
+    assert_eq!(o_out.text, b_out.text);
+    assert_eq!(c_out.text, b_out.text);
+    assert_eq!(
+        (b_calls, o_calls, c_calls),
+        (472, 351, 351),
+        "allocation calls of borrowed, owned, and unmarked _and_controls Tiktoken parts render"
+    );
+
+    let _ = tok_str
+        .apply_chat_template_with_encoding(&turns20, ChatTemplateParams::default(), None)
+        .expect("warm str");
+    let (sb_out, sb_calls) = allocations_during(|| {
+        tok_str
+            .apply_chat_template_with_encoding(&turns20, ChatTemplateParams::default(), None)
+            .expect("borrowed str")
+    });
+    let owned_str = turns20;
+    let (so_out, so_calls) = allocations_during(|| {
+        tok_str
+            .apply_chat_template_with_encoding_owned(owned_str, ChatTemplateParams::default(), None)
+            .expect("owned str")
+    });
+    assert_eq!(so_out.text, sb_out.text);
+    assert_eq!(
+        (sb_calls, so_calls),
+        (92, 71),
+        "allocation calls of borrowed and owned Tiktoken string render of 20 messages"
+    );
+
+    let dir_role = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir_role.path().join("tiktoken.model"), "YQ== 0\nYg== 1\n")
+        .expect("write vocab");
+    std::fs::write(
+        dir_role.path().join("tokenizer_config.json"),
+        serde_json::json!({
+            "chat_template": "{% for m in messages %}{{ m.role }}{% endfor %}"
+        })
+        .to_string(),
+    )
+    .expect("write config");
+    let tok_role = TiktokenTokenizer::from_dir(dir_role.path()).expect("load role tiktoken");
+    let one_field = vec![serde_json::json!({ "role": "user" })];
+    let two_with_unread = vec![serde_json::json!({ "role": "user", "unused": { "a": [1, 2, 3] } })];
+    let _ = tok_role
+        .apply_chat_template_with_encoding_owned(
+            one_field.clone(),
+            ChatTemplateParams::default(),
+            None,
+        )
+        .expect("warm role");
+    let (r1, c1) = allocations_during(|| {
+        tok_role
+            .apply_chat_template_with_encoding_owned(one_field, ChatTemplateParams::default(), None)
+            .expect("one field")
+    });
+    let (r2, c2) = allocations_during(|| {
+        tok_role
+            .apply_chat_template_with_encoding_owned(
+                two_with_unread,
+                ChatTemplateParams::default(),
+                None,
+            )
+            .expect("two fields unread")
+    });
+    assert_eq!(r1.text, r2.text);
+    assert_eq!(
+        c2, c1,
+        "unread nested field in 2-field inline message must not convert ({c2} vs {c1} allocs)"
+    );
+}
+
+/// Wide owned messages (17 fields) stay lazy on HuggingFace and rewritten parts-format Tiktoken
+/// renders, while unrewritten Tiktoken renders switch to the hashed map above 16 fields.
+#[test]
+fn wide_owned_message_uses_lazy_on_huggingface_and_hashed_on_tiktoken() {
+    let tpl_str = "{% for m in messages %}{{ m.role }}:{{ m.content }}{% endfor %}";
+    let tpl_parts = "{% for m in messages %}{{ m.role }}:\
+                     {% for p in m.content %}{{ p.text }}{% endfor %}{% endfor %}";
+    let make_msg = |n: usize, parts: bool| -> Vec<serde_json::Value> {
+        let mut map = serde_json::Map::with_capacity(n);
+        map.insert("role".to_string(), serde_json::json!("user"));
+        let content = if parts {
+            serde_json::json!([{ "type": "text", "text": "hi" }])
+        } else {
+            serde_json::json!("hi")
+        };
+        map.insert("content".to_string(), content);
+        for i in 2..n {
+            map.insert(format!("u{i}"), serde_json::json!([i, "unread"]));
+        }
+        vec![serde_json::Value::Object(map)]
+    };
+
+    let (_hf_dir, hf_tok) = tokenizer_of_template(tpl_str);
+    let _ = hf_tok
+        .apply_chat_template_with_encoding_owned(
+            make_msg(3, false),
+            ChatTemplateParams::default(),
+            None,
+        )
+        .expect("warm hf");
+    let hf_msg_3 = make_msg(3, false);
+    let (hf_3_out, hf_3) = allocations_during(|| {
+        hf_tok
+            .apply_chat_template_with_encoding_owned(hf_msg_3, ChatTemplateParams::default(), None)
+            .expect("hf 3")
+    });
+    let hf_msg_17 = make_msg(17, false);
+    let (hf_17_out, hf_17) = allocations_during(|| {
+        hf_tok
+            .apply_chat_template_with_encoding_owned(hf_msg_17, ChatTemplateParams::default(), None)
+            .expect("hf 17")
+    });
+    assert_eq!(hf_17_out.text, hf_3_out.text);
+    assert_eq!(
+        hf_17, hf_3,
+        "HuggingFace owned entry must keep 17-field messages lazy ({hf_17} vs {hf_3})"
+    );
+
+    let dir_str = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir_str.path().join("tiktoken.model"), "YQ== 0\nYg== 1\n").expect("write vocab");
+    std::fs::write(
+        dir_str.path().join("tokenizer_config.json"),
+        serde_json::json!({ "chat_template": tpl_str }).to_string(),
+    )
+    .expect("write config");
+    let tik_str = TiktokenTokenizer::from_dir(dir_str.path()).expect("load str tiktoken");
+    let _ = tik_str
+        .apply_chat_template_with_encoding_owned(
+            make_msg(3, false),
+            ChatTemplateParams::default(),
+            None,
+        )
+        .expect("warm tik str");
+    let tik_msg_3 = make_msg(3, false);
+    let (_, tik_3) = allocations_during(|| {
+        tik_str
+            .apply_chat_template_with_encoding_owned(tik_msg_3, ChatTemplateParams::default(), None)
+            .expect("tik 3")
+    });
+    let tik_msg_16 = make_msg(16, false);
+    let (tik_16_out, tik_16) = allocations_during(|| {
+        tik_str
+            .apply_chat_template_with_encoding_owned(
+                tik_msg_16,
+                ChatTemplateParams::default(),
+                None,
+            )
+            .expect("tik 16")
+    });
+    let tik_msg_17 = make_msg(17, false);
+    let (tik_17_out, tik_17) = allocations_during(|| {
+        tik_str
+            .apply_chat_template_with_encoding_owned(
+                tik_msg_17,
+                ChatTemplateParams::default(),
+                None,
+            )
+            .expect("tik 17")
+    });
+    assert_eq!(tik_16_out.text, tik_17_out.text);
+    assert_eq!(
+        tik_16, tik_3,
+        "Tiktoken owned entry must stay lazy at 16 fields ({tik_16} vs {tik_3})"
+    );
+    assert!(
+        tik_17 >= tik_16 + 15,
+        "Tiktoken owned entry must convert 17-field message to hashed map ({tik_17} vs {tik_16})"
+    );
+    let ctrl_msg_16 = make_msg(16, false);
+    let (ctrl_16_out, ctrl_16) = allocations_during(|| {
+        tik_str
+            .apply_chat_template_with_encoding_and_controls(
+                ctrl_msg_16,
+                ChatTemplateParams::default(),
+                None,
+                &[],
+            )
+            .expect("tik ctrl 16")
+    });
+    let ctrl_msg_17 = make_msg(17, false);
+    let (ctrl_17_out, ctrl_17) = allocations_during(|| {
+        tik_str
+            .apply_chat_template_with_encoding_and_controls(
+                ctrl_msg_17,
+                ChatTemplateParams::default(),
+                None,
+                &[],
+            )
+            .expect("tik ctrl 17")
+    });
+    assert_eq!(ctrl_16_out.text, ctrl_17_out.text);
+    assert_eq!(
+        ctrl_16, tik_3,
+        "unmarked Tiktoken _and_controls must stay lazy at 16 fields ({ctrl_16} vs {tik_3})"
+    );
+    assert!(
+        ctrl_17 >= ctrl_16 + 15,
+        "unmarked Tiktoken _and_controls must hash at 17 fields ({ctrl_17} vs {ctrl_16})"
+    );
+
+    let dir_parts = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir_parts.path().join("tiktoken.model"), "YQ== 0\nYg== 1\n")
+        .expect("write vocab");
+    std::fs::write(
+        dir_parts.path().join("tokenizer_config.json"),
+        serde_json::json!({ "chat_template": tpl_parts }).to_string(),
+    )
+    .expect("write config");
+    let tik_parts = TiktokenTokenizer::from_dir(dir_parts.path()).expect("load parts tiktoken");
+    let _ = tik_parts
+        .apply_chat_template_with_encoding_owned(
+            make_msg(3, false),
+            ChatTemplateParams::default(),
+            None,
+        )
+        .expect("warm tik parts");
+    let p_str_msg_3 = make_msg(3, false);
+    let (_, p_str_3) = allocations_during(|| {
+        tik_parts
+            .apply_chat_template_with_encoding_owned(
+                p_str_msg_3,
+                ChatTemplateParams::default(),
+                None,
+            )
+            .expect("parts str 3")
+    });
+    let p_str_msg_17 = make_msg(17, false);
+    let (p_str_17_out, p_str_17) = allocations_during(|| {
+        tik_parts
+            .apply_chat_template_with_encoding_owned(
+                p_str_msg_17,
+                ChatTemplateParams::default(),
+                None,
+            )
+            .expect("parts str 17")
+    });
+    let p_arr_msg_16 = make_msg(16, true);
+    let (_, p_arr_16) = allocations_during(|| {
+        tik_parts
+            .apply_chat_template_with_encoding_owned(
+                p_arr_msg_16,
+                ChatTemplateParams::default(),
+                None,
+            )
+            .expect("parts arr 16")
+    });
+    let p_arr_msg_17 = make_msg(17, true);
+    let (p_arr_17_out, p_arr_17) = allocations_during(|| {
+        tik_parts
+            .apply_chat_template_with_encoding_owned(
+                p_arr_msg_17,
+                ChatTemplateParams::default(),
+                None,
+            )
+            .expect("parts arr 17")
+    });
+    assert_eq!(p_str_17_out.text, p_arr_17_out.text);
+    assert_eq!(
+        p_str_17, p_str_3,
+        "rewritten Tiktoken parts render must stay lazy at 17 fields ({p_str_17} vs {p_str_3})"
+    );
+    assert!(
+        p_arr_17 >= p_arr_16 + 15,
+        "unrewritten Tiktoken parts render must hash 17-field message ({p_arr_17} vs {p_arr_16})"
+    );
+}
+
+/// Tiktoken wide messages rewritten from `root` or `developer` to `system` stay lazy,
+/// matching HuggingFace's 3-to-17-field delta and adding only one field's clone cost over 16.
+#[test]
+fn tiktoken_role_rewritten_wide_message_stays_lazy() {
+    let tpl = "{% for m in messages %}\
+               {% if m.role == 'system' %}S:{{ m.content }};{% else %}U:{{ m.content }};{% endif %}\
+               {% endfor %}";
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("tiktoken.model"), "YQ== 0\nYg== 1\n").expect("write vocab");
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        serde_json::json!({ "chat_template": tpl }).to_string(),
+    )
+    .expect("write config");
+    let tok = TiktokenTokenizer::from_dir(dir.path()).expect("load tiktoken");
+    let (_hf_dir, hf_tok) = tokenizer_of_template(tpl);
+
+    let make_msg = |role: &str, n: usize| -> Vec<serde_json::Value> {
+        let mut map = serde_json::Map::with_capacity(n);
+        map.insert("role".to_string(), serde_json::json!(role));
+        map.insert("content".to_string(), serde_json::json!("hi"));
+        for i in 2..n {
+            map.insert(format!("u{i}"), serde_json::json!([i, "unread"]));
+        }
+        vec![serde_json::Value::Object(map)]
+    };
+
+    for role in ["root", "developer", "user"] {
+        let _ = tok
+            .apply_chat_template_with_encoding_owned(
+                make_msg(role, 3),
+                ChatTemplateParams::default(),
+                None,
+            )
+            .expect("warm tik");
+        let _ = hf_tok
+            .apply_chat_template_with_encoding_owned(
+                make_msg(role, 3),
+                ChatTemplateParams::default(),
+                None,
+            )
+            .expect("warm hf");
+    }
+
+    let user_msg_17 = make_msg("user", 17);
+    let (_, user_17) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_owned(
+            user_msg_17,
+            ChatTemplateParams::default(),
+            None,
+        )
+        .expect("user 17")
+    });
+
+    for role in ["root", "developer"] {
+        let hf_msg_3 = make_msg(role, 3);
+        let (_, hf_3) = allocations_during(|| {
+            hf_tok
+                .apply_chat_template_with_encoding_owned(
+                    hf_msg_3,
+                    ChatTemplateParams::default(),
+                    None,
+                )
+                .expect("hf role 3")
+        });
+        let tik_msg_3 = make_msg(role, 3);
+        let (_, tik_3) = allocations_during(|| {
+            tok.apply_chat_template_with_encoding_owned(
+                tik_msg_3,
+                ChatTemplateParams::default(),
+                None,
+            )
+            .expect("tik role 3")
+        });
+        let tik_msg_15 = make_msg(role, 15);
+        let (_, tik_15) = allocations_during(|| {
+            tok.apply_chat_template_with_encoding_owned(
+                tik_msg_15,
+                ChatTemplateParams::default(),
+                None,
+            )
+            .expect("tik role 15")
+        });
+        let tik_msg_16 = make_msg(role, 16);
+        let (_, tik_16) = allocations_during(|| {
+            tok.apply_chat_template_with_encoding_owned(
+                tik_msg_16,
+                ChatTemplateParams::default(),
+                None,
+            )
+            .expect("tik role 16")
+        });
+        let hf_msg_17 = make_msg(role, 17);
+        let (hf_out, hf_17) = allocations_during(|| {
+            hf_tok
+                .apply_chat_template_with_encoding_owned(
+                    hf_msg_17,
+                    ChatTemplateParams::default(),
+                    None,
+                )
+                .expect("hf role 17")
+        });
+        let tik_msg_17 = make_msg(role, 17);
+        let (tik_out, tik_17) = allocations_during(|| {
+            tok.apply_chat_template_with_encoding_owned(
+                tik_msg_17,
+                ChatTemplateParams::default(),
+                None,
+            )
+            .expect("tik role 17")
+        });
+        assert_eq!(tik_out.text, hf_out.text);
+        assert_eq!(tik_out.text, "S:hi;");
+        assert_eq!(
+            tik_17 + hf_3,
+            hf_17 + tik_3,
+            "{role}-rewritten 17-field Tiktoken gap must match 3-field gap \
+             (tik {tik_3}->{tik_17}, hf {hf_3}->{hf_17})"
+        );
+        assert_eq!(
+            tik_17 + tik_15,
+            2 * tik_16,
+            "{role}-rewritten 17-field message must keep linear per-field clone cost \
+             (15:{tik_15}, 16:{tik_16}, 17:{tik_17})"
+        );
+    }
+    let user_msg_16 = make_msg("user", 16);
+    let (_, user_16) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_owned(
+            user_msg_16,
+            ChatTemplateParams::default(),
+            None,
+        )
+        .expect("user 16")
+    });
+    assert!(
+        user_17 >= user_16 + 15,
+        "clean 17-field user message must hash ({user_17} vs {user_16})"
+    );
+}
+
+/// Mark-stripped 17-field Tiktoken messages and marked `_and_controls` stay lazy while clean
+/// `_owned` ones hash on the same marked template. Today: 69 calls on mark-stripped renders.
+#[test]
+fn marked_tiktoken_mark_stripped_wide_message_stays_lazy() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let mut vocab = String::new();
+    for b in 0u8..=255 {
+        vocab.push_str(&format!("{} {b}\n", STANDARD.encode([b])));
+    }
+    let tpl = "{% set open = '[INST{}]'.format(':x') %}\
+               {% set close = '[/INST{}]'.format(':x') %}\
+               {% for m in messages %}{{ open }}{{ m.role }}:{{ m.content }}{{ close }}{% endfor %}";
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("tiktoken.model"), &vocab).expect("write vocab");
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        serde_json::json!({
+            "added_tokens_decoder": {
+                "300": { "content": "</s:x>", "special": true },
+                "301": { "content": "[INST:x]", "special": true },
+                "302": { "content": "[/INST:x]", "special": true },
+            },
+            "eos_token": "</s:x>",
+            "chat_template": tpl,
+        })
+        .to_string(),
+    )
+    .expect("write config");
+    let tok = TiktokenTokenizer::from_dir(dir.path()).expect("load marked tiktoken");
+
+    let make_msg = |n: usize, content: &str| -> Vec<serde_json::Value> {
+        let mut map = serde_json::Map::with_capacity(n);
+        map.insert("role".to_string(), serde_json::json!("user"));
+        map.insert("content".to_string(), serde_json::json!(content));
+        for i in 2..n {
+            map.insert(format!("u{i}"), serde_json::json!([i, "unread"]));
+        }
+        vec![serde_json::Value::Object(map)]
+    };
+
+    let _ = tok
+        .apply_chat_template_with_encoding_owned(
+            make_msg(17, "hithere"),
+            ChatTemplateParams::default(),
+            None,
+        )
+        .expect("warm marked");
+
+    let clean_16_msg = make_msg(16, "hithere");
+    let (_, clean_16) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_owned(
+            clean_16_msg,
+            ChatTemplateParams::default(),
+            None,
+        )
+        .expect("clean 16")
+    });
+    let clean_17_msg = make_msg(17, "hithere");
+    let (clean_17_out, clean_17) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_owned(
+            clean_17_msg,
+            ChatTemplateParams::default(),
+            None,
+        )
+        .expect("clean 17")
+    });
+    let dirty_owned_msg = make_msg(17, "hi\u{FDD0}there");
+    let (dirty_owned_out, dirty_owned_17) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_owned(
+            dirty_owned_msg,
+            ChatTemplateParams::default(),
+            None,
+        )
+        .expect("dirty owned 17")
+    });
+    let dirty_borrowed_msg = make_msg(17, "hi\u{FDD0}there");
+    let (dirty_borrowed_out, dirty_borrowed_17) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding(
+            &dirty_borrowed_msg,
+            ChatTemplateParams::default(),
+            None,
+        )
+        .expect("dirty borrowed 17")
+    });
+    assert_eq!(clean_17_out.text, "[INST:x]user:hithere[/INST:x]");
+    assert_eq!(dirty_owned_out.text, clean_17_out.text);
+    assert_eq!(dirty_borrowed_out.text, clean_17_out.text);
+    assert!(
+        clean_17 >= clean_16 + 15,
+        "clean 17-field marked Tiktoken message must hash ({clean_17} vs {clean_16})"
+    );
+    assert_eq!(
+        (dirty_owned_17, dirty_borrowed_17),
+        (69, 69),
+        "allocation calls of mark-stripped 17-field owned and borrowed renders"
+    );
+
+    let spans = [llm_tokenizer::traits::ControlSpan {
+        message: 0,
+        range: 2..10,
+    }];
+    let _ = tok
+        .apply_chat_template_with_encoding_and_controls(
+            make_msg(17, "hi[INST:x]there"),
+            ChatTemplateParams::default(),
+            None,
+            &spans,
+        )
+        .expect("warm spanned");
+    let spanned_3_msg = make_msg(3, "hi[INST:x]there");
+    let (spanned_3_out, spanned_3) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_and_controls(
+            spanned_3_msg,
+            ChatTemplateParams::default(),
+            None,
+            &spans,
+        )
+        .expect("spanned 3")
+    });
+    let spanned_16_msg = make_msg(16, "hi[INST:x]there");
+    let (spanned_16_out, spanned_16) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_and_controls(
+            spanned_16_msg,
+            ChatTemplateParams::default(),
+            None,
+            &spans,
+        )
+        .expect("spanned 16")
+    });
+    let spanned_17_msg = make_msg(17, "hi[INST:x]there");
+    let (spanned_17_out, spanned_17) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_and_controls(
+            spanned_17_msg,
+            ChatTemplateParams::default(),
+            None,
+            &spans,
+        )
+        .expect("spanned 17")
+    });
+    assert_eq!(spanned_17_out.text, spanned_3_out.text);
+    assert_eq!(spanned_17_out.text, spanned_16_out.text);
+    assert_eq!(
+        (spanned_3, spanned_16, spanned_17),
+        (22, 21, 21),
+        "spanned 3/16/17-field marked Tiktoken renders must stay lazy"
+    );
+    let spanned_ids = match spanned_17_out.encoding {
+        PromptEncoding::Deferred(job) => {
+            job.run().expect("run spanned encode").token_ids().to_vec()
+        }
+        PromptEncoding::FromText => tok
+            .encode(&spanned_17_out.text, false)
+            .expect("flat encode spanned")
+            .token_ids()
+            .to_vec(),
+    };
+    assert_eq!(
+        spanned_ids.iter().filter(|&&id| id == 301).count(),
+        2,
+        "spanned 17-field render must emit control token 301 for template open and trusted span"
+    );
+
+    let prefixed_out = tok
+        .apply_chat_template_with_encoding_and_controls(
+            make_msg(17, "hi[INST:x]there"),
+            ChatTemplateParams::default(),
+            Some("[INST:x]raw"),
+            &spans,
+        )
+        .expect("spanned 17 with prefix");
+    assert!(
+        prefixed_out.text.ends_with("[/INST:x][INST:x]raw"),
+        "assistant prefix must append verbatim: {}",
+        prefixed_out.text
+    );
+    let prefixed_ids = match prefixed_out.encoding {
+        PromptEncoding::Deferred(job) => job
+            .run()
+            .expect("run prefixed spanned encode")
+            .token_ids()
+            .to_vec(),
+        PromptEncoding::FromText => panic!("spanned render with prefix must be deferred"),
+    };
+    assert_eq!(
+        prefixed_ids.iter().filter(|&&id| id == 301).count(),
+        2,
+        "assistant prefix look-alike must stay text; only template open and trusted span emit 301"
+    );
+
+    let ctrl_clean_16_msg = make_msg(16, "hithere");
+    let (ctrl_clean_16_out, ctrl_clean_16) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_and_controls(
+            ctrl_clean_16_msg,
+            ChatTemplateParams::default(),
+            None,
+            &[],
+        )
+        .expect("ctrl clean 16")
+    });
+    let ctrl_clean_17_msg = make_msg(17, "hithere");
+    let (ctrl_clean_17_out, ctrl_clean_17) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_and_controls(
+            ctrl_clean_17_msg,
+            ChatTemplateParams::default(),
+            None,
+            &[],
+        )
+        .expect("ctrl clean 17")
+    });
+    assert_eq!(ctrl_clean_17_out.text, ctrl_clean_16_out.text);
+    assert_eq!(
+        ctrl_clean_17, ctrl_clean_16,
+        "clean 17-field marked Tiktoken _and_controls message must stay lazy ({ctrl_clean_17} vs {ctrl_clean_16})"
+    );
+}
+
+/// Reusing a warmed `PreparedTools` on an unmarked owned Tiktoken wide-message render skips tool
+/// re-serialization. Today: 64 calls fresh against 46 calls reused.
+#[test]
+fn tiktoken_owned_reused_prepared_tools_skips_re_serialization() {
+    let make_msg = |n: usize, content: &str| -> Vec<serde_json::Value> {
+        let mut map = serde_json::Map::with_capacity(n);
+        map.insert("role".to_string(), serde_json::json!("user"));
+        map.insert("content".to_string(), serde_json::json!(content));
+        for i in 2..n {
+            map.insert(format!("u{i}"), serde_json::json!([i, "unread"]));
+        }
+        vec![serde_json::Value::Object(map)]
+    };
+    let tpl_tools = "{% if tools %}{{ tools|tojson }}{% endif %}{% for m in messages %}{{ m.role }}:{{ m.content }}{% endfor %}";
+    let dir_tools = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir_tools.path().join("tiktoken.model"), "YQ== 0\nYg== 1\n")
+        .expect("write vocab");
+    std::fs::write(
+        dir_tools.path().join("tokenizer_config.json"),
+        serde_json::json!({ "chat_template": tpl_tools }).to_string(),
+    )
+    .expect("write config");
+    let tok_tools = TiktokenTokenizer::from_dir(dir_tools.path()).expect("load tools tiktoken");
+    let raw_tools = vec![serde_json::json!({
+        "type": "function",
+        "function": { "name": "lookup", "parameters": { "type": "object", "properties": { "q": { "type": "string" } } } }
+    })];
+    let reused = llm_tokenizer::chat_template::PreparedTools::new(raw_tools.clone());
+    let _ = tok_tools
+        .apply_chat_template_with_encoding_owned(
+            make_msg(17, "warm"),
+            ChatTemplateParams {
+                tools: Some(reused.tools()),
+                prepared_tools: Some(&reused),
+                ..ChatTemplateParams::default()
+            },
+            None,
+        )
+        .expect("warm reused tools");
+    let fresh = llm_tokenizer::chat_template::PreparedTools::new(raw_tools);
+    let m_fresh = make_msg(17, "hi");
+    let (out_fresh, calls_fresh) = allocations_during(|| {
+        tok_tools
+            .apply_chat_template_with_encoding_owned(
+                m_fresh,
+                ChatTemplateParams {
+                    tools: Some(fresh.tools()),
+                    prepared_tools: Some(&fresh),
+                    ..ChatTemplateParams::default()
+                },
+                None,
+            )
+            .expect("fresh prepared tools")
+    });
+    let m_reused = make_msg(17, "hi");
+    let (out_reused, calls_reused) = allocations_during(|| {
+        tok_tools
+            .apply_chat_template_with_encoding_owned(
+                m_reused,
+                ChatTemplateParams {
+                    tools: Some(reused.tools()),
+                    prepared_tools: Some(&reused),
+                    ..ChatTemplateParams::default()
+                },
+                None,
+            )
+            .expect("reused prepared tools")
+    });
+    assert_eq!(out_reused.text, out_fresh.text);
+    assert_eq!(
+        (calls_fresh, calls_reused),
+        (64, 46),
+        "fresh vs reused PreparedTools allocation calls on owned 17-field Tiktoken render"
+    );
+}
+
+/// A tekken-loaded Kimi K2.5 tokenizer marks its template, keeps 16-field mark-stripped renders
+/// lazy (`65/66/65`), and keeps 17-field renders hashed (`99` on `_owned` and `_and_controls`,
+/// at load and after `set_chat_template`).
+#[test]
+fn marked_tekken_kimi_k25_wide_message_stays_hashed_after_mark_stripping() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let vocab: Vec<serde_json::Value> = (0u8..=255)
+        .enumerate()
+        .map(|(rank, b)| {
+            let bytes = [b];
+            serde_json::json!({
+                "rank": rank,
+                "token_bytes": STANDARD.encode(bytes),
+                "token_str": std::str::from_utf8(&bytes).ok(),
+            })
+        })
+        .collect();
+    let tekken = serde_json::json!({
+        "config": {
+            "pattern": r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+            "num_vocab_tokens": 256,
+            "default_vocab_size": 259,
+            "default_num_special_tokens": 3,
+            "version": "v13",
+        },
+        "vocab": vocab,
+        "special_tokens": [
+            {"rank": 0, "token_str": "<unk>", "is_control": true},
+            {"rank": 1, "token_str": "<s>", "is_control": true},
+            {"rank": 2, "token_str": "</s>", "is_control": true},
+        ],
+    });
+    let tpl = "{% for m in messages %}<s>{{ m.role }}:{{ m.content }}</s>{% endfor %}";
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("tekken.json"), tekken.to_string()).expect("write tekken");
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["KimiK25ForConditionalGeneration"]}"#,
+    )
+    .expect("write config");
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        serde_json::json!({ "chat_template": tpl }).to_string(),
+    )
+    .expect("write tokenizer_config");
+    let mut tok =
+        TiktokenTokenizer::from_tekken_file(&dir.path().join("tekken.json")).expect("load tekken");
+
+    let make_dirty = |n: usize| -> Vec<serde_json::Value> {
+        let mut map = serde_json::Map::with_capacity(n);
+        map.insert("role".to_string(), serde_json::json!("user"));
+        map.insert("content".to_string(), serde_json::json!("hi\u{FDD0}there"));
+        for i in 2..n {
+            map.insert(format!("u{i}"), serde_json::json!([i, "unread"]));
+        }
+        vec![serde_json::Value::Object(map)]
+    };
+
+    let _ = tok
+        .apply_chat_template_with_encoding_owned(
+            make_dirty(17),
+            ChatTemplateParams::default(),
+            None,
+        )
+        .expect("warm kimi");
+    let msg_load = make_dirty(17);
+    let (out_load, calls_load) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_owned(msg_load, ChatTemplateParams::default(), None)
+            .expect("kimi at load")
+    });
+    assert_eq!(out_load.text, "<s>user:hithere</s>");
+
+    tok.set_chat_template(tpl.to_string())
+        .expect("set_chat_template");
+    let _ = tok
+        .apply_chat_template_with_encoding_owned(
+            make_dirty(17),
+            ChatTemplateParams::default(),
+            None,
+        )
+        .expect("warm after set");
+    let msg_set = make_dirty(17);
+    let (out_set, calls_set) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_owned(msg_set, ChatTemplateParams::default(), None)
+            .expect("kimi after set")
+    });
+    assert_eq!(out_set.text, "<s>user:hithere</s>");
+    assert_eq!(
+        (calls_load, calls_set),
+        (99, 99),
+        "allocation calls of mark-stripped 17-field Kimi K2.5 owned renders"
+    );
+
+    let dirty_16 = make_dirty(16);
+    let (bor_16_out, bor_16) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding(&dirty_16, ChatTemplateParams::default(), None)
+            .expect("kimi borrowed dirty 16")
+    });
+    assert_eq!(bor_16_out.text, "<s>user:hithere</s>");
+    let (flat_16_out, flat_16) = allocations_during(|| {
+        tok.apply_chat_template(&dirty_16, ChatTemplateParams::default())
+            .expect("kimi flat dirty 16")
+    });
+    assert_eq!(flat_16_out, "<s>user:hithere</s>");
+    let ctrl_16_msg = make_dirty(16);
+    let (ctrl_16_out, ctrl_16) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_and_controls(
+            ctrl_16_msg,
+            ChatTemplateParams::default(),
+            None,
+            &[],
+        )
+        .expect("kimi ctrl dirty 16")
+    });
+    assert_eq!(ctrl_16_out.text, "<s>user:hithere</s>");
+    assert_eq!(
+        (bor_16, flat_16, ctrl_16),
+        (65, 66, 65),
+        "mark-stripped 16-field Kimi K2.5 borrowed, flat, and _and_controls renders must stay lazy"
+    );
+
+    let ctrl_17_msg = make_dirty(17);
+    let (ctrl_17_out, ctrl_17) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_and_controls(
+            ctrl_17_msg,
+            ChatTemplateParams::default(),
+            None,
+            &[],
+        )
+        .expect("kimi ctrl dirty 17")
+    });
+    assert_eq!(ctrl_17_out.text, "<s>user:hithere</s>");
+    assert_eq!(
+        ctrl_17, 99,
+        "mark-stripped 17-field Kimi K2.5 _and_controls render must stay hashed ({ctrl_17})"
+    );
+
+    let make_clean = |n: usize| -> Vec<serde_json::Value> {
+        let mut map = serde_json::Map::with_capacity(n);
+        map.insert("role".to_string(), serde_json::json!("user"));
+        map.insert("content".to_string(), serde_json::json!("hithere"));
+        for i in 2..n {
+            map.insert(format!("u{i}"), serde_json::json!([i, "unread"]));
+        }
+        vec![serde_json::Value::Object(map)]
+    };
+    let clean_16 = make_clean(16);
+    let (_, clean_bor_16) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding(&clean_16, ChatTemplateParams::default(), None)
+            .expect("kimi clean borrowed 16")
+    });
+    let clean_own_16_msg = clean_16.clone();
+    let (_, clean_own_16) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_owned(
+            clean_own_16_msg,
+            ChatTemplateParams::default(),
+            None,
+        )
+        .expect("kimi clean owned 16")
+    });
+    let (_, clean_ctrl_16) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_and_controls(
+            clean_16,
+            ChatTemplateParams::default(),
+            None,
+            &[],
+        )
+        .expect("kimi clean ctrl 16")
+    });
+    let clean_ctrl_17_msg = make_clean(17);
+    let (_, clean_ctrl_17) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_and_controls(
+            clean_ctrl_17_msg,
+            ChatTemplateParams::default(),
+            None,
+            &[],
+        )
+        .expect("kimi clean ctrl 17")
+    });
+    assert!(
+        clean_own_16 < clean_bor_16,
+        "clean 16-field Kimi K2.5 owned must stay lazy vs borrowed ({clean_own_16} vs {clean_bor_16})"
+    );
+    assert!(
+        clean_ctrl_17 >= clean_ctrl_16 + 15,
+        "clean 17-field Kimi K2.5 _and_controls must stay hashed ({clean_ctrl_17} vs {clean_ctrl_16})"
     );
 }
 
@@ -1459,7 +2432,7 @@ fn deepseek_v41_tokenizer_entry_skips_message_clone() {
 }
 
 /// Marked parts-format Jinja `HuggingFaceTokenizer` forwards owned messages so part wrapping
-/// mutates in place. Today: 495 calls borrowed against 374 owned on 20 turns.
+/// mutates in place. Today: 475 calls borrowed against 354 owned on 20 turns.
 #[test]
 fn marked_jinja_owned_entry_skips_message_clone() {
     use llm_tokenizer::traits::PromptEncoding;
@@ -1521,13 +2494,13 @@ fn marked_jinja_owned_entry_skips_message_clone() {
     assert_eq!(o_out.text, b_out.text);
     assert_eq!(
         (b_calls, o_calls),
-        (495, 374),
+        (475, 354),
         "allocation calls of borrowed and owned marked parts-format Jinja render of 20 messages"
     );
 }
 
-/// On a warm thread, a DeepSeek V3.2 continuation prefix appends in place into the held
-/// scratch buffer and adds 0 allocations over a non-continuation render (2 KB and 100 KB).
+/// DeepSeek V3.2 direct-span rendering reserves `assistant_prefix` capacity in
+/// `SpanPrompt`, so a continuation appends in place with 2 allocations total (2 KB and 100 KB).
 #[test]
 fn deepseek_v32_continuation_appends_in_place_without_prompt_realloc() {
     use serde_json::json;
@@ -1552,6 +2525,28 @@ fn deepseek_v32_continuation_appends_in_place_without_prompt_realloc() {
         HuggingFaceTokenizer::from_file(tok_path.to_str().expect("utf8 path"))
             .expect("load deepseek v3.2 tokenizer"),
     );
+
+    // A single user turn emits 4 controls (BOS + User + Assistant + </think>), so
+    // dropping BOS from `controls` capacity triggers a `Vec` reallocation (3 allocs).
+    let tok_one = Arc::clone(&tok);
+    std::thread::spawn(move || {
+        let one_turn = vec![json!({ "role": "user", "content": "Hello" })];
+        let _ = tok_one
+            .apply_chat_template_with_encoding(&one_turn, ChatTemplateParams::default(), None)
+            .expect("warm 1-turn render");
+        let (out, calls) = allocations_during(|| {
+            tok_one
+                .apply_chat_template_with_encoding(&one_turn, ChatTemplateParams::default(), None)
+                .expect("1-turn render")
+        });
+        assert!(out.text.ends_with("</think>"));
+        assert_eq!(
+            calls, 2,
+            "1-turn V3.2 render made {calls} allocs (SpanPrompt text + controls)"
+        );
+    })
+    .join()
+    .expect("1-turn worker thread");
 
     for (label, body_len) in [("2kb", 2_000usize), ("100kb", 100_000usize)] {
         let tok = Arc::clone(&tok);
@@ -1594,7 +2589,7 @@ fn deepseek_v32_continuation_appends_in_place_without_prompt_realloc() {
             assert_eq!(c100_out.text, format!("{}{p100}", base_out.text));
             assert_eq!(
                 base_calls, 2,
-                "warm V3.2 {label} base render made {base_calls} allocs (flatten text + controls)"
+                "warm V3.2 {label} base render made {base_calls} allocs (SpanPrompt text + controls)"
             );
             assert_eq!(
                 c1_calls, base_calls,
@@ -1608,4 +2603,407 @@ fn deepseek_v32_continuation_appends_in_place_without_prompt_realloc() {
         .join()
         .expect("v32 continuation thread");
     }
+}
+
+#[test]
+fn deepseek_v32_tools_render_skips_message_and_tool_clone() {
+    use serde_json::{json, Map, Value};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures":["DeepseekV32ForCausalLM"]}"#,
+    )
+    .expect("write config.json");
+    let specials = [
+        "<\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}>",
+        "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>",
+        "<\u{ff5c}User\u{ff5c}>",
+        "<\u{ff5c}Assistant\u{ff5c}>",
+        "<think>",
+        "</think>",
+        "\u{ff5c}DSML\u{ff5c}",
+    ];
+    let hf_raw = common::byte_level_bpe(&common::FEW_MERGES, &specials);
+    let tok_path = dir.path().join("tokenizer.json");
+    hf_raw.save(&tok_path, false).expect("save tokenizer.json");
+    let tok = Arc::new(
+        HuggingFaceTokenizer::from_file(tok_path.to_str().expect("utf8 path"))
+            .expect("load deepseek v3.2 tokenizer"),
+    );
+
+    let make_tool = |name: &str, prop_count: usize| -> Value {
+        let mut props = Map::new();
+        for i in 0..prop_count {
+            props.insert(
+                format!("field_{i:02}"),
+                json!({ "type": "string", "description": format!("desc-{i:02}") }),
+            );
+        }
+        json!({
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": "Search indexed records",
+                "parameters": { "type": "object", "properties": Value::Object(props) }
+            }
+        })
+    };
+    let thin_tools = vec![make_tool("lookup_0", 2)];
+    let rich_tools = vec![make_tool("lookup_0", 40)];
+    let four_tools: Vec<Value> = (0..4)
+        .map(|i| make_tool(&format!("lookup_{i}"), 8))
+        .collect();
+    fn assert_single_leading_tools(text: &str, ctx: &str) {
+        assert_eq!(
+            text.matches("## Tools\n").count(),
+            1,
+            "{ctx}: expected single tools block"
+        );
+        let tools_pos = text
+            .find("## Tools\n")
+            .unwrap_or_else(|| panic!("{ctx}: missing tools block"));
+        let user_pos = text
+            .find("<\u{ff5c}User\u{ff5c}>")
+            .unwrap_or_else(|| panic!("{ctx}: missing first user turn"));
+        assert!(
+            tools_pos < user_pos,
+            "{ctx}: tools block must precede first user turn"
+        );
+    }
+
+    for with_sys in [true, false] {
+        let tok = Arc::clone(&tok);
+        let thin = thin_tools.clone();
+        let rich = rich_tools.clone();
+        let four = four_tools.clone();
+        std::thread::spawn(move || {
+            let make_conv = |turns: usize| -> Vec<Value> {
+                let mut v = Vec::with_capacity(turns + usize::from(with_sys));
+                if with_sys {
+                    v.push(json!({ "role": "system", "content": "Be terse." }));
+                }
+                for i in 0..turns {
+                    let role = if i % 2 == 0 { "user" } else { "assistant" };
+                    v.push(json!({ "role": role, "content": format!("turn-{i}-body") }));
+                }
+                v
+            };
+            let short = make_conv(2);
+            let long = make_conv(40);
+            let twenty = make_conv(20);
+            fn mk(ts: &[Value]) -> ChatTemplateParams<'_> {
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    tools: Some(ts),
+                    ..Default::default()
+                }
+            }
+            let _ = tok
+                .apply_chat_template_with_encoding(&long, mk(&rich), None)
+                .unwrap_or_else(|e| panic!("with_sys={with_sys}: warm failed: {e}"));
+            let (s_out, s_calls) = allocations_during(|| {
+                tok.apply_chat_template_with_encoding(&short, mk(&thin), None)
+                    .unwrap_or_else(|e| panic!("with_sys={with_sys}: short failed: {e}"))
+            });
+            let (l_out, l_calls) = allocations_during(|| {
+                tok.apply_chat_template_with_encoding(&long, mk(&thin), None)
+                    .unwrap_or_else(|e| panic!("with_sys={with_sys}: long failed: {e}"))
+            });
+            assert_single_leading_tools(&s_out.text, &format!("with_sys={with_sys} short"));
+            assert_single_leading_tools(&l_out.text, &format!("with_sys={with_sys} long"));
+            assert!(
+                l_out.text.contains("turn-39-body"),
+                "with_sys={with_sys}: missing final turn"
+            );
+            assert!(
+                !l_out.generation_prompt,
+                "with_sys={with_sys}: trailing assistant must set generation_prompt=false"
+            );
+            assert!(
+                matches!(l_out.encoding, PromptEncoding::FromText),
+                "with_sys={with_sys}: expected FromText encoding"
+            );
+            // Bound constant tool-serialization and span-sink allocations without message/tool clones.
+            assert!(
+                s_calls <= 24,
+                "with_sys={with_sys}: 2-turn 1-tool render exceeded absolute ceiling ({s_calls})"
+            );
+            assert!(
+                l_calls <= s_calls + 8,
+                "with_sys={with_sys}: 40-turn V3.2 tool render must not clone messages \
+                 ({l_calls} vs 2-turn {s_calls})"
+            );
+
+            let (rich_out, rich_calls) = allocations_during(|| {
+                tok.apply_chat_template_with_encoding(&short, mk(&rich), None)
+                    .unwrap_or_else(|e| panic!("with_sys={with_sys}: rich tools failed: {e}"))
+            });
+            assert_single_leading_tools(&rich_out.text, &format!("with_sys={with_sys} rich"));
+            assert!(
+                rich_out.text.contains("field_39"),
+                "with_sys={with_sys}: missing rich tool field_39"
+            );
+            assert!(
+                rich_calls <= s_calls + 12,
+                "with_sys={with_sys}: 40-property tool render must not clone tools \
+                 ({rich_calls} vs 2-property {s_calls})"
+            );
+
+            let (four_out, four_calls) = allocations_during(|| {
+                tok.apply_chat_template_with_encoding(&twenty, mk(&four), None)
+                    .unwrap_or_else(|e| panic!("with_sys={with_sys}: 4-tool render failed: {e}"))
+            });
+            assert_single_leading_tools(&four_out.text, &format!("with_sys={with_sys} four"));
+            assert!(
+                four_out.text.contains("lookup_3"),
+                "with_sys={with_sys}: missing 4th tool"
+            );
+            assert!(
+                four_calls <= 40,
+                "with_sys={with_sys}: 20-turn 4-tool render exceeded clone-free ceiling ({four_calls})"
+            );
+        })
+        .join()
+        .unwrap_or_else(|_| panic!("with_sys={with_sys}: v32 tools pin thread panicked"));
+    }
+
+    let tok_body = Arc::clone(&tok);
+    std::thread::spawn(move || {
+        let thin_p = || ChatTemplateParams {
+            add_generation_prompt: true,
+            tools: Some(thin_tools.as_slice()),
+            ..Default::default()
+        };
+        let small = vec![json!({ "role": "user", "content": "0123456789" })];
+        let big = vec![json!({ "role": "user", "content": "a".repeat(100_000) })];
+        let _ = tok_body
+            .apply_chat_template_with_encoding(&big, thin_p(), None)
+            .expect("warm big body with tools");
+        let b0 = bytes();
+        let (small_out, small_calls) = allocations_during(|| {
+            tok_body
+                .apply_chat_template_with_encoding(&small, thin_p(), None)
+                .expect("small body with tools")
+        });
+        let small_bytes = bytes().wrapping_sub(b0);
+        let b1 = bytes();
+        let (big_out, big_calls) = allocations_during(|| {
+            tok_body
+                .apply_chat_template_with_encoding(&big, thin_p(), None)
+                .expect("big body with tools")
+        });
+        let big_bytes = bytes().wrapping_sub(b1);
+        assert_single_leading_tools(&small_out.text, "small_body");
+        assert_single_leading_tools(&big_out.text, "big_body");
+        assert!(big_out.text.len() > 100_000);
+        assert!(
+            big_calls <= small_calls + 4,
+            "100 KB V3.2 tool render must not re-flatten or clone body ({big_calls} vs 10 B {small_calls})"
+        );
+        let small_extra = small_bytes.saturating_sub(small_out.text.capacity());
+        let big_extra = big_bytes.saturating_sub(big_out.text.capacity());
+        assert!(
+            big_extra <= small_extra + 4096,
+            "100 KB V3.2 tool render must not clone body bytes \
+             (extra {big_extra} B vs 10 B extra {small_extra} B)"
+        );
+    })
+    .join()
+    .expect("v32 tools body pin thread");
+}
+
+#[test]
+fn kimi_k3_xtml_no_clone_road_and_borrowed_attrs_pin() {
+    use serde_json::{json, Map, Value};
+
+    const BODY_LEN: usize = 102_400;
+    let body = "x".repeat(BODY_LEN);
+    let plain = vec![json!({"role": "user", "content": body})];
+    let mut with_extra_obj = Map::new();
+    with_extra_obj.insert("role".to_string(), Value::String("user".to_string()));
+    with_extra_obj.insert("content".to_string(), Value::String(body));
+    with_extra_obj.insert(
+        "unused_payload".to_string(),
+        Value::String("b".repeat(BODY_LEN)),
+    );
+    for i in 0..40 {
+        with_extra_obj.insert(format!("ignored_{i}"), Value::String(format!("val_{i}")));
+    }
+    let with_extra = vec![Value::Object(with_extra_obj)];
+
+    let params = ChatTemplateParams {
+        add_generation_prompt: true,
+        ..Default::default()
+    };
+    let b0 = bytes();
+    let (plain_out, plain_calls) = allocations_during(|| {
+        apply_kimi_k3_xtml_with_effort_default(KimiXtml::K3, &plain, &params)
+            .expect("render plain 100 KB")
+    });
+    let plain_bytes = bytes().wrapping_sub(b0);
+    let b1 = bytes();
+    let (extra_out, extra_calls) = allocations_during(|| {
+        apply_kimi_k3_xtml_with_effort_default(KimiXtml::K3, &with_extra, &params)
+            .expect("render 100 KB with extra fields")
+    });
+    let extra_bytes = bytes().wrapping_sub(b1);
+    assert_eq!(plain_out, extra_out);
+    assert_eq!(
+        extra_calls, plain_calls,
+        "41 extra fields (40 keys + unused_payload) must add 0 allocs ({extra_calls} vs {plain_calls})"
+    );
+    assert_eq!(
+        plain_calls, 8,
+        "100 KB single-turn XTML render made {plain_calls} allocs"
+    );
+    // `plain_calls` catches extra reallocations (including joined-output regrowth);
+    // the byte ceiling catches a full-message copy or excessive capacity.
+    assert!(
+        (2 * BODY_LEN..220_000).contains(&plain_bytes),
+        "100 KB render allocated {plain_bytes} bytes (expected in {}..220000)",
+        2 * BODY_LEN
+    );
+    assert_eq!(
+        extra_bytes, plain_bytes,
+        "100 KB ignored field must allocate 0 extra bytes ({extra_bytes} vs {plain_bytes})"
+    );
+
+    let mut msgs = vec![json!({"role": "system", "content": "sys"})];
+    for i in 0..8 {
+        msgs.push(json!({"role": "user", "content": format!("u{i}")}));
+        msgs.push(json!({"role": "assistant", "content": format!("a{i}")}));
+    }
+    msgs.push(json!({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{
+            "id": "call_1",
+            "function": {"name": "lookup", "arguments": {"q": "k", "n": 3}}
+        }]
+    }));
+    msgs.push(json!({
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "name": "lookup",
+        "content": "res"
+    }));
+    msgs.push(json!({"role": "user", "content": "done"}));
+
+    let mut msgs_extra = msgs.clone();
+    if let Some(obj) = msgs_extra[0].as_object_mut() {
+        for i in 0..40 {
+            obj.insert(format!("ignored_{i}"), Value::String(format!("val_{i}")));
+        }
+    }
+    let (d_out, d_calls) =
+        allocations_during(|| apply_kimi_k3_xtml(&msgs, &params).expect("render 20-turn"));
+    let (d_extra_out, d_extra_calls) = allocations_during(|| {
+        apply_kimi_k3_xtml(&msgs_extra, &params).expect("render 20-turn extra")
+    });
+    assert_eq!(d_out, d_extra_out);
+    assert_eq!(
+        d_extra_calls, d_calls,
+        "20-turn in-order tool run must stay on the no-clone road ({d_extra_calls} vs {d_calls})"
+    );
+    assert_eq!(
+        d_calls, 34,
+        "20-turn tool XTML render made {d_calls} allocs"
+    );
+}
+
+#[test]
+fn kimi_k3_xtml_non_string_call_id_converts_once_pin() {
+    use serde_json::json;
+
+    let params = ChatTemplateParams {
+        add_generation_prompt: false,
+        ..Default::default()
+    };
+    let build = |first_id: serde_json::Value| {
+        let mut msgs = vec![json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": first_id, "function": {"name": "fa", "arguments": {}}},
+                {"id": "b", "function": {"name": "fb", "arguments": {}}}
+            ]
+        })];
+        for _ in 0..200 {
+            msgs.push(json!({
+                "role": "tool",
+                "tool_call_id": "b",
+                "name": "fb",
+                "content": "r"
+            }));
+        }
+        msgs
+    };
+    let str_msgs = build(json!("a"));
+    let obj_msgs = build(json!({"payload": "x".repeat(65_536)}));
+    let (str_out, str_calls) = allocations_during(|| {
+        apply_kimi_k3_xtml(&str_msgs, &params).expect("render string-id turn")
+    });
+    let (obj_out, obj_calls) = allocations_during(|| {
+        apply_kimi_k3_xtml(&obj_msgs, &params).expect("render object-id turn")
+    });
+    assert_eq!(str_out, obj_out);
+    assert!(str_calls > 0 && obj_calls >= str_calls);
+    // One serialization of the 64 KiB object id (3 allocs) plus the 2-entry map
+    // (1 alloc); scanning instead re-serializes it for each of the 200 results
+    // (+600 over the string id).
+    assert_eq!(
+        obj_calls - str_calls,
+        4,
+        "object call id added {} allocs across 200 results ({obj_calls} vs {str_calls})",
+        obj_calls - str_calls
+    );
+}
+
+#[test]
+fn kimi_k3_xtml_stale_name_non_string_call_id_indexes_once_pin() {
+    use serde_json::json;
+    let params = ChatTemplateParams {
+        add_generation_prompt: true,
+        thinking: Some(false),
+        ..Default::default()
+    };
+    let build = |unused_id: serde_json::Value| {
+        vec![
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "b", "function": {"name": "fb", "arguments": {}}},
+                    {"id": unused_id, "function": {"name": "fa", "arguments": {}}}
+                ]
+            }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "b",
+                "name": "stale_name",
+                "content": "r"
+            }),
+        ]
+    };
+    let str_msgs = build(json!("a"));
+    let obj_msgs = build(json!({"payload": "x".repeat(65_536)}));
+    let (str_out, str_calls) = allocations_during(|| {
+        apply_kimi_k3_xtml(&str_msgs, &params).expect("render stale string-id turn")
+    });
+    let (obj_out, obj_calls) = allocations_during(|| {
+        apply_kimi_k3_xtml(&obj_msgs, &params).expect("render stale object-id turn")
+    });
+    assert_eq!(str_out, obj_out);
+    assert!(str_out.contains("role=\"tool\" tool=\"fb\" index=\"1\"<|sep|>r"));
+    assert!(!str_out.contains("stale_name"));
+    // One map build (1 alloc) + one serialization of the 64 KiB object id (3 allocs)
+    // + one assistant-message clone inside normalization (3 allocs); rebuilding the
+    // map in the normalizer adds +4 (11 over the string id).
+    assert_eq!(
+        obj_calls - str_calls,
+        7,
+        "stale-name object call id added {} allocs ({obj_calls} vs {str_calls})",
+        obj_calls - str_calls
+    );
 }

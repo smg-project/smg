@@ -1,0 +1,17 @@
+# The cell's spec with no entry for `gold` under the limit: every
+# tenant has the limit's 2 requests a minute.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  rpm:
+    rate_limits:
+      - requests_per_minute: 2
+        mode: enforce
+tenants:
+  "header:gold": {}
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: rpm

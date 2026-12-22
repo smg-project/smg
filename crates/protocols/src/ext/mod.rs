@@ -18,6 +18,7 @@ pub trait ProviderExt: Default + PartialEq {
 }
 
 /// Returns whether a populated extension was dropped, so the caller can report it once per request.
+#[inline]
 pub fn retain_if<E: ProviderExt>(ext: &mut E, active: ProviderProfile) -> bool {
     if E::PROFILE == active || ext.is_empty() {
         return false;

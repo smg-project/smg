@@ -1,5 +1,7 @@
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashMap},
+    rc::Rc,
     sync::Mutex,
     time::Duration,
 };
@@ -2589,6 +2591,163 @@ impl<S: tracing::Subscriber> Layer<S> for EventLines {
     }
 }
 
+pub(super) struct RefusalLogState {
+    now: std::cell::Cell<Instant>,
+    pub(super) throttles: RefusalThrottles,
+}
+
+thread_local! {
+    static TEST_REFUSAL_LOG: RefCell<Option<Rc<RefusalLogState>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn refusal_log_scope() -> Option<Rc<RefusalLogState>> {
+    TEST_REFUSAL_LOG.with(|slot| slot.borrow().clone())
+}
+
+pub(super) fn refusal_log_now() -> Option<Instant> {
+    TEST_REFUSAL_LOG.with(|slot| slot.borrow().as_ref().map(|state| state.now.get()))
+}
+
+#[must_use = "dropping the value restores the real refusal log clock"]
+pub(crate) struct RefusalLogClock {
+    state: Rc<RefusalLogState>,
+}
+
+impl RefusalLogClock {
+    pub(crate) fn advance(&self, by: Duration) {
+        self.state.now.set(self.state.now.get() + by);
+    }
+}
+
+impl Drop for RefusalLogClock {
+    fn drop(&mut self) {
+        let _ = TEST_REFUSAL_LOG.try_with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot
+                .as_ref()
+                .is_some_and(|current| Rc::ptr_eq(current, &self.state))
+            {
+                *slot = None;
+            }
+        });
+    }
+}
+
+/// Scopes fresh per-kind refusal throttles and a controllable clock to the current thread.
+pub(crate) fn refusal_log_clock() -> RefusalLogClock {
+    let state = Rc::new(RefusalLogState {
+        now: std::cell::Cell::new(Instant::now()),
+        throttles: RefusalThrottles::new(),
+    });
+    TEST_REFUSAL_LOG.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        assert!(
+            slot.is_none(),
+            "a refusal log scope is already installed on this thread"
+        );
+        *slot = Some(Rc::clone(&state));
+    });
+    RefusalLogClock { state }
+}
+
+#[test]
+fn overlapping_refusal_log_clock_guards_are_rejected() {
+    let first = refusal_log_clock();
+    let start = refusal_log_now().expect("first guard installed");
+    let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(refusal_log_clock));
+    assert!(
+        second.is_err(),
+        "a second active guard on one thread panics"
+    );
+    assert!(
+        refusal_log_scope().is_some(),
+        "rejected second guard leaves the active guard installed"
+    );
+    first.advance(Duration::from_millis(5));
+    assert_eq!(
+        refusal_log_now(),
+        Some(start + Duration::from_millis(5)),
+        "active guard clock still controls refusal_log_now"
+    );
+    drop(first);
+    assert!(refusal_log_scope().is_none());
+    let _next = refusal_log_clock();
+    assert!(refusal_log_scope().is_some());
+}
+
+#[test]
+fn every_refusal_kind_has_an_independent_allowance_on_the_same_key() {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let _subscriber = test_subscriber(EventLines(tracing::Level::WARN, Arc::clone(&lines)));
+    let clock = refusal_log_clock();
+    let registry = WorkerRegistry::new();
+    let site = RefusalSite {
+        function: "Router::route_typed_request",
+        mode: "Regular",
+        pools: &[("regular", RoutingPool::HttpRegular)],
+        canonical: false,
+    };
+    let model = "unregistered-model";
+    let allowance = usize::try_from(REFUSAL_LINES_PER_SECOND).unwrap();
+    let count = || lines.lock().unwrap().len();
+    let kinds = [
+        Refusal::NoAvailableWorkers,
+        Refusal::ModelNotFound,
+        Refusal::NoMediaRefCapableWorker,
+        Refusal::NoPlanBound,
+        Refusal::OverloadShed,
+    ];
+    let report_each = |kind: Refusal| match kind {
+        Refusal::NoAvailableWorkers => {
+            report_refusal(&registry, site, None, model, no_available_workers("down"))
+        }
+        Refusal::ModelNotFound => {
+            report_refusal(&registry, site, None, model, error::model_not_found(model))
+        }
+        Refusal::NoMediaRefCapableWorker => report_refusal(
+            &registry,
+            site,
+            None,
+            model,
+            no_media_ref_capable_worker("no vision worker"),
+        ),
+        Refusal::NoPlanBound => {
+            report_refusal(&registry, site, None, model, no_plan_bound(model, "single"))
+        }
+        Refusal::OverloadShed => report_candidate_overload_shed(
+            &registry,
+            site,
+            model,
+            2,
+            overload::selection_shed(model),
+        ),
+    };
+
+    for (i, &kind) in kinds.iter().enumerate() {
+        for _ in 0..(2 * allowance) {
+            let reported = report_each(kind);
+            assert!(reported.extensions().get::<ReportedRefusal>().is_some());
+        }
+        assert_eq!(
+            count(),
+            (i + 1) * allowance,
+            "kind {i} gets its own allowance even when sharing the empty key"
+        );
+    }
+
+    clock.advance(REFUSAL_LOG_WINDOW - Duration::from_millis(1));
+    for kind in kinds {
+        report_each(kind);
+    }
+    assert_eq!(count(), kinds.len() * allowance);
+
+    clock.advance(Duration::from_millis(1));
+    for kind in kinds {
+        report_each(kind);
+    }
+    assert_eq!(count(), kinds.len() * allowance + kinds.len());
+}
+
 #[test]
 fn the_refusal_line_writes_the_callers_model_name_quoted() {
     let lines = Arc::new(Mutex::new(Vec::new()));
@@ -2627,6 +2786,7 @@ fn the_refusal_line_writes_the_callers_model_name_quoted() {
 fn a_refusal_is_marked_and_written_once_at_warn_with_the_pools_state() {
     let lines = Arc::new(Mutex::new(Vec::new()));
     let _subscriber = test_subscriber(EventLines(tracing::Level::WARN, Arc::clone(&lines)));
+    let clock = refusal_log_clock();
     let registry = WorkerRegistry::new();
     let down = BasicWorkerBuilder::new("http://worker-down:8080")
         .model(ModelCard::new("m1"))
@@ -2717,7 +2877,7 @@ fn a_refusal_is_marked_and_written_once_at_warn_with_the_pools_state() {
     refuse("m4", error::model_not_found("m4"));
     assert_eq!(count(), 4, "a new unknown name opens no fresh allowance");
 
-    std::thread::sleep(window + Duration::from_millis(10));
+    clock.advance(window);
     refuse("m1", no_available_workers("every worker is down"));
     assert!(line(4).contains("suppressed=3"), "{:?}", line(4));
     refuse("m5", error::model_not_found("m5"));
@@ -2946,6 +3106,7 @@ fn overload_shed_omits_mismatched_overloaded_field_for_wildcard_and_mixed_transp
 fn a_503_for_a_name_without_workers_shares_one_allowance_with_the_other_unknown_names() {
     let lines = Arc::new(Mutex::new(Vec::new()));
     let _subscriber = test_subscriber(EventLines(tracing::Level::WARN, Arc::clone(&lines)));
+    let clock = refusal_log_clock();
     let registry = WorkerRegistry::new();
     let down = BasicWorkerBuilder::new("http://worker-down:8080")
         .model(ModelCard::new("m1"))
@@ -3006,7 +3167,7 @@ fn a_503_for_a_name_without_workers_shares_one_allowance_with_the_other_unknown_
         line(2)
     );
 
-    std::thread::sleep(window + Duration::from_millis(10));
+    clock.advance(window);
     refuse("x4");
     assert!(line(3).contains("model_id=\"x4\""), "{:?}", line(3));
     assert!(line(3).contains("suppressed=1"), "{:?}", line(3));
@@ -4365,7 +4526,7 @@ fn a_single_miss_is_judged_behind_an_empty_pool_and_ahead_of_the_pools_state() {
         shed.clone(),
         saturated.clone(),
     ] {
-        let verdict = miss_failure(miss.clone(), &[], MODEL, true);
+        let verdict = miss_failure(miss.clone(), &[], None, MODEL, true);
         assert!(matches!(verdict, NoCandidates), "{miss:?}: {verdict:?}");
     }
     for (status, flagged, shedding, classic_sheds, policy_sheds) in [
@@ -4379,7 +4540,7 @@ fn a_single_miss_is_judged_behind_an_empty_pool_and_ahead_of_the_pools_state() {
         let worker = &pool[0];
         worker.set_status(status);
         registry.set_worker_overloaded(worker, flagged);
-        let judge = |miss| miss_failure(miss, pool, MODEL, shedding);
+        let judge = |miss| miss_failure(miss, pool, None, MODEL, shedding);
         let refusal = match judge(unbound()) {
             NoPlanBound(refusal) => refusal,
             other => panic!("{other:?}"),
@@ -6702,9 +6863,9 @@ fn a_gateway_takes_a_sessions_rule_beside_a_match_and_pins_a_keyed_request() {
     }
 
     let text = "apiVersion: smg.policy/v1\n\
-                    view:\n  headers: [x-talk]\n\
+                    view:\n  headers: [x-talk]\n  routing_key:\n    sources:\n      - header: x-talk\n\
                     profiles:\n  turns:\n    filter: [healthy]\n    pick: round-robin\n\
-                    sessions:\n  sticky: {sticky_header: x-talk}\n\
+                    sessions:\n  sticky: {}\n\
                     bindings:\n\
                     - match: {model: \"*\", prompt_tokens: {min: 8}}\n  profile: turns\n  sessions: sticky\n\
                     - match: {model: \"*\"}\n  profile: turns\n  sessions: sticky\n";
@@ -6814,7 +6975,7 @@ fn a_request_names_its_profile_by_its_header() {
     for name in ["nobody", "Turns", "turns .", long.as_str()] {
         let miss = placed(&allowed, &naming(name)).expect_err(name);
         assert_eq!(miss, SingleMiss::unnamed(Unnamed::Profile), "{name}");
-        let answer = match miss_failure(miss, pool.as_slice(), MODEL, false) {
+        let answer = match miss_failure(miss, pool.as_slice(), pool.summary(), MODEL, false) {
             PlacementFailure::Refused(answer) => answer,
             other => panic!("{name}: {other:?}"),
         };
@@ -8126,10 +8287,12 @@ fn a_later_decode_under_a_sessions_rule_beside_a_match_finds_its_requests_bindin
     let mut document = PolicySpec::pair_presets("round_robin", "least_load").expect("presets");
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     document.view.headers = vec!["x-talk".to_owned()];
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
     let mut long = document.bindings[0].clone();
     let sized = serde_json::json!({"min": 8});
     long.matcher.prompt_tokens = serde_json::from_value(sized).expect("a size's bounds");
-    let rule = r#"{"sticky_header":"x-talk","inflight_cap":65535}"#;
+    let rule = r#"{"inflight_cap":65535}"#;
     let rule = serde_json::from_str(rule).expect("a sessions rule");
     document.sessions.insert("sticky".to_owned(), rule);
     document.bindings[0].sessions = Some("sticky".to_owned());
@@ -8224,7 +8387,9 @@ fn talking(own: Option<&str>, key: Option<&str>) -> HeaderMap {
 
 fn under_a_rule(mut document: PolicySpec, issues: bool) -> PolicySpec {
     document.view.headers = vec!["x-talk".to_owned()];
-    let rule = serde_json::json!({"sticky_header": "x-talk", "issue_session_id": issues});
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
+    let rule = serde_json::json!({"issue_session_id": issues});
     let rule = serde_json::from_value(rule).expect("a rule");
     document.sessions.insert("sticky".to_owned(), rule);
     document.bindings[0].sessions = Some("sticky".to_owned());

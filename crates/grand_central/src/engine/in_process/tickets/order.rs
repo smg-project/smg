@@ -21,7 +21,7 @@ pub(super) type Asks = (i32, Instant, Duration);
 #[derive(Clone, Copy)]
 pub(super) struct Starved {
     all: bool,
-    /// `None` where the clock holds no time that early: no ticket is starved.
+    /// `None` where the clock holds no time that early: no ticket waited the age.
     by: Option<Instant>,
 }
 
@@ -84,7 +84,7 @@ impl Order {
     /// it minted itself, and counts its age from that filing: such a
     /// ticket waited less than the ones behind it. In a line it would
     /// stand as the band's earliest ticket that the ring's pass asks its
-    /// age ([`super::File::pass`]), and a tenant would pass a starved
+    /// age ([`super::File::pass`]), and a tenant would pass an older
     /// ticket behind it. It joins none, and the ring gives no turn while
     /// it is the band's earliest. So every ticket behind a band's
     /// earliest one that stands in a line waited no longer than it.
@@ -93,12 +93,14 @@ impl Order {
     /// arrivals' insert: with a second call of it here the compiler laid
     /// neither in line, and every ticket's filing paid 27 instructions or
     /// more for that, counted with Callgrind.
-    pub(super) fn join_line(&mut self, key: &Key, tenant: u64) {
+    pub(super) fn join_line(&mut self, key: &Key, tenant: u64, spare: &mut Option<Box<Rings>>) {
         debug_assert!(self.arrivals.contains(key), "a ticket that waits no more");
         if (self.arrivals.range(key..).nth(1)).is_some_and(|behind| behind.0 == key.0) {
             return;
         }
-        let rings = self.tenants.get_or_insert_default();
+        let rings = self
+            .tenants
+            .get_or_insert_with(|| spare.take().unwrap_or_default());
         rings.file(key.0 .0, key.1, tenant);
         debug_assert!(rings.len() <= self.arrivals.len());
     }
@@ -203,10 +205,10 @@ impl Order {
                 continue;
             };
             let earliest = behind.filter(|(band, _)| *band == key.0).map(|(_, at)| at);
-            if earliest.is_some_and(|at| at < ticket.issued) {
+            if earliest.is_some_and(|at| at < ticket.ordered) {
                 rings.leave(key.0 .0, key.1);
             }
-            let at = earliest.map_or(ticket.issued, |at| at.min(ticket.issued));
+            let at = earliest.map_or(ticket.ordered, |at| at.min(ticket.ordered));
             behind = Some((key.0, at));
         }
     }
@@ -232,10 +234,32 @@ impl Order {
     }
 
     /// Under the hold of the file's lock that joined it, so it waits here.
-    pub(super) fn sized(&mut self, key: Key, part: Part) {
+    pub(super) fn sized(&mut self, key: Key, part: Part, spare: &mut Option<Box<BySize>>) {
         debug_assert!(self.arrivals.contains(&key), "it joined under this hold");
-        let by_size = self.by_size.get_or_insert_default();
+        let by_size = self
+            .by_size
+            .get_or_insert_with(|| spare.take().unwrap_or_default());
         by_size.joins(key.0 .0, part, key.1);
+    }
+
+    pub(super) fn from_arrivals(arrivals: BTreeSet<Key>) -> Self {
+        debug_assert!(arrivals.is_empty());
+        Self {
+            arrivals,
+            tenants: None,
+            by_size: None,
+        }
+    }
+
+    pub(super) fn take_empty(
+        &mut self,
+    ) -> (BTreeSet<Key>, Option<Box<Rings>>, Option<Box<BySize>>) {
+        debug_assert!(self.arrivals.is_empty());
+        (
+            std::mem::take(&mut self.arrivals),
+            self.tenants.take(),
+            self.by_size.take(),
+        )
     }
 
     pub(super) fn any_behind(&self, key: &Key) -> bool {
@@ -247,6 +271,16 @@ impl Order {
     /// `key`: one search.
     pub(super) fn ahead_of(&self, key: &Key) -> Option<&Key> {
         self.arrivals.range((key.0, u64::MIN)..*key).next_back()
+    }
+
+    #[inline(always)]
+    pub(super) fn in_line(&self, key: &Key) -> bool {
+        let rings = self.tenants.as_deref();
+        rings.is_some_and(|r| r.lined(key.1))
+    }
+
+    pub(super) fn lined_ahead(&self, key: &Key) -> Option<u64> {
+        self.tenants.as_deref()?.ahead_of(key.0 .0, key.1)
     }
 
     pub(super) fn sized_again(
@@ -293,6 +327,12 @@ impl Order {
     }
 
     #[inline(always)]
+    pub(super) fn first_behind(&self, band: i32, behind: Option<&Key>) -> Option<&Key> {
+        let first = self.arrivals.first().filter(|at| at.0 == Reverse(band));
+        first.filter(|at| behind.is_none_or(|went| *at > went))
+    }
+
+    #[inline(always)]
     pub(super) fn is_empty(&self) -> bool {
         self.arrivals.is_empty()
     }
@@ -320,6 +360,11 @@ pub(super) trait Chooses: Sized {
 
     /// It is read ahead of the pass's turns: a turn takes its key out of the order.
     fn start(order: &Order, band: i32) -> Self;
+
+    #[inline(always)]
+    fn held_back(_: &Order, _: &FxHashMap<u64, Ticket>, _: i32, _: Option<&Key>) -> bool {
+        false
+    }
 
     /// Each look must consume at least one ticket of the order's reach: the pass asks again behind
     /// every answer but [`Look::End`], with no bound of its own, under the file's lock.

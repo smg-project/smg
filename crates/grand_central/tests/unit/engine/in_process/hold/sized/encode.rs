@@ -453,9 +453,7 @@ async fn an_overloaded_encoder_holds_no_sized_request() {
         "decode": [{ "limit": 1_000_000, "metrics": [{ "name": "sent.uncached_tokens" }] }],
         "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
     });
-    let mut document = keyed_by_block(encode_presets());
-    document.view.max_report_age_ms = Some(15_000);
-    let engine = hosted(&holding(document, 1, lines, 8));
+    let engine = hosted(&holding(keyed_by_block(encode_presets()), 1, lines, 8));
     let three = Three::new();
     let encoder = three.encoders.workers()[0].url().to_owned();
     let queued = |waiting: i32| {

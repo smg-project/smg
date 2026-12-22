@@ -27,7 +27,6 @@ use tracing::{debug, error};
 use super::{
     common::{
         response_formatting::TokenCounts,
-        responses::StreamStartupSender,
         stages::{pd_protocol::PdProtocol, *},
     },
     context::*,
@@ -356,8 +355,10 @@ impl RequestPipeline {
     }
 
     fn stage_refusal(response: &Response) -> bool {
+        let code = error::extract_error_code_from_response(response);
         response.extensions().get::<ReportedRefusal>().is_some()
-            || error::is_admission_refusal(error::extract_error_code_from_response(response))
+            || error::is_admission_refusal(code)
+            || code == placement::PREEMPTED_CODE
     }
 
     async fn run_ingress(&self, ctx: &mut RequestContext) -> Result<BuildOutput, Response> {
@@ -424,7 +425,7 @@ impl RequestPipeline {
             acquire_clients(
                 workers,
                 &ctx.input.model_id,
-                self.worker_registry.overload_shed_enabled(),
+                stages.worker_selection.dispatch_shed(),
             )
             .await
         )?);
@@ -470,7 +471,7 @@ impl RequestPipeline {
                 acquire_clients(
                     workers,
                     &dctx.model_id,
-                    self.worker_registry.overload_shed_enabled(),
+                    self.stages.worker_selection.dispatch_shed(),
                 )
                 .await?,
             );
@@ -703,6 +704,13 @@ impl RequestPipeline {
                 for engine in dctx.workers.iter().flat_map(WorkerSelection::engines) {
                     placement::note_tried(&mut dctx.tried, engine);
                 }
+                if let Some(stated) = dctx
+                    .workers
+                    .take()
+                    .and_then(|workers| workers.decode().map(Placed::stated))
+                {
+                    dctx.pd_stated = stated;
+                }
 
                 let next_attempt = attempt + 1;
                 let delay = BackoffCalculator::calculate_delay(config, attempt);
@@ -816,7 +824,7 @@ impl RequestPipeline {
         }
     }
 
-    fn record_duration(&self, endpoint: &'static str, model: &str, start: Instant) {
+    pub(crate) fn record_duration(&self, endpoint: &'static str, model: &str, start: Instant) {
         Metrics::record_router_duration(
             metrics_labels::ROUTER_GRPC,
             self.backend_type,
@@ -927,54 +935,18 @@ impl RequestPipeline {
         }
     }
 
-    fn run_signalling<'a>(
-        &'a self,
-        ctx: Box<RequestContext>,
-        metrics_endpoint: Option<&'static str>,
-        retry_config: Option<&'a RetryConfig>,
-        stream_start: Option<StreamStartupSender>,
-    ) -> impl Future<Output = Result<RunOutcome, Response>> + Send + 'a {
-        let run = self.run(ctx, metrics_endpoint, retry_config);
-        async move {
-            let outcome = run.await;
-            let Some(startup) = stream_start else {
-                return outcome;
-            };
-            // A dropped receiver means the client left; nothing waits for either message.
-            match outcome {
-                Ok(outcome) => {
-                    let issued = match &outcome {
-                        RunOutcome::Early(response) => {
-                            response.extensions().get::<IssuedHeader>().cloned()
-                        }
-                        RunOutcome::Final(dctx, _) => Self::issued_session_header(dctx),
-                    };
-                    let _ = startup.send(Ok(issued));
-                    Ok(outcome)
-                }
-                Err(failure) => {
-                    let _ = startup.send(Err(failure));
-                    Err(error::internal_error(
-                        "responses_stream_startup_failed",
-                        "Streaming response failed before backend request startup",
-                    ))
-                }
-            }
-        }
-    }
-
     /// Execute the complete pipeline for a chat request.
     #[expect(clippy::too_many_arguments)]
     pub async fn execute_chat(
         &self,
         request: Arc<ChatCompletionRequest>,
+        message_index_map: Option<Arc<Vec<Option<usize>>>>,
         headers: Option<http::HeaderMap>,
         model_id: String,
         components: Arc<SharedComponents>,
         tenant_request_meta: Option<TenantRequestMeta>,
         rate_limit_cell: Option<Arc<RateLimitCell>>,
         retry_config: Option<&RetryConfig>,
-        stream_start: Option<StreamStartupSender>,
     ) -> Response {
         const ENDPOINT: &str = metrics_labels::ENDPOINT_CHAT;
         let run = {
@@ -983,7 +955,8 @@ impl RequestPipeline {
             ));
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
-            self.run_signalling(ctx, Some(ENDPOINT), retry_config, stream_start)
+            ctx.input.message_index_map = message_index_map;
+            self.run(ctx, Some(ENDPOINT), retry_config)
         };
         match run.await {
             Ok(RunOutcome::Early(response)) => response,
@@ -1358,6 +1331,7 @@ impl RequestPipeline {
     pub async fn execute_chat_for_responses(
         &self,
         request: Arc<ChatCompletionRequest>,
+        message_index_map: Option<Arc<Vec<Option<usize>>>>,
         headers: Option<http::HeaderMap>,
         model_id: String,
         components: Arc<SharedComponents>,
@@ -1370,6 +1344,7 @@ impl RequestPipeline {
             ));
             ctx.input.tenant_request_meta = tenant_request_meta.as_ref().map(iteration_charge);
             ctx.input.rate_limit_cell = Some(rate_limit_cell.clone());
+            ctx.input.message_index_map = message_index_map;
             self.run(ctx, None, None)
         };
         let run = processor::SCORE_LAYOUT.scope(Default::default(), run);

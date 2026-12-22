@@ -2,6 +2,8 @@
 
 use std::cell::OnceCell;
 
+#[cfg(feature = "in-process")]
+use super::kept_decode;
 use crate::{
     engine::{
         decision::{Decision, LiftedVeto, PairSide, Pick, ShedReason},
@@ -129,6 +131,7 @@ impl Engine {
                         run_cx,
                         buf,
                         None,
+                        None,
                         ahead,
                         &lent,
                     )
@@ -224,6 +227,21 @@ impl Engine {
                 let class = prefills.get(prefill.position as usize)?.pair_class;
                 let _scope =
                     self.side_scope::<SHOWN>(index, &mut decode_facts, decodes, pool, decode_cx)?;
+                #[cfg(feature = "in-process")]
+                let kept = |firsts| {
+                    (!decode_cx.excluded.is_empty())
+                        .then(|| {
+                            kept_decode(
+                                lives[PairSide::Decode.index()],
+                                profile,
+                                decode_cx,
+                                pools.partner_id(class, firsts),
+                            )
+                        })
+                        .flatten()
+                };
+                #[cfg(not(feature = "in-process"))]
+                let kept = |_| None;
                 if defaulted == LiftedVeto::None || vetoed != entry.vetoed {
                     // A different rule can change which veto the default
                     // lifts. Ask it over the partners the live pair read.
@@ -232,6 +250,10 @@ impl Engine {
                     let partners = Set::side(decodes, Some(classes), None).ruled(vetoed);
                     if placed {
                         let stated = with_lent(&decode_facts, lent());
+                        #[cfg(feature = "in-process")]
+                        {
+                            scratch.decode.kept_turn = kept(firsts);
+                        }
                         self.placed_side::<true, true>(
                             &entry.binding,
                             index,
@@ -255,6 +277,7 @@ impl Engine {
                             decode_cx,
                             &mut scratch.decode,
                             None,
+                            kept(firsts),
                             ahead,
                             &lent,
                         )
@@ -269,7 +292,14 @@ impl Engine {
                         .with_healthy(decode_healthy);
                     half.usable(defaulted, steers, &mut scratch.decode);
                     let classes = pools.table.of(&class);
-                    vetoed::paired_decode(&half, classes, pool, &mut scratch.decode, false)
+                    vetoed::paired_decode_with::<true>(
+                        &half,
+                        classes,
+                        pool,
+                        &mut scratch.decode,
+                        false,
+                        kept(false),
+                    )
                 }
             }
         })
@@ -381,6 +411,7 @@ impl Engine {
             decode_cx,
             &mut scratch.decode,
             first_decode.filter(|_| keeps_its_first(profile)),
+            None,
             self.marks[usize::from(index)].ring_filter(),
             &lent,
         ))

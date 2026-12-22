@@ -100,9 +100,7 @@ fn placed(values: Value) -> Result<PolicySpec, Refused> {
         let path = refused.path().to_string();
         let message = refused.into_inner().to_string();
         let message = match renamed {
-            Some((old, new)) if message.starts_with("unknown field") => {
-                format!("the key `{old}` is written `{new}`")
-            }
+            Some(hint) if message.starts_with("unknown field") => hint,
             _ => message,
         };
         let path = if path == "." { String::new() } else { path };
@@ -170,16 +168,23 @@ fn wanted(mut path: String, message: &str) -> String {
 
 const RENAMED: [(&str, &str); 2] = [("lines", "load_limits"), ("limits", "rate_limits")];
 
-fn renamed(path: &serde_path_to_error::Path) -> Option<(&'static str, &'static str)> {
+fn renamed(path: &serde_path_to_error::Path) -> Option<String> {
     let mut keys = path.iter().map(|segment| match segment {
         Segment::Map { key } => Some(key.as_str()),
         _ => None,
     });
-    let place = [keys.next(), keys.next(), keys.next(), keys.next()];
-    let [Some(Some("admissions")), Some(Some(_)), Some(Some(key)), None] = place else {
-        return None;
-    };
-    RENAMED.iter().copied().find(|(old, _)| *old == key)
+    match [keys.next(), keys.next(), keys.next(), keys.next()] {
+        [Some(Some("admissions")), Some(Some(_)), Some(Some(key)), None] => RENAMED
+            .iter()
+            .find(|(old, _)| *old == key)
+            .map(|(old, new)| format!("the key `{old}` is written `{new}`")),
+        [Some(Some("sessions")), Some(Some(_)), Some(Some(key @ ("sticky_header" | "headers"))), None] => {
+            Some(format!(
+                "the key `{key}` moved to `view.routing_key.sources`"
+            ))
+        }
+        _ => None,
+    }
 }
 
 pub(super) struct Refused {

@@ -458,6 +458,87 @@ fn http_workers_are_exempt_from_tokenizer_gate() {
     assert!(snapshot.tokenizers_ready);
 }
 
+#[tokio::test]
+async fn multi_model_grpc_worker_gates_readiness_on_every_advertised_model() {
+    let state = probe_state();
+    let registry = WorkerRegistry::new();
+    let router_config = regular_config();
+    let multi: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://g-multi:9000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .models(vec![ModelCard::new("m1"), ModelCard::new("m2")])
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    registry.register(Arc::clone(&multi)).unwrap();
+
+    state.recompute_with(
+        &registry,
+        &router_config,
+        |model_id| model_id == "m1",
+        MmProcessingMode::Auto,
+    );
+    assert!(!state.readiness().tokenizers_ready);
+    let response = state.readiness_response();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = json_of(response).await;
+    assert_eq!(body["reason"], "tokenizer not yet registered");
+    assert_eq!(
+        body["models"],
+        json!([
+            {"model": "m1", "ready": true, "healthy_workers": 1, "total_workers": 1},
+            {"model": "m2", "ready": false, "reason": "tokenizer_not_ready",
+             "healthy_workers": 1, "total_workers": 1},
+        ])
+    );
+
+    state.recompute_with(
+        &registry,
+        &router_config,
+        |model_id| matches!(model_id, "m1" | "m2"),
+        MmProcessingMode::Auto,
+    );
+    assert!(state.readiness().tokenizers_ready);
+    let response = state.readiness_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_of(response).await;
+    assert_eq!(
+        body["models"],
+        json!([
+            {"model": "m1", "ready": true, "healthy_workers": 1, "total_workers": 1},
+            {"model": "m2", "ready": true, "healthy_workers": 1, "total_workers": 1},
+        ])
+    );
+
+    assert!(registry.refresh_models(
+        &multi,
+        vec![
+            ModelCard::new("m1"),
+            ModelCard::new("m2"),
+            ModelCard::new("m3"),
+        ],
+    ));
+    state.recompute_with(
+        &registry,
+        &router_config,
+        |model_id| matches!(model_id, "m1" | "m2"),
+        MmProcessingMode::Auto,
+    );
+    assert!(!state.readiness().tokenizers_ready);
+    state.recompute_with(
+        &registry,
+        &router_config,
+        |model_id| matches!(model_id, "m1" | "m2" | "m3"),
+        MmProcessingMode::Auto,
+    );
+    assert!(state.readiness().tokenizers_ready);
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod a_followed_worker {
     use std::collections::BTreeMap;
@@ -2187,5 +2268,67 @@ async fn startup_with_rejects_unmatched_ca_source_digest_before_prometheus_init(
             msg.contains(&ca_path_str),
             "attempt {attempt} must name mismatched CA source path ({ca_path_str}), got: {msg}"
         );
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn startup_with_rejects_mismatched_controller_client_key_before_prometheus_init() {
+    use crate::{
+        config::RouterConfig,
+        observability::metrics::PrometheusConfig,
+        server::{startup_with_metrics_handle, Extensions, ServerConfig},
+        test_certs::TestCertificates,
+    };
+
+    let certs = TestCertificates::generate().expect("certs");
+    let (cert1, _key1) = certs.node_identity("gw-1").expect("gw-1 identity");
+    let (_cert2, key2) = certs.node_identity("gw-2").expect("gw-2 identity");
+    let missing_ca = certs.temp_dir.path().join("missing-ca.pem");
+
+    let cases = [
+        (
+            RouterConfig {
+                grand_central: true,
+                grand_central_address: Some("127.0.0.1:30100".to_owned()),
+                grand_central_ca_cert_path: Some(certs.ca_cert_str().to_owned()),
+                grand_central_client_cert_path: Some(cert1.display().to_string()),
+                grand_central_client_key_path: Some(key2.display().to_string()),
+                ..RouterConfig::default()
+            },
+            "--grand-central-client-key-path",
+            "does not match",
+        ),
+        (
+            RouterConfig {
+                grand_central: true,
+                grand_central_address: Some("127.0.0.1:30100".to_owned()),
+                grand_central_ca_cert_path: Some(missing_ca.display().to_string()),
+                ..RouterConfig::default()
+            },
+            "--grand-central-ca-cert-path",
+            "missing-ca.pem",
+        ),
+    ];
+
+    for (router_config, expected_flag, expected_reason) in cases {
+        let make_config = || ServerConfig {
+            prometheus_config: Some(PrometheusConfig {
+                host: "127.0.0.1".to_string(),
+                port: 29002,
+                duration_buckets: None,
+            }),
+            ..ServerConfig::minimal(router_config.clone())
+        };
+        for attempt in 0..2 {
+            let err = startup_with_metrics_handle(make_config(), Extensions::new(), None)
+                .await
+                .expect_err("unusable controller TLS must fail startup");
+            let msg = err.to_string();
+            assert!(
+                msg.contains(expected_flag) && msg.contains(expected_reason),
+                "attempt {attempt}: expected {expected_flag} and {expected_reason}, got: {msg}"
+            );
+        }
     }
 }

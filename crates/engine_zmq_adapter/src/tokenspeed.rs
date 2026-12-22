@@ -23,13 +23,13 @@ use engine_zmq_client::{
     ConnectedEngine, EngineId,
 };
 use futures::Stream;
-use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerType};
+use openai_protocol::worker::WorkerType;
 use smg_grpc_client::{common_proto as common, tokenspeed_proto, vllm_proto as vllm};
 use tracing::warn;
 
 use crate::{
     abort_status::engine_abort_status,
-    client::declared_worker_type,
+    client::{declared_worker_type, ObservedRankLoad},
     context_window::admit_prompt,
     fanout::fan_out_n,
     pin_yield::PinYieldNote,
@@ -104,6 +104,11 @@ impl TokenSpeedGenerateStream {
     /// names no index.
     pub fn engine_index(&self) -> Option<u32> {
         self.inner.engine_index()
+    }
+
+    /// The ZMQ identity of the engine serving this choice.
+    pub fn engine_id(&self) -> &EngineId {
+        self.inner.engine_id()
     }
 }
 
@@ -564,10 +569,25 @@ impl LogprobColumns {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RankIndices {
     indices: Vec<u32>,
+    rank_by_index: std::collections::HashMap<u32, u32>,
     decode: bool,
 }
 
 impl RankIndices {
+    fn from_indices(indices: Vec<u32>, decode: bool) -> Self {
+        let mut rank_by_index = std::collections::HashMap::with_capacity(indices.len());
+        for (rank, &index) in indices.iter().enumerate() {
+            if let Ok(rank) = u32::try_from(rank) {
+                rank_by_index.insert(index, rank);
+            }
+        }
+        Self {
+            indices,
+            rank_by_index,
+            decode,
+        }
+    }
+
     pub(crate) fn of(engines: &[ConnectedEngine]) -> Self {
         let decode = !engines.is_empty()
             && engines.iter().all(|engine| {
@@ -589,33 +609,27 @@ impl RankIndices {
                 .enumerate()
                 .all(|(rank, (declared_rank, _))| u32::try_from(rank) == Ok(*declared_rank));
         if permutation {
-            return Self {
-                indices: declared.into_iter().map(|(_, index)| index).collect(),
+            return Self::from_indices(
+                declared.into_iter().map(|(_, index)| index).collect(),
                 decode,
-            };
+            );
         }
         let mut indices: Vec<u32> = engines
             .iter()
             .filter_map(|engine| engine.engine_id.engine_index())
             .collect();
         indices.sort_unstable();
-        Self { indices, decode }
+        Self::from_indices(indices, decode)
     }
 
     #[cfg(test)]
     pub(crate) fn new(indices_by_rank: Vec<u32>) -> Self {
-        Self {
-            indices: indices_by_rank,
-            decode: false,
-        }
+        Self::from_indices(indices_by_rank, false)
     }
 
     #[cfg(test)]
     pub(crate) fn decode(indices_by_rank: Vec<u32>) -> Self {
-        Self {
-            indices: indices_by_rank,
-            decode: true,
-        }
+        Self::from_indices(indices_by_rank, true)
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -628,6 +642,10 @@ impl RankIndices {
 
     pub(crate) fn index_of(&self, rank: u32) -> Option<u32> {
         self.indices.get(usize::try_from(rank).ok()?).copied()
+    }
+
+    pub(crate) fn rank_of_index(&self, index: u32) -> Option<u32> {
+        self.rank_by_index.get(&index).copied()
     }
 }
 
@@ -687,13 +705,13 @@ impl TokenSpeedHandshakes {
 /// by.
 pub(crate) fn loads_by_rank(
     ranks: &RankIndices,
-    load_of: impl Fn(u32) -> Option<SchedulerLoadSnapshot>,
-) -> Vec<SchedulerLoadSnapshot> {
+    load_of: impl Fn(u32) -> Option<ObservedRankLoad>,
+) -> Vec<ObservedRankLoad> {
     (0..ranks.len())
         .filter_map(|rank| {
             let rank = u32::try_from(rank).ok()?;
             let mut load = load_of(ranks.index_of(rank)?)?;
-            load.dp_rank = i32::try_from(rank).ok()?;
+            load.snapshot.dp_rank = i32::try_from(rank).ok()?;
             Some(load)
         })
         .collect()
@@ -1141,7 +1159,7 @@ pub(crate) fn normalize_finish_reason(reason: &str) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use engine_zmq_client::mock_engine::default_ready_response;
     use openai_protocol::worker::RuntimeType;
 
@@ -1985,26 +2003,42 @@ mod tests {
 
     #[test]
     fn loads_are_numbered_by_rank_not_by_engine_index() {
+        use openai_protocol::worker::SchedulerLoadSnapshot;
+
         let load_of = |index: u32| {
-            (index != 7).then(|| SchedulerLoadSnapshot {
-                dp_rank: i32::try_from(index).unwrap(),
-                num_running_reqs: i32::try_from(index).unwrap() * 10,
-                ..Default::default()
+            let waiting = match index {
+                0 => None,
+                1 => Some(0),
+                _ => Some(u64::from(index) * 100),
+            };
+            (index != 7).then(|| ObservedRankLoad {
+                snapshot: SchedulerLoadSnapshot {
+                    dp_rank: i32::try_from(index).unwrap(),
+                    num_running_reqs: i32::try_from(index).unwrap() * 10,
+                    ..Default::default()
+                },
+                waiting_uncached_tokens: waiting,
             })
         };
-        let running_by_rank = |ranks: RankIndices| -> Vec<(i32, i32)> {
+        let running_by_rank = |ranks: RankIndices| -> Vec<(i32, i32, Option<u64>)> {
             loads_by_rank(&ranks, load_of)
                 .into_iter()
-                .map(|load| (load.dp_rank, load.num_running_reqs))
+                .map(|load| {
+                    (
+                        load.snapshot.dp_rank,
+                        load.snapshot.num_running_reqs,
+                        load.waiting_uncached_tokens,
+                    )
+                })
                 .collect()
         };
         assert_eq!(
             running_by_rank(RankIndices::new(vec![1, 0])),
-            vec![(0, 10), (1, 0)]
+            vec![(0, 10, Some(0)), (1, 0, None)]
         );
         assert_eq!(
             running_by_rank(RankIndices::new(vec![4, 7, 3])),
-            vec![(0, 40), (2, 30)]
+            vec![(0, 40, Some(400)), (2, 30, Some(300))]
         );
     }
 
@@ -2051,6 +2085,16 @@ mod tests {
             RankIndices::of(&[engine(4, 0), engine(3, 1)]),
             RankIndices::new(vec![4, 3]),
             "declared ranks over arbitrary indices"
+        );
+        let arbitrary = RankIndices::new(vec![4, 7, 3]);
+        assert_eq!(
+            (
+                arbitrary.rank_of_index(4),
+                arbitrary.rank_of_index(7),
+                arbitrary.rank_of_index(3),
+                arbitrary.rank_of_index(0),
+            ),
+            (Some(0), Some(1), Some(2), None)
         );
         assert_eq!(RankIndices::of(&[]).len(), 0);
         assert!(!swapped.is_decode());
@@ -3207,7 +3251,9 @@ mod tests {
         engine_task.await.unwrap();
     }
 
-    fn encode_proto(room: i64) -> smg_grpc_client::tokenspeed_encoder_proto::EncodeRequest {
+    pub(crate) fn encode_proto(
+        room: i64,
+    ) -> smg_grpc_client::tokenspeed_encoder_proto::EncodeRequest {
         use smg_grpc_client::tokenspeed_encoder_proto::{EncodeItemAssignment, EncodeRequest};
 
         let tensor = |dtype: &str, shape: Vec<u32>, bytes: Vec<u8>| tokenspeed_proto::TensorData {

@@ -89,6 +89,43 @@ fn a_write_a_leave_made_stale_takes_no_kept_write_with_it() {
 }
 
 #[test]
+fn a_write_a_flush_made_stale_takes_no_kept_write_with_it() {
+    let (affinity, _, _) = hosted(false);
+    let bed = Bed::new(affinity, preset("cache_aware"), 4);
+    let (whole, leading) = (prompt(1_000, 4), prompt(1_000, 2));
+    let (first, second) = (request(&whole, 7, NOW), request(&leading, 7, NOW));
+    let (list, id) = (&bed.pool, bed.ids[1]);
+    let (column_of, read) = bed.column(&first, Phase::Single);
+    let read = read.expect("the record speaks for the list");
+    bed.affinity.forget_prefixes(&[id]);
+    let record = {
+        let records = bed.affinity.records.lock();
+        Arc::clone(records.get(MODEL).expect("the model's record"))
+    };
+    {
+        let (column_of, read) = bed.column(&second, Phase::Single);
+        let read = read.expect("the record speaks for the list");
+        let _reader = record.predictor.read();
+        record_by_column(list, Phase::Single, &second, read, &column_of, id);
+    }
+    assert!(record.predictor.read().is_empty(), "the write waits");
+    bed.affinity.forget_prefixes(&[bed.ids[2]]);
+    record_by_column(list, Phase::Single, &first, read, &column_of, id);
+    let held_of = |facts: &RequestFacts<'_>| held(&bed.column(facts, Phase::Single).0);
+    let elsewhere = thread::scope(|scope| {
+        let reader = scope.spawn(|| (held_of(&second), held_of(&first)));
+        reader.join().expect("a reader")
+    });
+    assert_eq!(
+        elsewhere.0,
+        [(0, 0), (0, 2), (0, 0), (0, 0)],
+        "stale write must not consume live queued write after unrelated flush"
+    );
+    assert_eq!(elsewhere.1, [(0, 0), (0, 2), (0, 0), (0, 0)]);
+    assert_eq!(bed.affinity.left_out(), 0);
+}
+
+#[test]
 fn a_stale_write_that_meets_a_held_record_is_not_kept() {
     for leading in [false, true] {
         let (affinity, _, _) = hosted(false);

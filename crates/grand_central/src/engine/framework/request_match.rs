@@ -199,12 +199,13 @@ impl RequestMatch {
         self.header.as_ref().is_none_or(|h| h.carried_in(headers))
     }
 
-    const fn needs(&self) -> Needs {
+    const fn needs(&self, phase: Phase) -> Needs {
         let mut needs = Needs::NONE;
         let estimated = self.uncached.is_some();
         needs.prompt_size = self.prompt_size.is_some() || estimated;
         needs.token_hashes = estimated;
         needs.text_hashes = estimated;
+        needs.events = estimated && phase.takes_estimate();
         needs.headers = self.header.is_some();
         needs
     }
@@ -398,7 +399,7 @@ impl Engine {
                     continue;
                 };
                 let (own, marks) = self.place_reads(entry, index, phase);
-                needs = needs.or(own).or(asks.needs());
+                needs = needs.or(own).or(asks.needs(phase));
                 keyed |= binding.plan == Plan::Single
                     && (binding.sessions.is_some() || (own.ring && marks.owns()));
             }
@@ -424,7 +425,7 @@ impl Engine {
                         reads_one = true;
                     }
                     let needs = &mut self.phase_needs[slot(side)];
-                    *needs = needs.or(own).or(asks.needs());
+                    *needs = needs.or(own).or(asks.needs(side));
                 }
             }
         }
@@ -768,7 +769,7 @@ impl Engine {
                 };
                 let own = (needs, marks);
                 let (needs, marks) = self.with_canary_reads(entry.canary.as_ref(), phase, own);
-                let asked = asks.map_or(Needs::NONE, RequestMatch::needs);
+                let asked = asks.map_or(Needs::NONE, |asks| asks.needs(phase));
                 reads = (reads.0.or(needs).or(asked), Marks(reads.1 .0 | marks.0));
                 named |= entry.override_allowed;
             }
@@ -987,6 +988,50 @@ impl Engine {
         self.seat_flags & super::ESTIMATES != 0
     }
 
+    #[cfg(any(feature = "follower", feature = "controller"))]
+    pub(crate) fn estimate_takers<'a, 'f>(
+        &'a self,
+        facts: &'f RequestFacts<'f>,
+        phase: Phase,
+    ) -> impl Iterator<Item = usize> + 'f
+    where
+        'a: 'f,
+    {
+        let by_model = self
+            .matches_by_estimate()
+            .then_some(self.by_model.as_deref())
+            .flatten()
+            .filter(|_| self.binding_position(facts.model, phase).is_none());
+        let band = by_model
+            .and_then(|m| m.bands.as_ref())
+            .map_or(facts.priority, |b| b.cut(facts.tenant, facts.priority));
+        let size = facts.prompt_size();
+        let (bindings, asked): (&[Entry], &[RequestMatch]) =
+            by_model.map_or((&[], &[]), |m| (&self.bindings, &m.asked));
+        let mut open = true;
+        bindings
+            .iter()
+            .zip(asked)
+            .enumerate()
+            .filter_map(move |(at, (entry, asks))| {
+                if !open || !entry.takes(facts.model, phase) || !asks.holds::<false>(facts, band) {
+                    return None;
+                }
+                open = match asks.uncached {
+                    None => false,
+                    Some((least, _)) if least > size => return None,
+                    Some((0, most)) if most >= size => false,
+                    Some(_) => true,
+                };
+                Some(at)
+            })
+    }
+
+    #[cfg(any(feature = "follower", feature = "controller"))]
+    pub(crate) fn estimates_binding(&self, facts: &RequestFacts<'_>, phase: Phase) -> bool {
+        self.estimate_takers(facts, phase).nth(1).is_some()
+    }
+
     /// A host may read the tenant or band only where this says the document reads it: nothing of
     /// the document reads what it leaves out.
     #[must_use]
@@ -1009,12 +1054,12 @@ impl Engine {
         by_model.is_some_and(|table| table.asks(at as usize).is_some())
     }
 
-    pub(super) fn asked_needs_at(&self, at: u32) -> Needs {
+    pub(super) fn asked_needs_at(&self, at: u32, phase: Phase) -> Needs {
         let asks = self
             .by_model
             .as_deref()
             .and_then(|table| table.asks(at as usize));
-        asks.map_or(Needs::NONE, RequestMatch::needs)
+        asks.map_or(Needs::NONE, |asks| asks.needs(phase))
     }
 
     #[cfg(feature = "in-process")]

@@ -384,6 +384,11 @@ fn every_cell_mutant_changes_only_its_pinned_spec_paths() {
                 "bindings.0.profile.prefill",
             ],
         ),
+        (
+            "pairs/canary-by-header",
+            "stable-prefill-round-robin",
+            &["profiles.stable_p.pick"],
+        ),
     ];
     let dirs = cell::find(&root).unwrap();
     let cells: Vec<Loaded> = dirs
@@ -983,7 +988,7 @@ mutants:
   - name: pick-passthrough
     spec: { profiles: { rr: { pick: passthrough } } }
   - name: harmless-view
-    spec: { view: { max_report_age_ms: 4000 } }
+    spec: { view: { max_block_hashes: 128 } }
   - name: invalid-picker
     spec: { profiles: { rr: { pick: not-a-picker } } }
 ",

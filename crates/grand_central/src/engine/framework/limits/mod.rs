@@ -551,6 +551,8 @@ struct Named {
     /// 0, the fingerprint of no tenant, and a place past every budget.
     slots: Box<[(u64, usize)]>,
     budgets: Box<[Budget]>,
+    #[cfg(feature = "controller")]
+    digest: OnceLock<String>,
 }
 
 impl Named {
@@ -565,7 +567,12 @@ impl Named {
             slots[at] = (tenant, place);
         }
         let slots = slots.into();
-        Self { slots, budgets }
+        Self {
+            slots,
+            budgets,
+            #[cfg(feature = "controller")]
+            digest: OnceLock::new(),
+        }
     }
 
     /// In line, so that no judgment runs a call: one or two slots for most.

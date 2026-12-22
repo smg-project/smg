@@ -1,9 +1,12 @@
 use std::{
     any::Any,
     collections::HashMap,
+    fmt,
+    io::ErrorKind,
     net::{Ipv4Addr, SocketAddr},
+    panic::panic_any,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU8, AtomicUsize, Ordering},
         Arc, Weak,
     },
     time::Duration,
@@ -22,7 +25,7 @@ use crate::{
     },
     health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
     identity::{
-        basic::{ConnectionMode, Worker, WorkerMetadata},
+        basic::{ConnectionMode, RoutingState, Worker, WorkerMetadata},
         builder,
         error::WorkerResult,
     },
@@ -30,7 +33,7 @@ use crate::{
     model_card::ModelCard,
     registry,
     registry::Generation,
-    runtime::WorkerRuntime,
+    runtime::{StallReason, WorkerRuntime},
     worker::{
         EngineDial, HealthCheckConfig, ProfileOptions, RuntimeType, WorkerLoadResponse,
         WorkerStatus, WorkerType,
@@ -106,39 +109,48 @@ pub fn worker_with_model_aliases(
     )
 }
 
-/// Bound but never listening: connections are refused and the port stays taken. Keep it in a named
-/// binding; a `_` pattern or temporary drops it and frees the port.
+/// Refuses connections and keeps its port taken: it holds both ends of a connection to it, and
+/// nothing listens there. Keep it in a named binding: a `_` pattern or a temporary frees the port.
 #[must_use = "the address is refused only while this value lives"]
 pub struct RefusedAddress {
-    reservation: TcpSocket,
+    _connection: (std::net::TcpStream, std::net::TcpStream),
     addr: SocketAddr,
 }
 
 impl RefusedAddress {
     #[expect(
         clippy::expect_used,
-        reason = "a test fixture: a loopback socket the system cannot give is a test failure"
+        reason = "a test fixture: a loopback connection the system cannot give is a test failure"
     )]
     pub fn reserve() -> Self {
-        let socket = TcpSocket::new_v4().expect("a TCP socket");
-        socket
-            .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        // The accepted end holds the port: it keeps the `SO_REUSEADDR` std sets on a Unix
+        // listener, and Linux binds `listen`'s socket beside it only then.
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .expect("a loopback port of the system's choice");
-        let addr = socket.local_addr().expect("the bound address");
+        let addr = listener.local_addr().expect("the bound address");
+        let dialed = std::net::TcpStream::connect(addr).expect("the listener answers");
+        let (accepted, _) = listener.accept().expect("the listener accepts");
+        close_listener(listener);
         Self {
-            reservation: socket,
+            _connection: (dialed, accepted),
             addr,
         }
     }
 
+    /// Listens on the held port; the listener before must be dropped first.
     #[expect(
         clippy::expect_used,
-        reason = "a test fixture: a reserved socket that cannot listen is a test failure"
+        reason = "a test fixture: a held port that takes no listener is a test failure"
     )]
-    pub fn listen(self) -> TcpListener {
-        self.reservation
-            .listen(1024)
-            .expect("the reserved socket listens")
+    pub fn listen(&self) -> TcpListener {
+        let socket = TcpSocket::new_v4().expect("a TCP socket");
+        socket
+            .set_reuseaddr(true)
+            .expect("a socket that binds beside the held connection");
+        socket
+            .bind(self.addr)
+            .expect("the held port takes one listener at a time");
+        socket.listen(1024).expect("the listener listens")
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -154,49 +166,25 @@ impl RefusedAddress {
     }
 }
 
-#[cfg(unix)]
-impl RefusedAddress {
-    #[expect(
-        clippy::expect_used,
-        reason = "a test fixture: a loopback socket the system cannot give is a test failure"
-    )]
-    pub fn reserve_shared() -> Self {
-        let socket = Self::sharing_socket();
-        socket
-            .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-            .expect("a loopback port of the system's choice");
-        let addr = socket.local_addr().expect("the bound address");
-        Self {
-            reservation: socket,
-            addr,
-        }
-    }
-
-    /// The previous listener must be dropped first: two alive at once are not refused and share the
-    /// connections.
-    #[expect(
-        clippy::expect_used,
-        reason = "a test fixture: a shared port that takes no listener is a test failure"
-    )]
-    pub fn listen_shared(&self) -> TcpListener {
-        let socket = Self::sharing_socket();
-        socket
-            .bind(self.addr)
-            .expect("a port reserved by `reserve_shared`");
-        socket.listen(1024).expect("the sharing socket listens")
-    }
-
-    #[expect(
-        clippy::expect_used,
-        reason = "a test fixture: a socket the system cannot give is a test failure"
-    )]
-    fn sharing_socket() -> TcpSocket {
-        let socket = TcpSocket::new_v4().expect("a TCP socket");
-        socket
-            .set_reuseport(true)
-            .expect("a socket that shares its port");
-        socket
-    }
+/// A child process started while `listener` was open holds a copy until its exec, and the copy
+/// answers: this returns once the port refuses.
+#[expect(
+    clippy::expect_used,
+    reason = "a test fixture: a port a copy keeps answering is a test failure"
+)]
+fn close_listener(listener: std::net::TcpListener) {
+    let addr = listener.local_addr().expect("the listener's address");
+    drop(listener);
+    let error = (0..10_000)
+        .find_map(|_| match std::net::TcpStream::connect(addr) {
+            Ok(_) => {
+                std::thread::sleep(Duration::from_millis(1));
+                None
+            }
+            Err(error) => Some(error),
+        })
+        .expect("the copy closes within ten seconds");
+    assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
 }
 
 pub fn gone(url: &str) -> Weak<dyn Worker> {
@@ -247,9 +235,11 @@ pub fn sorted_series(rendered: &str) -> Vec<&str> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::ErrorKind;
+    use std::{collections::HashSet, io::ErrorKind, net::Ipv4Addr};
 
-    use super::RefusedAddress;
+    use tokio::net::TcpSocket;
+
+    use super::{close_listener, RefusedAddress};
 
     #[tokio::test]
     async fn the_address_refuses_connections_and_keeps_its_port() {
@@ -258,7 +248,10 @@ mod tests {
             .await
             .expect_err("nothing answers there");
         assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
-        let taken = std::net::TcpListener::bind(refused.addr()).expect_err("the port is held");
+        let taken = TcpSocket::new_v4()
+            .expect("a TCP socket")
+            .bind(refused.addr())
+            .expect_err("the port is held");
         assert_eq!(taken.kind(), ErrorKind::AddrInUse, "{taken}");
         assert_eq!(
             refused.http_url(),
@@ -267,27 +260,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_reserved_socket_listens_on_its_own_address() {
+    async fn the_address_is_refused_between_its_listeners() {
         let refused = RefusedAddress::reserve();
         let addr = refused.addr();
-        let error = tokio::net::TcpStream::connect(addr)
-            .await
-            .expect_err("nothing answers there yet");
-        assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
-
-        let listener = refused.listen();
-        assert_eq!(listener.local_addr().expect("the listener's address"), addr);
-        let (accepted, connected) =
-            tokio::join!(listener.accept(), tokio::net::TcpStream::connect(addr));
-        accepted.expect("the listener accepts");
-        connected.expect("the connection is answered");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_shared_reservation_is_refused_between_its_listeners() {
-        let reserved = RefusedAddress::reserve_shared();
-        let addr = reserved.addr();
+        // Before any dial is answered: an answered dial's TIME_WAIT refuses this bind on its own.
+        drop(refused.listen());
+        let taken = TcpSocket::new_v4()
+            .expect("a TCP socket")
+            .bind(addr)
+            .expect_err("the port is held");
+        assert_eq!(taken.kind(), ErrorKind::AddrInUse, "{taken}");
         for life in 0..2 {
             let error = tokio::net::TcpStream::connect(addr)
                 .await
@@ -297,14 +279,7 @@ mod tests {
                 ErrorKind::ConnectionRefused,
                 "before life {life}: {error}"
             );
-            let taken = std::net::TcpListener::bind(addr).expect_err("the port is held");
-            assert_eq!(
-                taken.kind(),
-                ErrorKind::AddrInUse,
-                "before life {life}: {taken}"
-            );
-
-            let listener = reserved.listen_shared();
+            let listener = refused.listen();
             assert_eq!(listener.local_addr().expect("the listener's address"), addr);
             let (accepted, connected) =
                 tokio::join!(listener.accept(), tokio::net::TcpStream::connect(addr));
@@ -317,18 +292,129 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
     }
 
-    #[cfg(unix)]
     #[test]
-    fn shared_reservations_alive_together_hold_distinct_ports() {
-        let reserved: Vec<RefusedAddress> =
-            (0..256).map(|_| RefusedAddress::reserve_shared()).collect();
-        let ports: std::collections::HashSet<u16> =
-            reserved.iter().map(RefusedAddress::port).collect();
-        assert_eq!(
-            ports.len(),
-            reserved.len(),
-            "two reservations hold one port"
-        );
+    fn closing_a_listener_waits_out_a_copy_of_it() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a listener");
+        let addr = listener.local_addr().expect("the listener's address");
+        let copy = listener.try_clone().expect("a copy of the listener");
+        let child = std::thread::spawn(move || copy.accept().map(drop));
+        close_listener(listener);
+        let error = std::net::TcpStream::connect(addr).expect_err("nothing listens there");
+        assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
+        child
+            .join()
+            .expect("the copy's thread")
+            .expect("the copy answers one dial and closes");
+    }
+
+    #[test]
+    fn a_bind_to_port_zero_draws_no_held_port() {
+        let held: Vec<RefusedAddress> = (0..64).map(|_| RefusedAddress::reserve()).collect();
+        let ports: HashSet<u16> = held.iter().map(RefusedAddress::port).collect();
+        assert_eq!(ports.len(), held.len(), "two reservations hold one port");
+        for _ in 0..4096 {
+            let stub = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a stub");
+            let port = stub.local_addr().expect("the stub's address").port();
+            assert!(!ports.contains(&port), "a stub drew the held port {port}");
+        }
+    }
+
+    #[test]
+    fn wrapped_worker_forwards_overload_and_stall_vetoes_in_all_modes() {
+        use std::sync::{atomic::AtomicUsize, Arc};
+
+        use super::{count_worker_reads, counting_url_reads, ready_worker, without_runtime_state};
+        use crate::runtime::StallReason;
+
+        let make = |mode: &str| {
+            let inner = ready_worker("http://wrap-veto:8000", "m");
+            let wrapped = match mode {
+                "without_runtime_state" => without_runtime_state(Arc::clone(&inner)),
+                "counting_url_reads" => {
+                    counting_url_reads(Arc::clone(&inner), Arc::new(AtomicUsize::new(0)))
+                }
+                "count_worker_reads" => {
+                    count_worker_reads(Arc::clone(&inner), Arc::new(AtomicUsize::new(0)))
+                }
+                other => panic!("unexpected mode {other}"),
+            };
+            (inner, wrapped)
+        };
+
+        for mode in [
+            "without_runtime_state",
+            "counting_url_reads",
+            "count_worker_reads",
+        ] {
+            let (inner, wrapped) = make(mode);
+            assert!(wrapped.is_available(), "{mode}: starts available");
+            assert!(!wrapped.is_overloaded(), "{mode}: starts not overloaded");
+            assert_eq!(wrapped.stall_reason(), None, "{mode}: starts with no stall");
+
+            assert!(inner.set_overloaded(true));
+            assert!(wrapped.is_overloaded(), "{mode}: sees inner overload");
+            assert!(
+                !wrapped.is_available(),
+                "{mode}: unavailable while overloaded"
+            );
+            assert!(
+                wrapped.routing_state().overloaded,
+                "{mode}: routing_state sees overload"
+            );
+            assert!(
+                wrapped.set_overloaded(false),
+                "{mode}: setter clears overload"
+            );
+            assert!(!inner.is_overloaded(), "{mode}: inner cleared");
+            assert!(
+                wrapped.is_available(),
+                "{mode}: available after clearing overload"
+            );
+
+            assert!(
+                wrapped.set_stall(Some(StallReason::Wedged)),
+                "{mode}: setter sets stall"
+            );
+            assert_eq!(inner.stall_reason(), Some(StallReason::Wedged));
+            assert_eq!(wrapped.stall_reason(), Some(StallReason::Wedged));
+            assert!(!wrapped.is_available(), "{mode}: unavailable while stalled");
+            assert!(
+                wrapped.routing_state().stalled,
+                "{mode}: routing_state sees stall"
+            );
+            assert!(inner.set_stall(None));
+            assert_eq!(wrapped.stall_reason(), None, "{mode}: stall cleared");
+            assert!(
+                wrapped.is_available(),
+                "{mode}: available after clearing stall"
+            );
+        }
+    }
+
+    #[test]
+    fn panicking_reads_status_bit_does_not_trip_routing_state() {
+        use std::{
+            panic::{catch_unwind, AssertUnwindSafe},
+            sync::{
+                atomic::{AtomicU8, Ordering},
+                Arc,
+            },
+        };
+
+        use super::{panicking_reads, ready_worker, PANIC_ROUTING_STATE, PANIC_STATUS};
+        use crate::worker::WorkerStatus;
+
+        let inner = ready_worker("http://panic-status:8000", "m");
+        inner.set_status(WorkerStatus::NotReady);
+        let mask = Arc::new(AtomicU8::new(PANIC_STATUS));
+        let wrapped = panicking_reads(inner, Arc::clone(&mask));
+
+        let state = wrapped.routing_state();
+        assert!(!state.healthy);
+        assert!(catch_unwind(AssertUnwindSafe(|| wrapped.status())).is_err());
+
+        mask.store(PANIC_ROUTING_STATE, Ordering::SeqCst);
+        assert!(catch_unwind(AssertUnwindSafe(|| wrapped.routing_state())).is_err());
     }
 }
 
@@ -414,9 +500,18 @@ pub fn connected_zmq_group(url: &str, ranks: usize) -> Arc<dyn Worker> {
 pub struct CountingConnector {
     connects: AtomicUsize,
     keys: Mutex<Vec<Option<String>>>,
+    #[cfg(test)]
+    tls: bool,
 }
 
 impl CountingConnector {
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_tls(mut self) -> Self {
+        self.tls = true;
+        self
+    }
+
     pub fn connects(&self) -> usize {
         self.connects.load(Ordering::SeqCst)
     }
@@ -454,6 +549,11 @@ impl EngineConnector for CountingConnector {
 
     async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn supports_tls(&self) -> bool {
+        self.tls
     }
 }
 
@@ -604,6 +704,10 @@ pub struct ScriptedConnector {
     engines: Vec<(RuntimeType, Arc<ScriptedAnswers>)>,
     connects: AtomicUsize,
     keeps_load_source: bool,
+    #[cfg(all(test, feature = "workflow"))]
+    tls: bool,
+    #[cfg(all(test, feature = "workflow"))]
+    dials: Mutex<Vec<(String, Option<String>)>>,
 }
 
 struct DownLoadSource;
@@ -616,6 +720,13 @@ impl LoadSource for DownLoadSource {
 }
 
 impl ScriptedConnector {
+    #[cfg(all(test, feature = "workflow"))]
+    #[must_use]
+    pub(crate) fn with_tls(mut self) -> Self {
+        self.tls = true;
+        self
+    }
+
     #[must_use]
     pub fn refusing_the_dial(mut self, reason: &str) -> Self {
         self.dial_refusal = Some(reason.to_string());
@@ -637,10 +748,28 @@ impl ScriptedConnector {
     pub fn connects(&self) -> usize {
         self.connects.load(Ordering::SeqCst)
     }
+
+    #[cfg(all(test, feature = "workflow"))]
+    pub(crate) fn dials(&self) -> Vec<(String, Option<String>)> {
+        self.dials.lock().clone()
+    }
 }
 
 #[async_trait]
 impl EngineConnector for ScriptedConnector {
+    #[cfg(all(test, feature = "workflow"))]
+    async fn connect_grpc_with(
+        &self,
+        base_url: &str,
+        runtime: RuntimeType,
+        dial: &EngineDial,
+    ) -> Result<Arc<dyn EngineConnection>, String> {
+        self.dials
+            .lock()
+            .push((base_url.to_owned(), dial.api_key().map(str::to_owned)));
+        self.connect_grpc(base_url, runtime).await
+    }
+
     async fn connect_grpc(
         &self,
         _base_url: &str,
@@ -672,6 +801,11 @@ impl EngineConnector for ScriptedConnector {
         }
     }
 
+    #[cfg(all(test, feature = "workflow"))]
+    fn supports_tls(&self) -> bool {
+        self.tls
+    }
+
     async fn http_load_source(
         &self,
         _base_url: &str,
@@ -682,38 +816,189 @@ impl EngineConnector for ScriptedConnector {
     }
 }
 
+pub const PANIC_URL: u8 = 1 << 0;
+pub const PANIC_ROUTING_STATE: u8 = 1 << 1;
+pub const PANIC_STATUS: u8 = 1 << 2;
+pub const PANIC_METADATA: u8 = 1 << 3;
+
+struct PanicDropHook(Arc<dyn Fn() + Send + Sync>);
+
+impl fmt::Debug for PanicDropHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PanicDropHook")
+    }
+}
+
+struct DropPayload(Arc<dyn Fn() + Send + Sync>);
+
+impl Drop for DropPayload {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
+/// Test wrapper over an inner worker. Answers `published_available` with `false` (except
+/// `count_worker_reads`) and builds `routing_state` field by field (except `count_worker_reads`
+/// and `panicking_reads*`). Each constructor's doc says what else it hides, counts, or panics on.
 #[derive(Debug)]
 struct UnobservableWorker {
     inner: Arc<dyn Worker>,
     url_reads: Option<Arc<AtomicUsize>>,
+    metadata_reads: Option<Arc<AtomicUsize>>,
     hide_runtime: bool,
     reads: Option<Arc<AtomicUsize>>,
+    overload_reads: Option<Arc<AtomicUsize>>,
+    noop_overload_setter: bool,
+    panic_on: Option<Arc<AtomicU8>>,
+    on_panic_drop: Option<PanicDropHook>,
 }
 
+impl UnobservableWorker {
+    fn panics(&self, bit: u8) -> bool {
+        self.panic_on
+            .as_ref()
+            .is_some_and(|mask| mask.load(Ordering::SeqCst) & bit != 0)
+    }
+
+    #[expect(clippy::panic, reason = "test helper injects custom worker panics")]
+    fn check_panic(&self, bit: u8, msg: &'static str) {
+        if self.panics(bit) {
+            if let Some(hook) = &self.on_panic_drop {
+                panic_any(DropPayload(Arc::clone(&hook.0)));
+            }
+            panic_any(msg);
+        }
+    }
+}
+
+/// Hides `runtime_state`.
 pub fn without_runtime_state(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
     Arc::new(UnobservableWorker {
         inner: worker,
         url_reads: None,
+        metadata_reads: None,
         hide_runtime: true,
         reads: None,
+        overload_reads: None,
+        noop_overload_setter: false,
+        panic_on: None,
+        on_panic_drop: None,
     })
 }
 
+/// Counts `url` reads.
 pub fn counting_url_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> Arc<dyn Worker> {
     Arc::new(UnobservableWorker {
         inner: worker,
         url_reads: Some(reads),
+        metadata_reads: None,
         hide_runtime: false,
         reads: None,
+        overload_reads: None,
+        noop_overload_setter: false,
+        panic_on: None,
+        on_panic_drop: None,
     })
 }
 
+/// Counts `url` and `metadata` reads.
+pub fn counting_url_and_metadata_reads(
+    worker: Arc<dyn Worker>,
+    url_reads: Arc<AtomicUsize>,
+    metadata_reads: Arc<AtomicUsize>,
+) -> Arc<dyn Worker> {
+    Arc::new(UnobservableWorker {
+        inner: worker,
+        url_reads: Some(url_reads),
+        metadata_reads: Some(metadata_reads),
+        hide_runtime: false,
+        reads: None,
+        overload_reads: None,
+        noop_overload_setter: false,
+        panic_on: None,
+        on_panic_drop: None,
+    })
+}
+
+/// Counts `routing_state`, `published_available` and `load` reads.
 pub fn count_worker_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> Arc<dyn Worker> {
     Arc::new(UnobservableWorker {
         inner: worker,
         url_reads: None,
+        metadata_reads: None,
         hide_runtime: false,
         reads: Some(reads),
+        overload_reads: None,
+        noop_overload_setter: false,
+        panic_on: None,
+        on_panic_drop: None,
+    })
+}
+
+/// Hides `runtime_state`; counts `is_overloaded` reads and answers `true`.
+pub fn counting_overload_reads(
+    worker: Arc<dyn Worker>,
+    reads: Arc<AtomicUsize>,
+) -> Arc<dyn Worker> {
+    Arc::new(UnobservableWorker {
+        inner: worker,
+        url_reads: None,
+        metadata_reads: None,
+        hide_runtime: true,
+        reads: None,
+        overload_reads: Some(reads),
+        noop_overload_setter: false,
+        panic_on: None,
+        on_panic_drop: None,
+    })
+}
+
+/// `set_overloaded` returns `false` without reaching the inner worker.
+pub fn without_overload_setter(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
+    Arc::new(UnobservableWorker {
+        inner: worker,
+        url_reads: None,
+        metadata_reads: None,
+        hide_runtime: false,
+        reads: None,
+        overload_reads: None,
+        noop_overload_setter: true,
+        panic_on: None,
+        on_panic_drop: None,
+    })
+}
+
+/// Panics on reads matching `mask` (`PANIC_*`); forwards `routing_state` to the inner worker.
+pub fn panicking_reads(worker: Arc<dyn Worker>, mask: Arc<AtomicU8>) -> Arc<dyn Worker> {
+    Arc::new(UnobservableWorker {
+        inner: worker,
+        url_reads: None,
+        metadata_reads: None,
+        hide_runtime: false,
+        reads: None,
+        overload_reads: None,
+        noop_overload_setter: false,
+        panic_on: Some(mask),
+        on_panic_drop: None,
+    })
+}
+
+/// Like `panicking_reads`, running `on_drop` when the panic payload drops.
+pub fn panicking_reads_with(
+    worker: Arc<dyn Worker>,
+    mask: Arc<AtomicU8>,
+    on_drop: Arc<dyn Fn() + Send + Sync>,
+) -> Arc<dyn Worker> {
+    Arc::new(UnobservableWorker {
+        inner: worker,
+        url_reads: None,
+        metadata_reads: None,
+        hide_runtime: false,
+        reads: None,
+        overload_reads: None,
+        noop_overload_setter: false,
+        panic_on: Some(mask),
+        on_panic_drop: Some(PanicDropHook(on_drop)),
     })
 }
 
@@ -724,6 +1009,7 @@ impl Worker for UnobservableWorker {
     }
 
     fn url(&self) -> &str {
+        self.check_panic(PANIC_URL, "custom worker url() panicked");
         if let Some(reads) = &self.url_reads {
             reads.fetch_add(1, Ordering::Relaxed);
         }
@@ -743,6 +1029,7 @@ impl Worker for UnobservableWorker {
     }
 
     fn status(&self) -> WorkerStatus {
+        self.check_panic(PANIC_STATUS, "custom worker status() panicked");
         self.inner.status()
     }
 
@@ -750,11 +1037,55 @@ impl Worker for UnobservableWorker {
         self.inner.set_status(status);
     }
 
+    fn is_overloaded(&self) -> bool {
+        if let Some(reads) = &self.overload_reads {
+            reads.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        self.inner.is_overloaded()
+    }
+
+    fn set_overloaded(&self, overloaded: bool) -> bool {
+        !self.noop_overload_setter && self.inner.set_overloaded(overloaded)
+    }
+
+    fn stall_reason(&self) -> Option<StallReason> {
+        self.inner.stall_reason()
+    }
+
+    fn set_stall(&self, reason: Option<StallReason>) -> bool {
+        self.inner.set_stall(reason)
+    }
+
     fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
         if self.hide_runtime {
             None
         } else {
             self.inner.runtime_state()
+        }
+    }
+
+    fn routing_state(&self) -> RoutingState {
+        self.check_panic(
+            PANIC_ROUTING_STATE,
+            "custom worker routing_state() panicked",
+        );
+        if let Some(reads) = &self.reads {
+            reads.fetch_add(1, Ordering::Relaxed);
+            return self.inner.routing_state();
+        }
+        // Answer from the inner so `PANIC_STATUS` trips only a caller's own `status()` read,
+        // not the `is_healthy()` call in the field-by-field build below.
+        if self.panic_on.is_some() {
+            return self.inner.routing_state();
+        }
+        RoutingState {
+            healthy: self.is_healthy(),
+            can_execute: self.circuit_breaker_can_execute(),
+            load: self.load(),
+            processed: self.processed_requests(),
+            overloaded: self.is_overloaded(),
+            stalled: self.stall_reason().is_some(),
         }
     }
 
@@ -805,6 +1136,10 @@ impl Worker for UnobservableWorker {
     }
 
     fn metadata(&self) -> &WorkerMetadata {
+        self.check_panic(PANIC_METADATA, "custom worker metadata() panicked");
+        if let Some(reads) = &self.metadata_reads {
+            reads.fetch_add(1, Ordering::Relaxed);
+        }
         self.inner.metadata()
     }
 

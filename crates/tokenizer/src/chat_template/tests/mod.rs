@@ -1,3 +1,4 @@
+mod emit_split;
 mod hy_v4;
 mod random_filter;
 mod render_context;
@@ -447,6 +448,435 @@ fn a_tool_result_of_text_parts_reaches_a_parts_template_as_one_text() {
     );
 }
 
+fn reset_small_map_counts() {
+    crate::small_map::LINEAR_LOOKUPS.with(|n| n.set(0));
+    crate::small_map::HASHED_LOOKUPS.with(|n| n.set(0));
+}
+
+fn small_map_counts() -> (usize, usize) {
+    (
+        crate::small_map::LINEAR_LOOKUPS.with(std::cell::Cell::get),
+        crate::small_map::HASHED_LOOKUPS.with(std::cell::Cell::get),
+    )
+}
+
+fn padded_map(
+    width: usize,
+    pos: usize,
+    targets: &[(&str, JsonValue)],
+) -> serde_json::Map<String, JsonValue> {
+    let pad = width.saturating_sub(targets.len());
+    let before = match pos {
+        0 => 0,
+        1 => pad / 2,
+        _ => pad,
+    };
+    let mut map = serde_json::Map::with_capacity(width);
+    for i in 0..before {
+        map.insert(format!("pad{i:02}"), serde_json::json!(i));
+    }
+    for (k, v) in targets {
+        map.insert((*k).to_string(), v.clone());
+    }
+    for i in before..pad {
+        map.insert(format!("pad{i:02}"), serde_json::json!(i));
+    }
+    map
+}
+
+#[test]
+fn small_map_get_matches_whole_keys_only() {
+    let mut empty = serde_json::Map::new();
+    reset_small_map_counts();
+    assert_eq!(small_map_get(&empty, "role"), None);
+    assert_eq!(small_map_get_mut(&mut empty, "role"), None);
+    assert_eq!(small_map_counts(), (2, 0));
+
+    let mut lookalikes = serde_json::Map::new();
+    lookalikes.insert("role ".to_string(), serde_json::json!("tool"));
+    lookalikes.insert("roles".to_string(), serde_json::json!("tool"));
+    lookalikes.insert("Role".to_string(), serde_json::json!("tool"));
+    lookalikes.insert(format!("role{}", marks::START), serde_json::json!("tool"));
+    lookalikes.insert(format!("role{}", marks::END), serde_json::json!("tool"));
+    lookalikes.insert("rol".to_string(), serde_json::json!("tool"));
+    assert_eq!(small_map_get(&lookalikes, "role"), None);
+    assert_eq!(small_map_get_mut(&mut lookalikes, "role"), None);
+
+    let mut two_fields = serde_json::Map::new();
+    two_fields.insert("role".to_string(), serde_json::json!("user"));
+    two_fields.insert("content".to_string(), serde_json::json!("hello"));
+    assert_eq!(
+        small_map_get(&two_fields, "content").and_then(JsonValue::as_str),
+        Some("hello")
+    );
+    let first_slot = small_map_get_mut(&mut two_fields, "role").unwrap();
+    assert_eq!(first_slot.as_str(), Some("user"));
+    *first_slot = serde_json::json!("assistant");
+    let last_slot = small_map_get_mut(&mut two_fields, "content").unwrap();
+    assert_eq!(last_slot.as_str(), Some("hello"));
+    *last_slot = serde_json::json!("updated");
+    assert_eq!(
+        small_map_get(&two_fields, "role").and_then(JsonValue::as_str),
+        Some("assistant")
+    );
+    assert_eq!(
+        small_map_get(&two_fields, "content").and_then(JsonValue::as_str),
+        Some("updated")
+    );
+
+    let parsed: JsonValue =
+        serde_json::from_str(r#"{"role":"user","role":"developer","content":"x"}"#).unwrap();
+    let parsed_map = parsed.as_object().unwrap();
+    assert_eq!(parsed_map.len(), 2);
+    assert_eq!(
+        small_map_get(parsed_map, "role").and_then(JsonValue::as_str),
+        Some("developer")
+    );
+}
+
+#[test]
+fn small_map_lookup_threshold_pins_linear_and_hashed_paths() {
+    assert_eq!(MESSAGE_PRESCAN_LINEAR_MAX, 16);
+
+    for (width, expect_linear) in [
+        (0usize, true),
+        (15usize, true),
+        (16usize, true),
+        (17usize, false),
+    ] {
+        if width == 0 {
+            let mut empty = serde_json::Map::new();
+            reset_small_map_counts();
+            assert_eq!(small_map_get(&empty, "content"), None, "width=0 get");
+            assert_eq!(
+                small_map_get_mut(&mut empty, "content"),
+                None,
+                "width=0 get_mut"
+            );
+            assert_eq!(small_map_counts(), (2, 0), "width=0 counts");
+            continue;
+        }
+        for pos in 0..3 {
+            let expected = format!("v{width}_{pos}");
+            let mut map = padded_map(
+                width,
+                pos,
+                &[
+                    ("role", serde_json::json!("user")),
+                    ("content", serde_json::json!(expected)),
+                ],
+            );
+
+            reset_small_map_counts();
+            assert_eq!(
+                small_map_get(&map, "content").and_then(JsonValue::as_str),
+                Some(expected.as_str()),
+                "width={width} pos={pos} get hit"
+            );
+            assert_eq!(
+                small_map_get(&map, "missing"),
+                None,
+                "width={width} pos={pos} get miss"
+            );
+            assert_eq!(
+                small_map_counts(),
+                if expect_linear { (2, 0) } else { (0, 2) },
+                "width={width} pos={pos} expect_linear={expect_linear} get counts"
+            );
+
+            reset_small_map_counts();
+            let updated = format!("u{width}_{pos}");
+            let slot = small_map_get_mut(&mut map, "content")
+                .unwrap_or_else(|| panic!("width={width} pos={pos} get_mut missing content"));
+            assert_eq!(
+                slot.as_str(),
+                Some(expected.as_str()),
+                "width={width} pos={pos} get_mut value"
+            );
+            *slot = serde_json::json!(updated);
+            assert_eq!(
+                small_map_get_mut(&mut map, "missing"),
+                None,
+                "width={width} pos={pos} get_mut miss"
+            );
+            assert_eq!(
+                small_map_counts(),
+                if expect_linear { (2, 0) } else { (0, 2) },
+                "width={width} pos={pos} expect_linear={expect_linear} get_mut counts"
+            );
+            assert_eq!(
+                map.get("content").and_then(JsonValue::as_str),
+                Some(updated.as_str()),
+                "width={width} pos={pos} mutated slot"
+            );
+            assert_eq!(
+                map.get("role").and_then(JsonValue::as_str),
+                Some("user"),
+                "width={width} pos={pos} preserved role"
+            );
+        }
+    }
+}
+
+#[test]
+fn needs_text_part_wrap_handles_non_objects_wrong_types_and_wide_messages() {
+    for non_obj in [
+        JsonValue::Null,
+        serde_json::json!("plain"),
+        serde_json::json!(42),
+        serde_json::json!(["a"]),
+    ] {
+        assert!(
+            !needs_text_part_wrap(&non_obj),
+            "non_obj={non_obj:?} must not wrap"
+        );
+    }
+
+    assert!(!needs_text_part_wrap(
+        &serde_json::json!({"role": "tool", "content": "user"})
+    ));
+    assert!(needs_text_part_wrap(
+        &serde_json::json!({"role": "user", "content": "tool"})
+    ));
+    assert!(needs_text_part_wrap(
+        &serde_json::json!({"role": 123, "content": "ok"})
+    ));
+    assert!(!needs_text_part_wrap(
+        &serde_json::json!({"role": 123, "content": [{"type": "text", "text": "a"}]})
+    ));
+    assert!(!needs_text_part_wrap(
+        &serde_json::json!({"role": "user", "content": 99})
+    ));
+    assert!(!needs_text_part_wrap(
+        &serde_json::json!({"role": "tool", "content": [{"type": 1, "text": "a"}]})
+    ));
+    assert!(!needs_text_part_wrap(
+        &serde_json::json!({"role": "tool", "content": [{"type": "thinking", "text": "a"}]})
+    ));
+    assert!(!needs_text_part_wrap(
+        &serde_json::json!({"role": "tool", "content": [{"type": "text", "text": 1}]})
+    ));
+    assert!(!needs_text_part_wrap(
+        &serde_json::json!({"role": "tool", "content": ["raw"]})
+    ));
+
+    for (width, expect_linear) in [
+        (MESSAGE_PRESCAN_LINEAR_MAX, true),
+        (MESSAGE_PRESCAN_LINEAR_MAX + 1, false),
+    ] {
+        let part1 = JsonValue::Object(padded_map(
+            width,
+            0,
+            &[
+                ("type", serde_json::json!("text")),
+                ("text", serde_json::json!("joined1")),
+            ],
+        ));
+        let part2 = JsonValue::Object(padded_map(
+            width,
+            2,
+            &[
+                ("type", serde_json::json!("text")),
+                ("text", serde_json::json!("joined2")),
+            ],
+        ));
+        let non_text_part = JsonValue::Object(padded_map(
+            width,
+            1,
+            &[
+                ("type", serde_json::json!("thinking")),
+                ("text", serde_json::json!("skip")),
+            ],
+        ));
+
+        let neg_non_text = JsonValue::Object(padded_map(
+            width,
+            0,
+            &[
+                ("role", serde_json::json!("tool")),
+                ("content", JsonValue::Array(vec![non_text_part])),
+            ],
+        ));
+        let neg_tool_str = JsonValue::Object(padded_map(
+            width,
+            1,
+            &[
+                ("role", serde_json::json!("tool")),
+                ("content", serde_json::json!("plain")),
+            ],
+        ));
+        let neg_user_parts = JsonValue::Object(padded_map(
+            width,
+            2,
+            &[
+                ("role", serde_json::json!("user")),
+                ("content", JsonValue::Array(vec![part1.clone()])),
+            ],
+        ));
+
+        reset_small_map_counts();
+        assert!(
+            !needs_text_part_wrap(&neg_non_text),
+            "width={width} non-text tool part must not wrap"
+        );
+        assert!(
+            !needs_text_part_wrap(&neg_tool_str),
+            "width={width} tool string must not wrap"
+        );
+        assert!(
+            !needs_text_part_wrap(&neg_user_parts),
+            "width={width} user parts must not wrap"
+        );
+        assert_eq!(
+            small_map_counts(),
+            if expect_linear { (7, 0) } else { (0, 7) },
+            "width={width} expect_linear={expect_linear} negative scan counts"
+        );
+
+        let mut msgs = vec![
+            JsonValue::Object(padded_map(
+                width,
+                0,
+                &[
+                    ("content", serde_json::json!("hi")),
+                    ("role", serde_json::json!("user")),
+                ],
+            )),
+            JsonValue::Object(padded_map(
+                width,
+                2,
+                &[
+                    ("role", serde_json::json!("tool")),
+                    ("content", JsonValue::Array(vec![part1, part2])),
+                ],
+            )),
+            JsonValue::Null,
+        ];
+
+        reset_small_map_counts();
+        assert!(
+            needs_text_part_wrap(&msgs[0]),
+            "width={width} user string must wrap"
+        );
+        assert_eq!(
+            small_map_counts(),
+            if expect_linear { (2, 0) } else { (0, 2) },
+            "width={width} user needs_text_part_wrap counts"
+        );
+
+        reset_small_map_counts();
+        assert!(
+            needs_text_part_wrap(&msgs[1]),
+            "width={width} tool text parts must wrap"
+        );
+        assert_eq!(
+            small_map_counts(),
+            if expect_linear { (6, 0) } else { (0, 6) },
+            "width={width} tool needs_text_part_wrap counts"
+        );
+
+        reset_small_map_counts();
+        wrap_string_content_in_place(&mut msgs);
+        assert_eq!(
+            small_map_counts(),
+            if expect_linear { (12, 0) } else { (0, 12) },
+            "width={width} wrap_string_content_in_place counts"
+        );
+        assert_eq!(
+            msgs[0].get("content"),
+            Some(&serde_json::json!([{"type": "text", "text": "hi"}])),
+            "width={width} wrapped user content"
+        );
+        assert_eq!(
+            msgs[1].get("content"),
+            Some(&serde_json::json!("joined1\njoined2")),
+            "width={width} joined tool parts"
+        );
+        assert_eq!(msgs[2], JsonValue::Null, "width={width} null preserved");
+    }
+}
+
+#[test]
+fn small_map_and_scanners_match_map_get_across_widths_and_positions() {
+    let ref_needs_wrap = |msg: &JsonValue| -> bool {
+        let tool = msg.get("role").and_then(JsonValue::as_str) == Some("tool");
+        match msg.get("content") {
+            Some(JsonValue::String(_)) => !tool,
+            Some(JsonValue::Array(parts)) => {
+                tool && parts.iter().all(|p| {
+                    p.get("type").and_then(JsonValue::as_str) == Some("text")
+                        && p.get("text").is_some_and(JsonValue::is_string)
+                })
+            }
+            _ => false,
+        }
+    };
+
+    for width in 0..=24 {
+        let expect_linear = width <= MESSAGE_PRESCAN_LINEAR_MAX;
+        for pos in 0..3 {
+            let mut map = if width == 0 {
+                serde_json::Map::new()
+            } else {
+                padded_map(
+                    width,
+                    pos,
+                    &[("target", serde_json::json!(width * 10 + pos))],
+                )
+            };
+            reset_small_map_counts();
+            assert_eq!(
+                small_map_get(&map, "target"),
+                map.get("target"),
+                "width={width} pos={pos} get parity"
+            );
+            assert_eq!(
+                small_map_get(&map, "absent"),
+                map.get("absent"),
+                "width={width} pos={pos} miss parity"
+            );
+            assert_eq!(
+                small_map_counts(),
+                if expect_linear { (2, 0) } else { (0, 2) },
+                "width={width} pos={pos} oracle get counts"
+            );
+
+            let expected_mut = map.get("target").cloned();
+            reset_small_map_counts();
+            assert_eq!(
+                small_map_get_mut(&mut map, "target").cloned(),
+                expected_mut,
+                "width={width} pos={pos} get_mut parity"
+            );
+            assert_eq!(
+                small_map_counts(),
+                if expect_linear { (1, 0) } else { (0, 1) },
+                "width={width} pos={pos} oracle get_mut counts"
+            );
+
+            if width >= 2 {
+                for (role, content) in [
+                    ("user", serde_json::json!("hi")),
+                    ("tool", serde_json::json!("hi")),
+                    ("tool", serde_json::json!([{"type": "text", "text": "ok"}])),
+                    ("tool", serde_json::json!([{"type": "image", "text": "no"}])),
+                ] {
+                    let msg = JsonValue::Object(padded_map(
+                        width,
+                        pos,
+                        &[("role", serde_json::json!(role)), ("content", content)],
+                    ));
+                    assert_eq!(
+                        needs_text_part_wrap(&msg),
+                        ref_needs_wrap(&msg),
+                        "width={width} pos={pos} role={role} scanner parity"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// A configuration that ships its templates as a named list is read as
 /// transformers reads it: `default` renders a plain request, `tool_use`
 /// one that declares tools; a string stays the one template; a replacement
@@ -566,7 +996,7 @@ fn prepared_tools_render_as_the_values_they_were_made_of() {
 /// Every way a template reads a tool of a prepared value answers as the
 /// plain map does, on the first render (the texts are written and kept)
 /// and on the second (the texts are read); the kept texts are one per
-/// argument set of the filter, none for `sort_keys` or a sub-value.
+/// argument set of the filter, none for `sort_keys` or a depth > 2 sub-value.
 #[test]
 fn a_prepared_tool_reads_as_its_map_and_keeps_its_tojson_text_per_argument_set() {
     let state = ChatTemplateState::new(Some(
@@ -840,10 +1270,37 @@ impl PreparedTools {
     }
 
     fn kept_added_tojson_bytes(&self) -> usize {
+        fn sum_nested(val: &Value, depth: u8) -> usize {
+            if depth > MAX_CACHED_MAP_DEPTH {
+                return 0;
+            }
+            if let Some(m) = val.downcast_object_ref::<PreparedMap>() {
+                let own = if depth > 0 {
+                    m.cache.as_ref().map_or(0, PreparedTools::cache_owned_bytes)
+                } else {
+                    0
+                };
+                let children: usize = m
+                    .entries()
+                    .iter()
+                    .map(|(_, v)| sum_nested(v, depth + 1))
+                    .sum();
+                own + children
+            } else if val.kind() == ValueKind::Seq {
+                val.try_iter()
+                    .into_iter()
+                    .flatten()
+                    .map(|v| sum_nested(&v, depth + 1))
+                    .sum()
+            } else {
+                0
+            }
+        }
         let Some(list) = self.value.downcast_object_ref::<PreparedToolList>() else {
             return 0;
         };
         Self::cache_owned_bytes(&list.cache)
+            + list.items.iter().map(|v| sum_nested(v, 0)).sum::<usize>()
     }
 
     fn cache_owned_bytes(c: &TojsonCache) -> usize {
@@ -863,19 +1320,24 @@ impl PreparedTools {
     }
 
     fn remaining_tojson_budget(&self) -> usize {
-        let limit = self.budget.limit.get().copied().unwrap_or_else(|| {
+        let limit = self.budget.exact_limit_opt().unwrap_or_else(|| {
             compact_json_len(&self.budget.tools).saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL)
         });
         limit.saturating_sub(self.budget.used.load(Ordering::Relaxed))
     }
 
     fn budget_sized(&self) -> bool {
-        self.budget.limit.get().is_some()
+        self.budget.exact_limit_opt().is_some()
+    }
+
+    /// Whether any sizing pass ran: the `min_json_len` walk or the exact one.
+    fn budget_touched(&self) -> bool {
+        self.budget.limit.load(Ordering::Relaxed) != 0
     }
 }
 
-/// Whole-list and top-level tool `tojson` caches match live output across
-/// indents, uncached nested maps, `sort_keys`, and template-mutated copies.
+/// Whole-list, top-level tool, and shallow nested `tojson` caches match live
+/// output across indents, deeper uncached maps, `sort_keys`, and mutated copies.
 #[test]
 fn prepared_tools_tojson_cache_matches_live_for_list_tools_and_mutations() {
     let tools = vec![
@@ -906,10 +1368,21 @@ fn prepared_tools_tojson_cache_matches_live_for_list_tools_and_mutations() {
     let messages = [serde_json::json!({"role": "user", "content": "Hi"})];
     let store_calls = || TOJSON_STORE_CALLS.with(std::cell::Cell::get);
 
-    // Prove real cache reuse (0 store calls on 2nd render) for whole-list and top-level tools.
-    for (tpl, expected_stores) in [
-        ("{{ tools | tojson }}", 1usize),
-        ("{% for t in tools %}{{ t | tojson }}{% endfor %}", 2),
+    // Prove real cache reuse: list/tool populate on render 1 and hit on render 2;
+    // nested maps mark on render 1 (0 stores, unsized), populate on 2, hit on 3.
+    for (tpl, first_stores, second_stores) in [
+        ("{{ tools | tojson }}", 1usize, 0usize),
+        ("{% for t in tools %}{{ t | tojson }}{% endfor %}", 2, 0),
+        (
+            "{% for t in tools %}{{ t.function | tojson }}{% endfor %}",
+            0,
+            2,
+        ),
+        (
+            "{% for t in tools %}{{ t.function.parameters | tojson }}{% endfor %}",
+            0,
+            2,
+        ),
     ] {
         let prepared = PreparedTools::new(tools.clone());
         let state = ChatTemplateState::new(Some(tpl.to_string())).unwrap();
@@ -934,11 +1407,11 @@ fn prepared_tools_tojson_cache_matches_live_for_list_tools_and_mutations() {
             )
             .unwrap();
         assert_eq!(first, raw, "first render: {tpl}");
-        assert_eq!(
-            store_calls() - before1,
-            expected_stores,
-            "first render must populate cache: {tpl}"
-        );
+        assert_eq!(store_calls() - before1, first_stores, "first render: {tpl}");
+        if first_stores == 0 {
+            assert!(!prepared.budget_touched(), "first nested use must not size");
+            assert_eq!(prepared.used_tojson_bytes(), 0);
+        }
         let before2 = store_calls();
         let second = state
             .apply(
@@ -953,12 +1426,30 @@ fn prepared_tools_tojson_cache_matches_live_for_list_tools_and_mutations() {
         assert_eq!(second, raw, "second render: {tpl}");
         assert_eq!(
             store_calls() - before2,
+            second_stores,
+            "second render: {tpl}"
+        );
+        let before3 = store_calls();
+        let third = state
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(prepared.tools()),
+                    prepared_tools: Some(&prepared),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(third, raw, "third render: {tpl}");
+        assert_eq!(
+            store_calls() - before3,
             0,
-            "second identical render must hit cache with 0 stores: {tpl}"
+            "third render must hit cache with 0 stores: {tpl}"
         );
     }
 
-    // Verify top-level tools retain a text while nested maps hold no cache and still match live.
+    // Verify shallow maps (`tool`, `function`, `parameters`) retain a text after
+    // their second use while depth-3 `properties` holds no cache and matches live.
     let nested_prep = PreparedTools::new(tools.clone());
     let nested_tpl = "{% for t in tools %}{{ t | tojson }}|{{ t.function | tojson }}|{{ t.function.parameters | tojson }}|{{ t.function.parameters.properties | tojson }}{% endfor %}";
     let nested_state = ChatTemplateState::new(Some(nested_tpl.to_string())).unwrap();
@@ -1000,22 +1491,41 @@ fn prepared_tools_tojson_cache_matches_live_for_list_tools_and_mutations() {
             .unwrap(),
         nested_raw
     );
-    assert_eq!(store_calls() - before_n2, 0);
+    assert_eq!(store_calls() - before_n2, 4);
+    let before_n3 = store_calls();
+    assert_eq!(
+        nested_state
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(nested_prep.tools()),
+                    prepared_tools: Some(&nested_prep),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        nested_raw
+    );
+    assert_eq!(store_calls() - before_n3, 0);
     assert_eq!(nested_prep.kept_tojson_texts(), vec![1, 1]);
     let tool0 = nested_prep.value.get_item(&Value::from(0)).unwrap();
     let func0 = tool0.get_attr("function").unwrap();
     let params0 = func0.get_attr("parameters").unwrap();
     let props0 = params0.get_attr("properties").unwrap();
-    assert!(func0
-        .downcast_object_ref::<PreparedMap>()
-        .unwrap()
-        .cache
-        .is_none());
-    assert!(params0
-        .downcast_object_ref::<PreparedMap>()
-        .unwrap()
-        .cache
-        .is_none());
+    assert_eq!(
+        func0
+            .downcast_object_ref::<PreparedMap>()
+            .unwrap()
+            .kept_texts(),
+        1
+    );
+    assert_eq!(
+        params0
+            .downcast_object_ref::<PreparedMap>()
+            .unwrap()
+            .kept_texts(),
+        1
+    );
     assert!(props0
         .downcast_object_ref::<PreparedMap>()
         .unwrap()
@@ -1072,7 +1582,8 @@ fn prepared_tools_shared_byte_budget_caps_list_and_tool_keys_under_race() {
     let messages = [serde_json::json!({"role": "user", "content": "Hi"})];
 
     // 1. 62 KiB parameter description rendered in 4 formats on list, tool, and
-    //    uncached nested maps: list cache stays bounded by `budget - reserve`.
+    //    shallow nested maps: list fills most of `budget - reserve`, the first
+    //    `parameters` text fits by 11 B, and further nested formats are refused.
     let big_tools = vec![serde_json::json!({
         "type": "function",
         "function": {
@@ -1089,7 +1600,7 @@ fn prepared_tools_shared_byte_budget_caps_list_and_tool_keys_under_race() {
     let size_before = BUDGET_SIZE_CALLS.with(std::cell::Cell::get);
     let prepared = PreparedTools::new(big_tools.clone());
     assert!(
-        !prepared.budget_sized(),
+        !prepared.budget_touched(),
         "PreparedTools::new must not size the byte budget eagerly"
     );
     assert_eq!(
@@ -1144,8 +1655,8 @@ fn prepared_tools_shared_byte_budget_caps_list_and_tool_keys_under_race() {
     assert!(prepared.budget_sized());
     assert_eq!(
         BUDGET_SIZE_CALLS.with(std::cell::Cell::get) - size_before,
-        1,
-        "compact_json_len must run once across all stores on a set"
+        0,
+        "float-free set sizes via lazy min_json_len and compact list without compact_json_len"
     );
     assert!(
         added > 0 && added <= budget.saturating_sub(reserve),
@@ -1159,8 +1670,8 @@ fn prepared_tools_shared_byte_budget_caps_list_and_tool_keys_under_race() {
     assert_eq!(charged + prepared.remaining_tojson_budget(), budget);
     assert_eq!(kept, tool_texts + charged);
 
-    // 2. 8 threads racing behind a barrier across 200 fresh sets with non-empty
-    //    indents on both top-level tools and the list cache share one capped budget.
+    // 2. 16 threads racing behind a barrier across 200 fresh sets (first-use
+    //    marks, second-use stores, and third-use hits) share one capped budget.
     let race_tools = vec![
         serde_json::json!({
             "type": "function",
@@ -1186,12 +1697,12 @@ fn prepared_tools_shared_byte_budget_caps_list_and_tool_keys_under_race() {
     let race_tpls = [
         "{{ tools | tojson }}",
         "{{ tools | tojson(indent=40) }}",
-        "{{ tools | tojson(ensure_ascii=true) }}",
-        "{{ tools | tojson(indent=2) }}",
         "{{ tools[0] | tojson(indent=40) }}",
+        "{{ tools[0].function | tojson(indent=40) }}",
+        "{{ tools[0].function.parameters | tojson(indent=40) }}",
         "{{ tools[1] | tojson(indent=80) }}",
+        "{{ tools[1].function | tojson(indent=40) }}",
         "{{ tools[0] | tojson(indent=120) }}",
-        "{{ tools[1] | tojson(indent=40) }}",
     ];
     let race_states: Vec<ChatTemplateState> = race_tpls
         .iter()
@@ -1214,31 +1725,33 @@ fn prepared_tools_shared_byte_budget_caps_list_and_tool_keys_under_race() {
     let mut max_race_tool_keys = 0usize;
     for _ in 0..200 {
         let shared = Arc::new(PreparedTools::new(race_tools.clone()));
-        assert!(!shared.budget_sized());
-        let barrier = Arc::new(std::sync::Barrier::new(8));
+        assert!(!shared.budget_touched());
+        let barrier = Arc::new(std::sync::Barrier::new(16));
         let sized_total = AtomicUsize::new(0);
         std::thread::scope(|scope| {
-            for tid in 0..8 {
+            for tid in 0..16 {
                 let shared = Arc::clone(&shared);
                 let barrier = Arc::clone(&barrier);
-                let st = &race_states[tid];
-                let exp = &race_expected[tid];
+                let st = &race_states[tid % race_states.len()];
+                let exp = &race_expected[tid % race_expected.len()];
                 let messages = &messages;
                 let sized_total = &sized_total;
                 scope.spawn(move || {
                     let b0 = BUDGET_SIZE_CALLS.with(std::cell::Cell::get);
                     barrier.wait();
-                    let got = st
-                        .apply(
-                            messages,
-                            ChatTemplateParams {
-                                tools: Some(shared.tools()),
-                                prepared_tools: Some(shared.as_ref()),
-                                ..Default::default()
-                            },
-                        )
-                        .unwrap();
-                    assert_eq!(&got, exp);
+                    for _ in 0..2 {
+                        let got = st
+                            .apply(
+                                messages,
+                                ChatTemplateParams {
+                                    tools: Some(shared.tools()),
+                                    prepared_tools: Some(shared.as_ref()),
+                                    ..Default::default()
+                                },
+                            )
+                            .unwrap();
+                        assert_eq!(&got, exp);
+                    }
                     sized_total.fetch_add(
                         BUDGET_SIZE_CALLS.with(std::cell::Cell::get) - b0,
                         Ordering::Relaxed,
@@ -1416,8 +1929,8 @@ fn prepared_tools_shared_byte_budget_caps_list_and_tool_keys_under_race() {
     assert!(cap_prep.remaining_tojson_budget() > 10_000);
 }
 
-/// Oversized `indent` and `separators` on empty list and tool maps are rejected
-/// from retention; uncached nested maps also return exact live output with 0 B kept.
+/// Oversized `indent` and `separators` on empty list, tool, and shallow nested
+/// maps are rejected from retention under the shared byte budget with 0 B kept.
 #[test]
 fn prepared_tools_budget_charges_owned_option_keys_on_empty_maps() {
     let messages = [serde_json::json!({"role": "user", "content": "Hi"})];
@@ -1431,7 +1944,7 @@ fn prepared_tools_budget_charges_owned_option_keys_on_empty_maps() {
         ("empty list", vec![], "tools"),
         ("empty tool", vec![serde_json::json!({})], "tools[0]"),
         (
-            "empty nested map (uncached parity)",
+            "empty nested map (budget refusal)",
             vec![serde_json::json!({
                 "type": "function",
                 "function": {"name": "f", "parameters": {}}
@@ -1439,7 +1952,7 @@ fn prepared_tools_budget_charges_owned_option_keys_on_empty_maps() {
             "tools[0].function.parameters",
         ),
         (
-            "empty array-nested map (uncached parity)",
+            "empty array-nested map (budget refusal)",
             vec![serde_json::json!({"variants": [{}]})],
             "tools[0].variants[0]",
         ),
@@ -2107,7 +2620,7 @@ fn prepared_tools_keeps_main_tool_hits_and_bounds_list_cache() {
     assert_eq!(size_calls() - sz0, 0);
     assert!(prep_nf.budget_sized());
     assert_eq!(
-        prep_nf.budget.limit.get().copied(),
+        prep_nf.budget.exact_limit_opt(),
         Some(compact_json_len(&no_float) * KEPT_TOJSON_TEXTS_PER_TOOL)
     );
     assert_eq!(prep_nf.kept_tojson_bytes(), out_nf.len() + 2);
@@ -2127,7 +2640,7 @@ fn prepared_tools_keeps_main_tool_hits_and_bounds_list_cache() {
         .unwrap();
     assert_eq!(size_calls() - sz1, 1);
     assert_eq!(
-        prep_fl.budget.limit.get().copied(),
+        prep_fl.budget.exact_limit_opt(),
         Some(compact_json_len(&with_float) * KEPT_TOJSON_TEXTS_PER_TOOL)
     );
 
@@ -2144,7 +2657,7 @@ fn prepared_tools_keeps_main_tool_hits_and_bounds_list_cache() {
         )
         .unwrap();
     assert_eq!(size_calls() - sz2, 0);
-    assert!(!prep_tool_only.budget_sized());
+    assert!(!prep_tool_only.budget_touched());
 }
 
 /// Prepared maps match `Value::from_serialize` across key order, duplicates,
@@ -2289,7 +2802,7 @@ fn prepared_tools_handles_hostile_deep_wide_large_and_ref_schemas() {
     let prepared = PreparedTools::new(tools.clone());
 
     // Hostile tool #1 with 10,000 depth-1 sibling objects falls back to hashed storage
-    // without allocating per-sibling caches, and tool #2 keeps 0 nested map caches.
+    // without allocating per-sibling caches, and tool #2 caps shallow caches at the budget.
     let sib_root = prepared.value.get_item(&Value::from(1)).unwrap();
     let sib_map = sib_root.downcast_object_ref::<PreparedMap>().unwrap();
     assert!(matches!(sib_map.inner, PreparedMapInner::Hashed(_)));
@@ -2305,7 +2818,7 @@ fn prepared_tools_handles_hostile_deep_wide_large_and_ref_schemas() {
                 .is_some_and(|m| m.cache.is_some())
         })
         .count();
-    assert_eq!(cached_children, 0);
+    assert_eq!(cached_children, MAX_CACHED_MAPS_PER_TOOL - 1);
     let wide_props = prepared
         .value
         .get_item(&Value::from(0))
@@ -2354,6 +2867,1147 @@ fn prepared_tools_handles_hostile_deep_wide_large_and_ref_schemas() {
         got,
         "1048576|#/definitions/Self|10000|string|string|string|ok|9999"
     );
+}
+
+#[test]
+fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds() {
+    let messages = [serde_json::json!({"role": "user", "content": "Hi"})];
+    let store_calls = || TOJSON_STORE_CALLS.with(std::cell::Cell::get);
+
+    // 1. Stale-entry guard + `ensure_ascii` key separation on non-ASCII nested maps.
+    let base_tools = vec![serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "resum\u{00E9}_\u{65E5}\u{672C}",
+            "parameters": {
+                "type": "object",
+                "properties": {"\u{03B1}": {"type": "string", "title": "v1"}},
+                "required": ["\u{03B1}"]
+            }
+        }
+    })];
+    let prep = PreparedTools::new(base_tools.clone());
+    let st_raw = ChatTemplateState::new(Some(
+        "{{ tools[0].function | tojson(ensure_ascii=false) }}".into(),
+    ))
+    .unwrap();
+    let st_asc = ChatTemplateState::new(Some(
+        "{{ tools[0].function | tojson(ensure_ascii=true) }}".into(),
+    ))
+    .unwrap();
+    let raw_utf8 = st_raw
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(&base_tools),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let raw_ascii = st_asc
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(&base_tools),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_ne!(raw_utf8, raw_ascii);
+    assert!(raw_utf8.contains("resum\u{00E9}_\u{65E5}\u{672C}"));
+    assert!(raw_ascii.contains("\\u00e9_\\u65e5\\u672c"));
+    // `seen` costs 0 B: `TojsonCache` is as large as its layout without it,
+    // whatever size std's locks have on the target.
+    assert_eq!(
+        size_of::<TojsonCache>(),
+        size_of::<(
+            Mutex<Vec<(TojsonArgs, Value)>>,
+            Arc<TojsonBudget>,
+            CacheKind
+        )>()
+    );
+    // `limit` + `sizing` fit where `OnceLock<usize>` sat only where `Mutex<()>`
+    // is at most one word (futex targets such as Linux); pthread targets pay 8 B.
+    if size_of::<Mutex<()>>() <= size_of::<usize>() {
+        assert_eq!(
+            size_of::<TojsonBudget>(),
+            size_of::<(Vec<JsonValue>, OnceLock<usize>, AtomicUsize)>()
+        );
+    }
+
+    let s_mark = store_calls();
+    assert_eq!(
+        st_raw
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(prep.tools()),
+                    prepared_tools: Some(&prep),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        raw_utf8
+    );
+    assert_eq!(store_calls() - s_mark, 0);
+    assert!(!prep.budget_touched());
+    assert_eq!(prep.used_tojson_bytes(), 0);
+
+    let s0 = store_calls();
+    assert_eq!(
+        st_raw
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(prep.tools()),
+                    prepared_tools: Some(&prep),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        raw_utf8
+    );
+    assert_eq!(
+        st_asc
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(prep.tools()),
+                    prepared_tools: Some(&prep),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        raw_ascii
+    );
+    assert_eq!(store_calls() - s0, 2);
+    let s1 = store_calls();
+    assert_eq!(
+        st_raw
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(prep.tools()),
+                    prepared_tools: Some(&prep),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        raw_utf8
+    );
+    assert_eq!(
+        st_asc
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(prep.tools()),
+                    prepared_tools: Some(&prep),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        raw_ascii
+    );
+    assert_eq!(store_calls() - s1, 0);
+
+    // Mutated caller slice passed beside an older `PreparedTools` must bypass the
+    // cache (`is_of` pointer guard) and never serve stale bytes.
+    let mut mutated = base_tools.clone();
+    mutated[0]["function"]["name"] = serde_json::json!("mutated_v2");
+    let got_mut = st_raw
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(&mutated),
+                prepared_tools: Some(&prep),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(got_mut.contains("mutated_v2"), "served stale: {got_mut}");
+    assert!(
+        !got_mut.contains("resum\u{00E9}"),
+        "served stale: {got_mut}"
+    );
+
+    // 2. Depth bound (`<= 2` cached, `== 3` uncached) including array-nested depth 2.
+    let arr_tools = vec![serde_json::json!({"variants": [{"kind": "a"}]})];
+    let arr_st =
+        ChatTemplateState::new(Some("{{ tools[0].variants[0] | tojson }}".into())).unwrap();
+    let prep_arr = PreparedTools::new(arr_tools.clone());
+    let raw_arr = arr_st
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(&arr_tools),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let sa0 = store_calls();
+    assert_eq!(
+        arr_st
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(prep_arr.tools()),
+                    prepared_tools: Some(&prep_arr),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        raw_arr
+    );
+    assert_eq!(store_calls() - sa0, 0);
+    assert_eq!(prep_arr.used_tojson_bytes(), 0);
+    let sa1 = store_calls();
+    assert_eq!(
+        arr_st
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(prep_arr.tools()),
+                    prepared_tools: Some(&prep_arr),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        raw_arr
+    );
+    assert_eq!(store_calls() - sa1, 1);
+    let sa2 = store_calls();
+    assert_eq!(
+        arr_st
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(prep_arr.tools()),
+                    prepared_tools: Some(&prep_arr),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        raw_arr
+    );
+    assert_eq!(store_calls() - sa2, 0);
+    assert_eq!(prep_arr.kept_added_tojson_bytes(), raw_arr.len());
+    assert_eq!(prep_arr.used_tojson_bytes(), raw_arr.len());
+
+    // Depth-3 map reached only because the enclosing array increments depth must
+    // hold no cache and invoke 0 store calls even across two uses.
+    let deep_arr = vec![serde_json::json!({"function": {"examples": [{"a": 1}]}})];
+    let deep_arr_st =
+        ChatTemplateState::new(Some("{{ tools[0].function.examples[0] | tojson }}".into()))
+            .unwrap();
+    let prep_deep = PreparedTools::new(deep_arr.clone());
+    let raw_deep = deep_arr_st
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(&deep_arr),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let sd0 = store_calls();
+    for _ in 0..2 {
+        let got_deep = deep_arr_st
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(prep_deep.tools()),
+                    prepared_tools: Some(&prep_deep),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(got_deep, raw_deep);
+    }
+    assert_eq!(store_calls() - sd0, 0);
+    let deep_map = prep_deep
+        .value
+        .get_item(&Value::from(0))
+        .unwrap()
+        .get_attr("function")
+        .unwrap()
+        .get_attr("examples")
+        .unwrap()
+        .get_item(&Value::from(0))
+        .unwrap();
+    assert!(deep_map
+        .downcast_object_ref::<PreparedMap>()
+        .unwrap()
+        .cache
+        .is_none());
+
+    // 3. Tight budget boundary on empty nested map: first use marks (0 B),
+    //    second use keeps `2 + key == added_cap` and refuses `added_cap + 1`.
+    let tight = vec![serde_json::json!({"p": {}})];
+    let budget = compact_json_len(&tight) * KEPT_TOJSON_TEXTS_PER_TOOL;
+    let reserve = tight.len() * KEPT_TOJSON_TEXTS_PER_TOOL * RESERVED_TOOL_KEY_BYTES;
+    let added_cap = budget - reserve;
+    assert_eq!((budget, reserve, added_cap), (40, 32, 8));
+    for (key_len, should_keep) in [(added_cap - 2, true), (added_cap - 1, false)] {
+        let p = PreparedTools::new(tight.clone());
+        let ind = " ".repeat(key_len);
+        let st = ChatTemplateState::new(Some(format!(
+            "{{{{ tools[0].p | tojson(indent='{ind}') }}}}"
+        )))
+        .unwrap();
+        assert_eq!(
+            st.apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(p.tools()),
+                    prepared_tools: Some(&p),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+            "{}",
+            "first render key_len={key_len} should_keep={should_keep}"
+        );
+        assert_eq!(p.used_tojson_bytes(), 0);
+        assert_eq!(
+            st.apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(p.tools()),
+                    prepared_tools: Some(&p),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+            "{}",
+            "second render key_len={key_len} should_keep={should_keep}"
+        );
+        assert_eq!(
+            p.kept_added_tojson_bytes(),
+            if should_keep { added_cap } else { 0 },
+            "key_len={key_len} should_keep={should_keep}"
+        );
+        assert_eq!(p.used_tojson_bytes(), p.kept_added_tojson_bytes());
+    }
+
+    // 3b. Provisional lower-bound overflow upgrades to exact cap and retries charge:
+    //     `[{"p":{},"n":10000}]` has provisional cap 32 B (< 34 B charge) and exact cap 48 B.
+    let retry_tools = vec![serde_json::json!({"p": {}, "n": 10000})];
+    let retry_prep = PreparedTools::new(retry_tools.clone());
+    let retry_st =
+        ChatTemplateState::new(Some("{{ tools[0].p | tojson(indent=32) }}".into())).unwrap();
+    let retry_params = || ChatTemplateParams {
+        tools: Some(retry_prep.tools()),
+        prepared_tools: Some(&retry_prep),
+        ..Default::default()
+    };
+    let s_r1 = store_calls();
+    assert_eq!(retry_st.apply(&messages, retry_params()).unwrap(), "{}");
+    assert_eq!(store_calls() - s_r1, 0);
+    assert!(!retry_prep.budget_touched());
+    let s_r2 = store_calls();
+    assert_eq!(retry_st.apply(&messages, retry_params()).unwrap(), "{}");
+    assert_eq!(store_calls() - s_r2, 1);
+    assert!(retry_prep.budget_sized());
+    assert_eq!(retry_prep.kept_added_tojson_bytes(), 34);
+    assert_eq!(retry_prep.used_tojson_bytes(), 34);
+    let s_r3 = store_calls();
+    assert_eq!(retry_st.apply(&messages, retry_params()).unwrap(), "{}");
+    assert_eq!(store_calls() - s_r3, 0);
+
+    // 4. 1 MB `parameters` schema: first (request-only) render skips nested
+    //    retention and sizing; reused renders stay bounded by `budget - reserve`,
+    //    and a follow-up whole-list render is refused while returning exact live output.
+    let big_param = vec![serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "big",
+            "parameters": {"type": "object", "description": "x".repeat(1 << 20)}
+        }
+    })];
+    let big_prep = PreparedTools::new(big_param.clone());
+    let big_limit = compact_json_len(&big_param) * KEPT_TOJSON_TEXTS_PER_TOOL;
+    let big_reserve = big_param.len() * KEPT_TOJSON_TEXTS_PER_TOOL * RESERVED_TOOL_KEY_BYTES;
+    let big_nested_cap = big_limit.saturating_sub(big_reserve);
+    let big_def_st =
+        ChatTemplateState::new(Some("{{ tools[0].function.parameters | tojson }}".into())).unwrap();
+    let sz_big0 = BUDGET_SIZE_CALLS.with(std::cell::Cell::get);
+    let big_raw0 = big_def_st
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(&big_param),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        big_def_st
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(big_prep.tools()),
+                    prepared_tools: Some(&big_prep),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        big_raw0
+    );
+    assert_eq!(big_prep.used_tojson_bytes(), 0);
+    assert_eq!(BUDGET_SIZE_CALLS.with(std::cell::Cell::get) - sz_big0, 0);
+    assert!(!big_prep.budget_touched());
+    for fmt in [
+        "tojson",
+        "tojson(indent=2)",
+        "tojson(indent=4)",
+        "tojson(ensure_ascii=true)",
+    ] {
+        let st = ChatTemplateState::new(Some(format!(
+            "{{{{ tools[0].function.parameters | {fmt} }}}}"
+        )))
+        .unwrap();
+        let raw = st
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(&big_param),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let got = st
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(big_prep.tools()),
+                    prepared_tools: Some(&big_prep),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(got, raw, "1 MB parameters fmt={fmt}");
+    }
+    assert!(big_prep.used_tojson_bytes() <= big_nested_cap);
+    assert_eq!(
+        big_prep.kept_charged_tojson_bytes(),
+        big_prep.used_tojson_bytes()
+    );
+    // All four formats fit under `4 * min_json_len - reserve` without exact sizing.
+    assert_eq!(BUDGET_SIZE_CALLS.with(std::cell::Cell::get) - sz_big0, 0);
+    assert!(!big_prep.budget_sized());
+    let list_st = ChatTemplateState::new(Some("{{ tools | tojson }}".into())).unwrap();
+    let list_raw = list_st
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(&big_param),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let list_got = list_st
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(big_prep.tools()),
+                prepared_tools: Some(&big_prep),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(list_got, list_raw);
+    assert_eq!(
+        big_prep.kept_list_tojson_texts(),
+        0,
+        "list render must be refused once nested texts fill the shared budget"
+    );
+    assert_eq!(BUDGET_SIZE_CALLS.with(std::cell::Cell::get) - sz_big0, 1);
+    assert!(big_prep.budget_sized());
+    assert!(big_prep.used_tojson_bytes() <= big_nested_cap);
+    assert_eq!(
+        big_prep.kept_charged_tojson_bytes(),
+        big_prep.used_tojson_bytes()
+    );
+
+    // 5. Shallow nested width threshold (24 linear cached vs 25 unwrapped) at depths 1 and 2,
+    //    plus `sort_keys=true` on a 25-key hashed top-level tool and a cached nested map.
+    let make_obj = |n: usize| -> serde_json::Value {
+        let mut m = serde_json::Map::with_capacity(n);
+        for i in (0..n).rev() {
+            m.insert(format!("k{i:02}"), serde_json::json!(i));
+        }
+        serde_json::Value::Object(m)
+    };
+    let width_tools = vec![
+        serde_json::json!({"type": "function", "function": make_obj(LINEAR_MAP_MAX)}),
+        serde_json::json!({"type": "function", "function": make_obj(LINEAR_MAP_MAX + 1)}),
+        serde_json::json!({"type": "function", "function": {"parameters": make_obj(LINEAR_MAP_MAX)}}),
+        serde_json::json!({"type": "function", "function": {"parameters": make_obj(LINEAR_MAP_MAX + 1)}}),
+        make_obj(LINEAR_MAP_MAX + 1),
+    ];
+    let width_prep = PreparedTools::new(width_tools.clone());
+    let sz_w0 = BUDGET_SIZE_CALLS.with(std::cell::Cell::get);
+    let list_val = &width_prep.value;
+    let d1_24 = list_val
+        .get_item_by_index(0)
+        .unwrap()
+        .get_attr("function")
+        .unwrap();
+    let d1_25 = list_val
+        .get_item_by_index(1)
+        .unwrap()
+        .get_attr("function")
+        .unwrap();
+    let d2_24 = list_val
+        .get_item_by_index(2)
+        .unwrap()
+        .get_attr("function")
+        .unwrap()
+        .get_attr("parameters")
+        .unwrap();
+    let d2_25 = list_val
+        .get_item_by_index(3)
+        .unwrap()
+        .get_attr("function")
+        .unwrap()
+        .get_attr("parameters")
+        .unwrap();
+    assert!(
+        d1_24
+            .downcast_object_ref::<PreparedMap>()
+            .is_some_and(|m| m.cache.is_some()),
+        "depth-1 24-key map must be a cached PreparedMap"
+    );
+    assert!(
+        d1_25.downcast_object_ref::<PreparedMap>().is_none(),
+        "depth-1 25-key map must stay unwrapped"
+    );
+    assert!(
+        d2_24
+            .downcast_object_ref::<PreparedMap>()
+            .is_some_and(|m| m.cache.is_some()),
+        "depth-2 24-key map must be a cached PreparedMap"
+    );
+    assert!(
+        d2_25.downcast_object_ref::<PreparedMap>().is_none(),
+        "depth-2 25-key map must stay unwrapped"
+    );
+
+    let st_hashed_sorted =
+        ChatTemplateState::new(Some("{{ tools[4] | tojson(sort_keys=true) }}".into())).unwrap();
+    let raw_hashed_sorted = st_hashed_sorted
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(&width_tools),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let got_hashed_sorted = st_hashed_sorted
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(width_prep.tools()),
+                prepared_tools: Some(&width_prep),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(got_hashed_sorted, raw_hashed_sorted, "hashed sort_keys");
+
+    let st_fn_unsorted =
+        ChatTemplateState::new(Some("{{ tools[0].function | tojson }}".into())).unwrap();
+    let st_fn_sorted = ChatTemplateState::new(Some(
+        "{{ tools[0].function | tojson(sort_keys=true) }}".into(),
+    ))
+    .unwrap();
+    let raw_fn_sorted = st_fn_sorted
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(&width_tools),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let wp = || ChatTemplateParams {
+        tools: Some(width_prep.tools()),
+        prepared_tools: Some(&width_prep),
+        ..Default::default()
+    };
+    for _ in 0..3 {
+        let _ = st_fn_unsorted.apply(&messages, wp()).unwrap();
+    }
+    for pass in 0..3 {
+        assert_eq!(
+            st_fn_sorted.apply(&messages, wp()).unwrap(),
+            raw_fn_sorted,
+            "cached nested sort_keys pass={pass}"
+        );
+    }
+    assert_eq!(
+        BUDGET_SIZE_CALLS.with(std::cell::Cell::get) - sz_w0,
+        0,
+        "width_prep nested store must fit under min_json_len without exact sizing"
+    );
+    assert!(
+        !width_prep.budget_sized(),
+        "width_prep must stay lazily sized"
+    );
+}
+
+fn assert_tojson_cache_separates(
+    tools: &[serde_json::Value],
+    a: (&ChatTemplateState, &str),
+    b: (&ChatTemplateState, &str),
+) {
+    let messages = [serde_json::json!({"role": "user", "content": "hi"})];
+    for rev in [false, true] {
+        let prep = PreparedTools::new(tools.to_vec());
+        let order = if rev { [b, a] } else { [a, b] };
+        let p = || ChatTemplateParams {
+            tools: Some(prep.tools()),
+            prepared_tools: Some(&prep),
+            ..Default::default()
+        };
+        for (slot, (st, exp)) in order.iter().enumerate() {
+            for pass in 0..3 {
+                assert_eq!(
+                    st.apply(&messages, p()).unwrap(),
+                    *exp,
+                    "rev={rev} slot={slot} marked={} pass={pass}",
+                    st.marked()
+                );
+            }
+            let func0 = prep
+                .value
+                .get_item(&Value::from(0))
+                .unwrap()
+                .get_attr("function")
+                .unwrap();
+            assert_eq!(
+                func0
+                    .downcast_object_ref::<PreparedMap>()
+                    .unwrap()
+                    .kept_texts(),
+                slot + 1,
+                "rev={rev} slot={slot} marked={} must retain kept text",
+                st.marked()
+            );
+            let s0 = TOJSON_STORE_CALLS.with(std::cell::Cell::get);
+            assert_eq!(
+                st.apply(&messages, p()).unwrap(),
+                *exp,
+                "rev={rev} slot={slot} marked={} hit",
+                st.marked()
+            );
+            assert_eq!(
+                TOJSON_STORE_CALLS.with(std::cell::Cell::get),
+                s0,
+                "rev={rev} slot={slot} marked={} stored on hit",
+                st.marked()
+            );
+        }
+        // Re-render `order[0]` after `order[1]` stored so a 1-slot overwrite fails.
+        let s0 = TOJSON_STORE_CALLS.with(std::cell::Cell::get);
+        assert_eq!(
+            order[0].0.apply(&messages, p()).unwrap(),
+            *order[0].1,
+            "rev={rev} order[0] coexist replay"
+        );
+        assert_eq!(
+            TOJSON_STORE_CALLS.with(std::cell::Cell::get),
+            s0,
+            "rev={rev} order[0] evicted by order[1]"
+        );
+    }
+}
+
+#[test]
+fn prepared_tools_tojson_cache_separates_marked_and_unmarked_templates() {
+    let specs = [crate::native::Added::plain("<|im_start|>".to_owned(), 1)];
+    let controls = AddedTokens::build(&specs).unwrap().unwrap();
+    let messages = [serde_json::json!({"role": "user", "content": "hi"})];
+    let make_pair = |expr: &str| {
+        let src = format!("{{{{ {expr} }}}}");
+        let unmarked = ChatTemplateState::new(Some(src.clone())).unwrap();
+        let mut marked = ChatTemplateState::new(Some(src)).unwrap();
+        marked.mark_controls(&controls).unwrap();
+        assert!(!unmarked.marked() && marked.marked());
+        (unmarked, marked)
+    };
+    let ascii_ctrl_tools = vec![serde_json::json!({
+        "type": "function",
+        "function": {"name": "f", "description": "\u{FDD0}<|ctrl|>\u{FDD1}"}
+    })];
+    let (u_asc, m_asc) = make_pair("tools[0].function | tojson(ensure_ascii=true)");
+    let raw_u = u_asc
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(&ascii_ctrl_tools),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let raw_m = m_asc
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(&ascii_ctrl_tools),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        raw_u,
+        r#"{"name": "f", "description": "\ufdd0<|ctrl|>\ufdd1"}"#
+    );
+    assert_eq!(
+        raw_m,
+        "{\"name\": \"f\", \"description\": \"\u{FDD0}<|ctrl|>\u{FDD1}\"}"
+    );
+    assert_tojson_cache_separates(&ascii_ctrl_tools, (&u_asc, &raw_u), (&m_asc, &raw_m));
+
+    let err_cases = [
+        (
+            vec![serde_json::json!({
+                "type": "function",
+                "function": {"name": "f", "description": "\u{FDD0}a\"b\u{FDD1}"}
+            })],
+            "tools[0].function | tojson",
+            "cannot escape characters inside a control token",
+        ),
+        (
+            vec![serde_json::json!({
+                "type": "function",
+                "function": {"name": "f", "description": "\u{FDD0}日本語\u{FDD1}"}
+            })],
+            "tools[0].function | tojson(ensure_ascii=true)",
+            "cannot escape non-ASCII control token",
+        ),
+    ];
+    for (tools, expr, err_needle) in err_cases {
+        let (st_u, st_m) = make_pair(expr);
+        let raw_ok = st_u
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(&tools),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let raw_err = st_m
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(&tools),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(raw_err.contains(err_needle), "expr={expr} err={raw_err}");
+
+        // Success cached first, then marked error still raised.
+        let prep_ok_first = PreparedTools::new(tools.clone());
+        let p1 = || ChatTemplateParams {
+            tools: Some(prep_ok_first.tools()),
+            prepared_tools: Some(&prep_ok_first),
+            ..Default::default()
+        };
+        for pass in 0..3 {
+            assert_eq!(
+                st_u.apply(&messages, p1()).unwrap(),
+                raw_ok,
+                "ok-first expr={expr} pass={pass}"
+            );
+        }
+        assert_eq!(
+            st_m.apply(&messages, p1()).unwrap_err().to_string(),
+            raw_err,
+            "ok-first marked err expr={expr}"
+        );
+
+        // Marked error twice (crossing `seen` into `store`), then unmarked success still works.
+        let prep_err_first = PreparedTools::new(tools);
+        let p2 = || ChatTemplateParams {
+            tools: Some(prep_err_first.tools()),
+            prepared_tools: Some(&prep_err_first),
+            ..Default::default()
+        };
+        for pass in 0..2 {
+            assert_eq!(
+                st_m.apply(&messages, p2()).unwrap_err().to_string(),
+                raw_err,
+                "err-first expr={expr} pass={pass}"
+            );
+        }
+        for pass in 0..3 {
+            assert_eq!(
+                st_u.apply(&messages, p2()).unwrap(),
+                raw_ok,
+                "err-first unmarked ok expr={expr} pass={pass}"
+            );
+        }
+    }
+}
+
+#[test]
+fn prepared_tools_tojson_cache_separates_item_separator() {
+    let tools = vec![serde_json::json!({
+        "type": "function",
+        "function": {"name": "f", "description": "d"}
+    })];
+    let messages = [serde_json::json!({"role": "user", "content": "hi"})];
+    let a = ChatTemplateState::new(Some(
+        "{{ tools[0].function | tojson(separators=[',', ': ']) }}".to_owned(),
+    ))
+    .unwrap();
+    let b = ChatTemplateState::new(Some(
+        "{{ tools[0].function | tojson(separators=[', ', ': ']) }}".to_owned(),
+    ))
+    .unwrap();
+    let raw_a = a
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(&tools),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let raw_b = b
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(&tools),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(raw_a, r#"{"name": "f","description": "d"}"#);
+    assert_eq!(raw_b, r#"{"name": "f", "description": "d"}"#);
+    assert_tojson_cache_separates(&tools, (&a, &raw_a), (&b, &raw_b));
+}
+
+#[test]
+fn prepared_tools_tojson_cache_separates_key_separator() {
+    let tools = vec![serde_json::json!({
+        "type": "function",
+        "function": {"name": "f", "description": "d"}
+    })];
+    let messages = [serde_json::json!({"role": "user", "content": "hi"})];
+    let a = ChatTemplateState::new(Some(
+        "{{ tools[0].function | tojson(separators=[', ', ':']) }}".to_owned(),
+    ))
+    .unwrap();
+    let b = ChatTemplateState::new(Some(
+        "{{ tools[0].function | tojson(separators=[', ', ': ']) }}".to_owned(),
+    ))
+    .unwrap();
+    let raw_a = a
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(&tools),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let raw_b = b
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(&tools),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(raw_a, r#"{"name":"f", "description":"d"}"#);
+    assert_eq!(raw_b, r#"{"name": "f", "description": "d"}"#);
+    assert_tojson_cache_separates(&tools, (&a, &raw_a), (&b, &raw_b));
+}
+
+#[test]
+fn min_json_len_never_exceeds_compact_json_len_across_generated_values() {
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        fn pick(&mut self, n: usize) -> usize {
+            (self.next() as usize) % n
+        }
+    }
+    const STRS: &[&str] = &[
+        "",
+        "a",
+        "\"\\",
+        "\n\r\t\x08\x0c",
+        "\x00\x01\x1f",
+        "resum\u{00E9}",
+        "\u{65E5}\u{672C}\u{8A9E}",
+        "\u{1F600}\u{2028}\u{2029}",
+        "plain_ascii_key_with_quotes\"and\\slash",
+    ];
+    let nums: Vec<JsonValue> = vec![
+        serde_json::json!(0),
+        serde_json::json!(-1),
+        serde_json::json!(i64::MIN),
+        serde_json::json!(i64::MAX),
+        serde_json::json!(u64::MAX),
+        serde_json::json!(0.0),
+        serde_json::json!(-0.0),
+        serde_json::json!(1e-10),
+        serde_json::json!(1e-6),
+        serde_json::json!(1e-4),
+        serde_json::json!(1e20),
+        serde_json::json!(12.345_678_901_234_567),
+    ];
+    fn gen_val(rng: &mut Rng, nums: &[JsonValue], depth: usize) -> JsonValue {
+        if depth == 0 {
+            return match rng.pick(5) {
+                0 => JsonValue::Null,
+                1 => JsonValue::Bool(rng.pick(2) == 0),
+                2 => nums[rng.pick(nums.len())].clone(),
+                3 => JsonValue::String(STRS[rng.pick(STRS.len())].to_string()),
+                _ => serde_json::json!({}),
+            };
+        }
+        match rng.pick(7) {
+            0 => JsonValue::Null,
+            1 => JsonValue::Bool(rng.pick(2) == 0),
+            2 => nums[rng.pick(nums.len())].clone(),
+            3 => JsonValue::String(STRS[rng.pick(STRS.len())].to_string()),
+            4 => {
+                let len = rng.pick(5);
+                JsonValue::Array((0..len).map(|_| gen_val(rng, nums, depth - 1)).collect())
+            }
+            5 => {
+                let len = rng.pick(5);
+                let mut m = serde_json::Map::new();
+                for i in 0..len {
+                    let k = format!("{}_{i}", STRS[rng.pick(STRS.len())]);
+                    m.insert(k, gen_val(rng, nums, depth - 1));
+                }
+                JsonValue::Object(m)
+            }
+            _ => serde_json::json!([]),
+        }
+    }
+
+    // Fixed edge cases: empty containers, all 32 control bytes, deep nesting, wide 100-key map.
+    let all_ctrl: String = (0u8..=0x1f).map(char::from).collect();
+    let mut deep = serde_json::json!(1);
+    for _ in 0..20 {
+        deep = serde_json::json!({"d": [deep]});
+    }
+    let mut wide = serde_json::Map::new();
+    for i in 0..100 {
+        wide.insert(format!("k_{i}"), serde_json::json!(i));
+    }
+    let mut fixed_sets: Vec<Vec<JsonValue>> = vec![
+        vec![],
+        vec![serde_json::json!({})],
+        vec![serde_json::json!([])],
+        vec![serde_json::json!({"": ""})],
+        vec![serde_json::json!({"ctrl": all_ctrl})],
+        vec![deep],
+        vec![JsonValue::Object(wide)],
+    ];
+    for n in &nums {
+        fixed_sets.push(vec![n.clone()]);
+    }
+    for s in STRS {
+        fixed_sets.push(vec![JsonValue::String((*s).to_string())]);
+    }
+    for (idx, set) in fixed_sets.iter().enumerate() {
+        let min_l = min_json_len(set);
+        let exact_utf8 = compact_json_len(set);
+        let exact_ascii = serialize_with_python_json(set, None, JsonSeparators::compact(), true)
+            .unwrap()
+            .len();
+        assert!(
+            min_l <= exact_utf8,
+            "fixed idx={idx}: min={min_l} > utf8={exact_utf8}"
+        );
+        assert!(
+            min_l <= exact_ascii,
+            "fixed idx={idx}: min={min_l} > ascii={exact_ascii}"
+        );
+    }
+
+    let mut rng = Rng(0x0132_222b_2026_1220);
+    for i in 0..10_000 {
+        let n = rng.pick(4);
+        let set: Vec<JsonValue> = (0..n).map(|_| gen_val(&mut rng, &nums, 3)).collect();
+        let min_l = min_json_len(&set);
+        let exact_utf8 = compact_json_len(&set);
+        let exact_ascii = serialize_with_python_json(&set, None, JsonSeparators::compact(), true)
+            .unwrap()
+            .len();
+        assert!(
+            min_l <= exact_utf8,
+            "gen i={i}: min={min_l} > utf8={exact_utf8}"
+        );
+        assert!(
+            min_l <= exact_ascii,
+            "gen i={i}: min={min_l} > ascii={exact_ascii}"
+        );
+    }
+}
+
+#[test]
+fn prepared_tools_min_json_len_runs_once_across_16_nodes() {
+    let tools: Vec<serde_json::Value> = (0..16)
+        .map(|i| {
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": format!("f{i}"),
+                    "description": "x".repeat(4096),
+                    "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}
+                }
+            })
+        })
+        .collect();
+    let messages = vec![serde_json::json!({"role": "user", "content": "hi"})];
+    let states: Vec<_> = (0..16)
+        .map(|i| {
+            ChatTemplateState::new(Some(format!("{{{{ tools[{i}].function | tojson }}}}"))).unwrap()
+        })
+        .collect();
+    for _ in 0..10 {
+        let prep = Arc::new(PreparedTools::new(tools.clone()));
+        for st in &states {
+            let _ = st
+                .apply(
+                    &messages,
+                    ChatTemplateParams {
+                        tools: Some(prep.tools()),
+                        prepared_tools: Some(&prep),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        assert!(!prep.budget_touched());
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let walks: usize = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..16)
+                .map(|i| {
+                    let prep = Arc::clone(&prep);
+                    let barrier = Arc::clone(&barrier);
+                    let st = &states[i];
+                    let messages = &messages;
+                    scope.spawn(move || {
+                        MIN_SIZE_CALLS.with(|c| c.set(0));
+                        barrier.wait();
+                        let _ = st
+                            .apply(
+                                messages,
+                                ChatTemplateParams {
+                                    tools: Some(prep.tools()),
+                                    prepared_tools: Some(&prep),
+                                    ..Default::default()
+                                },
+                            )
+                            .unwrap();
+                        MIN_SIZE_CALLS.with(std::cell::Cell::get)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).sum()
+        });
+        assert_eq!(
+            walks, 1,
+            "min_json_len walked {walks} times across 16 nodes"
+        );
+        assert!(prep.budget_touched());
+    }
+}
+
+#[test]
+fn prepared_tools_nested_first_use_barrier_hits_on_third_render() {
+    let tools = vec![serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "solo",
+            "description": "y".repeat(4096),
+            "parameters": {"type": "object"}
+        }
+    })];
+    let messages = vec![serde_json::json!({"role": "user", "content": "hi"})];
+    let st = ChatTemplateState::new(Some("{{ tools[0].function | tojson }}".into())).unwrap();
+    let expected = st
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(&tools),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    for _ in 0..1_200 {
+        let prep = Arc::new(PreparedTools::new(tools.clone()));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let worker_stores: usize = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let prep = Arc::clone(&prep);
+                    let barrier = Arc::clone(&barrier);
+                    let st = &st;
+                    let messages = &messages;
+                    let expected = &expected;
+                    scope.spawn(move || {
+                        let s0 = TOJSON_STORE_CALLS.with(std::cell::Cell::get);
+                        barrier.wait();
+                        let got = st
+                            .apply(
+                                messages,
+                                ChatTemplateParams {
+                                    tools: Some(prep.tools()),
+                                    prepared_tools: Some(&prep),
+                                    ..Default::default()
+                                },
+                            )
+                            .unwrap();
+                        assert_eq!(got, *expected);
+                        TOJSON_STORE_CALLS.with(std::cell::Cell::get) - s0
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).sum()
+        });
+        assert_eq!(
+            worker_stores, 1,
+            "exactly one concurrent first render must store, got {worker_stores}"
+        );
+        let s3 = TOJSON_STORE_CALLS.with(std::cell::Cell::get);
+        let third = st
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(prep.tools()),
+                    prepared_tools: Some(&prep),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(third, expected);
+        assert_eq!(
+            TOJSON_STORE_CALLS.with(std::cell::Cell::get) - s3,
+            0,
+            "third render must hit after two concurrent first renders"
+        );
+    }
 }
 
 /// Prepared tools match raw serialization across owned/borrowed messages,
@@ -2405,6 +4059,7 @@ fn prepared_tools_match_raw_across_entry_modes_and_map_methods() {
                             template_kwargs: with_kw.then_some(&kwargs),
                             ..Default::default()
                         },
+                        WideOwnedMessage::Lazy,
                     )
                     .unwrap();
                 let prep_borrowed = state
@@ -2417,8 +4072,10 @@ fn prepared_tools_match_raw_across_entry_modes_and_map_methods() {
                             template_kwargs: with_kw.then_some(&kwargs),
                             ..Default::default()
                         },
+                        WideOwnedMessage::Lazy,
                     )
                     .unwrap();
+                assert_eq!(prep_borrowed, raw_borrowed);
                 let prep_owned = state
                     .apply_messages(
                         Cow::Owned(messages.clone()),
@@ -2429,9 +4086,9 @@ fn prepared_tools_match_raw_across_entry_modes_and_map_methods() {
                             template_kwargs: with_kw.then_some(&kwargs),
                             ..Default::default()
                         },
+                        WideOwnedMessage::Lazy,
                     )
                     .unwrap();
-                assert_eq!(prep_borrowed, raw_borrowed);
                 assert_eq!(prep_owned, raw_borrowed);
             }
         }
@@ -3456,6 +5113,178 @@ fn a_root_and_a_developer_message_merge_root_first_without_either_branch() {
     );
 }
 
+#[test]
+fn role_rewriters_and_consolidate_handle_wide_non_object_and_wrong_typed_messages() {
+    let mut marked_role_sys = serde_json::Map::new();
+    marked_role_sys.insert(format!("role{}", marks::END), serde_json::json!("system"));
+    marked_role_sys.insert("content".to_string(), serde_json::json!("ignored"));
+
+    let lookalikes = vec![
+        JsonValue::Null,
+        serde_json::json!("not-an-object"),
+        serde_json::json!({"role": 7, "content": "developer"}),
+        serde_json::json!({"role ": "developer", "content": "a"}),
+        serde_json::json!({"roles": "root", "content": "b"}),
+        serde_json::json!({"Role": "developer", "content": "c"}),
+        serde_json::json!({"role ": "system", "content": "d"}),
+        JsonValue::Object(marked_role_sys),
+        serde_json::json!({"role": "user", "content": "developer"}),
+        serde_json::json!({"role": "user", "content": "root"}),
+        serde_json::json!({"role": "user", "content": "system"}),
+    ];
+    assert!(developer_messages_as_system(&lookalikes).is_none());
+    assert!(root_messages_as_system(&lookalikes).is_none());
+    assert_eq!(consolidate_system_messages(lookalikes.clone()), lookalikes);
+
+    let mut lookalike_content = serde_json::Map::new();
+    lookalike_content.insert("role".to_string(), serde_json::json!("system"));
+    lookalike_content.insert("content ".to_string(), serde_json::json!("bad-space"));
+    lookalike_content.insert(
+        format!("content{}", marks::START),
+        serde_json::json!("bad-mark"),
+    );
+
+    let mut lookalike_part = serde_json::Map::new();
+    lookalike_part.insert("type".to_string(), serde_json::json!("text"));
+    lookalike_part.insert("text ".to_string(), serde_json::json!("bad-space"));
+    lookalike_part.insert(format!("text{}", marks::END), serde_json::json!("bad-mark"));
+
+    let consolidate_lookalikes = vec![
+        serde_json::json!({"role": "user", "content": "hi"}),
+        JsonValue::Object(lookalike_content),
+        serde_json::json!({
+            "role": "system",
+            "content": [
+                JsonValue::Object(lookalike_part),
+                {"type": "text", "text": "real-part"}
+            ]
+        }),
+    ];
+    reset_small_map_counts();
+    let merged_lookalikes = consolidate_system_messages(consolidate_lookalikes);
+    assert_eq!(
+        small_map_counts(),
+        (4, 0),
+        "consolidate lookalikes must use linear path"
+    );
+    assert_eq!(
+        merged_lookalikes,
+        vec![
+            serde_json::json!({"role": "system", "content": "real-part"}),
+            serde_json::json!({"role": "user", "content": "hi"}),
+        ]
+    );
+
+    for (width, expect_linear) in [
+        (MESSAGE_PRESCAN_LINEAR_MAX, true),
+        (MESSAGE_PRESCAN_LINEAR_MAX + 1, false),
+    ] {
+        let wide_part = JsonValue::Object(padded_map(
+            width,
+            1,
+            &[
+                ("type", serde_json::json!("text")),
+                ("text", serde_json::json!("part-text")),
+            ],
+        ));
+        let wrong_part = JsonValue::Object(padded_map(
+            width,
+            0,
+            &[
+                ("type", serde_json::json!("text")),
+                ("text", serde_json::json!(42)),
+            ],
+        ));
+
+        let dev_msgs = vec![
+            JsonValue::Object(padded_map(
+                width,
+                0,
+                &[
+                    ("role", serde_json::json!("user")),
+                    ("content", serde_json::json!("hello")),
+                ],
+            )),
+            JsonValue::Object(padded_map(
+                width,
+                1,
+                &[
+                    ("role", serde_json::json!("developer")),
+                    (
+                        "content",
+                        JsonValue::Array(vec![
+                            wide_part,
+                            wrong_part,
+                            serde_json::json!("raw-str"),
+                            JsonValue::Null,
+                        ]),
+                    ),
+                ],
+            )),
+            JsonValue::Object(padded_map(
+                width,
+                2,
+                &[
+                    ("role", serde_json::json!("system")),
+                    ("content", serde_json::json!(123)),
+                ],
+            )),
+        ];
+        reset_small_map_counts();
+        let rewritten_dev = developer_messages_as_system(&dev_msgs).unwrap();
+        assert_eq!(
+            small_map_counts(),
+            if expect_linear { (4, 0) } else { (0, 4) },
+            "width={width} expect_linear={expect_linear} developer consolidate counts"
+        );
+        assert_eq!(rewritten_dev.len(), 2, "width={width} dev len");
+        assert_eq!(
+            rewritten_dev[0],
+            serde_json::json!({"role": "system", "content": "part-text\nraw-str"}),
+            "width={width} dev merged system"
+        );
+        assert_eq!(rewritten_dev[1], dev_msgs[0], "width={width} dev user");
+
+        let root_msgs = vec![
+            JsonValue::Null,
+            JsonValue::Object(padded_map(
+                width,
+                0,
+                &[
+                    ("role", serde_json::json!("root")),
+                    ("content", serde_json::json!("root-rule")),
+                ],
+            )),
+            JsonValue::Object(padded_map(
+                width,
+                2,
+                &[
+                    ("role", serde_json::json!("system")),
+                    ("content", serde_json::json!("sys-rule")),
+                ],
+            )),
+        ];
+        reset_small_map_counts();
+        let rewritten_root = root_messages_as_system(&root_msgs).unwrap();
+        assert_eq!(
+            small_map_counts(),
+            if expect_linear { (2, 0) } else { (0, 2) },
+            "width={width} expect_linear={expect_linear} root consolidate counts"
+        );
+        assert_eq!(rewritten_root.len(), 2, "width={width} root len");
+        assert_eq!(
+            rewritten_root[0],
+            serde_json::json!({"role": "system", "content": "root-rule\n\nsys-rule"}),
+            "width={width} root merged system"
+        );
+        assert_eq!(
+            rewritten_root[1],
+            JsonValue::Null,
+            "width={width} root null"
+        );
+    }
+}
+
 /// A template handed one string a message, with a branch for a developer
 /// message, a root message, both or neither.
 fn string_template(developer: bool, root: bool) -> String {
@@ -3602,11 +5431,12 @@ fn the_order_answered_is_the_order_rendered() {
                     // with a tool names the same places.
                     let (with_tool, _) = apply_kimi_k25_tools(
                         &state,
-                        &messages,
+                        Cow::Borrowed(&messages),
                         ChatTemplateParams {
                             tools: Some(&tools),
                             ..ChatTemplateParams::default()
                         },
+                        WideOwnedMessage::Lazy,
                     )
                     .unwrap();
                     assert_eq!(
@@ -5319,7 +7149,10 @@ fn a_message_that_owns_its_json_reads_as_the_converted_map_does() {
     .unwrap();
     let owned = render_values(
         env,
-        messages.into_iter().map(OwnedMessage::value).collect(),
+        messages
+            .into_iter()
+            .map(|m| OwnedMessage::value(m, WideOwnedMessage::Lazy))
+            .collect(),
         ChatTemplateParams::default(),
         &state.output_len,
     )
@@ -5350,7 +7183,10 @@ fn a_message_that_owns_its_json_reads_as_the_converted_map_does() {
     .unwrap();
     let owned = render_values(
         env,
-        messages.into_iter().map(OwnedMessage::value).collect(),
+        messages
+            .into_iter()
+            .map(|m| OwnedMessage::value(m, WideOwnedMessage::Lazy))
+            .collect(),
         ChatTemplateParams::default(),
         &state.output_len,
     )
@@ -5359,41 +7195,91 @@ fn a_message_that_owns_its_json_reads_as_the_converted_map_does() {
     assert_eq!(converted.0, "ny");
 }
 
-/// An entry of a message that owns its JSON converts at its first read, by a
-/// key or by a walk of the pairs, to the value the serializer makes of it,
-/// whatever its kind: the same value, kind, safe flag and text.
+/// An entry of a message that owns its JSON converts at its first read, by key
+/// or pair walk, as the serializer does across inline (<= 2) and boxed (>= 3) storage.
 #[test]
 fn an_entry_of_a_message_that_owns_its_json_converts_as_the_serializer_does() {
-    let message = serde_json::json!({
-        "short": "Be brief.",
-        "empty": "",
-        "long": "lorem ipsum ".repeat(40),
-        "wide": "\u{4f60}\u{597d} \u{1f600}",
-        "negative": -3,
-        "positive": 7,
-        "float": 1.5,
-        "flag": true,
-        "none": null,
-        "list": ["a", 1],
-        "map": {"key": "value"},
-    });
-    let fields = message.as_object().unwrap();
-    let read = OwnedMessage::value(message.clone());
-    let walked: Vec<(Value, Value)> = OwnedMessage::value(message.clone())
-        .as_object()
-        .unwrap()
-        .try_iter_pairs()
-        .unwrap()
+    let entries = [
+        ("short", serde_json::json!("Be brief.")),
+        ("empty", serde_json::json!("")),
+        ("long", serde_json::json!("lorem ipsum ".repeat(40))),
+        ("wide", serde_json::json!("\u{4f60}\u{597d} \u{1f600}")),
+        ("negative", serde_json::json!(-3)),
+        ("positive", serde_json::json!(7)),
+        ("float", serde_json::json!(1.5)),
+        ("flag", serde_json::json!(true)),
+        ("none", serde_json::json!(null)),
+        ("list", serde_json::json!(["a", 1])),
+        ("map", serde_json::json!({"key": "value"})),
+    ];
+    let boxed: serde_json::Map<String, JsonValue> = entries
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), v.clone()))
         .collect();
-    assert_eq!(walked.len(), fields.len());
-    for ((key, json), (walked_key, walked_value)) in fields.iter().zip(walked) {
-        assert_eq!(walked_key.as_str(), Some(key.as_str()));
-        let expected = Value::from_serialize(json);
-        for value in [read.get_attr(key).unwrap(), walked_value] {
-            assert_eq!(value, expected, "{key}");
-            assert_eq!(value.kind(), expected.kind(), "{key}");
-            assert_eq!(value.is_safe(), expected.is_safe(), "{key}");
-            assert_eq!(value.to_string(), expected.to_string(), "{key}");
+    let boxed_three: serde_json::Map<String, JsonValue> = entries[..=OWNED_MESSAGE_INLINE_MAX]
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), v.clone()))
+        .collect();
+    let mut table: Vec<(bool, JsonValue)> = vec![
+        (true, serde_json::json!({})),
+        (false, JsonValue::Object(boxed_three)),
+        (false, JsonValue::Object(boxed)),
+    ];
+    for pair in entries.chunks(OWNED_MESSAGE_INLINE_MAX) {
+        let map: serde_json::Map<String, JsonValue> = pair
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect();
+        table.push((true, JsonValue::Object(map)));
+    }
+    for (expect_inline, message) in table {
+        let fields = message.as_object().unwrap();
+        let read = OwnedMessage::value(message.clone(), WideOwnedMessage::Lazy);
+        assert_eq!(
+            read.downcast_object_ref::<OwnedMessage<[OnceLock<Value>; OWNED_MESSAGE_INLINE_MAX]>>()
+                .is_some(),
+            expect_inline,
+            "field count {}",
+            fields.len()
+        );
+        assert_eq!(
+            read.downcast_object_ref::<OwnedMessage>().is_some(),
+            !expect_inline,
+            "field count {}",
+            fields.len()
+        );
+        let walked: Vec<(Value, Value)> =
+            OwnedMessage::value(message.clone(), WideOwnedMessage::Lazy)
+                .as_object()
+                .unwrap()
+                .try_iter_pairs()
+                .unwrap()
+                .collect();
+        assert_eq!(walked.len(), fields.len());
+        for ((key, json), (walked_key, walked_value)) in fields.iter().zip(walked) {
+            assert_eq!(walked_key.as_str(), Some(key.as_str()));
+            let expected = Value::from_serialize(json);
+            for value in [read.get_attr(key).unwrap(), walked_value] {
+                assert_eq!(value, expected, "len={} key={key}", fields.len());
+                assert_eq!(
+                    value.kind(),
+                    expected.kind(),
+                    "len={} key={key}",
+                    fields.len()
+                );
+                assert_eq!(
+                    value.is_safe(),
+                    expected.is_safe(),
+                    "len={} key={key}",
+                    fields.len()
+                );
+                assert_eq!(
+                    value.to_string(),
+                    expected.to_string(),
+                    "len={} key={key}",
+                    fields.len()
+                );
+            }
         }
     }
 }
@@ -5448,7 +7334,9 @@ fn messages_handed_over_render_as_the_borrowed_slice_does() {
         let borrowed = state
             .apply_with_continuation(&messages, ChatTemplateParams { ..params })
             .unwrap();
-        let owned = state.apply_messages(Cow::Owned(messages), params).unwrap();
+        let owned = state
+            .apply_messages(Cow::Owned(messages), params, WideOwnedMessage::Lazy)
+            .unwrap();
         assert_eq!(owned, borrowed, "{template}");
     }
     let state = ChatTemplateState::new(Some(parts.to_string())).unwrap();
@@ -5456,8 +7344,11 @@ fn messages_handed_over_render_as_the_borrowed_slice_does() {
     assert_eq!(
         state
             .apply_messages(
-                Cow::Owned(vec![serde_json::json!({"role": "developer", "content": "Be terse."})]),
+                Cow::Owned(vec![
+                    serde_json::json!({"role": "developer", "content": "Be terse."})
+                ]),
                 ChatTemplateParams::default(),
+                WideOwnedMessage::Lazy,
             )
             .unwrap()
             .0,

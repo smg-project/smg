@@ -12,7 +12,33 @@ use crate::{
     },
 };
 
+mod invalid_tool_index;
 mod logprobs;
+
+fn identity_indices(req: &ResponsesRequest) -> Vec<Option<usize>> {
+    match &req.input {
+        ResponseInput::Items(items) => (0..items.len()).map(Some).collect(),
+        ResponseInput::Text(_) => Vec::new(),
+    }
+}
+
+fn responses_to_chat_with_tools(
+    req: &ResponsesRequest,
+    mcp_chat_tools: Option<&[Tool]>,
+) -> Result<ChatCompletionRequest, ConversionError> {
+    let indices = identity_indices(req);
+    responses_to_chat_with_tools_mapped(req, mcp_chat_tools, &indices).map(|(request, _)| request)
+}
+
+fn responses_to_chat_in_tool_loop(
+    req: &ResponsesRequest,
+    mcp_chat_tools: &[Tool],
+    folded: &mut FoldedInput,
+) -> Result<ChatCompletionRequest, ConversionError> {
+    let indices = identity_indices(req);
+    responses_to_chat_in_tool_loop_mapped(req, mcp_chat_tools, folded, &indices)
+        .map(|(request, _)| request)
+}
 
 #[test]
 fn chat_to_responses_serializes_responses_api_usage() {
@@ -898,10 +924,12 @@ fn pending_mcp_results_flush_at_turn_boundaries_and_single_calls_stay_unchanged(
         });
     }
     let mut folded = FoldedInput::default();
-    let sent_0 = Arc::new(
-        responses_to_chat_in_tool_loop(&turn_0, &[], &mut folded).expect("turn 0 converts"),
-    );
-    folded.take_back(sent_0);
+    let idx_0 = identity_indices(&turn_0);
+    let (sent_0, indices_0) =
+        responses_to_chat_in_tool_loop_mapped(&turn_0, &[], &mut folded, &idx_0)
+            .expect("turn 0 converts");
+    assert_eq!(indices_0, vec![Some(0), Some(1), Some(2)]);
+    folded.take_back(Arc::new(sent_0), Arc::new(indices_0));
     let incremental =
         responses_to_chat_in_tool_loop(&turn_1, &[], &mut folded).expect("turn 1 converts");
     let whole = responses_to_chat_with_tools(&turn_1, Some(&[])).expect("whole turn 1 converts");
@@ -1649,10 +1677,6 @@ fn a_part_the_chat_pipeline_has_no_form_for_is_refused_not_dropped() {
         "convert_request_failed"
     );
     assert_eq!(ConversionError::NoMessages.code(), "convert_request_failed");
-    assert_eq!(
-        ConversionError::UnsupportedToolOutput("image".to_string()).code(),
-        "unsupported_content_part"
-    );
 }
 
 #[test]
@@ -1702,21 +1726,81 @@ fn a_media_part_in_a_developer_item_is_refused_not_folded_away() {
 }
 
 #[test]
-fn a_function_output_part_without_text_is_refused_by_name() {
-    let input = serde_json::json!([
-        {"type": "message", "role": "user", "content": "What is in the picture?"},
-        {"type": "function_call", "call_id": "call_1", "name": "take_picture", "arguments": "{}"},
-        {"type": "function_call_output", "call_id": "call_1", "output": [
-            {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}
-        ]}
-    ]);
-    let refused = responses_to_chat(&items_request("local-model", input))
-        .expect_err("an image part in a function output has no text form");
-    assert_eq!(refused.code(), "unsupported_content_part");
-    assert_eq!(
-        refused.to_string(),
-        "Unsupported content part type \"input_image\" in a function output for text-only backends: only text parts are carried as a tool result"
+fn a_function_output_keeps_its_image_in_the_tool_message() {
+    let input = |output: serde_json::Value| {
+        serde_json::json!([
+            {"type": "message", "role": "user", "content": "Read the badge."},
+            {"type": "function_call", "call_id": "call_1", "name": "fetch_badge", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": output}
+        ])
+    };
+    let chat = responses_to_chat(&items_request(
+        "local-model",
+        input(serde_json::json!([
+            {"type": "input_text", "text": "Badge image:"},
+            {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo=", "detail": "low"}
+        ])),
+    ))
+    .expect("the chat route takes an image in a tool message");
+    match chat.messages.last() {
+        Some(ChatMessage::Tool {
+            content: MessageContent::Parts(parts),
+            tool_call_id,
+        }) => {
+            assert_eq!(tool_call_id, "call_1");
+            assert!(
+                matches!(
+                    &parts[..],
+                    [ContentPart::Text { text }, ContentPart::ImageUrl { image_url }]
+                        if text == "Badge image:"
+                            && *image_url.url == "data:image/png;base64,iVBORw0KGgo="
+                            && image_url.detail.as_deref() == Some("low")
+                ),
+                "{parts:?}"
+            );
+        }
+        other => panic!("the function output is a tool message with its parts: {other:?}"),
+    }
+
+    let text = responses_to_chat(&items_request(
+        "local-model",
+        input(serde_json::json!([
+            {"type": "input_text", "text": "first"},
+            {"type": "input_text", "text": "second"}
+        ])),
+    ))
+    .expect("text parts join");
+    assert!(
+        matches!(
+            text.messages.last(),
+            Some(ChatMessage::Tool { content: MessageContent::Text(text), .. }) if text == "firstsecond"
+        ),
+        "{:?}",
+        text.messages.last()
     );
+
+    let refused = responses_to_chat(&items_request(
+        "local-model",
+        input(serde_json::json!([
+            {"type": "input_file", "file_data": "JVBERi0xLjQK", "filename": "a.pdf"}
+        ])),
+    ))
+    .expect_err("the chat pipeline carries no file part");
+    assert_eq!(refused.code(), "unsupported_content_part");
+    assert!(refused.to_string().contains("\"input_file\""), "{refused}");
+
+    for output in [
+        serde_json::json!([{"type": "refusal", "refusal": "No."}]),
+        serde_json::json!([
+            {"type": "refusal", "refusal": "No."},
+            {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}
+        ]),
+    ] {
+        let refused = responses_to_chat(&items_request("local-model", input(output)))
+            .expect_err("a refusal is the model's, not a tool's");
+        assert_eq!(refused.code(), "unsupported_content_part");
+        assert!(refused.to_string().contains("\"refusal\""), "{refused}");
+    }
 }
 
 #[test]
@@ -2352,13 +2436,17 @@ fn a_text_tool_loop_whose_requests_come_back_folds_the_new_items_alone() {
     let mut folded = FoldedInput::default();
     for (turn, request) in requests.iter().enumerate() {
         let whole = responses_to_chat_with_tools(request, Some(&[])).expect("the whole road");
+        let item_indices = identity_indices(request);
         let mut sent = None;
         let bytes = bytes_allocated_during(|| {
             sent = Some(
-                responses_to_chat_in_tool_loop(request, &[], &mut folded).expect("the loop's turn"),
+                responses_to_chat_in_tool_loop_mapped(request, &[], &mut folded, &item_indices)
+                    .expect("the loop's turn"),
             );
         });
-        let sent = Arc::new(sent.expect("a request"));
+        let (sent, indices) = sent.expect("a request");
+        let sent = Arc::new(sent);
+        let indices = Arc::new(indices);
         assert_eq!(
             serde_json::to_value(&whole).expect("a chat request"),
             serde_json::to_value(&*sent).expect("a chat request"),
@@ -2366,6 +2454,6 @@ fn a_text_tool_loop_whose_requests_come_back_folds_the_new_items_alone() {
         if turn > 0 {
             assert!(bytes < TEXT as u64, "turn {turn} allocates {bytes} bytes");
         }
-        folded.take_back(sent);
+        folded.take_back(sent, indices);
     }
 }

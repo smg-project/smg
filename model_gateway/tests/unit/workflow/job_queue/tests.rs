@@ -38,6 +38,10 @@ async fn execute_job(
 }
 
 #[tokio::test]
+#[expect(
+    deprecated,
+    reason = "the paths of release 1.17 stay until a breaking release"
+)]
 async fn a_tokenizer_job_notes_its_load_when_it_is_accepted() {
     use crate::workflow::TokenizerLoadFailure;
 
@@ -3454,4 +3458,91 @@ async fn a_tokenizer_job_reports_a_run_that_ends_past_its_bound() {
     assert_eq!(attempts.load(Ordering::SeqCst), 3);
     assert!(started.elapsed() > tokenizer_registration_wait());
     assert_eq!(context.tokenizer_load_failures.get("m"), None);
+}
+
+#[tokio::test]
+async fn a_failed_create_does_not_release_a_retrys_newer_reservation() {
+    use std::sync::Mutex;
+
+    use smg_worker::workflow::single_attempt;
+    use wfaas::{
+        FailureAction, FunctionStep, StepDefinition, StepId, WorkflowContext, WorkflowDefinition,
+        WorkflowError,
+    };
+
+    use crate::{
+        routers::grpc::backend_client::BasicWorkerBuilder, workflow::data::WorkerWorkflowData,
+    };
+
+    let context = create_test_app_context();
+    let url = "http://late-release-retry:8000";
+    let retry_slot: Arc<Mutex<Option<WorkerId>>> = Arc::new(Mutex::new(None));
+    let step_registry = Arc::clone(&context.worker_registry);
+    let step_retry = Arc::clone(&retry_slot);
+    let step = FunctionStep::new(move |_: &mut WorkflowContext<WorkerWorkflowData>| {
+        let registry = Arc::clone(&step_registry);
+        let retry_slot = Arc::clone(&step_retry);
+        Box::pin(async move {
+            let worker = Arc::new(BasicWorkerBuilder::new(url).build());
+            let old_id = registry.register(worker).expect("first worker registers");
+            assert!(registry.remove(&old_id).is_some());
+            let retry_id = registry.reserve_id_for_url(url);
+            assert_ne!(retry_id, old_id);
+            *retry_slot.lock().unwrap() = Some(retry_id);
+            Err(WorkflowError::StepFailed {
+                step_id: StepId::new("fail"),
+                message: "later step failed".to_string(),
+            })
+        })
+    });
+    let engines = WorkflowEngines::new(&context.router_config);
+    let workflow = WorkflowDefinition::new("worker_registration", "test failed create").add_step(
+        StepDefinition::new(
+            "fail",
+            "Fail after removal and retry reserve",
+            Arc::new(step),
+        )
+        .with_retry(single_attempt())
+        .with_failure_action(FailureAction::FailWorkflow),
+    );
+    engines
+        .worker_registration
+        .register_workflow(workflow)
+        .unwrap();
+    context.workflow_engines.set(engines).unwrap();
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&context));
+
+    let old_id = context.worker_registry.reserve_id_for_url(url);
+    let outcome = queue
+        .submit_and_wait(
+            Job::AddWorker {
+                config: Box::new(WorkerSpec::new(url)),
+                registration_mode: WorkerRegistrationMode::CreateOnly,
+                asker: WorkerJobAsker::Api,
+                expected_pool_tls_digest: None,
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+    match outcome {
+        Err(JobOutcomeError::Failed(message)) => {
+            assert!(
+                message.contains("later step failed"),
+                "unexpected failure message: {message}"
+            );
+        }
+        other => panic!("expected JobOutcomeError::Failed, got {other:?}"),
+    }
+
+    let retry_id = retry_slot
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("step reserved retry id");
+    assert_ne!(retry_id, old_id);
+    assert_eq!(
+        context.worker_registry.get_id_by_url_or_reservation(url),
+        Some(retry_id),
+        "a failed create must not erase a retry's newer reservation"
+    );
 }

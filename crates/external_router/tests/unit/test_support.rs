@@ -15,7 +15,7 @@ use openai_protocol::worker::ProviderType;
 use rustls::crypto::ring::default_provider;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpSocket},
+    net::TcpListener,
 };
 
 use crate::{
@@ -225,21 +225,22 @@ impl WorkerSource for StubWorkers {
     }
 }
 
+/// Holds both ends of a connection to the port, so it stays taken while nothing listens there.
 #[must_use = "the address is refused only while this value lives"]
 pub(crate) struct RefusedAddress {
-    _reservation: TcpSocket,
+    _connection: (std::net::TcpStream, std::net::TcpStream),
     addr: SocketAddr,
 }
 
 impl RefusedAddress {
     pub(crate) fn reserve() -> Self {
-        let socket = TcpSocket::new_v4().expect("a TCP socket");
-        socket
-            .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .expect("a loopback port of the system's choice");
-        let addr = socket.local_addr().expect("the bound address");
+        let addr = listener.local_addr().expect("the bound address");
+        let dialed = std::net::TcpStream::connect(addr).expect("the listener answers");
+        let (accepted, _) = listener.accept().expect("the listener accepts");
         Self {
-            _reservation: socket,
+            _connection: (dialed, accepted),
             addr,
         }
     }
@@ -255,19 +256,33 @@ impl RefusedAddress {
 
 #[cfg(test)]
 mod tests {
-    use std::{io::ErrorKind, net::TcpListener};
+    use std::io::ErrorKind;
+
+    use tokio::net::TcpSocket;
 
     use super::RefusedAddress;
 
     #[test]
+    fn the_held_port_is_one_a_listener_may_bind_beside() {
+        let refused = RefusedAddress::reserve();
+        let socket = TcpSocket::new_v4().expect("a TCP socket");
+        socket.set_reuseaddr(true).expect("address reuse");
+        socket.bind(refused.addr()).expect(
+            "only a port a bind owns takes this: a dial never picks such a port as its own source",
+        );
+    }
+
+    #[test]
     fn the_address_keeps_its_port() {
         let refused = RefusedAddress::reserve();
-        let taken = TcpListener::bind(refused.addr()).expect_err("the port is held");
+        let taken = TcpSocket::new_v4()
+            .expect("a TCP socket")
+            .bind(refused.addr())
+            .expect_err("the port is held");
         assert_eq!(taken.kind(), ErrorKind::AddrInUse, "{taken}");
         assert_eq!(refused.addr().port(), refused.port());
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn the_address_refuses_connections() {
         let refused = RefusedAddress::reserve();

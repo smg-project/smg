@@ -62,6 +62,15 @@ pub enum ToolTurn<'a> {
     Other,
 }
 
+/// Byte range of a trusted control token inside a message's string `content`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlSpan {
+    /// Index into the `messages` slice passed to the render call.
+    pub message: usize,
+    /// Byte range in raw `messages[message]["content"]` before marks are stripped.
+    pub range: Range<usize>,
+}
+
 /// Renderer behaviours the gateway mirrors when it prepares a request, so the rendered prompt and
 /// the request handling never disagree.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -167,6 +176,46 @@ pub trait IncrementalDecoder: Send + Sync {
     /// Forget all state, as for a new stream.
     fn reset(&mut self);
 
+    /// Current opaque boundary position inside withheld state (0 when nothing is withheld).
+    fn pending_mark_pos(&self) -> usize {
+        0
+    }
+
+    /// Steps `token_id` into `out`, returning `(appended, prior_bytes)` where `prior_bytes` is the
+    /// byte length of the leading prefix of the newly appended text that belonged strictly to
+    /// earlier tokens. When withheld state flushes, any `(start, end)` mark pairs in `marks` are
+    /// drained and resolved into relative byte ranges in `resolved`.
+    fn step_with_marks_into(
+        &mut self,
+        token_id: TokenIdType,
+        marks: &mut Vec<(usize, usize)>,
+        resolved: &mut Vec<Range<usize>>,
+        out: &mut String,
+    ) -> Result<(bool, usize)> {
+        let appended = self.step_into(token_id, out)?;
+        if appended && !marks.is_empty() {
+            for _ in marks.drain(..) {
+                resolved.push(0..0);
+            }
+        }
+        Ok((appended, 0))
+    }
+
+    /// Finishes into `out`, resolving any remaining withheld `(start, end)` mark pairs in `marks`
+    /// into relative byte ranges in `resolved`.
+    fn finish_with_marks_into(
+        &mut self,
+        marks: &mut Vec<(usize, usize)>,
+        resolved: &mut Vec<Range<usize>>,
+        out: &mut String,
+    ) -> Result<bool> {
+        let had = self.finish_into(out)?;
+        for _ in marks.drain(..) {
+            resolved.push(0..0);
+        }
+        Ok(had)
+    }
+
     /// A decoder using the default may release seed-held text at `finish_into`, so a caller that
     /// may finish without stepping calls `reset()`; on error the decoder is left reset.
     fn seed(&mut self, ids: &[TokenIdType]) -> Result<()> {
@@ -204,6 +253,27 @@ impl DecodeStep {
 pub struct AppendedStep {
     pub appended: bool,
     pub prefix_mismatch: bool,
+}
+
+/// Per-byte dense token ownership for a window flush: `byte_owners[b]` holds the half-open
+/// non-skipped pending-token range for byte `b` of `emitted`, and `pending_dense[k]` maps
+/// pending token boundary `k` (`0..=pending.len()`) to its dense index.
+pub struct WindowOwners {
+    pub byte_owners: Vec<(u32, u32)>,
+    pub pending_dense: Vec<u32>,
+}
+
+/// Inputs to [`Decoder::decode_window_owners`].
+pub struct WindowOwnersQuery<'a> {
+    pub ids: &'a [TokenIdType],
+    pub prefix_index: usize,
+    pub prefix: &'a str,
+    pub emitted: &'a str,
+    pub skip_special_tokens: bool,
+    pub finish: Option<bool>,
+    /// Crate-private pending boundaries queried by `sequence::resolve_window_marks`; outside
+    /// callers always receive exact per-byte ownership.
+    pub(crate) query_boundaries: Option<&'a [usize]>,
 }
 
 pub(crate) fn append_step_text(text: Option<String>, out: &mut String) -> bool {
@@ -792,6 +862,13 @@ pub trait Decoder: Send + Sync {
     fn sequence_decoder(&self, skip_special_tokens: bool) -> Option<Box<dyn IncrementalDecoder>> {
         self.incremental_decoder(skip_special_tokens)
     }
+
+    /// Returns per-byte dense pending-token ownership for `query.emitted` (produced by
+    /// `query.ids[query.prefix_index..]`), or `None` to fall back to prefix-diff resolution.
+    fn decode_window_owners(&self, query: &WindowOwnersQuery<'_>) -> Option<WindowOwners> {
+        let _ = query;
+        None
+    }
 }
 
 /// A model's encoder and decoder together, with its vocabulary, special tokens and chat template.
@@ -861,6 +938,22 @@ pub trait Tokenizer: Encoder + Decoder {
         assistant_prefix: Option<&str>,
     ) -> Result<ChatTemplateOutput> {
         self.apply_chat_template_with_encoding(&messages, params, assistant_prefix)
+    }
+
+    /// [`Self::apply_chat_template_with_encoding_owned`] with trusted control spans.
+    /// Applied and validated (bounds, UTF-8 boundaries, non-overlapping, solely
+    /// control tokens) only on marked Jinja templates; unmarked templates, native
+    /// renderers, and this default ignore `control_spans` without checking them.
+    /// Offsets index raw string `content` before control marks are stripped.
+    fn apply_chat_template_with_encoding_and_controls(
+        &self,
+        messages: Vec<serde_json::Value>,
+        params: ChatTemplateParams,
+        assistant_prefix: Option<&str>,
+        control_spans: &[ControlSpan],
+    ) -> Result<ChatTemplateOutput> {
+        let _ = control_spans;
+        self.apply_chat_template_with_encoding_owned(messages, params, assistant_prefix)
     }
 
     fn chat_template_content_format(&self) -> ChatTemplateContentFormat {
@@ -1040,6 +1133,24 @@ pub struct SpecialTokens {
     pub cls_token: Option<String>,
     pub mask_token: Option<String>,
     pub additional_special_tokens: Vec<String>,
+}
+
+impl SpecialTokens {
+    pub(crate) fn contains(&self, text: &str) -> bool {
+        [
+            &self.bos_token,
+            &self.eos_token,
+            &self.unk_token,
+            &self.sep_token,
+            &self.pad_token,
+            &self.cls_token,
+            &self.mask_token,
+        ]
+        .into_iter()
+        .flatten()
+        .chain(&self.additional_special_tokens)
+        .any(|token| token == text)
+    }
 }
 
 #[cfg(test)]
