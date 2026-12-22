@@ -479,7 +479,7 @@ fn a_pairs_prefill_worker_is_counted_for_the_answers_whose_requests_it_received(
         found(PAIR, &retried, "worker: { p2: 0 }"),
         [off("p2", 1, 0, "p1 3, p2 1, none 1")]
     );
-    let decode = [(p1, "d1"), (&["p2", "d2"][..], "d1")];
+    let decode = [(p1, "d1"), (&["p1", "d2"][..], "d1")];
     let by_answer = found(PAIR, &decode, "worker: { d1: 2, d2: 0 }, one_worker: true");
     assert_eq!(by_answer, Vec::<String>::new());
     let single = "[{ name: p1 }, { name: p2 }, { name: d1 }, { name: d2 }]";
@@ -534,6 +534,151 @@ fn a_pairs_prefill_worker_is_counted_for_the_answers_whose_requests_it_received(
 }
 
 #[test]
+fn one_worker_holds_on_each_side_of_a_pair() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let found = |workers: &str, served: &[(&[&str], &str)], rule: &str| {
+        findings_among(
+            workers,
+            &seen_of_pair(served),
+            &format!("  - answers: {{ of: burst, status: 200, {rule} }}"),
+        )
+    };
+    let (p1, p2): (&[&str], &[&str]) = (&["p1"], &["p2"]);
+    let prefill_off = |tally: &str| {
+        format!(
+            "`burst`: one prefill worker was to receive every request (by prefill worker: {tally})"
+        )
+    };
+    let decode_off =
+        |tally: &str| format!("`burst`: one worker was to serve every answer (by worker: {tally})");
+
+    let same_both = [(p1, "d1"), (p1, "d1"), (p1, "d1"), (p1, "d1")];
+    assert_eq!(
+        found(PAIR, &same_both, "one_worker: true"),
+        Vec::<String>::new()
+    );
+    let same_second = [(p2, "d2"), (p2, "d2")];
+    assert_eq!(
+        found(PAIR, &same_second, "one_worker: true"),
+        Vec::<String>::new()
+    );
+
+    let split_prefill = [(p1, "d1"), (p2, "d1"), (p1, "d1"), (p2, "d1")];
+    assert_eq!(
+        found(PAIR, &split_prefill, "one_worker: true"),
+        [prefill_off("p1 2, p2 2, none 0")]
+    );
+    assert_eq!(
+        found(
+            PAIR,
+            &split_prefill,
+            "worker: { p1: 2, p2: 2 }, one_worker: true"
+        ),
+        [prefill_off("p1 2, p2 2, none 0")]
+    );
+
+    let split_decode = [(p1, "d1"), (p1, "d2"), (p1, "d1"), (p1, "d2")];
+    assert_eq!(
+        found(PAIR, &split_decode, "one_worker: true"),
+        [decode_off("d1 2, d2 2")]
+    );
+
+    let split_both = [(p1, "d1"), (p2, "d2")];
+    assert_eq!(
+        found(PAIR, &split_both, "one_worker: true"),
+        [decode_off("d1 1, d2 1"), prefill_off("p1 1, p2 1, none 0")]
+    );
+
+    let missing_one = [(p1, "d1"), (&[][..], "d1")];
+    assert_eq!(
+        found(PAIR, &missing_one, "one_worker: true"),
+        [prefill_off("p1 1, p2 0, none 1")]
+    );
+    let missing_all = [(&[][..], "d1"), (&[][..], "d1")];
+    assert_eq!(
+        found(PAIR, &missing_all, "one_worker: true"),
+        [prefill_off("p1 0, p2 0, none 2")]
+    );
+
+    let retry_other = [(&["p1", "p2"][..], "d1"), (p1, "d1")];
+    assert_eq!(
+        found(PAIR, &retry_other, "one_worker: true"),
+        [prefill_off("p1 2, p2 1, none 0")]
+    );
+
+    let retry_same = [(&["p1", "p1"][..], "d1"), (p1, "d1")];
+    assert_eq!(
+        found(PAIR, &retry_same, "one_worker: true"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        found(PAIR, &retry_same, "one_worker: true, in_turn: true"),
+        [
+            "`burst`: the prefill workers did not serve in turn from answer 1 (request \
+             `e2e-1-burst`, prefill receipts of [\"p1\", \"p1\"])"
+        ]
+    );
+
+    let single = "[{ name: p1 }, { name: p2 }, { name: d1 }, { name: d2 }]";
+    assert_eq!(
+        found(single, &split_prefill, "one_worker: true"),
+        Vec::<String>::new()
+    );
+
+    let mut receipts = Receipts::default();
+    let reached = receipts.issue("burst", 0, None, false, None, None);
+    let dropped = receipts.issue("empty", 0, None, false, None, None);
+    receipts.ingest([Receipt {
+        worker: "p1".to_string(),
+        role: None,
+        seq: 1,
+        arrived_unix_ns: 1,
+        request_id: String::new(),
+        x_request_id: Some(reached.clone()),
+    }]);
+    let seen_headerless = Seen {
+        answers: BTreeMap::from([
+            (
+                "burst".to_string(),
+                vec![Answer {
+                    id: reached,
+                    ..answer(503, None, 2)
+                }],
+            ),
+            (
+                "empty".to_string(),
+                vec![Answer {
+                    id: dropped,
+                    ..answer(503, None, 2)
+                }],
+            ),
+        ]),
+        receipts,
+        ..Seen::default()
+    };
+    assert_eq!(
+        findings_among(
+            PAIR,
+            &seen_headerless,
+            "  - answers: { of: burst, status: 503, one_worker: true }"
+        ),
+        [decode_off("no worker named 1")]
+    );
+    assert_eq!(
+        findings_among(
+            PAIR,
+            &seen_headerless,
+            "  - answers: { of: empty, status: 503, one_worker: true }"
+        ),
+        [
+            "`empty`: one worker was to serve every answer (by worker: no worker named 1)",
+            "`empty`: one prefill worker was to receive every request (by prefill worker: p1 0, p2 0, none 1)"
+        ]
+    );
+}
+
+#[test]
 fn an_answer_that_names_a_prefill_worker_is_read_by_its_header_alone() {
     use crate::receipts::Receipts;
 
@@ -573,6 +718,14 @@ fn an_answer_that_names_a_prefill_worker_is_read_by_its_header_alone() {
     assert_eq!(
         found(&["p1", "p2"], Some("same"), both),
         Vec::<String>::new()
+    );
+    assert_eq!(
+        found(&["p1", "p1"], Some("same"), "one_worker: true"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        found(&["p1", "p2"], None, "one_worker: true"),
+        ["`burst`: one worker was to serve every answer (by worker: p1 1, p2 1)"]
     );
 }
 
@@ -615,10 +768,12 @@ fn a_prefill_receipt_that_matches_no_request_leaves_a_pairs_prefill_side_unread(
     let lost = ["p1", "d1"];
     assert_eq!(found("worker: { p1: 0 }", "d1", &lost), unread("worker"));
     assert_eq!(found("worker: { p2: 0 }", "d1", &lost), unread("worker"));
+    assert_eq!(found("one_worker: true", "d1", &lost), unread("one_worker"));
     assert_eq!(found("in_turn: true", "d1", &lost), unread("in_turn"));
     let none = Vec::<String>::new();
     assert_eq!(found("worker: { p1: 0 }", "d1", &["d1"]), none);
     assert_eq!(found("worker: { p1: 1 }", "p1", &lost), none);
+    assert_eq!(found("one_worker: true", "p1", &lost), none);
 
     // Shared receipts from a status-only warm-up do not fail other sends or 429 refusals.
     let rec = |worker: &str, seq: u64, hdr: Option<&str>| Receipt {
@@ -777,7 +932,19 @@ fn a_pairs_prefill_side_is_not_read_from_an_ambiguous_request_id() {
         unread("in_turn", "job", &why)
     );
     assert_eq!(
+        found("one_worker: true", &sent, &received),
+        unread("one_worker", "job", &why)
+    );
+    assert_eq!(
+        found("one_worker: true, in_turn: true", &sent, &received),
+        unread("one_worker", "job", &why)
+    );
+    assert_eq!(
         found("worker: { p1: 0, p2: 1 }", &sent, &received),
+        unread("worker", "job", &why)
+    );
+    assert_eq!(
+        found("worker: { p2: 1 }, one_worker: true", &sent, &received),
         unread("worker", "job", &why)
     );
     assert_eq!(
@@ -1266,11 +1433,41 @@ fn attempts_and_in_turn_fail_on_ambiguity_when_an_empty_grpc_rid_batch_collides(
         "{on_claim_worker:?}"
     );
 
+    let on_batch_one_worker = findings_among(
+        PAIR,
+        &seen,
+        "  - answers: { of: batch, status: 200, one_worker: true }",
+    );
+    assert_eq!(on_batch_one_worker.len(), 1, "{on_batch_one_worker:?}");
+    assert!(
+        on_batch_one_worker[0].contains("ambiguous request id")
+            && on_batch_one_worker[0].contains("`one_worker`")
+            && on_batch_one_worker[0].contains(&batch),
+        "{on_batch_one_worker:?}"
+    );
+
+    let on_claim_one_worker = findings_among(
+        PAIR,
+        &seen,
+        "  - answers: { of: claim, status: 200, one_worker: true }",
+    );
+    assert_eq!(on_claim_one_worker.len(), 2, "{on_claim_one_worker:?}");
+    assert_eq!(
+        on_claim_one_worker[0],
+        "`claim`: one worker was to serve every answer (by worker: d1 1, d2 1)"
+    );
+    assert!(
+        on_claim_one_worker[1].contains("ambiguous request id")
+            && on_claim_one_worker[1].contains("`one_worker`")
+            && on_claim_one_worker[1].contains("-p0"),
+        "{on_claim_one_worker:?}"
+    );
+
     assert_eq!(
         findings_among(
             PAIR,
             &seen,
-            "  - answers: { of: trial, status: 200, attempts: 2, worker: { p1: 1 }, in_turn: true }"
+            "  - answers: { of: trial, status: 200, attempts: 2, worker: { p1: 1 }, one_worker: true, in_turn: true }"
         ),
         Vec::<String>::new()
     );
