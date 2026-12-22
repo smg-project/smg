@@ -1188,8 +1188,8 @@ class RouterArgs:
                 " document states its own load limits. The gateway's own Prefill admission"
                 f" (--{prefix}prefill-max-inflight-requests-per-worker and its two queue"
                 " options) is refused beside it too: the document writes that wait as a"
-                " queue, and that cap as a load limit, which is no strict cap on requests"
-                " in flight."
+                " queue, and that cap as a load limit of its `prefill` role on"
+                " `candidate.in_flight`."
             ),
         )
         if not use_router_prefix:
@@ -1888,10 +1888,10 @@ class RouterArgs:
                 "Maximum in-flight Prefill requests per worker in PD or EPD mode."
                 " A non-positive value disables the limit (default: -1)."
                 f" Refused beside --{prefix}policy-spec, as the two Prefill queue options are:"
-                " a policy spec writes the cap as a load limit of its `prefill` role, and"
-                " holds the wait in a queue of that admission's scheduler."
-                " That load limit is not a strict cap on requests in flight: where the cap"
-                f" must be strict, keep this option and state no --{prefix}policy-spec."
+                " a policy spec writes the cap as a load limit of its `prefill` role on"
+                " `candidate.in_flight`, and holds the wait in a queue of that admission's"
+                " scheduler. Requests that arrive at the same instant can pass that limit"
+                f" together: where none may, keep this option and state no --{prefix}policy-spec."
             ),
         )
         pd_group.add_argument(

@@ -11,6 +11,7 @@ use rustc_hash::FxHashMap;
 use smg_worker::{
     health::circuit_breaker::CircuitBreaker,
     identity::basic::{BasicWorker, Worker},
+    load::state::LoadReceiver,
 };
 use tonic::Status;
 use tracing::{debug, error};
@@ -111,9 +112,16 @@ pub(super) const fn own(lease: LeaseId) -> bool {
 
 /// Give it before the deciders start; the first word a store is given stays, the answer says
 /// whether this one was kept, and a replica's own must be.
-pub(crate) fn tells(store: &MemoryStore, objects: &Arc<Objects<Members>>) -> bool {
+pub(crate) fn tells(
+    store: &MemoryStore,
+    objects: &Arc<Objects<Members>>,
+    loads: LoadReceiver,
+) -> bool {
     let objects = Arc::clone(objects);
     store.tell_through(move |store, world, found, said, by| {
+        if let Said::Completed(outcome) = &said {
+            super::frame_loads::completed(store, world, (&objects, &loads), (found, outcome));
+        }
         told(store, world, found, said, by, |id, rank| {
             objects.lists_rank(id, rank)
         });

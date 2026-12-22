@@ -1513,3 +1513,68 @@ async fn a_write_that_lands_while_a_snapshot_is_handed_over_is_told_after_it() {
     };
     assert_eq!(row.id, id.0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_resumed_watch_reports_caught_up_only_when_held_with_no_pending_events() {
+    let leader = leader();
+    leader.register(0, 1, "model-a");
+    let held = leader.head();
+
+    assert!(!leader.watch(Start::Snapshot, &[]).caught_up());
+    assert!(leader.watch(Start::After(held), &[]).caught_up());
+
+    leader.feed.log.generation(None, 1);
+    assert!(
+        leader.watch(Start::After(held), &[]).caught_up(),
+        "non-worker log entries after held position keep resumed watch caught up"
+    );
+
+    leader.register(1, 1, "model-a");
+    assert!(
+        !leader.watch(Start::After(held), &[]).caught_up(),
+        "pending worker event after held position is not caught up"
+    );
+    assert!(leader.watch(Start::After(leader.head()), &[]).caught_up());
+
+    let unheld = Position {
+        term: held.term + 1,
+        ..held
+    };
+    assert!(!leader.watch(Start::After(unheld), &[]).caught_up());
+
+    let restarted = fresh(9_000);
+    assert!(
+        !restarted.watch(Start::After(held), &[]).caught_up(),
+        "restarted controller with unproven list must not report caught up"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_resumed_watch_reports_caught_up_before_the_role_notification_lands() {
+    let mut leader = leader();
+    leader.register(0, 1, "model-a");
+    let held = leader.head();
+
+    leader.role.send_replace(None);
+    let mut stream = leader.watch(Start::After(held), &[]);
+    assert!(
+        stream.caught_up(),
+        "delayed leadership role notification must not withhold caught-up while the fence leads"
+    );
+
+    leader.role.send_replace(None);
+    assert!(
+        !stream.caught_up(),
+        "post-open role loss must withhold caught-up"
+    );
+    assert_eq!(last_word(&mut stream).await.code(), Code::Aborted);
+    assert!(stream.next().await.is_none());
+
+    leader.role.send_replace(Some(1));
+    let closed = leader.watch(Start::After(held), &[]);
+    assert!(leader.elector.release().expect("release"));
+    assert!(
+        !closed.caught_up(),
+        "closed fence must withhold caught-up even before role updates"
+    );
+}

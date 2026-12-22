@@ -5271,6 +5271,49 @@ fn mesh_imported_worker_uses_shared_default_circuit_breaker() {
     }
 }
 
+#[test]
+fn mesh_imported_worker_uses_shared_default_health_config() {
+    use crate::worker::{HealthCheckConfig, WorkerSpec};
+
+    let registry = WorkerRegistry::new();
+    let expected = HealthCheckConfig {
+        timeout_secs: 5,
+        check_interval_secs: 60,
+        success_threshold: 2,
+        failure_threshold: 3,
+        disable_health_check: false,
+        drain_settle_secs: 5,
+    };
+    let spec = WorkerSpec::new("http://remote-spec:8080");
+    let spec_bytes = serde_json::to_vec(&spec).expect("spec encodes");
+
+    registry.on_remote_worker_state(&remote_state(
+        "peer-bare",
+        "http://remote-bare:8080",
+        true,
+        vec![],
+    ));
+    registry.on_remote_worker_state(&remote_state(
+        "peer-spec",
+        "http://remote-spec:8080",
+        true,
+        spec_bytes,
+    ));
+
+    let local = BasicWorkerBuilder::new("http://local:8080").build();
+    assert_eq!(local.metadata().health_config, expected);
+
+    for url in ["http://remote-bare:8080", "http://remote-spec:8080"] {
+        let imported = registry.get_by_url(url).expect("imported worker");
+        assert_eq!(
+            imported.metadata().health_config,
+            local.metadata().health_config,
+            "{url}"
+        );
+        assert_eq!(imported.metadata().health_config, expected, "{url}");
+    }
+}
+
 fn count_worker_id_eqs<T>(f: impl FnOnce() -> T) -> (T, usize) {
     let before = WORKER_ID_EQ_CALLS.with(std::cell::Cell::get);
     let out = f();
@@ -5635,6 +5678,8 @@ fn load_group_summary_tracks_membership_overrides_replaces_and_refreshes() {
         }
     );
     assert!(registry.indexed_group_keys(&w1).is_empty());
+    assert!(registry.registered_models(&w1).is_none());
+    assert!(registry.registered_models(&w1_next).is_some());
     assert_eq!(
         registry.indexed_group_keys(&w1_next),
         vec![m1_prefill_grpc.clone()]
@@ -5645,6 +5690,7 @@ fn load_group_summary_tracks_membership_overrides_replaces_and_refreshes() {
     assert!(registry.load_group_keys().is_empty());
     assert!(registry.model_group_summaries.is_empty());
     assert!(registry.worker_indexed_models.is_empty());
+    assert!(registry.worker_registered_models.is_empty());
 }
 
 #[test]
