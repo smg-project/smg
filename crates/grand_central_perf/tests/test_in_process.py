@@ -394,6 +394,12 @@ class InProcess(unittest.TestCase):
             ("64", '{"score":["least-load"],"pick":"passthrough"}', (), 0),
             ("64", '{"score":["least-load"],"pick":"round-robin"}', (), 0),
             ("64", '{"score":["least-load"],"pick":{"best":{"sample":4}}}', (), 0),
+            (
+                "8",
+                '{"filter":["healthy","not-overloaded"],"score":["least-load"],"pick":{"best":{"sample":16}}}',
+                (),
+                1,
+            ),
             ("64", '{"score":["least-load"],"pick":"best"}', (), 1),
             (
                 "15",

@@ -1040,7 +1040,7 @@ The one call (`InProcess::place`) allocates once more for the pick it places, wh
 Its placement keeps the guard behind a pointer and frees it at the request's end (section 8.2).
 A pick that owes its send under no lease (section 6) costs one allocation as well: the room behind the pointer of its placement's encoders keeps the send.
 
-A draw that looked up load reports counts them toward its list's conversion where it takes the list's claim, which it tries and never waits for.
+A draw converts its list only when it widens, and then only where it takes the list's claim, which it tries and never waits for.
 
 ### 5.7 One engine **[partly]**
 

@@ -2691,9 +2691,16 @@ fn measure(
 ) {
     let _upkeep = threads::start(run, host.engine);
     let warm = (run.workers as u64 * 8).max(4_096);
+    let mut flow_limited = false;
     for turn in 0..warm {
-        assert!(decide(mix(turn)).is_some(), "a worker takes it");
+        let got = decide(mix(turn)).expect("a worker takes it");
+        flow_limited |= got == place::FLOW_LIMIT;
     }
+    assert_eq!(
+        flow_limited,
+        admitted::refuses_before_pick(run),
+        "a refused rate limit on this binding sheds during warm-up"
+    );
     // A single pick needs no reports, even through labels or a rate limit.
     let spec = host.engine.spec();
     let charged = run.admission.is_none() && run.limit.is_some();
@@ -2710,7 +2717,8 @@ fn measure(
             "power-of-two" | "power-of-two-count-first" | "random" | "passthrough" | "round-robin"
         ) || matches!(
             &profile.pick,
-            PickSpec::Params(PickStage::Best(best)) if best.sample > 0
+            PickSpec::Params(PickStage::Best(best))
+                if best.sample > 0 && run.workers >= DRAW_FROM.max(2 * best.sample as usize + 1)
         ) || (run.workers >= DRAW_FROM
             && profile.filter.is_empty()
             && profile.score.is_empty()

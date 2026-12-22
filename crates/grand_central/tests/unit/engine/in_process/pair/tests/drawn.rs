@@ -1030,11 +1030,22 @@ fn a_drawn_decode_pair_prices_active_kv_without_converting() {
                 .collect(),
             |url| host.decodes.iter().find(|w| w.url() == url).cloned(),
         );
-        let asks = host.asks_by(&classes, (seed, false), Some(loads));
+        let mut asks = host.asks_by(&classes, (seed, false), Some(loads));
         for decision in 1..=5 {
             assert_eq!(host.first(&asks).1 != long, verified, "decision {decision}");
             assert_eq!(host.engine.conversions(host.lists[1].lent()), 0);
         }
+        let all_decodes: [u32; 8] = std::array::from_fn(|i| i as u32);
+        asks.1.decode_places = Some(&all_decodes);
+        assert_eq!(host.first(&asks).1 != long, verified, "whole-pair decision");
+        assert_eq!(host.engine.conversions(host.lists[1].lent()), 1);
+        asks.1.decode_places = None;
+        assert_eq!(
+            host.first(&asks).1 != long,
+            verified,
+            "drawn decision after conversion"
+        );
+        assert_eq!(host.engine.conversions(host.lists[1].lent()), 1);
     }
 }
 
