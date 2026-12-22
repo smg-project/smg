@@ -1857,6 +1857,7 @@ pub(crate) mod avx2 {
         ) => {{
             const { assert!($patch == 14 || $patch == 16, "supported patch sizes are 14 and 16") };
             const { assert!($temporal == 1 || $temporal == 2, "supported temporal sizes are 1 and 2") };
+            const { assert!(!$twin || $temporal == 2, "twin stores require temporal == 2") };
             use crate::vision::rgb_runs::avx2::deinterleave16;
             let sl = [
                 _mm256_set1_ps($slope[0]),
@@ -1880,6 +1881,11 @@ pub(crate) mod avx2 {
             let mut r_u8 = [0u8; 256];
             let mut g_u8 = [0u8; 256];
             let mut b_u8 = [0u8; 256];
+            assert_eq!(
+                $band.len() % block_bytes,
+                0,
+                "band length must be a multiple of block_bytes"
+            );
             for (bi, chunk) in $band.chunks_exact_mut(block_bytes).enumerate() {
                 let blk = $block_start + bi;
                 let y0 = (blk / $pc_blocks) * merged_patch;
@@ -1894,12 +1900,7 @@ pub(crate) mod avx2 {
                             let rgb48 = if let Some(c) = row_slice.first_chunk::<48>() {
                                 *c
                             } else {
-                                let row = &row_slice[..$patch * 3];
-                                let mut tmp = [0u8; 48];
-                                tmp[..32].copy_from_slice(&row[..32]);
-                                let tail = $patch * 3 - 16;
-                                tmp[tail..$patch * 3].copy_from_slice(&row[tail..$patch * 3]);
-                                tmp
+                                load_head::<48>(&row_slice[..$patch * 3])
                             };
                             let [pr, pg, pb] = deinterleave16(rgb48);
                             let ro = dy * $patch;
@@ -1924,7 +1925,9 @@ pub(crate) mod avx2 {
                             let (chunks32, rest32) = src_u8.as_chunks::<32>();
                             if $temporal == 2 && $twin {
                                 #[cfg(test)]
-                                super::twin14_probe::record();
+                                if $patch == 14 {
+                                    super::twin14_probe::record();
+                                }
                                 let (o0_64, o0_rest) = d0.as_chunks_mut::<64>();
                                 let (o1_64, o1_rest) = d1.as_chunks_mut::<64>();
                                 for (c32, (o0, o1)) in
@@ -2040,11 +2043,12 @@ pub(crate) mod avx2 {
     }
 
     /// Writes a band of `merge_size × merge_size` RGB sub-patches (`PATCH` ∈ {14, 16},
-    /// `TEMPORAL` ∈ {1, 2}) directly into `bfloat16` wire bytes under one AVX2 dispatch.
-    #[cfg_attr(
-        not(target_feature = "avx2"),
-        multiversion(targets("x86_64+avx2+fma", "x86_64+avx2"))
-    )]
+    /// `TEMPORAL` ∈ {1, 2}; `TWIN` requires `TEMPORAL == 2`) directly into `bfloat16` wire bytes.
+    /// Returns `false` leaving `band` untouched when runtime AVX2 is absent; panics if
+    /// `band.len()` is not a multiple of one merge block's wire byte length.
+    #[cfg(not(target_feature = "avx2"))]
+    #[must_use]
+    #[multiversion(targets("x86_64+avx2+fma", "x86_64+avx2"))]
     #[expect(clippy::too_many_arguments, reason = "hoisted patch-grid band writer")]
     pub(crate) fn write_bf16_affine_patch_grid<
         const PATCH: usize,
@@ -2060,53 +2064,36 @@ pub(crate) mod avx2 {
         slope: [f32; 3],
         intercept: [f32; 3],
     ) -> bool {
-        #[cfg(not(target_feature = "avx2"))]
-        {
-            multiversion::target::match_target! {
-                "x86_64+avx2+fma" => {
-                    #[cfg(test)]
-                    PATCH_GRID_CALLS.with(|c| c.set(c.get() + 1));
-                    write_bf16_patch_grid_fma::<PATCH, TEMPORAL, TWIN>(
-                        raw, width, merge_size, pc_blocks, block_start, band, slope, intercept,
-                    );
-                    true
-                }
-                "x86_64+avx2" => {
-                    #[cfg(test)]
-                    PATCH_GRID_CALLS.with(|c| c.set(c.get() + 1));
-                    write_bf16_patch_grid_avx2::<PATCH, TEMPORAL, TWIN>(
-                        raw, width, merge_size, pc_blocks, block_start, band, slope, intercept,
-                    );
-                    true
-                }
-                _ => {
-                    let _ = (
-                        raw,
-                        width,
-                        merge_size,
-                        pc_blocks,
-                        block_start,
-                        band,
-                        slope,
-                        intercept,
-                    );
-                    false
-                }
+        multiversion::target::match_target! {
+            "x86_64+avx2+fma" => {
+                #[cfg(test)]
+                PATCH_GRID_CALLS.with(|c| c.set(c.get() + 1));
+                write_bf16_patch_grid_fma::<PATCH, TEMPORAL, TWIN>(
+                    raw, width, merge_size, pc_blocks, block_start, band, slope, intercept,
+                );
+                true
             }
-        }
-        #[cfg(target_feature = "avx2")]
-        {
-            let _ = (
-                raw,
-                width,
-                merge_size,
-                pc_blocks,
-                block_start,
-                band,
-                slope,
-                intercept,
-            );
-            false
+            "x86_64+avx2" => {
+                #[cfg(test)]
+                PATCH_GRID_CALLS.with(|c| c.set(c.get() + 1));
+                write_bf16_patch_grid_avx2::<PATCH, TEMPORAL, TWIN>(
+                    raw, width, merge_size, pc_blocks, block_start, band, slope, intercept,
+                );
+                true
+            }
+            _ => {
+                let _ = (
+                    raw,
+                    width,
+                    merge_size,
+                    pc_blocks,
+                    block_start,
+                    band,
+                    slope,
+                    intercept,
+                );
+                false
+            }
         }
     }
 
@@ -5496,6 +5483,9 @@ pub(crate) mod tests {
             let raw = make_rgb(w, h, (w * 31 + h) as u32);
             let want_t2 = scalar_ref(&raw, w, 14, merge, 2, pc, start, count);
             for use_twin in [true, false] {
+                let case = format!(
+                    "patch14 w={w} h={h} merge={merge} pc={pc} pr={pr} start={start} count={count} twin={use_twin}"
+                );
                 let mut got = vec![0xA5u8; want_t2.len()];
                 let ok = if use_twin {
                     avx2::write_bf16_affine_patch_grid::<14, 2, true>(
@@ -5506,8 +5496,8 @@ pub(crate) mod tests {
                         &raw, w, merge, pc, start, &mut got, slope, intercept,
                     )
                 };
-                assert!(ok);
-                assert_eq!(got, want_t2, "patch14 w={w} h={h} twin={use_twin}");
+                assert!(ok, "{case}: dispatched writer declined");
+                assert_eq!(got, want_t2, "{case}");
 
                 let mut nofma = vec![0xA5u8; want_t2.len()];
                 let ok_nf = if use_twin {
@@ -5519,47 +5509,172 @@ pub(crate) mod tests {
                         &raw, w, merge, pc, start, &mut nofma, slope, intercept,
                     )
                 };
-                assert!(ok_nf);
-                assert_eq!(nofma, want_t2, "patch14 nofma w={w} h={h} twin={use_twin}");
+                assert!(ok_nf, "{case}: nofma test hook declined");
+                assert_eq!(nofma, want_t2, "{case} nofma");
             }
 
+            let case_t1 = format!(
+                "patch14 temporal=1 w={w} h={h} merge={merge} pc={pc} pr={pr} start={start} count={count}"
+            );
             let want_t1 = scalar_ref(&raw, w, 14, merge, 1, pc, start, count);
             let mut got_t1 = vec![0xA5u8; want_t1.len()];
-            assert!(avx2::write_bf16_affine_patch_grid::<14, 1, false>(
-                &raw,
-                w,
-                merge,
-                pc,
-                start,
-                &mut got_t1,
-                slope,
-                intercept,
-            ));
-            assert_eq!(got_t1, want_t1, "patch14 temporal=1 w={w} h={h}");
+            assert!(
+                avx2::write_bf16_affine_patch_grid::<14, 1, false>(
+                    &raw,
+                    w,
+                    merge,
+                    pc,
+                    start,
+                    &mut got_t1,
+                    slope,
+                    intercept,
+                ),
+                "{case_t1}: dispatched writer declined"
+            );
+            assert_eq!(got_t1, want_t1, "{case_t1}");
+            let mut nofma_t1 = vec![0xA5u8; want_t1.len()];
+            assert!(
+                avx2::write_bf16_affine_patch_grid_nofma_for_test::<14, 1, false>(
+                    &raw,
+                    w,
+                    merge,
+                    pc,
+                    start,
+                    &mut nofma_t1,
+                    slope,
+                    intercept,
+                ),
+                "{case_t1}: nofma test hook declined"
+            );
+            assert_eq!(nofma_t1, want_t1, "{case_t1} nofma");
         }
 
-        // Patch 16: single block and odd multi-block band, FMA and non-FMA equal.
         for (merge, pc, pr, start, count) in
             [(2usize, 1usize, 1usize, 0usize, 1usize), (2, 3, 2, 1, 5)]
         {
             let (w, h) = (pc * merge * 16, pr * merge * 16);
             let raw = make_rgb(w, h, (w * 17 + h) as u32);
+            let case = format!(
+                "patch16 w={w} h={h} merge={merge} pc={pc} pr={pr} start={start} count={count}"
+            );
             let want = scalar_ref(&raw, w, 16, merge, 2, pc, start, count);
             let mut got = vec![0xA5u8; want.len()];
-            assert!(avx2::write_bf16_affine_patch_grid::<16, 2, false>(
-                &raw, w, merge, pc, start, &mut got, slope, intercept,
-            ));
-            assert_eq!(got, want, "patch16 w={w} h={h}");
+            assert!(
+                avx2::write_bf16_affine_patch_grid::<16, 2, false>(
+                    &raw, w, merge, pc, start, &mut got, slope, intercept,
+                ),
+                "{case}: dispatched writer declined"
+            );
+            assert_eq!(got, want, "{case}");
             let mut nofma = vec![0xA5u8; want.len()];
-            assert!(avx2::write_bf16_affine_patch_grid_nofma_for_test::<
-                16,
-                2,
-                false,
-            >(
-                &raw, w, merge, pc, start, &mut nofma, slope, intercept,
-            ));
-            assert_eq!(nofma, want, "patch16 nofma w={w} h={h}");
+            assert!(
+                avx2::write_bf16_affine_patch_grid_nofma_for_test::<16, 2, false>(
+                    &raw, w, merge, pc, start, &mut nofma, slope, intercept,
+                ),
+                "{case}: nofma test hook declined"
+            );
+            assert_eq!(nofma, want, "{case} nofma");
+            let want_t1 = scalar_ref(&raw, w, 16, merge, 1, pc, start, count);
+            let mut got_t1 = vec![0xA5u8; want_t1.len()];
+            assert!(
+                avx2::write_bf16_affine_patch_grid::<16, 1, false>(
+                    &raw,
+                    w,
+                    merge,
+                    pc,
+                    start,
+                    &mut got_t1,
+                    slope,
+                    intercept,
+                ),
+                "{case} temporal=1: dispatched writer declined"
+            );
+            assert_eq!(got_t1, want_t1, "{case} temporal=1");
         }
+
+        // Distinguish FMA vs separate mul+add rounding on byte 3 (0x3f80 vs 0x3f81).
+        let split_slope = f32::from_bits(0x3f80_0001);
+        let split_intercept = f32::from_bits(0x3f80_8000) - 3.0 * split_slope;
+        let sl = [split_slope; 3];
+        let ic = [split_intercept; 3];
+        let want_fma_word = 0x3f80_u16.to_le_bytes();
+        let want_sep_word = 0x3f81_u16.to_le_bytes();
+        let want_disp_word = if std::arch::is_x86_feature_detected!("fma") {
+            want_fma_word
+        } else {
+            want_sep_word
+        };
+        let raw14 = vec![3u8; 14 * 14 * 3];
+        for use_twin in [true, false] {
+            let mut disp = vec![0xA5u8; 14 * 14 * 3 * 2 * 2];
+            let ok = if use_twin {
+                avx2::write_bf16_affine_patch_grid::<14, 2, true>(
+                    &raw14, 14, 1, 1, 0, &mut disp, sl, ic,
+                )
+            } else {
+                avx2::write_bf16_affine_patch_grid::<14, 2, false>(
+                    &raw14, 14, 1, 1, 0, &mut disp, sl, ic,
+                )
+            };
+            assert!(ok, "patch14 fma split twin={use_twin} declined");
+            assert_eq!(
+                &disp[..2],
+                &want_disp_word,
+                "patch14 fma split twin={use_twin} dispatched"
+            );
+            let mut nf = vec![0xA5u8; disp.len()];
+            let ok_nf = if use_twin {
+                avx2::write_bf16_affine_patch_grid_nofma_for_test::<14, 2, true>(
+                    &raw14, 14, 1, 1, 0, &mut nf, sl, ic,
+                )
+            } else {
+                avx2::write_bf16_affine_patch_grid_nofma_for_test::<14, 2, false>(
+                    &raw14, 14, 1, 1, 0, &mut nf, sl, ic,
+                )
+            };
+            assert!(ok_nf, "patch14 fma split twin={use_twin} nofma declined");
+            assert_eq!(
+                &nf[..2],
+                &want_sep_word,
+                "patch14 fma split twin={use_twin} nofma"
+            );
+        }
+        let raw16 = vec![3u8; 16 * 16 * 3];
+        let mut disp16 = vec![0xA5u8; 16 * 16 * 3 * 2 * 2];
+        assert!(
+            avx2::write_bf16_affine_patch_grid::<16, 2, false>(
+                &raw16,
+                16,
+                1,
+                1,
+                0,
+                &mut disp16,
+                sl,
+                ic,
+            ),
+            "patch16 fma split declined"
+        );
+        assert_eq!(
+            &disp16[..2],
+            &want_disp_word,
+            "patch16 fma split dispatched"
+        );
+        let mut nf16 = vec![0xA5u8; disp16.len()];
+        assert!(
+            avx2::write_bf16_affine_patch_grid_nofma_for_test::<16, 2, false>(
+                &raw16, 16, 1, 1, 0, &mut nf16, sl, ic,
+            ),
+            "patch16 fma split nofma declined"
+        );
+        assert_eq!(&nf16[..2], &want_sep_word, "patch16 fma split nofma");
+
+        let bad_len = std::panic::catch_unwind(|| {
+            let mut short = vec![0u8; 14 * 14 * 3 * 2 * 2 - 2];
+            let _ = avx2::write_bf16_affine_patch_grid::<14, 2, false>(
+                &raw14, 14, 1, 1, 0, &mut short, slope, intercept,
+            );
+        });
+        assert!(bad_len.is_err(), "partial trailing band must panic");
     }
 
     #[test]
