@@ -4,14 +4,19 @@ impl ChainIndex {
     /// Scores every worker by how many leading blocks of the request it holds; with `early_exit`,
     /// scores 1 for each worker holding the first block.
     pub fn find_matches(&self, content_hashes: &[ContentHash], early_exit: bool) -> OverlapScores {
+        let Some(first) = content_hashes.first() else {
+            return OverlapScores::default();
+        };
+        let Some(entry) = self.head_entry(first.0) else {
+            return OverlapScores::default();
+        };
         let mut out = OverlapScores::default();
-        self.score_into(
+        self.walk_from(
+            entry,
             content_hashes,
             |content| content.0,
             early_exit,
-            |worker, score| {
-                out.scores.insert(worker, score);
-            },
+            &mut Scored(&mut out.scores),
         );
         out
     }
@@ -131,8 +136,7 @@ impl ChainIndex {
                 for (index, word) in held[..words].iter_mut().enumerate() {
                     *word = coverage.word(index);
                 }
-                (version & HOT_DIRECT != 0)
-                    .then(|| self.or_hot(run_id, version, &mut held[..words]));
+                (version & HOT_DIRECT != 0).then(|| self.or_hot(run_id, version, &mut held));
                 // A worker moving from a prefix to the whole run gains its bit before it loses its
                 // entry, so the coverage word is read again after the partial table and a bit seen
                 // either time counts.
@@ -155,8 +159,7 @@ impl ChainIndex {
                     for (index, word) in held[..words].iter_mut().enumerate() {
                         *word |= coverage.word(index);
                     }
-                    (version & HOT_DIRECT != 0)
-                        .then(|| self.or_hot(run_id, version, &mut held[..words]));
+                    (version & HOT_DIRECT != 0).then(|| self.or_hot(run_id, version, &mut held));
                 }
                 let next = if position + matched < content_hashes.len() {
                     self.arena.table_find(
@@ -173,14 +176,17 @@ impl ChainIndex {
                 if matched == 0 {
                     break;
                 }
-                if position == 0 && early_exit {
-                    alive = held;
-                    for &entry in &partial[..partials] {
-                        let worker = entry as u32;
-                        alive[(worker / 64) as usize] |= 1u64 << (worker % 64);
+                if position == 0 {
+                    holders.reserve(&held[..words], partials);
+                    if early_exit {
+                        alive = held;
+                        for &entry in &partial[..partials] {
+                            let worker = entry as u32;
+                            alive[(worker / 64) as usize] |= 1u64 << (worker % 64);
+                        }
+                        emit(&alive[..words], 1, holders);
+                        return walked;
                     }
-                    emit(&alive[..words], 1, holders);
-                    return walked;
                 }
                 // A split cuts a run before it makes the holders that reach the cut whole, so the
                 // stretch may be the whole run.
@@ -235,16 +241,30 @@ impl ChainIndex {
 
 #[inline(never)]
 fn match_prefix<T>(req: &[T], hashes: &[AtomicU64], hash_of: &impl Fn(&T) -> u64) -> usize {
-    let eq = |k: usize| hash_of(&req[k]) == hashes[k].load(Ordering::Relaxed);
-    let pair = |&p: &usize| eq(2 * p) && eq(2 * p + 1);
-    let i = (0..hashes.len() / 2).take_while(pair).count() * 2;
-    i + usize::from(i < hashes.len() && eq(i))
+    let (mut i, n) = (0, req.len().min(hashes.len()));
+    while i + 1 < n && hash_of(&req[i]) == hashes[i].load(Ordering::Relaxed) {
+        if hash_of(&req[i + 1]) != hashes[i + 1].load(Ordering::Relaxed) {
+            return i + 1;
+        }
+        i += 2;
+    }
+    i + usize::from(i + 1 == n && hash_of(&req[i]) == hashes[i].load(Ordering::Relaxed))
 }
 
 /// Every word of one score comes before the next score or the next single worker.
 trait Holders {
+    #[inline(always)]
+    fn reserve(&mut self, _held: &[u64], _partials: usize) {}
     fn word(&mut self, index: usize, word: u64, score: u32);
     fn one(&mut self, worker: u32, score: u32);
+    #[inline(always)]
+    fn words(&mut self, alive: &[u64], score: u32) {
+        for (index, &word) in alive.iter().enumerate() {
+            if word != 0 {
+                self.word(index, word, score);
+            }
+        }
+    }
 }
 
 struct Each<F>(F);
@@ -265,15 +285,66 @@ impl<F: FnMut(u32, u32)> Holders for Each<F> {
     }
 }
 
+/// Pre-sizes `find_matches`'s score map once from the first confirmed run's holders.
+struct Scored<'a>(&'a mut FxHashMap<u32, u32>);
+
+#[cold]
+#[inline(never)]
+fn reserve_first(scores: &mut FxHashMap<u32, u32>, held: &[u64], partials: usize) {
+    let mut total = partials;
+    for &word in held {
+        if word != 0 {
+            total += word.count_ones() as usize;
+        }
+    }
+    scores.reserve(total);
+}
+
+impl Holders for Scored<'_> {
+    #[inline]
+    fn reserve(&mut self, held: &[u64], partials: usize) {
+        let mut seen = partials;
+        for &word in held {
+            if word != 0 {
+                if seen != 0 || !word.is_power_of_two() {
+                    reserve_first(self.0, held, partials);
+                    return;
+                }
+                seen = 1;
+            }
+        }
+        if partials >= 4 {
+            reserve_first(self.0, &[], partials);
+        }
+    }
+
+    #[inline(never)]
+    fn word(&mut self, index: usize, word: u64, score: u32) {
+        Each(|worker, s| {
+            self.0.insert(worker, s);
+        })
+        .word(index, word, score);
+    }
+
+    #[inline(never)]
+    fn one(&mut self, worker: u32, score: u32) {
+        self.0.insert(worker, score);
+    }
+
+    #[inline]
+    fn words(&mut self, alive: &[u64], score: u32) {
+        Each(|worker, s| {
+            self.0.insert(worker, s);
+        })
+        .words(alive, score);
+    }
+}
+
 fn emit(alive: &[u64], score: u32, holders: &mut impl Holders) {
     if score == 0 {
         return;
     }
-    for (index, &word) in alive.iter().enumerate() {
-        if word != 0 {
-            holders.word(index, word, score);
-        }
-    }
+    holders.words(alive, score);
 }
 
 struct Group {

@@ -185,8 +185,7 @@ impl ChainIndex {
             (handoff || switch).then(|| self.drain_hot(id, v));
             let _ = op.inspect(|&(w, j)| self.flip_hot(h, cov, w, j, v));
             (handoff || wit == GONE).then(|| h.witness.0.store(h.any_holder(), Release));
-            switch.then(|| self.copy_hot(h, cov));
-            switch.then(|| run.end_update_flags(HOT_DIRECT, 0));
+            switch.then(|| (self.copy_hot(h, cov), run.end_update_flags(HOT_DIRECT, 0)));
         } else if let Some((w, j)) = op {
             (if j { set } else { clear })(cov, w);
         }

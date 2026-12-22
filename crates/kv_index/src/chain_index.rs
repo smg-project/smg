@@ -1105,10 +1105,9 @@ impl ChainIndex {
             };
             self.arena.array_retain(block);
             let (suffix, suffix_coverage) = self.slab.run_and_coverage(suffix_id);
-            match self.slab.hot_get(v) {
-                Some(h) => self.copy_hot(h, suffix_coverage),
-                None => coverage.copy_into(suffix_coverage, words),
-            }
+            let copy = |h| self.copy_hot(h, suffix_coverage);
+            let fallback = || coverage.copy_into(suffix_coverage, words);
+            self.slab.hot_get(v).map_or_else(fallback, copy);
             for &(_, child, _) in &moved {
                 self.slab
                     .writer(child)

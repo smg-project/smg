@@ -6203,12 +6203,16 @@ fn full_child_table_at_arena_cap_returns_cap_without_retry_or_livelock() {
             .expect("fill_child");
     }
 
-    for k in 0..2u64 {
-        let scratch = blocks_of(&[content(4410 + k, 0)]);
+    let scratch: Vec<_> = (0..2u64)
+        .map(|k| blocks_of(&[content(4410 + k, 0)]))
+        .collect();
+    for blocks in &scratch {
         index
-            .apply_stored(w2, &scratch, None, &mut m2)
+            .apply_stored(w2, blocks, None, &mut m2)
             .expect("scratch");
-        index.apply_removed(w2, &[scratch[0].seq_hash], &mut m2);
+    }
+    for blocks in &scratch {
+        index.apply_removed(w2, &[blocks[0].seq_hash], &mut m2);
     }
 
     index
@@ -6232,41 +6236,38 @@ fn full_child_table_at_arena_cap_returns_cap_without_retry_or_livelock() {
     );
     assert_eq!(index.stats().arena_free_bytes, free_before);
 
-    let barrier = Barrier::new(2);
     let parent_seq = base_bl[1].seq_hash;
-    std::thread::scope(|s| {
-        let idx = &index;
-        let b = &barrier;
-        let base_ref = &base;
-        let m0_ref = &mut m0;
-        let m1_ref = &mut m1;
-        s.spawn(move || {
-            for r in 0..64u64 {
-                let mut ch = base_ref.clone();
-                ch.push(content(4500 + r * 2, 0));
-                let bl = blocks_of(&ch);
+    for r in 0..64u64 {
+        let mut ch0 = base.clone();
+        ch0.push(content(4500 + r * 2, 0));
+        let bl0 = blocks_of(&ch0);
+        let mut ch1 = base.clone();
+        ch1.push(content(4501 + r * 2, 0));
+        let bl1 = blocks_of(&ch1);
+        let barrier = Barrier::new(2);
+        let v_round = index.slab.run(parent_id).version.load(Ordering::Acquire);
+        let (r0, r1) = std::thread::scope(|s| {
+            let idx = &index;
+            let b = &barrier;
+            let m0_ref = &mut m0;
+            let m1_ref = &mut m1;
+            let h0 = s.spawn(move || {
                 b.wait();
-                let res = idx.apply_stored(w0, &bl[2..], Some(parent_seq), m0_ref);
-                assert!(matches!(
-                    res,
-                    Err(ApplyError::ArenaCapReached { placed: 0 })
-                ));
-            }
-        });
-        s.spawn(move || {
-            for r in 0..64u64 {
-                let mut ch = base_ref.clone();
-                ch.push(content(4501 + r * 2, 0));
-                let bl = blocks_of(&ch);
+                idx.apply_stored(w0, &bl0[2..], Some(parent_seq), m0_ref)
+            });
+            let h1 = s.spawn(move || {
                 b.wait();
-                let res = idx.apply_stored(w1, &bl[2..], Some(parent_seq), m1_ref);
-                assert!(matches!(
-                    res,
-                    Err(ApplyError::ArenaCapReached { placed: 0 })
-                ));
-            }
+                idx.apply_stored(w1, &bl1[2..], Some(parent_seq), m1_ref)
+            });
+            (h0.join().expect("w0"), h1.join().expect("w1"))
         });
-    });
+        assert!(matches!(r0, Err(ApplyError::ArenaCapReached { placed: 0 })));
+        assert!(matches!(r1, Err(ApplyError::ArenaCapReached { placed: 0 })));
+        assert_eq!(
+            index.slab.run(parent_id).version.load(Ordering::Acquire),
+            v_round + 4
+        );
+    }
 
     assert_eq!(index.stats().arena_free_bytes, free_before);
     for k in 0..2u64 {
