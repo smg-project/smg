@@ -13,7 +13,7 @@ use smg_mcp::McpConfig;
 use smg_worker::{
     identity::endpoint::{grpc_registration_url, Endpoint},
     jobs::{
-        queue::{self, FailureRecordMode, JobHost, JobRun, QueueJob, ReservationRun},
+        queue::{self, ClaimToken, FailureRecordMode, JobHost, JobRun, QueueJob, ReservationRun},
         WorkerJob, WorkerJobAsker,
     },
     registry::{ReleaseReservationOutcome, Reservation, WorkerId},
@@ -256,13 +256,21 @@ enum CleanupRemoval {
     Behind,
 }
 
-/// Returns how many registrations the `DELETE` ended; a mark left for a job that has not saved its
-/// state yet counts as one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CancelRegistrationOutcome {
+    Cancelled,
+    NotInFlight,
+    Superseded,
+}
+
+/// Attempts to cancel an in-flight `CreateOnly` registration for `worker_id` at `worker_url`.
 pub(crate) async fn cancel_registration(
     queue: &JobQueue,
     worker_url: &str,
     worker_id: &WorkerId,
-) -> Result<usize, String> {
+    initial_claim: Option<ClaimToken>,
+    initial_reservation: Option<&Reservation>,
+) -> Result<CancelRegistrationOutcome, String> {
     let Some(context) = queue.host() else {
         return Err(format!(
             "Job queue shutting down: {} dropped",
@@ -270,39 +278,71 @@ pub(crate) async fn cancel_registration(
         ));
     };
     let (cancelled, upsert_running) = cancel_registration_states(&context, worker_url).await?;
-    if cancelled > 0 || upsert_running || !add_worker_in_flight(queue, worker_url) {
-        return Ok(cancelled);
+    if cancelled > 0 {
+        return Ok(CancelRegistrationOutcome::Cancelled);
     }
-    let Some(reservation) = context
-        .worker_registry
-        .get_reservation_by_url(worker_url)
-        .filter(|res| res.id() == worker_id)
-    else {
-        return Ok(0);
+    if upsert_running {
+        return Ok(CancelRegistrationOutcome::NotInFlight);
+    }
+    let claim = queue.active_registration_claim(worker_url);
+    let reservation = context.worker_registry.get_reservation_by_url(worker_url);
+    let same_claim = initial_claim.is_some() && claim == initial_claim;
+    if reservation.as_ref().is_some_and(|r| r.id() != worker_id)
+        || (reservation.is_none()
+            && context
+                .worker_registry
+                .get_id_by_url_or_reservation(worker_url)
+                .as_ref()
+                != Some(worker_id))
+        || (!same_claim
+            && initial_reservation.is_some()
+            && reservation.as_ref() != initial_reservation)
+    {
+        return Ok(CancelRegistrationOutcome::Superseded);
+    }
+    let Some(claim_token) = claim else {
+        return Ok(CancelRegistrationOutcome::NotInFlight);
+    };
+    let Some(reservation) = reservation else {
+        return Ok(CancelRegistrationOutcome::NotInFlight);
     };
     // The job may have saved its state since the listing above: a second listing catches that, and
     // the job's own read after its save catches the rest.
-    queue.set_reservation_cancel_mark(&reservation);
+    queue.set_claim_cancel_mark(claim_token);
     let (cancelled, upsert_running) = match cancel_registration_states(&context, worker_url).await {
         Ok(found) => found,
         Err(message) => {
-            queue.clear_reservation_cancel_mark(&reservation);
+            queue.clear_claim_cancel_mark(claim_token);
             return Err(message);
         }
     };
-    if cancelled > 0
-        || upsert_running
-        || !add_worker_in_flight(queue, worker_url)
-        || context
-            .worker_registry
-            .get_reservation_by_url(worker_url)
-            .as_ref()
-            != Some(&reservation)
-    {
-        queue.clear_reservation_cancel_mark(&reservation);
-        return Ok(cancelled);
+    #[cfg(test)]
+    tests::honour_cancel_scan_hold(worker_url).await;
+    if cancelled > 0 {
+        queue.clear_claim_cancel_mark(claim_token);
+        return Ok(CancelRegistrationOutcome::Cancelled);
     }
-    Ok(1)
+    if upsert_running {
+        queue.clear_claim_cancel_mark(claim_token);
+        return Ok(CancelRegistrationOutcome::NotInFlight);
+    }
+    let current_claim = queue.active_registration_claim(worker_url);
+    let current_reservation = context.worker_registry.get_reservation_by_url(worker_url);
+    if current_claim == Some(claim_token) {
+        if current_reservation
+            .as_ref()
+            .is_some_and(|r| r.id() == worker_id)
+        {
+            return Ok(CancelRegistrationOutcome::Cancelled);
+        }
+        queue.clear_claim_cancel_mark(claim_token);
+        return Ok(CancelRegistrationOutcome::Superseded);
+    }
+    queue.clear_claim_cancel_mark(claim_token);
+    if current_claim.is_some() || current_reservation.as_ref() != Some(&reservation) {
+        return Ok(CancelRegistrationOutcome::Superseded);
+    }
+    Ok(CancelRegistrationOutcome::NotInFlight)
 }
 
 pub(crate) fn add_worker_in_flight(queue: &JobQueue, url: &str) -> bool {
@@ -583,10 +623,22 @@ impl JobHost for AppContext {
                 true
             }
             ReleaseReservationOutcome::Rebound => {
-                keep_failure(FailureRecordMode::InsertOnly);
+                keep_failure(FailureRecordMode::KeepOtherIdsForUrl);
                 true
             }
             ReleaseReservationOutcome::Superseded => false,
+        }
+    }
+
+    fn release_unsubmitted(&self, job: &Job, reservation: &Reservation) {
+        if let Job::AddWorker {
+            config,
+            registration_mode: WorkerRegistrationMode::CreateOnly,
+            ..
+        } = job
+        {
+            self.worker_registry
+                .release_reservation_if_generation(&config.url, reservation, || {});
         }
     }
 

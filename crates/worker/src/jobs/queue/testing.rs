@@ -40,7 +40,6 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
             cancelled_before_start: Arc::default(),
             mark_holders: DashMap::new(),
             attempts: Arc::default(),
-            reservation_mark_holders: DashMap::new(),
         });
         (queue, move || rx.try_recv().ok().map(|queued| queued.job))
     }
@@ -102,7 +101,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         kept: &DashMap<String, Kept<H::Job>>,
         marks: &DashSet<WorkerId>,
     ) {
-        let attempts = AttemptState::default();
+        let attempts = Arc::new(AttemptState::default());
         JobQueue::<H>::run_kept(url, host, status_map, kept, marks, &attempts).await;
     }
 

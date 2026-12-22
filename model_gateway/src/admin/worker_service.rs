@@ -36,7 +36,7 @@ use crate::{
         provider_support,
     },
     workflow::{
-        job_queue::{add_worker_in_flight, cancel_registration},
+        job_queue::{add_worker_in_flight, cancel_registration, CancelRegistrationOutcome},
         Job, JobQueue, WorkerRegistrationMode,
     },
 };
@@ -727,7 +727,7 @@ impl WorkerService {
         let worker_id = reservation.id().clone();
 
         queue
-            .submit_claimed_with_token(job, claim_token)
+            .submit_claimed_with_reservation(job, claim_token, reservation.clone())
             .await
             .map_err(|e| {
                 // No 202 goes out, so nothing may keep this URL reserved (#1533).
@@ -940,14 +940,36 @@ impl WorkerService {
             })?;
         let job_queue = self.get_job_queue()?;
 
+        // Capture the active registration claim before reading the reservation so a pending POST
+        // bumping its own generation in create_worker stays correlated with the same claim.
+        let initial_claim = job_queue.active_registration_claim(&url);
+        let initial_reservation = self
+            .worker_registry
+            .get_reservation_by_url(&url)
+            .filter(|res| res.id() == &worker_id);
+
         // An id with no worker is a POST's registration still in flight; removing it cancels that
         // job, which releases the id and the URL when it ends.
         if self.worker_registry.get(&worker_id).is_none() {
-            let cancelled = cancel_registration(job_queue, &url, &worker_id)
-                .await
-                .map_err(|message| WorkerServiceError::QueueSubmitFailed { message })?;
-            if cancelled > 0 && self.worker_registry.get(&worker_id).is_none() {
-                return Ok(DeleteWorkerResult { worker_id, url });
+            match cancel_registration(
+                job_queue,
+                &url,
+                &worker_id,
+                initial_claim,
+                initial_reservation.as_ref(),
+            )
+            .await
+            .map_err(|message| WorkerServiceError::QueueSubmitFailed { message })?
+            {
+                CancelRegistrationOutcome::Cancelled
+                    if self.worker_registry.get(&worker_id).is_none() =>
+                {
+                    return Ok(DeleteWorkerResult { worker_id, url });
+                }
+                CancelRegistrationOutcome::Superseded => {
+                    return Ok(DeleteWorkerResult { worker_id, url });
+                }
+                CancelRegistrationOutcome::Cancelled | CancelRegistrationOutcome::NotInFlight => {}
             }
         }
 
@@ -960,6 +982,13 @@ impl WorkerService {
                 Some((id.as_str().to_string(), None))
             })
             .collect::<HashMap<String, Option<u64>>>();
+        if self.worker_registry.get(&worker_id).is_none() {
+            if let Some(initial) = initial_reservation.as_ref() {
+                if self.worker_registry.get_reservation_by_url(&url).as_ref() != Some(initial) {
+                    return Ok(DeleteWorkerResult { worker_id, url });
+                }
+            }
+        }
         // The named worker's own id, not one read back through the URL: a registration landing at
         // the URL between the two reads is not this request's to remove.
         entries.insert(worker_id.as_str().to_string(), None);
