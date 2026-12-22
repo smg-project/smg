@@ -267,6 +267,7 @@ fn a_slot_claimed_by_generation_one_is_shared_with_generation_zero() {
             load: Arc::new(WorkerLoad {
                 slot: Arc::clone(slot),
                 over: AtomicU64::new(0),
+                provisional: AtomicU64::new(0),
                 stated: limits.unstated(),
                 near: Tally::default(),
                 restating: AtomicU32::new(0),

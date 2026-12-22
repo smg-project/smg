@@ -545,15 +545,6 @@ impl Since {
         self.pool == pool && Arc::ptr_eq(&self.load_limits, load_limits)
     }
 
-    #[inline(always)]
-    pub(super) fn picked(&self, part: Part, left: i64) {
-        if self.owns_slot() {
-            self.picked_as_owner(part, left);
-        } else {
-            let _ = self.picked_slow(part, left);
-        }
-    }
-
     #[cold]
     #[inline(never)]
     pub(super) fn picked_slow(&self, part: Part, left: i64) -> Option<Option<Arc<Self>>> {
@@ -562,7 +553,7 @@ impl Since {
             let (weak, _) = guard.as_ref()?;
             let Some(owner) = weak.upgrade() else {
                 self.load.on.add(part, left);
-                if self.load.live_worker.is_some() {
+                if self.pool == 0 {
                     self.load.add_unsent(1);
                 }
                 return Some(None);
@@ -576,8 +567,10 @@ impl Since {
     #[inline(always)]
     pub(super) fn picked_as_owner(&self, part: Part, left: i64) {
         self.load.on.add(part, left);
-        if self.load.live_worker.is_some() {
+        if self.pool == 0 {
             self.load.add_unsent(1);
+        }
+        if self.load.live_worker.is_some() {
             self.judged_or_undone(part, left);
         } else {
             self.judged();
@@ -637,20 +630,22 @@ impl Since {
     }
 
     #[inline(always)]
-    pub(super) fn went(&self, booked: (Part, i64), sent: (Part, i64)) {
+    pub(super) fn went(&self, booked: (Part, i64), sent: (Part, i64), done: impl FnOnce()) {
         if booked.0.tokens != sent.0.tokens || booked.1 != sent.1 {
-            self.moved_by(booked, sent);
+            self.moved_by(booked, sent, done);
         } else {
             self.load.sent.add(sent.0, sent.1);
+            done();
         }
     }
 
     #[cold]
     #[inline(never)]
-    pub(super) fn moved_by(&self, booked: (Part, i64), sent: (Part, i64)) {
+    pub(super) fn moved_by(&self, booked: (Part, i64), sent: (Part, i64), done: impl FnOnce()) {
         let tokens = i64::from(sent.0.tokens) - i64::from(booked.0.tokens);
         self.load.on.shift(tokens, sent.1 - booked.1);
         self.load.sent.add(sent.0, sent.1);
+        done();
         self.rejudged();
         self.recheck_owner();
     }
@@ -667,7 +662,7 @@ impl Since {
 
     pub(super) fn unpicked(&self, part: Part, left: i64, release_in_flight: bool) {
         self.load.on.less(one(part, left));
-        if release_in_flight && self.load.live_worker.is_some() {
+        if release_in_flight && self.pool == 0 {
             self.load.add_unsent(-1);
         }
         self.rejudge_slot();
@@ -677,7 +672,7 @@ impl Since {
     /// capacity stale.
     pub(super) fn unpicked_without_rejudge(&self, part: Part, left: i64, release_in_flight: bool) {
         self.load.on.less(one(part, left));
-        if release_in_flight && self.load.live_worker.is_some() {
+        if release_in_flight && self.pool == 0 {
             self.load.add_unsent(-1);
         }
         self.load_limits.mark_unobservable_stale();
@@ -721,7 +716,10 @@ impl Since {
     fn crossed_with_pending(&self, pending: Option<&mut PendingFree<'_>>, mask: u64) -> u64 {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
+        let convert_epoch = self.load.convert_epoch.load(SeqCst);
+        let mut saw_converting = self.load.converting.requests.load(SeqCst) != 0;
         let mut marks = 0;
+        let mut finite_marks = 0_u64;
         let rules = load_limits.readings(&self.load);
         for (at, (rule, stated)) in rules.enumerate() {
             if rule.pool != self.pool || !rule.reads_sends() {
@@ -735,10 +733,13 @@ impl Since {
             let (held, added) = rule.live(&self.load, turn, held, stated);
             for level in 0..entries.levels() {
                 let bit = over_bit(at, level);
-                if mask & bit != 0
+                if (mask & bit != 0 || added.is_infinite())
                     && load_limits.reaches(rule.marks(entries, level, cap).0, held, added)
                 {
                     marks |= bit;
+                    if !added.is_infinite() {
+                        finite_marks |= bit;
+                    }
                 }
             }
         }
@@ -749,6 +750,13 @@ impl Since {
         let newly_set = marks & !was;
         if newly_set == 0 {
             return 0;
+        }
+        saw_converting |= self.load.converting.requests.load(SeqCst) != 0
+            || self.load.convert_epoch.load(SeqCst) != convert_epoch;
+        if saw_converting && newly_set & finite_marks != 0 {
+            self.load
+                .provisional
+                .fetch_or(newly_set & finite_marks, SeqCst);
         }
         load_limits.moved_over(was, was | marks);
         let should_close = match pending {
@@ -814,7 +822,9 @@ impl Since {
         let mut pending = PendingFree::new(&self.load_limits, self.pool);
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
-        let live = self.load.live_worker.is_some() || self.has_sends();
+        let live = self.load.live_worker.is_some()
+            || self.has_sends()
+            || self.load.provisional.load(SeqCst) != 0;
         loop {
             let step = self.rejudged_step(notify, allow_new_marks, &mut pending);
             notify = false;
@@ -870,30 +880,50 @@ impl Since {
                 was = self.load.over.load(SeqCst);
                 continue;
             }
+            let was_panicked = self.load.load_panicked.load(SeqCst);
+            let prov = self.load.provisional.load(SeqCst);
+            let convert_epoch = self.load.convert_epoch.load(SeqCst);
+            let mut saw_converting = self.load.converting.requests.load(SeqCst) != 0;
             let mut next = was;
+            let mut add_prov = 0_u64;
+            let mut confirm_prov = 0_u64;
             let rules = load_limits
                 .readings(&self.load)
                 .enumerate()
-                .take_while(|_| allow_new_marks || was & OVER_MASK != 0);
+                .take_while(|_| {
+                    allow_new_marks || was & OVER_MASK != 0 || self.load.load_panicked.load(SeqCst)
+                });
             for (at, (rule, stated)) in rules {
                 let counts = was & uncounted_bit(at) == 0;
                 if rule.pool != self.pool || !rule.reads_sends() || !counts {
                     continue;
                 }
                 let (held, cap) = stated.read();
-                let (held, added) = rule.live(&self.load, turn, held, stated);
+                let (held, added, exact) = rule.live_exact(&self.load, turn, held, stated);
+                let mark_new = allow_new_marks || added.is_infinite();
                 for level in 0..entries.levels() {
                     let (over, back) = rule.marks(entries, level, cap);
                     let bit = over_bit(at, level);
-                    let overloaded = if was & bit != 0 {
+                    let latched = was & bit != 0 && prov & bit == 0;
+                    let overloaded = if latched {
                         !load_limits.is_back((over, back), held, added, 0.0)
+                    } else if was & bit != 0 {
+                        load_limits.reaches(over, held, added)
                     } else {
-                        allow_new_marks && load_limits.reaches(over, held, added)
+                        mark_new && load_limits.reaches(over, held, added)
                     };
                     if overloaded {
                         next |= bit;
+                        if was & bit == 0 && !added.is_infinite() {
+                            add_prov |= bit;
+                        } else if prov & bit != 0 && exact {
+                            confirm_prov |= bit;
+                        }
                     } else {
                         next &= !bit;
+                        if prov & bit != 0 {
+                            confirm_prov |= bit;
+                        }
                     }
                 }
             }
@@ -902,10 +932,15 @@ impl Since {
                 was = self.load.over.load(SeqCst);
                 continue;
             }
+            saw_converting |= self.load.converting.requests.load(SeqCst) != 0
+                || self.load.convert_epoch.load(SeqCst) != convert_epoch;
             if next == was {
+                if !saw_converting && confirm_prov != 0 {
+                    self.load.provisional.fetch_and(!confirm_prov, SeqCst);
+                }
                 if self.load.load_panicked.load(SeqCst) {
                     let now = self.load.over.load(SeqCst);
-                    if now != was {
+                    if !was_panicked || now != was {
                         was = now;
                         continue;
                     }
@@ -927,6 +962,13 @@ impl Since {
                     load_limits.moved_over(was, next);
                     let added = next & !was;
                     let cleared = was & !next;
+                    if saw_converting && added & add_prov != 0 {
+                        self.load.provisional.fetch_or(added & add_prov, SeqCst);
+                    }
+                    let drop_prov = cleared | if saw_converting { 0 } else { confirm_prov };
+                    if drop_prov != 0 {
+                        self.load.provisional.fetch_and(!drop_prov, SeqCst);
+                    }
                     let mid = was | next;
                     if added != 0 && pending.apply_closing(was, mid) {
                         load_limits.close(self.pool);
@@ -952,13 +994,21 @@ impl Since {
     /// Keep marks set or cleared since this restate began, then check any mark
     /// we cleared. Answers whether this restate cleared an overload or
     /// not-ready mark.
-    pub(super) fn restated(&self, read: u64, is: u64) -> bool {
+    pub(super) fn restated(&self, read: u64, is: u64, (add_prov, drop_prov): (u64, u64)) -> bool {
         let mut was = read;
         loop {
             let moved = was ^ read;
             let next = ((is & !moved) | (was & moved)) | (was & RETIRED);
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
+                    let add = add_prov & !moved;
+                    if add != 0 {
+                        self.load.provisional.fetch_or(add, SeqCst);
+                    }
+                    let drop = (drop_prov | (was & !next)) & !moved;
+                    if drop != 0 {
+                        self.load.provisional.fetch_and(!drop, SeqCst);
+                    }
                     self.load_limits.moved_over(was, next);
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
                     if was != next {

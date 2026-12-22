@@ -246,31 +246,23 @@ impl Engine {
         } else {
             None
         };
-        if self.ends_by_holding() {
-            let held = stated.holding();
-            let told = (self.generation, held);
-            for credit in &self.sent_credits {
-                if credit.ahead(lease) {
-                    credit.dispatched_from::<true>(told, lease, target, side, since, present);
-                } else {
-                    credit.dispatched_from::<false>(told, lease, target, side, since, present);
-                }
+        let held = self.ends_by_holding().then(|| stated.holding());
+        let pending = admitted.and_then(|admitted| {
+            let key = stated.booked()?;
+            admitted.take_booked(key, pool_of(side))
+        });
+        let told = (self.generation, held.unwrap_or(0));
+        for credit in &self.sent_credits {
+            if credit.ahead(lease) {
+                credit.dispatched_from::<true>(told, lease, target, side, since, present);
+            } else {
+                credit.dispatched_from::<false>(told, lease, target, side, since, present);
             }
-            if let Some(admitted) = admitted {
-                Self::load_limits_take(admitted, lease, target, side, stated, Some(held));
-            }
-        } else {
-            let told = (self.generation, 0);
-            for credit in &self.sent_credits {
-                if credit.ahead(lease) {
-                    credit.dispatched_from::<true>(told, lease, target, side, since, present);
-                } else {
-                    credit.dispatched_from::<false>(told, lease, target, side, since, present);
-                }
-            }
-            if let Some(admitted) = admitted {
-                Self::load_limits_take(admitted, lease, target, side, stated, None);
-            }
+        }
+        #[cfg(test)]
+        super::admission::run_the_credit_step();
+        if let Some(admitted) = admitted {
+            Self::load_limits_take(admitted, lease, target, side, pending, held);
         }
     }
 
@@ -281,7 +273,7 @@ impl Engine {
         lease: &Lease,
         target: &Target,
         side: Side,
-        stated: &impl Stated,
+        pending: Option<super::admission::booked::PendingBooking>,
         held: Option<u32>,
     ) {
         let (worker, rank) = counted_on(target, side);
@@ -293,8 +285,8 @@ impl Engine {
         let whole = side == Side::Decode;
         let held = held.filter(|_| admitted.sized());
         let held = held.map(|held| if whole { 0 } else { held });
-        if let Some(key) = stated.booked() {
-            if admitted.sent_booked(key, pool_of(side), (worker, rank), (part, held)) {
+        if let Some(pending) = pending {
+            if admitted.finish_booked(pending, pool_of(side), (worker, rank), (part, held)) {
                 return;
             }
         }
@@ -333,8 +325,13 @@ impl Engine {
         present: &impl Fn() -> bool,
         stated: &impl Stated,
     ) {
+        let pending = stated
+            .booked()
+            .and_then(|key| admitted.take_booked(key, pool_of(side)));
         admitted.dispatched_untold(lease, target, side, since_decision_micros, present);
-        Self::load_limits_take(admitted, lease, target, side, stated, Some(0));
+        #[cfg(test)]
+        super::admission::run_the_credit_step();
+        Self::load_limits_take(admitted, lease, target, side, pending, Some(0));
     }
 
     #[cfg(feature = "in-process")]

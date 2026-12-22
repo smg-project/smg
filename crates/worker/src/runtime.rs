@@ -17,13 +17,13 @@ use arc_swap::ArcSwapOption;
 use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::Notify;
 
-/// Called lock-free, outside any `WorkerRuntime` mutex, immediately after the atomic load counter
-/// update.
+/// Called lock-free, outside any `WorkerRuntime` mutex, after the atomic load counter update. Inside
+/// [`defer_load_observers`] it runs when the thread's outermost guard drops, even if unregistered since.
 pub trait WorkerLoadObserver: Send + Sync + fmt::Debug {
-    /// Called immediately after `load_counter` increased.
+    /// Called after `load_counter` increased (or when [`defer_load_observers`] drains).
     fn on_load_incremented(&self);
 
-    /// Called immediately after `load_counter` decreased.
+    /// Called after `load_counter` decreased (or when [`defer_load_observers`] drains).
     fn on_load_decremented(&self);
 }
 
@@ -1991,7 +1991,8 @@ impl WorkerRuntime {
     }
 
     /// Register an observer called lock-free after every load counter increment or decrement, until
-    /// the returned guard drops.
+    /// the returned guard drops (callbacks queued inside [`defer_load_observers`] still run when
+    /// the outermost guard drops, even if unregistered since).
     #[must_use]
     pub fn register_load_observer(
         self: &Arc<Self>,

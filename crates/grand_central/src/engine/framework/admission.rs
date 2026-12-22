@@ -408,15 +408,16 @@ impl LoadLimitRule {
         ])
     }
 
-    fn live(
+    fn live_exact(
         &self,
         load: &WorkerLoad,
         turn: u32,
         held: (f64, f64),
         stated: &Stated,
-    ) -> ((f64, f64), f64) {
+    ) -> ((f64, f64), f64, bool) {
         let Some([r, t, l]) = self.live_units(load, turn, held.1) else {
-            return (held, self.added_on(load));
+            let exact = !self.reads_dispatch_credits() || load.sent.read() == (0, 0, 0);
+            return (held, self.added_on(load), exact);
         };
         let in_f = if self.terms.in_flight == 0.0 {
             0.0
@@ -424,7 +425,18 @@ impl LoadLimitRule {
             live_count(load.in_flight())
         };
         let added = self.weighed_units([r, t, l, in_f]);
-        ((stated.reported(), 0.0), added)
+        ((stated.reported(), 0.0), added, true)
+    }
+
+    fn live(
+        &self,
+        load: &WorkerLoad,
+        turn: u32,
+        held: (f64, f64),
+        stated: &Stated,
+    ) -> ((f64, f64), f64) {
+        let (held, added, _) = self.live_exact(load, turn, held, stated);
+        (held, added)
     }
 
     /// Eviction lookahead weighs in-flight requests separately from sent requests.
@@ -601,6 +613,7 @@ pub(crate) struct LoadLimits {
     family: Arc<(Box<str>, Box<str>)>,
     generation: u64,
     slots: Arc<booked::Slots>,
+    senders: Weak<ArcSwap<Senders>>,
     /// Process-unique identifier for the limits a ticket booked on.
     number: u64,
     counts: Arc<Counts>,
@@ -622,7 +635,7 @@ impl LoadLimits {
         hold: Hold,
         (counts, owes, first): (&Arc<Counts>, &Arc<(AtomicBool, AtomicI32)>, &FirstPass),
         of: (&str, &Weak<Self>),
-        (generation, slots): (u64, &Arc<booked::Slots>),
+        (generation, slots, senders): (u64, &Arc<booked::Slots>, Weak<ArcSwap<Senders>>),
     ) -> Self {
         let every = hold.entries.every_level();
         let banded = if hold.entries.banded() { BANDED } else { 0 };
@@ -674,6 +687,7 @@ impl LoadLimits {
             family: Arc::new((name.into(), of.0.into())),
             generation,
             slots: Arc::clone(slots),
+            senders,
             number: MADE.fetch_add(1, Relaxed) + 1,
             counts: Arc::clone(counts),
             hears_no_report: AtomicBool::new(false),
@@ -1026,6 +1040,9 @@ struct BookedSlot {
     on: Tally,
     /// Only the owning `generation` drains `sent` at restate; unsent picks stay in `on`.
     sent: Tally,
+    /// Booked parts currently between credit publication and conversion.
+    converting: Tally,
+    convert_epoch: AtomicU64,
     /// Picks add one until the primary guard takes over, the request sends or it ends.
     unsent_in_flight: AtomicI64,
     tx_active: AtomicU32,
@@ -1055,6 +1072,8 @@ struct WorkerLoad {
     /// Restates publish all marks and exclusions together. Picks and sends can set marks,
     /// releases may clear them. Only published transitions move the signed free counts.
     over: AtomicU64,
+    /// Subset of `over` set during an overlapping booking conversion; rechecked against ceilings.
+    provisional: AtomicU64,
     stated: Box<[Stated]>,
     /// Below all thresholds, additions cannot reach the lowest mark (see [`LoadLimitRule::nears`]).
     /// Thresholds start above all counts because the member is uncounted until first restate.
@@ -1099,6 +1118,8 @@ impl Drop for DecrementObserverGuard {
     }
 }
 
+/// Deferred decrements check this when they drain: open it outside any
+/// [`defer_in_flight_observers`] scope.
 pub(crate) fn suppress_in_flight_decrement(wake_id: usize) -> DecrementObserverGuard {
     IN_FLIGHT_DECREMENT_SUPPRESSED.with(|stack| stack.borrow_mut().push(wake_id));
     DecrementObserverGuard(wake_id)
@@ -1623,6 +1644,8 @@ impl Held {
                 .then(|| running_window(&**worker, report.as_ref()))
                 .flatten();
             let was = load.over.load(SeqCst);
+            let prov = load.provisional.load(SeqCst);
+            let convert_epoch = load.convert_epoch.load(SeqCst);
             let turn = worker::Turn::begin(&load.restating);
             let at = report
                 .filter(|(r, _)| r.source != SignalSource::None)
@@ -1651,6 +1674,8 @@ impl Held {
             #[cfg(test)]
             tests::look::run_the_look_step();
             let mut is = if ready { 0 } else { NOT_READY };
+            let mut provisional_add = 0_u64;
+            let mut provisional_drop = 0_u64;
             let mut near = (i64::MAX, i64::MAX, i64::MAX);
             let mut prev_parts = [None; put_out::RULES];
             let mut to_warn = 0_u8;
@@ -1703,6 +1728,9 @@ impl Held {
                 tests::run_the_set_step();
                 // Read after publication to catch picks and sends that saw the old values.
                 let on = load.on.read();
+                let conv =
+                    (load.converting.requests.load(SeqCst) != 0).then(|| load.converting.read());
+                let epoch_moved = load.convert_epoch.load(SeqCst) != convert_epoch;
                 let in_flight = if rule.terms.in_flight == 0.0 {
                     0
                 } else {
@@ -1727,6 +1755,15 @@ impl Held {
                     on.2 as f64,
                     live_count(in_flight),
                 ]);
+                let certain = conv.filter(|_| !epoch_moved).map(|c| {
+                    rule.weighed_units([
+                        (on.0 - c.0).max(0) as f64,
+                        (on.1 - c.1).max(0) as f64,
+                        (on.2 - c.2).max(0) as f64,
+                        live_count(in_flight),
+                    ])
+                });
+                let saw_converting = conv.is_some() || epoch_moved;
                 if ready && sized_pool && rule.reads_sends() && at < prev_parts.len() {
                     let new_total = used + added;
                     let more_room = match prev_parts[at] {
@@ -1755,24 +1792,37 @@ impl Held {
                     let (over, back) = rule.marks(entries, level, cap);
                     let bit = over_bit(at, level);
                     let held = (used, sends);
-                    let overloaded = if was & bit != 0 {
+                    let latched = was & bit != 0 && prov & bit == 0;
+                    let overloaded = if latched {
                         !load_limits.is_back((over, back), held, added, 0.0)
                     } else {
                         load_limits.reaches(over, held, added)
                     };
                     if overloaded {
                         is |= bit;
+                        if !latched && saw_converting {
+                            if certain.is_some_and(|c| load_limits.reaches(over, held, c)) {
+                                provisional_drop |= prov & bit;
+                            } else {
+                                provisional_add |= bit;
+                            }
+                        } else if prov & bit != 0 {
+                            provisional_drop |= bit;
+                        }
+                    } else if prov & bit != 0 {
+                        provisional_drop |= bit;
                     }
                 }
             }
             if !ready {
                 member.parts.fill(None);
             }
-            let mut cleared = since.restated(was, is);
+            let mut cleared = since.restated(was, is, (provisional_add, provisional_drop));
             drop(turn);
             let recheck = load.rejudge.swap(false, SeqCst);
             let wake_recheck = recheck && sized_pool;
             if recheck
+                || provisional_add != 0
                 || (is & !was & OVER_MASK != 0 && load_limits.takes_ends && since.has_sends())
             {
                 cleared |= since.rejudged();
@@ -1835,6 +1885,7 @@ impl Held {
             let load = Arc::new(WorkerLoad {
                 slot: Arc::clone(&claim.1),
                 over: AtomicU64::new(UNCOUNTED | UNREPORTED),
+                provisional: AtomicU64::new(0),
                 stated: load_limits.unstated(),
                 near: Tally::default(),
                 restating: AtomicU32::new(0),
@@ -2229,7 +2280,7 @@ pub(crate) struct Admitted {
     limited_of_binding: Vec<Option<usize>>,
     trues: bool,
     valid_through: AtomicU64,
-    senders: ArcSwap<Senders>,
+    senders: Arc<ArcSwap<Senders>>,
     kept: Mutex<Kept>,
     generation: u64,
     active: OnceLock<Arc<booked::ActiveBookings>>,
@@ -2277,7 +2328,7 @@ impl Admitted {
             limited_of_binding: vec![None; bindings],
             trues: false,
             valid_through: AtomicU64::new(u64::MAX),
-            senders: ArcSwap::default(),
+            senders: Arc::default(),
             kept: Mutex::default(),
             generation: 0,
             active: OnceLock::new(),
@@ -2645,6 +2696,7 @@ impl Admitted {
                 (
                     self.generation,
                     &self.active.get_or_init(Arc::default).slots,
+                    Arc::downgrade(&self.senders),
                 ),
             )
         };
@@ -3204,7 +3256,11 @@ impl Admitted {
         held: Option<u32>,
         booked: &Since,
     ) {
-        self.sent_as(worker, rank, part, held, Some(booked));
+        if booked.load_limits.generation == self.generation {
+            Self::sent_in(&self.senders, (worker, rank), part, held, Some(booked));
+        } else if let Some(senders) = booked.load_limits.senders.upgrade() {
+            Self::sent_in(&senders, (worker, rank), part, held, Some(booked));
+        }
     }
 
     #[inline(always)]
@@ -3216,7 +3272,18 @@ impl Admitted {
         held: Option<u32>,
         but: Option<&Since>,
     ) {
-        if let Some(pools) = self.senders.load().get(&(worker, rank)) {
+        Self::sent_in(&self.senders, (worker, rank), part, held, but);
+    }
+
+    #[inline(always)]
+    fn sent_in(
+        senders: &ArcSwap<Senders>,
+        (worker, rank): (WorkerId, u16),
+        part: Part,
+        held: Option<u32>,
+        but: Option<&Since>,
+    ) {
+        if let Some(pools) = senders.load().get(&(worker, rank)) {
             let part = Part {
                 tokens: SendSize::stated(part.tokens).tokens(),
                 ..part
@@ -3781,7 +3848,9 @@ pub struct AdmissionLoadLimitUse<'a> {
 }
 
 #[cfg(test)]
-pub(crate) use tests::{clear_set_step, load_panics::on_worker_load, on_set_step};
+pub(crate) use tests::{
+    at_the_credit, clear_set_step, load_panics::on_worker_load, on_set_step, run_the_credit_step,
+};
 
 #[cfg(test)]
 #[path = "../../../tests/unit/engine/framework/admission/tests.rs"]

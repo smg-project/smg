@@ -865,12 +865,6 @@ impl InProcess {
         self.reads_in_flight.load(Ordering::Acquire)
     }
 
-    #[inline]
-    pub(crate) fn pairs_in_flight(&self, generation: u64) -> bool {
-        self.reads_in_flight.load(Ordering::Acquire)
-            || self.in_force().spec.generation() != generation
-    }
-
     pub(crate) fn sent_ended(&self, sent: RankSend, ends: u32) {
         let document = self.in_force();
         if document.ends_unleased == ends {
@@ -900,14 +894,8 @@ impl InProcess {
             return (make_guard(), None);
         }
         let document = self.in_force();
-        let admitted = document
-            .spec
-            .engine()
-            .admitted()
-            .filter(|admitted| admitted.reads_in_flight());
-        if admitted.is_none()
-            && key.is_none_or(|(generation, _)| generation == document.spec.generation())
-        {
+        let admitted = document.spec.engine().admitted();
+        if admitted.is_none_or(|admitted| !admitted.reads_in_flight()) && key.is_none() {
             return (make_guard(), None);
         }
         let (guard, state, reopened) = Admitted::pair_primary_guard(
@@ -1003,6 +991,13 @@ impl InProcess {
     }
 
     fn in_flight_released_at(&self, document: &InForce, worker: WorkerId, rank: u16) {
+        let current;
+        let document = if document.applied == self.applied.load(Ordering::Acquire) {
+            document
+        } else {
+            current = self.in_force();
+            &*current
+        };
         let Some(admitted) = document
             .spec
             .engine()

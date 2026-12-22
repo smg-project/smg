@@ -1016,7 +1016,7 @@ impl InProcess {
         if admitted.is_some_and(|admitted| admitted.takes_owed()) {
             self.woken(document);
         }
-        if admitted.is_some() && document.applied != self.applied.load(Acquire) {
+        if document.applied != self.applied.load(Acquire) {
             self.wake_in_force();
         }
     }

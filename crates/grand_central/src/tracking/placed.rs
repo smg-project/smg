@@ -1189,8 +1189,7 @@ impl Unsent {
             Some(Kept::Engine(engine)) => match engine.side.get_mut() {
                 SideSlot::Unsent(s)
                     if s.reads_in_flight()
-                        || s.in_flight_booking_key()
-                            .is_some_and(|(door, (g, _))| door.pairs_in_flight(g))
+                        || s.in_flight_booking_key().is_some()
                         || is_unobservable(worker.as_ref()) =>
                 {
                     engine.ahead(worker, key)
@@ -1314,6 +1313,7 @@ impl ByEngine {
         let door = booking
             .map(|(door, _)| door)
             .or_else(|| target.map(|(door, ..)| door));
+        let unobservable = is_unobservable(worker.as_ref());
         let (guard, paired) = match door {
             Some(door) => door.pair_primary_guard(
                 booking.map(|(_, key)| key),
@@ -1332,7 +1332,9 @@ impl ByEngine {
                 guard.keeping_with_release(Box::new(AheadGuard::new(state, target, has_hold)))
             }
             None => match target {
-                Some((door, (worker_id, rank), _)) if !has_hold => {
+                Some((door, (worker_id, rank), _))
+                    if !has_hold && (door.reads_in_flight() || unobservable) =>
+                {
                     guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker_id, rank)))
                 }
                 _ => guard,
