@@ -231,20 +231,13 @@ mod cache {
     }
 
     impl LocalReach {
-        pub(super) fn of(workers: &[Reach], eager: bool) -> Self {
+        pub(super) fn of(workers: &[Reach]) -> Self {
             let mut any = WireSet::default();
             let mut owners = FxHashMap::<GatewayId, WireSet>::default();
             for (place, w) in (0_u32..).zip(workers.iter()) {
                 match w.from {
                     Reachability::Any => any.push(place, w.wires),
                     Reachability::Gateway(gw) => owners.entry(gw).or_default().push(place, w.wires),
-                }
-            }
-            if eager {
-                for set in std::iter::once(&any).chain(owners.values()) {
-                    if !set.all.is_empty() {
-                        let _ = set.index(workers);
-                    }
                 }
             }
             Self {
@@ -255,6 +248,14 @@ mod cache {
                     ..LocalTable::default()
                 }),
                 owners,
+            }
+        }
+
+        pub(super) fn warm(&self, workers: &[Reach]) {
+            for set in std::iter::once(&self.any).chain(self.owners.values()) {
+                if !set.all.is_empty() {
+                    let _ = set.index(workers);
+                }
             }
         }
 
@@ -335,6 +336,8 @@ impl ListReach {
         Self::with_wire_index(workers, true)
     }
 
+    /// `eager` lays the wire slices now, for a cut made off the request path (writer or warm
+    /// thread); a decider's lazy cut passes `false` and leaves them to the first stated mask.
     pub(crate) fn with_wire_index(workers: impl IntoIterator<Item = Reach>, eager: bool) -> Self {
         #[cfg(not(feature = "controller"))]
         let _ = eager;
@@ -349,7 +352,7 @@ impl ListReach {
             })
             .fold(0, |whole, stated| whole | (1 << stated));
         #[cfg(feature = "controller")]
-        let local = locals.then(|| Box::new(cache::LocalReach::of(&workers, eager)));
+        let local = locals.then(|| Box::new(cache::LocalReach::of(&workers)));
         let this = Self {
             workers,
             locals,
@@ -362,8 +365,8 @@ impl ListReach {
             stats: Default::default(),
         };
         #[cfg(feature = "controller")]
-        if eager && !this.locals && !this.workers.is_empty() {
-            let _ = this.wire_index();
+        if eager {
+            this.warm_wire_index();
         }
         this
     }
@@ -387,6 +390,14 @@ impl ListReach {
 
 #[cfg(feature = "controller")]
 impl ListReach {
+    pub(crate) fn warm_wire_index(&self) {
+        if let Some(local) = &self.local {
+            local.warm(&self.workers);
+        } else if !self.workers.is_empty() {
+            let _ = self.wire_index();
+        }
+    }
+
     fn wire_index(&self) -> &cache::WireIndex {
         self.by_wire.get_or_init(|| {
             let places = (0_u32..).zip(self.workers.iter().map(|w| w.wires));

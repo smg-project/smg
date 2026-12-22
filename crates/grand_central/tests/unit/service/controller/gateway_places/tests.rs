@@ -1262,6 +1262,102 @@ fn unfiltered_wildcard_fleet_cut_builds_zero_wire_slices() {
     assert!(warmed_reach.wire_builds() >= 1);
 }
 
+#[test]
+fn warm_rings_fills_wire_index_on_already_cut_fleet() {
+    let store = MemoryStore::new();
+    let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
+    let upsert = |name: &str, model: &str, reach: Reach| {
+        let key = format!("http://{name}:8000");
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            incarnation: 1,
+            role: Role::Single,
+            models: vec![model.to_owned()],
+            dp_size: 1,
+            wire_modes: reach.wires,
+            reachable_from: reach.from,
+            ..WorkerFacts::default()
+        };
+        objects
+            .upsert(&store, facts, Registrant::Control)
+            .expect("the store takes the write");
+    };
+    upsert("a-http", MODEL, any(HTTP));
+    upsert("a-grpc", MODEL, any(GRPC));
+    upsert("b-grpc", "model-b", any(GRPC));
+
+    let fleet = objects.registry().global_generation();
+    let fleet_reach = objects.reach(&fleet, Role::Single);
+    let mut buffers = GatewayPlaces::default();
+    assert_eq!(
+        Answer::from(buffers.taken(fleet_reach, plain(ASKER), std::iter::empty())),
+        held(None, &[], &[])
+    );
+    assert_eq!(fleet_reach.wire_builds(), 0);
+    assert_eq!(fleet_reach.published_wire_slice(None, HTTP), None);
+
+    objects.warm_rings();
+
+    let warmed_http = fleet_reach
+        .published_wire_slice(None, HTTP)
+        .expect("warm_rings must fill HTTP wire slice on an already-cut fleet");
+    let warmed_grpc = fleet_reach
+        .published_wire_slice(None, GRPC)
+        .expect("warm_rings must fill gRPC wire slice on an already-cut fleet");
+    assert_eq!(fleet_reach.wire_builds(), 1);
+    let Taken::Held(h_http) = buffers.taken(fleet_reach, stating(ASKER, HTTP), std::iter::empty())
+    else {
+        panic!("expected narrowed HTTP slice");
+    };
+    assert!(ptr::eq(
+        h_http.places.expect("narrowed HTTP").as_ptr(),
+        warmed_http.as_ptr()
+    ));
+    let Taken::Held(h_grpc) = buffers.taken(fleet_reach, stating(ASKER, GRPC), std::iter::empty())
+    else {
+        panic!("expected narrowed gRPC slice");
+    };
+    assert!(ptr::eq(
+        h_grpc.places.expect("narrowed gRPC").as_ptr(),
+        warmed_grpc.as_ptr()
+    ));
+    assert_eq!(
+        (fleet_reach.wire_builds(), fleet_reach.takes_calls()),
+        (1, 0)
+    );
+
+    upsert("local-http", MODEL, local(ASKER, HTTP));
+    upsert("local-grpc", "model-b", local(ASKER, GRPC));
+    let local_fleet = objects.registry().global_generation();
+    let local_reach = objects.reach(&local_fleet, Role::Single);
+    assert_eq!(
+        Answer::from(buffers.taken(local_reach, plain(ASKER), std::iter::empty())),
+        held(None, &[], &[])
+    );
+    assert_eq!(local_reach.wire_builds(), 0);
+
+    objects.warm_rings();
+
+    assert!(local_reach.published_wire_slice(None, HTTP).is_some());
+    assert!(local_reach.published_wire_slice(None, GRPC).is_some());
+    assert!(local_reach
+        .published_wire_slice(Some(ASKER), HTTP)
+        .is_some());
+    assert!(local_reach
+        .published_wire_slice(Some(ASKER), GRPC)
+        .is_some());
+    assert_eq!(local_reach.wire_builds(), 2);
+    assert!(matches!(
+        buffers.taken(local_reach, stating(ASKER, HTTP), std::iter::empty()),
+        Taken::Held(_)
+    ));
+    assert_eq!(
+        (local_reach.wire_builds(), local_reach.takes_calls()),
+        (2, 0)
+    );
+}
+
 #[derive(Clone, Copy)]
 enum Road {
     Decision,

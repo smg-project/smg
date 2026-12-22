@@ -403,6 +403,9 @@ impl Members {
         let r = self
             .by_role
             .get_or_init(|| self.with_cells(self.cut(&state(&self.members), true)));
+        for reach in &r.cut.reach {
+            reach.warm_wire_index();
+        }
         let f = || build(std::array::from_fn(|i| r.lent(i)));
         r.cut.ring.get_or_init(f)
     }
@@ -423,6 +426,7 @@ impl Members {
     }
 
     /// Check the count in every build. A short zip would silently omit workers.
+    /// Pass `eager_wires = true` only off the request path; a decider's lazy cut passes `false`.
     fn cut(&self, stated: &[Option<Stated>], eager_wires: bool) -> Arc<Cut> {
         assert_eq!(stated.len(), self.members.len(), "one answer a member");
         let mut workers: [Vec<Arc<dyn Worker>>; 4] = Default::default();
