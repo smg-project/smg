@@ -17,7 +17,7 @@ use crate::{
         self, apply_hosted_tool_overrides, extract_hosted_tool_overrides, FormatRegistry,
         ResponseFormat,
     },
-    worker::{redact_urls_in_text, redacted_url},
+    worker::{backslash_hides_userinfo, redact_urls_in_text, redacted_url},
 };
 
 /// Default maximum tool loop iterations (safety limit).
@@ -65,6 +65,12 @@ pub async fn connect_mcp_servers(
                 warn!(
                     "Ignoring MCP server_url with unsupported scheme: {}",
                     redacted_url(server_url)
+                );
+                continue;
+            }
+            if backslash_hides_userinfo(server_url) {
+                warn!(
+                    "Ignoring MCP server_url with a backslash before '@' in its authority: <redacted-url>"
                 );
                 continue;
             }

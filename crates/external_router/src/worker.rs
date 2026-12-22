@@ -73,24 +73,28 @@ pub trait WorkerSource: Send + Sync + Debug {
     fn external_workers(&self) -> Vec<Arc<dyn ExternalWorker>>;
 }
 
+/// Special schemes end the authority at `\`, so an `@` after one lands in the path, unmasked.
+pub(crate) fn backslash_hides_userinfo(url: &str) -> bool {
+    let raw_authority = url
+        .split_once(':')
+        .map_or(url, |(_, rest)| rest)
+        .trim_start_matches(|c: char| {
+            matches!(c, '/' | '\\') || c.is_ascii_whitespace() || c.is_ascii_control()
+        })
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    raw_authority
+        .split_once('\\')
+        .is_some_and(|(_, tail)| tail.contains('@'))
+}
+
 fn redact_parsed_url(url: &str) -> Option<Cow<'_, str>> {
     if let Some(mut parsed) = url::Url::parse(url)
         .ok()
         .filter(|p| p.host_str().is_some_and(|h| !h.is_empty()))
     {
-        let raw_authority = url
-            .split_once(':')
-            .map_or(url, |(_, rest)| rest)
-            .trim_start_matches(|c: char| {
-                matches!(c, '/' | '\\') || c.is_ascii_whitespace() || c.is_ascii_control()
-            })
-            .split(['/', '?', '#'])
-            .next()
-            .unwrap_or("");
-        if raw_authority
-            .split_once('\\')
-            .is_some_and(|(_, tail)| tail.contains('@'))
-        {
+        if backslash_hides_userinfo(url) {
             return Some(Cow::Owned("<redacted-url>".to_string()));
         }
         let has_userinfo = !parsed.username().is_empty() || parsed.password().is_some();

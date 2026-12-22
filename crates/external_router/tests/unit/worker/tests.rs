@@ -1,4 +1,4 @@
-use super::{redact_urls_in_text, redacted_url};
+use super::{backslash_hides_userinfo, redact_urls_in_text, redacted_url};
 
 #[test]
 fn a_plain_url_reads_byte_for_byte() {
@@ -180,4 +180,27 @@ fn whitespace_free_url_list_is_scanned_in_linear_time() {
     );
     assert!(matches!(shown, std::borrow::Cow::Borrowed(_)));
     assert_eq!(shown, raw);
+}
+
+#[test]
+fn backslash_before_at_in_authority_is_flagged_but_path_and_post_at_backslashes_are_not() {
+    for flagged in [
+        "http://127.0.0.1:1\\alice:secret@host/mcp",
+        "https://ACME\\alice:secret@host/mcp",
+        "https://ACME\\alice:secret@host/sse",
+        "https://user:p@ss\\word@host/mcp",
+        "https://\\ACME\\alice:secret@host/mcp",
+        "https:ACME\\alice:secret@host/sse",
+    ] {
+        assert!(backslash_hides_userinfo(flagged), "{flagged}");
+    }
+    for allowed in [
+        "http://user:pass@host/mcp?api_key=secret",
+        "https://user:secret@host\\x",
+        "https://host/a\\b@c",
+        "https://\\user:secret@host/mcp",
+        "https://example.com/users/@alice",
+    ] {
+        assert!(!backslash_hides_userinfo(allowed), "{allowed}");
+    }
 }

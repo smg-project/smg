@@ -1170,14 +1170,24 @@ async fn a_failed_dynamic_connect_redacts_url_credentials_and_query_in_warning_l
 
     let url =
         format!("http://mcpuser:s3cr3tpass@127.0.0.1:{port}/mcp?api_key=topsecretkey#fragsecret");
+    let backslash_url = format!("http://127.0.0.1:{port}\\alice:domaincredsecret@host/mcp");
     let masked = format!("http://***@127.0.0.1:{port}/mcp");
-    let inputs = [McpServerInput {
-        label: "tools".to_string(),
-        url: Some(url),
-        authorization: None,
-        headers: HashMap::new(),
-        allowed_tools: None,
-    }];
+    let inputs = [
+        McpServerInput {
+            label: "tools".to_string(),
+            url: Some(url),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "domain-creds-streamable".to_string(),
+            url: Some(backslash_url),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+    ];
 
     let bindings = connect_mcp_servers(&orchestrator, &format_registry, &inputs).await;
     drop(refused);
@@ -1190,6 +1200,8 @@ async fn a_failed_dynamic_connect_redacts_url_credentials_and_query_in_warning_l
             "api_key",
             "topsecretkey",
             "fragsecret",
+            "alice",
+            "domaincredsecret",
         ] {
             if let Some(leaked) = lines.iter().find(|line| line.contains(secret)) {
                 return Err(format!("secret '{secret}' leaked in log line: {leaked}"));
@@ -1208,6 +1220,16 @@ async fn a_failed_dynamic_connect_redacts_url_credentials_and_query_in_warning_l
         if !warn_line.contains(&expected_err_url) {
             return Err(format!(
                 "expected redacted error URL '{expected_err_url}' in: {warn_line}"
+            ));
+        }
+        let skip_msg =
+            "Ignoring MCP server_url with a backslash before '@' in its authority: <redacted-url>";
+        if !lines
+            .iter()
+            .any(|line| line.contains("WARN") && line.contains(skip_msg))
+        {
+            return Err(format!(
+                "missing backslash-authority skip warning '{skip_msg}' in {lines:?}"
             ));
         }
         Ok(())
@@ -1232,6 +1254,9 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
     let nested_503_rpc_url =
         format!("http://127.0.0.1:{port}/mcp-rpc-nested-503?api_key=nested503secret");
     let bad_init_url = format!("http://127.0.0.1:{port}/mcp-bad-init?api_key=initurlsecret");
+    let live_backslash_url = format!("http://127.0.0.1:{port}\\bob:livecredsecret@host/mcp");
+    let unexpected_hits = Arc::new(AtomicUsize::new(0));
+    let fallback_hits = Arc::clone(&unexpected_hits);
     let echoed_body = format!("denied for {echoing_url}");
     #[expect(
         clippy::disallowed_methods,
@@ -1323,7 +1348,14 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
                             })),
                         )
                     }),
-                ),
+                )
+                .fallback(move || {
+                    let hits = Arc::clone(&fallback_hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::NOT_FOUND
+                    }
+                }),
         )
         .await
         .expect("the rejecting server serves");
@@ -1395,11 +1427,23 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
             headers: HashMap::new(),
             allowed_tools: None,
         },
+        McpServerInput {
+            label: "domain-creds-live".to_string(),
+            url: Some(live_backslash_url),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
     ];
 
     let bindings = connect_mcp_servers(&orchestrator, &format_registry, &inputs).await;
 
     assert!(bindings.is_empty(), "rejected servers must not bind");
+    assert_eq!(
+        unexpected_hits.load(Ordering::SeqCst),
+        0,
+        "backslash-authority URL must be skipped before dialing the host"
+    );
     let masked_http = format!("http://***@127.0.0.1:{port}/mcp");
     let masked_rel = format!("http://127.0.0.1:{port}/mcp-rel");
     let masked_rpc = format!("http://127.0.0.1:{port}/mcp-rpc");
@@ -1432,6 +1476,8 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
             "ACME",
             "alice",
             "domaincredsecret",
+            "bob",
+            "livecredsecret",
         ] {
             if let Some(leaked) = lines.iter().find(|line| line.contains(secret)) {
                 return Err(format!("secret '{secret}' leaked in log line: {leaked}"));
@@ -1495,12 +1541,15 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
                 "missing normalized triple-slash SSE warning in {lines:?}"
             ));
         }
-        if !lines.iter().any(|line| {
-            line.contains("Failed to connect MCP server <redacted-url>:")
-                && line.contains("server 'domain-creds-sse':")
-        }) {
+        let skip_msg =
+            "Ignoring MCP server_url with a backslash before '@' in its authority: <redacted-url>";
+        let skip_count = lines
+            .iter()
+            .filter(|line| line.contains("WARN") && line.contains(skip_msg))
+            .count();
+        if skip_count != 2 {
             return Err(format!(
-                "missing fail-closed domain-creds SSE warning in {lines:?}"
+                "expected 2 backslash-authority skip warnings '{skip_msg}', found {skip_count} in {lines:?}"
             ));
         }
         Ok(())
