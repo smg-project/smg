@@ -511,7 +511,7 @@ impl<'a> BatchEncoder<'a> {
         let _ = self.writer();
         let has_shared = self.shared_resize(share, (src_w, src_h), layout).is_some();
         let params = self.params;
-        let written = {
+        {
             let shared = has_shared.then_some(self.shared.as_ref()).flatten();
             let data = layout.pixels_shared(
                 raw,
@@ -522,67 +522,23 @@ impl<'a> BatchEncoder<'a> {
                 &mut self.resize_scratch,
             )?;
             if let Some(writer) = self.writer.as_ref().and_then(Option::as_ref) {
-                write_patches_with_writer(writer, &data, layout, params, band)
+                write_wire_bands(
+                    &data,
+                    layout,
+                    params,
+                    writer,
+                    bytemuck::cast_slice_mut(band),
+                );
             } else {
-                write_patches_with_lut(&self.pixels.lut, &data, layout, params, band)
+                let written = write_patches_with_lut(&self.pixels.lut, &data, layout, params, band);
+                band[written..].fill(0.0);
             }
-        };
+        }
         if !share && self.shared.is_some() {
             self.clear_shared();
         }
-        band[written..].fill(0.0);
         Ok(())
     }
-}
-
-/// Convert `data`'s patches into `band` via `writer`, returning the count of floats written.
-fn write_patches_with_writer(
-    writer: &WireWriter,
-    data: &[u8],
-    layout: &Layout,
-    params: Params,
-    band: &mut [f32],
-) -> usize {
-    let run = params.patch * CHANNELS;
-    let row_bytes = layout.width * CHANNELS;
-    let patch_bytes = params.patch_pixels();
-    let band_bytes: &mut [u8] = bytemuck::cast_slice_mut(band);
-    let mut written = 0;
-    if patch_bytes <= PATCH_STACK_BYTES {
-        let mut patch_buf = [0_u8; PATCH_STACK_BYTES];
-        let dst_patch_bytes = patch_bytes * size_of::<f32>();
-        for patch_y in 0..layout.grid_h {
-            for patch_x in 0..layout.grid_w {
-                for dy in 0..params.patch {
-                    let source = (patch_y * params.patch + dy) * row_bytes + patch_x * run;
-                    let dst_at = dy * run;
-                    patch_buf[dst_at..dst_at + run].copy_from_slice(&data[source..source + run]);
-                }
-                writer.write_run(
-                    &mut band_bytes[written..written + dst_patch_bytes],
-                    &patch_buf[..patch_bytes],
-                    0,
-                );
-                written += dst_patch_bytes;
-            }
-        }
-    } else {
-        let run_bytes = run * size_of::<f32>();
-        for patch_y in 0..layout.grid_h {
-            for patch_x in 0..layout.grid_w {
-                for dy in 0..params.patch {
-                    let source = (patch_y * params.patch + dy) * row_bytes + patch_x * run;
-                    writer.write_run(
-                        &mut band_bytes[written..written + run_bytes],
-                        &data[source..source + run],
-                        0,
-                    );
-                    written += run_bytes;
-                }
-            }
-        }
-    }
-    written / size_of::<f32>()
 }
 
 /// Convert `data`'s patches into `band` using per-channel tables, returning floats written.
