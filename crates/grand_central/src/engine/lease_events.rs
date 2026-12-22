@@ -112,6 +112,7 @@ pub(crate) struct Hearers<'a, I, L, D> {
     pub dispatched: D,
     pub single_issued: bool,
     pub booked_by_lease: bool,
+    pub decode_at: Option<u64>,
 }
 
 pub(crate) fn of_host<I: Issuing>(
@@ -125,6 +126,7 @@ pub(crate) fn of_host<I: Issuing>(
         dispatched: |_| true,
         single_issued: false,
         booked_by_lease: false,
+        decode_at: None,
     }
 }
 
@@ -419,7 +421,7 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
             };
             if counts {
                 if ends_a_send(&hearers.dispatched, held.decision, outcome.side) {
-                    pair_send_ended(hearers.sends, held, said, decode);
+                    pair_send_ended(hearers.sends, held, said, dated(decode, hearers.decode_at));
                 }
                 // At the prefill's end the booked part of a decode that never went leaves with it,
                 // ahead of the stages' event.
@@ -465,7 +467,7 @@ fn pair_released<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) ->
     let chosen = held.decode.chosen;
     let decode = decode_lent(held);
     if hearers.sends.ends_sends() {
-        pair_send_ended(hearers.sends, held, said, decode);
+        pair_send_ended(hearers.sends, held, said, dated(decode, hearers.decode_at));
     }
     let Some(engine) = hearers.issuing else {
         return;
@@ -564,6 +566,13 @@ pub(crate) fn unbooked_behind(
 #[inline(always)]
 fn ends_a_send(dispatched: &impl Fn(Side) -> bool, decision: &Decision, side: Side) -> bool {
     dispatched(side) || (side == Side::Decode && stages_hear(decision, Side::Decode))
+}
+
+fn dated(mut decode: Option<Lease>, at: Option<u64>) -> Option<Lease> {
+    if let (Some(lease), Some(at)) = (&mut decode, at) {
+        lease.issued_micros = at;
+    }
+    decode
 }
 
 #[inline(never)]

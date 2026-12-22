@@ -976,7 +976,7 @@ fn hybrid_abandoned_snapshot_replaced_by_complete_snapshot_reflects_replacement_
         2,
         14,
         vec![
-            window_group_store(1, WINDOW_TOKENS, &[200, 201, 202, 203]),
+            window_group_store(1, WINDOW_TOKENS, &[200]),
             full_attention_store(NS_BASE, 0, None, &prompt_a[..6 * BLOCK_SIZE], 200),
         ],
     );
@@ -985,13 +985,10 @@ fn hybrid_abandoned_snapshot_replaced_by_complete_snapshot_reflects_replacement_
         1,
         2,
         14,
-        vec![full_attention_store(
-            NS_BASE,
-            0,
-            Some(205),
-            &prompt_a[6 * BLOCK_SIZE..],
-            206,
-        )],
+        vec![
+            full_attention_store(NS_BASE, 0, Some(205), &prompt_a[6 * BLOCK_SIZE..], 206),
+            window_group_store(1, WINDOW_TOKENS, &[201, 202, 203]),
+        ],
     );
     let post_live = live_batch(
         13,
