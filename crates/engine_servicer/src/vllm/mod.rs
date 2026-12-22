@@ -13,12 +13,6 @@ mod service;
 #[path = "../../tests/unit/vllm/tests.rs"]
 mod tests;
 
-#[cfg(feature = "test-util")]
-use std::{
-    pin::Pin,
-    sync::atomic::{AtomicBool, Ordering},
-    task::{Context, Poll},
-};
 use std::{sync::Arc, time::Duration};
 
 use engine::connect_engine;
@@ -34,14 +28,7 @@ pub use media::{
 };
 use service::VllmEngineService;
 use smg_grpc_client::vllm_proto::vllm_engine_server::VllmEngineServer;
-#[cfg(feature = "test-util")]
-use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::{mpsc, watch},
-};
 use tonic::service::Routes;
-#[cfg(feature = "test-util")]
-use tonic::transport::server::Connected;
 
 use crate::{
     engine_link::{EngineLink, TokenizerSlot},
@@ -258,10 +245,10 @@ impl VllmServicerServer {
         Self::start_inner(config, Some(tokenizer))
     }
 
-    fn build_parts(
+    fn start_inner(
         config: VllmServicerConfig,
         tokenizer: Option<Arc<dyn Tokenizer>>,
-    ) -> Result<(Arc<State>, Routes, ServicerConfig), ServicerError> {
+    ) -> Result<Self, ServicerError> {
         config.servicer.validate()?;
         if config.model.model_path.trim().is_empty() {
             return Err(ServicerError::InvalidConfig(
@@ -309,26 +296,17 @@ impl VllmServicerServer {
             .max_decoding_message_size(usize::MAX)
             .max_encoding_message_size(usize::MAX),
         );
-        Ok((state, routes, config.servicer))
-    }
-
-    fn start_inner(
-        mut config: VllmServicerConfig,
-        tokenizer: Option<Arc<dyn Tokenizer>>,
-    ) -> Result<Self, ServicerError> {
-        let parallel_config = std::mem::take(&mut config.parallel_config);
-        let (state, routes, servicer) = Self::build_parts(config, tokenizer)?;
         let connect_state = Arc::clone(&state);
         let stats_state = Arc::clone(&state);
         let server = servicer::Server::start(
             "smg-vllm-servicer",
-            servicer,
+            config.servicer,
             SERVICE_NAME,
             "vLLM",
             &state,
             routes,
             move |mut inputs| {
-                inputs.parallel_config = parallel_config;
+                inputs.parallel_config = config.parallel_config;
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "the stats log is fire-and-forget; the runtime drop ends it"
@@ -397,251 +375,5 @@ impl VllmServicerServer {
     /// cancelled with it (which aborts their engine requests).
     pub fn stop(&self, timeout: Duration) -> Result<(), ServicerError> {
         self.server.stop(&self.state.shared, timeout)
-    }
-}
-
-#[cfg(feature = "test-util")]
-struct CancelIo<IO>(
-    IO,
-    Option<Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
-    #[expect(dead_code, reason = "drop guard tracking live connections")] mpsc::UnboundedSender<()>,
-);
-
-#[cfg(feature = "test-util")]
-impl<IO: Unpin> CancelIo<IO> {
-    fn poll_or_cancel<T>(
-        &mut self,
-        cx: &mut Context<'_>,
-        f: impl FnOnce(Pin<&mut IO>, &mut Context<'_>) -> Poll<std::io::Result<T>>,
-    ) -> Poll<std::io::Result<T>> {
-        let pending = self
-            .1
-            .as_mut()
-            .is_some_and(|c| c.as_mut().poll(cx).is_pending());
-        if pending {
-            return f(Pin::new(&mut self.0), cx);
-        }
-        self.1 = None;
-        Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
-    }
-}
-
-#[cfg(feature = "test-util")]
-impl<IO: Connected> Connected for CancelIo<IO> {
-    type ConnectInfo = IO::ConnectInfo;
-
-    fn connect_info(&self) -> Self::ConnectInfo {
-        self.0.connect_info()
-    }
-}
-
-#[cfg(feature = "test-util")]
-impl<IO: AsyncRead + Unpin> AsyncRead for CancelIo<IO> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        self.poll_or_cancel(cx, |inner, cx| inner.poll_read(cx, buf))
-    }
-}
-
-#[cfg(feature = "test-util")]
-impl<IO: AsyncWrite + Unpin> AsyncWrite for CancelIo<IO> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        self.poll_or_cancel(cx, |inner, cx| inner.poll_write(cx, buf))
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        self.poll_or_cancel(cx, |inner, cx| inner.poll_flush(cx))
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        self.poll_or_cancel(cx, |inner, cx| inner.poll_shutdown(cx))
-    }
-}
-
-/// Cloneable weak handle to a `VllmInProcessServicer`'s state; calls become no-ops after shutdown.
-#[cfg(feature = "test-util")]
-#[derive(Clone)]
-pub struct VllmInProcessHandle(std::sync::Weak<State>, Arc<AtomicBool>);
-
-#[cfg(feature = "test-util")]
-impl VllmInProcessHandle {
-    /// Return whether the engine ZMQ handshake has completed.
-    pub fn engine_ready(&self) -> bool {
-        self.0.upgrade().is_some_and(|s| s.shared.engine_ready())
-    }
-
-    /// Toggle serving status and request admission, draining when `false`.
-    pub fn set_serving(&self, serving: bool) {
-        if let Some(s) = self.0.upgrade() {
-            s.shared.set_serving(serving);
-        }
-    }
-
-    /// Hold readiness for warm-up-only admission (`false`) or admit all requests (`true`).
-    pub fn set_ready(&self, ready: bool) {
-        if let Some(s) = self.0.upgrade() {
-            s.shared.set_ready(ready);
-        }
-    }
-
-    /// Return the currently installed KV-event relay, or `None` if pending, disabled, or stopped.
-    pub fn kv_relay(&self) -> Option<Arc<crate::kv_events::KvEventRelay>> {
-        self.0.upgrade().and_then(|s| s.shared.kv_relay())
-    }
-
-    /// Install a KV-event relay, deferring `start_at_boot` until `serve_with_incoming_shutdown` runs.
-    pub fn install_kv_relay(&self, relay: Arc<crate::kv_events::KvEventRelay>) {
-        if let Some(s) = self.0.upgrade() {
-            s.shared.store_kv_relay(Arc::clone(&relay));
-            if self.1.load(Ordering::SeqCst) {
-                relay.start_at_boot();
-            }
-        }
-    }
-}
-
-/// Single-use in-process vLLM gRPC servicer driven on the caller's Tokio runtime.
-#[cfg(feature = "test-util")]
-pub struct VllmInProcessServicer {
-    state: Arc<State>,
-    started: Arc<AtomicBool>,
-    routes: Routes,
-    inputs: crate::engine_link::ConnectInputs,
-}
-
-#[cfg(feature = "test-util")]
-impl VllmInProcessServicer {
-    /// Build an in-process servicer from `config` and an optional tokenizer; `metrics_bind_address` is ignored.
-    pub fn new(
-        mut config: VllmServicerConfig,
-        tokenizer: Option<Arc<dyn Tokenizer>>,
-    ) -> Result<Self, ServicerError> {
-        use tonic_health::pb::health_server::HealthServer;
-
-        config.servicer.metrics_bind_address = None;
-        let parallel_config = std::mem::take(&mut config.parallel_config);
-        let (state, routes, cfg) = VllmServicerServer::build_parts(config, tokenizer)?;
-        let weak = Arc::downgrade(&state);
-        let source = Arc::new(crate::kv_events::LoadFromState(weak.clone()));
-        state.shared.set_kv_load_source(source);
-        let health = crate::health::HealthReporter::new(
-            &["", SERVICE_NAME],
-            Arc::new(move || weak.upgrade().is_some_and(|s| s.shared.is_serving())),
-        );
-        Ok(Self {
-            state,
-            started: Arc::new(AtomicBool::new(false)),
-            routes: routes.add_service(HealthServer::new(health)),
-            inputs: crate::engine_link::ConnectInputs {
-                silence: cfg.silence_bounds(),
-                ipc_base_url: cfg.ipc_base_url,
-                handshake_address: cfg.handshake_address,
-                engine_count: cfg.engine_count,
-                parallel_config,
-                startup_timeout: cfg.engine_startup_timeout,
-                startup_ceiling: cfg.engine_startup_ceiling,
-                last_error: Default::default(),
-            },
-        })
-    }
-
-    /// Return a cloneable weak handle for inspecting or toggling servicer state.
-    pub fn handle(&self) -> VllmInProcessHandle {
-        VllmInProcessHandle(Arc::downgrade(&self.state), Arc::clone(&self.started))
-    }
-
-    /// Consume the servicer and return its gRPC routes alone, without starting engine connect, relay boot, or stats logging.
-    pub fn into_routes(self) -> Routes {
-        self.routes
-    }
-
-    /// Wrap a `TcpListener` as a tonic incoming stream with `TCP_NODELAY` enabled on accepted connections.
-    pub fn tcp_incoming(
-        listener: tokio::net::TcpListener,
-    ) -> impl futures::Stream<Item = std::io::Result<tokio::net::TcpStream>> + Send + 'static {
-        servicer::tcp_incoming(listener)
-    }
-
-    /// Serve gRPC routes, engine connect, and stats logging on `incoming` until `shutdown`
-    /// resolves to the drain grace, force-closing open streams at the deadline.
-    pub async fn serve_with_incoming_shutdown<I, IO, IE, F>(
-        self,
-        incoming: I,
-        shutdown: F,
-    ) -> Result<(), ServicerError>
-    where
-        I: futures::Stream<Item = Result<IO, IE>> + Send + 'static,
-        IO: AsyncRead + AsyncWrite + Connected + Unpin + Send + 'static,
-        IE: Into<Box<dyn std::error::Error + Send + Sync>>,
-        F: std::future::Future<Output = Duration> + Send + 'static,
-    {
-        use futures::{FutureExt, StreamExt};
-
-        let weak_state = Arc::downgrade(&self.state);
-        let (cancel_tx, cancel_rx) = watch::channel(());
-        let (conn_tx, mut conn_rx) = mpsc::unbounded_channel();
-        self.started.store(true, Ordering::SeqCst);
-        if let Some(relay) = self.state.shared.kv_relay() {
-            relay.start_at_boot();
-        }
-        let handshake_endpoint =
-            servicer::own_handshake_endpoint(&self.inputs.handshake_address).await;
-        let drain = Arc::clone(&self.state);
-        let shutdown: crate::Shutdown = shutdown
-            .map(move |grace| {
-                drain.shared.set_serving(false);
-                if let Err(error) = drain.shared.registry.cancel_all() {
-                    tracing::warn!(%error, "could not cancel active in-process requests");
-                }
-                grace
-            })
-            .boxed()
-            .shared();
-        let incoming = incoming.map(move |conn| {
-            let (mut rx, live) = (cancel_rx.clone(), conn_tx.clone());
-            let cancel = Some(Box::pin(async move { _ = rx.changed().await }) as _);
-            conn.map(move |io| CancelIo(io, cancel, live))
-        });
-        let graceful = servicer::grpc_server_builder()
-            .add_routes(self.routes)
-            .serve_with_incoming_shutdown(incoming, shutdown.clone().map(|_| ()));
-        let result = tokio::select! {
-            result = servicer::serve_with_grace(graceful, shutdown) => result,
-            () = async {
-                connect_engine(Arc::clone(&self.state), self.inputs).await;
-                std::future::pending::<()>().await;
-            } => Ok(()),
-            () = info::log_engine_stats(Arc::clone(&self.state)) => Ok(()),
-        };
-        drop(cancel_tx);
-        if let Some(path) = handshake_endpoint {
-            servicer::await_handshake_release(&path, servicer::HANDSHAKE_RELEASE_BOUND).await;
-        }
-        let load_signal = self.state.shared.engine.load_signal.clone();
-        self.state.shared.disable_kv_relay();
-        drop(self.state);
-        // Drain force-closed connection tasks so `State` (and `EngineLink`'s ZMQ client) drops.
-        while conn_rx.recv().await.is_some() {}
-        let _ = tokio::time::timeout(servicer::HANDSHAKE_RELEASE_BOUND, async {
-            loop {
-                let seen = load_signal.version();
-                if weak_state.upgrade().is_none() {
-                    break;
-                }
-                load_signal.changed(seen).await;
-            }
-        })
-        .await;
-        if weak_state.upgrade().is_some() {
-            tracing::warn!("in-process servicer state outlived shutdown");
-        }
-        result.map_err(ServicerError::Startup)
     }
 }

@@ -49,6 +49,7 @@ const TERMS: Terms = Terms {
 const PART: Part = Part {
     tokens: 8,
     uncached: 0,
+    output: 0,
 };
 
 impl Turned {
@@ -265,6 +266,7 @@ impl Room for Pool {
             token: if by_tokens { 1.0 } else { 0.0 },
             uncached: 0.0,
             pool: 1,
+            ..Measure::NONE
         }
     }
 
@@ -660,6 +662,7 @@ fn a_request_at_its_turn_passes_on_the_turns_booking() {
         part: Part {
             tokens: 800,
             uncached: 0,
+            output: 0,
         },
         ..early
     };

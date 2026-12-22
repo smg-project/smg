@@ -29,29 +29,6 @@ use crate::{
     ServerThread, ServicerConfig, ServicerError, Shutdown, STOP_MARGIN,
 };
 
-/// HTTP/2 window and frame sizes sized for multi-megabyte inline media tensors.
-pub(crate) fn grpc_server_builder() -> transport::Server {
-    transport::Server::builder()
-        .initial_stream_window_size(Some(16_777_216))
-        .initial_connection_window_size(Some(67_108_864))
-        .max_frame_size(Some(1_048_576))
-}
-
-/// Enable `TCP_NODELAY` on accepted connections, which tonic sets only on listeners it owns:
-/// without it, Nagle coalesces per-token frames into bursts on a lightly loaded connection.
-pub(crate) fn tcp_incoming(
-    listener: TcpListener,
-) -> impl futures::Stream<Item = std::io::Result<tokio::net::TcpStream>> + Send + 'static {
-    TcpListenerStream::new(listener).map(|conn| {
-        if let Ok(stream) = &conn {
-            if let Err(error) = stream.set_nodelay(true) {
-                warn!(%error, "could not set TCP_NODELAY on an accepted connection");
-            }
-        }
-        conn
-    })
-}
-
 pub(crate) async fn serve_with_grace<E: std::fmt::Display>(
     serving: impl Future<Output = Result<(), E>>,
     shutdown: Shutdown,
@@ -296,14 +273,15 @@ impl Shared {
     pub(crate) fn set_kv_load_source(&self, source: Arc<dyn LoadSource>) {
         let _ = self.kv_load_source.set(Arc::clone(&source));
         if let Some(relay) = self.kv_relay() {
-            relay.set_default_load_source(source);
+            relay.set_load_source(source);
         }
     }
 
-    pub(crate) fn store_kv_relay(&self, relay: Arc<KvEventRelay>) {
+    pub(crate) fn install_kv_relay(&self, relay: Arc<KvEventRelay>) {
         if let Some(source) = self.kv_load_source.get() {
-            relay.set_default_load_source(Arc::clone(source));
+            relay.set_load_source(Arc::clone(source));
         }
+        relay.start_at_boot();
         // Drop any replaced relay outside the write guard so its Drop impl
         // never runs while holding the `kv_relay` lock.
         let _replaced = std::mem::replace(
@@ -313,11 +291,6 @@ impl Shared {
                 .unwrap_or_else(PoisonError::into_inner),
             KvRelayState::Ready(relay),
         );
-    }
-
-    pub(crate) fn install_kv_relay(&self, relay: Arc<KvEventRelay>) {
-        self.store_kv_relay(Arc::clone(&relay));
-        relay.start_at_boot();
     }
 
     pub(crate) fn disable_kv_relay(&self) {
@@ -412,18 +385,17 @@ pub(crate) struct Server {
 
 /// Half the stop margin at most, so a file that stays cannot turn a stop that drained in time into
 /// a timeout.
-pub(crate) const HANDSHAKE_RELEASE_BOUND: Duration = Duration::from_millis(500);
+const HANDSHAKE_RELEASE_BOUND: Duration = Duration::from_millis(500);
 const _: () = assert!(HANDSHAKE_RELEASE_BOUND.as_millis() * 2 <= STOP_MARGIN.as_millis());
 
 /// `None` when the address names no file, or when another process's file already sits at the path.
-pub(crate) async fn own_handshake_endpoint(handshake_address: &str) -> Option<String> {
+async fn own_handshake_endpoint(handshake_address: &str) -> Option<String> {
     let path = handshake_address.strip_prefix("ipc://")?;
     (std::fs::metadata(path).is_err() || is_leftover_handshake_socket(handshake_address).await)
         .then(|| path.to_owned())
 }
 
-pub(crate) async fn await_handshake_release(path: &str, bound: Duration) {
-    let (started, grace) = (Instant::now(), Duration::from_millis(20));
+async fn await_handshake_release(path: &str, bound: Duration) {
     let deadline = tokio::time::Instant::now() + bound;
     while std::fs::metadata(path).is_ok() {
         if tokio::time::Instant::now() >= deadline {
@@ -433,11 +405,7 @@ pub(crate) async fn await_handshake_release(path: &str, bound: Duration) {
             );
             return;
         }
-        if grace.checked_sub(started.elapsed()).is_some() {
-            tokio::task::yield_now().await;
-        } else {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -525,11 +493,30 @@ impl Server {
                 // purely graceful shutdown forever, so the drain grace bounds
                 // it and the server future is dropped (connections closed)
                 // after.
-                let graceful = grpc_server_builder()
+                let graceful = transport::Server::builder()
+                    // Router-preprocessed media arrives as multi-megabyte
+                    // inline tensors; hyper's server defaults (1 MiB stream
+                    // and connection windows, 16 KiB frames) would stall each
+                    // such message on window updates. Size the windows and
+                    // frames for them (grpc-core's BDP probing gets the
+                    // Python servicer there on its own).
+                    .initial_stream_window_size(Some(16 * 1024 * 1024))
+                    .initial_connection_window_size(Some(64 * 1024 * 1024))
+                    .max_frame_size(Some(1024 * 1024))
                     .add_routes(routes)
                     .add_service(HealthServer::new(health))
                     .serve_with_incoming_shutdown(
-                        tcp_incoming(listener),
+                        // tonic sets TCP_NODELAY only on listeners it owns; on
+                        // this one Nagle would coalesce per-token frames into
+                        // bursts whenever a connection is lightly loaded.
+                        TcpListenerStream::new(listener).map(|conn| {
+                            if let Ok(stream) = &conn {
+                                if let Err(error) = stream.set_nodelay(true) {
+                                    warn!(%error, "could not set TCP_NODELAY on an accepted connection");
+                                }
+                            }
+                            conn
+                        }),
                         shutdown.clone().map(|_| ()),
                     );
                 let result = serve_with_grace(graceful, shutdown).await;

@@ -506,6 +506,9 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         let metric_handles = Arc::new(WorkerHandles::new(metadata.spec.url.as_str()));
         let card_index = Arc::new(CardIndex::from_spec(metadata.spec.models.all()));
 
+        let runtime = Arc::new(WorkerRuntime::new(&metadata.spec.url, initial_status));
+        let engine_activity = ArcSwap::from(runtime.engine_activity());
+
         BasicWorker {
             grpc_dial: Default::default(),
             key_check: self.key_check,
@@ -514,7 +517,8 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
                 metadata.spec.kv_engine_id.clone().map(Arc::new),
             )),
             kv_engine_id_unconfirmed: Arc::new(AtomicBool::new(false)),
-            runtime: ArcSwap::from_pointee(WorkerRuntime::new(&metadata.spec.url, initial_status)),
+            runtime: ArcSwap::from(runtime),
+            engine_activity,
             circuit_breaker: ArcSwap::from_pointee(CircuitBreaker::with_config_and_label(
                 self.circuit_breaker_config,
                 metadata.spec.url.clone(),
@@ -527,6 +531,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             zmq_connect_started: Arc::new(AtomicBool::new(false)),
             zmq_connect_abort: Arc::new(ArcSwapOption::empty()),
             superseded: AtomicBool::new(false),
+            liveness_retired: Arc::new(AtomicBool::new(false)),
             reported_window: Default::default(),
             connect_signal_tx: self.connect_signal_tx,
             card_index,

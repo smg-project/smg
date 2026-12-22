@@ -1358,21 +1358,44 @@ impl LiveBatch {
     }
 }
 
-#[derive(Default)]
 struct LoadSourceSlot {
-    explicit: OnceLock<Arc<dyn LoadSource>>,
-    fallback: std::sync::RwLock<Option<Arc<dyn LoadSource>>>,
+    source: OnceLock<Arc<dyn LoadSource>>,
+    installed: watch::Sender<()>,
 }
 
 impl LoadSourceSlot {
-    fn get(&self) -> Option<Arc<dyn LoadSource>> {
-        let fallback = || self.fallback.read().unwrap_or_else(PoisonError::into_inner);
-        self.explicit.get().cloned().or_else(|| fallback().clone())
+    fn new() -> Self {
+        Self {
+            source: OnceLock::new(),
+            installed: watch::channel(()).0,
+        }
     }
 
-    fn set_default(&self, source: Arc<dyn LoadSource>) {
-        let lock = &self.fallback;
-        *lock.write().unwrap_or_else(PoisonError::into_inner) = Some(source);
+    fn is_set(&self) -> bool {
+        self.source.get().is_some()
+    }
+
+    fn load_sample(&self, rank: Option<i32>) -> Option<LoadSample> {
+        self.source.get()?.load_sample(rank)
+    }
+
+    fn note_progress(&self) {
+        if let Some(source) = self.source.get() {
+            source.note_engine_progress();
+        }
+    }
+
+    fn subscribe(&self) -> watch::Receiver<()> {
+        self.installed.subscribe()
+    }
+
+    fn set(&self, source: Arc<dyn LoadSource>) -> bool {
+        if self.source.set(source).is_ok() {
+            let _ = self.installed.send(());
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -1450,31 +1473,19 @@ impl KvEventRelay {
             live,
             tasks: Mutex::new(Vec::new()),
             prime_requests,
-            load_source: Arc::new(LoadSourceSlot::default()),
+            load_source: Arc::new(LoadSourceSlot::new()),
         })
     }
 
-    #[cfg(test)]
-    fn load_source(&self) -> Option<Arc<dyn LoadSource>> {
-        self.load_source.get()
+    #[cfg(not(feature = "test-util"))]
+    pub(crate) fn set_load_source(&self, source: Arc<dyn LoadSource>) {
+        let _ = self.load_source.set(source);
     }
 
-    pub(crate) fn set_default_load_source(&self, source: Arc<dyn LoadSource>) {
-        self.load_source.set_default(source);
-    }
-
-    #[cfg(all(test, not(feature = "test-util")))]
-    pub(crate) fn set_load_source(
-        &self,
-        source: Arc<dyn LoadSource>,
-    ) -> Result<(), Arc<dyn LoadSource>> {
-        self.load_source.explicit.set(source)
-    }
-
-    /// Install an explicit load source overriding any servicer default; returns `Err` if already set.
+    /// Install the relay's load source once; returns `true` if installed or `false` if already set.
     #[cfg(feature = "test-util")]
-    pub fn set_load_source(&self, source: Arc<dyn LoadSource>) -> Result<(), Arc<dyn LoadSource>> {
-        self.load_source.explicit.set(source)
+    pub fn set_load_source(&self, source: Arc<dyn LoadSource>) -> bool {
+        self.load_source.set(source)
     }
 
     pub(crate) fn for_publisher(
@@ -1795,7 +1806,8 @@ impl KvEventRelay {
             shared: Arc::clone(&self.shared),
             endpoint: label.to_string(),
             done: false,
-            source: self.load_source.get(),
+            source_installed: self.load_source.subscribe(),
+            source: Arc::clone(&self.load_source),
             records_before_first_batch,
             load_tick: self.config.load_tick,
             heartbeat_interval: self.config.heartbeat_interval,
@@ -2038,7 +2050,8 @@ struct Subscriber {
     shared: Arc<RelayCore>,
     endpoint: String,
     done: bool,
-    source: Option<Arc<dyn LoadSource>>,
+    source: Arc<LoadSourceSlot>,
+    source_installed: watch::Receiver<()>,
     records_before_first_batch: bool,
     load_tick: Duration,
     heartbeat_interval: Duration,
@@ -2094,7 +2107,7 @@ impl Subscriber {
     }
 
     fn current(&self, rank: Option<i32>) -> Option<LoadSample> {
-        self.source.as_ref()?.load_sample(rank)
+        self.source.load_sample(rank)
     }
 
     fn record(
@@ -2226,14 +2239,20 @@ impl Subscriber {
                 self.sent.insert(batch.dp_rank, batch.sequence_number);
                 return Some(Ok(self.stamped(batch)));
             }
-            let waited = if self.source.is_some() {
+            let waited = if self.source.is_set() {
                 let next_tick = self.next_tick;
                 tokio::select! {
                     received = self.rx.recv() => Waited::Live(received),
                     () = tokio::time::sleep_until(next_tick) => Waited::Tick,
                 }
             } else {
-                Waited::Live(self.rx.recv().await)
+                tokio::select! {
+                    received = self.rx.recv() => Waited::Live(received),
+                    Ok(()) = self.source_installed.changed() => {
+                        self.next_tick = tokio::time::Instant::now() + self.load_tick;
+                        continue;
+                    }
+                }
             };
             let received = match waited {
                 Waited::Tick => {
@@ -2559,9 +2578,7 @@ impl Relaying<'_> {
     }
 
     fn note_progress(&self) {
-        if let Some(source) = self.progress.get() {
-            source.note_engine_progress();
-        }
+        self.progress.note_progress();
     }
 
     fn relay(&mut self, sequence: u64, payload: &[u8]) {

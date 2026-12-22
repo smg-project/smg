@@ -579,7 +579,7 @@ async fn start_lab_with_loads_at(
         heartbeat_interval: heartbeat,
         heartbeat_backoff: backoff,
     });
-    assert!(relay.set_load_source(loads).is_ok());
+    relay.set_load_source(loads);
     relay.start();
     let mut lab = Lab {
         publisher,
@@ -635,7 +635,7 @@ async fn every_batch_a_subscriber_receives_carries_the_load_record() {
     let live = read(&mut stream).await;
     assert_eq!((live.sequence_number, record_of(&live).sample), (2, 3));
     let mut two_rank = start_rank_lab(2, 100).await;
-    assert!(two_rank.relay.set_load_source(StubLoads::new(2, 0)).is_ok());
+    two_rank.relay.set_load_source(StubLoads::new(2, 0));
     two_rank.prime().await;
     two_rank
         .publish(0, 1, &store_payload(1.0, &[2], Some(1)))
@@ -824,10 +824,8 @@ async fn a_live_batch_is_the_engines_progress_a_duplicate_a_heartbeat_and_a_repl
     );
     let late_loads = StubLoads::new(1, 0);
     let mut late = start_lab(100, true).await;
-    assert!(late
-        .relay
-        .set_load_source(Arc::<StubLoads>::clone(&late_loads))
-        .is_ok());
+    late.relay
+        .set_load_source(Arc::<StubLoads>::clone(&late_loads));
     let request = late.publish_until_replay_requested(3, &batch2, 0).await;
     late.send_replay(
         &request,
@@ -2156,7 +2154,7 @@ async fn every_rank_of_a_quiet_publisher_keeps_its_own_heartbeat() {
         ],
     )
     .await;
-    assert!(lab.relay.set_load_source(Arc::new(RankedLoads)).is_ok());
+    lab.relay.set_load_source(Arc::new(RankedLoads));
     lab.relay.start();
     lab.prime().await;
     lab.publish(0, 1, &store_payload(1.0, &[2], Some(1))).await;
@@ -2202,7 +2200,7 @@ async fn a_quiet_rank_keeps_its_own_heartbeat_while_another_publishes() {
         ],
     )
     .await;
-    assert!(lab.relay.set_load_source(Arc::new(RankedLoads)).is_ok());
+    lab.relay.set_load_source(Arc::new(RankedLoads));
     lab.relay.start();
     lab.prime().await;
     let mut stream = lab.subscribe(0).expect("both windows");
@@ -3794,10 +3792,7 @@ async fn the_replay_tips_sequence_live_with_another_payload_is_a_restart() {
 async fn the_live_copies_of_replayed_batches_are_the_engines_progress_once() {
     let loads = StubLoads::new(1, 0);
     let mut lab = start_lab_unanswered(100, true).await;
-    assert!(lab
-        .relay
-        .set_load_source(Arc::<StubLoads>::clone(&loads))
-        .is_ok());
+    lab.relay.set_load_source(Arc::<StubLoads>::clone(&loads));
     let batch2 = golden::bytes(golden::BATCH2);
     let request = lab.replay_requested(0).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -4946,7 +4941,7 @@ async fn queued_due_records_include_queue_wait_in_age_ms() {
         ],
     )
     .await;
-    assert!(lab.relay.set_load_source(Arc::new(AgedRanks)).is_ok());
+    lab.relay.set_load_source(Arc::new(AgedRanks));
     lab.relay.start();
 
     let mut stream = lab
@@ -5001,7 +4996,7 @@ async fn buffered_due_rank_age_excludes_earlier_rank_read_time() {
         ],
     )
     .await;
-    assert!(lab.relay.set_load_source(Arc::new(SlowRank0)).is_ok());
+    lab.relay.set_load_source(Arc::new(SlowRank0));
     lab.relay.start();
 
     let mut stream = lab
@@ -5063,10 +5058,8 @@ async fn subscriber_reemits_identical_positive_prefill_work_on_new_sample_instan
         ],
     )
     .await;
-    assert!(lab
-        .relay
-        .set_load_source(Arc::clone(&source) as Arc<dyn LoadSource>)
-        .is_ok());
+    lab.relay
+        .set_load_source(Arc::clone(&source) as Arc<dyn LoadSource>);
     lab.relay.start();
 
     let mut stream = lab
@@ -5129,7 +5122,7 @@ async fn first_due_record_includes_post_measurement_delay_in_age_ms() {
         ],
     )
     .await;
-    assert!(lab.relay.set_load_source(Arc::new(SlowRank1)).is_ok());
+    lab.relay.set_load_source(Arc::new(SlowRank1));
     lab.relay.start();
 
     let mut stream = lab
@@ -5183,7 +5176,7 @@ async fn due_records_include_construction_delay_after_measurement_in_age_ms() {
         ],
     )
     .await;
-    assert!(lab.relay.set_load_source(Arc::new(SlowBuild)).is_ok());
+    lab.relay.set_load_source(Arc::new(SlowBuild));
     lab.relay.start();
 
     let mut stream = lab
@@ -5971,43 +5964,77 @@ fn all_ranks_unknown_before_sums_across_ranks_and_inverted_lose_range_is_noop() 
     assert_eq!(core.lock_all().unknown_before(), 2);
 }
 
-#[test]
-fn default_load_source_rebinds_on_reattach_and_explicit_override_wins() {
-    struct FixedLoad(u32);
-    impl LoadSource for FixedLoad {
+#[tokio::test(start_paused = true)]
+async fn late_load_source_install_rejects_duplicate_and_wakes_open_subscriber() {
+    struct CountingLoad {
+        running: u32,
+        progress: AtomicU64,
+    }
+    impl LoadSource for CountingLoad {
         fn load(&self, _dp_rank: Option<i32>) -> Option<common::EngineLoad> {
             Some(common::EngineLoad {
-                running_requests: self.0,
+                running_requests: self.running,
                 ..Default::default()
             })
         }
+        fn note_engine_progress(&self) {
+            self.progress.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
-    let relay = KvEventRelay::new(RelayConfig::for_publisher(
-        "ipc:///tmp/unused",
-        None,
-        "kv",
-        1,
-    ));
-    assert!(relay.load_source().is_none());
+    let start = tokio::time::Instant::now();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let unbound = format!("ipc://{}", dir.path().join("late-load.ipc").display());
+    let mut cfg = RelayConfig::for_publisher(&unbound, None, "kv", 1);
+    cfg.load_tick = Duration::from_millis(100);
+    cfg.heartbeat_interval = Duration::from_secs(1);
+    cfg.heartbeat_backoff = Duration::from_secs(5);
+    let relay = KvEventRelay::new(cfg);
 
-    let read_running = || {
-        relay
-            .load_source()
-            .and_then(|s| s.load(Some(0)))
-            .map(|load| load.running_requests)
-    };
-    relay.set_default_load_source(Arc::new(FixedLoad(1)));
-    assert_eq!(read_running(), Some(1));
+    let mut stream = relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+        })
+        .expect("subscribe");
+    let mut next_fut = std::pin::pin!(stream.next());
+    assert!(futures::poll!(next_fut.as_mut()).is_pending());
 
-    relay.set_default_load_source(Arc::new(FixedLoad(2)));
-    assert_eq!(read_running(), Some(2));
+    tokio::time::advance(Duration::from_millis(50)).await;
+    assert!(futures::poll!(next_fut.as_mut()).is_pending());
 
-    assert!(relay.set_load_source(Arc::new(FixedLoad(3))).is_ok());
-    assert_eq!(read_running(), Some(3));
+    let first = Arc::new(CountingLoad {
+        running: 11,
+        progress: AtomicU64::new(0),
+    });
+    let second = Arc::new(CountingLoad {
+        running: 22,
+        progress: AtomicU64::new(0),
+    });
+    assert!(relay
+        .load_source
+        .set(Arc::clone(&first) as Arc<dyn LoadSource>));
+    assert!(!relay
+        .load_source
+        .set(Arc::clone(&second) as Arc<dyn LoadSource>));
+    relay.load_source.note_progress();
+    assert_eq!(first.progress.load(Ordering::Relaxed), 1);
+    assert_eq!(second.progress.load(Ordering::Relaxed), 0);
 
-    relay.set_default_load_source(Arc::new(FixedLoad(4)));
-    assert_eq!(read_running(), Some(3));
-    assert!(relay.set_load_source(Arc::new(FixedLoad(5))).is_err());
-    assert_eq!(read_running(), Some(3));
+    assert!(futures::poll!(next_fut.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_millis(50)).await;
+    assert!(futures::poll!(next_fut.as_mut()).is_pending());
+
+    tokio::time::advance(Duration::from_millis(50)).await;
+    let batch = timeout(Duration::from_secs(5), next_fut)
+        .await
+        .expect("heartbeat timeout")
+        .expect("stream open")
+        .expect("ok batch");
+    assert_eq!(start.elapsed(), Duration::from_millis(150));
+    let load = batch.load.expect("load record");
+    assert!(load.load_only);
+    assert_eq!(load.sample, 1);
+    assert_eq!(load.running_requests, 11);
 }
