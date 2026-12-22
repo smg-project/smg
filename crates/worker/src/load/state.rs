@@ -694,6 +694,14 @@ pub struct LoadCursor {
     sequence: u64,
 }
 
+impl LoadCursor {
+    /// Whether `self` is strictly later than `other` on the same non-zero publisher stream.
+    #[inline]
+    pub fn is_after(self, other: Self) -> bool {
+        self.stream != 0 && self.stream == other.stream && self.sequence > other.sequence
+    }
+}
+
 #[derive(Clone, Default)]
 enum ChangedKeys {
     #[default]
@@ -4177,5 +4185,34 @@ mod tests {
             .publication_at(url, next.as_ref())
             .expect("successor publication");
         assert!(p_withdrawn < p_next);
+    }
+
+    #[test]
+    fn load_cursor_is_after_orders_same_nonzero_stream_only() {
+        let a1 = LoadCursor {
+            stream: 1,
+            sequence: 1,
+        };
+        let a2 = LoadCursor {
+            stream: 1,
+            sequence: 2,
+        };
+        let b3 = LoadCursor {
+            stream: 2,
+            sequence: 3,
+        };
+        let zero1 = LoadCursor {
+            stream: 0,
+            sequence: 1,
+        };
+        let zero2 = LoadCursor {
+            stream: 0,
+            sequence: 2,
+        };
+        assert!(a2.is_after(a1));
+        assert!(!a1.is_after(a2));
+        assert!(!a1.is_after(a1));
+        assert!(!b3.is_after(a2));
+        assert!(!zero2.is_after(zero1));
     }
 }

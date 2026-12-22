@@ -2429,11 +2429,20 @@ fn retain_retry(retry: &mut RetryMap, key: Key, held: &Held, given: Option<&Arc<
     let Some(new_pub) = new.publication_at(&held.filed, held.worker.as_ref()) else {
         return;
     };
-    let retained_pub = slot
-        .as_ref()
-        .and_then(|old| old.publication_at(&held.filed, held.worker.as_ref()))
-        .unwrap_or(0);
-    if new_pub > held.publication && new_pub >= retained_pub {
+    if new_pub <= held.publication {
+        return;
+    }
+    let replace = match slot.as_ref() {
+        None => true,
+        Some(old) => {
+            let retained_pub = old
+                .publication_at(&held.filed, held.worker.as_ref())
+                .unwrap_or(0);
+            new_pub > retained_pub
+                || (new_pub == retained_pub && new.cursor().is_after(old.cursor()))
+        }
+    };
+    if replace {
         *slot = Some(Arc::clone(new));
     }
 }

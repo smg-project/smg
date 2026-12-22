@@ -3009,3 +3009,126 @@ async fn retain_retry_replaces_same_publication_snapshot_to_release_obsolete_fle
         "already-read publication for A must not retain S3 on a later url() panic"
     );
 }
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn retain_retry_keeps_newer_same_stream_snapshot_on_reverse_order_joins() {
+    let mask_a = Arc::new(AtomicU8::new(0));
+    let mask_b = Arc::new(AtomicU8::new(0));
+    let wa = panicking_worker(0, None, Arc::clone(&mask_a));
+    let wb = panicking_worker(1, None, Arc::clone(&mask_b));
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.register(Arc::clone(&wa)).expect("wa");
+    registry.register(Arc::clone(&wb)).expect("wb");
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    monitor.apply_pushed_load(&wa, 0, &QueuedSample(10), t0);
+    monitor.apply_pushed_load(&wb, 0, &QueuedSample(1), t0);
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+
+    let mut admitted = Admitted::new(2);
+    admitted.admit(
+        "a",
+        (i32::MIN, -1),
+        vec![queued_and_sent(5.0)],
+        COUNT_ONLY,
+        [0],
+    );
+    admitted.admit(
+        "c",
+        (i32::MIN, -1),
+        vec![queued_and_sent(5.0)],
+        COUNT_ONLY,
+        [0],
+    );
+    let limits_a = admitted.load_limits(0, MODEL).expect("a");
+    let limits_c = admitted.load_limits(1, MODEL).expect("c");
+    let list_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&wa), Arc::clone(&wb)]);
+    let ids_a = [worker_id(&*wa), worker_id(&*wb)];
+    admitted.staffed(&limits_a, 0, (&list_a, &ids_a, None), Some(&s0), &clock, t0);
+
+    monitor.apply_pushed_load(&wa, 0, &QueuedSample(0), t0 + Duration::from_secs(1));
+    monitor.flush_pushed_for_test();
+    let s1 = monitor.load_snapshot();
+    let s1_weak = Arc::downgrade(&s1);
+
+    monitor.apply_pushed_load(&wb, 0, &QueuedSample(7), t0 + Duration::from_secs(2));
+    monitor.flush_pushed_for_test();
+    let s2 = monitor.load_snapshot();
+    let s2_weak = Arc::downgrade(&s2);
+    drop(monitor);
+    assert_eq!(
+        s2.publication_at(&url_of(0), wa.as_ref()),
+        s1.publication_at(&url_of(0), wa.as_ref()),
+        "S2 must carry A's exact same unread publication number as S1"
+    );
+
+    let other1 = ready_worker("http://rev-pub-other-1:8000", MODEL);
+    let other2 = ready_worker("http://rev-pub-other-2:8000", MODEL);
+    let list_c1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&other1)]);
+    let list_c2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&other2)]);
+    let ids_c1 = [worker_id(&*other1)];
+    let ids_c2 = [worker_id(&*other2)];
+
+    let join_c =
+        |list: &Arc<[Arc<dyn Worker>]>, ids: &[WorkerId], snap: &Arc<LoadSnapshot>, at: Instant| {
+            let mut deferred = DeferredDrops::default();
+            admitted.staffed_into_pools(
+                &limits_c,
+                &[Some((0, (list, None, ids, None, 0)))],
+                Some(snap),
+                (&clock, at),
+                &mut deferred,
+                (|_| true, |_| {}),
+            );
+        };
+
+    mask_a.store(PANIC_URL, SeqCst);
+    mask_b.store(PANIC_URL, SeqCst);
+    join_c(&list_c1, &ids_c1, &s2, t0 + Duration::from_secs(2));
+    drop(s2);
+    assert_eq!(
+        s2_weak.strong_count(),
+        2,
+        "S2 must be retained for both A and B after failing url() reads"
+    );
+
+    join_c(&list_c2, &ids_c2, &s1, t0 + Duration::from_secs(2));
+    drop(s1);
+    assert!(
+        s1_weak.upgrade().is_none(),
+        "delayed earlier same-stream snapshot S1 must not replace S2 or stay pinned (strong_count={})",
+        s1_weak.strong_count()
+    );
+    assert_eq!(
+        s2_weak.strong_count(),
+        2,
+        "S2 must remain retained for both A and B after delayed S1 join"
+    );
+
+    mask_a.store(0, SeqCst);
+    mask_b.store(0, SeqCst);
+    let (deferred, faults) = admitted.swept(&clock, t0 + Duration::from_secs(3));
+    drop(deferred);
+    assert_eq!(faults, 0);
+    assert_eq!(
+        s2_weak.strong_count(),
+        0,
+        "sweep must release S2 once both workers recover"
+    );
+    let mut uses = Vec::new();
+    admitted.uses(|u| {
+        if u.admission == "a" {
+            uses.push((u.used, u.workers));
+        }
+    });
+    assert_eq!(uses, [(7.0, 2)]);
+}
