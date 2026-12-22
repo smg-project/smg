@@ -763,8 +763,10 @@ stages.scorer_with("least-pending", |build| {
 
 - A polled report that keeps a rank's pushed record takes the earlier of two instants.
   One is the poll's own.
-  The other is that of the last pushed record the monitor took for the worker, of whatever rank.
+  The other is the newest kept record's, of a rank that has reported where one has.
   Each kept rank keeps its own record's instant.
+
+- While a worker's ranks are renumbered, a polled report that reads none of the poll's own ranks takes the second instant alone.
 
 - Where one row's report lists several ranks, the row has a value only where every rank it lists states the name under one unit.
   The listed values are then made one as `across_ranks` says, under the oldest sample among them.

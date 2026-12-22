@@ -46,6 +46,7 @@ use crate::{
 };
 
 mod bands;
+mod decision_guard_owed_wakes;
 mod decode_call;
 mod dispatched;
 mod each_worker;

@@ -623,11 +623,6 @@ fn check_queues(scheduler: &AdmissionScheduler, at: &At) -> Result<(), SpecError
             let reason = "a whole number from 1 to under the queue's `timeout_ms`";
             return Err(at.bad("starvation_threshold_ms", ms, reason));
         }
-        let ages = queue.starvation_threshold_ms.is_some();
-        let refused = queue.order.and_then(|order| refused_order(order, ages));
-        if let Some((written, reason)) = refused {
-            return Err(at.bad("order", written, reason));
-        }
     }
     if scheduler.size.is_none() && scheduler.cap() > u32::from(u16::MAX) {
         return Err(at.bad("size", UNSET, SIZES_OVER_A_CAP));
@@ -656,30 +651,6 @@ fn check_queues(scheduler: &AdmissionScheduler, at: &At) -> Result<(), SpecError
         }
     }
     Ok(())
-}
-
-const fn refused_order(order: QueueOrder, ages: bool) -> Option<(&'static str, &'static str)> {
-    match order {
-        QueueOrder::Fifo => None,
-        QueueOrder::FirstFit | QueueOrder::BestFit | QueueOrder::SmallestFirst if ages => None,
-        QueueOrder::FirstFit => Some((
-            "first-fit",
-            "an order of a queue with no `starvation_threshold_ms`: state one, or write `fifo`",
-        )),
-        QueueOrder::BestFit => Some((
-            "best-fit",
-            "an order of a queue with no `starvation_threshold_ms`: state one, or write `fifo`",
-        )),
-        QueueOrder::SmallestFirst => Some((
-            "smallest-first",
-            "an order of a queue with no `starvation_threshold_ms`: state one, or write `fifo`",
-        )),
-        QueueOrder::TenantFair if ages => None,
-        QueueOrder::TenantFair => Some((
-            "tenant-fair",
-            "an order of a queue with no `starvation_threshold_ms`: state one, or write `fifo`",
-        )),
-    }
 }
 
 fn check_retry_range(range: &Bounds<u16>, at: &At) -> Result<(), SpecError> {

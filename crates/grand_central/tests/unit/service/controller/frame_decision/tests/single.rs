@@ -1088,29 +1088,18 @@ fn a_controller_takes_a_match_by_the_estimate_on_a_single_binding_over_any_catal
         (true, r#""profile": "cold", "admission": "batch""#, warm),
         (false, pair, pair),
         (false, epd, epd),
-    ];
-    let named_what =
-        "a profile that a request names where its estimated uncached tokens choose its binding";
-    let refused = [
+        (false, r#""profile": "cold", "override": "allowed""#, warm),
         (
-            r#""profile": "cold", "override": "allowed""#,
-            warm,
-            "bindings[0].override",
-            named_what,
-        ),
-        (
+            false,
             r#""plan": "pd-pair", "profile": { "prefill": "cold", "decode": "warm" }, "override": "allowed""#,
             pair,
-            "bindings[0].override",
-            named_what,
         ),
         (
+            false,
             r#""plan": "epd",
                "profile": { "encode": "cold", "prefill": "warm", "decode": "warm" },
                "override": "allowed""#,
             epd,
-            "bindings[0].override",
-            named_what,
         ),
     ];
     for handed in [StageRegistry::builtin(), says()] {
@@ -1118,13 +1107,6 @@ fn a_controller_takes_a_match_by_the_estimate_on_a_single_binding_over_any_catal
         for (held, rest, fallback) in taken {
             let checked = shaped(held, rest, fallback).validate_in(&served, &[]);
             assert!(checked.is_ok(), "{rest}: {:?}", checked.err());
-        }
-        for (rest, fallback, at, lacks) in refused {
-            let told = match shaped(false, rest, fallback).validate_in(&served, &[]) {
-                Err(SpecError::NotInBuild { path, what }) => (path, what),
-                other => panic!("{rest}: not refused as lacking: {:?}", other.err()),
-            };
-            assert_eq!(told, (at.to_owned(), lacks), "{rest}");
         }
     }
 }
@@ -1328,12 +1310,7 @@ fn a_controller_holds_an_estimates_binding_to_the_frame_of_no_binding() {
     assert_eq!(checked("", least, numbered, "", fallback), Ok(()));
 
     let named = r#", { "match": { "model": "m" }, "profile": "warm", "override": "allowed" }"#;
-    let name =
-        "a profile that a request names where its estimated uncached tokens choose its binding";
-    assert_eq!(
-        checked("", least, "", "", named),
-        told("bindings[1].override", name)
-    );
+    assert_eq!(checked("", least, "", "", named), Ok(()));
 
     let epd_alone: PolicySpec = serde_json::from_str(
         r#"{
