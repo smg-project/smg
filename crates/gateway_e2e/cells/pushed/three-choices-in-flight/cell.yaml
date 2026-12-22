@@ -1,4 +1,4 @@
-shows: While a chat of three choices runs on a gRPC worker, the gateway holds one active load guard and counts one request in flight under a `sent.in_flight` load limit.
+shows: While a chat of three choices runs on a gRPC worker, the gateway holds one active load guard and counts one request in flight under a `candidate.in_flight` load limit.
 
 not_under:
   - file: not-under-three-in-flight.yaml

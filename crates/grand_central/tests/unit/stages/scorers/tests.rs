@@ -10,6 +10,25 @@ use crate::{
     Draw,
 };
 
+impl ResidentWork {
+    fn reported_cost(
+        &self,
+        in_flight: u32,
+        r: &LoadRow,
+        credit_tokens: u64,
+        credit_requests: u64,
+    ) -> f32 {
+        Self::reported_cost_of(
+            self.request_tokens as f32,
+            self.mean_prefill_tokens as f32,
+            in_flight,
+            r,
+            credit_tokens,
+            credit_requests,
+        )
+    }
+}
+
 pub(crate) fn candidate(position: u32, in_flight: u32) -> Candidate {
     Candidate {
         position,
@@ -181,7 +200,7 @@ fn field_sums_match_the_terms_read_in_name_order() {
             });
             let stage = LeastCost::new(terms.clone(), CostMargin::default(), Some(rule));
             costs.clear();
-            stage.collect_costs(&facts, &rows, &kept, &mut costs, |row| row.load.as_ref());
+            stage.collect_costs(&facts, &rows, &kept, &mut costs);
             assert_eq!(costs.len(), rows.len());
             for (row, &cost) in rows.iter().zip(&costs) {
                 assert_eq!(
@@ -235,7 +254,6 @@ fn a_document_with_one_term_costs_its_field_times_the_coefficient() {
             &[row, zero, candidate(2, 0)],
             &[0, 1, 2],
             &mut costs,
-            |row| row.load.as_ref(),
         );
         assert_eq!(cost_bits(costs[0]), (false, want.to_bits()), "{name}");
         assert_eq!(cost_bits(costs[1]), (false, 0.0f64.to_bits()), "{name}");
@@ -633,6 +651,18 @@ fn resident_work_prices_the_requests_in_transit_at_the_workers_mean_context() {
         rw.reported_cost(idle.in_flight, &resident(0, 0), 0, 0),
         2.0 * DEFAULT_MEAN_PREFILL_TOKENS as f32 + 2.0 * 1_000.0
     );
+}
+
+#[test]
+fn resident_work_scores_unaccounted_work_at_its_configured_mean_prefill() {
+    let rw = ResidentWork {
+        mean_prefill_tokens: 256,
+        ..ResidentWork::new(0)
+    };
+    let mut pool = [candidate(0, 1), candidate(1, 1)];
+    pool[0].load = Some(resident(0, 0));
+    pool[1].load = Some(resident(1, 512));
+    assert_eq!(resident_scores(&rw, &pool), [1.0, 0.0]);
 }
 
 #[test]
