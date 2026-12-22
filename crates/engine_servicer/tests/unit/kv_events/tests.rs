@@ -5305,6 +5305,7 @@ async fn tonic_encode_body_flushes_one_load_bearing_relay_batch_per_frame() {
             start_sequence_number: 0,
             load_records_before_first_batch: true,
             loads_only: false,
+            content_hashes_only: false,
         })
         .expect("two-rank stream");
     let mut body: Pin<Box<EncodeBody<BatchEncoder, BoxStream<common::KvEventBatch>>>> =

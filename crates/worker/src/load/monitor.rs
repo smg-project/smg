@@ -636,6 +636,7 @@ struct PollMerge {
     replayed_push: bool,
     revision: u64,
     freshness: Option<Arc<[Option<Instant>]>>,
+    report_fresh: Option<Instant>,
     transient_window: bool,
     placeholder_observe: Vec<(i32, Instant)>,
 }
@@ -1076,15 +1077,19 @@ struct NewestSample {
 }
 
 impl NewestSample {
-    fn note(&mut self, row: &SchedulerLoadSnapshot) {
-        if let Some(at) = row.sampled_at {
-            let slot = if row.is_placeholder {
+    fn note_at(&mut self, is_placeholder: bool, at: Option<Instant>) {
+        if let Some(at) = at {
+            let slot = if is_placeholder {
                 &mut self.placeholder
             } else {
                 &mut self.reported
             };
             *slot = Some(slot.map_or(at, |prev| prev.max(at)));
         }
+    }
+
+    fn note(&mut self, row: &SchedulerLoadSnapshot) {
+        self.note_at(row.is_placeholder, row.sampled_at);
     }
 
     fn get(&self) -> Option<Instant> {
@@ -2150,7 +2155,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 let load = Arc::new(load);
                 let mut report =
                     LoadOutcome::report_with_observe(Arc::clone(&load), &merge.placeholder_observe)
-                        .with_push(merge.revision, merge.freshness);
+                        .with_push_report(merge.revision, merge.freshness, merge.report_fresh);
                 if merge.transient_window {
                     report = report.transient_window();
                 }
@@ -2268,11 +2273,13 @@ impl<G: Generation> WorkerMonitor<G> {
             let mut merged = MergedPoll::default();
             let mut carries_capacity = false;
             let mut transient_window = false;
+            let mut poll_sampled_at = received;
             if let Some(load) = response {
                 // A gateway rollup repeats rank numbers across downstream workers.
                 let ranks = load.ranks_are_dp_ranks();
                 carries_capacity = ranks && load.has_absolute_token_data();
                 let sampled_at = *load.sampled_at.get_or_insert(received);
+                poll_sampled_at = sampled_at;
                 if ranks {
                     let polled_rows = load.loads.len();
                     match file.as_deref_mut() {
@@ -2334,20 +2341,46 @@ impl<G: Generation> WorkerMonitor<G> {
                     }
                 }
             }
-            let (revision, freshness) =
-                file.as_deref()
-                    .filter(|_| merged.pushed > 0)
-                    .map_or((0, None), |f| {
-                        (
-                            f.revision,
-                            response.as_ref().and_then(|l| f.freshness_for(l)),
-                        )
-                    });
+            let (revision, freshness, report_fresh) = file
+                .as_deref()
+                .filter(|_| merged.pushed > 0)
+                .map_or((0, None, None), |f| {
+                    let freshness = response.as_ref().and_then(|l| f.freshness_for(l));
+                    let report_fresh =
+                        freshness
+                            .as_deref()
+                            .zip(response.as_ref())
+                            .map(|(fresh, l)| {
+                                let mut cutoff = NewestSample::default();
+                                let mut polled = false;
+                                for (row, &at) in l.loads.iter().zip(fresh) {
+                                    if row.verdict_excluded {
+                                        continue;
+                                    }
+                                    if merged.pushed_ranks.contains(&row.dp_rank) {
+                                        let ts = match (row.sampled_at, at) {
+                                            (Some(a), Some(b)) => Some(a.max(b)),
+                                            (a, b) => a.or(b),
+                                        };
+                                        cutoff.note_at(row.is_placeholder, ts);
+                                    } else {
+                                        polled = true;
+                                    }
+                                }
+                                match cutoff.get() {
+                                    Some(at) if polled => at.min(poll_sampled_at),
+                                    Some(at) => at,
+                                    None => poll_sampled_at,
+                                }
+                            });
+                    (f.revision, freshness, report_fresh)
+                });
             capacity.push(PollMerge {
                 carries_capacity,
                 replayed_push: merged.replayed_push,
                 revision,
                 freshness,
+                report_fresh,
                 transient_window,
                 placeholder_observe: std::mem::take(&mut merged.placeholder_observe),
             });

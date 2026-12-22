@@ -106,13 +106,23 @@ impl LoadOutcome {
     }
 
     pub(super) fn with_push(
+        self,
+        revision: u64,
+        rank_fresh_at: Option<Arc<[Option<Instant>]>>,
+    ) -> Self {
+        self.with_push_report(revision, rank_fresh_at, None)
+    }
+
+    pub(super) fn with_push_report(
         mut self,
         revision: u64,
         rank_fresh_at: Option<Arc<[Option<Instant>]>>,
+        report_fresh_at: Option<Instant>,
     ) -> Self {
         if let Self::Report(sample, _) = &mut self {
             sample.revision = revision;
             sample.rank_fresh_at = rank_fresh_at;
+            sample.update_retention(report_fresh_at);
         }
         self
     }
@@ -279,10 +289,9 @@ pub(super) struct Reading {
     window_incomplete: bool,
     window_transient: bool,
     state: SampleState,
-    /// Newest sample instant of a current rank with running or waiting work, read at ingestion;
-    /// `None` when all are idle or the reading was not built `Live`. Retention ages the older of
-    /// this and `sampled_at`, since a mixed poll stamps its own rows after the report's instant.
-    busy_sampled_at: Option<Instant>,
+    /// Effective retention timestamp: the older of the report's and newest busy rank's freshness
+    /// instants (`None` when all current ranks are idle or the reading was not built `Live`).
+    retention_at: Option<Instant>,
     placeholder_waiting: bool,
     replayed: bool,
     decode_slot: Option<NonZeroU32>,
@@ -327,7 +336,9 @@ impl Reading {
                 )
             },
         );
-        let busy_sampled_at = busy_at.filter(|_| state == SampleState::Live);
+        let retention_at = busy_at
+            .filter(|_| state == SampleState::Live)
+            .map(|busy| sampled_at.min(busy));
         let complete = load.lists_every_rank() && n == load.loads.len();
         let (complete_ranks, complete_at) = if complete {
             (
@@ -384,7 +395,7 @@ impl Reading {
             window_incomplete,
             window_transient: false,
             state,
-            busy_sampled_at,
+            retention_at,
             placeholder_waiting,
             replayed: false,
             decode_slot: None,
@@ -515,35 +526,51 @@ impl Reading {
         matches!(self.state, SampleState::Live | SampleState::KeptForScoring)
     }
 
+    fn update_retention(&mut self, report_fresh_at: Option<Instant>) {
+        let Some(fresh) = self.rank_fresh_at.as_deref() else {
+            return;
+        };
+        if self.retention_at.is_none() {
+            return;
+        }
+        let mut reported: Option<Instant> = None;
+        let mut placeholder: Option<Instant> = None;
+        let mut busy_fresh: Option<Instant> = None;
+        for (i, r) in self.load.loads.iter().enumerate() {
+            if r.verdict_excluded {
+                continue;
+            }
+            let at = fresh.get(i).copied().flatten();
+            let row_at = match (r.sampled_at, at) {
+                (Some(a), Some(b)) => a.max(b),
+                (a, b) => a.or(b).unwrap_or(self.sampled_at),
+            };
+            if r.num_running_reqs > 0 || r.num_waiting_reqs > 0 {
+                busy_fresh = Some(busy_fresh.map_or(row_at, |p| p.max(row_at)));
+            }
+            if report_fresh_at.is_none() {
+                let slot = if r.is_placeholder {
+                    &mut placeholder
+                } else {
+                    &mut reported
+                };
+                *slot = Some(slot.map_or(row_at, |p| p.max(row_at)));
+            }
+        }
+        let report_at = report_fresh_at
+            .or(reported)
+            .or(placeholder)
+            .unwrap_or(self.sampled_at);
+        self.retention_at = busy_fresh.map(|busy| report_at.min(busy));
+    }
+
     fn retained_state(&self, failed_at: Option<Instant>) -> Option<SampleState> {
         if !self.scored() {
             return None;
         }
         let recent = failed_at
-            .zip(self.busy_sampled_at)
-            .is_some_and(|(now, busy_at)| {
-                let (report_at, busy_at) =
-                    self.rank_fresh_at
-                        .as_deref()
-                        .map_or((self.sampled_at, busy_at), |fresh| {
-                            let mut report_fresh = self.sampled_at;
-                            let mut busy_fresh = busy_at;
-                            for (r, &at) in self.load.loads.iter().zip(fresh) {
-                                if r.verdict_excluded {
-                                    continue;
-                                }
-                                let Some(at) = at else {
-                                    continue;
-                                };
-                                report_fresh = report_fresh.max(at);
-                                if r.num_running_reqs > 0 || r.num_waiting_reqs > 0 {
-                                    busy_fresh = busy_fresh.max(at);
-                                }
-                            }
-                            (report_fresh, busy_fresh)
-                        });
-                now.saturating_duration_since(report_at.min(busy_at)) < KEPT_REPORT_LIFE
-            });
+            .zip(self.retention_at)
+            .is_some_and(|(now, at)| now.saturating_duration_since(at) < KEPT_REPORT_LIFE);
         let next = if recent {
             SampleState::KeptForScoring
         } else {
@@ -2222,7 +2249,7 @@ impl<G: Generation> LoadState<G> {
                 return;
             };
             sample.sampled_at -= by;
-            sample.busy_sampled_at = sample.busy_sampled_at.map(|at| at - by);
+            sample.retention_at = sample.retention_at.map(|at| at - by);
             changed.record(key);
         });
     }
@@ -5898,7 +5925,7 @@ mod tests {
             loads: vec![
                 SchedulerLoadSnapshot {
                     dp_rank: 0,
-                    num_running_reqs: 0,
+                    num_running_reqs: 1,
                     sampled_at: Some(now - std::time::Duration::from_secs(5)),
                     verdict_excluded: true,
                     ..Default::default()
