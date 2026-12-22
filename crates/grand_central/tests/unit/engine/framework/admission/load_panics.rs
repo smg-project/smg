@@ -7,7 +7,7 @@ use std::{
     panic::{catch_unwind, panic_any, AssertUnwindSafe},
     rc::Rc,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::SeqCst},
         mpsc, Arc,
     },
     thread,
@@ -17,7 +17,7 @@ use std::{
 use parking_lot::Mutex;
 use smg_worker::{
     identity::basic::{Worker, WorkerLoadGuard},
-    test_support::{ready_worker, without_runtime_state},
+    test_support::{panicking_reads_with, ready_worker, without_runtime_state},
 };
 
 use super::{
@@ -3162,4 +3162,112 @@ fn orphaned_booking_unbook_after_worker_weak_expires_with_latched_panic_terminat
         .expect("orphaned booking unbook thread panicked");
     assert_eq!(member.load.over.load(SeqCst) & over_bit(0, 0), 0);
     assert_eq!(member.load.unsent_in_flight.load(SeqCst), 0);
+}
+
+#[test]
+fn crossed_with_latched_panic_does_not_upgrade_or_drop_last_worker_arc() {
+    struct UnbookOnWorkerDrop {
+        bookings: Arc<super::super::booked::Bookings>,
+        key: Key,
+        crosser: Arc<Mutex<Option<thread::ThreadId>>>,
+        dropped_on_crosser: Arc<AtomicBool>,
+        unbooked: Arc<AtomicUsize>,
+    }
+    impl Drop for UnbookOnWorkerDrop {
+        fn drop(&mut self) {
+            if self
+                .crosser
+                .lock()
+                .is_some_and(|id| id == thread::current().id())
+            {
+                self.dropped_on_crosser.store(true, SeqCst);
+            }
+            self.bookings.unbook(self.key, FIRST);
+            self.unbooked.fetch_add(1, SeqCst);
+        }
+    }
+
+    let dropped_on_crosser = Arc::new(AtomicBool::new(false));
+    for _ in 0..200 {
+        let crosser_id = Arc::new(Mutex::new(None));
+        let unbooked = Arc::new(AtomicUsize::new(0));
+        let on_drop_guard = Arc::new(Mutex::new(None::<UnbookOnWorkerDrop>));
+        let guard_holder = Arc::clone(&on_drop_guard);
+        let on_drop: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = &guard_holder;
+        });
+        let worker = panicking_reads_with(
+            ready_worker("http://w0:8000", MODEL),
+            Arc::new(AtomicU8::new(0)),
+            on_drop,
+        );
+        let rules = vec![
+            LoadLimitRule {
+                index: 0,
+                pool: 0,
+                ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, None)
+            },
+            LoadLimitRule {
+                index: 1,
+                pool: 1,
+                ..live(1, 10.0)
+            },
+        ];
+        let (room, _start) = room_with(COUNT_ONLY, rules, Arc::from([Arc::clone(&worker)]), &[]);
+        let target = Target {
+            id: room.ids[0],
+            ..Target::default()
+        };
+        assert!(room.admitted.record(
+            Key::Lease(1),
+            &room.load_limits,
+            Part::default(),
+            FIRST,
+            &target,
+        ));
+        let member = room
+            .admitted
+            .member_of(&room.load_limits, 0, (room.ids[0], 0))
+            .expect("pool 0 member must exist");
+        assert!(member.load.live_worker.is_some());
+        member.load.load_panicked.store(true, SeqCst);
+
+        let bookings = room.admitted.shared_bookings();
+        *on_drop_guard.lock() = Some(UnbookOnWorkerDrop {
+            bookings,
+            key: Key::Lease(1),
+            crosser: Arc::clone(&crosser_id),
+            dropped_on_crosser: Arc::clone(&dropped_on_crosser),
+            unbooked: Arc::clone(&unbooked),
+        });
+        drop(on_drop_guard);
+        drop(room);
+        assert_eq!(Arc::strong_count(&worker), 1);
+
+        let entered = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let entered_bg = Arc::clone(&entered);
+        let stop_bg = Arc::clone(&stop);
+        let crosser_bg = Arc::clone(&crosser_id);
+        let member_bg = Arc::clone(&member);
+        let handle = thread::spawn(move || {
+            *crosser_bg.lock() = Some(thread::current().id());
+            while !stop_bg.load(SeqCst) {
+                let _ = member_bg.crossed();
+                entered_bg.store(true, SeqCst);
+            }
+        });
+
+        while !entered.load(SeqCst) {
+            thread::yield_now();
+        }
+        drop(worker);
+        stop.store(true, SeqCst);
+        handle.join().expect("crossed worker thread panicked");
+        assert_eq!(unbooked.load(SeqCst), 1);
+        assert!(
+            !dropped_on_crosser.load(SeqCst),
+            "crossed_with_pending must not temporarily upgrade or drop the last worker Arc"
+        );
+    }
 }

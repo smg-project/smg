@@ -8,7 +8,7 @@ use std::{
             fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8,
             Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
-        Arc, Weak,
+        Arc,
     },
     time::Instant,
 };
@@ -833,13 +833,13 @@ impl Since {
             }
         }
         // Rules read before load_panicked latched saw live load, not full: mark every finite limit.
+        // Match read_in_flight on expired Weak (no stabilize spin) without dropping worker Arc.
         if self.load.load_panicked.load(SeqCst)
             && self
                 .load
                 .live_worker
                 .as_ref()
-                .and_then(Weak::upgrade)
-                .is_some()
+                .is_some_and(|worker| worker.strong_count() != 0)
         {
             for (at, (rule, stated)) in load_limits.readings(&self.load).enumerate() {
                 if rule.pool == self.pool
