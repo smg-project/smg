@@ -4844,8 +4844,7 @@ fn detect_root_role_support(template: &str) -> bool {
     template.contains("\"root\"") || template.contains("'root'")
 }
 
-/// Linear-scan cap for pre-render message and content-part lookups: router-built
-/// messages carry more optional fields than DeepSeek's turn objects; wider maps hash.
+/// Linear-scan cap for pre-render message and content-part lookups; wider maps hash.
 const MESSAGE_PRESCAN_LINEAR_MAX: usize = 16;
 
 #[inline]
