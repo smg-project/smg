@@ -2680,9 +2680,12 @@ mod tests {
             vec![6..6]
         );
 
-        // 19. Zero-width regex lookahead on repeated "ad" inside one token stays linear.
+        // 19. Zero-width regex probes stay linear: 0 probes inside one token, O(1) bytes per
+        //     cross-token boundary (`a`, `d`, `a`, `d`, ...).
         let mut zw_long_vocab = serde_json::Map::new();
         zw_long_vocab.insert("[UNK]".into(), serde_json::json!(0));
+        zw_long_vocab.insert("a".into(), serde_json::json!(1));
+        zw_long_vocab.insert("d".into(), serde_json::json!(2));
         zw_long_vocab.insert("\u{FFFD}".into(), serde_json::json!(257));
         zw_long_vocab.insert("ad".repeat(2000), serde_json::json!(260));
         let zw_long_def = serde_json::json!({
@@ -2707,16 +2710,160 @@ mod tests {
         let zw_long_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
             crate::HuggingFaceTokenizer::from_file(zw_long_file.path().to_str().unwrap()).unwrap(),
         );
-        let mut dec = StopSequenceDecoder::new(zw_long_tok, StopSequenceConfig::default(), false);
+        let (probes_before, bytes_before) = crate::tracked_decode::zero_width_probe_stats();
+        let mut dec =
+            StopSequenceDecoder::new(zw_long_tok.clone(), StopSequenceConfig::default(), false);
         let mut out = String::new();
         dec.process_token_into_tracking(257, &mut out, true, None)
             .unwrap();
         dec.process_token_into_tracking(260, &mut out, false, None)
             .unwrap();
+        let (probes_after, bytes_after) = crate::tracked_decode::zero_width_probe_stats();
         assert_eq!(out.len(), 3 + 2000 * 3);
         assert_eq!(
             dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
             vec![0..3]
+        );
+        assert_eq!(
+            probes_after - probes_before,
+            0,
+            "same-owner insertions must skip regex boundary probes"
+        );
+        assert_eq!(bytes_after - bytes_before, 0);
+
+        let mut split_ids = vec![257u32];
+        for _ in 0..500 {
+            split_ids.push(1);
+            split_ids.push(2);
+        }
+        let split_expected = format!("\u{FFFD}{}", "a+d".repeat(500));
+        let (probes_before, bytes_before) = crate::tracked_decode::zero_width_probe_stats();
+        let split_owners = zw_long_tok
+            .decode_window_owners(&split_ids, 0, "", &split_expected, false, None)
+            .expect("split owners");
+        let (probes_after, bytes_after) = crate::tracked_decode::zero_width_probe_stats();
+        assert_eq!(split_owners.byte_owners.len(), split_expected.len());
+        assert_eq!(probes_after - probes_before, 500);
+        assert!(
+            bytes_after - bytes_before <= 500 * 4,
+            "expected O(1) probe bytes per boundary, got {}",
+            bytes_after - bytes_before
+        );
+
+        // 20. Extended-mode regex comment `(?x)z # comment` keeps provenance tracking active.
+        let comment_re_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [],
+            "model": {
+                "type": "BPE",
+                "vocab": {"\u{00C3}": 0, "\u{00A9}h": 3},
+                "merges": []
+            },
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+                    {"type": "Fuse"},
+                    {"type": "Replace", "pattern": {"Regex": "(?x)z # comment"}, "content": ""}
+                ]
+            }
+        });
+        let comment_re_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            comment_re_file.path(),
+            serde_json::to_vec(&comment_re_def).unwrap(),
+        )
+        .unwrap();
+        let comment_re_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(comment_re_file.path().to_str().unwrap())
+                .unwrap(),
+        );
+        let mut dec =
+            StopSequenceDecoder::new(comment_re_tok, StopSequenceConfig::default(), false);
+        let mut out = String::new();
+        for (idx, &id) in [0u32, 3].iter().enumerate() {
+            dec.process_token_into_tracking(id, &mut out, idx == 0, None)
+                .unwrap();
+        }
+        assert_eq!(out, "éh");
+        assert_eq!(
+            dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+            vec![0..2]
+        );
+
+        // 21. Regex matching empty input (`\A|(?=d)`) attributes second `+` to following token.
+        let empty_alt_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [],
+            "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": strip_x_vocab},
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "ByteFallback"},
+                    {"type": "Fuse"},
+                    {"type": "Replace", "pattern": {"Regex": "\\A|(?=d)"}, "content": "+"}
+                ]
+            }
+        });
+        let empty_alt_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            empty_alt_file.path(),
+            serde_json::to_vec(&empty_alt_def).unwrap(),
+        )
+        .unwrap();
+        let empty_alt_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(empty_alt_file.path().to_str().unwrap())
+                .unwrap(),
+        );
+        let mut dec = StopSequenceDecoder::new(empty_alt_tok, StopSequenceConfig::default(), false);
+        let mut out = String::new();
+        for (idx, &id) in [257u32, 260].iter().enumerate() {
+            dec.process_token_into_tracking(id, &mut out, idx == 0, None)
+                .unwrap();
+        }
+        assert_eq!(out, "+\u{FFFD}+de");
+        assert_eq!(
+            dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+            vec![0..4]
+        );
+
+        // 22. WordPiece cleanup `" ' " -> "'"` keeps apostrophe's owner across skipped EOS.
+        let wp_clean_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [{"id": 2, "content": "[S]", "special": true, "single_word": false, "lstrip": false, "rstrip": false, "normalized": false}],
+            "model": {
+                "type": "WordLevel",
+                "unk_token": "[UNK]",
+                "vocab": {"[UNK]": 0, "I": 1, "[S]": 2, " ": 3, "' m": 4}
+            },
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "Fuse"},
+                    {"type": "WordPiece", "prefix": "##", "cleanup": true},
+                    {"type": "Strip", "content": " ", "start": 0, "stop": 1}
+                ]
+            }
+        });
+        let wp_clean_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            wp_clean_file.path(),
+            serde_json::to_vec(&wp_clean_def).unwrap(),
+        )
+        .unwrap();
+        let wp_clean_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(wp_clean_file.path().to_str().unwrap()).unwrap(),
+        );
+        let mut dec = StopSequenceDecoder::new(wp_clean_tok, StopSequenceConfig::default(), true);
+        let mut out = String::new();
+        for (idx, &id) in [1u32, 3, 2, 4].iter().enumerate() {
+            dec.process_token_into_tracking(id, &mut out, idx == 2, None)
+                .unwrap();
+        }
+        assert_eq!(out, "I'm");
+        assert_eq!(
+            dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+            vec![1..1]
         );
     }
 }

@@ -8,6 +8,26 @@ use crate::{
     byte_level::{cut_start, push_token_bytes_with_owners},
 };
 
+#[cfg(test)]
+thread_local! {
+    static ZERO_WIDTH_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ZERO_WIDTH_PROBE_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_zero_width_probe(bytes: usize) {
+    ZERO_WIDTH_PROBES.with(|c| c.set(c.get() + 1));
+    ZERO_WIDTH_PROBE_BYTES.with(|c| c.set(c.get() + bytes as u64));
+}
+
+#[cfg(test)]
+pub(crate) fn zero_width_probe_stats() -> (u64, u64) {
+    (
+        ZERO_WIDTH_PROBES.with(std::cell::Cell::get),
+        ZERO_WIDTH_PROBE_BYTES.with(std::cell::Cell::get),
+    )
+}
+
 /// A piece of decoded text with one `(start_tok, end_tok)` half-open input-token range per byte
 /// and its original source range `source` (retained even when `text` is empty).
 pub(crate) struct TrackedPiece {
@@ -321,6 +341,61 @@ fn apply_byte_level(pieces: Vec<TrackedPiece>, finish: bool) -> TrackedPiece {
     }
 }
 
+struct RegexProbes<'a> {
+    regex: &'a SysRegex,
+    start_anchored: Option<SysRegex>,
+    end_anchored: Option<SysRegex>,
+    has_lookbehind: bool,
+}
+
+fn compile_wrapped_regex(prefix: &str, expr: &str, suffix: &str) -> Option<SysRegex> {
+    SysRegex::new(&format!("{prefix}{expr}{suffix}"))
+        .ok()
+        .or_else(|| SysRegex::new(&format!("{prefix}{expr}\n{suffix}")).ok())
+}
+
+impl<'a> RegexProbes<'a> {
+    fn new(regex: &'a SysRegex, expr: &str) -> Self {
+        Self {
+            regex,
+            start_anchored: compile_wrapped_regex("\\A(?:", expr, ")"),
+            end_anchored: compile_wrapped_regex("(?:", expr, ")\\z"),
+            has_lookbehind: expr.contains("(?<=") || expr.contains("(?<!"),
+        }
+    }
+
+    fn left_matches_at(&self, text: &str, start: usize) -> bool {
+        if !self.has_lookbehind {
+            let tail_start = text[..start]
+                .char_indices()
+                .rev()
+                .nth(1)
+                .map_or(0, |(idx, _)| idx);
+            let window = &text[tail_start..start];
+            let end_off = window.len();
+            #[cfg(test)]
+            count_zero_width_probe(end_off);
+            let matcher = self.end_anchored.as_ref().unwrap_or(self.regex);
+            return matcher
+                .find_iter(window)
+                .any(|(s, e)| s == end_off && e == end_off);
+        }
+        if let Some(start_re) = &self.start_anchored {
+            #[cfg(test)]
+            count_zero_width_probe(1);
+            if start_re.find_iter(&text[start..]).next() != Some((0, 0)) {
+                return true;
+            }
+        }
+        #[cfg(test)]
+        count_zero_width_probe(start);
+        let matcher = self.end_anchored.as_ref().unwrap_or(self.regex);
+        matcher
+            .find_iter(&text[..start])
+            .any(|(s, e)| s == start && e == start)
+    }
+}
+
 fn apply_replace(
     mut pieces: Vec<TrackedPiece>,
     rule: &tokenizers::normalizers::Replace,
@@ -335,19 +410,17 @@ fn apply_replace(
             return Some(pieces);
         }
         let regex = SysRegex::new("").ok()?;
-        let start_anchored = SysRegex::new("\\A(?:)").ok()?;
-        let matches_empty = start_anchored.find_iter("").next() == Some((0, 0));
+        let probes = RegexProbes::new(&regex, "");
         for piece in &mut pieces {
-            replace_regex(piece, &regex, &start_anchored, matches_empty, &rule.content)?;
+            replace_regex(piece, &probes, &rule.content)?;
         }
         return Some(pieces);
     }
     let expr = pattern["Regex"].as_str()?;
     let regex = SysRegex::new(expr).ok()?;
-    let start_anchored = SysRegex::new(&format!("\\A(?:{expr})")).ok()?;
-    let matches_empty = start_anchored.find_iter("").next() == Some((0, 0));
+    let probes = RegexProbes::new(&regex, expr);
     for piece in &mut pieces {
-        replace_regex(piece, &regex, &start_anchored, matches_empty, &rule.content)?;
+        replace_regex(piece, &probes, &rule.content)?;
     }
     Some(pieces)
 }
@@ -379,6 +452,15 @@ fn push_replaced_segment(
             break;
         }
         sfx += a.len_utf8();
+    }
+    if pfx == 0 && sfx == 0 {
+        if let Some(pos) = matched.find(content) {
+            if matched.rfind(content) == Some(pos) {
+                out_text.push_str(content);
+                out_owners.extend_from_slice(&matched_owners[pos..pos + content.len()]);
+                return;
+            }
+        }
     }
     if pfx > 0 {
         out_text.push_str(&matched[..pfx]);
@@ -434,14 +516,8 @@ fn replace_literal(piece: &mut TrackedPiece, pattern: &str, content: &str) {
     piece.owners = new_owners;
 }
 
-fn replace_regex(
-    piece: &mut TrackedPiece,
-    regex: &SysRegex,
-    start_anchored: &SysRegex,
-    matches_empty: bool,
-    content: &str,
-) -> Option<()> {
-    let matches = regex.find_matches(&piece.text).ok()?;
+fn replace_regex(piece: &mut TrackedPiece, probes: &RegexProbes<'_>, content: &str) -> Option<()> {
+    let matches = probes.regex.find_matches(&piece.text).ok()?;
     let mut new_text = String::with_capacity(piece.text.len());
     let mut new_owners = Vec::with_capacity(piece.owners.len());
     for ((start, stop), is_match) in matches {
@@ -463,14 +539,10 @@ fn replace_regex(
                 piece.owners.last().copied().unwrap_or(piece.source)
             } else if piece.owners[start - 1] == piece.owners[start] {
                 piece.owners[start]
+            } else if probes.left_matches_at(&piece.text, start) {
+                piece.owners[start - 1]
             } else {
-                let right_only = !matches_empty
-                    && start_anchored.find_iter(&piece.text[start..]).next() == Some((0, 0));
-                if right_only {
-                    piece.owners[start]
-                } else {
-                    piece.owners[start - 1]
-                }
+                piece.owners[start]
             };
             new_text.push_str(content);
             new_owners.extend(std::iter::repeat_n(own, content.len()));
