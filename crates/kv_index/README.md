@@ -69,8 +69,7 @@ Every stored block names its parent, so each worker's blocks form chains and a f
 a trie keyed by block hash. `ChainIndex` compresses that trie into **runs**: maximal consecutive
 stretches on one chain whose set of holding workers is identical at every position.
 
-- **Shared hashes:** each position stores one content hash and one engine hash, shared by every
-  worker that holds it.
+- **Shared hashes:** each position stores one content hash, shared by every worker that holds it.
 - **Coverage bitset + partial table:** each run holds a coverage bitset (one bit per worker slot)
   plus a table of partial holders—`(worker, cutoff)` entries for workers holding a prefix of the
   run. A worker is in the bitset or in the partial table, never both.
@@ -124,9 +123,8 @@ or new child).
   and published with a release store, so a new chain takes no lock on the root.
 - **Retry on split:** a walk whose plan is invalidated by a concurrent split gives up and restarts
   from the parent block.
-- **Window matching:** a run is matched by the engine hash at the end of a window, bisecting to the
-  first differing position on mismatch; the content hash at landing is checked, and a store failing
-  it falls back to placing by content, block by block.
+- **Window matching:** store walks match runs directly by content hash (`match_run`), bounding
+  lock-free scans to the worker's already-held prefix.
 - **Lock-free recycling and size classes:** dead run headers, reference-counted hash arrays (shared
   across runs left by a split), and child tables return to lock-free free lists. Run IDs carry a
   generation so stale pointers to reused IDs are recognized. Hash arrays use size classes a quarter
@@ -165,9 +163,9 @@ the lanes assigned to it.
 
 ### Memory layout and lifecycle
 
-- **Block hashes:** `16 B` per distinct block on a chain (content hash + engine hash, rounded to an
-  arena size class with an 8-word minimum), shared by every worker holding it.
-- **Run slab:** `48 B` slab slot (`32 B` reader-hot `Run` header + `16 B` writer-side `RunWriter`
+- **Block hashes:** `8 B` per distinct block on a chain (content hash, rounded to an arena size
+  class with an 8-word minimum), shared by every worker holding it.
+- **Run slab:** `44 B` slab slot (`32 B` reader-hot `Run` header + `12 B` writer-side `RunWriter`
   in parallel arrays) plus coverage words (`1` word while `<= 64` workers are interned, expanding
   new and touched slab chunks to `max_workers.div_ceil(64)` words from worker 65).
 - **Child tables:** one open-addressing table per branching run, allocated in the word arena.
@@ -268,13 +266,12 @@ driver thread). Each `apply_stored` or `apply_removed` call counts as one batch.
 
 Per-block footprint varies ~5× by workload shape across three components:
 
-1. **`WordArena` (`8 MiB` chunks):** two `AtomicU64` arrays per run (`content` + `engine` hashes)
-   behind 1 shared header word (2 single-header arrays if a pair outgrows a chunk), minimum class
-   8 words each (`1 + 2 × 8 = 17` words = `136 B/run` floor even on 4-block runs), plus
+1. **`WordArena` (`8 MiB` chunks):** one `AtomicU64` content-hash array per run behind 1 header
+   word, minimum class 8 words (`1 + 8 = 9` words = `72 B/run` floor even on 4-block runs), plus
    open-addressing child tables (`>= 48 B`) on branching runs.
-2. **`RunSlab` (`1,024`-run chunks):** `32 B Run + 16 B RunWriter = 48 B/run` plus coverage
-   words—`1` word (`56 B/run` total) while `<= 64` workers are interned, expanding new chunks (and
-   lazily extending touched existing chunks) to `16` words (`176 B/run` total at
+2. **`RunSlab` (`1,024`-run chunks):** `32 B Run + 12 B RunWriter = 44 B/run` plus coverage
+   words—`1` word (`52 B/run` total) while `<= 64` workers are interned, expanding new chunks (and
+   lazily extending touched existing chunks) to `16` words (`172 B/run` total at
    `max_workers = 1024`) from the 65th worker.
 3. **Per-worker `ChainBlockMap`:** parallel `keys` + `vals` doubling at 3/4 load—**`12 B/slot`
    compact** while `run_id < 2^20` (`1,048,576`) and `offset < 4096`, permanently widening to
@@ -333,8 +330,8 @@ Capacity notes:
   budgets for **peak burst HWM plus lane-map doubling headroom**, not steady-state average.
 - **65th-worker slab step:** interning the 65th worker (`id = 64`) on a shard switches new
   `RunChunk`s (and lazily extends existing 1-word chunks on writes from workers `>= 64`) from `1`
-  coverage word (`56 B/run`) to `max_workers.div_ceil(64)` words (`176 B/run` at
-  `max_workers = 1024`), a `3.14×` slab step on short runs.
+  coverage word (`52 B/run`) to `max_workers.div_ceil(64)` words (`172 B/run` at
+  `max_workers = 1024`), a `3.31×` slab step on short runs.
 - **Wide lane-map step (`2^20` runs or `4096` offset):** reaching `run_id = 1,048,576` (`2^20`) or
   `offset >= 4096` permanently widens affected workers' `ChainBlockMap` from `12` to `16 B/slot`
   (`+33%` lane-map RAM).
@@ -580,7 +577,7 @@ at the keepalive timeout (pings every `30 s`, answered within `10 s`—faster pi
 | `smg_kv_index_arena_chunk_bytes` | Whole `8 MiB` chunks held from the allocator (retained once taken) |
 | `smg_kv_index_slab_bytes` | Bytes `RunSlab` holds from the allocator |
 | `smg_kv_index_moved_hashes` | Cumulative stores that moved a held engine hash to another place in `ChainIndex` |
-| `smg_kv_index_engine_conflicts` | Cumulative stored blocks whose engine hash differed from the one `ChainIndex` held for that block |
+| `smg_kv_index_engine_conflicts` | Cumulative stored blocks a worker placed onto a position it already holds under another engine hash (a twin, or a hash moved from elsewhere) |
 | `smg_kv_index_cap_refusals` | Stores declined because a run's child table or hash array would outgrow an arena chunk, or the arena or run slab is at its end |
 
 #### Event stream and liveness

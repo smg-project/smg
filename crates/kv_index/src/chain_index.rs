@@ -153,8 +153,10 @@ pub struct ChainIndexStats {
     pub arena_chunk_bytes: usize,
     pub header_bytes: usize,
     pub slab_bytes: usize,
+    /// Same-worker twins or moved hashes placed onto an already-held position (not cross-worker).
     pub engine_conflicts: usize,
     pub cap_refusals: usize,
+    /// Always 0: stores match runs by content. Kept for API compatibility.
     pub landing_mismatches: usize,
     pub moved_hashes: usize,
     pub splits_by_branch: usize,
@@ -1283,7 +1285,7 @@ impl ChainIndex {
             let before_moved = moved.len();
             self.insert_range(held_part, first, map, &mut moved);
             let conflicts = (map.len() - before_len) + (moved.len() - before_moved);
-            if conflicts > 0 {
+            if conflicts != 0 {
                 self.engine_conflicts
                     .fetch_add(conflicts, Ordering::Relaxed);
             }

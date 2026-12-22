@@ -1081,14 +1081,14 @@ fn a_placement_recorded_before_a_split_is_not_a_move() {
             offset: 0,
             start: 0,
             count: 2,
-            already_held: 0,
+            already_held: 2,
         },
         Placed {
             run: suffix.run,
             offset: 0,
             start: 2,
             count: 6,
-            already_held: 0,
+            already_held: 6,
         },
     ];
     index.apply_removed(b, &[blocks[4].seq_hash], &mut mb);
@@ -1105,6 +1105,7 @@ fn a_placement_recorded_before_a_split_is_not_a_move() {
     );
     index.write_placements(a, &blocks, &pending, &mut ma);
     assert_eq!(index.stats().moved_hashes, 0);
+    assert_eq!(index.stats().engine_conflicts, 0);
     assert_eq!(index.worker_block_count(a), 8);
     assert_eq!(ma.len(), 8);
     assert_eq!(scores(&index, &chain), vec![(a, 8), (b, 1)]);
@@ -1453,7 +1454,7 @@ fn a_worker_with_other_engine_hashes_matches_by_content() {
 }
 
 #[test]
-fn other_content_under_known_engine_hashes_is_counted_and_placed_by_content() {
+fn other_content_under_known_engine_hashes_is_placed_by_content() {
     let index = ChainIndex::with_max_workers(8);
     let a = index.intern_worker("a").expect("id");
     let b = index.intern_worker("b").expect("id");
@@ -1609,6 +1610,11 @@ fn match_run_handles_chunk_boundaries_and_twin_overlap_extensions() {
         .expect("b twin overlap plus extension");
     assert_eq!(index.stats().engine_conflicts, 4);
     assert_eq!(scores(&index, &chain), vec![(a, 10), (b, 8)]);
+    index
+        .apply_stored(b, &blocks[6..10], Some(blocks[5].seq_hash), &mut mb)
+        .expect("b mid-run extend");
+    assert_eq!(index.stats().engine_conflicts, 4);
+    assert_eq!(scores(&index, &chain), vec![(a, 10), (b, 10)]);
     index.apply_removed(a, &[blocks[2].seq_hash], &mut ma);
     index
         .apply_stored(b, &blocks[..8], None, &mut mb)
@@ -1620,15 +1626,20 @@ fn match_run_handles_chunk_boundaries_and_twin_overlap_extensions() {
 fn moving_an_existing_seq_hash_onto_an_already_held_position_counts_both_conflict_and_move() {
     let index = ChainIndex::with_max_workers(8);
     let w = index.intern_worker("w").expect("w");
-    let mut map = ChainBlockMap::default();
+    let other = index.intern_worker("other").expect("other");
+    let (mut map, mut other_map) = (ChainBlockMap::default(), ChainBlockMap::default());
     let chain_a: Vec<ContentHash> = (0..4).map(|p| content(93, p)).collect();
-    let chain_b: Vec<ContentHash> = (0..2).map(|p| content(94, p)).collect();
+    let chain_b: Vec<ContentHash> = (0..3).map(|p| content(94, p)).collect();
     let blocks_a = blocks_of(&chain_a);
     let blocks_b = blocks_of(&chain_b);
     index.apply_stored(w, &blocks_a, None, &mut map).expect("a");
+    index
+        .apply_stored(other, &blocks_a, None, &mut other_map)
+        .expect("other a");
+    index.apply_removed(other, &[blocks_a[1].seq_hash], &mut other_map);
     index.apply_stored(w, &blocks_b, None, &mut map).expect("b");
     let before_len = map.len();
-    assert_eq!(before_len, 6);
+    assert_eq!(before_len, 7);
 
     let moved_onto_held = [
         StoredBlock {
@@ -1639,15 +1650,19 @@ fn moving_an_existing_seq_hash_onto_an_already_held_position_counts_both_conflic
             seq_hash: blocks_b[1].seq_hash,
             content_hash: blocks_a[1].content_hash,
         },
+        StoredBlock {
+            seq_hash: blocks_b[2].seq_hash,
+            content_hash: blocks_a[2].content_hash,
+        },
     ];
     index
         .apply_stored(w, &moved_onto_held, None, &mut map)
         .expect("move onto held");
     assert_eq!(map.len(), before_len);
     let stats = index.stats();
-    assert_eq!(stats.engine_conflicts, 2);
-    assert_eq!(stats.moved_hashes, 2);
-    assert_eq!(scores(&index, &chain_a), vec![(w, 4)]);
+    assert_eq!(stats.engine_conflicts, 3);
+    assert_eq!(stats.moved_hashes, 3);
+    assert_eq!(scores(&index, &chain_a), vec![(w, 4), (other, 1)]);
     assert_eq!(scores(&index, &chain_b), vec![]);
 }
 
