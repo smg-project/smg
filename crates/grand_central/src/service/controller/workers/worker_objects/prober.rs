@@ -7,6 +7,7 @@ use std::{
 };
 
 use smg_worker::{
+    connection::http_client::LazyHttpClient,
     health::{
         manager::{WorkerManager, WorkerManagerConfig},
         port::{HealthSink, ProbeAnswer},
@@ -85,6 +86,10 @@ impl HealthSink for Counted {
 
     fn liveness_moved(&self, worker_id: &ObjectId, revision: u64) {
         self.sink.liveness_moved(worker_id, revision);
+    }
+
+    fn http2_probe_client(&self, worker_id: &ObjectId) -> Option<Arc<LazyHttpClient>> {
+        self.sink.http2_probe_client(worker_id)
     }
 }
 

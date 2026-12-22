@@ -651,10 +651,13 @@ impl ProviderProfile {
 /// message extensions and reports whether any message uses the MiniMax-only `root` role.
 #[cfg(feature = "axum")]
 #[inline]
-pub(crate) fn normalize_generic_chat_and_check_root(req: &mut ChatCompletionRequest) -> bool {
+pub(crate) fn normalize_generic_chat_and_check_root_parts(
+    model: &str,
+    messages: &mut [ChatMessage],
+) -> bool {
     let () = ALL_CHAT_EXTENSIONS_ARE_KIMI;
     let mut has_root = false;
-    let mut tail = req.messages.as_mut_slice();
+    let mut tail = messages;
     while let Some((first, rest)) = tail.split_first_mut() {
         let populated = if let ChatMessage::User { ext, .. } = first {
             !ext.is_empty()
@@ -675,7 +678,7 @@ pub(crate) fn normalize_generic_chat_and_check_root(req: &mut ChatCompletionRequ
             }
         };
         if populated {
-            drop_foreign_chat_extensions(&req.model, ProviderProfile::Generic, first, rest);
+            drop_foreign_chat_extensions(model, ProviderProfile::Generic, first, rest);
             if !has_root {
                 has_root = rest.iter().any(|m| matches!(m, ChatMessage::Root { .. }));
             }
@@ -686,6 +689,12 @@ pub(crate) fn normalize_generic_chat_and_check_root(req: &mut ChatCompletionRequ
     has_root
 }
 
+#[cfg(feature = "axum")]
+#[inline]
+pub(crate) fn normalize_generic_chat_and_check_root(req: &mut ChatCompletionRequest) -> bool {
+    normalize_generic_chat_and_check_root_parts(&req.model, &mut req.messages)
+}
+
 const ALL_CHAT_EXTENSIONS_ARE_KIMI: () = {
     assert!(matches!(KimiSystemExt::PROFILE, ProviderProfile::Kimi));
     assert!(matches!(KimiUserExt::PROFILE, ProviderProfile::Kimi));
@@ -694,9 +703,13 @@ const ALL_CHAT_EXTENSIONS_ARE_KIMI: () = {
 };
 
 #[inline]
-fn strip_foreign_chat_extensions(req: &mut ChatCompletionRequest, active: ProviderProfile) {
+pub(crate) fn strip_foreign_chat_extensions_parts(
+    model: &str,
+    messages: &mut [ChatMessage],
+    active: ProviderProfile,
+) {
     let () = ALL_CHAT_EXTENSIONS_ARE_KIMI;
-    let mut tail = req.messages.as_mut_slice();
+    let mut tail = messages;
     while let Some((first, rest)) = tail.split_first_mut() {
         let populated = match first {
             ChatMessage::System { ext, .. } => !ext.is_empty(),
@@ -708,11 +721,16 @@ fn strip_foreign_chat_extensions(req: &mut ChatCompletionRequest, active: Provid
             }
         };
         if populated {
-            drop_foreign_chat_extensions(&req.model, active, first, rest);
+            drop_foreign_chat_extensions(model, active, first, rest);
             return;
         }
         tail = rest;
     }
+}
+
+#[inline]
+fn strip_foreign_chat_extensions(req: &mut ChatCompletionRequest, active: ProviderProfile) {
+    strip_foreign_chat_extensions_parts(&req.model, &mut req.messages, active);
 }
 
 #[inline]
@@ -813,6 +831,7 @@ fn validate_deepseek_chat(req: &ChatCompletionRequest) -> Result<(), validator::
     deepseek::validate_chat(req)
 }
 
+// Keep in sync with `chat::typed_poll_chat`, which mirrors the two-field OpenAi subset.
 #[inline(never)]
 fn validate_openai_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
     reject_root(req)?;

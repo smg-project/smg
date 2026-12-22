@@ -432,8 +432,12 @@ impl Rounds {
             Self::set_unavailable(&worker_url, &roster, avail, true);
         }
         if let Some((sink, id)) = feed {
-            let released =
-                Self::run_sink_removal(&worker_url, move || sink.removed_count(id)).await;
+            let retained = roster.load_full();
+            let released = Self::run_sink_removal(&worker_url, move || {
+                let _retained = retained;
+                sink.removed_count(id)
+            })
+            .await;
             freed(released);
         }
         let end = match ended {
