@@ -3762,3 +3762,76 @@ fn forwarded_suffix_removal_frees_slab_slot_before_earlier_run_split() {
     assert_eq!(scores(&index, &chain_a), vec![(w, 1)]);
     assert_eq!(scores(&index, &chain_b), vec![(w, 1)]);
 }
+
+#[test]
+fn lock_free_store_plan_reuses_held_state_and_preserves_landing_mismatches() {
+    let index = ChainIndex::with_max_workers(8);
+    let a = index.intern_worker("a").expect("a");
+    let b = index.intern_worker("b").expect("b");
+    let c = index.intern_worker("c").expect("c");
+    let d = index.intern_worker("d").expect("d");
+    let (mut ma, mut mb, mut mc) = (
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+    );
+    let chain: Vec<ContentHash> = (0..4).map(|p| content(73, p)).collect();
+    let blocks = blocks_of(&chain);
+    let mut branch = chain[..3].to_vec();
+    branch.push(content(74, 3));
+    let branch_blocks = blocks_of(&branch);
+
+    index.apply_stored(a, &blocks, None, &mut ma).expect("a");
+    index
+        .apply_stored(c, &branch_blocks, None, &mut mc)
+        .expect("c");
+    index
+        .apply_stored(b, &blocks[..2], None, &mut mb)
+        .expect("b");
+
+    let run_id = ma.get(blocks[0].seq_hash).expect("run").run;
+    let (run, writer, coverage) = index.slab.run_writer_and_coverage(run_id);
+    let (window, _) = run.snapshot_full(writer);
+    assert_eq!(index.held_in(coverage, &window, a), 4);
+    assert_eq!(index.held_in(coverage, &window, b), 2);
+    assert_eq!(index.held_in(coverage, &window, d), 0);
+
+    let child_id = mc.get(branch_blocks[3].seq_hash).expect("child").run;
+    let (child_run, child_writer, child_cov) = index.slab.run_writer_and_coverage(child_id);
+    let (child_win, _) = child_run.snapshot_full(child_writer);
+    assert_eq!(index.held_in(child_cov, &child_win, d), 0);
+
+    let diverge_at_held = [StoredBlock {
+        seq_hash: blocks[2].seq_hash,
+        content_hash: content(75, 2),
+    }];
+    index
+        .apply_stored(b, &diverge_at_held, Some(blocks[1].seq_hash), &mut mb)
+        .expect("b diverge at held");
+    assert_eq!(index.stats().landing_mismatches, 0);
+
+    let chain2: Vec<ContentHash> = (0..4).map(|p| content(77, p)).collect();
+    let blocks2 = blocks_of(&chain2);
+    let mut branch2 = chain2[..3].to_vec();
+    branch2.push(content(78, 3));
+    let branch2_blocks = blocks_of(&branch2);
+    index.apply_stored(a, &blocks2, None, &mut ma).expect("a2");
+    index
+        .apply_stored(c, &branch2_blocks, None, &mut mc)
+        .expect("c2");
+    index
+        .apply_stored(b, &blocks2[..2], None, &mut mb)
+        .expect("b2");
+
+    let skip_impostor = [
+        blocks2[0],
+        StoredBlock {
+            seq_hash: blocks2[1].seq_hash,
+            content_hash: content(79, 1),
+        },
+    ];
+    index
+        .apply_stored(b, &skip_impostor, None, &mut mb)
+        .expect("b skip impostor");
+    assert_eq!(index.stats().landing_mismatches, 0);
+}
