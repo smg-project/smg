@@ -218,11 +218,16 @@ macro_rules! realtime_session_optional_fields {
             }
         }
 
-        #[cfg(feature = "axum")] #[inline(always)]
+        #[cfg(feature = "axum")]
+        #[inline(always)]
         fn read_realtime_optional<'a>(f: RealtimeSessionField, req: &mut RealtimeSessionCreateRequest, v: &'a str, g: bool) -> Result<&'a str, bool> {
             use RealtimeSessionField as F;
             if matches!(f, F::Instructions) { return dj::opt_str(v, &mut req.instructions); }
-            match f { F::Type => { let mut s = String::new(); dj::read_str(v, &mut s).filter(|_| s == "realtime").ok_or(false) } F::Model => dj::opt_str(v, &mut req.model), $( F::$variant => dj::into(v, &mut req.$field, g), )* }
+            match f {
+                F::Type => { let mut s = String::new(); dj::read_str(v, &mut s).filter(|_| s == "realtime").ok_or(false) }
+                F::Model => dj::opt_str(v, &mut req.model),
+                $( F::$variant => dj::into(v, &mut req.$field, g), )*
+            }
         }
     };
 }

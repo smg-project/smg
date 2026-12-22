@@ -633,6 +633,7 @@ fn interactions_validated_json_direct_fast_path_matches_serde_parity() {
         ("opts_snake", br#"{"model":"m","input":"Hi","system_instruction":"Be brief.","previous_interaction_id":"i1","response_mime_type":"text/plain","stream":true,"store":false,"background":false}"#.to_vec()),
         ("opts_camel", br#"{"model":"m","input":"Hi","systemInstruction":"Be brief.","previousInteractionId":"i1","responseMimeType":"text/plain"}"#.to_vec()),
         ("agent_bg", br#"{"agent":"research","input":"Deep dive","background":true,"store":false,"stream":null}"#.to_vec()),
+        ("text_extra_key", br#"{"model":"m","input":"hi","extra_key":42}"#.to_vec()),
         ("turns_tools", br#"{"model":"m","input":[{"role":"user","content":"Weather?"}],"tools":[{"type":"function","name":"f","description":"d","parameters":{"type":"object"}}],"generationConfig":{"temperature":0.5,"maxOutputTokens":64},"responseModalities":["text"],"extra_key":42}"#.to_vec()),
         ("escaped_str", br#"{"model":"m\n1","input":"line1\n\"quoted\"\t\\\u00e9\uD83D\uDE00","system_instruction":"a\/b\b\f\r"}"#.to_vec()),
         ("non_ascii", "{\"model\":\"モデル\",\"input\":\"こんにちは世界 🚀 café résumé\"}".as_bytes().to_vec()),

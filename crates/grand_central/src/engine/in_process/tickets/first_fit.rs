@@ -61,7 +61,7 @@ impl Chooses for FirstFit {
         }
     }
 
-    /// The pass ends at the first ticket that waited its entry's `starvation_threshold_ms`; the
+    /// The pass ends at the first ticket that waited half of its queue's `timeout_ms`; the
     /// first full measure behind a turn that filled the room still gets one look.
     #[inline(always)]
     fn next<'t>(
@@ -85,7 +85,7 @@ impl Chooses for FirstFit {
         let at = (Reverse(band), id);
         let first = self.starved.is_none();
         let starved = *self.starved.get_or_insert_with(|| Starved::of(asks));
-        if starved.at(ticket.issued) {
+        if starved.at(ticket.ordered) {
             return Look::End;
         }
         if !first {

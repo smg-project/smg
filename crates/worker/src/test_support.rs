@@ -837,15 +837,14 @@ impl Drop for DropPayload {
     }
 }
 
-/// Test wrapper in six modes: [`without_runtime_state`] (hides `runtime_state`, field-by-field
-/// `routing_state`, `published_available` false), [`counting_url_reads`] (counts `url`),
-/// [`count_worker_reads`] (counts `routing_state`/`published_available`/`load`),
-/// [`counting_overload_reads`] (hides `runtime_state`; counts `is_overloaded`, answers `true`),
-/// [`without_overload_setter`] (`set_overloaded` answers `false`) and [`panicking_reads`]/`_with`.
+/// Test wrapper over an inner worker. Answers `published_available` with `false` (except
+/// `count_worker_reads`) and builds `routing_state` field by field (except `count_worker_reads`
+/// and `panicking_reads*`). Each constructor's doc says what else it hides, counts, or panics on.
 #[derive(Debug)]
 struct UnobservableWorker {
     inner: Arc<dyn Worker>,
     url_reads: Option<Arc<AtomicUsize>>,
+    metadata_reads: Option<Arc<AtomicUsize>>,
     hide_runtime: bool,
     reads: Option<Arc<AtomicUsize>>,
     overload_reads: Option<Arc<AtomicUsize>>,
@@ -872,10 +871,12 @@ impl UnobservableWorker {
     }
 }
 
+/// Hides `runtime_state`.
 pub fn without_runtime_state(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
     Arc::new(UnobservableWorker {
         inner: worker,
         url_reads: None,
+        metadata_reads: None,
         hide_runtime: true,
         reads: None,
         overload_reads: None,
@@ -885,10 +886,12 @@ pub fn without_runtime_state(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
     })
 }
 
+/// Counts `url` reads.
 pub fn counting_url_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> Arc<dyn Worker> {
     Arc::new(UnobservableWorker {
         inner: worker,
         url_reads: Some(reads),
+        metadata_reads: None,
         hide_runtime: false,
         reads: None,
         overload_reads: None,
@@ -898,10 +901,31 @@ pub fn counting_url_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> A
     })
 }
 
+/// Counts `url` and `metadata` reads.
+pub fn counting_url_and_metadata_reads(
+    worker: Arc<dyn Worker>,
+    url_reads: Arc<AtomicUsize>,
+    metadata_reads: Arc<AtomicUsize>,
+) -> Arc<dyn Worker> {
+    Arc::new(UnobservableWorker {
+        inner: worker,
+        url_reads: Some(url_reads),
+        metadata_reads: Some(metadata_reads),
+        hide_runtime: false,
+        reads: None,
+        overload_reads: None,
+        noop_overload_setter: false,
+        panic_on: None,
+        on_panic_drop: None,
+    })
+}
+
+/// Counts `routing_state`, `published_available` and `load` reads.
 pub fn count_worker_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> Arc<dyn Worker> {
     Arc::new(UnobservableWorker {
         inner: worker,
         url_reads: None,
+        metadata_reads: None,
         hide_runtime: false,
         reads: Some(reads),
         overload_reads: None,
@@ -911,6 +935,7 @@ pub fn count_worker_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> A
     })
 }
 
+/// Hides `runtime_state`; counts `is_overloaded` reads and answers `true`.
 pub fn counting_overload_reads(
     worker: Arc<dyn Worker>,
     reads: Arc<AtomicUsize>,
@@ -918,6 +943,7 @@ pub fn counting_overload_reads(
     Arc::new(UnobservableWorker {
         inner: worker,
         url_reads: None,
+        metadata_reads: None,
         hide_runtime: true,
         reads: None,
         overload_reads: Some(reads),
@@ -927,10 +953,12 @@ pub fn counting_overload_reads(
     })
 }
 
+/// `set_overloaded` returns `false` without reaching the inner worker.
 pub fn without_overload_setter(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
     Arc::new(UnobservableWorker {
         inner: worker,
         url_reads: None,
+        metadata_reads: None,
         hide_runtime: false,
         reads: None,
         overload_reads: None,
@@ -940,10 +968,12 @@ pub fn without_overload_setter(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
     })
 }
 
+/// Panics on reads matching `mask` (`PANIC_*`); forwards `routing_state` to the inner worker.
 pub fn panicking_reads(worker: Arc<dyn Worker>, mask: Arc<AtomicU8>) -> Arc<dyn Worker> {
     Arc::new(UnobservableWorker {
         inner: worker,
         url_reads: None,
+        metadata_reads: None,
         hide_runtime: false,
         reads: None,
         overload_reads: None,
@@ -953,6 +983,7 @@ pub fn panicking_reads(worker: Arc<dyn Worker>, mask: Arc<AtomicU8>) -> Arc<dyn 
     })
 }
 
+/// Like `panicking_reads`, running `on_drop` when the panic payload drops.
 pub fn panicking_reads_with(
     worker: Arc<dyn Worker>,
     mask: Arc<AtomicU8>,
@@ -961,6 +992,7 @@ pub fn panicking_reads_with(
     Arc::new(UnobservableWorker {
         inner: worker,
         url_reads: None,
+        metadata_reads: None,
         hide_runtime: false,
         reads: None,
         overload_reads: None,
@@ -1105,6 +1137,9 @@ impl Worker for UnobservableWorker {
 
     fn metadata(&self) -> &WorkerMetadata {
         self.check_panic(PANIC_METADATA, "custom worker metadata() panicked");
+        if let Some(reads) = &self.metadata_reads {
+            reads.fetch_add(1, Ordering::Relaxed);
+        }
         self.inner.metadata()
     }
 

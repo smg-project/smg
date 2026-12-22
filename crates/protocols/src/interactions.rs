@@ -351,19 +351,15 @@ pub(crate) mod direct_json {
         Option<Result<(&'a str, &'a str), ((Option<&'a str>, Option<&'a str>), &'a str)>>;
 
     #[inline(always)]
-    fn scan_short(s: &str) -> Option<(&str, &str)> {
-        let b = s.as_bytes();
+    pub(crate) fn starts_compound(s: &str) -> Option<(&str, u8)> {
+        let r = s.strip_prefix('"')?;
+        let b = r.as_bytes();
         let i = b
             .iter()
             .position(|&c| c < 0x20 || c == b'"' || c == b'\\')?;
-        (b[i] == b'"').then(|| (&s[..i], &s[i + 1..]))
-    }
-
-    #[inline(always)]
-    pub(crate) fn starts_compound(s: &str) -> Option<(&str, u8)> {
-        let (k, ak) = s.strip_prefix('"').and_then(scan_short)?;
-        let v = fj::skip_ws(fj::skip_ws(ak).strip_prefix(':')?).as_bytes();
-        matches!(*v.first()?, b'[' | b'{').then_some((k, v[0]))
+        (b[i] == b'"').then_some(())?;
+        let v = fj::skip_ws(fj::skip_ws(&r[i + 1..]).strip_prefix(':')?).as_bytes();
+        matches!(*v.first()?, b'[' | b'{').then_some((&r[..i], v[0]))
     }
 
     #[inline(always)]
@@ -378,9 +374,8 @@ pub(crate) mod direct_json {
     #[inline(always)]
     pub(crate) fn bool_val<'a>(s: &'a str, slot: &mut bool, null: bool) -> Result<&'a str, bool> {
         *slot = s.starts_with("true");
-        s.strip_prefix("true")
-            .or_else(|| s.strip_prefix("false"))
-            .or_else(|| null.then(|| s.strip_prefix("null")).flatten())
+        let n = s.strip_prefix("true").or_else(|| s.strip_prefix("false"));
+        n.or_else(|| null.then(|| s.strip_prefix("null")).flatten())
             .ok_or(false)
     }
 
@@ -403,7 +398,7 @@ pub(crate) mod direct_json {
     fn pair_val<'a>(s: &'a str, k: &str, q: Option<&'static str>) -> Option<(&'a str, &'a str)> {
         let v = fj::skip_ws(fj::skip_ws(s.strip_prefix(k)?).strip_prefix(':')?);
         q.map_or_else(
-            || scan_short(v.strip_prefix('"')?),
+            || fj::read_str_body(v.strip_prefix('"')?),
             |l| Some(("", v.strip_prefix(l)?)),
         )
     }
@@ -461,6 +456,8 @@ pub(crate) mod direct_json {
         Ok(out)
     }
 
+    /// Returns `Poll::Pending` when in-place parsing fails; callers must map `Pending` to
+    /// `poll_stock_ready` rather than returning it from `Future::poll`.
     #[inline(never)]
     pub(crate) fn poll_in_place<T: De + Validate + Normalizable + 'static>(
         text: &str,
@@ -543,7 +540,8 @@ pub(crate) fn typed_poll_interactions<B: Into<bytes::Bytes>>(
         Some(res) => {
             if let Err(((m, inp), rest)) = res {
                 if dj::starts_compound(rest).is_none() {
-                    let seen = u16::from(m.is_some()) | (u16::from(inp.is_some()) << 1);
+                    let seen = (u16::from(m.is_some()) << (F::Model as u8))
+                        | (u16::from(inp.is_some()) << (F::Input as u8));
                     match cold(rest, seen, |req| {
                         req.model = m.map(str::to_owned).or_else(|| req.model.take());
                         if let (Some(t), InteractionsInput::Text(slot)) = (inp, &mut req.input) {
@@ -2038,12 +2036,12 @@ fn validate_interactions_request(req: &InteractionsRequest) -> Result<(), Valida
 
 fn validate_tools(tools: &[InteractionsTool]) -> Result<(), ValidationError> {
     let mut empty = None;
-    for (i, tool) in tools.iter().enumerate() {
+    for (index, tool) in tools.iter().enumerate() {
         if matches!(tool, InteractionsTool::FileSearch { .. }) {
             return Err(ValidationError::new("file_search_tool_not_supported"));
         }
-        if matches!(tool, InteractionsTool::Function(f) if f.name.is_empty()) {
-            empty.get_or_insert(i);
+        if matches!(tool, InteractionsTool::Function(function) if function.name.is_empty()) {
+            empty.get_or_insert(index);
         }
     }
     empty.map_or(Ok(()), |i| {
