@@ -490,6 +490,9 @@ pub fn resolve_model_id<'a>(
         .unwrap_or(UNKNOWN_MODEL_ID)
 }
 
+/// Upper bound on `LABEL_0..LABEL_{n-1}` entries synthesized from a `num_labels` label.
+pub const MAX_SYNTHETIC_CLASS_LABELS: u32 = 4_096;
+
 /// The card a worker is registered with: the spec's card for `model_id` completed from the labels,
 /// or one from the labels alone, plus the aliases `model_aliases` gives it.
 pub fn build_model_card(
@@ -499,7 +502,27 @@ pub fn build_model_card(
     model_aliases: &HashMap<String, String>,
 ) -> ModelCard {
     let name = config.redacted_url();
-    let mut card = card_from_labels(config.models.find(model_id), model_id, labels, Some(&name));
+    build_model_card_inner(model_id, config, labels, model_aliases, Some(&name))
+}
+
+/// As [`build_model_card`], without logging skipped labels.
+pub fn build_model_card_quiet(
+    model_id: &str,
+    config: &WorkerSpec,
+    labels: &HashMap<String, String>,
+    model_aliases: &HashMap<String, String>,
+) -> ModelCard {
+    build_model_card_inner(model_id, config, labels, model_aliases, None)
+}
+
+fn build_model_card_inner(
+    model_id: &str,
+    config: &WorkerSpec,
+    labels: &HashMap<String, String>,
+    model_aliases: &HashMap<String, String>,
+    worker: Option<&str>,
+) -> ModelCard {
+    let mut card = card_from_labels(config.models.find(model_id), model_id, labels, worker);
 
     // Attach each new alias once. The map names an alias once, so only the card's own
     // aliases (searched here) can repeat one.
@@ -534,12 +557,18 @@ pub fn model_card_for_labels(
             }
         )+};
     }
+    follow!(model_type, hf_model_type, architectures);
+    if next.id2label == before.id2label && next.num_labels == before.num_labels {
+        if next.id2label != now.id2label {
+            next.id2label = now.id2label;
+            changed.push("id2label");
+        }
+        if next.num_labels != now.num_labels {
+            next.num_labels = now.num_labels;
+            changed.push("num_labels");
+        }
+    }
     follow!(
-        model_type,
-        hf_model_type,
-        architectures,
-        id2label,
-        num_labels,
         context_length,
         tokenizer_path,
         tool_parser,
@@ -562,6 +591,11 @@ pub fn card_for_worker_labels(
         .and_then(|w| w.operator_card.as_deref())
         .filter(|own| own.id == card.id)
     {
+        if !own.id2label.is_empty() && parsed_id2label(now).is_none() {
+            next.id2label.clone_from(&card.id2label);
+            next.num_labels = card.num_labels;
+            changed.retain(|&n| n != "id2label" && n != "num_labels");
+        }
         macro_rules! keep {
             ($($f:ident),+) => {$(
                 if own.$f.is_some() {
@@ -597,7 +631,7 @@ fn card_from_labels(
         }
     }
 
-    if let Some(id2label) = class_labels(labels, worker) {
+    if let Some(id2label) = class_labels(labels, card.id2label.is_empty(), worker) {
         card = card.with_id2label(id2label);
     }
 
@@ -640,6 +674,11 @@ fn card_from_labels(
     card
 }
 
+fn parsed_id2label(labels: &HashMap<String, String>) -> Option<HashMap<u32, String>> {
+    let json = labels.get("id2label_json").filter(|s| !s.is_empty())?;
+    parse_id2label(json)
+}
+
 fn parse_id2label(json: &str) -> Option<HashMap<u32, String>> {
     let map = serde_json::from_str::<HashMap<String, String>>(json).ok()?;
     let id2label: HashMap<u32, String> = map
@@ -651,6 +690,7 @@ fn parse_id2label(json: &str) -> Option<HashMap<u32, String>> {
 
 fn class_labels(
     labels: &HashMap<String, String>,
+    allow_synthetic: bool,
     worker: Option<&str>,
 ) -> Option<HashMap<u32, String>> {
     if let Some(json) = labels.get("id2label_json").filter(|s| !s.is_empty()) {
@@ -659,8 +699,15 @@ fn class_labels(
         }
         warn_skipped_class_label(worker, "id2label_json", json);
     }
+    if !allow_synthetic {
+        return None;
+    }
     let raw = labels.get("num_labels").filter(|s| !s.is_empty())?;
-    if let Some(n) = raw.parse::<u32>().ok().filter(|&n| n > 0) {
+    if let Some(n) = raw
+        .parse::<u32>()
+        .ok()
+        .filter(|&n| n > 0 && n <= MAX_SYNTHETIC_CLASS_LABELS)
+    {
         return Some((0..n).map(|i| (i, format!("LABEL_{i}"))).collect());
     }
     warn_skipped_class_label(worker, "num_labels", raw);
@@ -674,7 +721,7 @@ fn warn_skipped_class_label(worker: Option<&str>, label: &str, value: &str) {
             %label,
             value = %value.chars().take(32).collect::<String>(),
             bytes = value.len(),
-            "skipped a label with no class labels"
+            "skipped an unusable class label"
         );
     }
 }

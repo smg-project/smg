@@ -1956,3 +1956,198 @@ async fn a_registered_worker_follows_fallback_class_labels_on_label_update() {
         (synthetic_labels(3), 3, vec!["id2label", "num_labels"])
     );
 }
+
+#[tracing_test::traced_test]
+#[test]
+fn oversized_num_labels_is_skipped_on_registration() {
+    let spec = WorkerSpec::new("http://user:secret@worker:8080");
+    let at_cap = build_model_card(
+        "m",
+        &spec,
+        &labels_of(&[("id2label_json", "not json"), ("num_labels", "4096")]),
+        &HashMap::new(),
+    );
+    assert_eq!((at_cap.id2label.len(), at_cap.num_labels), (4_096, 4_096));
+    assert!(!logs_contain("label=num_labels"));
+
+    // Ask 4097 before billion-scale counts so an unbounded regression fails cleanly without OOM.
+    for count in ["4097", "2147483647", "3000000000", "4294967295"] {
+        for labels in [
+            &[("id2label_json", "not json"), ("num_labels", count)][..],
+            &[("num_labels", count)][..],
+        ] {
+            let card = build_model_card("m", &spec, &labels_of(labels), &HashMap::new());
+            assert_eq!(
+                (card.id2label.len(), card.num_labels),
+                (0, 0),
+                "registration labels={labels:?}"
+            );
+        }
+    }
+    assert!(logs_contain(
+        "worker=http://***@worker:8080 label=num_labels value=4097 bytes=4"
+    ));
+    assert!(!logs_contain("secret"));
+    logs_assert(|lines: &[&str]| {
+        let logged = lines
+            .iter()
+            .filter(|line| line.contains("label=num_labels"))
+            .count();
+        if logged == 8 {
+            Ok(())
+        } else {
+            Err(format!("expected 8 registration warnings, got {logged}"))
+        }
+    });
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn oversized_num_labels_is_skipped_on_label_refresh() {
+    let before_raw = [
+        ("served_model_name", "m"),
+        ("id2label_json", "not json"),
+        ("num_labels", "3"),
+    ];
+    let before_labels = labels_of(&before_raw);
+    let host = ordinary_host();
+    let worker = registered_local(None, &before_raw, &host).await;
+    let base = worker.models().remove(0);
+    assert_eq!((base.id2label.len(), base.num_labels), (3, 3));
+
+    for count in ["4097", "2147483647", "3000000000", "4294967295"] {
+        for now_raw in [
+            &[("id2label_json", "not json"), ("num_labels", count)][..],
+            &[("num_labels", count)][..],
+        ] {
+            let now = labels_of(now_raw);
+            let (next, changed) = model_card_for_labels(&base, &before_labels, &now);
+            assert_eq!(
+                (next.id2label.len(), next.num_labels, changed),
+                (0, 0, vec!["id2label", "num_labels"]),
+                "model_card_for_labels labels={now_raw:?}"
+            );
+            let (via_worker, changed) =
+                card_for_worker_labels(worker.as_ref(), &base, &before_labels, &now);
+            assert_eq!(
+                (via_worker.id2label.len(), via_worker.num_labels, changed),
+                (0, 0, vec!["id2label", "num_labels"]),
+                "card_for_worker_labels labels={now_raw:?}"
+            );
+            let recovered = labels_of(&[("id2label_json", "not json"), ("num_labels", "4")]);
+            let (after, changed) = model_card_for_labels(&next, &now, &recovered);
+            assert_eq!(
+                (after.id2label, after.num_labels, changed),
+                (synthetic_labels(4), 4, vec!["id2label", "num_labels"]),
+                "recover from {now_raw:?}"
+            );
+        }
+    }
+    assert!(!logs_contain("label=num_labels"));
+}
+
+#[test]
+fn operator_id2label_is_not_overwritten_by_synthetic_num_labels_on_registration() {
+    let own_map = HashMap::from([(0, "negative".to_string()), (1, "positive".to_string())]);
+    let mut spec = WorkerSpec::new("http://worker:8080");
+    spec.models =
+        WorkerModels::Single(Box::new(ModelCard::new("m").with_id2label(own_map.clone())));
+
+    for labels in [
+        &[("id2label_json", "{}"), ("num_labels", "2")][..],
+        &[("id2label_json", "{}"), ("num_labels", "3")][..],
+        &[("id2label_json", ""), ("num_labels", "2")][..],
+        &[("num_labels", "2")][..],
+        &[("id2label_json", "not json"), ("num_labels", "3")][..],
+    ] {
+        let card = build_model_card("m", &spec, &labels_of(labels), &HashMap::new());
+        assert_eq!(
+            (card.id2label, card.num_labels),
+            (own_map.clone(), 2),
+            "registration labels={labels:?}"
+        );
+    }
+
+    let valid_map = HashMap::from([
+        (0, "a".to_string()),
+        (1, "b".to_string()),
+        (2, "c".to_string()),
+    ]);
+    let card = build_model_card(
+        "m",
+        &spec,
+        &labels_of(&[
+            ("id2label_json", r#"{"0":"a","1":"b","2":"c"}"#),
+            ("num_labels", "4"),
+        ]),
+        &HashMap::new(),
+    );
+    assert_eq!((card.id2label, card.num_labels), (valid_map, 3));
+}
+
+#[tokio::test]
+async fn operator_id2label_and_count_survive_synthetic_num_labels_refresh() {
+    let own_map = HashMap::from([(0, "negative".to_string()), (1, "positive".to_string())]);
+    let own = || ModelCard::new("m").with_id2label(own_map.clone());
+
+    for (before_raw, now_raw) in [
+        (
+            &[("id2label_json", "{}"), ("num_labels", "2")][..],
+            &[("id2label_json", "{}"), ("num_labels", "3")][..],
+        ),
+        (
+            &[("id2label_json", ""), ("num_labels", "2")][..],
+            &[("id2label_json", ""), ("num_labels", "3")][..],
+        ),
+        (&[("num_labels", "2")][..], &[("num_labels", "3")][..]),
+    ] {
+        let (next, changed) =
+            model_card_for_labels(&own(), &labels_of(before_raw), &labels_of(now_raw));
+        assert_eq!(
+            (next.id2label, next.num_labels, changed),
+            (own_map.clone(), 2, Vec::<&str>::new()),
+            "model_card_for_labels {before_raw:?} -> {now_raw:?}"
+        );
+    }
+
+    let host = ordinary_host();
+    let (next, changed) = updated_registered(
+        own(),
+        &[("id2label_json", "{}"), ("num_labels", "2")],
+        &[("id2label_json", "{}"), ("num_labels", "3")],
+        &host,
+    )
+    .await;
+    assert_eq!(
+        (next.id2label, next.num_labels, changed),
+        (own_map.clone(), 2, Vec::new())
+    );
+
+    let literal_synthetic = synthetic_labels(2);
+    let (next, changed) = updated_registered(
+        ModelCard::new("m").with_id2label(literal_synthetic.clone()),
+        &[("num_labels", "2")],
+        &[("num_labels", "3")],
+        &host,
+    )
+    .await;
+    assert_eq!(
+        (next.id2label, next.num_labels, changed),
+        (literal_synthetic, 2, Vec::new())
+    );
+
+    let (next, changed) = updated_registered(
+        own(),
+        &[
+            ("id2label_json", r#"{"0":"negative","1":"positive"}"#),
+            ("num_labels", "2"),
+        ],
+        &[("id2label_json", "{}"), ("num_labels", "3")],
+        &host,
+    )
+    .await;
+    assert_eq!(
+        (next.id2label, next.num_labels, changed),
+        (own_map, 2, Vec::new())
+    );
+}

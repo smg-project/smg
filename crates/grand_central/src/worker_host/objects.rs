@@ -24,7 +24,7 @@ use rustc_hash::FxHashMap;
 use smg_worker::{
     connection::{engine::EngineConnector, http_client::WorkerHttpClientCache},
     health::{circuit_breaker::CircuitBreakerConfig, overload::OverloadThresholds},
-    identity::basic::{BasicWorker, Worker},
+    identity::basic::{BasicWorker, Worker, CONTEXT_WINDOW_LABELS},
     registry::{Generation, WorkerId as ObjectId, WorkerRegistry},
     worker::{HttpPoolConfig, WorkerStatus as ObjectStatus},
 };
@@ -244,6 +244,22 @@ impl Held {
 
 pub(super) fn place_of(object: &Arc<dyn Worker>) -> usize {
     Arc::as_ptr(object).cast::<()>().addr()
+}
+
+fn card_labels_changed(standing: &BasicWorker, row: &WorkerRow) -> bool {
+    if row.facts.models.is_empty() {
+        return false;
+    }
+    if standing.metadata().spec.models.is_wildcard() {
+        return true;
+    }
+    let before = &standing.metadata().spec.labels;
+    let after = &row.facts.labels;
+    let same =
+        |key: &str| before.get(key).map(String::as_str) == after.get(key).map(String::as_str);
+    !same("id2label_json")
+        || !same("num_labels")
+        || CONTEXT_WINDOW_LABELS.iter().any(|key| !same(key))
 }
 
 #[cfg(feature = "controller")]
@@ -911,7 +927,7 @@ impl<G: Generation> Objects<G> {
         let Some(standing) = standing else {
             return self.build(row);
         };
-        let mut object = self.built(&as_built(row, standing));
+        let mut object = self.built(&as_built(row, standing), false);
         object.share_kv_engine_state(standing);
         Arc::new(object)
     }
@@ -924,7 +940,7 @@ impl<G: Generation> Objects<G> {
         let Some(standing) = standing else {
             return self.build(row);
         };
-        let mut object = self.built(row);
+        let mut object = self.built(row, card_labels_changed(standing, row));
         let in_force = standing.kv_engine_id().filter(|id| !id.is_empty());
         if object.kv_engine_id() == in_force {
             object.share_kv_engine_state(standing);
@@ -936,15 +952,15 @@ impl<G: Generation> Objects<G> {
     }
 
     fn build(&self, row: &WorkerRow) -> Arc<dyn Worker> {
-        Arc::new(self.built(row))
+        Arc::new(self.built(row, true))
     }
 
-    fn built(&self, row: &WorkerRow) -> BasicWorker {
+    fn built(&self, row: &WorkerRow, warn_labels: bool) -> BasicWorker {
         let reached = !self.host_local_unchecked || row.facts.reachable_from == Reachability::Any;
         let mut worker = if reached {
-            builder(row, &self.model_aliases)
+            builder(row, &self.model_aliases, warn_labels)
         } else {
-            unchecked(row, &self.model_aliases)
+            unchecked(row, &self.model_aliases, warn_labels)
         };
         if let Some(defaults) = self.overload_defaults {
             worker = worker.overload(thresholds(&row.facts.overload));
