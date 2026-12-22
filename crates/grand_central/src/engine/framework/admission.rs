@@ -1866,6 +1866,7 @@ impl Held {
         payloads: &mut DeferredPayloads,
     ) -> Option<bool> {
         let worker = &self.worker;
+        let ready = worker_ready(&**worker, payloads)?;
         let (ranks, report) = ((first, self.ranks), self.report);
         let needs_window = self.of.iter().any(|m| {
             m.load_limits.limits().any(|(r, _)| {
@@ -1877,7 +1878,7 @@ impl Held {
         let window = if needs_window {
             let Some(window) = caught(|| running_window(&**worker, report.as_ref()), payloads)
             else {
-                if worker_ready(&**worker, payloads) == Some(false) {
+                if !ready {
                     self.mark_not_ready();
                 }
                 return None;
@@ -1896,7 +1897,7 @@ impl Held {
             let sized_pool = load_limits.sized_pool(pool);
             let turn = worker::Turn::begin(&load.restating);
             let was = load.over.load(SeqCst);
-            let ready = worker_ready(&**worker, payloads)?;
+            let ready = worker_ready(&**worker, payloads).unwrap_or(false);
             let at = report
                 .filter(|(r, _)| r.source != SignalSource::None)
                 .map_or(0, |(_, a)| a);

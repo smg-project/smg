@@ -2721,3 +2721,163 @@ fn nested_load_defer_only_drains_live_load_payload_on_outermost_exit() {
         );
     }
 }
+
+#[test]
+fn mid_loop_readiness_panic_completes_rejudge_and_keeps_earlier_sized_wake() {
+    for panic_bit in [PANIC_ROUTING_STATE, PANIC_STATUS] {
+        let mask = Arc::new(AtomicU8::new(0));
+        let w0 = panicking_reads(
+            without_runtime_state(ready_worker(&url_of(0), MODEL)),
+            Arc::clone(&mask),
+        );
+        let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+        let ids = [worker_id(&*w0)];
+
+        let mut admitted = Admitted::new(2);
+        let tally0 = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let tally1 = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let rule0 = load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&tally0));
+        let rule1 = load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&tally1));
+        admitted.admit(
+            "first",
+            (i32::MIN, -1),
+            vec![rule0],
+            sizing(COUNT_ONLY),
+            [0],
+        );
+        admitted.admit(
+            "second",
+            (i32::MIN, -1),
+            vec![rule1],
+            sizing(COUNT_ONLY),
+            [1],
+        );
+        let limits0 = admitted.load_limits(0, MODEL).expect("first");
+        let limits1 = admitted.load_limits(1, MODEL).expect("second");
+
+        let clock = DecisionClock::new();
+        let t0 = Instant::now();
+        admitted.staffed(&limits0, 0, (&workers, &ids, None), None, &clock, t0);
+        admitted.staffed(&limits1, 0, (&workers, &ids, None), None, &clock, t0);
+        limits0.waits(true);
+        assert!(!admitted.takes_owed());
+
+        let member1 = admitted
+            .member_of(&limits1, 0, (ids[0], 0))
+            .expect("second member");
+        let member1_looked = Arc::new(AtomicUsize::new(0));
+        let member1_looked_hook = Arc::clone(&member1_looked);
+        let member1_hook = Arc::clone(&member1);
+        let mask_hook = Arc::clone(&mask);
+        let w0_hook = Arc::clone(&w0);
+        look::at_the_look(move || {
+            if panic_bit == PANIC_STATUS {
+                w0_hook.set_status(WorkerStatus::NotReady);
+            }
+            mask_hook.store(panic_bit, SeqCst);
+            member1_hook.load.rejudge.store(true, SeqCst);
+            look::at_the_look(move || {
+                member1_looked_hook.fetch_add(1, SeqCst);
+            });
+        });
+
+        let target = Target {
+            id: ids[0],
+            ..Target::default()
+        };
+        let (reopened, faults) =
+            admitted.restated_of(&target, &clock, t0 + Duration::from_millis(50));
+        assert!(
+            reopened,
+            "bit={panic_bit}: mid-loop readiness panic on member 1 must not drop member 0's sized wake"
+        );
+        assert_eq!(
+            faults, 1,
+            "bit={panic_bit}: mid-loop readiness panic must record one fault"
+        );
+        assert_eq!(
+            member1_looked.load(SeqCst),
+            1,
+            "bit={panic_bit}: member 1 must complete its restate turn after readiness panic"
+        );
+        assert!(
+            !member1.load.rejudge.load(SeqCst),
+            "bit={panic_bit}: member 1 must consume rejudge after mid-loop readiness panic"
+        );
+        assert_ne!(
+            member1.load.over.load(SeqCst) & NOT_READY,
+            0,
+            "bit={panic_bit}: member 1 must fail closed to NOT_READY on mid-loop readiness panic"
+        );
+        assert_eq!(limits1.pools[0].free[0].load(SeqCst), 0);
+        assert_eq!(limits1.pools[0].open[0].load(SeqCst), 0);
+        assert_restating_even(&admitted, &limits0, 0, &ids);
+        assert_restating_even(&admitted, &limits1, 0, &ids);
+
+        // Clearing the panic during member 1's turn lets post-turn stabilize_with restore Ready.
+        mask.store(0, SeqCst);
+        w0.set_status(WorkerStatus::Ready);
+        let (_, recover_faults) = admitted.swept(&clock, t0 + Duration::from_secs(1));
+        assert_eq!(recover_faults, 0);
+        assert_eq!(member1.load.over.load(SeqCst) & NOT_READY, 0);
+        assert_eq!(limits1.pools[0].free[0].load(SeqCst), 1);
+
+        let member1_hook = Arc::clone(&member1);
+        let mask_hook = Arc::clone(&mask);
+        let w0_hook = Arc::clone(&w0);
+        let mask_clear = Arc::clone(&mask);
+        let w0_clear = Arc::clone(&w0);
+        look::at_the_look(move || {
+            if panic_bit == PANIC_STATUS {
+                w0_hook.set_status(WorkerStatus::NotReady);
+            }
+            mask_hook.store(panic_bit, SeqCst);
+            member1_hook.load.rejudge.store(true, SeqCst);
+            look::at_the_look(move || {
+                mask_clear.store(0, SeqCst);
+                w0_clear.set_status(WorkerStatus::Ready);
+            });
+        });
+        let (reopened, faults) =
+            admitted.restated_of(&target, &clock, t0 + Duration::from_millis(1050));
+        assert!(reopened);
+        assert_eq!(faults, 1);
+        assert!(!member1.load.rejudge.load(SeqCst));
+        assert_eq!(
+            member1.load.over.load(SeqCst) & NOT_READY,
+            0,
+            "bit={panic_bit}: post-turn stabilize_with must clear NOT_READY once worker is Ready"
+        );
+        assert_eq!(limits1.pools[0].free[0].load(SeqCst), 1);
+        assert_eq!(limits1.pools[0].open[0].load(SeqCst), 1);
+    }
+
+    // Pre-loop readiness panic before running_window records one fault when both reads panic.
+    let mask = Arc::new(AtomicU8::new(0));
+    let w0 = panicking_worker(0, Some(2), Arc::clone(&mask));
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+    let ids = [worker_id(&*w0)];
+    let mut admitted = Admitted::new(1);
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = LoadLimitRule {
+        capacity: Some(OwnLimit::RunningWindow),
+        rest: 100,
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally))
+    };
+    admitted.admit("win", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    let limits = admitted.load_limits(0, MODEL).expect("win");
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    admitted.staffed(&limits, 0, (&workers, &ids, None), None, &clock, t0);
+    mask.store(PANIC_ROUTING_STATE | PANIC_METADATA, SeqCst);
+    let target = Target {
+        id: ids[0],
+        ..Target::default()
+    };
+    let (reopened, faults) = admitted.restated_of(&target, &clock, t0 + Duration::from_millis(50));
+    assert!(!reopened);
+    assert_eq!(
+        faults, 1,
+        "readiness and metadata both panicking must count one fault per pass"
+    );
+}
