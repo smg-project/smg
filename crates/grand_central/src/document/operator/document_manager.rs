@@ -32,7 +32,7 @@ use super::{
 #[cfg(feature = "controller")]
 use super::{over_bound, Stored};
 #[cfg(feature = "controller")]
-use crate::store::Position;
+use crate::{document::spec::Needs, store::Position};
 use crate::{
     document::spec::{AppliedSpec, Digest, PolicySpec, SpecError},
     engine::{framework, framework::Engine},
@@ -114,6 +114,12 @@ pub(crate) type Validate =
 
 #[cfg(feature = "controller")]
 pub(crate) type Entered = Box<dyn Fn(&MemoryStore) + Send + Sync>;
+
+#[cfg(feature = "controller")]
+type Commit<'a> = &'a mut dyn FnMut() -> Result<bool, StaleGeneration>;
+#[cfg(feature = "controller")]
+pub(crate) type Preparing =
+    Box<dyn Fn(Needs, Commit<'_>) -> Result<bool, StaleGeneration> + Send + Sync>;
 
 /// Under `Claim` and `Next` a missing or zero `generation` requests the next number; other lines
 /// ignore it.
@@ -386,6 +392,8 @@ pub struct DocumentManager {
     denied_headers: Vec<String>,
     validate: Validate,
     #[cfg(feature = "controller")]
+    preparing: Option<Preparing>,
+    #[cfg(feature = "controller")]
     entered: Option<Entered>,
     /// Serializes writers from the standing read through validation, file writes and entry.
     /// Document readers never take this lock.
@@ -434,6 +442,8 @@ impl DocumentManager {
             denied_headers,
             validate,
             #[cfg(feature = "controller")]
+            preparing: None,
+            #[cfg(feature = "controller")]
             entered: None,
             applying: Mutex::new(None),
             binding: Mutex::new(()),
@@ -448,6 +458,13 @@ impl DocumentManager {
             applied: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
         }
+    }
+
+    #[cfg(feature = "controller")]
+    #[must_use]
+    pub(crate) fn preparing(mut self, preparing: Preparing) -> Self {
+        self.preparing = Some(preparing);
+        self
     }
 
     #[cfg(feature = "controller")]
@@ -541,14 +558,28 @@ impl DocumentManager {
         let (generation, digest, format) = (kept.generation, kept.digest, kept.format);
         let bytes = kept.document.len();
         #[cfg(feature = "controller")]
-        let previous = self.standing().1;
-        {
+        let (standing, previous) = self.standing();
+        #[cfg(feature = "controller")]
+        let needs = next.needs();
+        let mut run = Some(|| {
             let mut held = self.held.lock();
             if !publish(&self.store, next)? {
                 return Ok(false);
             }
             *held = Some(kept);
             on_standing(generation, digest);
+            Ok(true)
+        });
+        let mut commit = || run.take().map_or(Ok(false), |run| run());
+        #[cfg(feature = "controller")]
+        let published = match &self.preparing {
+            Some(preparing) if generation > standing => preparing(needs, &mut commit)?,
+            _ => commit()?,
+        };
+        #[cfg(not(feature = "controller"))]
+        let published = commit()?;
+        if !published {
+            return Ok(false);
         }
         #[cfg(feature = "controller")]
         {

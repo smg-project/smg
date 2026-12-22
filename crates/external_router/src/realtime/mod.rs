@@ -41,9 +41,15 @@ impl RealtimeLabels {
         endpoint: &'static str,
         response: &Response,
     ) {
-        let (kind, reason) = if is_admission_refusal(extract_error_code_from_response(response)) {
+        let code = extract_error_code_from_response(response);
+        let (kind, reason) = if is_admission_refusal(code) {
             (
                 metrics_labels::ERROR_RATE_LIMIT,
+                metrics_labels::REASON_OVERLOAD_SHED,
+            )
+        } else if code == crate::error::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE {
+            (
+                metrics_labels::ERROR_UNAVAILABLE,
                 metrics_labels::REASON_OVERLOAD_SHED,
             )
         } else {
