@@ -874,6 +874,15 @@ impl<G: Generation> WorkerRegistry<G> {
             .is_some_and(|current| Arc::ptr_eq(current.value(), worker))
     }
 
+    pub(crate) fn is_superseded_handle(&self, worker: &Arc<dyn Worker>) -> bool {
+        let Some(worker_id) = self.url_to_id.get(worker.url()).map(|id| id.clone()) else {
+            return false;
+        };
+        self.workers
+            .get(&worker_id)
+            .is_some_and(|current| !Arc::ptr_eq(current.value(), worker))
+    }
+
     /// Lower the overload flag on every registered worker, returning how many were lowered.
     pub fn clear_all_overload_flags(&self) -> usize {
         let workers: Vec<Arc<dyn Worker>> = self

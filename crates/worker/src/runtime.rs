@@ -650,6 +650,24 @@ impl Drop for PendingSummary {
     }
 }
 
+std::thread_local! {
+    static CURRENT_LOAD_STREAM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) struct LoadStreamScope(u64);
+
+impl LoadStreamScope {
+    pub(crate) fn enter(stream_id: u64) -> Self {
+        Self(CURRENT_LOAD_STREAM.with(|cell| cell.replace(stream_id)))
+    }
+}
+
+impl Drop for LoadStreamScope {
+    fn drop(&mut self) {
+        CURRENT_LOAD_STREAM.with(|cell| cell.set(self.0));
+    }
+}
+
 #[cfg(test)]
 std::thread_local! {
     pub(crate) static SUMMARY_HOOK: std::cell::Cell<Option<fn(u8)>> =
@@ -797,7 +815,7 @@ pub struct WorkerRuntime {
     last_token_ms: AtomicU64,
     last_waiting_reqs: AtomicI64,
     transport_failed: AtomicBool,
-    pushed_loads: AtomicBool,
+    pushed_loads: AtomicU64,
     engine_stalled: AtomicBool,
     last_load_sample: AtomicUsize,
     contact_wake: Arc<Notify>,
@@ -1157,7 +1175,7 @@ impl WorkerRuntime {
             last_token_ms: AtomicU64::new(super::health::liveness::now_ms()),
             last_waiting_reqs: AtomicI64::new(0),
             transport_failed: AtomicBool::new(false),
-            pushed_loads: AtomicBool::new(false),
+            pushed_loads: AtomicU64::new(0),
             engine_stalled: AtomicBool::new(false),
             last_load_sample: AtomicUsize::new(0),
             contact_wake: Arc::new(Notify::new()),
@@ -1594,18 +1612,36 @@ impl WorkerRuntime {
     }
 
     pub fn note_load_record(&self) {
-        self.pushed_loads.store(true, Ordering::Relaxed);
+        let source = CURRENT_LOAD_STREAM.with(std::cell::Cell::get);
+        let mark = if source == 0 { u64::MAX } else { source };
+        self.pushed_loads.store(mark, Ordering::Relaxed);
     }
 
     /// The monitor that took this worker's load records stopped: the worker
     /// reads as one whose stream never pushed, until that stream's next
     /// record ([`Self::note_load_record`]).
     pub(crate) fn forget_load_records(&self) {
-        self.pushed_loads.store(false, Ordering::Relaxed);
+        self.pushed_loads.store(0, Ordering::Relaxed);
+    }
+
+    pub(crate) fn forget_load_records_unless_stream(&self, stream_id: u64) {
+        loop {
+            let cur = self.pushed_loads.load(Ordering::Relaxed);
+            if cur == 0 || cur == stream_id {
+                return;
+            }
+            if self
+                .pushed_loads
+                .compare_exchange_weak(cur, 0, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return;
+            }
+        }
     }
 
     pub fn pushes_load_records(&self) -> bool {
-        self.pushed_loads.load(Ordering::Relaxed)
+        self.pushed_loads.load(Ordering::Relaxed) != 0
     }
 
     fn kv_stats(&self) -> &KvEventStats {

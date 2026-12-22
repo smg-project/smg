@@ -27,7 +27,7 @@ use crate::{
     load::monitor::WorkerMonitor,
     metrics::writers::Metrics,
     registry::Generation,
-    runtime::WorkerRuntime,
+    runtime::{LoadStreamScope, WorkerRuntime},
     worker::ConnectionMode,
 };
 
@@ -222,6 +222,7 @@ impl<S: KvEventSink> Role<'_, S> {
 }
 
 struct WorkerSubscription<'a, S: KvEventSink> {
+    stream_id: u64,
     worker: &'a Arc<dyn Worker>,
     worker_url: &'a str,
     roster: Arc<ArcSwap<EngineRoster>>,
@@ -334,6 +335,7 @@ impl Rounds {
         reason = "subscription loop takes carrier, roster, feed, shutdown, load sink, backoff, freed, and availability"
     )]
     pub(super) async fn subscription_loop<S>(
+        stream_id: u64,
         worker: Arc<dyn Worker>,
         worker_url: String,
         roster: Arc<ArcSwap<EngineRoster>>,
@@ -357,6 +359,7 @@ impl Rounds {
         };
         let wake = worker.runtime_state().map(|state| state.contact_wake());
         let subscription = WorkerSubscription {
+            stream_id,
             worker: &worker,
             worker_url: &worker_url,
             roster: Arc::clone(&roster),
@@ -407,6 +410,7 @@ impl Rounds {
         };
         if load_sink.is_some() {
             let loads = WorkerSubscription::<S> {
+                stream_id,
                 worker: &worker,
                 worker_url: &worker_url,
                 roster,
@@ -790,6 +794,7 @@ impl Rounds {
                     .map(|sink| (sink, Instant::now()))
             });
             if let Some((sink, received_at)) = sink_and_at {
+                let _stream_scope = LoadStreamScope::enter(sub.stream_id);
                 Arc::clone(sink).push_load(worker, dp_rank, load, *received_at);
             }
         });
@@ -1106,6 +1111,7 @@ mod tests {
             let url = worker.url().to_string();
             let roster = EngineRoster::single_cell(&worker);
             Rounds::subscription_loop(
+                0,
                 worker,
                 url,
                 roster,
@@ -1346,6 +1352,7 @@ mod tests {
             let sink = Said::default();
             let wake = worker.runtime_state().map(|state| state.contact_wake());
             let sub = WorkerSubscription {
+                stream_id: 0,
                 worker: &worker,
                 worker_url: worker.url(),
                 roster: EngineRoster::single_cell(&worker),
@@ -1458,6 +1465,7 @@ mod tests {
         let sink: Weak<dyn PushedLoadSink> = sink;
         let wake = worker.runtime_state().map(|state| state.contact_wake());
         let sub = WorkerSubscription {
+            stream_id: 0,
             worker: &worker,
             worker_url: worker.url(),
             roster: EngineRoster::single_cell(&worker),
@@ -1548,6 +1556,7 @@ mod tests {
             let worker: Arc<dyn Worker> = Arc::new(builder.build());
             let sink = Said::default();
             let sub = WorkerSubscription {
+                stream_id: 0,
                 worker: &worker,
                 worker_url: worker.url(),
                 roster: EngineRoster::single_cell(&worker),
@@ -1729,6 +1738,7 @@ mod tests {
         avail: &'a parking_lot::Mutex<()>,
     ) -> WorkerSubscription<'a, Said> {
         WorkerSubscription {
+            stream_id: 0,
             worker,
             worker_url: worker.url(),
             roster: EngineRoster::single_cell(worker),
@@ -1794,6 +1804,7 @@ mod tests {
             let url = task_worker.url().to_string();
             let roster = EngineRoster::single_cell(&task_worker);
             Rounds::subscription_loop(
+                0,
                 task_worker,
                 url,
                 roster,
@@ -2621,6 +2632,7 @@ mod tests {
         );
         registry.register(Arc::clone(&remapped));
         let sub = WorkerSubscription {
+            stream_id: 0,
             worker: &remapped,
             worker_url: remapped.url(),
             roster: EngineRoster::single_cell(&remapped),
@@ -2664,6 +2676,7 @@ mod tests {
         );
         registry.register(Arc::clone(&same));
         let sub = WorkerSubscription {
+            stream_id: 0,
             worker: &same,
             worker_url: same.url(),
             roster: EngineRoster::single_cell(&same),
@@ -2744,6 +2757,7 @@ mod tests {
         let sink = Arc::new(ConnectedSink::default());
         let weak_sink: Weak<dyn PushedLoadSink> = Arc::downgrade(&sink) as Weak<dyn PushedLoadSink>;
         let sub = WorkerSubscription {
+            stream_id: 0,
             worker: &workers[0],
             worker_url: workers[0].url(),
             roster,
@@ -2773,6 +2787,7 @@ mod tests {
         }
         let roster = Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers(&refused)));
         let sub = WorkerSubscription {
+            stream_id: 0,
             worker: &refused[0],
             worker_url: refused[0].url(),
             roster,
@@ -2825,6 +2840,7 @@ mod tests {
         let roster = Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers(&workers)));
         let sink: Weak<dyn PushedLoadSink> = Arc::downgrade(&monitor) as Weak<dyn PushedLoadSink>;
         let sub = WorkerSubscription {
+            stream_id: 0,
             worker: &workers[0],
             worker_url: workers[0].url(),
             roster,
@@ -2895,6 +2911,7 @@ mod tests {
         let shared_weak: Weak<dyn PushedLoadSink> =
             Arc::downgrade(&shared) as Weak<dyn PushedLoadSink>;
         let mixed_sub = WorkerSubscription {
+            stream_id: 0,
             worker: &workers[0],
             worker_url: workers[0].url(),
             roster: Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers(&[
@@ -2951,6 +2968,7 @@ mod tests {
 
         let sink = Said::default();
         let sub = WorkerSubscription {
+            stream_id: 0,
             worker: &workers[0],
             worker_url: workers[0].url(),
             roster: Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers(&workers))),

@@ -8812,7 +8812,10 @@ async fn unrelated_zmq_reservation_lift_keeps_fresh_grpc_push_across_active_memb
     });
     let engine = ScriptedEngine::new(Script::Split {
         events: Box::new(Script::StreamOpen(vec![Ok(load_of(1, 20))])),
-        loads: Box::new(Script::StreamOpen(vec![Ok(load_of(1, 10))])),
+        loads: Box::new(Script::StreamOpen(vec![
+            Ok(load_of(1, 5)),
+            Ok(load_of(1, 10)),
+        ])),
     });
     let host = Arc::new(RecordingHost::default());
     let collector = KvEventCollector::new(Arc::clone(&host));
@@ -8885,11 +8888,29 @@ async fn unrelated_zmq_reservation_lift_keeps_fresh_grpc_push_across_active_memb
             .await
             .expect("remove_member_count entered")
             .expect("remove entered channel");
+        assert!(
+            rt1.pushes_load_records(),
+            "earlier ungated load must set pushed_loads before dropping sw1"
+        );
     }
     assert!(
         !rt1.pushes_load_records(),
         "canceled switch clears pushed_loads before fresh gRPC load lands"
     );
+    {
+        let handles = collector.worker_handles.lock().await;
+        let Some(Slot::Removing(res)) = handles.get(&url1) else {
+            panic!("ZMQ reservation must still be draining");
+        };
+        assert!(
+            res.forget_loads.iter().any(|(u, w, retire_stall)| {
+                u == &url1
+                    && !*retire_stall
+                    && w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, &rank1_grpc))
+            }),
+            "canceled switch must queue replacement push-only reset on ZMQ reservation"
+        );
+    }
 
     let mut retry =
         Box::pin(collector.on_worker_added_retrying(&rank1_grpc, SubscriptionKind::Loads));
@@ -8941,6 +8962,391 @@ async fn unrelated_zmq_reservation_lift_keeps_fresh_grpc_push_across_active_memb
         rank1_grpc.stall_reason(),
         Some(StallReason::Unreachable),
         "stale detection must remain armed after rejoining active gRPC stream"
+    );
+    collector.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn at_exit_does_not_suppress_while_stream_reset_when_carrier_stops() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    let base = "grpc://at-exit-preserves-while-stream:9000";
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        1,
+        false,
+        false,
+    ));
+    let (load_entered_tx, load_entered_rx) = oneshot::channel();
+    let (load_release_tx, load_release_rx) = sync_mpsc::channel();
+    let sink = GatedLoadSink::when(monitor, (load_entered_tx, load_release_rx), |r| {
+        r.running_requests == 10
+    });
+    let engine = ScriptedEngine::new(Script::Sequence(vec![
+        Script::StreamOpen(vec![Ok(load_of(1, 10))]),
+        Script::Open,
+    ]));
+    let host = Arc::new(RecordingHost::default());
+    let collector = KvEventCollector::new(Arc::clone(&host));
+    collector.set_worker_registry(&registry);
+    collector.set_load_sink(&sink);
+
+    let rank0 = engine.rank_worker(base, 0, 4);
+    let rank1 = engine.rank_worker(base, 1, 4);
+    registry.register(Arc::clone(&rank0)).expect("register r0");
+    registry.register(Arc::clone(&rank1)).expect("register r1");
+    let rt1 = rank1.runtime_state().expect("rank1 runtime");
+
+    seed_shared_slot(
+        &collector,
+        base,
+        &[
+            (&rank0, SubscriptionKind::Events),
+            (&rank1, SubscriptionKind::Loads),
+        ],
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), load_entered_rx)
+        .await
+        .expect("non-carrier delivery paused inside DeliveryGate")
+        .expect("load entered channel");
+
+    let mut sw1 = Box::pin(collector.on_worker_added(&rank1, SubscriptionKind::Events));
+    poll_fn(|cx| {
+        assert!(
+            sw1.as_mut().poll(cx).is_pending(),
+            "normal Loads->Events switch awaits Leaving"
+        );
+        Poll::Ready(())
+    })
+    .await;
+
+    let mut retry = Box::pin(collector.on_worker_added_retrying(&rank1, SubscriptionKind::Events));
+    poll_fn(|cx| {
+        assert!(
+            retry.as_mut().poll(cx).is_pending(),
+            "overlapping retry awaits Leaving"
+        );
+        Poll::Ready(())
+    })
+    .await;
+
+    drop(sw1);
+    {
+        let handles = collector.worker_handles.lock().await;
+        assert!(
+            handles.leaving.get(rank1.url()).is_some_and(|list| {
+                list.iter().any(|e| {
+                    e.forget_loads.iter().any(|(w, retire_stall)| {
+                        !*retire_stall && w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, &rank1))
+                    })
+                })
+            }),
+            "canceling normal switch must queue push-only reset on Leaving"
+        );
+    }
+
+    let _ = load_release_tx.send(());
+    wait_until("non-carrier delivery drain finishes", || {
+        collector
+            .worker_handles
+            .try_lock()
+            .is_ok_and(|h| !h.leaving.contains_key(rank1.url()))
+    })
+    .await;
+
+    collector.stop_worker_stream(&rank0).await;
+    assert!(
+        !rt1.pushes_load_records(),
+        "stopping carrier must flush deferred WhileStream reset even when AtExit was set"
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), retry)
+        .await
+        .expect("retry opens replacement stream");
+    tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(2))
+        .await
+        .expect("replacement silent Events stream opens");
+
+    assert!(
+        !rt1.pushes_load_records(),
+        "rejoin onto silent replacement stream must not retain dead stream's pushed_loads mark"
+    );
+    let stale = Duration::from_millis(1);
+    wait_until("contact ages past stale threshold", || {
+        rt1.contact_age() >= stale
+    })
+    .await;
+    liveness::sweep_with(
+        &rank1,
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        stale,
+    );
+    assert_eq!(
+        rank1.stall_reason(),
+        None,
+        "stale sweep must not falsely mark rank1 Unreachable after carrier stop"
+    );
+    collector.stop().await;
+}
+
+#[tokio::test]
+async fn sole_retryable_loads_waiter_canceling_after_fallback_lift_clears_pushed_loads() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    let base = "grpc://sole-retryable-waiter-fallback-lift:9000";
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        1,
+        false,
+        false,
+    ));
+    let engine = ScriptedEngine::new(Script::Split {
+        events: Box::new(Script::Open),
+        loads: Box::new(Script::StreamOpen(vec![Ok(load_of(0, 1))])),
+    });
+    let host = Arc::new(RecordingHost::default());
+    let collector = KvEventCollector::new(Arc::clone(&host));
+    collector.set_worker_registry(&registry);
+    collector.set_load_sink(&monitor);
+
+    let old_w = engine.rank_worker(base, 0, 4);
+    registry.register(Arc::clone(&old_w)).expect("register old");
+    let rt = old_w.runtime_state().expect("runtime");
+    collector
+        .on_worker_added(&old_w, SubscriptionKind::Loads)
+        .await;
+    wait_until("old worker receives initial load record", || {
+        rt.pushes_load_records()
+    })
+    .await;
+
+    let sub = {
+        let mut handles = collector.worker_handles.lock().await;
+        let left = handles.leave(base, old_w.url()).map(|m| (old_w.url(), m));
+        match KvEventCollector::settle(&mut handles, &collector.start(), base, left, None) {
+            Settled::Stop(sub) => sub,
+            _ => panic!("leaving sole Loads worker must create Slot::Removing reservation"),
+        }
+    };
+
+    let new_w = engine.rank_worker(base, 0, 4);
+    registry.register_or_replace(Arc::clone(&new_w));
+    assert!(Arc::ptr_eq(&rt, &new_w.runtime_state().expect("new rt")));
+    assert!(rt.pushes_load_records());
+
+    let mut retry = Box::pin(collector.on_worker_added_retrying(&new_w, SubscriptionKind::Loads));
+    poll_fn(|cx| {
+        assert!(
+            retry.as_mut().poll(cx).is_pending(),
+            "sole replacement retry registers WAITING token on Slot::Removing"
+        );
+        Poll::Ready(())
+    })
+    .await;
+
+    {
+        let mut handles = collector.worker_handles.lock().await;
+        sub.handle.abort();
+        let _ = sub.handle.await;
+
+        poll_fn(|cx| {
+            assert!(
+                retry.as_mut().poll(cx).is_pending(),
+                "polled retry wakes after abort and blocks on slot lock with token still WAITING"
+            );
+            Poll::Ready(())
+        })
+        .await;
+
+        KvEventCollector::lift_reservation(&mut handles, &collector.start(), base, sub.id);
+    }
+
+    drop(retry);
+
+    assert!(
+        !rt.pushes_load_records(),
+        "canceling unpromoted sole retryable Loads waiter after fallback lift must clear pushed_loads"
+    );
+    let stale = Duration::from_millis(1);
+    wait_until("contact ages past stale threshold", || {
+        rt.contact_age() >= stale
+    })
+    .await;
+    liveness::sweep_with(
+        &new_w,
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        stale,
+    );
+    assert_eq!(
+        new_w.stall_reason(),
+        None,
+        "stale sweep must not falsely mark unjoined replacement Unreachable"
+    );
+    collector.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn superseded_zmq_delivery_during_grpc_member_drain_does_not_mark_silent_grpc_replacement() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    let base = "grpc://superseded-zmq-silent-grpc:9000";
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        1,
+        false,
+        false,
+    ));
+    let (zmq_entered_tx, zmq_entered_rx) = oneshot::channel();
+    let (zmq_release_tx, zmq_release_rx) = sync_mpsc::channel();
+    let sink = GatedLoadSink::when(monitor, (zmq_entered_tx, zmq_release_rx), |r| {
+        r.running_requests == 10
+    });
+    let engine = ScriptedEngine::new(Script::Split {
+        events: Box::new(Script::Open),
+        loads: Box::new(Script::StreamOpen(vec![
+            Ok(load_of(1, 5)),
+            Ok(load_of(1, 10)),
+        ])),
+    });
+    let host = Arc::new(RecordingHost::default());
+    let collector = KvEventCollector::new(Arc::clone(&host));
+    collector.set_worker_registry(&registry);
+    collector.set_load_sink(&sink);
+
+    let rank1_zmq = zmq_scripted_rank(&engine, base, 1, 4);
+    let url1 = rank1_zmq.url().to_string();
+    registry
+        .register(Arc::clone(&rank1_zmq))
+        .expect("register rank1 zmq");
+    collector
+        .on_worker_added(&rank1_zmq, SubscriptionKind::Loads)
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), zmq_entered_rx)
+        .await
+        .expect("ZMQ load paused inside gate")
+        .expect("zmq entered channel");
+
+    {
+        let mut stop_zmq = Box::pin(collector.stop_worker_stream(&rank1_zmq));
+        poll_fn(|cx| {
+            assert!(
+                stop_zmq.as_mut().poll(cx).is_pending(),
+                "ZMQ rank stop waits on gated load drain"
+            );
+            Poll::Ready(())
+        })
+        .await;
+    }
+
+    let rank0_grpc = engine.rank_worker(base, 0, 4);
+    let rank1_grpc = engine.rank_worker(base, 1, 4);
+    registry
+        .register(Arc::clone(&rank0_grpc))
+        .expect("register rank0 grpc");
+    registry.register_or_replace(Arc::clone(&rank1_grpc));
+    let rt1 = rank1_grpc.runtime_state().expect("rank1 runtime");
+
+    seed_shared_slot(
+        &collector,
+        base,
+        &[
+            (&rank0_grpc, SubscriptionKind::Events),
+            (&rank1_grpc, SubscriptionKind::Events),
+        ],
+    )
+    .await;
+
+    let (rm_entered_tx, rm_entered_rx) = oneshot::channel();
+    let (rm_release_tx, rm_release_rx) = sync_mpsc::channel();
+    *host.remove_gate.lock() = Some((rm_entered_tx, rm_release_rx));
+
+    {
+        let mut sw1 =
+            Box::pin(collector.on_worker_added_retrying(&rank1_grpc, SubscriptionKind::Loads));
+        poll_fn(|cx| {
+            assert!(
+                sw1.as_mut().poll(cx).is_pending(),
+                "switch to Loads waits on gated remove_member_count"
+            );
+            Poll::Ready(())
+        })
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), rm_entered_rx)
+            .await
+            .expect("remove_member_count entered")
+            .expect("remove entered channel");
+        assert!(
+            rt1.pushes_load_records(),
+            "earlier ungated ZMQ load sets pushed_loads before dropping sw1"
+        );
+    }
+    assert!(
+        !rt1.pushes_load_records(),
+        "canceled switch clears pushed_loads before superseded ZMQ load releases"
+    );
+
+    let mut retry =
+        Box::pin(collector.on_worker_added_retrying(&rank1_grpc, SubscriptionKind::Loads));
+    poll_fn(|cx| {
+        assert!(
+            retry.as_mut().poll(cx).is_pending(),
+            "retrying switch waits on active gRPC stream's member drain"
+        );
+        Poll::Ready(())
+    })
+    .await;
+
+    let _ = zmq_release_tx.send(());
+    wait_until("superseded ZMQ reservation lifts", || {
+        collector
+            .worker_handles
+            .try_lock()
+            .is_ok_and(|h| h.get(&url1).is_none())
+    })
+    .await;
+
+    let _ = rm_release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), retry)
+        .await
+        .expect("retry rejoins silent gRPC stream");
+
+    assert!(
+        !rt1.pushes_load_records(),
+        "superseded ZMQ delivery must not leave pushed_loads set on silent gRPC replacement"
+    );
+    let stale = Duration::from_millis(1);
+    wait_until("contact ages past stale threshold", || {
+        rt1.contact_age() >= stale
+    })
+    .await;
+    liveness::sweep_with(
+        &rank1_grpc,
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        stale,
+    );
+    assert_eq!(
+        rank1_grpc.stall_reason(),
+        None,
+        "silent gRPC replacement must not falsely become Unreachable from superseded ZMQ delivery"
     );
     collector.stop().await;
 }

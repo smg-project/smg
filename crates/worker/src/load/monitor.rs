@@ -1247,12 +1247,12 @@ impl<G: Generation> WorkerMonitor<G> {
     /// sees one copy per publish window. Dispatch credit uses `sampled_at`, the
     /// receipt less the record's age and, for remote servicers, the one-way margin.
     ///
-    /// Negative ranks and other virtual workers' ranks reach no reader and update
-    /// no state. Other records mark the stream live, even if the rank exceeds
-    /// the report's bounds or the handle cannot start a report. Only the current
-    /// handle at the URL can start or replace one. The sink and liveness still
-    /// hear a worker outside `Ready`. Its rows and gauges follow when a join
-    /// or flush finds it `Ready`.
+    /// Negative ranks, other virtual workers' ranks, and handles superseded at
+    /// their URL reach no reader and update no state. Other records mark the
+    /// stream live, even if the rank exceeds the report's bounds or the handle
+    /// cannot start a report. Only the current handle at the URL can start or
+    /// replace one. The sink and liveness still hear a worker outside `Ready`.
+    /// Its rows and gauges follow when a join or flush finds it `Ready`.
     pub fn apply_pushed_load<R: LoadRecord>(
         self: &Arc<Self>,
         worker: &Arc<dyn Worker>,
@@ -1281,6 +1281,9 @@ impl<G: Generation> WorkerMonitor<G> {
             .and_then(|age| received_at.checked_sub(age))
             .unwrap_or(received_at);
         let url = worker.url();
+        if self.worker_registry.is_superseded_handle(worker) {
+            return;
+        }
         let runtime = worker.runtime_state();
         if let Some(state) = &runtime {
             state.note_load_record();

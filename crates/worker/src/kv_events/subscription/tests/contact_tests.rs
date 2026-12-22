@@ -42,6 +42,7 @@ async fn a_stream_connect_without_a_batch_leaves_unreachable_and_breaker_open() 
 
     let empty_loads = open_unreachable_worker(Script::Stream(Vec::new()));
     let sub = WorkerSubscription::<Said> {
+        stream_id: 0,
         worker: &empty_loads,
         worker_url: empty_loads.url(),
         roster: EngineRoster::single_cell(&empty_loads),
@@ -84,6 +85,7 @@ async fn a_stream_connect_without_a_batch_leaves_unreachable_and_breaker_open() 
     };
     let live_loads = open_unreachable_worker(Script::Stream(vec![Ok(record)]));
     let sub = WorkerSubscription::<Said> {
+        stream_id: 0,
         worker: &live_loads,
         worker_url: live_loads.url(),
         roster: EngineRoster::single_cell(&live_loads),

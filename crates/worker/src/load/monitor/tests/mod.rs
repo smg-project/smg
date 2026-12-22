@@ -3104,6 +3104,28 @@ async fn a_dropped_record_still_marks_its_worker_as_one_whose_stream_pushes() {
 }
 
 #[tokio::test]
+async fn a_superseded_workers_record_does_not_mark_its_successors_shared_runtime() {
+    let (registry, monitor, sink) =
+        build_recording(PollMode::Poll, PolledRanks::default(), true, false);
+    let old = ready_worker("http://w:1", "m");
+    registry.register(Arc::clone(&old)).unwrap();
+    let next = ready_worker("http://w:1", "m");
+    registry.register_or_replace(Arc::clone(&next));
+    let rt = next.runtime_state().expect("shared runtime");
+    assert!(Arc::ptr_eq(&rt, &old.runtime_state().expect("old runtime")));
+    assert!(!rt.pushes_load_records());
+
+    monitor.apply_pushed_load(&old, 0, &pushed(1), Instant::now());
+
+    assert!(monitor.pushed_reports.lock().is_empty());
+    assert!(sink.said.lock().is_empty(), "nothing reaches the sink");
+    assert!(
+        !rt.pushes_load_records(),
+        "superseded handle must not mark successor's shared runtime"
+    );
+}
+
+#[tokio::test]
 async fn a_record_of_a_worker_that_is_not_ready_is_filed_and_not_published() {
     let (registry, monitor, sink) =
         build_recording(PollMode::Poll, PolledRanks::default(), true, false);

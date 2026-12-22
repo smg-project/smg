@@ -304,10 +304,35 @@ enum Settled {
 
 const PRUNE_MIN: usize = 64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PendingForget {
-    AtExit,
-    WhileStream(u64),
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PendingForget {
+    at_exit: bool,
+    while_stream: Option<u64>,
+}
+
+impl PendingForget {
+    const AT_EXIT: Self = Self {
+        at_exit: true,
+        while_stream: None,
+    };
+
+    const fn while_stream(stream_id: u64) -> Self {
+        Self {
+            at_exit: false,
+            while_stream: Some(stream_id),
+        }
+    }
+
+    fn is_pending(self) -> bool {
+        self.at_exit || self.while_stream.is_some()
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.at_exit |= other.at_exit;
+        if let Some(id) = other.while_stream {
+            self.while_stream = Some(id);
+        }
+    }
 }
 
 struct WorkerGenEntry {
@@ -316,7 +341,7 @@ struct WorkerGenEntry {
     generation: u64,
     adds_in_flight: usize,
     retire_pending: bool,
-    forget_pushed_pending: Option<PendingForget>,
+    forget_pushed_pending: PendingForget,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -384,7 +409,7 @@ impl WorkerGenerations {
                 generation: 0,
                 adds_in_flight: 0,
                 retire_pending: false,
-                forget_pushed_pending: None,
+                forget_pushed_pending: PendingForget::default(),
             });
             v.len() - 1
         });
@@ -401,7 +426,8 @@ impl WorkerGenerations {
         self.next = self.next.wrapping_add(1).max(1);
         let next = self.next;
         let e = self.entry_mut(w);
-        (e.generation, e.retire_pending, e.forget_pushed_pending) = (next, false, None);
+        (e.generation, e.retire_pending, e.forget_pushed_pending) =
+            (next, false, PendingForget::default());
         next
     }
 
@@ -411,10 +437,11 @@ impl WorkerGenerations {
             if e.addr == addr {
                 e.adds_in_flight = e.adds_in_flight.saturating_sub(1);
                 if e.adds_in_flight > 0 && left_slot_gen == Some(e.generation) {
-                    e.forget_pushed_pending = Some(PendingForget::AtExit);
+                    e.forget_pushed_pending.at_exit = true;
                 }
                 let retire = e.adds_in_flight == 0 && std::mem::take(&mut e.retire_pending);
-                let forget = e.adds_in_flight == 0 && e.forget_pushed_pending.take().is_some();
+                let forget = e.adds_in_flight == 0
+                    && std::mem::take(&mut e.forget_pushed_pending).is_pending();
                 out = ExitAdd {
                     remaining: e.adds_in_flight,
                     retire_stall: retire.then_some(e.generation),
@@ -449,7 +476,7 @@ impl WorkerGenerations {
                             action = clear_pushed.then_some(false);
                         }
                         RetireMode::PushOnly => {
-                            e.forget_pushed_pending = Some(PendingForget::AtExit);
+                            e.forget_pushed_pending.at_exit = true;
                             action = None;
                         }
                     }
@@ -476,9 +503,7 @@ impl WorkerGenerations {
         let (addr, mut deferred) = (Self::addr(Arc::as_ptr(w)), false);
         self.retain_url(w.url(), |e| {
             if e.addr == addr && e.adds_in_flight > 0 {
-                if e.forget_pushed_pending != Some(PendingForget::AtExit) {
-                    e.forget_pushed_pending = Some(pending);
-                }
+                e.forget_pushed_pending.merge(pending);
                 deferred = true;
             }
             true
@@ -490,11 +515,16 @@ impl WorkerGenerations {
         let (addr, mut had) = (Self::addr(Arc::as_ptr(w)), false);
         self.retain_url(w.url(), |e| {
             if e.addr == addr {
-                let keep = keep_stream.is_some_and(|id| {
-                    e.forget_pushed_pending == Some(PendingForget::WhileStream(id))
-                });
-                if !keep {
-                    had = e.forget_pushed_pending.take().is_some();
+                match (keep_stream, e.forget_pushed_pending) {
+                    (Some(id), p) if p.while_stream == Some(id) => {}
+                    (Some(id), p) if p.is_pending() => {
+                        e.forget_pushed_pending.while_stream = Some(id);
+                        had = true;
+                    }
+                    (None, _) => {
+                        had = std::mem::take(&mut e.forget_pushed_pending).is_pending();
+                    }
+                    _ => {}
                 }
             }
             true
@@ -509,8 +539,8 @@ impl WorkerGenerations {
     ) -> Vec<Arc<dyn Worker>> {
         let mut out = Vec::new();
         self.retain_url(url, |e| {
-            if e.forget_pushed_pending == Some(PendingForget::WhileStream(stream_id)) {
-                e.forget_pushed_pending = None;
+            if e.forget_pushed_pending.while_stream == Some(stream_id) {
+                e.forget_pushed_pending.while_stream = None;
                 if let Some(w) = e.worker.upgrade() {
                     out.push(w);
                 }
@@ -1787,6 +1817,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                         }
                     }
                     let rounds = Rounds::subscription_loop(
+                        id,
                         Arc::clone(&worker),
                         worker_url.clone(),
                         Arc::clone(&roster),
@@ -2237,11 +2268,17 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     by_worker.push((w, p.model_id, vec![p.state]));
                 }
             }
-            if !start.stopped.load(Ordering::Relaxed) {
+            if start.stopped.load(Ordering::Relaxed) {
+                for (w, _, _) in by_worker {
+                    push_unique(&mut unpromoted, w);
+                }
+            } else {
                 let mut live = Vec::new();
                 for (w, model_id, tokens) in by_worker {
                     if Self::still_held(start, &w) && handles.key_of(w.url()).is_none() {
                         live.push((w, model_id, tokens));
+                    } else {
+                        push_unique(&mut unpromoted, w);
                     }
                 }
                 let has_sibling = handles
@@ -2290,13 +2327,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
                         }
                     }
                 } else {
-                    for (w, _, tokens) in live {
-                        if !tokens
-                            .iter()
-                            .any(|s| s.load(Ordering::Acquire) == PENDING_LOADS_WAITING)
-                        {
-                            push_unique(&mut unpromoted, w);
-                        }
+                    for (w, _, _) in live {
+                        push_unique(&mut unpromoted, w);
                     }
                 }
             }
@@ -2587,16 +2619,16 @@ impl<H: KvEventHost> KvEventCollector<H> {
                                 && !sub.streamless
                                 && sub.roster.strong_count() > 0
                     )
-                    .then_some(PendingForget::WhileStream(stream_id)),
+                    .then_some(PendingForget::while_stream(stream_id)),
                     Some(DeferPushed::AfterLift) => {
                         let slot_key = Self::slot_key(&w);
                         if matches!(handles.get(slot_key), Some(Slot::Removing(_))) {
                             None
                         } else {
                             match Self::leaving_defer_state(handles, slot_key, url) {
-                                LeavingState::None => Some(PendingForget::AtExit),
+                                LeavingState::None => Some(PendingForget::AT_EXIT),
                                 LeavingState::ActiveStream(stream_id) => {
-                                    Some(PendingForget::WhileStream(stream_id))
+                                    Some(PendingForget::while_stream(stream_id))
                                 }
                                 LeavingState::Unrelated => None,
                             }
@@ -2604,7 +2636,15 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     }
                     None => None,
                 };
-                if defer_state.is_none_or(|pending| !gens.lock().defer_forget_pushed(&w, pending)) {
+                if let Some(pending) =
+                    defer_state.filter(|&p| gens.lock().defer_forget_pushed(&w, p))
+                {
+                    if let Some(stream_id) = pending.while_stream {
+                        let _ = w
+                            .runtime_state()
+                            .inspect(|s| s.forget_load_records_unless_stream(stream_id));
+                    }
+                } else {
                     let _ = w.runtime_state().inspect(|s| s.forget_load_records());
                     let _ = queue_forget(handles, &w, false);
                 }
@@ -2621,7 +2661,10 @@ impl<H: KvEventHost> KvEventCollector<H> {
         if gens.lock().take_deferred_pushed(worker, keep_stream)
             && !roster_covers(handles, worker.url())
         {
-            let _ = worker.runtime_state().inspect(|s| s.forget_load_records());
+            let _ = worker.runtime_state().inspect(|s| match keep_stream {
+                Some(stream_id) => s.forget_load_records_unless_stream(stream_id),
+                None => s.forget_load_records(),
+            });
             let _ = queue_forget(handles, worker, false);
         }
     }

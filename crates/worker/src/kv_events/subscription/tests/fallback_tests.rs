@@ -59,6 +59,7 @@ async fn assert_falls_back_to_loads_only(events_script: Script, running_requests
         let url = task_worker.url().to_string();
         let roster = EngineRoster::single_cell(&task_worker);
         Rounds::subscription_loop(
+            0,
             task_worker,
             url,
             roster,
@@ -171,6 +172,7 @@ async fn loads_only_fallback_routes_non_carrier_rank_load_across_shared_roster()
         let mut backoff = Backoff::new();
         let url = carrier.url().to_string();
         Rounds::subscription_loop(
+            0,
             carrier,
             url,
             roster,
@@ -236,6 +238,7 @@ async fn transient_internal_and_unavailable_refusals_keep_retrying_events_withou
             let url = task_worker.url().to_string();
             let roster = EngineRoster::single_cell(&task_worker);
             Rounds::subscription_loop(
+                0,
                 task_worker,
                 url,
                 roster,
@@ -309,6 +312,7 @@ async fn relay_failure_without_load_sink_honors_backoff_despite_contact_wakes() 
     let avail = parking_lot::Mutex::new(());
     let reopen = {
         let loop_fut = Rounds::subscription_loop(
+            0,
             Arc::clone(&worker),
             worker.url().to_string(),
             EngineRoster::single_cell(&worker),
@@ -364,6 +368,7 @@ async fn relay_failure_without_load_sink_drains_contact_before_reopen() {
     let avail = parking_lot::Mutex::new(());
     let reopen = {
         let loop_fut = Rounds::subscription_loop(
+            0,
             Arc::clone(&worker),
             worker.url().to_string(),
             EngineRoster::single_cell(&worker),
@@ -393,6 +398,7 @@ async fn relay_failure_without_load_sink_drains_contact_before_reopen() {
     let wake = worker.runtime_state().map(|state| state.contact_wake());
     assert!(wake.is_some(), "worker carries a contact wake notifier");
     let sub = WorkerSubscription {
+        stream_id: 0,
         worker: &worker,
         worker_url: worker.url(),
         roster: EngineRoster::single_cell(&worker),
@@ -432,6 +438,7 @@ async fn repeated_relay_failure_logs_new_reason_at_debug_level() {
 
     assert!(
         Rounds::subscription_loop(
+            0,
             Arc::clone(&worker),
             worker.url().to_string(),
             EngineRoster::single_cell(&worker),
@@ -447,6 +454,7 @@ async fn repeated_relay_failure_logs_new_reason_at_debug_level() {
     );
     assert!(
         Rounds::subscription_loop(
+            0,
             Arc::clone(&worker),
             worker.url().to_string(),
             EngineRoster::single_cell(&worker),
@@ -527,6 +535,7 @@ async fn loads_only_unimplemented_logs_servicer_reason_and_stops() {
         let reopen = tokio::time::timeout(
             Duration::from_secs(5),
             Rounds::subscription_loop(
+                0,
                 Arc::clone(&worker),
                 worker.url().to_string(),
                 EngineRoster::single_cell(&worker),
@@ -622,6 +631,7 @@ async fn events_fallback_to_loads_only_unimplemented_logs_both_reasons() {
     let reopen = tokio::time::timeout(
         Duration::from_secs(5),
         Rounds::subscription_loop(
+            0,
             Arc::clone(&worker),
             worker.url().to_string(),
             EngineRoster::single_cell(&worker),
@@ -726,6 +736,7 @@ async fn disabling_a_load_stream_as_unimplemented_retires_engine_wedge() {
         let reopen = tokio::time::timeout(
             Duration::from_secs(5),
             Rounds::subscription_loop(
+                0,
                 Arc::clone(&worker),
                 worker.url().to_string(),
                 EngineRoster::single_cell(&worker),
@@ -907,6 +918,7 @@ fn relay_failure_purge_retains_departing_sibling_through_removed_count() {
                 let url = task_worker.url().to_string();
                 let mut freed_tx = Some(freed_tx);
                 Rounds::subscription_loop(
+                    0,
                     task_worker,
                     url,
                     task_roster,
