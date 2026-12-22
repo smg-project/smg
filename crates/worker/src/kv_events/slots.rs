@@ -23,6 +23,7 @@ pub(super) struct Leaving {
     pub id: u64,
     pub done: watch::Receiver<()>,
     pub forget_loads: Vec<(Weak<dyn Worker>, bool)>,
+    pub delivery_only: bool,
 }
 
 /// Whether a stream may reach a worker object: the registry holds it.
