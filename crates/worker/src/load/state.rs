@@ -4131,9 +4131,15 @@ mod tests {
 
     #[test]
     fn test_feed_publish_advances_published_loads_before_waking_readers() {
-        use std::{hint::spin_loop, thread};
+        use std::{
+            hint::spin_loop,
+            sync::mpsc,
+            thread,
+            time::{Duration, Instant},
+        };
 
         const STEPS: usize = 60;
+        const STEP_TIMEOUT: Duration = Duration::from_secs(5);
         let mut rx = None;
         let feed = TestFeed::attached_to(|r| rx = r);
         let mut rx = rx.expect("receiver attached");
@@ -4141,25 +4147,37 @@ mod tests {
         let min_expected: Arc<Vec<AtomicU64>> =
             Arc::new((0..=STEPS).map(|_| AtomicU64::new(0)).collect());
         let reader_min = Arc::clone(&min_expected);
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<usize>(1);
         let reader = thread::spawn(move || {
-            let mut seen = 0_usize;
-            while seen < STEPS {
-                let snap = rx.borrow_and_update().clone();
-                let current = snap
-                    .entries
-                    .get(url)
-                    .and_then(|e| e.sample.as_ref())
-                    .and_then(|s| s.load.loads.first())
-                    .and_then(|r| usize::try_from(r.num_running_reqs).ok())
-                    .unwrap_or(0);
-                if current > seen {
-                    let expected = reader_min[current].load(Ordering::Acquire);
+            for step in 1..=STEPS {
+                let deadline = Instant::now() + STEP_TIMEOUT;
+                loop {
+                    let snap = rx.borrow_and_update().clone();
+                    let current = snap
+                        .entries
+                        .get(url)
+                        .and_then(|e| e.sample.as_ref())
+                        .and_then(|s| s.load.loads.first())
+                        .and_then(|r| usize::try_from(r.num_running_reqs).ok())
+                        .unwrap_or(0);
+                    if current == step {
+                        let expected = reader_min[step].load(Ordering::Acquire);
+                        assert!(
+                            published_loads() >= expected,
+                            "snapshot {step} became visible before PUBLISHED_LOADS reached {expected}"
+                        );
+                        ack_tx.send(step).expect("writer awaiting ack");
+                        break;
+                    }
                     assert!(
-                        published_loads() >= expected,
-                        "snapshot {current} became visible before PUBLISHED_LOADS reached {expected}"
+                        current < step,
+                        "snapshot jumped from {} to {current} before ack",
+                        step - 1
                     );
-                    seen = current;
-                } else {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for snapshot {step}"
+                    );
                     spin_loop();
                 }
             }
@@ -4184,6 +4202,14 @@ mod tests {
                 0 => feed.publish_with_workers(&[], &loads),
                 1 => feed.publish(&loads),
                 _ => feed.publish_with_starting(&loads, &[url]),
+            }
+            match ack_rx.recv_timeout(STEP_TIMEOUT) {
+                Ok(ack) => assert_eq!(ack, step),
+                Err(err) => {
+                    drop(feed);
+                    reader.join().expect("reader thread finished");
+                    panic!("timed out waiting for reader ack at step {step}: {err}");
+                }
             }
         }
         reader.join().expect("reader thread finished");

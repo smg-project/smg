@@ -1539,7 +1539,9 @@ fn a_chat_or_completions_streams_worker_is_asked_under_a_limit_of_tokens_alone()
 
 #[test]
 fn credit_only_unleased_end_skips_token_usage_beside_token_limited_binding() {
-    use smg_grand_central::document::{Admission, AppliedSpec, PolicySpec};
+    use smg_grand_central::document::{
+        Admission, AppliedSpec, KeySourceSpec, PolicySpec, RoutingKeySpec,
+    };
     use smg_worker::test_support::ready_worker;
 
     use crate::routers::common::{
@@ -1558,6 +1560,9 @@ fn credit_only_unleased_end_skips_token_usage_beside_token_limited_binding() {
     for preset in ["least_load", "power_of_two"] {
         let mut document = PolicySpec::preset(preset).expect("stock preset");
         document.generation = 1;
+        let mut rid_source = KeySourceSpec::default();
+        rid_source.rid = true;
+        document.view.routing_key = Some(RoutingKeySpec::of(vec![rid_source]));
         let admission: Admission = serde_json::from_value(serde_json::json!({
             "rate_limits": [{ "by": "admission", "tokens_per_minute": 600 }]
         }))
@@ -1612,7 +1617,24 @@ fn credit_only_unleased_end_skips_token_usage_beside_token_limited_binding() {
             .is_none(),
             "{preset}: credit-only end must not allocate SSE usage observer"
         );
-        let lazy_end = free_placed.end_of(|| RequestEnd::of(&free_guard));
+        drop((free_end, free_guard, free_placed));
+
+        let lazy_placed = select_single(
+            &registry,
+            &policies,
+            "free",
+            RoutingPool::HttpRegular,
+            None,
+            PlacementInputs::default(),
+            Stated::nothing,
+        )
+        .expect("lazy free request places");
+        let lazy_guard = lazy_placed.guard(None);
+        assert!(
+            RequestEnd::of(&lazy_guard).is_empty(),
+            "{preset}: guard(None) leaves direct handle empty"
+        );
+        let lazy_end = lazy_placed.end_of(|| RequestEnd::of(&lazy_guard));
         assert!(
             !lazy_end.is_empty(),
             "{preset}: lazy credit-only end stays non-empty"
@@ -1625,7 +1647,58 @@ fn credit_only_unleased_end_skips_token_usage_beside_token_limited_binding() {
             !end_takes(&lazy_end, callers),
             "{preset}: lazy credit-only end must not take tokens"
         );
-        drop((lazy_end, free_end, free_guard, free_placed));
+        assert!(
+            StreamUsageObserver::for_readers(
+                None,
+                RESPONSES_ROUTE,
+                &lazy_end,
+                callers,
+                CachedPart::Stated,
+            )
+            .is_none(),
+            "{preset}: lazy credit-only end must not allocate SSE usage observer"
+        );
+        drop((lazy_end, lazy_guard, lazy_placed));
+
+        let keyed_placed = select_single(
+            &registry,
+            &policies,
+            "free",
+            RoutingPool::HttpRegular,
+            None,
+            PlacementInputs {
+                rid: Some("r-keyed"),
+                ..PlacementInputs::default()
+            },
+            Stated::nothing,
+        )
+        .expect("keyed free request places");
+        let keyed_guard = keyed_placed.guard_keeping_end(None);
+        let keyed_end = RequestEnd::of(&keyed_guard);
+        assert!(
+            !keyed_end.is_empty(),
+            "{preset}: keyed credit-only end stays non-empty"
+        );
+        assert!(
+            !keyed_end.takes_tokens(),
+            "{preset}: keyed credit-only end takes no tokens"
+        );
+        assert!(
+            !end_takes(&keyed_end, callers),
+            "{preset}: keyed credit-only end must not take tokens"
+        );
+        assert!(
+            StreamUsageObserver::for_readers(
+                None,
+                RESPONSES_ROUTE,
+                &keyed_end,
+                callers,
+                CachedPart::Stated,
+            )
+            .is_none(),
+            "{preset}: keyed credit-only end must not allocate SSE usage observer"
+        );
+        drop((keyed_end, keyed_guard, keyed_placed));
 
         let charged_placed = select_single(
             &registry,

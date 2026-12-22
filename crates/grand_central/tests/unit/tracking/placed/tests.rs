@@ -1530,7 +1530,17 @@ mod kept_send {
 
     #[test]
     fn credit_only_unleased_end_is_non_empty_but_takes_no_tokens() {
-        let engine = hosted(&power_of_two_spec());
+        use crate::document::{KeySourceSpec, RoutingKeySpec};
+
+        let mut spec = power_of_two_spec();
+        spec.view.routing_key = Some(RoutingKeySpec {
+            sources: vec![KeySourceSpec {
+                rid: true,
+                ..KeySourceSpec::default()
+            }],
+            strip_lineage: false,
+        });
+        let engine = hosted(&spec);
         let w = ready_worker("http://placed-takes-tokens:8000", MODEL);
         let members = single_pool(vec![Arc::clone(&w)]);
 
@@ -1540,9 +1550,25 @@ mod kept_send {
         let kept_end = RequestEnd::of(&guard);
         assert!(!kept_end.is_empty());
         assert!(!kept_end.takes_tokens());
+        drop((kept_end, guard, placed));
+
+        let placed = Placed::try_from(engine.place(&req(MODEL, &members, None)).expect("places"))
+            .expect("single");
+        let guard = placed.guard(None);
+        assert!(RequestEnd::of(&guard).is_empty());
         let lazy_end = placed.end_of(|| RequestEnd::of(&guard));
         assert!(!lazy_end.is_empty());
         assert!(!lazy_end.takes_tokens());
-        drop((lazy_end, kept_end, guard, placed));
+        drop((lazy_end, guard, placed));
+
+        let mut keyed_req = req(MODEL, &members, None);
+        keyed_req.request_id = Some("r-keyed");
+        let placed = Placed::try_from(engine.place(&keyed_req).expect("places")).expect("single");
+        assert!(matches!(placed.engine.as_deref(), Some(Kept::Engine(_))));
+        let guard = placed.guard_keeping_end(None);
+        let keyed_end = RequestEnd::of(&guard);
+        assert!(!keyed_end.is_empty());
+        assert!(!keyed_end.takes_tokens());
+        drop((keyed_end, guard, placed));
     }
 }

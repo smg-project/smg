@@ -33,6 +33,7 @@ use crate::{
 pub struct PlacementSide {
     side: Side,
     recheck_in_flight: bool,
+    takes_tokens: bool,
     profile: &'static str,
     kept: Kept,
 }
@@ -245,23 +246,25 @@ impl Placement<'static> {
             return self.pair_sides();
         }
         let profile = self.profile;
-        if !self.shared().1 {
+        let (_, told, takes_tokens) = self.shared();
+        if !told {
             // One expression, so a build can write the side where it is returned; handed through a
             // call, the placement is copied at each step.
             let whole = PlacementSide {
                 side: Side::Single,
                 recheck_in_flight: false,
+                takes_tokens: false,
                 profile,
                 kept: Kept::Own(Of::Whole(self)),
             };
             return (whole, None);
         }
-        let whole = PlacementSide::told(Side::Single, profile, Of::Whole(self));
+        let whole = PlacementSide::told(Side::Single, profile, Of::Whole(self), takes_tokens);
         (whole, None)
     }
 
     #[inline]
-    fn shared(&self) -> (bool, bool) {
+    fn shared(&self) -> (bool, bool, bool) {
         let lease = self.held.guard();
         debug_assert!(
             lease.is_none_or(|held| held.pairs() == self.decode.is_some()),
@@ -271,28 +274,30 @@ impl Placement<'static> {
         let told = lease.is_some_and(|held| held.takes_end());
         #[cfg(feature = "follower")]
         if !told && self.encoders.owes_tell() {
-            return (true, true);
+            return (true, true, true);
         }
         if !told && self.encoders.counts_ended() {
-            return (leased, true);
+            return (leased, true, false);
         }
-        (leased, told)
+        (leased, told, told)
     }
 
     pub(super) fn pair_sides(mut self) -> (PlacementSide, Option<PlacementSide>) {
         let profile = self.profile;
-        let (leased, told) = self.shared();
+        let (leased, told, takes_tokens) = self.shared();
         let decode_profile = self.decode_profile.unwrap_or(profile);
         if !leased {
             let decode = self.decode.take().map(|worker| PlacementSide {
                 side: Side::Decode,
                 recheck_in_flight: false,
+                takes_tokens: false,
                 profile: decode_profile,
                 kept: Kept::Own(Of::Whole(Self::alone(worker, decode_profile))),
             });
             let prefill = PlacementSide {
                 side: Side::Prefill,
                 recheck_in_flight: false,
+                takes_tokens: false,
                 profile,
                 kept: Kept::Own(Of::Whole(self)),
             };
@@ -310,25 +315,28 @@ impl Placement<'static> {
                 PlacementSide {
                     side: Side::Prefill,
                     recheck_in_flight: false,
+                    takes_tokens: false,
                     profile,
                     kept: Kept::Own(Of::Shared(shared)),
                 },
                 Some(PlacementSide {
                     side: Side::Decode,
                     recheck_in_flight: false,
+                    takes_tokens: false,
                     profile: decode_profile,
                     kept: Kept::Own(Of::Shared(pair)),
                 }),
             );
         }
-        let prefill = PlacementSide::told(Side::Prefill, profile, Of::Shared(shared));
-        let decode = PlacementSide::told(Side::Decode, decode_profile, Of::Shared(pair));
+        let prefill = PlacementSide::told(Side::Prefill, profile, Of::Shared(shared), takes_tokens);
+        let decode =
+            PlacementSide::told(Side::Decode, decode_profile, Of::Shared(pair), takes_tokens);
         (prefill, Some(decode))
     }
 }
 
 impl PlacementSide {
-    fn told(side: Side, profile: &'static str, of: Of) -> Self {
+    fn told(side: Side, profile: &'static str, of: Of, takes_tokens: bool) -> Self {
         let handles = Arc::new(Mutex::new(Told {
             side,
             of,
@@ -342,6 +350,7 @@ impl PlacementSide {
         Self {
             side,
             recheck_in_flight: false,
+            takes_tokens,
             profile,
             kept: Kept::Told(handles),
         }
@@ -372,8 +381,8 @@ impl PlacementSide {
     #[must_use]
     pub fn side_end(&self) -> SideEnd {
         match &self.kept {
-            Kept::Own(_) => SideEnd(None, None),
-            Kept::Told(told) => SideEnd(Some(Arc::clone(told)), None),
+            Kept::Own(_) => SideEnd::default(),
+            Kept::Told(told) => SideEnd(SideEndKind::told(Arc::clone(told), self.takes_tokens)),
         }
     }
 
@@ -607,62 +616,95 @@ impl fmt::Debug for PlacementSide {
     }
 }
 
+#[derive(Clone, Default)]
+enum SideEndKind {
+    #[default]
+    Empty,
+    Told(Arc<Mutex<Told>>),
+    CreditOnly(Arc<Mutex<Told>>),
+    Unleased(Arc<UnleasedCredit>),
+}
+
+impl SideEndKind {
+    fn told(told: Arc<Mutex<Told>>, takes_tokens: bool) -> Self {
+        if takes_tokens {
+            Self::Told(told)
+        } else {
+            Self::CreditOnly(told)
+        }
+    }
+}
+
 /// A handle on one side's end ([`PlacementSide::side_end`]): whoever reads the side's answer
 /// reports through it how the side ended.
 #[derive(Clone, Default)]
-pub struct SideEnd(Option<Arc<Mutex<Told>>>, Option<Arc<UnleasedCredit>>);
+pub struct SideEnd(SideEndKind);
 
 impl SideEnd {
     /// Whether the handle is empty: a report through it reaches nobody.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.0.is_none() && self.1.is_none()
+        matches!(self.0, SideEndKind::Empty)
+    }
+
+    #[inline]
+    fn takes_tokens(&self) -> bool {
+        matches!(self.0, SideEndKind::Told(_))
+    }
+
+    fn told(&self) -> Option<&Arc<Mutex<Told>>> {
+        match &self.0 {
+            SideEndKind::Told(told) | SideEndKind::CreditOnly(told) => Some(told),
+            SideEndKind::Empty | SideEndKind::Unleased(_) => None,
+        }
     }
 
     /// The side ended with `outcome`, as this handle's holder read it, timed at this call; an empty
     /// handle does nothing.
     pub fn reported(&self, outcome: Outcome) {
-        if let Some(c) = &self.1 {
-            c.mark_outcome(outcome.class == TransportClass::Ok);
-            return;
+        match &self.0 {
+            SideEndKind::Unleased(c) => {
+                c.mark_outcome(outcome.class == TransportClass::Ok);
+            }
+            SideEndKind::Told(told) | SideEndKind::CreditOnly(told) => {
+                let at = Instant::now();
+                told.lock().reported = Some(End {
+                    at,
+                    outcome: Some(outcome),
+                });
+            }
+            SideEndKind::Empty => {}
         }
-        let Some(told) = &self.0 else {
-            return;
-        };
-        let at = Instant::now();
-        told.lock().reported = Some(End {
-            at,
-            outcome: Some(outcome),
-        });
     }
 
     /// [`Self::reported`], except that a good outcome does not replace a failure already reported,
     /// for a side whose answer several readers tell.
     pub fn reported_unless_failed(&self, outcome: Outcome) {
-        if let Some(c) = &self.1 {
-            c.mark_outcome(outcome.class == TransportClass::Ok);
-            return;
+        match &self.0 {
+            SideEndKind::Unleased(c) => {
+                c.mark_outcome(outcome.class == TransportClass::Ok);
+            }
+            SideEndKind::Told(told) | SideEndKind::CreditOnly(told) => {
+                let at = Instant::now();
+                let mut told = told.lock();
+                let failed = told
+                    .reported
+                    .and_then(|end| end.outcome)
+                    .is_some_and(|kept| kept.class != TransportClass::Ok);
+                if failed && outcome.class == TransportClass::Ok {
+                    return;
+                }
+                told.reported = Some(End {
+                    at,
+                    outcome: Some(outcome),
+                });
+            }
+            SideEndKind::Empty => {}
         }
-        let Some(told) = &self.0 else {
-            return;
-        };
-        let at = Instant::now();
-        let mut told = told.lock();
-        let failed = told
-            .reported
-            .and_then(|end| end.outcome)
-            .is_some_and(|kept| kept.class != TransportClass::Ok);
-        if failed && outcome.class == TransportClass::Ok {
-            return;
-        }
-        told.reported = Some(End {
-            at,
-            outcome: Some(outcome),
-        });
     }
 
     pub(crate) fn add_tokens(&self, tokens_in: u32, tokens_out: u32) {
-        let Some(told) = &self.0 else {
+        let SideEndKind::Told(told) = &self.0 else {
             return;
         };
         let mut told = told.lock();
@@ -671,7 +713,7 @@ impl SideEnd {
     }
 
     pub(crate) fn add_cached_tokens(&self, tokens_cached: u32) {
-        let Some(told) = &self.0 else {
+        let SideEndKind::Told(told) = &self.0 else {
             return;
         };
         let mut told = told.lock();
@@ -679,7 +721,7 @@ impl SideEnd {
     }
 
     pub(crate) fn state_ttft(&self, dispatched_at: Instant, read_at: Instant) {
-        let Some(told) = &self.0 else {
+        let SideEndKind::Told(told) = &self.0 else {
             return;
         };
         let ttft = read_at.saturating_duration_since(dispatched_at);
@@ -709,7 +751,7 @@ pub struct RequestEnd(SideEnd);
 
 impl RequestEnd {
     pub(super) fn from_unleased(credit: Arc<UnleasedCredit>) -> Self {
-        Self(SideEnd(None, Some(credit)))
+        Self(SideEnd(SideEndKind::Unleased(credit)))
     }
 
     /// The handle on the end of the request `guard` counts.
@@ -725,7 +767,7 @@ impl RequestEnd {
     /// mark or is the route's refusal of a body the worker gave over the limit.
     #[inline]
     pub fn report(&self, status: u16, answered: impl FnOnce() -> bool) {
-        if let Some(c) = &self.0 .1 {
+        if let SideEndKind::Unleased(c) = &self.0 .0 {
             c.mark_outcome(status < 400);
         } else if !self.0.is_empty() {
             reported(&self.0, status, answered());
@@ -768,10 +810,12 @@ impl RequestEnd {
         self.0.is_empty()
     }
 
+    /// Whether token counts added through this handle reach a consumer; [`Self::is_empty`] asks
+    /// whether an outcome report does.
     #[inline]
     #[must_use]
     pub fn takes_tokens(&self) -> bool {
-        self.0 .0.is_some()
+        self.0.takes_tokens()
     }
 
     /// A replica of `guard` that keeps the handle on `guard`'s end, so [`Self::of`] the replica
@@ -781,8 +825,7 @@ impl RequestEnd {
         let end = Self::of(guard);
         let target = end
             .0
-             .0
-            .as_ref()
+            .told()
             .and_then(|told| {
                 let locked = told.lock();
                 matches!(locked.side, Side::Single | Side::Prefill)
@@ -919,7 +962,12 @@ fn kept_side_end(guard: &WorkerLoadGuard) -> SideEnd {
         return guarded.side_end();
     }
     if let Some(unleased) = guard.kept_ref::<UnleasedEnd>() {
-        return SideEnd(None, unleased.credit.clone());
+        return SideEnd(
+            unleased
+                .credit
+                .clone()
+                .map_or(SideEndKind::Empty, SideEndKind::Unleased),
+        );
     }
     guard
         .kept_ref::<RequestEnd>()
