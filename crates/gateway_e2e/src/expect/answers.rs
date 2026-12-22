@@ -5,7 +5,7 @@ use std::{
 
 use super::{broken, tally};
 use crate::{
-    cell::{Answers, Bound, EndOrder, HeaderRule, Role, Statuses, Worker},
+    cell::{media_item_count, Answers, Bound, Cell, EndOrder, HeaderRule, Role, Statuses, Step},
     receipts::Receipts,
     script::{Answer, Seen},
 };
@@ -13,10 +13,12 @@ use crate::{
 pub(super) fn answers(
     want: &Answers,
     got: &[Answer],
-    workers: &[Worker],
+    path: &str,
+    cell: &Cell,
     seen: &Seen,
     findings: &mut Vec<String>,
 ) {
+    let workers = &cell.workers;
     let of = want.of.as_str();
     match &want.status {
         Statuses::Every(status) => findings.extend(broken(
@@ -79,8 +81,27 @@ pub(super) fn answers(
             .collect();
         parts.join(", ")
     };
+    let encoded = tally(got.iter().flat_map(|a| {
+        a.encodes
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>()
+    }));
     for (worker, bound) in &want.worker {
         if prefill.contains(worker.as_str()) {
+            continue;
+        }
+        if workers
+            .iter()
+            .any(|w| w.name == *worker && w.role() == Role::Encode)
+        {
+            let count = encoded.get(worker.as_str()).copied().unwrap_or(0);
+            if !bound.holds(count) {
+                findings.push(format!(
+                    "`{of}`: `{worker}` encoded {count} of the {} answers, where the cell expects {bound} (by worker: {encoded:?})",
+                    got.len(),
+                ));
+            }
             continue;
         }
         let count = served.get(&Some(worker.as_str())).copied().unwrap_or(0);
@@ -107,6 +128,7 @@ pub(super) fn answers(
                     "`{of}`: the workers did not serve in turn from answer {answer}"
                 ));
             }
+            findings.extend(encode_out_of_turn(of, got, cell));
         }
         Some(false) => {
             if let Some(missing) = got.iter().position(|answer| answer.worker.is_none()) {
@@ -188,6 +210,12 @@ pub(super) fn answers(
                     workers
                 ));
             }
+        }
+    }
+    if let Some(stream) = &want.stream {
+        match stream {
+            Some(rule) => super::stream::check(of, *rule, got, path, findings),
+            None => findings.push(format!("`{of}`: `answers.stream` is null")),
         }
     }
     if let Some(order) = &want.ended_before {
@@ -415,6 +443,32 @@ fn prefill_side(
         first.id,
         by_answer[at - 1]
     ));
+}
+
+fn encode_out_of_turn(of: &str, got: &[Answer], cell: &Cell) -> Option<String> {
+    if !cell.workers.iter().any(|w| w.role() == Role::Encode) {
+        return None;
+    }
+    let has_media = cell.script.iter().any(|s| {
+        matches!(
+            s,
+            Step::Send(s) if s.name == of && media_item_count(s.path.as_deref(), s.body.as_ref()) > 0
+        )
+    });
+    if !has_media {
+        return broken(of, got, "ran an encode for a text request", |a| {
+            a.came() && !a.encodes.is_empty()
+        });
+    }
+    let served: Vec<_> = got
+        .iter()
+        .map(|a| (a.encodes.len() == 1).then(|| a.encodes[0].as_str()))
+        .collect();
+    let at = out_of_turn(&served)?;
+    Some(format!(
+        "`{of}`: the encode workers did not serve in turn from answer {at} (encodes of {:?})",
+        got[at - 1].encodes
+    ))
 }
 
 fn out_of_turn(workers: &[Option<&str>]) -> Option<usize> {

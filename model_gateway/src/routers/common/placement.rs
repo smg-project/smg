@@ -62,7 +62,7 @@ use crate::{
     observability::{
         cache_trace,
         log_throttle::KeyedLogThrottle,
-        metrics::{metrics_labels, Metrics},
+        metrics::{intern_model_label, metrics_labels, Metrics},
     },
     policies::{
         as_consistent_hashing,
@@ -84,6 +84,7 @@ use crate::{
             },
         },
         error,
+        grpc::utils::{error_reason_for_response, error_type_for_response},
     },
 };
 
@@ -1774,8 +1775,110 @@ fn refusal_answer(refusal: EngineRefusal, details: Option<&RefusalDetails>) -> O
     }
 }
 
+enum DeferredOutcome {
+    Duration(Duration),
+    Error(&'static str, &'static str),
+}
+
+struct WatchedRoute {
+    router_type: &'static str,
+    backend_type: &'static str,
+    connection_mode: &'static str,
+    model: Arc<str>,
+    endpoint: &'static str,
+    deferred: Option<DeferredOutcome>,
+}
+
 tokio::task_local! {
     static PUT_OUT: (std::cell::Cell<bool>, std::cell::Cell<Option<Preemptible>>);
+    static WATCHED_ROUTE: std::cell::Cell<Option<WatchedRoute>>;
+}
+
+/// Notes the labels of the request this task routes, so the preemption watch can count a put-out
+/// once. Called by `Metrics::record_router_request`; outside a watch it does nothing.
+pub(crate) fn note_router_request(
+    router_type: &'static str,
+    backend_type: &'static str,
+    connection_mode: &'static str,
+    model_id: &str,
+    endpoint: &'static str,
+) {
+    let _ = WATCHED_ROUTE.try_with(|route| {
+        route.set(Some(WatchedRoute {
+            router_type,
+            backend_type,
+            connection_mode,
+            model: intern_model_label(model_id),
+            endpoint,
+            deferred: None,
+        }));
+    });
+}
+
+/// Holds a terminal duration until the watch picks the answer. `true`: held, caller must not
+/// record it; `false`: no watched route, caller records it.
+pub(crate) fn defer_router_duration(duration: Duration) -> bool {
+    defer_outcome(DeferredOutcome::Duration(duration))
+}
+
+/// Holds a terminal error until the watch picks the answer. `true`: held, caller must not record
+/// it; `false`: no watched route, caller records it.
+pub(crate) fn defer_router_error(error_type: &'static str, reason: &'static str) -> bool {
+    defer_outcome(DeferredOutcome::Error(error_type, reason))
+}
+
+fn defer_outcome(outcome: DeferredOutcome) -> bool {
+    WATCHED_ROUTE
+        .try_with(|route| {
+            let Some(mut r) = route.take() else {
+                return false;
+            };
+            r.deferred = Some(outcome);
+            route.set(Some(r));
+            true
+        })
+        .unwrap_or(false)
+}
+
+impl WatchedRoute {
+    fn emit(self, outcome: DeferredOutcome) {
+        match outcome {
+            DeferredOutcome::Duration(d) => Metrics::record_router_duration(
+                self.router_type,
+                self.backend_type,
+                self.connection_mode,
+                &self.model,
+                self.endpoint,
+                d,
+            ),
+            DeferredOutcome::Error(kind, reason) => Metrics::record_router_error(
+                self.router_type,
+                self.backend_type,
+                self.connection_mode,
+                &self.model,
+                self.endpoint,
+                kind,
+                reason,
+            ),
+        }
+    }
+}
+
+fn emit_deferred_outcome() {
+    if let Ok(Some(mut route)) = WATCHED_ROUTE.try_with(std::cell::Cell::take) {
+        if let Some(outcome) = route.deferred.take() {
+            route.emit(outcome);
+        }
+    }
+}
+
+fn record_preempted_error(answer: &Response) {
+    if let Ok(Some(route)) = WATCHED_ROUTE.try_with(std::cell::Cell::take) {
+        route.emit(DeferredOutcome::Error(
+            error_type_for_response(answer),
+            error_reason_for_response(answer),
+        ));
+    }
 }
 
 #[inline(always)]
@@ -1934,6 +2037,12 @@ impl PendingFirstFrame {
         }
     }
 
+    fn preempted(response: Response, wait: Preemptible, refusal: Response) -> Response {
+        drop((response, wait));
+        record_preempted_error(&refusal);
+        refusal
+    }
+
     fn commit(
         response: Response,
         wait: Preemptible,
@@ -1941,10 +2050,13 @@ impl PendingFirstFrame {
         cx: &mut std::task::Context<'_>,
     ) -> Response {
         if wait.commit() {
+            emit_deferred_outcome();
             return wrap(response);
         }
-        drop((response, wrap));
-        poll_preemptible(&wait, cx).unwrap_or_else(|| preempted(Some(NonZeroU16::MIN)))
+        drop(wrap);
+        let refusal =
+            poll_preemptible(&wait, cx).unwrap_or_else(|| preempted(Some(NonZeroU16::MIN)));
+        Self::preempted(response, wait, refusal)
     }
 
     /// Races a body's first non-empty frame against preemption and SSE keep-alive before the head
@@ -1959,7 +2071,7 @@ impl PendingFirstFrame {
             .expect("PendingFirstFrame polled after completion");
         if let Some(refusal) = poll_preemptible(&wait, cx) {
             self.keep_alive = None;
-            return Poll::Ready(refusal);
+            return Poll::Ready(Self::preempted(response, wait, refusal));
         }
         if response.body().is_end_stream() {
             self.keep_alive = None;
@@ -1983,7 +2095,7 @@ impl PendingFirstFrame {
                 Poll::Pending => {
                     if let Some(refusal) = poll_preemptible(&wait, cx) {
                         self.keep_alive = None;
-                        return Poll::Ready(refusal);
+                        return Poll::Ready(Self::preempted(response, wait, refusal));
                     }
                     if let Some(frame) = self
                         .keep_alive
@@ -2046,18 +2158,25 @@ fn watch<W: Future<Output: Watched>>(work: W) -> impl Future<Output = W::Output>
                         None => Poll::Pending,
                     };
                     match (put_out, polled) {
-                        (Poll::Ready(put_out), _) => {
+                        (Poll::Ready(put_out), polled) => {
                             self.set(Watch::Done);
-                            Poll::Ready(Watched::from_answer(preemption_answer(put_out)))
+                            drop((polled, wait));
+                            let answer = preemption_answer(put_out);
+                            record_preempted_error(&answer);
+                            Poll::Ready(Watched::from_answer(answer))
                         }
                         (Poll::Pending, Poll::Ready(ended)) => {
                             self.set(Watch::Done);
                             let Some(wait) = wait else {
+                                emit_deferred_outcome();
                                 return Poll::Ready(ended);
                             };
                             let answer = match ended.into_answer() {
                                 Ok(answer) => answer,
-                                Err(other) => return Poll::Ready(other),
+                                Err(other) => {
+                                    emit_deferred_outcome();
+                                    return Poll::Ready(other);
+                                }
                             };
                             let mut pending = PendingFirstFrame::new(answer, wait);
                             match pending.poll(cx) {
@@ -2091,7 +2210,10 @@ fn watch<W: Future<Output: Watched>>(work: W) -> impl Future<Output = W::Output>
         }
     }
 
-    PUT_OUT.scope((Cell::new(false), Cell::new(None)), Watch::Work { work })
+    WATCHED_ROUTE.scope(
+        Cell::new(None),
+        PUT_OUT.scope((Cell::new(false), Cell::new(None)), Watch::Work { work }),
+    )
 }
 
 pub(crate) fn preemption_answer(put_out: Unplaced) -> Response {

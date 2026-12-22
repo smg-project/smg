@@ -206,10 +206,7 @@ fn header_rules<'de, D: Deserializer<'de>>(
 
 impl Answers {
     fn unsupported(&self) -> Option<&'static str> {
-        first_written([
-            (self.stream.is_some(), "`answers.stream`"),
-            (self.still_open.is_some(), "`answers.still_open`"),
-        ])
+        first_written([(self.still_open.is_some(), "`answers.still_open`")])
     }
 }
 
@@ -218,6 +215,7 @@ impl Answers {
 pub struct StreamRead {
     pub events: Option<Bound>,
     pub done: Option<bool>,
+    pub usage: Option<bool>,
     pub error: Option<bool>,
 }
 
