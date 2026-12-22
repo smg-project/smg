@@ -44,9 +44,10 @@ The relay's own record of a hash (the namespace a child inherits, the digest
 the hash check chains on) counts the copies too, capped as the gateway caps
 them, and goes with the last removal. Of a hybrid model's KV-cache
 groups only the main-attention ones are forwarded; this relay drops every
-sliding-window and state-space group's events (the Rust relay additionally
-forwards a rank that publishes sliding-window groups only, with the hashes
-aligned to the tail of the tokens).
+sliding-window and state-space group's events, except removals of copies
+forwarded while that group's kind was still unknown (the Rust relay
+additionally forwards a rank that publishes sliding-window groups only, with
+the hashes aligned to the tail of the tokens).
 
 ``SMG_KV_EVENT_HASH_CHECK=sglang|vllm-sha256-cbor`` (or ``relay(...,
 hash_check=...)``) turns on engine-hash verification: every store whose
@@ -495,7 +496,7 @@ def _extra_key_proto(key: tuple) -> common_pb2.KvBlockExtraKey:
 
 
 class _RankState:
-    __slots__ = ("tiers", "groups", "kindless_copies")
+    __slots__ = ("tiers", "groups", "kindless_copies", "kindless_groups")
 
     def __init__(self) -> None:
         # tier -> engine hash -> ((lora_name, cache_salt), recomputed digest or
@@ -507,8 +508,64 @@ class _RankState:
         ] = {}
         # cache group -> whether it is a main-attention group
         self.groups: dict[int, bool] = {}
-        # (group_idx, tier, block_hash) -> copies forwarded via unknown-group fallback
-        self.kindless_copies: dict[tuple[int, int, int], int] = {}
+        # group_idx -> (tier, block_hash) -> copies forwarded via unknown-group fallback
+        self.kindless_copies: dict[int, dict[tuple[int, int], int]] = {}
+        # (tier, block_hash) -> groups holding fallback copies (at most COPIES_CAP)
+        self.kindless_groups: dict[tuple[int, int], set[int]] = {}
+
+    def record_kindless(self, group_idx: int, tier: int, block_hash: int) -> None:
+        key = (tier, block_hash)
+        bucket = self.kindless_copies.setdefault(group_idx, {})
+        bucket[key] = bucket.get(key, 0) + 1
+        self.kindless_groups.setdefault(key, set()).add(group_idx)
+
+    def clear_kindless_group(self, group_idx: int) -> None:
+        for key in self.kindless_copies.pop(group_idx, ()):
+            groups = self.kindless_groups.get(key)
+            if groups is not None:
+                groups.discard(group_idx)
+                if not groups:
+                    del self.kindless_groups[key]
+
+    def _drop_kindless(
+        self, group_idx: int, key: tuple[int, int], groups: set[int], amount: int
+    ) -> None:
+        bucket = self.kindless_copies[group_idx]
+        left = bucket[key] - amount
+        if left > 0:
+            bucket[key] = left
+        else:
+            del bucket[key]
+            if not bucket:
+                del self.kindless_copies[group_idx]
+            groups.discard(group_idx)
+
+    def consume_kindless(
+        self, group_idx: int | None, tier: int, block_hash: int, remaining_copies: int
+    ) -> None:
+        key = (tier, block_hash)
+        groups = self.kindless_groups.get(key)
+        if not groups:
+            return
+        if remaining_copies <= 0:
+            for g in self.kindless_groups.pop(key):
+                bucket = self.kindless_copies[g]
+                bucket.pop(key, None)
+                if not bucket:
+                    del self.kindless_copies[g]
+            return
+        if group_idx is not None and group_idx in groups:
+            self._drop_kindless(group_idx, key, groups, 1)
+        excess = sum(self.kindless_copies[g][key] for g in groups) - remaining_copies
+        if excess > 0:
+            for g in sorted(groups):
+                if excess <= 0:
+                    break
+                take = min(self.kindless_copies[g][key], excess)
+                self._drop_kindless(g, key, groups, take)
+                excess -= take
+        if not groups:
+            del self.kindless_groups[key]
 
 
 class Normalizer:
@@ -605,27 +662,27 @@ class Normalizer:
             if event.kv_cache_spec_kind is not None:
                 main = event.kv_cache_spec_kind in MAIN_ATTENTION_KINDS
                 if learn_group:
+                    newly_main = main and state.groups.get(event.group_idx) is not True
                     state.groups[event.group_idx] = main
-                    if main and state.kindless_copies:
-                        state.kindless_copies = {
-                            k: v
-                            for k, v in state.kindless_copies.items()
-                            if k[0] != event.group_idx
-                        }
+                    if newly_main:
+                        state.clear_kindless_group(event.group_idx)
             else:
                 # A kind-less event follows its learned group; an unknown
                 # group counts as main, as a single-group publisher's does.
                 main = state.groups.get(event.group_idx, True)
             if not main:
+                # Forward removals of unknown-group fallback copies (Rust kv_wire does not track).
                 matched: list[int] = []
-                if not learn_group and state.kindless_copies:
-                    remaining: dict[tuple[int, int, int], int] = {}
-                    for block_hash in event.block_hashes:
-                        key = (event.group_idx, tier, block_hash)
-                        avail = remaining.get(key, state.kindless_copies.get(key, 0))
-                        if avail > 0:
-                            matched.append(block_hash)
-                            remaining[key] = avail - 1
+                if not learn_group:
+                    bucket = state.kindless_copies.get(event.group_idx)
+                    if bucket:
+                        remaining: dict[tuple[int, int], int] = {}
+                        for block_hash in event.block_hashes:
+                            key = (tier, block_hash)
+                            avail = remaining.get(key, bucket.get(key, 0))
+                            if avail > 0:
+                                matched.append(block_hash)
+                                remaining[key] = avail - 1
                 if not matched:
                     self._drop("non_main_attention_group", event_id)
                     return None
@@ -714,12 +771,14 @@ class Normalizer:
             if record is None:
                 all_seen = False
                 blocks_state[block_hash] = (namespace, None, 1)
+                increased = True
             else:
                 # A second physical copy: the digest stays, one more copy counted.
-                blocks_state[block_hash] = (namespace, record[1], min(record[2] + 1, COPIES_CAP))
-            if kindless_fallback and event.group_idx is not None:
-                key = (event.group_idx, tier, block_hash)
-                state.kindless_copies[key] = min(state.kindless_copies.get(key, 0) + 1, COPIES_CAP)
+                new_copies = min(record[2] + 1, COPIES_CAP)
+                increased = new_copies > record[2]
+                blocks_state[block_hash] = (namespace, record[1], new_copies)
+            if kindless_fallback and increased and event.group_idx is not None:
+                state.record_kindless(event.group_idx, tier, block_hash)
         if all_seen:
             self.counts.duplicate_stores += 1
         if event.bigrams:
@@ -750,24 +809,19 @@ class Normalizer:
         state = self.ranks.get(rank)
         if state is not None:
             blocks_state = state.tiers.get(tier)
-            if blocks_state:
-                # One physical copy goes; the record goes with the last.
-                for block_hash in block_hashes:
+            # One physical copy goes; the record goes with the last.
+            for block_hash in block_hashes:
+                remaining_copies = 0
+                if blocks_state:
                     record = blocks_state.get(block_hash)
-                    if record is None:
-                        continue
-                    if record[2] <= 1:
-                        del blocks_state[block_hash]
-                    else:
-                        blocks_state[block_hash] = (record[0], record[1], record[2] - 1)
-            if event.group_idx is not None and state.kindless_copies:
-                for block_hash in block_hashes:
-                    key = (event.group_idx, tier, block_hash)
-                    copies = state.kindless_copies.get(key, 0)
-                    if copies > 1:
-                        state.kindless_copies[key] = copies - 1
-                    elif copies == 1:
-                        del state.kindless_copies[key]
+                    if record is not None:
+                        if record[2] <= 1:
+                            del blocks_state[block_hash]
+                        else:
+                            remaining_copies = record[2] - 1
+                            blocks_state[block_hash] = (record[0], record[1], remaining_copies)
+                if state.kindless_groups:
+                    state.consume_kindless(event.group_idx, tier, block_hash, remaining_copies)
         self.counts.forwarded_removed += 1
         return removed
 
