@@ -755,12 +755,13 @@ impl Tree {
                 Entry::Vacant(entry) => {
                     // No match - create new node with remaining text (this is the leaf)
                     // Compute remaining char count lazily - only here when creating leaf
-                    let remaining_char_count = remaining.chars().count();
+                    let node_text = NodeText::new(remaining);
+                    let remaining_char_count = node_text.char_count();
                     let epoch = get_epoch();
 
                     let new_node = Arc::new(Node {
                         children: new_children_map(),
-                        text: RwLock::new(NodeText::new(remaining)),
+                        text: RwLock::new(node_text),
                         tenant_last_access_time: new_tenant_map(),
                         parent: RwLock::new(Some(Arc::downgrade(&prev))),
                         parent_ptr: AtomicUsize::new(Arc::as_ptr(&prev) as usize),
@@ -1058,7 +1059,7 @@ impl Tree {
         };
         let (match_tenant, match_slow) = self.resolve_tenant_readonly(match_curr);
         let matched_key = TenantKey::clone(&match_tenant);
-        let result = self.finish_match(
+        let result = Self::build_match_result(
             match_curr,
             match_tenant,
             match_slow,
@@ -1067,10 +1068,15 @@ impl Tree {
         );
 
         let Some(tenant) = select(&result) else {
+            self.touch_sampled_registered(match_curr, &matched_key);
             return result;
         };
         let _mutation = self.enter_mutation();
-        let tenant_id = if matched_key.as_ref() == tenant {
+        let same_tenant = matched_key.as_ref() == tenant;
+        if !(same_tenant && remaining.is_empty()) {
+            Self::touch_sampled(match_curr, &matched_key, || None);
+        }
+        let tenant_id = if same_tenant {
             matched_key
         } else {
             intern_tenant(tenant)
@@ -1145,12 +1151,30 @@ impl Tree {
         result
     }
 
-    #[expect(
-        clippy::unused_self,
-        reason = "method logically belongs to the tree; the match's tail"
-    )]
-    fn finish_match(
-        &self,
+    #[inline]
+    fn touch_sampled<'a>(
+        node: &NodeRef,
+        tenant: &TenantKey,
+        enter: impl FnOnce() -> Option<MutationGuard<'a>>,
+    ) {
+        // Touch only 1 in 8 to keep tenant-map contention low, and skip the synthetic "empty"
+        // tenant so it never enters the tree.
+        let epoch = get_epoch();
+        if epoch & 0x7 == 0 && tenant.as_ref() != "empty" {
+            let _mutation = enter();
+            if let Some(mut entry) = node.tenant_last_access_time.get_mut(tenant) {
+                *entry = epoch;
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn touch_sampled_registered(&self, node: &NodeRef, tenant: &TenantKey) {
+        Self::touch_sampled(node, tenant, || Some(self.enter_mutation()));
+    }
+
+    #[inline]
+    fn build_match_result(
         match_node: &NodeRef,
         tenant: TenantKey,
         took_slow_path: bool,
@@ -1159,15 +1183,6 @@ impl Tree {
     ) -> PrefixMatchResult {
         if took_slow_path {
             *match_node.last_tenant.write() = Some(TenantKey::clone(&tenant));
-        }
-
-        // Touch only 1 in 8 to keep tenant-map contention low, and skip the synthetic "empty"
-        // tenant so it never enters the tree.
-        let epoch = get_epoch();
-        if epoch & 0x7 == 0 && tenant.as_ref() != "empty" {
-            if let Some(mut entry) = match_node.tenant_last_access_time.get_mut(&tenant) {
-                *entry = epoch;
-            }
         }
 
         PrefixMatchResult {
@@ -1180,6 +1195,24 @@ impl Tree {
                 Vec::new()
             },
         }
+    }
+
+    fn finish_match(
+        &self,
+        match_node: &NodeRef,
+        tenant: TenantKey,
+        took_slow_path: bool,
+        matched_chars: usize,
+        input_char_count: usize,
+    ) -> PrefixMatchResult {
+        self.touch_sampled_registered(match_node, &tenant);
+        Self::build_match_result(
+            match_node,
+            tenant,
+            took_slow_path,
+            matched_chars,
+            input_char_count,
+        )
     }
 
     /// Returns the prefix of `text` the tree matched and the tenant to route to.
@@ -1204,6 +1237,8 @@ impl Tree {
                     .tenant_last_access_time
                     .contains_key(&tenant_id)
                 {
+                    // Tenants leave a node only under its `text` read guard, so a miss caused by
+                    // a removal after a split also sees the split's `parent_ptr` store.
                     if !node_parent_is(&matched_node, &prev) {
                         std::hint::spin_loop();
                         continue;
@@ -1238,6 +1273,7 @@ impl Tree {
         if let Some(hook) = BEFORE_LOOKUP_TOUCH_HOOK.with(|cell| cell.borrow_mut().take()) {
             hook();
         }
+        let _mutation = self.enter_mutation();
         if let Some(mut entry) = curr.tenant_last_access_time.get_mut(&tenant_id) {
             *entry = get_epoch();
         }
@@ -1730,15 +1766,15 @@ impl Tree {
     ///
     /// # Concurrency
     ///
-    /// Captures a consistent point-in-time view via optimistic retry, falling
-    /// back to quiescing new mutations while writers stay active.
+    /// Captures a consistent point-in-time view via up to 8 optimistic tries;
+    /// under sustained writes, the fallback stalls new mutations for the full capture.
     pub fn snapshot(&self) -> TreeSnapshot {
-        let remote_nodes = Self::clone_remote_for_merge(self);
+        let mut remote_nodes = Self::clone_remote_for_merge(self);
         let mut nodes = Vec::with_capacity(remote_nodes.len());
         let mut stack = vec![0usize];
 
         while let Some(idx) = stack.pop() {
-            let node = &remote_nodes[idx];
+            let node = &mut remote_nodes[idx];
             let tenants: Vec<(String, u64)> = node
                 .tenants
                 .iter()
@@ -1746,7 +1782,7 @@ impl Tree {
                 .collect();
 
             nodes.push(SnapshotNode {
-                edge: node.text.as_str().to_string(),
+                edge: std::mem::take(&mut node.text.text),
                 tenants,
                 child_count: node.children.len() as u32,
             });
@@ -1768,7 +1804,7 @@ impl Tree {
     /// callers paging the iterator can resume by re-running and
     /// skipping the first N items if the tree is unchanged.
     ///
-    /// Like [`Tree::snapshot`], the walk is not atomic — concurrent
+    /// Unlike [`Tree::snapshot`], the walk is not atomic — concurrent
     /// `insert_text` may split or replace nodes mid-walk; the
     /// iterator may then reflect a mix of pre- and post-split
     /// state. Acceptable for mesh sync (eventual consistency).
@@ -2207,9 +2243,9 @@ impl Tree {
 
         let nodes = &snapshot.nodes;
         let mut idx = 0usize;
-        if let Some(root) = Arc::get_mut(&mut tree.root) {
-            root.text = RwLock::new(NodeText::new(&nodes[0].edge));
-        }
+        #[expect(clippy::expect_used, reason = "a fresh tree's root is unshared")]
+        let root = Arc::get_mut(&mut tree.root).expect("a fresh tree's root is unshared");
+        root.text = RwLock::new(NodeText::new(&nodes[0].edge));
         let root_children = tree.populate_restored_node(&tree.root, &nodes[idx]);
         idx += 1;
 
@@ -2321,7 +2357,10 @@ impl Tree {
         self.merge_nodes(&self.root, &remote_nodes);
     }
 
-    fn capture_remote_tree(remote_root: &NodeRef) -> Vec<RemoteNode> {
+    fn capture_remote_tree(
+        remote_root: &NodeRef,
+        abort_if_moved: Option<(&AtomicU64, u64)>,
+    ) -> Option<Vec<RemoteNode>> {
         struct CapturedChild {
             key: char,
             source: NodeRef,
@@ -2354,7 +2393,12 @@ impl Tree {
         let mut cursor = 0usize;
         while cursor < nodes.len() {
             captured.clear();
-            captured.extend(sources[cursor].children.iter().map(|entry| {
+            for entry in &sources[cursor].children {
+                if let Some((started, expected)) = abort_if_moved {
+                    if started.load(Ordering::Relaxed) != expected {
+                        return None;
+                    }
+                }
                 let key = *entry.key();
                 let source = Arc::clone(entry.value());
                 let text_guard = source.text.read();
@@ -2366,14 +2410,14 @@ impl Tree {
                     .clone()
                     .filter(|t| tenants.contains_key(t));
                 drop(text_guard);
-                CapturedChild {
+                captured.push(CapturedChild {
                     key,
                     source,
                     text,
                     tenants,
                     last_tenant,
-                }
-            }));
+                });
+            }
             captured.sort_by_key(|child| child.key);
             let mut child_links = Vec::with_capacity(captured.len());
             for child in captured.drain(..) {
@@ -2391,7 +2435,7 @@ impl Tree {
             cursor += 1;
         }
 
-        nodes
+        Some(nodes)
     }
 
     fn clone_remote_for_merge(remote: &Tree) -> Vec<RemoteNode> {
@@ -2417,7 +2461,14 @@ impl Tree {
                 continue;
             }
 
-            let arena = Self::capture_remote_tree(&remote.root);
+            let abort_if_moved = quiesce_guard
+                .is_none()
+                .then_some((&*q.mutations_started, s0));
+            let Some(arena) = Self::capture_remote_tree(&remote.root, abort_if_moved) else {
+                debug_assert!(quiesce_guard.is_none(), "quiesced capture cannot abort");
+                attempts = attempts.saturating_add(1);
+                continue;
+            };
             if q.mutations_started.load(Ordering::SeqCst) == s0 {
                 drop(waiters_guard);
                 drop(quiesce_guard);

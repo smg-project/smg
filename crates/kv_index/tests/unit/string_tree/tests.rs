@@ -1772,8 +1772,8 @@ fn entries_iter_skips_branch_replaced_by_concurrent_merge_and_guards_utf8_prefix
         "revalidated frame must record the completed merge epoch for fast-path reuse"
     );
 
-    // Drops root's `'h'` branch and then merges, which bumps `merge_epoch`, as a concurrent
-    // `merge_tree` would; the parked `hel` frame still owns its old `'p'` child.
+    // Detaches `'h'` and merges to bump `merge_epoch`; `EntryFrame` holds `Weak<Node>`, so
+    // `kept_h` keeps the detached branch alive so the parked frame still sees `'p'`.
     let remote = Tree::new();
     remote.insert_text("zzz", "w2");
     let kept_h = tree
@@ -5882,15 +5882,27 @@ fn snapshot_concurrent_split_purge_evict_and_child_insert_preserve_invariants() 
             let _done = SetOnDrop(&done);
             tree.snapshot()
         });
-        while !tree.root.children.try_get_mut(&'0').is_locked() && !done.load(Ordering::Acquire) {
-            thread::yield_now();
-        }
+        assert!(
+            wait_until(|| {
+                tree.root.children.try_get_mut(&'0').is_locked() || done.load(Ordering::Acquire)
+            }),
+            "snapshot did not park on '0' text lock"
+        );
         assert!(!done.load(Ordering::Acquire));
+        assert!(
+            !tree.root.children.try_get_mut(&'b').is_locked(),
+            "'b' shares the parked '0' shard; the insert would deadlock"
+        );
         tree.insert_text("bcX", "t_split");
         assert_eq!(tgt.text.read().as_str(), "de");
         drop(hold);
         handle.join().unwrap()
     });
+    assert_eq!(
+        snap,
+        tree.snapshot(),
+        "snapshot must be one point-in-time capture"
+    );
     let restored = Tree::from_snapshot(&snap);
     assert!(restored.root.children.get(&'d').is_none());
     assert_eq!(
@@ -5925,17 +5937,28 @@ fn snapshot_concurrent_split_purge_evict_and_child_insert_preserve_invariants() 
             let _done = SetOnDrop(&p_done);
             purge_tree.snapshot()
         });
-        while !purge_tree.root.children.try_get_mut(&'0').is_locked()
-            && !p_done.load(Ordering::Acquire)
-        {
-            thread::yield_now();
-        }
+        assert!(
+            wait_until(|| {
+                purge_tree.root.children.try_get_mut(&'0').is_locked()
+                    || p_done.load(Ordering::Acquire)
+            }),
+            "snapshot did not park on '0' text lock"
+        );
         assert!(!p_done.load(Ordering::Acquire));
+        assert!(
+            !purge_tree.root.children.try_get_mut(&'c').is_locked(),
+            "'c' shares the parked '0' shard; the insert would deadlock"
+        );
         purge_tree.insert_text("car", "B");
         purge_tree.remove_tenant_all(&tenant("A"));
         drop(hold);
         handle.join().unwrap()
     });
+    assert_eq!(
+        p_snap,
+        purge_tree.snapshot(),
+        "snapshot must be one point-in-time capture"
+    );
     let p_restored = Tree::from_snapshot(&p_snap);
     assert_eq!(p_restored.prefix_match_tenant("car", "B"), "car");
     assert_eq!(p_restored.tenant_char_size(&tenant("A")), 0);
@@ -5955,12 +5978,18 @@ fn snapshot_concurrent_split_purge_evict_and_child_insert_preserve_invariants() 
             let _done = SetOnDrop(&x_done);
             pfx_tree.snapshot()
         });
-        while !pfx_tree.root.children.try_get_mut(&'0').is_locked()
-            && !x_done.load(Ordering::Acquire)
-        {
-            thread::yield_now();
-        }
+        assert!(
+            wait_until(|| {
+                pfx_tree.root.children.try_get_mut(&'0').is_locked()
+                    || x_done.load(Ordering::Acquire)
+            }),
+            "snapshot did not park on '0' text lock"
+        );
         assert!(!x_done.load(Ordering::Acquire));
+        assert!(
+            !pfx_tree.root.children.try_get_mut(&'a').is_locked(),
+            "'a' shares the parked '0' shard; the insert would deadlock"
+        );
         pfx_tree.insert_text("ac", "X");
         pfx_tree.evict_by_tenant(&tenant("X"), NODE_WEIGHT + 1);
         drop(hold);
@@ -6063,14 +6092,14 @@ fn prefix_match_tenant_retries_stale_child_after_split_and_evict() {
             let _done = SetOnDrop(&done);
             tree.prefix_match_tenant("abcd", "T")
         });
-        while Arc::strong_count(&abcd) < 3 && !done.load(Ordering::Acquire) {
-            thread::yield_now();
-        }
-        if done.load(Ordering::Acquire) {
-            drop(occ);
-            let _ = handle.join();
-            panic!("prefix_match_tenant returned without capturing abcd");
-        }
+        assert!(
+            wait_until(|| Arc::strong_count(&abcd) >= 3 || done.load(Ordering::Acquire)),
+            "prefix_match_tenant did not capture abcd"
+        );
+        assert!(
+            !done.load(Ordering::Acquire),
+            "prefix_match_tenant returned without capturing abcd"
+        );
         let ab_tenants = new_tenant_map();
         ab_tenants.insert(TenantKey::clone(&t), get_epoch());
         let ab = Arc::new(Node {
@@ -6107,4 +6136,206 @@ fn prefix_match_tenant_retries_stale_child_after_split_and_evict() {
         });
         assert!(res == "ab" || res == "abcd", "unexpected match: {res:?}");
     }
+}
+
+#[test]
+fn snapshot_concurrent_lookup_touches_preserve_lru_eviction_order() {
+    struct SetOnDrop<'a>(&'a AtomicBool);
+    impl Drop for SetOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    enum TouchMode {
+        TenantMatch,
+        SampledMatch,
+        MatchAndInsertSkip,
+    }
+
+    for mode in [
+        TouchMode::TenantMatch,
+        TouchMode::SampledMatch,
+        TouchMode::MatchAndInsertSkip,
+    ] {
+        let tree = Tree::new();
+        tree.insert_text("0", "other");
+        tree.insert_text("0x", "other");
+        tree.insert_text("ab", "T");
+        tree.insert_text("a", "T");
+        tree.insert_text("c", "T");
+
+        let n0 = Arc::clone(tree.root.children.get(&'0').unwrap().value());
+        let n0x = Arc::clone(n0.children.get(&'x').unwrap().value());
+        let na = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+        let nb = Arc::clone(na.children.get(&'b').unwrap().value());
+        let nc = Arc::clone(tree.root.children.get(&'c').unwrap().value());
+
+        let ts_a = *na.tenant_last_access_time.get("T").unwrap();
+        let ts_b = *nb.tenant_last_access_time.get("T").unwrap();
+        let ts_c = *nc.tenant_last_access_time.get("T").unwrap();
+        assert!(ts_b < ts_a && ts_a < ts_c);
+
+        let done = AtomicBool::new(false);
+        let snap = thread::scope(|scope| {
+            let hold = n0x.text.write();
+            let handle = scope.spawn(|| {
+                let _done = SetOnDrop(&done);
+                tree.snapshot()
+            });
+            assert!(
+                wait_until(|| {
+                    n0.children.try_get_mut(&'x').is_locked() || done.load(Ordering::Acquire)
+                }),
+                "snapshot did not park on '0'/'x' text lock"
+            );
+            assert!(!done.load(Ordering::Acquire));
+
+            match mode {
+                TouchMode::TenantMatch => {
+                    assert_eq!(tree.prefix_match_tenant("a", "T"), "a");
+                    assert_eq!(tree.prefix_match_tenant("ab", "T"), "ab");
+                }
+                TouchMode::SampledMatch | TouchMode::MatchAndInsertSkip => {
+                    let touch = |text: &str, node: &NodeRef, prev_ts: u64| {
+                        for _ in 0..1_024 {
+                            if matches!(mode, TouchMode::SampledMatch) {
+                                let _ = tree.match_prefix_with_counts(text);
+                            } else {
+                                let _ = tree.match_and_insert_with(text, |_| None);
+                            }
+                            let now = *node.tenant_last_access_time.get("T").unwrap();
+                            if now > prev_ts {
+                                assert_eq!(now & 0x7, 0);
+                                return;
+                            }
+                        }
+                        panic!("sampled lookup did not touch `{text}`");
+                    };
+                    touch("a", &na, ts_a);
+                    touch("ab", &nb, ts_b);
+                }
+            }
+
+            let new_a = *na.tenant_last_access_time.get("T").unwrap();
+            let new_b = *nb.tenant_last_access_time.get("T").unwrap();
+            assert!(ts_c < new_a && new_a < new_b);
+            drop(hold);
+            handle.join().unwrap()
+        });
+
+        let restored = Tree::from_snapshot(&snap);
+        let t = tenant("T");
+        assert_eq!(restored.tenant_char_size(&t), 3 * (1 + NODE_WEIGHT));
+        restored.evict_by_tenant(&t, 2 * (1 + NODE_WEIGHT));
+        assert_eq!(restored.prefix_match_tenant("a", "T"), "a");
+        assert_eq!(restored.prefix_match_tenant("ab", "T"), "ab");
+        assert_eq!(restored.prefix_match_tenant("c", "T"), "");
+        assert_tenant_counts_match(&restored);
+    }
+
+    // Verify sampled touch skips synthetic "empty" and still fires on different-tenant / partial
+    // match_and_insert paths.
+    let probe = Tree::new();
+    probe.insert_text("abcd", "T");
+    let leaf = Arc::clone(probe.root.children.get(&'a').unwrap().value());
+    let empty_key = intern_tenant("empty");
+    leaf.tenant_last_access_time
+        .insert(TenantKey::clone(&empty_key), 0);
+    for _ in 0..64 {
+        let _ = probe.finish_match(&leaf, TenantKey::clone(&empty_key), false, 4, 4);
+    }
+    assert_eq!(*leaf.tenant_last_access_time.get("empty").unwrap(), 0);
+    leaf.tenant_last_access_time.remove("empty");
+
+    let ts_other = *leaf.tenant_last_access_time.get("T").unwrap();
+    let mut touched_other = false;
+    for _ in 0..1_024 {
+        let _ = probe.match_and_insert_with("abcd", |_| Some("U"));
+        let now = *leaf.tenant_last_access_time.get("T").unwrap();
+        if now > ts_other {
+            assert_eq!(now & 0x7, 0);
+            touched_other = true;
+            break;
+        }
+        // Each exact-hit `match_and_insert_with` advances the epoch by 2; step by 1 so odd starts
+        // still hit `epoch & 0x7 == 0` under single-threaded test runs.
+        let _ = get_epoch();
+    }
+    assert!(touched_other, "hit_other must still touch matched tenant");
+
+    let mut touched_partial = false;
+    for i in 0..1_024 {
+        let partial_tree = Tree::new();
+        partial_tree.insert_text("abcd", "T");
+        let node = Arc::clone(partial_tree.root.children.get(&'a').unwrap().value());
+        let before = *node.tenant_last_access_time.get("T").unwrap();
+        let _ = partial_tree.match_and_insert(&format!("abX{i}"), "T");
+        let after = *node.tenant_last_access_time.get("T").unwrap();
+        if after > before {
+            assert_eq!(after & 0x7, 0);
+            touched_partial = true;
+            break;
+        }
+    }
+    assert!(
+        touched_partial,
+        "partial same-tenant match_and_insert must still touch split suffix"
+    );
+}
+
+#[test]
+fn capture_remote_tree_aborts_early_when_mutations_started_moves() {
+    struct SetOnDrop<'a>(&'a AtomicBool);
+    impl Drop for SetOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let tree = Tree::new();
+    tree.insert_text("0", "t");
+    tree.insert_text("0x", "t");
+    tree.insert_text("1", "t");
+    tree.insert_text("1y", "t");
+    let n0 = Arc::clone(tree.root.children.get(&'0').unwrap().value());
+    let n0x = Arc::clone(n0.children.get(&'x').unwrap().value());
+    let n1 = Arc::clone(tree.root.children.get(&'1').unwrap().value());
+    let n1y = Arc::clone(n1.children.get(&'y').unwrap().value());
+    let s0 = tree.quiesce.mutations_started.load(Ordering::Acquire);
+
+    let captured =
+        Tree::capture_remote_tree(&tree.root, Some((&*tree.quiesce.mutations_started, s0)))
+            .expect("uncontended capture succeeds");
+    assert_eq!(captured.len(), 5);
+
+    {
+        let _hold = n1y.text.write();
+        assert!(Tree::capture_remote_tree(
+            &tree.root,
+            Some((&*tree.quiesce.mutations_started, s0.wrapping_sub(1))),
+        )
+        .is_none());
+    }
+
+    let done = AtomicBool::new(false);
+    let aborted = thread::scope(|scope| {
+        let hold_0x = n0x.text.write();
+        let _hold_1y = n1y.text.write();
+        let handle = scope.spawn(|| {
+            let _done = SetOnDrop(&done);
+            Tree::capture_remote_tree(&tree.root, Some((&*tree.quiesce.mutations_started, s0)))
+        });
+        assert!(
+            wait_until(|| {
+                n0.children.try_get_mut(&'x').is_locked() || done.load(Ordering::Acquire)
+            }),
+            "capture did not park on '0'/'x' text lock"
+        );
+        assert!(!done.load(Ordering::Acquire));
+        tree.insert_text("z", "t");
+        drop(hold_0x);
+        handle.join().unwrap()
+    });
+    assert!(aborted.is_none());
 }
