@@ -5425,6 +5425,15 @@ mod fast_json {
     }
 
     #[inline(never)]
+    fn check_poll(out: &mut ResponsesPoll) {
+        if let std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(req))) = out {
+            if let Err(err) = crate::validated::check(req) {
+                *out = std::task::Poll::Ready(Err(err));
+            }
+        }
+    }
+
+    #[inline(never)]
     fn poll_serde_direct<const TAG: u8>(bytes: bytes::Bytes) -> ResponsesPoll {
         let mut out = std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(
             wire_default_responses_request(),
@@ -5437,13 +5446,10 @@ mod fast_json {
             let guard = crate::kind_read::enter_direct::<ResponsesRequest>();
             ok = req.deserialize_into(&mut de).is_ok() && de.end().is_ok();
             drop(guard);
-            if ok {
-                if let Err(err) = crate::validated::check(req) {
-                    out = std::task::Poll::Ready(Err(err));
-                }
-            }
         }
         if ok {
+            drop(bytes);
+            check_poll(&mut out);
             return out;
         }
         drop(out);
@@ -5501,11 +5507,7 @@ mod fast_json {
             }
         })();
         drop(guard);
-        parsed?;
-        if let Err(err) = crate::validated::check(req) {
-            slot.cold = std::task::Poll::Ready(Err(err));
-        }
-        Some(())
+        parsed
     }
 
     #[inline(never)]
@@ -5576,8 +5578,9 @@ mod fast_json {
             };
             if let Some(is_hot) = scan_poll::<0>(text, &mut slot) {
                 if !is_hot {
-                    let cold = slot.cold;
+                    let mut cold = slot.cold;
                     drop(bytes);
+                    check_poll(&mut cold);
                     return cold;
                 }
                 if !slot.input.is_empty() {
@@ -5585,10 +5588,12 @@ mod fast_json {
                     drop(bytes);
                     #[cfg(debug_assertions)]
                     {
-                        let mut req =
-                            wire_default_responses_request_with(m, ResponseInput::Text(i), None);
-                        debug_assert!(crate::validated::check(&mut req).is_ok());
-                        debug_assert_eq!(req.store, Some(true));
+                        let req = wire_default_responses_request_with(
+                            m,
+                            ResponseInput::Text(i),
+                            Some(true),
+                        );
+                        debug_assert!(validator::Validate::validate(&req).is_ok());
                         return std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(req)));
                     }
                     #[cfg(not(debug_assertions))]
