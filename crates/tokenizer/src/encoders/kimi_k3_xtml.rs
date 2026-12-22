@@ -17,7 +17,7 @@
 //! reasoning, tool arguments, internal system messages — as ordinary BPE. A
 //! marker string inside message text therefore never becomes a control id,
 //! and attribute pieces (`" role"`, `="`, value, `"`) are separate BPE units.
-//! `render_kimi_k3_xtml_prompt` reproduces that segmentation piece by piece
+//! `render_kimi_k3_xtml_prompt_cow` reproduces that segmentation piece by piece
 //! for the tiktoken backend, which encodes it and hands the caller a deferred
 //! encode; [`apply_kimi_k3_xtml_with_effort_default`] is that prompt joined
 //! flat (without the prefill), and [`apply_kimi_k3_xtml`] the bare
@@ -346,15 +346,7 @@ pub fn apply_kimi_k3_xtml_with_effort_default(
     ))
 }
 
-/// The served prompt as segments: [`apply_kimi_k3_xtml_with_effort_default`]
-/// plus the caller's `continue_final_message` prefill, appended as one control
-/// piece so marker strings in the prefill keep their control ids. That is
-/// what the flat encode of `rendered + prefill` produced before segments
-/// existed and what the serving engine's prefix append does: the rendering always ends in
-/// a control piece (`<|sep|>` after the generation prompt), so no BPE merge
-/// crosses the seam and the prefill's ids equal the flat encode of the same
-/// prefill byte for byte. A prefill of ordinary text encodes the same either
-/// way.
+/// Borrowed test wrapper around [`render_kimi_k3_xtml_prompt_cow`].
 #[cfg(test)]
 pub(crate) fn render_kimi_k3_xtml_prompt(
     model: KimiXtml,
@@ -365,7 +357,15 @@ pub(crate) fn render_kimi_k3_xtml_prompt(
     render_kimi_k3_xtml_prompt_cow(model, Cow::Borrowed(messages), params, assistant_prefix)
 }
 
-/// Like [`render_kimi_k3_xtml_prompt`], moving message text strings out of owned messages.
+/// The served prompt as segments: [`apply_kimi_k3_xtml_with_effort_default`]
+/// plus the caller's `continue_final_message` prefill, appended as one control
+/// piece so marker strings in the prefill keep their control ids. That is
+/// what the flat encode of `rendered + prefill` produced before segments
+/// existed and what the serving engine's prefix append does: the rendering always ends in
+/// a control piece (`<|sep|>` after the generation prompt), so no BPE merge
+/// crosses the seam and the prefill's ids equal the flat encode of the same
+/// prefill byte for byte. A prefill of ordinary text encodes the same either
+/// way.
 pub(crate) fn render_kimi_k3_xtml_prompt_cow(
     model: KimiXtml,
     messages: Cow<'_, [Value]>,
@@ -411,7 +411,7 @@ pub fn resolve_thinking(
         .unwrap_or(true)
 }
 
-/// The role rewrite [`render_xtml`] runs before it writes the prompt, for
+/// The role rewrite [`render_xtml_cow`] runs before it writes the prompt, for
 /// the order the prompt holds the request messages in (see
 /// [`crate::chat_template::rendered_message_order`]).
 pub(crate) const SYSTEM_REWRITES: SystemRewrites = SystemRewrites {
@@ -483,23 +483,7 @@ fn render_xtml_cow(
                 let Some(obj) = rest[0].as_object_mut() else {
                     continue;
                 };
-                if obj.len() > SMALL_OBJECT_MAX {
-                    let mut wide_content = obj.get_mut("content").map(Value::take);
-                    let mut wide_rc = thinking.then(|| {
-                        let key = if obj.get("reasoning_content").is_some_and(is_truthy) {
-                            "reasoning_content"
-                        } else {
-                            "reasoning"
-                        };
-                        obj.get_mut(key).map(Value::take)
-                    });
-                    let fields = MessageFields::read_wide(obj, thinking)
-                        .with_owned(wide_content.as_mut(), wide_rc.as_mut());
-                    emit_message_fields(&mut out, prev, fields, idx, &mut cursor)?;
-                } else {
-                    let fields = MessageFields::read_mut(obj, thinking);
-                    emit_message_fields(&mut out, prev, fields, idx, &mut cursor)?;
-                }
+                emit_owned_message(&mut out, prev, obj, idx, thinking, &mut cursor)?;
             }
         }
         Cow::Borrowed(msgs) => {
@@ -608,6 +592,22 @@ enum MessageFields<'a> {
     Other,
 }
 
+fn wide_reasoning_key(obj: &Map<String, Value>) -> &'static str {
+    if obj.get("reasoning_content").is_some_and(is_truthy) {
+        "reasoning_content"
+    } else {
+        "reasoning"
+    }
+}
+
+fn take_movable_value(v: &mut Value) -> Value {
+    match v {
+        Value::String(s) => Value::String(std::mem::take(s)),
+        Value::Array(a) => Value::Array(std::mem::take(a)),
+        other => other.clone(),
+    }
+}
+
 impl<'a> MessageFields<'a> {
     fn build(
         role: &str,
@@ -627,21 +627,6 @@ impl<'a> MessageFields<'a> {
             "tool" => Self::Tool(tool.or(name), content),
             "assistant" => Self::Assistant(name, content, tool_calls, think),
             _ => Self::Other,
-        }
-    }
-
-    fn with_owned(self, content: Option<&'a mut Value>, rc: Option<&'a mut Option<Value>>) -> Self {
-        let content = content.map(ContentRef::Owned);
-        match self {
-            Self::Role(role, name, _) => Self::Role(role, name, content),
-            Self::Tool(name, _) => Self::Tool(name, content),
-            Self::Assistant(name, _, tool_calls, _) => Self::Assistant(
-                name,
-                content,
-                tool_calls,
-                rc.map(|r| r.as_mut().map(ContentRef::Owned)),
-            ),
-            other => other,
         }
     }
 
@@ -675,51 +660,81 @@ impl<'a> MessageFields<'a> {
         Self::build(role, name, content, tools, tool, tool_calls, think)
     }
 
-    fn read_mut(obj: &'a mut Map<String, Value>, thinking: bool) -> Self {
-        #[cfg(test)]
-        small_map::LINEAR_LOOKUPS.with(|c| c.set(c.get() + 1));
-        let (mut role, mut name, mut content, mut tools) = ("", None, None, None);
-        let (mut tool, mut tool_calls, mut rc, mut reasoning) = (None, None, None, None);
-        for (k, v) in obj.iter_mut() {
-            match k.as_str() {
-                "role" => role = v.as_str().unwrap_or(""),
-                "name" => name = v.as_str(),
-                "content" => content = Some(ContentRef::Owned(v)),
-                "tools" => tools = v.as_array(),
-                "tool" => tool = v.as_str(),
-                "tool_calls" => tool_calls = v.as_array(),
-                "reasoning_content" => rc = Some(v),
-                "reasoning" => reasoning = Some(v),
-                _ => {}
-            }
-        }
-        let think = thinking.then(|| {
-            rc.filter(|v| is_truthy(v))
-                .or(reasoning)
-                .map(ContentRef::Owned)
-        });
-        Self::build(role, name, content, tools, tool, tool_calls, think)
-    }
-
-    fn read_wide(obj: &'a Map<String, Value>, thinking: bool) -> Self {
+    fn read_wide_meta(obj: &'a Map<String, Value>) -> Self {
         let str_field = |k| obj.get(k).and_then(Value::as_str);
-        let content = obj.get("content").map(ContentRef::Borrowed);
-        let think = thinking.then(|| {
-            obj.get("reasoning_content")
-                .filter(|v| is_truthy(v))
-                .or_else(|| obj.get("reasoning"))
-                .map(ContentRef::Borrowed)
-        });
         Self::build(
             str_field("role").unwrap_or(""),
             str_field("name"),
-            content,
+            None,
             obj.get("tools").and_then(Value::as_array),
             str_field("tool"),
             obj.get("tool_calls").and_then(Value::as_array),
-            think,
+            None,
         )
     }
+
+    fn with_body(
+        self,
+        content: Option<ContentRef<'a>>,
+        think: Option<Option<ContentRef<'a>>>,
+    ) -> Self {
+        match self {
+            Self::Role(r, n, _) => Self::Role(r, n, content),
+            Self::Tool(n, _) => Self::Tool(n, content),
+            Self::Assistant(n, _, tc, _) => Self::Assistant(n, content, tc, think),
+            Self::SystemTools(_) | Self::Other => self,
+        }
+    }
+
+    fn read_wide(obj: &'a Map<String, Value>, thinking: bool) -> Self {
+        let content = obj.get("content").map(ContentRef::Borrowed);
+        let think = thinking.then(|| obj.get(wide_reasoning_key(obj)).map(ContentRef::Borrowed));
+        Self::read_wide_meta(obj).with_body(content, think)
+    }
+}
+
+fn emit_owned_message(
+    out: &mut Vec<PromptSegment>,
+    prev: &[Value],
+    obj: &mut Map<String, Value>,
+    idx: usize,
+    thinking: bool,
+    cursor: &mut ToolCallCursor,
+) -> Result<()> {
+    if obj.len() > SMALL_OBJECT_MAX {
+        let rc_key = thinking.then(|| wide_reasoning_key(obj));
+        let mut wide_content = obj.get_mut("content").map(take_movable_value);
+        let mut wide_rc = rc_key.and_then(|k| obj.get_mut(k).map(take_movable_value));
+        let fields = MessageFields::read_wide_meta(obj).with_body(
+            wide_content.as_mut().map(ContentRef::Owned),
+            thinking.then(|| wide_rc.as_mut().map(ContentRef::Owned)),
+        );
+        return emit_message_fields(out, prev, fields, idx, cursor);
+    }
+    #[cfg(test)]
+    small_map::LINEAR_LOOKUPS.with(|c| c.set(c.get() + 1));
+    let (mut role, mut name, mut content, mut tools) = ("", None, None, None);
+    let (mut tool, mut tool_calls, mut rc, mut reasoning) = (None, None, None, None);
+    for (k, v) in obj.iter_mut() {
+        match k.as_str() {
+            "role" => role = v.as_str().unwrap_or(""),
+            "name" => name = v.as_str(),
+            "content" => content = Some(ContentRef::Owned(v)),
+            "tools" => tools = v.as_array(),
+            "tool" => tool = v.as_str(),
+            "tool_calls" => tool_calls = v.as_array(),
+            "reasoning_content" => rc = Some(v),
+            "reasoning" => reasoning = Some(v),
+            _ => {}
+        }
+    }
+    let think = thinking.then(|| {
+        rc.filter(|v| is_truthy(v))
+            .or(reasoning)
+            .map(ContentRef::Owned)
+    });
+    let fields = MessageFields::build(role, name, content, tools, tool, tool_calls, think);
+    emit_message_fields(out, prev, fields, idx, cursor)
 }
 
 fn emit_message_fields(
@@ -1105,15 +1120,22 @@ fn is_image_part_type(ty: Option<&Value>) -> bool {
 fn push_content_ref(out: &mut Vec<PromptSegment>, content: Option<ContentRef<'_>>) {
     match content {
         Some(ContentRef::Borrowed(v)) => push_content(out, Some(v)),
-        Some(ContentRef::Owned(Value::String(s))) => {
-            push_message_text_owned(out, std::mem::take(s));
-        }
-        Some(ContentRef::Owned(Value::Array(parts))) => {
+        Some(ContentRef::Owned(v)) => push_content_owned(out, Some(v)),
+        None => {}
+    }
+}
+
+fn push_content_owned(out: &mut Vec<PromptSegment>, content: Option<&mut Value>) {
+    match content {
+        Some(Value::String(s)) => push_message_text_owned(out, std::mem::take(s)),
+        Some(Value::Array(parts)) => {
             for part in parts.iter_mut() {
                 let Some(obj) = part.as_object_mut() else {
                     continue;
                 };
                 if obj.len() <= SMALL_OBJECT_MAX {
+                    #[cfg(test)]
+                    small_map::LINEAR_LOOKUPS.with(|c| c.set(c.get() + 1));
                     let (mut is_image, mut text) = (false, None);
                     for (k, v) in obj.iter_mut() {
                         match k.as_str() {
@@ -1324,30 +1346,12 @@ fn render_assistant_segments(
                 match &mut args {
                     Cow::Owned(map) => {
                         for (key, value) in map.iter_mut() {
-                            push_open_tag(
-                                out,
-                                "argument",
-                                &[
-                                    ("key", AttrVal::Dynamic(key.as_str())),
-                                    ("type", AttrVal::Static(xtml_type(value))),
-                                ],
-                            );
-                            push_xtml_value_ref(out, ContentRef::Owned(value));
-                            push_close_tag(out, "argument");
+                            push_tool_argument(out, key, ContentRef::Owned(value));
                         }
                     }
                     Cow::Borrowed(map) => {
                         for (key, value) in *map {
-                            push_open_tag(
-                                out,
-                                "argument",
-                                &[
-                                    ("key", AttrVal::Dynamic(key.as_str())),
-                                    ("type", AttrVal::Static(xtml_type(value))),
-                                ],
-                            );
-                            push_xtml_value(out, value);
-                            push_close_tag(out, "argument");
+                            push_tool_argument(out, key, ContentRef::Borrowed(value));
                         }
                     }
                 }
@@ -1386,6 +1390,23 @@ fn xtml_type(value: &Value) -> StaticAttr {
         Value::Object(_) => static_attr!("object"),
         Value::Array(_) => static_attr!("array"),
     }
+}
+
+fn push_tool_argument(out: &mut Vec<PromptSegment>, key: &str, value: ContentRef<'_>) {
+    let ty = match &value {
+        ContentRef::Borrowed(v) => xtml_type(v),
+        ContentRef::Owned(v) => xtml_type(v),
+    };
+    push_open_tag(
+        out,
+        "argument",
+        &[
+            ("key", AttrVal::Dynamic(key)),
+            ("type", AttrVal::Static(ty)),
+        ],
+    );
+    push_xtml_value_ref(out, value);
+    push_close_tag(out, "argument");
 }
 
 fn push_xtml_value_ref(out: &mut Vec<PromptSegment>, value: ContentRef<'_>) {
@@ -3893,6 +3914,152 @@ mod tests {
                 assert_eq!((lin, hash), (0, 33), "len={len}");
             } else {
                 assert!(lin > 0 && hash == 0, "len={len} lin={lin} hash={hash}");
+            }
+
+            for think in [true, false] {
+                let p = params(Some(think), None);
+                let borrowed =
+                    render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&shaped), &p, None)
+                        .unwrap();
+                let (owned, owned_lin, owned_hash) = small_map::count_lookups(|| {
+                    render_kimi_k3_xtml_prompt_cow(
+                        KimiXtml::K3,
+                        Cow::Owned(shaped.clone()),
+                        &p,
+                        None,
+                    )
+                    .unwrap()
+                });
+                assert_eq!(owned.segments, borrowed.segments, "len={len} think={think}");
+                assert_eq!(owned.pending, borrowed.pending, "len={len} think={think}");
+                if expect_wide {
+                    assert_eq!(owned_lin, 0, "owned len={len} think={think}");
+                    assert!(
+                        owned_hash > 0,
+                        "owned len={len} think={think} hash={owned_hash}"
+                    );
+                } else {
+                    assert!(
+                        owned_lin > 0 && owned_hash == 0,
+                        "owned len={len} think={think} lin={owned_lin} hash={owned_hash}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn owned_and_borrowed_match_across_seeded_wide_and_narrow_conversations() {
+        let texts = [
+            "",
+            "plain text",
+            "lookalike <|open|> <|close|> <|sep|> <|end_of_msg|> <|media_pad|>",
+            "half <|op",
+            "en|> rest",
+            "escaped attr a&b\"c",
+        ];
+        for seed in 0..400u64 {
+            let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03;
+            let mut next = || {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                s as usize
+            };
+            let pad_len = match next() % 4 {
+                0 => 0,
+                1 => SMALL_OBJECT_MAX,
+                2 => SMALL_OBJECT_MAX + 1,
+                _ => SMALL_OBJECT_MAX + 12,
+            };
+            let pad = |v: Value| {
+                if pad_len == 0 {
+                    v
+                } else {
+                    pad_message_deep(v, pad_len, false)
+                }
+            };
+            let mut msgs = Vec::new();
+            if next() % 2 == 0 {
+                let role = if next() % 3 == 0 {
+                    "developer"
+                } else {
+                    "system"
+                };
+                msgs.push(pad(json!({
+                    "role": role,
+                    "name": texts[next() % texts.len()],
+                    "content": texts[next() % texts.len()]
+                })));
+            }
+            if next() % 2 == 0 {
+                let mut parts = Vec::new();
+                for _ in 0..1 + (next() % 4) {
+                    let part = match next() % 3 {
+                        0 => json!({"type": "image"}),
+                        1 => json!({"type": "image_url", "image_url": {"url": "u"}}),
+                        _ => json!({"type": "text", "text": texts[next() % texts.len()]}),
+                    };
+                    parts.push(pad(part));
+                }
+                msgs.push(pad(json!({"role": "user", "content": parts})));
+            } else {
+                msgs.push(pad(json!({
+                    "role": "user",
+                    "name": texts[next() % texts.len()],
+                    "content": texts[next() % texts.len()]
+                })));
+            }
+            let rc_val = match next() % 4 {
+                0 => json!("truthy-reason <|sep|>"),
+                1 => json!(""),
+                2 => json!(12345),
+                _ => json!({"nested": true}),
+            };
+            let args_val = if next() % 2 == 0 {
+                json!("{\"q\":\"str-arg <|open|>\",\"n\":7}")
+            } else {
+                json!({"q": "obj-arg", "flag": true})
+            };
+            msgs.push(pad(json!({
+                "role": "assistant",
+                "reasoning_content": rc_val,
+                "reasoning": "fallback-reason",
+                "content": texts[next() % texts.len()],
+                "tool_calls": [{
+                    "id": "c1",
+                    "function": {"name": "lookup", "arguments": args_val}
+                }]
+            })));
+            // Tool result without inline name exercises cross-turn look-back after wide/narrow take.
+            msgs.push(pad(json!({
+                "role": "tool",
+                "content": texts[next() % texts.len()]
+            })));
+            let failing = next() % 8 == 0;
+            if failing {
+                msgs.push(pad(json!({"role": "tool", "content": "orphan-after-take"})));
+            }
+            let p = ChatTemplateParams {
+                add_generation_prompt: next() % 2 == 0,
+                thinking: Some(next() % 2 == 0),
+                ..Default::default()
+            };
+            let snap = msgs.clone();
+            let b = render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&msgs), &p, None);
+            assert_eq!(msgs, snap, "seed={seed}: borrowed mutated caller");
+            let o = render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Owned(msgs), &p, None);
+            match (b, o) {
+                (Ok(rb), Ok(ro)) => {
+                    assert!(!failing, "seed={seed}: expected error");
+                    assert_eq!(ro.segments, rb.segments, "seed={seed} pad_len={pad_len}");
+                    assert_eq!(ro.pending, rb.pending, "seed={seed} pad_len={pad_len}");
+                }
+                (Err(eb), Err(eo)) => {
+                    assert!(failing, "seed={seed}: unexpected error {eb}");
+                    assert_eq!(eo.to_string(), eb.to_string(), "seed={seed}");
+                }
+                (b, o) => panic!("seed={seed}: ok/err mismatch {b:?} vs {o:?}"),
             }
         }
     }
