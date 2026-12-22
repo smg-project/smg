@@ -14,13 +14,16 @@ use super::{
 #[cfg(doc)]
 use super::{Charged, Limit};
 #[cfg(feature = "controller")]
-use super::{DIRTY, TIME};
+use super::{Limit, DIRTY, TIME};
 
 pub(super) const SHARDS: usize = 16;
 
 #[cfg(feature = "controller")]
-type DirtyRows<const N: usize> = Vec<(u64, Option<Counter<N>>)>;
-
+pub(super) enum Drained<const N: usize> {
+    Fallback,
+    Unchanged,
+    Rows(Vec<(u64, Option<Counter<N>>)>, u32),
+}
 #[cfg(feature = "controller")]
 type Dirty = Option<Box<Vec<u64>>>;
 #[cfg(not(feature = "controller"))]
@@ -38,7 +41,6 @@ fn mark<const N: usize>(tenant: u64, counter: &mut Counter<N>, dirty: &mut Dirty
         }
     }
 }
-
 #[cfg(not(feature = "controller"))]
 fn mark<const N: usize>(_: u64, _: &mut Counter<N>, _: &mut Dirty) {}
 
@@ -280,14 +282,14 @@ impl<const N: usize> Tenants<N> {
         for shard in &self.shards {
             let mut shard = shard.0.lock();
             let s = &mut *shard;
-            let held = s.counters.len();
-            s.counters.retain(|&t, c| {
+            let (counters, dirty) = (&mut s.counters, &mut s.dirty);
+            let held = counters.len();
+            counters.retain(|&t, c| {
                 !c.filled(budget(t), now) || {
-                    mark(t, c, &mut s.dirty);
+                    mark(t, c, dirty);
                     false
                 }
             });
-            let counters = &mut s.counters;
             let dropped = held - counters.len();
             if dropped != 0 && counters.len().saturating_mul(4) <= counters.capacity() {
                 counters.shrink_to_fit();
@@ -342,35 +344,6 @@ impl<const N: usize> Tenants<N> {
     }
 
     #[cfg(feature = "controller")]
-    pub(super) fn drain_dirty(&self, last_mask: u32) -> Option<Option<(DirtyRows<N>, u32)>> {
-        let (mut rows, mut blocked) = (Vec::new(), 0);
-        for (index, shard) in self.shards.iter().enumerate() {
-            let mut shard = shard.0.lock();
-            let s = &mut *shard;
-            blocked |= u32::from(s.past_bound != 0 || s.inherited) << index;
-            let list = s.dirty.as_mut()?;
-            if rows.len() + list.len() > TENANTS {
-                s.dirty = None;
-                return None;
-            }
-            for k in list.drain(..) {
-                let c = s.counters.get_mut(&k).map(|c| {
-                    c.refilled_at &= TIME;
-                    *c
-                });
-                rows.push((k, c));
-            }
-            list.shrink_to(256);
-        }
-        if rows.is_empty() && blocked == last_mask {
-            return Some(None);
-        }
-        rows.sort_unstable_by_key(|&(key, _)| key);
-        rows.dedup_by_key(|(key, _)| *key);
-        Some(Some((rows, blocked)))
-    }
-
-    #[cfg(feature = "controller")]
     pub(super) fn fill(
         &mut self,
         rows: impl ExactSizeIterator<Item = (u64, Counter<N>)>,
@@ -403,42 +376,72 @@ impl<const N: usize> Tenants<N> {
     }
 
     #[cfg(feature = "controller")]
+    pub(super) fn drain_dirty(&self, last_mask: u32) -> Drained<N> {
+        let (mut rows, mut blocked, mut total) = (Vec::new(), 0, 0);
+        for (index, shard) in self.shards.iter().enumerate() {
+            let s = &mut *shard.0.lock();
+            blocked |= u32::from(s.past_bound != 0 || s.inherited) << index;
+            total += s.counters.len();
+            let Some(list) = s.dirty.as_mut() else {
+                return Drained::Fallback;
+            };
+            if total > TENANTS || rows.len() + list.len() > TENANTS {
+                s.dirty = None;
+                return Drained::Fallback;
+            }
+            for k in list.drain(..) {
+                let c = s.counters.get_mut(&k).map(|c| {
+                    c.refilled_at &= TIME;
+                    *c
+                });
+                rows.push((k, c));
+            }
+            list.shrink_to(256);
+        }
+        if rows.is_empty() && blocked == last_mask {
+            return Drained::Unchanged;
+        }
+        rows.sort_unstable_by_key(|&(key, _)| key);
+        rows.dedup_by_key(|(key, _)| *key);
+        Drained::Rows(rows, blocked)
+    }
+
+    #[cfg(feature = "controller")]
     pub(super) fn reset_dirty(&self) {
         self.shards[0].0.lock().dirty = None;
     }
 
     #[cfg(feature = "controller")]
-    pub(super) fn apply_delta<'a>(
-        &self,
-        next: &mut Self,
-        budget: impl Fn(u64) -> &'a Budget,
-        now: u64,
-    ) -> bool {
+    pub(super) fn apply_delta(&self, next: &mut Self, limit: &Limit, now: u64) -> bool {
         let mut locked = self.shards.each_ref().map(|shard| shard.0.lock());
-        let (mut ins, mut del) = (0usize, 0usize);
+        let mut net = 0isize;
         for (held, patch) in locked.iter().zip(&mut next.shards) {
             for (&k, c) in &mut patch.0.get_mut().counters {
-                let (alive, has) = (!c.filled(budget(k), now), held.counters.contains_key(&k));
-                ins += usize::from(!has && alive);
-                del += usize::from(has && !alive);
+                net += isize::from(!c.filled(limit.budget_of(k), now))
+                    - isize::from(held.counters.contains_key(&k));
             }
         }
-        let take = |h| (h + ins - del <= TENANTS).then_some(h + ins - del);
-        if ins > del && self.held.try_update(Relaxed, Relaxed, take).is_err() {
+        let held = self.held.load(Relaxed);
+        let Some(next_held) = held.checked_add_signed(net).filter(|&n| n <= TENANTS) else {
             return false;
-        }
+        };
         for (held, patch) in locked.iter_mut().zip(&mut next.shards) {
             let patch = patch.0.get_mut();
             held.inherited = patch.inherited;
-            for (k, c) in patch.counters.drain() {
-                if c.spent.iter().all(|&s| s <= 0.0) {
-                    held.counters.remove(&k);
+            let c = &mut held.counters;
+            let before = c.len();
+            for (k, row) in patch.counters.drain() {
+                if row.spent.iter().all(|&s| s <= 0.0) {
+                    c.remove(&k);
                 } else {
-                    held.counters.insert(k, c);
+                    c.insert(k, row);
                 }
             }
+            if c.len() < before && c.len().saturating_mul(4) <= c.capacity() {
+                c.shrink_to_fit();
+            }
         }
-        self.held.fetch_sub(del.saturating_sub(ins), Relaxed);
+        self.held.store(next_held, Relaxed);
         true
     }
 }

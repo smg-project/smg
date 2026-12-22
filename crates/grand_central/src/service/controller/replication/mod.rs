@@ -247,8 +247,8 @@ impl Replication {
                 ));
             }
         };
-        let deltas =
-            hello.rate_limit_copies && headers.get(RATE_LIMIT_DELTAS).is_some_and(|v| v == "1");
+        let one = AsciiMetadataValue::from_static("1");
+        let deltas = hello.rate_limit_copies && headers.get(RATE_LIMIT_DELTAS) == Some(&one);
         let mut feed = self.joins(
             floors,
             term,
@@ -274,9 +274,7 @@ impl Replication {
                 .metadata_mut()
                 .insert(RATE_LIMIT_COPIES, AsciiMetadataValue::from_static("1"));
             if deltas {
-                response
-                    .metadata_mut()
-                    .insert(RATE_LIMIT_DELTAS, AsciiMetadataValue::from_static("1"));
+                response.metadata_mut().insert(RATE_LIMIT_DELTAS, one);
             }
         }
         Ok(response)
@@ -371,6 +369,8 @@ impl Replication {
                 };
                 let published = self.samples.lock();
                 let cut = self.cut(term)?;
+                let set = published.clone();
+                drop(published);
                 between();
                 // The number is read before the document, as an apply holds the door's lock
                 // across the store's entry and the swap.
@@ -379,9 +379,7 @@ impl Replication {
                     .documents
                     .as_ref()
                     .and_then(|door| door.standing_sent());
-                let full = published
-                    .as_ref()
-                    .and_then(|s| s.full_for(&self.store.snapshot()));
+                let full = set.and_then(|s| s.full_for(&self.store.snapshot()));
                 let Some(pages) = Pages::new(document, full, number) else {
                     return Err(failed.unwrap_or_else(|| {
                         Status::unavailable("no sample counts the policy the cut runs")
@@ -828,7 +826,6 @@ enum Restore {
 }
 
 type Installed = (u64, Vec<u64>);
-
 struct Feed {
     term: u64,
     take: Take,
@@ -1097,9 +1094,7 @@ impl Feed {
 
     fn resync(&mut self, why: Why, now: Instant) -> Step {
         self.copying = None;
-        if let Some(d) = &mut self.deltas {
-            *d = (0, Vec::new());
-        }
+        self.deltas = self.deltas.is_some().then_some((0, Vec::new()));
         self.restoring_spec = None;
         self.spec_sent = None;
         self.restore = Restore::Cut(why);
@@ -1356,10 +1351,8 @@ impl Feed {
         // The take's holder is stamped on the batch after it is made.
         let holder = string::encoded_len(8, &self.take.holder);
         let bound = MESSAGE_BYTES.saturating_sub(holder);
-        let world = self.source.store.snapshot();
-        let copies = samples
-            .as_deref()
-            .map(|set| (set, clock(), world.as_ref(), self.deltas.as_ref()));
+        let (world, d) = (self.source.store.snapshot(), self.deltas.as_ref());
+        let copies = samples.as_deref().map(|s| (s, clock(), &*world, d));
         let Some((events, last)) = fitting(first, head, &self.entries, bound, documents, copies)
         else {
             return self.resync(Why::Superseded, now);
@@ -1400,8 +1393,7 @@ impl Feed {
                             (&mut self.deltas, &self.entries[i].event)
                         {
                             if *cur != copy.generation {
-                                *cur = copy.generation;
-                                seqs.clear();
+                                (*cur, *seqs) = (copy.generation, Vec::new());
                             }
                             seqs.resize(seqs.len().max(*limit + 1), 0);
                             seqs[*limit] = copy.source_seq;

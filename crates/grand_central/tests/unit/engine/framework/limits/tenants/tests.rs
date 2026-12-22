@@ -59,6 +59,19 @@ impl<const N: usize> Tenants<N> {
     pub(in crate::engine::framework::limits) fn shard_is_locked(&self, index: usize) -> bool {
         self.shards[index].0.is_locked()
     }
+
+    pub(in crate::engine::framework::limits) fn dirty_is_empty(&self, index: usize) -> bool {
+        self.shards[index]
+            .0
+            .lock()
+            .dirty
+            .as_deref()
+            .is_some_and(Vec::is_empty)
+    }
+
+    pub(in crate::engine::framework::limits) fn dirty_is_reset(&self) -> bool {
+        self.shards[0].0.lock().dirty.is_none()
+    }
 }
 
 /// The three unused per-kind sums fit in the plain shard's cache line.

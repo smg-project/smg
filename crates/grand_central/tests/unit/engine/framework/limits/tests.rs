@@ -72,6 +72,23 @@ impl Limit {
         self.unsaid(|cause| said.push(cause));
         said
     }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn hold_plain_shard(&self, index: usize) -> impl Sized + '_ {
+        let Slot::Plain(Counters::Tenants(tenants)) = &self.state().counters else {
+            panic!("plain tenant limit");
+        };
+        tenants.hold_shard(index)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn dirty_is_reset(&self) -> bool {
+        match &self.state().counters {
+            Slot::Plain(Counters::Tenants(t)) => t.dirty_is_reset(),
+            Slot::ByKind(Counters::Tenants(t)) => t.dirty_is_reset(),
+            _ => false,
+        }
+    }
 }
 
 impl<const N: usize> Counters<N> {

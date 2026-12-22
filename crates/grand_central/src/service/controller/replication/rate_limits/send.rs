@@ -16,6 +16,15 @@ use crate::{
     store::{Position, StoreSnapshot},
 };
 
+struct Reset<'a>(Option<&'a StoreSnapshot>);
+impl Drop for Reset<'_> {
+    fn drop(&mut self) {
+        if let Some(world) = self.0 {
+            limits(world.spec()).for_each(|(_, _, l)| spending::reset_dirty(l));
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Sample {
     at: Instant,
@@ -47,6 +56,16 @@ impl Sample {
             ..self.header.clone()
         }
     }
+
+    fn full(&self, limit: &Limit, world: &StoreSnapshot) -> Option<Self> {
+        let at = world.micros(self.at);
+        let (keys, spent, refund_mask, projected) = spending::sample(limit, at)?;
+        let mut full = self.clone();
+        full.at += Duration::from_micros(projected.saturating_sub(at));
+        (full.header.refund_mask, full.header.base_seq) = (refund_mask, 0);
+        (full.keys, full.spent) = (keys.into(), spent.into());
+        Some(full)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -74,11 +93,7 @@ impl Replication {
         force: bool,
         time: impl Fn() -> Instant,
     ) -> Result<Arc<Samples>, Status> {
-        let scan = || {
-            self.scan(term, now, force, &time).inspect_err(|_| {
-                limits(self.store.snapshot().spec()).for_each(|(_, _, l)| spending::reset_dirty(l));
-            })
-        };
+        let scan = || self.scan(term, now, force, &time);
         match scan() {
             Err(race) if race.code() == Code::Unavailable => {
                 self.leads_at(term, time())?;
@@ -108,6 +123,7 @@ impl Replication {
         {
             return self.leads_at(term, time()).map(|()| Arc::clone(recent));
         }
+        let mut reset = Reset(Some(&world));
         let front = world.front();
         let clock = front.clock();
         let micros = clock.micros(now);
@@ -115,19 +131,18 @@ impl Replication {
         let mut changed = Vec::new();
         for (index, (admission, place, limit)) in limits(spec).enumerate() {
             let prev = before.and_then(|set| set.samples.get(index));
-            let Some(((keys, spent, refund_mask, projected), delta)) =
-                spending::sample_delta(limit, micros, Some(prev.map(|l| l.header.refund_mask)))
-                    .ok_or_else(|| {
-                        Status::unavailable("the tenant table changed during the sample")
-                    })?
-            else {
-                samples.extend(prev.cloned());
-                continue;
-            };
-            let base_seq = if delta {
-                prev.map_or(0, |l| l.header.source_seq)
-            } else {
-                0
+            let mode = prev.map_or(spending::Track::Restart, |l| {
+                spending::Track::Since(l.header.source_seq, l.header.refund_mask)
+            });
+            let got = spending::sample_delta(limit, micros, mode)
+                .ok_or_else(|| Status::unavailable("the tenant table changed during the sample"))?;
+            let (base_seq, (keys, spent, refund_mask, projected)) = match got {
+                spending::Sampled::Unchanged => {
+                    samples.extend(prev.cloned());
+                    continue;
+                }
+                spending::Sampled::Whole(rows) => (0, rows),
+                spending::Sampled::Delta(base, rows) => (base, rows),
             };
             // A charge during the scan can date the sample past `now`: the
             // copy's age counts from there, so no interval is paid twice.
@@ -204,6 +219,7 @@ impl Replication {
         });
         // Stored before the lead is read again: the log may hold its copies.
         *published = Some(Arc::clone(&set));
+        reset.0 = None;
         self.leads_at(term, time()).map(|()| set)
     }
 
@@ -214,16 +230,6 @@ impl Replication {
             Err(no_longer_leads(term))
         }
     }
-}
-
-fn full_sample(sample: &Sample, limit: &Limit, world: &StoreSnapshot) -> Option<Sample> {
-    let at = world.micros(sample.at);
-    let (keys, spent, refund_mask, projected) = spending::sample(limit, at)?;
-    let mut full = sample.clone();
-    full.at += Duration::from_micros(projected.saturating_sub(at));
-    (full.header.refund_mask, full.header.base_seq) = (refund_mask, 0);
-    (full.keys, full.spent) = (keys.into(), spent.into());
-    Some(full)
 }
 
 impl Samples {
@@ -239,7 +245,7 @@ impl Samples {
         let mut full = (spec.generation() == self.generation).then(|| (**self).clone())?;
         for (s, (_, _, l)) in full.samples.iter_mut().zip(limits(spec)) {
             if s.header.base_seq != 0 {
-                *s = full_sample(s, l, world)?;
+                *s = s.full(l, world)?;
             }
         }
         Some(Arc::new(full))
@@ -309,10 +315,9 @@ impl Samples {
             });
         }
         if sample.header.base_seq != 0 && sample.header.base_seq != base_seq {
-            let spec = world.spec();
-            let (_, _, l) =
-                (spec.generation() == generation).then(|| limits(spec).nth(limit))??;
-            return Some(full_sample(sample, l, world)?.rows(now, 0, TENANTS));
+            let (_, _, l) = (world.spec().generation() == generation)
+                .then(|| limits(world.spec()).nth(limit))??;
+            return Some(sample.full(l, world)?.rows(now, 0, TENANTS));
         }
         Some(sample.rows(now, 0, TENANTS))
     }

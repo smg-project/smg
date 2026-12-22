@@ -1,3 +1,5 @@
+use std::{sync::mpsc as sync_mpsc, thread};
+
 use axum::body::Bytes;
 use http_body_util::StreamBody;
 use tokio::sync::mpsc;
@@ -408,4 +410,237 @@ fn old_standby_without_delta_header_receives_full_copies_and_snapshots_materiali
         Ok(true)
     );
     assert_eq!(held_tenants(&snap_store), 11);
+}
+
+#[test]
+fn failed_scan_resets_dirty_tracking_before_releasing_samples_lock() {
+    let policy = POLICY.replace(
+        "- { shared: true, tokens_per_minute: 10, mode: enforce }",
+        "- { requests_per_minute: 20, mode: enforce }",
+    );
+    let leader = Leader::leading();
+    let source = source_with(&leader, &policy);
+    assert!(passes(&leader.store, tenant(1), 0, leader.at));
+    source
+        .sample(leader.term, leader.at, false, || leader.at)
+        .expect("baseline sample");
+
+    let t1 = leader.at + BEAT;
+    assert!(passes(&leader.store, tenant(2), 0, t1));
+    let world = leader.store.snapshot();
+    let admitted = world.spec().engine().admitted().expect("two tenant limits");
+    let mut all = admitted.rate_limits().map(|(_, _, l)| l);
+    let limit0 = all.next().expect("limit 0");
+    let limit1 = all.next().expect("limit 1");
+
+    let (entered_tx, entered_rx) = sync_mpsc::channel();
+    let (go_tx, go_rx) = sync_mpsc::channel();
+    let source_ref = &source;
+    let term = leader.term;
+    let expired = leader.at + Duration::from_secs(3600);
+    let locked_during_reset = thread::scope(|scope| {
+        let failed = scope.spawn(move || {
+            let res = source_ref.sample(term, t1, false, || {
+                entered_tx.send(()).expect("entered publish");
+                go_rx.recv().expect("released");
+                expired
+            });
+            assert!(res.is_err(), "expired lease fails scan");
+        });
+        entered_rx.recv().expect("wait for drain");
+        let hold = limit1.hold_plain_shard(0);
+        go_tx.send(()).expect("unblock scan");
+        loop {
+            if limit0.dirty_is_reset() {
+                break;
+            }
+            assert!(!failed.is_finished(), "failed scan ended without resetting");
+            thread::yield_now();
+        }
+        let locked = source.samples.is_locked();
+        drop(hold);
+        failed.join().expect("join failed scan");
+        locked
+    });
+    assert!(
+        locked_during_reset,
+        "reset_dirty must run before releasing the samples lock"
+    );
+    assert!(limit0.dirty_is_reset() && limit1.dirty_is_reset());
+    let recovered = source
+        .sample(leader.term, t1, false, || t1)
+        .expect("recovery sample");
+    let mut feed = delta_feed(&source, &leader, START);
+    let sent = batch(feed.look(t1));
+    let live: Vec<_> = copies(&sent)
+        .into_iter()
+        .filter(|c| c.replacement_seq == 0)
+        .collect();
+    assert_eq!(live.len(), 2);
+    assert_eq!(live[0].base_seq, 0);
+    assert_eq!(live[0].tenant_fingerprints.len(), 2);
+    assert_eq!(live[1].base_seq, 0);
+    assert_eq!(live[1].tenant_fingerprints.len(), 2);
+    assert_eq!(recovered.last_seq(), live[1].source_seq);
+}
+
+#[test]
+fn restore_drops_samples_lock_before_materializing_full_copies() {
+    let leader = Leader::leading();
+    let source = source(&leader);
+    assert!(passes(&leader.store, tenant(1), 0, leader.at));
+    source
+        .sample(leader.term, leader.at, false, || leader.at)
+        .expect("baseline sample");
+
+    let t1 = leader.at + BEAT;
+    assert!(passes(&leader.store, tenant(2), 0, t1));
+    source
+        .sample(leader.term, t1, false, || t1)
+        .expect("delta sample");
+
+    let mut locked = true;
+    let (mut parts, _) = source
+        .restore_between(
+            leader.term,
+            || t1,
+            true,
+            || {
+                locked = source.samples.is_locked();
+            },
+        )
+        .expect("restore ok")
+        .expect("restore parts");
+    assert!(
+        !locked,
+        "samples lock must be dropped before snapshot full_for materialization"
+    );
+    let _ = parts.next(t1).expect("part 0");
+    let (part1, _) = parts.next(t1).expect("part 1");
+    let copy = part1
+        .snapshot
+        .expect("snapshot")
+        .rate_limits
+        .expect("first tenant page");
+    assert_eq!(copy.base_seq, 0);
+    assert_eq!(copy.tenant_fingerprints.len(), 2);
+}
+
+#[test]
+fn dirty_overflow_falls_back_to_base_seq_zero_and_mask_only_delta_preserves_rows() {
+    let mut leader = Leader::leading();
+    let source = source(&leader);
+    let (store, follower) = delta_standby();
+    for k in 1..=TENANTS as u64 {
+        assert!(passes(&leader.store, k, 0, leader.at));
+    }
+    let mut feed = delta_feed(&source, &leader, START);
+    let baseline = batch(feed.look(leader.at));
+    let base_seq = copies(&baseline)[0].source_seq;
+    assert_eq!(copies(&baseline)[0].base_seq, 0);
+    follower.apply(&baseline, leader.at).expect("baseline");
+    assert_eq!(held_tenants(&store), TENANTS);
+
+    let t1 = leader.at + BEAT;
+    let _ = leader.elector.tick(t1);
+    assert!(passes(&leader.store, (3u64 << 32) | 1, 0, t1));
+    let mask_batch = batch(feed.look(t1));
+    let mask_copies = copies(&mask_batch);
+    assert_eq!(mask_copies.len(), 1);
+    assert_eq!(mask_copies[0].base_seq, base_seq);
+    assert!(mask_copies[0].tenant_fingerprints.is_empty());
+    assert!(mask_copies[0].spent.is_empty());
+    assert_eq!(mask_copies[0].refund_mask, 1 << 3);
+    follower
+        .apply(&mask_batch, t1)
+        .expect("mask-only delta applies");
+    assert_eq!(held_tenants(&store), TENANTS);
+
+    let t2 = leader.at + Duration::from_secs(61);
+    for sec in 2..=61 {
+        let _ = leader.elector.tick(leader.at + Duration::from_secs(sec));
+    }
+    sweep_limits(&leader.store, t2);
+    assert!(passes(&leader.store, TENANTS as u64 + 1, 0, t2));
+    let overflow = batch(feed.look(t2));
+    let ov_copies = copies(&overflow);
+    assert_eq!(ov_copies.len(), 1);
+    assert_eq!(ov_copies[0].base_seq, 0, "mark overflow sends full copy");
+    assert_eq!(ov_copies[0].tenant_fingerprints, vec![TENANTS as u64 + 1]);
+    follower.apply(&overflow, t2).expect("overflow full copy");
+    assert_eq!(held_tenants(&store), 1);
+}
+
+#[test]
+fn fallback_full_copy_preserves_dirty_marks_and_converges_with_delta_peer() {
+    let mut leader = Leader::leading();
+    let source = source(&leader);
+    let (store_a, follower_a) = delta_standby();
+    let (store_b, follower_b) = delta_standby();
+    assert!(passes(&leader.store, tenant(1), 0, leader.at));
+
+    let mut feed_a = delta_feed(&source, &leader, START);
+    let mut feed_b = delta_feed(&source, &leader, START);
+    let base = batch(feed_a.look(leader.at));
+    follower_a.apply(&base, leader.at).expect("A baseline");
+    let base_b = batch(feed_b.look(leader.at));
+    follower_b.apply(&base_b, leader.at).expect("B baseline");
+    feed_b.deltas = Some((0, Vec::new()));
+
+    let t1 = leader.at + BEAT;
+    let _ = leader.elector.tick(t1);
+    assert!(passes(&leader.store, tenant(2), 0, t1));
+    let delta1 = batch(feed_a.look(t1));
+    let c1 = copies(&delta1)[0];
+    assert_ne!(c1.base_seq, 0);
+    assert_eq!(c1.tenant_fingerprints, vec![tenant(2)]);
+    follower_a.apply(&delta1, t1).expect("A delta 1");
+    assert_eq!(held_tenants(&store_a), 2);
+
+    assert!(passes(&leader.store, tenant(3), 0, t1));
+    let fallback_b = batch(feed_b.look(t1));
+    let fb = copies(&fallback_b)[0];
+    assert_eq!(fb.source_seq, c1.source_seq);
+    assert_eq!(fb.base_seq, 0);
+    assert_eq!(fb.tenant_fingerprints.len(), 3);
+    follower_b.apply(&fallback_b, t1).expect("B fallback copy");
+    assert_eq!(held_tenants(&store_b), 3);
+
+    let t2 = leader.at + 2 * BEAT;
+    let _ = leader.elector.tick(t2);
+    let delta2_a = batch(feed_a.look(t2));
+    let c2_a = copies(&delta2_a)[0];
+    assert_eq!(c2_a.base_seq, c1.source_seq);
+    assert_eq!(c2_a.tenant_fingerprints, vec![tenant(3)]);
+    follower_a.apply(&delta2_a, t2).expect("A delta 2");
+
+    let delta2_b = batch(feed_b.look(t2));
+    let c2_b = copies(&delta2_b)[0];
+    assert_eq!(c2_b.base_seq, fb.source_seq);
+    assert_eq!(c2_b.tenant_fingerprints, vec![tenant(3)]);
+    follower_b.apply(&delta2_b, t2).expect("B delta 2");
+
+    assert_eq!(held_tenants(&store_a), 3);
+    assert_eq!(held_tenants(&store_b), 3);
+    let sample_store = |store: &MemoryStore| {
+        store.with_snapshot(|world| {
+            let limit = world
+                .spec()
+                .engine()
+                .admitted()
+                .expect("admitted")
+                .rate_limits()
+                .next()
+                .expect("tenant limit")
+                .2;
+            spending::sample(limit, world.front().clock().micros(t2))
+        })
+    };
+    let (keys_a, spent_a, mask_a, _) = sample_store(&store_a).expect("sample A");
+    let (keys_b, spent_b, mask_b, _) = sample_store(&store_b).expect("sample B");
+    assert_eq!((keys_a, mask_a), (keys_b, mask_b));
+    assert_eq!(spent_a.len(), spent_b.len());
+    for (a, b) in spent_a.iter().zip(&spent_b) {
+        assert!((a - b).abs() < 1e-9, "converged spent differs: {a} vs {b}");
+    }
 }

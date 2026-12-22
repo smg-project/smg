@@ -1177,9 +1177,8 @@ impl Standby {
         };
         let (acknowledge, frames) = replica_frames(hello);
         let mut request = self.request(frames);
-        request
-            .metadata_mut()
-            .insert(RATE_LIMIT_DELTAS, AsciiMetadataValue::from_static("1"));
+        let meta = request.metadata_mut();
+        meta.insert(RATE_LIMIT_DELTAS, AsciiMetadataValue::from_static("1"));
         self.follower.report_spending(place, request.metadata_mut());
         let opened = client.replicate(request);
         let mut batches = match timeout(self.quiet, opened).await {
@@ -1190,12 +1189,8 @@ impl Standby {
                         .get(RATE_LIMIT_COPIES)
                         .is_some_and(|value| value == "1"),
                 );
-                self.follower.expect_deltas(
-                    opened
-                        .metadata()
-                        .get(RATE_LIMIT_DELTAS)
-                        .is_some_and(|v| v == "1"),
-                );
+                let m = opened.metadata().get(RATE_LIMIT_DELTAS);
+                self.follower.expect_deltas(m.is_some_and(|v| v == "1"));
                 opened.into_inner()
             }
             Ok(Err(status)) => return Ended::refused(&status, false),

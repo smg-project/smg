@@ -1,5 +1,5 @@
 use super::{
-    super::spending::{sample, sample_delta, Replacement},
+    super::spending::{sample, sample_delta, Replacement, Sampled, Track},
     *,
 };
 
@@ -407,10 +407,11 @@ fn delta_sampling_tracks_changes_sweeps_and_applies_atomically() {
     assert_eq!(leader.charge(7, 100, 0, |_| ()), Answer::Passed);
     assert_eq!(leader.charge(8, 200, 0, |_| ()), Answer::Passed);
 
-    let ((keys, spent, mask, _), is_delta) = sample_delta(&leader, 0, Some(None))
-        .expect("baseline sample")
-        .expect("non-empty baseline");
-    assert!(!is_delta);
+    let Sampled::Whole((keys, spent, mask, _)) =
+        sample_delta(&leader, 0, Track::Restart).expect("baseline sample")
+    else {
+        panic!("expected whole baseline");
+    };
     assert_eq!(keys, [7, 8]);
     assert_eq!(mask, 0);
 
@@ -421,16 +422,18 @@ fn delta_sampling_tracks_changes_sweeps_and_applies_atomically() {
             .install(&standby, 0)
     );
     assert_eq!(
-        sample_delta(&leader, SECOND, Some(Some(mask))),
-        Some(None),
+        sample_delta(&leader, SECOND, Track::Since(1, mask)),
+        Some(Sampled::Unchanged),
         "no dirty tenants produces no work"
     );
 
     assert_eq!(leader.charge(9, 300, SECOND, |_| ()), Answer::Passed);
-    let ((d_keys, d_spent, d_mask, _), is_delta) = sample_delta(&leader, SECOND, Some(Some(mask)))
-        .expect("delta sample")
-        .expect("one changed tenant");
-    assert!(is_delta);
+    let Sampled::Delta(base, (d_keys, d_spent, d_mask, _)) =
+        sample_delta(&leader, SECOND, Track::Since(1, mask)).expect("delta sample")
+    else {
+        panic!("expected delta");
+    };
+    assert_eq!(base, 1);
     assert_eq!(d_keys, [9]);
     assert_eq!(d_spent, [1.0, 300.0]);
     assert!(
@@ -442,11 +445,12 @@ fn delta_sampling_tracks_changes_sweeps_and_applies_atomically() {
     assert_eq!(sample(&standby, SECOND), sample(&leader, SECOND));
 
     leader.sweep(MINUTE + SECOND);
-    let ((s_keys, s_spent, s_mask, _), is_delta) =
-        sample_delta(&leader, MINUTE + SECOND, Some(Some(d_mask)))
-            .expect("sweep sample")
-            .expect("swept keys");
-    assert!(is_delta);
+    let Sampled::Delta(base2, (s_keys, s_spent, s_mask, _)) =
+        sample_delta(&leader, MINUTE + SECOND, Track::Since(2, d_mask)).expect("sweep sample")
+    else {
+        panic!("expected sweep delta");
+    };
+    assert_eq!(base2, 2);
     assert_eq!(s_keys, [7, 8, 9]);
     assert!(s_spent.iter().all(|&v| v == 0.0));
     assert!(Replacement::prepare(
@@ -487,4 +491,260 @@ fn refilled_to_checks_each_tenant_against_its_own_budget() {
     assert!(limit.refilled_to(&[7], &[20.0], SECOND, &[10.0]));
     assert!(!limit.refilled_to(&[], &[20.0], SECOND, &[10.0]));
     assert!(limit.refilled_to(&[], &[], SECOND, &[]));
+}
+
+#[test]
+fn drain_dirty_falls_back_to_full_sample_on_concurrent_turnover_at_capacity() {
+    let make = || Limit::new(RateLimitBy::Tenant, Some(60), None, 1.0);
+    let leader = make();
+    let expired = 1u64;
+    let sentinel = 2u64;
+    assert_eq!(leader.charge(expired, 0, 0, |_| ()), Answer::Passed);
+    assert_eq!(
+        leader.charge(sentinel, 0, SECOND / 2, |_| ()),
+        Answer::Passed
+    );
+    for k in 1..=(TENANTS - 2) as u64 {
+        let key = (3u64 << 32) | k;
+        assert_eq!(leader.charge(key, 0, SECOND / 2, |_| ()), Answer::Passed);
+    }
+    assert_eq!(leader.held(), TENANTS);
+
+    let Sampled::Whole((base_keys, base_spent, base_mask, _)) =
+        sample_delta(&leader, SECOND / 2, Track::Restart).expect("baseline sample")
+    else {
+        panic!("expected whole baseline");
+    };
+    assert_eq!(base_keys.len(), TENANTS);
+
+    let standby = make();
+    assert!(Replacement::prepare(
+        &standby,
+        &base_keys,
+        &base_spent,
+        base_mask,
+        0,
+        SECOND / 2,
+        false
+    )
+    .expect("full baseline")
+    .install(&standby, SECOND / 2));
+    assert_eq!(standby.held(), TENANTS);
+
+    assert_eq!(leader.charge(sentinel, 0, SECOND, |_| ()), Answer::Passed);
+    let Slot::Plain(Counters::Tenants(tenants)) = &leader.state().counters else {
+        panic!("plain tenant table");
+    };
+    let result = thread::scope(|scope| {
+        let hold = tenants.hold_shard(2);
+        let drain = scope.spawn(|| sample_delta(&leader, SECOND, Track::Since(1, base_mask)));
+        loop {
+            if tenants.dirty_is_empty(0) {
+                break;
+            }
+            assert!(!drain.is_finished(), "drain finished before shard 2");
+            thread::yield_now();
+        }
+        let sweep = scope.spawn(|| leader.sweep(SECOND));
+        spin_until(&sweep, || tenants.places() == TENANTS - 1);
+        let newcomer = (4u64 << 32) | 1;
+        assert_eq!(leader.charge(newcomer, 0, SECOND, |_| ()), Answer::Passed);
+        drop(hold);
+        sweep.join().expect("sweep joins");
+        drain.join().expect("drain joins")
+    });
+    let Sampled::Whole((keys, spent, mask, _)) = result.expect("fallback sample succeeds") else {
+        panic!("concurrent turnover past TENANTS must fall back to a full sample");
+    };
+    assert!(
+        Replacement::prepare(&standby, &keys, &spent, mask, 0, SECOND, false)
+            .expect("fallback prepares")
+            .install(&standby, SECOND),
+        "standby at capacity must install the fallback sample"
+    );
+    assert_eq!(standby.held(), TENANTS);
+}
+
+#[test]
+fn deletion_deltas_shrink_emptied_standby_shard_maps() {
+    let standby = Limit::new(RateLimitBy::Tenant, Some(60), None, 1.0);
+    let keys: Vec<u64> = (0..TENANTS as u64).map(tenant).collect();
+    let ones = vec![1.0; TENANTS];
+    assert!(Replacement::prepare(&standby, &keys, &ones, 0, 0, 0, false)
+        .expect("full baseline")
+        .install(&standby, 0));
+    assert_eq!(standby.held(), TENANTS);
+    let Slot::Plain(Counters::Tenants(tenants)) = &standby.state().counters else {
+        panic!("plain tenant table");
+    };
+    assert!(tenants.capacities().sum::<usize>() >= TENANTS);
+
+    let zeros = vec![0.0; TENANTS];
+    assert!(
+        Replacement::prepare(&standby, &keys, &zeros, 0, 0, SECOND, true)
+            .expect("deletion delta")
+            .install(&standby, SECOND)
+    );
+    assert_eq!(standby.held(), 0);
+    assert_eq!(
+        tenants.capacities().sum::<usize>(),
+        0,
+        "deleting a full baseline via delta must reclaim shard map capacity"
+    );
+}
+
+#[test]
+fn standby_near_capacity_rejects_net_insert_delta_atomically() {
+    let standby = Limit::new(RateLimitBy::Tenant, Some(60), None, 1.0);
+    let keys: Vec<u64> = (1..TENANTS as u64).collect();
+    let ones = vec![1.0; keys.len()];
+    assert!(Replacement::prepare(&standby, &keys, &ones, 0, 0, 0, false)
+        .expect("baseline near TENANTS")
+        .install(&standby, 0));
+    assert_eq!(standby.held(), TENANTS - 1);
+
+    let delta_keys = [
+        1u64,
+        2,
+        TENANTS as u64,
+        TENANTS as u64 + 1,
+        TENANTS as u64 + 2,
+    ];
+    let delta_spent = [5.0, 0.0, 1.0, 1.0, 1.0];
+    let ready = Replacement::prepare(&standby, &delta_keys, &delta_spent, 1 << 3, 0, 0, true)
+        .expect("net-insert delta prepares");
+    assert!(
+        !ready.install(&standby, 0),
+        "net +2 insert at TENANTS - 1 must be refused"
+    );
+    assert_eq!(standby.held(), TENANTS - 1);
+    let (after_keys, after_spent, after_mask, _) = sample(&standby, 0).expect("standby sample");
+    assert_eq!(after_keys, keys);
+    assert_eq!(after_spent[0], 1.0);
+    assert_eq!(after_spent[1], 1.0);
+    assert_eq!(after_mask, 0);
+}
+
+#[test]
+fn dirty_list_overflow_in_mark_and_drain_dirty_falls_back_to_whole_sample() {
+    let leader = Limit::new(RateLimitBy::Tenant, Some(60), None, 1.0);
+    assert!(matches!(
+        sample_delta(&leader, 0, Track::Restart),
+        Some(Sampled::Whole(_))
+    ));
+    for k in 1..=TENANTS as u64 {
+        assert_eq!(leader.charge(k, 0, 0, |_| ()), Answer::Passed);
+    }
+    leader.sweep(MINUTE);
+    assert_eq!(
+        leader.charge(TENANTS as u64 + 1, 0, MINUTE, |_| ()),
+        Answer::Passed
+    );
+    let Sampled::Whole((keys, ..)) =
+        sample_delta(&leader, MINUTE, Track::Since(1, 0)).expect("mark overflow fallback")
+    else {
+        panic!("mark overflow must fall back to whole sample");
+    };
+    assert_eq!(keys, [TENANTS as u64 + 1]);
+
+    let leader2 = Limit::new(RateLimitBy::Tenant, Some(60), None, 1.0);
+    assert!(matches!(
+        sample_delta(&leader2, 0, Track::Restart),
+        Some(Sampled::Whole(_))
+    ));
+    for k in 1..=(TENANTS / 2 + 1) as u64 {
+        assert_eq!(leader2.charge(k, 0, 0, |_| ()), Answer::Passed);
+    }
+    leader2.sweep(MINUTE);
+    for k in 1..=(TENANTS / 2) as u64 {
+        assert_eq!(
+            leader2.charge((1u64 << 32) | k, 0, MINUTE, |_| ()),
+            Answer::Passed
+        );
+    }
+    let Sampled::Whole((keys2, ..)) =
+        sample_delta(&leader2, MINUTE, Track::Since(1, 0)).expect("drain_dirty overflow fallback")
+    else {
+        panic!("drain_dirty overflow must fall back to whole sample");
+    };
+    assert_eq!(keys2.len(), TENANTS / 2);
+}
+
+#[test]
+fn refund_only_true_up_marks_tenant_dirty_for_next_delta() {
+    let make = || Limit::new(RateLimitBy::Tenant, None, Some(600), 1.0);
+    let leader = make();
+    assert_eq!(leader.charge(7, 200, 0, |_| ()), Answer::Passed);
+    let Sampled::Whole((keys, spent, mask, _)) =
+        sample_delta(&leader, 0, Track::Restart).expect("baseline")
+    else {
+        panic!("expected whole baseline");
+    };
+    let standby = make();
+    assert!(
+        Replacement::prepare(&standby, &keys, &spent, mask, 0, 0, false)
+            .expect("baseline")
+            .install(&standby, 0)
+    );
+    assert_eq!(
+        sample_delta(&leader, SECOND, Track::Since(1, mask)),
+        Some(Sampled::Unchanged)
+    );
+
+    leader.true_up(7, -100.0, SECOND, false);
+    let Sampled::Delta(base, (d_keys, d_spent, d_mask, _)) =
+        sample_delta(&leader, SECOND, Track::Since(1, mask)).expect("refund delta")
+    else {
+        panic!("refund-only true_up must produce a delta");
+    };
+    assert_eq!(base, 1);
+    assert_eq!(d_keys, [7]);
+    assert_eq!(d_spent, [90.0]);
+    assert!(
+        Replacement::prepare(&standby, &d_keys, &d_spent, d_mask, 0, SECOND, true)
+            .expect("refund delta")
+            .install(&standby, SECOND)
+    );
+    assert_eq!(sample(&standby, SECOND), sample(&leader, SECOND));
+}
+
+#[test]
+fn zero_row_delta_propagates_refund_mask_without_clearing_tenants() {
+    let make = || Limit::new(RateLimitBy::Tenant, Some(60), None, 1.0);
+    let leader = make();
+    assert_eq!(leader.charge(7, 0, 0, |_| ()), Answer::Passed);
+    let Sampled::Whole((keys, spent, mask, _)) =
+        sample_delta(&leader, 0, Track::Restart).expect("baseline")
+    else {
+        panic!("expected whole baseline");
+    };
+    let standby = make();
+    assert!(
+        Replacement::prepare(&standby, &keys, &spent, mask, 0, 0, false)
+            .expect("baseline")
+            .install(&standby, 0)
+    );
+
+    let Slot::Plain(Counters::Tenants(tenants)) = &leader.state().counters else {
+        panic!("plain tenant table");
+    };
+    tenants.pass_uncounted_beside(3u64 << 32);
+    let Sampled::Delta(base, (d_keys, d_spent, d_mask, _)) =
+        sample_delta(&leader, SECOND / 2, Track::Since(1, mask)).expect("mask-only delta")
+    else {
+        panic!("refund_mask change alone must emit a delta");
+    };
+    assert_eq!(base, 1);
+    assert!(d_keys.is_empty());
+    assert!(d_spent.is_empty());
+    assert_eq!(d_mask, 1 << 3);
+    assert!(
+        Replacement::prepare(&standby, &d_keys, &d_spent, d_mask, 0, SECOND / 2, true)
+            .expect("zero-row delta")
+            .install(&standby, SECOND / 2)
+    );
+    assert_eq!(standby.held(), 1);
+    let (after_keys, _, after_mask, _) = sample(&standby, SECOND / 2).expect("standby sample");
+    assert_eq!(after_keys, [7]);
+    assert_eq!(after_mask, 1 << 3);
 }

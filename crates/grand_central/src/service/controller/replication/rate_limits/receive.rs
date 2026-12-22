@@ -68,11 +68,7 @@ fn install(ready: Replacement, limit: &Limit, world: &StoreSnapshot) -> bool {
 enum Received {
     Missing,
     Installed(u64),
-    Pointer {
-        covered: u64,
-        replacement: u64,
-        installed: u64,
-    },
+    Pointer { covered: u64, replacement: u64 },
 }
 
 impl Received {
@@ -81,13 +77,6 @@ impl Received {
             Self::Missing => 0,
             Self::Installed(_) => applied,
             Self::Pointer { covered, .. } => covered,
-        }
-    }
-
-    fn installed_seq(self) -> u64 {
-        match self {
-            Self::Missing => 0,
-            Self::Installed(seq) | Self::Pointer { installed: seq, .. } => seq,
         }
     }
 }
@@ -133,7 +122,7 @@ impl Progress {
         if (self.term, self.generation) == (term, spec.generation()) {
             self.copies
                 .iter()
-                .all(|copy| matches!(copy, Received::Installed(_)))
+                .all(|c| matches!(c, Received::Installed(_)))
         } else {
             limits(spec).next().is_none()
         }
@@ -174,10 +163,8 @@ impl Progress {
             .ok_or(LIVE)?;
         let next = copy.replacement_seq;
         let replacement = if next == 0 {
-            let prior = self.copies.get(index).map_or(0, |h| h.installed_seq());
-            if copy.base_seq != 0
-                && (!self.deltas || copy.base_seq >= at.seq || !same || prior != copy.base_seq)
-            {
+            let ok = self.copies.get(index) == Some(&Received::Installed(copy.base_seq));
+            if copy.base_seq != 0 && (!self.deltas || copy.base_seq >= at.seq || !same || !ok) {
                 return Err(LIVE);
             }
             Some(prepare(copy, limit, world, received).ok_or(LIVE)?)
@@ -220,7 +207,6 @@ impl Progress {
             Received::Pointer {
                 covered: after.copies[index].through(at.seq - 1),
                 replacement: next,
-                installed: after.copies[index].installed_seq(),
             }
         };
         Ok(Checked {
