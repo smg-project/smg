@@ -51,6 +51,8 @@ pub trait WorkerRegistrationData: WorkflowData {
     }
 
     fn set_registered_fresh_id(&mut self, _fresh: bool) {}
+
+    fn set_registered_worker_ids(&mut self, _ids: Vec<String>) {}
 }
 
 /// What the gateway's own steps keep on a registration between them.
@@ -58,6 +60,7 @@ pub trait WorkerRegistrationData: WorkflowData {
 pub struct RegistrationNotes {
     pub symphony_table: Option<&'static str>,
     pub registered_fresh_id: bool,
+    pub registered_worker_ids: Vec<String>,
 }
 
 /// `ClassifyWorkerTypeStep` runs first and sets `worker_kind`; branch-specific steps return
@@ -91,6 +94,10 @@ impl WorkerRegistrationData for WorkerWorkflowData {
 
     fn set_registered_fresh_id(&mut self, fresh: bool) {
         self.host_notes.registered_fresh_id = fresh;
+    }
+
+    fn set_registered_worker_ids(&mut self, ids: Vec<String>) {
+        self.host_notes.registered_worker_ids = ids;
     }
 }
 

@@ -185,7 +185,7 @@ fn write_batch(
     registration_mode: &WorkerRegistrationMode,
     expected_pool_tls_digest: Option<[u8; 32]>,
     symphony_table: Option<&'static str>,
-) -> WorkflowResult<bool> {
+) -> WorkflowResult<(Vec<WorkerId>, bool)> {
     let registry = &app_context.worker_registry;
     check_batch(
         registry,
@@ -220,7 +220,7 @@ fn write_batch(
         worker_ids.len(),
         worker_ids
     );
-    Ok(all_fresh)
+    Ok((worker_ids, all_fresh))
 }
 
 fn after_write(workers: &[Arc<dyn Worker>], symphony_table: Option<&'static str>) {
@@ -261,13 +261,19 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
         // Read before the write: only the registry as it is now knows the replaced workers.
         let left_models = models_left(&app_context.worker_registry, workers);
 
-        let registered_fresh_id = write_batch(
+        let (registered_worker_ids, registered_fresh_id) = write_batch(
             &app_context,
             workers,
             &registration_mode,
             context.data.expected_pool_tls_digest(),
             context.data.symphony_table(),
         )?;
+        context.data.set_registered_worker_ids(
+            registered_worker_ids
+                .into_iter()
+                .map(|id| id.as_str().to_string())
+                .collect(),
+        );
         context.data.set_registered_fresh_id(registered_fresh_id);
 
         for model_id in &left_models {

@@ -79,6 +79,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
             job_type,
             job_type,
             job_type == "RemoveWorker",
+            None,
             1,
         )
     }
@@ -94,6 +95,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
             url,
             job_type,
             job_type == "RemoveWorker",
+            None,
             1,
         )
     }
@@ -158,6 +160,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
             job_type,
             H::Job::REGISTRATION_TYPE,
             job_type == "RemoveWorker",
+            None,
             own_only.then_some(0),
             1,
             false,

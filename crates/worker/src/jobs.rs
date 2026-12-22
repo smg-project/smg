@@ -219,6 +219,20 @@ impl QueueJob for WorkerJob {
             }
         )
     }
+
+    fn removal_target_ids(&self) -> Option<Vec<String>> {
+        match self {
+            Self::Remove {
+                expected_revisions: Some(pins),
+                ..
+            } => {
+                let mut ids: Vec<String> = pins.keys().cloned().collect();
+                ids.sort();
+                Some(ids)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// For a worker both pin, a pin that accepts any revision wins, then the later revision: a revision

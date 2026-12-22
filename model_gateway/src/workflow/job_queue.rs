@@ -239,6 +239,20 @@ impl QueueJob for Job {
             }
         )
     }
+
+    fn removal_target_ids(&self) -> Option<Vec<String>> {
+        match self {
+            Self::RemoveWorker {
+                expected_revisions: Some(pins),
+                ..
+            } => {
+                let mut ids: Vec<String> = pins.keys().cloned().collect();
+                ids.sort();
+                Some(ids)
+            }
+            _ => None,
+        }
+    }
 }
 
 impl From<WorkerJob> for Job {
@@ -678,6 +692,17 @@ impl JobHost for AppContext {
                     Ok(_) => {
                         if state.context.data.host_notes.registered_fresh_id {
                             run.registered_fresh_id.store(true, Ordering::Relaxed);
+                        }
+                        if !state
+                            .context
+                            .data
+                            .host_notes
+                            .registered_worker_ids
+                            .is_empty()
+                        {
+                            let _ = run
+                                .registered_worker_ids
+                                .set(state.context.data.host_notes.registered_worker_ids);
                         }
                         outcome
                     }
