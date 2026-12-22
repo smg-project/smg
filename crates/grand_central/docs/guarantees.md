@@ -922,7 +922,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - Each refused file counts once in `smg_policy_spec_apply_total{result="rejected"}` and logs one `policy spec rejected` line with its number and reason.
 
-- `smg_grand_central_spec_store_refused` counts the refused files above the running spec for the life of that process.
+- `smg_grand_central_spec_store_refused` counts the refused files above the running spec, until the host's store runs a generation above them.
   It is the series to alert on: the start counts its refusals before the first scrape, so the counter's rate shows none.
 
 - A file that cannot be read refuses the start, and no older file is tried: a fault of the storage never starts an older spec.
@@ -1179,7 +1179,7 @@ A host that embeds the store takes the same door with the crate's `operator` fea
   It answers each request `Busy` with no reason, and the request's gateway decides it, or asks again where the request holds a ticket.
   A first ask of a band the gateway's own spec holds waits on the gateway's own ticket.
 
-- So it is for a controller with no spec source, for one whose spec store is empty, and for a new leader awaiting its first spec.
+- So it is for a controller with no spec source and for a new leader awaiting its first spec.
 
 **A file lease on slow storage.**
 

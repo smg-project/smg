@@ -602,18 +602,20 @@ def test_a_controller_with_no_spec_document_is_refused_by_name(tmp_path):
 
 @needs_helm
 def test_spec_store_claim_is_refused_by_the_schema():
-    """Non-empty grandCentral.specStoreClaim is refused by schema and helper."""
-    err = render_error(*ON, "grandCentral.specStoreClaim=smg-policy-spec")
-    assert "specStoreClaim" in err
-    assert "length" in err.lower()
-    off_err = render_error("grandCentral.specStoreClaim=smg-policy-spec")
-    assert "specStoreClaim" in off_err
-    assert "length" in off_err.lower()
-    helper_err = render_error(*ON, "grandCentral.specStoreClaim=smg-policy-spec", skip_schema=True)
-    assert "grandCentral.specStoreClaim was removed" in helper_err
-    assert "grandCentral.spec" in helper_err
-    non_string = render_error(*ON, "grandCentral.specStoreClaim=5", skip_schema=True)
-    assert "grandCentral.specStoreClaim was removed" in non_string
+    """Non-empty grandCentral.specStoreClaim is refused at render with migration guidance."""
+    for settings, skip in (
+        ((*ON, "grandCentral.specStoreClaim=smg-policy-spec"), False),
+        (("grandCentral.specStoreClaim=smg-policy-spec",), False),
+        ((*ON, "grandCentral.specStoreClaim=smg-policy-spec"), True),
+        (("grandCentral.specStoreClaim=smg-policy-spec",), True),
+        ((*ON, "grandCentral.specStoreClaim=5"), True),
+    ):
+        err = render_error(*settings, skip_schema=skip)
+        assert "grandCentral.specStoreClaim was removed" in err
+        assert "grandCentral.spec" in err
+        assert "audit/" in err
+    non_string_schema = render_error(*ON, "grandCentral.specStoreClaim=5")
+    assert "specStoreClaim" in non_string_schema
     assert "securityContext" not in one(render(*ON), "Deployment")["spec"]["template"]["spec"]
 
 

@@ -1159,6 +1159,20 @@ comparer can hold: any other tag takes the default.
 {{- end }}
 
 {{/*
+Grand Central retired values -- refuses grandCentral.specStoreClaim when
+non-empty even with grandCentral.enabled off, so an upgrade carrying a claim
+sees the migration guidance instead of a generic schema error. Empty string
+and null pass so helm upgrade --reuse-values from charts 1.16.0-1.17.1
+succeeds. Renders nothing.
+*/}}
+{{- define "smg.validateGrandCentral" -}}
+{{- $claim := (.Values.grandCentral).specStoreClaim -}}
+{{- if not (or (kindIs "invalid" $claim) (and (kindIs "string" $claim) (eq $claim ""))) -}}
+{{- fail "grandCentral.specStoreClaim was removed: migrate the enforced base policy from the claim into grandCentral.spec (if the last stored write was an audit, rename reserved audit/ profiles and their shadow references first, since --spec-file rejects audit/ profiles) and leave grandCentral.specStoreClaim empty" -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 Grand Central spec document -- grandCentral.spec as the bytes of the
 file the controller reads. The controller refuses a start that names no
 source of its spec, so values that hold no document are refused here, by
@@ -1170,10 +1184,6 @@ writes none: whether it runs is the controller's word, and a generation
 line is the document's own.
 */}}
 {{- define "smg.grandCentralSpec" -}}
-{{- $claim := (.Values.grandCentral).specStoreClaim -}}
-{{- if not (or (kindIs "invalid" $claim) (and (kindIs "string" $claim) (eq $claim ""))) -}}
-{{- fail "grandCentral.specStoreClaim was removed: copy the newest generation from the claim into grandCentral.spec and leave grandCentral.specStoreClaim empty" -}}
-{{- end -}}
 {{- $spec := (.Values.grandCentral).spec -}}
 {{- if not (or (kindIs "invalid" $spec) (kindIs "map" $spec)) -}}
 {{- fail (printf "grandCentral.spec is %s: the policy spec document as a map" (toJson $spec)) -}}

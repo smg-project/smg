@@ -1,3 +1,4 @@
+{{- include "smg.validateGrandCentral" . -}}
 {{- if (.Values.grandCentral).enabled }}
 {{- /* The policy spec document of grandCentral.spec as the file the
      controller reads: the controller's Deployment mounts this ConfigMap

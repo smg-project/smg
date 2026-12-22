@@ -7,12 +7,13 @@
 # From the repository root:
 #   docker build --file docker/grand-central.Dockerfile --tag smg-grand-central .
 #   docker run --rm --publish 30103:30103 \
-#     --volume "$PWD/crates/grand_central/tests/specs/one-profile.yaml:/etc/smg/policy-spec/spec.yaml:ro" \
-#     smg-grand-central --spec-file /etc/smg/policy-spec/spec.yaml
+#     --volume "$PWD/crates/grand_central/tests/specs:/etc/smg/policy-spec:ro" \
+#     smg-grand-central --spec-file /etc/smg/policy-spec/one-profile.yaml
 #
-# A start names its policy spec file with --spec-file, mounted read-only into
-# the container; the controller watches that file and applies accepted edits
-# in place.
+# A start names its policy spec file with --spec-file. Mount the file's
+# directory read-only, not the file: the controller watches the file and
+# applies accepted edits in place, and a file mounted alone never sees an
+# edit saved by renaming a new copy over it.
 #
 # An image for another architecture than the builder's (`--platform`) is
 # cross-compiled: the build stage runs on the builder's own architecture, and
