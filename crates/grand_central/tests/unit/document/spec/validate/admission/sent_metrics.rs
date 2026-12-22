@@ -235,11 +235,10 @@ fn candidate_in_flight_is_validated_by_role_and_host_capability() {
             .validate_in(host, &[])
             .expect_err("a refused document")
     };
+    let mut unscheduled = named_single("single", 1.0);
+    unscheduled.admissions.get_mut("held").unwrap().scheduler = None;
     assert_eq!(
-        refused_in(
-            &named_single("single", 1.0),
-            &StageRegistry::builtin().holding_requests()
-        ),
+        refused_in(&unscheduled, &StageRegistry::builtin()),
         stock_refusal
     );
     assert!(

@@ -167,7 +167,7 @@ request ──> route (HTTP or gRPC, any family)
   With no answer in time a gateway places no request of a band that its own spec holds, and the request gets the gateway's own ticket.
   A request that has a ticket keeps it, and the gateway asks again.
   An ask that cannot leave, now or later, ends its ticket: the gateway gives it up, and its own engine decides.
-  A gateway beside its priority scheduler holds no request: its table does not say that it holds requests, and every check of a spec there refuses `enforce` at its `mode`.
+  A gateway beside its priority scheduler holds no request: its table does not say that it holds requests, and every check of a spec there refuses a written `scheduler`.
   When a session stands, the gateway asks once for each ticket it holds.
   A new leader keeps an older leader's order **[built]**: it files such a ticket by band, then by number, ahead of its own.
 
@@ -180,7 +180,7 @@ request ──> route (HTTP or gRPC, any family)
   A client that leaves gives its ticket up, behind its turn too.
   A full hold and a closed step are the engine's typed word of a refusal (`Unplaced::refusal`), read where a limit's refusal is: every route answers them, behind a pool nobody is in, which keeps its own.
 
-  The start refuses an admission under `enforce` beside the priority scheduler, at its `scheduler.mode`: a request waits for its class in one hold alone.
+  The start refuses a written `scheduler` beside the priority scheduler, at `admissions.NAME.scheduler`: a request waits for its class in one hold alone.
   With no controller it also refuses the admission at which the caps of such admissions reach `max_concurrent_requests`, at its `scheduler.size`: a held request keeps its place in flight.
   Under a controller that cap is the fleet's, so the gateway refuses no spec by it.
   It keeps fewer held requests than that bound instead: the next one that would wait is refused as at a full hold, and its ticket is given up.

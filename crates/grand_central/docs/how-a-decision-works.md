@@ -50,8 +50,8 @@ Each request has a *priority band*, a number for how urgent it is.
 A queue may hold the request if its range includes the [band after the tenant's cap](policy-spec.md#tenants).
 A held request waits for its turn, then goes on to step 4 like any other.
 
-The hold acts only where a binding names the admission and its scheduler's mode is `enforce`; in `count-only` mode it only counts.
-A gateway holds requests only with its priority scheduler (`--priority-scheduler-enabled`) off, and with it on the gateway refuses `enforce`.
+The hold acts whenever a binding names an admission that writes a `scheduler`.
+A gateway holds requests only with its priority scheduler (`--priority-scheduler-enabled`) off, and with it on the gateway refuses a written `scheduler`.
 Under a standalone Grand Central service, which other pages call the *controller*, the service keeps the queue.
 The request waits at its gateway, and the gateway asks the service again at the request's turn.
 [Admissions](policy-spec.md#admissions) names every field, and what a gateway's start refuses.

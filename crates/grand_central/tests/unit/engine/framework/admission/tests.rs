@@ -4547,7 +4547,6 @@ fn enforcing_spec(limit: u32) -> crate::document::AppliedSpec {
     let admission: Admission = serde_json::from_value(json!({
         "load_limits": { "single": [{ "limit": limit, "metrics": [{ "name": "sent.requests" }] }] },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },

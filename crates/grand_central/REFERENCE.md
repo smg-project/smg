@@ -459,7 +459,7 @@ Each refusal that prints "is not in this build" has an item here.
   Without `StageRegistry::holding_labels`, a binding's `labels` prints "holding a binding's workers to labels".
   A binding's `override: allowed` prints "the profile override header": it needs `StageRegistry::naming_profiles`.
   A sessions rule's `issue_session_id` prints "issuing a session id": it needs `StageRegistry::issuing_session_ids`.
-  A scheduler's `mode: enforce` needs `StageRegistry::holding_requests` and prints "an admission in `enforce`, under a host that holds no request".
+  A written `scheduler` needs `StageRegistry::holding_requests` and prints "a scheduler, under a host that holds no request".
   A per-tenant rate limit needs `StageRegistry::stating_tenants`.
   Otherwise the validator reports "a rate limit by tenant, under a host that states no tenant" at `shared`.
   A queue's `order: tenant-fair` prints "an order by tenant, under a host that states no tenant": it needs `StageRegistry::stating_tenants`.

@@ -1,13 +1,12 @@
 //! The load limits of the admissions that are on, and their rate limits, built for the engine
 //! that keeps them.
 //!
-//! An admission under `count-only` judges each request of a band it holds and counts what it
-//! would hold. It holds no request. Its load limits are the spec's: each load limit's metrics by
-//! the names of `has-room`, its limit less the headroom, its reopen mark, the pool of its role
-//! and that role's count of sends.
+//! An admission's load limits are the spec's: each load limit's metrics by the names of
+//! `has-room`, its limit less the headroom, its reopen mark, the pool of its role and that
+//! role's count of sends.
 //!
-//! An admission under `enforce` holds requests, under a host that says it holds them: the engine
-//! keeps the words of its hold beside its load limits ([`Hold`]).
+//! A written `scheduler` always enforces and holds requests, under a host that says it holds
+//! them: the engine keeps the words of its hold beside its load limits ([`Hold`]).
 //!
 //! What this build does not run is noted by its path, behind the checks of the admissions' shape
 //! and of what they ask of a host ([`check_admissions`](super::admission::check_admissions)): a

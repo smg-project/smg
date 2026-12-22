@@ -255,10 +255,10 @@ A canary may name its requests in the place of a share: the tenants whose reques
 Nothing is drawn then.
 A session whose requests differ in the header falls on both sides, and a pinned key keeps its worker whichever profile decides.
 A document that writes any other `canary` is refused: no engine runs it.
-An `admission` switched on runs under `mode: count-only` in an SMG gateway, in the standalone service and in a host that links the library.
-Under `enforce` it runs in a host that says it holds requests: such a host that links the library, and an SMG gateway whose priority scheduler is off.
-The standalone service takes that mode: an ask that says its host holds requests takes a ticket there, and any other ask is shed where it would be held.
-On an `epd` binding it takes that mode too: a frame with an item takes a ticket there.
+An `admission` switched on with unscheduled `load_limits` runs in an SMG gateway, in the standalone service and in a host that links the library.
+With a written `scheduler` it always enforces and runs in a host that says it holds requests: such a host that links the library, and an SMG gateway whose priority scheduler is off.
+The standalone service takes a written `scheduler`: an ask that says its host holds requests takes a ticket there, and any other ask is shed where it would be held.
+On an `epd` binding it takes one too: a frame with an item takes a ticket there.
 
 A `pd-pair` binding names its canary's profiles by side (`canary.profile`), as it names its own, and a side left out keeps the binding's profile.
 An `epd` binding names its canary the same way, for the two sides of its pair and for its encode side.

@@ -741,7 +741,6 @@ A queue states what the scheduler keeps for the priorities it holds:
 
 - A band's mark on a worker is its queue's `limit_percent` of the worker's ceiling.
   A worker is overloaded for a band at that mark, and reopens at `reopen_at_percent` percent of it.
-  Under `count-only` a request with no worker under its mark is placed and counted `would-hold`.
 
 - No queue states a higher `limit_percent` than the queue above it: the same percent is taken.
   A queue that leaves the word out states 100, so it is refused under a queue that states less.
@@ -1032,7 +1031,7 @@ bindings:
 Both limits default to `mode: count-only`, and the first gives each tenant its own budget because it omits `shared`.
 
 [The admission step](admission.md) is the hold's design.
-This section is five of its pieces: its shape, the load limits under `count-only`, a gateway's reads, the hold under `enforce`, and the gateway's hold.
+This section is five of its pieces: its shape, the load limits, a gateway's reads, the hold, and the gateway's hold.
 A controller's own load limits are the first part of its sixth.
 [The rate limit](rate-limit.md) is the limit's design, and this section is the shape of its list and its counter under `count-only`.
 

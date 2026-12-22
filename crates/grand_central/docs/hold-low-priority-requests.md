@@ -188,8 +188,8 @@ A hold stands under each plan.
 A binding's *plan* says which roles of worker one decision covers: [Prefill-decode and encode](prefill-decode-and-encode.md) explains the three plans.
 The `epd` plan covers a prefill-decode pair and *encode* workers, which serve a request's images and other media.
 
-A gateway whose priority scheduler is on (`--priority-scheduler-enabled`) refuses `enforce`: the priority scheduler already makes requests wait by class.
-It refuses at its start, and it refuses a spec with `enforce` that a controller pushes.
+A gateway whose priority scheduler is on (`--priority-scheduler-enabled`) refuses a written `scheduler`: the priority scheduler already makes requests wait by class.
+It refuses at its start, and it refuses a spec with a `scheduler` that a controller pushes.
 The priority scheduler is the gateway's own, set by its flags; this page's plain *scheduler* is always an admission's `scheduler` block.
 
 ## Which requests it holds
@@ -498,7 +498,7 @@ It counts never less than `least-load`'s `mean_prefill_tokens`, 1024 by default,
 A load limit of the `single` role takes it, in a gateway's own process or at a controller.
 So does a load limit under `prefill` or `decode` in a gateway's own process or at a controller, where bindings of the plans `pd-pair` and `epd` alone name its admission.
 For the `decode` role it counts whole tokens: a decode worker prefills nothing.
-One test of the gateway runs it under a controller: a generation over gRPC, under `count-only`.
+One test of the gateway runs it under a controller: a generation over gRPC, under a scheduler.
 Four tests of the gateway run it on a pair's `prefill` pool, over gRPC: [What works where](what-works-where.md) lists where each feature runs.
 
 With `view.block_size` unset, a gateway under a controller hashes by the size its controller told last, or 16 tokens where it told none; an explicit `view.block_size` wins.
@@ -626,7 +626,7 @@ The gateway does not retry these answers on another worker.
 ## With the gateway's own waits
 
 The gateway has waits of its own.
-Under `enforce` they work with a hold like this:
+They work with a hold like this:
 
 | The gateway's mechanism | With a hold |
 |---|---|
@@ -636,7 +636,7 @@ Under `enforce` they work with a hold like this:
 | The limit of prefill requests in flight, `--prefill-max-inflight-requests-per-worker` | Beside `--policy-spec` the gateway refuses it, with its two queue flags. Under a controller with no `--policy-spec` it stays, after the hold. |
 | The decode admission, `--pd-admission-wait-secs` and `--disable-pd-admission` | It stays, after the hold: over gRPC or ZMQ a pair can wait a second time, for a free place on its decode worker. |
 
-A gateway alone refuses a spec whose `enforce` schedulers' caps add up to `--max-concurrent-requests` or more, where that bound is on.
+A gateway alone refuses a spec whose schedulers' caps add up to `--max-concurrent-requests` or more, where that bound is on.
 That bound is on by default: 1,024 requests for each core that the gateway can use, 4,096 at the least; a value of 0 switches it off.
 Under a controller a scheduler's cap counts for all the gateways, so no gateway refuses a spec by it.
 Each gateway there keeps fewer held requests than `--max-concurrent-requests`.
@@ -708,7 +708,6 @@ The values of `result`:
 | `full` | It was refused, because the hold was full. |
 | `band-full` | It was refused, because its queue was at its `size` while the hold had room. Where one queue's `size` is the cap, `full` counts instead. |
 | `closed` | It was refused, because the gateway was shutting down. |
-| `would-hold` | Under `count-only`: it would have waited, and was placed. |
 
 The values of `end`:
 
@@ -742,8 +741,8 @@ It writes one warning for each worker that states no running window under `limit
 | A load limit counts no worker. | No worker qualified (unready, missing report field or fresh signal, or a `limit` signal at most 0). Alert on `smg_policy_admission_load_limit_workers` at 0 with `smg_policy_admission_load_limit_use_ratio` at 1. |
 | A gateway under a controller shows no gauge of a load limit. | It hears no load report, so a load limit that reads one counts nothing there: its page shows no gauge, its log no warning. Alert on the controller's series. |
 | Requests end sooner than reports come. | Sends can outlast requests when the host reports no end or the profile sets `sent_ttl_ms`. For HTTP workers, shorten `--load-monitor-interval`. |
-| A load limit adds `load.running` to `sent.requests`, and requests end sooner than reports come. | `load.running` still counts requests that ended since its report, beside `sent.requests` for those in flight: about twice the requests in service, more as load falls. Find the limit under `count-only`. |
-| A load limit's ratio reads over 1. | Under `count-only`, the default, no request waits: each is placed and counted. Under `enforce` only the bands that a queue takes are checked: every other request is sent and counted. |
+| A load limit adds `load.running` to `sent.requests`, and requests end sooner than reports come. | `load.running` still counts recently ended requests beside `sent.requests` in flight: roughly twice active work, more as load falls. Tune without a scheduler. |
+| A load limit's ratio reads over 1. | Without a `scheduler`, no request waits. Under a `scheduler`, only the bands a queue takes are checked: every other request is sent and counted. |
 | A worker's load figures lag behind its work. | A report then misses the newest sends, and the load limit reads low until one does. Set the profile's [`sent_report_delay_ms`](policy-spec.md#the-tally-of-sends) just above that lag. |
 | `sent_report_delay_ms` is longer than that lag. | The load limit counts a send beside the report that states it, and reads high by each such send until a report sampled past the delay: requests wait needlessly. |
 | One worker fills while others have capacity. | A load limit says whether a request waits, and the profile chooses the worker. Add `has-room` to the profile: [Keep each worker under its size](#keep-each-worker-under-its-size). |

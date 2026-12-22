@@ -57,7 +57,7 @@ It also refuses these:
 
 | Path | What is refused |
 |---|---|
-| `admissions.NAME.scheduler.mode` | `enforce` under a host whose catalog does not say that it holds requests. |
+| `admissions.NAME.scheduler` | A written scheduler under a host whose catalog does not say that it holds requests. |
 | `admissions.NAME.load_limits` | An unknown role, a seventh limit across roles, or a scheduler with no role naming a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`. |
 | `admissions.NAME.load_limits.ROLE` | A role that lists no load limit, or under a scheduler a non-`encode` role whose limits name no `sent.` metric (or `candidate.in_flight` on `single` or `prefill`). |
 | `admissions.NAME.load_limits.ROLE[N].metrics[M].name` | A name that the load limit states twice. |

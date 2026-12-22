@@ -105,6 +105,13 @@ fn refused_where_built(document: &PolicySpec, host: &StageRegistry, told: &SpecE
     }
 }
 
+fn holding_host() -> StageRegistry {
+    let host = StageRegistry::builtin();
+    #[cfg(feature = "in-process")]
+    let host = host.holding_requests();
+    host
+}
+
 fn refusal(document: &PolicySpec) -> SpecError {
     document.validate().expect_err("a refused document")
 }

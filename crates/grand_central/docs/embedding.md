@@ -586,7 +586,7 @@ A placement made by a controller's answer asks that decode again over the link i
 
 ## A request an admission holds
 
-An admission under `mode: enforce` can make a request of a held band wait.
+An admission with a `scheduler` can make a request of a held band wait.
 A host is handed such a spec only where its catalog says `StageRegistry::holding_requests`.
 That word promises the four steps below.
 A load limit that reads a `load.` name is fed by the engine's own task: a host that holds requests under such a load limit spawns it.

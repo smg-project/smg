@@ -588,10 +588,7 @@ fn a_scheduler_requires_a_send_metric_for_each_non_encode_role() {
         }),
         json!([pair.clone()]),
     );
-    assert!(taken_where_built(
-        &both_have_send,
-        &StageRegistry::builtin().holding_requests()
-    ));
+    assert!(taken_where_built(&both_have_send, &holding_host()));
 
     #[cfg(feature = "in-process")]
     {
@@ -628,10 +625,7 @@ fn a_scheduler_requires_a_send_metric_for_each_non_encode_role() {
         }),
         json!([epd.clone()]),
     );
-    assert!(taken_where_built(
-        &epd_with_encode_report,
-        &StageRegistry::builtin().holding_requests()
-    ));
+    assert!(taken_where_built(&epd_with_encode_report, &holding_host()));
 
     let encode_only = document(
         json!({

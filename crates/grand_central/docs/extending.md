@@ -165,7 +165,7 @@ This holds there in this build:
 
 - `InProcess::decide_at` and `PairLists::decide` judge and charge at each decision.
   A host that asks one again for the same request states a later attempt, or the request is judged and charged again.
-  Under `count-only` at a `share` under 1 the pair is counted and keeps no booking: `PairLists::decide` issues no lease.
+  `PairLists::decide` takes no hold step and keeps no booking: it issues no lease.
 
 - A pair that `PairLists::decide` decides is never trued up: no lease tells its end.
   Nor is it charged a token at its decision: that call states no size of its body.
@@ -178,7 +178,7 @@ This holds there in this build:
 
 - The engine's own task feeds the load limits each load snapshot.
   Where a host does not spawn it, a load limit that reads a `load.` name takes no report behind its list's first ask.
-  A held band's request soon counts as `would-hold` there, or waits out its ticket under `enforce`.
+  A held band's request soon waits out its ticket there.
 
 - A load limit lets a send go where its request ends, and the request's placement tells that end.
   A placement tells it by the outcome its host reports, and by its drop where its host reported none.
