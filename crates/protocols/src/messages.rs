@@ -264,6 +264,44 @@ macro_rules! create_message_optional_fields {
             } = req;
         };
 
+        impl CreateMessageRequest {
+            #[inline(always)]
+            pub(crate) fn wire_default() -> Self {
+                let other = Map::new();
+                Self {
+                    model: String::new(),
+                    messages: Vec::new(),
+                    max_tokens: 0,
+                    $( $field: None, )*
+                    other,
+                }
+            }
+
+            #[cfg(feature = "axum")]
+            #[inline(never)]
+            fn read_fast_optional<'de>(
+                &mut self,
+                field: CreateMessageField,
+                read: &mut fast_json::Cursor<'de>,
+            ) -> Option<()> {
+                if matches!(field, CreateMessageField::Stream) {
+                    self.stream = read.opt_bool()?;
+                    return Some(());
+                }
+                match field {
+                    $(
+                        CreateMessageField::$variant => {
+                            write_fresh_field(&mut self.$field, read.resume(127, fast_json::stream_one)?);
+                        }
+                    )*
+                    CreateMessageField::Model
+                    | CreateMessageField::Messages
+                    | CreateMessageField::MaxTokens => return None,
+                }
+                Some(())
+            }
+        }
+
         /// Hand-written `Deserialize` for [`CreateMessageRequest`]: initializes
         /// a heap-free request in a local slot, fills fields in place via a
         /// `Visitor<Value = ()>` with a `u32` bitmask, and inserts unknown
@@ -337,13 +375,7 @@ macro_rules! create_message_optional_fields {
                     }
                 }
 
-                let mut req = CreateMessageRequest {
-                    model: String::new(),
-                    messages: Vec::new(),
-                    max_tokens: 0,
-                    $( $field: None, )*
-                    other: Map::new(),
-                };
+                let mut req = Self::wire_default();
                 let mut has_extra = false;
                 if let Err(err) =
                     deserializer.deserialize_map(CreateMessageRequestVisitor(&mut req, &mut has_extra))
@@ -380,6 +412,329 @@ create_message_optional_fields! {
     Rid => rid,
     OutputConfig => output_config,
     OutputFormat => output_format,
+}
+
+#[cfg(feature = "axum")]
+pub(crate) mod fast_json {
+    use super::*;
+
+    #[inline]
+    pub(super) fn stream_one<'de, T: Deserialize<'de>>(slice: &'de str) -> Option<(T, usize)> {
+        let mut stream = serde_json::Deserializer::from_str(slice).into_iter::<T>();
+        Some((stream.next()?.ok()?, stream.byte_offset()))
+    }
+
+    #[inline(always)]
+    fn mark(seen: &mut u32, field: CreateMessageField) -> Option<()> {
+        (*seen & field.bit() == 0).then(|| *seen |= field.bit())
+    }
+
+    #[inline(always)]
+    fn push_input_message(messages: &mut Vec<InputMessage>, msg: InputMessage) {
+        if messages.capacity() == 0 {
+            write_fresh_field(messages, Vec::with_capacity(4));
+        }
+        messages.push(msg);
+    }
+
+    pub(super) struct Cursor<'a>(&'a str);
+
+    impl<'a> Cursor<'a> {
+        #[inline(always)]
+        fn skip_ws(&mut self) {
+            if self.0.as_bytes().first().is_some_and(|&b| b <= b' ') {
+                self.0 = self.0.trim_start_matches([' ', '\t', '\n', '\r']);
+            }
+        }
+
+        #[inline(always)]
+        fn sep(&mut self, byte: u8) -> Option<()> {
+            self.skip_ws();
+            self.0 = self.0.strip_prefix(byte as char)?;
+            self.skip_ws();
+            Some(())
+        }
+
+        #[inline(always)]
+        fn next_or_end(&mut self, close: u8) -> Option<bool> {
+            self.skip_ws();
+            if let Some(rest) = self.0.strip_prefix(',') {
+                self.0 = rest;
+                self.skip_ws();
+                return Some(true);
+            }
+            self.0 = self.0.strip_prefix(close as char)?;
+            Some(false)
+        }
+
+        #[inline(always)]
+        fn read_str_body(&mut self, rest: &'a str) -> Option<&'a str> {
+            for (i, &b) in rest.as_bytes().iter().take(16).enumerate() {
+                if b == b'"' {
+                    let (s, tail) = rest.split_at(i);
+                    self.0 = tail.strip_prefix('"')?;
+                    return Some(s);
+                }
+                if b == b'\\' || b < 0x20 {
+                    return None;
+                }
+            }
+            (rest.len() > 16).then(|| self.read_str_long(rest, 16))?
+        }
+
+        #[inline(never)]
+        fn read_str_long(&mut self, rest: &'a str, mut off: usize) -> Option<&'a str> {
+            let bytes = rest.as_bytes();
+            #[cfg(target_endian = "little")]
+            for &c in bytes.get(off..)?.as_chunks::<8>().0 {
+                let w = u64::from_le_bytes(c);
+                let z = |v: u64| v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080;
+                let ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080;
+                let mask = ctrl | z(w ^ 0x2222_2222_2222_2222) | z(w ^ 0x5C5C_5C5C_5C5C_5C5C);
+                if mask != 0 {
+                    off += (mask.trailing_zeros() >> 3) as usize;
+                    break;
+                }
+                off += 8;
+            }
+            for &b in bytes.get(off..)? {
+                if b == b'"' {
+                    let (s, tail) = rest.split_at(off);
+                    self.0 = tail.strip_prefix('"')?;
+                    return Some(s);
+                }
+                if b == b'\\' || b < 0x20 {
+                    return None;
+                }
+                off += 1;
+            }
+            None
+        }
+
+        #[inline(always)]
+        fn read_u32(&mut self) -> Option<u32> {
+            let bytes = self.0.as_bytes();
+            let &first = bytes.first().filter(|b| b.is_ascii_digit())?;
+            let (mut val, mut i) = (u64::from(first - b'0'), 1usize);
+            if first != b'0' {
+                while let Some(&b) = bytes.get(i).filter(|b| b.is_ascii_digit()) {
+                    val = val * 10 + u64::from(b - b'0');
+                    (val <= u64::from(u32::MAX)).then_some(())?;
+                    i += 1;
+                }
+            }
+            (!bytes
+                .get(i)
+                .is_some_and(|&b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E')))
+            .then_some(())?;
+            self.0 = self.0.get(i..)?;
+            u32::try_from(val).ok()
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn read_escaped_str(&mut self, start: &'a str) -> Option<String> {
+            let (s, n) = stream_one::<String>(start)?;
+            self.0 = start.get(n..)?;
+            Some(s)
+        }
+
+        #[inline(always)]
+        fn try_plain_input_message(&mut self, messages: &mut Vec<InputMessage>) -> Option<()> {
+            let after = self.0.strip_prefix(r#"{"role":""#)?;
+            let (role, rest) = match *after.as_bytes().first()? {
+                b'u' => (Role::User, after.strip_prefix("user")?),
+                b'a' => (Role::Assistant, after.strip_prefix("assistant")?),
+                b's' => (Role::System, after.strip_prefix("system")?),
+                _ => return None,
+            };
+            let quoted = rest.strip_prefix(r#"","content":"#)?;
+            let body = quoted.strip_prefix('"')?;
+            let s = match self.read_str_body(body) {
+                Some(s) => s.to_owned(),
+                None => self.read_escaped_str(quoted)?,
+            };
+            self.0 = self.0.strip_prefix('}')?;
+            let msg = InputMessage {
+                role,
+                content: InputContent::String(s),
+            };
+            push_input_message(messages, msg);
+            Some(())
+        }
+
+        #[inline(never)]
+        pub(super) fn resume<R>(
+            &mut self,
+            limit: usize,
+            read: impl FnOnce(&'a str) -> Option<(R, usize)>,
+        ) -> Option<R> {
+            let start = self.0;
+            let _guard = crate::kind_read::enter_direct::<CreateMessageRequest>();
+            let (val, offset) = read(start)?;
+            let slice = start.as_bytes().get(..offset)?;
+            if slice.len() >= limit * 2 && exceeds_depth(slice, limit) {
+                return None;
+            }
+            self.0 = start.get(offset..)?;
+            Some(val)
+        }
+
+        pub(super) fn opt_bool(&mut self) -> Option<Option<bool>> {
+            let (n, val) = match self.0.as_bytes() {
+                [b't', b'r', b'u', b'e', ..] => (4, Some(true)),
+                [b'f', b'a', b'l', b's', b'e', ..] => (5, Some(false)),
+                [b'n', b'u', b'l', b'l', ..] => (4, None),
+                _ => return None,
+            };
+            self.0 = self.0.get(n..)?;
+            Some(val)
+        }
+
+        #[inline(never)]
+        fn read_optional_or_other(
+            &mut self,
+            key: &str,
+            req: &mut CreateMessageRequest,
+            seen: &mut u32,
+        ) -> Option<()> {
+            let Some(field) = CreateMessageField::from_str_optional(key) else {
+                let val = self.resume(127, stream_one::<Value>)?;
+                req.other.insert(key.to_owned(), val);
+                return Some(());
+            };
+            mark(seen, field)?;
+            req.read_fast_optional(field, self)
+        }
+    }
+
+    #[inline(never)]
+    fn exceeds_depth(slice: &[u8], limit: usize) -> bool {
+        let opens = |s: &[u8]| s.iter().map(|&b| u8::from((b | 0x20) == b'{')).sum::<u8>() as usize;
+        let (chunks, rem) = slice.as_chunks::<224>();
+        if chunks.iter().map(|c| opens(c)).sum::<usize>() + opens(rem) < limit {
+            return false;
+        }
+        let (mut depth, mut in_str, mut esc) = (0usize, false, false);
+        for &b in slice {
+            match (in_str, esc, b) {
+                (true, true, _) => esc = false,
+                (true, false, b'\\') => esc = true,
+                (true, false, b'"') => in_str = false,
+                (false, _, b'"') => in_str = true,
+                (false, _, b'{' | b'[') if depth + 1 >= limit => return true,
+                (false, _, b'{' | b'[') => depth += 1,
+                (false, _, b'}' | b']') => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        false
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_object_bounds(text: &str) -> bool {
+        let b = text.as_bytes();
+        (b.first() == Some(&b'{') && b.last() == Some(&b'}')) || {
+            let t = text.trim_matches([' ', '\t', '\n', '\r']);
+            t.starts_with('{') && t.ends_with('}')
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn try_deserialize(text: &str, req: &mut CreateMessageRequest) -> bool {
+        const REQUIRED: u32 = CreateMessageField::Model.bit()
+            | CreateMessageField::Messages.bit()
+            | CreateMessageField::MaxTokens.bit();
+
+        let mut cur = Cursor(text);
+        let mut seen = 0u32;
+        (|| -> Option<()> {
+            cur.sep(b'{')?;
+            let mut model_slice = None;
+            loop {
+                let key_owned: String;
+                let key = if let Some(a) = cur.0.strip_prefix(r#""model":"#) {
+                    cur.0 = a;
+                    "model"
+                } else if let Some(a) = cur.0.strip_prefix(r#""max_tokens":"#) {
+                    cur.0 = a;
+                    "max_tokens"
+                } else if let Some(a) = cur.0.strip_prefix(r#""messages":"#) {
+                    cur.0 = a;
+                    "messages"
+                } else {
+                    let key_start = cur.0;
+                    let body = key_start.strip_prefix('"')?;
+                    let k = match cur.read_str_body(body) {
+                        Some(s) => s,
+                        None => {
+                            key_owned = cur.read_escaped_str(key_start)?;
+                            &key_owned
+                        }
+                    };
+                    cur.sep(b':')?;
+                    k
+                };
+                cur.skip_ws();
+                match key {
+                    "model" => {
+                        mark(&mut seen, CreateMessageField::Model)?;
+                        if let Some(s) = cur.0.strip_prefix('"').and_then(|b| cur.read_str_body(b))
+                        {
+                            model_slice = Some(s);
+                        } else {
+                            write_fresh_field(
+                                &mut req.model,
+                                cur.resume(127, stream_one::<String>)?,
+                            );
+                        }
+                    }
+                    "max_tokens" => {
+                        mark(&mut seen, CreateMessageField::MaxTokens)?;
+                        req.max_tokens = cur.read_u32()?;
+                    }
+                    "messages" => {
+                        mark(&mut seen, CreateMessageField::Messages)?;
+                        let list_start = cur.0;
+                        cur.sep(b'[')?;
+                        if let Some(rest) = cur.0.strip_prefix(']') {
+                            cur.0 = rest;
+                        } else {
+                            loop {
+                                let elem_start = cur.0;
+                                if cur.try_plain_input_message(&mut req.messages).is_none() {
+                                    if req.messages.is_empty() {
+                                        cur.0 = list_start;
+                                        let msgs =
+                                            cur.resume(127, stream_one::<Vec<InputMessage>>)?;
+                                        write_fresh_field(&mut req.messages, msgs);
+                                        break;
+                                    }
+                                    cur.0 = elem_start;
+                                    let msg = cur.resume(126, stream_one::<InputMessage>)?;
+                                    push_input_message(&mut req.messages, msg);
+                                }
+                                if !cur.next_or_end(b']')? {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    other => cur.read_optional_or_other(other, req, &mut seen)?,
+                }
+                if !cur.next_or_end(b'}')? {
+                    break;
+                }
+            }
+            cur.skip_ws();
+            (cur.0.is_empty() && (seen & REQUIRED) == REQUIRED).then_some(())?;
+            if let Some(m) = model_slice {
+                write_fresh_field(&mut req.model, m.to_owned());
+            }
+            Some(())
+        })()
+        .is_some()
+    }
 }
 
 struct InlineU32Seed<const SLOT: u8>;

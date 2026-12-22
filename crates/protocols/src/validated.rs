@@ -1139,6 +1139,8 @@ where
     } else if std::any::TypeId::of::<T>()
         == std::any::TypeId::of::<crate::chat::ChatCompletionRequest>()
         || std::any::TypeId::of::<T>() == std::any::TypeId::of::<crate::generate::GenerateRequest>()
+        || std::any::TypeId::of::<T>()
+            == std::any::TypeId::of::<crate::messages::CreateMessageRequest>()
     {
         typed_poll_direct(bytes)
     } else {
@@ -1425,6 +1427,8 @@ where
             return poll_fn(bytes);
         }
         if std::any::TypeId::of::<T>() == std::any::TypeId::of::<crate::generate::GenerateRequest>()
+            || std::any::TypeId::of::<T>()
+                == std::any::TypeId::of::<crate::messages::CreateMessageRequest>()
         {
             return typed_poll_direct(bytes);
         }
@@ -1937,8 +1941,37 @@ fn direct_poll_chat_fn<T: DeserializeOwned + Validate + Normalizable + 'static>(
     out
 }
 
-/// Direct `Poll::Ready` fill path for `ChatCompletionRequest` (via `typed_poll_chat`) and
-/// `GenerateRequest` (in-place `wire_default` + `deserialize_into`).
+#[cfg(feature = "axum")]
+#[inline(always)]
+fn try_fill_messages_fast(
+    bytes: Bytes,
+    slot: &mut std::task::Poll<
+        Result<ValidatedJson<crate::messages::CreateMessageRequest>, Response>,
+    >,
+) -> Result<(), Bytes> {
+    use crate::messages::{fast_json, CreateMessageRequest};
+
+    if let Some(text) = std::str::from_utf8(&bytes)
+        .ok()
+        .filter(|t| fast_json::has_object_bounds(t))
+    {
+        *slot = std::task::Poll::Ready(Ok(ValidatedJson(CreateMessageRequest::wire_default())));
+        if let std::task::Poll::Ready(Ok(ValidatedJson(req))) = slot {
+            if fast_json::try_deserialize(text, req) {
+                drop(bytes);
+                if let Err(err) = check(req) {
+                    *slot = std::task::Poll::Ready(Err(err));
+                }
+                return Ok(());
+            }
+        }
+        *slot = std::task::Poll::Pending;
+    }
+    Err(bytes)
+}
+
+/// Direct `Poll::Ready` fill path for `ChatCompletionRequest`, `GenerateRequest`, and
+/// `CreateMessageRequest` (`typed_poll_chat`, `deserialize_into`, or `try_fill_messages_fast`).
 #[cfg(feature = "axum")]
 #[inline(always)]
 fn typed_poll_direct<T: DeserializeOwned + Validate + Normalizable + 'static>(
@@ -1958,6 +1991,15 @@ fn typed_poll_direct<T: DeserializeOwned + Validate + Normalizable + 'static>(
             crate::generate::GenerateRequest::wire_default,
             |req, de| req.deserialize_into(de),
         ) {
+            Ok(()) => out,
+            Err(bytes) => poll_stock_ready(bytes),
+        };
+    }
+    if let Some(msg_out) = (&mut out as &mut dyn std::any::Any)
+        .downcast_mut::<std::task::Poll<Result<ValidatedJson<crate::messages::CreateMessageRequest>, Response>>>(
+        )
+    {
+        return match try_fill_messages_fast(bytes, msg_out) {
             Ok(()) => out,
             Err(bytes) => poll_stock_ready(bytes),
         };
@@ -2001,6 +2043,14 @@ fn typed_poll<T: DeserializeOwned + Validate + Normalizable + 'static>(
 fn typed<T: DeserializeOwned + Validate + Normalizable + 'static>(
     bytes: Bytes,
 ) -> Result<ValidatedJson<T>, Response> {
+    if std::any::TypeId::of::<T>()
+        == std::any::TypeId::of::<crate::messages::CreateMessageRequest>()
+    {
+        if let std::task::Poll::Ready(res) = typed_poll_direct(bytes) {
+            return res;
+        }
+        return stock(Bytes::new());
+    }
     if let Ok(text) = std::str::from_utf8(&bytes) {
         let mut de = serde_json::Deserializer::from_str(text);
         let guard = crate::kind_read::enter_direct::<T>();
@@ -6288,5 +6338,154 @@ mod pool_tests {
             .await
             .unwrap_or_default();
         assert_eq!(db, sb);
+    }
+
+    #[tokio::test]
+    async fn messages_fast_json_matches_stock_parity_across_plain_resumed_and_error_cases() {
+        use crate::messages::CreateMessageRequest;
+
+        let depth_body = |depth: usize| -> String {
+            let (open, close) = ("[".repeat(depth - 1), "]".repeat(depth - 1));
+            format!(
+                r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"user","content":"hi"}}],"ext":{open}{close}}}"#
+            )
+        };
+        let depth_ok = depth_body(127);
+        let depth_err = depth_body(128);
+        let cases: &[&[u8]] = &[
+            br#"{"model":"m","max_tokens":1024,"messages":[{"role":"user","content":"Hello, world"}]}"#,
+            br#"{"model":"m","max_tokens":0,"messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"},{"role":"assistant","content":"hello there!"}]}"#,
+            br#"{"model":"m","max_tokens":4294967295,"messages":[{"role":"user","content":"a very long plain ascii string well past sixteen bytes to exercise SWAR scanning"}]}"#,
+            "{\"model\":\"m\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":\"你好世界 🚀 café\"}]}".as_bytes(),
+            br#"{"model":"claude\u002d3","max_tokens":64,"messages":[{"role":"user","content":"line1\n\"quoted\"\t\\end \ud83d\ude80"}]}"#,
+            br#"{"\u006dodel":"m","max_tokens":32,"messages":[{"role":"user","content":"hi"}]}"#,
+            br#"{"model":"m","max_tokens":32,"messages":[{"role":"user","content":"hi"}],"ext\u005fa":1,"ext_a":2}"#,
+            br#"{"model":"m","max_tokens":128,"stream":true,"temperature":0.5,"top_p":0.9,"top_k":40,"system":"sys","stop_sequences":["END"],"metadata":{"user_id":"u1"},"thinking":{"type":"enabled","budget_tokens":1024},"tools":[{"name":"f","input_schema":{"type":"object"}}],"tool_choice":{"type":"auto"},"custom_a":1,"custom_b":[true,null],"custom_a":2,"messages":[{"role":"user","content":"hi"}]}"#,
+            br#"{"model":"m","max_tokens":64,"stream":false,"messages":[{"role":"user","content":"hi"}]}"#,
+            br#"{"model":"m","max_tokens":64,"stream":null,"messages":[{"role":"user","content":"hi"}]}"#,
+            br#"  { "messages" : [ { "content" : "hi" , "role" : "user" } , { "role" : "assistant" , "content" : "ok" } ] , "max_tokens" : 64 , "model" : "m" }  "#,
+            br#"{"model":"m","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]},{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"f","input":{"a":1}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#,
+            br#"{"model":"m","max_tokens":1024,"messages":[{"role":"user","content":"plain first"},{"role":"assistant","content":[{"type":"text","text":"blocks second"}]}]}"#,
+            depth_ok.as_bytes(),
+            depth_err.as_bytes(),
+            br#"{"model":"m","max_tokens":16,"messages":[]}"#,
+            br#"{"model":"","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+            br#"{"model":"m","max_tokens":4294967296,"messages":[{"role":"user","content":"hi"}]}"#,
+            br#"{"model":"m","max_tokens":-1,"messages":[{"role":"user","content":"hi"}]}"#,
+            br#"{"model":"m","max_tokens":1.0,"messages":[{"role":"user","content":"hi"}]}"#,
+            br#"{"model":"m","max_tokens":1e2,"messages":[{"role":"user","content":"hi"}]}"#,
+            br#"{"model":"m","max_tokens":01,"messages":[{"role":"user","content":"hi"}]}"#,
+            br#"{"model":"m","max_tokens":"16","messages":[{"role":"user","content":"hi"}]}"#,
+            br#"{"model":"m","max_tokens":null,"messages":[{"role":"user","content":"hi"}]}"#,
+            br#"{"model":"m","max_tokens":16,"stream":"bad","messages":[{"role":"user","content":"hi"}]}"#,
+            br#"{"model":"m","max_tokens":16,"stream":true1,"messages":[{"role":"user","content":"hi"}]}"#,
+            b"\xff\xfe",
+            br"{broken",
+            br#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":"hi""#,
+            br#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":"hi"},]}"#,
+            br#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":"hi"}]} trailing"#,
+            br#"{"model":"a","model":"b","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+            br#"{"model":"a","\u006dodel":"b","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+            br#"{"model":"m","max_tokens":1,"max_tokens":2,"messages":[{"role":"user","content":"hi"}]}"#,
+            br#"{"model":"m","max_tokens":16}"#,
+            br#"{"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+            b"{\"model\":\"m\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"a\x01b\"}]}",
+            br#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":"\udc00"}]}"#,
+            br#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":"hi","extra":1}]}"#,
+            b"\x0c{\"model\":\"m\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+        ];
+
+        for &raw in cases {
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(Bytes::copy_from_slice(raw)))
+                .unwrap_or_default();
+            let fast = ValidatedJson::<CreateMessageRequest>::from_request(req, &()).await;
+            let base = stock::<CreateMessageRequest>(Bytes::copy_from_slice(raw));
+            match (fast, base) {
+                (Ok(ValidatedJson(a)), Ok(ValidatedJson(b))) => {
+                    assert_eq!(
+                        serde_json::to_value(&a).ok(),
+                        serde_json::to_value(&b).ok(),
+                        "accepted mismatch for {:?}",
+                        String::from_utf8_lossy(raw)
+                    );
+                }
+                (Err(a), Err(b)) => {
+                    assert_eq!(a.status(), b.status(), "status mismatch");
+                    assert_eq!(
+                        a.extensions().get::<RejectionCode>(),
+                        b.extensions().get::<RejectionCode>(),
+                        "rejection code mismatch"
+                    );
+                    let ba = axum::body::to_bytes(a.into_body(), usize::MAX)
+                        .await
+                        .unwrap_or_default();
+                    let bb = axum::body::to_bytes(b.into_body(), usize::MAX)
+                        .await
+                        .unwrap_or_default();
+                    assert_eq!(
+                        ba,
+                        bb,
+                        "error body mismatch for {:?}",
+                        String::from_utf8_lossy(raw)
+                    );
+                }
+                (a, b) => panic!(
+                    "outcome mismatch ({} vs {}) for {:?}",
+                    a.is_ok(),
+                    b.is_ok(),
+                    String::from_utf8_lossy(raw)
+                ),
+            }
+        }
+
+        // Multi-frame `Pending` body stream exercises `finish_bytes` dispatch.
+        struct PendingChunks {
+            pending_once: bool,
+            chunks: std::collections::VecDeque<Bytes>,
+        }
+        impl http_body::Body for PendingChunks {
+            type Data = Bytes;
+            type Error = std::convert::Infallible;
+            fn poll_frame(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>>
+            {
+                if self.pending_once {
+                    self.pending_once = false;
+                    cx.waker().wake_by_ref();
+                    return std::task::Poll::Pending;
+                }
+                std::task::Poll::Ready(
+                    self.chunks
+                        .pop_front()
+                        .map(|c| Ok(http_body::Frame::data(c))),
+                )
+            }
+        }
+        let chunked_body = Body::new(PendingChunks {
+            pending_once: true,
+            chunks: std::collections::VecDeque::from([
+                Bytes::from_static(br#"{"model":"m","max_tokens":1024,"#),
+                Bytes::from_static(br#""messages":[{"role":"user","content":"Hello, world"}]}"#),
+            ]),
+        });
+        let chunked_req = Request::builder()
+            .method("POST")
+            .header(CONTENT_TYPE, "application/json")
+            .body(chunked_body)
+            .unwrap_or_default();
+        let Ok(ValidatedJson(chunked)) =
+            ValidatedJson::<CreateMessageRequest>::from_request(chunked_req, &()).await
+        else {
+            panic!("multi-frame messages body must succeed");
+        };
+        assert_eq!(chunked.model, "m");
+        assert_eq!(chunked.max_tokens, 1024);
+        assert_eq!(chunked.messages.len(), 1);
     }
 }
