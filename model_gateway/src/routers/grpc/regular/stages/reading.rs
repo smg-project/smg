@@ -76,7 +76,8 @@ pub(crate) fn prepare(
     // answer, with the switch only where the replay does not decide alone; the
     // switch itself where no table replays the prompt.
     let reasoning = prompt_thought.map_or(switch, |thought| thought.or_switch(|| switch));
-    // The prompt wrote no opener, so the model writes it and so must a first-token tag.
+    // Where the switch alone opened the thought, the model writes the opener, so a first-token
+    // tag must too.
     let model_opens_thought =
         prompt_thought.is_some_and(|thought| thought.opened_by_the_switch(reasoning));
     let from_the_table = reading.as_ref().map_err(Clone::clone).and_then(|read| {
