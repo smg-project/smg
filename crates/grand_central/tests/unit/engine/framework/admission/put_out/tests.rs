@@ -589,9 +589,9 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
         limits.gives(&listed, (DECODES, 0), level, None),
         "mismatched (B, 90) state must reopen B at the 50-token mark"
     );
-    listed.restore_decode();
+    listed.set_decode(Some(&admitted), &limits, &target_a, 90);
     assert!(!limits.gives(&listed, (DECODES, 0), level, None));
-    assert_decode(&listed, &worker_a, 90, "restore_decode returns to (A, 90)");
+    assert_decode(&listed, &worker_a, 90, "set_decode returns to (A, 90)");
 
     listed.set_decode(Some(&admitted), &limits, &target_b, 20);
     assert_decode(
@@ -604,8 +604,8 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
         !limits.gives(&listed, (DECODES, 0), level, None),
         "consistent (B, 20) leaves 85 > 50 tokens on B"
     );
-    listed.restore_decode();
-    assert_decode(&listed, &worker_a, 90, "restore_decode restores (A, 90)");
+    listed.set_decode(Some(&admitted), &limits, &target_a, 90);
+    assert_decode(&listed, &worker_a, 90, "set_decode restores (A, 90)");
 
     let mirror = admitted
         .list_placed(
@@ -637,13 +637,8 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
         !limits.gives(&mirror, (DECODES, 0), level, None),
         "moved (A, 90) listing cannot reopen B"
     );
-    mirror.restore_decode();
-    assert_decode(
-        &mirror,
-        &worker_b,
-        20,
-        "mirror restore_decode restores (B, 20)",
-    );
+    mirror.set_decode(Some(&admitted), &limits, &target_b, 20);
+    assert_decode(&mirror, &worker_b, 20, "mirror set_decode restores (B, 20)");
 
     let stop = AtomicBool::new(false);
     let saw_bad = AtomicBool::new(false);
@@ -669,9 +664,9 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
                 break;
             }
             listed.set_decode(Some(&admitted), &limits, &target_b, 20);
-            listed.restore_decode();
+            listed.set_decode(Some(&admitted), &limits, &target_a, 90);
             mirror.set_decode(Some(&admitted), &limits, &target_a, 90);
-            mirror.restore_decode();
+            mirror.set_decode(Some(&admitted), &limits, &target_b, 20);
             if round == 0 || round == 10_000 {
                 let seen = reads.load(Acquire);
                 let deadline = Instant::now() + Duration::from_secs(5);
@@ -687,18 +682,18 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
     });
     assert!(
         !saw_bad.load(Acquire),
-        "single gives reads never observe (B, 90) across set_decode/restore_decode"
+        "single gives reads never observe (B, 90) across concurrent set_decode updates"
     );
     assert_decode(
         &listed,
         &worker_a,
         90,
-        "restore_decode keeps original (A, 90) state",
+        "set_decode keeps original (A, 90) state",
     );
     assert_decode(
         &mirror,
         &worker_b,
         20,
-        "mirror restore_decode keeps original (B, 20) state",
+        "mirror set_decode keeps original (B, 20) state",
     );
 }
