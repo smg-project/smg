@@ -4,7 +4,10 @@
 use http::StatusCode;
 
 use super::*;
-use crate::engine::RefusalBlock;
+use crate::engine::{
+    in_process::refusal::{restore_overload_block, take_overload_block},
+    RefusalBlock, ShedReason,
+};
 
 fn answering(document: &PolicySpec) -> &'static InProcess {
     let catalog = StageRegistry::builtin()
@@ -171,4 +174,470 @@ fn a_refused_pair_reads_the_block_of_the_limit_that_refused() {
         (status(&block), headers(&block)),
         (529, vec![("x-busy", "tokens")])
     );
+}
+
+#[test]
+fn an_overloaded_pool_reads_the_has_capacity_refusal_block_by_profile() {
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "custom": {
+                "filter": ["healthy", {
+                    "has-capacity": {
+                        "refuse_when_all_overloaded": true,
+                        "refusal": { "status": 529, "headers": { "x-busy": "workers", "x-site": "east" } }
+                    }
+                }],
+                "pick": "round-robin"
+            },
+            "headers_only": {
+                "filter": ["healthy", {
+                    "has-capacity": {
+                        "refuse_when_all_overloaded": true,
+                        "refusal": { "headers": { "x-busy": "default-status" } }
+                    }
+                }],
+                "pick": "round-robin"
+            },
+            "plain": {
+                "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                "pick": "round-robin"
+            },
+            "prefill_p": {
+                "filter": ["healthy", {
+                    "has-capacity": {
+                        "refuse_when_all_overloaded": true,
+                        "refusal": { "status": 529, "headers": { "x-side": "prefill" } }
+                    }
+                }],
+                "pick": "round-robin"
+            },
+            "decode_d": {
+                "filter": ["healthy", {
+                    "has-capacity": {
+                        "refuse_when_all_overloaded": true,
+                        "refusal": { "status": 502, "headers": { "x-side": "decode" } }
+                    }
+                }],
+                "pick": "round-robin"
+            }
+        },
+        "bindings": [
+            { "match": { "model": "custom" }, "profile": "custom" },
+            { "match": { "model": "headers" }, "profile": "headers_only" },
+            { "match": { "model": "plain" }, "profile": "plain", "override": "allowed" },
+            { "match": { "model": "pair" }, "plan": "pd-pair", "profile": { "prefill": "prefill_p", "decode": "decode_d" } }
+        ]
+    }))
+    .expect("has-capacity.refusal parses");
+    let catalog = StageRegistry::builtin()
+        .stating_tenants()
+        .naming_profiles()
+        .answering_refusal_blocks();
+    let applied = AppliedSpec::validate_in(&spec, &catalog, &[]);
+    let engine = hosted_as(applied.expect("the document validates"));
+    let workers = pool(2);
+    for worker in workers.iter() {
+        worker.set_overloaded(true);
+    }
+    let members = PublishedList::new(Arc::clone(&workers));
+    for (model, want_status, want_headers) in [
+        (
+            "custom",
+            529,
+            vec![("x-busy", "workers"), ("x-site", "east")],
+        ),
+        ("headers", 503, vec![("x-busy", "default-status")]),
+        ("plain", 503, Vec::new()),
+    ] {
+        let kept = Cell::new(None);
+        let request = PlaceRequest {
+            model,
+            refusal_block_kept: Some(&kept),
+            ..asked(None, 0, WorkerLists::Single(members.lent()))
+        };
+        assert!(engine.place(&request).is_err(), "{model}");
+        let block = request.refusal_block().expect("overload refusal block");
+        assert_eq!(
+            (status(&block), headers(&block)),
+            (want_status, want_headers),
+            "{model}"
+        );
+    }
+    let unlent = PlaceRequest {
+        model: "custom",
+        ..asked(None, 0, WorkerLists::Single(members.lent()))
+    };
+    assert!(engine.place(&unlent).is_err());
+    assert_eq!(unlent.refusal_block(), None, "no cell lent");
+
+    let kept = Cell::new(None);
+    let overriding = PlaceRequest {
+        model: "plain",
+        refusal_block_kept: Some(&kept),
+        ..asked(None, 0, WorkerLists::Single(members.lent()))
+    };
+    assert!(engine.place_overriding(&overriding, b"custom").is_err());
+    let block = overriding.refusal_block().expect("override profile block");
+    assert_eq!(
+        (status(&block), headers(&block)),
+        (529, vec![("x-busy", "workers"), ("x-site", "east")])
+    );
+
+    let nobody = PublishedList::new(pool(0));
+    let empty_req = PlaceRequest {
+        model: "custom",
+        refusal_block_kept: Some(&kept),
+        ..asked(None, 0, WorkerLists::Single(nobody.lent()))
+    };
+    assert!(engine.place(&empty_req).is_err());
+    assert_eq!(
+        empty_req.refusal_block(),
+        Some(block),
+        "non-overload refusal leaves cell untouched"
+    );
+    let prefills = side("prefill", WorkerType::Prefill, 1);
+    let decodes = side("decode", WorkerType::Decode, 1);
+    let published = [&prefills, &decodes].map(|list| PublishedList::new(Arc::clone(list)));
+    let classes = PartnerClasses::number(1, [&[0_u32][..], &[0][..]]);
+    let lists = PairLists {
+        prefill: published[0].lent(),
+        decode: published[1].lent(),
+        classes: &classes,
+        admission: &Open,
+        prefill_places: None,
+        decode_places: None,
+        prefill_stalled: &[],
+        prefill_held: &[],
+        decode_stalled: &[],
+        decode_held: &[],
+    };
+    prefills[0].set_overloaded(true);
+    let kept = Cell::new(None);
+    let prefill_req = PlaceRequest {
+        model: "pair",
+        refusal_block_kept: Some(&kept),
+        ..asked(None, 0, WorkerLists::Pair(lists))
+    };
+    assert!(engine.place(&prefill_req).is_err(), "prefill overloaded");
+    let block = prefill_req.refusal_block().expect("prefill block");
+    assert_eq!(
+        (status(&block), headers(&block)),
+        (529, vec![("x-side", "prefill")])
+    );
+
+    prefills[0].set_overloaded(false);
+    decodes[0].set_overloaded(true);
+    let kept = Cell::new(None);
+    let decode_req = PlaceRequest {
+        model: "pair",
+        refusal_block_kept: Some(&kept),
+        ..asked(None, 0, WorkerLists::Pair(lists))
+    };
+    assert!(engine.place(&decode_req).is_err(), "decode overloaded");
+    let block = decode_req.refusal_block().expect("decode block");
+    assert_eq!(
+        (status(&block), headers(&block)),
+        (502, vec![("x-side", "decode")])
+    );
+}
+
+#[test]
+fn nested_placement_preserves_the_outer_overload_refusal_block() {
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "outer_single": {
+                "filter": ["healthy", {
+                    "has-capacity": {
+                        "refuse_when_all_overloaded": true,
+                        "refusal": { "status": 529, "headers": { "x-owner": "outer-single" } }
+                    }
+                }],
+                "pick": "round-robin"
+            },
+            "inner_single": {
+                "filter": ["healthy", {
+                    "has-capacity": {
+                        "refuse_when_all_overloaded": true,
+                        "refusal": { "status": 502, "headers": { "x-owner": "inner-single" } }
+                    }
+                }],
+                "pick": "round-robin"
+            },
+            "plain": {
+                "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                "pick": "round-robin"
+            },
+            "prefill_p": {
+                "filter": ["healthy", {
+                    "has-capacity": {
+                        "refuse_when_all_overloaded": true,
+                        "refusal": { "status": 529, "headers": { "x-side": "prefill" } }
+                    }
+                }],
+                "pick": "round-robin"
+            },
+            "decode_d": {
+                "filter": ["healthy", {
+                    "has-capacity": {
+                        "refuse_when_all_overloaded": true,
+                        "refusal": { "status": 504, "headers": { "x-side": "decode" } }
+                    }
+                }],
+                "pick": "round-robin"
+            }
+        },
+        "bindings": [
+            { "match": { "model": "outer" }, "profile": "outer_single" },
+            { "match": { "model": "inner" }, "profile": "inner_single" },
+            { "match": { "model": "plain" }, "profile": "plain", "override": "allowed" },
+            { "match": { "model": "pair" }, "plan": "pd-pair", "profile": { "prefill": "prefill_p", "decode": "decode_d" } }
+        ]
+    }))
+    .expect("spec parses");
+    let catalog = StageRegistry::builtin()
+        .stating_tenants()
+        .naming_profiles()
+        .answering_refusal_blocks();
+    let engine = hosted_as(AppliedSpec::validate_in(&spec, &catalog, &[]).expect("valid"));
+    let singles = pool(2);
+    for worker in singles.iter() {
+        worker.set_overloaded(true);
+    }
+    let single_list = PublishedList::new(Arc::clone(&singles));
+    let prefills = side("prefill", WorkerType::Prefill, 1);
+    let decodes = side("decode", WorkerType::Decode, 1);
+    prefills[0].set_overloaded(true);
+    let pair_lists = [&prefills, &decodes].map(|list| PublishedList::new(Arc::clone(list)));
+    let classes = PartnerClasses::number(1, [&[0_u32][..], &[0][..]]);
+    let pair = PairLists {
+        prefill: pair_lists[0].lent(),
+        decode: pair_lists[1].lent(),
+        classes: &classes,
+        admission: &Open,
+        prefill_places: None,
+        decode_places: None,
+        prefill_stalled: &[],
+        prefill_held: &[],
+        decode_stalled: &[],
+        decode_held: &[],
+    };
+
+    for lend_inner in [true, false] {
+        prefills[0].set_overloaded(true);
+        decodes[0].set_overloaded(false);
+        let pair_kept = Cell::new(None);
+        let pair_rule = |_: &dyn Worker| {
+            let inner_kept = Cell::new(None);
+            let nested = PlaceRequest {
+                model: "inner",
+                refusal_block_kept: lend_inner.then_some(&inner_kept),
+                ..asked(None, 0, WorkerLists::Single(single_list.lent()))
+            };
+            assert!(engine.place(&nested).is_err());
+            if lend_inner {
+                let b = nested.refusal_block().expect("inner block");
+                assert_eq!(
+                    (status(&b), headers(&b)),
+                    (502, vec![("x-owner", "inner-single")])
+                );
+            }
+            false
+        };
+        let outer_pair = PlaceRequest {
+            model: "pair",
+            admits: Some(&pair_rule),
+            refusal_block_kept: Some(&pair_kept),
+            ..asked(None, 0, WorkerLists::Pair(pair))
+        };
+        assert!(engine.place(&outer_pair).is_err());
+        let block = outer_pair.refusal_block().expect("outer pair block");
+        assert_eq!(
+            (status(&block), headers(&block)),
+            (529, vec![("x-side", "prefill")]),
+            "pair lend_inner={lend_inner}"
+        );
+
+        prefills[0].set_overloaded(false);
+        decodes[0].set_overloaded(true);
+        let decode_kept = Cell::new(None);
+        let decode_rule = |worker: &dyn Worker| {
+            let inner_kept = Cell::new(None);
+            let nested = PlaceRequest {
+                model: "inner",
+                refusal_block_kept: lend_inner.then_some(&inner_kept),
+                ..asked(None, 0, WorkerLists::Single(single_list.lent()))
+            };
+            assert!(engine.place(&nested).is_err());
+            *worker.worker_type() == WorkerType::Prefill
+        };
+        let outer_decode = PlaceRequest {
+            model: "pair",
+            admits: Some(&decode_rule),
+            refusal_block_kept: Some(&decode_kept),
+            ..asked(None, 0, WorkerLists::Pair(pair))
+        };
+        assert!(engine.place(&outer_decode).is_err());
+        let block = outer_decode.refusal_block().expect("outer decode block");
+        assert_eq!(
+            (status(&block), headers(&block)),
+            (504, vec![("x-side", "decode")]),
+            "decode pair lend_inner={lend_inner}"
+        );
+
+        let single_kept = Cell::new(None);
+        let single_rule = |_: &dyn Worker| {
+            let inner_kept = Cell::new(None);
+            let nested = PlaceRequest {
+                model: "inner",
+                refusal_block_kept: lend_inner.then_some(&inner_kept),
+                ..asked(None, 0, WorkerLists::Single(single_list.lent()))
+            };
+            assert!(engine.place(&nested).is_err());
+            true
+        };
+        let outer_single = PlaceRequest {
+            model: "outer",
+            admits: Some(&single_rule),
+            refusal_block_kept: Some(&single_kept),
+            ..asked(None, 0, WorkerLists::Single(single_list.lent()))
+        };
+        assert!(engine.place(&outer_single).is_err());
+        let block = outer_single.refusal_block().expect("outer single block");
+        assert_eq!(
+            (status(&block), headers(&block)),
+            (529, vec![("x-owner", "outer-single")]),
+            "single lend_inner={lend_inner}"
+        );
+
+        let override_kept = Cell::new(None);
+        let override_rule = |_: &dyn Worker| {
+            let inner_kept = Cell::new(None);
+            let nested = PlaceRequest {
+                model: "plain",
+                refusal_block_kept: lend_inner.then_some(&inner_kept),
+                ..asked(None, 0, WorkerLists::Single(single_list.lent()))
+            };
+            assert!(engine.place_overriding(&nested, b"inner_single").is_err());
+            true
+        };
+        let outer_override = PlaceRequest {
+            model: "plain",
+            admits: Some(&override_rule),
+            refusal_block_kept: Some(&override_kept),
+            ..asked(None, 0, WorkerLists::Single(single_list.lent()))
+        };
+        assert!(engine
+            .place_overriding(&outer_override, b"outer_single")
+            .is_err());
+        let block = outer_override
+            .refusal_block()
+            .expect("outer override block");
+        assert_eq!(
+            (status(&block), headers(&block)),
+            (529, vec![("x-owner", "outer-single")]),
+            "override lend_inner={lend_inner}"
+        );
+    }
+}
+
+#[test]
+fn place_overriding_leaves_non_saturated_refusals_untouched_by_a_leftover_overload_block() {
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "plain": {
+                "filter": ["healthy", {
+                    "has-capacity": {
+                        "refuse_when_all_overloaded": true,
+                        "refusal": { "status": 529, "headers": { "x-owner": "overload" } }
+                    }
+                }],
+                "pick": "round-robin"
+            }
+        },
+        "admissions": {
+            "cap": {
+                "rate_limits": [{
+                    "by": "tenant",
+                    "requests_per_minute": 1,
+                    "mode": "enforce",
+                    "refusal": { "status": 429, "headers": { "x-owner": "limit" } }
+                }]
+            }
+        },
+        "bindings": [{
+            "match": { "model": "plain" },
+            "profile": "plain",
+            "admission": "cap",
+            "override": "allowed"
+        }]
+    }))
+    .expect("spec parses");
+    let catalog = StageRegistry::builtin()
+        .stating_tenants()
+        .naming_profiles()
+        .answering_refusal_blocks();
+    let engine = hosted_as(AppliedSpec::validate_in(&spec, &catalog, &[]).expect("valid"));
+
+    let workers = pool(1);
+    workers[0].set_overloaded(true);
+    let list = PublishedList::new(Arc::clone(&workers));
+    let overload_kept = Cell::new(None);
+    let overload_req = PlaceRequest {
+        model: "plain",
+        refusal_block_kept: Some(&overload_kept),
+        ..asked(Some("o"), 0, WorkerLists::Single(list.lent()))
+    };
+    assert!(engine.place(&overload_req).is_err());
+    let leftover = overload_req.refusal_block().expect("overload block");
+
+    workers[0].set_overloaded(false);
+    let first_req = PlaceRequest {
+        model: "plain",
+        ..asked(Some("a"), 0, WorkerLists::Single(list.lent()))
+    };
+    drop(engine.place(&first_req).expect("first placement"));
+    restore_overload_block(Some(leftover.clone()));
+    let limit_kept = Cell::new(None);
+    let limit_req = PlaceRequest {
+        model: "plain",
+        refusal_block_kept: Some(&limit_kept),
+        ..asked(Some("a"), 0, WorkerLists::Single(list.lent()))
+    };
+    assert!(matches!(
+        engine.place_overriding(&limit_req, b"plain"),
+        Err(Unplaced::Shed {
+            reason: ShedReason::FlowLimit,
+            ..
+        })
+    ));
+    let block = limit_req.refusal_block().expect("rate-limit block");
+    assert_eq!(
+        (status(&block), headers(&block)),
+        (429, vec![("x-owner", "limit")])
+    );
+    let _ = take_overload_block();
+
+    restore_overload_block(Some(leftover));
+    let empty = PublishedList::new(Arc::new([]));
+    let empty_kept = Cell::new(None);
+    let empty_req = PlaceRequest {
+        model: "plain",
+        refusal_block_kept: Some(&empty_kept),
+        ..asked(Some("b"), 0, WorkerLists::Single(empty.lent()))
+    };
+    assert!(matches!(
+        engine.place_overriding(&empty_req, b"plain"),
+        Err(Unplaced::Shed {
+            reason: ShedReason::NoEndpoints,
+            ..
+        })
+    ));
+    assert_eq!(empty_req.refusal_block(), None);
+    let _ = take_overload_block();
 }
