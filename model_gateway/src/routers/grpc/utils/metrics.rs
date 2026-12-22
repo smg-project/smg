@@ -28,6 +28,8 @@ pub(crate) fn route_to_endpoint(route: &str) -> &'static str {
         "/generate" => metrics_labels::ENDPOINT_GENERATE,
         "/v1/completions" => metrics_labels::ENDPOINT_COMPLETIONS,
         "/v1/rerank" => metrics_labels::ENDPOINT_RERANK,
+        "/v1/embeddings" => metrics_labels::ENDPOINT_EMBEDDINGS,
+        "/v1/classify" => metrics_labels::ENDPOINT_CLASSIFY,
         "/v1/responses" => metrics_labels::ENDPOINT_RESPONSES,
         "/v1/decisions" => metrics_labels::ENDPOINT_DECISIONS,
         "/v1/systemone" => metrics_labels::ENDPOINT_SYSTEMONE,

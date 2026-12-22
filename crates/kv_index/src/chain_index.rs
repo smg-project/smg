@@ -55,7 +55,7 @@
 //! Memory: a chain's content and engine hashes sit in two arrays of 8-byte words shared by every
 //! worker holding the chain, sized by `capacity_for` (~12.5% slack) and `array_class`, behind
 //! one header word if the pair fits a chunk, else two: 16 bytes/block full, about
-//! 23 at runs a dozen blocks long; plus a 48-byte run header, the coverage words and a child
+//! 22 at runs a dozen blocks long; plus a 48-byte run header, the coverage words and a child
 //! table per branching run, against a 12-byte compact (16-byte wide) lane-map slot per held block.
 //! The arena takes whole 8 MiB chunks from the process allocator and keeps every chunk once
 //! taken: `arena_chunk_bytes` moves in chunk steps, `arena_bytes` with the blocks.
@@ -931,6 +931,7 @@ impl ChainIndex {
     /// Readers treat the coverage bit as the truth when both forms are visible, so a worker gains
     /// its bit before its partial entry goes and gains an entry before its bit goes. `false` where
     /// no partial entry fits: the bit goes anyway, so the worker then holds nothing of the run.
+    /// Callers read `state` and `current` under the run's lock after any split or partials change.
     fn set_holding_known(
         &self,
         state: RunState<'_>,
@@ -1089,7 +1090,7 @@ impl ChainIndex {
             let suffix_children = suffix_partials.and_then(|_| self.arena.table_from(&moved));
             let table = suffix_children.and_then(|_| self.arena.table_for(kept.len() + 1));
             let suffix_id = match (suffix_partials, suffix_children, table) {
-                (Some(partials), Some(children), Some(_)) => self.slab.alloc(
+                (Some(partials), Some(children), Some(_)) => self.slab.alloc_with(
                     start + at,
                     run_id,
                     Window {
@@ -1100,6 +1101,10 @@ impl ChainIndex {
                         children,
                         partials,
                         forwards: NONE,
+                    },
+                    |suffix_coverage| {
+                        self.arena.array_retain(block);
+                        coverage.copy_into(suffix_coverage, words);
                     },
                 ),
                 _ => None,
@@ -1112,9 +1117,7 @@ impl ChainIndex {
                 run.end_update();
                 return Err(AtCap);
             };
-            self.arena.array_retain(block);
-            let (suffix, suffix_coverage) = self.slab.run_and_coverage(suffix_id);
-            coverage.copy_into(suffix_coverage, words);
+            let suffix = self.slab.run(suffix_id);
             for &(_, child, _) in &moved {
                 self.slab
                     .writer(child)
@@ -1674,7 +1677,7 @@ impl ChainIndex {
         let (matched, conflicts) = self.match_run(hashes, engines, remaining, true);
         let reach = offset + matched;
         if reach > held {
-            debug_assert!(reach > held);
+            debug_assert!(!matches!(current, Holding::Full));
             let before = self.held_len_of(len, coverage, state.partials);
             if !self.set_holding_known(state, current, worker, reach) {
                 return InRun::AtCap;
@@ -2030,23 +2033,23 @@ impl ChainIndex {
 
     fn drop_worker(&self, worker: u32, map: ChainBlockMap) {
         // Keyed by (run, generation): a forwarding record to a dead generation of an id must not
-        // shadow the live run that reused the id.
-        let mut seen: FxHashSet<(u32, Option<u32>)> = FxHashSet::default();
-        let mut work: Vec<(u32, Option<u32>)> = Vec::new();
+        // shadow the live run that reused the id, and a direct visit must not outlive its run.
+        let mut seen: FxHashSet<(u32, u32)> = FxHashSet::default();
+        let mut work: Vec<(u32, u32)> = Vec::new();
         for at in map.places() {
-            if seen.insert((at.run, None)) {
-                work.push((at.run, None));
+            if at.run != GONE {
+                let generation = self.slab.run(at.run).generation();
+                if seen.insert((at.run, generation)) {
+                    work.push((at.run, generation));
+                }
             }
         }
         drop(map);
         let mut freed = FreedRuns::Empty;
         while let Some((run_id, generation)) = work.pop() {
-            if run_id == GONE {
-                continue;
-            }
             let (run, writer, coverage) = self.slab.run_writer_and_coverage(run_id);
             let mut meta = writer.meta.lock();
-            if meta.dead || generation.is_some_and(|generation| generation != run.generation()) {
+            if meta.dead || generation != run.generation() {
                 continue;
             }
             let forwards = writer.forwards.load(Ordering::Relaxed);
@@ -2056,8 +2059,8 @@ impl ChainIndex {
                 self.arena.forward_records(forwards)
             };
             for (_, suffix, suffix_generation) in records {
-                if suffix != GONE && seen.insert((suffix, Some(suffix_generation))) {
-                    work.push((suffix, Some(suffix_generation)));
+                if suffix != GONE && seen.insert((suffix, suffix_generation)) {
+                    work.push((suffix, suffix_generation));
                 }
             }
             let state = RunState::read(run, coverage);

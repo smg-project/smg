@@ -320,11 +320,7 @@ impl RunSlab {
             }
         };
         slot.get_or_init(|| {
-            let base = if self.live_words.load(Ordering::Acquire) <= 1 {
-                1
-            } else {
-                self.words
-            };
+            let base = self.live_words.load(Ordering::Acquire).clamp(1, self.words);
             RunChunk {
                 arrays: Box::new(RunArrays {
                     runs: std::array::from_fn(|_| Run::blank()),
@@ -394,10 +390,21 @@ impl RunSlab {
     }
 
     pub(super) fn alloc(&self, start: usize, parent: u32, window: Window) -> Option<u32> {
+        self.alloc_with(start, parent, window, |_| {})
+    }
+
+    pub(super) fn alloc_with(
+        &self,
+        start: usize,
+        parent: u32,
+        window: Window,
+        init_coverage: impl FnOnce(Coverage<'_>),
+    ) -> Option<u32> {
         if let Some(id) = self.free.pop() {
-            let (run, writer) = self.run_and_writer(id);
+            let (run, writer, coverage) = self.run_writer_and_coverage(id);
             let mut meta = writer.meta.lock();
-            debug_assert!(meta.dead && coverage_is_empty(self.coverage(id), self.words));
+            debug_assert!(meta.dead && coverage_is_empty(coverage, self.words));
+            init_coverage(coverage);
             meta.dead = false;
             run.reincarnate(writer, start, parent, window);
             return Some(id);
@@ -408,7 +415,7 @@ impl RunSlab {
                 ((id as usize) < RUN_DIR * RUN_CHUNK).then_some(id + 1)
             })
             .ok()?;
-        let (run, writer) = self.run_and_writer(id);
+        let (run, writer, coverage) = self.run_writer_and_coverage(id);
         run.start.store(start as u32, Ordering::Relaxed);
         writer.parent.store(parent, Ordering::Relaxed);
         run.block.store(window.block, Ordering::Relaxed);
@@ -418,6 +425,7 @@ impl RunSlab {
         run.children.store(window.children, Ordering::Relaxed);
         run.partials.store(window.partials, Ordering::Relaxed);
         writer.forwards.store(window.forwards, Ordering::Relaxed);
+        init_coverage(coverage);
         Some(id)
     }
 
