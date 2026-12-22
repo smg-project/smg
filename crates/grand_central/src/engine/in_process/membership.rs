@@ -197,6 +197,7 @@ pub(super) struct Follow {
     by_address: FxHashMap<Box<str>, Vec<ObjectId>>,
     pub(super) untold: FxHashSet<ObjectId>,
     pub(super) told_cursor: LoadCursor,
+    pub(super) told_gen: u64,
     pub(super) tell_all: bool,
 }
 
@@ -225,17 +226,24 @@ impl Follow {
         }
     }
 
-    pub(super) fn joined_object(&self, object: &ObjectId) -> Option<(WorkerId, &Joined)> {
-        let held = self.workers.get(object)?;
-        (self.under.get(&held.id) == Some(&1))
-            .then(|| held.joined.as_ref().map(|joined| (held.id, joined)))
+    pub(super) fn needs_index(&self) -> bool {
+        self.by_address.is_empty() && !self.workers.is_empty()
+    }
+
+    pub(super) fn joined_object(
+        &self,
+        object: &ObjectId,
+    ) -> Option<(WorkerId, &Joined, &Weak<dyn Worker>)> {
+        let h = self.workers.get(object)?;
+        (self.under.get(&h.id) == Some(&1))
+            .then(|| h.joined.as_ref().map(|j| (h.id, j, &h.object)))
             .flatten()
     }
 
     pub(super) fn joined_at<'a>(
         &'a self,
         address: &str,
-    ) -> impl Iterator<Item = (WorkerId, &'a Joined)> + 'a {
+    ) -> impl Iterator<Item = (WorkerId, &'a Joined, &'a Weak<dyn Worker>)> + 'a {
         let objects = self
             .by_address
             .get(address)
@@ -385,6 +393,7 @@ impl InProcess {
                     by_address: FxHashMap::default(),
                     untold: FxHashSet::default(),
                     told_cursor: LoadCursor::default(),
+                    told_gen: 0,
                     tell_all: false,
                 })
             }
@@ -592,11 +601,12 @@ impl InProcess {
         if self.lists.get().is_some() {
             follow.owed.extend(models.iter().flatten().cloned());
         }
-        let keeps_loads = self.document.load().spec.engine().keeps_loads();
+        let doc = self.document.load();
+        let tracks_loads = doc.spec.engine().keeps_loads() || doc.counts_ended;
         let first = self.held(|| Box::from(worker.model_id()));
         // Built before the count: a panic of the object's code here
         // leaves the follow's count as it was.
-        let record = Held::of(id, worker, models, first, keeps_loads);
+        let record = Held::of(id, worker, models, first, tracks_loads);
         let new_addr = record.joined.as_ref().map(|j| j.address.clone());
         let held = follow.workers.get(&object);
         let counted = held.is_some_and(|was| was.first == record.first);

@@ -835,9 +835,9 @@ impl InProcess {
     }
 
     /// `send` must keep the `ends` it is given for [`Self::sent_ended`]. Zero means no end.
-    pub(crate) fn sent(&self, send: impl FnOnce(u32) -> RankSend) -> bool {
+    pub(crate) fn sent(&self, send: impl FnOnce(u32) -> RankSend) -> (bool, bool) {
         let document = self.in_force();
-        let sent = send(document.ends_unleased);
+        let (sent, counts) = (send(document.ends_unleased), document.counts_ended);
         let mut reads_in_flight = false;
         if self
             .word_caught(|| {
@@ -849,9 +849,31 @@ impl InProcess {
             })
             .is_none()
         {
-            return self.reads_in_flight.load(Ordering::Acquire);
+            return (self.reads_in_flight.load(Ordering::Acquire), counts);
         }
-        reads_in_flight
+        (reads_in_flight, counts)
+    }
+
+    pub(crate) fn say_completed_on(
+        &self,
+        w: Option<&dyn Worker>,
+        g: GatewayId,
+        h: &HeldDecision<'_>,
+        o: Outcome,
+        (sent, now): (Instant, Instant),
+    ) {
+        if o.class == TransportClass::Ok {
+            let sent = self.clock.micros(sent);
+            if self.may_count_ended(sent) {
+                self.leased_completed(w, h, &o, (sent, now));
+            }
+        }
+        self.say(g, h, Said::Completed(o), now);
+    }
+
+    #[inline(always)]
+    pub(crate) fn clock_micros(&self, at: Instant) -> u64 {
+        self.clock.micros(at)
     }
 
     #[inline(always)]
@@ -861,7 +883,8 @@ impl InProcess {
 
     #[inline(always)]
     pub(crate) fn may_count_ended(&self, sent: u64) -> bool {
-        self.loads.may_count_ended(sent)
+        self.loads
+            .may_count_ended(sent, self.members.get().is_some())
     }
 
     #[inline]
@@ -2715,14 +2738,15 @@ impl DecisionEngine for InProcess {
         }
     }
 
-    fn say_completed(&self, g: GatewayId, h: &HeldDecision<'_>, o: Outcome, t: (Instant, Instant)) {
-        if o.class == TransportClass::Ok {
-            let sent = self.clock.micros(t.0);
-            if self.loads.may_count_ended(sent) {
-                self.leased_completed(h, &o, (sent, t.1));
-            }
-        }
-        self.say(g, h, Said::Completed(o), t.1);
+    fn say_completed(
+        &self,
+        gateway: GatewayId,
+        held: &HeldDecision<'_>,
+        outcome: Outcome,
+        sent: Instant,
+        now: Instant,
+    ) {
+        self.say_completed_on(None, gateway, held, outcome, (sent, now));
     }
 
     // Wake each order because time alone sends no load event. Offer room before removing listings

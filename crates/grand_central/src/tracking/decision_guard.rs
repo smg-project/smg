@@ -13,13 +13,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "in-process")]
+use smg_worker::identity::basic::Worker;
+
 #[cfg(feature = "follower")]
 use crate::engine::decision::LimitAmount;
-#[cfg(feature = "in-process")]
-use crate::{
-    engine::view::Session,
-    tracking::placement::{KeyRead, KeyReads, Told},
-};
 use crate::{
     engine::{
         decision::{Decision, Target},
@@ -46,6 +44,11 @@ use crate::{
         client::{reads_demands, wire, DecisionUnavailable, Error, Kept, Link},
         proto,
     },
+};
+#[cfg(feature = "in-process")]
+use crate::{
+    engine::{view::Session, InProcess},
+    tracking::placement::{KeyRead, KeyReads, Told},
 };
 
 #[derive(Clone, Copy, Default)]
@@ -694,6 +697,17 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// A completion said with no dispatch says the dispatch first, at `now`, since the engine hears
     /// a lease's events in order; a pair's encode outcome is said to nobody.
     pub fn completed(&mut self, outcome: &Outcome, now: Instant) {
+        self.finish_completed(outcome, now, |d, g, h, o, (s, t)| {
+            d.say_completed(g, h, o, s, t);
+        });
+    }
+
+    fn finish_completed(
+        &mut self,
+        outcome: &Outcome,
+        now: Instant,
+        on_engine: impl FnOnce(&D, GatewayId, &HeldDecision<'_>, Outcome, (Instant, Instant)),
+    ) {
         let pair = self.decided.pair();
         let owed = match outcome.side {
             Side::Decode if pair => {
@@ -725,7 +739,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             Arm::Engine { door, gateway } => {
                 if let Some(held) = self.held() {
                     debug_assert_eq!(held.lease.id, lease);
-                    door.say_completed(*gateway, &held, outcome, (sent, now));
+                    on_engine(door, *gateway, &held, outcome, (sent, now));
                 }
             }
             #[cfg(feature = "follower")]
@@ -1222,6 +1236,15 @@ impl<D: Deref<Target: DecisionEngine>> Drop for DecisionGuard<D> {
             return;
         }
         self.released(ReleaseReason::Abandoned, Instant::now());
+    }
+}
+
+#[cfg(feature = "in-process")]
+impl DecisionGuard<&'static InProcess> {
+    pub(super) fn completed_on(&mut self, w: Option<&dyn Worker>, outcome: &Outcome, now: Instant) {
+        self.finish_completed(outcome, now, |d, g, h, o, t| {
+            d.say_completed_on(w, g, h, o, t);
+        });
     }
 }
 

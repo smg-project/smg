@@ -623,7 +623,8 @@ impl SideEnd {
     /// handle does nothing.
     pub fn reported(&self, outcome: Outcome) {
         if let Some(c) = &self.1 {
-            return c.mark(1 + u8::from(outcome.class != TransportClass::Ok));
+            c.mark_outcome(outcome.class == TransportClass::Ok);
+            return;
         }
         let Some(told) = &self.0 else {
             return;
@@ -639,7 +640,8 @@ impl SideEnd {
     /// for a side whose answer several readers tell.
     pub fn reported_unless_failed(&self, outcome: Outcome) {
         if let Some(c) = &self.1 {
-            return c.mark(1 + u8::from(outcome.class != TransportClass::Ok));
+            c.mark_outcome(outcome.class == TransportClass::Ok);
+            return;
         }
         let Some(told) = &self.0 else {
             return;
@@ -706,6 +708,10 @@ impl fmt::Debug for SideEnd {
 pub struct RequestEnd(SideEnd);
 
 impl RequestEnd {
+    pub(super) fn from_unleased(credit: Arc<UnleasedCredit>) -> Self {
+        Self(SideEnd(None, Some(credit)))
+    }
+
     /// The handle on the end of the request `guard` counts.
     #[inline]
     pub fn of(guard: &WorkerLoadGuard) -> Self {
@@ -720,7 +726,7 @@ impl RequestEnd {
     #[inline]
     pub fn report(&self, status: u16, answered: impl FnOnce() -> bool) {
         if let Some(c) = &self.0 .1 {
-            c.mark(1 + u8::from(status >= 400));
+            c.mark_outcome(status < 400);
         } else if !self.0.is_empty() {
             reported(&self.0, status, answered());
         }

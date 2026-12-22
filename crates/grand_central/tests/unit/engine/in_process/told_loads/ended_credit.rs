@@ -783,3 +783,366 @@ async fn pre_dispatch_report_does_not_precreate_rows_or_dirty_holds_any() {
     );
     task.abort();
 }
+
+#[tokio::test]
+async fn leased_completion_with_unseen_snapshot_does_not_scan_registry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use smg_worker::registry::{event::WorkerEvent, WorkerId as ObjectId};
+    use tokio::sync::broadcast::Receiver;
+
+    use crate::engine::{in_process::membership::Members, view::FixedFacts};
+
+    struct CountingMembers {
+        inner: Arc<WorkerRegistry>,
+        standing_calls: AtomicUsize,
+        facts_of_calls: AtomicUsize,
+    }
+
+    impl Members for CountingMembers {
+        fn events(&self) -> Receiver<WorkerEvent> {
+            self.inner.subscribe_events()
+        }
+
+        fn standing(&self) -> Vec<(ObjectId, Arc<dyn Worker>)> {
+            self.standing_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.get_all_with_ids()
+        }
+
+        fn facts_of(&self, _worker: &Arc<dyn Worker>) -> FixedFacts {
+            self.facts_of_calls.fetch_add(1, Ordering::Relaxed);
+            FixedFacts::default()
+        }
+    }
+
+    let a = ready_worker("http://ended-unseen-leased-a:8000", MODEL);
+    let b = ready_worker("http://ended-unseen-leased-b:8000", MODEL);
+    let workers = vec![Arc::clone(&a), Arc::clone(&b)];
+    let list = PublishedList::new(Arc::from(workers.clone()));
+    let registry = Arc::new(WorkerRegistry::new());
+    for w in &workers {
+        registry.register(Arc::clone(w)).expect("registered");
+    }
+    let counting = Arc::new(CountingMembers {
+        inner: Arc::clone(&registry),
+        standing_calls: AtomicUsize::new(0),
+        facts_of_calls: AtomicUsize::new(0),
+    });
+
+    let mut rx = None;
+    let feed = TestFeed::attached_to(|loads| rx = loads);
+    let engine: &'static InProcess =
+        Box::leak(Box::new(InProcess::new(least_load_doc(1, None, 1))));
+    engine.set_registry(Arc::clone(&counting) as Arc<dyn Members>);
+    engine.set_loads(rx.expect("feed rx"));
+    let t0 = Instant::now();
+    feed.publish(&HashMap::from([
+        (a.url().to_owned(), rank_load(0, 0, 0, t0)),
+        (b.url().to_owned(), rank_load(0, 1, 128, t0)),
+    ]));
+    let task = run_static(engine).await;
+
+    counting.standing_calls.store(0, Ordering::Relaxed);
+    counting.facts_of_calls.store(0, Ordering::Relaxed);
+
+    let req = || PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+    let mut first = engine.place(&req()).expect("leased first");
+    assert!(first.leased(), "explain.sample forces leased placement");
+    assert_eq!(first.worker.url(), a.url());
+    first.sent(Side::Single);
+
+    let t1 = wait_next_micro(engine, engine.clock.micros(Instant::now()));
+    feed.publish(&HashMap::from([
+        (a.url().to_owned(), rank_load(1, 0, 0, t1)),
+        (b.url().to_owned(), rank_load(0, 1, 128, t1)),
+    ]));
+    let _ = wait_next_micro(engine, engine.clock.micros(t1));
+    first.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+
+    assert_eq!(
+        counting.standing_calls.load(Ordering::Relaxed),
+        0,
+        "leased completion with unseen snapshot must not scan the whole registry"
+    );
+    assert_eq!(
+        counting.facts_of_calls.load(Ordering::Relaxed),
+        0,
+        "leased completion must not call Members::facts_of from a request thread"
+    );
+
+    settle().await;
+    assert_eq!(
+        engine
+            .place(&req())
+            .expect("after leased unseen completion")
+            .worker
+            .url(),
+        a.url(),
+        "leased completion must still credit a against the unseen snapshot in O(1)"
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn encode_end_on_unleased_placement_preserves_main_send_instant_and_credit() {
+    let a = ready_worker("http://ended-enc-a:8000", MODEL);
+    let b = ready_worker("http://ended-enc-b:8000", MODEL);
+    let workers = vec![Arc::clone(&a), Arc::clone(&b)];
+    let list = PublishedList::new(Arc::from(workers.clone()));
+    let (engine, tx, task) = start_engine(least_load_doc(1, None, 0), &workers).await;
+    let req = || PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+
+    // Part 1: Encode end before main Side::Single send must not wipe the decision instant to 0.
+    let t0 = Instant::now();
+    tx.send_replace(single_snap(
+        &workers,
+        &[(0, 0, 0, 0, t0), (1, 0, 1, 128, t0)],
+    ));
+    settle().await;
+
+    let _ = wait_next_micro(engine, engine.clock.micros(t0));
+    let mut first = engine.place(&req()).expect("first unleased");
+    assert_eq!(first.worker.url(), a.url());
+    first.ended(Side::Encode, Outcome::reported(200, TransportClass::Ok));
+
+    // A report sampled before the real send must NOT release the send's dispatch credit.
+    let before_send = wait_next_micro(engine, engine.clock.micros(Instant::now()));
+    tx.send_replace(single_snap(
+        &workers,
+        &[(0, 0, 0, 0, before_send), (1, 0, 1, 128, before_send)],
+    ));
+    settle().await;
+
+    let _ = wait_next_micro(engine, engine.clock.micros(before_send));
+    first.sent(Side::Single);
+    assert_eq!(
+        engine
+            .place(&req())
+            .expect("while first is in flight")
+            .worker
+            .url(),
+        b.url(),
+        "encode end before main send must preserve dispatch credit against earlier report"
+    );
+
+    // Report sampled after the real send; main end must still credit completion.
+    let after_send = wait_next_micro(engine, engine.clock.micros(Instant::now()));
+    tx.send_replace(single_snap(
+        &workers,
+        &[(0, 1, 0, 0, after_send), (1, 0, 1, 128, after_send)],
+    ));
+    settle().await;
+    let _ = wait_next_micro(engine, engine.clock.micros(after_send));
+    first.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    assert_eq!(
+        engine
+            .place(&req())
+            .expect("after main end following pre-send encode end")
+            .worker
+            .url(),
+        a.url(),
+        "main completion credit must survive an earlier encode end"
+    );
+
+    // Part 2: Encode end between main send and main end must not wipe the recorded send instant.
+    let t2 = wait_next_micro(engine, engine.clock.micros(Instant::now()));
+    tx.send_replace(single_snap(
+        &workers,
+        &[(0, 0, 0, 0, t2), (1, 0, 1, 128, t2)],
+    ));
+    settle().await;
+    let mut second = engine.place(&req()).expect("second unleased");
+    assert_eq!(second.worker.url(), a.url());
+    second.sent(Side::Single);
+    second.ended(Side::Encode, Outcome::reported(200, TransportClass::Ok));
+
+    let t3 = wait_next_micro(engine, engine.clock.micros(Instant::now()));
+    tx.send_replace(single_snap(
+        &workers,
+        &[(0, 1, 0, 0, t3), (1, 0, 1, 128, t3)],
+    ));
+    settle().await;
+    let _ = wait_next_micro(engine, engine.clock.micros(t3));
+    second.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    assert_eq!(
+        engine
+            .place(&req())
+            .expect("after main end following mid-flight encode end")
+            .worker
+            .url(),
+        a.url(),
+        "encode end after main send must not erase send timestamp needed for completion credit"
+    );
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn tell_loads_uses_delta_snapshots_for_ended_credit_and_refreshes_on_reload() {
+    use smg_worker::test_support::WorkerMonitor;
+
+    use super::{IncrementalSink, WaitingSample};
+    use crate::{engine::in_process::membership::Members, load::SignalCells};
+
+    let a = ready_worker("http://ended-delta-a:8000", MODEL);
+    let b = ready_worker("http://ended-delta-b:8000", MODEL);
+    let workers = vec![Arc::clone(&a), Arc::clone(&b)];
+    let list_a = PublishedList::new(Arc::from(vec![Arc::clone(&a)]));
+    let list_b = PublishedList::new(Arc::from(vec![Arc::clone(&b)]));
+    let registry = Arc::new(WorkerRegistry::new());
+    for w in &workers {
+        registry.register(Arc::clone(w)).expect("registered");
+    }
+
+    let engine: &'static InProcess =
+        Box::leak(Box::new(InProcess::new(least_load_doc(1, Some(5_000), 0))));
+    engine.set_registry(Arc::clone(&registry) as Arc<dyn Members>);
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        Arc::clone(&registry),
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+    let mut members = None;
+    engine.follow_registry(&mut members);
+    let mut cells = SignalCells::default();
+
+    let req_a = || PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()));
+    let req_b = || PlaceRequest::of(MODEL, WorkerLists::Single(list_b.lent()));
+
+    // Place a send on `b` before `snap0` so `b`'s row exists ahead of the reload.
+    let mut on_b = engine.place(&req_b()).expect("first on b");
+    on_b.sent(Side::Single);
+
+    // Non-ZMQ `apply_pushed_load` subtracts `PUSHED_ONE_WAY_MARGIN`, so offset `received_at`
+    // forward to place `sampled_at` cleanly behind each dispatch.
+    let margin = std::time::Duration::from_millis(50);
+    let t0 = wait_next_micro(engine, engine.clock.micros(Instant::now())) + margin;
+    monitor.apply_pushed_load(&a, 0, &WaitingSample(0), t0);
+    monitor.apply_pushed_load(&b, 0, &WaitingSample(128), t0);
+    monitor.flush_pushed_for_test();
+    let snap0 = monitor.load_snapshot();
+    engine.tell_loads(&mut members, &mut cells, &snap0);
+
+    // Reload to delay = 0 ms without calling follow_registry: next delta must refresh all rows
+    // (including `b`, even though only `a` changed in `snap1`).
+    engine
+        .apply(least_load_doc(2, None, 0))
+        .expect("reload gen 2");
+
+    let mut first = engine.place(&req_a()).expect("first on a");
+    assert_eq!(first.worker.url(), a.url());
+    first.sent(Side::Single);
+
+    // Push a delta changing ONLY `a` (snapshot carries changed_since delta for `a`).
+    let t1 = wait_next_micro(engine, engine.clock.micros(Instant::now())) + margin;
+    monitor.apply_pushed_load(&a, 0, &WaitingSample(1), t1);
+    monitor.flush_pushed_for_test();
+    let snap1 = monitor.load_snapshot();
+    let changed1: Vec<_> = snap1
+        .changed_since(members.as_ref().expect("follow").told_cursor)
+        .expect("LoadState push must yield an incremental delta")
+        .collect();
+    assert_eq!(changed1, [a.url()]);
+    engine.tell_loads(&mut members, &mut cells, &snap1);
+    assert_eq!(members.as_ref().expect("follow").told_gen, 2);
+
+    // Push a second incremental delta changing ONLY `a` under the same generation (delta arm).
+    let mut second = engine.place(&req_a()).expect("second on a");
+    assert_eq!(second.worker.url(), a.url());
+    second.sent(Side::Single);
+    let t2 = wait_next_micro(engine, engine.clock.micros(Instant::now())) + margin;
+    monitor.apply_pushed_load(&a, 0, &WaitingSample(2), t2);
+    monitor.flush_pushed_for_test();
+    let snap2 = monitor.load_snapshot();
+    let changed2: Vec<_> = snap2
+        .changed_since(members.as_ref().expect("follow").told_cursor)
+        .expect("second LoadState push must take the changed_since delta arm")
+        .collect();
+    assert_eq!(changed2, [a.url()]);
+    engine.tell_loads(&mut members, &mut cells, &snap2);
+
+    let (pub_a, pub_a_at, _) = snap2.scored_coverage_for(a.as_ref()).expect("a coverage");
+    let (pub_b, pub_b_at, _) = snap2.scored_coverage_for(b.as_ref()).expect("b coverage");
+    let latest_told = engine
+        .clock
+        .micros(pub_a_at)
+        .max(engine.clock.micros(pub_b_at));
+    let _ = wait_next_micro(engine, latest_told);
+    first.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    second.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    on_b.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+
+    let (credit_map, delay) = engine
+        .standing_spec()
+        .engine()
+        .counting_ended()
+        .next()
+        .expect("least_load counts ended");
+    let rank_a = (worker_id(a.as_ref()), 0);
+    let rank_b = (worker_id(b.as_ref()), 0);
+    let tally = credit_map.credits().tally.load();
+    let done_a = tally
+        .get(&rank_a)
+        .map_or(0, |row| row.release_counting(0, pub_a, delay));
+    let done_b = tally
+        .get(&rank_b)
+        .map_or(0, |row| row.release_counting(0, pub_b, delay));
+    assert_eq!(
+        done_a, 2,
+        "delta tell_loads must update a's ended-credit publication and allow both completions"
+    );
+    assert_eq!(
+        done_b, 1,
+        "reload changing generation/delay must refresh unchanged worker b's row too"
+    );
+}
+
+#[tokio::test]
+async fn manual_membership_without_registry_still_credits_completions() {
+    let a = ready_worker("http://ended-manual-a:8000", MODEL);
+    let b = ready_worker("http://ended-manual-b:8000", MODEL);
+    let workers = vec![Arc::clone(&a), Arc::clone(&b)];
+    let list = PublishedList::new(Arc::from(workers.clone()));
+    let (tx, rx) = watch::channel(Arc::new(LoadSnapshot::default()));
+    let engine: &'static InProcess =
+        Box::leak(Box::new(InProcess::new(least_load_doc(1, None, 0))));
+    // Host manages membership manually (no set_registry): joined + set_loads + run.
+    engine.joined(a.url());
+    engine.joined(b.url());
+    engine.set_loads(rx);
+    let task = run_static(engine).await;
+
+    let t0 = Instant::now();
+    tx.send_replace(single_snap(
+        &workers,
+        &[(0, 0, 0, 0, t0), (1, 0, 1, 128, t0)],
+    ));
+    settle().await;
+
+    let req = || PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+    let mut first = engine.place(&req()).expect("manual first");
+    assert_eq!(first.worker.url(), a.url());
+    first.sent(Side::Single);
+
+    let t1 = wait_next_micro(engine, engine.clock.micros(Instant::now()));
+    tx.send_replace(single_snap(
+        &workers,
+        &[(0, 1, 0, 0, t1), (1, 0, 1, 128, t1)],
+    ));
+    settle().await;
+    let _ = wait_next_micro(engine, engine.clock.micros(t1));
+    first.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+
+    assert_eq!(
+        engine
+            .place(&req())
+            .expect("manual after completion")
+            .worker
+            .url(),
+        a.url(),
+        "manual-membership host without set_registry must still credit completions"
+    );
+    task.abort();
+}

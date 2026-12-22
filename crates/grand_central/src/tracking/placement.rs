@@ -456,19 +456,24 @@ impl Encoders {
         o: &Outcome,
         at: impl FnOnce() -> Instant,
     ) {
+        if side == Side::Encode {
+            return;
+        }
         let Some(Owed::Counts(s)) = self.0.as_deref_mut().and_then(|n| n.send.as_mut()) else {
             return;
         };
-        let Err(sent) = std::mem::replace(&mut s.at, Err(0)) else {
+        let Err(sent) = s.at else {
             return;
         };
-        if side != Side::Encode
-            && o.class == TransportClass::Ok
+        s.at = Err(0);
+        if o.class == TransportClass::Ok
             && (o.served == WorkerId(0) || o.served == s.worker)
             && s.door.may_count_ended(sent)
         {
-            s.door
-                .record_ended(Some(w), ((s.worker, s.dp_rank), sent, at()));
+            s.door.record_ended(
+                Some(w),
+                ((s.worker, s.dp_rank), sent, s.door.clock_micros(at())),
+            );
         }
     }
 
@@ -1229,7 +1234,11 @@ impl Placement<'_> {
             served,
             ..outcome
         };
-        held.completed(&outcome, at());
+        let worker = match (side, target.pair) {
+            (Side::Decode, Some(_)) => self.decode.as_deref(),
+            _ => Some(self.worker.as_ref()),
+        };
+        held.completed_on(worker, &outcome, at());
     }
 }
 

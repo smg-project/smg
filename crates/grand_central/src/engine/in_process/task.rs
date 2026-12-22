@@ -93,23 +93,28 @@ impl Loads {
     }
 
     #[inline(always)]
-    pub(super) fn may_count_ended(&self, sent: u64) -> bool {
-        sent != 0
-            && (sent <= self.latest_sample.load(Ordering::Acquire)
-                || self.seen_published.load(Ordering::Acquire) != published_loads())
+    pub(super) fn may_count_ended(&self, sent: u64, tracked: bool) -> bool {
+        if sent == 0 {
+            return false;
+        }
+        let seen = self.seen_published.load(Ordering::Acquire);
+        let latest = self.latest_sample.load(Ordering::Acquire);
+        sent <= latest
+            || seen != published_loads()
+            || (!tracked && self.has_loads.load(Ordering::Acquire))
     }
 
-    pub(super) fn latest_snapshot(&self) -> (Option<Arc<LoadSnapshot>>, bool) {
-        let (p, kept) = (published_loads(), self.newest.load_full());
+    pub(super) fn with_latest<R>(&self, f: impl FnOnce(&LoadSnapshot) -> Option<R>) -> Option<R> {
+        let p = published_loads();
         if self.seen_published.load(Ordering::Acquire) != p {
-            if let Some(s) = self.feed.lock().1.as_ref().map(|r| Arc::clone(&r.borrow())) {
-                if kept.as_ref().is_none_or(|k| !Arc::ptr_eq(&s, k)) {
-                    return (Some(s), true);
-                }
+            let unseen = self.feed.lock().1.as_ref().map(|r| Arc::clone(&r.borrow()));
+            if let Some(s) = unseen {
+                return f(&s);
             }
             self.seen_published.store(p, Ordering::Release);
         }
-        (kept, false)
+        let kept = self.newest.load();
+        f(kept.as_deref()?)
     }
 }
 

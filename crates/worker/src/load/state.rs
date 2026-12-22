@@ -1163,7 +1163,7 @@ impl<G: Generation> LoadState<G> {
     /// Publishers serialize on the watch channel's internal lock; a snapshot no reader holds is
     /// edited in place, one a reader holds copies only the changed paths.
     fn rebuild(&self, mutate: impl FnOnce(&mut LoadSnapshot, &mut ChangedBuilder)) {
-        if self.tx.send_if_modified(|snapshot| {
+        self.tx.send_if_modified(|snapshot| {
             let mut builder = ChangedBuilder::Empty;
             let changed = if let Some(alone) = Arc::get_mut(snapshot) {
                 mutate(alone, &mut builder);
@@ -1186,11 +1186,10 @@ impl<G: Generation> LoadState<G> {
             };
             if changed {
                 self.publishes.fetch_add(1, Ordering::Relaxed);
+                PUBLISHED_LOADS.fetch_add(1, Ordering::Release);
             }
             changed
-        }) {
-            PUBLISHED_LOADS.fetch_add(1, Ordering::Release);
-        }
+        });
     }
 }
 

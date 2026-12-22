@@ -378,9 +378,18 @@ pub trait DecisionEngine {
     /// The host's event of a lease at `now`: a side's dispatch, a side's end, or a release.
     fn say(&self, gateway: GatewayId, held: &HeldDecision<'_>, said: Said, now: Instant);
 
+    /// [`Self::say`] of `Said::Completed(outcome)` at `now`, for a side dispatched at `sent`.
     #[doc(hidden)]
-    fn say_completed(&self, g: GatewayId, h: &HeldDecision<'_>, o: Outcome, t: (Instant, Instant)) {
-        self.say(g, h, Said::Completed(o), t.1);
+    fn say_completed(
+        &self,
+        gateway: GatewayId,
+        held: &HeldDecision<'_>,
+        outcome: Outcome,
+        sent: Instant,
+        now: Instant,
+    ) {
+        let _ = sent;
+        self.say(gateway, held, Said::Completed(outcome), now);
     }
 
     /// One pass of the engine's clock at `now`, about once a second: what lives past its end is

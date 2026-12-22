@@ -851,39 +851,49 @@ mod kept_send {
         assert_eq!(sends_for(engine, w.as_ref()), 0);
 
         let p = place();
+        let bare = p.guard(None);
+        assert!(
+            bare.kept().is_none(),
+            "Kept::Send guard(None) keeps a bare guard even when counting ended"
+        );
+        assert!(RequestEnd::of(&bare).is_empty());
+        assert!(!p.end_of(|| RequestEnd::of(&bare)).is_empty());
+        drop((bare, p));
+
+        let p = place();
         let g1 = p.guard_keeping_end(Some("k"));
         assert!(!p.keeps_side());
         assert!(!RequestEnd::of(&g1).is_empty());
         assert!(!p.end_of(|| RequestEnd::of(&g1)).is_empty());
         p.ended(500, || panic!("Kept::Send ended must not invoke answered"));
         let g2 = p.guard(None);
-        assert_eq!(sends_for(engine, w.as_ref()), 1);
+        assert_eq!(sends_for(engine, w.as_ref()), 2);
         assert!(Arc::ptr_eq(&p.into_guarded_worker(), &w));
         drop((g1, g2));
-        assert_eq!(sends_for(engine, w.as_ref()), 1);
-
-        let p = place();
-        let a = p.ahead(None);
-        assert_eq!(sends_for(engine, w.as_ref()), 1);
-        drop((a, p));
-        assert_eq!(sends_for(engine, w.as_ref()), 1);
-
-        let p = place();
-        let a = p.ahead(None);
-        assert_eq!(sends_for(engine, w.as_ref()), 1);
-        let g = p.sent(a);
         assert_eq!(sends_for(engine, w.as_ref()), 2);
+
+        let p = place();
+        let a = p.ahead(None);
+        assert_eq!(sends_for(engine, w.as_ref()), 2);
+        drop((a, p));
+        assert_eq!(sends_for(engine, w.as_ref()), 2);
+
+        let p = place();
+        let a = p.ahead(None);
+        assert_eq!(sends_for(engine, w.as_ref()), 2);
+        let g = p.sent(a);
+        assert_eq!(sends_for(engine, w.as_ref()), 3);
         drop((g, p));
 
         let (_, u, _) = place().unsent();
         drop(u.expect("Kept::Send yields Unsent"));
-        assert_eq!(sends_for(engine, w.as_ref()), 2);
+        assert_eq!(sends_for(engine, w.as_ref()), 3);
 
         let (worker, u, _) = place().unsent();
         let g = u
             .expect("Kept::Send yields Unsent")
             .sent(WorkerLoadGuard::with_key(worker, None));
-        assert_eq!(sends_for(engine, w.as_ref()), 3);
+        assert_eq!(sends_for(engine, w.as_ref()), 4);
         drop(g);
 
         let mut headers = http::HeaderMap::new();
@@ -893,7 +903,7 @@ mod kept_send {
         let p = place().issuing(&issued);
         assert!(p.issued_session().is_some());
         drop(p.guard(None));
-        assert_eq!(sends_for(engine, w.as_ref()), 4);
+        assert_eq!(sends_for(engine, w.as_ref()), 5);
     }
 
     #[test]
@@ -1058,5 +1068,208 @@ mod kept_send {
             .expect("gen2 sent.in_flight applies");
         let placed_if = Placed::try_from(p_if).expect("single");
         assert!(matches!(placed_if.engine.as_deref(), Some(Kept::Engine(_))));
+    }
+
+    #[test]
+    fn unleased_credit_concurrent_marks_never_double_fire_or_credit_after_fail() {
+        use std::{sync::atomic::AtomicUsize, time::Duration};
+
+        use smg_worker::{
+            load::state::LoadSnapshot,
+            test_support::WorkerRegistry,
+            worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
+        };
+
+        let engine = hosted(&power_of_two_spec());
+        let w = ready_worker("http://w-cas:8000", MODEL);
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register(Arc::clone(&w)).expect("registered");
+        engine.set_registry(registry);
+        let members = single_pool(vec![Arc::clone(&w)]);
+
+        let placed = Placed::try_from(engine.place(&req(MODEL, &members, None)).expect("places"))
+            .expect("single");
+        drop(placed.guard(None));
+
+        thread::sleep(Duration::from_millis(2));
+        let sampled_at = Instant::now();
+        let snap = LoadSnapshot::from_loads_with_sources_for_test(
+            vec![(
+                w.url().to_owned(),
+                WorkerLoadResponse {
+                    dp_rank_count: 1,
+                    sampled_at: Some(sampled_at),
+                    loads: vec![SchedulerLoadSnapshot {
+                        dp_rank: 0,
+                        num_running_reqs: 10,
+                        sampled_at: Some(sampled_at),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            )],
+            |_| Some(Arc::clone(&w)),
+        );
+        let pub_id = snap
+            .scored_coverage_for(w.as_ref())
+            .expect("scored coverage")
+            .0;
+        engine.reported(&snap, sampled_at);
+        thread::sleep(Duration::from_millis(2));
+
+        let rank = (worker_id(w.as_ref()), 0);
+        let sent_at = 1u64;
+        let (credit_map, delay) = engine
+            .standing_spec()
+            .engine()
+            .counting_ended()
+            .next()
+            .expect("power_of_two counts ended");
+        let done_now = || {
+            let tally = credit_map.credits().tally.load();
+            tally
+                .get(&rank)
+                .map_or(0, |row| row.release_counting(0, pub_id, delay))
+        };
+
+        // 1. Concurrent Ok+Ok records exactly once on drop; concurrent Ok+Fail records zero.
+        let rounds = 200usize;
+        for (other_ok, label) in [(true, "ok-vs-ok"), (false, "ok-vs-fail")] {
+            for round in 0..rounds {
+                let credit = Arc::new(UnleasedCredit {
+                    door: engine,
+                    worker: Arc::clone(&w),
+                    rank,
+                    sent_micros: sent_at,
+                    ended_micros: AtomicU64::new(0),
+                    state: AtomicU8::new(0),
+                });
+                let before = done_now();
+                let go = Arc::new(AtomicUsize::new(0));
+                let c1 = Arc::clone(&credit);
+                let g1 = Arc::clone(&go);
+                let t = thread::spawn(move || {
+                    g1.fetch_add(1, Ordering::AcqRel);
+                    while g1.load(Ordering::Acquire) < 2 {
+                        std::hint::spin_loop();
+                    }
+                    c1.mark_outcome(other_ok);
+                    drop(c1);
+                });
+                go.fetch_add(1, Ordering::AcqRel);
+                while go.load(Ordering::Acquire) < 2 {
+                    std::hint::spin_loop();
+                }
+                credit.mark_outcome(true);
+                drop(credit);
+                t.join().expect("racer joined");
+
+                let delta = done_now() - before;
+                let expected = u32::from(other_ok);
+                assert_eq!(
+                    delta, expected,
+                    "{label} round {round}: final drop must credit {expected}"
+                );
+            }
+        }
+
+        // 2. Sequential 200 on clone 1 then 503 on clone 2 after guard drop must suppress credit.
+        let p_multi = Placed::try_from(engine.place(&req(MODEL, &members, None)).expect("places"))
+            .expect("single");
+        let g_multi = p_multi.guard_keeping_end(None);
+        let debug_str = format!("{p_multi:?}");
+        assert!(
+            !debug_str.contains("InProcess"),
+            "Placed Debug must not dump InProcess: {debug_str}"
+        );
+        let e1 = RequestEnd::of(&g_multi);
+        let e2 = e1.clone();
+        let before = done_now();
+        drop((p_multi, g_multi));
+        e1.report(200, || true);
+        drop(e1);
+        assert_eq!(
+            done_now() - before,
+            0,
+            "credit must wait until outstanding RequestEnd clones drop"
+        );
+        e2.report(503, || false);
+        drop(e2);
+        assert_eq!(
+            done_now() - before,
+            0,
+            "failure reported by another RequestEnd clone must suppress credit"
+        );
+
+        // 3. Slow downstream client: guard dropped AFTER a newer report must use the report-time
+        // timestamp from upstream EOF, so it does NOT discount the newer report.
+        let p_slow = Placed::try_from(engine.place(&req(MODEL, &members, None)).expect("places"))
+            .expect("single");
+        let g_slow = p_slow.guard_keeping_end(None);
+        let e_slow = RequestEnd::of(&g_slow);
+        drop(p_slow);
+        thread::sleep(Duration::from_millis(2));
+        let t_mid = Instant::now();
+        let snap_mid = LoadSnapshot::from_loads_with_sources_for_test(
+            vec![(
+                w.url().to_owned(),
+                WorkerLoadResponse {
+                    dp_rank_count: 1,
+                    sampled_at: Some(t_mid),
+                    loads: vec![SchedulerLoadSnapshot {
+                        dp_rank: 0,
+                        num_running_reqs: 10,
+                        sampled_at: Some(t_mid),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            )],
+            |_| Some(Arc::clone(&w)),
+        );
+        engine.reported(&snap_mid, t_mid);
+        thread::sleep(Duration::from_millis(2));
+        // Upstream EOF reports 200 NOW (before snap_later is published).
+        e_slow.report(200, || true);
+        drop(e_slow);
+
+        // Newer report arrives while downstream client still holds g_slow.
+        thread::sleep(Duration::from_millis(2));
+        let t_later = Instant::now();
+        let snap_later = LoadSnapshot::from_loads_with_sources_for_test(
+            vec![(
+                w.url().to_owned(),
+                WorkerLoadResponse {
+                    dp_rank_count: 1,
+                    sampled_at: Some(t_later),
+                    loads: vec![SchedulerLoadSnapshot {
+                        dp_rank: 0,
+                        num_running_reqs: 10,
+                        sampled_at: Some(t_later),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            )],
+            |_| Some(Arc::clone(&w)),
+        );
+        let pub_later = snap_later
+            .scored_coverage_for(w.as_ref())
+            .expect("later coverage")
+            .0;
+        engine.reported(&snap_later, t_later);
+        thread::sleep(Duration::from_millis(2));
+        // Slow client finally drops g_slow after snap_later: must NOT discount snap_later!
+        drop(g_slow);
+        let done_later = credit_map
+            .credits()
+            .tally
+            .load()
+            .get(&rank)
+            .map_or(0, |row| row.release_counting(0, pub_later, delay));
+        assert_eq!(
+            done_later, 0,
+            "slow downstream guard drop must use upstream EOF timestamp and not discount newer report"
+        );
     }
 }

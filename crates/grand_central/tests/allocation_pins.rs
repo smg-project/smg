@@ -1782,73 +1782,79 @@ mod in_process {
 
     #[test]
     fn a_request_decided_with_none_made_allocates_its_owed_send_alone() {
-        let document = PolicySpec::preset("power_of_two").expect("a preset of this build");
-        let engine = engine_under(document, "power_of_two", None);
-        let list = ready_list(1);
-        let cell = ListCell::default();
-        let lent = LentList::of(&list, &cell);
-        let request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
-        for _ in 0..=SENDS_KEPT {
-            served(engine, &request, &list);
-        }
-        for _ in 0..256 {
+        for preset in ["power_of_two", "least_load"] {
+            let document = PolicySpec::preset(preset).expect("a preset of this build");
+            let engine = engine_under(document, preset, None);
+            let list = ready_list(1);
+            let cell = ListCell::default();
+            let lent = LentList::of(&list, &cell);
+            let request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
+            for _ in 0..=SENDS_KEPT {
+                served(engine, &request, &list);
+            }
+            for _ in 0..256 {
+                let freed = frees();
+                let (_, allocations) = allocations_during(|| served(engine, &request, &list));
+                let counted = (allocations, frees() - freed);
+                assert_eq!(
+                    counted,
+                    (OWED_SEND, OWED_SEND),
+                    "{preset}: its owed send, once"
+                );
+            }
+            let classic_serve = || {
+                let placed = smg_grand_central::tracking::Placed::from(Arc::clone(&list[0]));
+                drop(placed.guard(None));
+            };
+            let placed_serve = || {
+                let placement = engine.place(&request).expect("a worker of the list");
+                let placed = smg_grand_central::tracking::Placed::try_from(placement)
+                    .expect("single placement");
+                drop(placed.guard(None));
+            };
+            classic_serve();
+            placed_serve();
+            let classic_allocs = allocations_during(classic_serve).1;
+            for _ in 0..256 {
+                let freed = frees();
+                let ((), allocations) = allocations_during(placed_serve);
+                assert_eq!(
+                    (allocations, frees() - freed),
+                    (classic_allocs + OWED_SEND, classic_allocs + OWED_SEND),
+                    "{preset}: Placed::try_from adds no side or Kept box over OWED_SEND"
+                );
+            }
+            let pair_serve = || {
+                let p0 = smg_grand_central::tracking::Placed::try_from(
+                    engine.place(&request).expect("a worker of the list"),
+                )
+                .expect("single placement");
+                let p1 = smg_grand_central::tracking::Placed::try_from(
+                    engine.place(&request).expect("a worker of the list"),
+                )
+                .expect("single placement");
+                let g0 = p0.guard(None);
+                let g1 = p1.guard(None);
+                drop((g0, g1, p0, p1));
+            };
             let freed = frees();
-            let (_, allocations) = allocations_during(|| served(engine, &request, &list));
-            let counted = (allocations, frees() - freed);
-            assert_eq!(counted, (OWED_SEND, OWED_SEND), "its owed send, once");
-        }
-        let classic_serve = || {
-            let placed = smg_grand_central::tracking::Placed::from(Arc::clone(&list[0]));
-            drop(placed.guard(None));
-        };
-        let placed_serve = || {
-            let placement = engine.place(&request).expect("a worker of the list");
-            let placed =
-                smg_grand_central::tracking::Placed::try_from(placement).expect("single placement");
-            drop(placed.guard(None));
-        };
-        classic_serve();
-        placed_serve();
-        let classic_allocs = allocations_during(classic_serve).1;
-        for _ in 0..256 {
+            let ((), allocations) = allocations_during(pair_serve);
+            assert_eq!(
+                (allocations, frees() - freed),
+                (
+                    2 * (classic_allocs + OWED_SEND) + 1,
+                    2 * (classic_allocs + OWED_SEND) + 1
+                ),
+                "{preset}: second concurrent Placed::try_from allocates and frees its overflow slot without leaking"
+            );
             let freed = frees();
             let ((), allocations) = allocations_during(placed_serve);
             assert_eq!(
                 (allocations, frees() - freed),
                 (classic_allocs + OWED_SEND, classic_allocs + OWED_SEND),
-                "Placed::try_from adds no side or Kept box over OWED_SEND"
+                "{preset}: thread-local slot stays warm after concurrent burst"
             );
         }
-        let pair_serve = || {
-            let p0 = smg_grand_central::tracking::Placed::try_from(
-                engine.place(&request).expect("a worker of the list"),
-            )
-            .expect("single placement");
-            let p1 = smg_grand_central::tracking::Placed::try_from(
-                engine.place(&request).expect("a worker of the list"),
-            )
-            .expect("single placement");
-            let g0 = p0.guard(None);
-            let g1 = p1.guard(None);
-            drop((g0, g1, p0, p1));
-        };
-        let freed = frees();
-        let ((), allocations) = allocations_during(pair_serve);
-        assert_eq!(
-            (allocations, frees() - freed),
-            (
-                2 * (classic_allocs + OWED_SEND) + 1,
-                2 * (classic_allocs + OWED_SEND) + 1
-            ),
-            "second concurrent Placed::try_from allocates and frees its overflow slot without leaking"
-        );
-        let freed = frees();
-        let ((), allocations) = allocations_during(placed_serve);
-        assert_eq!(
-            (allocations, frees() - freed),
-            (classic_allocs + OWED_SEND, classic_allocs + OWED_SEND),
-            "thread-local slot stays warm after concurrent burst"
-        );
     }
 
     #[test]

@@ -26,7 +26,7 @@ use crate::{
     tracking::lease::{Outcome, Side, Signal},
 };
 
-type RankEnd = ((WorkerId, u16), u64, Instant);
+type RankEnd = ((WorkerId, u16), u64, u64);
 
 impl InProcess {
     /// Tells the stages each joined worker's new report before keeping `newest`.
@@ -44,41 +44,55 @@ impl InProcess {
             let now = tokio::time::Instant::now().into_std();
             let _restated = self.held(|| self.admitted_loads(newest, now));
         }
-        if document.counts_ended {
-            self.follow_so_far(members);
-            let _told = self.held(|| self.tell_ended(&document, members.as_ref(), newest));
-        }
-        if !engine.keeps_loads() {
+        let (keeps, counts) = (engine.keeps_loads(), document.counts_ended);
+        if !keeps && !counts {
             return;
         }
         self.follow_so_far(members);
         let Some(follow) = members.as_mut() else {
+            if counts {
+                let _told = self.held(|| self.tell_ended(&document, None, newest));
+            }
             return;
         };
-        let cursor = newest.cursor();
-        if !follow.tell_all {
+        let (cursor, generation) = (newest.cursor(), document.spec.generation());
+        let full =
+            follow.tell_all || (counts && follow.told_gen != generation) || follow.needs_index();
+        if !full {
             if let Some(changed) = newest.changed_since(follow.told_cursor) {
                 let pending = mem::take(&mut follow.untold);
-                for object in &pending {
-                    if let Some((id, worker)) = follow.joined_object(object) {
-                        self.tell_one(&document, id, worker, newest, cells);
+                let items = pending
+                    .iter()
+                    .filter_map(|o| follow.joined_object(o))
+                    .chain(changed.flat_map(|u| follow.joined_at(u)));
+                for (id, worker, weak) in items {
+                    if counts {
+                        if let Some(w) = weak.upgrade() {
+                            let _ = self.held(|| self.tell_ended_one(&document, id, &*w, newest));
+                        }
                     }
-                }
-                for url in changed {
-                    for (id, worker) in follow.joined_at(url) {
+                    if keeps {
                         self.tell_one(&document, id, worker, newest, cells);
                     }
                 }
                 follow.told_cursor = cursor;
+                follow.told_gen = generation;
                 return;
             }
         }
         follow.tell_all = false;
         follow.untold.clear();
+        if counts {
+            let _told = self.held(|| self.tell_ended(&document, Some(follow), newest));
+        }
+        follow.told_cursor = cursor;
+        follow.told_gen = generation;
+        if !keeps {
+            return;
+        }
         for (id, worker) in follow.joined() {
             self.tell_one(&document, id, worker, newest, cells);
         }
-        follow.told_cursor = cursor;
     }
 
     fn tell_one(
@@ -127,32 +141,41 @@ impl InProcess {
     fn sample_at(&self, min: usize, c: Option<(usize, Instant)>) -> u64 {
         c.filter(|&(n, _)| n >= min).map_or(0, |(_, t)| {
             let s = self.clock.micros(t);
-            self.loads.latest_sample.fetch_max(s, Ordering::Release);
+            if s > self.loads.latest_sample.load(Ordering::Relaxed) {
+                self.loads.latest_sample.fetch_max(s, Ordering::Release);
+            }
             s
         })
     }
 
-    pub(super) fn tell_ended(&self, doc: &InForce, members: Option<&Follow>, snap: &LoadSnapshot) {
-        let g = doc.spec.generation();
-        let one = |id, w: &dyn Worker| {
-            if let Some((p, at, c)) = snap.scored_coverage_for(w) {
-                let sp = &w.metadata().spec;
-                let (s, told) = (self.sample_at(stated_ranks(sp), c), self.clock.micros(at));
-                for (count, delay) in doc.spec.engine().counting_ended() {
-                    count.reported((id, stated_rank(sp)), p, || s, (g, delay), told);
-                }
-            }
-        };
-        if let Some(f) = members {
-            f.each_object(|id, w| one(id, w.as_ref()));
-        } else if let Some(reg) = self.members.get() {
-            for (_, w) in reg.standing() {
-                one(reg.facts_of(&w).id_or(worker_id(w.as_ref())), w.as_ref());
+    fn tell_ended_one(&self, doc: &InForce, id: WorkerId, w: &dyn Worker, snap: &LoadSnapshot) {
+        if let Some((p, at, c)) = snap.scored_coverage_for(w) {
+            let (sp, g) = (&w.metadata().spec, doc.spec.generation());
+            let (s, told) = (self.sample_at(stated_ranks(sp), c), self.clock.micros(at));
+            for (count, delay) in doc.spec.engine().counting_ended() {
+                count.reported((id, stated_rank(sp)), p, || s, (g, delay), told);
             }
         }
     }
 
-    pub(super) fn leased_completed(&self, h: &HeldDecision<'_>, o: &Outcome, t: (u64, Instant)) {
+    pub(super) fn tell_ended(&self, doc: &InForce, members: Option<&Follow>, snap: &LoadSnapshot) {
+        if let Some(f) = members {
+            f.each_object(|id, w| self.tell_ended_one(doc, id, w.as_ref(), snap));
+        } else if let Some(reg) = self.members.get() {
+            for (_, w) in reg.standing() {
+                let id = reg.facts_of(&w).id_or(worker_id(w.as_ref()));
+                self.tell_ended_one(doc, id, w.as_ref(), snap);
+            }
+        }
+    }
+
+    pub(super) fn leased_completed(
+        &self,
+        worker: Option<&dyn Worker>,
+        h: &HeldDecision<'_>,
+        o: &Outcome,
+        t: (u64, Instant),
+    ) {
         let (side, rank) = match (h.lease.side, o.side, h.target.pair) {
             (Side::Single, Side::Single | Side::Decode, _) => {
                 (Side::Single, (h.target.id, h.target.dp_rank))
@@ -165,31 +188,26 @@ impl InProcess {
         if (o.served == WorkerId(0) || o.served == rank.0)
             && lease_events::stages_hear(h.decision, side)
         {
-            self.record_ended(None, (rank, t.0, t.1));
+            self.record_ended(worker, (rank, t.0, self.clock.micros(t.1)));
         }
     }
 
     #[cold]
-    pub(crate) fn record_ended(&self, w: Option<&dyn Worker>, (rank, sent, at): RankEnd) {
+    pub(crate) fn record_ended(&self, w: Option<&dyn Worker>, (rank, sent, ended): RankEnd) {
         let doc = self.in_force();
         if !doc.counts_ended {
             return;
         }
         self.word_caught(|| {
-            let (snap, unseen) = self.loads.latest_snapshot();
-            let row = match (w, snap.as_deref()) {
-                (Some(w), Some(snap)) => snap.scored_coverage_for(w).and_then(|(p, t, c)| {
+            let row = w.and_then(|w| {
+                self.loads.with_latest(|snap| {
+                    let (p, t, c) = snap.scored_coverage_for(w)?;
                     let sp = &w.metadata().spec;
                     let s = self.sample_at(stated_ranks(sp), c);
                     (stated_rank(sp) == rank.1).then(|| ((p, self.clock.micros(t)), s))
-                }),
-                (None, Some(snap)) if unseen => {
-                    self.tell_ended(&doc, None, snap);
-                    None
-                }
-                _ => None,
-            };
-            let (ended, g) = (self.clock.micros(at), doc.spec.generation());
+                })
+            });
+            let g = doc.spec.generation();
             let (latest, s) = row.map_or((None, 0), |(l, s)| (Some(l), s));
             for (count, delay) in doc.spec.engine().counting_ended() {
                 count.completed(rank, (sent, ended), (g, delay), latest, || s);
