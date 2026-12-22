@@ -664,3 +664,67 @@ async fn a_controller_encode_liveness_and_encoder_overload_lift_reach_the_host_t
         drop(placement);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_controller_later_decode_dedups_overload_against_encoder_overload_lift() {
+    for encode_overload in [false, true] {
+        let mut peer = Peer::speaking(2, 2);
+        peer.read_hello().await;
+        let pair = PairHost::of(later(), 1, 1, &peer);
+        let host = &pair.host;
+        let lists = pair.lists(&Open);
+        let three = EncodeLists::of(lists, pair.encoders.lent(), &[HANDS], &[1]);
+        let keys = [Identity::NONE];
+        let items = EncodeItems {
+            keys: &keys,
+            ..EncodeItems::default()
+        };
+        let lifted = Cell::default();
+        let request = PlaceRequest {
+            request_id: Some(ID),
+            encode: Some(items),
+            decode_again: true,
+            lifted_veto_kept: Some(&lifted),
+            ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+        };
+        let mut first = pairs_under(&[pair.rows(0)], &[proto::Side::Prefill]);
+        let Answer::Decision(decision) = &mut first else {
+            panic!("a pick is a decision");
+        };
+        decision.trace = Some(proto::Trace {
+            lifted: proto::LiftedVeto::Liveness.into(),
+            ..proto::Trace::default()
+        });
+        let mut beside = placed_on(&[pair.encoder(0).0], false);
+        beside.overload_lifted = encode_overload;
+        let (_, asked) = host
+            .asked_beside(&mut peer, &request, first, Some(beside))
+            .await;
+        let mut placement = asked.place(&request).expect("an encode pair");
+        assert_eq!(lifted.take(), LiftedVeto::Liveness);
+        assert_eq!(placement.encoders.overload_lifted(), encode_overload);
+        placement.sent(Side::Prefill);
+        assert!(matches!(report(&mut peer).await, Frame::Dispatched(_)));
+
+        let decode_request = PlaceRequest {
+            request_id: Some(ID),
+            decode_again: true,
+            lifted_veto_kept: Some(&lifted),
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair.lists(&Open)))
+        };
+        let ask = placement.decode_asked(&host.objects, &decode_request, WAIT);
+        let second = pairs_under(&[pair.rows(0)], &[proto::Side::Decode]);
+        let (_, asked) = host
+            .answered(&mut peer, ask, overload_fallback(second), None)
+            .await;
+        placement
+            .decode_placed(asked, &decode_request)
+            .expect("a decode");
+        let want = if encode_overload {
+            LiftedVeto::None
+        } else {
+            LiftedVeto::Overload
+        };
+        assert_eq!(lifted.get(), want, "encode_overload={encode_overload}");
+    }
+}

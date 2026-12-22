@@ -3215,6 +3215,10 @@ async fn a_controller_encode_decision_carries_encoder_overload_lift_beside_pair_
         ("pair overload + encoder overload", false, true, true, 1, 0),
     ];
     for (label, decode_stalled, decode_over, encode_over, want_overload, want_liveness) in cases {
+        decode
+            .runtime_state()
+            .expect("controller worker runtime")
+            .note_engine_stall(decode_stalled);
         decode.set_stall(decode_stalled.then_some(StallReason::Wedged));
         served
             .holder
@@ -3281,6 +3285,160 @@ async fn a_controller_encode_decision_carries_encoder_overload_lift_beside_pair_
             want_liveness,
             "{label}: liveness fallback count"
         );
+    }
+    assert!(stands(&app), "the session stood throughout");
+    served.stopped().await;
+}
+
+#[tokio::test]
+async fn a_controller_after_prefill_epd_decode_does_not_double_count_encoder_overload() {
+    use smg_worker::identity::basic::StallReason;
+
+    use crate::routers::common::placement::tests::{liveness_fallbacks, overload_fallbacks};
+
+    let served = served_under(picking_the_decode_later()).await;
+    let [encoder_local, prefill_local, decode_local] = fleet(8474);
+    let encoder_id = served.tell(encoder_local.as_ref());
+    let prefill_id = served.tell(prefill_local.as_ref());
+    let decode_id = served.tell(decode_local.as_ref());
+    let (app, stage) = encode_gateway(Some(served.address)).await;
+    following_later(&app, 3).await;
+
+    let controller_worker = |id| {
+        let object = served.holder.object(id).expect("controller holds row");
+        served
+            .holder
+            .registry()
+            .get(&object)
+            .expect("controller worker stands")
+    };
+    let encoder = controller_worker(encoder_id);
+    let decode = controller_worker(decode_id);
+    let asking = asking(&stage);
+    let routing = routing_of("epd-after-prefill-overload");
+    let ledger = AttemptLedger::default();
+
+    for encode_over in [false, true] {
+        until("controller counts clear", || {
+            served.counted_on(prefill_id) == 0 && served.counted_on(decode_id) == 0
+        })
+        .await;
+        decode
+            .runtime_state()
+            .expect("controller worker runtime")
+            .note_engine_stall(true);
+        decode.set_stall(Some(StallReason::Wedged));
+        served
+            .holder
+            .registry()
+            .set_worker_overloaded(&decode, false);
+        served
+            .holder
+            .registry()
+            .set_worker_overloaded(&encoder, encode_over);
+
+        let items = [vec![7]];
+        let demand = one_image(None);
+        let inputs = PlacementInputs::default();
+        let (held, recorder) = tokio::time::timeout(WITHIN, async {
+            loop {
+                let recorder =
+                    metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+                let pictured = || {
+                    let mut stated = EncodeStated::default();
+                    stated.media.images = 1;
+                    stated
+                };
+                let admitted = stage.admit_encode_prefill_decode_workers(
+                    MODEL,
+                    || inputs,
+                    None,
+                    &items,
+                    demand,
+                    pictured,
+                );
+                let mut admitted = std::pin::pin!(admitted);
+                let polled = std::future::poll_fn(|context| {
+                    metrics::with_local_recorder(&recorder, || admitted.as_mut().poll(context))
+                });
+                if let Ok(held) = polled.await {
+                    let rendered = recorder.handle().render();
+                    let controller_picks = rendered
+                        .lines()
+                        .filter(|line| {
+                            line.starts_with("smg_worker_selection_total{")
+                                && line.contains("worker_type=\"prefill\"")
+                                && line.contains("policy=\"controller\"")
+                        })
+                        .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+                        .sum::<u64>();
+                    if controller_picks > 0 {
+                        break (held, recorder);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("encode_over={encode_over}: timed out waiting for controller placement")
+        });
+
+        let before = recorder.handle().render();
+        assert_eq!(
+            overload_fallbacks(&before),
+            u64::from(encode_over),
+            "encode_over={encode_over}: before decode_placed overload"
+        );
+        assert_eq!(
+            liveness_fallbacks(&before),
+            1,
+            "encode_over={encode_over}: before decode_placed liveness"
+        );
+
+        let (workers, prefill) = turn_of(held);
+        let first = chosen_decode(&workers);
+        let request = request_again(&routing, &ledger, wire_of(&workers));
+
+        decode
+            .runtime_state()
+            .expect("controller worker runtime")
+            .note_engine_stall(false);
+        decode.set_stall(None);
+        served
+            .holder
+            .registry()
+            .set_worker_overloaded(&decode, true);
+
+        let sent = prefill.sent();
+        let mut guards = LoadGuards::behind_prefill(&workers, None, 1);
+        let wait = stage.ask_decode(&asking, &request, first);
+        let asked = wait.expect("chosen decode is owed a call").await;
+        assert_eq!(
+            served.counted_on(decode_id),
+            1,
+            "encode_over={encode_over}: controller decided the decode"
+        );
+        guards.map_decode(|ahead| {
+            metrics::with_local_recorder(&recorder, || {
+                let (moved, guard) = stage.decode_placed(&asking, &request, first, ahead, asked);
+                assert!(moved.is_none());
+                guard
+            })
+        });
+
+        let after = recorder.handle().render();
+        assert_eq!(
+            overload_fallbacks(&after),
+            1,
+            "encode_over={encode_over}: after decode_placed overload"
+        );
+        assert_eq!(
+            liveness_fallbacks(&after),
+            1,
+            "encode_over={encode_over}: after decode_placed liveness"
+        );
+        drop((guards, sent, workers));
     }
     assert!(stands(&app), "the session stood throughout");
     served.stopped().await;

@@ -558,7 +558,8 @@ impl Encoders {
         self.0.as_deref().is_some_and(|named| named.one)
     }
 
-    /// Whether the encoders were picked with the overload veto lifted
+    /// Whether this decision lifted the overload veto to pick the encoders: false where the
+    /// caller's constraints had already lifted it
     /// ([`EncodePlaced::overload_lifted`](crate::engine::EncodePlaced::overload_lifted)).
     #[must_use]
     pub fn overload_lifted(&self) -> bool {
@@ -997,7 +998,9 @@ impl Placement<'_> {
         // than the pair's first decision read.
         let first = held.decode_session();
         let prefill = &self.worker;
-        let (decode, key) = InProcess::decode_placed(held, request, prefill, self.named, counted)?;
+        let encode_overload = self.encoders.overload_lifted();
+        let (decode, key) =
+            InProcess::decode_placed(held, request, prefill, self.named, counted, encode_overload)?;
         let key = key.filter(|_| held.decode_session() != first);
         // The tell read the first decode's row: the taken decode's end is told nobody unless the
         // call's holder reads its row (`Self::tells_decode`).

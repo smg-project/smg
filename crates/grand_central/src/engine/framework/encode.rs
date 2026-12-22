@@ -119,7 +119,8 @@ impl EncodePlaced {
         self.one
     }
 
-    /// Whether the encoders were picked with the overload veto lifted.
+    /// Whether this decision lifted the overload veto to pick the encoders: false where the
+    /// caller's constraints had already lifted it.
     #[must_use]
     pub fn overload_lifted(&self) -> bool {
         self.overload_lifted

@@ -1082,7 +1082,7 @@ message EncodePlaced {
   bool one = 2;
   // Every compatible encoder stood over its overload thresholds and the
   // binding steered, so the encoders were picked with the overload veto
-  // lifted. Kept beside `Decision.pick.trace.lifted` so a pair placed via the
+  // lifted. Kept beside `Decision.trace.lifted` so a pair placed via the
   // liveness lift still reports an encoder overload fallback.
   bool overload_lifted = 3;
 }
