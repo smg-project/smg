@@ -38,8 +38,7 @@ use crate::{
     document::spec::{RateLimitBy, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN},
     engine::{
         records::{
-            object_stated, stated_rank, stated_ranks, stated_report, stated_role, stated_signals,
-            DecisionClock,
+            stated_rank, stated_ranks, stated_report, stated_role, stated_signals, DecisionClock,
         },
         view::{Candidate, LoadRow, Phase, RequestFacts, Role, SignalSource, WorkerId},
     },
@@ -1724,7 +1723,7 @@ fn caught<T>(read: impl FnOnce() -> T, payloads: &mut DeferredPayloads) -> Optio
 
 fn worker_ready(worker: &dyn Worker, payloads: &mut DeferredPayloads) -> Option<bool> {
     caught(
-        || object_stated(worker).0.routable_ignoring_overload(),
+        || worker.routing_state().eligible_ignoring_overload(),
         payloads,
     )
 }
@@ -3643,6 +3642,40 @@ impl Admitted {
         (reopened_for_waiters | self.takes_owed(), faults)
     }
 
+    fn restate_ready_key(
+        &self,
+        key: Key,
+        held: &mut Held,
+        now_micros: u64,
+        (expiries, retry, payloads): (
+            &mut BTreeSet<(u64, Key)>,
+            &mut FxHashSet<Key>,
+            &mut DeferredPayloads,
+        ),
+    ) -> bool {
+        let old = held.valid_through;
+        let step = (|| {
+            if !held.readiness_changed(payloads)? {
+                return Some(None);
+            }
+            held.refresh_until(key, now_micros, &self.columns, (true, false), payloads)
+                .map(Some)
+        })();
+        match step {
+            Some(Some((until, woke))) => {
+                update_expiry(expiries, key, old, until);
+                woke
+            }
+            Some(None) => false,
+            None => {
+                let until = park_due(held, now_micros);
+                update_expiry(expiries, key, old, until);
+                retry.insert(key);
+                false
+            }
+        }
+    }
+
     /// Reconciles readiness for workers lacking a `WorkerRuntime` observer (`StatusChanged` or lag).
     #[cold]
     #[must_use]
@@ -3657,38 +3690,29 @@ impl Admitted {
             known,
             workers,
             by_url,
+            expiries,
             retry,
             ..
         } = &mut *guard;
         let mut reopened = false;
-        let mut visit = |key: Key, held: &mut Held| {
-            let step = (|| {
-                if !held.readiness_changed(defer.sink())? {
-                    return Some(false);
-                }
-                held.restate(key, now_micros, (false, false), defer.sink())
-            })();
-            match step {
-                Some(woke) => reopened |= woke,
-                None => {
-                    retry.insert(key);
-                }
-            }
-        };
         if let Some(url) = url {
             if let Some(keys) = by_url.get(url) {
                 for &key in keys {
                     if let Some(held) = workers.get_mut(&key) {
-                        visit(key, held);
+                        let out = (&mut *expiries, &mut *retry, defer.sink());
+                        reopened |= self.restate_ready_key(key, held, now_micros, out);
                     }
                 }
             }
         } else {
             for (&key, held) in workers.iter_mut() {
-                visit(key, held);
+                let out = (&mut *expiries, &mut *retry, defer.sink());
+                reopened |= self.restate_ready_key(key, held, now_micros, out);
             }
         }
         self.latched(known);
+        let through = next_live_expiry(workers, expiries);
+        self.valid_through.store(through, Release);
         let faults = defer.sink().faults;
         drop(guard);
         drop(defer);
@@ -3718,26 +3742,8 @@ impl Admitted {
         let mut reopened = false;
         for key in keys {
             if let Some(held) = workers.get_mut(&key) {
-                let old = held.valid_through;
-                let step = (|| {
-                    if !held.readiness_changed(defer.sink())? {
-                        return Some(None);
-                    }
-                    held.refresh_until(key, now_micros, &self.columns, (true, false), defer.sink())
-                        .map(Some)
-                })();
-                match step {
-                    Some(Some((until, woke))) => {
-                        update_expiry(expiries, key, old, until);
-                        reopened |= woke;
-                    }
-                    Some(None) => {}
-                    None => {
-                        let until = park_due(held, now_micros);
-                        update_expiry(expiries, key, old, until);
-                        retry.insert(key);
-                    }
-                }
+                let out = (&mut *expiries, &mut *retry, defer.sink());
+                reopened |= self.restate_ready_key(key, held, now_micros, out);
             }
         }
         self.latched(known);

@@ -720,6 +720,8 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn sync_readiness(&self, worker: &dyn Worker) -> bool {
+        let mut payloads = DeferredPayloads::default();
+        let _defer = LoadDefer::enter(&mut payloads);
         let ready_lock = self.readiness_lock.lock();
         self.readiness_gen.fetch_add(1, SeqCst);
         if self.load.over.load(Relaxed) & RETIRED != 0 {

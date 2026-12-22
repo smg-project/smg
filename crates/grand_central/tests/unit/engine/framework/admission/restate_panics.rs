@@ -7,7 +7,7 @@ use std::{
     panic::{catch_unwind, panic_any, AssertUnwindSafe},
     sync::{
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::SeqCst},
-        Arc, OnceLock,
+        mpsc, Arc, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -260,6 +260,7 @@ async fn url_panic_in_read_still_restates_other_worker_and_publishes_latch() {
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn routing_state_and_status_panics_still_restate_other_worker_across_passes() {
     for panic_bit in [PANIC_ROUTING_STATE, PANIC_STATUS] {
+        let expected_faults = u64::from(panic_bit != PANIC_STATUS);
         for panicker in [0_usize, 1] {
             let other = 1 - panicker;
             let registry = Arc::new(WorkerRegistry::new());
@@ -309,6 +310,16 @@ async fn routing_state_and_status_panics_still_restate_other_worker_across_passe
             assert!(!load_limits.open());
 
             // Separate report-only admission (`!reads_sends && !reads_window`) exercises `Held::readiness_changed`.
+            let ro_list: Arc<[Arc<dyn Worker>]> = (0..2)
+                .map(|at| {
+                    let w = Arc::clone(&workers[at]);
+                    if at == other {
+                        without_runtime_state(w)
+                    } else {
+                        w
+                    }
+                })
+                .collect();
             let mut report_only = Admitted::new(1);
             report_only.admit(
                 "report_only",
@@ -321,7 +332,7 @@ async fn routing_state_and_status_panics_still_restate_other_worker_across_passe
             report_only.staffed(
                 &ro_limits,
                 0,
-                (&list, &*ids, None),
+                (&ro_list, &*ids, None),
                 Some(&initial),
                 &clock,
                 t0,
@@ -339,8 +350,8 @@ async fn routing_state_and_status_panics_still_restate_other_worker_across_passe
             }
             masks[panicker].store(panic_bit, SeqCst);
 
-            // Publication pass (`Held::restate` -> `object_stated`).
-            assert_eq!(admitted.reported(&inc1, &clock, t1), 1);
+            // Publication pass (`Held::restate` -> `worker_ready`).
+            assert_eq!(admitted.reported(&inc1, &clock, t1), expected_faults);
             assert_eq!(
                 admitted
                     .verdicts(&load_limits, Some(-100))
@@ -351,21 +362,31 @@ async fn routing_state_and_status_panics_still_restate_other_worker_across_passe
             assert!(load_limits.open(), "latch must open on publication");
             assert_restating_even(&admitted, &load_limits, 0, &ids);
 
-            // Report-only sweep (`Held::readiness_changed` -> `object_stated`).
-            workers[other].set_status(WorkerStatus::NotReady);
-            let t2 = t1 + Duration::from_secs(1);
-            assert_eq!(report_only.swept(&clock, t2).1, 1);
+            // Report-only sweep (`Held::readiness_changed` -> `worker_ready`).
             let ro_other = report_only
                 .member_of(&ro_limits, 0, (ids[other], 0))
                 .expect("other member");
+            workers[other].set_status(WorkerStatus::NotReady);
+            assert_eq!(
+                ro_other.load.over.load(SeqCst) & NOT_READY,
+                0,
+                "runtime-less peer must wait for report-only sweep to mark NotReady"
+            );
+            let t2 = t1 + Duration::from_secs(1);
+            assert_eq!(report_only.swept(&clock, t2).1, expected_faults);
             assert_ne!(
                 ro_other.load.over.load(SeqCst) & NOT_READY,
                 0,
                 "bit={panic_bit} panicker={panicker}: report-only sweep must mark other NotReady"
             );
             workers[other].set_status(WorkerStatus::Ready);
+            assert_ne!(
+                ro_other.load.over.load(SeqCst) & NOT_READY,
+                0,
+                "runtime-less peer must wait for report-only sweep to clear NotReady"
+            );
             let t3 = t2 + Duration::from_secs(1);
-            assert_eq!(report_only.swept(&clock, t3).1, 1);
+            assert_eq!(report_only.swept(&clock, t3).1, expected_faults);
             assert_eq!(
                 ro_other.load.over.load(SeqCst) & NOT_READY,
                 0,
@@ -397,8 +418,8 @@ async fn routing_state_and_status_panics_still_restate_other_worker_across_passe
             masks[panicker].store(panic_bit, SeqCst);
             assert_eq!(
                 admitted.reported(&post_exp, &clock, t_exp),
-                1,
-                "bit={panic_bit} panicker={panicker}: restate_expired panic must count one fault"
+                expected_faults,
+                "bit={panic_bit} panicker={panicker}: restate_expired fault count must match worker reads"
             );
             let mut counted = Vec::new();
             admitted.uses(|u| counted.push((u.used, u.workers)));
@@ -594,6 +615,7 @@ fn url_panic_in_missing_window_warning_still_restates_other_worker_and_publishes
 #[test]
 fn restate_panic_in_restated_of_still_restates_decode_and_publishes_latch() {
     for panic_bit in [PANIC_ROUTING_STATE, PANIC_STATUS, PANIC_METADATA] {
+        let expected_faults = u64::from(panic_bit != PANIC_STATUS);
         let masks = [Arc::new(AtomicU8::new(0)), Arc::new(AtomicU8::new(0))];
         let prefill = panicking_worker(0, Some(2), Arc::clone(&masks[0]));
         let prefill_other = panicking_worker(2, Some(2), Arc::new(AtomicU8::new(0)));
@@ -675,8 +697,8 @@ fn restate_panic_in_restated_of_still_restates_decode_and_publishes_latch() {
             admitted
                 .restated_of(&target, &clock, t1 + Duration::from_millis(50))
                 .1,
-            1,
-            "bit={panic_bit}: restated_of must count exactly one fault"
+            expected_faults,
+            "bit={panic_bit}: restated_of fault count must match worker reads"
         );
         assert!(
             load_limits.open(),
@@ -1608,6 +1630,10 @@ fn persistent_metadata_panic_still_marks_not_ready_and_keeps_window_retry() {
 
     // Window lookup stays pending while metadata() still panics, and Ready does not falsely reopen.
     workers[0].set_status(WorkerStatus::Ready);
+    assert!(
+        !limits_w.open(),
+        "restate_failed must keep NOT_READY set on Ready transition before sweep"
+    );
     let t2 = t0 + Duration::from_secs(2);
     assert_eq!(admitted.swept(&clock, t2).1, 1);
     assert!(!limits_w.open());
@@ -2715,4 +2741,194 @@ fn nested_load_defer_only_drains_live_load_payload_on_outermost_exit() {
             "{panic_url}: outermost LoadDefer exit must drop payload and re-enter outer once"
         );
     }
+}
+
+#[test]
+fn readiness_observer_routing_panic_defers_payload_drop_until_readiness_lock_unlocks() {
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "batch",
+        (i32::MIN, -1),
+        vec![queued_and_sent(5.0)],
+        COUNT_ONLY,
+        [0],
+    );
+    let admitted = Arc::new(admitted);
+    let limits = admitted.load_limits(0, MODEL).expect("batch");
+    let clock = Arc::new(DecisionClock::new());
+    let t0 = Instant::now();
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mask = Arc::new(AtomicU8::new(0));
+    let hook_admitted = Arc::clone(&admitted);
+    let hook_clock = Arc::clone(&clock);
+    let hook_active = Arc::clone(&active);
+    let hook_peak = Arc::clone(&peak);
+    let hook_calls = Arc::clone(&calls);
+    let on_drop: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let depth = hook_active.fetch_add(1, SeqCst) + 1;
+        hook_peak.fetch_max(depth, SeqCst);
+        hook_calls.fetch_add(1, SeqCst);
+        if depth < 32 {
+            let _ = hook_admitted.swept(&hook_clock, t0 + Duration::from_secs(10));
+        }
+        hook_active.fetch_sub(1, SeqCst);
+    });
+
+    let w0 = panicking_reads_with(ready_worker(&url_of(0), MODEL), Arc::clone(&mask), on_drop);
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+    let ids = [worker_id(&*w0)];
+    admitted.staffed(&limits, 0, (&workers, &ids, None), None, &clock, t0);
+
+    mask.store(PANIC_ROUTING_STATE, SeqCst);
+    let (tx, rx) = mpsc::channel();
+    let w0_thread = Arc::clone(&w0);
+    let handle = std::thread::spawn(move || {
+        w0_thread.set_status(WorkerStatus::NotReady);
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(2)).expect(
+        "sync_readiness must drop routing_state panic payload after unlocking readiness_lock",
+    );
+    handle.join().expect("observer thread must not unwind");
+
+    let member = admitted
+        .member_of(&limits, 0, (ids[0], 0))
+        .expect("w0 member");
+    assert_ne!(
+        member.load.over.load(SeqCst) & NOT_READY,
+        0,
+        "panicking readiness observer must still mark worker NotReady"
+    );
+    assert_eq!(
+        peak.load(SeqCst),
+        4,
+        "reentrant drops must stop at RELEASE_DEPTH"
+    );
+    assert_eq!(calls.load(SeqCst), 4);
+    assert_eq!(active.load(SeqCst), 0);
+    mask.store(0, SeqCst);
+}
+
+#[test]
+fn status_recovery_after_panicked_fresh_report_schedules_signal_expiry() {
+    let mask = Arc::new(AtomicU8::new(0));
+    let w0 = panicking_reads(
+        without_runtime_state(ready_worker(&url_of(0), MODEL)),
+        Arc::clone(&mask),
+    );
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+    let ids = [worker_id(&*w0)];
+    let mut admitted = Admitted::new(1);
+    let rule = expiring_queued_and_sent(&mut admitted, 5.0);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    let limits = admitted.load_limits(0, MODEL).expect("batch");
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let snap0 = queued_snapshot(&[(0, 0)], t0);
+    admitted.staffed(&limits, 0, (&workers, &ids, None), Some(&snap0), &clock, t0);
+    assert!(limits.open(), "w0 starts open with fresh t0 report");
+
+    w0.set_status(WorkerStatus::NotReady);
+    let t_down = t0 + Duration::from_millis(100);
+    assert_eq!(
+        admitted.restated_status(Some(&url_of(0)), clock.micros(t_down)),
+        (false, 0)
+    );
+    assert!(!limits.open(), "NotReady status closes w0");
+
+    let t1 = t0 + MAX_AGE + Duration::from_secs(1);
+    let snap1 = queued_snapshot(&[(0, 0)], t1);
+    mask.store(PANIC_ROUTING_STATE, SeqCst);
+    assert_eq!(
+        admitted.reported(&snap1, &clock, t1),
+        1,
+        "fresh report during routing_state panic retains sample and parks deadline"
+    );
+
+    mask.store(0, SeqCst);
+    w0.set_status(WorkerStatus::Ready);
+    let t2 = t1 + Duration::from_secs(1);
+    assert_eq!(
+        admitted
+            .restated_status(Some(&url_of(0)), clock.micros(t2))
+            .1,
+        0
+    );
+    assert!(
+        limits.open(),
+        "status recovery applies retained fresh t1 sample"
+    );
+
+    let t3 = t1 + MAX_AGE + Duration::from_secs(1);
+    assert_eq!(admitted.refresh(&clock, t3), (false, 0));
+    assert!(
+        !limits.open(),
+        "request-path refresh must expire t1 sample after max_age following restated_status"
+    );
+    let mut uses = Vec::new();
+    admitted.uses(|u| uses.push((u.used, u.workers)));
+    assert_eq!(uses, [(0.0, 0)]);
+}
+
+#[test]
+fn draining_worker_without_runtime_marks_not_ready_when_status_panics() {
+    let mask = Arc::new(AtomicU8::new(0));
+    let w0 = panicking_reads(
+        without_runtime_state(ready_worker(&url_of(0), MODEL)),
+        Arc::clone(&mask),
+    );
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+    let ids = [worker_id(&*w0)];
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "batch",
+        (i32::MIN, -1),
+        vec![queued_and_sent(5.0)],
+        COUNT_ONLY,
+        [0],
+    );
+    let limits = admitted.load_limits(0, MODEL).expect("batch");
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let snap0 = queued_snapshot(&[(0, 0)], t0);
+    admitted.staffed(&limits, 0, (&workers, &ids, None), Some(&snap0), &clock, t0);
+    assert!(limits.open());
+
+    w0.set_status(WorkerStatus::Draining);
+    mask.store(PANIC_STATUS, SeqCst);
+
+    let t1 = t0 + Duration::from_secs(1);
+    assert_eq!(
+        admitted.restated_status(Some(&url_of(0)), clock.micros(t1)),
+        (false, 0),
+        "draining readiness check must not invoke worker.status()"
+    );
+    let member = admitted
+        .member_of(&limits, 0, (ids[0], 0))
+        .expect("w0 member");
+    assert_ne!(
+        member.load.over.load(SeqCst) & NOT_READY,
+        0,
+        "draining worker without runtime must be marked NOT_READY despite status() panic"
+    );
+    assert!(!limits.open());
+    let mut uses = Vec::new();
+    admitted.uses(|u| uses.push((u.used, u.workers)));
+    assert_eq!(uses, [(0.0, 0)]);
+
+    assert_eq!(admitted.swept(&clock, t0 + Duration::from_secs(2)).1, 0);
+    assert!(!limits.open());
+
+    w0.set_status(WorkerStatus::Ready);
+    assert_eq!(
+        admitted
+            .restated_status(Some(&url_of(0)), clock.micros(t0 + Duration::from_secs(3)))
+            .1,
+        0
+    );
+    assert!(limits.open());
+    mask.store(0, SeqCst);
 }
