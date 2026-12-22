@@ -357,7 +357,7 @@ impl KvIndex {
         let table = views.read();
         let mut prefixes = GROUP_PREFIXES.try_with(Cell::take).unwrap_or_default();
         s.retain_mut(|&mut (worker, ref mut depth)| {
-            let Some(view) = table.view(worker) else {
+            let Some(Some(view)) = (worker & DONE == 0).then(|| table.view(worker)) else {
                 return true;
             };
             for &x in &h[prefixes.len()..(*depth as usize).min(h.len()).max(prefixes.len())] {
@@ -561,24 +561,24 @@ impl CacheIndex for KvIndex {
                 if chain.index.2.load(Ordering::Acquire) == 0 || cap == 0 || h.is_empty() {
                     return;
                 }
-                let (mut u, mut run, mut next) = ([0u64; 16], 0usize, 0usize);
+                let (mut u, mut probe, mut next) = ([0u64; 16], 0usize, 0usize);
                 u[..within.len().min(16)].copy_from_slice(&within[..within.len().min(16)]);
                 let [mut pool, mut done, mut p] = DEEPEST.try_with(Cell::take).unwrap_or_default();
                 loop {
                     let mut meta = [(0u32, 0u32); SHARDS + 1];
-                    let take = if run > 0 { run } else { cap };
+                    let take = if probe > 0 { probe } else { cap };
                     pool.clear();
                     for (s, idx) in chain.index.active() {
                         let (m, off) = (&u[s * 2..s * 2 + 2], (s * sw) as u32);
                         let (n, mut c) = (take * usize::from(m[0] | m[1] != 0), 0u32);
                         // `ChainIndex::deepest_into` calls `below` only on its cut score, first
                         // with the exact tie count, so one walk yields both sample and weight.
-                        let mut spy = |k| (c = c.max(k), if run > 0 { 0 } else { below(k) }).1;
+                        let mut spy = |k| (c = c.max(k), if probe > 0 { 0 } else { below(k) }).1;
                         idx.deepest_into(h, |x| *x, m, n, &mut spy, &mut p);
                         meta[s] = (p.iter().map(|x| x.1).min().unwrap_or(0), c);
                         pool.extend(p.drain(..).map(|(l, d)| (off + l, d)));
                     }
-                    if run == 0 {
+                    if probe == 0 {
                         pool.extend_from_slice(&done);
                         kept.clear();
                         if pool.len() > cap {
@@ -613,26 +613,26 @@ impl CacheIndex for KvIndex {
                                 (c[s], r[s], total) = (c[s] - 1, r[s] - 1, total - 1);
                             }
                         }
-                        kept.iter_mut().for_each(|x| x.0 &= !DONE);
                     }
                     // A view is made before the stores it caps: after this fence, a view behind
                     // any store a walk saw shows in `is_empty`, and the walks rerun capped.
                     fence(Ordering::Acquire);
                     let (full, mut hit) = (kept.len() == cap, false);
-                    let target = if run > 0 { &mut pool } else { &mut *kept };
+                    let target = if probe > 0 { &mut pool } else { &mut *kept };
                     self.cap_in((h, bs, ContentHash), target, |g| {
-                        let w = g.worker;
                         hit = true;
-                        u[w as usize / 64] &= !(1 << (w % 64));
-                        done.retain(|x| x.0 != (w | DONE));
-                        (g.capped > 0).then(|| done.push((w | DONE, g.capped)));
+                        u[g.worker as usize / 64] &= !(1 << (g.worker % 64));
+                        (g.capped > 0).then(|| done.push((g.worker | DONE, g.capped)));
                     });
-                    if run == 0 && (!full || !hit) {
+                    if probe == 0 && (!full || !hit) {
                         break;
                     }
-                    let step = if run > 0 { 0 } else { (next * 4).min(sw) };
-                    (run, next) = (step, next.max(step).max(cap.min(sw)));
+                    // A full draw that meets a cap redraws once; later redraws each first scan
+                    // `probe` holders per shard without draws, 4x wider each time, up to one shard.
+                    let step = if probe > 0 { 0 } else { (next * 4).min(sw) };
+                    (probe, next) = (step, next.max(step).max(cap.min(sw)));
                 }
+                kept.iter_mut().for_each(|x| x.0 &= !DONE);
                 let _ = DEEPEST.try_with(|s| (done.clear(), s.set([pool, done, p])));
             }
             #[cfg(test)]

@@ -1445,9 +1445,29 @@ fn multi_shard_grouped_deepest_into_bounds_enumeration_and_preserves_weights() {
         v.group_removed(1, &seqs[1..]);
         v.group_stored(1, &seqs[..1]);
     }
-    let (mut lo, mut hi) = (Vec::with_capacity(1), Vec::with_capacity(1));
-    all_grouped.deepest_into(&request, 4, &g_mask, 1, &mut |_| 0, &mut lo);
+    let (mut lo, mut hi, mut shrunk_args) =
+        (Vec::with_capacity(1), Vec::with_capacity(1), Vec::new());
+    all_grouped.deepest_into(
+        &request,
+        4,
+        &g_mask,
+        1,
+        &mut |n| {
+            shrunk_args.push(n);
+            0
+        },
+        &mut lo,
+    );
     all_grouped.deepest_into(&request, 4, &g_mask, 1, &mut |n| n - 1, &mut hi);
+    assert_eq!(
+        shrunk_args.last().copied(),
+        Some(CHAIN_INDEX_MAX_WORKERS as u32)
+    );
+    assert!(
+        shrunk_args.len() <= 50,
+        "1024-holder cap-1 drew {} times",
+        shrunk_args.len()
+    );
     assert_eq!(lo.len(), 1);
     assert_eq!(lo.capacity(), 1);
     assert_eq!(lo[0].1, 1);
@@ -1455,6 +1475,20 @@ fn multi_shard_grouped_deepest_into_bounds_enumeration_and_preserves_weights() {
     assert_eq!(hi.capacity(), 1);
     assert_eq!(hi[0].1, 1);
     assert_ne!(lo[0].0, hi[0].0);
+
+    let mut all_shrunk = Vec::with_capacity(CHAIN_INDEX_MAX_WORKERS);
+    all_grouped.deepest_into(
+        &request,
+        4,
+        &g_mask,
+        CHAIN_INDEX_MAX_WORKERS,
+        &mut |_| 0,
+        &mut all_shrunk,
+    );
+    let uniq_shrunk: BTreeSet<u32> = all_shrunk.iter().map(|&(w, _)| w).collect();
+    assert_eq!(all_shrunk.len(), CHAIN_INDEX_MAX_WORKERS);
+    assert_eq!(uniq_shrunk.len(), CHAIN_INDEX_MAX_WORKERS);
+    assert!(all_shrunk.iter().all(|&(_, d)| d == 1));
 
     #[cfg(all(
         feature = "jemalloc-stats",
@@ -1513,4 +1547,59 @@ fn multi_shard_grouped_deepest_into_bounds_enumeration_and_preserves_weights() {
         (340..=560).contains(&shrunk_d2_wins),
         "shrunk depth-2 group won {shrunk_d2_wins}/5450 (expected ~450)"
     );
+}
+
+#[test]
+fn deepest_into_keeps_already_capped_holder_when_state_checkpoint_advances_mid_retry() {
+    use kv_index::GroupKind;
+
+    let blocks = chain(&[&[1, 2, 3, 4], &[5, 6, 7, 8], &[9, 10, 11, 12]]);
+    let request: Vec<u64> = blocks.iter().map(|b| b.content_hash.0).collect();
+    let pairs: Vec<_> = blocks
+        .iter()
+        .map(|b| (b.seq_hash, b.content_hash))
+        .collect();
+
+    let index = KvIndex::chain();
+    let w0 = index.intern_worker("grpc://state-0").unwrap();
+    let w1 = index.intern_worker("grpc://state-1").unwrap();
+    let w2 = index.intern_worker("grpc://state-2").unwrap();
+    index
+        .apply_stored(w0, &blocks, None, &mut WorkerBlocks::default())
+        .unwrap();
+    for w in [w1, w2] {
+        index
+            .apply_stored(w, &blocks[..1], None, &mut WorkerBlocks::default())
+            .unwrap();
+    }
+    let v0 = index.groups().get_or_create(w0);
+    v0.learn(1, Some(GroupKind::State), 0);
+    v0.main_stored(None, &pairs);
+    v0.group_stored(1, &[blocks[1].seq_hash]);
+
+    let mask = naming(&[w0, w1, w2]);
+    let mut upgraded = false;
+    let mut kept = Vec::with_capacity(1);
+    index.deepest_into(
+        &request,
+        4,
+        &mask,
+        1,
+        &mut |n| {
+            if !upgraded {
+                upgraded = true;
+                assert_eq!(n, 2);
+                v0.group_stored(1, &[blocks[2].seq_hash]);
+                v0.group_removed(1, &[blocks[1].seq_hash]);
+            }
+            0
+        },
+        &mut kept,
+    );
+    assert!(upgraded);
+    assert_eq!(kept, vec![(w0, 2)]);
+
+    let mut after = Vec::with_capacity(1);
+    index.deepest_into(&request, 4, &mask, 1, &mut |_| 0, &mut after);
+    assert_eq!(after, vec![(w0, 3)]);
 }
