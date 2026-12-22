@@ -2,15 +2,16 @@ apiVersion: smg.policy/v1
 tenants:
   "*": { max_priority: 200 }
 profiles:
-  p: { filter: [healthy], pick: round-robin }
-  d: { filter: [healthy], pick: round-robin }
+  main:
+    filter: [healthy]
+    pick: round-robin
 admissions:
-  pair:
+  batch:
     load_limits:
-      prefill:
-        - limit: 1000
+      single:
+        - limit: 4
           metrics:
-            - name: sent.uncached_tokens
+            - name: candidate.in_flight
     scheduler:
       mode: enforce
       retry_after_s: { min: 1, max: 5 }
@@ -19,6 +20,5 @@ admissions:
           timeout_ms: 5000
 bindings:
   - match: { model: "*" }
-    plan: pd-pair
-    profile: { prefill: p, decode: d }
-    admission: pair
+    profile: main
+    admission: batch

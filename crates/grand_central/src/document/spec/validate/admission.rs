@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, fmt, ops::RangeInclusive};
 use super::{
     check_bounds, named_as_a_signal, named_term,
     profile::capacity_of,
-    refusal::{check_one_block_an_amount, check_refusal, written_at},
+    refusal::{check_one_block_an_amount, check_refusal, written_at, BLOCK_WITH_NO_ANSWER},
     At, Deferred, Named, SIGNAL_NAME_FORM,
 };
 use crate::{
@@ -23,14 +23,17 @@ const ADMISSION_ON: &str = "an admission that a binding names";
 
 const ENFORCE_WITH_NO_HOLD: &str = "an admission in `enforce`, under a host that holds no request";
 
-const BLOCK_WITH_NO_ANSWER: &str = "a `refusal` block, under a host that does not answer by it";
-
-/// A host that counts no worker load would read `sent.in_flight` as zero without load guards.
+/// A host that counts no worker load would read `candidate.in_flight` as zero without load guards.
 const IN_FLIGHT_WITHOUT_WORKER_LOAD: &str =
-    "`sent.in_flight`, under a host that does not count worker load";
+    "`candidate.in_flight`, under a host that does not count worker load";
 
 const IN_FLIGHT_ELSEWHERE: &str =
     "a name this load limit takes: a load limit of the `single` or `prefill` role reads it";
+
+const OLD_IN_FLIGHT: &str = "sent.in_flight";
+
+const SENT_IN_FLIGHT_LEFT: &str =
+    "a name this load limit takes: requests in flight are written `candidate.in_flight`";
 
 const BOTH_ENDS: &str = "a range with both min and max";
 
@@ -188,7 +191,6 @@ pub(super) struct Host {
     /// The build's flag, not a stage registry's: a build without the engine over worker lists sizes
     /// none.
     pub(super) sizes_by_estimate: bool,
-    pub(super) asks_by_frames: bool,
     pub(super) answers_refusal_blocks: bool,
     pub(super) counts_worker_load: bool,
 }
@@ -215,7 +217,7 @@ pub(super) fn check_admissions(
             });
         }
         let at = At::new(format!("admissions.{name}"));
-        let sides = !host.asks_by_frames && named_by_sided_plans_alone(spec, name);
+        let sides = named_by_sided_plans_alone(spec, name);
         let sizing = match (host.sizes_by_estimate, sides) {
             (false, _) => Sizing::Nowhere,
             (true, false) => Sizing::Single,
@@ -464,17 +466,24 @@ fn check_hold(
         return Ok(());
     };
     if let Some(role) = missing_send_role {
-        return Err(at.sub("load_limits").bad(
-            role,
-            "no `sent.` metric",
-            "valid with a scheduler: each listed non-`encode` role needs a `sent.` metric",
-        ));
+        let (value, reason) = if SIDES[..2].contains(&role) {
+            (
+                "no `sent.` or `candidate.in_flight` metric",
+                "valid with a scheduler: a `single` or `prefill` role needs a `sent.` metric or `candidate.in_flight`",
+            )
+        } else {
+            (
+                "no `sent.` metric",
+                "valid with a scheduler: a `decode` role needs a `sent.` metric",
+            )
+        };
+        return Err(at.sub("load_limits").bad(role, value, reason));
     }
     if !any_counts_sends {
         return Err(at.bad(
             "load_limits",
-            "no `sent.` metric",
-            "a scheduler needs a load limit with a `sent.` metric",
+            "no `sent.` or `candidate.in_flight` metric",
+            "a scheduler needs a load limit with a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`",
         ));
     }
     let at = at.sub("scheduler");
@@ -509,7 +518,7 @@ fn check_hold(
             return Err(path.bad(
                 "order",
                 name,
-                "an order supported with `prefill` `sent.in_flight` (not `first-fit` or `best-fit`)",
+                "an order supported with `prefill` `candidate.in_flight` (not `first-fit` or `best-fit`)",
             ));
         }
     }
@@ -716,6 +725,7 @@ fn check_load_limit(
     }
     let own = sizing.takes(role);
     let mut counts_sends = false;
+    let mut reads_worker = false;
     for (index, metric) in load_limit.metrics.iter().enumerate() {
         let (name, multiplier) = (metric.name.as_str(), metric.multiplier);
         let at = At::new(format!("{}.metrics[{index}]", at.0));
@@ -724,12 +734,11 @@ fn check_load_limit(
             let reason = "a name that the load limit's metrics state once";
             return Err(at.bad("name", name, reason));
         }
-        if name.starts_with("request.") || name.starts_with("candidate.") {
-            let reason =
-                "a value of the role's workers: a load limit reads none of a request or of a candidate";
-            return Err(at.bad("name", name, reason));
-        }
-        let term = if name == AdmissionLoadLimit::UNCACHED_TOKENS {
+        let is_request = name == AdmissionLoadLimit::REQUEST_PROMPT_TOKENS
+            || name == AdmissionLoadLimit::REQUEST_MAX_OUTPUT_TOKENS;
+        let term = if is_request {
+            None
+        } else if name == AdmissionLoadLimit::UNCACHED_TOKENS {
             if own {
                 None
             } else {
@@ -741,11 +750,21 @@ fn check_load_limit(
             } else {
                 return Err(at.bad("name", name, IN_FLIGHT_ELSEWHERE));
             }
+        } else if name == OLD_IN_FLIGHT {
+            return Err(at.bad("name", name, SENT_IN_FLIGHT_LEFT));
+        } else if name.starts_with("request.") {
+            let reason =
+                "a value of the role's workers, `request.prompt_tokens` or `request.max_output_tokens`";
+            return Err(at.bad("name", name, reason));
+        } else if name.starts_with("candidate.") {
+            let reason = "a value of the role's workers: a load limit reads no `candidate.` name other than `candidate.in_flight`";
+            return Err(at.bad("name", name, reason));
         } else {
             Some(named_term(signals, &at, "name", name)?)
         };
+        reads_worker |= !is_request;
         let sends = match &term {
-            None => true,
+            None => !is_request,
             Some(Named::Field(field)) => field.reads_sent(),
             Some(Named::Signal(_)) => false,
         };
@@ -761,6 +780,11 @@ fn check_load_limit(
         return Err(at.bad("limit", UNSET, LIMIT_FORMS));
     };
     limit_of(limit, signals, at)?;
+    let by_signal = matches!(limit, Capacity::Field(name) if signal_named(name).is_some());
+    if !reads_worker && !by_signal {
+        let reason = "at least one field or signal of the worker beside the request's own values";
+        return Err(at.bad("metrics", &load_limit.metrics[0].name, reason));
+    }
     if let Capacity::Fixed(limit) = limit {
         if !(LOAD_LIMIT_MIN..=LOAD_LIMIT_MAX).contains(limit) {
             return Err(at.bad("limit", limit, LIMIT_BOUNDS));

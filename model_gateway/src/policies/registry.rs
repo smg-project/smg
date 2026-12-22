@@ -14,7 +14,7 @@ use openai_protocol::UNKNOWN_MODEL_ID;
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxBuildHasher;
 use smg_grand_central::{
-    document::{AppliedSpec, Needs, PolicySpec},
+    document::{AppliedSpec, Needs, OverloadSwitch, PolicySpec},
     engine::{Engine, InProcess, Phase},
     service::worker_follower::{self, UnderControllerCell},
 };
@@ -142,6 +142,7 @@ impl TextNeeds {
     /// No text question reads this bit: a route holding the body reads the id off the request and
     /// renders no text for it.
     const REQUEST_ID: u8 = 1 << 4;
+    const OUTPUT_LIMIT: u8 = 1 << 5;
 
     fn of(policy: &dyn LoadBalancingPolicy) -> Self {
         Self::from_answers(
@@ -182,7 +183,10 @@ impl TextNeeds {
     }
 
     fn of_spec(spec: &AppliedSpec) -> Self {
-        let text = Self::of_document(spec.needs());
+        let mut text = Self::of_document(spec.needs());
+        if spec.reads_output_limit() {
+            text.0 |= Self::OUTPUT_LIMIT;
+        }
         if spec.reads_request_id() {
             Self(text.0 | Self::REQUEST_ID)
         } else {
@@ -797,6 +801,11 @@ impl PolicyRegistry {
         self.controller.get()?.get()
     }
 
+    #[inline]
+    pub(crate) fn dispatch_shed(&self, workers: &WorkerRegistry) -> bool {
+        self.controller.get().is_none() && workers.overload_shed_enabled()
+    }
+
     pub(crate) fn controller_answer_wait(&self) -> Duration {
         self.controller_answer_wait
     }
@@ -816,6 +825,7 @@ impl PolicyRegistry {
         spec: AppliedSpec,
     ) -> Result<(), smg_grand_central::store::StaleGeneration> {
         let shed = RouterConfig::shed_word_of(&document);
+        let overload_on = spec.overload_switch() != OverloadSwitch::Off;
         let trees = &self.lent_trees;
         let followed = super::labels::trees_under(trees, workers, document, &spec);
         // Joins what the next spec reads of a caller ahead of the put, so a request built meanwhile
@@ -832,7 +842,16 @@ impl PolicyRegistry {
             warn!("Grand Central: the routes steer under the pushed policy spec: {differs}");
             false
         });
+        // Lower vetoes before writing the shed word and raise them after so readers never pair a
+        // new shed word with vetoes the old document suppressed.
+        let under = self.controller();
+        if let Some(under) = under.as_deref().filter(|_| !overload_on) {
+            under.state_overload_switch(false);
+        }
         workers.set_overload_shed(shed);
+        if let Some(under) = under.as_deref().filter(|_| overload_on) {
+            under.state_overload_switch(true);
+        }
         // The retirement comes last: it can wait for a store's timer and walks each tree it
         // empties, while requests read the answers stored above.
         if let Some(owner) = trees.get() {
@@ -1318,6 +1337,9 @@ impl PolicyRegistry {
 
     /// Whether a route reads this request's body before it sends the request on.
     pub fn any_policy_needs_request_body(&self, headers: Option<&HeaderMap>) -> bool {
+        if self.text_needs.load(Ordering::Acquire) & TextNeeds::OUTPUT_LIMIT != 0 {
+            return true;
+        }
         self.read_text_needs(headers, TextNeeds::reads_body)
     }
 
@@ -4141,6 +4163,102 @@ mod tests {
             assert_eq!(reg.pair_needs_request_text(), text, "{name}");
             assert_eq!(reg.classic_made_or_asked(), 0, "{name}");
         }
+    }
+
+    #[test]
+    fn request_prompt_tokens_load_limit_asks_single_and_pair_gateways_for_request_text() {
+        use smg_grand_central::document::{AppliedSpec, PolicySpec};
+
+        use crate::routers::common::placement::tests::engine_on;
+
+        let single_doc: PolicySpec = serde_json::from_value(serde_json::json!({
+            "apiVersion": "smg.policy/v1",
+            "profiles": { "p": { "filter": ["healthy", "has-capacity"], "pick": "round-robin" } },
+            "admissions": {
+                "cap": {
+                    "load_limits": {
+                        "single": [{
+                            "limit": 1000,
+                            "metrics": [
+                                { "name": "load.running" },
+                                { "name": "request.prompt_tokens" }
+                            ]
+                        }]
+                    }
+                }
+            },
+            "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "cap" }]
+        }))
+        .expect("single spec");
+        let reg = PolicyRegistry::for_engine(PolicyConfig::RoundRobin, enabled_override());
+        engine_on(
+            &reg,
+            AppliedSpec::validate(&single_doc).expect("valid single"),
+        );
+        assert!(reg.any_policy_needs_request_text(None));
+        assert!(reg.any_policy_needs_request_body(None));
+        assert!(reg.pair_needs_request_text());
+
+        let output_only_doc: PolicySpec = serde_json::from_value(serde_json::json!({
+            "apiVersion": "smg.policy/v1",
+            "profiles": { "p": { "filter": ["healthy", "has-capacity"], "pick": "round-robin" } },
+            "admissions": {
+                "cap": {
+                    "load_limits": {
+                        "single": [{
+                            "limit": 1000,
+                            "metrics": [
+                                { "name": "load.running" },
+                                { "name": "request.max_output_tokens" }
+                            ]
+                        }]
+                    }
+                }
+            },
+            "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "cap" }]
+        }))
+        .expect("output-only spec");
+        let reg = PolicyRegistry::for_engine(PolicyConfig::RoundRobin, enabled_override());
+        engine_on(
+            &reg,
+            AppliedSpec::validate(&output_only_doc).expect("valid output-only"),
+        );
+        assert!(!reg.any_policy_needs_request_text(None));
+        assert!(reg.any_policy_needs_request_body(None));
+        assert!(reg.any_policy_needs_request_body(Some(&headers_with_tokens("1,2,3"))));
+        assert!(!reg.pair_needs_request_text());
+
+        let pair_doc: PolicySpec = serde_json::from_value(serde_json::json!({
+            "apiVersion": "smg.policy/v1",
+            "profiles": {
+                "p": { "filter": ["healthy", "has-capacity"], "pick": "round-robin" },
+                "d": { "filter": ["healthy", "has-capacity"], "pick": "round-robin" }
+            },
+            "admissions": {
+                "cap": {
+                    "load_limits": {
+                        "prefill": [{
+                            "limit": 1000,
+                            "metrics": [
+                                { "name": "load.running" },
+                                { "name": "request.prompt_tokens" }
+                            ]
+                        }]
+                    }
+                }
+            },
+            "bindings": [{
+                "match": { "model": "*" },
+                "plan": "pd-pair",
+                "profile": { "prefill": "p", "decode": "d" },
+                "admission": "cap"
+            }]
+        }))
+        .expect("pair spec");
+        let reg = PolicyRegistry::for_engine(PolicyConfig::RoundRobin, enabled_override());
+        engine_on(&reg, AppliedSpec::validate(&pair_doc).expect("valid pair"));
+        assert!(reg.any_policy_needs_request_text(None));
+        assert!(reg.pair_needs_request_text());
     }
 
     #[test]

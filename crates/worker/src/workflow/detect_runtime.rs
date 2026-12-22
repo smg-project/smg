@@ -54,7 +54,7 @@ async fn detect_grpc_runtime_with(
     timeout_secs: u64,
     dial: &EngineDial,
 ) -> Result<RuntimeType, String> {
-    dial.check_grpc(url)?;
+    dial.check_grpc_with_tls(url, connector.supports_tls())?;
     let mut errors = Vec::new();
     let budget = Duration::from_secs(timeout_secs);
     let n = GRPC_DETECTION_ORDER.len();

@@ -642,8 +642,37 @@
       "type": "object",
       "properties": {
         "refuse_when_all_overloaded": {
-          "description": "Return HTTP 503 when the load limits of their role close every\nworker the profile may take. Left out, the binding's other profiles\nand its overload block decide. False, the profile's own scorers and\npicker choose among them, and no other profile of the binding may\nsay true.",
+          "description": "Refuse with `refusal.status` (default 503) when role load limits close every\nworker the profile may take. Left out, the binding's other profiles\nand its overload block decide. False, the profile's own scorers and\npicker choose among them, and no other profile of the binding may\nsay true.",
           "type": "boolean"
+        },
+        "refusal": {
+          "description": "Status (503 by default) and headers added to an overload refusal.",
+          "$ref": "#/$defs/RefusalSpec"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RefusalSpec": {
+      "description": "The `refusal` block of a rate limit, scheduler, or `has-capacity`: the status of\nthe answer to a request that the place refuses, and the headers added\nto that answer. The validator holds its shape.",
+      "type": "object",
+      "properties": {
+        "status": {
+          "description": "The answer's status: a client's error or a server's, from 400 to\n599. Left out, it is the place's own: 429 for a rate limit and\nfor a scheduler, 503 for `has-capacity`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 400,
+          "maximum": 599
+        },
+        "headers": {
+          "description": "The headers added to the answer, each a name and its text as\nwritten: none is counted from a budget. A name is a lowercase\nheader name, and none that the answer's host writes itself: the\nretry hint, the headers of the answer's body, and those of its\nconnection. A text is printable ASCII, with no space at its start\nor its end. At most 64 headers, whose names and texts together hold\nat most 8192 bytes. A name written twice is refused where the\ndocument is read, in whatever form it came.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "maxProperties": 64
         }
       },
       "additionalProperties": false
@@ -1661,7 +1690,7 @@
           }
         },
         "scheduler": {
-          "description": "Optional queues for an admission with load limits; when written, each\nnon-`encode` role under `load_limits` needs a `sent.` metric.",
+          "description": "Optional queues for an admission with load limits; when written, each\nnon-`encode` role under `load_limits` needs a `sent.` metric, or\n`candidate.in_flight` on `single` or `prefill`.",
           "anyOf": [
             {
               "$ref": "#/$defs/AdmissionScheduler"
@@ -1838,31 +1867,6 @@
       "additionalProperties": false,
       "minProperties": 1
     },
-    "RefusalSpec": {
-      "description": "The `refusal` block of a rate limit or of a scheduler: the status of\nthe answer to a request that the place refuses, and the headers added\nto that answer. The validator holds its shape.",
-      "type": "object",
-      "properties": {
-        "status": {
-          "description": "The answer's status: a client's error or a server's, from 400 to\n599. Left out, it is the place's own: 429 for a rate limit and\nfor a scheduler.",
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint16",
-          "minimum": 400,
-          "maximum": 599
-        },
-        "headers": {
-          "description": "The headers added to the answer, each a name and its text as\nwritten: none is counted from a budget. A name is a lowercase\nheader name, and none that the answer's host writes itself: the\nretry hint, the headers of the answer's body, and those of its\nconnection. A text is printable ASCII, with no space at its start\nor its end. At most 64 headers, whose names and texts together hold\nat most 8192 bytes. A name written twice is refused where the\ndocument is read, in whatever form it came.",
-          "type": "object",
-          "additionalProperties": {
-            "type": "string"
-          },
-          "maxProperties": 64
-        }
-      },
-      "additionalProperties": false
-    },
     "AdmissionLoadLimit": {
       "description": "A load limit applies separately to each worker of a role. Its load is the sum of its\nmetrics times their multipliers. It is overloaded when the load reaches its ceiling,\nthe limit less headroom. It has capacity again below that ceiling and at or below\n`reopen_at_percent` of it.",
       "type": "object",
@@ -1881,7 +1885,7 @@
           ]
         },
         "metrics": {
-          "description": "What is measured against the limit: one metric or more, summed as\n`has-room` sums its values, whatever the order of the list. No value\nof a request or of a candidate is read, and no value is named twice.",
+          "description": "What is measured against the limit: one metric or more, summed as\n`has-room` sums its values, whatever the order of the list. Only\n`candidate.in_flight` of a candidate and `request.prompt_tokens` or\n`request.max_output_tokens` of a request are read, and no value is\nnamed twice.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/LoadLimitMetric"
@@ -1940,7 +1944,7 @@
       "type": "object",
       "properties": {
         "name": {
-          "description": "The value's name: a field of a worker's load report (`load.`), a\ncount of the engine's own sends (`sent.`), or a signal the document\ndeclares, written `signal.<name>`. A load limit names a value once.\nA load limit of the `single` or `prefill` role takes `sent.in_flight`\n(every worker load guard the host holds on that worker, under a host\nthat says `counting_worker_load`). `single` also takes\n`sent.uncached_tokens` (a send counts at the prompt left to prefill,\nand a request at its estimate of that). `prefill` and `decode` take\n`sent.uncached_tokens` in a host's own process where `pd-pair` and\n`epd` bindings alone name its admission: the standalone service\nrefuses it there. A decode worker prefills nothing, so\n`sent.uncached_tokens` reads whole tokens in that role.",
+          "description": "The value's name: a field of a worker's load report (`load.`), a\ncount of the engine's own sends (`sent.`), a signal the document\ndeclares (`signal.<name>`), or `request.prompt_tokens` / `request.max_output_tokens`.\nA load limit of the `single` or `prefill` role takes `candidate.in_flight`\n(every worker load guard the host holds on that worker, under a host\nthat says `counting_worker_load`). `single` also takes\n`sent.uncached_tokens` (a send counts at the prompt left to prefill,\nand a request at its estimate of that). `prefill` and `decode` take\n`sent.uncached_tokens` where `pd-pair` and `epd` bindings alone name\nits admission. A decode worker prefills nothing, so\n`sent.uncached_tokens` reads whole tokens in that role.",
           "type": "string"
         },
         "multiplier": {

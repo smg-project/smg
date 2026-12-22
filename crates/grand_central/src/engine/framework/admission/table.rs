@@ -2,6 +2,7 @@
 
 use std::{
     array,
+    borrow::Borrow,
     hash::{BuildHasher, Hash},
     sync::Arc,
 };
@@ -13,7 +14,7 @@ const ARITY: usize = 1 << BITS;
 const BUCKET_SPLIT: usize = 4;
 
 #[inline(always)]
-fn hash_key<K: Hash>(key: &K) -> u64 {
+fn hash_key<K: Hash + ?Sized>(key: &K) -> u64 {
     let x = FxBuildHasher.hash_one(key);
     x ^ (x >> 32)
 }
@@ -37,23 +38,31 @@ impl<K, V> Default for PersistentMap<K, V> {
     }
 }
 
-impl<K: Copy + Eq + Hash, V: Clone> PersistentMap<K, V> {
+impl<K: Clone + Eq + Hash, V: Clone> PersistentMap<K, V> {
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_none()
     }
     #[inline(always)]
-    pub(super) fn get(&self, key: &K) -> Option<&V> {
+    pub(super) fn get<Q: Eq + Hash + ?Sized>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+    {
         let (mut node, mut shifted) = (self.0.as_deref()?, hash_key(key));
         loop {
             match &node[(shifted as usize) & (ARITY - 1)] {
-                Slot::One(k, v) if k == key => return Some(v),
+                Slot::One(k, v) if k.borrow() == key => return Some(v),
                 Slot::One(..) | Slot::Empty => return None,
-                Slot::Bucket(es) => return es.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+                Slot::Bucket(es) => {
+                    return es.iter().find(|(k, _)| k.borrow() == key).map(|(_, v)| v)
+                }
                 Slot::Branch(child) => (node, shifted) = (child, shifted >> BITS),
             }
         }
     }
-    pub(super) fn contains(&self, key: &K) -> bool {
+    pub(super) fn contains<Q: Eq + Hash + ?Sized>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+    {
         self.get(key).is_some()
     }
     pub(super) fn for_each(&self, f: &mut impl FnMut(&K, &V)) {
@@ -87,13 +96,15 @@ fn visit<K, V>(node: &Node<K, V>, f: &mut impl FnMut(&K, &V)) {
     }
 }
 
-fn insert_in<K: Copy + Eq + Hash, V: Clone>(n: &mut Node<K, V>, (h, s): (u64, u32), kv: (K, V)) {
+fn insert_in<K: Clone + Eq + Hash, V: Clone>(n: &mut Node<K, V>, (h, s): (u64, u32), kv: (K, V)) {
     let (key, value) = kv;
     let slot = &mut n[((h >> s) as usize) & (ARITY - 1)];
     match slot {
         Slot::Empty => *slot = Slot::One(key, value),
         Slot::One(k, v) if *k == key => *v = value,
-        Slot::One(ok, ov) => *slot = Slot::Bucket(Arc::from([(*ok, ov.clone()), (key, value)])),
+        Slot::One(ok, ov) => {
+            *slot = Slot::Bucket(Arc::from([(ok.clone(), ov.clone()), (key, value)]));
+        }
         Slot::Bucket(es) => {
             if let Some(p) = es.iter().position(|(k, _)| *k == key) {
                 let mut next = es.to_vec();
@@ -113,14 +124,14 @@ fn insert_in<K: Copy + Eq + Hash, V: Clone>(n: &mut Node<K, V>, (h, s): (u64, u3
     }
 }
 
-fn remove_in<K: Copy + Eq, V: Clone>(n: &mut Node<K, V>, (h, s): (u64, u32), key: &K) -> bool {
+fn remove_in<K: Clone + Eq, V: Clone>(n: &mut Node<K, V>, (h, s): (u64, u32), key: &K) -> bool {
     let slot = &mut n[((h >> s) as usize) & (ARITY - 1)];
     match slot {
         Slot::One(k, _) if k == key => *slot = Slot::Empty,
         Slot::Bucket(es) => {
             if let Some(p) = es.iter().position(|(k, _)| k == key) {
                 *slot = if es.len() == 2 {
-                    Slot::One(es[1 - p].0, es[1 - p].1.clone())
+                    Slot::One(es[1 - p].0.clone(), es[1 - p].1.clone())
                 } else {
                     Slot::Bucket(es[..p].iter().chain(&es[p + 1..]).cloned().collect())
                 };
