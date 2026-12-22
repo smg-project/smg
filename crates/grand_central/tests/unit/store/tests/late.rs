@@ -321,16 +321,60 @@ fn a_chosen_decode_stands_chosen_in_a_pair_filed_again() {
     assert_eq!(booked(&store, &[p, d]), [1, 0]);
     let end = t0 + DISPATCH_TTL + Duration::from_secs(1);
     assert_eq!(store.expire(end).len(), 1);
-    assert!(
-        !store.dispatched(GATEWAY, id, on(Side::Decode, 0), end),
-        "a chosen decode cannot file an expired pair ahead of its waiting prefill"
-    );
     assert!(store.dispatched(GATEWAY, id, on(Side::Prefill, 0), end));
     assert_eq!(booked(&store, &[p, d]), [1, 0]);
     let decode = store.sides(GATEWAY, id).and_then(|sides| sides.decode);
     assert_eq!(decode.map(|decode| decode.state), Some(LeaseState::Chosen));
     assert!(store.dispatched(GATEWAY, id, on(Side::Decode, 0), end));
     assert_eq!(booked(&store, &[p, d]), [1, 1]);
+}
+
+#[test]
+fn a_chosen_decode_dispatch_files_an_expired_pair_ahead_of_its_waiting_prefill() {
+    let store = hosted(MemoryStore::new());
+    let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
+    let (id, t0) = (LeaseId(1), Instant::now());
+    MemoryStore::set_term(&store, 1);
+    issue_pair(&store, chosen_pair(id.0, p, &[d], t0)).expect("the key is free");
+    assert_eq!(booked(&store, &[p, d]), [1, 0]);
+    let end = t0 + DISPATCH_TTL + Duration::from_secs(1);
+    assert_eq!(store.expire(end).len(), 1);
+    assert_eq!(booked(&store, &[p, d]), [0, 0]);
+
+    let late = end + Duration::from_secs(10);
+    assert!(
+        store.dispatched(GATEWAY, id, on(Side::Decode, 0), late),
+        "decode-first parallel dispatch recovers an expired after-prefill pair"
+    );
+    assert_eq!(booked(&store, &[p, d]), [1, 1]);
+    let sides = store.sides(GATEWAY, id).expect("on file again");
+    assert_eq!(sides.record.state, LeaseState::ISSUED);
+    assert_eq!(sides.record.dispatch_deadline, late + DISPATCH_TTL);
+    assert_eq!(
+        sides.decode.map(|side| side.state),
+        Some(LeaseState::Dispatched { at: late })
+    );
+
+    assert!(store.dispatched(GATEWAY, id, on(Side::Prefill, 0), late));
+    assert!(store.completed(GATEWAY, id, &done(Side::Prefill)));
+    assert_eq!(booked(&store, &[p, d]), [0, 1]);
+    assert_eq!(
+        store
+            .sides(GATEWAY, id)
+            .and_then(|sides| sides.decode)
+            .map(|side| side.state),
+        Some(LeaseState::Dispatched { at: late })
+    );
+    let sweep1 = late + DISPATCH_TTL + Duration::from_secs(1);
+    let sweep2 = sweep1 + DISPATCH_TTL + Duration::from_secs(1);
+    assert!(store.expire(sweep1).is_empty(), "decode stays dispatched");
+    assert!(store.expire(sweep2).is_empty(), "decode not abandoned");
+    assert_eq!(booked(&store, &[p, d]), [0, 1]);
+    assert_eq!(store.live(GATEWAY), 1);
+
+    assert!(store.completed(GATEWAY, id, &done(Side::Decode)));
+    assert_eq!(booked(&store, &[p, d]), [0, 0]);
+    assert_eq!((store.live(GATEWAY), store.remembered().0), (0, 0));
 }
 
 #[cfg(feature = "controller")]

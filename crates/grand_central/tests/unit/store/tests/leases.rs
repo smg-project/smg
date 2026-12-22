@@ -255,3 +255,48 @@ fn the_dispatch_deadlines_fall_due_in_their_own_order_whatever_order_they_were_f
     assert_eq!(due(9), [3]);
     assert_eq!(leases.live(gateway), 0);
 }
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_replayed_decode_is_not_restored_and_a_restored_decode_is_not_replayed() {
+    let store = hosted(MemoryStore::new());
+    let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
+    let (id, t0) = (LeaseId(1), Instant::now());
+    MemoryStore::set_term(&store, 1);
+    let (record, decode) = pair(id.0, p, &[d], t0);
+    store.issue_pair(record, decode).expect("the key is free");
+    let end = t0 + DISPATCH_TTL + Duration::from_secs(1);
+    assert_eq!(store.expire(end).len(), 1);
+    let late = end + Duration::from_secs(5);
+    assert!(store.dispatched(
+        GatewayId(1),
+        id,
+        Dispatch {
+            side: Side::Decode,
+            target_index: 0,
+            since_decision_micros: 0,
+        },
+        late,
+    ));
+    let replayed = store
+        .sides(GatewayId(1), id)
+        .and_then(|sides| sides.decode)
+        .expect("replayed decode on file");
+    assert_eq!(replayed.replayed_at(), Some(late));
+    assert!(
+        !replayed.picked.restored(),
+        "a replayed decode must not carry the restored mark"
+    );
+
+    let restored = DecodeSide {
+        picked: PickRecord::default().as_restored(),
+        state: LeaseState::Dispatched { at: late },
+        ..decode
+    };
+    assert!(restored.picked.restored());
+    assert_eq!(
+        restored.replayed_at(),
+        None,
+        "a restored decode must not carry the replayed mark"
+    );
+}

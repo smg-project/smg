@@ -2254,10 +2254,7 @@ impl Leases {
         let matches = match found.decode {
             Some(decode) => match dispatch.side {
                 Side::Prefill => found.record.state.is_issued(),
-                Side::Decode => {
-                    decode.state.is_issued()
-                        || (!found.record.state.is_issued() && decode.state.is_chosen())
-                }
+                Side::Decode => decode.state.is_issued() || decode.state.is_chosen(),
                 Side::Single | Side::Encode => false,
             },
             None => true,

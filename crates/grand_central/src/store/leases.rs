@@ -172,7 +172,7 @@ impl PickRecord {
 
 #[cfg(feature = "controller")]
 impl PickRecord {
-    const RESTORED: u8 = 1 << 3;
+    const RESTORED: u8 = 1 << 4;
 
     pub(crate) const fn restored(&self) -> bool {
         self.marks & Self::RESTORED != 0
@@ -198,6 +198,23 @@ impl PickRecord {
         }
     }
 }
+
+#[cfg(feature = "controller")]
+const _: () = {
+    const MARKS: [u8; 5] = [
+        PickRecord::BOOKED,
+        PickRecord::UNTAKEN,
+        PickRecord::ISSUE_COUNTED,
+        PickRecord::REPLAYED,
+        PickRecord::RESTORED,
+    ];
+    let (mut seen, mut at) = (0_u8, 0);
+    while at < MARKS.len() {
+        assert!(MARKS[at].is_power_of_two() && seen & MARKS[at] == 0);
+        seen |= MARKS[at];
+        at += 1;
+    }
+};
 
 /// Closed like [`LeaseRecord`]: a store's door takes one whole, and each writer states every field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -370,7 +387,10 @@ impl Sides {
         };
         let abandoned = |state| state == LeaseState::Released(ReleaseReason::Abandoned);
         let named = match (dispatch.side, self.decode) {
-            (Side::Decode, Some(decode)) => abandoned(decode.state),
+            (Side::Decode, Some(decode)) => {
+                abandoned(decode.state)
+                    || (decode.state.is_chosen() && abandoned(self.record.state))
+            }
             (Side::Prefill, _) | (_, None) => abandoned(self.record.state),
             _ => false,
         };
