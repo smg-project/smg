@@ -1219,3 +1219,99 @@ fn unsized_retry_panic_on_unbound_running_window_marks_finite_in_flight_full() {
     assert!(!room.overloaded(0));
     assert!(room.load_limits.open());
 }
+
+#[test]
+fn deferred_observer_drain_isolates_wake_panic_for_remaining_readiness_events() {
+    use smg_worker::worker::WorkerStatus;
+
+    let w0 = ready_worker("http://drain-isolate-w0:8000", MODEL);
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+    let ids = vec![worker_id(&*w0)];
+    let woke_b = Arc::new(AtomicUsize::new(0));
+    let woke_b_cb = Arc::clone(&woke_b);
+
+    let mut admitted_a = Admitted::new(1);
+    admitted_a.admit(
+        "alpha",
+        (i32::MIN, -1),
+        vec![live(0, 10.0)],
+        COUNT_ONLY,
+        [0],
+    );
+    admitted_a.share_in_flight_wake(1, Arc::new(|| panic_any("deferred wake panic")));
+
+    let mut admitted_b = Admitted::new(1);
+    admitted_b.admit("beta", (i32::MIN, -1), vec![live(0, 10.0)], COUNT_ONLY, [0]);
+    admitted_b.share_in_flight_wake(
+        2,
+        Arc::new(move || {
+            woke_b_cb.fetch_add(1, SeqCst);
+        }),
+    );
+
+    let limits_a = admitted_a.load_limits(0, MODEL).expect("alpha");
+    let limits_b = admitted_b.load_limits(0, MODEL).expect("beta");
+    let clock = DecisionClock::new();
+    let start = Instant::now();
+    let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+    report.sampled_at = Some(start);
+    let loads = LoadSnapshot::from_loads_for_test(once((w0.url().to_owned(), report)).collect());
+    let list = (&workers, &*ids, None);
+    admitted_a.staffed(&limits_a, 0, list, Some(&loads), &clock, start);
+    admitted_b.staffed(&limits_b, 0, list, Some(&loads), &clock, start);
+
+    // Move w0 to Draining so both memberships close free/open.
+    w0.set_status(WorkerStatus::Draining);
+    assert_eq!(limits_a.pools[0].open[0].load(SeqCst), 0);
+    assert_eq!(limits_b.pools[0].open[0].load(SeqCst), 0);
+
+    // Defer both memberships' Ready observers; alpha's wake panics, beta must still update.
+    let deferred_panic = catch_unwind(AssertUnwindSafe(|| {
+        let _defer = super::super::defer_in_flight_observers();
+        w0.set_status(WorkerStatus::Ready);
+    }));
+    assert_eq!(
+        deferred_panic
+            .err()
+            .and_then(|p| p.downcast_ref::<&str>().copied()),
+        Some("deferred wake panic"),
+        "deferred drain must resume the first wake panic"
+    );
+    assert_eq!(limits_a.pools[0].free[0].load(SeqCst), 1);
+    assert_eq!(limits_a.pools[0].open[0].load(SeqCst), 1);
+    assert_eq!(
+        limits_b.pools[0].free[0].load(SeqCst),
+        1,
+        "beta must still recover free when alpha's deferred wake panics"
+    );
+    assert_eq!(
+        limits_b.pools[0].open[0].load(SeqCst),
+        1,
+        "beta must still recover open when alpha's deferred wake panics"
+    );
+    assert_eq!(
+        woke_b.load(SeqCst),
+        1,
+        "beta's wake must still run when alpha's deferred wake panics"
+    );
+
+    // Same recovery during a uses_told callback must preserve WorkerRuntime panic isolation.
+    w0.set_status(WorkerStatus::Draining);
+    woke_b.store(0, SeqCst);
+    assert_eq!(limits_b.pools[0].open[0].load(SeqCst), 0);
+    let scrape_panic = catch_unwind(AssertUnwindSafe(|| {
+        admitted_a.uses_told(|_, _| {
+            w0.set_status(WorkerStatus::Ready);
+        });
+    }));
+    assert_eq!(
+        scrape_panic
+            .err()
+            .and_then(|p| p.downcast_ref::<&str>().copied()),
+        Some("deferred wake panic"),
+        "scrape callback readiness transition must resume the first wake panic"
+    );
+    assert_eq!(limits_b.pools[0].free[0].load(SeqCst), 1);
+    assert_eq!(limits_b.pools[0].open[0].load(SeqCst), 1);
+    assert_eq!(woke_b.load(SeqCst), 1);
+}

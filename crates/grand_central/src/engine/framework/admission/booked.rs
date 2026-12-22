@@ -344,8 +344,6 @@ pub(crate) trait Booked: Copy {
 }
 
 impl LoadLimits {
-    /// Checks `part` against `load` on a steady restate turn; where `rejudge`, asks an in-flight
-    /// restate to recheck on exit and retries if it already finished.
     #[inline(always)]
     fn room_ok(&self, word: u64, level: usize, open: bool) -> bool {
         if open {
@@ -355,6 +353,8 @@ impl LoadLimits {
         }
     }
 
+    /// Checks `part` against `load` on a steady restate turn; where `rejudge`, asks an in-flight
+    /// restate to recheck on exit and retries if it already finished.
     fn takes(
         &self,
         load: &WorkerLoad,

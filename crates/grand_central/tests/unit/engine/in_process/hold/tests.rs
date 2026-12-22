@@ -2246,10 +2246,69 @@ async fn uses_told_defers_readiness_observer_wakes_until_kept_unlocks() {
         });
         let _ = tx.send(());
     });
-    rx.recv_timeout(Duration::from_millis(300))
-        .expect("uses_told must defer readiness wakes so callback cannot deadlock on kept");
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("uses_told must release kept before callback so readiness wakes cannot deadlock");
     worker.join().expect("scrape thread joins cleanly");
     assert_eq!(engine.turn(ticket).await, Turn::Now);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn uses_told_draining_worker_updates_open_before_callback_returns() {
+    use std::{sync::mpsc, time::Duration};
+
+    let engine = hosted(&churn_spec(4));
+    let w0 = ready_worker("http://scrape-drain-w0:8000", MODEL);
+    let w1 = ready_worker("http://scrape-drain-w1:8000", MODEL);
+    let start = Instant::now();
+    engine.admitted_loads(&running_snapshot(&[(&w0, 4), (&w1, 4)], start), start);
+
+    let list = PublishedList::new(Arc::from([Arc::clone(&w0), Arc::clone(&w1)]));
+    let req = request(-100, 0, None, WorkerLists::Single(list.lent()));
+    let Err(Unplaced::Held(ticket)) = engine.place(&req) else {
+        panic!("must hold when both workers are at limit 4");
+    };
+
+    let t1 = start + Duration::from_millis(50);
+    engine.admitted_loads(&running_snapshot(&[(&w0, 4), (&w1, 3)], t1), t1);
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+
+    let admitted = engine
+        .standing_spec()
+        .engine()
+        .admitted()
+        .expect("admitted");
+    let (drained_tx, drained_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let w1_cb = Arc::clone(&w1);
+    let scrape = std::thread::spawn(move || {
+        let mut drained = false;
+        admitted.uses_told(|_, _| {
+            if !drained {
+                drained = true;
+                w1_cb.set_status(WorkerStatus::Draining);
+                let _ = drained_tx.send(());
+                let _ = resume_rx.recv_timeout(Duration::from_secs(5));
+            }
+        });
+    });
+    drained_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("scrape callback must drain w1");
+
+    // Returning turn uses cached limits while the scrape callback is still running: w1's drain
+    // must already have closed `open` rather than waiting for `uses_told` to return.
+    let retry = request(-100, 0, Some(ticket), WorkerLists::Single(list.lent()));
+    let placed = engine.place(&retry);
+    let _ = resume_tx.send(());
+    scrape.join().expect("scrape thread joins cleanly");
+
+    let Err(Unplaced::Held(again)) = placed else {
+        panic!(
+            "returning turn must not place onto full survivor w0 while scrape callback drained w1"
+        );
+    };
+    assert_eq!(again.id, ticket.id);
+    engine.give_up(again, ReleaseReason::ClientGone);
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]

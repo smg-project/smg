@@ -1128,6 +1128,7 @@ fn defer_in_flight_observer(
 #[cold]
 #[inline(never)]
 fn drain_deferred_in_flight_observers() {
+    let mut first = None;
     loop {
         OBSERVER_HAS_DEFERRED.with(|has| has.set(false));
         let pending = DEFERRED_IN_FLIGHT_OBSERVERS.with(|queue| {
@@ -1139,11 +1140,21 @@ fn drain_deferred_in_flight_observers() {
             }
         });
         if pending.is_empty() {
-            return;
+            break;
         }
         for (since, wake, incremented) in pending {
-            run_observer_event(&since, wake.as_ref(), incremented);
+            if thread::panicking() || first.is_some() {
+                contained(|| run_observer_event(&since, wake.as_ref(), incremented));
+            } else {
+                first = catch_unwind(AssertUnwindSafe(|| {
+                    run_observer_event(&since, wake.as_ref(), incremented);
+                }))
+                .err();
+            }
         }
+    }
+    if let Some(panic) = first {
+        resume_unwind(panic);
     }
 }
 
@@ -3611,10 +3622,9 @@ impl Admitted {
     }
 
     pub(crate) fn uses_told(&self, mut each: impl FnMut(AdmissionLoadLimitUse<'_>, bool)) {
-        let _defer = defer_in_flight_observers();
+        let mut rows = Vec::new();
         let kept = self.kept.lock();
-        // A pass that unwound out of the host's `each` skipped the reset at the end: drop its
-        // per-pass bits (`> USAGE_WARNED`, since `USAGE_WARNED` is bit 0) before starting.
+        // Drop any per-pass bits (`> USAGE_WARNED`, bit 0) left by an earlier unwound pass.
         for worker in kept.workers.values() {
             let state = worker.usage_panic_state.load(Relaxed);
             if state > USAGE_WARNED {
@@ -3637,17 +3647,11 @@ impl Admitted {
                 let idle = workers == 0
                     && rule.pool == LoadLimits::ENCODERS
                     && load_limits.encoders_absent();
-                let told = AdmissionLoadLimitUse {
-                    admission: &admission.name,
-                    model: &known.model,
-                    role: rule.role,
-                    load_limit: rule.index,
-                    used,
-                    ceiling,
-                    workers,
-                    without_window,
-                };
-                each(told, idle);
+                rows.push((
+                    (&*admission.name, known.model.clone(), rule.role, rule.index),
+                    (used, ceiling, workers, without_window),
+                    idle,
+                ));
             }
         }
         for worker in kept.workers.values() {
@@ -3660,6 +3664,25 @@ impl Admitted {
                 };
                 worker.usage_panic_state.store(next, Relaxed);
             }
+        }
+        drop(kept);
+        for (
+            (admission, model, role, load_limit),
+            (used, ceiling, workers, without_window),
+            idle,
+        ) in &rows
+        {
+            let told = AdmissionLoadLimitUse {
+                admission,
+                model,
+                role,
+                load_limit: *load_limit,
+                used: *used,
+                ceiling: *ceiling,
+                workers: *workers,
+                without_window: *without_window,
+            };
+            each(told, *idle);
         }
     }
 

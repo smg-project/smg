@@ -31,7 +31,7 @@ use crate::{
         framework::admission::{
             at_the_ahead_join, at_the_ahead_release, at_the_in_flight_read, at_the_put_out_look,
             at_the_unobservable_recheck, booked::tests::charged as kept_charged_words,
-            on_worker_load,
+            on_worker_load, LoadLimits,
         },
         in_process::{
             single::tests::lending,
@@ -10076,23 +10076,45 @@ async fn unobservable_returning_turn_rechecks_capacity_and_guards_unbook_refresh
         Placed::from(Arc::clone(&custom)).guard(None),
     )));
     assert_eq!(custom.load(), 1);
+    let doc = engine.in_force();
+    let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("room exists");
+    let closed_at_post = Arc::new(AtomicBool::new(false));
     let rechecks = Arc::new(AtomicUsize::new(0));
     fn arm_recheck<T: Send + 'static>(
         rechecks: Arc<AtomicUsize>,
         g2: Arc<std::sync::Mutex<Option<T>>>,
+        room: Arc<LoadLimits>,
+        engine: &'static InProcess,
+        closed_at_post: Arc<AtomicBool>,
     ) {
         at_the_unobservable_recheck(move |_| {
             let n = rechecks.fetch_add(1, Ordering::SeqCst) + 1;
             if n == 3 {
+                closed_at_post.store(
+                    !room.open() && room.unbooking_closed() && stood(engine).1 == 0,
+                    Ordering::SeqCst,
+                );
                 // Drop g2 during release_left's post-unbook guarded refresh so only that refresh
                 // can observe the freed slot and wake t1_again immediately.
                 drop(g2.lock().expect("g2 lock").take());
             } else if n < 3 {
-                arm_recheck(Arc::clone(&rechecks), Arc::clone(&g2));
+                arm_recheck(
+                    Arc::clone(&rechecks),
+                    Arc::clone(&g2),
+                    Arc::clone(&room),
+                    engine,
+                    Arc::clone(&closed_at_post),
+                );
             }
         });
     }
-    arm_recheck(Arc::clone(&rechecks), Arc::clone(&g2));
+    arm_recheck(
+        Arc::clone(&rechecks),
+        Arc::clone(&g2),
+        Arc::clone(&room),
+        engine,
+        Arc::clone(&closed_at_post),
+    );
     let Err(Unplaced::Held(t1_again)) = place(Some(t1)) else {
         panic!(
             "returning turn in unobservable room must not over-admit when sole slot was reclaimed"
@@ -10103,6 +10125,10 @@ async fn unobservable_returning_turn_rechecks_capacity_and_guards_unbook_refresh
         rechecks.load(Ordering::SeqCst),
         3,
         "returning turn must run request-path refresh plus both release_left refreshes"
+    );
+    assert!(
+        closed_at_post.load(Ordering::SeqCst),
+        "post-unbook refresh must run under unbook hold with turn already released"
     );
     assert!(
         g2.lock().expect("g2 lock").is_none(),
