@@ -959,11 +959,12 @@ bitflags! {
         const MODEL_VISION = 1 << 1;
         const HF_MODEL_TYPE = 1 << 2;
         const ARCHITECTURES = 1 << 3;
-        const CLASSIFICATION = 1 << 4;
-        const CONTEXT_LENGTH = 1 << 5;
-        const TOKENIZER_PATH = 1 << 6;
-        const TOOL_PARSER = 1 << 7;
-        const REASONING_PARSER = 1 << 8;
+        const ID2LABEL = 1 << 4;
+        const NUM_LABELS = 1 << 5;
+        const CONTEXT_LENGTH = 1 << 6;
+        const TOKENIZER_PATH = 1 << 7;
+        const TOOL_PARSER = 1 << 8;
+        const REASONING_PARSER = 1 << 9;
     }
 }
 
@@ -974,8 +975,9 @@ impl ExplicitCardFields {
         fields.set(Self::MODEL_VISION, card.model_type.supports_vision());
         fields.set(Self::HF_MODEL_TYPE, card.hf_model_type.is_some());
         fields.set(Self::ARCHITECTURES, !card.architectures.is_empty());
+        fields.set(Self::ID2LABEL, !card.id2label.is_empty());
         fields.set(
-            Self::CLASSIFICATION,
+            Self::NUM_LABELS,
             !card.id2label.is_empty() || card.num_labels > 0,
         );
         fields.set(Self::CONTEXT_LENGTH, card.context_length.is_some());

@@ -1789,6 +1789,122 @@ async fn hand_set_card_fields_stand_at_registration_and_over_label_changes_or_re
 }
 
 #[tokio::test]
+async fn num_labels_only_card_adopts_compatible_id2label_and_keeps_count_pinned() {
+    let host = ordinary_host();
+    let initial = [("id2label_json", r#"{"0":"negative","1":"positive"}"#)];
+    let renamed = [("id2label_json", r#"{"0":"no","1":"yes"}"#)];
+    let three_class = [("id2label_json", r#"{"0":"neg","1":"neu","2":"pos"}"#)];
+    let out_of_range = [("id2label_json", r#"{"0":"a","5":"b"}"#)];
+
+    let worker = registered_local(
+        Some(ModelCard::new("clf").with_num_labels(2)),
+        &initial,
+        &host,
+    )
+    .await;
+    let card = worker.models().remove(0);
+    assert_eq!(card.num_labels, 2);
+    assert!(card.is_classifier());
+    assert_eq!(card.get_label(1), "positive");
+    assert_eq!(
+        card.id2label,
+        HashMap::from([(0, "negative".to_string()), (1, "positive".to_string())])
+    );
+
+    let (followed, changed) = card_for_worker_labels(
+        worker.as_ref(),
+        &card,
+        &labels_of(&initial),
+        &labels_of(&renamed),
+    );
+    assert_eq!(followed.num_labels, 2);
+    assert_eq!(
+        followed.id2label,
+        HashMap::from([(0, "no".to_string()), (1, "yes".to_string())])
+    );
+    assert_eq!(changed, vec!["id2label"]);
+
+    for target in [&[][..], &three_class[..], &out_of_range[..]] {
+        let (cleared, cleared_changed) = card_for_worker_labels(
+            worker.as_ref(),
+            &card,
+            &labels_of(&initial),
+            &labels_of(target),
+        );
+        assert!(cleared.id2label.is_empty(), "target={target:?}");
+        assert_eq!(cleared.num_labels, 2, "target={target:?}");
+        assert_eq!(cleared_changed, vec!["id2label"], "target={target:?}");
+    }
+
+    let mismatched = registered_local(
+        Some(ModelCard::new("clf").with_num_labels(2)),
+        &three_class,
+        &host,
+    )
+    .await;
+    let mismatched_card = mismatched.models().remove(0);
+    assert!(mismatched_card.id2label.is_empty());
+    assert_eq!(mismatched_card.num_labels, 2);
+    let (adopted, adopted_changed) = card_for_worker_labels(
+        mismatched.as_ref(),
+        &mismatched_card,
+        &labels_of(&three_class),
+        &labels_of(&initial),
+    );
+    assert_eq!(adopted.num_labels, 2);
+    assert_eq!(adopted.get_label(1), "positive");
+    assert_eq!(adopted_changed, vec!["id2label"]);
+
+    let three = registered_local(
+        Some(ModelCard::new("clf3").with_num_labels(3)),
+        &three_class,
+        &host,
+    )
+    .await;
+    let three_card = three.models().remove(0);
+    assert_eq!(three_card.num_labels, 3);
+    assert_eq!(three_card.get_label(2), "pos");
+}
+
+#[tokio::test]
+async fn explicit_id2label_without_num_labels_derives_count_and_stays_pinned() {
+    let host = ordinary_host();
+    let own: ModelCard =
+        serde_json::from_str(r#"{"id":"clf","id2label":{"0":"negative","1":"positive"}}"#).unwrap();
+    assert_eq!(own.num_labels, 0);
+    assert!(!own.is_classifier());
+
+    let expected_map = HashMap::from([(0, "negative".to_string()), (1, "positive".to_string())]);
+    let matching = [("id2label_json", r#"{"0":"negative","1":"positive"}"#)];
+    let conflicting = [("id2label_json", r#"{"0":"a","1":"b","2":"c"}"#)];
+
+    let worker = registered_local(Some(own.clone()), &matching, &host).await;
+    let card = worker.models().remove(0);
+    assert_eq!(card.id2label, expected_map);
+    assert_eq!(card.num_labels, 2);
+    assert!(card.is_classifier());
+
+    for target in [&[("num_labels", "5")][..], &conflicting[..], &[][..]] {
+        let (next, changed) = card_for_worker_labels(
+            worker.as_ref(),
+            &card,
+            &labels_of(&matching),
+            &labels_of(target),
+        );
+        assert_eq!(next.id2label, expected_map, "target={target:?}");
+        assert_eq!(next.num_labels, 2, "target={target:?}");
+        assert!(next.is_classifier(), "target={target:?}");
+        assert!(changed.is_empty(), "target={target:?} changed={changed:?}");
+    }
+
+    let conflict_worker = registered_local(Some(own), &conflicting, &host).await;
+    let conflict_card = conflict_worker.models().remove(0);
+    assert_eq!(conflict_card.id2label, expected_map);
+    assert_eq!(conflict_card.num_labels, 2);
+    assert!(conflict_card.is_classifier());
+}
+
+#[tokio::test]
 async fn hand_set_model_type_stands_while_label_derived_vision_follows() {
     let host = ordinary_host();
     let (emb, emb_changed) = updated_registered(

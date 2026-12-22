@@ -73,7 +73,8 @@ pub struct BasicWorkerBuilder<D = NoConnector> {
     connect_signal_tx: Option<mpsc::UnboundedSender<WorkerSignal>>,
     overload_defaults: OverloadThresholds,
     discovered_labels: HashMap<String, String>,
-    /// Card fields set by hand at registration; carried by `carrying`, cleared by `from_spec`.
+    /// Card fields set by hand at registration; carried by `carrying`, cleared by `from_spec` and
+    /// by `models`/`model` when the model id or shape changes. Set after `.model(...)`/`.models(...)`.
     #[cfg(feature = "workflow")]
     pub(crate) explicit_card_fields: ExplicitCardFields,
 }
@@ -386,7 +387,8 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         self
     }
 
-    /// Set models this worker can serve.
+    /// Set models this worker can serve. A change of model id or shape clears
+    /// `explicit_card_fields`, so callers must set `explicit_card_fields` after `.models(...)`.
     pub fn models(mut self, models: impl Into<WorkerModels>) -> Self {
         let models = models.into();
         #[cfg(feature = "workflow")]
@@ -400,7 +402,9 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         self
     }
 
-    /// Set a single model this worker can serve.
+    /// Set a single model this worker can serve. Delegates to [`Self::models`], so a change of
+    /// model id or shape clears `explicit_card_fields`; set `explicit_card_fields` after
+    /// `.model(...)`.
     pub fn model(self, model: ModelCard) -> Self {
         self.models(WorkerModels::Single(Box::new(model)))
     }

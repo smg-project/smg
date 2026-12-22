@@ -564,8 +564,24 @@ fn card_for_labels(
     follow!(
         hf_model_type => HF_MODEL_TYPE,
         architectures => ARCHITECTURES,
-        id2label => CLASSIFICATION,
-        num_labels => CLASSIFICATION,
+    );
+    if explicit.contains(F::NUM_LABELS) {
+        if !explicit.contains(F::ID2LABEL) {
+            let before_id2label =
+                compatible_id2label(labels_before, next.num_labels).unwrap_or_default();
+            let now_id2label = compatible_id2label(labels_now, next.num_labels).unwrap_or_default();
+            if next.id2label == before_id2label && next.id2label != now_id2label {
+                next.id2label = now_id2label;
+                changed.push("id2label");
+            }
+        }
+    } else {
+        follow!(
+            id2label => ID2LABEL,
+            num_labels => NUM_LABELS,
+        );
+    }
+    follow!(
         context_length => CONTEXT_LENGTH,
         tokenizer_path => TOKENIZER_PATH,
         tool_parser => TOOL_PARSER,
@@ -602,6 +618,25 @@ fn has_vision_label(labels: &HashMap<String, String>) -> bool {
         .is_some_and(|s| s == "true")
 }
 
+fn parse_id2label_json(json: &str) -> Option<HashMap<u32, String>> {
+    let map = serde_json::from_str::<HashMap<String, String>>(json).ok()?;
+    let id2label: HashMap<u32, String> = map
+        .into_iter()
+        .filter_map(|(k, v)| k.parse::<u32>().ok().map(|i| (i, v)))
+        .collect();
+    (!id2label.is_empty()).then_some(id2label)
+}
+
+fn compatible_id2label(
+    labels: &HashMap<String, String>,
+    num_labels: u32,
+) -> Option<HashMap<u32, String>> {
+    let json = labels.get("id2label_json").filter(|s| !s.is_empty())?;
+    let id2label = parse_id2label_json(json)?;
+    (u32::try_from(id2label.len()) == Ok(num_labels) && id2label.keys().all(|&i| i < num_labels))
+        .then_some(id2label)
+}
+
 /// `operator_card` completed from the labels, or a card from the labels alone.
 fn card_from_labels(
     operator_card: Option<&ModelCard>,
@@ -625,23 +660,20 @@ fn card_from_labels(
         }
     }
 
-    let no_labels = card.id2label.is_empty() && card.num_labels == 0;
-    if let Some(json) = labels
-        .get("id2label_json")
-        .filter(|s| no_labels && !s.is_empty())
-    {
-        if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(json) {
-            let id2label: HashMap<u32, String> = map
-                .into_iter()
-                .filter_map(|(k, v)| k.parse::<u32>().ok().map(|i| (i, v)))
-                .collect();
-            if !id2label.is_empty() {
-                card = card.with_id2label(id2label);
-            }
+    if !card.id2label.is_empty() {
+        card.num_labels = card
+            .num_labels
+            .max(u32::try_from(card.id2label.len()).unwrap_or(u32::MAX));
+    } else if card.num_labels > 0 {
+        if let Some(id2label) = compatible_id2label(labels, card.num_labels) {
+            card.id2label = id2label;
+        }
+    } else if let Some(json) = labels.get("id2label_json").filter(|s| !s.is_empty()) {
+        if let Some(id2label) = parse_id2label_json(json) {
+            card = card.with_id2label(id2label);
         }
     } else if let Some(n) = labels
         .get("num_labels")
-        .filter(|_| no_labels)
         .and_then(|s| s.parse::<u32>().ok())
         .filter(|&n| n > 0)
     {
