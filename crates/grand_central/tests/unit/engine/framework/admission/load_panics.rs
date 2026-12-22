@@ -1343,16 +1343,22 @@ fn a_later_unbound_running_window_panic_in_deferred_recheck_closes_earlier_finit
 fn a_later_unbound_running_window_panic_closes_earlier_request_in_flight_room() {
     use crate::engine::{records::WorkerVerdict, view::Role};
 
-    for (deferred, panic_call) in [(false, 2), (true, 4)] {
+    for (deferred, panic_call) in [(false, 2), (true, 2), (true, 4)] {
         let mut request_rule = live(0, 1000.0);
         request_rule.terms.in_flight = 100.0;
         request_rule.request_terms = super::super::RequestTerms {
             prompt: 1.0,
             output: 0.0,
         };
+        let mut sent_request_rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1000.0, None);
+        sent_request_rule.index = 2;
+        sent_request_rule.request_terms = super::super::RequestTerms {
+            prompt: 1.0,
+            output: 0.0,
+        };
         let (room, member, start) = single(
             measure::sizing(COUNT_ONLY),
-            vec![request_rule, unbound_running_window(1)],
+            vec![request_rule, unbound_running_window(1), sent_request_rule],
             0,
         );
         let guard = Placed::from(Arc::clone(&room.workers[0])).guard(None);
@@ -1423,6 +1429,198 @@ fn a_later_unbound_running_window_panic_closes_earlier_request_in_flight_room() 
         room.load_limits.waits(false);
         assert!(room.load_limits.open());
     }
+}
+
+#[test]
+fn guard_drop_panic_retry_at_finite_limit_keeps_member_closed_without_owing_wake() {
+    let (room, member, start) = single(
+        measure::sizing(COUNT_ONLY),
+        vec![live(0, 1.0), unbound_running_window(1)],
+        0,
+    );
+    let guard = Placed::from(Arc::clone(&room.workers[0])).guard(None);
+    assert_ne!(member.load.over.load(SeqCst) & over_bit(0, 0), 0);
+    assert!(!room.load_limits.open());
+
+    room.load_limits.waits(true);
+    let _ = room.admitted.takes_owed();
+    let armed = Arc::new(AtomicBool::new(true));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let armed_cb = Arc::clone(&armed);
+    let calls_cb = Arc::clone(&calls);
+    let _hook = on_worker_load(move |_| {
+        let n = calls_cb.fetch_add(1, SeqCst);
+        if armed_cb.load(SeqCst) && n == 1 {
+            panic_any("unbound running-window rule panics on guard drop");
+        }
+    });
+    drop(guard);
+
+    assert_eq!(calls.load(SeqCst), 2);
+    assert!(member.load.load_panicked.load(SeqCst));
+    assert_ne!(member.load.over.load(SeqCst) & over_bit(0, 0), 0);
+    assert!(
+        !room.admitted.takes_owed(),
+        "panic retry keeping finite limit closed must not owe a sized-ticket wake"
+    );
+    room.load_limits.waits(false);
+    assert!(!room.load_limits.open());
+
+    armed.store(false, SeqCst);
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(1));
+    assert_eq!(member.load.over.load(SeqCst), 0);
+    assert!(!member.load.load_panicked.load(SeqCst));
+    assert!(room.load_limits.open());
+}
+
+#[test]
+fn publish_request_room_second_read_panic_closes_over_and_blocks_next_arrival() {
+    use crate::engine::{records::WorkerVerdict, view::Role};
+
+    let mut request_rule = live(0, 1000.0);
+    request_rule.terms.in_flight = 100.0;
+    request_rule.request_terms = super::super::RequestTerms {
+        prompt: 1.0,
+        output: 0.0,
+    };
+    let (room, member, start) = single(measure::sizing(COUNT_ONLY), vec![request_rule], 0);
+    assert_eq!(member.load.over.load(SeqCst), 0);
+    assert!(room.load_limits.open());
+
+    room.load_limits.waits(true);
+    room.admitted.owes.0.store(false, SeqCst);
+    let armed = Arc::new(AtomicBool::new(true));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let armed_cb = Arc::clone(&armed);
+    let calls_cb = Arc::clone(&calls);
+    let _hook = on_worker_load(move |_| {
+        let n = calls_cb.fetch_add(1, SeqCst);
+        if armed_cb.load(SeqCst) && n == 1 {
+            panic_any("second read inside publish_request_room panics");
+        }
+    });
+    assert!(room.pick(1, 0, Part::default()));
+
+    assert_eq!(calls.load(SeqCst), 2);
+    assert!(member.load.load_panicked.load(SeqCst));
+    assert_eq!(member.load.stated[0].room(0), f64::NEG_INFINITY);
+    assert_ne!(
+        member.load.over.load(SeqCst) & over_bit(0, 0),
+        0,
+        "newly latched panic in publish_request_room must mark over"
+    );
+    assert!(room.overloaded(0));
+    assert!(!room.admitted.owes.0.load(SeqCst) && !room.admitted.takes_owed());
+    room.load_limits.waits(false);
+    assert!(
+        !room.load_limits.open(),
+        "newly latched panic in publish_request_room must close latch before next arrival"
+    );
+    assert_eq!(
+        room.admitted
+            .verdicts(&room.load_limits, None)
+            .for_request(1, 0)
+            .overloaded(Role::Single, (room.ids[0], 0)),
+        Some(true)
+    );
+
+    room.admitted.unbook(Key::Seed(1), FIRST);
+    armed.store(false, SeqCst);
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(1));
+    assert_eq!(member.load.over.load(SeqCst), 0);
+    assert!(!member.load.load_panicked.load(SeqCst));
+    assert!(room.load_limits.open());
+    assert_eq!(
+        room.admitted
+            .verdicts(&room.load_limits, None)
+            .for_request(100, 0)
+            .overloaded(Role::Single, (room.ids[0], 0)),
+        Some(false)
+    );
+}
+
+#[test]
+fn publish_request_room_second_rule_panic_closes_earlier_room_and_over_without_owing_wake() {
+    use crate::engine::{records::WorkerVerdict, view::Role};
+
+    let mut rule0 = live(0, 1000.0);
+    rule0.terms.in_flight = 100.0;
+    rule0.request_terms = super::super::RequestTerms {
+        prompt: 1.0,
+        output: 0.0,
+    };
+    let mut rule1 = live(1, 1000.0);
+    rule1.terms.in_flight = 100.0;
+    rule1.request_terms = super::super::RequestTerms {
+        prompt: 0.0,
+        output: 1.0,
+    };
+    let worker = without_runtime_state(ready_worker("http://worker-0:8000", MODEL));
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    let (room, start) = room_with(
+        measure::sizing(COUNT_ONLY),
+        vec![rule0, rule1],
+        workers,
+        &[(0, 0)],
+    );
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("a load limit counts the worker");
+
+    let g1 = Placed::from(Arc::clone(&worker)).guard(None);
+    let g2 = Placed::from(Arc::clone(&worker)).guard(None);
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(1));
+    assert_eq!(member.load.over.load(SeqCst), 0);
+    assert!(member.load.stated[0].room(0) < 850.0);
+    assert!(room.load_limits.open());
+    drop((g1, g2));
+
+    room.load_limits.waits(true);
+    room.admitted.owes.0.store(false, SeqCst);
+    let armed = Arc::new(AtomicBool::new(true));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let armed_cb = Arc::clone(&armed);
+    let calls_cb = Arc::clone(&calls);
+    let _hook = on_worker_load(move |_| {
+        let n = calls_cb.fetch_add(1, SeqCst);
+        if armed_cb.load(SeqCst) && n == 2 {
+            panic_any("second request rule inside publish_request_room panics");
+        }
+    });
+    assert!(room.pick(1, 0, Part::default()));
+
+    assert_eq!(calls.load(SeqCst), 3);
+    assert!(member.load.load_panicked.load(SeqCst));
+    assert_eq!(member.load.stated[0].room(0), f64::NEG_INFINITY);
+    assert_eq!(member.load.stated[1].room(0), f64::NEG_INFINITY);
+    assert!(
+        !room.admitted.owes.0.load(SeqCst) && !room.admitted.takes_owed(),
+        "second-rule panic in publish_request_room must not owe a wake from rule 0's raised room"
+    );
+    assert_ne!(member.load.over.load(SeqCst) & over_bit(0, 0), 0);
+    assert_ne!(member.load.over.load(SeqCst) & over_bit(1, 0), 0);
+    assert!(room.overloaded(0));
+    room.load_limits.waits(false);
+    assert!(!room.load_limits.open());
+
+    room.admitted.unbook(Key::Seed(1), FIRST);
+    armed.store(false, SeqCst);
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(2));
+    assert_eq!(member.load.over.load(SeqCst), 0);
+    assert!(!member.load.load_panicked.load(SeqCst));
+    assert!(room.load_limits.open());
+    assert_eq!(
+        room.admitted
+            .verdicts(&room.load_limits, None)
+            .for_request(100, 0)
+            .overloaded(Role::Single, (room.ids[0], 0)),
+        Some(false)
+    );
 }
 
 #[test]
