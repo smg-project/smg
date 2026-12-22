@@ -236,7 +236,7 @@ fn named_front<'w>(
             known
         } else if target_honored() {
             0
-        } else if let Some(generation) = generation_of(objects, frame.model()) {
+        } else if let Some(generation) = ready_generation_of(objects, frame.model()) {
             let role = phase.role();
             let lent = objects.lent(&generation, role);
             let members = front.members_of(lent);
@@ -250,7 +250,7 @@ fn named_front<'w>(
         maker = maker.estimated(held_tokens);
     }
     let (named, accepted) = front.naming(&maker, phase, frame.named_profile())?;
-    if let Some(generation) = generation_of(objects, frame.model()) {
+    if let Some(generation) = ready_generation_of(objects, frame.model()) {
         for role in [Role::Single, Role::Prefill, Role::Decode, Role::Encode] {
             front.members_of(objects.lent(&generation, role));
         }
@@ -636,6 +636,11 @@ fn generation_of(objects: &Objects<Members>, model: &str) -> Option<Arc<Members>
     registry.model_generation(model)
 }
 
+fn ready_generation_of(objects: &Objects<Members>, model: &str) -> Option<Arc<Members>> {
+    let generation = generation_of(objects, model)?;
+    objects.ready_generation(generation, || generation_of(objects, model))
+}
+
 /// The leaving count, then `model`'s generation: the other way round, a list could lend a worker
 /// whose leave the count no longer shows. [`named_front`]'s earlier read decides nothing.
 #[inline(always)]
@@ -644,8 +649,15 @@ fn leaving_then_generation<'a>(
     objects: &Objects<Members>,
     model: &str,
 ) -> (Option<Leaving<'a>>, Option<Arc<Members>>) {
-    let leaving = objects.leaving().then_some((store, world));
-    (leaving, generation_of(objects, model))
+    let mut leaving = objects.leaving().then_some((store, world));
+    let Some(generation) = generation_of(objects, model) else {
+        return (leaving, None);
+    };
+    let generation = objects.ready_generation(generation, || {
+        leaving = objects.leaving().then_some((store, world));
+        generation_of(objects, model)
+    });
+    (leaving, generation)
 }
 
 #[inline(always)]
@@ -663,7 +675,7 @@ fn taken_of<'a>(
     places: &'a mut GatewayPlaces,
     joins: &mut Joins,
     leaving: Option<Leaving<'_>>,
-    (reach, records): (&ListReach, &PoolRecords),
+    (reach, records): (&'a ListReach, &PoolRecords),
     asking: Asking,
     (vetoes, of, now): (GatewayVetoes<'_>, &Arc<Members>, Instant),
 ) -> Taken<'a> {
@@ -685,7 +697,7 @@ fn taken_of<'a>(
 fn taken_of_members<'a>(
     places: &'a mut GatewayPlaces,
     (store, world): Leaving<'_>,
-    (reach, records): (&ListReach, &PoolRecords),
+    (reach, records): (&'a ListReach, &PoolRecords),
     asking: Asking,
     vetoes: impl Iterator<Item = StandingVeto>,
 ) -> Taken<'a> {
