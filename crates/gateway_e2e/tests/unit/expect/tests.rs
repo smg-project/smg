@@ -479,7 +479,7 @@ fn a_pairs_prefill_worker_is_counted_for_the_answers_whose_requests_it_received(
         found(PAIR, &retried, "worker: { p2: 0 }"),
         [off("p2", 1, 0, "p1 3, p2 1, none 1")]
     );
-    let decode = [(p1, "d1"), (&["p2", "d2"][..], "d1")];
+    let decode = [(p1, "d1"), (&["p1", "d2"][..], "d1")];
     let by_answer = found(PAIR, &decode, "worker: { d1: 2, d2: 0 }, one_worker: true");
     assert_eq!(by_answer, Vec::<String>::new());
     let single = "[{ name: p1 }, { name: p2 }, { name: d1 }, { name: d2 }]";
@@ -534,6 +534,151 @@ fn a_pairs_prefill_worker_is_counted_for_the_answers_whose_requests_it_received(
 }
 
 #[test]
+fn one_worker_holds_on_each_side_of_a_pair() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let found = |workers: &str, served: &[(&[&str], &str)], rule: &str| {
+        findings_among(
+            workers,
+            &seen_of_pair(served),
+            &format!("  - answers: {{ of: burst, status: 200, {rule} }}"),
+        )
+    };
+    let (p1, p2): (&[&str], &[&str]) = (&["p1"], &["p2"]);
+    let prefill_off = |tally: &str| {
+        format!(
+            "`burst`: one prefill worker was to receive every request (by prefill worker: {tally})"
+        )
+    };
+    let decode_off =
+        |tally: &str| format!("`burst`: one worker was to serve every answer (by worker: {tally})");
+
+    let same_both = [(p1, "d1"), (p1, "d1"), (p1, "d1"), (p1, "d1")];
+    assert_eq!(
+        found(PAIR, &same_both, "one_worker: true"),
+        Vec::<String>::new()
+    );
+    let same_second = [(p2, "d2"), (p2, "d2")];
+    assert_eq!(
+        found(PAIR, &same_second, "one_worker: true"),
+        Vec::<String>::new()
+    );
+
+    let split_prefill = [(p1, "d1"), (p2, "d1"), (p1, "d1"), (p2, "d1")];
+    assert_eq!(
+        found(PAIR, &split_prefill, "one_worker: true"),
+        [prefill_off("p1 2, p2 2, none 0")]
+    );
+    assert_eq!(
+        found(
+            PAIR,
+            &split_prefill,
+            "worker: { p1: 2, p2: 2 }, one_worker: true"
+        ),
+        [prefill_off("p1 2, p2 2, none 0")]
+    );
+
+    let split_decode = [(p1, "d1"), (p1, "d2"), (p1, "d1"), (p1, "d2")];
+    assert_eq!(
+        found(PAIR, &split_decode, "one_worker: true"),
+        [decode_off("d1 2, d2 2")]
+    );
+
+    let split_both = [(p1, "d1"), (p2, "d2")];
+    assert_eq!(
+        found(PAIR, &split_both, "one_worker: true"),
+        [decode_off("d1 1, d2 1"), prefill_off("p1 1, p2 1, none 0")]
+    );
+
+    let missing_one = [(p1, "d1"), (&[][..], "d1")];
+    assert_eq!(
+        found(PAIR, &missing_one, "one_worker: true"),
+        [prefill_off("p1 1, p2 0, none 1")]
+    );
+    let missing_all = [(&[][..], "d1"), (&[][..], "d1")];
+    assert_eq!(
+        found(PAIR, &missing_all, "one_worker: true"),
+        [prefill_off("p1 0, p2 0, none 2")]
+    );
+
+    let retry_other = [(&["p1", "p2"][..], "d1"), (p1, "d1")];
+    assert_eq!(
+        found(PAIR, &retry_other, "one_worker: true"),
+        [prefill_off("p1 2, p2 1, none 0")]
+    );
+
+    let retry_same = [(&["p1", "p1"][..], "d1"), (p1, "d1")];
+    assert_eq!(
+        found(PAIR, &retry_same, "one_worker: true"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        found(PAIR, &retry_same, "one_worker: true, in_turn: true"),
+        [
+            "`burst`: the prefill workers did not serve in turn from answer 1 (request \
+             `e2e-1-burst`, prefill receipts of [\"p1\", \"p1\"])"
+        ]
+    );
+
+    let single = "[{ name: p1 }, { name: p2 }, { name: d1 }, { name: d2 }]";
+    assert_eq!(
+        found(single, &split_prefill, "one_worker: true"),
+        Vec::<String>::new()
+    );
+
+    let mut receipts = Receipts::default();
+    let reached = receipts.issue("burst", 0, None, false, None, None);
+    let dropped = receipts.issue("empty", 0, None, false, None, None);
+    receipts.ingest([Receipt {
+        worker: "p1".to_string(),
+        role: None,
+        seq: 1,
+        arrived_unix_ns: 1,
+        request_id: String::new(),
+        x_request_id: Some(reached.clone()),
+    }]);
+    let seen_headerless = Seen {
+        answers: BTreeMap::from([
+            (
+                "burst".to_string(),
+                vec![Answer {
+                    id: reached,
+                    ..answer(503, None, 2)
+                }],
+            ),
+            (
+                "empty".to_string(),
+                vec![Answer {
+                    id: dropped,
+                    ..answer(503, None, 2)
+                }],
+            ),
+        ]),
+        receipts,
+        ..Seen::default()
+    };
+    assert_eq!(
+        findings_among(
+            PAIR,
+            &seen_headerless,
+            "  - answers: { of: burst, status: 503, one_worker: true }"
+        ),
+        [decode_off("no worker named 1")]
+    );
+    assert_eq!(
+        findings_among(
+            PAIR,
+            &seen_headerless,
+            "  - answers: { of: empty, status: 503, one_worker: true }"
+        ),
+        [
+            "`empty`: one worker was to serve every answer (by worker: no worker named 1)",
+            "`empty`: one prefill worker was to receive every request (by prefill worker: p1 0, p2 0, none 1)"
+        ]
+    );
+}
+
+#[test]
 fn an_answer_that_names_a_prefill_worker_is_read_by_its_header_alone() {
     use crate::receipts::Receipts;
 
@@ -573,6 +718,14 @@ fn an_answer_that_names_a_prefill_worker_is_read_by_its_header_alone() {
     assert_eq!(
         found(&["p1", "p2"], Some("same"), both),
         Vec::<String>::new()
+    );
+    assert_eq!(
+        found(&["p1", "p1"], Some("same"), "one_worker: true"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        found(&["p1", "p2"], None, "one_worker: true"),
+        ["`burst`: one worker was to serve every answer (by worker: p1 1, p2 1)"]
     );
 }
 
@@ -615,10 +768,12 @@ fn a_prefill_receipt_that_matches_no_request_leaves_a_pairs_prefill_side_unread(
     let lost = ["p1", "d1"];
     assert_eq!(found("worker: { p1: 0 }", "d1", &lost), unread("worker"));
     assert_eq!(found("worker: { p2: 0 }", "d1", &lost), unread("worker"));
+    assert_eq!(found("one_worker: true", "d1", &lost), unread("one_worker"));
     assert_eq!(found("in_turn: true", "d1", &lost), unread("in_turn"));
     let none = Vec::<String>::new();
     assert_eq!(found("worker: { p1: 0 }", "d1", &["d1"]), none);
     assert_eq!(found("worker: { p1: 1 }", "p1", &lost), none);
+    assert_eq!(found("one_worker: true", "p1", &lost), none);
 
     // Shared receipts from a status-only warm-up do not fail other sends or 429 refusals.
     let rec = |worker: &str, seq: u64, hdr: Option<&str>| Receipt {
@@ -777,7 +932,19 @@ fn a_pairs_prefill_side_is_not_read_from_an_ambiguous_request_id() {
         unread("in_turn", "job", &why)
     );
     assert_eq!(
+        found("one_worker: true", &sent, &received),
+        unread("one_worker", "job", &why)
+    );
+    assert_eq!(
+        found("one_worker: true, in_turn: true", &sent, &received),
+        unread("one_worker", "job", &why)
+    );
+    assert_eq!(
         found("worker: { p1: 0, p2: 1 }", &sent, &received),
+        unread("worker", "job", &why)
+    );
+    assert_eq!(
+        found("worker: { p2: 1 }, one_worker: true", &sent, &received),
         unread("worker", "job", &why)
     );
     assert_eq!(
@@ -1266,11 +1433,41 @@ fn attempts_and_in_turn_fail_on_ambiguity_when_an_empty_grpc_rid_batch_collides(
         "{on_claim_worker:?}"
     );
 
+    let on_batch_one_worker = findings_among(
+        PAIR,
+        &seen,
+        "  - answers: { of: batch, status: 200, one_worker: true }",
+    );
+    assert_eq!(on_batch_one_worker.len(), 1, "{on_batch_one_worker:?}");
+    assert!(
+        on_batch_one_worker[0].contains("ambiguous request id")
+            && on_batch_one_worker[0].contains("`one_worker`")
+            && on_batch_one_worker[0].contains(&batch),
+        "{on_batch_one_worker:?}"
+    );
+
+    let on_claim_one_worker = findings_among(
+        PAIR,
+        &seen,
+        "  - answers: { of: claim, status: 200, one_worker: true }",
+    );
+    assert_eq!(on_claim_one_worker.len(), 2, "{on_claim_one_worker:?}");
+    assert_eq!(
+        on_claim_one_worker[0],
+        "`claim`: one worker was to serve every answer (by worker: d1 1, d2 1)"
+    );
+    assert!(
+        on_claim_one_worker[1].contains("ambiguous request id")
+            && on_claim_one_worker[1].contains("`one_worker`")
+            && on_claim_one_worker[1].contains("-p0"),
+        "{on_claim_one_worker:?}"
+    );
+
     assert_eq!(
         findings_among(
             PAIR,
             &seen,
-            "  - answers: { of: trial, status: 200, attempts: 2, worker: { p1: 1 }, in_turn: true }"
+            "  - answers: { of: trial, status: 200, attempts: 2, worker: { p1: 1 }, one_worker: true, in_turn: true }"
         ),
         Vec::<String>::new()
     );
@@ -1543,6 +1740,371 @@ fn a_metric_reads_values_and_rises_between_marks_across_programs() {
             "`lead`: no metrics page was read at mark `paused`",
             "the mark `gone` did not run",
         ]
+    );
+}
+
+#[test]
+fn answers_stream_checks_completed_sse_answers_through_expect() {
+    let mut sse = answer(200, Some("idle"), 5);
+    sse.headers
+        .insert("content-type".to_string(), "text/event-stream".to_string());
+    sse.body = "\
+data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"},\"finish_reason\":\"stop\"}]}\n\n\
+data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\n\
+data: [DONE]\n\n"
+        .to_string();
+    let seen = seen_of(vec![sse]);
+    let ok = findings_of(
+        &seen,
+        "  - answers: { of: burst, status: 200, stream: { events: 2, usage: true, done: true, error: false } }",
+    );
+    assert_eq!(ok, Vec::<String>::new());
+
+    let bad = findings_of(
+        &seen,
+        "  - answers: { of: burst, status: 200, stream: { error: true } }",
+    );
+    assert_eq!(
+        bad,
+        ["`burst`: 1 of 1 answers break `answers.stream`; answer 1: carried no error event"]
+    );
+}
+
+#[test]
+fn answers_stream_strips_query_and_fragment_and_dispatches_messages_route() {
+    let check_path = |path: &str, body: &str, rule: &str| {
+        let mut sse = answer(200, Some("idle"), 5);
+        sse.headers
+            .insert("content-type".to_string(), "text/event-stream".to_string());
+        sse.body = body.to_string();
+        let seen = seen_of(vec![sse]);
+        let cell: Cell = serde_yaml::from_str(&format!(
+            "shows: A cell.\nworkers: [{{ name: idle }}]\n\
+             script: [{{ send: {{ as: burst, path: '{path}', body: {{ stream: true }} }} }}]\n\
+             expect:\n  - answers: {{ of: burst, status: 200, stream: {rule} }}\n"
+        ))
+        .unwrap();
+        check(&cell, &seen, &|text| text.to_string())
+    };
+
+    let chat_body = "\
+data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"},\"finish_reason\":\"stop\"}]}\n\n\
+data: [DONE]\n\n";
+    assert_eq!(
+        check_path(
+            "/v1/chat/completions?x=1#frag",
+            chat_body,
+            "{ events: 1, done: true, error: false }"
+        ),
+        Vec::<String>::new()
+    );
+
+    let msg_body = "\
+event: message_start\ndata: {\"type\":\"message_start\"}\n\n\
+event: content_block_start\ndata: {\"type\":\"content_block_start\"}\n\n\
+event: content_block_delta\ndata: {\"type\":\"content_block_delta\"}\n\n\
+event: content_block_stop\ndata: {\"type\":\"content_block_stop\"}\n\n\
+event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":2}}\n\n\
+event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    assert_eq!(
+        check_path(
+            "/v1/messages",
+            msg_body,
+            "{ events: 5, done: true, usage: true, error: false }"
+        ),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        check_path(
+            "/v1/messages?x=1#top",
+            msg_body,
+            "{ events: 5, done: true, usage: true, error: false }"
+        ),
+        Vec::<String>::new()
+    );
+    let bad_msg = check_path(
+        "/v1/messages?x=1",
+        "data: {\"type\":\"message_stop\"}\n\n",
+        "{ done: true }",
+    );
+    assert_eq!(bad_msg.len(), 1, "{bad_msg:?}");
+}
+
+#[test]
+fn epd_in_turn_checks_encode_alternation_on_images_and_zero_encodes_on_text() {
+    let epd_cell = "
+shows: EPD turns.
+workers:
+  - { name: e1, wire: grpc, role: encode }
+  - { name: e2, wire: grpc, role: encode }
+  - { name: p1, wire: grpc, role: prefill }
+  - { name: p2, wire: grpc, role: prefill }
+  - { name: d1, wire: grpc, role: decode }
+  - { name: d2, wire: grpc, role: decode }
+script:
+  - send: { as: text, count: 2 }
+  - send:
+      as: burst
+      count: 6
+      body:
+        model: mock-model
+        messages:
+          - role: user
+            content:
+              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }
+expect:
+  - answers: { of: text, status: 200, in_turn: true }
+  - answers: { of: burst, status: 200, in_turn: true }
+";
+    let cell = crate::cell::parse(epd_cell).unwrap();
+    let run = |text_enc: [&[&str]; 2], img_enc: [&[&str]; 6]| -> Vec<String> {
+        use crate::receipts::{Receipt, Receipts};
+
+        let mut receipts = Receipts::default();
+        let mut records = Vec::new();
+        let mut seq = 0;
+        let mut push_pair = |send: &str, number: u32, p: &str, d: &str, enc: &[&str]| {
+            let id = receipts.issue(send, number, None, false, None, None);
+            for w in [p, d] {
+                seq += 1;
+                records.push(Receipt {
+                    worker: w.to_string(),
+                    role: None,
+                    seq,
+                    arrived_unix_ns: seq,
+                    request_id: id.clone(),
+                    x_request_id: None,
+                });
+            }
+            Answer {
+                id,
+                encodes: enc.iter().map(|s| (*s).to_string()).collect(),
+                ..answer(200, Some(d), 2)
+            }
+        };
+        let text = [("p1", "d1"), ("p2", "d2")]
+            .into_iter()
+            .zip(text_enc)
+            .enumerate()
+            .map(|(i, ((p, d), enc))| push_pair("text", i as u32, p, d, enc))
+            .collect();
+        let burst = [
+            ("p1", "d1"),
+            ("p2", "d2"),
+            ("p1", "d1"),
+            ("p2", "d2"),
+            ("p1", "d1"),
+            ("p2", "d2"),
+        ]
+        .into_iter()
+        .zip(img_enc)
+        .enumerate()
+        .map(|(i, ((p, d), enc))| push_pair("burst", i as u32, p, d, enc))
+        .collect();
+        receipts.ingest(records);
+        let seen = Seen {
+            answers: BTreeMap::from([("text".to_string(), text), ("burst".to_string(), burst)]),
+            receipts,
+            ..Seen::default()
+        };
+        check(&cell, &seen, &|text| text.to_string())
+    };
+
+    let (e1, e2, none): (&[&str], &[&str], &[&str]) = (&["e1"], &["e2"], &[]);
+    assert_eq!(
+        run([none, none], [e1, e2, e1, e2, e1, e2]),
+        Vec::<String>::new()
+    );
+
+    let consecutive = run([none, none], [e1, e1, e1, e2, e2, e2]);
+    assert!(
+        consecutive
+            .iter()
+            .any(|f| f.contains("encode workers did not serve in turn from answer 2")),
+        "{consecutive:?}"
+    );
+
+    let missing = run([none, none], [e1, none, e1, e2, e1, e2]);
+    assert!(
+        missing
+            .iter()
+            .any(|f| f.contains("encode workers did not serve in turn from answer 2")),
+        "{missing:?}"
+    );
+
+    let leaked_text = run([e1, none], [e1, e2, e1, e2, e1, e2]);
+    assert!(
+        leaked_text
+            .iter()
+            .any(|f| f.contains("`text`:") && f.contains("answer 1") && f.contains("encode")),
+        "{leaked_text:?}"
+    );
+}
+
+#[test]
+fn epd_answers_worker_counts_encodes_per_send_and_ignores_refusal_parts() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let cell = crate::cell::parse(
+        "
+shows: Per-send encode counts and assistant refusal handling.
+workers:
+  - { name: e1, wire: grpc, role: encode }
+  - { name: e2, wire: grpc, role: encode }
+  - { name: p1, wire: grpc, role: prefill }
+  - { name: d1, wire: grpc, role: decode }
+script:
+  - send:
+      as: prime
+      count: 2
+      body:
+        model: mock-model
+        messages:
+          - role: user
+            content:
+              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }
+  - send:
+      as: replayed
+      count: 2
+      body:
+        model: mock-model
+        messages:
+          - role: assistant
+            content:
+              - { type: refusal, refusal: \"declined\" }
+          - role: user
+            content: hello
+expect:
+  - answers: { of: prime, status: 200, worker: { e1: 1, e2: 1, d1: 2 }, in_turn: true }
+  - answers: { of: replayed, status: 200, worker: { e1: 0, e2: 0, d1: 2 }, in_turn: true }
+",
+    )
+    .unwrap();
+
+    let run = |prime_enc: [&[&str]; 2], replayed_enc: [&[&str]; 2]| -> Vec<String> {
+        let mut receipts = Receipts::default();
+        let mut records = Vec::new();
+        let mut seq = 0;
+        let mut make = |send: &str, encs: [&[&str]; 2]| -> Vec<Answer> {
+            encs.into_iter()
+                .enumerate()
+                .map(|(i, enc)| {
+                    let id = receipts.issue(send, i as u32, None, false, None, None);
+                    for w in ["p1", "d1"] {
+                        seq += 1;
+                        records.push(Receipt {
+                            worker: w.to_string(),
+                            role: None,
+                            seq,
+                            arrived_unix_ns: seq,
+                            request_id: id.clone(),
+                            x_request_id: None,
+                        });
+                    }
+                    Answer {
+                        id,
+                        encodes: enc.iter().map(|s| (*s).to_string()).collect(),
+                        ..answer(200, Some("d1"), 2)
+                    }
+                })
+                .collect()
+        };
+        let prime = make("prime", prime_enc);
+        let replayed = make("replayed", replayed_enc);
+        receipts.ingest(records);
+        let seen = Seen {
+            answers: BTreeMap::from([
+                ("prime".to_string(), prime),
+                ("replayed".to_string(), replayed),
+            ]),
+            receipts,
+            ..Seen::default()
+        };
+        check(&cell, &seen, &|text| text.to_string())
+    };
+
+    let (e1, e2, none): (&[&str], &[&str], &[&str]) = (&["e1"], &["e2"], &[]);
+    assert_eq!(run([e1, e2], [none, none]), Vec::<String>::new());
+
+    let wrong_split = run([e2, e2], [none, none]);
+    assert!(
+        wrong_split
+            .iter()
+            .any(|f| f.contains("`prime`: `e1` encoded 0")),
+        "{wrong_split:?}"
+    );
+    assert!(
+        wrong_split
+            .iter()
+            .any(|f| f.contains("`prime`: `e2` encoded 2")),
+        "{wrong_split:?}"
+    );
+
+    let encoded_refusal = run([e1, e2], [e1, none]);
+    assert!(
+        encoded_refusal
+            .iter()
+            .any(|f| f.contains("`replayed`:") && f.contains("encode")),
+        "{encoded_refusal:?}"
+    );
+}
+
+#[test]
+fn epd_answers_worker_counts_distinct_encoders_per_answer_without_in_turn() {
+    let cell_with = |counts: &str| {
+        crate::cell::parse(&format!(
+            "
+shows: Multi-image answers count each encoder once per answer.
+workers:
+  - {{ name: e1, wire: grpc, role: encode }}
+  - {{ name: e2, wire: grpc, role: encode }}
+  - {{ name: p1, wire: grpc, role: prefill }}
+  - {{ name: d1, wire: grpc, role: decode }}
+script:
+  - send:
+      as: multi
+      count: 2
+      body:
+        model: mock-model
+        messages:
+          - role: user
+            content:
+              - {{ type: image_url, image_url: {{ url: \"data:image/png;base64,AA==\" }} }}
+              - {{ type: image_url, image_url: {{ url: \"data:image/png;base64,BB==\" }} }}
+expect:
+  - answers: {{ of: multi, status: 200, worker: {{ {counts}, d1: 2 }} }}
+"
+        ))
+        .unwrap()
+    };
+    let seen = Seen {
+        answers: BTreeMap::from([(
+            "multi".to_string(),
+            vec![
+                Answer {
+                    encodes: vec!["e1".into(), "e1".into()],
+                    ..answer(200, Some("d1"), 2)
+                },
+                Answer {
+                    encodes: vec!["e2".into(), "e2".into()],
+                    ..answer(200, Some("d1"), 2)
+                },
+            ],
+        )]),
+        ..Seen::default()
+    };
+    assert_eq!(
+        check(&cell_with("e1: 1, e2: 1"), &seen, &|t| t.to_string()),
+        Vec::<String>::new()
+    );
+    let over = check(&cell_with("e1: 2, e2: 2"), &seen, &|t| t.to_string());
+    assert!(
+        over.iter().any(|f| f.contains("`multi`: `e1` encoded 1")),
+        "{over:?}"
+    );
+    assert!(
+        over.iter().any(|f| f.contains("`multi`: `e2` encoded 1")),
+        "{over:?}"
     );
 }
 

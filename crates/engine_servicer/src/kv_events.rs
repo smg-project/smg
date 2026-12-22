@@ -602,6 +602,12 @@ mod load_source {
             })
         }
 
+        /// Turns `true` once the engine is gone for good: `subscribe` then refuses and open streams
+        /// end with `UNAVAILABLE`. Each stream asks once, so a `None` leaves it no death signal.
+        fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
+            None
+        }
+
         /// Called only for a batch read live off a publisher socket, never for a replayed batch, a
         /// snapshot chunk or a `load_only` batch.
         fn note_engine_progress(&self) {}
@@ -699,9 +705,9 @@ fn ceil_millis(duration: Duration) -> u32 {
 
 /// The relay's load source over a servicer state, held weakly (the relay
 /// outlives the state's last strong holder by nothing it should keep): the
-/// state's [`RankLoads::rank_load`] with the engine link's output silence,
-/// step reporting and prefill backlog on the record, the same way on every
-/// wire.
+/// state's [`RankLoads::rank_load_with_status`] with the engine link's output
+/// silence, step reporting and prefill backlog on the record, the same way on
+/// every wire.
 pub(crate) struct LoadFromState<S>(pub(crate) Weak<S>);
 
 impl<S: RankLoads> LoadSource for LoadFromState<S> {
@@ -729,6 +735,10 @@ impl<S: RankLoads> LoadSource for LoadFromState<S> {
             sampled_at: reported.map(|sample| sample.received_at),
             measured_at: reported.map(|sample| sample.measured_at),
         })
+    }
+
+    fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
+        self.0.upgrade()?.engine_link().closed()
     }
 
     fn note_engine_progress(&self) {
@@ -1395,6 +1405,24 @@ fn relay_down(endpoint: &str, error: &str) -> Status {
     ))
 }
 
+pub(crate) fn engine_not_alive() -> Status {
+    Status::unavailable("engine is not alive")
+}
+
+pub(crate) fn is_engine_dead(closed: Option<&watch::Receiver<bool>>) -> bool {
+    closed.is_some_and(|rx| *rx.borrow())
+}
+
+pub(crate) async fn engine_dead(closed: &mut Option<watch::Receiver<bool>>) {
+    if let Some(rx) = closed.as_mut() {
+        if rx.wait_for(|&dead| dead).await.is_ok() {
+            return;
+        }
+        *closed = None;
+    }
+    std::future::pending::<()>().await;
+}
+
 /// The receiver count is exact because the send reads it under the lock in which subscribe adds a
 /// receiver; a receiver that lags or drops leaves its claim unmade.
 struct LiveBatch {
@@ -1679,6 +1707,12 @@ impl KvEventRelay {
         &self,
         request: common::SubscribeKvEventsRequest,
     ) -> Result<BoxStream<common::KvEventBatch>, Status> {
+        let source_installed = self.load_source.subscribe();
+        let initial_source = self.load_source.get();
+        let engine_closed = initial_source.and_then(|source| source.engine_closed());
+        if is_engine_dead(engine_closed.as_ref()) {
+            return Err(engine_not_alive());
+        }
         self.start();
         let cursor = request.start_sequence_number;
         let records_before_first_batch = request.load_records_before_first_batch;
@@ -1883,8 +1917,10 @@ impl KvEventRelay {
             shared: Arc::clone(&self.shared),
             endpoint: label.to_string(),
             done: false,
-            source_installed: self.load_source.subscribe(),
             source: Arc::clone(&self.load_source),
+            source_installed,
+            engine_closed,
+            engine_closed_checked: initial_source.is_some(),
             records_before_first_batch,
             load_tick: self.config.load_tick,
             heartbeat_interval: self.config.heartbeat_interval,
@@ -1899,6 +1935,7 @@ impl KvEventRelay {
             next_tick: None,
             tick_sleep: None,
             due: VecDeque::new(),
+            prefer_live: false,
             sample: 0,
             last_telemetry_at: BTreeMap::new(),
         };
@@ -2120,7 +2157,7 @@ type Item = Result<common::KvEventBatch, Status>;
 struct Subscriber {
     snapshot: SnapshotPhase,
     replay: VecDeque<EncodedBatch>,
-    pending_live: Option<Arc<LiveBatch>>,
+    pending_live: Option<common::KvEventBatch>,
     rx: broadcast::Receiver<Live>,
     /// A lag refill refuses to bridge across a restart even if a new incarnation filled `history`
     /// past `sent`.
@@ -2132,6 +2169,8 @@ struct Subscriber {
     done: bool,
     source: Arc<LoadSourceSlot>,
     source_installed: watch::Receiver<()>,
+    engine_closed: Option<watch::Receiver<bool>>,
+    engine_closed_checked: bool,
     records_before_first_batch: bool,
     load_tick: Duration,
     heartbeat_interval: Duration,
@@ -2144,14 +2183,28 @@ struct Subscriber {
     /// Reused timer set to the earlier of `next_tick` and any rank's trailing refresh.
     tick_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     due: VecDeque<(common::KvEventBatch, Option<tokio::time::Instant>)>,
+    /// Alternates biased `select!` order after each due-heartbeat round so slow subscribers still
+    /// observe queued live KV events/failures while overdue heartbeats cannot be starved.
+    prefer_live: bool,
     sample: u64,
     last_telemetry_at: BTreeMap<Option<i32>, tokio::time::Instant>,
+}
+
+enum Waited {
+    Live(Result<Live, broadcast::error::RecvError>),
+    Tick(tokio::time::Instant),
+    EngineDead,
 }
 
 enum RefillRefused {
     Failed(String),
     Restarted(u64),
     Behind,
+}
+
+enum Stamped {
+    Ready(common::KvEventBatch),
+    Deferred(common::KvEventBatch),
 }
 
 impl Subscriber {
@@ -2164,30 +2217,37 @@ impl Subscriber {
         )))
     }
 
-    fn stamped(&mut self, mut batch: common::KvEventBatch) -> common::KvEventBatch {
+    fn stamped(&mut self, mut batch: common::KvEventBatch) -> Stamped {
         if self.source.get().is_none() {
-            return batch;
+            return Stamped::Ready(batch);
         }
         let now = tokio::time::Instant::now();
         let rank = batch.dp_rank;
         let index = self.ranks.iter().position(|&known| Some(known) == rank);
         if let Some(clock) = index.and_then(|i| self.clocks.get_mut(i)) {
-            clock.published();
             if clock.stamp_gate(now) == StampGate::Skip {
+                clock.published();
                 clock.schedule_trailing_refresh(now);
-                return batch;
+                return Stamped::Ready(batch);
             }
         }
-        let Some(sample) = self.current(rank) else {
-            return batch;
-        };
+        let sample = self.current(rank);
         let stamped_at = tokio::time::Instant::now();
+        if self.queue_overdue_refreshes(rank) {
+            return Stamped::Deferred(batch);
+        }
+        if let Some(clock) = index.and_then(|i| self.clocks.get_mut(i)) {
+            clock.published();
+        }
+        let Some(sample) = sample else {
+            return Stamped::Ready(batch);
+        };
         if let Some(clock) = index.and_then(|i| self.clocks.get_mut(i)) {
             if clock.stamp_gate(stamped_at) == StampGate::IfChanged
                 && !clock.changed_since_sent(&sample.record, sample.sampled_at)
             {
                 clock.schedule_trailing_refresh(now);
-                return batch;
+                return Stamped::Ready(batch);
             }
         }
         let record = self.record(rank, sample.record, false, false, stamped_at);
@@ -2196,7 +2256,7 @@ impl Subscriber {
         }
         batch.load = Some(record);
         add_queue_age(&mut batch, sample.measured_at);
-        batch
+        Stamped::Ready(batch)
     }
 
     fn next_wake(&self, next_tick: tokio::time::Instant) -> tokio::time::Instant {
@@ -2307,11 +2367,38 @@ impl Subscriber {
         }
     }
 
+    fn refresh_engine_closed(&mut self) {
+        if !self.engine_closed_checked {
+            if let Some(source) = self.source.get() {
+                self.engine_closed = source.engine_closed();
+                self.engine_closed_checked = true;
+            }
+        }
+    }
+
+    fn fail_engine_dead(&mut self) -> Item {
+        self.due.clear();
+        self.done = true;
+        Err(engine_not_alive())
+    }
+
+    fn emit(&mut self, batch: common::KvEventBatch) -> Item {
+        self.refresh_engine_closed();
+        if is_engine_dead(self.engine_closed.as_ref()) {
+            return self.fail_engine_dead();
+        }
+        Ok(batch)
+    }
+
     async fn next(&mut self) -> Option<Item> {
         if self.done {
             return None;
         }
         loop {
+            self.refresh_engine_closed();
+            if is_engine_dead(self.engine_closed.as_ref()) {
+                return Some(self.fail_engine_dead());
+            }
             if let Some((mut batch, measured_at)) = self.due.pop_front() {
                 add_queue_age(&mut batch, measured_at);
                 return Some(Ok(batch));
@@ -2320,9 +2407,18 @@ impl Subscriber {
                 SnapshotPhase::Building(build) => {
                     let build = Arc::clone(build);
                     let mut built = build.built.clone();
-                    let outcome = match built.wait_for(Option::is_some).await {
-                        Ok(outcome) => outcome.clone(),
-                        Err(_) => None,
+                    let outcome = tokio::select! {
+                        biased;
+                        () = engine_dead(&mut self.engine_closed) => {
+                            return Some(self.fail_engine_dead());
+                        }
+                        Ok(()) = self.source_installed.changed(), if !self.engine_closed_checked => {
+                            continue;
+                        }
+                        waited = built.wait_for(Option::is_some) => match waited {
+                            Ok(outcome) => outcome.clone(),
+                            Err(_) => None,
+                        }
                     };
                     let chunks = match outcome {
                         Some(Ok(chunks)) => chunks,
@@ -2356,11 +2452,14 @@ impl Subscriber {
                         if self.queue_overdue_refreshes(chunk.dp_rank) {
                             continue;
                         }
+                        let Stamped::Ready(chunk) = self.stamped(chunk) else {
+                            continue;
+                        };
                         if let SnapshotPhase::Serving { next, .. } = &mut self.snapshot {
                             *next += 1;
                         }
                         self.sent.insert(chunk.dp_rank, chunk.sequence_number);
-                        return Some(Ok(self.stamped(chunk)));
+                        return Some(self.emit(chunk));
                     }
                     if let SnapshotPhase::Serving { build, .. } =
                         std::mem::replace(&mut self.snapshot, SnapshotPhase::None)
@@ -2379,14 +2478,38 @@ impl Subscriber {
                     self.replay.push_front(encoded);
                     continue;
                 }
+                let Stamped::Ready(batch) = self.stamped(batch) else {
+                    self.replay.push_front(encoded);
+                    continue;
+                };
                 self.sent.insert(batch.dp_rank, batch.sequence_number);
-                return Some(Ok(self.stamped(batch)));
+                self.prefer_live = false;
+                return Some(self.emit(batch));
             }
-            let received = if let Some(live) = self.pending_live.take() {
-                Ok(Live::Batch(live))
-            } else if let Some(installed_at) = self.source.installed_at() {
+            if let Some(batch) = self.pending_live.take() {
+                if self.queue_overdue_refreshes(batch.dp_rank) {
+                    self.pending_live = Some(batch);
+                    continue;
+                }
+                match self.stamped(batch) {
+                    Stamped::Ready(batch) => {
+                        self.sent.insert(batch.dp_rank, batch.sequence_number);
+                        self.prefer_live = false;
+                        return Some(self.emit(batch));
+                    }
+                    Stamped::Deferred(batch) => {
+                        self.pending_live = Some(batch);
+                        continue;
+                    }
+                }
+            }
+            let waited = if let Some(installed_at) = self.source.installed_at() {
+                self.refresh_engine_closed();
+                if is_engine_dead(self.engine_closed.as_ref()) {
+                    return Some(self.fail_engine_dead());
+                }
                 let first = self.subscribed_at.max(installed_at) + self.load_tick;
-                let mut next_tick = *self.next_tick.get_or_insert(first);
+                let next_tick = *self.next_tick.get_or_insert(first);
                 let wake = self.next_wake(next_tick);
                 let sleep = self
                     .tick_sleep
@@ -2394,30 +2517,45 @@ impl Subscriber {
                 if sleep.deadline() != wake {
                     sleep.as_mut().reset(wake);
                 }
-                tokio::select! {
-                    received = self.rx.recv() => received,
-                    () = sleep.as_mut() => {
-                        let now = tokio::time::Instant::now();
-                        if wake < next_tick {
-                            self.queue_due_records(now, false, None);
-                        }
-                        if now >= next_tick && self.due.is_empty() {
-                            next_tick = now + self.load_tick;
-                            self.next_tick = Some(next_tick);
-                            self.queue_due_records(now, true, None);
-                        }
-                        let next_wake = self.next_wake(next_tick);
-                        if let Some(sleep) = self.tick_sleep.as_mut() {
-                            sleep.as_mut().reset(next_wake);
-                        }
-                        continue;
+                if self.prefer_live {
+                    tokio::select! {
+                        biased;
+                        () = engine_dead(&mut self.engine_closed) => Waited::EngineDead,
+                        received = self.rx.recv() => Waited::Live(received),
+                        () = sleep.as_mut() => Waited::Tick(next_tick),
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        () = engine_dead(&mut self.engine_closed) => Waited::EngineDead,
+                        () = sleep.as_mut() => Waited::Tick(next_tick),
+                        received = self.rx.recv() => Waited::Live(received),
                     }
                 }
             } else {
                 tokio::select! {
-                    received = self.rx.recv() => received,
+                    received = self.rx.recv() => Waited::Live(received),
                     Ok(()) = self.source_installed.changed() => continue,
                 }
+            };
+            let received = match waited {
+                Waited::EngineDead => return Some(self.fail_engine_dead()),
+                Waited::Tick(mut next_tick) => {
+                    let now = tokio::time::Instant::now();
+                    self.queue_due_records(now, false, None);
+                    if now >= next_tick && self.due.is_empty() {
+                        next_tick = now + self.load_tick;
+                        self.next_tick = Some(next_tick);
+                        self.queue_due_records(now, true, None);
+                    }
+                    let next_wake = self.next_wake(next_tick);
+                    if let Some(sleep) = self.tick_sleep.as_mut() {
+                        sleep.as_mut().reset(next_wake);
+                    }
+                    self.prefer_live = !self.due.is_empty() || self.load_tick.is_zero();
+                    continue;
+                }
+                Waited::Live(received) => received,
             };
             match received {
                 Ok(Live::Batch(live)) => {
@@ -2429,10 +2567,6 @@ impl Subscriber {
                         live.pass();
                         continue;
                     }
-                    if self.queue_overdue_refreshes(live.rank) {
-                        self.pending_live = Some(live);
-                        continue;
-                    }
                     let Some(batch) = live.claim() else {
                         error!(
                             rank = ?live.rank,
@@ -2441,8 +2575,8 @@ impl Subscriber {
                         );
                         continue;
                     };
-                    self.sent.insert(live.rank, live.sequence);
-                    return Some(Ok(self.stamped(batch)));
+                    self.pending_live = Some(batch);
+                    continue;
                 }
                 Ok(Live::Restart { generation }) if generation <= self.generation => continue,
                 Ok(Live::Restart { generation }) => return Some(self.restarted(generation)),
