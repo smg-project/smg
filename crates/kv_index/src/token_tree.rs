@@ -69,9 +69,100 @@ enum AncestorLookup {
     Detached,
 }
 
+#[derive(Clone, Debug)]
+struct TokenSpan {
+    buf: Arc<[TokenId]>,
+    start: u32,
+    len: u32,
+}
+
+const _: () = assert!(size_of::<TokenSpan>() == size_of::<Vec<TokenId>>());
+
+impl TokenSpan {
+    fn empty() -> Self {
+        static EMPTY: std::sync::OnceLock<Arc<[TokenId]>> = std::sync::OnceLock::new();
+        Self {
+            buf: Arc::clone(EMPTY.get_or_init(|| Arc::from([]))),
+            start: 0,
+            len: 0,
+        }
+    }
+
+    fn from_slice(tokens: &[TokenId]) -> Self {
+        if tokens.is_empty() {
+            return Self::empty();
+        }
+        assert!(
+            tokens.len() <= u32::MAX as usize,
+            "token span length exceeds u32::MAX"
+        );
+        #[cfg(test)]
+        TOKEN_SPAN_COPIED_TOKENS.with(|n| n.set(n.get() + tokens.len()));
+        Self {
+            buf: Arc::from(tokens),
+            start: 0,
+            len: tokens.len() as u32,
+        }
+    }
+
+    /// Slices `offset..offset + len`, compacting when the backing buffer exceeds twice the view so
+    /// evicted siblings cannot pin dead memory.
+    fn slice_compact(&self, offset: usize, len: usize) -> Self {
+        debug_assert!(offset + len <= self.len as usize);
+        if len.saturating_mul(2) >= self.buf.len() {
+            Self {
+                buf: Arc::clone(&self.buf),
+                start: self.start + offset as u32,
+                len: len as u32,
+            }
+        } else {
+            Self::from_slice(&self[offset..offset + len])
+        }
+    }
+
+    fn truncate_to(&self, len: usize) -> Self {
+        debug_assert!(len <= self.len as usize);
+        Self {
+            buf: Arc::clone(&self.buf),
+            start: self.start,
+            len: len as u32,
+        }
+    }
+
+    #[inline]
+    fn shares_slice_at(&self, offset: usize, other: &Self) -> bool {
+        Arc::ptr_eq(&self.buf, &other.buf) && self.start as usize + offset == other.start as usize
+    }
+}
+
+impl std::ops::Deref for TokenSpan {
+    type Target = [TokenId];
+
+    #[inline]
+    fn deref(&self) -> &[TokenId] {
+        let start = self.start as usize;
+        &self.buf[start..start + self.len as usize]
+    }
+}
+
+impl PartialEq<[TokenId]> for TokenSpan {
+    fn eq(&self, other: &[TokenId]) -> bool {
+        &**self == other
+    }
+}
+
+impl<const N: usize> PartialEq<[TokenId; N]> for TokenSpan {
+    fn eq(&self, other: &[TokenId; N]) -> bool {
+        &**self == other.as_slice()
+    }
+}
+
 struct BranchNode {
-    tokens: Vec<TokenId>,
-    alive_len: usize,
+    parent: usize,
+    key: TokenPageKey,
+    tokens: TokenSpan,
+    seen_len: usize,
+    rebind: Option<TokenSpan>,
     children: HashMap<TokenPageKey, usize, TokenPageHasherBuilder>,
 }
 
@@ -79,17 +170,22 @@ struct BranchNode {
 /// broken-link retries.
 struct BranchTracker {
     nodes: Vec<BranchNode>,
+    active: Vec<usize>,
     alive_tokens: usize,
 }
 
 impl BranchTracker {
-    fn from_edges(edges: Vec<(usize, Vec<TokenId>)>, page_size: usize) -> Self {
+    fn from_edges(edges: Vec<(usize, TokenSpan)>, page_size: usize) -> Self {
         let mut nodes = Vec::with_capacity(edges.len() + 1);
         nodes.push(BranchNode {
-            tokens: Vec::new(),
-            alive_len: 0,
+            parent: 0,
+            key: 0,
+            tokens: TokenSpan::empty(),
+            seen_len: 0,
+            rebind: None,
             children: HashMap::default(),
         });
+        let mut active = Vec::with_capacity(edges.len());
         let mut edge_to_node = Vec::with_capacity(edges.len() + 1);
         edge_to_node.push(0usize);
         let mut alive_tokens = 0;
@@ -102,18 +198,24 @@ impl BranchTracker {
                 edge_to_node.push(parent_id);
                 continue;
             }
-            tokens.truncate(len);
+            tokens.len = len as u32;
+            #[cfg(test)]
+            PURGE_TRACKER_COMPARED_TOKENS.with(|n| n.set(n.get() + page_size));
             let key = page_key_of(&tokens, page_size);
             let child_id = if let Some(&existing) = nodes[parent_id].children.get(&key) {
                 existing
             } else {
                 let id = nodes.len();
                 nodes.push(BranchNode {
+                    parent: parent_id,
+                    key,
                     tokens,
-                    alive_len: len,
+                    seen_len: 0,
+                    rebind: None,
                     children: HashMap::default(),
                 });
                 nodes[parent_id].children.insert(key, id);
+                active.push(id);
                 alive_tokens += len;
                 id
             };
@@ -121,6 +223,7 @@ impl BranchTracker {
         }
         Self {
             nodes,
+            active,
             alive_tokens,
         }
     }
@@ -128,16 +231,23 @@ impl BranchTracker {
     fn might_match(
         &self,
         (node_id, offset): (usize, usize),
-        tokens: &[TokenId],
+        tokens: &TokenSpan,
         page_size: usize,
     ) -> bool {
         if tokens.len() < page_size {
             return false;
         }
         let node = &self.nodes[node_id];
-        if offset < node.alive_len {
+        if offset < node.tokens.len() {
+            if node.tokens.shares_slice_at(offset, tokens) {
+                return true;
+            }
+            #[cfg(test)]
+            PURGE_TRACKER_COMPARED_TOKENS.with(|n| n.set(n.get() + page_size));
             tokens[..page_size] == node.tokens[offset..offset + page_size]
-        } else if offset == node.tokens.len() && node.alive_len == node.tokens.len() {
+        } else if offset == node.tokens.len() && !node.children.is_empty() {
+            #[cfg(test)]
+            PURGE_TRACKER_COMPARED_TOKENS.with(|n| n.set(n.get() + page_size));
             node.children.contains_key(&page_key_of(tokens, page_size))
         } else {
             false
@@ -145,49 +255,88 @@ impl BranchTracker {
     }
 
     fn mark_edge(
-        &self,
+        &mut self,
         (mut id, mut off): (usize, usize),
-        mut tokens: &[TokenId],
+        mut tokens: TokenSpan,
         page_size: usize,
-        seen_len: &mut [usize],
     ) -> Option<(usize, usize)> {
-        tokens = &tokens[..align_to_page(tokens.len(), page_size)];
+        let aligned = align_to_page(tokens.len(), page_size);
+        if aligned == 0 {
+            return Some((id, off));
+        }
+        tokens.len = aligned as u32;
         while !tokens.is_empty() {
-            let node = &self.nodes[id];
+            let node = &mut self.nodes[id];
             if off == node.tokens.len() {
-                if node.alive_len < node.tokens.len() {
+                if node.children.is_empty() {
                     return None;
                 }
-                id = *node.children.get(&page_key_of(tokens, page_size))?;
+                #[cfg(test)]
+                PURGE_TRACKER_COMPARED_TOKENS.with(|n| n.set(n.get() + page_size));
+                id = *node.children.get(&page_key_of(&tokens, page_size))?;
                 off = 0;
                 continue;
             }
-            if off >= node.alive_len {
-                return None;
-            }
             #[cfg(test)]
             PURGE_TRACKER_STEPS.with(|n| n.set(n.get() + 1));
-            let avail = &node.tokens[off..node.alive_len];
-            let matched = common_page_prefix(tokens, avail, page_size);
+            let avail_len = node.tokens.len() - off;
+            let (matched, shared) = if node.tokens.shares_slice_at(off, &tokens) {
+                (align_to_page(tokens.len().min(avail_len), page_size), true)
+            } else {
+                let avail = &node.tokens[off..];
+                #[cfg(test)]
+                PURGE_TRACKER_COMPARED_TOKENS
+                    .with(|n| n.set(n.get() + tokens.len().min(avail.len())));
+                (common_page_prefix(&tokens, avail, page_size), false)
+            };
             if matched == 0 {
                 return None;
             }
+            let start_off = off;
             off += matched;
-            seen_len[id] = seen_len[id].max(off);
-            tokens = &tokens[matched..];
-            if matched < avail.len() && !tokens.is_empty() {
+            node.seen_len = node.seen_len.max(off);
+            if !shared && start_off == 0 && node.rebind.as_ref().is_none_or(|r| matched > r.len()) {
+                node.rebind = Some(tokens.truncate_to(matched));
+            }
+            tokens.start += matched as u32;
+            tokens.len -= matched as u32;
+            if matched < avail_len && !tokens.is_empty() {
                 return None;
             }
         }
         Some((id, off))
     }
 
-    fn finish_mark(&mut self, seen_len: &[usize]) -> bool {
+    fn finish_mark(&mut self) -> bool {
         let mut new_alive = 0;
-        for (node, &seen) in self.nodes.iter_mut().zip(seen_len) {
-            let next = node.alive_len.min(seen);
-            node.alive_len = next;
+        let mut i = 0;
+        while i < self.active.len() {
+            #[cfg(test)]
+            PURGE_TRACKER_STEPS.with(|n| n.set(n.get() + 1));
+            let id = self.active[i];
+            let node = &mut self.nodes[id];
+            let seen = std::mem::take(&mut node.seen_len);
+            let rebind = node.rebind.take();
+            let next = node.tokens.len().min(seen);
+            if next == 0 {
+                let parent = node.parent;
+                let key = node.key;
+                node.tokens = TokenSpan::empty();
+                node.children.clear();
+                self.nodes[parent].children.remove(&key);
+                self.active.swap_remove(i);
+                continue;
+            }
+            if next < node.tokens.len() {
+                node.children.clear();
+            }
+            if let Some(span) = rebind.filter(|s| s.len() == next) {
+                node.tokens = span;
+            } else {
+                node.tokens.len = next as u32;
+            }
             new_alive += next;
+            i += 1;
         }
         let shrank = new_alive < self.alive_tokens;
         self.alive_tokens = new_alive;
@@ -203,6 +352,8 @@ thread_local! {
     static PURGE_ANCESTOR_HOPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PURGE_COLLECT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PURGE_TRACKER_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TOKEN_SPAN_COPIED_TOKENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PURGE_TRACKER_COMPARED_TOKENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cold]
@@ -405,7 +556,7 @@ fn next_timestamp() -> u64 {
 }
 
 struct Node {
-    tokens: ParkingLotRwLock<Vec<TokenId>>,
+    tokens: ParkingLotRwLock<TokenSpan>,
     children: DashMap<TokenPageKey, NodeRef, TokenPageHasherBuilder>,
     tenant_last_access_time: TenantMap<u64>,
     last_tenant: ParkingLotRwLock<Option<TenantKey>>,
@@ -450,9 +601,9 @@ impl Drop for Node {
 }
 
 impl Node {
-    fn new(tokens: Vec<TokenId>) -> Self {
+    fn new(tokens: impl AsRef<[TokenId]>) -> Self {
         Self {
-            tokens: ParkingLotRwLock::new(tokens),
+            tokens: ParkingLotRwLock::new(TokenSpan::from_slice(tokens.as_ref())),
             children: new_children_map(),
             tenant_last_access_time: new_tenant_map(),
             last_tenant: ParkingLotRwLock::new(None),
@@ -469,7 +620,7 @@ impl Node {
 
     fn new_root() -> Self {
         Self {
-            tokens: ParkingLotRwLock::new(Vec::new()),
+            tokens: ParkingLotRwLock::new(TokenSpan::empty()),
             children: DashMap::with_hasher_and_shard_amount(
                 TokenPageHasherBuilder::default(),
                 ROOT_SHARD_COUNT,
@@ -881,8 +1032,7 @@ impl TokenTree {
 
             let step = match current.children.entry(page_key) {
                 Entry::Vacant(entry) => {
-                    let new_node =
-                        ExtendGuard::locked_private(Arc::new(Node::new(remaining.to_vec())));
+                    let new_node = ExtendGuard::locked_private(Arc::new(Node::new(remaining)));
                     new_node.set_parent(&current, page_key);
                     new_node.touch_tenant(&tenant_id, ts, track_lfu);
                     entry.insert(Arc::clone(&new_node));
@@ -946,9 +1096,8 @@ impl TokenTree {
                         let new_remaining = &remaining[common_len..];
                         let mut new_branch: Option<ExtendGuard> = None;
                         let new_branch_tokens = if new_remaining.len() >= page_size {
-                            let new_node = ExtendGuard::locked_private(Arc::new(Node::new(
-                                new_remaining.to_vec(),
-                            )));
+                            let new_node =
+                                ExtendGuard::locked_private(Arc::new(Node::new(new_remaining)));
                             let new_page_key = page_key_of(new_remaining, page_size);
                             new_node.set_parent(&intermediate_node, new_page_key);
                             new_node.touch_tenant(&tenant_id, ts, track_lfu);
@@ -1015,20 +1164,25 @@ impl TokenTree {
     fn split_child(
         current: &NodeRef,
         child: &NodeRef,
-        child_tokens: parking_lot::RwLockReadGuard<'_, Vec<TokenId>>,
+        child_tokens: parking_lot::RwLockReadGuard<'_, TokenSpan>,
         page_key: TokenPageKey,
         common_len: usize,
         page_size: usize,
     ) -> ExtendGuard {
-        let prefix_tokens: Vec<TokenId> = child_tokens[..common_len].to_vec();
+        let prefix_tokens = child_tokens.slice_compact(0, common_len);
         let suffix_page_key = page_key_of(&child_tokens[common_len..], page_size);
         drop(child_tokens);
 
         let mut child_tokens_write = child.tokens.write();
         let tenant_map = child.tenant_last_access_time.clone();
         let last_tenant = child.last_tenant.read().clone();
-        let suffix_tokens: Vec<TokenId> = child_tokens_write[common_len..].to_vec();
-        *child_tokens_write = suffix_tokens;
+        let suffix_len = child_tokens_write.len() - common_len;
+        if suffix_len.saturating_mul(2) >= child_tokens_write.buf.len() {
+            child_tokens_write.start += common_len as u32;
+            child_tokens_write.len = suffix_len as u32;
+        } else {
+            *child_tokens_write = TokenSpan::from_slice(&child_tokens_write[common_len..]);
+        }
 
         let intermediate_node = ExtendGuard::locked_private(Arc::new(Node {
             tokens: ParkingLotRwLock::new(prefix_tokens),
@@ -1596,8 +1750,13 @@ impl TokenTree {
         let mut heap: BinaryHeap<Reverse<((i64, u64), usize)>> = BinaryHeap::new();
 
         let mut leaf_data: Vec<NodeRef> = Vec::with_capacity(leaves.len());
+        let mut seen: HashSet<usize, FxBuildHasher> =
+            HashSet::with_capacity_and_hasher(leaves.len(), FxBuildHasher);
 
         for (node, ts) in leaves.drain(..) {
+            if !seen.insert(Arc::as_ptr(&node) as usize) {
+                continue;
+            }
             let priority = self.compute_eviction_priority(&node, ts);
             let idx = leaf_data.len();
             leaf_data.push(node);
@@ -1611,16 +1770,22 @@ impl TokenTree {
             };
 
             let node = &leaf_data[idx];
-            let (node_tokens, parent_became_leaf) =
-                self.remove_tenant_and_cleanup_with(node, tenant, &mut after_remove);
-            if node_tokens > 0 {
-                evicted += node_tokens;
+            let Some((node_tokens, parent_became_leaf)) =
+                self.remove_tenant_and_cleanup_with(node, tenant, &mut after_remove)
+            else {
+                seen.remove(&(Arc::as_ptr(node) as usize));
+                continue;
+            };
+            evicted += node_tokens;
 
+            if evicted < to_evict {
                 if let Some((parent_node, parent_ts)) = parent_became_leaf {
-                    let priority = self.compute_eviction_priority(&parent_node, parent_ts);
-                    let new_idx = leaf_data.len();
-                    leaf_data.push(parent_node);
-                    heap.push(Reverse((priority, new_idx)));
+                    if seen.insert(Arc::as_ptr(&parent_node) as usize) {
+                        let priority = self.compute_eviction_priority(&parent_node, parent_ts);
+                        let new_idx = leaf_data.len();
+                        leaf_data.push(parent_node);
+                        heap.push(Reverse((priority, new_idx)));
+                    }
                 }
             }
         }
@@ -1742,6 +1907,7 @@ impl TokenTree {
         tenant_id: &TenantId,
     ) -> (usize, Option<(NodeRef, u64)>) {
         self.remove_tenant_and_cleanup_with(node, tenant_id, || {})
+            .unwrap_or((0, None))
     }
 
     fn remove_tenant_and_cleanup_with(
@@ -1749,23 +1915,34 @@ impl TokenTree {
         node: &NodeRef,
         tenant_id: &TenantId,
         mut after_remove: impl FnMut(),
-    ) -> (usize, Option<(NodeRef, u64)>) {
-        let Some((node_tokens, parent_snapshot)) =
-            self.remove_tenant_if_leaf(node, tenant_id.as_ref())
-        else {
-            return (0, None);
+    ) -> Option<(usize, Option<(NodeRef, u64)>)> {
+        let (node_tokens, parent_snapshot) =
+            self.remove_tenant_if_leaf(node, tenant_id.as_ref())?;
+        let parent = if node_tokens == 0 {
+            self.eligible_tenant_ancestor(parent_snapshot, tenant_id)
+        } else {
+            after_remove();
+            self.cleanup_empty_ancestors_with_parent(node, tenant_id)
+                .or_else(|| self.eligible_tenant_ancestor(parent_snapshot, tenant_id))
         };
-        if node_tokens == 0 {
-            return (0, None);
+        Some((node_tokens, parent))
+    }
+
+    fn eligible_tenant_ancestor(
+        &self,
+        mut next: AncestorLookup,
+        tenant_id: &TenantId,
+    ) -> Option<(NodeRef, u64)> {
+        while let AncestorLookup::Found(node) = next {
+            if node
+                .tenant_last_access_time
+                .contains_key(tenant_id.as_ref())
+            {
+                return self.eligible_tenant_leaf(&node, tenant_id);
+            }
+            next = self.parent_lookup(&node);
         }
-        after_remove();
-        let parent = self
-            .cleanup_empty_ancestors_with_parent(node, tenant_id)
-            .or_else(|| match parent_snapshot {
-                AncestorLookup::Found(p) => self.eligible_tenant_leaf(&p, tenant_id),
-                _ => None,
-            });
-        (node_tokens, parent)
+        None
     }
 
     fn parent_lookup(&self, node: &NodeRef) -> AncestorLookup {
@@ -1986,15 +2163,16 @@ impl TokenTree {
         }
 
         let collect_initial =
-            |pruned: bool, nodes: &mut Vec<NodeRef>, edges: &mut Vec<(usize, Vec<TokenId>)>| {
+            |pruned: bool, nodes: &mut Vec<NodeRef>, edges: &mut Vec<(usize, TokenSpan)>| {
                 Self::collect_tenant_nodes_walk(
                     &self.root,
                     tenant_id,
                     nodes,
                     pruned,
                     Some(0usize),
-                    |_, _| true,
-                    |parent_idx, tokens| {
+                    edges,
+                    |_, _, _| true,
+                    |edges, parent_idx, tokens| {
                         let idx = edges.len() + 1;
                         edges.push((parent_idx?, tokens));
                         Some(idx)
@@ -2002,7 +2180,7 @@ impl TokenTree {
                 )
             };
         let mut nodes: Vec<NodeRef> = Vec::new();
-        let mut initial_edges: Vec<(usize, Vec<TokenId>)> = Vec::new();
+        let mut initial_edges: Vec<(usize, TokenSpan)> = Vec::new();
         let mut collected_tokens = collect_initial(true, &mut nodes, &mut initial_edges);
         if collected_tokens != expected_tokens {
             nodes.clear();
@@ -2134,25 +2312,24 @@ impl TokenTree {
             }
             nodes.clear();
             let balance_shrank = remaining < min_balance;
-            let need_tracker = (!broken_link || !balance_shrank)
-                && tracker
-                    .as_ref()
-                    .map_or(!initial_edges.is_empty(), |t| t.alive_tokens > 0);
+            let need_tracker = tracker
+                .as_ref()
+                .map_or(!initial_edges.is_empty(), |t| t.alive_tokens > 0);
             let (mut got, tracker_shrank) = if need_tracker {
                 let tr = tracker.get_or_insert_with(|| {
                     BranchTracker::from_edges(std::mem::take(&mut initial_edges), self.page_size)
                 });
-                let mut seen_len = vec![0usize; tr.nodes.len()];
                 let got = Self::collect_tenant_nodes_walk(
                     &self.root,
                     tenant_id,
                     &mut nodes,
                     true,
                     Some((0usize, 0usize)),
-                    |cursor, tokens| tr.might_match(cursor, tokens, self.page_size),
-                    |cursor, tokens| tr.mark_edge(cursor?, &tokens, self.page_size, &mut seen_len),
+                    tr,
+                    |tr, cursor, tokens| tr.might_match(cursor, tokens, self.page_size),
+                    |tr, cursor, tokens| tr.mark_edge(cursor?, tokens, self.page_size),
                 );
-                let shrank = tr.finish_mark(&seen_len);
+                let shrank = tr.finish_mark();
                 (got, shrank)
             } else {
                 let got = Self::collect_tenant_nodes_pruned(&self.root, tenant_id, &mut nodes);
@@ -2210,8 +2387,9 @@ impl TokenTree {
             result,
             true,
             None::<()>,
-            |(), _| false,
-            |_, _| None,
+            &mut (),
+            |(), (), _| false,
+            |(), _, _| None,
         )
     }
 
@@ -2226,26 +2404,32 @@ impl TokenTree {
             result,
             false,
             None::<()>,
-            |(), _| false,
-            |_, _| None,
+            &mut (),
+            |(), (), _| false,
+            |(), _, _| None,
         )
     }
 
-    fn collect_tenant_nodes_walk<T: Copy>(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared traversal kernel parameterized by caller state and guard-free tracking callbacks"
+    )]
+    fn collect_tenant_nodes_walk<S, T: Copy>(
         node: &NodeRef,
         tenant_id: &TenantId,
         result: &mut Vec<NodeRef>,
         pruned: bool,
         start_id: Option<T>,
-        mut want_edge: impl FnMut(T, &[TokenId]) -> bool,
-        mut track: impl FnMut(Option<T>, Vec<TokenId>) -> Option<T>,
+        state: &mut S,
+        mut want_edge: impl FnMut(&S, T, &TokenSpan) -> bool,
+        mut track: impl FnMut(&mut S, Option<T>, TokenSpan) -> Option<T>,
     ) -> usize {
         // A stack, not recursion: a path is as deep as the sequences inserted
         // along it nest, and a frame per level would overflow the thread.
         let tenant = tenant_id.as_ref();
         let mut collected = 0;
         let mut stack = vec![(Arc::clone(node), start_id)];
-        let mut edges: Vec<(NodeRef, Vec<TokenId>)> = Vec::new();
+        let mut edges: Vec<(NodeRef, TokenSpan)> = Vec::new();
         while let Some((node, parent_id)) = stack.pop() {
             #[cfg(test)]
             PURGE_COLLECT_VISITS.with(|n| n.set(n.get() + 1));
@@ -2261,10 +2445,10 @@ impl TokenTree {
                 // shard's write lock, so a concurrent split cannot drop its prefix from the sum.
                 let tokens = child.tokens.read();
                 collected += tokens.len();
-                if parent_id.is_some_and(|id| want_edge(id, &tokens)) {
-                    let cloned = tokens.clone();
+                if parent_id.is_some_and(|id| want_edge(state, id, &tokens)) {
+                    let span = tokens.clone();
                     drop(tokens);
-                    edges.push((Arc::clone(child), cloned));
+                    edges.push((Arc::clone(child), span));
                 } else {
                     drop(tokens);
                     result.push(Arc::clone(child));
@@ -2272,7 +2456,7 @@ impl TokenTree {
                 }
             }
             for (child, tokens) in edges.drain(..) {
-                let child_id = track(parent_id, tokens);
+                let child_id = track(state, parent_id, tokens);
                 result.push(Arc::clone(&child));
                 stack.push((child, child_id));
             }
@@ -2547,9 +2731,9 @@ fn walk_edges(root: &NodeRef, at: &NodeRef, once: bool, mut f: impl FnMut(&NodeR
 }
 
 fn path_from_root(root: &NodeRef, node: &NodeRef) -> Option<Vec<TokenId>> {
-    let mut edges: Vec<Vec<TokenId>> = Vec::new();
+    let mut edges: Vec<TokenSpan> = Vec::new();
     walk_edges(root, node, false, |n| edges.push(n.tokens.read().clone()))?;
-    let mut path = Vec::with_capacity(edges.iter().map(Vec::len).sum());
+    let mut path = Vec::with_capacity(edges.iter().map(|e| e.len()).sum());
     for edge in edges.iter().rev() {
         path.extend_from_slice(edge);
     }
