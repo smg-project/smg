@@ -224,6 +224,48 @@ impl<'a> Coverage<'a> {
             .map_or(0, |word| word.load(Ordering::Relaxed))
     }
 
+    #[inline(always)]
+    fn read_or(self, out: &mut [u64], mut apply: impl FnMut(&mut u64, u64)) {
+        debug_assert!(out.len() <= self.words);
+        let Some((first, rest)) = out.split_first_mut() else {
+            return;
+        };
+        let base = self.chunk.base.len() >> RUN_CHUNK_BITS;
+        let base_start = self.slot * base;
+        apply(first, self.chunk.base[base_start].load(Ordering::Relaxed));
+        if !rest.is_empty() {
+            let (head, tail) = rest.split_at_mut(rest.len().min(base - 1));
+            for (index, dst) in head.iter_mut().enumerate() {
+                apply(
+                    dst,
+                    self.chunk.base[base_start + 1 + index].load(Ordering::Relaxed),
+                );
+            }
+            if !tail.is_empty() {
+                if let Some(words) = self.chunk.side.get() {
+                    let side_start = self.slot * (self.words - base);
+                    for (index, dst) in tail.iter_mut().enumerate() {
+                        apply(dst, words[side_start + index].load(Ordering::Relaxed));
+                    }
+                } else {
+                    for dst in tail {
+                        apply(dst, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn read_into(self, out: &mut [u64]) {
+        self.read_or(out, |dst, word| *dst = word);
+    }
+
+    #[inline(always)]
+    pub(super) fn or_into(self, out: &mut [u64]) {
+        self.read_or(out, |dst, word| *dst |= word);
+    }
+
     #[inline]
     fn cell(self, index: usize) -> Option<&'a AtomicU64> {
         debug_assert!(index < self.words);

@@ -2953,31 +2953,31 @@ fn a_worker_of_a_later_word_joins_a_run_laid_short() {
     assert_eq!(index.stats().slab_bytes, joined);
 }
 
-struct Twin {
+struct WithReference {
     index: ChainIndex,
     reference: ReferenceIndexer,
     maps: std::collections::BTreeMap<u32, ChainBlockMap>,
     names: usize,
 }
 
-impl Twin {
+impl WithReference {
     const NEWEST: u64 = (RUN_CHUNK - ROOT_SHARDS as usize + 7) as u64;
 
     fn with_a_second_chunk_made_at(workers: usize) -> Self {
-        let mut twin = Self {
+        let mut harness = Self {
             index: ChainIndex::with_max_workers(MAX_WORDS * 64),
             reference: ReferenceIndexer::new(),
             maps: std::collections::BTreeMap::new(),
             names: 0,
         };
         for id in 0..workers as u32 {
-            assert_eq!(twin.intern(), id, "dense ids");
+            assert_eq!(harness.intern(), id, "dense ids");
         }
         for chain in 0..=Self::NEWEST {
-            twin.store(0, &Self::one_block(chain));
+            harness.store(0, &Self::one_block(chain));
         }
-        assert_eq!(twin.index.stats().runs_allocated, RUN_CHUNK + 8);
-        twin
+        assert_eq!(harness.index.stats().runs_allocated, RUN_CHUNK + 8);
+        harness
     }
 
     fn one_block(chain: u64) -> [ContentHash; 1] {
@@ -3085,251 +3085,264 @@ fn chain_of(stream: u64, len: usize) -> Vec<ContentHash> {
 
 #[test]
 fn a_holder_of_a_later_word_leaves_a_run_laid_short_and_returns() {
-    let mut twin = Twin::with_a_second_chunk_made_at(128);
-    assert_eq!(twin.words_laid(), 1 + 2, "the second chunk lays two words");
-    let short = Twin::one_block(Twin::NEWEST);
+    let mut harness = WithReference::with_a_second_chunk_made_at(128);
+    assert_eq!(
+        harness.words_laid(),
+        1 + 2,
+        "the second chunk lays two words"
+    );
+    let short = WithReference::one_block(WithReference::NEWEST);
     let long = chain_of(81, 5);
-    twin.store(9, &long);
-    let mut high = twin.intern();
+    harness.store(9, &long);
+    let mut high = harness.intern();
     assert_eq!(high, 128);
     for way in 0..3 {
-        twin.store(high, &short);
-        twin.store(high, &long);
-        assert_eq!(twin.words_laid(), 1 + MAX_WORDS, "one further block");
-        assert_eq!(twin.holders(&short), vec![(0, 1), (high, 1)], "way {way}");
-        assert_eq!(twin.holders(&long), vec![(9, 5), (high, 5)], "way {way}");
+        harness.store(high, &short);
+        harness.store(high, &long);
+        assert_eq!(harness.words_laid(), 1 + MAX_WORDS, "one further block");
+        assert_eq!(
+            harness.holders(&short),
+            vec![(0, 1), (high, 1)],
+            "way {way}"
+        );
+        assert_eq!(harness.holders(&long), vec![(9, 5), (high, 5)], "way {way}");
         match way {
             0 => {
-                twin.remove(high, &long, 2);
-                assert_eq!(twin.holders(&long), vec![(9, 5), (high, 2)]);
-                twin.remove(high, &long, 0);
-                twin.remove(high, &short, 0);
+                harness.remove(high, &long, 2);
+                assert_eq!(harness.holders(&long), vec![(9, 5), (high, 2)]);
+                harness.remove(high, &long, 0);
+                harness.remove(high, &short, 0);
             }
-            1 => twin.clear(high),
+            1 => harness.clear(high),
             _ => {
-                twin.leave(high);
-                assert_eq!(twin.holders(&long), vec![(9, 5)]);
-                high = twin.intern();
+                harness.leave(high);
+                assert_eq!(harness.holders(&long), vec![(9, 5)]);
+                high = harness.intern();
                 assert_eq!(high, 128, "the freed id is taken first");
             }
         }
-        assert_eq!(twin.holders(&short), vec![(0, 1)], "way {way}");
-        assert_eq!(twin.holders(&long), vec![(9, 5)], "way {way}");
+        assert_eq!(harness.holders(&short), vec![(0, 1)], "way {way}");
+        assert_eq!(harness.holders(&long), vec![(9, 5)], "way {way}");
     }
-    twin.store(high, &long[..2]);
-    twin.store(high, &short);
-    assert_eq!(twin.holders(&short), vec![(0, 1), (high, 1)]);
-    assert_eq!(twin.holders(&long), vec![(9, 5), (high, 2)]);
-    assert_eq!(twin.words_laid(), 1 + MAX_WORDS);
-    twin.assert_blocks();
+    harness.store(high, &long[..2]);
+    harness.store(high, &short);
+    assert_eq!(harness.holders(&short), vec![(0, 1), (high, 1)]);
+    assert_eq!(harness.holders(&long), vec![(9, 5), (high, 2)]);
+    assert_eq!(harness.words_laid(), 1 + MAX_WORDS);
+    harness.assert_blocks();
 }
 
 #[test]
 fn a_run_laid_short_is_held_from_a_later_word_alone() {
-    let mut twin = Twin::with_a_second_chunk_made_at(128);
-    assert_eq!(twin.words_laid(), 1 + 2, "the second chunk lays two words");
-    let high = twin.intern();
-    let higher = (0..80).map(|_| twin.intern()).last().expect("id");
+    let mut harness = WithReference::with_a_second_chunk_made_at(128);
+    assert_eq!(
+        harness.words_laid(),
+        1 + 2,
+        "the second chunk lays two words"
+    );
+    let high = harness.intern();
+    let higher = (0..80).map(|_| harness.intern()).last().expect("id");
     assert_eq!((high, higher), (128, 208));
     let own = chain_of(91, 7);
-    twin.store(high, &own[..4]);
-    assert_eq!(twin.words_laid(), 1 + MAX_WORDS, "its first holder");
-    assert_eq!(twin.holders(&own), vec![(high, 4)]);
-    let live = twin.index.stats().runs_live;
-    twin.grow(high, &own, 4);
-    assert_eq!(twin.index.stats().runs_live, live, "grown in place");
-    assert_eq!(twin.holders(&own), vec![(high, 7)]);
-    twin.store(higher, &own[..5]);
-    assert_eq!(twin.holders(&own), vec![(high, 7), (higher, 5)]);
-    twin.store(higher, &own);
-    assert_eq!(twin.holders(&own), vec![(high, 7), (higher, 7)]);
-    twin.remove(high, &own, 0);
-    assert_eq!(twin.holders(&own), vec![(higher, 7)]);
-    twin.remove(higher, &own, 0);
-    assert_eq!(twin.holders(&own), vec![]);
-    let stats = twin.index.stats();
+    harness.store(high, &own[..4]);
+    assert_eq!(harness.words_laid(), 1 + MAX_WORDS, "its first holder");
+    assert_eq!(harness.holders(&own), vec![(high, 4)]);
+    let live = harness.index.stats().runs_live;
+    harness.grow(high, &own, 4);
+    assert_eq!(harness.index.stats().runs_live, live, "grown in place");
+    assert_eq!(harness.holders(&own), vec![(high, 7)]);
+    harness.store(higher, &own[..5]);
+    assert_eq!(harness.holders(&own), vec![(high, 7), (higher, 5)]);
+    harness.store(higher, &own);
+    assert_eq!(harness.holders(&own), vec![(high, 7), (higher, 7)]);
+    harness.remove(high, &own, 0);
+    assert_eq!(harness.holders(&own), vec![(higher, 7)]);
+    harness.remove(higher, &own, 0);
+    assert_eq!(harness.holders(&own), vec![]);
+    let stats = harness.index.stats();
     assert_eq!((stats.runs_live, stats.runs_free), (live - 1, 1));
     let fresh = chain_of(93, 2);
-    twin.store(3, &fresh);
+    harness.store(3, &fresh);
     assert_eq!(
-        twin.index.stats().runs_free,
+        harness.index.stats().runs_free,
         0,
         "the dead run's id is taken"
     );
-    assert_eq!(twin.holders(&fresh), vec![(3, 2)]);
-    twin.store(higher, &fresh);
-    assert_eq!(twin.holders(&fresh), vec![(3, 2), (higher, 2)]);
-    assert_eq!(twin.words_laid(), 1 + MAX_WORDS);
-    twin.assert_blocks();
+    assert_eq!(harness.holders(&fresh), vec![(3, 2)]);
+    harness.store(higher, &fresh);
+    assert_eq!(harness.holders(&fresh), vec![(3, 2), (higher, 2)]);
+    assert_eq!(harness.words_laid(), 1 + MAX_WORDS);
+    harness.assert_blocks();
 }
 
 #[test]
 fn chunks_laid_for_a_narrower_and_a_wider_pool_serve_one_index() {
-    let mut twin = Twin::with_a_second_chunk_made_at(70);
-    assert_eq!(twin.words_laid(), 1 + 2, "chunk 1 lays two words");
+    let mut harness = WithReference::with_a_second_chunk_made_at(70);
+    assert_eq!(harness.words_laid(), 1 + 2, "chunk 1 lays two words");
     let (narrow, narrow_b, dies_narrow) = (chain_of(101, 6), chain_of(102, 6), chain_of(103, 2));
-    twin.store(1, &narrow);
-    twin.store(1, &narrow_b);
-    twin.store(2, &dies_narrow);
-    assert_eq!(twin.chunk_of(narrow[0]), 1);
-    assert_eq!(twin.chunk_of(narrow_b[0]), 1);
-    assert_eq!(twin.chunk_of(dies_narrow[0]), 1);
+    harness.store(1, &narrow);
+    harness.store(1, &narrow_b);
+    harness.store(2, &dies_narrow);
+    assert_eq!(harness.chunk_of(narrow[0]), 1);
+    assert_eq!(harness.chunk_of(narrow_b[0]), 1);
+    assert_eq!(harness.chunk_of(dies_narrow[0]), 1);
 
-    while twin.names < 200 {
-        twin.intern();
+    while harness.names < 200 {
+        harness.intern();
     }
-    let made = twin.index.stats().runs_allocated;
+    let made = harness.index.stats().runs_allocated;
     for chain in 0..(2 * RUN_CHUNK + 4 - made) as u64 {
-        twin.store(0, &[content(10_000 + chain, 0)]);
+        harness.store(0, &[content(10_000 + chain, 0)]);
     }
-    assert_eq!(twin.words_laid(), 1 + 2 + 4, "chunk 2 lays four words");
+    assert_eq!(harness.words_laid(), 1 + 2 + 4, "chunk 2 lays four words");
     let (mid, dies_mid_a, dies_mid_b) = (chain_of(104, 6), chain_of(105, 2), chain_of(106, 2));
-    twin.store(3, &mid);
-    twin.store(4, &dies_mid_a);
-    twin.store(4, &dies_mid_b);
-    assert_eq!(twin.chunk_of(mid[0]), 2);
-    assert_eq!(twin.chunk_of(dies_mid_a[0]), 2);
-    assert_eq!(twin.chunk_of(dies_mid_b[0]), 2);
+    harness.store(3, &mid);
+    harness.store(4, &dies_mid_a);
+    harness.store(4, &dies_mid_b);
+    assert_eq!(harness.chunk_of(mid[0]), 2);
+    assert_eq!(harness.chunk_of(dies_mid_a[0]), 2);
+    assert_eq!(harness.chunk_of(dies_mid_b[0]), 2);
 
-    while twin.names < MAX_WORDS * 64 {
-        twin.intern();
+    while harness.names < MAX_WORDS * 64 {
+        harness.intern();
     }
-    let made = twin.index.stats().runs_allocated;
+    let made = harness.index.stats().runs_allocated;
     for chain in 0..(3 * RUN_CHUNK + 4 - made) as u64 {
-        twin.store(0, &[content(20_000 + chain, 0)]);
+        harness.store(0, &[content(20_000 + chain, 0)]);
     }
     assert_eq!(
-        twin.words_laid(),
+        harness.words_laid(),
         1 + 2 + 4 + MAX_WORDS,
         "chunk 3 lays the ceiling"
     );
     let (wide, dies_wide) = (chain_of(107, 6), chain_of(108, 2));
-    twin.store(6, &wide);
-    twin.store(7, &dies_wide);
-    assert_eq!(twin.chunk_of(wide[0]), 3);
-    assert_eq!(twin.chunk_of(dies_wide[0]), 3);
+    harness.store(6, &wide);
+    harness.store(7, &dies_wide);
+    assert_eq!(harness.chunk_of(wide[0]), 3);
+    assert_eq!(harness.chunk_of(dies_wide[0]), 3);
 
     // Words 0, 1, 3, 10, and 15 span base and side blocks across chunks of widths 2, 4, and 16.
     let shared = [5, 64, 199, 640, 1023];
-    let alloc_before = twin.index.stats().runs_allocated;
+    let alloc_before = harness.index.stats().runs_allocated;
 
     // Wider to narrower (ceiling -> 4 words): copy_into makes chunk 2's further block.
     for worker in shared {
-        twin.store(worker, &wide);
+        harness.store(worker, &wide);
     }
-    assert_eq!(twin.words_laid(), 1 + 2 + 4 + MAX_WORDS);
-    twin.remove(4, &dies_mid_a, 0);
-    assert_eq!(twin.index.stats().runs_free, 1);
-    twin.remove_range(6, &wide, 2..3);
-    let stats = twin.index.stats();
+    assert_eq!(harness.words_laid(), 1 + 2 + 4 + MAX_WORDS);
+    harness.remove(4, &dies_mid_a, 0);
+    assert_eq!(harness.index.stats().runs_free, 1);
+    harness.remove_range(6, &wide, 2..3);
+    let stats = harness.index.stats();
     assert_eq!(
         (stats.splits_by_hole, stats.runs_free, stats.runs_allocated),
         (1, 0, alloc_before),
         "hole split took chunk 2's freed id"
     );
-    assert_eq!(twin.suffix_chunk_of(&wide, 3), 2);
+    assert_eq!(harness.suffix_chunk_of(&wide, 3), 2);
     assert_eq!(
-        twin.words_laid(),
+        harness.words_laid(),
         1 + 2 + 2 * MAX_WORDS,
         "copy_into made chunk 2's further block"
     );
     assert_eq!(
-        twin.holders(&wide),
+        harness.holders(&wide),
         vec![(5, 6), (6, 2), (64, 6), (199, 6), (640, 6), (1023, 6)]
     );
-    twin.assert_blocks();
+    harness.assert_blocks();
 
     // Wider to narrower (4 words -> 2 words): copy_into makes chunk 1's further block.
     for worker in shared {
-        twin.store(worker, &mid);
+        harness.store(worker, &mid);
     }
-    assert_eq!(twin.words_laid(), 1 + 2 + 2 * MAX_WORDS);
-    twin.remove(2, &dies_narrow, 0);
-    assert_eq!(twin.index.stats().runs_free, 1);
-    twin.remove_range(3, &mid, 2..3);
-    let stats = twin.index.stats();
+    assert_eq!(harness.words_laid(), 1 + 2 + 2 * MAX_WORDS);
+    harness.remove(2, &dies_narrow, 0);
+    assert_eq!(harness.index.stats().runs_free, 1);
+    harness.remove_range(3, &mid, 2..3);
+    let stats = harness.index.stats();
     assert_eq!(
         (stats.splits_by_hole, stats.runs_free, stats.runs_allocated),
         (2, 0, alloc_before),
         "hole split took chunk 1's freed id"
     );
-    assert_eq!(twin.suffix_chunk_of(&mid, 3), 1);
+    assert_eq!(harness.suffix_chunk_of(&mid, 3), 1);
     assert_eq!(
-        twin.words_laid(),
+        harness.words_laid(),
         1 + 3 * MAX_WORDS,
         "copy_into made chunk 1's further block"
     );
     assert_eq!(
-        twin.holders(&mid),
+        harness.holders(&mid),
         vec![(3, 2), (5, 6), (64, 6), (199, 6), (640, 6), (1023, 6)]
     );
-    twin.assert_blocks();
+    harness.assert_blocks();
 
     // Narrower to wider (2 words -> ceiling): copies base and side into chunk 3's base.
     for worker in shared {
-        twin.store(worker, &narrow);
+        harness.store(worker, &narrow);
     }
-    twin.remove(7, &dies_wide, 0);
-    assert_eq!(twin.index.stats().runs_free, 1);
-    twin.remove_range(1, &narrow, 2..3);
-    let stats = twin.index.stats();
+    harness.remove(7, &dies_wide, 0);
+    assert_eq!(harness.index.stats().runs_free, 1);
+    harness.remove_range(1, &narrow, 2..3);
+    let stats = harness.index.stats();
     assert_eq!(
         (stats.splits_by_hole, stats.runs_free, stats.runs_allocated),
         (3, 0, alloc_before),
         "hole split took chunk 3's freed id"
     );
-    assert_eq!(twin.suffix_chunk_of(&narrow, 3), 3);
+    assert_eq!(harness.suffix_chunk_of(&narrow, 3), 3);
     assert_eq!(
-        twin.holders(&narrow),
+        harness.holders(&narrow),
         vec![(1, 2), (5, 6), (64, 6), (199, 6), (640, 6), (1023, 6)]
     );
-    twin.assert_blocks();
+    harness.assert_blocks();
 
     // Narrower to wider (2 words -> 4 words): copies across mismatched base and side widths.
     for worker in shared {
-        twin.store(worker, &narrow_b);
+        harness.store(worker, &narrow_b);
     }
-    twin.remove(4, &dies_mid_b, 0);
-    assert_eq!(twin.index.stats().runs_free, 1);
-    twin.remove_range(1, &narrow_b, 2..3);
-    let stats = twin.index.stats();
+    harness.remove(4, &dies_mid_b, 0);
+    assert_eq!(harness.index.stats().runs_free, 1);
+    harness.remove_range(1, &narrow_b, 2..3);
+    let stats = harness.index.stats();
     assert_eq!(
         (stats.splits_by_hole, stats.runs_free, stats.runs_allocated),
         (4, 0, alloc_before),
         "hole split took chunk 2's freed id"
     );
-    assert_eq!(twin.suffix_chunk_of(&narrow_b, 3), 2);
+    assert_eq!(harness.suffix_chunk_of(&narrow_b, 3), 2);
     assert_eq!(
-        twin.holders(&narrow_b),
+        harness.holders(&narrow_b),
         vec![(1, 2), (5, 6), (64, 6), (199, 6), (640, 6), (1023, 6)]
     );
-    twin.assert_blocks();
+    harness.assert_blocks();
 
-    twin.remove(1023, &wide, 4);
+    harness.remove(1023, &wide, 4);
     assert_eq!(
-        twin.holders(&wide),
+        harness.holders(&wide),
         vec![(5, 6), (6, 2), (64, 6), (199, 6), (640, 6), (1023, 4)]
     );
-    twin.assert_blocks();
+    harness.assert_blocks();
 
     for worker in 64..(MAX_WORDS * 64) as u32 {
-        twin.leave(worker);
+        harness.leave(worker);
     }
-    assert_eq!(twin.holders(&wide), vec![(5, 6), (6, 2)]);
-    assert_eq!(twin.holders(&mid), vec![(3, 2), (5, 6)]);
-    assert_eq!(twin.holders(&narrow), vec![(1, 2), (5, 6)]);
-    assert_eq!(twin.holders(&narrow_b), vec![(1, 2), (5, 6)]);
+    assert_eq!(harness.holders(&wide), vec![(5, 6), (6, 2)]);
+    assert_eq!(harness.holders(&mid), vec![(3, 2), (5, 6)]);
+    assert_eq!(harness.holders(&narrow), vec![(1, 2), (5, 6)]);
+    assert_eq!(harness.holders(&narrow_b), vec![(1, 2), (5, 6)]);
+    harness.assert_blocks();
 
-    let back = twin.intern();
+    let back = harness.intern();
     assert!(back >= 256, "a freed id past the first four words: {back}");
     for chain in [&wide, &mid, &narrow, &narrow_b] {
-        twin.store(back, chain);
+        harness.store(back, chain);
     }
-    assert_eq!(twin.holders(&wide), vec![(5, 6), (6, 2), (back, 6)]);
-    assert_eq!(twin.holders(&mid), vec![(3, 2), (5, 6), (back, 6)]);
-    assert_eq!(twin.holders(&narrow), vec![(1, 2), (5, 6), (back, 6)]);
-    assert_eq!(twin.holders(&narrow_b), vec![(1, 2), (5, 6), (back, 6)]);
-    twin.assert_blocks();
+    assert_eq!(harness.holders(&wide), vec![(5, 6), (6, 2), (back, 6)]);
+    assert_eq!(harness.holders(&mid), vec![(3, 2), (5, 6), (back, 6)]);
+    assert_eq!(harness.holders(&narrow), vec![(1, 2), (5, 6), (back, 6)]);
+    assert_eq!(harness.holders(&narrow_b), vec![(1, 2), (5, 6), (back, 6)]);
+    harness.assert_blocks();
 }
 
 #[test]
@@ -3348,6 +3361,174 @@ fn a_chunk_made_at_the_ceiling_never_makes_a_further_block() {
     clear(last, 1023);
     assert_eq!(workers(last), vec![0, 63, 64]);
     assert_eq!(slab.chunk_bytes(), slab_chunk_bytes(MAX_WORDS));
+}
+
+#[test]
+fn coverage_read_and_or_into_inline_only() {
+    let slab = RunSlab::new(MAX_WORDS);
+    slab.live_words.store(4, Ordering::Release);
+    let slots = [
+        (0u32, vec![5u32, 130]),
+        (1, vec![0, 63, 64, 129, 255]),
+        (RUN_CHUNK as u32 - 1, vec![7, 192]),
+    ];
+    for (slot, ids) in &slots {
+        let cov = slab.coverage(*slot);
+        for &worker in ids {
+            set(cov, worker);
+        }
+    }
+    assert_eq!(slab.chunk_bytes(), slab_chunk_bytes(4));
+
+    let mut empty = [];
+    slab.coverage(1).read_into(&mut empty);
+    slab.coverage(1).or_into(&mut empty);
+
+    for (slot, ids) in &slots {
+        let cov = slab.coverage(*slot);
+        let mut expected = [0u64; 4];
+        for &worker in ids {
+            expected[(worker / 64) as usize] |= 1u64 << (worker % 64);
+        }
+
+        let mut partial = [!0u64; 2];
+        cov.read_into(&mut partial);
+        assert_eq!(partial, expected[..2]);
+
+        let mut full = [!0u64; 4];
+        cov.read_into(&mut full);
+        assert_eq!(full, expected);
+
+        let disjoint = [1u64 << 11, 1u64 << 12, 1u64 << 13, 1u64 << 14];
+        let mut ored = disjoint;
+        cov.or_into(&mut ored);
+        for i in 0..4 {
+            assert_eq!(ored[i], disjoint[i] | expected[i], "slot {slot} word {i}");
+        }
+        let overlap = ored;
+        cov.or_into(&mut ored);
+        assert_eq!(ored, overlap, "slot {slot} overlap");
+    }
+    assert_eq!(slab.chunk_bytes(), slab_chunk_bytes(4));
+}
+
+#[test]
+fn coverage_read_and_or_into_spilled_side_none_and_some() {
+    let slab = RunSlab::new(MAX_WORDS);
+    slab.live_words.store(2, Ordering::Release);
+    let inline_slots = [
+        (0u32, vec![3u32, 65]),
+        (1, vec![1, 127]),
+        (RUN_CHUNK as u32 - 1, vec![2, 70]),
+    ];
+    for (slot, ids) in &inline_slots {
+        let cov = slab.coverage(*slot);
+        for &worker in ids {
+            set(cov, worker);
+        }
+    }
+    assert_eq!(slab.chunk_bytes(), slab_chunk_bytes(2));
+
+    for (slot, ids) in &inline_slots {
+        let cov = slab.coverage(*slot);
+        let mut expected = [0u64; MAX_WORDS];
+        for &worker in ids {
+            expected[(worker / 64) as usize] |= 1u64 << (worker % 64);
+        }
+
+        let mut partial = [!0u64; 5];
+        cov.read_into(&mut partial);
+        assert_eq!(partial, expected[..5]);
+
+        let mut full = [!0u64; MAX_WORDS];
+        cov.read_into(&mut full);
+        assert_eq!(full, expected);
+
+        let mut disjoint = [0u64; MAX_WORDS];
+        for (i, word) in disjoint.iter_mut().enumerate() {
+            *word = 1u64 << (20 + i);
+        }
+        let mut ored = disjoint;
+        cov.or_into(&mut ored);
+        for i in 0..MAX_WORDS {
+            assert_eq!(ored[i], disjoint[i] | expected[i], "slot {slot} word {i}");
+        }
+        let overlap = ored;
+        cov.or_into(&mut ored);
+        assert_eq!(ored, overlap, "slot {slot} overlap");
+    }
+    assert_eq!(slab.chunk_bytes(), slab_chunk_bytes(2));
+
+    let spilled_slots = [
+        (0u32, vec![3u32, 65, 128, 300, 1023]),
+        (1, vec![1, 127, 129, 512, 1022]),
+        (2, vec![]),
+        (RUN_CHUNK as u32 - 1, vec![2, 70, 191, 640, 1021]),
+    ];
+    for (slot, ids) in &spilled_slots {
+        let cov = slab.coverage(*slot);
+        for &worker in ids {
+            if worker >= 128 {
+                set(cov, worker);
+            }
+        }
+    }
+    assert_eq!(slab.chunk_bytes(), slab_chunk_bytes(MAX_WORDS));
+
+    for (slot, ids) in &spilled_slots {
+        let cov = slab.coverage(*slot);
+        let mut expected = [0u64; MAX_WORDS];
+        for &worker in ids {
+            expected[(worker / 64) as usize] |= 1u64 << (worker % 64);
+        }
+
+        let mut partial = [!0u64; 6];
+        cov.read_into(&mut partial);
+        assert_eq!(partial, expected[..6]);
+
+        let mut full = [!0u64; MAX_WORDS];
+        cov.read_into(&mut full);
+        assert_eq!(full, expected);
+
+        let mut disjoint = [0u64; MAX_WORDS];
+        for (i, word) in disjoint.iter_mut().enumerate() {
+            *word = 1u64 << (30 + i);
+        }
+        let mut ored = disjoint;
+        cov.or_into(&mut ored);
+        for i in 0..MAX_WORDS {
+            assert_eq!(ored[i], disjoint[i] | expected[i], "slot {slot} word {i}");
+        }
+        let overlap = ored;
+        cov.or_into(&mut ored);
+        assert_eq!(ored, overlap, "slot {slot} overlap");
+    }
+}
+
+#[test]
+fn walk_reads_and_ors_spilled_coverage_with_partials() {
+    let mut harness = WithReference::with_a_second_chunk_made_at(128);
+    let chain = chain_of(205, 6);
+    harness.store(1, &chain);
+    harness.store(2, &chain[..3]);
+    assert_eq!(harness.chunk_of(chain[0]), 1);
+    assert_eq!(harness.words_laid(), 1 + 2);
+
+    while harness.names < MAX_WORDS * 64 {
+        harness.intern();
+    }
+    assert_eq!(harness.words_laid(), 1 + 2);
+    assert_eq!(harness.holders(&chain), vec![(1, 6), (2, 3)]);
+    assert_eq!(harness.words_laid(), 1 + 2);
+
+    harness.store(1023, &chain);
+    harness.store(640, &chain[..4]);
+    assert_eq!(harness.words_laid(), 1 + MAX_WORDS);
+    assert_eq!(
+        harness.holders(&chain),
+        vec![(1, 6), (2, 3), (640, 4), (1023, 6)]
+    );
+    harness.assert_blocks();
 }
 
 #[test]
