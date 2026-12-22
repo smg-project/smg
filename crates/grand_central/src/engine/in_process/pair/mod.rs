@@ -655,7 +655,7 @@ impl<'a> PairLists<'a> {
             let mut read = None;
             let apart;
             let came = facts.seed;
-            let view = live.decode_kv(spec.engine(), decode_workers.len());
+            let view = live.decode_kv(spec.engine(), decode_records, facts.model);
             let measured = view.as_ref().map(|kv| RequestFacts {
                 decode_kv: Some(kv),
                 ..*facts

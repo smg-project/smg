@@ -1,3 +1,4 @@
+mod bounds;
 mod omitted;
 mod shapes;
 
@@ -1404,10 +1405,7 @@ fn extra_keys_preserve_opaque_multimodal_blob_and_non_seq_slots() {
                 ExtraKey::Opaque,
                 ExtraKey::Opaque,
                 ExtraKey::Opaque,
-                ExtraKey::Multimodal {
-                    identifier: "mm-a".into(),
-                    offset: i64::MAX,
-                },
+                ExtraKey::Opaque,
                 ExtraKey::Multimodal {
                     identifier: "mm-b".into(),
                     offset: -4,
