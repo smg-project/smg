@@ -119,6 +119,19 @@ pub(crate) struct DiscoveryFlags {
     )]
     discovery_provider: Option<Provider>,
 
+    /// Enable PD (Prefill-Decode) worker roles for worker discovery
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "epd_disaggregation",
+        help_heading = "Service Discovery"
+    )]
+    pd_disaggregation: bool,
+
+    /// Enable EPD (Encode-Prefill-Decode) worker roles for worker discovery
+    #[arg(long, default_value_t = false, help_heading = "Service Discovery")]
+    epd_disaggregation: bool,
+
     /// JSON manifest listing the workers, for `--discovery-provider file`. It
     /// may be created after startup
     #[arg(long, help_heading = "Service Discovery (File)")]
@@ -510,8 +523,30 @@ impl DiscoveryFlags {
                 "applies only to --discovery-provider file",
             ));
         }
+        if provider != Some(Provider::Kubernetes) {
+            for (flag, given) in [
+                ("--selector", !self.selector.is_empty()),
+                ("--encode-selector", !self.encode_selector.is_empty()),
+                ("--prefill-selector", !self.prefill_selector.is_empty()),
+                ("--decode-selector", !self.decode_selector.is_empty()),
+            ] {
+                if given {
+                    return Err(refuse(
+                        flag,
+                        "applies only to --discovery-provider kubernetes or --service-discovery",
+                    ));
+                }
+            }
+        } else if self.pd_disaggregation && !self.encode_selector.is_empty() {
+            return Err(refuse(
+                "--encode-selector",
+                "applies to --epd-disaggregation, not --pd-disaggregation",
+            ));
+        }
         if provider.is_none() {
             for (flag, given) in [
+                ("--pd-disaggregation", self.pd_disaggregation),
+                ("--epd-disaggregation", self.epd_disaggregation),
                 (
                     "--discovery-check-interval-secs",
                     self.discovery_check_interval_secs.is_some(),
@@ -576,6 +611,12 @@ impl DiscoveryFlags {
 
     /// The roles the provider registers.
     fn roles(&self) -> Option<Roles> {
+        if self.epd_disaggregation {
+            return Some(Roles::EncodePrefillDecode);
+        }
+        if self.pd_disaggregation {
+            return Some(Roles::PrefillDecode);
+        }
         let prefill_decode = [
             &self.prefill_selector,
             &self.decode_selector,
@@ -758,7 +799,7 @@ pub(super) fn refuse_settings(
 ) -> ConfigError {
     const PROVIDER_FLAG: &str = "--discovery-provider";
     const ROLES: &str =
-        "the roles follow the prefill, decode and encode selectors and job names given";
+        "the roles follow --pd-disaggregation, --epd-disaggregation, or the prefill, decode and encode selectors and job names given";
     let DiscoveryConfigError::InvalidValue { field, .. } = &error else {
         let words = error.to_string();
         let reason = match config.validate(roles) {

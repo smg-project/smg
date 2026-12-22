@@ -48,6 +48,8 @@ fn every_discovery_flag_of_the_gateway_parses_here() {
     for args in [
         &["--service-discovery"][..],
         &["--discovery-provider", "consul"],
+        &["--pd-disaggregation"],
+        &["--epd-disaggregation"],
         &["--selector", "app=a", "tier=b"],
         &["--service-discovery-port", "8000"],
         &["--service-discovery-namespace", "workers"],
@@ -191,12 +193,12 @@ fn a_setting_the_gateway_refuses_is_refused_here_by_its_flag() -> Result<(), Box
         (
             &["--discovery-provider", "kubernetes"][..],
             "--discovery-provider",
-            "Validation failed: Regular mode with service discovery requires a non-empty selector; the roles follow the prefill, decode and encode selectors and job names given",
+            "Validation failed: Regular mode with service discovery requires a non-empty selector; the roles follow --pd-disaggregation, --epd-disaggregation, or the prefill, decode and encode selectors and job names given",
         ),
         (
-            &["--discovery-provider", "slurm", "--slurm-job-name", "w", "--slurm-port", "8000", "--prefill-selector", "role=p"],
+            &["--discovery-provider", "slurm", "--slurm-job-name", "w", "--slurm-port", "8000", "--pd-disaggregation"],
             "--discovery-provider",
-            "Validation failed: PD mode with Slurm discovery requires a prefill or decode job name; the roles follow the prefill, decode and encode selectors and job names given",
+            "Validation failed: PD mode with Slurm discovery requires a prefill or decode job name; the roles follow --pd-disaggregation, --epd-disaggregation, or the prefill, decode and encode selectors and job names given",
         ),
         (
             &["--service-discovery", "--selector", "app=worker", "--service-discovery-port", "0"],
@@ -216,7 +218,7 @@ fn a_setting_the_gateway_refuses_is_refused_here_by_its_flag() -> Result<(), Box
         (
             &["--discovery-provider", "slurm", "--slurm-prefill-job-name", "shared", "--slurm-decode-job-name", "shared", "--slurm-port", "8000"],
             "--discovery-provider",
-            "Validation failed: Slurm job name 'shared' maps to both prefill and decode workers; the roles follow the prefill, decode and encode selectors and job names given",
+            "Validation failed: Slurm job name 'shared' maps to both prefill and decode workers; the roles follow --pd-disaggregation, --epd-disaggregation, or the prefill, decode and encode selectors and job names given",
         ),
         (
             &["--discovery-provider", "consul", "--consul-service", "workers", "--consul-address", ""],
@@ -516,22 +518,25 @@ fn the_check_interval_reaches_every_provider() -> Result<(), Box<dyn Error>> {
 #[test]
 fn with_no_discovery_flag_there_are_no_settings() -> Result<(), Box<dyn Error>> {
     assert_eq!(parse(&[])?.settings()?, None);
-    assert_eq!(parse(&["--selector", "app=worker"])?.settings()?, None);
-    assert!(parse(&["--selector", "app=worker missing-equals"])?
+    assert_eq!(
+        parse(&["--service-discovery-namespace", "workers"])?.settings()?,
+        None
+    );
+    assert!(parse(&[
+        "--service-discovery",
+        "--selector",
+        "app=worker missing-equals"
+    ])?
+    .settings()
+    .is_err());
+    assert!(
+        parse(&["--service-discovery", "--selector", "=missing-key"])?
+            .settings()
+            .is_err()
+    );
+    assert!(parse(&["--service-discovery", "--selector", " "])?
         .settings()
         .is_err());
-    assert!(parse(&["--selector", "=missing-key"])?.settings().is_err());
-    assert!(parse(&["--selector", " "])?.settings().is_err());
-    let file = [
-        "--discovery-provider",
-        "file",
-        "--discovery-file",
-        "workers.json",
-    ];
-    assert_eq!(
-        parse(&[&file[..], &["--selector", "app=worker"]].concat())?.settings()?,
-        parse(&file)?.settings()?
-    );
     Ok(())
 }
 
@@ -540,6 +545,14 @@ fn the_roles_follow_the_selectors_and_job_names_given() -> Result<(), Box<dyn Er
     assert_eq!(parse(&[])?.roles(), None);
     assert_eq!(parse(&["--encode-selector", "role=e"])?.roles(), None);
     assert_eq!(parse(&["--slurm-job-name", "worker"])?.roles(), None);
+    assert_eq!(
+        parse(&["--pd-disaggregation"])?.roles(),
+        Some(Roles::PrefillDecode)
+    );
+    assert_eq!(
+        parse(&["--epd-disaggregation"])?.roles(),
+        Some(Roles::EncodePrefillDecode)
+    );
     for (role, encoder) in [
         ("--prefill-selector", "--encode-selector"),
         ("--decode-selector", "--encode-selector"),
@@ -768,7 +781,17 @@ fn the_key_is_read_only_for_a_selected_provider() -> Result<(), Box<dyn Error>> 
         _ => None,
     };
     assert_eq!(parse(&[])?.configured(env)?, None);
-    assert_eq!(parse(&["--selector", "app=worker"])?.configured(env)?, None);
+    assert_eq!(
+        parse(&["--service-discovery-namespace", "workers"])?.configured(env)?,
+        None
+    );
+    assert!(matches!(
+        parse(&["--selector", "app=worker"])?.configured(env),
+        Err(ConfigError::DiscoveryFlag {
+            flag: "--selector",
+            ..
+        })
+    ));
     let error = parse(&[
         "--discovery-provider",
         "file",
@@ -1051,5 +1074,144 @@ fn a_ca_file_is_held_to_whole_certificates_and_refused_with_its_path() -> Result
     fs::write(&file, &bundle)?;
     let kept = parse(&["--service-discovery", "--ca-cert-paths", &file])?.client_tls()?;
     assert_eq!(kept.ca_certificates(), [bundle.as_bytes()]);
+    Ok(())
+}
+
+#[test]
+fn pd_and_epd_disaggregation_select_file_and_consul_roles() -> Result<(), Box<dyn Error>> {
+    for provider in [
+        &[
+            "--discovery-provider",
+            "file",
+            "--discovery-file",
+            "workers.json",
+        ][..],
+        &["--discovery-provider", "consul", "--consul-service", "w"][..],
+    ] {
+        let regular = parse(provider)?
+            .configured(|_| None)?
+            .expect("regular discovery settings");
+        let pd = parse(&[provider, &["--pd-disaggregation"]].concat())?
+            .configured(|_| None)?
+            .expect("pd discovery settings");
+        let epd = parse(&[provider, &["--epd-disaggregation"]].concat())?
+            .configured(|_| None)?
+            .expect("epd discovery settings");
+        assert_ne!(regular, pd);
+        assert_ne!(pd, epd);
+        assert_ne!(regular, epd);
+        assert_eq!(
+            parse(&[provider, &["--pd-disaggregation"]].concat())?.roles(),
+            Some(Roles::PrefillDecode)
+        );
+        assert_eq!(
+            parse(&[provider, &["--epd-disaggregation"]].concat())?.roles(),
+            Some(Roles::EncodePrefillDecode)
+        );
+        assert!(
+            parse(&[provider, &["--pd-disaggregation", "--epd-disaggregation"]].concat()).is_err()
+        );
+    }
+
+    for flag in ["--pd-disaggregation", "--epd-disaggregation"] {
+        let error = parse(&[flag])?
+            .settings()
+            .expect_err("role flag needs a discovery provider");
+        assert!(
+            matches!(&error, ConfigError::DiscoveryFlag { flag: named, reason }
+                if *named == flag && reason == "needs a discovery provider"),
+            "{flag}: {error:?}"
+        );
+    }
+
+    let conflict = parse(&[
+        "--discovery-provider",
+        "kubernetes",
+        "--pd-disaggregation",
+        "--encode-selector",
+        "role=e",
+        "--prefill-selector",
+        "role=p",
+        "--decode-selector",
+        "role=d",
+    ])?
+    .configured(|_| None)
+    .expect_err("--encode-selector contradicts --pd-disaggregation");
+    assert!(
+        matches!(
+            &conflict,
+            ConfigError::DiscoveryFlag {
+                flag: "--encode-selector",
+                ..
+            }
+        ),
+        "{conflict:?}"
+    );
+    let missing_encode = parse(&[
+        "--discovery-provider",
+        "kubernetes",
+        "--epd-disaggregation",
+        "--prefill-selector",
+        "role=p",
+        "--decode-selector",
+        "role=d",
+    ])?
+    .configured(|_| None)
+    .expect_err("EPD mode requires --encode-selector");
+    assert!(
+        matches!(
+            &missing_encode,
+            ConfigError::DiscoveryFlag {
+                flag: "--discovery-provider",
+                ..
+            }
+        ),
+        "{missing_encode:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn kubernetes_selectors_are_refused_outside_kubernetes_discovery() -> Result<(), Box<dyn Error>> {
+    let providers: [&[&str]; 4] = [
+        &[],
+        &[
+            "--discovery-provider",
+            "file",
+            "--discovery-file",
+            "workers.json",
+        ],
+        &[
+            "--discovery-provider",
+            "slurm",
+            "--slurm-job-name",
+            "worker",
+            "--slurm-port",
+            "8000",
+        ],
+        &["--discovery-provider", "consul", "--consul-service", "w"],
+    ];
+    for provider in providers {
+        for (flag, value) in [
+            ("--selector", "app=worker"),
+            ("--encode-selector", "role=e"),
+            ("--prefill-selector", "role=p"),
+            ("--decode-selector", "role=d"),
+        ] {
+            let args = [provider, &[flag, value]].concat();
+            let error = parse(&args)?
+                .configured(|_| None)
+                .expect_err("selector must be refused outside Kubernetes discovery");
+            assert!(
+                matches!(
+                    &error,
+                    ConfigError::DiscoveryFlag { flag: named, reason }
+                        if *named == flag
+                            && reason == "applies only to --discovery-provider kubernetes or --service-discovery"
+                ),
+                "{args:?}: {error:?}"
+            );
+        }
+    }
     Ok(())
 }

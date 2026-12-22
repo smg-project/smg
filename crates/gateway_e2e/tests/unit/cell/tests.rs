@@ -3340,6 +3340,8 @@ expect:
         Some(Some(Role::Single))
     );
 
+    assert!(parse(&format!("controller: {{ replicas: [lead] }}\n{valid}")).is_ok());
+
     for (text, want) in [
         (
             valid.replace("role: prefill", "role: ~"),
@@ -3359,10 +3361,6 @@ expect:
                 "    role: prefill\n    args: [--worker-type, prefill]",
             ),
             "names in its `args` `--worker-type`",
-        ),
-        (
-            format!("controller: {{ replicas: [lead] }}\n{valid}"),
-            "worker roles under `controller` is not supported yet",
         ),
         // The harness writes no rendezvous, which a pair worker asks of every request.
         (
@@ -3428,6 +3426,8 @@ expect:
 ";
     parse(minimal).unwrap();
 
+    assert!(parse(&format!("controller: {{ replicas: [lead] }}\n{minimal}")).is_ok());
+
     for (text, want) in [
         (
             minimal.replace("  - name: e1\n    wire: grpc\n", "  - name: e1\n"),
@@ -3457,10 +3457,6 @@ expect:
              script: [{ join: e1 }, { send: { as: one } }]\nexpect: [{ answers: { of: one, status: 200 } }]\n"
                 .to_string(),
             "must start with at least one `encode` worker",
-        ),
-        (
-            format!("controller: {{ replicas: [lead] }}\n{minimal}"),
-            "worker roles under `controller` is not supported yet",
         ),
         (
             minimal.replace(

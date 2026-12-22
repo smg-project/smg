@@ -612,7 +612,7 @@ impl Cell {
         for worker in &self.workers {
             worker.check(&mut workers, self.harness_flags())?;
         }
-        worker::check_roles(&self.workers, controller.is_some())?;
+        worker::check_roles(&self.workers)?;
         self.programs()?;
         let gateways = self.gateway_names();
         let leader = self.leader();
