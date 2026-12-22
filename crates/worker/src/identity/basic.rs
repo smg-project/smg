@@ -558,9 +558,10 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         }
     }
 
-    /// An implementation that answers `true` moves the process's word
-    /// ([`published_word`](crate::runtime::published_word)) at every change of this answer: a
-    /// caller keeps a `true` for as long as the word stands.
+    /// Returns `false` by default for a worker that publishes no routing state. Pool-level
+    /// availability checks read [`PoolRoutingSummary`](crate::runtime::PoolRoutingSummary), which
+    /// tracks [`BasicWorker`] lists only; overriding this method on a custom `Worker` does not
+    /// make its pool stand.
     fn published_available(&self) -> bool {
         false
     }
