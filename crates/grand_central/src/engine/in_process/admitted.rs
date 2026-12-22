@@ -109,6 +109,13 @@ pub(super) fn encoders_asked_over(
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
 ) {
+    if pools
+        .iter()
+        .enumerate()
+        .all(|(pool, m)| m.load_limits[pool].get().is_some())
+    {
+        return;
+    }
     let loads = loads.map(|loads| &**loads);
     let mut staffed = Staffed::new(own, now);
     for (pool, members) in pools.iter().enumerate() {

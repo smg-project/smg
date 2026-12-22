@@ -2794,7 +2794,7 @@ async fn later_pool_join_panic_still_delivers_earlier_pool_capacity_wake() {
         .kept();
     drop((kept1, placed1, p_list2, d_list, e_list1, e_list2));
 
-    // Also verify warm pool 0 + cold pool 1 reopening + panicking cold pool 2 (`start = 1`).
+    // Also verify warm pool 0 + cold pool 1 reopening + panicking cold pool 2.
     let decode_limits = json!({
         "prefill": [{ "limit": 10, "metrics": [{ "name": "sent.requests" }] }],
         "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],

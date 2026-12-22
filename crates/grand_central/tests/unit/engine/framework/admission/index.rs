@@ -11,8 +11,10 @@ use std::{
             AtomicBool, AtomicUsize,
             Ordering::{Relaxed, SeqCst},
         },
+        mpsc::sync_channel,
         Arc,
     },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -1255,13 +1257,23 @@ fn hear_no_report_skips_suspended_rebind_and_does_not_pin_refresh_at_zero() {
     );
 
     // Next admission request must take the lock-free fast path without touching `kept`.
-    {
-        let _kept = admitted.kept.lock();
-        assert_eq!(
-            admitted.refresh(&clock, t2 + Duration::from_millis(10)),
-            (false, 0)
-        );
-    }
+    let got = thread::scope(|s| {
+        let kept = admitted.kept.lock();
+        let (tx, rx) = sync_channel(1);
+        let (admitted, clock) = (&admitted, &clock);
+        let probe = s.spawn(move || {
+            let _ = tx.send(admitted.refresh(clock, t2 + Duration::from_millis(10)));
+        });
+        let got = rx.recv_timeout(Duration::from_secs(2));
+        drop(kept);
+        probe.join().expect("refresh probe thread must not panic");
+        got
+    });
+    assert_eq!(
+        got,
+        Ok((false, 0)),
+        "u64::MAX refresh must take the lock-free fast path without waiting on kept"
+    );
 
     // Follower publication pass must also leave expiries empty and valid_through at u64::MAX.
     let snap = Arc::new(LoadSnapshot::from_loads_for_test(Default::default()));

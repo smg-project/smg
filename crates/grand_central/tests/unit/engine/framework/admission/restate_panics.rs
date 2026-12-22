@@ -2708,3 +2708,135 @@ fn nested_load_defer_only_drains_live_load_payload_on_outermost_exit() {
         );
     }
 }
+
+#[test]
+fn nested_load_defer_only_drains_rebind_panic_payload_on_outermost_exit() {
+    let mut outer = Admitted::new(1);
+    outer.admit(
+        "outer",
+        (i32::MIN, -1),
+        vec![load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    let outer = Arc::new(outer);
+    let outer_limits = outer.load_limits(0, MODEL).expect("outer");
+
+    let mut inner = Admitted::new(1);
+    inner.admit(
+        "inner",
+        (i32::MIN, -1),
+        vec![load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    let inner = Arc::new(inner);
+    let inner_limits = inner.load_limits(0, MODEL).expect("inner");
+
+    let clock = Arc::new(DecisionClock::new());
+    let t0 = Instant::now();
+
+    let w0 = ready_worker(&url_of(0), MODEL);
+    let outer_workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+    let outer_ids = [worker_id(&*w0)];
+    outer.staffed(
+        &outer_limits,
+        0,
+        (&outer_workers, &outer_ids, None),
+        None,
+        &clock,
+        t0,
+    );
+
+    let x_new = ready_worker(&url_of(1), MODEL);
+    let x_old = ready_worker(&url_of(1), MODEL);
+    let id_x = worker_id(&*x_new);
+    let list_x_new: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&x_new)]);
+    let list_x_old: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&x_old)]);
+    inner.staffed(
+        &inner_limits,
+        0,
+        (&list_x_new, &[id_x], None),
+        None,
+        &clock,
+        t0,
+    );
+    inner.staffed(
+        &inner_limits,
+        0,
+        (&list_x_old, &[id_x], None),
+        None,
+        &clock,
+        t0,
+    );
+    drop(list_x_old);
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let panicked = Arc::new(AtomicBool::new(false));
+    let saw_locked = Arc::new(AtomicBool::new(false));
+    let reentered = Arc::new(AtomicUsize::new(0));
+
+    let hook_outer = Arc::clone(&outer);
+    let hook_clock = Arc::clone(&clock);
+    let hook_armed = Arc::clone(&armed);
+    let hook_panicked = Arc::clone(&panicked);
+    let hook_locked = Arc::clone(&saw_locked);
+    let hook_reentered = Arc::clone(&reentered);
+    let _hook = super::at_the_rebind(move |_| {
+        hook_panicked.store(true, SeqCst);
+        panic_any(ReenterOnDrop {
+            admitted: Arc::clone(&hook_outer),
+            clock: Arc::clone(&hook_clock),
+            at: t0 + Duration::from_secs(2),
+            armed: Arc::clone(&hook_armed),
+            saw_locked: Arc::clone(&hook_locked),
+            reentered: Arc::clone(&hook_reentered),
+        });
+    });
+
+    let mut callback_ran = 0usize;
+    outer.uses(|_| {
+        callback_ran += 1;
+        let (deferred, faults) = inner.swept(&clock, t0 + Duration::from_secs(1));
+        assert_eq!(
+            faults, 1,
+            "nested automatic rebind panic must count as one upkeep fault"
+        );
+        drop(deferred);
+        assert!(
+            !saw_locked.load(SeqCst),
+            "inner sweep drop must not drop rebind panic payload while outer kept is locked"
+        );
+        assert_eq!(
+            reentered.load(SeqCst),
+            0,
+            "rebind panic payload must stay deferred until outer LoadDefer exits"
+        );
+    });
+
+    assert_eq!(callback_ran, 1);
+    assert!(
+        panicked.load(SeqCst),
+        "nested automatic rebind panic must fire"
+    );
+    assert!(
+        !saw_locked.load(SeqCst),
+        "rebind panic payload must not drop while outer kept is locked"
+    );
+    assert_eq!(
+        reentered.load(SeqCst),
+        1,
+        "outermost LoadDefer exit must drop rebind panic payload and re-enter outer once"
+    );
+    assert!(
+        inner.kept.lock().workers[&(id_x, 0)].rebind_failed,
+        "failed automatic rebind must leave inner binding suspended"
+    );
+    assert_eq!(
+        inner.swept(&clock, t0 + Duration::from_secs(3)).1,
+        0,
+        "recovered automatic rebind must report zero upkeep faults"
+    );
+    assert!(!inner.kept.lock().workers[&(id_x, 0)].rebind_failed);
+    drop((outer_workers, list_x_new, x_old));
+}
