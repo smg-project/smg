@@ -11,13 +11,20 @@ use super::{build_trace_exporter, is_otel_enabled, with_trace_context_http, Cust
 use crate::observability::logging::test_support::test_subscriber;
 
 #[tokio::test]
-async fn the_trace_exporter_accepts_plaintext_and_https_collectors() {
-    for endpoint in [
-        "localhost:4317",
-        "http://localhost:4317",
-        "https://localhost:4317",
+async fn the_trace_exporter_validates_collector_endpoints() {
+    for (endpoint, expected) in [
+        ("localhost:4317", true),
+        ("http://localhost:4317", true),
+        ("https://localhost:4317", true),
+        ("http://", false),
+        ("https://", false),
+        ("https://invalid host:4317", false),
     ] {
-        build_trace_exporter(endpoint).unwrap_or_else(|err| panic!("{endpoint}: {err}"));
+        assert_eq!(
+            build_trace_exporter(endpoint).is_ok(),
+            expected,
+            "unexpected exporter result for {endpoint}"
+        );
     }
 }
 
