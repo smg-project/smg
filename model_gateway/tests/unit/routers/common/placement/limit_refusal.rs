@@ -1251,16 +1251,34 @@ fn pair_came_free_uses_summaries_without_scanning() {
     );
 
     p_ready.set_status(WorkerStatus::Ready);
-    let reject_ready = |w: &dyn Worker| w.url() == "grpc://p:1";
-    let filtered = PlacementInputs {
-        candidate_filter: Some(&reject_ready),
+    let reject_prefill = |w: &dyn Worker| w.url() != "grpc://p:2";
+    let filtered_prefill = PlacementInputs {
+        candidate_filter: Some(&reject_prefill),
         ..PlacementInputs::default()
     };
     let _ = overload::take_selection_overloaded_scan_steps();
-    assert!(!pair_came_free(&pairs, None, &filtered, &unplaced));
+    assert!(
+        !pair_came_free(&pairs, None, &filtered_prefill, &unplaced),
+        "rejecting grpc://p:2 must refuse even with grpc://d:1 eligible"
+    );
     assert!(
         overload::take_selection_overloaded_scan_steps() > 0,
-        "filtered pair_came_free must fall back to the live scan"
+        "prefill-filtered pair_came_free must fall back to the live scan"
+    );
+
+    let reject_decode = |w: &dyn Worker| w.url() != "grpc://d:1";
+    let filtered_decode = PlacementInputs {
+        candidate_filter: Some(&reject_decode),
+        ..PlacementInputs::default()
+    };
+    let _ = overload::take_selection_overloaded_scan_steps();
+    assert!(
+        !pair_came_free(&pairs, None, &filtered_decode, &unplaced),
+        "rejecting grpc://d:1 must refuse even with grpc://p:2 eligible"
+    );
+    assert!(
+        overload::take_selection_overloaded_scan_steps() > 0,
+        "decode-filtered pair_came_free must fall back to the live scan"
     );
 
     let accept_ready = |w: &dyn Worker| w.url() != "grpc://p:1";
