@@ -937,13 +937,19 @@ impl KindlessEntry {
     }
 }
 
+struct CachedNamespace {
+    lora_name: Option<String>,
+    cache_salt: Option<String>,
+    salt_inferred: bool,
+}
+
 #[derive(Default)]
 struct TierState {
     copies: FxHashMap<i64, u8>,
-    namespaces: FxHashMap<i64, Arc<Namespace>>,
+    namespaces: FxHashMap<i64, Arc<CachedNamespace>>,
     digests: FxHashMap<i64, Digest32>,
     kindless_copies: FxHashMap<i64, KindlessEntry>,
-    nameless_namespaces: BoundedCache<Arc<Namespace>>,
+    nameless_namespaces: BoundedCache<Arc<CachedNamespace>>,
     nameless_digests: BoundedCache<Digest32>,
 }
 
@@ -961,7 +967,7 @@ impl TierState {
 
     /// `namespaces` and `digests` hold only hashes in `copies`, so with no nameless parent they
     /// answer alone.
-    fn parent_namespace(&self, hash: i64) -> Option<&Arc<Namespace>> {
+    fn parent_namespace(&self, hash: i64) -> Option<&Arc<CachedNamespace>> {
         if self.nameless_namespaces.is_empty() || self.copies.contains_key(&hash) {
             self.namespaces.get(&hash)
         } else {
@@ -1511,6 +1517,22 @@ impl Normalizer {
         }
     }
 
+    fn fill_advertised_spec(&self, rank: i32, tail: &mut EventTail) {
+        if let Some((kind, sliding_window)) = tail
+            .group_idx
+            .and_then(|g| self.ranks.get(&rank)?.advertised_specs.get(&g))
+        {
+            if tail.kv_cache_spec_kind.is_none() {
+                tail.kv_cache_spec_kind = Some(kind.clone());
+                tail.kv_cache_spec_sliding_window =
+                    tail.kv_cache_spec_sliding_window.or(*sliding_window);
+            } else if tail.kv_cache_spec_kind.as_ref() == Some(kind) {
+                tail.kv_cache_spec_sliding_window =
+                    tail.kv_cache_spec_sliding_window.or(*sliding_window);
+            }
+        }
+    }
+
     /// `event_id` advances once per event whether or not it is forwarded, so ids stay monotonic.
     pub fn normalize_batch(
         &mut self,
@@ -1521,9 +1543,11 @@ impl Normalizer {
         // Learn the batch's group kinds first. A window store can precede the rank's first
         // main store in the same step and would otherwise look like a window-only signal.
         let rank = batch.dp_rank.unwrap_or(-1);
+        let mut has_window_size = false;
         for event in &batch.events {
             match event {
                 WireEvent::BlockStored(stored) => {
+                    has_window_size |= stored.tail.kv_cache_spec_sliding_window.is_some();
                     self.record_group(rank, &stored.tail, Some(stored));
                 }
                 WireEvent::MalformedStored { tail, .. } => self.record_group(rank, tail, None),
@@ -1538,12 +1562,15 @@ impl Normalizer {
             self.ranks.entry(rank).or_default().show_main();
         }
         let mut kinds: FxHashMap<u32, (Cow<'static, str>, Option<u32>)> = FxHashMap::default();
-        if let Some(state) = self
-            .ranks
-            .get(&rank)
-            .filter(|s| !s.suppressed_groups.is_empty())
-        {
+        if let Some(state) = self.ranks.get_mut(&rank).filter(|s| {
+            !s.suppressed_groups.is_empty()
+                || (has_window_size
+                    && s.advertised_specs
+                        .values()
+                        .any(|(_, w)| w.is_none_or(|size| size == 0)))
+        }) {
             let main_seen = state.main_seen();
+            let mut backfilled: FxHashSet<u32> = FxHashSet::default();
             for event in batch.events.iter_mut().rev() {
                 let WireEvent::BlockStored(s) = event else {
                     continue;
@@ -1551,16 +1578,37 @@ impl Normalizer {
                 let Some(g) = s.tail.group_idx else {
                     continue;
                 };
-                if !state.suppressed_groups.contains(&g) {
-                    continue;
-                }
-                if let Some((kind, win)) = valid_non_main_store(&mut self.seen, s, main_seen) {
-                    kinds.insert(g, (kind, win));
-                } else if s.tail.kv_cache_spec_kind.is_none() {
-                    if let Some((kind, win)) = kinds.get(&g) {
-                        s.tail.kv_cache_spec_kind = Some(kind.clone());
-                        s.tail.kv_cache_spec_sliding_window =
-                            s.tail.kv_cache_spec_sliding_window.or(*win);
+                if state.suppressed_groups.contains(&g) {
+                    if let Some((kind, win)) = valid_non_main_store(&mut self.seen, s, main_seen) {
+                        let win = win.or_else(|| {
+                            kinds
+                                .get(&g)
+                                .filter(|(prev_kind, _)| *prev_kind == kind)
+                                .and_then(|(_, prev_win)| *prev_win)
+                        });
+                        if s.tail.kv_cache_spec_sliding_window.is_none() {
+                            s.tail.kv_cache_spec_sliding_window = win;
+                        }
+                        kinds.insert(g, (kind, win));
+                    } else if s.tail.kv_cache_spec_kind.is_none() {
+                        if let Some((kind, win)) = kinds.get(&g) {
+                            s.tail.kv_cache_spec_kind = Some(kind.clone());
+                            s.tail.kv_cache_spec_sliding_window =
+                                s.tail.kv_cache_spec_sliding_window.or(*win);
+                        }
+                    }
+                } else if state.groups.get(&g) == Some(&false)
+                    && s.tail.kv_cache_spec_sliding_window.is_some()
+                    && !backfilled.contains(&g)
+                {
+                    if let Some((adv_kind, adv_win)) = state.advertised_specs.get_mut(&g) {
+                        if adv_win.is_none_or(|size| size == 0)
+                            && s.tail.kv_cache_spec_kind.as_ref() == Some(adv_kind)
+                            && valid_non_main_store(&mut self.seen, s, main_seen).is_some()
+                        {
+                            *adv_win = s.tail.kv_cache_spec_sliding_window;
+                            backfilled.insert(g);
+                        }
                     }
                 }
             }
@@ -1770,16 +1818,7 @@ impl Normalizer {
         }
         self.advertise_group(rank, &stored.tail);
         let mut tail = stored.tail;
-        if tail.kv_cache_spec_kind.is_none() {
-            if let Some((kind, sliding_window)) = tail
-                .group_idx
-                .and_then(|g| self.ranks.get(&rank)?.advertised_specs.get(&g))
-            {
-                tail.kv_cache_spec_kind = Some(kind.clone());
-                tail.kv_cache_spec_sliding_window =
-                    tail.kv_cache_spec_sliding_window.or(*sliding_window);
-            }
-        }
+        self.fill_advertised_spec(rank, &mut tail);
         Ok(self.forward_stored(
             blocks,
             stored.parent_block_hash,
@@ -1853,10 +1892,11 @@ impl Normalizer {
         }
 
         let lora_name = stored.lora_name.filter(|name| !name.is_empty());
-        let cache_salt = stored
-            .cache_salt
-            .filter(|salt| !salt.is_empty())
+        let explicit_salt = stored.cache_salt.filter(|salt| !salt.is_empty());
+        let mut salt_inferred = explicit_salt.is_none();
+        let cache_salt = explicit_salt
             .or_else(|| salt_from_extra_keys(stored.extra_keys.as_deref(), lora_name.as_deref()));
+        salt_inferred &= cache_salt.is_some();
         let mut namespace = Namespace {
             lora_name,
             cache_salt,
@@ -1887,12 +1927,30 @@ impl Normalizer {
                 if namespace.lora_name.is_none() {
                     namespace.lora_name.clone_from(&parent.lora_name);
                 }
-                if namespace.cache_salt.is_none() {
+                if salt_inferred && namespace.cache_salt == namespace.lora_name {
+                    namespace.cache_salt = salt_from_extra_keys(
+                        stored.extra_keys.as_deref(),
+                        namespace.lora_name.as_deref(),
+                    );
+                    salt_inferred = namespace.cache_salt.is_some();
+                }
+                if namespace.cache_salt.is_none()
+                    && !(parent.salt_inferred
+                        && parent.cache_salt.is_some()
+                        && parent.cache_salt == namespace.lora_name)
+                {
                     namespace.cache_salt.clone_from(&parent.cache_salt);
+                    salt_inferred = parent.salt_inferred && namespace.cache_salt.is_some();
                 }
             }
         }
-        let stored_namespace = (!namespace.is_empty()).then(|| Arc::new(namespace.clone()));
+        let stored_namespace = (!namespace.is_empty()).then(|| {
+            Arc::new(CachedNamespace {
+                lora_name: namespace.lora_name.clone(),
+                cache_salt: namespace.cache_salt.clone(),
+                salt_inferred,
+            })
+        });
         if track_copies {
             if !blocks_state.nameless_namespaces.is_empty() {
                 for hash in &stored.block_hashes {
@@ -1961,15 +2019,32 @@ impl Normalizer {
                                 .nameless_namespaces
                                 .get(hash.0)
                                 .map(|existing| {
-                                    Arc::new(Namespace {
-                                        lora_name: ns
-                                            .lora_name
-                                            .clone()
-                                            .or_else(|| existing.lora_name.clone()),
-                                        cache_salt: ns
-                                            .cache_salt
-                                            .clone()
-                                            .or_else(|| existing.cache_salt.clone()),
+                                    let lora_name =
+                                        ns.lora_name.clone().or_else(|| existing.lora_name.clone());
+                                    let (ns_salt, ns_inferred) =
+                                        if ns.salt_inferred && ns.cache_salt == lora_name {
+                                            let salt = salt_from_extra_keys(
+                                                stored.extra_keys.as_deref(),
+                                                lora_name.as_deref(),
+                                            );
+                                            let inferred = salt.is_some();
+                                            (salt, inferred)
+                                        } else {
+                                            (ns.cache_salt.clone(), ns.salt_inferred)
+                                        };
+                                    let (cache_salt, inferred) = if ns_salt.is_some() {
+                                        (ns_salt, ns_inferred)
+                                    } else if existing.salt_inferred
+                                        && existing.cache_salt == lora_name
+                                    {
+                                        (None, false)
+                                    } else {
+                                        (existing.cache_salt.clone(), existing.salt_inferred)
+                                    };
+                                    Arc::new(CachedNamespace {
+                                        lora_name,
+                                        cache_salt,
+                                        salt_inferred: inferred,
                                     })
                                 })
                                 .unwrap_or_else(|| Arc::clone(ns))
@@ -2035,12 +2110,16 @@ impl Normalizer {
             })
             .collect();
         self.advertise_group(rank, &stored.tail);
+        let mut tail = stored.tail;
+        if window_only {
+            self.fill_advertised_spec(rank, &mut tail);
+        }
         Ok(self.forward_stored(
             blocks,
             stored.parent_block_hash,
             tier,
             locality,
-            stored.tail,
+            tail,
             namespace,
         ))
     }

@@ -639,8 +639,18 @@ impl LiveState {
                 let (main_shown, signals) = self.rank_signals.entry(rank).or_default();
                 if !*main_shown {
                     let group = lane - 1;
-                    if !signals.iter().any(|(g, _, _)| *g == group) {
-                        signals.push((group, kind.to_owned(), stored.kv_cache_spec_sliding_window));
+                    match signals.iter_mut().find(|(g, _, _)| *g == group) {
+                        Some((_, prev_kind, prev_window)) if prev_kind == kind => {
+                            if prev_window.is_none_or(|size| size == 0) {
+                                *prev_window = stored.kv_cache_spec_sliding_window.or(*prev_window);
+                            }
+                        }
+                        Some(_) => {}
+                        None => signals.push((
+                            group,
+                            kind.to_owned(),
+                            stored.kv_cache_spec_sliding_window,
+                        )),
                     }
                 }
             }

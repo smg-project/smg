@@ -500,19 +500,20 @@ class _RankState:
     )
 
     def __init__(self) -> None:
-        # tier -> engine hash -> ((lora_name, cache_salt), recomputed digest or
-        # None, physical copies stored and not yet removed). A record lives
-        # until its last copy is removed, so a child stored after one copy
-        # went still finds its parent's namespace and digest.
+        # tier -> engine hash -> ((lora_name, cache_salt, salt_inferred),
+        # recomputed digest or None, physical copies stored and not yet
+        # removed). A record lives until its last copy is removed, so a child
+        # stored after one copy went still finds its parent's namespace and
+        # digest.
         self.tiers: dict[
-            int, dict[int, tuple[tuple[str | None, str | None], bytes | None, int]]
+            int, dict[int, tuple[tuple[str | None, str | None, bool], bytes | None, int]]
         ] = {}
         # cache group -> whether it is a main-attention group
         self.groups: dict[int, bool] = {}
         # (tier, hash) -> [[prefix_budget, sealed, {group: [kindless, explicit]}], ...]
         self.kindless_copies: dict[tuple[int, int], list[list]] = {}
-        # tier -> hash -> namespace / digest for nameless non-main stores (independent FIFO caps)
-        self.nameless_namespaces: dict[int, dict[int, tuple[str | None, str | None]]] = {}
+        # tier -> hash -> (lora_name, cache_salt, salt_inferred) / digest (independent FIFO caps)
+        self.nameless_namespaces: dict[int, dict[int, tuple[str | None, str | None, bool]]] = {}
         self.nameless_digests: dict[int, dict[int, bytes]] = {}
 
     def set_nameless_namespace(
@@ -520,25 +521,38 @@ class _RankState:
         tier: int,
         block_hash: int,
         namespace: tuple[str | None, str | None] | None,
+        salt_inferred: bool = False,
         preserve_existing: bool = False,
+        extra_keys=None,
     ) -> None:
         tier_map = self.nameless_namespaces.get(tier)
+        entry: tuple[str | None, str | None, bool] | None = (
+            None if namespace is None else (namespace[0], namespace[1], salt_inferred)
+        )
         if preserve_existing and tier_map is not None:
             existing = tier_map.get(block_hash)
             if existing is not None:
-                if namespace is None:
+                if entry is None:
                     return
-                namespace = (
-                    namespace[0] if namespace[0] is not None else existing[0],
-                    namespace[1] if namespace[1] is not None else existing[1],
-                )
-        if namespace is None:
+                lora = entry[0] if entry[0] is not None else existing[0]
+                ns_salt, ns_inferred = entry[1], entry[2]
+                if ns_inferred and ns_salt == lora:
+                    ns_salt = _salt_from_extra_keys(extra_keys, lora)
+                    ns_inferred = ns_salt is not None
+                if ns_salt is not None:
+                    salt, inferred = ns_salt, ns_inferred
+                elif existing[2] and existing[1] == lora:
+                    salt, inferred = None, False
+                else:
+                    salt, inferred = existing[1], existing[2]
+                entry = (lora, salt, inferred)
+        if entry is None:
             if tier_map is not None:
                 tier_map.pop(block_hash, None)
             return
         if tier_map is None:
             tier_map = self.nameless_namespaces.setdefault(tier, {})
-        tier_map[block_hash] = namespace
+        tier_map[block_hash] = entry
         if len(tier_map) > NAMELESS_PARENT_CAP:
             del tier_map[next(iter(tier_map))]
 
@@ -764,8 +778,8 @@ class Normalizer:
             state = self.ranks.setdefault(rank, _RankState())
             if event.kv_cache_spec_kind is not None:
                 main = event.kv_cache_spec_kind in MAIN_ATTENTION_KINDS
-                if learn_group:
-                    state.groups[event.group_idx] = main
+                if learn_group and not main:
+                    state.groups[event.group_idx] = False
             else:
                 # A kind-less event follows its learned group; an unknown
                 # group counts as main, as a single-group publisher's does.
@@ -798,10 +812,15 @@ class Normalizer:
                 return None
             seen.add(block_hash)
 
+        rank_state = self.ranks.setdefault(rank, _RankState())
+        if event.group_idx is not None and event.kv_cache_spec_kind in MAIN_ATTENTION_KINDS:
+            rank_state.groups[event.group_idx] = True
+
         lora_name = event.lora_name or None
-        cache_salt = (event.cache_salt or None) or _salt_from_extra_keys(
-            event.extra_keys, lora_name
-        )
+        explicit_salt = event.cache_salt or None
+        salt_inferred = explicit_salt is None
+        cache_salt = explicit_salt or _salt_from_extra_keys(event.extra_keys, lora_name)
+        salt_inferred = salt_inferred and cache_salt is not None
         if event.bigrams:
             self.counts.bigram_stores += 1
         # Match worker Admission::GroupNameless (apply.rs): nameless non-main stores hold no physical copies.
@@ -810,7 +829,6 @@ class Normalizer:
             or event.kv_cache_spec_kind is None
             or event.kv_cache_spec_kind in MAIN_ATTENTION_KINDS
         )
-        rank_state = self.ranks.setdefault(rank, _RankState())
         blocks_state = rank_state.tiers.setdefault(tier, {})
         nameless_ns_tier = rank_state.nameless_namespaces.get(tier)
         parent_unresolved = False
@@ -826,8 +844,15 @@ class Normalizer:
                     parent_unresolved = True
             if parent_ns is not None:
                 lora_name = lora_name if lora_name is not None else parent_ns[0]
-                cache_salt = cache_salt if cache_salt is not None else parent_ns[1]
-        namespace = (lora_name, cache_salt)
+                if salt_inferred and cache_salt == lora_name:
+                    cache_salt = _salt_from_extra_keys(event.extra_keys, lora_name)
+                    salt_inferred = cache_salt is not None
+                if cache_salt is None and not (
+                    parent_ns[2] and parent_ns[1] is not None and parent_ns[1] == lora_name
+                ):
+                    cache_salt = parent_ns[1]
+                    salt_inferred = parent_ns[2] and cache_salt is not None
+        namespace = (lora_name, cache_salt, salt_inferred)
         if track_copies:
             if nameless_ns_tier:
                 for block_hash in event.block_hashes:
@@ -859,11 +884,20 @@ class Normalizer:
                             tier, event.group_idx, block_hash, blocks_state[block_hash][2], explicit
                         )
         else:
-            stored_ns = namespace if (lora_name is not None or cache_salt is not None) else None
+            stored_ns = (
+                (lora_name, cache_salt)
+                if (lora_name is not None or cache_salt is not None)
+                else None
+            )
             for block_hash in event.block_hashes:
                 if block_hash not in blocks_state:
                     rank_state.set_nameless_namespace(
-                        tier, block_hash, stored_ns, preserve_existing=parent_unresolved
+                        tier,
+                        block_hash,
+                        stored_ns,
+                        salt_inferred=salt_inferred,
+                        preserve_existing=parent_unresolved,
+                        extra_keys=event.extra_keys,
                     )
         if self.hash_check is not None:
             self._verify_hashes(

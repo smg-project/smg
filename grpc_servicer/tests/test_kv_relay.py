@@ -1912,6 +1912,145 @@ def test_repeated_nameless_store_preserves_namespace_when_parent_gone():
     assert child_lora.cache_salt == "tenant-b"
 
 
+def test_rejected_main_store_does_not_flip_non_main_group_back_to_main():
+    main_g0 = _store([1], [1, 2, 3, 4], group_idx=0, kv_cache_spec_kind="full_attention")
+    window_g2 = _store([9], [5, 6, 7, 8], group_idx=2, kv_cache_spec_kind="sliding_window")
+    bad_self_ref_main_g2 = _store(
+        [6],
+        [1, 2, 3, 4],
+        parent_block_hash=6,
+        group_idx=2,
+        kv_cache_spec_kind="full_attention",
+    )
+    bad_placeholder_main_g2 = _store([], [], group_idx=2, kv_cache_spec_kind="full_attention")
+    bad_unaligned_main_g2 = _store([7], [1, 2, 3], group_idx=2, kv_cache_spec_kind="full_attention")
+    kindless_g2_store = _store([1], [1, 2, 3, 4], group_idx=2)
+    kindless_g2_remove = {
+        "type": "BlockRemoved",
+        "block_hashes": [1],
+        "medium": "GPU",
+        "group_idx": 2,
+    }
+    valid_main_g2 = _store([8], [1, 2, 3, 4], group_idx=2, kv_cache_spec_kind="full_attention")
+    kindless_g2_after_valid = _store([10], [5, 6, 7, 8], group_idx=2)
+
+    batches, counts = _normalize(
+        [
+            _batch([main_g0, window_g2]),
+            _batch([bad_self_ref_main_g2, bad_placeholder_main_g2, bad_unaligned_main_g2]),
+            _batch([kindless_g2_store, kindless_g2_remove]),
+            _batch([valid_main_g2, kindless_g2_after_valid]),
+        ]
+    )
+
+    assert len(batches[0].events) == 1
+    assert batches[1].events == []
+    assert batches[2].events == []
+    assert len(batches[3].events) == 2
+    assert batches[3].events[0].stored.blocks[0].block_hash == 8
+    assert batches[3].events[1].stored.blocks[0].block_hash == 10
+    assert counts.dropped["non_main_attention_group"] == 3
+    assert counts.dropped["self_referencing_hashes"] == 1
+    assert counts.dropped["placeholder"] == 1
+    assert counts.dropped["unaligned_blocks"] == 1
+
+
+def test_nameless_duplicate_merge_discards_contradicted_inferred_salt():
+    inferred_first = _store(
+        [2],
+        [5, 6, 7, 8],
+        parent_block_hash=1,
+        lora_id=7,
+        extra_keys=[["adapter"]],
+        kv_cache_spec_kind="sliding_window",
+    )
+    inferred_replay = _store(
+        [2],
+        [5, 6, 7, 8],
+        parent_block_hash=1,
+        lora_id=7,
+        lora_name="adapter",
+        extra_keys=[["adapter"]],
+        kv_cache_spec_kind="sliding_window",
+    )
+    explicit_first = _store(
+        [12],
+        [5, 6, 7, 8],
+        parent_block_hash=11,
+        cache_salt="adapter",
+        kv_cache_spec_kind="sliding_window",
+    )
+    explicit_replay = _store(
+        [12],
+        [5, 6, 7, 8],
+        parent_block_hash=11,
+        lora_name="adapter",
+        kv_cache_spec_kind="sliding_window",
+    )
+    other_salt_first = _store(
+        [22],
+        [5, 6, 7, 8],
+        parent_block_hash=21,
+        extra_keys=[["tenant-a"]],
+        kv_cache_spec_kind="sliding_window",
+    )
+    other_salt_replay = _store(
+        [22],
+        [5, 6, 7, 8],
+        parent_block_hash=21,
+        lora_name="adapter",
+        kv_cache_spec_kind="sliding_window",
+    )
+    reverse_lora_first = _store(
+        [32],
+        [5, 6, 7, 8],
+        parent_block_hash=31,
+        lora_name="adapter",
+        kv_cache_spec_kind="sliding_window",
+    )
+    reverse_inferred_replay = _store(
+        [32],
+        [5, 6, 7, 8],
+        parent_block_hash=31,
+        lora_id=7,
+        extra_keys=[["adapter"]],
+        kv_cache_spec_kind="sliding_window",
+    )
+
+    batches, _ = _normalize(
+        [
+            _batch([inferred_first]),
+            _batch([inferred_replay]),
+            _batch([_store([3], [9, 10, 11, 12], parent_block_hash=2)]),
+            _batch([explicit_first]),
+            _batch([explicit_replay]),
+            _batch([_store([13], [9, 10, 11, 12], parent_block_hash=12)]),
+            _batch([other_salt_first]),
+            _batch([other_salt_replay]),
+            _batch([_store([23], [9, 10, 11, 12], parent_block_hash=22)]),
+            _batch([reverse_lora_first]),
+            _batch([reverse_inferred_replay]),
+            _batch([_store([33], [9, 10, 11, 12], parent_block_hash=32)]),
+        ]
+    )
+
+    child_inferred = batches[2].events[0].stored
+    assert child_inferred.lora_name == "adapter"
+    assert child_inferred.cache_salt == ""
+
+    child_explicit = batches[5].events[0].stored
+    assert child_explicit.lora_name == "adapter"
+    assert child_explicit.cache_salt == "adapter"
+
+    child_other = batches[8].events[0].stored
+    assert child_other.lora_name == "adapter"
+    assert child_other.cache_salt == "tenant-a"
+
+    child_reverse = batches[11].events[0].stored
+    assert child_reverse.lora_name == "adapter"
+    assert child_reverse.cache_salt == ""
+
+
 # ---------------------------------------------------------------------------
 # Streaming: ranks, cursors, replay
 # ---------------------------------------------------------------------------
