@@ -320,11 +320,11 @@ impl ScanCache {
         let Some(idx) = quote_idx(close) else {
             return self.has_authority_at(text, from);
         };
-        if !self.suffix_quotes_valid(text, from, close) {
-            return self.has_authority_at(text, from);
-        }
         let run = scan_quote_run(&mut self.auth_runs[idx], text, from, close, true);
-        run.last_at.is_some_and(|pos| pos >= from)
+        if run.last_at.is_some_and(|pos| pos >= from) {
+            return true;
+        }
+        !run.ok && !self.suffix_quotes_valid(text, from, close) && self.has_authority_at(text, from)
     }
 }
 
@@ -436,6 +436,7 @@ fn is_closing_delim(
             } else {
                 quote_idx(close).is_some()
                     && quote_idx(next_open).is_some()
+                    && !next_quote_continues_query(rest, close)
                     && cache.suffix_quotes_valid(text, at + 1, close)
                     && cache.suffix_quotes_valid(text, at + 1, next_open)
             });

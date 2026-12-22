@@ -266,7 +266,7 @@ fn whitespace_free_url_list_is_scanned_in_linear_time() {
         ),
         (
             "spaced quoted sibling fields before unquoted at",
-            format!("url=\"https://a{}z=1@host", "\",k=\"x y".repeat(120_000)),
+            format!("url=\"https://a{}\",z=1@host", "\",k=\"x y".repeat(120_000)),
         ),
     ] {
         let started = std::time::Instant::now();
@@ -787,6 +787,44 @@ fn unrelated_owner_after_spaced_annotation_preserves_server_host() {
             "url=\"https://token@one:8443\",owner=ops@example.org",
             "url=\"https://***@example.org",
         ),
+        (
+            "url=\"https://a\",k=\"x y\",k=\"x y\",k=\"x y\",z=1@host",
+            "url=\"https://a\",k=\"x y\",k=\"x y\",k=\"x y\",z=1@host",
+        ),
+    ] {
+        let shown = redact_http_urls_in_text(raw);
+        assert_eq!(shown, expected, "{raw}");
+        assert!(!shown.contains("token"), "{raw} -> {shown}");
+    }
+}
+
+#[test]
+fn later_url_query_quotes_do_not_clobber_earlier_server_host() {
+    for (raw, expected) in [
+        (
+            "url=\"https://one:8443\",owner=\"ops@example.org\",backup=https://two/mcp?x=\"a\"&v=1",
+            "url=\"https://one:8443\",owner=\"ops@example.org\",backup=https://two/mcp",
+        ),
+        (
+            "url=\"https://token@one:8443\",owner=\"ops@example.org\",backup=https://two/mcp?x=\"a\"&v=1",
+            "url=\"https://***@one:8443\",owner=\"ops@example.org\",backup=https://two/mcp",
+        ),
+        (
+            "url='https://one:8443',owner='ops@example.org',backup=https://two/mcp?x='a'&v=1",
+            "url='https://one:8443',owner='ops@example.org',backup=https://two/mcp",
+        ),
+        (
+            "url=\"https://one:8443\",owner=\"ops@example.org/mcp\"",
+            "url=\"https://one:8443\",owner=\"ops@example.org/mcp\"",
+        ),
+        (
+            "url=\"https://one:8443\",owner=\"ops@example.org/mcp",
+            "url=\"https://***@example.org/mcp",
+        ),
+        (
+            "url=\"https://one:8443\",owner=\"ops@example.org\"bad/mcp",
+            "url=\"https://***@example.org\"bad/mcp",
+        ),
     ] {
         let shown = redact_http_urls_in_text(raw);
         assert_eq!(shown, expected, "{raw}");
@@ -829,10 +867,22 @@ fn adjacent_urls_with_mixed_quote_styles_preserve_both_hosts() {
             "\"https://host/mcp?q=a\",'https://two/mcp',api_key=secret\"",
             "\"https://host/mcp\"",
         ),
+        (
+            "'https://host/mcp?q=',\"https://two/path\",tag='&api_key=test'",
+            "'https://host/mcp'",
+        ),
+        (
+            "\"https://host/mcp?q=\",'https://two/path',tag=\"&api_key=secret\"",
+            "\"https://host/mcp\"",
+        ),
+        (
+            "'https://host/mcp?q=a',\"https://two/path\",tag=';api_key=test'",
+            "'https://host/mcp'",
+        ),
     ] {
         let shown = redact_http_urls_in_text(raw);
         assert_eq!(shown, expected, "{raw}");
-        for secret in ["token", "tok2", "api_key", "secret"] {
+        for secret in ["token", "tok2", "api_key", "secret", "test"] {
             assert!(!shown.contains(secret), "{raw} -> {shown}");
         }
     }
