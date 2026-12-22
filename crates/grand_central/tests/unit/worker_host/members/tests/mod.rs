@@ -14,7 +14,6 @@ use std::{
 use openai_protocol::model_card::ModelCard;
 use smg_worker::{
     registry::WorkerRegistry,
-    runtime::published_word,
     test_support::{count_worker_reads, ready_worker},
 };
 
@@ -22,6 +21,8 @@ use super::*;
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::{
+        records::{decide, Live},
+        view::Phase,
         Constraints, InProcess, LendsLists, LentList, Request, RequestFacts, RequestMaker,
         WorkerId, WorkerLists,
     },
@@ -517,11 +518,22 @@ fn the_first_lend_after_a_membership_change_asks_no_worker_and_takes_no_runtime_
         scope.spawn(|| {
             let lent = replica.objects.lent(&generation, Role::Single);
             let members = engine.members_of(lent);
-            let records = members.records(engine.standing_spec(), engine.clock());
+            let (spec, clock) = (engine.standing_spec(), engine.clock());
+            let records = members.records(spec, clock);
             let asked = Arc::new(AtomicUsize::new(0));
             let behind = |worker| count_worker_reads(Arc::clone(worker), Arc::clone(&asked));
             let counted: Vec<Arc<dyn Worker>> = lent.workers.iter().map(behind).collect();
-            let stands = records.stands(&counted, published_word());
+            let stands = records.stands();
+            let live = Live::at(spec.engine(), clock, Instant::now(), None, None);
+            let mut facts = RequestFacts {
+                model: MODEL,
+                phase: Phase::Single,
+                seed: 1,
+                ..RequestFacts::default()
+            };
+            let cx = Constraints::default();
+            let decision = decide(spec.engine(), records, &counted, &live, &mut facts, &cx);
+            assert!(decision.pick().is_some());
             let summary = lent.summary();
             let summed = summary.map(|summary| (summary.len(), summary.all_available()));
             let said = (asked.load(Ordering::Relaxed), stands, summed);

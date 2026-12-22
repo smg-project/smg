@@ -1065,6 +1065,152 @@ fn by_worker_type_builds_one_summary_a_part() {
 }
 
 #[test]
+fn all_available_in_rejects_post_load_writer_race() {
+    for pause_point in [
+        HOOK_AFTER_MARK_IN_FLIGHT,
+        HOOK_MID_COUNT_MOVE,
+        HOOK_AFTER_COUNT_MOVE,
+    ] {
+        let worker = test_worker("http://aa-race-solo:8000");
+        worker.set_status(WorkerStatus::Ready);
+        let summary = summary_of(&[Arc::clone(&worker)]);
+
+        let start = Arc::new(Signal::default());
+        let entered = Arc::new(Signal::default());
+        let release = Arc::new(Signal::default());
+
+        let available = thread::scope(|scope| {
+            let _start_drop = FireOnDrop(Arc::clone(&start));
+            let _release_drop = FireOnDrop(Arc::clone(&release));
+            let worker_w = Arc::clone(&worker);
+            let start_w = Arc::clone(&start);
+            let entered_w = Arc::clone(&entered);
+            let release_w = Arc::clone(&release);
+            let writer = scope.spawn(move || {
+                let _entered_on_drop = FireOnDrop(Arc::clone(&entered_w));
+                let _hook = set_hook(move |point| {
+                    if point == pause_point {
+                        entered_w.fire();
+                        release_w.wait();
+                    }
+                });
+                start_w.wait();
+                let _ = worker_w.set_overloaded(true);
+            });
+
+            let start_r = Arc::clone(&start);
+            let entered_r = Arc::clone(&entered);
+            let _reader_hook = set_hook(move |point| {
+                if point == HOOK_AFTER_POOL_0 {
+                    start_r.fire();
+                    entered_r.wait();
+                }
+            });
+            let res = summary.all_available();
+            release.fire();
+            writer.join().expect("writer finished");
+            res
+        });
+        assert!(
+            !available,
+            "all_available accepted raced read at pause point {pause_point}"
+        );
+    }
+
+    let prefill = test_worker("http://aa-race-p:8000");
+    let decode = test_worker("http://aa-race-d:8000");
+    let encode = test_worker("http://aa-race-e:8000");
+    for w in [&prefill, &decode, &encode] {
+        w.set_status(WorkerStatus::Ready);
+    }
+    let _ = decode.set_overloaded(true);
+    let p_sum = summary_of(&[Arc::clone(&prefill)]);
+    let d_sum = summary_of(&[Arc::clone(&decode)]);
+    let e_sum = summary_of(&[Arc::clone(&encode)]);
+
+    let start = Arc::new(Signal::default());
+    let entered = Arc::new(Signal::default());
+    let release = Arc::new(Signal::default());
+    let pair_ok = thread::scope(|scope| {
+        let _start_drop = FireOnDrop(Arc::clone(&start));
+        let _release_drop = FireOnDrop(Arc::clone(&release));
+        let prefill_w = Arc::clone(&prefill);
+        let start_w = Arc::clone(&start);
+        let entered_w = Arc::clone(&entered);
+        let release_w = Arc::clone(&release);
+        let writer = scope.spawn(move || {
+            let _entered_on_drop = FireOnDrop(Arc::clone(&entered_w));
+            let _hook = set_hook(move |point| {
+                if point == HOOK_AFTER_COUNT_MOVE {
+                    entered_w.fire();
+                    release_w.wait();
+                }
+            });
+            start_w.wait();
+            prefill_w.set_status(WorkerStatus::NotReady);
+        });
+        let decode_r = Arc::clone(&decode);
+        let start_r = Arc::clone(&start);
+        let entered_r = Arc::clone(&entered);
+        let _reader_hook = set_hook(move |point| {
+            if point == HOOK_AFTER_POOL_0 {
+                start_r.fire();
+                entered_r.wait();
+                let _ = decode_r.set_overloaded(false);
+            }
+        });
+        let res = PoolRoutingSummary::all_available_in([&*p_sum, &*d_sum]);
+        release.fire();
+        writer.join().expect("writer finished");
+        res
+    });
+    assert!(!pair_ok, "all_available_in pair accepted impossible state");
+
+    prefill.set_status(WorkerStatus::Ready);
+    let _ = encode.set_overloaded(true);
+    let start = Arc::new(Signal::default());
+    let entered = Arc::new(Signal::default());
+    let release = Arc::new(Signal::default());
+    let triple_ok = thread::scope(|scope| {
+        let _start_drop = FireOnDrop(Arc::clone(&start));
+        let _release_drop = FireOnDrop(Arc::clone(&release));
+        let decode_w = Arc::clone(&decode);
+        let start_w = Arc::clone(&start);
+        let entered_w = Arc::clone(&entered);
+        let release_w = Arc::clone(&release);
+        let writer = scope.spawn(move || {
+            let _entered_on_drop = FireOnDrop(Arc::clone(&entered_w));
+            let _hook = set_hook(move |point| {
+                if point == HOOK_AFTER_COUNT_MOVE {
+                    entered_w.fire();
+                    release_w.wait();
+                }
+            });
+            start_w.wait();
+            decode_w.set_status(WorkerStatus::NotReady);
+        });
+        let encode_r = Arc::clone(&encode);
+        let start_r = Arc::clone(&start);
+        let entered_r = Arc::clone(&entered);
+        let _reader_hook = set_hook(move |point| {
+            if point == HOOK_AFTER_POOL_1 {
+                start_r.fire();
+                entered_r.wait();
+                let _ = encode_r.set_overloaded(false);
+            }
+        });
+        let res = PoolRoutingSummary::all_available_in([&*p_sum, &*d_sum, &*e_sum]);
+        release.fire();
+        writer.join().expect("writer finished");
+        res
+    });
+    assert!(
+        !triple_ok,
+        "all_available_in triple accepted impossible state"
+    );
+}
+
+#[test]
 fn snapshot_attachment_does_not_block_behind_routing_state_update() {
     use std::sync::mpsc;
 
@@ -1685,5 +1831,488 @@ fn deferred_attach_across_unlock_and_drain_race_windows_never_strands() {
             .expect("s1 post-transition")
             .count(PublishedRouting::Overloaded),
         1
+    );
+}
+
+#[test]
+fn selection_overloaded_and_has_available_match_live_scan_across_states() {
+    use crate::health::circuit_breaker::CircuitBreakerConfig;
+
+    let make = |url: &str, timeout_secs: u64| {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    timeout_duration: Duration::from_secs(timeout_secs),
+                    ..Default::default()
+                })
+                .build(),
+        )
+    };
+    let live_selection_overloaded = |workers: &[Arc<BasicWorker>], saturated: bool| {
+        let mut ready = workers
+            .iter()
+            .filter(|w| w.is_healthy() && w.circuit_breaker_can_execute())
+            .peekable();
+        ready.peek().is_some() && (saturated || ready.all(|w| w.is_overloaded()))
+    };
+    let live_has_available =
+        |workers: &[Arc<BasicWorker>]| workers.iter().any(|w| w.is_available());
+
+    let empty = PoolRoutingSummary::from_runtimes(&[]);
+    let empty_snap = empty.try_snapshot().expect("empty");
+    assert_eq!(empty_snap.selection_overloaded(false), Some(false));
+    assert_eq!(empty_snap.selection_overloaded(true), Some(false));
+    assert_eq!(empty_snap.has_available(), Some(false));
+
+    let a = make("http://so-a:8000", 3600);
+    let b = make("http://so-b:8000", 3600);
+    let workers = [Arc::clone(&a), Arc::clone(&b)];
+    let summary = summary_of(&workers);
+
+    let check = |expected_false: Option<bool>,
+                 expected_true: Option<bool>,
+                 expected_avail: Option<bool>| {
+        let snap = summary.try_snapshot().expect("quiescent");
+        assert_eq!(snap.selection_overloaded(false), expected_false);
+        assert_eq!(snap.selection_overloaded(true), expected_true);
+        assert_eq!(snap.has_available(), expected_avail);
+        if let Some(v) = expected_false {
+            assert_eq!(v, live_selection_overloaded(&workers, false));
+        }
+        if let Some(v) = expected_true {
+            assert_eq!(v, live_selection_overloaded(&workers, true));
+        }
+        if let Some(v) = expected_avail {
+            assert_eq!(v, live_has_available(&workers));
+        }
+    };
+
+    // Unpublished workers fall back.
+    check(None, None, None);
+
+    // All NotReady -> definite false for all verdicts.
+    a.set_status(WorkerStatus::NotReady);
+    b.set_status(WorkerStatus::Draining);
+    check(Some(false), Some(false), Some(false));
+
+    // All Overloaded + NotReady -> definite true for selection_overloaded, false for available.
+    a.set_status(WorkerStatus::Ready);
+    assert!(a.set_overloaded(true));
+    check(Some(true), Some(true), Some(false));
+
+    // Overloaded + OverloadedBreakerOpen -> definite true for selection_overloaded, false for available.
+    b.set_status(WorkerStatus::Ready);
+    assert!(b.set_overloaded(true));
+    b.record_circuit_breaker_outcome(false);
+    check(Some(true), Some(true), Some(false));
+
+    // Only OverloadedBreakerOpen + NotReady -> must fall back so an expired breaker can half-open.
+    a.set_status(WorkerStatus::NotReady);
+    check(None, None, Some(false));
+
+    // Ready + StalledRoutable + Overloaded -> definite false (saturated=false), true (saturated=true), false (available).
+    a.set_status(WorkerStatus::Ready);
+    assert!(a.set_overloaded(false));
+    assert!(a.set_stall(Some(StallReason::Wedged)));
+    check(Some(false), Some(true), Some(false));
+
+    // Stalled + breaker open (Other) alongside Overloaded -> must fall back for saturated=false.
+    b.reset_circuit_breaker();
+    a.record_circuit_breaker_outcome(false);
+    check(None, Some(true), None);
+
+    // One Available + one Overloaded -> definite false (saturated=false), true (saturated=true), true (available).
+    a.reset_circuit_breaker();
+    assert!(a.set_stall(None));
+    check(Some(false), Some(true), Some(true));
+
+    // Expired open breaker on overloaded worker is caught via None fallback when no other worker is Overloaded.
+    let exp = make("http://so-exp:8000", 0);
+    exp.set_status(WorkerStatus::Ready);
+    assert!(exp.set_overloaded(true));
+    exp.record_circuit_breaker_outcome(false);
+    let exp_sum = summary_of(&[Arc::clone(&exp)]);
+    let snap = exp_sum.try_snapshot().expect("quiescent");
+    assert_eq!(snap.selection_overloaded(false), None);
+    assert_eq!(snap.selection_overloaded(true), None);
+    assert!(live_selection_overloaded(&[Arc::clone(&exp)], false));
+    let after = exp_sum.try_snapshot().expect("quiescent after half-open");
+    assert_eq!(after.selection_overloaded(false), Some(true));
+    assert_eq!(after.selection_overloaded(true), Some(true));
+}
+
+#[test]
+fn summary_invalidates_before_routing_state_change_is_exposed() {
+    use std::time::Instant;
+
+    let worker = test_worker("http://paused-not-ready:8000");
+    worker.set_status(WorkerStatus::Ready);
+    assert!(worker.set_overloaded(true));
+    let summary = summary_of(&[Arc::clone(&worker)]);
+    assert_eq!(
+        summary
+            .try_snapshot()
+            .expect("quiescent")
+            .selection_overloaded(false),
+        Some(true)
+    );
+
+    let rt = worker.runtime_state().expect("basic worker runtime");
+    let publish_guard = rt.publish_lock();
+    let w_bg = Arc::clone(&worker);
+    let handle = thread::spawn(move || {
+        w_bg.set_status(WorkerStatus::NotReady);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while worker.status() != WorkerStatus::NotReady {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for status store before publish_lock"
+        );
+        thread::yield_now();
+    }
+    assert!(!worker.routing_state().healthy);
+
+    let during_existing = summary.try_snapshot();
+    let fresh = PoolRoutingSummary::from_runtimes(&[Arc::clone(&rt)]);
+    let during_fresh = fresh.try_snapshot();
+    drop(publish_guard);
+    handle.join().expect("status transition finished");
+
+    assert!(
+        during_existing.is_none(),
+        "existing summary must stay invalid while NotReady transition is unpublished"
+    );
+    assert!(
+        during_fresh.is_none(),
+        "summary attached mid-transition must stay invalid until publication completes"
+    );
+    assert_eq!(
+        summary
+            .try_snapshot()
+            .expect("settled existing")
+            .selection_overloaded(false),
+        Some(false)
+    );
+    assert_eq!(
+        fresh
+            .try_snapshot()
+            .expect("settled fresh")
+            .selection_overloaded(false),
+        Some(false)
+    );
+}
+
+#[test]
+fn breaker_ownership_change_invalidates_retained_summaries() {
+    let make = |url: &str, failure_threshold: u32| {
+        let w = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold,
+                    timeout_duration: Duration::from_secs(3600),
+                    ..Default::default()
+                })
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+
+    let overloaded = make("http://brk-a:8000", 1);
+    assert!(overloaded.set_overloaded(true));
+    let old_peer = make("http://brk-b:8000", 1);
+    old_peer.record_circuit_breaker_outcome(false);
+    assert!(!old_peer.circuit_breaker_can_execute());
+
+    let retained = PoolRoutingSummary::from_workers(&[
+        Arc::clone(&overloaded) as Arc<dyn Worker>,
+        Arc::clone(&old_peer) as Arc<dyn Worker>,
+    ])
+    .expect("retained summary");
+
+    // Replacement with matching config keeps breaker shared and summary valid.
+    let same_cfg = make("http://brk-b:8000", 1);
+    assert!(same_cfg.inherit_shared_state_from(old_peer.as_ref()));
+    assert!(
+        retained.try_snapshot().is_some(),
+        "matching breaker config keeps retained summary valid"
+    );
+
+    // Replacement with different config takes a fresh closed breaker and must invalidate retained summaries.
+    let diff_cfg = make("http://brk-b:8000", 2);
+    assert!(diff_cfg.inherit_shared_state_from(same_cfg.as_ref()));
+    assert!(
+        retained.try_snapshot().is_none(),
+        "breaker ownership change must invalidate retained summaries"
+    );
+
+    // Fresh summary over the replacement pair stays valid and O(1).
+    let fresh = PoolRoutingSummary::from_workers(&[
+        Arc::clone(&overloaded) as Arc<dyn Worker>,
+        Arc::clone(&diff_cfg) as Arc<dyn Worker>,
+    ])
+    .expect("fresh summary");
+    let snap = fresh.try_snapshot().expect("quiescent fresh summary");
+    assert_eq!(snap.selection_overloaded(false), Some(false));
+    assert_eq!(snap.has_available(), Some(true));
+}
+
+#[test]
+fn breaker_ownership_change_blocks_new_summary_before_retirement() {
+    let make = |url: &str, failure_threshold: u32| {
+        let w = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold,
+                    timeout_duration: Duration::from_secs(3600),
+                    ..Default::default()
+                })
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+
+    let overloaded = make("http://brk-pre-a:8000", 1);
+    assert!(overloaded.set_overloaded(true));
+    let old_peer = make("http://brk-pre-b:8000", 1);
+    old_peer.record_circuit_breaker_outcome(false);
+    assert!(!old_peer.circuit_breaker_can_execute());
+
+    let diff_cfg = make("http://brk-pre-b:8000", 2);
+    assert!(diff_cfg.inherit_shared_state_from(old_peer.as_ref()));
+
+    // Before `old_peer.abort_background_tasks()` runs, attaching a summary to `old_peer` must be
+    // refused so it cannot observe `diff_cfg`'s closed breaker as available.
+    let stale = PoolRoutingSummary::from_workers(&[
+        Arc::clone(&overloaded) as Arc<dyn Worker>,
+        Arc::clone(&old_peer) as Arc<dyn Worker>,
+    ]);
+    assert!(
+        stale.is_none(),
+        "summary attached to old worker after breaker ownership change and before retirement must be refused"
+    );
+
+    let fresh = PoolRoutingSummary::from_workers(&[
+        Arc::clone(&overloaded) as Arc<dyn Worker>,
+        Arc::clone(&diff_cfg) as Arc<dyn Worker>,
+    ])
+    .expect("fresh summary");
+    let snap = fresh.try_snapshot().expect("quiescent fresh summary");
+    assert_eq!(snap.selection_overloaded(false), Some(false));
+    assert_eq!(snap.has_available(), Some(true));
+}
+
+#[test]
+fn from_workers_racing_breaker_ownership_change_does_not_return_valid_summary() {
+    use std::sync::mpsc;
+
+    const HOOK_BEFORE_SET_PENDING_FLAG: u8 = 14;
+    const HOOK_WAIT: Duration = Duration::from_secs(5);
+
+    let make = |url: &str, failure_threshold: u32| {
+        let w = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold,
+                    timeout_duration: Duration::from_secs(3600),
+                    ..Default::default()
+                })
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+
+    let overloaded = make("http://brk-race-a:8000", 1);
+    assert!(overloaded.set_overloaded(true));
+    let old_peer = make("http://brk-race-b:8000", 1);
+    old_peer.record_circuit_breaker_outcome(false);
+    let diff_cfg = make("http://brk-race-b:8000", 2);
+
+    let rt = old_peer.runtime_state().expect("runtime");
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let release = Arc::new(Signal::default());
+
+    let raced = thread::scope(|scope| {
+        let _release_drop = FireOnDrop(Arc::clone(&release));
+        let guard = rt.lock_routing_summaries_for_test();
+        let old_p = Arc::clone(&old_peer);
+        let overloaded_p = Arc::clone(&overloaded);
+        let release_p = Arc::clone(&release);
+        let mut fired = false;
+        let producer = scope.spawn(move || {
+            let _hook = set_hook(move |point| {
+                if point == HOOK_BEFORE_SET_PENDING_FLAG && !fired {
+                    fired = true;
+                    let _ = entered_tx.send(());
+                    release_p.wait();
+                }
+            });
+            PoolRoutingSummary::from_workers(&[
+                old_p as Arc<dyn Worker>,
+                overloaded_p as Arc<dyn Worker>,
+            ])
+        });
+
+        entered_rx
+            .recv_timeout(HOOK_WAIT)
+            .expect("hook 14 must fire during deferred attach");
+        drop(guard);
+        assert!(diff_cfg.inherit_shared_state_from(old_peer.as_ref()));
+        release.fire();
+        producer.join().expect("producer thread finished")
+    });
+
+    assert!(
+        raced.as_ref().and_then(|s| s.try_snapshot()).is_none(),
+        "from_workers racing breaker ownership change must not yield a valid summary over the replacement's breaker"
+    );
+}
+
+#[test]
+fn readmit_circuit_breaker_does_not_skip_when_threshold_failure_holds_breaker_lock() {
+    use std::sync::mpsc;
+
+    const HOOK_BREAKER_BEFORE_LOCK: u8 = 16;
+    const HOOK_BREAKER_BEFORE_ROUTING_STORE: u8 = 17;
+    const HOOK_WAIT: Duration = Duration::from_secs(5);
+
+    let worker = Arc::new(
+        BasicWorkerBuilder::new("http://readmit-race:8000")
+            .health_config(no_health_check())
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                timeout_duration: Duration::from_secs(3600),
+                ..Default::default()
+            })
+            .build(),
+    );
+    worker.set_status(WorkerStatus::Ready);
+    let summary = summary_of(&[Arc::clone(&worker)]);
+    assert_eq!(
+        summary
+            .try_snapshot()
+            .expect("initial snapshot")
+            .has_available(),
+        Some(true)
+    );
+
+    let (fail_entered_tx, fail_entered_rx) = mpsc::channel::<()>();
+    let (readmit_entered_tx, readmit_entered_rx) = mpsc::channel::<()>();
+    let release_fail = Arc::new(Signal::default());
+
+    let readmitted = thread::scope(|scope| {
+        let _release_drop = FireOnDrop(Arc::clone(&release_fail));
+        let w_fail = Arc::clone(&worker);
+        let rel_fail = Arc::clone(&release_fail);
+        let mut fail_fired = false;
+        let fail_thread = scope.spawn(move || {
+            let _hook = set_hook(move |point| {
+                if point == HOOK_BREAKER_BEFORE_ROUTING_STORE && !fail_fired {
+                    fail_fired = true;
+                    let _ = fail_entered_tx.send(());
+                    rel_fail.wait();
+                }
+            });
+            w_fail.record_circuit_breaker_outcome(false);
+        });
+
+        fail_entered_rx
+            .recv_timeout(HOOK_WAIT)
+            .expect("threshold failure must pause under circuit lock before routing store");
+        assert_eq!(
+            worker.circuit_breaker.load().peek_state(),
+            CircuitState::Closed,
+            "routing word is not yet published while failure holds circuit lock"
+        );
+
+        let w_readmit = Arc::clone(&worker);
+        let mut readmit_fired = false;
+        let readmit_thread = scope.spawn(move || {
+            let _hook = set_hook(move |point| {
+                if point == HOOK_BREAKER_BEFORE_LOCK && !readmit_fired {
+                    readmit_fired = true;
+                    let _ = readmit_entered_tx.send(());
+                }
+            });
+            w_readmit.readmit_circuit_breaker()
+        });
+
+        readmit_entered_rx
+            .recv_timeout(HOOK_WAIT)
+            .expect("readmit must reach breaker lock while failure still holds it");
+        release_fail.fire();
+
+        fail_thread.join().expect("failure thread finished");
+        readmit_thread.join().expect("readmit thread finished")
+    });
+
+    assert!(
+        readmitted,
+        "readmit_circuit_breaker must transition Open -> HalfOpen after waiting for in-flight threshold failure"
+    );
+    assert_eq!(
+        summary
+            .try_snapshot()
+            .expect("quiescent snapshot after readmit")
+            .has_available(),
+        Some(true)
+    );
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::HalfOpen);
+    assert!(worker.is_available());
+
+    worker.record_circuit_breaker_outcome(false);
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+    assert_eq!(
+        summary
+            .try_snapshot()
+            .expect("quiescent open snapshot")
+            .has_available(),
+        None
+    );
+
+    let (guard_entered_tx, guard_entered_rx) = mpsc::channel::<()>();
+    let release_guard = Arc::new(Signal::default());
+    let readmitted_guarded = thread::scope(|scope| {
+        let _release_drop = FireOnDrop(Arc::clone(&release_guard));
+        let w = Arc::clone(&worker);
+        let rel = Arc::clone(&release_guard);
+        let mut fired = false;
+        let t = scope.spawn(move || {
+            let _hook = set_hook(move |point| {
+                if point == HOOK_BREAKER_BEFORE_LOCK && !fired {
+                    fired = true;
+                    let _ = guard_entered_tx.send(());
+                    rel.wait();
+                }
+            });
+            w.readmit_circuit_breaker()
+        });
+
+        guard_entered_rx
+            .recv_timeout(HOOK_WAIT)
+            .expect("readmit must reach breaker lock");
+        assert!(
+            summary.try_snapshot().is_none(),
+            "mutation guard must invalidate summary before readmit takes the breaker lock"
+        );
+        release_guard.fire();
+        t.join().expect("guarded readmit thread finished")
+    });
+    assert!(readmitted_guarded);
+    assert_eq!(
+        summary
+            .try_snapshot()
+            .expect("settled snapshot after guarded readmit")
+            .has_available(),
+        Some(true)
     );
 }

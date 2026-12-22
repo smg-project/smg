@@ -16,7 +16,11 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
             name: "gateway".to_string(),
             url: "http://127.0.0.1:1".to_string(),
             metrics: "http://127.0.0.1:2/metrics".to_string(),
+            ports: (1, 2),
+            alive: true,
         }],
+        cell: None,
+        explain_sample: false,
         controller: None,
         controller_place: None,
         workers: workers
@@ -31,6 +35,7 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
                         name: (*name).to_string(),
                         args: Vec::new(),
                         wire: None,
+                        tokenizer: None,
                         role: None,
                         ranks: None,
                         provider: None,
@@ -43,7 +48,9 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
                 alive: true,
                 prior_received: 0,
                 prior_received_at_replace: 0,
+                replaced_at: None,
                 prior_receipts: Vec::new(),
+                prior_calls: BTreeMap::new(),
             })
             .collect(),
         later: Vec::new(),
@@ -63,8 +70,21 @@ pub(crate) fn with_spec(bed: &mut Bed, dir: PathBuf, name: &str, bytes: &[u8]) {
     bed.specs.insert(name.to_string(), bytes.to_vec());
 }
 
+pub(crate) fn set_prior_receipts(
+    bed: &mut Bed,
+    idx: usize,
+    receipts: Vec<crate::receipts::Receipt>,
+) {
+    bed.workers[idx].prior_received_at_replace = receipts.len() as u64;
+    bed.workers[idx].prior_receipts = receipts;
+}
+
 pub(crate) fn gateway_of(bed: &mut Bed) -> &mut String {
     &mut bed.gateways[0].url
+}
+
+pub(crate) fn with_role(bed: &mut Bed, name: &str, role: cell::Role) {
+    bed.worker_mut(name).unwrap().place.spec.role = Some(Some(role));
 }
 
 pub(crate) fn metrics_of(bed: &mut Bed) -> &mut String {
@@ -76,6 +96,8 @@ pub(crate) fn add_gateway(bed: &mut Bed, name: &str, url: &str, metrics: &str) {
         name: name.to_string(),
         url: url.to_string(),
         metrics: metrics.to_string(),
+        ports: (0, 0),
+        alive: true,
     });
 }
 
@@ -104,6 +126,70 @@ pub(crate) async fn with_standing_controller(bed: &mut Bed, dir: &Path, readines
     };
     let deadline = Instant::now() + Duration::from_secs(30);
     bed.start_controller(&place, deadline).await.unwrap();
+}
+
+pub(crate) async fn with_standing_gateway(bed: &mut Bed, dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let program = dir.join("standing-gateway");
+    fs::write(&program, "#!/bin/sh\nexec sleep 60\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    set_gateway_program(bed, dir, &program).await;
+}
+
+pub(crate) async fn set_gateway_program(bed: &mut Bed, dir: &Path, program: &Path) {
+    bed.dir = dir.to_path_buf();
+    bed.paths.gateway = program.to_path_buf();
+    bed.gateways[0].alive = true;
+    bed.spawn("gateway".to_string(), Command::new(program), dir)
+        .await
+        .unwrap();
+}
+
+pub(crate) async fn with_standing_worker(
+    bed: &mut Bed,
+    dir: &Path,
+    name: &str,
+    worker_port: u16,
+    admin: &str,
+) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let program = dir.join("standing-worker");
+    fs::write(&program, "#!/bin/sh\nexec sleep 60\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    bed.dir = dir.to_path_buf();
+    bed.paths.mock_worker = program.clone();
+    let admin_port = admin.rsplit(':').next().unwrap().parse().unwrap();
+    with_admin(bed, name, admin, &format!("http:{worker_port}"));
+    let worker = bed.worker_mut(name).unwrap();
+    worker.place.ports = (worker_port, admin_port);
+    let prog_name = worker.place.program();
+    bed.spawn(prog_name, Command::new(&program), dir)
+        .await
+        .unwrap();
+}
+
+pub(crate) fn setup_gateway_restart_bed(
+    bed: &mut Bed,
+    dir: &Path,
+    cell: cell::Cell,
+    gw_one: &str,
+    gw_two: &str,
+    metrics_port: u16,
+) {
+    let port_of = |url: &str| -> u16 { url.rsplit(':').next().unwrap().parse().unwrap() };
+    let (p1, p2) = (port_of(gw_one), port_of(gw_two));
+    bed.dir = dir.to_path_buf();
+    bed.cell = Some(cell);
+    bed.gateways[0].url = gw_one.to_string();
+    bed.gateways[0].metrics = format!("http://{HOST}:{metrics_port}/metrics");
+    bed.gateways[0].ports = (p1, metrics_port);
+    bed.ports = ports::preset([p2, metrics_port]).pick(0).unwrap();
+}
+
+pub(crate) fn set_before_reap(bed: &mut Bed, notify: Arc<tokio::sync::Notify>) {
+    bed.before_reap = Some(notify);
 }
 
 pub(crate) fn with_admin(bed: &mut Bed, name: &str, admin: &str, listener: &str) {

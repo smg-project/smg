@@ -46,6 +46,7 @@ use smg_worker::{
         ConnectionMode, ConnectionModeExt, RuntimeType, Worker, WorkerLoadGuard, WorkerType,
     },
     registry::RoutingSnapshot,
+    runtime::PoolRoutingSummary,
 };
 use tracing::{debug, warn};
 
@@ -58,7 +59,7 @@ use crate::{
     observability::{
         cache_trace,
         log_throttle::KeyedLogThrottle,
-        metrics::{metrics_labels, Metrics},
+        metrics::{intern_model_label, metrics_labels, Metrics},
     },
     policies::{
         as_consistent_hashing,
@@ -80,6 +81,7 @@ use crate::{
             },
         },
         error,
+        grpc::utils::{error_reason_for_response, error_type_for_response},
     },
 };
 
@@ -179,7 +181,7 @@ impl<'a> PlacementInputs<'a> {
 }
 
 pub(crate) enum Candidates {
-    Shared(Arc<[Arc<dyn Worker>]>),
+    Shared(Arc<[Arc<dyn Worker>]>, Option<Arc<PoolRoutingSummary>>),
     Pinned(Vec<Arc<dyn Worker>>),
 }
 
@@ -189,20 +191,39 @@ impl Candidates {
         pool: RoutingPool,
         wire: Option<WireConstraint>,
     ) -> Self {
-        Self::Shared(Arc::clone(drawn_list(snapshot, pool, wire)))
+        let routing = snapshot.routing();
+        let summary = match wire {
+            None => routing.pool_summary(pool),
+            Some(w) => routing.pool_on_summary(pool, w.runtime, w.connection),
+        };
+        Self::Shared(
+            Arc::clone(drawn_list(snapshot, pool, wire)),
+            summary.cloned(),
+        )
     }
 
     pub(crate) fn as_slice(&self) -> &[Arc<dyn Worker>] {
         match self {
-            Self::Shared(shared) => shared,
+            Self::Shared(shared, _) => shared,
             Self::Pinned(pinned) => pinned,
         }
+    }
+
+    pub(crate) fn summary(&self) -> Option<&PoolRoutingSummary> {
+        match self {
+            Self::Shared(_, summary) => summary.as_deref(),
+            Self::Pinned(_) => None,
+        }
+    }
+
+    pub(crate) fn failure(&self, miss: SingleMiss, model: &str, shed: bool) -> PlacementFailure {
+        miss_failure(miss, self.as_slice(), self.summary(), model, shed)
     }
 
     #[cfg(test)]
     fn shared(&self) -> Option<&Arc<[Arc<dyn Worker>]>> {
         match self {
-            Self::Shared(shared) => Some(shared),
+            Self::Shared(shared, _) => Some(shared),
             Self::Pinned(_) => None,
         }
     }
@@ -441,7 +462,7 @@ impl<'a> ModelRing<'a> {
 
 static ENGINE_REFUSED_LOG: KeyedLogThrottle = KeyedLogThrottle::new(
     REFUSAL_LINES_PER_SECOND,
-    Duration::from_secs(1),
+    REFUSAL_LOG_WINDOW,
     REFUSAL_LOG_MODELS,
 );
 
@@ -1513,6 +1534,7 @@ pub(crate) fn single_failure(
     miss_failure(
         miss,
         candidates.as_slice(),
+        candidates.summary(),
         model_id,
         registry.overload_shed_enabled(),
     )
@@ -1526,11 +1548,12 @@ pub(crate) enum MissVerdict {
 pub(crate) fn miss_failure(
     miss: SingleMiss,
     candidates: &[Arc<dyn Worker>],
+    summary: Option<&PoolRoutingSummary>,
     model_id: &str,
     shedding: bool,
 ) -> PlacementFailure {
     use MissVerdict::{AllOverloaded, Other};
-    match classify_miss(miss, candidates, model_id, shedding) {
+    match classify_miss(miss, candidates, summary, model_id, shedding) {
         AllOverloaded(block) => {
             PlacementFailure::AllOverloaded(overload::selection_shed_with(model_id, block.as_ref()))
         }
@@ -1543,6 +1566,7 @@ pub(crate) fn miss_failure(
 pub(crate) fn classify_miss(
     miss: SingleMiss,
     candidates: &[Arc<dyn Worker>],
+    summary: Option<&PoolRoutingSummary>,
     model_id: &str,
     shedding: bool,
 ) -> MissVerdict {
@@ -1558,7 +1582,8 @@ pub(crate) fn classify_miss(
         );
     }
     let by_pool = |stage: Option<&'static str>, saturated: bool| {
-        if (saturated || shedding) && overload::selection_overloaded(candidates, saturated) {
+        if (saturated || shedding) && overload::selection_overloaded(candidates, summary, saturated)
+        {
             AllOverloaded(None)
         } else {
             Other(stage.map_or(Unavailable, ShedUnder))
@@ -1590,7 +1615,7 @@ pub(crate) fn failure_from(
     model_id: &str,
     shedding: bool,
 ) -> PlacementFailure {
-    miss_failure(SingleMiss::UNSAID, candidates, model_id, shedding)
+    miss_failure(SingleMiss::UNSAID, candidates, None, model_id, shedding)
 }
 
 /// A pacing hint, not a recovery estimate: the breaker timeout and the health interval are far
@@ -1747,8 +1772,110 @@ fn refusal_answer(refusal: EngineRefusal, details: Option<&RefusalDetails>) -> O
     }
 }
 
+enum DeferredOutcome {
+    Duration(Duration),
+    Error(&'static str, &'static str),
+}
+
+struct WatchedRoute {
+    router_type: &'static str,
+    backend_type: &'static str,
+    connection_mode: &'static str,
+    model: Arc<str>,
+    endpoint: &'static str,
+    deferred: Option<DeferredOutcome>,
+}
+
 tokio::task_local! {
     static PUT_OUT: (std::cell::Cell<bool>, std::cell::Cell<Option<Preemptible>>);
+    static WATCHED_ROUTE: std::cell::Cell<Option<WatchedRoute>>;
+}
+
+/// Notes the labels of the request this task routes, so the preemption watch can count a put-out
+/// once. Called by `Metrics::record_router_request`; outside a watch it does nothing.
+pub(crate) fn note_router_request(
+    router_type: &'static str,
+    backend_type: &'static str,
+    connection_mode: &'static str,
+    model_id: &str,
+    endpoint: &'static str,
+) {
+    let _ = WATCHED_ROUTE.try_with(|route| {
+        route.set(Some(WatchedRoute {
+            router_type,
+            backend_type,
+            connection_mode,
+            model: intern_model_label(model_id),
+            endpoint,
+            deferred: None,
+        }));
+    });
+}
+
+/// Holds a terminal duration until the watch picks the answer. `true`: held, caller must not
+/// record it; `false`: no watched route, caller records it.
+pub(crate) fn defer_router_duration(duration: Duration) -> bool {
+    defer_outcome(DeferredOutcome::Duration(duration))
+}
+
+/// Holds a terminal error until the watch picks the answer. `true`: held, caller must not record
+/// it; `false`: no watched route, caller records it.
+pub(crate) fn defer_router_error(error_type: &'static str, reason: &'static str) -> bool {
+    defer_outcome(DeferredOutcome::Error(error_type, reason))
+}
+
+fn defer_outcome(outcome: DeferredOutcome) -> bool {
+    WATCHED_ROUTE
+        .try_with(|route| {
+            let Some(mut r) = route.take() else {
+                return false;
+            };
+            r.deferred = Some(outcome);
+            route.set(Some(r));
+            true
+        })
+        .unwrap_or(false)
+}
+
+impl WatchedRoute {
+    fn emit(self, outcome: DeferredOutcome) {
+        match outcome {
+            DeferredOutcome::Duration(d) => Metrics::record_router_duration(
+                self.router_type,
+                self.backend_type,
+                self.connection_mode,
+                &self.model,
+                self.endpoint,
+                d,
+            ),
+            DeferredOutcome::Error(kind, reason) => Metrics::record_router_error(
+                self.router_type,
+                self.backend_type,
+                self.connection_mode,
+                &self.model,
+                self.endpoint,
+                kind,
+                reason,
+            ),
+        }
+    }
+}
+
+fn emit_deferred_outcome() {
+    if let Ok(Some(mut route)) = WATCHED_ROUTE.try_with(std::cell::Cell::take) {
+        if let Some(outcome) = route.deferred.take() {
+            route.emit(outcome);
+        }
+    }
+}
+
+fn record_preempted_error(answer: &Response) {
+    if let Ok(Some(route)) = WATCHED_ROUTE.try_with(std::cell::Cell::take) {
+        route.emit(DeferredOutcome::Error(
+            error_type_for_response(answer),
+            error_reason_for_response(answer),
+        ));
+    }
 }
 
 #[inline(always)]
@@ -1845,12 +1972,15 @@ fn watch<W: Future<Output: Watched>>(work: W) -> impl Future<Output = W::Output>
             };
             match (put_out, polled) {
                 (Poll::Ready(put_out), _) => {
-                    Poll::Ready(Watched::from_answer(preemption_answer(put_out)))
+                    let answer = preemption_answer(put_out);
+                    record_preempted_error(&answer);
+                    Poll::Ready(Watched::from_answer(answer))
                 }
                 (Poll::Pending, Poll::Ready(mut ended)) => {
                     if let (Some(wait), Some(answer)) = (wait, ended.answer_mut()) {
                         attach_preemptible(answer, wait);
                     }
+                    emit_deferred_outcome();
                     Poll::Ready(ended)
                 }
                 (Poll::Pending, Poll::Pending) => {
@@ -1863,7 +1993,10 @@ fn watch<W: Future<Output: Watched>>(work: W) -> impl Future<Output = W::Output>
         }
     }
 
-    PUT_OUT.scope((Cell::new(false), Cell::new(None)), Watch { work })
+    WATCHED_ROUTE.scope(
+        Cell::new(None),
+        PUT_OUT.scope((Cell::new(false), Cell::new(None)), Watch { work }),
+    )
 }
 
 pub(crate) fn preemption_answer(put_out: Unplaced) -> Response {
@@ -2179,37 +2312,49 @@ pub(crate) fn attach_refusal_reason(response: &mut Response, reason: impl Into<S
 
 pub(crate) const REFUSAL_LINES_PER_SECOND: u32 = 10;
 
+pub(crate) const REFUSAL_LOG_WINDOW: Duration = Duration::from_secs(1);
+
 pub(crate) const REFUSAL_LOG_MODELS: usize = 64;
 
-static NO_AVAILABLE_WORKERS_LOG: KeyedLogThrottle = KeyedLogThrottle::new(
-    REFUSAL_LINES_PER_SECOND,
-    Duration::from_secs(1),
-    REFUSAL_LOG_MODELS,
-);
+const fn refusal_log_throttle() -> KeyedLogThrottle {
+    KeyedLogThrottle::new(
+        REFUSAL_LINES_PER_SECOND,
+        REFUSAL_LOG_WINDOW,
+        REFUSAL_LOG_MODELS,
+    )
+}
 
-static MODEL_NOT_FOUND_LOG: KeyedLogThrottle = KeyedLogThrottle::new(
-    REFUSAL_LINES_PER_SECOND,
-    Duration::from_secs(1),
-    REFUSAL_LOG_MODELS,
-);
+struct RefusalThrottles {
+    no_available_workers: KeyedLogThrottle,
+    model_not_found: KeyedLogThrottle,
+    no_media_ref_capable_worker: KeyedLogThrottle,
+    no_plan_bound: KeyedLogThrottle,
+    overload_shed: KeyedLogThrottle,
+}
 
-static NO_MEDIA_REF_CAPABLE_WORKER_LOG: KeyedLogThrottle = KeyedLogThrottle::new(
-    REFUSAL_LINES_PER_SECOND,
-    Duration::from_secs(1),
-    REFUSAL_LOG_MODELS,
-);
+impl RefusalThrottles {
+    const fn new() -> Self {
+        Self {
+            no_available_workers: refusal_log_throttle(),
+            model_not_found: refusal_log_throttle(),
+            no_media_ref_capable_worker: refusal_log_throttle(),
+            no_plan_bound: refusal_log_throttle(),
+            overload_shed: refusal_log_throttle(),
+        }
+    }
 
-static NO_PLAN_BOUND_LOG: KeyedLogThrottle = KeyedLogThrottle::new(
-    REFUSAL_LINES_PER_SECOND,
-    Duration::from_secs(1),
-    REFUSAL_LOG_MODELS,
-);
+    fn get(&self, kind: Refusal) -> &KeyedLogThrottle {
+        match kind {
+            Refusal::NoAvailableWorkers => &self.no_available_workers,
+            Refusal::ModelNotFound => &self.model_not_found,
+            Refusal::NoMediaRefCapableWorker => &self.no_media_ref_capable_worker,
+            Refusal::NoPlanBound => &self.no_plan_bound,
+            Refusal::OverloadShed => &self.overload_shed,
+        }
+    }
+}
 
-static OVERLOAD_SHED_LOG: KeyedLogThrottle = KeyedLogThrottle::new(
-    REFUSAL_LINES_PER_SECOND,
-    Duration::from_secs(1),
-    REFUSAL_LOG_MODELS,
-);
+static REFUSAL_LOGS: RefusalThrottles = RefusalThrottles::new();
 
 #[derive(Clone, Copy)]
 pub(crate) struct RefusalSite<'a> {
@@ -2245,14 +2390,12 @@ impl Refusal {
         }
     }
 
-    fn throttle(self) -> &'static KeyedLogThrottle {
-        match self {
-            Self::NoAvailableWorkers => &NO_AVAILABLE_WORKERS_LOG,
-            Self::ModelNotFound => &MODEL_NOT_FOUND_LOG,
-            Self::NoMediaRefCapableWorker => &NO_MEDIA_REF_CAPABLE_WORKER_LOG,
-            Self::NoPlanBound => &NO_PLAN_BOUND_LOG,
-            Self::OverloadShed => &OVERLOAD_SHED_LOG,
+    fn under<R>(self, report: impl FnOnce(&KeyedLogThrottle) -> R) -> R {
+        #[cfg(test)]
+        if let Some(scope) = tests::refusal_log_scope() {
+            return report(scope.throttles.get(self));
         }
+        report(REFUSAL_LOGS.get(self))
     }
 
     fn message(self) -> &'static str {
@@ -2294,14 +2437,9 @@ pub(crate) fn report_refusal(
 ) -> Response {
     match Refusal::of(&refusal) {
         Some(kind) if refusal.extensions().get::<ReportedRefusal>().is_none() => {
-            report_refusal_under(
-                kind.throttle(),
-                registry,
-                site,
-                request_id,
-                model_id,
-                refusal,
-            )
+            kind.under(|throttle| {
+                report_refusal_under(throttle, registry, site, request_id, model_id, refusal)
+            })
         }
         _ => refusal,
     }
@@ -2318,15 +2456,17 @@ pub(crate) fn report_candidate_overload_shed(
         Some(kind @ Refusal::OverloadShed)
             if refusal.extensions().get::<ReportedRefusal>().is_none() =>
         {
-            report_refusal_with_counts(
-                kind.throttle(),
-                registry,
-                site,
-                None,
-                model_id,
-                Some(candidates),
-                refusal,
-            )
+            kind.under(|throttle| {
+                report_refusal_with_counts(
+                    throttle,
+                    registry,
+                    site,
+                    None,
+                    model_id,
+                    Some(candidates),
+                    refusal,
+                )
+            })
         }
         _ => refusal,
     }
@@ -2374,7 +2514,15 @@ fn report_refusal_with_counts(
         .pools
         .iter()
         .any(|(_, pool)| !snapshot.pool(*pool).is_empty());
-    if let Some(admitted) = throttle.admit(kind.key(model_id, registered)) {
+    let key = kind.key(model_id, registered);
+    #[cfg(not(test))]
+    let admitted = throttle.admit(key);
+    #[cfg(test)]
+    let admitted = match tests::refusal_log_now() {
+        Some(now) => throttle.admit_at(key, now),
+        None => throttle.admit(key),
+    };
+    if let Some(admitted) = admitted {
         let reason = refusal_reason(&refusal);
         // The model is the caller's text: as a string field it is written quoted, so a line break
         // in it never starts a line of its own.
@@ -2593,12 +2741,12 @@ fn relaxed_pair(
 
 /// `admitted` is asked only of a worker whose state stands: a route's rule can take a lock.
 fn pairs_over_vetoes(
-    registry: &WorkerRegistry,
+    shedding: bool,
     pairs: &PdPairIndex,
     admitted: impl Fn(&Arc<dyn Worker>) -> bool,
 ) -> bool {
-    let shedding = registry.overload_shed_enabled();
     let stands = |w: &Arc<dyn Worker>| {
+        overload::scan_step();
         overload::routable_but_for_veto(w.as_ref())
             && !(shedding && w.is_overloaded())
             && admitted(w)
@@ -3388,8 +3536,13 @@ fn pair_came_free(
     if !no_endpoint || named || inputs.asked_again {
         return false;
     }
-    let open = |pool: &[Arc<dyn Worker>]| {
+    let unfiltered = wire.is_none() && inputs.candidate_filter.is_none();
+    let open = |pool: &[Arc<dyn Worker>], side: PairSide| {
+        if unfiltered {
+            return overload::any_available_with(pool, pairs.side_summary(side));
+        }
         pool.iter().any(|worker| {
+            overload::scan_step();
             WireConstraint::admits(wire, worker.as_ref())
                 && inputs
                     .candidate_filter
@@ -3397,7 +3550,7 @@ fn pair_came_free(
                 && worker.is_available()
         })
     };
-    open(&pairs.prefill) && open(&pairs.decode_pool)
+    open(&pairs.prefill, PairSide::Prefill) && open(&pairs.decode_pool, PairSide::Decode)
 }
 
 fn stated_before(stated: Stated) -> impl FnOnce() -> Stated {
@@ -3450,6 +3603,7 @@ fn pair_unplaced(
     if let Some(answer) = typed.and_then(|refusal| refusal_answer(refusal, details)) {
         return fail(WorkerRole::Single, PlacementFailure::Refused(answer));
     }
+    let unfiltered = wire.is_none() && inputs.candidate_filter.is_none();
     let admitted = |worker: &Arc<dyn Worker>| {
         WireConstraint::admits(wire, worker.as_ref())
             && inputs
@@ -3483,10 +3637,28 @@ fn pair_unplaced(
         }
         _ => {}
     }
-    let available = |pool: &[Arc<dyn Worker>]| pool.iter().any(|w| admitted(w) && w.is_available());
-    let prefill_available = available(&pairs.prefill);
-    let both_open = (prefill_available && available(&pairs.decode_pool))
-        || pairs_over_vetoes(registry, pairs, admitted);
+    let shedding = registry.overload_shed_enabled();
+    let side_sum = |s| unfiltered.then(|| pairs.side_summary(s)).flatten();
+    let (p_sum, d_sum) = (side_sum(PairSide::Prefill), side_sum(PairSide::Decode));
+    let available = |pool: &[Arc<dyn Worker>], s| {
+        if unfiltered {
+            overload::any_available_with(pool, s)
+        } else {
+            pool.iter().any(|w| admitted(w) && w.is_available())
+        }
+    };
+    let prefill_available = available(&pairs.prefill, p_sum);
+    let none_stands = |s: Option<&PoolRoutingSummary>| {
+        s.and_then(PoolRoutingSummary::try_snapshot)
+            .is_some_and(|n| {
+                n.selection_overloaded(true) == Some(false)
+                    || (shedding && n.selection_overloaded(false) == Some(true))
+            })
+    };
+    let both_open = (prefill_available && available(&pairs.decode_pool, d_sum))
+        || (!none_stands(d_sum)
+            && !none_stands(p_sum)
+            && pairs_over_vetoes(shedding, pairs, admitted));
     let role = if !both_open && !prefill_available {
         WorkerRole::Prefill
     } else if !both_open {
@@ -3506,9 +3678,17 @@ fn pair_unplaced(
     } else {
         &pairs.prefill
     };
-    let judged = admitted_pool(pool, wire, inputs);
-    let shedding = registry.overload_shed_enabled();
-    let verdict = match (failure_from(&judged, model_id, shedding), unplaced) {
+    let summary = if role == WorkerRole::Decode {
+        d_sum
+    } else {
+        p_sum
+    };
+    let failure = if unfiltered {
+        miss_failure(SingleMiss::UNSAID, pool, summary, model_id, shedding)
+    } else {
+        failure_from(&admitted_pool(pool, wire, inputs), model_id, shedding)
+    };
+    let verdict = match (failure, unplaced) {
         (PlacementFailure::Unavailable, &Unplaced::Shed { emptied_by, .. }) => {
             PlacementFailure::ShedUnder(emptied_by)
         }
