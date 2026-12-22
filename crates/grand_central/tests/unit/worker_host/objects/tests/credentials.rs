@@ -187,6 +187,8 @@ fn a_row_laid_again_takes_the_same_client_of_the_hosts() {
 #[test]
 fn a_row_that_states_http2_is_dialed_so_under_its_hosts_own_switch() {
     const TLS: &str = "https://tls:8000";
+    const UPPER_TLS: &str = "HTTPS://tls-upper:8000";
+    const TLS_ENGINE: &str = "HTTPS://tls-engine:8000";
     let answered = |key, http_version| WorkerFacts {
         http_version,
         ..facts(key, 1)
@@ -196,6 +198,11 @@ fn a_row_that_states_http2_is_dialed_so_under_its_hosts_own_switch() {
         answered(B, HttpVersion::Http11),
         answered(C, HttpVersion::Unknown),
         answered(TLS, HttpVersion::Http2),
+        answered(UPPER_TLS, HttpVersion::Http2),
+        WorkerFacts {
+            http_version: HttpVersion::Http2,
+            ..rank_facts(E, TLS_ENGINE, 0)
+        },
         WorkerFacts {
             wire_modes: WireModes::GRPC,
             ..answered(D, HttpVersion::Http2)
@@ -221,7 +228,7 @@ fn a_row_that_states_http2_is_dialed_so_under_its_hosts_own_switch() {
             Some(http2)
         };
         assert_eq!(speaks_http2(A), Some(switch), "switch {switch}");
-        for other in [B, C, TLS] {
+        for other in [B, C, TLS, UPPER_TLS, E] {
             assert_eq!(speaks_http2(other), Some(false), "{other}, switch {switch}");
         }
         assert_eq!(speaks_http2(D), None, "a gRPC row, switch {switch}");

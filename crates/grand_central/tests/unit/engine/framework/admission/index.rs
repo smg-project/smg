@@ -1239,6 +1239,7 @@ fn reactivated_since_keeps_memberships_nonzero_before_sync_senders() {
         let part = Part {
             tokens: 1,
             uncached: 0,
+            output: 0,
         };
         let picked = Target {
             id: p_id,
