@@ -4166,6 +4166,16 @@ fn replay<'de, F: TaggedFields, E: de::Error>(
 
 use std::marker::PhantomData as Pd;
 
+#[cfg(feature = "axum")]
+pub(crate) struct TaggedValue<F: TaggedFields>(pub(crate) F::Output);
+
+#[cfg(feature = "axum")]
+impl<'de, F: TaggedFields> Deserialize<'de> for TaggedValue<F> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        TaggedSeed::<F>(Pd).deserialize(d).map(Self)
+    }
+}
+
 struct TaggedSeed<F>(Pd<F>);
 
 impl<'de, F: TaggedFields> DeserializeSeed<'de> for TaggedSeed<F> {
