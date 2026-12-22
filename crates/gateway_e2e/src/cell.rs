@@ -315,7 +315,17 @@ fn is_cell(dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
+fn normalized_path(path: Option<&str>) -> Option<String> {
+    let raw = path.unwrap_or(crate::script::CHAT);
+    raw.starts_with('/')
+        .then(|| reqwest::Url::parse(&format!("http://localhost{raw}")).ok())
+        .flatten()
+        .map(|url| url.path().to_owned())
+}
+
 pub(crate) fn media_item_count(path: Option<&str>, body: Option<&Value>) -> usize {
+    // A block inside a tool result may name its kind by variant index, and
+    // `ToolResultContentBlock::Image` is 1; a top-level block's tag must be a string.
     fn is_nested_image(tag: &Value) -> bool {
         tag.as_str() == Some("image") || tag.as_u64() == Some(1)
     }
@@ -364,7 +374,7 @@ pub(crate) fn media_item_count(path: Option<&str>, body: Option<&Value>) -> usiz
     let Some(msgs) = body.and_then(|b| b["messages"].as_array()) else {
         return 0;
     };
-    let is_messages = match path.unwrap_or(crate::script::CHAT).split(['?', '#']).next() {
+    let is_messages = match normalized_path(path).as_deref() {
         Some(crate::script::CHAT) => false,
         Some("/v1/messages") => true,
         _ => return 0,
@@ -372,13 +382,16 @@ pub(crate) fn media_item_count(path: Option<&str>, body: Option<&Value>) -> usiz
     msgs.iter()
         .filter_map(|m| {
             let (role, content) = match m.as_array() {
-                Some(arr) => (arr.first().and_then(Value::as_str), arr.get(1)?),
-                None => (m["role"].as_str(), &m["content"]),
+                Some(arr) => (arr.first()?, arr.get(1)?),
+                None => (&m["role"], &m["content"]),
             };
             let include = if is_messages {
-                role == Some("user")
+                role.as_str() == Some("user")
+                    || role
+                        .as_object()
+                        .is_some_and(|m| m.len() == 1 && m.get("user") == Some(&Value::Null))
             } else {
-                !matches!(role, Some("assistant" | "function"))
+                !matches!(role.as_str(), Some("assistant" | "function"))
             };
             include.then(|| content.as_array()).flatten()
         })
@@ -835,10 +848,8 @@ impl Cell {
                 if send.open && !send.held && send.to.is_none() && send.ends.is_some() {
                     let at = || format!("step {} of the script", index + 1);
                     if has_encode
-                        && send
-                            .path
-                            .as_deref()
-                            .is_none_or(|p| p.split(['?', '#']).next() == Some(crate::script::CHAT))
+                        && normalized_path(send.path.as_deref()).as_deref()
+                            == Some(crate::script::CHAT)
                         && media_item_count(send.path.as_deref(), send.body.as_ref()) > 0
                     {
                         return Err(not_supported_yet(

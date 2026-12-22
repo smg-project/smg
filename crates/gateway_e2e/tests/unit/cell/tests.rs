@@ -3727,6 +3727,149 @@ expect:
 }
 
 #[test]
+fn epd_normalizes_dot_segment_paths_for_media_item_count() {
+    let base = "
+shows: EPD normalizes dot segments in request paths.
+workers:
+  - { name: e1, wire: grpc, role: encode }
+  - { name: p1, wire: grpc, role: prefill }
+  - { name: d1, wire: grpc, role: decode }
+script:
+  - send:
+      as: one
+      count: 2
+      path: /v1/./chat/completions
+      body:
+        model: mock-model
+        messages:
+          - role: user
+            content:
+              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }
+expect:
+  - answers: { of: one, status: 200, worker: { e1: 2, d1: 2 }, in_turn: true }
+";
+    let single = parse(base).unwrap();
+    let Step::Send(single_send) = &single.script[0] else {
+        panic!("expected send step");
+    };
+    assert_eq!(
+        media_item_count(single_send.path.as_deref(), single_send.body.as_ref()),
+        1
+    );
+
+    let two_chat_dot = base.replace(
+        "- { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }",
+        "- { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }\n              - { type: image_url, image_url: { url: \"data:image/png;base64,BB==\" } }",
+    );
+    let two_chat_parent = two_chat_dot.replace(
+        "path: /v1/./chat/completions",
+        "path: /v1/foo/../chat/completions?stream=false",
+    );
+    let two_messages_dot = "
+shows: EPD normalizes dot segments on /v1/messages.
+workers:
+  - { name: e1, wire: grpc, role: encode }
+  - { name: p1, wire: grpc, role: prefill }
+  - { name: d1, wire: grpc, role: decode }
+script:
+  - send:
+      as: one
+      count: 2
+      path: /v1/./messages?beta=true
+      body:
+        model: mock-model
+        messages:
+          - role: user
+            content:
+              - { type: image, source: { type: url, url: \"data:image/png;base64,AA==\" } }
+              - { type: image, source: { type: url, url: \"data:image/png;base64,BB==\" } }
+expect:
+  - answers: { of: one, status: 200, worker: { e1: 2, d1: 2 }, in_turn: true }
+";
+    for text in [
+        two_chat_dot.as_str(),
+        two_chat_parent.as_str(),
+        two_messages_dot,
+    ] {
+        let got = refusal(text);
+        assert!(
+            got.contains("more than one media item"),
+            "expected `more than one media item`, got `{got}`"
+        );
+    }
+}
+
+#[test]
+fn epd_messages_counts_map_form_user_role_media_items() {
+    let single_map_role = "
+shows: EPD messages counts map-form user role and ignores map-form system role.
+workers:
+  - { name: e1, wire: grpc, role: encode }
+  - { name: p1, wire: grpc, role: prefill }
+  - { name: d1, wire: grpc, role: decode }
+script:
+  - send:
+      as: one
+      count: 2
+      path: /v1/messages
+      body:
+        model: mock-model
+        messages:
+          - role: { system: null }
+            content:
+              - { type: image, source: { type: url, url: \"data:image/png;base64,AA==\" } }
+          - role: { user: null }
+            content:
+              - { type: image, source: { type: url, url: \"data:image/png;base64,BB==\" } }
+expect:
+  - answers: { of: one, status: 200, worker: { e1: 2, d1: 2 }, in_turn: true }
+";
+    let single = parse(single_map_role).unwrap();
+    let Step::Send(single_send) = &single.script[0] else {
+        panic!("expected send step");
+    };
+    assert_eq!(
+        media_item_count(single_send.path.as_deref(), single_send.body.as_ref()),
+        1
+    );
+
+    let mixed_map_and_string = "
+shows: EPD messages counts mixed map-form and string user roles.
+workers:
+  - { name: e1, wire: grpc, role: encode }
+  - { name: p1, wire: grpc, role: prefill }
+  - { name: d1, wire: grpc, role: decode }
+script:
+  - send:
+      as: one
+      count: 2
+      path: /v1/messages
+      body:
+        model: mock-model
+        messages:
+          - role: { user: null }
+            content:
+              - { type: image, source: { type: url, url: \"data:image/png;base64,AA==\" } }
+          - role: user
+            content:
+              - { type: image, source: { type: url, url: \"data:image/png;base64,BB==\" } }
+expect:
+  - answers: { of: one, status: 200, worker: { e1: 2, d1: 2 }, in_turn: true }
+";
+    let mixed_positional_and_string = mixed_map_and_string.replace(
+        "          - role: { user: null }\n            content:\n              - { type: image, source: { type: url, url: \"data:image/png;base64,AA==\" } }",
+        "          - [{ user: null }, [{ type: image, source: { type: url, url: \"data:image/png;base64,AA==\" } }]]",
+    );
+    for text in [mixed_map_and_string, mixed_positional_and_string.as_str()] {
+        let got = refusal(text);
+        assert!(
+            got.contains("more than one media item"),
+            "expected `more than one media item`, got `{got}`"
+        );
+    }
+}
+
+#[test]
 fn epd_refuses_per_request_encode_checks_after_held_send() {
     let base = "
 shows: EPD sends around a held image send.
