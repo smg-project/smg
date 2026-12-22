@@ -24,7 +24,6 @@ use super::{
 };
 use crate::{
     engine::{
-        framework::{contained, release},
         records::{DecisionClock, WorkerVerdict},
         view::{Role, WorkerId},
     },
@@ -75,6 +74,7 @@ impl Admitted {
         let at = clock.micros(now);
         let due = |through| through == 0 || at > through;
         if due(through) {
+            let _panics = super::defer_panics(None);
             let mut kept = self.kept.lock();
             if due(self.valid_through.load(Relaxed)) {
                 return self.restated(&mut kept, Update::Refresh, None, clock, now);
@@ -92,7 +92,8 @@ impl Held {
         columns: &[SignalColumn],
         changed: bool,
     ) -> (u64, bool) {
-        if !changed && self.valid_through != 0 && now <= self.valid_through {
+        if self.rebind_failed || (!changed && self.valid_through != 0 && now <= self.valid_through)
+        {
             return (self.valid_through, false);
         }
         let reopened = self.restate(key, now, true);
@@ -920,9 +921,9 @@ impl Drop for Turn<'_> {
 #[inline(never)]
 pub(super) fn unread(worker: &dyn Worker, panicked: &AtomicBool, panic: Box<dyn Any + Send>) {
     let first = !panicked.swap(true, SeqCst);
-    release(panic);
+    super::release_or_defer(panic);
     if first {
-        contained(|| {
+        super::contained_or_defer(|| {
             warn!(
                 worker = %worker.redacted_url(),
                 "a worker's load read panicked: it reads as full"
@@ -937,9 +938,9 @@ pub(super) fn unread(worker: &dyn Worker, panicked: &AtomicBool, panic: Box<dyn 
 #[inline(never)]
 pub(super) fn usage_unread(worker: &dyn Worker, state: &AtomicU8, panic: Box<dyn Any + Send>) {
     let prev = state.fetch_or(USAGE_WARNED | USAGE_FAILED, Relaxed);
-    release(panic);
+    super::release_or_defer(panic);
     if prev & USAGE_WARNED == 0 {
-        contained(|| {
+        super::contained_or_defer(|| {
             warn!(
                 worker = %worker.redacted_url(),
                 "a worker's load read panicked during a usage scrape: it reports ceiling"
@@ -950,12 +951,13 @@ pub(super) fn usage_unread(worker: &dyn Worker, state: &AtomicU8, panic: Box<dyn
 
 #[cold]
 #[inline(never)]
-pub(super) fn rebind_failed(worker: &dyn Worker, warned: &mut bool, panic: Box<dyn Any + Send>) {
-    release(panic);
-    if !std::mem::replace(warned, true) {
-        contained(|| {
-            warn!(worker = %worker.redacted_url(), "a worker's automatic rebind panicked");
-        });
+pub(super) fn rebind_failed((id, rank): Key, first: bool, panic: Box<dyn Any + Send>) {
+    super::release_or_defer(panic);
+    if first {
+        warn!(
+            worker_id = id.0,
+            rank, "a worker's automatic rebind panicked"
+        );
     }
 }
 

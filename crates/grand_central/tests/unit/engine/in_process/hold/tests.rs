@@ -2956,3 +2956,612 @@ async fn persistently_panicking_automatic_rebind_does_not_block_other_model_join
     engine.give_up(t_b, ReleaseReason::ClientGone);
     drop((kept_c, list_b, list_c));
 }
+
+#[tokio::test]
+async fn failed_automatic_rebind_preserves_parked_unsent_booking_across_survivor_drop() {
+    use std::{
+        future::Future,
+        pin::pin,
+        sync::atomic::{AtomicBool, Ordering::SeqCst},
+        task::{Context, Poll},
+        time::Duration,
+    };
+
+    use crate::engine::framework::admission::at_the_rebind;
+
+    let load_limits = json!({
+        "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+    });
+    let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 4));
+    let url_ab = "http://rebind-park-preserve:8000";
+
+    // Case 1: B's rebind panics during sweep, then B's last slice drops and sweep runs again.
+    let w_b = ready_worker(url_ab, MODEL);
+    let list_b = PublishedList::new(Arc::from([Arc::clone(&w_b)]));
+    drop(
+        engine
+            .place(&request(-100, 0, None, WorkerLists::Single(list_b.lent())))
+            .expect("register B"),
+    );
+
+    let w_a = ready_worker(url_ab, MODEL);
+    let slice_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w_a)]);
+    let list_a = PublishedList::new(Arc::clone(&slice_a));
+    let kept_a = engine
+        .place(&request(-100, 0, None, WorkerLists::Single(list_a.lent())))
+        .expect("book A")
+        .kept();
+    drop(list_a);
+
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_cb = Arc::clone(&fired);
+    let _hook = at_the_rebind(move |_| {
+        fired_cb.store(true, SeqCst);
+        panic!("simulated rebind panic on B");
+    });
+    engine.upkeep(Instant::now() + Duration::from_secs(1));
+    assert!(fired.load(SeqCst), "automatic rebind panic must fire");
+    drop(_hook);
+
+    drop(list_b);
+    engine.upkeep(Instant::now() + Duration::from_secs(2));
+
+    let list_a2 = PublishedList::new(Arc::clone(&slice_a));
+    let Err(Unplaced::Held(t2)) =
+        engine.place(&request(-100, 0, None, WorkerLists::Single(list_a2.lent())))
+    else {
+        panic!("republishing A after failed rebind and B drop must hold second pick");
+    };
+    let (woke2, waker2) = in_flight::recording_waker();
+    let mut cx2 = Context::from_waker(&waker2);
+    let mut turn2 = pin!(engine.turn(t2));
+    assert_eq!(turn2.as_mut().poll(&mut cx2), Poll::Pending);
+    assert!(!woke2.0.load(SeqCst));
+
+    drop(kept_a);
+    assert!(
+        woke2.0.load(SeqCst),
+        "dropping A's original booking must synchronously wake the held pick"
+    );
+    assert_eq!(turn2.as_mut().poll(&mut cx2), Poll::Ready(Turn::Now));
+    engine.give_up(t2, ReleaseReason::ClientGone);
+
+    // Case 2: Republishing A while B is still live and panicking must also revive A's booking.
+    let w_b2 = ready_worker(url_ab, MODEL);
+    let list_b2 = PublishedList::new(Arc::from([Arc::clone(&w_b2)]));
+    drop(
+        engine
+            .place(&request(-100, 0, None, WorkerLists::Single(list_b2.lent())))
+            .expect("register B2"),
+    );
+    drop(list_a2);
+    let list_a3 = PublishedList::new(Arc::clone(&slice_a));
+    let kept_a3 = engine
+        .place(&request(-100, 0, None, WorkerLists::Single(list_a3.lent())))
+        .expect("book A again")
+        .kept();
+    drop(list_a3);
+
+    fired.store(false, SeqCst);
+    let fired2_cb = Arc::clone(&fired);
+    let _hook2 = at_the_rebind(move |_| {
+        fired2_cb.store(true, SeqCst);
+        panic!("simulated second rebind panic on B2");
+    });
+    engine.upkeep(Instant::now() + Duration::from_secs(3));
+    assert!(
+        fired.load(SeqCst),
+        "second automatic rebind panic must fire"
+    );
+    drop(_hook2);
+    let list_a4 = PublishedList::new(Arc::clone(&slice_a));
+    let Err(Unplaced::Held(t4)) =
+        engine.place(&request(-100, 0, None, WorkerLists::Single(list_a4.lent())))
+    else {
+        panic!("republishing A while B still stands in failed state must hold second pick");
+    };
+    let (woke4, waker4) = in_flight::recording_waker();
+    let mut cx4 = Context::from_waker(&waker4);
+    let mut turn4 = pin!(engine.turn(t4));
+    assert_eq!(turn4.as_mut().poll(&mut cx4), Poll::Pending);
+    assert!(!woke4.0.load(SeqCst));
+
+    drop(kept_a3);
+    assert!(
+        woke4.0.load(SeqCst),
+        "dropping A's booking after republish during failed rebind must wake held pick"
+    );
+    assert_eq!(turn4.as_mut().poll(&mut cx4), Poll::Ready(Turn::Now));
+    engine.give_up(t4, ReleaseReason::ClientGone);
+    drop((list_b2, list_a4));
+}
+
+#[tokio::test]
+async fn failed_automatic_rebind_excludes_expired_worker_from_capacity_until_reconciled() {
+    use std::{
+        future::Future,
+        pin::pin,
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        task::{Context, Poll},
+        time::Duration,
+    };
+
+    use crate::engine::framework::admission::on_join_runtime_state;
+
+    let mut doc = stock("round_robin");
+    doc.generation = 1;
+    let adm: Admission = serde_json::from_value(json!({
+        "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 4, "timeout_ms": 5000 }],
+        },
+    }))
+    .expect("adm");
+    doc.admissions.insert("adm".to_owned(), adm);
+    doc.bindings[0].matcher.model = MODEL.to_owned();
+    doc.bindings[0].admission = Some("adm".to_owned());
+    let engine = in_flight::counting_hosted(&doc);
+
+    let url_ab = "http://rebind-cap-excl:8000";
+    let w_b = ready_worker(url_ab, MODEL);
+    let list_b = PublishedList::new(Arc::from([Arc::clone(&w_b)]));
+    drop(
+        engine
+            .place(&request(-100, 0, None, WorkerLists::Single(list_b.lent())))
+            .expect("register B"),
+    );
+
+    let raw_guard = WorkerLoadGuard::with_key(Arc::clone(&w_b), None);
+    let Err(Unplaced::Held(t1)) =
+        engine.place(&request(-100, 0, None, WorkerLists::Single(list_b.lent())))
+    else {
+        panic!("waiter must queue behind full B");
+    };
+    let (woke1, waker1) = in_flight::recording_waker();
+    let mut cx1 = Context::from_waker(&waker1);
+    let mut turn1 = pin!(engine.turn(t1));
+    assert_eq!(turn1.as_mut().poll(&mut cx1), Poll::Pending);
+    assert!(!woke1.0.load(SeqCst));
+
+    let w_a = ready_worker(url_ab, MODEL);
+    w_a.set_status(WorkerStatus::NotReady);
+    let list_a = PublishedList::new(Arc::from([Arc::clone(&w_a)]));
+    if let Err(Unplaced::Held(t_a)) =
+        engine.place(&request(-100, 0, None, WorkerLists::Single(list_a.lent())))
+    {
+        engine.give_up(t_a, ReleaseReason::ClientGone);
+    }
+    drop(list_a);
+    w_a.set_status(WorkerStatus::Ready);
+
+    let w_b_addr = (&*w_b as *const dyn Worker as *const ()).addr();
+    let panic_on = Arc::new(AtomicBool::new(true));
+    let panics = Arc::new(AtomicUsize::new(0));
+    let panic_on_cb = Arc::clone(&panic_on);
+    let panics_cb = Arc::clone(&panics);
+    let _hook = on_join_runtime_state(move |worker| {
+        let addr = (worker as *const dyn Worker as *const ()).addr();
+        if addr == w_b_addr && panic_on_cb.load(SeqCst) {
+            panics_cb.fetch_add(1, SeqCst);
+            panic!("simulated runtime_state panic on B");
+        }
+    });
+
+    engine.upkeep(Instant::now() + Duration::from_secs(1));
+    assert_eq!(panics.load(SeqCst), 1, "automatic rebind must attempt B");
+    assert!(
+        !woke1.0.load(SeqCst),
+        "failed rebind must not grant FIFO turn against expired A's capacity while B is full"
+    );
+    assert_eq!(
+        turn1.as_mut().poll(&mut cx1),
+        Poll::Pending,
+        "FIFO waiter must remain pending while failed rebind excludes expired A"
+    );
+
+    let mut reported_workers = None;
+    engine.admission_load_limits(|use_row| {
+        reported_workers = Some(use_row.workers);
+    });
+    assert_eq!(
+        reported_workers,
+        Some(0),
+        "suspended binding must be excluded from capacity accounting"
+    );
+
+    panic_on.store(false, SeqCst);
+    engine.upkeep(Instant::now() + Duration::from_secs(2));
+    assert!(
+        !woke1.0.load(SeqCst),
+        "reconciled full B must keep FIFO waiter pending"
+    );
+    assert_eq!(turn1.as_mut().poll(&mut cx1), Poll::Pending);
+
+    drop(raw_guard);
+    assert!(
+        woke1.0.load(SeqCst),
+        "releasing B's load after reconciliation must synchronously wake the waiter"
+    );
+    assert_eq!(turn1.as_mut().poll(&mut cx1), Poll::Ready(Turn::Now));
+
+    engine.give_up(t1, ReleaseReason::ClientGone);
+    drop(list_b);
+}
+
+#[test]
+fn rebind_and_load_panic_payload_destructors_reentering_admission_load_limits_do_not_deadlock() {
+    use std::{
+        panic::panic_any,
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+            mpsc,
+        },
+        time::Duration,
+    };
+
+    use crate::engine::framework::admission::{at_the_rebind, on_worker_load};
+
+    struct ReentrantPayload {
+        engine: &'static InProcess,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for ReentrantPayload {
+        fn drop(&mut self) {
+            self.engine.admission_load_limits(|_| {});
+            self.drops.fetch_add(1, SeqCst);
+        }
+    }
+
+    fn run_bounded(label: &str, f: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(2))
+            .unwrap_or_else(|_| panic!("{label}: payload destructor deadlocked under kept"));
+    }
+
+    // (a) Automatic rebind panic payload dropping under `swept`.
+    {
+        let load_limits = json!({
+            "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+        });
+        let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 4));
+        let url_ab = "http://rebind-deadlock-ab:8000";
+        let w_b = ready_worker(url_ab, MODEL);
+        let list_b = PublishedList::new(Arc::from([Arc::clone(&w_b)]));
+        drop(
+            engine
+                .place(&request(-100, 0, None, WorkerLists::Single(list_b.lent())))
+                .expect("register B"),
+        );
+        let w_a = ready_worker(url_ab, MODEL);
+        let list_a = PublishedList::new(Arc::from([w_a]));
+        drop(
+            engine
+                .place(&request(-100, 0, None, WorkerLists::Single(list_a.lent())))
+                .expect("bind A"),
+        );
+        drop(list_a);
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let drops_cb = Arc::clone(&drops);
+        run_bounded("rebind_failed", move || {
+            let _keep_b = list_b;
+            let _hook = at_the_rebind(move |_| {
+                panic_any(ReentrantPayload {
+                    engine,
+                    drops: Arc::clone(&drops_cb),
+                });
+            });
+            engine.upkeep(Instant::now() + Duration::from_secs(1));
+        });
+        assert_eq!(drops.load(SeqCst), 1, "rebind payload destructor must run");
+    }
+
+    // (b) Restate `worker.load()` panic payload (`unread`) dropping under `swept`.
+    {
+        let load_limits = json!({
+            "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }],
+        });
+        let engine = in_flight::counting_hosted(&holding(stock("round_robin"), 1, load_limits, 4));
+        let w = ready_worker("http://restate-deadlock:8000", MODEL);
+        let list = PublishedList::new(Arc::from([Arc::clone(&w)]));
+        drop(
+            engine
+                .place(&request(-100, 0, None, WorkerLists::Single(list.lent())))
+                .expect("register worker"),
+        );
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let drops_cb = Arc::clone(&drops);
+        let armed = Arc::new(AtomicBool::new(true));
+        let armed_cb = Arc::clone(&armed);
+        run_bounded("unread", move || {
+            let _keep = list;
+            let _hook = on_worker_load(move |_| {
+                if armed_cb.swap(false, SeqCst) {
+                    panic_any(ReentrantPayload {
+                        engine,
+                        drops: Arc::clone(&drops_cb),
+                    });
+                }
+            });
+            engine.upkeep(Instant::now() + Duration::from_secs(1));
+        });
+        assert_eq!(drops.load(SeqCst), 1, "unread payload destructor must run");
+    }
+
+    // (c) Usage scrape `worker.load()` panic payload (`usage_unread`) under `admission_load_limits`.
+    {
+        let load_limits = json!({
+            "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }],
+        });
+        let engine = in_flight::counting_hosted(&holding(stock("round_robin"), 1, load_limits, 4));
+        let w = ready_worker("http://usage-deadlock:8000", MODEL);
+        let list = PublishedList::new(Arc::from([Arc::clone(&w)]));
+        drop(
+            engine
+                .place(&request(-100, 0, None, WorkerLists::Single(list.lent())))
+                .expect("register worker"),
+        );
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let drops_cb = Arc::clone(&drops);
+        let armed = Arc::new(AtomicBool::new(true));
+        let armed_cb = Arc::clone(&armed);
+        run_bounded("usage_unread", move || {
+            let _keep = list;
+            let _hook = on_worker_load(move |_| {
+                if armed_cb.swap(false, SeqCst) {
+                    panic_any(ReentrantPayload {
+                        engine,
+                        drops: Arc::clone(&drops_cb),
+                    });
+                }
+            });
+            engine.admission_load_limits(|_| {});
+        });
+        assert_eq!(
+            drops.load(SeqCst),
+            1,
+            "usage_unread payload destructor must run"
+        );
+    }
+}
+
+#[test]
+fn no_item_epd_placement_catches_cold_list_metadata_panic_as_faulted() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    use crate::{
+        engine::{in_process::LentList, view::FixedFacts, EncodeLists, EncoderFacts, ListCell},
+        store::EncodeHandoff,
+    };
+
+    const ENC_FACTS: [EncoderFacts; 1] = [EncoderFacts {
+        class: 1,
+        handoff: EncodeHandoff::Rendezvous,
+        references: false,
+    }];
+    const PREFILL_CLASSES: [u32; 1] = [1];
+
+    let classes = PartnerClasses::number(1, [&[0_u32][..]]);
+    let load_limits = json!({
+        "prefill": [{ "limit": 10, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 10, "metrics": [{ "name": "sent.requests" }] }],
+        "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
+    });
+    let presets =
+        PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").expect("epd presets");
+    let engine = hosted(&holding(presets, 1, load_limits, 4));
+
+    let p_workers: Arc<[Arc<dyn Worker>]> =
+        Arc::from([ready_worker("http://epd-cold-p0:8000", MODEL)]);
+    let d_workers: Arc<[Arc<dyn Worker>]> =
+        Arc::from([ready_worker("http://epd-cold-d0:8000", MODEL)]);
+    let e_workers: Arc<[Arc<dyn Worker>]> =
+        Arc::from([ready_worker("http://epd-cold-e0:8000", MODEL)]);
+    let p_warm = PublishedList::new(Arc::clone(&p_workers));
+    let d_warm = PublishedList::new(Arc::clone(&d_workers));
+    let e_warm = PublishedList::new(Arc::clone(&e_workers));
+
+    fn make_req<'a>(
+        classes: &'a PartnerClasses,
+        prefill: LentList<'a>,
+        decode: LentList<'a>,
+        encoders: LentList<'a>,
+    ) -> PlaceRequest<'a> {
+        let lists = EncodeLists {
+            pair: PairLists {
+                prefill,
+                decode,
+                classes,
+                admission: &Open,
+                prefill_places: None,
+                decode_places: None,
+                prefill_stalled: &[],
+                prefill_held: &[],
+                decode_stalled: &[],
+                decode_held: &[],
+            },
+            encoders,
+            encoders_places: None,
+            encoders_stalled: &[],
+            encoders_held: &[],
+            facts: &ENC_FACTS,
+            prefill_classes: &PREFILL_CLASSES,
+            prepared_input: false,
+        };
+        PlaceRequest {
+            encode: None,
+            ..request(-100, 0, None, WorkerLists::Encode(lists))
+        }
+    }
+
+    drop(
+        engine
+            .place(&make_req(
+                &classes,
+                p_warm.lent(),
+                d_warm.lent(),
+                e_warm.lent(),
+            ))
+            .expect("warm baseline succeeds"),
+    );
+    assert_eq!(engine.faults(), 0);
+
+    let short: [FixedFacts; 0] = [];
+    for (idx, side) in ["decode", "encoders", "prefill"].into_iter().enumerate() {
+        let cold = ListCell::default();
+        let req = match idx {
+            0 => make_req(
+                &classes,
+                p_warm.lent(),
+                LentList {
+                    workers: &d_workers,
+                    cell: &cold,
+                    facts: Some(&short),
+                },
+                e_warm.lent(),
+            ),
+            1 => make_req(
+                &classes,
+                p_warm.lent(),
+                d_warm.lent(),
+                LentList {
+                    workers: &e_workers,
+                    cell: &cold,
+                    facts: Some(&short),
+                },
+            ),
+            _ => make_req(
+                &classes,
+                LentList {
+                    workers: &p_workers,
+                    cell: &cold,
+                    facts: Some(&short),
+                },
+                d_warm.lent(),
+                e_warm.lent(),
+            ),
+        };
+        let outcome = catch_unwind(AssertUnwindSafe(|| engine.place(&req)));
+        assert!(
+            matches!(
+                outcome,
+                Ok(Err(Unplaced::Refused(DecisionRefused::Faulted)))
+            ),
+            "cold {side} list panic must return Faulted instead of unwinding"
+        );
+        assert_eq!(
+            engine.faults(),
+            (idx + 1) as u64,
+            "cold {side} list fault must increment engine faults"
+        );
+    }
+
+    // Host rule panics inside `pair::place` must still propagate without counting an engine fault.
+    let faults_before = engine.faults();
+    let panicking_admits = |_: &dyn Worker| -> bool { panic!("host admits rule panic") };
+    let req_with_host_panic = PlaceRequest {
+        admits: Some(&panicking_admits),
+        ..make_req(&classes, p_warm.lent(), d_warm.lent(), e_warm.lent())
+    };
+    let propagated = catch_unwind(AssertUnwindSafe(|| engine.place(&req_with_host_panic)));
+    assert!(
+        propagated.is_err(),
+        "host admits panic inside pair::place must propagate outside asked_then_paired's catch"
+    );
+    assert_eq!(
+        engine.faults(),
+        faults_before,
+        "propagated host rule panic must not count as an engine fault"
+    );
+}
+
+#[test]
+fn automatic_rebind_panic_logs_worker_id_and_rank_without_calling_worker() {
+    use std::time::Duration;
+
+    use crate::engine::{framework::admission::at_the_rebind, records::worker_id};
+
+    let load_limits = json!({
+        "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+    });
+    let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 4));
+
+    let url_ab = "http://rebind-warn-host:8000";
+    let build_ranked = || -> Arc<dyn Worker> {
+        let mut spec = WorkerSpec::new(url_ab);
+        spec.models = vec![smg_worker::model_card::ModelCard::new(MODEL)].into();
+        let worker = <BasicWorkerBuilder>::from_spec(spec)
+            .worker_type(WorkerType::Regular)
+            .dp_config(3, 4)
+            .health_config(no_health_check())
+            .build();
+        worker.set_status(WorkerStatus::Ready);
+        Arc::new(worker)
+    };
+    let w_b = build_ranked();
+    let list_b = PublishedList::new(Arc::from([Arc::clone(&w_b)]));
+    drop(
+        engine
+            .place(&request(-100, 0, None, WorkerLists::Single(list_b.lent())))
+            .expect("register B"),
+    );
+
+    let w_a = build_ranked();
+    let list_a = PublishedList::new(Arc::from([w_a]));
+    drop(
+        engine
+            .place(&request(-100, 0, None, WorkerLists::Single(list_a.lent())))
+            .expect("bind A"),
+    );
+    drop(list_a);
+
+    let expected_id = format!("worker_id={}", worker_id(&*w_b).0);
+    let _hook = at_the_rebind(move |_| {
+        panic!("simulated persistent metadata panic on B");
+    });
+
+    let first_log = logged(|| {
+        engine.upkeep(Instant::now() + Duration::from_secs(1));
+    });
+    let warns: Vec<_> = first_log
+        .lines()
+        .filter(|line| line.contains("automatic rebind panicked"))
+        .collect();
+    assert_eq!(
+        warns.len(),
+        1,
+        "first automatic rebind failure must emit one warning: {first_log}"
+    );
+    assert!(
+        warns[0].contains(&expected_id) && warns[0].contains("rank=3"),
+        "warning must log worker_id and rank: {}",
+        warns[0]
+    );
+    assert!(
+        !warns[0].contains("rebind-warn-host"),
+        "warning must not call the failing worker for its URL: {}",
+        warns[0]
+    );
+
+    let second_log = logged(|| {
+        engine.upkeep(Instant::now() + Duration::from_secs(2));
+    });
+    assert_eq!(
+        second_log
+            .lines()
+            .filter(|line| line.contains("automatic rebind panicked"))
+            .count(),
+        0,
+        "subsequent failures in the same episode must stay rate-limited: {second_log}"
+    );
+    drop(list_b);
+}

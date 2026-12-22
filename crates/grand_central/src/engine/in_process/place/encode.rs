@@ -350,12 +350,20 @@ fn asked_then_paired<'a>(
     lists: &EncodeLists<'_>,
     call: &mut Call,
 ) -> Result<Placement<'a>, Unplaced> {
-    let prefill = engine.members_of(lists.pair.prefill);
-    if prefill.may_gate_encoders() {
-        let decode = engine.members_of(lists.pair.decode);
-        let encoders = engine.members_of(lists.encoders);
-        super::super::admitted::encoders_asked(engine, &[prefill, decode, encoders], request.model)
-            .map_err(Unplaced::Refused)?;
-    }
+    engine
+        .caught(|| {
+            let prefill = engine.members_of(lists.pair.prefill);
+            if prefill.may_gate_encoders() {
+                let decode = engine.members_of(lists.pair.decode);
+                let encoders = engine.members_of(lists.encoders);
+                super::super::admitted::encoders_asked(
+                    engine,
+                    &[prefill, decode, encoders],
+                    request.model,
+                );
+            }
+            Ok(())
+        })
+        .map_err(Unplaced::Refused)?;
     pair::place(engine, request, &lists.pair, call)
 }

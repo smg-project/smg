@@ -28,7 +28,6 @@ use super::{
 use crate::{
     engine::{
         decision::{Decision, LimitAmount, Shed, ShedReason, Trace, ADMISSION_LIMIT},
-        decision_engine::DecisionRefused,
         framework::{
             admission::{
                 self, AdmissionCount, AdmissionLoadLimitUse, Admitted, LoadLimits, Verdicts,
@@ -47,7 +46,8 @@ use crate::{
 /// `None` where no binding of the model names an admission that is on.
 pub(super) type LoadLimitsWord = Option<(Arc<LoadLimits>, bool)>;
 
-/// Defers capacity wakes and outgoing-worker drops until every pool in a batch has joined.
+/// Defers capacity wakes and outgoing-worker drops until every pool in a batch has joined. Drop it
+/// before the arrival is judged or filed; an unwind still delivers the wake under `contained`.
 struct Staffed<'e, 'd> {
     on: (Loaded<'e, 'd>, Instant),
     reopened: bool,
@@ -88,23 +88,16 @@ impl Drop for Staffed<'_, '_> {
 
 #[cold]
 #[inline(never)]
-pub(super) fn encoders_asked(
-    own: Loaded<'_, '_>,
-    pools: &[&PoolMembers; 3],
-    model: &str,
-) -> Result<(), DecisionRefused> {
+pub(super) fn encoders_asked(own: Loaded<'_, '_>, pools: &[&PoolMembers; 3], model: &str) {
     let members = pools[LoadLimits::ENCODERS];
     let word = members.load_limits.get(LoadLimits::ENCODERS);
     if word.is_some_and(|word| word.get().is_some()) {
-        return Ok(());
+        return;
     }
     let newest = own.loads.newest_if(own.document.reads_loads);
     let read = super::task::LoadsRead::Kept(newest);
     let place = (model, Phase::Prefill);
-    own.caught(|| {
-        encoders_asked_over(own, pools, place, read.snapshot(), Instant::now());
-        Ok(())
-    })
+    encoders_asked_over(own, pools, place, read.snapshot(), Instant::now());
 }
 
 #[cold]
