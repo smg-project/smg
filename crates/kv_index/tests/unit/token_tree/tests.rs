@@ -9291,21 +9291,27 @@ fn match_and_insert_older_recreated_tenant_row_refreshed_on_retry() {
         tree.insert_tokens(&[1, 2], "A");
         let n1 = path_nodes(&tree, &[1]).pop().expect("[1]");
 
-        let (paused_tx, paused_rx) = mpsc::channel();
-        let (resume_tx, resume_rx) = mpsc::channel();
-        let (done_tx, done_rx) = mpsc::channel();
-
         let ts_b9 = thread::scope(|scope| {
+            let (paused_tx, paused_rx) = mpsc::channel();
+            let (resume_tx, resume_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
             let tree_ref = &tree;
             let older = scope.spawn(move || {
                 tree_ref.match_and_insert_with(&[1], |_| {
                     paused_tx.send(()).unwrap();
-                    resume_rx.recv().unwrap();
-                    Some("A")
+                    match resume_rx.recv_timeout(Duration::from_secs(2)) {
+                        Ok(()) => Some("A"),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            panic!("older request timed out waiting for resume")
+                        }
+                    }
                 });
-                done_tx.send(()).unwrap();
+                let _ = done_tx.send(());
             });
-            paused_rx.recv().unwrap();
+            paused_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("older request entered select");
 
             tree.insert_tokens(&[9], "B");
             let n9 = path_nodes(&tree, &[9]).pop().expect("[9]");
@@ -9315,7 +9321,9 @@ fn match_and_insert_older_recreated_tenant_row_refreshed_on_retry() {
                 tree.insert_tokens(&[1], "B");
                 tree.evict_tenant(&tenant("A"), 0);
                 resume_tx.send(()).unwrap();
-                done_rx.recv().unwrap();
+                done_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("older request finished");
                 let recreated = *n1
                     .tenant_last_access_time
                     .get("A")
@@ -9360,36 +9368,56 @@ fn match_and_insert_older_recreated_tenant_row_refreshed_on_retry() {
         let (n1, n2) = (&nodes[0], &nodes[1]);
         *n1.last_tenant.write() = Some(intern_tenant("A"));
 
-        let (paused_tx, paused_rx) = mpsc::channel();
-        let (resume_tx, resume_rx) = mpsc::channel();
-        let (done_tx, done_rx) = mpsc::channel();
         let hash = crate::hash_token_path(&[1, 2]);
 
         let ts_c9 = thread::scope(|scope| {
+            let (paused_tx, paused_rx) = mpsc::channel();
+            let (resume_tx, resume_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            let (in_select_tx, in_select_rx) = mpsc::channel();
+            let (allow_replay_tx, allow_replay_rx) = mpsc::channel();
             let tree_ref = &tree;
             let older = scope.spawn(move || {
                 tree_ref.match_and_insert_with(&[1], |_| {
                     paused_tx.send(()).unwrap();
-                    resume_rx.recv().unwrap();
-                    Some("A")
+                    match resume_rx.recv_timeout(Duration::from_secs(2)) {
+                        Ok(()) => Some("A"),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            panic!("older request timed out waiting for resume")
+                        }
+                    }
                 });
-                done_tx.send(()).unwrap();
+                let _ = done_tx.send(());
             });
-            paused_rx.recv().unwrap();
+            paused_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("older request entered select");
 
             tree.insert_tokens(&[9], "C");
             let n9 = path_nodes(&tree, &[9]).pop().expect("[9]");
             let ts_c9 = *n9.tenant_last_access_time.get("C").expect("C owns [9]");
             *n1.last_tenant.write() = Some(intern_tenant("C"));
 
-            let n2_guard = ClearEvicting(&n2.leaf_state);
-            let newer = scope.spawn(|| {
-                tree.match_and_insert_with_hash(&[1, 2], Some(hash), |_| {
-                    tree.evict_tenant(&tenant("B"), 0);
-                    n2.leaf_state.store(LEAF_EVICTING, Ordering::Release);
-                    Some("A")
+            let newer = scope.spawn(move || {
+                tree_ref.match_and_insert_with_hash(&[1, 2], Some(hash), |_| {
+                    in_select_tx.send(()).unwrap();
+                    match allow_replay_rx.recv_timeout(Duration::from_secs(2)) {
+                        Ok(()) => Some("A"),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            panic!("newer request timed out waiting for replay release")
+                        }
+                    }
                 });
             });
+            in_select_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("newer request entered select");
+            tree.evict_tenant(&tenant("B"), 0);
+            n2.leaf_state.store(LEAF_EVICTING, Ordering::Release);
+            let n2_guard = ClearEvicting(&n2.leaf_state);
+            allow_replay_tx.send(()).unwrap();
 
             let deadline = Instant::now() + Duration::from_secs(2);
             while n1
@@ -9407,7 +9435,9 @@ fn match_and_insert_older_recreated_tenant_row_refreshed_on_retry() {
 
             tree.evict_tenant(&tenant("A"), 0);
             resume_tx.send(()).unwrap();
-            done_rx.recv().unwrap();
+            done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("older request finished");
             let recreated = *n1
                 .tenant_last_access_time
                 .get("A")
@@ -9441,21 +9471,27 @@ fn match_and_insert_older_recreated_tenant_row_refreshed_on_owned_replay() {
         tree.insert_tokens(&[1], "A");
         let n1 = path_nodes(&tree, &[1]).pop().expect("[1]");
 
-        let (paused_tx, paused_rx) = mpsc::channel();
-        let (resume_tx, resume_rx) = mpsc::channel();
-        let (done_tx, done_rx) = mpsc::channel();
-
         let ts_b9 = thread::scope(|scope| {
+            let (paused_tx, paused_rx) = mpsc::channel();
+            let (resume_tx, resume_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
             let tree_ref = &tree;
             let older = scope.spawn(move || {
                 tree_ref.match_and_insert_with(&[1], |_| {
                     paused_tx.send(()).unwrap();
-                    resume_rx.recv().unwrap();
-                    Some("A")
+                    match resume_rx.recv_timeout(Duration::from_secs(2)) {
+                        Ok(()) => Some("A"),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            panic!("older request timed out waiting for resume")
+                        }
+                    }
                 });
-                done_tx.send(()).unwrap();
+                let _ = done_tx.send(());
             });
-            paused_rx.recv().unwrap();
+            paused_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("older request entered select");
 
             tree.insert_tokens(&[9], "B");
             let n9 = path_nodes(&tree, &[9]).pop().expect("[9]");
@@ -9465,7 +9501,9 @@ fn match_and_insert_older_recreated_tenant_row_refreshed_on_owned_replay() {
                 tree.insert_tokens(&[1], "B");
                 tree.evict_tenant(&tenant("A"), 0);
                 resume_tx.send(()).unwrap();
-                done_rx.recv().unwrap();
+                done_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("older request finished");
                 let recreated = *n1
                     .tenant_last_access_time
                     .get("A")
@@ -9503,21 +9541,27 @@ fn match_and_insert_older_recreated_tenant_row_refreshed_on_owned_replay() {
         *n1.last_tenant.write() = Some(TenantKey::clone(&a_key));
         *n2.last_tenant.write() = Some(TenantKey::clone(&a_key));
 
-        let (paused_tx, paused_rx) = mpsc::channel();
-        let (resume_tx, resume_rx) = mpsc::channel();
-        let (done_tx, done_rx) = mpsc::channel();
-
         let ts_b9 = thread::scope(|scope| {
+            let (paused_tx, paused_rx) = mpsc::channel();
+            let (resume_tx, resume_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
             let tree_ref = &tree;
             let older = scope.spawn(move || {
                 tree_ref.match_and_insert_with(&[1], |_| {
                     paused_tx.send(()).unwrap();
-                    resume_rx.recv().unwrap();
-                    Some("A")
+                    match resume_rx.recv_timeout(Duration::from_secs(2)) {
+                        Ok(()) => Some("A"),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            panic!("older request timed out waiting for resume")
+                        }
+                    }
                 });
-                done_tx.send(()).unwrap();
+                let _ = done_tx.send(());
             });
-            paused_rx.recv().unwrap();
+            paused_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("older request entered select");
 
             tree.insert_tokens(&[9], "B");
             let n9 = path_nodes(&tree, &[9]).pop().expect("[9]");
@@ -9529,7 +9573,9 @@ fn match_and_insert_older_recreated_tenant_row_refreshed_on_owned_replay() {
                 tree.evict_tenant(&tenant("A"), 0);
                 tree.insert_tokens(&[1, 2], "B");
                 resume_tx.send(()).unwrap();
-                done_rx.recv().unwrap();
+                done_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("older request finished");
                 let recreated = *n1
                     .tenant_last_access_time
                     .get("A")
@@ -9556,6 +9602,13 @@ fn match_and_insert_older_recreated_tenant_row_refreshed_on_owned_replay() {
 
 #[test]
 fn match_and_insert_lfu_replay_serializes_with_concurrent_split() {
+    struct ClearReplayHook;
+    impl Drop for ClearReplayHook {
+        fn drop(&mut self) {
+            REPLAY_AFTER_PARENT_CHECK.with(|h| *h.borrow_mut() = None);
+        }
+    }
+
     fn run_split_race(
         tree: &TokenTree,
         n12: &NodeRef,
@@ -9564,8 +9617,6 @@ fn match_and_insert_lfu_replay_serializes_with_concurrent_split() {
         splitter: &str,
         evict_child_for: Option<&str>,
     ) {
-        let (in_select_tx, in_select_rx) = mpsc::channel();
-        let (go_tx, go_rx) = mpsc::channel();
         let splitter_key = intern_tenant(splitter);
         ensure_root_rows(
             &tree.root_tenants,
@@ -9575,34 +9626,53 @@ fn match_and_insert_lfu_replay_serializes_with_concurrent_split() {
         );
 
         thread::scope(|scope| {
+            let (at_window_tx, at_window_rx) = mpsc::channel();
+            let (go_tx, go_rx) = mpsc::channel();
+            let target = Arc::clone(n12);
             let inserter = scope.spawn(move || {
+                let _clear_hook = ClearReplayHook;
+                let mut go_rx = Some(go_rx);
+                REPLAY_AFTER_PARENT_CHECK.with(|h| {
+                    *h.borrow_mut() = Some(Box::new(move |node: &NodeRef| {
+                        if !Arc::ptr_eq(node, &target) {
+                            return;
+                        }
+                        let Some(rx) = go_rx.take() else {
+                            return;
+                        };
+                        at_window_tx.send(()).unwrap();
+                        match rx.recv_timeout(Duration::from_secs(2)) {
+                            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {}
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                panic!("inserter timed out between parent check and LFU update")
+                            }
+                        }
+                    }));
+                });
                 tree.match_and_insert_with(path, |_| {
                     if let Some(evict_t) = evict_child_for {
                         tree.evict_tenant(&tenant(evict_t), 2);
                     }
-                    in_select_tx.send(()).unwrap();
-                    go_rx.recv().unwrap();
                     Some(selected)
                 });
             });
 
-            in_select_rx.recv().unwrap();
+            at_window_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("inserter must pause between parent validation and LFU increment");
+            assert!(
+                n12.tokens.try_write().is_none(),
+                "replay must hold tokens read guard between parent validation and LFU increment"
+            );
+
             let prefix_key = page_key_of(&[1], 1);
             let suffix_key = page_key_of(&[2], 1);
             let Entry::Occupied(mut root_entry) = tree.root.children.entry(prefix_key) else {
                 panic!("root must hold [1,2]");
             };
+            go_tx.send(()).unwrap();
             let mut tokens_guard = n12.tokens.write();
             let copied_hits = n12.hit_count.load(Ordering::Acquire);
-            go_tx.send(()).unwrap();
-
-            // Wait briefly for an unserialized replay to slip past `node_parent_is` and increment
-            // `hit_count` while the split write lock is held.
-            let deadline = Instant::now() + Duration::from_millis(40);
-            while n12.hit_count.load(Ordering::Acquire) == copied_hits && Instant::now() < deadline
-            {
-                thread::yield_now();
-            }
 
             let tenant_map = n12.tenant_last_access_time.clone();
             let last_tenant = n12.last_tenant.read().clone();
@@ -9716,14 +9786,29 @@ fn match_and_insert_retry_preserves_lfu_split_lineage_after_intermediate_evictio
     let hash = crate::hash_token_path(&[1, 2, 3, 4, 5]);
 
     thread::scope(|scope| {
-        let n5_guard = ClearEvicting(&n5.leaf_state);
-        let inserter = scope.spawn(|| {
-            tree.match_and_insert_with_hash(&[1, 2, 3, 4, 5], Some(hash), |_| {
-                tree.evict_tenant(&tenant("B"), 0);
-                n5.leaf_state.store(LEAF_EVICTING, Ordering::Release);
-                Some("A")
+        let (in_select_tx, in_select_rx) = mpsc::channel();
+        let (allow_replay_tx, allow_replay_rx) = mpsc::channel();
+        let tree_ref = &tree;
+        let inserter = scope.spawn(move || {
+            tree_ref.match_and_insert_with_hash(&[1, 2, 3, 4, 5], Some(hash), |_| {
+                in_select_tx.send(()).unwrap();
+                match allow_replay_rx.recv_timeout(Duration::from_secs(2)) {
+                    Ok(()) => Some("A"),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        panic!("inserter timed out waiting for replay release")
+                    }
+                }
             });
         });
+
+        in_select_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("inserter entered select");
+        tree.evict_tenant(&tenant("B"), 0);
+        n5.leaf_state.store(LEAF_EVICTING, Ordering::Release);
+        let n5_guard = ClearEvicting(&n5.leaf_state);
+        allow_replay_tx.send(()).unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(2);
         while n4.hit_count.load(Ordering::Acquire) < 4 && Instant::now() < deadline {
@@ -9802,16 +9887,33 @@ fn match_and_insert_retry_k_split_bypasses_non_lfu_and_stays_linear_for_lfu() {
         let hash = crate::hash_token_path(&extended);
 
         let checks = thread::scope(|scope| {
-            let n_ext_guard = ClearEvicting(&n_ext.leaf_state);
-            let inserter = scope.spawn(|| {
+            let (in_select_tx, in_select_rx) = mpsc::channel();
+            let (allow_replay_tx, allow_replay_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            let tree_ref = &tree;
+            let extended_ref = &extended;
+            let inserter = scope.spawn(move || {
                 RETRY_ANCESTRY_CHECKS.with(|n| n.set(0));
-                tree.match_and_insert_with_hash(&extended, Some(hash), |_| {
-                    tree.evict_tenant(&tenant("B"), 0);
-                    n_ext.leaf_state.store(LEAF_EVICTING, Ordering::Release);
-                    Some("A")
+                tree_ref.match_and_insert_with_hash(extended_ref, Some(hash), |_| {
+                    in_select_tx.send(()).unwrap();
+                    match allow_replay_rx.recv_timeout(Duration::from_secs(2)) {
+                        Ok(()) => Some("A"),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            panic!("inserter timed out waiting for replay release")
+                        }
+                    }
                 });
-                RETRY_ANCESTRY_CHECKS.with(|n| n.get())
+                let _ = done_tx.send(RETRY_ANCESTRY_CHECKS.with(|n| n.get()));
             });
+
+            in_select_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("inserter entered select");
+            tree.evict_tenant(&tenant("B"), 0);
+            n_ext.leaf_state.store(LEAF_EVICTING, Ordering::Release);
+            let n_ext_guard = ClearEvicting(&n_ext.leaf_state);
+            allow_replay_tx.send(()).unwrap();
 
             let deadline = Instant::now() + Duration::from_secs(2);
             while n_prefix.hit_count.load(Ordering::Acquire) < 4 && Instant::now() < deadline {
@@ -9823,8 +9925,15 @@ fn match_and_insert_retry_k_split_bypasses_non_lfu_and_stays_linear_for_lfu() {
                 tree.insert_tokens(&prefix[..len], "B");
             }
 
+            let suffix_parent_guard = n_prefix.parent.write();
             drop(n_ext_guard);
-            inserter.join().unwrap()
+            let checks = done_rx.recv_timeout(Duration::from_secs(2));
+            drop(suffix_parent_guard);
+            let checks = checks.expect(
+                "LFU retry across k split ancestors must finish without walking suffix parent links",
+            );
+            inserter.join().unwrap();
+            checks
         });
 
         assert_eq!(

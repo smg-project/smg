@@ -573,6 +573,9 @@ impl BranchTracker {
 const LEAF_EVICTING: u32 = 1 << 31;
 
 #[cfg(test)]
+type ReplayAfterParentHook = Box<dyn FnMut(&NodeRef)>;
+
+#[cfg(test)]
 thread_local! {
     static CHILD_TENANT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static EVICT_ANCESTOR_HOPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -585,6 +588,8 @@ thread_local! {
     static TOKEN_SPAN_COPIED_TOKENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PURGE_TRACKER_COMPARED_TOKENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static RETRY_ANCESTRY_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REPLAY_AFTER_PARENT_CHECK: std::cell::RefCell<Option<ReplayAfterParentHook>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cold]
@@ -1058,6 +1063,7 @@ enum ReplayOwned {
     LostEdge,
 }
 
+#[cold]
 #[inline(never)]
 fn replay_serialized_owned_step(
     node: &NodeRef,
@@ -1072,6 +1078,11 @@ fn replay_serialized_owned_step(
     if !node_parent_is(node, expected_parent) {
         return ReplayOwned::LostEdge;
     }
+    #[cfg(test)]
+    if let Some(mut f) = REPLAY_AFTER_PARENT_CHECK.with(|h| h.borrow_mut().take()) {
+        f(node);
+        REPLAY_AFTER_PARENT_CHECK.with(|h| *h.borrow_mut() = Some(f));
+    }
     if node.touch_existing_tenant(tenant_id, ts, track_lfu) {
         ReplayOwned::Owned
     } else {
@@ -1079,17 +1090,17 @@ fn replay_serialized_owned_step(
     }
 }
 
-#[inline]
-fn replay_owned_step(
+#[inline(always)]
+fn replay_owned_step<'a>(
     node: &NodeRef,
-    expected_parent: &NodeRef,
+    expected_parent: impl FnOnce() -> &'a NodeRef,
     stamped: Option<&TenantKey>,
     tenant_id: &TenantKey,
     ts: u64,
     track_lfu: bool,
 ) -> ReplayOwned {
     if track_lfu {
-        return replay_serialized_owned_step(node, expected_parent, tenant_id, ts, true);
+        return replay_serialized_owned_step(node, expected_parent(), tenant_id, ts, true);
     }
     if stamped.is_some_and(|t| t == tenant_id) {
         let Some(existing) = node.tenant_last_access_time.get(tenant_id) else {
@@ -1098,10 +1109,10 @@ fn replay_owned_step(
         let stale = *existing < ts;
         drop(existing);
         if stale {
-            return replay_serialized_owned_step(node, expected_parent, tenant_id, ts, false);
+            return replay_serialized_owned_step(node, expected_parent(), tenant_id, ts, false);
         }
         ReplayOwned::Owned
-    } else if node_parent_is(node, expected_parent) {
+    } else if node_parent_is(node, expected_parent()) {
         if node.touch_existing_tenant(tenant_id, ts, false) {
             ReplayOwned::Owned
         } else {
@@ -1487,6 +1498,8 @@ impl TokenTree {
                                 } else {
                                     #[cfg(test)]
                                     RETRY_ANCESTRY_CHECKS.with(|n| n.set(n.get() + 1));
+                                    // Only splits copy `creation_time`, and one made before the
+                                    // replay fails its parent check: this prefix has the hit.
                                     if child.creation_time == step.node.creation_time {
                                         true
                                     } else {
@@ -2024,79 +2037,54 @@ impl TokenTree {
         // Non-terminal steps that already own `tenant_id` need no leaf guard: eviction cannot strip
         // an ancestor while a descendant still owns the tenant, and a cold attach acquires the
         // parent guard and re-verifies ownership before touching the child.
+        let path_len = path.len();
         let mut lost_edge = false;
         let mut replayed_len = 0usize;
-        let last_step = if let Some(last) = path.pop() {
-            for (i, step) in path.iter().enumerate() {
-                let parent = i.checked_sub(1).map(|p| &path[p].node);
-                let expected_parent = parent.unwrap_or(&self.root);
-                match replay_owned_step(
-                    &step.node,
-                    expected_parent,
-                    step.stamped.as_ref(),
-                    &tenant_id,
-                    ts,
-                    track_lfu,
-                ) {
-                    ReplayOwned::Owned => {}
-                    ReplayOwned::LostEdge => {
+        let mut terminal_locked = false;
+        for (i, step) in path.iter().enumerate() {
+            let acquire_guard = need_terminal_guard && i + 1 == path_len;
+            let mut guard = acquire_guard.then(|| ExtendRef::lock(&step.node));
+            match replay_owned_step(
+                &step.node,
+                || i.checked_sub(1).map_or(&self.root, |p| &path[p].node),
+                step.stamped.as_ref(),
+                &tenant_id,
+                ts,
+                track_lfu,
+            ) {
+                ReplayOwned::Owned => {
+                    if let Some(g) = guard.as_mut() {
+                        g.locked = false;
+                        terminal_locked = true;
+                    }
+                }
+                ReplayOwned::LostEdge => {
+                    drop(guard);
+                    lost_edge = true;
+                    replayed_len = i;
+                    break;
+                }
+                ReplayOwned::Missing => {
+                    // Release child guard before locking parent's leaf guard and children shard.
+                    drop(guard);
+                    let parent = i.checked_sub(1).map(|p| &path[p].node);
+                    let keep = acquire_guard.then_some(&mut terminal_locked);
+                    if !self.replay_attach_step(
+                        parent, &step.node, step.key, &tenant_id, ts, track_lfu, keep,
+                    ) {
                         lost_edge = true;
                         replayed_len = i;
                         break;
                     }
-                    ReplayOwned::Missing => {
-                        if !self.replay_attach_step(
-                            parent, &step.node, step.key, &tenant_id, ts, track_lfu, None,
-                        ) {
-                            lost_edge = true;
-                            replayed_len = i;
-                            break;
-                        }
-                    }
                 }
             }
-            Some(last)
-        } else {
-            None
-        };
-
+        }
         if !lost_edge {
-            if let Some(last) = last_step {
-                let parent = path.last().map(|s| &s.node);
-                let expected_parent = parent.unwrap_or(&self.root);
-                let mut node = ExtendGuard::unlocked(last.node);
-                if need_terminal_guard {
-                    node.acquire();
-                }
-                match replay_owned_step(
-                    &node.node,
-                    expected_parent,
-                    last.stamped.as_ref(),
-                    &tenant_id,
-                    ts,
-                    track_lfu,
-                ) {
-                    ReplayOwned::Owned => {
-                        held_leaf = Some(node);
-                    }
-                    ReplayOwned::LostEdge => {
-                        lost_edge = true;
-                        replayed_len = path.len();
-                    }
-                    ReplayOwned::Missing => {
-                        // Release child guard before locking parent's leaf guard and children shard.
-                        node.unlock();
-                        let keep = need_terminal_guard.then_some(&mut node.locked);
-                        if self.replay_attach_step(
-                            parent, &node.node, last.key, &tenant_id, ts, track_lfu, keep,
-                        ) {
-                            held_leaf = Some(node);
-                        } else {
-                            lost_edge = true;
-                            replayed_len = path.len();
-                        }
-                    }
-                }
+            if let Some(last) = path.pop() {
+                held_leaf = Some(ExtendGuard {
+                    node: last.node,
+                    locked: terminal_locked,
+                });
             }
         }
 
