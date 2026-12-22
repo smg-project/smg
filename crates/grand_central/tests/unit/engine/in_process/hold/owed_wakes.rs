@@ -452,7 +452,7 @@ async fn unticketed_sent_requests_booking_end_skips_unrelated_first_fit_workers_
                         "limit": 100,
                         "metrics": [
                             { "name": "sent.tokens", "multiplier": 1.0 },
-                            { "name": "sent.in_flight", "multiplier": 25.0 }
+                            { "name": "candidate.in_flight", "multiplier": 25.0 }
                         ]
                     }]
                 },
@@ -731,7 +731,7 @@ fn unobservable_in_flight_fixture() -> (
     let limits = json!({
         "single": [
             { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
-            { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] },
+            { "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] },
         ]
     });
     let spec = holding(stock("round_robin"), 1, limits, 8);
@@ -1209,7 +1209,7 @@ async fn unticketed_sent_in_flight_booking_end_excludes_unverified_unobservable_
 #[tokio::test]
 async fn unticketed_pair_decode_only_reopen_revalidates_paired_unobservable_prefill() {
     let limits = json!({
-        "prefill": [{ "limit": 3, "metrics": [{ "name": "sent.in_flight" }] }],
+        "prefill": [{ "limit": 3, "metrics": [{ "name": "candidate.in_flight" }] }],
         "decode": [
             { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
             { "limit": 1000, "metrics": [{ "name": "sent.tokens" }] },
@@ -1346,7 +1346,7 @@ async fn unticketed_pair_decode_only_reopen_revalidates_paired_unobservable_pref
 #[tokio::test]
 async fn unticketed_pair_sent_requests_booking_end_wakes_runtime_less_prefill_on_decode_reopen() {
     let limits = json!({
-        "prefill": [{ "limit": 3, "metrics": [{ "name": "sent.in_flight" }] }],
+        "prefill": [{ "limit": 3, "metrics": [{ "name": "candidate.in_flight" }] }],
         "decode": [
             { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
             { "limit": 1000, "metrics": [{ "name": "sent.tokens" }] },
@@ -1515,7 +1515,7 @@ async fn unticketed_pair_sent_requests_booking_end_wakes_runtime_less_prefill_on
 async fn unticketed_pair_decode_only_reopen_preserves_observable_prefill_capacity_past_full_unobservable_prefills(
 ) {
     let limits = json!({
-        "prefill": [{ "limit": 3, "metrics": [{ "name": "sent.in_flight" }] }],
+        "prefill": [{ "limit": 3, "metrics": [{ "name": "candidate.in_flight" }] }],
         "decode": [
             { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
             { "limit": 1000, "metrics": [{ "name": "sent.tokens" }] },
@@ -1717,7 +1717,7 @@ async fn unticketed_sent_in_flight_booking_end_preserves_deferred_seek_until_ful
     let limits = json!({
         "single": [
             { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
-            { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] },
+            { "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] },
         ]
     });
     let spec = put_out::putting_out(holding(stock("round_robin"), 1, limits, 8));
@@ -1910,7 +1910,7 @@ async fn unticketed_sent_in_flight_booking_end_preserves_deferred_seek_until_ful
 async fn unticketed_pair_decode_only_reopen_holds_first_fifo_turn_when_unverified_prefill_is_full()
 {
     let limits = json!({
-        "prefill": [{ "limit": 3, "metrics": [{ "name": "sent.in_flight" }] }],
+        "prefill": [{ "limit": 3, "metrics": [{ "name": "candidate.in_flight" }] }],
         "decode": [
             { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
             { "limit": 1000, "metrics": [{ "name": "sent.tokens" }] },
@@ -2093,7 +2093,7 @@ async fn unticketed_sent_in_flight_booking_end_scopes_partial_reconciliation_and
                 "load_limits": {
                     "single": [
                         { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
-                        { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }
+                        { "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }
                     ]
                 },
                 "scheduler": {
@@ -2106,7 +2106,7 @@ async fn unticketed_sent_in_flight_booking_end_scopes_partial_reconciliation_and
                 "load_limits": {
                     "single": [
                         { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
-                        { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }
+                        { "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }
                     ]
                 },
                 "scheduler": {
@@ -2387,7 +2387,7 @@ async fn unticketed_sent_in_flight_booking_end_grants_fitting_sized_ticket_with_
                 "load_limits": {
                     "single": [
                         { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
-                        { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] },
+                        { "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] },
                         { "limit": 100, "metrics": [{ "name": "sent.tokens" }] }
                     ]
                 },
@@ -2610,7 +2610,7 @@ async fn unticketed_sent_in_flight_booking_end_runs_deferred_seek_for_sole_unobs
     let limits = json!({
         "single": [
             { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
-            { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] },
+            { "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] },
         ]
     });
     let mut spec = holding(stock("round_robin"), 1, limits, 8);
@@ -2862,7 +2862,7 @@ async fn unticketed_sent_in_flight_booking_end_records_skipped_deferred_seek_in_
     let limits = json!({
         "single": [
             { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
-            { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] },
+            { "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] },
         ]
     });
     let mut spec = holding(stock("round_robin"), 1, limits, 8);
@@ -3628,7 +3628,7 @@ async fn keyed_wake_first_fit_checks_only_verified_member_without_scanning_obser
                 "load_limits": {
                     "single": [
                         { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
-                        { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] },
+                        { "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] },
                         { "limit": 100, "metrics": [{ "name": "sent.tokens" }] }
                     ]
                 },
@@ -3896,7 +3896,7 @@ async fn keyed_partial_wake_first_fit_rejects_verified_member_mid_restate() {
                 "load_limits": {
                     "single": [
                         { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
-                        { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] },
+                        { "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] },
                         { "limit": 1000, "metrics": [{ "name": "sent.tokens" }] }
                     ]
                 },
@@ -4176,7 +4176,7 @@ async fn pinned_rank_release_wakes_fifo_waiter_on_covering_wide_admission_room()
                 "load_limits": {
                     "single": [
                         { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
-                        { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }
+                        { "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }
                     ]
                 },
                 "scheduler": {
@@ -4189,7 +4189,7 @@ async fn pinned_rank_release_wakes_fifo_waiter_on_covering_wide_admission_room()
                 "load_limits": {
                     "single": [
                         { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
-                        { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }
+                        { "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }
                     ]
                 },
                 "scheduler": {
@@ -4351,7 +4351,7 @@ async fn steadily_panicking_unobservable_member_does_not_pin_partial_room() {
                 "load_limits": {
                     "single": [
                         { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
-                        { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }
+                        { "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }
                     ]
                 },
                 "scheduler": {
@@ -4476,7 +4476,7 @@ async fn takes_verified_retry_rereads_published_in_flight_across_restate() {
                         "metrics": [
                             { "name": "load.queued" },
                             { "name": "sent.tokens" },
-                            { "name": "sent.in_flight" }
+                            { "name": "candidate.in_flight" }
                         ]
                     }]
                 },
@@ -4656,7 +4656,7 @@ async fn verified_fit_mid_restate_deferral_retries_keyed_without_global_scan() {
                 "load_limits": {
                     "single": [
                         { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
-                        { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] },
+                        { "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] },
                         { "limit": 1000, "metrics": [{ "name": "sent.tokens" }] }
                     ]
                 },
@@ -4676,7 +4676,7 @@ async fn verified_fit_mid_restate_deferral_retries_keyed_without_global_scan() {
                 "load_limits": {
                     "single": [
                         { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
-                        { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }
+                        { "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }
                     ]
                 },
                 "scheduler": {
@@ -5010,7 +5010,7 @@ async fn pinned_rank_release_on_sole_wide_unobservable_member_preserves_keyed_fi
                 "load_limits": {
                     "single": [
                         { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
-                        { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] },
+                        { "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] },
                         { "limit": 1000, "metrics": [{ "name": "sent.tokens" }] }
                     ]
                 },
@@ -5030,7 +5030,7 @@ async fn pinned_rank_release_on_sole_wide_unobservable_member_preserves_keyed_fi
                 "load_limits": {
                     "single": [
                         { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
-                        { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }
+                        { "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }
                     ]
                 },
                 "scheduler": {
@@ -5325,7 +5325,7 @@ async fn failed_sweep_routing_state_panic_preserves_partial_and_withheld_across_
     use crate::engine::framework::admission::booked::tests::at_the_set_step_once;
 
     let limits = json!({
-        "prefill": [{ "limit": 3, "metrics": [{ "name": "sent.in_flight" }] }],
+        "prefill": [{ "limit": 3, "metrics": [{ "name": "candidate.in_flight" }] }],
         "decode": [
             { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
             { "limit": 1000, "metrics": [{ "name": "sent.tokens" }] },
@@ -5532,7 +5532,7 @@ async fn failed_sweep_still_confirms_guard_filled_unobservable_before_granting_s
                 "load_limits": {
                     "single": [{
                         "limit": 1,
-                        "metrics": [{ "name": "sent.in_flight" }]
+                        "metrics": [{ "name": "candidate.in_flight" }]
                     }]
                 },
                 "scheduler": {
@@ -5779,7 +5779,7 @@ async fn failed_sweep_confirmation_does_not_increase_capacity_of_failed_unobserv
                         "limit": 10,
                         "metrics": [
                             { "name": "sent.tokens" },
-                            { "name": "sent.in_flight" }
+                            { "name": "candidate.in_flight" }
                         ]
                     }]
                 },
@@ -5872,6 +5872,7 @@ async fn failed_sweep_confirmation_does_not_increase_capacity_of_failed_unobserv
     let nine_tokens = Part {
         tokens: 9,
         uncached: 9,
+        output: 0,
     };
     assert!(
         !room.fits_with(nine_tokens, FIRST, Some(&verified)),
@@ -5915,6 +5916,7 @@ async fn failed_sweep_confirmation_does_not_increase_capacity_of_failed_unobserv
     let one_token = Part {
         tokens: 1,
         uncached: 1,
+        output: 0,
     };
     assert!(
         !room.fits_with(one_token, FIRST, Some(&verified)),
@@ -5982,7 +5984,7 @@ async fn failed_room_confirmation_credit_then_debit_does_not_grant_second_fifo_t
                 "load_limits": {
                     "single": [{
                         "limit": 1,
-                        "metrics": [{ "name": "sent.in_flight" }]
+                        "metrics": [{ "name": "candidate.in_flight" }]
                     }]
                 },
                 "scheduler": {
@@ -6188,7 +6190,7 @@ async fn failed_room_confirmation_without_waiters_does_not_trigger_global_scan_o
                 "load_limits": {
                     "single": [{
                         "limit": 1,
-                        "metrics": [{ "name": "sent.in_flight" }]
+                        "metrics": [{ "name": "candidate.in_flight" }]
                     }]
                 },
                 "scheduler": {
