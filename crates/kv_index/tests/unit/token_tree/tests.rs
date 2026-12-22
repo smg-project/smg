@@ -8553,7 +8553,6 @@ fn evict_tenant_caches_unowned_ancestors_and_revalidates_nearest_owner() {
         child.push(436_100 + i as u32);
         tree.insert_tokens(&child, "t1");
     }
-    tree.insert_tokens(&s_path, "t1");
 
     let g_node = Arc::clone(
         tree.root
@@ -8562,29 +8561,47 @@ fn evict_tenant_caches_unowned_ancestors_and_revalidates_nearest_owner() {
             .expect("root G")
             .value(),
     );
-    let s_node = Arc::clone(
+    let first_chain_child = Arc::clone(
         g_node
             .children
-            .get(&page_key_of(&s_path[1..], 1))
-            .expect("sibling S")
+            .get(&page_key_of(&g_prefix[1..2], 1))
+            .expect("chain child under G")
             .value(),
     );
 
     EVICT_ANCESTOR_HOPS.with(|n| n.set(0));
     let mut inner_hops = 0usize;
     let mut steps = 0usize;
+    let mut s_node: Option<NodeRef> = None;
     tree.evict_tenant_inner(
         &tenant("t1"),
         0,
         || {
             steps += 1;
             if steps == 1 {
+                // Insert S after outer collection so no stale heap entry for S can promote G.
+                tree.insert_tokens(&s_path, "t1");
+                let inserted_s = Arc::clone(
+                    g_node
+                        .children
+                        .get(&page_key_of(&s_path[1..], 1))
+                        .expect("sibling S")
+                        .value(),
+                );
                 let before = EVICT_ANCESTOR_HOPS.with(|n| n.get());
                 tree.evict_tenant(&tenant("t1"), 2);
                 inner_hops += EVICT_ANCESTOR_HOPS.with(|n| n.get()) - before;
+                assert_eq!(tree.tenant_token_size(&tenant("t1")), 2);
+                assert!(g_node.tenant_last_access_time.contains_key("t1"));
+                assert!(inserted_s.tenant_last_access_time.contains_key("t1"));
+                assert!(!first_chain_child.tenant_last_access_time.contains_key("t1"));
+                s_node = Some(inserted_s);
             } else if steps == children / 2 {
                 let before = EVICT_ANCESTOR_HOPS.with(|n| n.get());
-                let _ = tree.remove_tenant_and_cleanup(&s_node, &tenant("t1"));
+                let _ = tree.remove_tenant_and_cleanup(
+                    s_node.as_ref().expect("S inserted on step 1"),
+                    &tenant("t1"),
+                );
                 inner_hops += EVICT_ANCESTOR_HOPS.with(|n| n.get()) - before;
             }
         },
@@ -8712,6 +8729,209 @@ fn remove_tenant_all_recycles_merged_tracker_node_slots() {
         k + 4
     );
     assert_eq!(tree.tenant_token_size(&tenant("t1")), 0);
+    assert_eq!(reachable_tokens(&tree, "t1"), 0);
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
+}
+
+#[test]
+fn evict_tenant_revalidates_cached_unowned_ancestors_after_reattachment() {
+    // Direct reattachment onto a node cached as Root: stale [1,2] caches [1] -> Root, then
+    // reinserting [1,3] for t1 before its pop must still promote and evict [1].
+    let tree = TokenTree::with_config(1, EvictionPolicy::Fifo);
+    let p12 = [440_001, 440_002];
+    let p13 = [440_001, 440_003];
+    let p9 = [440_009];
+    tree.insert_tokens(&p12, "t1");
+    tree.insert_tokens(&p12, "t2");
+    tree.insert_tokens(&p13, "t1");
+    tree.insert_tokens(&p13, "t2");
+    tree.insert_tokens(&p9, "t1");
+
+    let root_1 = Arc::clone(
+        tree.root
+            .children
+            .get(&page_key_of(&p12[..1], 1))
+            .expect("root [1]")
+            .value(),
+    );
+
+    let mut steps = 0usize;
+    tree.evict_tenant_inner(
+        &tenant("t1"),
+        0,
+        || {
+            steps += 1;
+            if steps == 1 {
+                tree.evict_tenant(&tenant("t1"), 1);
+                assert_eq!(tree.tenant_token_size(&tenant("t1")), 1);
+                assert!(!root_1.tenant_last_access_time.contains_key("t1"));
+            } else if steps == 2 {
+                tree.insert_tokens(&p13, "t1");
+                assert!(root_1.tenant_last_access_time.contains_key("t1"));
+                assert_eq!(tree.tenant_token_size(&tenant("t1")), 3);
+            }
+        },
+        || {},
+    );
+    assert_eq!(
+        tree.tenant_token_size(&tenant("t1")),
+        0,
+        "reattached ancestor [1] must be promoted and evicted after cached Root shortcut invalidation"
+    );
+    assert_eq!(reachable_tokens(&tree, "t1"), 0);
+    assert_eq!(tree.tenant_token_size(&tenant("t2")), 3);
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
+
+    // Mid-chain reattachment below a cached Root chain: [3] stays unowned while [1,2] reattach.
+    let tree = TokenTree::with_config(1, EvictionPolicy::Fifo);
+    let p1234 = [441_001, 441_002, 441_003, 441_004];
+    let p1235 = [441_001, 441_002, 441_003, 441_005];
+    let p9 = [441_009];
+    tree.insert_tokens(&p1234, "t1");
+    tree.insert_tokens(&p1234, "t2");
+    tree.insert_tokens(&p1234[..1], "t2");
+    tree.insert_tokens(&p1234[..2], "t2");
+    tree.insert_tokens(&p1235, "t1");
+    tree.insert_tokens(&p1235, "t2");
+    tree.insert_tokens(&p9, "t1");
+
+    let mut steps = 0usize;
+    tree.evict_tenant_inner(
+        &tenant("t1"),
+        0,
+        || {
+            steps += 1;
+            if steps == 1 {
+                tree.evict_tenant(&tenant("t1"), 1);
+                assert_eq!(tree.tenant_token_size(&tenant("t1")), 1);
+            } else if steps == 2 {
+                tree.insert_tokens(&p1234[..2], "t1");
+                assert_eq!(tree.tenant_token_size(&tenant("t1")), 3);
+            }
+        },
+        || {},
+    );
+    assert_eq!(
+        tree.tenant_token_size(&tenant("t1")),
+        0,
+        "mid-chain reattachment under cached Root chain must promote [2] and [1]"
+    );
+    assert_eq!(reachable_tokens(&tree, "t1"), 0);
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
+
+    // Mid-chain reattachment below a cached Owner(G): [3] stays unowned while [2] reattaches and
+    // takes over blocking G once S clears.
+    let tree = TokenTree::with_config(1, EvictionPolicy::Fifo);
+    let p1234 = [442_001, 442_002, 442_003, 442_004];
+    let p1235 = [442_001, 442_002, 442_003, 442_005];
+    let s_path = [442_001, 442_008];
+    let p9 = [442_009];
+    tree.insert_tokens(&p1234, "t1");
+    tree.insert_tokens(&p1234, "t2");
+    tree.insert_tokens(&p1234[..1], "t2");
+    tree.insert_tokens(&p1234[..2], "t2");
+    tree.insert_tokens(&p1235, "t1");
+    tree.insert_tokens(&p1235, "t2");
+    tree.insert_tokens(&p9, "t1");
+
+    let g_node = Arc::clone(
+        tree.root
+            .children
+            .get(&page_key_of(&p1234[..1], 1))
+            .expect("root G")
+            .value(),
+    );
+    let mid_2 = Arc::clone(
+        g_node
+            .children
+            .get(&page_key_of(&p1234[1..2], 1))
+            .expect("mid [2]")
+            .value(),
+    );
+    let mid_3 = Arc::clone(
+        mid_2
+            .children
+            .get(&page_key_of(&p1234[2..3], 1))
+            .expect("mid [3]")
+            .value(),
+    );
+    let mut s_node: Option<NodeRef> = None;
+    let mut steps = 0usize;
+    tree.evict_tenant_inner(
+        &tenant("t1"),
+        0,
+        || {
+            steps += 1;
+            if steps == 1 {
+                tree.insert_tokens(&s_path, "t1");
+                let inserted_s = Arc::clone(
+                    g_node
+                        .children
+                        .get(&page_key_of(&s_path[1..], 1))
+                        .expect("blocker S")
+                        .value(),
+                );
+                tree.evict_tenant(&tenant("t1"), 3);
+                assert_eq!(tree.tenant_token_size(&tenant("t1")), 3);
+                assert!(g_node.tenant_last_access_time.contains_key("t1"));
+                assert!(inserted_s.tenant_last_access_time.contains_key("t1"));
+                assert!(!mid_2.tenant_last_access_time.contains_key("t1"));
+                assert!(!mid_3.tenant_last_access_time.contains_key("t1"));
+                s_node = Some(inserted_s);
+            } else if steps == 2 {
+                tree.insert_tokens(&p1234[..2], "t1");
+                let _ = tree.remove_tenant_and_cleanup(
+                    s_node.as_ref().expect("S inserted on step 1"),
+                    &tenant("t1"),
+                );
+                assert_eq!(tree.tenant_token_size(&tenant("t1")), 3);
+                assert!(mid_2.tenant_last_access_time.contains_key("t1"));
+                assert!(!mid_3.tenant_last_access_time.contains_key("t1"));
+            }
+        },
+        || {},
+    );
+    assert_eq!(
+        tree.tenant_token_size(&tenant("t1")),
+        0,
+        "mid-chain reattachment below cached Owner G must promote [2] and G"
+    );
+    assert_eq!(reachable_tokens(&tree, "t1"), 0);
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
+
+    // Concurrent split of a cached Root-top node followed by reattachment onto the new prefix.
+    let tree = TokenTree::with_config(1, EvictionPolicy::Fifo);
+    let p123 = [443_001, 443_002, 443_003];
+    let p124 = [443_001, 443_002, 443_004];
+    let p9 = [443_009];
+    tree.insert_tokens(&p123, "t1");
+    tree.insert_tokens(&p123, "t2");
+    tree.insert_tokens(&p124, "t1");
+    tree.insert_tokens(&p124, "t2");
+    tree.insert_tokens(&p9, "t1");
+
+    let mut steps = 0usize;
+    tree.evict_tenant_inner(
+        &tenant("t1"),
+        0,
+        || {
+            steps += 1;
+            if steps == 1 {
+                tree.evict_tenant(&tenant("t1"), 1);
+                assert_eq!(tree.tenant_token_size(&tenant("t1")), 1);
+            } else if steps == 2 {
+                tree.insert_tokens(&p123[..1], "t2");
+                tree.insert_tokens(&p123[..1], "t1");
+                assert_eq!(tree.tenant_token_size(&tenant("t1")), 2);
+            }
+        },
+        || {},
+    );
+    assert_eq!(
+        tree.tenant_token_size(&tenant("t1")),
+        0,
+        "split of cached Root-top node must invalidate shortcut and evict reattached prefix"
+    );
     assert_eq!(reachable_tokens(&tree, "t1"), 0);
     assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
 }

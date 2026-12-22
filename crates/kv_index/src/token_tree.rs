@@ -95,9 +95,12 @@ enum LeafRemoval<T> {
 
 #[derive(Clone)]
 enum UnownedStop {
-    Root,
+    Root(Weak<Node>),
     Detached,
-    Owner(Weak<Node>),
+    Owner {
+        owner: Weak<Node>,
+        below: Weak<Node>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -2326,71 +2329,117 @@ impl TokenTree {
         mut before_leaf_check: impl FnMut(&NodeRef),
     ) -> AncestorPromotion {
         unowned_path.clear();
+        let mut last_unowned: Option<NodeRef> = None;
+        let owner_stop = |owner: &NodeRef, below: &Option<NodeRef>| {
+            below.as_ref().map(|below| UnownedStop::Owner {
+                owner: Arc::downgrade(owner),
+                below: Arc::downgrade(below),
+            })
+        };
         let (promotion, stop) = loop {
             let node = match next {
                 AncestorLookup::Found(node) => node,
-                AncestorLookup::Root => break (AncestorPromotion::None, UnownedStop::Root),
+                AncestorLookup::Root => {
+                    let stop = last_unowned
+                        .as_ref()
+                        .map(|top| UnownedStop::Root(Arc::downgrade(top)));
+                    break (AncestorPromotion::None, stop);
+                }
                 AncestorLookup::Detached => {
-                    break (AncestorPromotion::Detached, UnownedStop::Detached);
+                    break (AncestorPromotion::Detached, Some(UnownedStop::Detached));
                 }
             };
             #[cfg(test)]
             EVICT_ANCESTOR_HOPS.with(|n| n.set(n.get() + 1));
             let ptr = Arc::as_ptr(&node) as usize;
             if seen.contains(&ptr) {
-                break (
-                    AncestorPromotion::None,
-                    UnownedStop::Owner(Arc::downgrade(&node)),
-                );
-            }
-            if let Some((_, cached)) = unowned.get(&ptr) {
-                match cached {
-                    UnownedStop::Root => break (AncestorPromotion::None, UnownedStop::Root),
-                    UnownedStop::Detached => {
-                        break (AncestorPromotion::Detached, UnownedStop::Detached);
-                    }
-                    UnownedStop::Owner(owner_weak) => {
-                        let Some(owner) = owner_weak.upgrade() else {
-                            unowned_path.push(node);
-                            break (AncestorPromotion::Detached, UnownedStop::Detached);
-                        };
-                        if seen.contains(&(Arc::as_ptr(&owner) as usize)) {
-                            break (
-                                AncestorPromotion::None,
-                                UnownedStop::Owner(owner_weak.clone()),
-                            );
-                        }
-                        unowned_path.push(node);
-                        next = AncestorLookup::Found(owner);
-                        continue;
-                    }
-                }
+                unowned.remove(&ptr);
+                break (AncestorPromotion::None, owner_stop(&node, &last_unowned));
             }
             if node
                 .tenant_last_access_time
                 .contains_key(tenant_id.as_ref())
             {
+                unowned.remove(&ptr);
                 before_leaf_check(&node);
                 match self.classify_tenant_leaf(&node, tenant_id, blocked) {
                     LeafCheck::Eligible(ts) => {
-                        let stop = UnownedStop::Owner(Arc::downgrade(&node));
+                        let stop = owner_stop(&node, &last_unowned);
                         break (AncestorPromotion::Promote(node, ts), stop);
                     }
                     LeafCheck::Blocked => {
-                        break (
-                            AncestorPromotion::None,
-                            UnownedStop::Owner(Arc::downgrade(&node)),
-                        );
+                        break (AncestorPromotion::None, owner_stop(&node, &last_unowned));
                     }
                     LeafCheck::UnownedOrDetached => {}
                 }
             }
+            // Any reattachment into a cached unowned chain must first attach its topmost hop (or
+            // split that hop away from its recorded parent), so checking both validates the whole
+            // shortcut in O(1).
+            let mut invalidate_cached = false;
+            if let Some((_, cached)) = unowned.get(&ptr) {
+                match cached {
+                    UnownedStop::Root(top_weak) => {
+                        let Some(top) = top_weak.upgrade() else {
+                            unowned_path.push(node);
+                            break (AncestorPromotion::Detached, Some(UnownedStop::Detached));
+                        };
+                        if !top.tenant_last_access_time.contains_key(tenant_id.as_ref())
+                            && node_parent_is(&top, &self.root)
+                        {
+                            let stop = (!unowned_path.is_empty())
+                                .then(|| UnownedStop::Root(top_weak.clone()));
+                            break (AncestorPromotion::None, stop);
+                        }
+                        invalidate_cached = true;
+                    }
+                    UnownedStop::Detached => {
+                        let stop = (!unowned_path.is_empty()).then_some(UnownedStop::Detached);
+                        break (AncestorPromotion::Detached, stop);
+                    }
+                    UnownedStop::Owner {
+                        owner: owner_weak,
+                        below: below_weak,
+                    } => {
+                        let (Some(owner), Some(below)) =
+                            (owner_weak.upgrade(), below_weak.upgrade())
+                        else {
+                            unowned_path.push(node);
+                            break (AncestorPromotion::Detached, Some(UnownedStop::Detached));
+                        };
+                        if !below
+                            .tenant_last_access_time
+                            .contains_key(tenant_id.as_ref())
+                            && node_parent_is(&below, &owner)
+                        {
+                            if seen.contains(&(Arc::as_ptr(&owner) as usize)) {
+                                let stop = (!unowned_path.is_empty()).then(|| UnownedStop::Owner {
+                                    owner: owner_weak.clone(),
+                                    below: below_weak.clone(),
+                                });
+                                break (AncestorPromotion::None, stop);
+                            }
+                            unowned_path.push(node);
+                            last_unowned = Some(below);
+                            next = AncestorLookup::Found(owner);
+                            continue;
+                        }
+                        invalidate_cached = true;
+                    }
+                }
+            }
+            if invalidate_cached {
+                unowned.remove(&ptr);
+            }
             next = self.parent_lookup(&node);
+            last_unowned = Some(Arc::clone(&node));
             unowned_path.push(node);
         };
-        for hop in unowned_path.drain(..) {
-            let pin = Arc::downgrade(&hop);
-            unowned.insert(Arc::as_ptr(&hop) as usize, (pin, stop.clone()));
+        if let Some(stop) = stop {
+            for hop in unowned_path.drain(..) {
+                let pin = Arc::downgrade(&hop);
+                unowned.insert(Arc::as_ptr(&hop) as usize, (pin, stop.clone()));
+            }
         }
         promotion
     }
