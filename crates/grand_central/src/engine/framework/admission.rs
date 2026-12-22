@@ -1600,8 +1600,9 @@ impl Held {
     ) -> bool {
         let snapshots = [given, published].into_iter().flatten();
         let updates = snapshots.filter_map(|loads| loads.update_with_revision_for(&self.worker));
-        let newest = updates.max_by_key(|(update, _)| update.publication());
-        let Some((update, revision)) = newest.filter(|(u, _)| u.publication() > self.publication)
+        let newest = updates.max_by_key(|(update, _, _)| update.publication());
+        let Some((update, revision, rank_fresh_at)) =
+            newest.filter(|(u, _, _)| u.publication() > self.publication)
         else {
             return false;
         };
@@ -1622,7 +1623,14 @@ impl Held {
         self.report = Some((row, at));
         if !columns.is_empty() {
             let (ranks, cells) = (usize::from(self.ranks), &mut self.cells);
-            stated_signals(report, sampled_at, ranks, columns, clock, cells);
+            stated_signals(
+                report,
+                (sampled_at, rank_fresh_at),
+                ranks,
+                columns,
+                clock,
+                cells,
+            );
         }
         true
     }

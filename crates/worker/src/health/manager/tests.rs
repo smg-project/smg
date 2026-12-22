@@ -5611,6 +5611,113 @@ fn fleet_loads_advances_kept_token_ages_when_restamping() {
 }
 
 #[tokio::test]
+async fn fleet_loads_uses_receipt_freshness_for_prefill_projection_and_exported_ages() {
+    use crate::{
+        common_proto::{EngineLoad, NamedValue as ProtoNamedValue},
+        load::monitor::WorkerMonitor,
+        test_support::LoadReaders,
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://fleet-burst:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .build(),
+    );
+    worker.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&worker)).unwrap();
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+
+    let now = std::time::Instant::now();
+    let burst_start = now
+        .checked_sub(Duration::from_secs(7))
+        .expect("monotonic clock past 7s");
+    let stated = EngineLoad {
+        running_requests: 1,
+        num_used_tokens: Some(400),
+        max_total_num_tokens: Some(1_000),
+        age_ms: 0,
+        load_only: true,
+        ..Default::default()
+    };
+    monitor.apply_pushed_load_sent_by(
+        &worker,
+        0,
+        &stated,
+        now - Duration::from_millis(150),
+        burst_start,
+    );
+    let fresh_burst = EngineLoad {
+        running_requests: 1,
+        estimated_running_prefill_tokens: Some(1_000.0),
+        estimated_prefill_token_rate: Some(200.0),
+        age_ms: 0,
+        load_only: true,
+        values: vec![ProtoNamedValue {
+            name: "kv_hit_rate".to_string(),
+            unit: "ratio".to_string(),
+            value: 0.8,
+            age_ms: Some(30),
+        }],
+        ..Default::default()
+    };
+    monitor.apply_pushed_load_sent_by(&worker, 0, &fresh_burst, now, burst_start);
+    monitor.flush_pushed_for_test();
+
+    let body = WorkerManager::fleet_loads(&registry, &monitor.load_snapshot(), None, "smg-test");
+    assert_eq!(body.loads.len(), 1);
+    let projected = body.loads[0]
+        .estimated_running_prefill_tokens
+        .expect("prefill estimate present");
+    assert!(
+        projected > 800.0,
+        "fresh prefill work 7s into a burst must not project to zero: got {projected}"
+    );
+    let exported_val_age = body.loads[0].values[0].age_ms.expect("value age");
+    assert!(
+        exported_val_age < 1_000,
+        "exported named value age must track receipt freshness, not 7s burst anchor: {exported_val_age}"
+    );
+    let exported_kept_age = body.loads[0]
+        .kept_used_tokens_age_ms
+        .expect("kept token age");
+    assert!(
+        (150..1_000).contains(&exported_kept_age),
+        "exported kept token age must reflect real elapsed time since stated: {exported_kept_age}"
+    );
+
+    let stale_engine = EngineLoad {
+        running_requests: 1,
+        estimated_running_prefill_tokens: Some(1_000.0),
+        estimated_prefill_token_rate: Some(200.0),
+        age_ms: 7_000,
+        load_only: true,
+        ..Default::default()
+    };
+    monitor.apply_pushed_load_sent_by(
+        &worker,
+        0,
+        &stale_engine,
+        std::time::Instant::now(),
+        burst_start,
+    );
+    monitor.flush_pushed_for_test();
+    let stale_body =
+        WorkerManager::fleet_loads(&registry, &monitor.load_snapshot(), None, "smg-test");
+    assert_eq!(
+        stale_body.loads[0].estimated_running_prefill_tokens,
+        Some(0.0),
+        "genuinely 7s-stale engine report must still project to zero"
+    );
+}
+
+#[tokio::test]
 async fn test_profile_all_over_a_mixed_fleet_counts_the_failed() {
     let url_ok = spawn_admin_stub(StatusCode::OK).await;
     let url_failing = spawn_admin_stub(StatusCode::INTERNAL_SERVER_ERROR).await;

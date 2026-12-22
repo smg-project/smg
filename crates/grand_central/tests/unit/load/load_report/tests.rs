@@ -819,7 +819,7 @@ async fn equal_age_buffered_burst_reports_carry_distinct_revisions() {
     );
     monitor.flush_pushed_for_test();
     let snap1 = monitor.load_snapshot();
-    let (r1, at1, rev1) = snap1
+    let (r1, at1, rev1, _) = snap1
         .report_with_revision(worker.url())
         .expect("first report");
 
@@ -842,7 +842,7 @@ async fn equal_age_buffered_burst_reports_carry_distinct_revisions() {
     );
     monitor.flush_pushed_for_test();
     let snap2 = monitor.load_snapshot();
-    let (r2, at2, rev2) = snap2
+    let (r2, at2, rev2, _) = snap2
         .report_with_revision(worker.url())
         .expect("second report");
 

@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use smg_worker::worker::{NamedValue, WorkerLoadResponse};
+use smg_worker::worker::{NamedValue, SchedulerLoadSnapshot, WorkerLoadResponse};
 
 use crate::{
     document::spec::AcrossRanks,
@@ -205,16 +205,32 @@ pub fn signal_values(
     report: &WorkerLoadResponse,
     columns: &[SignalColumn],
     sampled_at: Instant,
+    each: impl FnMut(&SignalColumn, &str, f64, Instant),
+) {
+    signal_values_with_freshness(report, columns, sampled_at, None, each);
+}
+
+pub(crate) fn signal_values_with_freshness(
+    report: &WorkerLoadResponse,
+    columns: &[SignalColumn],
+    sampled_at: Instant,
+    rank_fresh_at: Option<&[Option<Instant>]>,
     mut each: impl FnMut(&SignalColumn, &str, f64, Instant),
 ) {
     // A rank out of the current ones states no value, so no name has every rank.
     if columns.is_empty() || report.current_ranks().count() < report.loads.len() {
         return;
     }
+    let own_at = |i: usize, rank: &SchedulerLoadSnapshot| {
+        rank_fresh_at
+            .and_then(|fresh| fresh.get(i).copied().flatten())
+            .or(rank.sampled_at)
+            .unwrap_or(sampled_at)
+    };
     let ranks = match report.loads.as_slice() {
         [] => return,
         [rank] if columns.len() <= u64::BITS as usize => {
-            let own = rank.sampled_at.unwrap_or(sampled_at);
+            let own = own_at(0, rank);
             let mut read = 0u64;
             for stated in rank.named_values() {
                 let Some(at) = column_of(columns, &stated.name) else {
@@ -233,7 +249,7 @@ pub fn signal_values(
     };
     let mut made: Vec<Option<Made>> = vec![None; columns.len()];
     for (nth, rank) in (0u32..).zip(ranks) {
-        let own = rank.sampled_at.unwrap_or(sampled_at);
+        let own = own_at(nth as usize, rank);
         for stated in rank.named_values() {
             let Some(at) = column_of(columns, &stated.name) else {
                 continue;

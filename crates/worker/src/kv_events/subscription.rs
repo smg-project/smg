@@ -2,6 +2,7 @@
 //! pushed load records, and tell the sink what the stream brought and that the worker left.
 
 use std::{
+    collections::VecDeque,
     sync::{Arc, Weak},
     task::{Context, Poll, Wake, Waker},
     time::{Duration, Instant},
@@ -9,6 +10,7 @@ use std::{
 
 use arc_swap::ArcSwap;
 use futures::{FutureExt as _, Stream};
+use prost::Message as _;
 use tokio::{
     sync::{oneshot, Semaphore},
     task::coop::cooperative,
@@ -313,28 +315,78 @@ async fn subscribe_with_deadline(
     }
 }
 
-/// Bounds a gRPC batch's `sampled_at` anchor against reader stalls and buffered bursts. Only
-/// `Poll::Pending` proves the receive buffer drained; ready batches keep the burst start (real
-/// `received_at` handles freshness separately). If a batch's prefix was buffered at the 256 KiB
-/// stream window edge before `next_batch` starts, the first poll consumes it and returns `Pending`,
-/// so `sent_by` anchors on the tail's wake rather than the prefix's arrival.
-#[derive(Clone, Copy, Debug)]
+/// Matches `grpc_client::channel::connection::STREAM_WINDOW` (256 KiB) plus one default
+/// 16 KiB HTTP/2 DATA frame that tonic can read past a decoded message.
+const FLOW_CONTROL_LAG: u64 = (256 + 16) * 1024;
+const FLOW_RING_STRIDE: u64 = 8 * 1024;
+const FLOW_RING_CAP: usize = 80;
+const GRPC_PREFIX_BYTES: u64 = 5;
+
+/// Bounds a gRPC batch's `sampled_at` anchor against reader stalls and buffered bursts.
+/// `Poll::Pending` proves the receive buffer drained; during a continuous burst, a bounded ring
+/// advances the anchor once `FLOW_CONTROL_LAG` bytes have been returned (real `received_at`
+/// handles freshness separately). A batch whose prefix was buffered at the 256 KiB window edge
+/// before `next_batch` starts consumes it on poll 1 and anchors on the tail's wake.
+#[derive(Clone, Debug)]
 struct ReceiptClock {
     track: bool,
     since: Instant,
+    returned_bytes: u64,
+    ring: VecDeque<(u64, Instant)>,
 }
 
 impl ReceiptClock {
     fn new(track: bool, since: Instant) -> Self {
-        Self { track, since }
+        Self {
+            track,
+            since,
+            returned_bytes: 0,
+            ring: VecDeque::new(),
+        }
     }
 
-    fn receipt(&mut self, waited: bool, woken: Option<Instant>, now: Instant) -> Instant {
+    fn receipt(
+        &mut self,
+        waited: bool,
+        woken: Option<Instant>,
+        before_poll: Instant,
+        now: Instant,
+        wire_bytes: u64,
+    ) -> Instant {
         if !self.track {
             return now;
         }
+        let start = self.returned_bytes;
+        let end = start.saturating_add(wire_bytes);
+        self.returned_bytes = end;
         if waited {
             self.since = woken.map_or(now, |at| at.min(now)).max(self.since);
+            self.ring.clear();
+            if wire_bytes > 0 {
+                self.ring.push_back((end, self.since));
+            }
+            return self.since;
+        }
+        if let Some(cutoff) = start.checked_sub(FLOW_CONTROL_LAG) {
+            while self.ring.front().is_some_and(|&(bytes, _)| bytes <= cutoff) {
+                if let Some((_, at)) = self.ring.pop_front() {
+                    self.since = self.since.max(at);
+                }
+            }
+        }
+        if wire_bytes > 0 {
+            let at = before_poll.min(now);
+            let push = match self.ring.back_mut() {
+                Some(&mut (prev, ref mut prev_at)) if prev == start => {
+                    *prev_at = (*prev_at).max(at);
+                    false
+                }
+                Some(&mut (prev, _)) => end.saturating_sub(prev) >= FLOW_RING_STRIDE,
+                None => true,
+            };
+            if push && self.ring.len() < FLOW_RING_CAP {
+                self.ring.push_back((start, at));
+            }
         }
         self.since
     }
@@ -399,6 +451,7 @@ impl<S: Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin> TrackedStrea
                 state.1 = None;
             }
             drop(state);
+            let before_poll = Instant::now();
             let mut tracked = Context::from_waker(&self.waker);
             match std::pin::Pin::new(&mut self.stream).poll_next(&mut tracked) {
                 Poll::Pending => {
@@ -411,7 +464,15 @@ impl<S: Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin> TrackedStrea
                     state.0 = None;
                     let woken = state.1.take().filter(|_| waited);
                     drop(state);
-                    let sent_by = self.clock.receipt(waited, woken, now);
+                    let wire_bytes = item
+                        .as_ref()
+                        .and_then(|res| res.as_ref().ok())
+                        .map_or(0, |batch| {
+                            GRPC_PREFIX_BYTES.saturating_add(batch.encoded_len() as u64)
+                        });
+                    let sent_by = self
+                        .clock
+                        .receipt(waited, woken, before_poll, now, wire_bytes);
                     Poll::Ready(item.map(|batch| (batch, now, sent_by)))
                 }
             }
@@ -3765,25 +3826,43 @@ mod tests {
 
         let mut grpc = ReceiptClock::new(true, at(0));
         // Normal unbuffered arrival after Poll::Pending uses the wake instant directly.
-        assert_eq!(grpc.receipt(true, Some(at(100)), at(100)), at(100));
+        assert_eq!(
+            grpc.receipt(true, Some(at(100)), at(100), at(100), 64),
+            at(100)
+        );
         // Reader stalls 200ms while a burst of already-buffered frames accumulates (waited=false).
-        assert_eq!(grpc.receipt(false, None, at(300)), at(100));
-        assert_eq!(grpc.receipt(false, None, at(301)), at(100));
-        // Sustained burst keeps the uncapped burst anchor so dispatch credit is never released early.
-        assert_eq!(grpc.receipt(false, None, at(700)), at(100));
-        assert_eq!(grpc.receipt(false, None, at(7_000)), at(100));
+        assert_eq!(grpc.receipt(false, None, at(300), at(300), 64), at(100));
+        assert_eq!(grpc.receipt(false, None, at(301), at(301), 64), at(100));
+        // Low-byte burst keeps the burst anchor so dispatch credit is never released early.
+        assert_eq!(grpc.receipt(false, None, at(700), at(700), 64), at(100));
+        assert_eq!(grpc.receipt(false, None, at(7_000), at(7_000), 64), at(100));
         // Draining to Poll::Pending resets; run-queue delay after wake stays bounded at woken_at.
-        assert_eq!(grpc.receipt(true, Some(at(7_100)), at(7_300)), at(7_100));
+        assert_eq!(
+            grpc.receipt(true, Some(at(7_100)), at(7_300), at(7_300), 64),
+            at(7_100)
+        );
         // A second frame already queued behind the wake-delayed frame inherits woken_at, not ready_at.
-        assert_eq!(grpc.receipt(false, None, at(7_301)), at(7_100));
+        assert_eq!(
+            grpc.receipt(false, None, at(7_301), at(7_301), 64),
+            at(7_100)
+        );
         // Next unbuffered frame recovers cleanly and stays monotonic even if a wake clock lags.
-        assert_eq!(grpc.receipt(true, Some(at(7_050)), at(7_400)), at(7_100));
-        assert_eq!(grpc.receipt(true, Some(at(7_450)), at(7_450)), at(7_450));
+        assert_eq!(
+            grpc.receipt(true, Some(at(7_050)), at(7_400), at(7_400), 64),
+            at(7_100)
+        );
+        assert_eq!(
+            grpc.receipt(true, Some(at(7_450)), at(7_450), at(7_450), 64),
+            at(7_450)
+        );
 
         // Direct ZMQ streams compute age_ms lazily on poll and must never be backdated again.
         let mut zmq = ReceiptClock::new(false, at(0));
-        assert_eq!(zmq.receipt(false, None, at(300)), at(300));
-        assert_eq!(zmq.receipt(true, Some(at(400)), at(600)), at(600));
+        assert_eq!(zmq.receipt(false, None, at(300), at(300), 64), at(300));
+        assert_eq!(
+            zmq.receipt(true, Some(at(400)), at(600), at(600), 64),
+            at(600)
+        );
     }
 
     #[test]
@@ -4296,10 +4375,13 @@ mod tests {
         .expect("drain finishes");
 
         monitor.flush_pushed_for_test();
-        let (_, sampled_at, local_at_sample) = monitor
-            .load_snapshot()
-            .report_for_worker(&worker)
-            .expect("published");
+        let published = monitor.load_snapshot();
+        let (report, sampled_at, local_at_sample) =
+            published.report_for_worker(&worker).expect("published");
+        assert_eq!(
+            report.loads[0].num_running_reqs, 2,
+            "second buffered report must be published rather than sample 1"
+        );
         let produced = produced_at
             .lock()
             .expect("produced lock")
@@ -4438,6 +4520,86 @@ mod tests {
             (before_tail..=after_tail).contains(&sent_by) && sent_by > opened_at,
             "half-buffered batch without RecvBody frame timestamps anchors on tail wake: \
              sent_by={sent_by:?}, tail=[{before_tail:?}, {after_tail:?}], opened_at={opened_at:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sustained_burst_past_flow_control_window_advances_anchor_without_releasing_stalls_early(
+    ) {
+        use tokio::sync::mpsc;
+
+        let (tx, rx) = mpsc::unbounded_channel::<Result<KvEventBatch, Status>>();
+        let stream = Box::pin(futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        }));
+        let opened_at = Instant::now();
+        let mut tracked = TrackedStream::new(stream, true, opened_at);
+
+        let small = one_event_batch_with_tokens(1, 32, false);
+        let big = one_event_batch_with_tokens(1, 300_000, true);
+        let chunk_10k = one_event_batch_with_tokens(1, 10_240, false);
+
+        tx.send(Ok(small.clone())).expect("send initial");
+        let (Ok(_), _, anchor0) = tracked.next_batch().await.expect("initial batch") else {
+            panic!("expected Ok batch");
+        };
+        assert_eq!(anchor0, opened_at);
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        tx.send(Ok(small.clone())).expect("send stalled small");
+        tx.send(Ok(big)).expect("send stalled big");
+        tx.send(Ok(small.clone())).expect("send post-big");
+
+        let (Ok(_), _, sent_small) = tracked.next_batch().await.expect("stalled small") else {
+            panic!("expected Ok batch");
+        };
+        assert_eq!(
+            sent_small, opened_at,
+            "stalled small batch below flow-control window must keep burst anchor"
+        );
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let before_big = Instant::now();
+        let (Ok(_), _, sent_big) = tracked.next_batch().await.expect("stalled big") else {
+            panic!("expected Ok batch");
+        };
+        assert_eq!(
+            sent_big, opened_at,
+            "chunk whose start offset precedes the flow-control window must not release credit early"
+        );
+
+        let (Ok(_), _, sent_after_big) = tracked.next_batch().await.expect("post-big") else {
+            panic!("expected Ok batch");
+        };
+        assert!(
+            sent_after_big >= before_big,
+            "batch starting past STREAM_WINDOW + 16 KiB must advance flow-control anchor: \
+             sent_after_big={sent_after_big:?}, before_big={before_big:?}"
+        );
+
+        for _ in 0..32 {
+            tx.send(Ok(chunk_10k.clone())).expect("send 10k chunk");
+        }
+        drop(tx);
+        let before_small_burst = Instant::now();
+        let mut last_anchor = sent_after_big;
+        for i in 0..32 {
+            if i == 1 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let (Ok(_), _, anchor) = tracked.next_batch().await.expect("10k chunk") else {
+                panic!("expected Ok batch");
+            };
+            assert!(
+                anchor >= last_anchor,
+                "flow-control anchor must stay monotonic"
+            );
+            last_anchor = anchor;
+        }
+        assert!(
+            last_anchor >= before_small_burst,
+            "sustained multi-batch burst past 272 KiB must keep advancing anchor: \
+             last_anchor={last_anchor:?}, before_small_burst={before_small_burst:?}"
         );
     }
 }

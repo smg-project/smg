@@ -887,15 +887,17 @@ impl PushedFile {
     fn freshness_for(&self, load: &WorkerLoadResponse) -> Option<Arc<[Option<Instant>]>> {
         self.samples
             .iter()
-            .any(|s| s.fresh.is_some())
+            .any(|s| !s.is_excluded() && s.fresh.is_some())
             .then_some(())?;
         let loads = &self.report.loads;
-        let find = |dp| loads.binary_search_by_key(&dp, |r| r.dp_rank).ok();
-        let ranks: Arc<[_]> = load
-            .loads
-            .iter()
-            .map(|r| find(r.dp_rank).and_then(|i| self.samples[i].fresh))
-            .collect();
+        let fresh = |r: &SchedulerLoadSnapshot| {
+            if r.verdict_excluded {
+                return None;
+            }
+            let i = loads.binary_search_by_key(&r.dp_rank, |l| l.dp_rank).ok()?;
+            (!self.samples[i].is_excluded()).then_some(self.samples[i].fresh)?
+        };
+        let ranks: Arc<[_]> = load.loads.iter().map(fresh).collect();
         ranks.iter().any(Option::is_some).then_some(ranks)
     }
 
@@ -1086,8 +1088,8 @@ impl RankSample {
         let kept = entry.kept;
         let used = kept.contains(LoadTelemetry::USED_TOKENS);
         let total = kept.contains(LoadTelemetry::TOTAL_TOKENS);
-        entry.kept_used_tokens_age_ms = age_at(&mut self.used, used, at);
-        entry.kept_total_tokens_age_ms = age_at(&mut self.total, total, at);
+        entry.kept_used_tokens_age_ms = age_at(&mut self.used, used, fresh);
+        entry.kept_total_tokens_age_ms = age_at(&mut self.total, total, fresh);
     }
 }
 
@@ -1312,13 +1314,8 @@ impl<G: Generation> WorkerMonitor<G> {
         } else {
             PUSHED_ONE_WAY_MARGIN
         };
-        let sub = |base: Instant| {
-            record
-                .age()
-                .checked_add(margin)
-                .and_then(|age| base.checked_sub(age))
-                .unwrap_or(base)
-        };
+        let offset = record.age().saturating_add(margin);
+        let sub = |base: Instant| base.checked_sub(offset).unwrap_or(base);
         let (sampled_at, fresh_at) = (sub(received_at.min(sent_by)), sub(received_at));
         let url = worker.url();
         let runtime = worker.runtime_state();
@@ -12231,6 +12228,55 @@ mod native_loads_tests {
         mon.apply_pushed_load(&w, 2, &hot, t0);
         mon.flush_pushed();
         assert!(w.is_overloaded());
+    }
+
+    #[tokio::test]
+    async fn excluded_buffered_rank_does_not_retain_stale_busy_rank_after_failed_poll() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let now = Instant::now();
+        let vllm = |b: BasicWorkerBuilder| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+        };
+        let w = reg_worker(&reg, "grpc://excluded-stale-retain.invalid:50051", vllm);
+
+        let fresh_rank0 = masked_record(0, 64, Some(2), None);
+        mon.apply_pushed_load_sent_by(
+            &w,
+            0,
+            &fresh_rank0,
+            now,
+            now.checked_sub(Duration::from_secs(5))
+                .expect("monotonic clock past 5s"),
+        );
+        mon.flush_pushed();
+
+        let partial = polled_with_load(2, &[1], 0, 64, 1000);
+        publish_poll_under(&mon, &w, partial, now + Duration::from_millis(1), None).unwrap();
+
+        let mut stale_rank1 = masked_record(2, 64, Some(2), None);
+        stale_rank1.age_ms = 35_000;
+        mon.apply_pushed_load(&w, 1, &stale_rank1, now + Duration::from_millis(2));
+        mon.flush_pushed();
+        let published = mon.load_state.snapshot().get(w.url()).unwrap().clone();
+        assert!(published.loads[0].verdict_excluded);
+        assert_eq!(published.loads[1].num_running_reqs, 2);
+
+        let run = mon.polls.lock().run;
+        assert!(mon.publish_polled(
+            run,
+            w.model_id(),
+            std::slice::from_ref(&w),
+            vec![PollAnswer::new(
+                now + Duration::from_millis(3),
+                None,
+                vec![(Arc::clone(&w), None)],
+            )],
+        ));
+        assert!(
+            mon.load_snapshot().report_or_kept_for_worker(&w).is_none(),
+            "failed poll must not retain 35s-old rank 1 work using excluded rank 0 freshness"
+        );
     }
 }
 
