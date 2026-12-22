@@ -6874,10 +6874,12 @@ async fn an_http_dp_engine_profile_falls_back_on_rank_local_auth_and_client_erro
         StatusCode::OK,
     )
     .await;
+    let bad_auth_addr = bad_auth.base.strip_prefix("http://").unwrap();
+    let bad_auth_base = format!("http://u:pw@{bad_auth_addr}?token=q401@77#f");
     let shared_http = Arc::new(LazyHttpClient::deferred());
     let bad_auth_reg = WorkerRegistry::new();
     for rank in 0..3 {
-        let worker = BasicWorkerBuilder::new(&bad_auth.base)
+        let worker = BasicWorkerBuilder::new(&bad_auth_base)
             .connection_mode(ConnectionMode::Http)
             .dp_config(rank, 3)
             .api_key("wrong")
@@ -6892,15 +6894,32 @@ async fn an_http_dp_engine_profile_falls_back_on_rank_local_auth_and_client_erro
         (1, 1),
         "identical HTTP client and api_key must not resend 401 per rank"
     );
-    for res in [bad_start, bad_stop] {
+    for (op, route, res) in [
+        ("start_profile", "/start_profile", bad_start),
+        ("stop_profile", "/stop_profile", bad_stop),
+    ] {
         assert!(res.successful.is_empty());
         assert_eq!(res.failed.len(), 3);
-        for (_, err) in &res.failed {
-            assert!(err.contains("401"), "{err}");
+        let expected_err = format!(
+            "{op} failed for worker http://***@{bad_auth_addr}{route}: HTTP 401 Unauthorized"
+        );
+        for (worker, err) in &res.failed {
+            assert_eq!(err, &expected_err);
+            for secret in ["pw", "q401", "@77"] {
+                assert!(
+                    !worker.contains(secret) && !err.contains(secret),
+                    "leaked `{secret}` in ({worker}, {err})"
+                );
+            }
         }
     }
 
-    let tls_stub = spawn_profile_stub(None, true, StatusCode::OK).await;
+    let tls_stub = spawn_profile_stub(
+        Some((StatusCode::UNAUTHORIZED, "Bearer rank1-only")),
+        true,
+        StatusCode::OK,
+    )
+    .await;
     let tls_pool_reg = Arc::new(PoolBackendTlsRegistry::new());
     let pool = InferencePoolKey::new("ml", "profile-http-pool").unwrap();
     let stale_guard = PoolTlsPolicyGuard::plaintext(Arc::clone(&tls_pool_reg), pool);
@@ -6920,6 +6939,7 @@ async fn an_http_dp_engine_profile_falls_back_on_rank_local_auth_and_client_erro
             BasicWorkerBuilder::new(&tls_stub.base)
                 .connection_mode(ConnectionMode::Http)
                 .dp_config(1, 2)
+                .api_key("rank1-only")
                 .build(),
         ))
         .unwrap();
@@ -7291,6 +7311,114 @@ async fn a_grpc_dp_engine_profiles_once_across_ranks_and_falls_back_on_auth_or_p
             "{err}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_grpc_dp_engine_profile_falls_back_when_connector_rejects_stale_api_key_at_connect() {
+    #[derive(Debug)]
+    struct ConnectAuthProfileConnector {
+        stale_connects: AtomicUsize,
+        fresh_connects: AtomicUsize,
+        fresh_engine: ProfiledEngine,
+    }
+
+    #[async_trait]
+    impl EngineConnector for ConnectAuthProfileConnector {
+        async fn connect_grpc(
+            &self,
+            _base_url: &str,
+            _runtime: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("connect_grpc_with expected".to_string())
+        }
+
+        async fn connect_grpc_with(
+            &self,
+            _base_url: &str,
+            _runtime: RuntimeType,
+            dial: &EngineDial,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            match dial.api_key() {
+                Some("fresh-key") => {
+                    self.fresh_connects.fetch_add(1, Ordering::SeqCst);
+                    Ok(Arc::new(self.fresh_engine.clone()))
+                }
+                _ => {
+                    self.stale_connects.fetch_add(1, Ordering::SeqCst);
+                    Err("stale api key rejected at connect".to_string())
+                }
+            }
+        }
+
+        async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err(link.base_url)
+        }
+
+        async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let options = ProfileOptions::default();
+    let connector = Arc::new(ConnectAuthProfileConnector {
+        stale_connects: AtomicUsize::new(0),
+        fresh_connects: AtomicUsize::new(0),
+        fresh_engine: ProfiledEngine::default(),
+    });
+    let reg = WorkerRegistry::new();
+    for (rank, key) in [(0, "stale-key"), (1, "stale-key"), (2, "fresh-key")] {
+        let worker = BasicWorkerBuilder::new("grpc://profile-connect-auth:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(rank, 3)
+            .api_key(key)
+            .engine_connector(Arc::clone(&connector) as Arc<dyn EngineConnector>)
+            .build();
+        reg.register(Arc::new(worker)).unwrap();
+    }
+
+    let started = WorkerManager::start_profile_all(&reg, &options, None).await;
+    assert_eq!(
+        (
+            connector.stale_connects.load(Ordering::SeqCst),
+            connector.fresh_connects.load(Ordering::SeqCst),
+            connector.fresh_engine.starts(),
+        ),
+        (1, 1, 1),
+        "connect-time stale key rejection must skip duplicate stale rank and fall back to fresh rank"
+    );
+    let mut ok = started.successful;
+    ok.sort();
+    assert_eq!(
+        ok,
+        [
+            "grpc://profile-connect-auth:9000@0",
+            "grpc://profile-connect-auth:9000@1",
+            "grpc://profile-connect-auth:9000@2",
+        ]
+    );
+    assert!(started.failed.is_empty(), "{:?}", started.failed);
+
+    let stopped = WorkerManager::stop_profile_all(&reg, None).await;
+    assert_eq!(
+        (
+            connector.stale_connects.load(Ordering::SeqCst),
+            connector.fresh_connects.load(Ordering::SeqCst),
+            connector.fresh_engine.stops(),
+        ),
+        (1, 1, 1),
+        "already-connected fresh rank must serve stop_profile without redialing stale ranks"
+    );
+    let mut ok = stopped.successful;
+    ok.sort();
+    assert_eq!(
+        ok,
+        [
+            "grpc://profile-connect-auth:9000@0",
+            "grpc://profile-connect-auth:9000@1",
+            "grpc://profile-connect-auth:9000@2",
+        ]
+    );
+    assert!(stopped.failed.is_empty(), "{:?}", stopped.failed);
 }
 
 #[tokio::test]
