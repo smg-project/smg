@@ -118,12 +118,19 @@ impl InProcess {
         newest: &LoadSnapshot,
         cells: &'c mut SignalCells,
     ) -> Option<Signal<'c>> {
-        let (report, sampled_at) = newest.report(&worker.address)?;
-        if !report_samples(report, sampled_at, &mut worker.told.borrow_mut()) {
+        let (report, sampled_at, revision, rank_fresh_at) =
+            newest.report_with_revision(&worker.address)?;
+        if !report_samples(report, sampled_at, revision, &mut worker.told.borrow_mut()) {
             return None;
         }
         let facts = (worker.role, worker.dp_rank, worker.ranks);
-        self.build_report(document, id, facts, (report, sampled_at), cells)
+        self.build_report(
+            document,
+            id,
+            facts,
+            (report, sampled_at, rank_fresh_at),
+            cells,
+        )
     }
 
     fn build_report<'c>(
@@ -131,7 +138,11 @@ impl InProcess {
         document: &InForce,
         id: WorkerId,
         (role, dp_rank, ranks): (Role, u16, usize),
-        (report, sampled_at): (&WorkerLoadResponse, Instant),
+        (report, sampled_at, rank_fresh_at): (
+            &WorkerLoadResponse,
+            Instant,
+            Option<&[Option<Instant>]>,
+        ),
         cells: &'c mut SignalCells,
     ) -> Option<Signal<'c>> {
         self.held(move || {
@@ -139,7 +150,14 @@ impl InProcess {
             let (row, sampled_at_micros) = stated_report(report, sampled_at, role, clock);
             let signals = if document.keepers_read_signals {
                 let columns = document.spec.signal_columns();
-                stated_signals(report, sampled_at, ranks, columns, clock, cells)
+                stated_signals(
+                    report,
+                    (sampled_at, rank_fresh_at),
+                    ranks,
+                    columns,
+                    clock,
+                    cells,
+                )
             } else {
                 ReportSignals::NONE
             };
@@ -477,10 +495,15 @@ impl Loaded<'_, '_> {
         (told, cells): (&mut Vec<ReportSample>, &mut SignalCells),
         still_live: impl FnOnce(&FxHashMap<WorkerId, u64>) -> bool,
     ) -> bool {
-        let Some((report, sampled_at)) = newest.report_or_kept_for_worker(worker) else {
+        let Some((report, sampled_at, rank_fresh_at)) =
+            newest.report_or_kept_fresh_for_worker(worker)
+        else {
             return true;
         };
-        if !report_samples(report, sampled_at, told) {
+        let revision = newest
+            .update_with_revision_for(worker)
+            .map_or(0, |(_, rev, _)| rev);
+        if !report_samples(report, sampled_at, revision, told) {
             return true;
         }
         let spec = &worker.metadata().spec;
@@ -488,10 +511,13 @@ impl Loaded<'_, '_> {
         self.object
             .keeper_dispatch
             .dispatch_load(self.object, still_live, || {
-                if let Some(signal) =
-                    self.object
-                        .build_report(self.document, id, facts, (report, sampled_at), cells)
-                {
+                if let Some(signal) = self.object.build_report(
+                    self.document,
+                    id,
+                    facts,
+                    (report, sampled_at, rank_fresh_at),
+                    cells,
+                ) {
                     self.document.spec.engine().tell_loads(|tell| {
                         self.object.held(|| tell(&signal));
                     });
