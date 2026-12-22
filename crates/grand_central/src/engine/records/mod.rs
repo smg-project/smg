@@ -487,7 +487,7 @@ pub(crate) fn object_stated(worker: &dyn Worker) -> (Health, u32) {
 
 /// Writes `worker`'s report into `row` and returns whether it found one.
 /// One lookup takes the current report or the last one kept after a failed
-/// fetch, with its publication number ([`LoadSnapshot::scored_for`]). A
+/// fetch, with its publication number ([`LoadSnapshot::scored_and_window`]). A
 /// decode worker's row takes its decode position too. The decision sets its
 /// age ([`Live::age`]).
 #[inline]
@@ -497,12 +497,12 @@ fn report_into(
     clock: &DecisionClock,
     row: &mut Candidate,
 ) -> bool {
-    let Some((sample, slot)) = loads.scored_for(worker.as_ref()) else {
-        if let Some(window) = loads.sample_for(worker).and_then(|s| s.running_window) {
-            row.running_window = window;
-        }
+    let (scored, window) = loads.scored_and_window(worker.as_ref());
+    row.running_window = window.unwrap_or(row.running_window);
+    let Some(scored) = scored else {
         return false;
     };
+    let (sample, slot) = (scored.sample, scored.decode_slot);
     if row.role == Role::Decode {
         row.decode_slot = slot;
     }
@@ -510,9 +510,6 @@ fn report_into(
     row.load = Some(load);
     row.load_sampled_at_micros = sampled_at_micros;
     row.load_publication = sample.publication;
-    if let Some(window) = sample.running_window {
-        row.running_window = window;
-    }
     true
 }
 

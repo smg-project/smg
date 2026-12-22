@@ -644,9 +644,7 @@ fn has_capacity_of(
     signals: &[SignalColumn],
     at: &At,
 ) -> Result<Box<dyn Filter>, SpecError> {
-    use super::admission::{
-        limit_of, whole_percent, ABOVE_ZERO, LIMIT_BOUNDS, LIMIT_FORMS, WHOLE_HEADROOM,
-    };
+    use super::admission as adm;
     use crate::{
         document::spec::{LOAD_LIMIT_MAX, LOAD_LIMIT_MIN, MAX_ADMISSION_LOAD_LIMITS},
         stages::{
@@ -675,50 +673,43 @@ fn has_capacity_of(
         for (j, metric) in lim.metrics.iter().enumerate() {
             let (name, mult) = (metric.name.as_str(), metric.multiplier);
             let ma = At::new(format!("{}.metrics[{j}]", la.0));
+            let bad = |msg| Err(ma.bad("name", name, msg));
             if lim.metrics[..j].iter().any(|prev| prev.name == name) {
-                return Err(ma.bad("name", name, "a name stated once"));
+                return bad("a name stated once");
             }
-            match name {
-                AdmissionLoadLimit::REQUEST_PROMPT_TOKENS => request_tokens = mult,
-                AdmissionLoadLimit::REQUEST_MAX_OUTPUT_TOKENS => output_tokens = mult,
-                AdmissionLoadLimit::IN_FLIGHT => terms.push((CostTerm::InFlight, mult)),
-                _ if name.starts_with("sent.") => {
-                    return Err(ma.bad("name", name, "stateless metric only; no `sent.`"));
-                }
-                _ if name.starts_with("request.") => {
-                    return Err(ma.bad("name", name, "known `request.` or worker metric"));
-                }
-                _ if name.starts_with("candidate.") => {
-                    return Err(ma.bad("name", name, "only `candidate.in_flight` is read"));
-                }
+            match (name, name.split_once('.').map(|p| p.0)) {
+                (AdmissionLoadLimit::REQUEST_PROMPT_TOKENS, _) => request_tokens = mult,
+                (AdmissionLoadLimit::REQUEST_MAX_OUTPUT_TOKENS, _) => output_tokens = mult,
+                (AdmissionLoadLimit::IN_FLIGHT, _) => terms.push((CostTerm::InFlight, mult)),
+                (_, Some("sent")) => return bad("stateless metric only; no `sent.`"),
+                (_, Some("request")) => return bad("known `request.` or worker metric"),
+                (_, Some("candidate")) => return bad("only `candidate.in_flight` is read"),
                 _ => match named_term(signals, &ma, "name", name)? {
                     Named::Field(t) => terms.push((t, mult)),
                     Named::Signal(s) => sigs.push((name, s, mult)),
                 },
             }
             if !(mult > 0.0 && mult <= COST_PARAMETER_LIMIT) {
-                return Err(ma.bad("multiplier", mult, ABOVE_ZERO));
+                return Err(ma.bad("multiplier", mult, adm::ABOVE_ZERO));
             }
         }
         sigs.sort_unstable_by_key(|&(w, ..)| w);
-        let Some(limit) = lim.limit.as_ref() else {
-            return Err(la.bad("limit", UNSET, LIMIT_FORMS));
+        let Some(limit) = &lim.limit else {
+            return Err(la.bad("limit", UNSET, adm::LIMIT_FORMS));
         };
-        let resolved = limit_of(limit, signals, &la)?;
-        if let Capacity::Fixed(v) = limit {
-            if !(LOAD_LIMIT_MIN..=LOAD_LIMIT_MAX).contains(v) {
-                return Err(la.bad("limit", v, LIMIT_BOUNDS));
+        let resolved = adm::limit_of(limit, signals, &la)?;
+        if let Some((v, None)) = resolved {
+            if !(LOAD_LIMIT_MIN..=LOAD_LIMIT_MAX).contains(&v) {
+                return Err(la.bad("limit", v, adm::LIMIT_BOUNDS));
             }
         }
         if terms.is_empty() && sigs.is_empty() && !matches!(resolved, Some((_, Some(_)))) {
-            return Err(la.bad(
-                "metrics",
-                &lim.metrics[0].name,
-                "a worker metric or signal limit",
-            ));
+            let first = &lim.metrics[0].name;
+            return Err(la.bad("metrics", first, "a worker metric or signal limit"));
         }
-        let Some(headroom) = whole_percent(lim.headroom_percent, 0..=99) else {
-            return Err(la.bad("headroom_percent", lim.headroom_percent, WHOLE_HEADROOM));
+        let hr = lim.headroom_percent;
+        let Some(headroom) = adm::whole_percent(hr, 0..=99) else {
+            return Err(la.bad("headroom_percent", hr, adm::WHOLE_HEADROOM));
         };
         let rest = 100 - headroom;
         let target = match resolved {

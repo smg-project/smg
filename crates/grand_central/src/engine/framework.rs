@@ -6118,11 +6118,11 @@ impl Marks {
             0
         };
         let weighing = |stage: &WeightedScorer| stage.scorer.balances_load_against_affinity();
-        let has_own_limits = profile
+        let own = profile
             .filters
             .iter()
-            .any(|filter| (filter.as_ref() as &dyn Any).is::<HasCapacityLimits>());
-        let weighs = if !has_own_limits && profile.scorers.iter().any(weighing) {
+            .any(|f| (&**f as &dyn Any).is::<HasCapacityLimits>());
+        let weighs = if !own && profile.scorers.iter().any(weighing) {
             Self::WEIGHS
         } else {
             0

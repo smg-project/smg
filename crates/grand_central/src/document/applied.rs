@@ -681,16 +681,12 @@ fn reads_output_limit(doc: &PolicySpec) -> bool {
         .any(|(n, a)| doc.names_admission(n) && a.load_limits.values().flatten().any(has))
         || {
             let reached = doc.reached_profiles();
-            doc.profiles.iter().any(|(n, p)| {
-                reached(n)
-                    && p.filter.iter().any(|f| match f {
-                        FilterSpec::Params(FilterStage::HasCapacity(c)) => c
-                            .limits
-                            .iter()
-                            .any(|l| l.metrics.iter().any(|m| m.name == out)),
-                        _ => false,
-                    })
-            })
+            let has = |l: &super::spec::CapacityLimit| l.metrics.iter().any(|m| m.name == out);
+            doc.profiles
+                .iter()
+                .filter(|(n, _)| reached(n))
+                .flat_map(|(_, p)| &p.filter)
+                .any(|f| matches!(f, FilterSpec::Params(FilterStage::HasCapacity(c)) if c.limits.iter().any(has)))
         }
 }
 

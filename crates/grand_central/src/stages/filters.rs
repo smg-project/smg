@@ -553,10 +553,9 @@ impl Filter for HasRoomSignals {
 const UNDER_SLACK: f64 = 1.0 - 4096.0 * f64::EPSILON;
 
 pub(crate) fn percent_of(value: f64, percent: u8) -> f64 {
-    if percent == 100 {
-        value
-    } else {
-        value * f64::from(percent) / 100.0
+    match percent {
+        100 => value,
+        p => value * f64::from(p) / 100.0,
     }
 }
 
@@ -578,6 +577,10 @@ pub(crate) struct CapacityRule {
 }
 
 impl CapacityRule {
+    fn reads_signals(&self) -> bool {
+        !self.signals.is_empty() || matches!(self.target, CapacityTarget::Signal { .. })
+    }
+
     #[inline(always)]
     fn asked(&self, facts: &RequestFacts<'_>) -> f64 {
         f64::from(facts.max_output_tokens) * self.output_tokens
@@ -585,43 +588,36 @@ impl CapacityRule {
     }
 
     #[inline(always)]
-    fn fits(&self, asked: f64, facts: &RequestFacts<'_>, row: &Candidate) -> bool {
+    fn fits(&self, asked: f64, facts: &RequestFacts<'_>, row: &Candidate) -> Option<bool> {
         let mut used = f64::from(facts.in_flight(row)) * self.terms.in_flight + asked;
-        if let Some(report) = row.load.as_ref() {
-            if self.loads {
-                let Some(sum) = self.terms.report_sum(report) else {
-                    return false;
-                };
-                used += sum;
-            }
-            if !self.signals.is_empty() {
-                let Some(cells) = facts.signal_cells.and_then(|c| c.row(row.position)) else {
-                    return false;
-                };
-                for (sig, coeff) in &self.signals {
-                    let Some(val) = sig.among(cells, sig.oldest(facts)) else {
-                        return false;
-                    };
-                    used += val.max(0.0) * coeff;
-                }
+        if let Some(report) = row.load.as_ref().filter(|_| self.loads) {
+            used += self.terms.report_sum(report)?;
+        }
+        let cells = facts.signal_cells.filter(|_| self.reads_signals());
+        let cells = cells.and_then(|c| c.row(row.position));
+        let has_sig = row.load.is_some() || cells.is_some_and(|c| c.iter().any(|x| !x.is_none()));
+        if !self.signals.is_empty() && has_sig {
+            let cells = cells?;
+            for (sig, coeff) in &self.signals {
+                used += sig.among(cells, sig.oldest(facts))?.max(0.0) * coeff;
             }
         }
         let bound = match &self.target {
             CapacityTarget::Fixed(b) => *b,
-            CapacityTarget::Signal { .. } if row.load.is_none() => return true,
-            CapacityTarget::Signal { column, rest } => match column.read(facts, row) {
-                Some(c) if c > 0.0 => percent_of(c.clamp(LOAD_LIMIT_MIN, LOAD_LIMIT_MAX), *rest),
-                _ => return false,
-            },
+            CapacityTarget::Signal { .. } if !has_sig => return Some(true),
+            CapacityTarget::Signal { column, rest } => {
+                let c = column.among(cells?, column.oldest(facts))?;
+                (c > 0.0).then(|| percent_of(c.clamp(LOAD_LIMIT_MIN, LOAD_LIMIT_MAX), *rest))?
+            }
             CapacityTarget::RunningWindow { rest } => {
                 let w = row.load.as_ref().map(|r| r.max_running).filter(|&w| w > 0);
                 match w.unwrap_or(row.running_window) {
-                    0 => return true,
-                    window => percent_of(f64::from(window), *rest),
+                    0 => return Some(true),
+                    w => percent_of(f64::from(w), *rest),
                 }
             }
         };
-        used < bound * UNDER_SLACK
+        Some(used < bound * UNDER_SLACK)
     }
 }
 
@@ -643,13 +639,16 @@ impl Filter for HasCapacityLimits {
         for r in &self.0 {
             n.loads |= r.loads || matches!(r.target, CapacityTarget::RunningWindow { .. });
             n.prompt_size |= r.request_tokens != 0.0;
-            n.signal_cells |=
-                !r.signals.is_empty() || matches!(r.target, CapacityTarget::Signal { .. });
+            n.signal_cells |= r.reads_signals();
         }
         n
     }
-    fn keep(&self, facts: &RequestFacts<'_>, c: &Candidate, cx: &Constraints<'_>) -> bool {
-        cx.overload_lifted || self.0.iter().all(|r| r.fits(r.asked(facts), facts, c))
+    fn keep(&self, f: &RequestFacts<'_>, c: &Candidate, cx: &Constraints<'_>) -> bool {
+        cx.overload_lifted
+            || self
+                .0
+                .iter()
+                .all(|r| r.fits(r.asked(f), f, c) == Some(true))
     }
     fn retain(
         &self,
@@ -666,10 +665,9 @@ impl Filter for HasCapacityLimits {
             *slot = r.asked(facts);
         }
         kept.retain(|&i| {
-            let row = &rows[i as usize];
             self.0.iter().enumerate().all(|(k, r)| {
                 let a = asked.get(k).copied().unwrap_or_else(|| r.asked(facts));
-                r.fits(a, facts, row)
+                r.fits(a, facts, &rows[i as usize]) == Some(true)
             })
         });
     }

@@ -469,6 +469,10 @@ fn has_capacity_limits_evaluates_load_in_flight_request_window_and_signals() {
             cell(100.0, now),
             SignalCell::NONE,
             SignalCell::NONE,
+            SignalCell::NONE,
+            cell(100.0, now),
+            cell(10.0, now),
+            SignalCell::NONE,
         ],
         2,
     );
@@ -477,14 +481,10 @@ fn has_capacity_limits_evaluates_load_in_flight_request_window_and_signals() {
         signal_cells: Some(&cells),
         ..RequestFacts::default()
     };
-    let sig_rows = [0, 1, 2, 3, 4].map(|i| {
-        let mut r = candidate(i, 0);
-        r.load = Some(LoadRow::default());
-        r
-    });
+    let sig_rows = [0, 1, 2, 3, 4, 5, 6].map(|i| candidate(i, 0));
     let mut sig_kept = kept(sig_rows.len() as u32);
     sig_filter.retain(&sig_facts, &sig_rows, &cx, &mut sig_kept);
-    assert_eq!(sig_kept, [0]);
+    assert_eq!(sig_kept, [0, 4]);
 }
 
 #[cfg(feature = "in-process")]
@@ -647,6 +647,151 @@ bindings:
     );
 }
 
+#[cfg(feature = "in-process")]
+#[tokio::test(start_paused = true)]
+async fn has_capacity_limits_max_running_uses_retained_window_after_failed_idle_poll() {
+    use std::{sync::Arc, time::Duration};
+
+    use smg_worker::{
+        common_proto::EngineLoad,
+        identity::{
+            basic::{ConnectionMode, Worker},
+            builder::BasicWorkerBuilder,
+        },
+        load::monitor::poll_group_once_for_test,
+        model_card::ModelCard,
+        test_support::{no_health_check, LoadReaders, WorkerMonitor, WorkerRegistry},
+        worker::{WorkerGroupKey, WorkerStatus, WorkerType},
+    };
+
+    use crate::{
+        document::spec::{AppliedSpec, PolicySpec, API_VERSION},
+        engine::{
+            records::{DecisionClock, Live, PoolRecords},
+            view::PoolFacts,
+            Scratch,
+        },
+    };
+
+    let yaml = format!(
+        "apiVersion: {API_VERSION}
+profiles:
+  default:
+    filter:
+      - healthy
+      - has-capacity:
+          limits:
+            - limit: load.max_running
+              metrics:
+                - name: candidate.in_flight
+          refuse_when_all_overloaded: true
+    pick: passthrough
+bindings:
+  - match: {{ model: \"*\" }}
+    profile: default
+"
+    );
+    let doc: PolicySpec = serde_yaml::from_str(&yaml).expect("valid yaml");
+    let spec = AppliedSpec::validate(&doc).expect("valid spec");
+
+    let build = |url: &str, label: Option<&str>| -> Arc<dyn Worker> {
+        let mut b = <BasicWorkerBuilder>::new(url.to_owned())
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check());
+        if let Some(v) = label {
+            b = b.label("max_num_seqs", v);
+        }
+        let w = b.build();
+        w.set_status(WorkerStatus::Ready);
+        Arc::new(w)
+    };
+    let w0 = build("grpc://w0-idle-fail:8000", Some("2"));
+    let w1 = build("grpc://w1-idle-fail:8000", None);
+    let workers = [Arc::clone(&w0), Arc::clone(&w1)];
+    for _ in 0..2 {
+        w0.increment_load();
+    }
+    for _ in 0..4 {
+        w1.increment_load();
+    }
+
+    let registry = Arc::new(WorkerRegistry::new());
+    for w in &workers {
+        registry.register(Arc::clone(w)).expect("registered");
+    }
+    let interval = Duration::from_secs(1);
+    let monitor = Arc::new(WorkerMonitor::new(
+        registry,
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+    let received = tokio::time::Instant::now().into_std();
+    let idle = EngineLoad {
+        running_requests: 0,
+        waiting_requests: 0,
+        max_running_requests: 4,
+        dp_rank_count: Some(1),
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&w1, 0, &idle, received);
+    monitor.flush_pushed_for_test();
+    assert!(monitor.load_snapshot().scored_for(w1.as_ref()).is_some());
+
+    let group = WorkerGroupKey {
+        model_id: "m".into(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Grpc,
+    };
+    let failed_at = received + 2 * interval;
+    poll_group_once_for_test(&monitor, &group, interval, failed_at).await;
+    let failed = monitor.load_snapshot();
+    assert!(
+        failed.scored_for(w1.as_ref()).is_none(),
+        "failed idle poll leaves w1 unscored"
+    );
+    let (scored, window) = failed.scored_and_window(w1.as_ref());
+    assert!(scored.is_none());
+    assert_eq!(window, Some(4));
+
+    let clock = DecisionClock::new();
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let mut rows = Vec::new();
+    let mut scratch = Scratch::new();
+    let cx = Constraints::default();
+    let facts = RequestFacts {
+        model: "m",
+        ..RequestFacts::default()
+    };
+    let pick_pos = |rows: &[Candidate], pf: PoolFacts<'_>, scratch: &mut Scratch| {
+        spec.engine()
+            .decide(&facts, &pf, rows, &cx, scratch)
+            .pick()
+            .map(|p| p.targets.as_slice()[0].position)
+    };
+
+    let live = Live::at(spec.engine(), &clock, failed_at, Some(&failed), None);
+    let (written, pf) = pool.write(&workers, &live, &mut rows);
+    assert!(written[1].load.is_none());
+    assert_eq!(
+        pick_pos(written, pf, &mut scratch),
+        None,
+        "retained running_window=4 still limits w1 after failed idle poll"
+    );
+
+    w1.decrement_load();
+    let (written, pf) = pool.write(&workers, &live, &mut rows);
+    assert_eq!(
+        pick_pos(written, pf, &mut scratch),
+        Some(1),
+        "w1 is picked once in-flight drops below retained running_window=4"
+    );
+    monitor.stop().await;
+}
+
 #[test]
 fn has_capacity_limits_signal_rules_do_not_veto_or_shed_unreported_workers() {
     use crate::{
@@ -750,6 +895,118 @@ bindings:
         ),
         Decision::Shed(s) if s.reason == ShedReason::Saturated
     ));
+}
+
+#[test]
+fn has_capacity_limits_signal_rules_evaluate_supplied_cells_without_load_row() {
+    use crate::{
+        document::spec::{AppliedSpec, PolicySpec, API_VERSION},
+        engine::{
+            decision::{Decision, LiftedVeto, ShedReason},
+            view::{Phase, PoolFacts, Role, WorkerId},
+            Scratch,
+        },
+        load::{SignalCell, SignalCells},
+    };
+
+    let yaml = format!(
+        "apiVersion: {API_VERSION}
+signals:
+  kv_free: {{ unit: tokens, max_age_ms: 1000 }}
+  kv_used: {{ unit: tokens, max_age_ms: 1000 }}
+profiles:
+  default:
+    filter:
+      - healthy
+      - has-capacity:
+          limits:
+            - limit: signal.kv_free
+              metrics:
+                - name: candidate.in_flight
+            - limit: 100
+              metrics:
+                - name: signal.kv_used
+                - name: candidate.in_flight
+                  multiplier: 50
+          refuse_when_all_overloaded: true
+    pick: passthrough
+bindings:
+  - match: {{ model: \"*\" }}
+    profile: default
+"
+    );
+    let doc: PolicySpec = serde_yaml::from_str(&yaml).expect("valid yaml");
+    let spec = AppliedSpec::validate(&doc).expect("valid spec");
+    let engine = spec.engine();
+    let needs = engine.needs_for("m", Phase::Single);
+    assert!(!needs.loads && needs.signal_cells);
+
+    let now = 500_000;
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+    let make = |pos, id, in_flight| {
+        let mut r = Candidate::ready(pos, WorkerId(id), Role::Single);
+        r.in_flight = in_flight;
+        r
+    };
+    let rows = [make(0, 1, 1), make(1, 2, 1), make(2, 3, 1)];
+    let cells = SignalCells::new(
+        vec![
+            SignalCell::of(1.0, now),
+            SignalCell::of(10.0, now),
+            SignalCell::of(10.0, now),
+            SignalCell::of(60.0, now),
+            SignalCell::of(10.0, now),
+            SignalCell::of(10.0, now),
+        ],
+        2,
+    );
+    let facts = RequestFacts {
+        model: "m",
+        now_micros: now,
+        signal_cells: Some(&cells),
+        ..RequestFacts::default()
+    };
+    let decision = engine.decide(&facts, &PoolFacts::default(), &rows, &cx, &mut scratch);
+    let pick = decision
+        .pick()
+        .expect("worker 2 fits supplied signal limits");
+    assert_eq!(
+        pick.targets.as_slice()[0].position,
+        2,
+        "signal-only limits must refuse over-limit rows 0 and 1 even when Candidate::load is None"
+    );
+    assert_eq!(pick.trace.lifted, LiftedVeto::None);
+
+    let over_only = [make(0, 1, 1), make(1, 2, 1)];
+    let over_cells = SignalCells::new(
+        vec![
+            SignalCell::of(1.0, now),
+            SignalCell::of(10.0, now),
+            SignalCell::of(10.0, now),
+            SignalCell::of(60.0, now),
+        ],
+        2,
+    );
+    let over_facts = RequestFacts {
+        model: "m",
+        now_micros: now,
+        signal_cells: Some(&over_cells),
+        ..RequestFacts::default()
+    };
+    assert!(
+        matches!(
+            engine.decide(
+                &over_facts,
+                &PoolFacts::default(),
+                &over_only,
+                &cx,
+                &mut scratch,
+            ),
+            Decision::Shed(s) if s.reason == ShedReason::Saturated
+        ),
+        "all rows over supplied signal limits with load: None must shed"
+    );
 }
 
 #[test]
