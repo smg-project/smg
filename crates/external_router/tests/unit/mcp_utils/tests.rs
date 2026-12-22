@@ -1430,6 +1430,27 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
         },
         McpServerInput {
             label: "https://skipuser:skips3cr3t@mcp.example.com/mcp?api_key=skiptok".to_string(),
+            url: Some(live_backslash_url.clone()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https:/slashuser:slashs3cr3t@host/sse".to_string(),
+            url: Some(live_backslash_url.clone()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "http:/httpuser:https3cr3t@host/mcp".to_string(),
+            url: Some(live_backslash_url.clone()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https:\\bsuser:bss3cr3t@host/bs-sse".to_string(),
             url: Some(live_backslash_url),
             authorization: None,
             headers: HashMap::new(),
@@ -1482,6 +1503,12 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
             "skipuser",
             "skips3cr3t",
             "skiptok",
+            "slashuser",
+            "slashs3cr3t",
+            "httpuser",
+            "https3cr3t",
+            "bsuser",
+            "bss3cr3t",
         ] {
             if let Some(leaked) = lines.iter().find(|line| line.contains(secret)) {
                 return Err(format!("secret '{secret}' leaked in log line: {leaked}"));
@@ -1551,15 +1578,18 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
             .iter()
             .filter(|line| line.contains("WARN") && line.contains(skip_msg))
             .collect();
-        if skip_lines.len() != 2 {
+        if skip_lines.len() != 5 {
             return Err(format!(
-                "expected 2 backslash-authority skip warnings '{skip_msg}', found {} in {lines:?}",
+                "expected 5 backslash-authority skip warnings '{skip_msg}', found {} in {lines:?}",
                 skip_lines.len()
             ));
         }
         for expected_label in [
             "label=domain-creds-sse",
             "label=https://***@mcp.example.com/mcp",
+            "label=https://***@host/sse",
+            "label=http://***@host/mcp",
+            "label=https://***@host/bs-sse",
         ] {
             if !skip_lines.iter().any(|line| line.contains(expected_label)) {
                 return Err(format!(
@@ -1623,6 +1653,13 @@ async fn an_unknown_server_label_keeps_static_names_and_redacts_url_labels() {
             allowed_tools: None,
         },
         McpServerInput {
+            label: "team:prod@v2".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
             label: "https://lbluser:lbls3cr3t@mcp.example.com/mcp?api_key=lbltok".to_string(),
             url: None,
             authorization: None,
@@ -1631,6 +1668,41 @@ async fn an_unknown_server_label_keeps_static_names_and_redacts_url_labels() {
         },
         McpServerInput {
             label: "http://host/mcp?filter={}&api_key=bracetok".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https:/slashuser:slashs3cr3t@host/sse".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "http:/httpuser:https3cr3t@host/mcp".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https:\\bsuser:bss3cr3t@host/bs-sse".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: " HTTPS:/upperuser:uppers3cr3t@host/upper ".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https:ACME\\alice:domsecret@host/sse".to_string(),
             url: None,
             authorization: None,
             headers: HashMap::new(),
@@ -1649,6 +1721,17 @@ async fn an_unknown_server_label_keeps_static_names_and_redacts_url_labels() {
             "lbltok",
             "bracetok",
             "filter",
+            "slashuser",
+            "slashs3cr3t",
+            "httpuser",
+            "https3cr3t",
+            "bsuser",
+            "bss3cr3t",
+            "upperuser",
+            "uppers3cr3t",
+            "ACME",
+            "alice",
+            "domsecret",
         ] {
             if let Some(leaked) = lines.iter().find(|line| line.contains(secret)) {
                 return Err(format!("secret '{secret}' leaked in log line: {leaked}"));
@@ -1657,8 +1740,14 @@ async fn an_unknown_server_label_keeps_static_names_and_redacts_url_labels() {
         for expected in [
             "Ignoring MCP tool 'missing-static-server': no server_url and no connected MCP server of that name",
             "Ignoring MCP tool 'team@v2': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'team:prod@v2': no server_url and no connected MCP server of that name",
             "Ignoring MCP tool 'https://***@mcp.example.com/mcp': no server_url and no connected MCP server of that name",
             "Ignoring MCP tool 'http://host/mcp': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'https://***@host/sse': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'http://***@host/mcp': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'https://***@host/bs-sse': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'https://***@host/upper': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool '<redacted-url>': no server_url and no connected MCP server of that name",
         ] {
             if !lines.iter().any(|line| line.contains(expected)) {
                 return Err(format!("missing expected warning '{expected}' in {lines:?}"));

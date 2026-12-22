@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::Arc,
 };
@@ -70,7 +71,7 @@ pub async fn connect_mcp_servers(
             }
             if backslash_hides_userinfo(server_url) {
                 warn!(
-                    label = %redact_urls_in_text(&input.label),
+                    label = %redact_label(&input.label),
                     "Ignoring MCP server_url with a backslash before '@' in its authority: <redacted-url>"
                 );
                 continue;
@@ -143,7 +144,7 @@ pub async fn connect_mcp_servers(
         else if !mcp_orchestrator.has_static_server(&input.label) {
             warn!(
                 "Ignoring MCP tool '{}': no server_url and no connected MCP server of that name",
-                redact_urls_in_text(&input.label)
+                redact_label(&input.label)
             );
         } else if !mcp_servers.iter().any(|b| b.server_key == input.label) {
             mcp_servers.push(McpServerBinding {
@@ -157,6 +158,24 @@ pub async fn connect_mcp_servers(
     }
 
     mcp_servers
+}
+
+fn redact_label(label: &str) -> Cow<'_, str> {
+    let redacted = redact_urls_in_text(label);
+    let trimmed = redacted.trim_matches(|c: char| c.is_whitespace() || c.is_ascii_control());
+    let bytes = trimmed.as_bytes();
+    let is_http_scheme = bytes
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http:"))
+        || bytes
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"https:"));
+    if is_http_scheme {
+        if let Cow::Owned(masked) = redacted_url(trimmed) {
+            return Cow::Owned(masked);
+        }
+    }
+    redacted
 }
 
 fn format_connect_error(err: &McpError) -> String {
