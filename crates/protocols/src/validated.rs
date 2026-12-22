@@ -1900,20 +1900,17 @@ fn try_fill_poll_in_place<T, W, D>(
 where
     T: DeserializeOwned + Validate + Normalizable + 'static,
     W: FnOnce() -> T,
-    D: FnOnce(
-        &mut T,
-        &mut serde_json::Deserializer<serde_json::de::StrRead<'_>>,
-    ) -> Result<(), serde_json::Error>,
+    D: FnOnce(&str, &mut T) -> Option<()>,
 {
+    use crate::generate::fast_json;
+
     if let Ok(text) = std::str::from_utf8(&bytes) {
+        if !fast_json::has_object_bounds(text) {
+            return Err(bytes);
+        }
         *slot = std::task::Poll::Ready(Ok(ValidatedJson(wire_default())));
         if let std::task::Poll::Ready(Ok(ValidatedJson(data))) = slot {
-            let mut de = serde_json::Deserializer::from_str(text);
-            let guard = crate::kind_read::enter_direct::<T>();
-            let parsed = deserialize_into(data, &mut de);
-            drop(guard);
-            if parsed.is_ok() && de.end().is_ok() {
-                drop(de);
+            if deserialize_into(text, data).is_some() {
                 drop(bytes);
                 if let Err(err) = check(data) {
                     *slot = std::task::Poll::Ready(Err(err));
@@ -2049,7 +2046,7 @@ fn try_fill_fast_str<R: DeserializeOwned + Validate + Normalizable + 'static>(
 
 /// Direct `Poll::Ready` fill path for `ChatCompletionRequest` (via `typed_poll_chat`),
 /// `CompletionRequest` (via `typed_poll_completion`), `GenerateRequest` (in-place `wire_default` +
-/// `deserialize_into`), and `RerankRequest` / `TokenizeRequest` / `EmbeddingRequest` /
+/// `fast_json::try_deserialize`), and `RerankRequest` / `TokenizeRequest` / `EmbeddingRequest` /
 /// `ClassifyRequest` / `DecisionsRequest` / `SystemOneRequest` (`&str` fast path, fallback via
 /// `poll_stock_ready`).
 #[cfg(feature = "axum")]
@@ -2103,11 +2100,14 @@ fn typed_poll_direct<T: DeserializeOwned + Validate + Normalizable + 'static>(
     if let Some(gen_out) = (&mut out as &mut dyn std::any::Any)
         .downcast_mut::<PollRes<crate::generate::GenerateRequest>>()
     {
+        use crate::generate::{fast_json, GenerateRequest};
         return match try_fill_poll_in_place(
             bytes,
             gen_out,
-            crate::generate::GenerateRequest::wire_default,
-            |req, de| req.deserialize_into(de),
+            #[expect(clippy::redundant_closure, reason = "inline wire_default")]
+            #[inline(always)]
+            || GenerateRequest::wire_default(),
+            fast_json::try_deserialize,
         ) {
             Ok(()) => out,
             Err(bytes) => poll_stock_ready(bytes),
@@ -2152,7 +2152,10 @@ fn typed_poll<T: DeserializeOwned + Validate + Normalizable + 'static>(
 fn typed<T: DeserializeOwned + Validate + Normalizable + 'static>(
     bytes: Bytes,
 ) -> Result<ValidatedJson<T>, Response> {
-    if is_fast_direct::<T>() || direct_poll_fn::<T>().is_some() {
+    if is_fast_direct::<T>()
+        || std::any::TypeId::of::<T>() == std::any::TypeId::of::<crate::generate::GenerateRequest>()
+        || direct_poll_fn::<T>().is_some()
+    {
         let fallback = bytes.clone();
         return match typed_poll_direct(bytes) {
             std::task::Poll::Ready(res) => res,
@@ -8251,6 +8254,348 @@ mod pool_tests {
     }
 
     #[tokio::test]
+    async fn generate_fast_json_matches_stock_parity_across_plain_resumed_and_error_cases() {
+        use crate::generate::GenerateRequest;
+
+        let depth_body = |depth: usize| -> String {
+            let (open, close) = ("[".repeat(depth - 1), "]".repeat(depth - 1));
+            format!(r#"{{"model":"m","text":"hi","ext":{open}{close}}}"#)
+        };
+        let depth_ok = depth_body(127);
+        let depth_err = depth_body(128);
+        let dup_depth_err = format!(
+            r#"{{"model":"m","text":"hi","ext":{{"a":{}{},"a":0}}}}"#,
+            "[".repeat(126),
+            "]".repeat(126)
+        );
+        let img_depth_ok = format!(
+            r#"{{"text":"hi","image_data":{}{}}}"#,
+            "[".repeat(126),
+            "]".repeat(126)
+        );
+        let img_depth_err = format!(
+            r#"{{"text":"hi","image_data":{}{}}}"#,
+            "[".repeat(127),
+            "]".repeat(127)
+        );
+        let sess_depth_ok = format!(
+            r#"{{"text":"hi","session_params":{{"a":{}{}}}}}"#,
+            "[".repeat(125),
+            "]".repeat(125)
+        );
+        let sess_depth_err = format!(
+            r#"{{"text":"hi","session_params":{{"a":{}{}}}}}"#,
+            "[".repeat(126),
+            "]".repeat(126)
+        );
+        let sp_depth_ok = {
+            let (open, close) = ("[".repeat(124), "]".repeat(124));
+            format!(
+                r#"{{"text":"hi","sampling_params":{{"custom_params":{{"a":{open}{close}}}}}}}"#
+            )
+        };
+        let sp_depth_err = {
+            let (open, close) = ("[".repeat(125), "]".repeat(125));
+            format!(
+                r#"{{"text":"hi","sampling_params":{{"custom_params":{{"a":{open}{close}}}}}}}"#
+            )
+        };
+        let sp_dup_depth_err = format!(
+            r#"{{"text":"hi","sampling_params":{{"custom_params":{{"a":{}{},"a":0}}}}}}"#,
+            "[".repeat(125),
+            "]".repeat(125)
+        );
+        let sp_seq_depth_ok = format!(
+            r#"{{"text":"hi","sampling_params":[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,{{"a":{}{}}}]}}"#,
+            "[".repeat(124),
+            "]".repeat(124)
+        );
+        let sp_seq_depth_err = format!(
+            r#"{{"text":"hi","sampling_params":[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,{{"a":{}{}}}]}}"#,
+            "[".repeat(125),
+            "]".repeat(125)
+        );
+        let stop_nested_obj = format!(
+            r#"{{"text":"hi","sampling_params":{{"stop":{}"a\nb"{}}}}}"#,
+            "[".repeat(126),
+            "]".repeat(126)
+        );
+        let stop_nested_seq = format!(
+            r#"{{"text":"hi","sampling_params":[null,null,null,null,null,null,null,{}"a\nb"{},null,null,null,null,null,null,null,null,null,null,null,null]}}"#,
+            "[".repeat(126),
+            "]".repeat(126)
+        );
+        let flat_130 = {
+            let items = std::iter::repeat_n(r#"{"a":1}"#, 130)
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(r#"{{"model":"m","text":"hi","ext":[{items}]}}"#)
+        };
+        let cases: &[&[u8]] = &[
+            br#"{"model":"m","text":"The capital of France is","sampling_params":{"max_new_tokens":16,"temperature":0}}"#,
+            br#"{"text":"no model defaults to unknown","sampling_params":{"temperature":0.7,"max_new_tokens":128}}"#,
+            br#"{"model":"m","text":"temp decimal","sampling_params":{"temperature":0.95,"max_new_tokens":0}}"#,
+            br#"{"model":"m","text":"null sp","sampling_params":null}"#,
+            br#"{"model":"m","text":"empty sp","sampling_params":{}}"#,
+            br#"{"model":"m","text":"full sp","sampling_params":{"temperature":0.75,"max_new_tokens":64,"top_p":0.9,"top_k":40,"repetition_penalty":1.05,"ignore_eos":true,"skip_special_tokens":false,"stop":["\n","END"],"unknown_sp":{"k":[1,2]}}}"#,
+            br#"{"model":"m","text":"sci temp","sampling_params":{"temperature":1e-2,"max_new_tokens":null}}"#,
+            br#"{"model":"m","text":"neg zero","sampling_params":{"temperature":-0.0}}"#,
+            br#"{"model":"m","input_ids":[1,2,3],"sampling_params":{"max_new_tokens":8}}"#,
+            br#"{"model":"m","text":null,"input_ids":[1,2,3],"stream":true,"return_logprob":true,"lora_path":"adapter-a","return_prompt_token_ids":null}"#,
+            br#"{"model":"m","text":"flags","stream":null,"log_metrics":false,"return_hidden_states":true,"background":true,"no_logs":true,"return_bytes":true,"return_entropy":true,"return_text_in_logprobs":true,"rid":"r1","extra_key":"k1","priority":5}"#,
+            "{\"model\":\"m\",\"text\":\"你好世界 🚀 café\",\"sampling_params\":{\"max_new_tokens\":4,\"temperature\":0.5}}".as_bytes(),
+            br#"{"model":"gpt\u002d4","text":"line1\n\"quoted\"\t\\end \ud83d\ude80","sampling_params":{"max_new_tokens":4}}"#,
+            br#"{"model":"m","\u0074ext":"esc early","sampling_params":{"max_new_tokens":16,"temperature":0}}"#,
+            br#"{"model":"m","text":"esc late","sampling_params":{"max_new_tokens":16,"temperature":0.7},"str\u0065am":true,"ext\u005fa":1,"ext\u005fb":[true,null],"ext\u005fa":2}"#,
+            br#"{"model":"m","text":"hi","k\ud83d\ude80a":1,"k\ud83d\ude80b":2}"#,
+            br#"{"model":"m","text":"bad hex","ext\u+041":1}"#,
+            "{\"model\":\"m\",\"text\":\"\\é\"}".as_bytes(),
+            "{\"model\":\"m\",\"text\":\"\\🚀\"}".as_bytes(),
+            "{\"model\":\"m\",\"\\é\":1,\"text\":\"hi\"}".as_bytes(),
+            "{\"model\":\"\\é\",\"text\":\"hi\"}".as_bytes(),
+            "{\"model\":\"m\",\"text\":\"\\ué\"}".as_bytes(),
+            br#"{"model":"m","text":"a\u0000b"}"#,
+            br#"{"model":"m","text":"hi","ext":{"$serde_json::private::RawValue":"[]"}}"#,
+            br#"{"model":"m","text":"hi","ext":{"a":{"$serde_json::private::RawValue":"[1,2]"}}}"#,
+            br#"{"model":"m","text":"hi","ext":{"$serde_json::private::Number":"1"}}"#,
+            br#"{"model":"m","text":"hi","sampling_params":{"custom_params":{"$serde_json::private::RawValue":"[]"}}}"#,
+            br#"{"model":"m","text":"hi","sampling_params":{"custom_params":{"a":{"$serde_json::private::RawValue":"[]"}}}}"#,
+            br#"{"model":"m","text":"hi","session_params":{"a":{"$serde_json::private::RawValue":"[]"}}}"#,
+            br#"{"model":"m","text":"hi","image_data":{"$serde_json::private::RawValue":"[]"}}"#,
+            flat_130.as_bytes(),
+            br#"{"model":"m","text":"sp esc key","sampling_params":{"temperat\u0075re":0.5,"max_new_tokens":4,"top_\u0070":0.9}}"#,
+            b"{\n  \"model\" : \"m\",\n  \"text\" : \"pretty\",\n  \"sampling_params\" : {\n    \"max_new_tokens\" : 16,\n    \"temperature\" : 0.7\n  }\n}",
+            br#"{"model":"m","text":"seq sp","sampling_params":[0.5,16,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null]}"#,
+            br#"{"model":"m","text":"populated seq sp","sampling_params":[0.5,16,0.9,20,0.0,0.0,1.0,"END",false,true,null,"[a-z]+",null,0.1,2,[1],false,1,7,{"k":1}]}"#,
+            br#"{"model":"m","text":"seq sp stop array","sampling_params":[0.5,16,0.9,20,0.0,0.0,1.0,["\n","END"],true,false,null,null,null,0.1,2,[1],true,1,7,null]}"#,
+            br#"{"model":"m","text":"stop forms","sampling_params":{"stop":"END"}}"#,
+            br#"{"model":"m","text":"stop empty","sampling_params":{"stop":[]}}"#,
+            br#"{"model":"m","text":"stop null","sampling_params":{"stop":null}}"#,
+            br#"{"model":"m","text":"stop trailing comma","sampling_params":{"stop":["a",]}}"#,
+            br#"{"model":"m","text":"stop non-str elem","sampling_params":{"stop":["a",1]}}"#,
+            br#"{"model":"m","text":"stop obj","sampling_params":{"stop":{"a":1}}}"#,
+            stop_nested_obj.as_bytes(),
+            stop_nested_seq.as_bytes(),
+            depth_ok.as_bytes(),
+            depth_err.as_bytes(),
+            dup_depth_err.as_bytes(),
+            img_depth_ok.as_bytes(),
+            img_depth_err.as_bytes(),
+            sess_depth_ok.as_bytes(),
+            sess_depth_err.as_bytes(),
+            sp_depth_ok.as_bytes(),
+            sp_depth_err.as_bytes(),
+            sp_dup_depth_err.as_bytes(),
+            sp_seq_depth_ok.as_bytes(),
+            sp_seq_depth_err.as_bytes(),
+            b"{}",
+            br#"{"model":"m","text":""}"#,
+            br#"{"model":"m","text":"hi","sampling_params":{"temperature":-1}}"#,
+            br#"{"model":"m","text":"hi","sampling_params":{"max_new_tokens":-1}}"#,
+            br#"{"model":"m","text":"hi","sampling_params":{"max_new_tokens":1.5}}"#,
+            br#"{"model":"m","text":"hi","sampling_params":{"max_new_tokens":01}}"#,
+            br#"{"model":"m","text":"hi","sampling_params":{"max_new_tokens":4294967295}}"#,
+            br#"{"model":"m","text":"hi","sampling_params":{"max_new_tokens":4294967296}}"#,
+            br#"{"model":"m","text":"hi","sampling_params":{"temperature":1e400}}"#,
+            br#"{"model":"m","text":"hi","sampling_params":{"temperature":0.5,"temperature":0.6}}"#,
+            br#"{"model":"m","text":"hi","sampling_params":{"temperature":0.5,"temperat\u0075re":0.6}}"#,
+            br#"{"model":"m","text":"hi","log_metrics":null}"#,
+            br#"{"model":"m","text":"hi","stream":"bad"}"#,
+            br#"{"model":null,"text":"hi"}"#,
+            br#"{"model":"a","model":"b","text":"hi"}"#,
+            br#"{"model":"a","mod\u0065l":"b","text":"hi"}"#,
+            br#"{"model":"m","text":"a","text":"b"}"#,
+            br#"{"model":"m","text":"hi"} trailing"#,
+            br#"{"text":"hi"} {}"#,
+            br#"{"model":"m","text":"hi","session_params":[1,2,3]}"#,
+            br#"{"model":"m","text":"hi","sampling_params":{"custom_params":[1,2,3]}}"#,
+            br#"{"model":"m","text":"hi","session_params":123}"#,
+            br#"{"model":"m","text":"hi","sampling_params":{"custom_params":"bad"}}"#,
+            br#"{"model":"m","text":"hi","session_params":null,"sampling_params":{"custom_params":null}}"#,
+            br#"{"model":"m","text":"hi",}"#,
+            b"{broken",
+            b"\xff\xfe",
+            b"{\"model\":\"m\",\"text\":\"a\xffb\"}",
+            b"{\"model\":\"m\",\"text\":\"a\x01b\"}",
+            b"{\"model\":\"m\",\"text\":\"abcdefg\x01hij\"}",
+            br#"{"model":"m","text":"hi","sampling_params":[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[1,2,3]]}"#,
+            br#"{"model":"m","text":"\udc00"}"#,
+            br#"{"mod\udc00l":"m","text":"hi"}"#,
+            b"\x0c{\"model\":\"m\",\"text\":\"hi\"}",
+        ];
+
+        for &raw in cases {
+            STOCK_FALLBACK_CALLS.with(|calls| calls.set(0));
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(Bytes::copy_from_slice(raw)))
+                .unwrap_or_default();
+            let fast = ValidatedJson::<GenerateRequest>::from_request(req, &()).await;
+            let fast_fallbacks = STOCK_FALLBACK_CALLS.with(std::cell::Cell::get);
+            STOCK_FALLBACK_CALLS.with(|calls| calls.set(0));
+            let via_typed = typed::<GenerateRequest>(Bytes::copy_from_slice(raw));
+            let typed_fallbacks = STOCK_FALLBACK_CALLS.with(std::cell::Cell::get);
+            for (label, got, fallbacks) in [
+                ("from_request", fast, fast_fallbacks),
+                ("typed", via_typed, typed_fallbacks),
+            ] {
+                let base = stock::<GenerateRequest>(Bytes::copy_from_slice(raw));
+                match (got, base) {
+                    (Ok(ValidatedJson(a)), Ok(ValidatedJson(b))) => {
+                        let expected_fb =
+                            usize::from(raw.windows(22).any(|w| w == b"$serde_json::private::"));
+                        assert_eq!(
+                            fallbacks,
+                            expected_fb,
+                            "{label} unexpected fallback count for {:?}",
+                            String::from_utf8_lossy(raw)
+                        );
+                        assert_eq!(
+                            serde_json::to_value(&a).ok(),
+                            serde_json::to_value(&b).ok(),
+                            "{label} mismatch for {:?}",
+                            String::from_utf8_lossy(raw)
+                        );
+                    }
+                    (Err(a), Err(b)) => {
+                        if raw == br#"{"text":"hi"} {}"#
+                            || raw == stop_nested_obj.as_bytes()
+                            || raw == stop_nested_seq.as_bytes()
+                        {
+                            assert_eq!(fallbacks, 1, "{label} expected fallback");
+                        }
+                        assert_eq!(a.status(), b.status(), "{label} status mismatch");
+                        assert_eq!(
+                            a.extensions().get::<RejectionCode>(),
+                            b.extensions().get::<RejectionCode>(),
+                            "{label} code mismatch"
+                        );
+                        let ba = axum::body::to_bytes(a.into_body(), usize::MAX)
+                            .await
+                            .unwrap_or_default();
+                        let bb = axum::body::to_bytes(b.into_body(), usize::MAX)
+                            .await
+                            .unwrap_or_default();
+                        assert_eq!(
+                            ba,
+                            bb,
+                            "{label} error body mismatch for {:?}",
+                            String::from_utf8_lossy(raw)
+                        );
+                    }
+                    (a, b) => panic!(
+                        "{label} outcome mismatch ({} vs {}) for {:?}",
+                        a.is_ok(),
+                        b.is_ok(),
+                        String::from_utf8_lossy(raw)
+                    ),
+                }
+            }
+        }
+
+        // Multi-frame pending resume through `finish_bytes` shares the exact same fast path.
+        struct TwoChunkBody {
+            first: Option<Bytes>,
+            yielded: bool,
+            second: Option<Bytes>,
+        }
+        impl http_body::Body for TwoChunkBody {
+            type Data = Bytes;
+            type Error = std::convert::Infallible;
+            fn poll_frame(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+                if let Some(a) = self.first.take() {
+                    return std::task::Poll::Ready(Some(Ok(http_body::Frame::data(a))));
+                }
+                if !self.yielded {
+                    self.yielded = true;
+                    cx.waker().wake_by_ref();
+                    return std::task::Poll::Pending;
+                }
+                std::task::Poll::Ready(self.second.take().map(|b| Ok(http_body::Frame::data(b))))
+            }
+        }
+        let body = br#"{"model":"m","text":"multi-frame","sampling_params":{"max_new_tokens":16,"temperature":0.7}}"#;
+        let split = body.len() / 2;
+        STOCK_FALLBACK_CALLS.with(|calls| calls.set(0));
+        let mf_req = Request::builder()
+            .method("POST")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::new(TwoChunkBody {
+                first: Some(Bytes::copy_from_slice(&body[..split])),
+                yielded: false,
+                second: Some(Bytes::copy_from_slice(&body[split..])),
+            }))
+            .unwrap_or_default();
+        let mf = ValidatedJson::<GenerateRequest>::from_request(mf_req, &())
+            .await
+            .expect("multi-frame generate body accepted");
+        assert_eq!(STOCK_FALLBACK_CALLS.with(std::cell::Cell::get), 0);
+        let st = stock::<GenerateRequest>(Bytes::copy_from_slice(body))
+            .expect("stock generate body accepted");
+        assert_eq!(
+            serde_json::to_value(&mf.0).ok(),
+            serde_json::to_value(&st.0).ok()
+        );
+        let trailing_body = br#"{"text":"hi"} {}"#;
+        let tsplit = trailing_body.len() / 2;
+        STOCK_FALLBACK_CALLS.with(|calls| calls.set(0));
+        let mf_err_req = Request::builder()
+            .method("POST")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::new(TwoChunkBody {
+                first: Some(Bytes::copy_from_slice(&trailing_body[..tsplit])),
+                yielded: false,
+                second: Some(Bytes::copy_from_slice(&trailing_body[tsplit..])),
+            }))
+            .unwrap_or_default();
+        let mf_err = ValidatedJson::<GenerateRequest>::from_request(mf_err_req, &())
+            .await
+            .err()
+            .expect("multi-frame trailing object rejected");
+        assert_eq!(STOCK_FALLBACK_CALLS.with(std::cell::Cell::get), 1);
+        let st_err = stock::<GenerateRequest>(Bytes::copy_from_slice(trailing_body))
+            .err()
+            .expect("stock trailing object rejected");
+        assert_eq!(mf_err.status(), st_err.status());
+        assert_eq!(
+            mf_err.extensions().get::<RejectionCode>(),
+            st_err.extensions().get::<RejectionCode>()
+        );
+        let mf_err_bytes = axum::body::to_bytes(mf_err.into_body(), usize::MAX)
+            .await
+            .unwrap_or_default();
+        let st_err_bytes = axum::body::to_bytes(st_err.into_body(), usize::MAX)
+            .await
+            .unwrap_or_default();
+        assert_eq!(mf_err_bytes, st_err_bytes);
+
+        // Exhaustive bit-exact f32 parity across 0.00..=2.00 hundredths against both stock and
+        // single-rounding str::parse::<f32>() (matching serde_json/float_roundtrip).
+        for k in 0..=200u32 {
+            let dec = format!("{}.{:02}", k / 100, k % 100);
+            let s =
+                format!(r#"{{"model":"m","text":"x","sampling_params":{{"temperature":{dec}}}}}"#,);
+            let a = typed::<GenerateRequest>(Bytes::from(s.clone())).expect("fast");
+            let b = stock::<GenerateRequest>(Bytes::from(s)).expect("stock");
+            let got =
+                a.0.sampling_params
+                    .and_then(|p| p.temperature)
+                    .map(f32::to_bits);
+            assert_eq!(
+                got,
+                b.0.sampling_params
+                    .and_then(|p| p.temperature)
+                    .map(f32::to_bits)
+            );
+            assert_eq!(got, dec.parse::<f32>().ok().map(f32::to_bits));
+        }
+    }
+
+    #[tokio::test]
     async fn chat_fast_json_matches_stock_parity_across_plain_resumed_and_error_cases() {
         use crate::chat::ChatCompletionRequest;
 
@@ -8262,6 +8607,16 @@ mod pool_tests {
         };
         let depth_ok = depth_body(127);
         let depth_err = depth_body(128);
+        let lead_depth = |depth: usize| -> String {
+            let n = depth.saturating_sub(5);
+            format!(
+                r#"{{"model":"m","messages":[{{"role":"user","content":[{{"type":"text","text":"x","e":{}{}}}]}}]}}"#,
+                "[".repeat(n),
+                "]".repeat(n)
+            )
+        };
+        let lead_d127 = lead_depth(127);
+        let lead_d128 = lead_depth(128);
         let mid_depth = |depth: usize| -> String {
             let n = depth.saturating_sub(5);
             format!(
@@ -8307,6 +8662,15 @@ mod pool_tests {
             br#"{"model":"m","messages":[{"role":"user","content":"a\nb","name":"alice"}]}"#;
         let seq_after_plain =
             br#"{"model":"m","messages":[{"role":"user","content":"hi"},["tool","result","c1"]]}"#;
+        let sys_img_parts = br#"{"model":"m","messages":[{"role":"system","content":"You are a helpful vision assistant."},{"role":"user","content":[{"type":"text","text":"Describe"},{"type":"image_url","image_url":{"url":"https://example.com/a.jpg","detail":"auto"}}]}]}"#;
+        let sys_two_tc = br#"{"model":"m","messages":[{"role":"system","content":"You are helpful."},{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f1","arguments":"{\"a\":1}"}},{"id":"c2","type":"function","function":{"name":"f2","arguments":"{\"b\":2}"}}]},{"role":"tool","tool_call_id":"c1","content":"1"},{"role":"tool","tool_call_id":"c2","content":"2"}]}"#;
+        let sys_name = br#"{"model":"m","messages":[{"role":"system","content":"You are helpful."},{"role":"user","content":"hi","name":"alice"}]}"#;
+        let sys_reasoning = br#"{"model":"m","messages":[{"role":"system","content":"You are helpful."},{"role":"assistant","content":"done","reasoning_content":"step 1\nstep 2"}]}"#;
+        let ten_plain_late_name = {
+            let mut turns = vec![r#"{"role":"user","content":"plain turn"}"#.to_string(); 10];
+            turns.push(r#"{"role":"user","content":"final","name":"alice"}"#.to_string());
+            format!(r#"{{"model":"m","messages":[{}]}}"#, turns.join(","))
+        };
         let cases: &[&[u8]] = &[
             br#"{"model":"m","messages":[{"role":"system","content":"You are helpful."},{"role":"developer","content":"Be brief."},{"role":"user","content":"Hello!"},{"role":"assistant","content":"Hi there!"}]}"#,
             "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"你好世界 🚀 café\"}]}".as_bytes(),
@@ -8320,6 +8684,11 @@ mod pool_tests {
             esc_unknown,
             esc_with_name,
             seq_after_plain,
+            sys_img_parts,
+            sys_two_tc,
+            sys_name,
+            sys_reasoning,
+            ten_plain_late_name.as_bytes(),
             large_fallback.as_bytes(),
             esc_turns_10.as_bytes(),
             esc_turns_18.as_bytes(),
@@ -8332,6 +8701,8 @@ mod pool_tests {
             depth_ok.as_bytes(),
             depth_err.as_bytes(),
             dup_depth_128.as_bytes(),
+            lead_d127.as_bytes(),
+            lead_d128.as_bytes(),
             mid_d127.as_bytes(),
             mid_d128.as_bytes(),
             br#"{"model":"m","messages":[]}"#,
@@ -8365,9 +8736,21 @@ mod pool_tests {
             esc_unknown,
             esc_with_name,
             seq_after_plain,
+            sys_img_parts,
+            sys_two_tc,
+            sys_name,
+            sys_reasoning,
+            ten_plain_late_name.as_bytes(),
+            lead_d127.as_bytes(),
+            mid_d127.as_bytes(),
             large_fallback.as_bytes(),
             esc_turns_10.as_bytes(),
             esc_turns_18.as_bytes(),
+        ];
+        let must_reject_recursion: &[&[u8]] = &[
+            depth_err.as_bytes(),
+            lead_d128.as_bytes(),
+            mid_d128.as_bytes(),
         ];
         let mut accepted_count = 0usize;
         for &raw in cases {
@@ -8384,6 +8767,13 @@ mod pool_tests {
                 assert!(
                     fast.is_ok() && base.is_ok(),
                     "expected acceptance for {:?}",
+                    String::from_utf8_lossy(raw)
+                );
+            }
+            if must_reject_recursion.contains(&raw) {
+                assert!(
+                    fast.is_err() && base.is_err(),
+                    "expected recursion-limit rejection for {:?}",
                     String::from_utf8_lossy(raw)
                 );
             }
@@ -8422,6 +8812,13 @@ mod pool_tests {
                         "error body mismatch for {:?}",
                         String::from_utf8_lossy(raw)
                     );
+                    if must_reject_recursion.contains(&raw) {
+                        assert!(
+                            String::from_utf8_lossy(&ba).contains("recursion limit exceeded"),
+                            "expected recursion limit error, got {:?}",
+                            String::from_utf8_lossy(&ba)
+                        );
+                    }
                 }
                 (a, b) => panic!(
                     "outcome mismatch ({} vs {}) for {:?}",

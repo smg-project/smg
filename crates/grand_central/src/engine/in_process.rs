@@ -1049,7 +1049,7 @@ impl InProcess {
             self.told_of(stood, sends, held, said);
             // The old engine took its charge with it. Don't consult the listing for that charge.
             self.lease_said(held, said, None);
-            self.wake_owed(document);
+            self.wake_owed_in_word(document);
             return;
         }
         if document.settles_alone {
@@ -1076,19 +1076,19 @@ impl InProcess {
         self.told_taken(document, held, said);
         if !document.settles {
             self.lease_said(held, said, None);
-            self.wake_owed(document);
+            self.wake_owed_in_word(document);
             return;
         }
         let admitted = document.spec.engine().admitted();
         let untrued = self.lease_said(held, said, admitted.map(|admitted| &**admitted));
-        self.wake_owed(document);
+        self.wake_owed_in_word(document);
         self.settling(document, held, said, untrued);
     }
 
     #[inline(always)]
     fn told_own(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
         self.told_taken(document, held, said);
-        self.wake_owed(document);
+        self.wake_owed_in_word(document);
     }
 
     #[inline(always)]

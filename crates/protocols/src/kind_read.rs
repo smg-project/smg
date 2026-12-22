@@ -87,6 +87,16 @@ pub(crate) fn list<'de, T: ByKind + Deserialize<'de>, D: Deserializer<'de>>(
     }
 }
 
+#[cfg(feature = "axum")]
+pub(crate) fn one<'de, T: ByKind + Deserialize<'de>, D: Deserializer<'de>>(
+    d: D,
+) -> Result<T, D::Error> {
+    let (mut s, mut b) = (FirstSlot(None), None);
+    let (items, before, of) = (&mut s, &mut b, PhantomData);
+    Item::<T, Outer, _> { items, before, of }.deserialize(d)?;
+    s.0.ok_or_else(|| de::Error::missing_field(T::KEY))
+}
+
 #[inline]
 pub(crate) fn list_nested<'de, T: ByKind + Deserialize<'de>, D: Deserializer<'de>>(
     deserializer: D,

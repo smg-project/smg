@@ -51,9 +51,20 @@ pub(super) enum LoadOutcome {
 }
 
 impl LoadOutcome {
+    #[cfg(test)]
     pub(super) fn report(load: Arc<WorkerLoadResponse>) -> Self {
+        Self::report_with_observe(load, &[])
+    }
+
+    pub(super) fn report_with_observe(
+        load: Arc<WorkerLoadResponse>,
+        placeholder_observe: &[(i32, Instant)],
+    ) -> Self {
         let sampled_at = load.sampled_at.unwrap_or_else(Instant::now);
-        Self::Report(Reading::new(load, sampled_at, SampleState::Live), None)
+        Self::Report(
+            Reading::with_observe(load, sampled_at, SampleState::Live, placeholder_observe),
+            None,
+        )
     }
 
     pub(super) fn replayed(mut self) -> Self {
@@ -222,26 +233,54 @@ pub(super) struct Reading {
     window_incomplete: bool,
     window_transient: bool,
     state: SampleState,
-    busy: bool,
+    /// Newest sample instant of a current rank with running or waiting work, read at ingestion;
+    /// `None` when all are idle or the reading was not built `Live`. Retention ages the older of
+    /// this and `sampled_at`, since a mixed poll stamps its own rows after the report's instant.
+    busy_sampled_at: Option<Instant>,
+    placeholder_waiting: bool,
     replayed: bool,
     decode_slot: Option<NonZeroU32>,
     decode_mean: Option<DecodeMeanSample>,
     unmeasured_decode: bool,
+    overlap: Option<Box<[OverlapRank]>>,
     complete: Option<(usize, Instant)>,
 }
 
 impl Reading {
     fn new(load: Arc<WorkerLoadResponse>, sampled_at: Instant, state: SampleState) -> Self {
+        Self::with_observe(load, sampled_at, state, &[])
+    }
+
+    fn with_observe(
+        load: Arc<WorkerLoadResponse>,
+        sampled_at: Instant,
+        state: SampleState,
+        placeholder_observe: &[(i32, Instant)],
+    ) -> Self {
         // A gateway rollup can hold a whole fleet. Classify it once before publication.
         let mut window = WindowAccumulator::default();
-        let (busy, n, lo) = load
-            .current_ranks()
-            .fold((false, 0, None), |(b, n, lo), r| {
+        let (busy_at, n, lo, has_ph, has_wait) = load.current_ranks().fold(
+            (None, 0, None, false, false),
+            |(busy_at, n, lo, has_ph, has_wait), r| {
                 let at = r.sampled_at.unwrap_or(sampled_at);
-                let b = b || r.num_running_reqs > 0 || r.num_waiting_reqs > 0;
+                let busy_at = if r.num_running_reqs > 0 || r.num_waiting_reqs > 0 {
+                    Some(busy_at.map_or(at, |p: Instant| p.max(at)))
+                } else {
+                    busy_at
+                };
+                let wait = r.num_waiting_uncached_tokens > 0
+                    || (!r.is_placeholder && r.num_waiting_reqs > 0);
                 window.push(r.max_running_requests);
-                (b, n + 1, Some(lo.map_or(at, |p: Instant| p.min(at))))
-            });
+                (
+                    busy_at,
+                    n + 1,
+                    Some(lo.map_or(at, |p: Instant| p.min(at))),
+                    has_ph || r.is_placeholder,
+                    has_wait || wait,
+                )
+            },
+        );
+        let busy_sampled_at = busy_at.filter(|_| state == SampleState::Live);
         let complete = (load.lists_every_rank() && n == load.loads.len())
             .then(|| (n, lo.unwrap_or(sampled_at)));
         let (running_window, window_incomplete) = if state == SampleState::Starting {
@@ -255,6 +294,31 @@ impl Reading {
         } else {
             (None, true)
         };
+        let placeholder_waiting = has_ph && has_wait;
+        let overlap = placeholder_waiting.then(|| {
+            load.current_ranks()
+                .map(|row| {
+                    let s_at = row.sampled_at.unwrap_or(sampled_at);
+                    let observe_at = if row.is_placeholder {
+                        placeholder_observe
+                            .iter()
+                            .find_map(|&(rank, at)| (rank == row.dp_rank).then_some(at))
+                            .unwrap_or(s_at)
+                    } else {
+                        s_at
+                    };
+                    OverlapRank {
+                        dp_rank: row.dp_rank,
+                        observe_at,
+                        sampled_at: s_at,
+                        waiting_tokens: row.num_waiting_uncached_tokens.max(0) as u32,
+                        waiting_reqs: row.num_waiting_reqs.max(0) as u32,
+                        is_placeholder: row.is_placeholder,
+                    }
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
         Self {
             load,
             sampled_at,
@@ -264,11 +328,13 @@ impl Reading {
             window_incomplete,
             window_transient: false,
             state,
-            busy: state == SampleState::Live && busy,
+            busy_sampled_at,
+            placeholder_waiting,
             replayed: false,
             decode_slot: None,
             decode_mean: None,
             unmeasured_decode: false,
+            overlap,
             complete,
         }
     }
@@ -380,8 +446,11 @@ impl Reading {
             return None;
         }
         let recent = failed_at
-            .is_some_and(|now| now.saturating_duration_since(self.sampled_at) < KEPT_REPORT_LIFE);
-        let next = if recent && self.busy {
+            .zip(self.busy_sampled_at)
+            .is_some_and(|(now, busy_at)| {
+                now.saturating_duration_since(self.sampled_at.min(busy_at)) < KEPT_REPORT_LIFE
+            });
+        let next = if recent {
             SampleState::KeptForScoring
         } else {
             SampleState::AdmissionOnly
@@ -433,6 +502,7 @@ impl LoadEntry {
             publication: self.publication,
             starting: sample.state == SampleState::Starting,
             running_window: sample.running_window,
+            overlap: sample.overlap.as_deref(),
         })
     }
 
@@ -444,6 +514,12 @@ impl LoadEntry {
 
     fn is_scored(&self) -> bool {
         self.sample.as_ref().is_some_and(Reading::scored)
+    }
+
+    fn has_placeholder_waiting(&self) -> bool {
+        self.sample
+            .as_ref()
+            .is_some_and(|s| s.scored() && s.placeholder_waiting)
     }
 }
 
@@ -491,6 +567,28 @@ pub struct LoadSample<'a> {
     /// rank IDs together states its current ranks' sum when each states a window, and later
     /// reports keep the window from before it.
     pub running_window: Option<u32>,
+    /// Current-rank overlap metadata when the sample mixes a placeholder with waiting work.
+    /// Kept on `AdmissionOnly` samples too; scoring gates on [`LoadSnapshot::overlap_ranks_for`].
+    pub overlap: Option<&'a [OverlapRank]>,
+}
+
+/// Current-rank overlap metadata for a report mixing a placeholder with waiting work
+/// ([`LoadSnapshot::has_placeholder_waiting`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverlapRank {
+    /// Data-parallel rank identifier (`SchedulerLoadSnapshot::dp_rank`).
+    pub dp_rank: i32,
+    /// Gateway-clock observation instant: un-margined receipt minus age for pushed
+    /// non-ZMQ placeholders, and `sampled_at` for reported, ZMQ, and polled ranks.
+    pub observe_at: Instant,
+    /// Row sample instant on the gateway clock (`SchedulerLoadSnapshot::sampled_at`), margin included.
+    pub sampled_at: Instant,
+    /// Queued uncached tokens clamped at zero (`SchedulerLoadSnapshot::num_waiting_uncached_tokens`).
+    pub waiting_tokens: u32,
+    /// Queued request count clamped at zero (`SchedulerLoadSnapshot::num_waiting_reqs`).
+    pub waiting_reqs: u32,
+    /// Whether this row is a servicer placeholder (`SchedulerLoadSnapshot::is_placeholder`).
+    pub is_placeholder: bool,
 }
 
 /// Active-KV totals summed O(1) over scored decode reports.
@@ -910,6 +1008,7 @@ impl<'a> Iterator for ChangedKeysIter<'a> {
 pub struct LoadSnapshot {
     entries: PersistentMap<LoadEntry>,
     counts: DecodeCounts,
+    placeholder_waiting: usize,
     baselines: LocalBaselines,
     stream: u64,
     sequence: u64,
@@ -976,8 +1075,9 @@ impl LoadSnapshot {
         Some((sample.load.as_ref(), sample.sampled_at, slot))
     }
 
-    /// After a failed poll, only a report with running or waiting work remains eligible, until an
-    /// answer, departure, rebuild or a poll finding it 30 seconds old.
+    /// After a failed poll, only a report whose running or waiting work was sampled in the last 30
+    /// seconds remains eligible, until an answer, departure, rebuild or a poll finding either the
+    /// report or that work 30 seconds old.
     pub fn report_or_kept(&self, url: &str) -> Option<(&WorkerLoadResponse, Instant)> {
         let sample = self.entries.get(url)?.sample.as_ref()?;
         sample
@@ -1014,6 +1114,12 @@ impl LoadSnapshot {
     /// reports. Retired reports awaiting eviction can only make this conservative.
     pub fn all_decodes_measured(&self) -> bool {
         self.counts.unmeasured == 0 && !self.counts.pages.is_empty()
+    }
+
+    /// Whether any scored report mixes a current placeholder rank with waiting queue work.
+    #[inline]
+    pub fn has_placeholder_waiting(&self) -> bool {
+        self.placeholder_waiting > 0
     }
 
     fn decode_bucket(&self, model: &str) -> Option<&DecodeModelTotals> {
@@ -1097,6 +1203,14 @@ impl LoadSnapshot {
         sample
             .scored()
             .then_some((sample.load.as_ref(), sample.sampled_at))
+    }
+
+    /// Authoritative scored-sample gate for current-rank overlap metadata: `Some` only when
+    /// `worker` holds a scored report mixing a placeholder with waiting work (`None` for
+    /// `AdmissionOnly` samples, even though [`LoadSample::overlap`] remains populated).
+    #[inline]
+    pub fn overlap_ranks_for(&self, worker: &dyn Worker) -> Option<&[OverlapRank]> {
+        self.scored_for(worker)?.0.overlap
     }
 
     /// The live or kept-for-scoring report, only if `worker` produced it, with its publication
@@ -1258,6 +1372,7 @@ impl LoadSnapshot {
         let published_at = Instant::now();
         let publication = next_publication();
         let mut counts = DecodeCounts::default();
+        let mut placeholder_waiting = 0usize;
         let mut baselines = LocalBaselines::default();
         let entries = loads
             .into_iter()
@@ -1297,12 +1412,14 @@ impl LoadSnapshot {
                     published_at: at,
                     sample: Some(sample),
                 };
+                placeholder_waiting += usize::from(entry.has_placeholder_waiting());
                 (Arc::<str>::from(url.as_str()), entry)
             })
             .collect();
         Arc::new(Self {
             entries,
             counts,
+            placeholder_waiting,
             baselines,
             ..Self::default()
         })
@@ -1328,6 +1445,7 @@ impl TestFeed {
         let published_at = Instant::now();
         let publication = next_publication();
         let mut counts = DecodeCounts::default();
+        let mut placeholder_waiting = 0usize;
         let entries = loads
             .iter()
             .map(|(url, load)| {
@@ -1342,12 +1460,14 @@ impl TestFeed {
                     published_at: at,
                     sample: Some(sample),
                 };
+                placeholder_waiting += usize::from(entry.has_placeholder_waiting());
                 (Arc::<str>::from(url.as_str()), entry)
             })
             .collect();
         self.0.send_replace(Arc::new(LoadSnapshot {
             entries,
             counts,
+            placeholder_waiting,
             ..LoadSnapshot::default()
         }));
     }
@@ -1386,6 +1506,7 @@ impl TestFeed {
                     Reading::new(Arc::clone(&idle), now, SampleState::Starting),
                 )
             });
+        let mut placeholder_waiting = 0usize;
         let entries = reported
             .chain(starting)
             .map(|(url, sample)| {
@@ -1395,11 +1516,13 @@ impl TestFeed {
                     published_at: sample.sampled_at,
                     sample: Some(sample),
                 };
+                placeholder_waiting += usize::from(entry.has_placeholder_waiting());
                 (Arc::<str>::from(url), entry)
             })
             .collect();
         self.0.send_replace(Arc::new(LoadSnapshot {
             entries,
+            placeholder_waiting,
             ..LoadSnapshot::default()
         }));
     }
@@ -1419,6 +1542,7 @@ impl TestFeed {
             .collect();
         let published_at = Instant::now();
         let publication = next_publication();
+        let mut placeholder_waiting = 0usize;
         let mut counts = DecodeCounts::default();
         let mut baselines = LocalBaselines::default();
         let entries = loads
@@ -1447,12 +1571,14 @@ impl TestFeed {
                     published_at: sampled_at,
                     sample: Some(sample),
                 };
+                placeholder_waiting += usize::from(entry.has_placeholder_waiting());
                 (Arc::<str>::from(url.as_str()), entry)
             })
             .collect();
         self.0.send_replace(Arc::new(LoadSnapshot {
             entries,
             counts,
+            placeholder_waiting,
             baselines,
             ..LoadSnapshot::default()
         }));
@@ -1672,9 +1798,12 @@ impl<G: Generation> LoadState<G> {
                             .is_some_and(|s| s.retained_state(Some(now)).is_some())
                         {
                             let was_scored = old.is_scored();
+                            let was_ph = old.has_placeholder_waiting();
                             let key = snapshot.entries.key(url);
                             if let Some(slot) = snapshot.entries.get_mut(url) {
                                 if slot.sample.as_mut().is_some_and(|s| s.retain(Some(now))) {
+                                    snapshot.placeholder_waiting -=
+                                        usize::from(was_ph && !slot.has_placeholder_waiting());
                                     if was_scored && !slot.is_scored() {
                                         if let Some(sample) = slot.sample.as_mut() {
                                             snapshot.counts.retire_mean(sample);
@@ -1693,6 +1822,8 @@ impl<G: Generation> LoadState<G> {
                         let was_scored = old.is_scored();
                         if let Some(key) = snapshot.entries.key(url) {
                             snapshot.counts.remove(old);
+                            snapshot.placeholder_waiting -=
+                                usize::from(old.has_placeholder_waiting());
                             snapshot.baselines.remove(old);
                             snapshot.entries.remove(url);
                             if was_scored {
@@ -1712,14 +1843,17 @@ impl<G: Generation> LoadState<G> {
                 published_at: sample.as_ref().map_or(now, |s| now.max(s.sampled_at)),
                 sample,
             };
+            let now_placeholder = entry.has_placeholder_waiting();
             let mut was_scored = false;
             snapshot.entries.upsert(url, entry, |old| {
                 snapshot.counts.remove(old);
+                snapshot.placeholder_waiting -= usize::from(old.has_placeholder_waiting());
                 if old.sample.as_ref().and_then(|s| s.baseline_slot) != kept_baseline_slot {
                     snapshot.baselines.remove(old);
                 }
                 was_scored = old.is_scored();
             });
+            snapshot.placeholder_waiting += usize::from(now_placeholder);
             if let Some(key) = snapshot.entries.key(url) {
                 if now_scored || was_scored {
                     touched.push(Arc::clone(&key));
@@ -1818,10 +1952,12 @@ impl<G: Generation> LoadState<G> {
                     continue;
                 }
                 let was_scored = entry.is_scored();
+                let was_placeholder = entry.has_placeholder_waiting();
                 if let Some(key) = snapshot.entries.key(url) {
                     snapshot.counts.remove(entry);
                     snapshot.baselines.remove(entry);
                     if snapshot.entries.remove(url) {
+                        snapshot.placeholder_waiting -= usize::from(was_placeholder);
                         if was_scored {
                             cleared.push(Arc::clone(&key));
                         }
@@ -1849,7 +1985,10 @@ impl<G: Generation> LoadState<G> {
                     .is_some_and(|w| self.is_current_incarnation(&w));
                 if current {
                     let was_scored = entry.is_scored();
+                    let was_ph = entry.has_placeholder_waiting();
                     if entry.sample.as_mut().is_some_and(|s| s.retain(None)) {
+                        snapshot.placeholder_waiting -=
+                            usize::from(was_ph && !entry.has_placeholder_waiting());
                         if was_scored && !entry.is_scored() {
                             if let Some(sample) = entry.sample.as_mut() {
                                 snapshot.counts.retire_mean(sample);
@@ -1860,6 +1999,7 @@ impl<G: Generation> LoadState<G> {
                     }
                 } else {
                     snapshot.counts.remove(entry);
+                    snapshot.placeholder_waiting -= usize::from(entry.has_placeholder_waiting());
                     snapshot.baselines.remove(entry);
                     if entry.is_scored() {
                         touched.push(Arc::clone(key));
@@ -1887,6 +2027,7 @@ impl<G: Generation> LoadState<G> {
             {
                 snapshot.entries = PersistentMap::default();
                 snapshot.counts = DecodeCounts::default();
+                snapshot.placeholder_waiting = 0;
                 snapshot.baselines = LocalBaselines::default();
                 changed.record_all();
             }
@@ -1908,6 +2049,7 @@ impl<G: Generation> LoadState<G> {
                 return;
             };
             sample.sampled_at -= by;
+            sample.busy_sampled_at = sample.busy_sampled_at.map(|at| at - by);
             changed.record(key);
         });
     }
@@ -1969,6 +2111,19 @@ fn collect_gauge_updates(
     }
 }
 
+fn same_overlap(old: Option<&[OverlapRank]>, new: Option<&[OverlapRank]>) -> bool {
+    match (old, new) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .enumerate()
+                    .all(|(i, oa)| a[..i].iter().all(|p| p.dp_rank != oa.dp_rank) && b.contains(oa))
+        }
+        _ => false,
+    }
+}
+
 /// Whether a replayed push repeats the live report: rows pair one-to-one by
 /// `dp_rank` in any order, so a rank listed twice on file never matches.
 fn same_published_push(old: &Reading, new: &Reading) -> bool {
@@ -1977,6 +2132,7 @@ fn same_published_push(old: &Reading, new: &Reading) -> bool {
         && new.state == SampleState::Live
         && old.window_transient == new.window_transient
         && old.sampled_at == new.sampled_at
+        && same_overlap(old.overlap.as_deref(), new.overlap.as_deref())
         && ol.source == nl.source
         && ol.dp_rank_count == nl.dp_rank_count
         && ol.dp_rank_count_unverified == nl.dp_rank_count_unverified
