@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    engine::view::Health,
+    engine::view::{Health, LoadRow},
     stages::scorers::tests::{candidate, kept},
 };
 
