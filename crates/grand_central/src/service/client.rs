@@ -24,7 +24,7 @@ use crate::service::{
     },
     protocol::{
         frame_ranges::{MAX_FRAME, MAX_REQUEST_ID, VETOES_MAX},
-        PRINCIPAL_ENTRY, PROTOCOL_FLOOR, PROTOCOL_VERSION,
+        PRINCIPAL_ENTRY, PROTOCOL_FLOOR, PROTOCOL_VERSION, WATCH_CAUGHT_UP,
     },
 };
 
@@ -584,6 +584,7 @@ fn fit(request: &mut DecideRequest) -> Result<usize, Error> {
 #[derive(Debug)]
 pub struct Watch {
     events: Streaming<WorkerEvent>,
+    caught_up: bool,
 }
 
 impl Watch {
@@ -593,9 +594,15 @@ impl Watch {
         wait: Duration,
     ) -> Result<Self, Error> {
         let response = answered("the watch's open", wait, stub.watch_workers(request)).await??;
+        let caught_up = response.metadata().get(WATCH_CAUGHT_UP).is_some();
         Ok(Self {
             events: response.into_inner(),
+            caught_up,
         })
+    }
+
+    pub(crate) fn caught_up(&self) -> bool {
+        self.caught_up
     }
 
     /// This wait holds no bound of the client's; a silent peer ends it through the channel's
