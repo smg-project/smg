@@ -244,6 +244,14 @@ fn whitespace_free_url_list_is_scanned_in_linear_time() {
             "repeated quote-comma in query",
             format!("\"https://a?{}x", "\",".repeat(500_000)),
         ),
+        (
+            "repeated quoted named fields",
+            format!("\"https://a?{}x", "\",a=\"".repeat(200_000)),
+        ),
+        (
+            "quoted url list with spaced tail",
+            format!("{}[\"prod west\"]", "\"https://a?k=1\",".repeat(65_000)),
+        ),
     ] {
         let started = std::time::Instant::now();
         let _ = redact_http_urls_in_text(&adversarial);

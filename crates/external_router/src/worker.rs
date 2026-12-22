@@ -198,19 +198,37 @@ fn http_scheme_len(bytes: &[u8]) -> Option<usize> {
     })
 }
 
+#[derive(Default, Clone, Copy)]
+struct QuoteRun {
+    pos: usize,
+    end: usize,
+    in_q: bool,
+    ok: bool,
+}
+
 #[derive(Default)]
 struct ScanCache {
     authority_at: (usize, Option<usize>),
-    quote_parity: (usize, usize, u8),
+    quote_runs: [[QuoteRun; 2]; 3],
 }
 
-fn quote_bit(b: u8) -> u8 {
+fn quote_idx(b: u8) -> Option<usize> {
     match b {
-        b'"' => 1,
-        b'\'' => 2,
-        b'`' => 4,
-        _ => 0,
+        b'"' => Some(0),
+        b'\'' => Some(1),
+        b'`' => Some(2),
+        _ => None,
     }
+}
+
+fn is_quote_opener(prev: u8) -> bool {
+    matches!(prev, b'=' | b':' | b',' | b';' | b'(' | b'[' | b'{' | b'<')
+}
+
+fn is_quote_closer_tail(tail: &str) -> bool {
+    tail.chars().next().is_none_or(|c| {
+        c.is_whitespace() || c.is_control() || matches!(c, ',' | ';' | ':' | ')' | ']' | '}' | '>')
+    })
 }
 
 impl ScanCache {
@@ -224,26 +242,58 @@ impl ScanCache {
         self.authority_at.1.is_some_and(|pos| pos >= at)
     }
 
-    fn remaining_quote_even(&mut self, text: &str, from: usize, close: u8) -> bool {
-        let bit = quote_bit(close);
-        if bit == 0 {
+    fn suffix_quotes_valid(&mut self, text: &str, from: usize, close: u8) -> bool {
+        let Some(idx) = quote_idx(close) else {
             return true;
+        };
+        let bytes = text.as_bytes();
+        let runs = &mut self.quote_runs[idx];
+        for run in runs.iter_mut() {
+            if run.pos <= from && from < run.end {
+                for &b in &bytes[run.pos..from] {
+                    if b == close {
+                        run.in_q = !run.in_q;
+                    }
+                }
+                run.pos = from;
+                if !run.in_q {
+                    return run.ok;
+                }
+            }
         }
-        if from >= self.quote_parity.1 || from < self.quote_parity.0 {
-            let end = text[from..]
-                .find(|c: char| c.is_whitespace() || c.is_control())
-                .map_or(text.len(), |i| from + i);
-            let mask = text.as_bytes()[from..end]
-                .iter()
-                .fold(0, |m, &b| m ^ quote_bit(b));
-            self.quote_parity = (from, end, mask);
-        } else {
-            self.quote_parity.2 = text.as_bytes()[self.quote_parity.0..from]
-                .iter()
-                .fold(self.quote_parity.2, |m, &b| m ^ quote_bit(b));
-            self.quote_parity.0 = from;
+        let mut in_q = false;
+        let (mut end, mut ok) = (text.len(), true);
+        for (offset, ch) in text[from..].char_indices() {
+            let i = from + offset;
+            if !in_q && (ch.is_whitespace() || ch.is_control()) {
+                end = i;
+                break;
+            }
+            if ch == char::from(close) {
+                let valid = if in_q {
+                    is_quote_closer_tail(&text[i + 1..])
+                } else {
+                    i > 0 && is_quote_opener(bytes[i - 1])
+                };
+                if !valid {
+                    end = i + 1;
+                    ok = false;
+                    break;
+                }
+                in_q = !in_q;
+            }
         }
-        self.quote_parity.2 & bit == 0
+        if ok && in_q {
+            ok = false;
+        }
+        let slot = usize::from(runs[0].pos <= from && from < runs[0].end);
+        runs[slot] = QuoteRun {
+            pos: from,
+            end,
+            in_q: false,
+            ok,
+        };
+        ok
     }
 }
 
@@ -281,7 +331,7 @@ fn is_closing_delim(
     cache: &mut ScanCache,
 ) -> bool {
     let rest = &text[at + 1..];
-    if in_query && quote_bit(close) != 0 && rest.as_bytes().first() == Some(&close) {
+    if in_query && quote_idx(close).is_some() && rest.as_bytes().first() == Some(&close) {
         return false;
     }
     if at >= skip.0 {
@@ -317,7 +367,7 @@ fn is_closing_delim(
         && (starts_with_scheme(next_bytes)
             || (allow_bare_http && http_scheme_len(next_bytes).is_some()))
         && (!in_query
-            || cache.remaining_quote_even(text, at + 1, close)
+            || cache.suffix_quotes_valid(text, at + 1, close)
             || (close == b'`' && {
                 let end = after_open
                     .find(|c: char| c == '`' || c.is_whitespace() || c.is_control())
@@ -327,11 +377,11 @@ fn is_closing_delim(
     let is_field = allow_bare_http
         && starts_with_named_field(rest)
         && if in_query {
-            quote_bit(close) != 0 && cache.remaining_quote_even(text, at + 1, close)
+            quote_idx(close).is_some()
+                && text.as_bytes()[at - 1] != b'='
+                && cache.suffix_quotes_valid(text, at + 1, close)
         } else {
-            in_path
-                || !cache.has_authority_at(text, at + 1)
-                || cache.remaining_quote_even(text, at + 1, close)
+            in_path || !cache.has_authority_at(text, at + 1)
         };
     if is_scheme || is_field {
         return true;
@@ -434,7 +484,7 @@ fn url_span_end(
                 && at > after_prefix
                 && matches!(
                     bytes[at - 1],
-                    b',' | b';' | b'`' | b'(' | b'[' | b'{' | b'\'' | b'"' | b'<' | b'>'
+                    b',' | b';' | b'=' | b'`' | b'(' | b'[' | b'{' | b'\'' | b'"' | b'<' | b'>'
                 )
                 && http_scheme_len(&bytes[at..]).is_some()
                 && (in_path || !cache.has_authority_at(text, at))

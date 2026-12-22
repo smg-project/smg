@@ -2090,6 +2090,122 @@ fn prefixed_and_wrapped_url_labels_are_redacted() {
     }
 }
 
+#[test]
+fn quoted_query_value_with_field_like_prefix_is_redacted() {
+    for (raw, expected) in [
+        (
+            "'https://host/mcp?q=',tag=red'&api_key=test'",
+            "'https://host/mcp'",
+        ),
+        (
+            "'https://host/mcp?q=',tag=red,x=1'&api_key=test'",
+            "'https://host/mcp'",
+        ),
+        (
+            "'https://host/mcp?q=foo',tag=red'&api_key=test'",
+            "'https://host/mcp'",
+        ),
+        (
+            "'https://host/mcp?q=',tag='&api_key=test'",
+            "'https://host/mcp'",
+        ),
+        (
+            "'https://host/mcp?q=','https://two/path','a'&api_key=test'",
+            "'https://host/mcp'",
+        ),
+        (
+            "'https://host/mcp?q=','https://two/path',a=1,b=2'&api_key=test'",
+            "'https://host/mcp'",
+        ),
+        (
+            "url='https://host/mcp?q=',tag=red'&api_key=test',env='prod'",
+            "url='https://host/mcp',env='prod'",
+        ),
+    ] {
+        let shown = redact_label(raw);
+        assert_eq!(shown, expected, "{raw}");
+        for secret in ["api_key", "test", "tag=red"] {
+            assert!(!shown.contains(secret), "{raw} -> {shown}");
+        }
+    }
+}
+
+#[test]
+fn brace_wrapped_url_with_field_like_password_masks_credentials_through_both_passes() {
+    for (raw, expected) in [
+        (
+            "{https://alice:pa},env=ss@host/mcp}",
+            "{https://***@host/mcp}",
+        ),
+        (
+            "(https://alice:pa),env=ss@host/mcp)",
+            "(https://***@host/mcp)",
+        ),
+        (
+            "[https://alice:pa],env=ss@host/mcp]",
+            "[https://***@host/mcp]",
+        ),
+        (
+            "<https://alice:pa>,env=ss@host/mcp>",
+            "<https://***@host/mcp>",
+        ),
+        (
+            "\"https://alice:pa\",env=ss@host/mcp",
+            "\"https://***@host/mcp",
+        ),
+    ] {
+        let shown = redact_label(raw);
+        assert_eq!(shown, expected, "{raw}");
+        for secret in ["alice", "pa}", "env=ss"] {
+            assert!(!shown.contains(secret), "{raw} -> {shown}");
+        }
+    }
+}
+
+#[test]
+fn mixed_scheme_path_assignment_before_bare_http_url_masks_credentials() {
+    for (raw, expected) in [
+        (
+            "wss://one/path,next=https:/alice:secret@two/mcp",
+            "wss://one/path,next=https://***@two/mcp",
+        ),
+        (
+            "wss://one/path,next=http:alice:secret@two/mcp",
+            "wss://one/path,next=http://***@two/mcp",
+        ),
+        (
+            "https://one/path,next=https:/alice:secret@two/mcp",
+            "https://one/path,next=https://***@two/mcp",
+        ),
+    ] {
+        let shown = redact_label(raw);
+        assert_eq!(shown, expected, "{raw}");
+        for secret in ["alice", "secret"] {
+            assert!(!shown.contains(secret), "{raw} -> {shown}");
+        }
+    }
+}
+
+#[test]
+fn adjacent_quoted_urls_keep_later_spaced_annotations() {
+    for (raw, expected) in [
+        (
+            "[\"https://one/mcp?v=1\",\"https://two/mcp\",\"prod west\"]",
+            "[\"https://one/mcp\",\"https://two/mcp\",\"prod west\"]",
+        ),
+        (
+            "['https://one/mcp?v=1','https://two/mcp','prod west']",
+            "['https://one/mcp','https://two/mcp','prod west']",
+        ),
+        (
+            "url=\"https://token@tools.example:8443?api_key=secret\",env=\"prod west\"",
+            "url=\"https://***@tools.example:8443\",env=\"prod west\"",
+        ),
+    ] {
+        assert_eq!(redact_label(raw), expected, "{raw}");
+    }
+}
+
 #[tokio::test]
 async fn test_collect_builtin_routing_with_configured_server() {
     let (orchestrator, format_registry) = create_test_orchestrator_with_builtin().await;
