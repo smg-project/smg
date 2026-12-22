@@ -834,6 +834,16 @@ impl Engine {
                 }
             })
         };
+        let mut scoped_pair = None;
+        let mut is_pair_scoped = || {
+            *scoped_pair.get_or_insert_with(|| {
+                cfg!(any(feature = "wasm", feature = "controller"))
+                    && super::pair_sides(entry, facts)
+                        .0
+                        .into_iter()
+                        .any(|s| self.marks.get(usize::from(s)).is_some_and(|m| m.scoped()))
+            })
+        };
         if needs {
             let any_member = side.encoders.read(
                 encode.encoders,
@@ -841,6 +851,7 @@ impl Engine {
                 encode_cx.places,
                 |at, row, of| wanted.takes(at, row, of),
                 classify,
+                &mut is_pair_scoped,
             );
             if let Some(places) = encode_cx.places {
                 let mut at_places = reached(&encode, Some(places)).peekable();
@@ -955,12 +966,7 @@ impl Engine {
         if !every_prefill {
             let whole = pools.prefills.len();
             let widens = lift && side.encoders.can_widen();
-            let track = widens
-                && cfg!(any(feature = "wasm", feature = "controller"))
-                && super::pair_sides(entry, facts)
-                    .0
-                    .into_iter()
-                    .any(|s| self.marks.get(usize::from(s)).is_some_and(|m| m.scoped()));
+            let track = widens && is_pair_scoped();
             let deferred = track && side.encoders.has_deferred();
             side.prefill_places.clear();
             let visit = |at: u32| {
