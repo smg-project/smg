@@ -2490,9 +2490,9 @@ mod tests {
             "2x2 grid fixture must take the unpadded tile walk"
         );
         for dtype in [EncoderDtype::Float32, EncoderDtype::Float16] {
+            // `None` keeps float16 off the table writer `preprocess_wire` picks without F16C.
             let wire = p4
-                .preprocess_wire(&[&grid], dtype)
-                .unwrap()
+                .preprocess_into_wire(&[&grid], dtype, None)
                 .unwrap()
                 .encoder_input
                 .into_bytes_as(dtype)
