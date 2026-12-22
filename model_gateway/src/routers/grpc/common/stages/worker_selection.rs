@@ -5345,7 +5345,8 @@ mod tests {
                 client::KEEPALIVE,
                 controller::{Controller, Scope, State},
             },
-            store::{GatewayId, HealthPolicy, MemoryStore, Registrant, WorkerFacts},
+            store::{GatewayId, HealthPolicy, LeaseState, MemoryStore, Registrant, WorkerFacts},
+            tracking::ReleaseReason,
             worker_host::{Members, Objects},
         };
         use tokio::sync::oneshot;
@@ -7841,17 +7842,19 @@ mod tests {
             });
         }
 
-        #[test]
-        fn a_grpc_pair_waiting_past_dispatch_ttl_recovers_in_parallel_decode_first_order() {
-            use smg_grand_central::store::LeaseState;
-
+        fn decode_first_recovers_past_dispatch_ttl(
+            pair: [&'static str; 2],
+            decode: DecodePick,
+            filed: LeaseState,
+        ) {
             use crate::routers::common::pd_admission::{self, Tried};
 
             counted_alone(|counted| async move {
-                const PAIR: [&str; 2] = ["grpc://127.0.0.1:8448", "grpc://127.0.0.1:8449"];
                 let _on = pd_admission::disable_for_thread(false);
                 let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
-                let (controller, _spec) = controller_with_a_pair_spec().await;
+                let mut spec = pair_spec();
+                spec.plans.pd_pair.decode = decode;
+                let (controller, _spec) = controller_with_pair_spec(&spec).await;
                 let address = controller
                     .addresses()
                     .of(Scope::Gateway)
@@ -7865,12 +7868,12 @@ mod tests {
 
                 let gateway = async {
                     assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
-                    tell_side(&holder, &store, PAIR[0], Role::Prefill, "sglang");
-                    tell_decode_labels(&holder, &store, PAIR[1], &[("max_running_requests", "1")]);
-                    let app = gateway_following_a_pair(address, PAIR).await;
-                    pair_spec_in_force(&app).await;
+                    tell_side(&holder, &store, pair[0], Role::Prefill, "sglang");
+                    tell_decode_labels(&holder, &store, pair[1], &[("max_running_requests", "1")]);
+                    let app = gateway_following_a_pair(address, pair).await;
+                    pair_spec_in_force_for(&app, &spec).await;
                     let stage = pair_stage_of(&app);
-                    let decode_worker = app.worker_registry.get_by_url(PAIR[1]).expect("decode");
+                    let decode_worker = app.worker_registry.get_by_url(pair[1]).expect("decode");
 
                     let warmup = || async {
                         let mut ctx = generate_ctx(&app);
@@ -7912,10 +7915,25 @@ mod tests {
                         );
                         assert_eq!(decode.worker().pd_waiting_rooms(), 1);
 
-                        // Expire the unsent pair past DISPATCH_TTL while queued in pd_admission.
+                        // Retry expire with the same timestamp if the decider still holds the shard file.
                         let t_expire = Instant::now() + DISPATCH_TTL + Duration::from_secs(1);
-                        let expired = store.expire(t_expire);
+                        let expired = tokio::time::timeout(Duration::from_secs(5), async {
+                            loop {
+                                let expired = store.expire(t_expire);
+                                if !expired.is_empty() {
+                                    return expired;
+                                }
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                        })
+                        .await
+                        .expect("unsent pair expires at DISPATCH_TTL");
                         assert_eq!(expired.len(), 1, "unsent pair expires at DISPATCH_TTL");
+                        assert_eq!(
+                            expired[0].decode.map(|d| d.state),
+                            Some(filed),
+                            "expired decode state must be {filed:?}"
+                        );
                         let lease_id = expired[0].record.lease.id;
                         assert_eq!(store.live(gw), 0);
 
@@ -7947,11 +7965,10 @@ mod tests {
                             sides.decode.map(|d| d.state),
                             Some(LeaseState::Dispatched { .. })
                         ),
-                        "decode-first parallel dispatch must recover decode as Dispatched, got {:?}",
+                        "decode-first parallel dispatch must recover {filed:?} decode as Dispatched, got {:?}",
                         sides.decode.map(|d| d.state)
                     );
 
-                    // Prefill ends while decode continues streaming past subsequent sweeps.
                     drop(prefill_guard);
                     until("prefill completion reached controller", || {
                         store
@@ -7980,147 +7997,22 @@ mod tests {
         }
 
         #[test]
+        fn a_grpc_pair_waiting_past_dispatch_ttl_recovers_in_parallel_decode_first_order() {
+            decode_first_recovers_past_dispatch_ttl(
+                ["grpc://127.0.0.1:8448", "grpc://127.0.0.1:8449"],
+                DecodePick::WithPrefill,
+                LeaseState::Released(ReleaseReason::Abandoned),
+            );
+        }
+
+        #[test]
         fn a_grpc_after_prefill_pair_waiting_past_dispatch_ttl_recovers_in_parallel_decode_first_order(
         ) {
-            use smg_grand_central::{document::DecodePick, store::LeaseState};
-
-            use crate::routers::common::pd_admission::{self, Tried};
-
-            counted_alone(|counted| async move {
-                const PAIR: [&str; 2] = ["grpc://127.0.0.1:8468", "grpc://127.0.0.1:8469"];
-                let _on = pd_admission::disable_for_thread(false);
-                let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
-                let mut spec = pair_spec();
-                spec.plans.pd_pair.decode = DecodePick::AfterPrefill;
-                let (controller, _spec) = controller_with_pair_spec(&spec).await;
-                let address = controller
-                    .addresses()
-                    .of(Scope::Gateway)
-                    .expect("the gateway scope is mounted");
-                let mut readiness = controller.readiness();
-                let (store, holder) = (controller.store(), controller.workers());
-                let (stop, stopped) = oneshot::channel::<()>();
-                let served = controller.serve(async {
-                    let _ = stopped.await;
-                });
-
-                let gateway = async {
-                    assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
-                    tell_side(&holder, &store, PAIR[0], Role::Prefill, "sglang");
-                    tell_decode_labels(&holder, &store, PAIR[1], &[("max_running_requests", "1")]);
-                    let app = gateway_following_a_pair(address, PAIR).await;
-                    pair_spec_in_force_for(&app, &spec).await;
-                    let stage = pair_stage_of(&app);
-                    let decode_worker = app.worker_registry.get_by_url(PAIR[1]).expect("decode");
-
-                    let warmup = || async {
-                        let mut ctx = generate_ctx(&app);
-                        stage.execute(&mut ctx).await.expect("warm pair");
-                        ctx
-                    };
-                    drop(first_controller_pick(&counted, &warmup).await);
-                    let gw = gateway_id(&app);
-                    until("warmup lease released", || store.live(gw) == 0).await;
-
-                    let Tried::Claimed(occupying) =
-                        pd_admission::try_admit_decode(&decode_worker, 1)
-                    else {
-                        panic!("occupying decode slot");
-                    };
-
-                    let mut ctx = generate_ctx(&app);
-                    let (asked, own) = execute_recorded(&stage, &mut ctx)
-                        .await
-                        .expect("pair kept while decode window full");
-                    assert!(asked > 0 && own == 0);
-                    assert_eq!(store.live(gw), 1);
-
-                    let ahead = ctx.state.pd_prefill_guard.take().expect("prefill guard");
-                    let (_, decode) = selected_pair(ctx.state.workers.take());
-
-                    let (claim, lease_id) = {
-                        let mut wait = std::pin::pin!(pd_admission::admit_decode(
-                            decode.worker(),
-                            || None,
-                            MODEL,
-                            1
-                        ));
-                        assert!(
-                            tokio::time::timeout(Duration::from_millis(20), &mut wait)
-                                .await
-                                .is_err(),
-                            "waits while decode window is full"
-                        );
-                        assert_eq!(decode.worker().pd_waiting_rooms(), 1);
-
-                        let t_expire = Instant::now() + DISPATCH_TTL + Duration::from_secs(1);
-                        let expired = store.expire(t_expire);
-                        assert_eq!(expired.len(), 1, "unsent pair expires at DISPATCH_TTL");
-                        assert_eq!(
-                            expired[0].decode.map(|d| d.state),
-                            Some(LeaseState::Chosen),
-                            "after-prefill files decode as Chosen"
-                        );
-                        let lease_id = expired[0].record.lease.id;
-                        assert_eq!(store.live(gw), 0);
-
-                        drop(occupying);
-                        let claim = tokio::time::timeout(Duration::from_secs(5), wait)
-                            .await
-                            .expect("wakes when decode slot frees")
-                            .expect("admitted")
-                            .expect("claim");
-                        (claim, lease_id)
-                    };
-
-                    // Dispatch in production parallel PD order: decode before prefill.
-                    let decode_guard = decode.guard(None);
-                    let (prefill_guard, count) = ahead.sent();
-                    count.count();
-
-                    until("prefill dispatch reached controller", || {
-                        store.sides(gw, lease_id).is_some_and(|s| {
-                            matches!(s.record.state, LeaseState::Dispatched { .. })
-                        })
-                    })
-                    .await;
-                    let sides = store
-                        .sides(gw, lease_id)
-                        .expect("pair re-filed on controller");
-                    assert!(
-                        matches!(
-                            sides.decode.map(|d| d.state),
-                            Some(LeaseState::Dispatched { .. })
-                        ),
-                        "decode-first parallel dispatch must recover Chosen decode as Dispatched, got {:?}",
-                        sides.decode.map(|d| d.state)
-                    );
-
-                    drop(prefill_guard);
-                    until("prefill completion reached controller", || {
-                        store
-                            .sides(gw, lease_id)
-                            .is_some_and(|s| s.record.state == LeaseState::Completed)
-                    })
-                    .await;
-                    let sweep1 = Instant::now() + DISPATCH_TTL + Duration::from_secs(2);
-                    let sweep2 = sweep1 + DISPATCH_TTL + Duration::from_secs(2);
-                    assert!(store.expire(sweep1).is_empty(), "decode survives sweep 1");
-                    assert!(store.expire(sweep2).is_empty(), "decode survives sweep 2");
-                    assert_eq!(store.live(gw), 1, "streaming decode stays accounted for");
-
-                    drop((decode_guard, claim, decode));
-                    until("controller lease released after decode completes", || {
-                        store.live(gw) == 0
-                    })
-                    .await;
-                    assert_eq!(decode_worker.pd_admitted(), 0);
-
-                    stop.send(()).expect("the controller still serves");
-                };
-                let (served, ()) = tokio::join!(served, gateway);
-                served.expect("the controller stops clean");
-            });
+            decode_first_recovers_past_dispatch_ttl(
+                ["grpc://127.0.0.1:8468", "grpc://127.0.0.1:8469"],
+                DecodePick::AfterPrefill,
+                LeaseState::Chosen,
+            );
         }
 
         #[test]
