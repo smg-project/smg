@@ -583,6 +583,7 @@ pub(crate) struct LoadLimits {
     filtered_pools: u8,
     local_pools: u8,
     queue_pools: u8,
+    in_flight_pools: u8,
     queue_rules: u64,
     report_rules: u64,
     counted: Box<[AtomicU32]>,
@@ -625,7 +626,7 @@ impl LoadLimits {
         let waiting = if hold.follows() { BEFORE_COUNT } else { 0 };
         let mut pools: [PoolRoom; POOLS] = Default::default();
         let (mut filtered_pools, mut local_pools, mut queue_pools, mut queue_rules) = (0, 0, 0, 0);
-        let mut report_rules = 0;
+        let (mut in_flight_pools, mut report_rules) = (0, 0);
         for (at, rule) in rules.iter().enumerate() {
             let pool = 1 << rule.pool;
             filtered_pools |= pool;
@@ -634,6 +635,9 @@ impl LoadLimits {
             }
             if !rule.reads_sends() {
                 continue;
+            }
+            if rule.terms.in_flight != 0.0 {
+                in_flight_pools |= pool;
             }
             if !rule.reads_report() {
                 local_pools |= pool;
@@ -663,6 +667,7 @@ impl LoadLimits {
             filtered_pools,
             local_pools,
             queue_pools,
+            in_flight_pools,
             queue_rules,
             report_rules,
             counted: rules.iter().map(|_| AtomicU32::new(0)).collect(),
@@ -776,6 +781,14 @@ impl LoadLimits {
 
     pub(crate) const fn holds(&self, priority: i32) -> bool {
         self.bands.0 <= priority && priority <= self.bands.1
+    }
+
+    pub(crate) const fn reads_in_flight(&self) -> bool {
+        self.in_flight_pools != 0
+    }
+
+    pub(crate) const fn reads_in_flight_on(&self, pool: usize) -> bool {
+        pool < POOLS && self.in_flight_pools & (1 << pool) != 0
     }
 
     pub(crate) fn reads_encoders(&self) -> bool {
@@ -1032,7 +1045,7 @@ struct WorkerLoad {
     near: Tally,
     /// Odd while a restate holds sends in neither [`Self::on`] nor what it states.
     restating: AtomicU32,
-    /// First-pool `candidate.in_flight` only. A booking can outlive the worker without retaining it.
+    /// Live worker for pools reading `candidate.in_flight`. A booking can outlive it without retaining it.
     live_worker: Option<Weak<dyn Worker>>,
     /// Picks add one until the primary guard takes over, the request sends or it ends.
     unsent_in_flight: AtomicI64,
@@ -2086,6 +2099,7 @@ impl Held {
         let stands =
             |member: &Member| member.pool == pool && Arc::ptr_eq(&member.load_limits, load_limits);
         if !self.of.iter().any(stands) {
+            let reads_if = load_limits.reads_in_flight_on(pool);
             let load = Arc::new(WorkerLoad {
                 on: Tally::default(),
                 sent: Tally::default(),
@@ -2093,8 +2107,7 @@ impl Held {
                 stated: load_limits.unstated(),
                 near: Tally::default(),
                 restating: AtomicU32::new(0),
-                live_worker: (pool == 0 && load_limits.reads_in_flight())
-                    .then(|| Arc::downgrade(&self.worker)),
+                live_worker: reads_if.then(|| Arc::downgrade(&self.worker)),
                 unsent_in_flight: AtomicI64::new(0),
                 tx_active: AtomicU32::new(0),
                 tx_epoch: AtomicU64::new(0),
@@ -2104,7 +2117,6 @@ impl Held {
                 load_panicked: AtomicBool::new(false),
             });
             load.near.state((i64::MAX, i64::MAX, i64::MAX));
-            let reads_if = pool == 0 && load_limits.reads_in_flight();
             #[cfg(test)]
             tests::run_the_join_step(reads_if, &*self.worker);
             let runtime = reads_if.then(|| self.worker.runtime_state()).flatten();
@@ -2226,7 +2238,7 @@ struct Kept {
     dirty: FxHashMap<Key, u16>,
     /// Bound keys grouped by each binding's `filed` address; kept in lockstep with `workers`.
     by_url: FxHashMap<Box<str>, FxHashSet<Key>>,
-    /// Pool-0 `Since::unobservable` members keyed by `LoadLimits::number`; kept in lockstep with `workers`.
+    /// `Since::unobservable` members keyed by `LoadLimits::number` and `(pool, key)`; kept in lockstep with `workers`.
     unobservable: Unobservable,
     expiries: BTreeSet<(u64, Key)>,
     /// Keys whose last report read or restate failed; publications and sweeps force them, never
@@ -2282,25 +2294,26 @@ fn unindex_url(by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>, url: &str, key:
     debug_assert!(removed, "{key:?} was not filed under {url}");
 }
 
-type Unobservable = FxHashMap<u64, FxHashMap<Key, Arc<Since>>>;
+type Unobservable = FxHashMap<u64, FxHashMap<(usize, Key), Arc<Since>>>;
 
-fn unindex_unobservable(map: &mut Unobservable, room: u64, key: Key) {
+fn unindex_unobservable(map: &mut Unobservable, room: u64, entry: (usize, Key)) {
     let empty = map
         .get_mut(&room)
-        .is_some_and(|m| m.remove(&key).is_some() && m.is_empty());
+        .is_some_and(|m| m.remove(&entry).is_some() && m.is_empty());
     if empty {
         map.remove(&room);
     }
 }
 
 fn sync_unobservable(map: &mut Unobservable, key: Key, held: &Held) {
-    for m in held.of.iter().filter(|m| m.pool == 0) {
+    for m in &held.of {
         let room = m.load_limits.number();
+        let entry = (m.pool, key);
         if m.unobservable {
             let members = map.entry(room).or_default();
-            members.insert(key, Arc::clone(&m.since));
+            members.insert(entry, Arc::clone(&m.since));
         } else {
-            unindex_unobservable(map, room, key);
+            unindex_unobservable(map, room, entry);
         }
     }
 }
@@ -3265,7 +3278,8 @@ impl Admitted {
                 }
                 for member in leave {
                     if member.unobservable {
-                        unindex_unobservable(unobservable, member.load_limits.number(), *key);
+                        let room = member.load_limits.number();
+                        unindex_unobservable(unobservable, room, (member.pool, *key));
                     }
                     member.since.gone();
                 }
@@ -4131,7 +4145,7 @@ pub struct AdmissionLoadLimitUse<'a> {
 }
 
 #[cfg(test)]
-pub(crate) use tests::{clear_set_step, load_panics::on_worker_load, on_set_step};
+pub(crate) use tests::{at_the_crossing, clear_set_step, load_panics::on_worker_load, on_set_step};
 
 #[cfg(test)]
 #[path = "../../../tests/unit/engine/framework/admission/tests.rs"]

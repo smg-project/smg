@@ -200,7 +200,8 @@ pub(crate) struct Listed {
     pools: u8,
     holding: AtomicU8,
     sent: AtomicU8,
-    live_guards: AtomicU32,
+    in_flight_sent: AtomicU8,
+    live_guards: [AtomicU32; 2],
     handoff: Mutex<Handoff>,
     /// Pool 0 membership; `Weak` avoids keeping a departed worker alive.
     on: Option<Weak<WorkerLoad>>,
@@ -247,6 +248,7 @@ impl Listed {
         let pool = self.pool_sent_by(side);
         if pool != 0 {
             self.sent.fetch_or(pool, AcqRel);
+            self.in_flight_sent.fetch_or(pool, AcqRel);
         }
     }
 
@@ -254,16 +256,24 @@ impl Listed {
         self.sent.load(Acquire) & (1 << pool) != 0
     }
 
+    fn in_flight_sent_on(&self, pool: usize) -> bool {
+        self.in_flight_sent.load(Acquire) & (1 << pool) != 0
+    }
+
     pub(crate) fn guard_added(&self) {
-        self.live_guards.fetch_add(1, SeqCst);
+        self.live_guards[0].fetch_add(1, SeqCst);
     }
 
     pub(crate) fn guard_removed(&self) {
-        self.live_guards.fetch_sub(1, SeqCst);
+        self.live_guards[0].fetch_sub(1, SeqCst);
     }
 
-    pub(crate) fn live_guards(&self) -> u32 {
-        self.live_guards.load(SeqCst)
+    pub(crate) fn live_guards_on(&self, pool: usize) -> u32 {
+        self.live_guards.get(pool).map_or(0, |g| g.load(SeqCst))
+    }
+
+    pub(crate) fn total_live_guards(&self) -> u32 {
+        self.live_guards[0].load(SeqCst) + self.live_guards[1].load(SeqCst)
     }
 
     pub(crate) fn lock_handoff(&self) -> MutexGuard<'_, Handoff> {
@@ -510,7 +520,8 @@ impl List {
             pools,
             holding: AtomicU8::new(pools & FIRST),
             sent: AtomicU8::new(pools & DECODES),
-            live_guards: AtomicU32::new(0),
+            in_flight_sent: AtomicU8::new(0),
+            live_guards: [AtomicU32::new(0), AtomicU32::new(0)],
             handoff: Mutex::new(Handoff::Pending),
             decode: Mutex::new(DecodeState {
                 on: decode,
@@ -771,14 +782,12 @@ impl LoadLimits {
         // Read `sent_on` and `live_guards` after `turn` so a guard release that
         // already lowered `worker.load()` before this restate is reflected here.
         let dispatched = listed.sent_on(pool);
-        let live_guards = if pool == 0 {
-            i64::from(listed.live_guards())
-        } else {
+        let dispatched_if = listed.in_flight_sent_on(pool);
+        let live_guards = i64::from(listed.live_guards_on(pool));
+        let reads_live = load.live_worker.is_some();
+        let off_if = if !reads_live {
             0
-        };
-        let off_if = if pool != 0 {
-            0
-        } else if dispatched {
+        } else if dispatched_if {
             live_guards
         } else {
             // An unsent placement may already hold several `ahead` / `guard_ahead` guards; evicting
@@ -790,7 +799,7 @@ impl LoadLimits {
         let taken = (off.0.min(on.0), off.1.min(on.1), off.2.min(on.2));
         let stays = (on.0 - taken.0, on.1 - taken.1, on.2 - taken.2);
         let rest = (off.0 - taken.0, off.1 - taken.1, off.2 - taken.2);
-        let on_if = if pool == 0 && load.live_worker.is_some() {
+        let on_if = if reads_live {
             let live = load.in_flight();
             if live == i64::MAX {
                 return false;
@@ -877,14 +886,11 @@ impl LoadLimits {
         // Reject the snapshot if a restate ran or the listing's guard/dispatch
         // state moved between the reads.
         let unchanged = load.restating.load(SeqCst) == turn
-            && (pool != 0
+            && (!reads_live
                 || (listed.sent_on(pool) == dispatched
-                    && i64::from(listed.live_guards()) == live_guards));
+                    && listed.in_flight_sent_on(pool) == dispatched_if
+                    && i64::from(listed.live_guards_on(pool)) == live_guards));
         frees && unchanged
-    }
-
-    pub(crate) fn reads_in_flight(&self) -> bool {
-        self.rules.iter().any(|rule| rule.terms.in_flight != 0.0)
     }
 
     pub(crate) fn put_out_list(&self) -> Option<&List> {
@@ -917,6 +923,7 @@ impl LoadLimits {
         let part = Listed::packed(Part { tokens, uncached });
         listed.parts.store(part, Relaxed);
         listed.sent.fetch_or(pool, AcqRel);
+        listed.in_flight_sent.fetch_or(pool, AcqRel);
         listed.holding.fetch_or(pool, AcqRel);
     }
 

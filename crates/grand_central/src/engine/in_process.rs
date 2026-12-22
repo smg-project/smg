@@ -897,7 +897,7 @@ impl InProcess {
             return (make_guard(), None);
         };
         let (guard, state, reopened) =
-            admitted.pair_primary_guard(key, target, is_ahead, make_guard);
+            admitted.pair_primary_guard(key, booked::FIRST_POOL, target, is_ahead, make_guard);
         if reopened {
             self.word_caught(|| self.wake_owed(&document));
         }
@@ -1023,11 +1023,24 @@ impl InProcess {
                 }
             }
             let sends = document.spec.engine();
+            let decode_if = self.reads_in_flight.load(Ordering::Acquire)
+                && held.lease.side == Side::Prefill
+                && !held.decode.chosen;
             // Under a send-reading document the counts' `sent_booked` ends the earlier booking
             // through `ActiveBookings`; the fallback ends it only where no count asks.
+            let counted_decode = decode_if
+                && matches!(said, Said::Dispatched(d, _) if d.side == Side::Decode && d.target_index == 0)
+                && lease_events::stages_hear(held.decision, Side::Decode);
             let converts = matches!(said, Said::Dispatched(..))
+                && !counted_decode
                 && sends.admitted().is_some_and(|a| a.reads_sends());
-            if let Some(end) = lease_events::ends_behind(held, said).filter(|_| !converts) {
+            let end = lease_events::ends_behind(held, said).or_else(|| {
+                (decode_if && matches!(said, Said::Completed(o) if o.side == Side::Decode))
+                    .then(|| lease_events::booked(held.decision, held.lease))
+                    .flatten()
+                    .map(|k| (k, lease_events::DECODE_POOL, false))
+            });
+            if let Some(end) = end.filter(|_| !converts) {
                 if let Some(table) = self.bookings_of(held.lease.generation) {
                     self.word_caught(|| lease_events::unbooked_behind(&table, held, said, end));
                 }
@@ -2703,7 +2716,21 @@ impl DecisionEngine for InProcess {
             && !matches!(said, Said::Dispatched(..))
             && self.reads_in_flight.load(Ordering::Acquire)
         {
-            self.in_flight_released_at(&document, held.target.id, held.target.dp_rank);
+            let decode_end = matches!(said, Said::Completed(o) if o.side == Side::Decode)
+                || matches!(said, Said::Released(Some(Side::Decode), _));
+            if !decode_end {
+                self.in_flight_released_at(&document, held.target.id, held.target.dp_rank);
+            }
+            if held.lease.side == Side::Prefill
+                && (decode_end
+                    || matches!(said, Said::Released(None, _))
+                    || (held.decode.chosen
+                        && matches!(said, Said::Released(Some(Side::Prefill), _))))
+            {
+                if let Some(pair) = held.target.pair {
+                    self.in_flight_released_at(&document, pair.decode_id, pair.decode_dp_rank);
+                }
+            }
         }
     }
 

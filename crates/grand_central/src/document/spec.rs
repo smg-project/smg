@@ -1702,7 +1702,7 @@ pub struct LoadLimitMetric {
     /// The value's name: a field of a worker's load report (`load.`), a
     /// count of the engine's own sends (`sent.`), or a signal the document
     /// declares, written `signal.<name>`. A load limit names a value once.
-    /// A load limit of the `single` or `prefill` role takes
+    /// A load limit of the `single`, `prefill` or `decode` role takes
     /// `candidate.in_flight` (every worker load guard the host holds on that
     /// worker, under a host that says `counting_worker_load`). `single` also
     /// takes `sent.uncached_tokens` (a send counts at the prompt left to
@@ -2378,7 +2378,7 @@ pub struct Admission {
     pub load_limits: BTreeMap<String, Vec<AdmissionLoadLimit>>,
     /// Optional queues for an admission with load limits; when written, each
     /// non-`encode` role under `load_limits` needs a `sent.` metric, or
-    /// `candidate.in_flight` on `single` or `prefill`.
+    /// `candidate.in_flight` on `single`, `prefill` or `decode`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduler: Option<AdmissionScheduler>,
     /// The word left the layout: it is written `scheduler.mode`. An

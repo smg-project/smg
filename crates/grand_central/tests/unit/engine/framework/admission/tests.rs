@@ -1171,7 +1171,7 @@ pub(super) fn at_the_rejudge(step: impl FnOnce() + 'static) {
     AT_THE_REJUDGE.with(|at| *at.borrow_mut() = Some(Box::new(step)));
 }
 
-pub(super) fn at_the_crossing(step: impl FnMut() + 'static) {
+pub(crate) fn at_the_crossing(step: impl FnMut() + 'static) {
     interleaved::at_the_crossing(step);
 }
 

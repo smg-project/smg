@@ -533,9 +533,10 @@ struct Booking {
     left: i64,
     pools: u8,
     to_send: bool,
-    /// State of this single booking's `candidate.in_flight` unsent unit once a
-    /// primary `Placed::guard` or `Placed::ahead` transfers it to `worker.load()`.
-    in_flight: Option<super::UnsentInFlight>,
+    /// Pool 1 already credited `load.on`/`load.sent` at issue; booking holds only `unsent_in_flight`.
+    decode_in_flight_only: bool,
+    /// Booking state for each pool's `candidate.in_flight` unsent unit.
+    in_flight: [Option<super::UnsentInFlight>; 2],
 }
 
 impl Booking {
@@ -558,22 +559,22 @@ impl Booking {
         let Some(member) = member_among(senders, load_limits, pool, named) else {
             return;
         };
-        member.picked(self.part, self.left_in(pool));
+        if pool == 1 && self.decode_in_flight_only {
+            member.picked_in_flight();
+        } else {
+            member.picked(self.part, self.left_in(pool));
+        }
         if let Some(on) = self.on.get_mut(pool) {
             *on = Some(Arc::clone(member));
         }
     }
 
-    fn take_pools(&mut self, pools: u8) -> (u8, bool) {
+    fn take_pools(&mut self, pools: u8) -> (u8, [bool; 2]) {
         let ending = self.pools & pools;
         self.pools &= !pools;
-        let release_first_in_flight = ending & FIRST_POOL != 0
-            && match self.in_flight.take() {
-                None => true,
-                Some(super::UnsentInFlight::Taken) => false,
-                Some(super::UnsentInFlight::Ahead(state)) => state.finish_booking(true),
-            };
-        (ending, release_first_in_flight)
+        let release =
+            [0, 1].map(|p| ending & (1 << p) != 0 && release_slot(&mut self.in_flight[p], true));
+        (ending, release)
     }
 
     fn ends(&mut self, pools: u8) {
@@ -581,11 +582,11 @@ impl Booking {
         for (pool, member) in self.on.iter().enumerate() {
             if ending & (1 << pool) != 0 {
                 if let Some(member) = member {
-                    member.unpicked(
-                        self.part,
-                        self.left_in(pool),
-                        pool == 0 && release_first_in_flight,
-                    );
+                    if pool == 1 && self.decode_in_flight_only {
+                        member.unpicked_in_flight(release_first_in_flight[pool], true);
+                        continue;
+                    }
+                    member.unpicked(self.part, self.left_in(pool), release_first_in_flight[pool]);
                 }
             }
         }
@@ -605,7 +606,8 @@ impl Booking {
         Ending {
             on,
             part: self.part,
-            release_first_in_flight,
+            decode_in_flight_only: self.decode_in_flight_only,
+            release_in_flight: release_first_in_flight,
         }
     }
 
@@ -614,10 +616,14 @@ impl Booking {
         for (pool, member) in self.on.iter().enumerate() {
             if ending & (1 << pool) != 0 {
                 if let Some(member) = member {
+                    if pool == 1 && self.decode_in_flight_only {
+                        member.unpicked_in_flight(release_first_in_flight[pool], false);
+                        continue;
+                    }
                     member.unpicked_without_rejudge(
                         self.part,
                         self.left_in(pool),
-                        pool == 0 && release_first_in_flight,
+                        release_first_in_flight[pool],
                     );
                 }
             }
@@ -631,13 +637,17 @@ impl Booking {
         let pools = self.pools & pool;
         self.pools &= !pool;
         on[at].clone_from(&self.on[at]);
-        let in_flight = self.in_flight.take_if(|_| pools & FIRST_POOL != 0);
+        let mut in_flight = [None, None];
+        in_flight[at] = self.in_flight[at].take_if(|_| pools != 0);
+        let decode_in_flight_only = pools & DECODES != 0 && self.decode_in_flight_only;
+        self.decode_in_flight_only &= !decode_in_flight_only;
         Self {
             on,
             pools,
             part: self.part,
             left: self.left,
             to_send: false,
+            decode_in_flight_only,
             in_flight,
         }
     }
@@ -658,18 +668,14 @@ impl Booking {
         }
         self.pools &= !pool;
         let at = usize::from(pool == DECODES);
-        let release_in_flight = if pool == FIRST_POOL {
-            match self.in_flight.take() {
-                None => true,
-                Some(super::UnsentInFlight::Taken) => false,
-                Some(super::UnsentInFlight::Ahead(state)) => state.finish_booking(false),
-            }
-        } else {
-            false
-        };
+        let release_in_flight = release_slot(&mut self.in_flight[at], false);
         let Some(member) = self.on.get(at).and_then(Option::as_ref) else {
             return false;
         };
+        if at == 1 && self.decode_in_flight_only {
+            member.unpicked_in_flight(release_in_flight, true);
+            return false;
+        }
         let left = self.left_in(at);
         let memberships = if same_gen {
             member.memberships(went)
@@ -692,17 +698,31 @@ impl Booking {
     }
 }
 
+#[inline(always)]
+fn release_slot(slot: &mut Option<super::UnsentInFlight>, cancelled: bool) -> bool {
+    match slot.take() {
+        None => true,
+        Some(super::UnsentInFlight::Taken) => false,
+        Some(super::UnsentInFlight::Ahead(state)) => state.finish_booking(cancelled),
+    }
+}
+
 struct Ending {
     on: [Option<(Arc<Since>, i64)>; 2],
     part: Part,
-    release_first_in_flight: bool,
+    decode_in_flight_only: bool,
+    release_in_flight: [bool; 2],
 }
 
 impl Ending {
     fn unpick(self) {
         for (pool, entry) in self.on.into_iter().enumerate() {
             if let Some((member, left)) = entry {
-                member.unpicked(self.part, left, pool == 0 && self.release_first_in_flight);
+                if pool == 1 && self.decode_in_flight_only {
+                    member.unpicked_in_flight(self.release_in_flight[pool], true);
+                } else {
+                    member.unpicked(self.part, left, self.release_in_flight[pool]);
+                }
             }
         }
     }
@@ -728,6 +748,8 @@ pub(crate) type BookingKey = (u64, Key);
 /// prefill's ends a booking on.
 pub(crate) const FIRST_POOL: u8 = 1;
 pub(crate) const DECODE_POOL: u8 = 2;
+/// Passed with `DECODE_POOL` to `Admitted::record` when pool 1 was already credited at issue.
+pub(crate) const DECODE_IN_FLIGHT: u8 = 4;
 
 pub(crate) const fn pool_of(side: Side) -> u8 {
     match side {
@@ -975,6 +997,8 @@ impl Admitted {
         pools: u8,
         picked: &Target,
     ) -> Booking {
+        let decode_in_flight_only = pools & DECODE_IN_FLIGHT != 0;
+        let pools = pools & (FIRST_POOL | DECODE_POOL);
         let left = if load_limits.sized() {
             i64::from(Left(part).whole().uncached)
         } else {
@@ -986,16 +1010,29 @@ impl Admitted {
             left,
             pools,
             to_send: false,
-            in_flight: None,
+            decode_in_flight_only,
+            in_flight: [None, None],
         };
         let senders = self.senders.load();
         if pools & FIRST_POOL != 0 {
             booking.put(&senders, load_limits, 0, (picked.id, picked.dp_rank));
         }
-        if let Some(pair) = picked.pair.filter(|_| pools & DECODE_POOL != 0) {
-            let decode = (pair.decode_id, pair.decode_dp_rank);
-            booking.put(&senders, load_limits, 1, decode);
+        let Some(pair) = picked.pair.filter(|_| pools & DECODE_POOL != 0) else {
+            return booking;
+        };
+        struct UndoFirst<'a>(&'a mut Booking, bool);
+        impl Drop for UndoFirst<'_> {
+            fn drop(&mut self) {
+                if let Some(m) = self.0.on[0].as_ref().filter(|_| self.1) {
+                    m.unpicked_without_rejudge(self.0.part, self.0.left, true);
+                }
+            }
         }
+        let mut undo = UndoFirst(&mut booking, true);
+        let decode = (pair.decode_id, pair.decode_dp_rank);
+        undo.0.put(&senders, load_limits, 1, decode);
+        undo.1 = false;
+        drop(undo);
         booking
     }
 
@@ -1392,6 +1429,7 @@ impl Admitted {
     pub(crate) fn pair_primary_guard<R>(
         &self,
         key: Option<Key>,
+        pool: u8,
         target: Option<(WorkerId, u16)>,
         is_ahead: bool,
         make_guard: impl FnOnce() -> R,
@@ -1399,24 +1437,25 @@ impl Admitted {
         if !self.reads_in_flight {
             return (make_guard(), None, false);
         }
-        if let Some(key) = key {
+        let at = usize::from(pool == DECODE_POOL);
+        if let Some(key) = key.filter(|_| pool == FIRST_POOL || pool == DECODE_POOL) {
             let _defer = super::defer_in_flight_observers();
             let mut kept = self.bookings.of(key).lock();
             let paired = kept
                 .booked
                 .get_mut(&key)
-                .filter(|booking| booking.pools & FIRST_POOL != 0)
+                .filter(|booking| booking.pools & pool != 0)
                 .and_then(|booking| {
-                    let member = booking.on[0].clone()?;
-                    member
-                        .load
-                        .live_worker
-                        .is_some()
-                        .then_some((booking, member))
+                    let member = booking.on[at].clone()?;
+                    let matches = target.is_none_or(|(id, rank)| {
+                        let (w, first, ranks) = member.worker;
+                        w == id && rank >= first && rank - first < ranks
+                    });
+                    (matches && member.load.live_worker.is_some()).then_some((booking, member))
                 });
             if let Some((booking, member)) = paired {
                 let worker = (member.worker.0, member.worker.1);
-                match booking.in_flight.as_ref() {
+                match booking.in_flight[at].as_ref() {
                     None => {
                         let state = is_ahead.then(|| super::AheadState::new(Arc::clone(&member)));
                         let guard = {
@@ -1425,7 +1464,7 @@ impl Admitted {
                             member.load.unsent_in_flight.fetch_sub(1, SeqCst);
                             guard
                         };
-                        booking.in_flight = Some(match &state {
+                        booking.in_flight[at] = Some(match &state {
                             Some(state) => super::UnsentInFlight::Ahead(state.clone()),
                             None => super::UnsentInFlight::Taken,
                         });
@@ -1453,7 +1492,7 @@ impl Admitted {
                             }
                         };
                         if replace {
-                            booking.in_flight = Some(match &result_state {
+                            booking.in_flight[at] = Some(match &result_state {
                                 Some(next) => super::UnsentInFlight::Ahead(next.clone()),
                                 None => super::UnsentInFlight::Taken,
                             });

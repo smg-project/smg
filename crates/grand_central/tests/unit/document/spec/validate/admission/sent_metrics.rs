@@ -169,29 +169,28 @@ fn candidate_in_flight_is_validated_by_role_and_host_capability() {
         )
     };
 
-    for role in ["single", "prefill"] {
+    for role in ["single", "prefill", "decode"] {
         let taken = unused(role, "candidate.in_flight").validate();
         assert!(taken.is_ok(), "unused {role}: {:?}", taken.err());
     }
 
-    for role in ["decode", "encode"] {
-        let path = format!("admissions.held.load_limits.{role}[0].metrics[0].name");
-        assert_eq!(
-            refused_field(&unused(role, "candidate.in_flight")),
-            bad(&path, "candidate.in_flight"),
-            "unused {role}"
-        );
-        assert_eq!(
-            refused_field(&named_single(role, 1.0)),
-            bad(&path, "candidate.in_flight"),
-            "named {role}"
-        );
-        let said = refusal(&unused(role, "candidate.in_flight")).to_string();
-        assert!(
-            said.contains("a load limit of the `single` or `prefill` role reads it"),
-            "{role}: {said}"
-        );
-    }
+    let role = "encode";
+    let path = format!("admissions.held.load_limits.{role}[0].metrics[0].name");
+    assert_eq!(
+        refused_field(&unused(role, "candidate.in_flight")),
+        bad(&path, "candidate.in_flight"),
+        "unused {role}"
+    );
+    assert_eq!(
+        refused_field(&named_single(role, 1.0)),
+        bad(&path, "candidate.in_flight"),
+        "named {role}"
+    );
+    let said = refusal(&unused(role, "candidate.in_flight")).to_string();
+    assert!(
+        said.contains("a load limit of the `single`, `prefill` or `decode` role reads it"),
+        "{role}: {said}"
+    );
 
     for role in ["single", "prefill", "decode", "encode"] {
         let path = format!("admissions.held.load_limits.{role}[0].metrics[0].name");
@@ -204,7 +203,7 @@ fn candidate_in_flight_is_validated_by_role_and_host_capability() {
         );
     }
 
-    for role in ["single", "prefill"] {
+    for role in ["single", "prefill", "decode"] {
         let path = format!("admissions.held.load_limits.{role}[0].metrics[0].name");
         let other = unused(role, "candidate.other");
         assert_eq!(
@@ -325,6 +324,176 @@ fn candidate_in_flight_is_validated_by_role_and_host_capability() {
                         assert_eq!(value, order);
                         assert!(
                             reason.contains("supported with `prefill` `candidate.in_flight`"),
+                            "{order} ({threshold:?}): {reason}"
+                        );
+                    }
+                    other => panic!("expected BadField for {order} ({threshold:?}), got {other:?}"),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn decode_candidate_in_flight_is_validated_on_pair_and_epd_and_refused_without_worker_load() {
+    let metric = |role: &str, limit: Value| {
+        json!({
+            "load_limits": {
+                role: [{
+                    "limit": limit,
+                    "metrics": [{ "name": "candidate.in_flight" }],
+                }]
+            },
+            "scheduler": {
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }],
+            },
+        })
+    };
+    let doc = |admissions: Value, bindings: Value| -> PolicySpec {
+        serde_json::from_value(json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": {
+                "plain": { "filter": ["healthy"], "pick": "random" },
+            },
+            "admissions": admissions,
+            "bindings": bindings,
+        }))
+        .expect("policy spec")
+    };
+
+    for limit in [json!(4), json!("load.max_running")] {
+        let unused = doc(
+            json!({ "held": metric("decode", limit.clone()) }),
+            json!([{ "match": { "model": "*" }, "profile": "plain" }]),
+        );
+        assert!(
+            unused.validate().is_ok(),
+            "unused decode {limit}: {:?}",
+            unused.validate().err()
+        );
+    }
+
+    let encode_unused = doc(
+        json!({ "held": metric("encode", json!(4)) }),
+        json!([{ "match": { "model": "*" }, "profile": "plain" }]),
+    );
+    assert_eq!(
+        refused_field(&encode_unused),
+        bad(
+            "admissions.held.load_limits.encode[0].metrics[0].name",
+            "candidate.in_flight"
+        )
+    );
+    let encode_msg = refusal(&encode_unused).to_string();
+    assert!(
+        encode_msg.contains("`single`, `prefill` or `decode`"),
+        "{encode_msg}"
+    );
+
+    #[cfg(feature = "in-process")]
+    {
+        let binding = |plan: &str| {
+            let mut entry = json!({
+                "plan": plan,
+                "profile": { "prefill": "plain", "decode": "plain" },
+                "admission": "held",
+            });
+            if plan == "epd" {
+                entry["profile"]["encode"] = json!("plain");
+            }
+            entry
+        };
+        let counting = StageRegistry::builtin().counting_worker_load();
+        let holds_only = StageRegistry::builtin().holding_requests();
+        let decode_refusal = SpecError::NotInBuild {
+            path: "admissions.held.load_limits.decode[0].metrics[0].name".to_owned(),
+            what: IN_FLIGHT_WITHOUT_WORKER_LOAD,
+        };
+        for plan in ["pd-pair", "epd"] {
+            for limit in [json!(4), json!("load.max_running")] {
+                let paired = doc(
+                    json!({ "held": metric("decode", limit.clone()) }),
+                    json!([binding(plan)]),
+                );
+                assert_eq!(
+                    paired
+                        .validate_in(&StageRegistry::builtin(), &[])
+                        .unwrap_err(),
+                    decode_refusal,
+                    "{plan} {limit} without counting_worker_load"
+                );
+                assert_eq!(
+                    paired.validate_in(&holds_only, &[]).unwrap_err(),
+                    decode_refusal,
+                    "{plan} {limit} with holds_only"
+                );
+                #[cfg(feature = "controller")]
+                {
+                    let frames = StageRegistry::builtin()
+                        .counting_worker_load()
+                        .stating_places_by_frames();
+                    assert_eq!(
+                        paired.validate_in(&frames, &[]).unwrap_err(),
+                        decode_refusal,
+                        "{plan} {limit} under controller frames"
+                    );
+                }
+                let applied = paired
+                    .validate_in(&counting, &[])
+                    .expect("decode candidate.in_flight validates under counting_worker_load");
+                assert!(applied.needs().loads, "{plan} {limit}");
+            }
+        }
+
+        let both_unscheduled = doc(
+            json!({
+                "held": {
+                    "load_limits": {
+                        "prefill": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }],
+                        "decode": [{ "limit": "load.max_running", "metrics": [{ "name": "candidate.in_flight" }] }],
+                    }
+                }
+            }),
+            json!([binding("pd-pair")]),
+        );
+        assert!(
+            both_unscheduled.validate_in(&counting, &[]).is_ok(),
+            "both roles unscheduled: {:?}",
+            both_unscheduled.validate_in(&counting, &[]).err()
+        );
+
+        let paired_decode = doc(
+            json!({ "held": metric("decode", json!("load.max_running")) }),
+            json!([binding("pd-pair")]),
+        );
+        for order in ["first-fit", "best-fit"] {
+            for threshold in [None, Some(500)] {
+                let mut sized = paired_decode.clone();
+                let queue = &mut sized
+                    .admissions
+                    .get_mut("held")
+                    .unwrap()
+                    .scheduler
+                    .as_mut()
+                    .unwrap()
+                    .queues[0];
+                queue.order = Some(serde_json::from_value(json!(order)).expect("order"));
+                queue.starvation_threshold_ms = threshold;
+                match sized
+                    .validate()
+                    .expect_err("decode candidate.in_flight refuses order")
+                {
+                    SpecError::BadField {
+                        path,
+                        value,
+                        reason,
+                    } => {
+                        assert_eq!(path, "admissions.held.scheduler.queues[0].order");
+                        assert_eq!(value, order);
+                        assert!(
+                            reason.contains("supported with `decode` `candidate.in_flight`"),
                             "{order} ({threshold:?}): {reason}"
                         );
                     }

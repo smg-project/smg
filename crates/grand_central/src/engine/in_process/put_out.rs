@@ -240,7 +240,7 @@ impl Listings {
         let shard = self.of(lease)?;
         let shard = shard.lock();
         let listing = shard.get(&lease)?;
-        if !listing.room.reads_in_flight() {
+        if !listing.room.reads_in_flight_on(0) {
             return None;
         }
         listing.listed.guard_added();
@@ -796,7 +796,7 @@ impl InProcess {
         if !list.ended(listed) {
             return false;
         }
-        self.hand_evicted_room(&listing.room, listed, went, listed.live_guards() == 0)
+        self.hand_evicted_room(&listing.room, listed, went, listed.total_live_guards() == 0)
     }
 
     fn hand_evicted_room(
@@ -887,7 +887,7 @@ impl LoadReleased for InProcess {
 
     fn listed_guard_dropped(&self, room: &Arc<LoadLimits>, listed: &Listed, went: &Target) {
         if listed.was_put_out() {
-            self.hand_evicted_room(room, listed, Some(went), listed.live_guards() == 0);
+            self.hand_evicted_room(room, listed, Some(went), listed.total_live_guards() == 0);
             return;
         }
         let (rooms, now) = (self.in_force(), Instant::now());

@@ -501,24 +501,39 @@ impl Since {
             self.load.add_unsent(1);
         }
         if self.unobservable {
-            self.judged_unobservable(part, left);
+            self.judged_unobservable(part, left, false);
         } else {
             self.judged();
         }
     }
 
+    #[inline(always)]
+    pub(super) fn picked_in_flight(&self) {
+        if self.load.live_worker.is_some() {
+            self.load.add_unsent(1);
+            if self.unobservable {
+                self.judged_unobservable(Part::default(), 0, true);
+            } else {
+                self.judged();
+            }
+        }
+    }
+
     #[cold]
     #[inline(never)]
-    fn judged_unobservable(&self, part: Part, left: i64) {
+    fn judged_unobservable(&self, part: Part, left: i64, in_flight_only: bool) {
         struct UndoOnUnwind<'a> {
             since: &'a Since,
             part: Part,
             left: i64,
+            in_flight_only: bool,
             armed: bool,
         }
         impl Drop for UndoOnUnwind<'_> {
             fn drop(&mut self) {
-                if self.armed {
+                if self.armed && self.in_flight_only {
+                    self.since.unpicked_in_flight(true, false);
+                } else if self.armed {
                     self.since
                         .unpicked_without_rejudge(self.part, self.left, true);
                 }
@@ -528,6 +543,7 @@ impl Since {
             since: self,
             part,
             left,
+            in_flight_only,
             armed: true,
         };
         self.judged();
@@ -587,6 +603,19 @@ impl Since {
         }
         self.load_limits.mark_unobservable_stale();
         self.mark_sizing_dirty();
+    }
+
+    pub(super) fn unpicked_in_flight(&self, release_in_flight: bool, rejudge: bool) {
+        if !release_in_flight || self.load.live_worker.is_none() {
+            return;
+        }
+        self.load.add_unsent(-1);
+        if rejudge {
+            self.rejudged();
+        } else {
+            self.load_limits.mark_unobservable_stale();
+            self.mark_sizing_dirty();
+        }
     }
 
     #[inline(always)]

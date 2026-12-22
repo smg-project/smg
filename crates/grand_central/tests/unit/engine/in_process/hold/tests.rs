@@ -53,6 +53,7 @@ mod dispatched;
 mod each_worker;
 mod earlier_leases;
 mod in_flight;
+mod in_flight_decode;
 mod in_flight_pair;
 mod limits;
 mod order;

@@ -547,14 +547,15 @@ fn a_scheduler_requires_a_send_metric_for_each_non_encode_role() {
     );
     assert_eq!(
         refused_field(&decode_missing_send),
-        bad("admissions.held.load_limits.decode", "no `sent.` metric")
+        bad("admissions.held.load_limits.decode", missing)
     );
     let words = refusal(&decode_missing_send).to_string();
     assert!(
-        words.contains("is not valid with a scheduler: a `decode` role needs a `sent.` metric"),
+        words.contains(
+            "is not valid with a scheduler: a `single`, `prefill` or `decode` role needs a `sent.` metric or `candidate.in_flight`"
+        ),
         "{words}"
     );
-    assert!(!words.contains("candidate.in_flight"), "{words}");
 
     let prefill_missing_send = document(
         json!({
@@ -574,7 +575,7 @@ fn a_scheduler_requires_a_send_metric_for_each_non_encode_role() {
     let words = refusal(&prefill_missing_send).to_string();
     assert!(
         words.contains(
-            "is not valid with a scheduler: a `single` or `prefill` role needs a `sent.` metric or `candidate.in_flight`"
+            "is not valid with a scheduler: a `single`, `prefill` or `decode` role needs a `sent.` metric or `candidate.in_flight`"
         ),
         "{words}"
     );
@@ -653,7 +654,7 @@ fn a_scheduler_requires_a_send_metric_for_each_non_encode_role() {
     let words = refusal(&encode_only).to_string();
     assert!(
         words.contains(
-            "a scheduler needs a load limit with a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`"
+            "a scheduler needs a load limit with a `sent.` metric, or `candidate.in_flight` on `single`, `prefill` or `decode`"
         ),
         "{words}"
     );
