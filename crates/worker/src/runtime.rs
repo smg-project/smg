@@ -438,11 +438,31 @@ impl PoolRoutingSummary {
         self.len == 0
     }
 
+    /// True when every member of each pool is [`PublishedRouting::Available`] at one quiescent instant.
+    #[inline]
+    pub fn all_available_in<const N: usize>(pools: [&Self; N]) -> bool {
+        let mut seqs = [0u64; N];
+        for i in 0..N {
+            let seq = pools[i].seq.load(Ordering::Acquire);
+            if seq & IN_FLIGHT_MASK != 0 {
+                return false;
+            }
+            let avail =
+                pools[i].counts[PublishedRouting::Available as usize].load(Ordering::Relaxed);
+            summary_hook(i as u8);
+            if avail != pools[i].len {
+                return false;
+            }
+            seqs[i] = seq;
+        }
+        fence(Ordering::Acquire);
+        (0..N).all(|i| pools[i].seq.load(Ordering::Relaxed) == seqs[i])
+    }
+
     /// Returns `false` if initialization or a writer is in flight or raced.
     #[inline]
     pub fn all_available(&self) -> bool {
-        self.try_snapshot()
-            .is_some_and(PoolRoutingSnapshot::all_available)
+        Self::all_available_in([self])
     }
 
     /// Loads each `seq` (Acquire, rejecting in-flight) and the counts before `fence(Acquire)`, then
@@ -686,8 +706,9 @@ struct PublishedWord(AtomicU64);
 
 static PUBLISHED_WORD: PublishedWord = PublishedWord(AtomicU64::new(1));
 
-/// A caller that reads it, checks workers' published availability, and reads the same value again
-/// knows no published state changed in between.
+/// A caller that reads it before a check and reads the same value again knows no worker's
+/// published routing state changed in between. For pool-level availability without a
+/// process-wide word load, use [`PoolRoutingSummary`].
 #[inline]
 pub fn published_word() -> u64 {
     PUBLISHED_WORD.0.load(Ordering::Acquire)

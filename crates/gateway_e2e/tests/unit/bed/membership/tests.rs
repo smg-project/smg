@@ -468,11 +468,15 @@ async fn multi_gateway_join_and_leave_submit_to_every_gateway_before_polling() {
             name: "g1".to_string(),
             url: g1,
             metrics: "http://127.0.0.1:2/metrics".to_string(),
+            ports: (1, 2),
+            alive: true,
         },
         Gateway {
             name: "g2".to_string(),
             url: g2,
             metrics: "http://127.0.0.1:3/metrics".to_string(),
+            ports: (2, 3),
+            alive: true,
         },
     ];
     bed.dir = root.path().to_path_buf();

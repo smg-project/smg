@@ -54,7 +54,7 @@ use crate::{
     },
     eos::{load_eos_token_ids, with_tokenizer_eos},
     factory::{discover_chat_template_in_dir, processor_chat_template},
-    native::{Added, AddedTokens, NativeEncoder},
+    native::{Added, AddedTokens, ControlMatcher, NativeEncoder},
     python_chat::PythonChatRenderer,
     token_text::{TokenTextStream, TokenTextTable},
     traits::{
@@ -681,7 +681,7 @@ struct EncoderCore {
     /// for a vocabulary without added tokens. It tells whether the flat
     /// encode of a prompt rendered by segments would cut out exactly the
     /// renderer's control tokens.
-    added: OnceLock<Option<AddedTokens>>,
+    added: OnceLock<Option<Box<ControlMatcher>>>,
     /// `tokenizer` without its added vocabulary, built on first use: the
     /// plain segments the direct path declines are encoded by it, every
     /// spelling in them as text.
@@ -866,8 +866,7 @@ impl EncoderCore {
         (!kept.is_empty()).then(|| kept.into_boxed_slice())
     }
 
-    /// The matcher over the added vocabulary, built on first use.
-    fn added(&self) -> Option<&AddedTokens> {
+    fn control_matcher(&self) -> Option<&ControlMatcher> {
         self.added
             .get_or_init(|| {
                 let added: Vec<Added> = self
@@ -877,12 +876,19 @@ impl EncoderCore {
                     .iter()
                     .map(|(content, &id)| Added::plain(content.clone(), id))
                     .collect();
-                AddedTokens::build(&added).unwrap_or_else(|declined| {
-                    debug!(%declined, "no matcher over the added tokens; prompts rendered by segments are encoded by segments");
-                    None
-                })
+                ControlMatcher::build(&added)
+                    .unwrap_or_else(|declined| {
+                        debug!(%declined, "no matcher over the added tokens; prompts rendered by segments are encoded by segments");
+                        None
+                    })
+                    .map(Box::new)
             })
-            .as_ref()
+            .as_deref()
+    }
+
+    /// The matcher over the added vocabulary, built on first use.
+    fn added(&self) -> Option<&AddedTokens> {
+        self.control_matcher().map(ControlMatcher::added)
     }
 
     /// Whether the pipeline matches an added token after normalization: an
@@ -915,12 +921,12 @@ impl EncoderCore {
     /// segment encode and the text can be encoded as text, through every
     /// path and cache a flat encode takes. False when another added-token
     /// spelling occurs in the text (one a client typed), or a control is no
-    /// added token of this vocabulary. The matcher reads the raw text: the
-    /// answer holds for a pipeline that matches no added token after
-    /// normalization ([`Self::matches_after_normalization`]).
+    /// added token of this vocabulary. Reads raw text: callers must rule out
+    /// normalized added tokens ([`Self::matches_after_normalization`]) and
+    /// flagged controls ([`Self::has_flagged_control`]) first.
     fn flat_encode_is_segment_encode(&self, text: &str, controls: &[Range<usize>]) -> bool {
-        match self.added() {
-            Some(added) => added.ranges(text).eq(controls.iter().cloned()),
+        match self.control_matcher() {
+            Some(matcher) => matcher.ranges_equal(text, controls),
             None => controls.is_empty(),
         }
     }

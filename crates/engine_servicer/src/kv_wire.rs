@@ -1,12 +1,9 @@
 //! Normalizes the engines' KV-cache event wire format (vLLM and SGLang msgspec batches, tagged maps
 //! or legacy positional arrays) into the proto the gateway's per-worker prefix index reads.
 
-use std::{
-    collections::{HashMap, HashSet, VecDeque},
-    fmt,
-    sync::Arc,
-};
+use std::{borrow::Cow, collections::VecDeque, fmt, marker::PhantomData, mem::size_of, sync::Arc};
 
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{
     de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor},
     Deserialize, Deserializer,
@@ -74,11 +71,11 @@ impl<'de> Deserialize<'de> for BlockHash {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EventTail {
-    pub medium: Option<String>,
+    pub medium: Option<Cow<'static, str>>,
     pub group_idx: Option<u32>,
-    pub kv_cache_spec_kind: Option<String>,
+    pub kv_cache_spec_kind: Option<Cow<'static, str>>,
     pub kv_cache_spec_sliding_window: Option<u32>,
-    pub locality: Option<String>,
+    pub locality: Option<Cow<'static, str>>,
     pub ownership: Option<String>,
     pub session_id: Option<String>,
     pub group_mask: Option<u64>,
@@ -145,9 +142,8 @@ enum Loose {
     Nil,
     Unsigned(u64),
     Signed(i64),
-    Text(String),
+    Text(Cow<'static, str>),
     Bytes(Vec<u8>),
-    Seq(Vec<Loose>),
     Other,
 }
 
@@ -198,11 +194,11 @@ impl<'de> Deserialize<'de> for Loose {
             }
 
             fn visit_str<E: de::Error>(self, value: &str) -> Result<Loose, E> {
-                Ok(Loose::Text(value.to_owned()))
+                Ok(Loose::Text(intern_str(value)))
             }
 
             fn visit_string<E: de::Error>(self, value: String) -> Result<Loose, E> {
-                Ok(Loose::Text(value))
+                Ok(Loose::Text(Cow::Owned(value)))
             }
 
             fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Loose, E> {
@@ -214,11 +210,8 @@ impl<'de> Deserialize<'de> for Loose {
             }
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Loose, A::Error> {
-                let mut items = Vec::new();
-                while let Some(item) = seq.next_element::<Loose>()? {
-                    items.push(item);
-                }
-                Ok(Loose::Seq(items))
+                drain_seq(&mut seq)?;
+                Ok(Loose::Other)
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Loose, A::Error> {
@@ -232,11 +225,15 @@ impl<'de> Deserialize<'de> for Loose {
 }
 
 impl Loose {
-    fn text(self) -> Option<String> {
+    fn cow_text(self) -> Option<Cow<'static, str>> {
         match self {
             Loose::Text(text) => Some(text),
             _ => None,
         }
+    }
+
+    fn text(self) -> Option<String> {
+        self.cow_text().map(Cow::into_owned)
     }
 
     fn unsigned32(self) -> Option<u32> {
@@ -269,102 +266,225 @@ impl Loose {
             _ => None,
         }
     }
+}
 
-    fn block_hashes(self) -> Option<Vec<BlockHash>> {
-        match self {
-            Loose::Seq(items) => items.iter().map(Loose::block_hash).collect(),
+fn drain_seq<'de, A: SeqAccess<'de>>(seq: &mut A) -> Result<(), A::Error> {
+    while seq.next_element::<IgnoredAny>()?.is_some() {}
+    Ok(())
+}
+
+fn prealloc<T>(hint: Option<usize>) -> usize {
+    hint.unwrap_or(0).min((1 << 20) / size_of::<T>().max(1))
+}
+
+fn intern_str(value: &str) -> Cow<'static, str> {
+    "GPU|full_attention|BlockStored|BlockRemoved|AllBlocksCleared|CPU|CPU_PINNED|DEVICE|LOCAL|REMOTE|sliding_window|mla_attention|sink_full_attention|mamba|CPU_TIER1|CPU_TIER2|DISK|NVME|STORAGE|EXTERNAL|NETWORK|SHARED"
+        .split('|')
+        .find(|&known| known == value)
+        .map_or_else(|| Cow::Owned(value.to_owned()), Cow::Borrowed)
+}
+
+fn read_pair<'de, A: SeqAccess<'de>>(seq: &mut A) -> Result<Option<(Loose, Loose)>, A::Error> {
+    match seq.next_element()? {
+        Some(a) => match seq.next_element()? {
+            Some(b) if seq.next_element::<IgnoredAny>()?.is_none() => Ok(Some((a, b))),
+            Some(_) => drain_seq(seq).map(|()| None),
+            None => Ok(None),
+        },
+        None => Ok(None),
+    }
+}
+
+enum Raw<'a> {
+    U(u64),
+    I(i64),
+    S(&'a str),
+    B(&'a [u8]),
+}
+
+trait DecodeField {
+    type Out: Default;
+    fn atom(_: Raw<'_>) -> Self::Out {
+        Self::Out::default()
+    }
+    fn seq<'de, A: SeqAccess<'de>>(seq: &mut A) -> Result<Self::Out, A::Error> {
+        drain_seq(seq).map(|()| Self::Out::default())
+    }
+}
+
+struct Any<F: DecodeField>(F::Out);
+
+macro_rules! any_visits {
+    ($($fn:ident($($a:ident: $t:ty)?) => $e:expr;)*) => {
+        $(fn $fn<E: de::Error>(self $(, $a: $t)?) -> Result<Self::Value, E> { Ok(Any($e)) })*
+    };
+}
+
+impl<'de, F: DecodeField> Deserialize<'de> for Any<F> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V<F>(PhantomData<F>);
+        impl<'de, F: DecodeField> Visitor<'de> for V<F> {
+            type Value = Any<F>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a KV event field")
+            }
+            any_visits! {
+                visit_unit() => F::Out::default(); visit_none() => F::Out::default();
+                visit_f64(_v: f64) => F::Out::default(); visit_bytes(v: &[u8]) => F::atom(Raw::B(v));
+                visit_u64(v: u64) => F::atom(Raw::U(v)); visit_str(v: &str) => F::atom(Raw::S(v));
+                visit_i64(v: i64) => F::atom(if v >= 0 { Raw::U(v as u64) } else { Raw::I(v) });
+                visit_bool(v: bool) => F::atom(Raw::U(u64::from(v)));
+            }
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+                Any::deserialize(d)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                F::seq(&mut seq).map(Any)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(Any(F::Out::default()))
+            }
+        }
+        deserializer.deserialize_any(V(PhantomData))
+    }
+}
+
+macro_rules! decode_seq {
+    ($($name:ident => $out:ty, |$seq:ident| $body:block)*) => {$(
+        struct $name;
+        impl DecodeField for $name {
+            type Out = Option<$out>;
+            fn seq<'de, A: SeqAccess<'de>>($seq: &mut A) -> Result<Self::Out, A::Error> $body
+        }
+    )*};
+}
+
+enum TokenElem {
+    Id(u32),
+    Bigram(u32, u32),
+}
+
+impl DecodeField for TokenElem {
+    type Out = Option<Self>;
+    fn atom(raw: Raw<'_>) -> Self::Out {
+        match raw {
+            Raw::U(v) => u32::try_from(v).ok().map(Self::Id),
             _ => None,
         }
     }
+    fn seq<'de, A: SeqAccess<'de>>(seq: &mut A) -> Result<Self::Out, A::Error> {
+        Ok(read_pair(seq)?.and_then(|(a, b)| Some(Self::Bigram(a.unsigned32()?, b.unsigned32()?))))
+    }
+}
 
-    fn tokens(self) -> Option<WireTokens> {
-        let Loose::Seq(items) = self else {
-            return None;
-        };
-        let mut ids = Vec::with_capacity(items.len());
-        let mut pairs = Vec::new();
-        for item in items {
-            match item {
-                Loose::Unsigned(value) => ids.push(u32::try_from(value).ok()?),
-                Loose::Seq(pair) => match pair.as_slice() {
-                    [Loose::Unsigned(first), Loose::Unsigned(second)] => {
-                        pairs.push((u32::try_from(*first).ok()?, u32::try_from(*second).ok()?));
-                    }
-                    _ => return None,
-                },
+struct KeyElem;
+
+impl DecodeField for KeyElem {
+    type Out = Option<ExtraKey>;
+    fn atom(raw: Raw<'_>) -> Self::Out {
+        Some(match raw {
+            Raw::S(s) => ExtraKey::Text(s.to_owned()),
+            Raw::U(v) => i64::try_from(v).map_or(ExtraKey::Opaque, ExtraKey::Number),
+            Raw::I(v) => ExtraKey::Number(v),
+            Raw::B(b) => ExtraKey::Blob(b.to_vec()),
+        })
+    }
+    fn seq<'de, A: SeqAccess<'de>>(seq: &mut A) -> Result<Self::Out, A::Error> {
+        Ok(read_pair(seq)?.and_then(|(a, b)| {
+            let offset = match b {
+                Loose::Unsigned(o) => i64::try_from(o).unwrap_or(i64::MAX),
+                Loose::Signed(o) => o,
                 _ => return None,
+            };
+            let identifier = a.text()?;
+            Some(ExtraKey::Multimodal { identifier, offset })
+        }))
+    }
+}
+
+decode_seq! {
+    Hashes => Vec<BlockHash>, |seq| {
+        let mut out = Vec::with_capacity(prealloc::<BlockHash>(seq.size_hint()));
+        while let Some(item) = seq.next_element::<Loose>()? {
+            match item.block_hash() {
+                Some(hash) => out.push(hash),
+                None => return drain_seq(seq).map(|()| None),
             }
         }
-        if pairs.is_empty() {
-            Some(WireTokens::Ids(ids))
-        } else if ids.is_empty() {
-            Some(WireTokens::Bigrams(pairs))
-        } else {
-            None
-        }
+        Ok(Some(out))
     }
-
-    fn extra_key(self) -> ExtraKey {
-        match self {
-            Loose::Text(text) => ExtraKey::Text(text),
-            Loose::Unsigned(value) => {
-                i64::try_from(value).map_or(ExtraKey::Opaque, ExtraKey::Number)
+    Tokens => WireTokens, |seq| {
+        let (hint, mut out) = (seq.size_hint(), WireTokens::Ids(Vec::new()));
+        let cap = prealloc::<u32>(hint);
+        while let Some(Any(elem)) = seq.next_element::<Any<TokenElem>>()? {
+            match (elem, &mut out) {
+                (Some(TokenElem::Id(id)), WireTokens::Ids(v)) => {
+                    v.reserve(if v.is_empty() { cap } else { 0 });
+                    v.push(id);
+                }
+                (Some(TokenElem::Bigram(a, b)), WireTokens::Bigrams(v)) => v.push((a, b)),
+                (Some(TokenElem::Bigram(a, b)), WireTokens::Ids(v)) if v.is_empty() => {
+                    let mut p = Vec::with_capacity(prealloc::<(u32, u32)>(hint));
+                    p.push((a, b));
+                    out = WireTokens::Bigrams(p);
+                }
+                _ => return drain_seq(seq).map(|()| None),
             }
-            Loose::Signed(value) => ExtraKey::Number(value),
-            Loose::Bytes(bytes) => ExtraKey::Blob(bytes),
-            Loose::Seq(items) => match items.as_slice() {
-                [Loose::Text(identifier), Loose::Unsigned(offset)] => ExtraKey::Multimodal {
-                    identifier: identifier.clone(),
-                    offset: i64::try_from(*offset).unwrap_or(i64::MAX),
-                },
-                [Loose::Text(identifier), Loose::Signed(offset)] => ExtraKey::Multimodal {
-                    identifier: identifier.clone(),
-                    offset: *offset,
-                },
-                _ => ExtraKey::Opaque,
-            },
-            Loose::Nil | Loose::Other => ExtraKey::Opaque,
         }
+        Ok(Some(out))
     }
-
-    fn extra_keys(self) -> Option<Vec<Option<Vec<ExtraKey>>>> {
-        match self {
-            Loose::Seq(per_block) => Some(
-                per_block
-                    .into_iter()
-                    .map(|keys| match keys {
-                        Loose::Seq(items) => {
-                            Some(items.into_iter().map(Loose::extra_key).collect())
-                        }
-                        _ => None,
-                    })
-                    .collect(),
-            ),
-            _ => None,
+    BlockKeys => Vec<ExtraKey>, |seq| {
+        let mut out = Vec::with_capacity(prealloc::<ExtraKey>(seq.size_hint()));
+        while let Some(Any(key)) = seq.next_element::<Any<KeyElem>>()? {
+            out.push(key.unwrap_or(ExtraKey::Opaque));
         }
+        Ok(Some(out))
     }
-
-    /// The array layout's seventh store slot: vLLM's `lora_name`.
-    fn namespace_slot(self) -> (Option<String>, Option<String>) {
-        match self {
-            Loose::Text(name) => (Some(name), None),
-            _ => (None, None),
+    Keys => Vec<Option<Vec<ExtraKey>>>, |seq| {
+        let mut out = Vec::with_capacity(prealloc::<Option<Vec<ExtraKey>>>(seq.size_hint()));
+        while let Some(Any(keys)) = seq.next_element::<Any<BlockKeys>>()? {
+            out.push(keys);
         }
+        Ok(Some(out))
+    }
+}
+
+struct EventTag(Cow<'static, str>);
+
+impl<'de> Deserialize<'de> for EventTag {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = EventTag;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an event tag")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<EventTag, E> {
+                Ok(EventTag(intern_str(v)))
+            }
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<EventTag, E> {
+                std::str::from_utf8(v)
+                    .map(|s| EventTag(intern_str(s)))
+                    .map_err(|_| E::invalid_value(de::Unexpected::Bytes(v), &self))
+            }
+        }
+        deserializer.deserialize_string(V)
     }
 }
 
 /// Collect fields before dispatch because `type` can appear anywhere in a map.
 #[derive(Default)]
 struct Fields {
-    event_type: Option<String>,
-    block_hashes: Option<Loose>,
+    event_type: Option<Cow<'static, str>>,
+    block_hashes: Option<Vec<BlockHash>>,
     parent_block_hash: Option<Loose>,
-    token_ids: Option<Loose>,
+    token_ids: Option<WireTokens>,
     block_size: Option<Loose>,
     lora_id: Option<Loose>,
     lora_name: Option<Loose>,
     cache_salt: Option<Loose>,
-    extra_keys: Option<Loose>,
+    extra_keys: Option<Vec<Option<Vec<ExtraKey>>>>,
     tail: [Option<Loose>; 8],
 }
 
@@ -382,11 +502,11 @@ const TAIL_KEYS: [&str; 8] = [
 fn tail_from(slots: [Option<Loose>; 8]) -> EventTail {
     let [medium, group_idx, kind, sliding, locality, ownership, session_id, group_mask] = slots;
     EventTail {
-        medium: medium.and_then(Loose::text),
+        medium: medium.and_then(Loose::cow_text),
         group_idx: group_idx.and_then(Loose::unsigned32),
-        kv_cache_spec_kind: kind.and_then(Loose::text),
+        kv_cache_spec_kind: kind.and_then(Loose::cow_text),
         kv_cache_spec_sliding_window: sliding.and_then(Loose::unsigned32),
-        locality: locality.and_then(Loose::text),
+        locality: locality.and_then(Loose::cow_text),
         ownership: ownership.and_then(Loose::text),
         session_id: session_id.and_then(Loose::text),
         group_mask: group_mask.and_then(Loose::unsigned64),
@@ -398,13 +518,13 @@ impl Fields {
         let Some(event_type) = self.event_type else {
             return WireEvent::Malformed("type");
         };
-        match event_type.as_str() {
+        match event_type.as_ref() {
             "BlockStored" => {
-                let Some(block_hashes) = self.block_hashes.and_then(Loose::block_hashes) else {
+                let Some(block_hashes) = self.block_hashes else {
                     return WireEvent::Malformed("block_hashes");
                 };
                 let tail = tail_from(self.tail);
-                let Some(token_ids) = self.token_ids.and_then(Loose::tokens) else {
+                let Some(token_ids) = self.token_ids else {
                     return WireEvent::MalformedStored("token_ids", block_hashes, tail);
                 };
                 let Some(block_size) = self.block_size.and_then(Loose::signed) else {
@@ -418,11 +538,11 @@ impl Fields {
                     lora_id: self.lora_id.and_then(Loose::signed),
                     lora_name: self.lora_name.and_then(Loose::text),
                     cache_salt: self.cache_salt.and_then(Loose::text),
-                    extra_keys: self.extra_keys.and_then(Loose::extra_keys),
+                    extra_keys: self.extra_keys,
                     tail,
                 })
             }
-            "BlockRemoved" => match self.block_hashes.and_then(Loose::block_hashes) {
+            "BlockRemoved" => match self.block_hashes {
                 Some(block_hashes) => WireEvent::BlockRemoved(WireRemoved {
                     block_hashes,
                     tail: tail_from(self.tail),
@@ -510,17 +630,19 @@ impl<'de> Deserialize<'de> for WireEvent {
                 let mut fields = Fields::default();
                 while let Some(key) = map.next_key::<MapKey>()? {
                     match key {
-                        MapKey::Type => fields.event_type = map.next_value::<Loose>()?.text(),
-                        MapKey::BlockHashes => fields.block_hashes = Some(map.next_value()?),
+                        MapKey::Type => fields.event_type = map.next_value::<Loose>()?.cow_text(),
+                        MapKey::BlockHashes => {
+                            fields.block_hashes = map.next_value::<Any<Hashes>>()?.0;
+                        }
                         MapKey::ParentBlockHash => {
                             fields.parent_block_hash = Some(map.next_value()?);
                         }
-                        MapKey::TokenIds => fields.token_ids = Some(map.next_value()?),
+                        MapKey::TokenIds => fields.token_ids = map.next_value::<Any<Tokens>>()?.0,
                         MapKey::BlockSize => fields.block_size = Some(map.next_value()?),
                         MapKey::LoraId => fields.lora_id = Some(map.next_value()?),
                         MapKey::LoraName => fields.lora_name = Some(map.next_value()?),
                         MapKey::CacheSalt => fields.cache_salt = Some(map.next_value()?),
-                        MapKey::ExtraKeys => fields.extra_keys = Some(map.next_value()?),
+                        MapKey::ExtraKeys => fields.extra_keys = map.next_value::<Any<Keys>>()?.0,
                         MapKey::Tail(slot) => fields.tail[slot] = Some(map.next_value()?),
                         MapKey::Other => {
                             map.next_value::<IgnoredAny>()?;
@@ -533,46 +655,37 @@ impl<'de> Deserialize<'de> for WireEvent {
             /// Follows vLLM's msgspec field order; legacy SGLang arrays put `cache_salt` in vLLM's
             /// `lora_name` slot, where the two are indistinguishable.
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<WireEvent, A::Error> {
-                let tag: String = seq
+                let EventTag(tag) = seq
                     .next_element()?
                     .ok_or_else(|| de::Error::invalid_length(0, &"an event tag"))?;
-                let mut slots = Vec::new();
-                while let Some(slot) = seq.next_element::<Loose>()? {
-                    slots.push(slot);
-                }
-                let mut slots = slots.into_iter();
-                let mut next = || slots.next().unwrap_or(Loose::Nil);
-                let mut fields = Fields {
-                    event_type: Some(tag.clone()),
-                    ..Fields::default()
-                };
-                match tag.as_str() {
+                let mut fields = Fields::default();
+                match tag.as_ref() {
                     "BlockStored" => {
-                        fields.block_hashes = Some(next());
-                        fields.parent_block_hash = Some(next());
-                        fields.token_ids = Some(next());
-                        fields.block_size = Some(next());
-                        fields.lora_id = Some(next());
-                        fields.tail[0] = Some(next());
-                        let (lora_name, cache_salt) = next().namespace_slot();
-                        fields.lora_name = lora_name.map(Loose::Text);
-                        fields.cache_salt = cache_salt.map(Loose::Text);
-                        fields.extra_keys = Some(next());
+                        fields.block_hashes = seq.next_element::<Any<Hashes>>()?.and_then(|v| v.0);
+                        fields.parent_block_hash = seq.next_element()?;
+                        fields.token_ids = seq.next_element::<Any<Tokens>>()?.and_then(|v| v.0);
+                        fields.block_size = seq.next_element()?;
+                        fields.lora_id = seq.next_element()?;
+                        fields.tail[0] = seq.next_element()?;
+                        fields.lora_name = seq.next_element()?;
+                        fields.extra_keys = seq.next_element::<Any<Keys>>()?.and_then(|v| v.0);
                         for tail in &mut fields.tail[1..=7] {
-                            *tail = Some(next());
+                            *tail = seq.next_element()?;
                         }
                     }
                     "BlockRemoved" => {
-                        fields.block_hashes = Some(next());
+                        fields.block_hashes = seq.next_element::<Any<Hashes>>()?.and_then(|v| v.0);
                         for slot in [0, 1, 4, 5, 7] {
-                            fields.tail[slot] = Some(next());
+                            fields.tail[slot] = seq.next_element()?;
                         }
                     }
                     "AllBlocksCleared" => {
-                        fields.tail[5] = Some(next());
+                        fields.tail[5] = seq.next_element()?;
                     }
                     _ => {}
                 }
+                fields.event_type = Some(tag);
+                drain_seq(&mut seq)?;
                 Ok(fields.into_event())
             }
         }
@@ -598,6 +711,21 @@ pub enum DropReason {
 }
 
 impl DropReason {
+    pub const ALL: [Self; 11] = [
+        Self::UnknownType,
+        Self::UnsupportedOwnership,
+        Self::NonLocalLocality,
+        Self::UnknownMedium,
+        Self::NonMainAttentionGroup,
+        Self::UnalignedBlocks,
+        Self::SelfReferencingHashes,
+        Self::Placeholder,
+        Self::Malformed,
+        Self::DroppedParent,
+        Self::SuppressedCopy,
+    ];
+    pub const COUNT: usize = Self::ALL.len();
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::UnknownType => "unknown_type",
@@ -630,12 +758,12 @@ pub struct Counts {
     pub tail_aligned_stores: u64,
     pub group_stores: u64,
     pub group_removals: u64,
-    pub dropped: HashMap<DropReason, u64>,
+    pub dropped: [u64; DropReason::COUNT],
 }
 
 impl Counts {
     pub fn dropped(&self, reason: DropReason) -> u64 {
-        self.dropped.get(&reason).copied().unwrap_or(0)
+        self.dropped[reason as usize]
     }
 
     pub fn add(&mut self, other: &Counts) {
@@ -651,8 +779,8 @@ impl Counts {
         self.tail_aligned_stores += other.tail_aligned_stores;
         self.group_stores += other.group_stores;
         self.group_removals += other.group_removals;
-        for (reason, count) in &other.dropped {
-            *self.dropped.entry(*reason).or_insert(0) += count;
+        for (slot, count) in self.dropped.iter_mut().zip(other.dropped) {
+            *slot += count;
         }
     }
 }
@@ -681,7 +809,7 @@ struct OmittedEntry {
 
 #[derive(Default)]
 struct OmittedBlocks {
-    entries: HashMap<i64, OmittedEntry>,
+    entries: FxHashMap<i64, OmittedEntry>,
     order: VecDeque<(i64, u64)>,
     next_gen: u64,
 }
@@ -819,9 +947,9 @@ impl OmittedBlocks {
 
 #[derive(Default)]
 struct TierState {
-    copies: HashMap<i64, u8>,
-    namespaces: HashMap<i64, Arc<Namespace>>,
-    digests: HashMap<i64, Digest32>,
+    copies: FxHashMap<i64, u8>,
+    namespaces: FxHashMap<i64, Arc<Namespace>>,
+    digests: FxHashMap<i64, Digest32>,
     omitted: OmittedBlocks,
 }
 
@@ -830,18 +958,18 @@ const COPIES_CAP_U8: u8 = COPIES_CAP as u8;
 
 struct GroupInfo {
     main: bool,
-    kind: String,
+    kind: Cow<'static, str>,
     sliding_window: Option<u32>,
     announced: bool,
 }
 
 #[derive(Default)]
 struct RankState {
-    tiers: HashMap<i32, TierState>,
-    window_tiers: HashMap<i32, TierState>,
-    groups: HashMap<u32, GroupInfo>,
-    unknown_group_copies: HashMap<(u32, i32), HashMap<i64, u8>>,
-    unknown_group_omitted: HashMap<(u32, i32), OmittedBlocks>,
+    tiers: FxHashMap<i32, TierState>,
+    window_tiers: FxHashMap<i32, TierState>,
+    groups: FxHashMap<u32, GroupInfo>,
+    unknown_group_copies: FxHashMap<(u32, i32), FxHashMap<i64, u8>>,
+    unknown_group_omitted: FxHashMap<(u32, i32), OmittedBlocks>,
     main_seen: bool,
     window_signal_seen: bool,
 }
@@ -892,7 +1020,7 @@ impl RankState {
         self.unknown_group_omitted.retain(|&(g, _), _| g != group);
     }
 
-    fn tiers_for(&self, lane: Lane) -> &HashMap<i32, TierState> {
+    fn tiers_for(&self, lane: Lane) -> &FxHashMap<i32, TierState> {
         if lane == Lane::WindowOnly {
             &self.window_tiers
         } else {
@@ -900,7 +1028,7 @@ impl RankState {
         }
     }
 
-    fn tiers_mut(&mut self, lane: Lane) -> &mut HashMap<i32, TierState> {
+    fn tiers_mut(&mut self, lane: Lane) -> &mut FxHashMap<i32, TierState> {
         if lane == Lane::WindowOnly {
             &mut self.window_tiers
         } else {
@@ -1125,7 +1253,7 @@ impl RankState {
 }
 
 fn dec_unknown_copy(
-    unknown: &mut HashMap<(u32, i32), HashMap<i64, u8>>,
+    unknown: &mut FxHashMap<(u32, i32), FxHashMap<i64, u8>>,
     group: u32,
     tier: i32,
     hash: i64,
@@ -1162,10 +1290,11 @@ struct Admitted {
 /// `Lane::Group` so their removals never lower the gateway's full-attention count.
 #[derive(Default)]
 pub struct Normalizer {
-    ranks: HashMap<i32, RankState>,
+    ranks: FxHashMap<i32, RankState>,
     counts: Counts,
     hash_check: Option<EngineHash>,
     omitted_cap: Option<usize>,
+    seen: FxHashSet<i64>,
 }
 
 /// The environment variable that turns the engine-hash check on for every relay in the process:
@@ -1182,8 +1311,11 @@ pub fn tier_of(medium: Option<&str>) -> Option<KvCacheTier> {
     let Some(medium) = medium else {
         return Some(KvCacheTier::Device);
     };
-    let upper = medium.to_ascii_uppercase();
-    match upper.as_str() {
+    let mut buf = [0u8; 12];
+    let slice = buf.get_mut(..medium.len())?;
+    slice.copy_from_slice(medium.as_bytes());
+    slice.make_ascii_uppercase();
+    match std::str::from_utf8(slice).ok()? {
         "GPU" | "DEVICE" => Some(KvCacheTier::Device),
         "CPU" | "CPU_PINNED" | "CPU_TIER1" => Some(KvCacheTier::Host),
         "CPU_TIER2" | "DISK" | "NVME" | "STORAGE" => Some(KvCacheTier::Disk),
@@ -1203,9 +1335,8 @@ pub(crate) fn cache_level_of(tier: KvCacheTier) -> Option<i32> {
 }
 
 fn locality_of(locality: Option<&str>) -> Result<KvCacheLocality, ()> {
-    match locality.map(str::to_ascii_uppercase).as_deref() {
-        None | Some("LOCAL") => Ok(KvCacheLocality::Local),
-        Some("REMOTE") => Err(()),
+    match locality.filter(|v| !v.eq_ignore_ascii_case("LOCAL")) {
+        None => Ok(KvCacheLocality::Local),
         Some(_) => Err(()),
     }
 }
@@ -1301,7 +1432,7 @@ impl Normalizer {
     }
 
     fn drop(&mut self, reason: DropReason, event_id: u64) -> DropReason {
-        let count = self.counts.dropped.entry(reason).or_insert(0);
+        let count = &mut self.counts.dropped[reason as usize];
         *count += 1;
         if *count <= 3 {
             debug!(event_id, reason = reason.as_str(), "KV event not forwarded");
@@ -1495,14 +1626,14 @@ impl Normalizer {
         if let Some(group) = tail.group_idx {
             let cap = self.omitted_cap();
             let state = self.ranks.entry(rank).or_default();
-            let main = match tail.kv_cache_spec_kind.as_deref() {
+            let main = match tail.kv_cache_spec_kind.as_ref() {
                 Some(kind) => {
-                    let main = MAIN_ATTENTION_KINDS.contains(&kind);
+                    let main = MAIN_ATTENTION_KINDS.contains(&kind.as_ref());
                     if learn_group {
                         if let Some(info) = state
                             .groups
                             .get_mut(&group)
-                            .filter(|info| info.kind == kind)
+                            .filter(|info| info.kind == *kind)
                         {
                             if let Some(window) = tail.kv_cache_spec_sliding_window {
                                 info.sliding_window = Some(window);
@@ -1517,7 +1648,7 @@ impl Normalizer {
                                 group,
                                 GroupInfo {
                                     main,
-                                    kind: kind.to_owned(),
+                                    kind: kind.clone(),
                                     sliding_window: tail.kv_cache_spec_sliding_window,
                                     announced,
                                 },
@@ -1603,9 +1734,9 @@ impl Normalizer {
             blocks,
             parent_block_hash: parent.map(|hash| hash.0),
             tier: Some(tier as i32),
-            medium,
+            medium: medium.map(Cow::into_owned),
             group_idx,
-            kv_cache_spec_kind,
+            kv_cache_spec_kind: kv_cache_spec_kind.map(Cow::into_owned),
             kv_cache_spec_sliding_window,
             locality: Some(locality as i32),
             ownership,
@@ -1628,7 +1759,8 @@ impl Normalizer {
             return Err(self.drop(DropReason::Placeholder, event_id));
         }
         {
-            let mut seen = HashSet::with_capacity(stored.block_hashes.len() + 1);
+            let seen = &mut self.seen;
+            seen.clear();
             if let Some(parent) = stored.parent_block_hash {
                 seen.insert(parent.0);
             }
@@ -1748,7 +1880,8 @@ impl Normalizer {
             }
         };
         {
-            let mut seen = HashSet::with_capacity(stored.block_hashes.len() + 1);
+            let seen = &mut self.seen;
+            seen.clear();
             if let Some(parent) = stored.parent_block_hash {
                 seen.insert(parent.0);
             }
@@ -1988,13 +2121,13 @@ impl Normalizer {
         let cache_level = cache_level_of(tier);
         let make = |hashes: Vec<i64>,
                     group_idx: Option<u32>,
-                    medium: Option<String>,
+                    medium: Option<Cow<'static, str>>,
                     ownership: Option<String>| {
             kv_cache_event::Data::Removed(common::KvBlocksRemoved {
                 block_hashes: hashes,
                 cache_level,
                 tier: Some(tier as i32),
-                medium,
+                medium: medium.map(Cow::into_owned),
                 group_idx,
                 locality: Some(locality as i32),
                 ownership,
