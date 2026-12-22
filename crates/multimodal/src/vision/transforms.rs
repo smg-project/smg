@@ -11494,11 +11494,26 @@ mod tests {
             let src: Vec<u8> = (0..(in_w * in_h * 3) as usize)
                 .map(|i| ((i * 29 + 7) & 0xff) as u8)
                 .collect();
-            let expected =
-                resize_lanczos_torch_aa_rgb_bytes(&src, in_w, in_h, out_w, out_h).unwrap();
+            let expected = per_sample_reference_channels::<3>(
+                &src,
+                in_w as usize,
+                in_h as usize,
+                out_w as usize,
+                out_h as usize,
+                PilResizeFilter::Lanczos,
+                KernelQuantization::TorchUint8,
+            );
             let mut out = vec![0x5a_u8; expected.len()];
             resize_lanczos_torch_aa_rgb_into(&src, in_w, in_h, out_w, out_h, &mut out).unwrap();
-            assert_eq!(out, expected);
+            assert_eq!(out, expected, "{in_w}x{in_h}->{out_w}x{out_h} vs reference");
+            if in_w == out_w && in_h == out_h {
+                assert_eq!(out, src, "identity resize must match source bytes");
+            }
+            assert_eq!(
+                out,
+                resize_lanczos_torch_aa_rgb_bytes(&src, in_w, in_h, out_w, out_h).unwrap(),
+                "{in_w}x{in_h}->{out_w}x{out_h} vs _bytes"
+            );
 
             for bad_len in [expected.len() - 1, expected.len() + 1] {
                 let mut bad = vec![0xa5_u8; bad_len];

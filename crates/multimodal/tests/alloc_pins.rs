@@ -5262,6 +5262,13 @@ fn muse_spark_reuses_resized_frame_buffers_for_clips_and_batches() {
         matches!(aba_err, TransformError::ReserveRefused(ref m) if m.contains("resized frame")),
         "[A, B, A] frame OOM must name resized frame, got {aba_err:?}"
     );
+    let one_frame_err = processor
+        .preprocess_video_rgb(&rgb_frames[..1], &clip)
+        .expect_err("refused resized frame buffer must fail a one-frame clip");
+    assert!(
+        matches!(one_frame_err, TransformError::ReserveRefused(ref m) if m.contains("resized frame")),
+        "one-frame clip OOM must name resized frame, got {one_frame_err:?}"
+    );
 }
 
 /// Invalid Muse Spark clips refuse before allocating strip or output buffers.
