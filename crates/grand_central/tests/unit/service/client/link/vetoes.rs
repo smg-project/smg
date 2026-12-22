@@ -177,6 +177,7 @@ async fn vetoes_ahead_of_a_welcome_leave_the_room_the_line_starts_with() {
         WELCOME_TERM,
         UnboundedReceiverStream::new(session),
         vec![(request, UnboundedReceiverStream::new(decisions))],
+        None,
     );
     assert!(started.is_some());
     assert!(link.shared.state().line.is_empty());

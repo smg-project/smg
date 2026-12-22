@@ -395,6 +395,7 @@ impl Shared {
         state.stopped = stopped;
         state.seated = Some(Open {
             stub,
+            extra_stub: None,
             reports,
             unread: None,
             lanes: Vec::new(),
@@ -404,7 +405,8 @@ impl Shared {
         self.sync_current(&state);
         let (session, floor) = (state.session, state.floor);
         drop(state);
-        drop(before);
+        drop_open(before.0);
+        drop_open(before.1);
         let seat = SessionPlace {
             shared: self,
             session,
@@ -421,7 +423,7 @@ impl Shared {
         };
         self.sync_current(&state);
         drop(state);
-        drop(seated);
+        drop_open(seated);
     }
 
     pub(super) fn session_frames(
@@ -493,6 +495,7 @@ impl Shared {
             mpsc::UnboundedSender<DecideRequest>,
             impl Stream<Item = Result<DecideAnswer, Status>> + Send + 'static,
         )>,
+        extra_stub: Option<Stub>,
     ) -> Option<Vec<JoinHandle<()>>> {
         let (senders, decisions): (Vec<_>, Vec<_>) = decides.into_iter().unzip();
         let mut wakes = Wakes::default();
@@ -502,6 +505,7 @@ impl Shared {
                 return None;
             }
             let mut open = state.seated.take()?;
+            open.extra_stub = extra_stub;
             let grace = Duration::from_millis(u64::from(state.welcome.grace_period_ms));
             let mut line = mem::take(&mut state.line);
             while let Some((made, frame, single)) = line.pop_front() {
@@ -794,7 +798,8 @@ impl Shared {
         );
         self.sync_current(&state);
         drop(state);
-        drop(gone);
+        drop_open(gone.0);
+        drop_open(gone.1);
         Ok(())
     }
 
@@ -832,7 +837,7 @@ impl Shared {
         if let Err(mpsc::error::TrySendError::Full(_)) = open.reports.try_send((frame, None)) {
             let full = state.close(&self.current_session, Error::FrameQueueFull);
             drop(state);
-            drop(full);
+            drop_open(full);
         }
     }
 
@@ -884,7 +889,7 @@ impl Shared {
                 let full = state.close(&self.current_session, Error::FrameQueueFull);
                 state.wait(frame, single);
                 drop(state);
-                drop(full);
+                drop_open(full);
             }
             Err(mpsc::error::TrySendError::Closed((frame, _))) => {
                 state.wait(frame, single);
@@ -1371,6 +1376,12 @@ impl<S: Deref<Target = Shared>> Drop for Pending<S> {
         if let Ok(Answer::Decision(decision, _)) = self.answer.try_recv() {
             self.shared.release(decision);
         }
+    }
+}
+
+fn drop_open(open: Option<Open>) {
+    if let Some(open) = open {
+        open.drop_contained();
     }
 }
 

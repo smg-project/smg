@@ -143,6 +143,7 @@ impl Peer {
                 WELCOME_TERM.max(floor),
                 UnboundedReceiverStream::new(session),
                 vec![(request, UnboundedReceiverStream::new(decisions))],
+                None,
             )
             .expect("the seated session starts");
         drop(seat);
@@ -185,6 +186,7 @@ impl Peer {
             WELCOME_TERM.max(floor),
             UnboundedReceiverStream::new(session),
             vec![(request, UnboundedReceiverStream::new(decisions))],
+            None,
         )
     }
 

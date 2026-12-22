@@ -1,6 +1,26 @@
-use std::{sync::atomic::AtomicBool, task::Wake};
+use std::{
+    convert::Infallible,
+    future::{ready, Ready},
+    net::{Ipv4Addr, SocketAddr},
+    sync::atomic::{AtomicBool, AtomicUsize},
+    task::Wake,
+};
 
+use axum::{
+    body::{Body, Bytes},
+    extract::Request as HttpRequest,
+    response::Response,
+    Router,
+};
 use smg_worker::registry::WorkerRegistry;
+use tokio::{net::TcpListener, sync::Notify, task::JoinSet};
+use tokio_stream::{iter, pending};
+use tonic::{
+    server::{Grpc, StreamingService, UnaryService},
+    service::Routes,
+    transport::Server,
+    Request, Streaming,
+};
 
 use super::*;
 use crate::{
@@ -13,8 +33,13 @@ use crate::{
         view::fingerprint,
         PlaceRequest, PublishedList, Turn, Unplaced,
     },
-    service::proto::Turns,
+    service::{
+        proto::{worker_event, LeaderInfo, LeaderRequest, Turns, WorkerEvent, WorkerSnapshot},
+        protocol::PRINCIPAL_ENTRY,
+        worker_follower::{LinkKeeper, WorkerFollowerSettings},
+    },
     stages::StageRegistry,
+    store::MemoryStore,
     worker_host::{Members, Objects},
 };
 
@@ -64,6 +89,7 @@ async fn a_session_whose_stream_is_gone_at_its_start_leaves_the_line_standing() 
             WELCOME_TERM,
             UnboundedReceiverStream::new(session),
             vec![(request, UnboundedReceiverStream::new(decisions))],
+            None,
         )
         .expect("the seated session starts");
     drop(seat);
@@ -161,7 +187,7 @@ async fn what_an_ended_session_left_behind_reaches_nothing_of_the_next() {
 
 #[tokio::test(start_paused = true)]
 async fn two_dials_at_once_take_their_turns() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("a listener that answers nothing");
     let address = listener.local_addr().expect("the listener's address");
@@ -223,13 +249,14 @@ async fn striped_decide_streams_distribute_spill_credit_and_end_together() {
             WELCOME_TERM,
             UnboundedReceiverStream::new(session),
             decides,
+            None,
         )
         .expect("striped session starts");
     assert_eq!(readers.len(), 5);
     drop(seat);
 
     let mut asks = Vec::new();
-    for id in 1..=8u8 {
+    for id in [1, 5, 2, 6, 3, 7, 4, 8u8] {
         let mut fut = Box::pin(link.ask(request(id), WAIT));
         assert!(poll(fut.as_mut()).is_pending(), "ask {id} queued");
         asks.push(fut);
@@ -526,6 +553,7 @@ async fn striped_total_credit_has_room_and_file_waiter_for_credit_wake_waiters()
             WELCOME_TERM,
             UnboundedReceiverStream::new(session),
             decides,
+            None,
         )
         .expect("striped session starts");
     drop(seat);
@@ -653,22 +681,314 @@ async fn read_session_turns_records_early_turns_and_closes_when_full() {
     Peer::readers_end(peer.readers).await;
 }
 
-#[tokio::test]
-async fn open_drop_contained_isolates_multiple_waker_panics_on_close() {
-    struct PanicWaker {
-        msg: &'static str,
-        ran: AtomicBool,
-    }
-    impl Wake for PanicWaker {
-        fn wake(self: Arc<Self>) {
-            self.wake_by_ref();
-        }
-        fn wake_by_ref(self: &Arc<Self>) {
-            self.ran.store(true, Ordering::SeqCst);
-            panic!("{}", self.msg);
-        }
-    }
+#[derive(Clone)]
+struct FixedLeader(LeaderInfo);
 
+impl UnaryService<LeaderRequest> for FixedLeader {
+    type Response = LeaderInfo;
+    type Future = Ready<Result<tonic::Response<LeaderInfo>, Status>>;
+
+    fn call(&mut self, _request: Request<LeaderRequest>) -> Self::Future {
+        ready(Ok(tonic::Response::new(self.0.clone())))
+    }
+}
+
+#[derive(Clone)]
+struct EchoDecide {
+    lane: u64,
+}
+
+impl StreamingService<DecideRequest> for EchoDecide {
+    type Response = DecideAnswer;
+    type ResponseStream = Pin<Box<dyn Stream<Item = Result<DecideAnswer, Status>> + Send>>;
+    type Future = Ready<Result<tonic::Response<Self::ResponseStream>, Status>>;
+
+    fn call(&mut self, request: Request<Streaming<DecideRequest>>) -> Self::Future {
+        let lane = self.lane;
+        let out = request.into_inner().map(move |item| {
+            let req = item?;
+            Ok(DecideAnswer {
+                request_id: req.request_id,
+                term: WELCOME_TERM,
+                answer: Some(decision(lane, &[Side::Single])),
+                encode: None,
+            })
+        });
+        ready(Ok(tonic::Response::new(Box::pin(out))))
+    }
+}
+
+fn grpc_open_stream<T: prost::Message>(msg: T) -> Response<Body> {
+    let encoded = msg.encode_to_vec();
+    let len = u32::try_from(encoded.len()).expect("short frame");
+    let mut frame = Vec::with_capacity(5 + encoded.len());
+    frame.push(0);
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(&encoded);
+    let body = Body::from_stream(iter([Ok::<_, Infallible>(Bytes::from(frame))]).chain(pending()));
+    Response::builder()
+        .header("content-type", "application/grpc")
+        .body(body)
+        .expect("grpc stream response")
+}
+
+struct MockServer {
+    address: SocketAddr,
+    conns: Arc<AtomicUsize>,
+    decides: Arc<AtomicUsize>,
+    watches: Arc<AtomicUsize>,
+    _serving: JoinSet<Result<(), tonic::transport::Error>>,
+}
+
+async fn start_stream_limited_server(
+    max_streams: u32,
+    welcome_controller_id: &'static str,
+    max_decide_streams: u32,
+    leader_for: fn(usize) -> LeaderInfo,
+) -> MockServer {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind listener");
+    let address = listener.local_addr().expect("listener address");
+    let conns = Arc::new(AtomicUsize::new(0));
+    let decides = Arc::new(AtomicUsize::new(0));
+    let watches = Arc::new(AtomicUsize::new(0));
+    let leader_calls = Arc::new(AtomicUsize::new(0));
+    let (accepted, incoming) = mpsc::unbounded_channel();
+    let mut serving = JoinSet::new();
+    let conns_accept = Arc::clone(&conns);
+    serving.spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let _ = stream.set_nodelay(true);
+            conns_accept.fetch_add(1, Ordering::SeqCst);
+            if accepted.send(Ok::<_, std::io::Error>(stream)).is_err() {
+                break;
+            }
+        }
+        Ok(())
+    });
+
+    let decides_route = Arc::clone(&decides);
+    let watches_route = Arc::clone(&watches);
+    let router = Router::new().fallback(move |request: HttpRequest| {
+        let decides = Arc::clone(&decides_route);
+        let watches = Arc::clone(&watches_route);
+        let leader_calls = Arc::clone(&leader_calls);
+        async move {
+            let path = request.uri().path();
+            if path.ends_with("/Leader") {
+                let turn = leader_calls.fetch_add(1, Ordering::SeqCst);
+                return Grpc::new(tonic_prost::ProstCodec::<LeaderInfo, LeaderRequest>::default())
+                    .unary(FixedLeader(leader_for(turn)), request)
+                    .await
+                    .map(Body::new);
+            }
+            if path.ends_with("/Session") {
+                let mut told = welcome(16, Duration::ZERO);
+                told.controller_id = welcome_controller_id.to_owned();
+                told.max_decide_streams = max_decide_streams;
+                let frame = ControllerFrame {
+                    term: WELCOME_TERM,
+                    gateways: Some(1),
+                    frame: Some(controller_frame::Frame::Welcome(told)),
+                    ..ControllerFrame::default()
+                };
+                return grpc_open_stream(frame);
+            }
+            if path.ends_with("/Decide") {
+                let principal = request
+                    .headers()
+                    .get(PRINCIPAL_ENTRY)
+                    .and_then(|v| v.to_str().ok());
+                assert_eq!(principal, Some(GATEWAY));
+                let lane = u64::try_from(decides.fetch_add(1, Ordering::SeqCst) + 1)
+                    .expect("lane fits u64");
+                return Grpc::new(
+                    tonic_prost::ProstCodec::<DecideAnswer, DecideRequest>::default(),
+                )
+                .streaming(EchoDecide { lane }, request)
+                .await
+                .map(Body::new);
+            }
+            assert!(path.ends_with("/WatchWorkers"), "unexpected path {path}");
+            watches.fetch_add(1, Ordering::SeqCst);
+            let event = WorkerEvent {
+                seq: 1,
+                term: WELCOME_TERM,
+                event: Some(worker_event::Event::Snapshot(WorkerSnapshot {
+                    last: true,
+                    ..WorkerSnapshot::default()
+                })),
+                ..WorkerEvent::default()
+            };
+            grpc_open_stream(event)
+        }
+    });
+    serving.spawn(
+        Server::builder()
+            .max_concurrent_streams(max_streams)
+            .add_routes(Routes::from(router))
+            .serve_with_incoming(UnboundedReceiverStream::new(incoming)),
+    );
+    MockServer {
+        address,
+        conns,
+        decides,
+        watches,
+        _serving: serving,
+    }
+}
+
+#[tokio::test]
+async fn five_stream_http2_limit_does_not_starve_watch_workers_or_readiness() {
+    let server = start_stream_limited_server(5, "ctrl-1", 256, |_| LeaderInfo {
+        controller_id: "ctrl-1".to_owned(),
+        is_leader: true,
+        term: LEADER_TERM,
+        protocol_max: 3,
+        ..LeaderInfo::default()
+    })
+    .await;
+
+    let ready = Arc::new(Notify::new());
+    let notify = Arc::clone(&ready);
+    let settings = WorkerFollowerSettings::of(server.address.to_string(), None, GATEWAY.to_owned());
+    let store = Arc::new(MemoryStore::new());
+    let objects = Arc::new(Objects::<Members>::new(Arc::new(WorkerRegistry::new())));
+    let keeper = LinkKeeper::start(settings, store, objects, move || notify.notify_one());
+
+    within(ready.notified()).await;
+    within(async {
+        while !keeper.has_first_snapshot() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+
+    assert!(keeper.has_first_snapshot());
+    assert!(keeper.link().stands());
+    assert_eq!(
+        keeper
+            .link()
+            .shared
+            .state()
+            .open
+            .as_ref()
+            .expect("open session")
+            .lanes
+            .len(),
+        4
+    );
+    assert_eq!(server.conns.load(Ordering::SeqCst), 2);
+    assert_eq!(server.decides.load(Ordering::SeqCst), 4);
+    assert_eq!(server.watches.load(Ordering::SeqCst), 1);
+
+    let mut answered_lanes = FxHashSet::default();
+    for id in [1, 5, 2, 6, 3, 7, 4, 8u8] {
+        let (dec, _) = within(keeper.link().ask(request(id), WAIT))
+            .await
+            .expect("ask answered");
+        answered_lanes.insert(dec.leases[0].id);
+    }
+    assert_eq!(answered_lanes.len(), 4);
+
+    keeper.stop().await;
+}
+
+#[tokio::test]
+async fn extra_decide_connection_guards_single_lane_and_leader_mismatch() {
+    let single = start_stream_limited_server(5, "ctrl-1", 1, |_| LeaderInfo {
+        controller_id: "ctrl-1".to_owned(),
+        is_leader: true,
+        term: LEADER_TERM,
+        protocol_max: 3,
+        ..LeaderInfo::default()
+    })
+    .await;
+    let endpoint = Endpoint::from_shared(format!("http://{}", single.address)).expect("URI");
+    let link = Link::connect(endpoint, GATEWAY)
+        .await
+        .expect("single-lane connect");
+    assert_eq!(
+        link.shared.state().open.as_ref().expect("open").lanes.len(),
+        1
+    );
+    assert_eq!(single.conns.load(Ordering::SeqCst), 1);
+    assert_eq!(single.decides.load(Ordering::SeqCst), 1);
+
+    let stepped_down = start_stream_limited_server(5, "ctrl-1", 256, |turn| LeaderInfo {
+        controller_id: "ctrl-1".to_owned(),
+        is_leader: turn == 0,
+        term: LEADER_TERM,
+        protocol_max: 3,
+        ..LeaderInfo::default()
+    })
+    .await;
+    let endpoint = Endpoint::from_shared(format!("http://{}", stepped_down.address)).expect("URI");
+    let link = Link::connect(endpoint, GATEWAY)
+        .await
+        .expect("fallback on standby");
+    assert_eq!(
+        link.shared.state().open.as_ref().expect("open").lanes.len(),
+        1
+    );
+    assert_eq!(stepped_down.decides.load(Ordering::SeqCst), 1);
+
+    let split = start_stream_limited_server(5, "ctrl-1", 256, |turn| LeaderInfo {
+        controller_id: if turn == 0 { "ctrl-1" } else { "ctrl-2" }.to_owned(),
+        is_leader: true,
+        term: LEADER_TERM,
+        protocol_max: 3,
+        ..LeaderInfo::default()
+    })
+    .await;
+    let endpoint = Endpoint::from_shared(format!("http://{}", split.address)).expect("URI");
+    let link = Link::connect(endpoint, GATEWAY)
+        .await
+        .expect("fallback on different controller");
+    assert_eq!(
+        link.shared.state().open.as_ref().expect("open").lanes.len(),
+        1
+    );
+    assert_eq!(split.decides.load(Ordering::SeqCst), 1);
+
+    let anonymous = start_stream_limited_server(5, "", 256, |_| LeaderInfo {
+        term: LEADER_TERM,
+        protocol_max: 3,
+        ..LeaderInfo::default()
+    })
+    .await;
+    let endpoint = Endpoint::from_shared(format!("http://{}", anonymous.address)).expect("URI");
+    let link = Link::connect(endpoint, GATEWAY)
+        .await
+        .expect("anonymous controller opens all lanes");
+    assert_eq!(
+        link.shared.state().open.as_ref().expect("open").lanes.len(),
+        4
+    );
+    assert_eq!(anonymous.conns.load(Ordering::SeqCst), 2);
+    assert_eq!(anonymous.decides.load(Ordering::SeqCst), 4);
+}
+
+struct PanicWaker {
+    msg: &'static str,
+    ran: AtomicBool,
+}
+
+impl Wake for PanicWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.ran.store(true, Ordering::SeqCst);
+        panic!("{}", self.msg);
+    }
+}
+
+async fn assert_close_contains_waker_panics(
+    fill_queue: bool,
+    trigger: impl FnOnce(&Link, u64) + std::panic::UnwindSafe,
+) {
     let mut peer = Peer::new(1);
     let link = peer.link.clone();
     let session = link.shared.state().session;
@@ -691,11 +1011,14 @@ async fn open_drop_contained_isolates_multiple_waker_panics_on_close() {
     let mut closed = pin!(link.closed());
     assert!(closed.as_mut().poll(&mut cx2).is_pending());
 
-    let err = catch_unwind(AssertUnwindSafe(|| {
-        link.shared
-            .end(link.shared.state(), session, Error::LinkEnded);
-    }))
-    .expect_err("first waker panic resumes");
+    if fill_queue {
+        for _ in 0..FRAME_QUEUE {
+            link.queue_frame(gone(7));
+        }
+    }
+
+    let err = catch_unwind(AssertUnwindSafe(|| trigger(&link, session)))
+        .expect_err("first waker panic resumes");
     assert_eq!(
         err.downcast_ref::<String>().map(String::as_str),
         Some("pending ask waker panic")
@@ -706,4 +1029,29 @@ async fn open_drop_contained_isolates_multiple_waker_panics_on_close() {
 
     peer.close_streams();
     Peer::readers_end(peer.readers).await;
+}
+
+#[tokio::test]
+async fn open_drop_contained_isolates_multiple_waker_panics_on_close() {
+    assert_close_contains_waker_panics(false, |link, session| {
+        link.shared
+            .end(link.shared.state(), session, Error::LinkEnded);
+    })
+    .await;
+    assert_close_contains_waker_panics(true, |link, _| {
+        link.queue_frame(gone(8));
+    })
+    .await;
+    assert_close_contains_waker_panics(true, |link, _| {
+        link.spec_ack(7, Ok(()));
+    })
+    .await;
+    assert_close_contains_waker_panics(true, |link, _| {
+        let _ = link.veto(WorkerId(7), BREAKER, HALF_MINUTE);
+    })
+    .await;
+    assert_close_contains_waker_panics(false, |link, _| {
+        let _seat = seated(link);
+    })
+    .await;
 }

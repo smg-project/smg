@@ -20,7 +20,7 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
     time::Instant,
 };
-use tonic::{transport::Endpoint, Code};
+use tonic::{transport::Endpoint, Code, Streaming};
 use tracing::warn;
 
 use self::{
@@ -28,8 +28,8 @@ use self::{
     session::{Pending, Shared},
 };
 use super::{
-    answered, dial_leader, fit, kept_alive, Answer, Error, Session, Stub, VetoRefused, Watch,
-    ANSWER_WAIT,
+    answered, ask_leader, dial_leader, fit, kept_alive, Answer, Decide, Error, GrandCentralClient,
+    Principal, Session, Stub, VetoRefused, Watch, ANSWER_WAIT,
 };
 use crate::{
     engine::{
@@ -39,8 +39,8 @@ use crate::{
     },
     service::{
         proto::{
-            gateway_frame, gateway_veto, Busy, DecideRequest, Decision, Demands, EncodePlaced, Pin,
-            Side, SpecPush, WatchWorkersRequest, Welcome,
+            gateway_frame, gateway_veto, Busy, DecideAnswer, DecideRequest, Decision, Demands,
+            EncodePlaced, Pin, Side, SpecPush, WatchWorkersRequest, Welcome,
         },
         protocol::{
             frame_ranges::{self, Refusal, HELLO_LEASES, MAX_FRAME, MAX_REQUEST_ID},
@@ -151,6 +151,45 @@ where
     .await?
 }
 
+type OpenedDecide = (
+    mpsc::UnboundedSender<DecideRequest>,
+    Streaming<DecideAnswer>,
+);
+
+async fn open_extra_decides(
+    endpoint: &Endpoint,
+    gateway_id: Option<&str>,
+    controller_id: &str,
+    count: usize,
+    shared: &Arc<Shared>,
+    session: u64,
+) -> Result<(Stub, Vec<OpenedDecide>), Error> {
+    answered("the decide stream's open", ANSWER_WAIT, async {
+        let principal = gateway_id.map(Principal::of).transpose()?;
+        let channel = endpoint.connect().await.map_err(Error::Connect)?;
+        let mut stub =
+            GrandCentralClient::with_interceptor(channel, principal.unwrap_or(Principal(None)));
+        if !controller_id.is_empty() {
+            let leader = ask_leader(&mut stub, ANSWER_WAIT).await?;
+            if !leader.is_leader || leader.controller_id != controller_id {
+                return Err(Error::NotLeader(leader.address));
+            }
+        }
+        let decides = open_decides(count, ANSWER_WAIT, || {
+            let mut stub = stub.clone();
+            let (request, queued) = mpsc::unbounded_channel();
+            let requests = shared.decide_requests(session, queued);
+            async move {
+                let stream = stub.decide(requests).await?.into_inner();
+                Ok((request, stream))
+            }
+        })
+        .await?;
+        Ok((stub, decides))
+    })
+    .await?
+}
+
 /// A host's session and decide streams, shared by its requests through clones.
 #[derive(Clone, Debug)]
 pub struct Link {
@@ -245,17 +284,35 @@ impl Link {
         }
         // Kept now: a decide stream that fails to open starts no session.
         shared.welcomed(session, term, gateways, &welcome.hashing);
-        let decides = open_decides(decide_streams(&welcome), ANSWER_WAIT, || {
-            let mut stub = stub.clone();
-            let (request, queued) = mpsc::unbounded_channel();
-            let requests = shared.decide_requests(session, queued);
-            async move {
-                let stream = stub.decide(requests).await?.into_inner();
-                Ok((request, stream))
+        let (request, queued) = mpsc::unbounded_channel();
+        let requests = shared.decide_requests(session, queued);
+        let first = Decide::opened(&mut stub, requests, ANSWER_WAIT).await?;
+        let mut decides = vec![(request, first)];
+        let count = decide_streams(&welcome);
+        let extra = if count > 1 {
+            match open_extra_decides(
+                &endpoint,
+                told,
+                &welcome.controller_id,
+                count - 1,
+                shared,
+                session,
+            )
+            .await
+            {
+                Ok((extra, more)) => {
+                    decides.extend(more);
+                    Some(extra)
+                }
+                Err(why) => {
+                    warn!(%why, "keeping one decide stream; extra decide connection failed");
+                    None
+                }
             }
-        })
-        .await?;
-        match shared.start(session, welcome, term, controller, decides) {
+        } else {
+            None
+        };
+        match shared.start(session, welcome, term, controller, decides, extra) {
             Some(_) => Ok(()),
             None => Err(shared.unstarted(session)),
         }
@@ -942,6 +999,7 @@ struct DecideLane {
 #[derive(Debug)]
 struct Open {
     stub: Stub,
+    extra_stub: Option<Stub>,
     reports: mpsc::Sender<Queued>,
     // `None` until the stream is made and after it is dropped; declared after `reports` so dropping
     // an `Open` closes the queue first, waking the stream to end.
@@ -973,6 +1031,7 @@ impl Open {
     pub(super) fn drop_contained(self) {
         let Self {
             stub,
+            extra_stub,
             reports,
             unread,
             lanes,
@@ -981,6 +1040,7 @@ impl Open {
         } = self;
         let mut first = None;
         catching(&mut first, move || drop(stub));
+        catching(&mut first, move || drop(extra_stub));
         catching(&mut first, move || drop(reports));
         catching(&mut first, move || drop(unread));
         for lane in lanes {

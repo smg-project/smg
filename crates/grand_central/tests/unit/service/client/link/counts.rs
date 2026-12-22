@@ -87,6 +87,7 @@ fn welcomed_under(link: &Link, term: u64, gateways: Option<u32>) -> Ends {
             term,
             UnboundedReceiverStream::new(session),
             vec![(request, UnboundedReceiverStream::new(decisions))],
+            None,
         )
         .expect("the seated session starts");
     drop(seat);
