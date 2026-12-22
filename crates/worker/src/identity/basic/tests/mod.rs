@@ -3751,3 +3751,150 @@ fn retained_basic_worker_clone_cannot_reclaim_publish_ownership_after_different_
     assert_eq!(rt2.published_breaker(), owner2);
     assert!(summary2.try_snapshot().is_some() && !summary2.all_available());
 }
+
+#[test]
+fn delayed_direct_handoff_cannot_revoke_registered_replacement_publish_ownership() {
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::{
+        registry::{RoutingPool, RoutingSnapshot, WorkerRegistry},
+        runtime::{PoolRoutingSummary, WorkerReadinessObserver, STALE_BIT},
+    };
+
+    #[derive(Debug)]
+    struct Spy(AtomicUsize);
+    impl WorkerReadinessObserver for Spy {
+        fn on_readiness_changed(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    // Case 1: registry replaces A with B while a delayed C.inherit_shared_state_from(A) lands
+    // afterward; dropping C must not revoke B's publication ownership or clear B's pending retry.
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let old: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9760")
+            .model(ModelCard::new("m"))
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(no_health_check())
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                ..CircuitBreakerConfig::default()
+            })
+            .build(),
+    );
+    old.set_status(WorkerStatus::Ready);
+    let id = registry.register(Arc::clone(&old)).expect("registers");
+
+    let replacement: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9760")
+            .model(ModelCard::new("m"))
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(no_health_check())
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 10,
+                ..CircuitBreakerConfig::default()
+            })
+            .build(),
+    );
+    assert!(registry.replace(&id, Arc::clone(&replacement)));
+
+    let rt = replacement.runtime_state().expect("shared runtime");
+    let spy = Arc::new(Spy(AtomicUsize::new(0)));
+    let _obs = rt.register_readiness_observer(Arc::clone(&spy) as Arc<dyn WorkerReadinessObserver>);
+    let b_owner = rt.published_breaker();
+    let gen_summary = registry
+        .generation("m")
+        .pool_summary(RoutingPool::GrpcPipelineRegular)
+        .expect("B generation summary")
+        .clone();
+    assert!(gen_summary.all_available());
+
+    // Arm a pending publish retry for B behind an active routing writer, then run delayed C.
+    let writer = rt.begin_routing_write();
+    replacement.set_status(WorkerStatus::NotReady);
+    assert_ne!(rt.published_state() & STALE_BIT, 0);
+
+    let delayed_c = BasicWorkerBuilder::new("grpc://127.0.0.1:9760")
+        .model(ModelCard::new("m"))
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Sglang)
+        .health_config(no_health_check())
+        .circuit_breaker_config(CircuitBreakerConfig {
+            failure_threshold: 3,
+            ..CircuitBreakerConfig::default()
+        })
+        .build();
+    assert!(delayed_c.inherit_shared_state_from(old.as_ref()));
+    drop(delayed_c);
+    drop(writer);
+
+    assert_eq!(
+        rt.published_breaker(),
+        b_owner,
+        "delayed handoff from superseded A must not overwrite B's published breaker owner"
+    );
+    assert_eq!(
+        rt.published_state() & STALE_BIT,
+        0,
+        "delayed handoff must not clear B's pending publish retry or revoke B's generation"
+    );
+    assert!(
+        gen_summary.try_snapshot().is_some(),
+        "delayed handoff must not invalidate B's generation PoolRoutingSummary"
+    );
+
+    let calls_before_recover = spy.0.load(Ordering::SeqCst);
+    replacement.set_status(WorkerStatus::Ready);
+    assert_eq!(
+        rt.published_state(),
+        AVAILABLE_CODE,
+        "B must remain active publisher and publish AVAILABLE_CODE on recovery"
+    );
+    assert!(
+        spy.0.load(Ordering::SeqCst) > calls_before_recover,
+        "B recovery must still notify readiness observers"
+    );
+    assert!(
+        PoolRoutingSummary::from_workers(&[Arc::clone(&replacement)]).is_some(),
+        "B must still build a standing PoolRoutingSummary"
+    );
+
+    // Case 2: direct handoff B.inherit_shared_state_from(A) before A is superseded still revokes
+    // A's generation, so a second delayed C.inherit_shared_state_from(A) must not steal from B.
+    let direct_a = BasicWorkerBuilder::new("http://worker-delayed-direct:8000")
+        .health_config(no_health_check())
+        .build();
+    direct_a.set_status(WorkerStatus::Ready);
+    let direct_b: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://worker-delayed-direct:8000")
+            .health_config(no_health_check())
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 7,
+                ..CircuitBreakerConfig::default()
+            })
+            .build(),
+    );
+    assert!(direct_b.inherit_shared_state_from(&direct_a));
+    let rt2 = direct_b.runtime_state().expect("rt2");
+    let b2_owner = rt2.published_breaker();
+
+    let direct_c = BasicWorkerBuilder::new("http://worker-delayed-direct:8000")
+        .health_config(no_health_check())
+        .circuit_breaker_config(CircuitBreakerConfig {
+            failure_threshold: 9,
+            ..CircuitBreakerConfig::default()
+        })
+        .build();
+    assert!(direct_c.inherit_shared_state_from(&direct_a));
+    drop(direct_c);
+
+    assert_eq!(
+        rt2.published_breaker(),
+        b2_owner,
+        "second direct handoff from stale-generation A must not steal ownership from B"
+    );
+    assert!(PoolRoutingSummary::from_workers(&[Arc::clone(&direct_b)]).is_some());
+}

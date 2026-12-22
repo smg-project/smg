@@ -199,7 +199,7 @@ pub(crate) struct LivenessGuard<'a> {
 
 use crate::{
     health::circuit_breaker::CircuitBreaker,
-    identity::basic::{BasicWorker, Worker, WorkerRoutingKeyLoad},
+    identity::basic::{basic_worker, BasicWorker, Worker, WorkerRoutingKeyLoad},
     kv_events::{
         port::ResyncReason,
         stats::{KvBatchDisposition, KvEventStats, KvEventTotals, KvGapOutcome},
@@ -458,13 +458,9 @@ impl PoolRoutingSummary {
     /// breaker does not own the runtime's published code; while a summaries lock is held,
     /// `try_snapshot` returns `None` until the holder unlocks.
     pub fn from_workers(workers: &[Arc<dyn Worker>]) -> Option<Arc<Self>> {
-        fn basic_of(worker: &Arc<dyn Worker>) -> Option<&BasicWorker> {
-            let object: &dyn Any = &**worker;
-            object.downcast_ref::<BasicWorker>()
-        }
         if workers.is_empty()
             || !workers.iter().all(|w| {
-                basic_of(w).is_some_and(|b| {
+                basic_worker(&**w).is_some_and(|b| {
                     let runtime = b.runtime.load();
                     b.is_active_publisher(&runtime) && b.owns_published_breaker(&runtime)
                 })
@@ -475,7 +471,7 @@ impl PoolRoutingSummary {
         let summary = Self::new_empty(workers.len());
         let mut initial = [0usize; 4];
         for worker in workers {
-            let basic = basic_of(worker)?;
+            let basic = basic_worker(&**worker)?;
             let runtime = basic.runtime.load();
             let breaker_id = basic.breaker_id();
             if let Some(state) =

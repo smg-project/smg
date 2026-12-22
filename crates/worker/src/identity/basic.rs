@@ -833,16 +833,11 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
 }
 
 // Check the actual type first. A wrapper can forward as_any but supply its own client and key.
-fn basic_worker<W: Worker + ?Sized>(worker: &W) -> Option<&BasicWorker> {
+#[inline]
+pub(crate) fn basic_worker<W: Worker + ?Sized>(worker: &W) -> Option<&BasicWorker> {
     (Any::type_id(worker) == TypeId::of::<BasicWorker>())
         .then(|| worker.as_any().downcast_ref::<BasicWorker>())
         .flatten()
-}
-
-#[inline]
-pub(crate) fn concrete_basic_worker(worker: &dyn Worker) -> Option<&BasicWorker> {
-    let object: &dyn Any = worker;
-    object.downcast_ref::<BasicWorker>()
 }
 
 /// A worker's HTTP client for an ask that can answer a failure: the client, or why the host built
@@ -1309,6 +1304,26 @@ impl BasicWorker {
         self.publish_generation.store(generation, Ordering::Release);
     }
 
+    pub(crate) fn claim_and_publish_locked(
+        &self,
+        rt: &Arc<WorkerRuntime>,
+        forget_previous: bool,
+    ) -> bool {
+        if !self.superseded.load(Ordering::Acquire) {
+            rt.clear_pending_publish();
+            self.claim_publish_generation(rt);
+        }
+        self.publish_state_locked(rt, forget_previous)
+    }
+
+    pub(crate) fn claim_and_publish(&self, rt: &Arc<WorkerRuntime>, forget_previous: bool) {
+        let notify = {
+            let _publish = rt.publish_lock();
+            self.claim_and_publish_locked(rt, forget_previous)
+        };
+        rt.notify_or_defer_readiness(usize::from(notify));
+    }
+
     #[inline]
     pub(crate) fn owns_published_breaker(&self, rt: &WorkerRuntime) -> bool {
         let owner = rt.published_breaker();
@@ -1435,17 +1450,20 @@ impl BasicWorker {
             self.circuit_breaker.store(other_cb);
             self.breaker_id.store(other.breaker_id(), Ordering::Release);
         }
-        if publish_on_different_breaker || other.superseded.load(Ordering::Acquire) {
+        if publish_on_different_breaker {
             let notify = {
                 let _publish = shared_runtime.publish_lock();
-                shared_runtime.clear_pending_publish();
-                self.claim_publish_generation(&shared_runtime);
-                self.publish_state_locked(&shared_runtime, false)
+                if other.is_active_publisher(&shared_runtime) {
+                    self.claim_and_publish_locked(&shared_runtime, false)
+                } else {
+                    self.publish_generation.store(0, Ordering::Release);
+                    false
+                }
             };
             shared_runtime.notify_or_defer_readiness(usize::from(notify));
         } else if same_breaker {
             self.publish_generation
-                .store(shared_runtime.publish_generation(), Ordering::Release);
+                .store(other.publish_generation(), Ordering::Release);
             self.publish_state();
         } else {
             self.publish_generation.store(0, Ordering::Release);

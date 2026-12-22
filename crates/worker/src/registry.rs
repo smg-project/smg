@@ -32,7 +32,7 @@ use crate::{
     connection::engine::EngineConnector,
     health::{circuit_breaker::CircuitState, liveness},
     identity::{
-        basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
+        basic::{basic_worker, ConnectionMode, RuntimeType, Worker, WorkerType},
         endpoint::Endpoint,
         sampling_defaults::DEFAULT_SAMPLING_PARAMS_LABEL,
     },
@@ -1677,18 +1677,18 @@ impl<G: Generation> WorkerRegistry<G> {
             || new_worker.metadata().spec.runtime_type != old_worker.metadata().spec.runtime_type
             || new_worker.metadata().base_url() != old_worker.metadata().base_url();
         let prepare = || {
-            use crate::identity::basic::concrete_basic_worker;
-
-            let inherited = match (
-                concrete_basic_worker(&*new_worker),
-                concrete_basic_worker(&*old_worker),
-            ) {
+            let next_revision = old_worker.revision().saturating_add(1);
+            let inherited = match (basic_worker(&*new_worker), basic_worker(&*old_worker)) {
                 (Some(next), Some(old)) => {
                     next.inherit_shared_state_for_registry_swap(old);
                     true
                 }
                 _ => new_worker.inherit_shared_state_from(&*old_worker),
             };
+            if let Some(state) = new_worker.runtime_state() {
+                state.raise_revision_to(next_revision);
+            }
+            new_worker.raise_revision_to(next_revision);
             if !inherited {
                 tracing::warn!(
                     worker_id = %worker_id.as_str(),
@@ -2574,6 +2574,12 @@ impl<G: Generation> WorkerRegistry<G> {
         // Before the worker is visible: a reader that takes it from a snapshot keeps the handles it
         // builds then, and a still-retired address hands out no-op ones.
         Metrics::worker_registered(worker.url());
+        let basic_claimed = if let Some(basic) = basic_worker(&*worker) {
+            basic.claim_and_publish(&basic.runtime.load(), true);
+            true
+        } else {
+            false
+        };
         let left = self.workers.insert(worker_id.clone(), Arc::clone(&worker));
         drop(edge);
         self.forget_emptied_overload_counts(empty);
@@ -2582,7 +2588,9 @@ impl<G: Generation> WorkerRegistry<G> {
         self.note_entering(&mut update, worker.as_ref(), left.is_some());
 
         worker.publish_series();
-        worker.republish_state();
+        if !basic_claimed {
+            worker.republish_state();
+        }
         self.pool_sizes.entered(worker.as_ref());
 
         Metrics::init_worker_requests(worker.url(), worker.model_id());
@@ -3633,10 +3641,7 @@ mod overload_edge {
     use super::{
         worker_model_ids, FleetUpdate, Generation, Metrics, Worker, WorkerId, WorkerRegistry,
     };
-    use crate::{
-        identity::basic::{concrete_basic_worker, BasicWorker},
-        runtime::WorkerRuntime,
-    };
+    use crate::{identity::basic::basic_worker, runtime::WorkerRuntime};
 
     pub(super) type CountedModels = FxHashMap<String, FxHashSet<String>>;
 
@@ -3739,10 +3744,8 @@ mod overload_edge {
             {
                 let _publish = rt.publish_lock();
                 old.abort_background_tasks();
-                if old
-                    .as_any()
-                    .downcast_ref::<BasicWorker>()
-                    .is_none_or(|b| b.publish_generation() == rt.publish_generation())
+                if basic_worker(&**old)
+                    .is_some_and(|b| b.publish_generation() == rt.publish_generation())
                 {
                     rt.clear_pending_publish();
                 }
@@ -3765,15 +3768,11 @@ mod overload_edge {
                 let notify = {
                     let _publish = rt.publish_lock();
                     old.abort_background_tasks();
-                    if let Some(next) = concrete_basic_worker(&**new_worker) {
-                        rt.clear_pending_publish();
-                        next.claim_publish_generation(rt);
-                        next.publish_state_locked(rt, false)
+                    if let Some(next) = basic_worker(&**new_worker) {
+                        next.claim_and_publish_locked(rt, false)
                     } else {
-                        if old
-                            .as_any()
-                            .downcast_ref::<BasicWorker>()
-                            .is_none_or(|b| b.publish_generation() == rt.publish_generation())
+                        if basic_worker(&**old)
+                            .is_some_and(|b| b.publish_generation() == rt.publish_generation())
                         {
                             rt.clear_pending_publish();
                             rt.advance_publish_generation();
@@ -3784,6 +3783,9 @@ mod overload_edge {
                 rt.notify_or_defer_readiness(usize::from(notify));
             } else {
                 Self::retire_removed_worker(old);
+                if let (Some(next), Some(rt)) = (basic_worker(&**new_worker), runtime) {
+                    next.claim_and_publish(rt, false);
+                }
             }
         }
 
