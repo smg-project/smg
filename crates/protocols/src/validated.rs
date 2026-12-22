@@ -2344,6 +2344,7 @@ fn typed<T: DeserializeOwned + Validate + Normalizable + 'static>(
 ) -> Result<ValidatedJson<T>, Response> {
     if is_fast_direct::<T>()
         || std::any::TypeId::of::<T>() == std::any::TypeId::of::<crate::generate::GenerateRequest>()
+        || direct_poll_fn::<T>().is_some()
     {
         let fallback = bytes.clone();
         return match typed_poll_direct(bytes) {
@@ -9393,5 +9394,282 @@ mod pool_tests {
                 .unwrap_or_default();
             assert_eq!(db, sb);
         }
+    }
+
+    #[tokio::test]
+    async fn chat_fast_json_matches_stock_parity_across_plain_resumed_and_error_cases() {
+        use crate::chat::ChatCompletionRequest;
+
+        let depth_body = |depth: usize| -> String {
+            let (open, close) = ("[".repeat(depth - 1), "]".repeat(depth - 1));
+            format!(
+                r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"ext":{open}{close}}}"#
+            )
+        };
+        let depth_ok = depth_body(127);
+        let depth_err = depth_body(128);
+        let lead_depth = |depth: usize| -> String {
+            let n = depth.saturating_sub(5);
+            format!(
+                r#"{{"model":"m","messages":[{{"role":"user","content":[{{"type":"text","text":"x","e":{}{}}}]}}]}}"#,
+                "[".repeat(n),
+                "]".repeat(n)
+            )
+        };
+        let lead_d127 = lead_depth(127);
+        let lead_d128 = lead_depth(128);
+        let mid_depth = |depth: usize| -> String {
+            let n = depth.saturating_sub(5);
+            format!(
+                r#"{{"model":"m","messages":[{{"role":"system","content":"s"}},{{"role":"user","content":[{{"type":"text","text":"x","e":{}{}}}]}}]}}"#,
+                "[".repeat(n),
+                "]".repeat(n)
+            )
+        };
+        let mid_d127 = mid_depth(127);
+        let mid_d128 = mid_depth(128);
+        let mid_nonlast_depth = |depth: usize| -> String {
+            let n = depth.saturating_sub(5);
+            format!(
+                r#"{{"model":"m","messages":[{{"role":"system","content":"s"}},{{"role":"user","content":[{{"type":"text","text":"x","e":{}{}}}]}},{{"role":"user","content":"after"}}]}}"#,
+                "[".repeat(n),
+                "]".repeat(n)
+            )
+        };
+        let mid_nl_d127 = mid_nonlast_depth(127);
+        let mid_nl_d128 = mid_nonlast_depth(128);
+        let dup_depth_128 = format!(
+            r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"ext":{{"a":{}{},"a":0}}}}"#,
+            "[".repeat(126),
+            "]".repeat(126)
+        );
+        let large_fallback = format!(
+            r#"{{"model":"gpt\u002d4","messages":[{{"role":"user","content":"hi"}}],"ext":[{}0]}}"#,
+            "0,".repeat(1250)
+        );
+        let esc_turns_10 = {
+            let turn = format!(
+                r#"{{"role":"user","content":"line1\nline2\t\"q\"\\end {}"}}"#,
+                "a".repeat(480)
+            );
+            format!(
+                r#"{{"model":"m","messages":[{}]}}"#,
+                vec![turn; 10].join(",")
+            )
+        };
+        let esc_turns_18 = {
+            let turn = r#"{"role":"user","content":"a\nb\tc\"d\\e\/f\bg\fh\ri"}"#;
+            format!(
+                r#"{{"model":"m","messages":[{}]}}"#,
+                vec![turn; 18].join(",")
+            )
+        };
+        let multi_opt = br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"},"stop":["\n","END"],"stream":true,"stream_options":{"include_usage":true},"reasoning_effort":"medium","thinking":{"type":"enabled"},"metadata":{"k":"v"},"modalities":["text"],"logit_bias":{"1":0.5},"stop_token_ids":[1,2]}"#;
+        let esc_opt =
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"\u0074op_p":0.5}"#;
+        let esc_unknown =
+            br#"{"model":"gpt\u002d4","messages":[{"role":"user","content":"hi"}],"\u0061":1}"#;
+        let esc_with_name =
+            br#"{"model":"m","messages":[{"role":"user","content":"a\nb","name":"alice"}]}"#;
+        let seq_after_plain =
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"},["tool","result","c1"]]}"#;
+        let sys_img_parts = br#"{"model":"m","messages":[{"role":"system","content":"You are a helpful vision assistant."},{"role":"user","content":[{"type":"text","text":"Describe"},{"type":"image_url","image_url":{"url":"https://example.com/a.jpg","detail":"auto"}}]}]}"#;
+        let sys_two_tc = br#"{"model":"m","messages":[{"role":"system","content":"You are helpful."},{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f1","arguments":"{\"a\":1}"}},{"id":"c2","type":"function","function":{"name":"f2","arguments":"{\"b\":2}"}}]},{"role":"tool","tool_call_id":"c1","content":"1"},{"role":"tool","tool_call_id":"c2","content":"2"}]}"#;
+        let sys_three_tc = br#"{"model":"m","messages":[{"role":"system","content":"You are helpful."},{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f1","arguments":"{}"}},{"id":"c2","type":"function","function":{"name":"f2","arguments":"{}"}},{"id":"c3","type":"function","function":{"name":"f3","arguments":"{}"}}]}]}"#;
+        let tc_then_reasoning = br#"{"model":"m","messages":[{"role":"system","content":"sys"},{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f1","arguments":"{\"k\":\"v\"}"}}],"reasoning_content":"step 1\nstep 2"}]}"#;
+        let sys_name = br#"{"model":"m","messages":[{"role":"system","content":"You are helpful."},{"role":"user","content":"hi","name":"alice"}]}"#;
+        let sys_reasoning = br#"{"model":"m","messages":[{"role":"system","content":"You are helpful."},{"role":"assistant","content":"done","reasoning_content":"step 1\nstep 2"}]}"#;
+        let mid_name_then_plain = br#"{"model":"m","messages":[{"role":"system","content":"You are a long enough prefix to trigger single-turn resume cleanly."},{"role":"user","content":"x","name":"a"},{"role":"user","content":"y"}]}"#;
+        let mid_img_then_plain = br#"{"model":"m","messages":[{"role":"system","content":"You are a vision assistant with a prefix longer than the trailing turns so resume_one runs mid-array."},{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/a.jpg"}}]},{"role":"user","content":"y"}]}"#;
+        let mid_list_from_then_plain = br#"{"model":"m","messages":[{"role":"system","content":"sys"},{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/a.jpg"}}]},{"role":"assistant","refusal":"no"},{"role":"user","content":"y"}]}"#;
+        let interleaved_agent = br#"{"model":"m","messages":[{"role":"system","content":"sys\nline2"},{"role":"user","content":[{"type":"text","text":"part\n1"}]},{"role":"assistant","content":null,"reasoning_content":"think\nmore","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{\"a\":1}"}}]},{"role":"tool","content":"{\"ok\":true}","tool_call_id":"c1"},{"role":"user","content":"plain follow-up"},{"role":"assistant","content":"plain reply"}]}"#;
+        let ten_plain_stop_large_regex = {
+            let turns = [r#"{"role":"user","content":"plain"}"#; 10].join(",");
+            format!(
+                r#"{{"model":"m","messages":[{turns}],"stop":"END","regex":"{}"}}"#,
+                "a".repeat(4096)
+            )
+        };
+        let ten_plain_late_name = {
+            let mut turns = vec![r#"{"role":"user","content":"plain turn"}"#.to_string(); 10];
+            turns.push(r#"{"role":"user","content":"final","name":"alice"}"#.to_string());
+            format!(r#"{{"model":"m","messages":[{}]}}"#, turns.join(","))
+        };
+        let cases: &[&[u8]] = &[
+            br#"{"model":"m","messages":[{"role":"system","content":"You are helpful."},{"role":"developer","content":"Be brief."},{"role":"user","content":"Hello!"},{"role":"assistant","content":"Hi there!"}]}"#,
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"你好世界 🚀 café\"}]}".as_bytes(),
+            br#"{"model":"gpt\u002d4","messages":[{"role":"user","content":"line1\n\"quoted\"\t\\end \ud83d\ude80"}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"Weather?"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}],"tool_choice":"auto","stream":true,"temperature":0.5,"custom_a":1,"custom_b":[true,null],"custom_a":2}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tool_choice":"none","stream":null}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":"required","stream":false}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":{"type":"function","function":{"name":"f"}}}"#,
+            multi_opt,
+            esc_opt,
+            esc_unknown,
+            esc_with_name,
+            seq_after_plain,
+            sys_img_parts,
+            sys_two_tc,
+            sys_three_tc,
+            tc_then_reasoning,
+            sys_name,
+            sys_reasoning,
+            mid_name_then_plain,
+            mid_img_then_plain,
+            mid_list_from_then_plain,
+            interleaved_agent,
+            ten_plain_stop_large_regex.as_bytes(),
+            ten_plain_late_name.as_bytes(),
+            large_fallback.as_bytes(),
+            esc_turns_10.as_bytes(),
+            esc_turns_18.as_bytes(),
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"reasoning_effort":1024,"tool_choice":null}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"stop":"a","stop":"b"}"#,
+            "{\n  \"model\": \"m\",\n  \"messages\": [\n    {\n      \"role\": \"system\",\n      \"content\": \"s\"\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"hi\"\n    }\n  ]\n}".as_bytes(),
+            br#"  { "messages" : [ { "content" : "hi" , "role" : "user" , "name" : "alice" } , { "role" : "assistant" , "content" : null } ] , "model" : "m" }  "#,
+            br#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"hi"}]},{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c1","content":"ok"}]}"#,
+            br#"{"model":"m","messages":[{"role":"system","content":"sys"},{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c1","content":"ok"},{"role":"user","content":"thanks"}]}"#,
+            depth_ok.as_bytes(),
+            depth_err.as_bytes(),
+            dup_depth_128.as_bytes(),
+            lead_d127.as_bytes(),
+            lead_d128.as_bytes(),
+            mid_d127.as_bytes(),
+            mid_d128.as_bytes(),
+            mid_nl_d127.as_bytes(),
+            mid_nl_d128.as_bytes(),
+            br#"{"model":"m","messages":[]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":9.0}"#,
+            b"\xff\xfe",
+            br"{broken",
+            br#"{"model":"m","messages":[{"role":"user","content":"hi""#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"},]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}]} trailing"#,
+            br#"{"model":"a","model":"b","messages":[{"role":"user","content":"hi"}]}"#,
+            br#"{"model":"a","mod\u0065l":"b","messages":[{"role":"user","content":"hi"}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true,"stream":false}"#,
+            br#"{"model":"m"}"#,
+            br#"{"messages":[{"role":"user","content":"hi"}]}"#,
+            b"{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"a\x01b\"}]}",
+            br#"{"model":"m","messages":[{"role":"user","content":"\udc00"}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"\u+0041"}]}"#,
+            r#"{"model":"m","messages":[{"role":"user","content":"\é"}]}"#.as_bytes(),
+            r#"{"model":"m","messages":[{"role":"user","content":"\🚀"}]}"#.as_bytes(),
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":1e400}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"Summarize."}],"temperature":0.7,"max_tokens":128,"stream":true,"skip_special_tokens":null,"chat_template_kwargs":{"enable_thinking":true}}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":0}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":1.5}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":"bad"}"#,
+            b"\x0c{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+        ];
+
+        let must_accept: &[&[u8]] = &[
+            multi_opt,
+            esc_opt,
+            esc_unknown,
+            esc_with_name,
+            seq_after_plain,
+            sys_img_parts,
+            sys_two_tc,
+            sys_three_tc,
+            tc_then_reasoning,
+            sys_name,
+            sys_reasoning,
+            mid_name_then_plain,
+            mid_img_then_plain,
+            mid_list_from_then_plain,
+            interleaved_agent,
+            ten_plain_stop_large_regex.as_bytes(),
+            ten_plain_late_name.as_bytes(),
+            lead_d127.as_bytes(),
+            mid_d127.as_bytes(),
+            mid_nl_d127.as_bytes(),
+            large_fallback.as_bytes(),
+            esc_turns_10.as_bytes(),
+            esc_turns_18.as_bytes(),
+        ];
+        let must_reject_recursion: &[&[u8]] = &[
+            depth_err.as_bytes(),
+            lead_d128.as_bytes(),
+            mid_d128.as_bytes(),
+            mid_nl_d128.as_bytes(),
+        ];
+        let mut accepted_count = 0usize;
+        for &raw in cases {
+            STOCK_FALLBACK_CALLS.with(|calls| calls.set(0));
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(Bytes::copy_from_slice(raw)))
+                .unwrap_or_default();
+            let fast = ValidatedJson::<ChatCompletionRequest>::from_request(req, &()).await;
+            let fallback_calls = STOCK_FALLBACK_CALLS.with(std::cell::Cell::get);
+            let base = stock::<ChatCompletionRequest>(Bytes::copy_from_slice(raw));
+            if must_accept.contains(&raw) {
+                assert!(
+                    fast.is_ok() && base.is_ok(),
+                    "expected acceptance for {:?}",
+                    String::from_utf8_lossy(raw)
+                );
+            }
+            if must_reject_recursion.contains(&raw) {
+                assert!(
+                    fast.is_err() && base.is_err(),
+                    "expected recursion-limit rejection for {:?}",
+                    String::from_utf8_lossy(raw)
+                );
+            }
+            match (fast, base) {
+                (Ok(ValidatedJson(a)), Ok(ValidatedJson(b))) => {
+                    accepted_count += 1;
+                    assert_eq!(
+                        fallback_calls,
+                        0,
+                        "accepted case fell back to stock for {:?}",
+                        String::from_utf8_lossy(raw)
+                    );
+                    assert_eq!(
+                        serde_json::to_value(&a).ok(),
+                        serde_json::to_value(&b).ok(),
+                        "accepted mismatch for {:?}",
+                        String::from_utf8_lossy(raw)
+                    );
+                }
+                (Err(a), Err(b)) => {
+                    assert_eq!(a.status(), b.status(), "status mismatch");
+                    assert_eq!(
+                        a.extensions().get::<RejectionCode>(),
+                        b.extensions().get::<RejectionCode>(),
+                        "rejection code mismatch"
+                    );
+                    let ba = axum::body::to_bytes(a.into_body(), usize::MAX)
+                        .await
+                        .unwrap_or_default();
+                    let bb = axum::body::to_bytes(b.into_body(), usize::MAX)
+                        .await
+                        .unwrap_or_default();
+                    assert_eq!(
+                        ba,
+                        bb,
+                        "error body mismatch for {:?}",
+                        String::from_utf8_lossy(raw)
+                    );
+                    if must_reject_recursion.contains(&raw) {
+                        assert!(
+                            String::from_utf8_lossy(&ba).contains("recursion limit exceeded"),
+                            "expected recursion limit error, got {:?}",
+                            String::from_utf8_lossy(&ba)
+                        );
+                    }
+                }
+                (a, b) => panic!(
+                    "outcome mismatch ({} vs {}) for {:?}",
+                    a.is_ok(),
+                    b.is_ok(),
+                    String::from_utf8_lossy(raw)
+                ),
+            }
+        }
+        assert!(accepted_count >= 22);
     }
 }
