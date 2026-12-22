@@ -636,7 +636,7 @@ fn reading_structured_requests_through_the_entry_check() {
 
     assert_entry_check_pin("chat-structured", chat_calls, chat_bytes, 39);
     assert_entry_check_pin("messages-structured", msg_calls, msg_bytes, 23);
-    assert_entry_check_pin("responses-structured", resp_calls, resp_bytes, 98);
+    assert_entry_check_pin("responses-structured", resp_calls, resp_bytes, 45);
 }
 
 /// Pins `ResponseContentPart`, `SummaryTextContent`, and
@@ -654,8 +654,8 @@ fn reading_responses_parts_and_reasoning_shapes_through_the_entry_check() {
 
     let mut results = Vec::new();
     for (family, body, pinned) in [
-        ("responses-parts-all-variants", LEADING_TYPE, 110),
-        ("responses-parts-sorted-keys", SORTED_KEYS, 118),
+        ("responses-parts-all-variants", LEADING_TYPE, 55),
+        ("responses-parts-sorted-keys", SORTED_KEYS, 62),
     ] {
         let (req, calls, bytes) = read_through_entry_check::<ResponsesRequest>(family, body)
             .expect("the responses parts shape is accepted");
@@ -814,13 +814,13 @@ fn reading_a_128_part_responses_message_preallocates_lazily_without_doubling() {
         refusal_body,
         ExpectShape::Refusal,
     );
-    assert_entry_check_pin("responses-parts-seq-128", seq_calls, seq_bytes, 532);
-    assert_entry_check_pin("responses-parts-slice-128", slice_calls, slice_bytes, 909);
+    assert_entry_check_pin("responses-parts-seq-128", seq_calls, seq_bytes, 525);
+    assert_entry_check_pin("responses-parts-slice-128", slice_calls, slice_bytes, 270);
     assert_entry_check_pin(
         "responses-parts-refusal-128",
         refusal_calls,
         refusal_bytes,
-        2155,
+        873,
     );
 
     let zeros = ",0".repeat(100_000);
