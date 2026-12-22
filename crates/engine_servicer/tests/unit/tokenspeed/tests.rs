@@ -4595,3 +4595,276 @@ async fn pushed_load_uses_queued_tokens_from_same_sample() {
 
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
+
+#[tokio::test]
+async fn get_loads_never_mixes_counts_and_queued_tokens_across_concurrent_batches() {
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+    use engine_zmq_client::protocol::tokenspeed::output::{
+        BASE_COLUMN_NAMES, BATCH_TOKEN_ID_OUT_SLIM_TAG, FINISHED_MESSAGES, FINISHED_STATUS_CODES,
+        NUM_RESIDENT_TOKENS, NUM_WAITING_UNCACHED_TOKENS,
+    };
+
+    let mut ready = default_ready_response();
+    ready.positional_layouts.insert(
+        BATCH_TOKEN_ID_OUT_SLIM_TAG.into(),
+        BASE_COLUMN_NAMES
+            .into_iter()
+            .chain([
+                FINISHED_STATUS_CODES,
+                FINISHED_MESSAGES,
+                NUM_RESIDENT_TOKENS,
+                NUM_WAITING_UNCACHED_TOKENS,
+            ])
+            .map(str::to_string)
+            .collect(),
+    );
+    let mut h = harness_with_ready(model_info(), None, ready).await;
+    let _running = h
+        .client
+        .generate(generate_request("running", true, Vec::new()))
+        .await
+        .unwrap()
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    let _waiting = h
+        .client
+        .generate(generate_request("waiting", true, Vec::new()))
+        .await
+        .unwrap()
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+
+    let states: [(u64, u64, Option<u64>, i32); 4] = [
+        (1, 0, Some(0), 0),
+        (2, 1, Some(777), 777),
+        (3, 1, Some(0), 0),
+        (4, 1, None, 3),
+    ];
+    let stats_batch = |running: u64, waiting: u64, uncached: Option<u64>| BatchTokenIDOutSlim {
+        engine_index: 0,
+        num_running: running,
+        num_waiting: waiting,
+        kv_active_pages: 10,
+        kv_total_pages: 100,
+        num_waiting_uncached_tokens: uncached,
+        ..Default::default()
+    };
+
+    let client = h.server.state.shared.engine().unwrap();
+    send(&mut h.engine_out, &stats_batch(1, 0, Some(0))).await;
+    wait_until(|| client.engine_load(0).is_some()).await;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let seen_mask = Arc::new(AtomicU8::new(0));
+    let poller_stop = Arc::clone(&stop);
+    let poller_seen = Arc::clone(&seen_mask);
+    let poller_state = Arc::clone(&h.server.state);
+    let poller = std::thread::spawn(move || -> Result<(usize, u8), String> {
+        let mut polls = 0usize;
+        let mut seen = 0u8;
+        while !poller_stop.load(Ordering::Relaxed) {
+            let resp = info::loads(&poller_state, None).map_err(|e| e.to_string())?;
+            let row = &resp.loads[0];
+            let actual = (
+                row.num_running_reqs,
+                row.num_waiting_reqs,
+                row.num_waiting_uncached_tokens,
+            );
+            let expected = match row.num_running_reqs {
+                1 => (1, 0, 0),
+                2 => (2, 1, 777),
+                3 => (3, 1, 0),
+                4 => (4, 1, 3),
+                other => return Err(format!("unexpected num_running_reqs={other}: {row:?}")),
+            };
+            if actual != expected {
+                poller_stop.store(true, Ordering::Relaxed);
+                return Err(format!(
+                    "GetLoads mixed fields across batches: got (running={}, waiting={}, uncached={}), expected {:?}",
+                    actual.0, actual.1, actual.2, expected
+                ));
+            }
+            let bit = 1u8 << (row.num_running_reqs - 1);
+            seen |= bit;
+            poller_seen.fetch_or(bit, Ordering::Release);
+            polls += 1;
+        }
+        Ok((polls, seen))
+    });
+
+    let mut updates = client.load_updates();
+    for (idx, &(running, waiting, uncached, _)) in states.iter().enumerate() {
+        if poller.is_finished() || stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if idx > 0 {
+            updates.borrow_and_update();
+            send(&mut h.engine_out, &stats_batch(running, waiting, uncached)).await;
+            updates.changed().await.expect("dispatcher applied batch");
+        }
+        let bit = 1u8 << idx;
+        wait_until(|| {
+            poller.is_finished()
+                || stop.load(Ordering::Relaxed)
+                || (seen_mask.load(Ordering::Acquire) & bit) != 0
+        })
+        .await;
+    }
+    for round in 0..2_000usize {
+        if poller.is_finished() || stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let (running, waiting, uncached, _) = states[round % states.len()];
+        updates.borrow_and_update();
+        send(&mut h.engine_out, &stats_batch(running, waiting, uncached)).await;
+        updates.changed().await.expect("dispatcher applied batch");
+    }
+    stop.store(true, Ordering::Relaxed);
+    let outcome = poller.join().expect("poller thread joined");
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+
+    let (polls, seen) = outcome.expect("GetLoads must read counts and queued tokens atomically");
+    assert!(polls > 0, "poller must execute GetLoads");
+    assert_eq!(seen, 0b1111, "poller must observe all four states");
+}
+
+#[tokio::test]
+async fn get_loads_preserves_optional_queued_tokens_across_permuted_ranks() {
+    use engine_zmq_client::protocol::tokenspeed::output::{
+        BASE_COLUMN_NAMES, BATCH_TOKEN_ID_OUT_SLIM_TAG, FINISHED_MESSAGES, FINISHED_STATUS_CODES,
+        NUM_RESIDENT_TOKENS, NUM_WAITING_UNCACHED_TOKENS,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let mut model = model_info();
+    model.data_parallel_size = 2;
+    let mut cfg = config(dir.path(), &handshake, model);
+    cfg.servicer.engine_count = 2;
+    let server = TokenSpeedServicerServer::start(cfg).expect("servicer starts");
+
+    let mut base_ready = default_ready_response();
+    base_ready.data_parallel_size = 2;
+    base_ready.positional_layouts.insert(
+        BATCH_TOKEN_ID_OUT_SLIM_TAG.into(),
+        BASE_COLUMN_NAMES
+            .into_iter()
+            .chain([
+                FINISHED_STATUS_CODES,
+                FINISHED_MESSAGES,
+                NUM_RESIDENT_TOKENS,
+                NUM_WAITING_UNCACHED_TOKENS,
+            ])
+            .map(str::to_string)
+            .collect(),
+    );
+    let ready_for = |rank: u32| EngineCoreReadyResponse {
+        data_parallel_rank: rank,
+        ..base_ready.clone()
+    };
+    let (e0, e1) = tokio::join!(
+        connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready_for(1)),
+        connect_to_frontend(&handshake, EngineId::from_engine_index(1), ready_for(0)),
+    );
+    let (mut in0, mut out0) = e0.expect("index 0").split();
+    let (mut in1, mut out1) = e1.expect("index 1").split();
+    wait_until(|| server.engine_ready()).await;
+
+    let mut grpc = TokenSpeedSchedulerClient::new(grpc_channel(server.address()).await);
+    let pinned = |id: &str, rank: i32| {
+        let mut req = generate_request(id, true, Vec::new());
+        req.data_parallel_rank = Some(rank);
+        req
+    };
+    let _r0 = grpc.generate(pinned("r0", 0)).await.unwrap().into_inner();
+    recv_add(&mut in1).await;
+    let _r1 = grpc.generate(pinned("r1", 1)).await.unwrap().into_inner();
+    recv_add(&mut in0).await;
+
+    let adapter = server.state.shared.engine().unwrap();
+    let report = |index: u32, waiting: u64, uncached: Option<u64>| BatchTokenIDOutSlim {
+        engine_index: index,
+        num_running: 1,
+        num_waiting: waiting,
+        kv_active_pages: 10,
+        kv_total_pages: 100,
+        num_waiting_uncached_tokens: uncached,
+        ..Default::default()
+    };
+    let mut updates = adapter.load_updates();
+    updates.borrow_and_update();
+    send(&mut out0, &report(0, 1, Some(512))).await;
+    updates.changed().await.unwrap();
+    let partial = grpc
+        .get_loads(ts::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!partial.dp_rank_count_verified);
+    assert!(partial.loads[0].is_placeholder);
+    assert!(!partial.loads[1].is_placeholder);
+    assert_eq!(
+        partial
+            .loads
+            .iter()
+            .map(|r| (r.dp_rank, r.num_waiting_reqs, r.num_waiting_uncached_tokens))
+            .collect::<Vec<_>>(),
+        vec![(0, 0, 3), (1, 1, 512)]
+    );
+
+    updates.borrow_and_update();
+    send(&mut out1, &report(1, 1, Some(0))).await;
+    updates.changed().await.unwrap();
+    updates.borrow_and_update();
+    send(&mut out0, &report(0, 1, None)).await;
+    updates.changed().await.unwrap();
+
+    let polled = grpc
+        .get_loads(ts::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(polled.dp_rank_count_verified);
+    assert_eq!(
+        polled
+            .loads
+            .iter()
+            .map(|r| (r.dp_rank, r.num_waiting_reqs, r.num_waiting_uncached_tokens))
+            .collect::<Vec<_>>(),
+        vec![(0, 1, 0), (1, 1, 3)]
+    );
+
+    updates.borrow_and_update();
+    send(&mut out1, &report(1, 1, Some(777))).await;
+    updates.changed().await.unwrap();
+    updates.borrow_and_update();
+    send(&mut out0, &report(0, 0, Some(0))).await;
+    updates.changed().await.unwrap();
+
+    let updated = grpc
+        .get_loads(ts::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        updated
+            .loads
+            .iter()
+            .map(|r| (r.dp_rank, r.num_waiting_reqs, r.num_waiting_uncached_tokens))
+            .collect::<Vec<_>>(),
+        vec![(0, 1, 777), (1, 0, 0)]
+    );
+    let pinned0 = grpc
+        .get_loads(ts::GetLoadsRequest {
+            dp_rank: Some(0),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(pinned0.loads.len(), 1);
+    assert_eq!(pinned0.loads[0].num_waiting_uncached_tokens, 777);
+
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}
