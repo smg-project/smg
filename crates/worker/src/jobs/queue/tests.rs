@@ -305,6 +305,7 @@ async fn a_job_kept_behind_a_refused_claim_stays_kept() {
         job: Work::Other("last"),
         waiter: None,
         reservation: None,
+        claim_token: ClaimToken(0),
     });
     assert!(first.await.is_err());
     assert!(queue.get_status("one-key").is_none());
@@ -422,6 +423,7 @@ async fn a_kept_job_goes_back_when_the_caller_that_took_it_leaves_before_its_slo
         release,
     } = ScriptQueue::<Hooked>::new(false);
     let y = kept_x_and_hooked_y(&queue, &mut started).await;
+    let holder_token = *queue.attempts.claim_tokens.get("one-key").unwrap();
     let held = queue.tx.reserve().await.unwrap();
     let mut leaves = Box::pin(queue.submit_or_defer(y));
     assert!(tokio::time::timeout(Duration::from_millis(1), &mut leaves)
@@ -433,6 +435,10 @@ async fn a_kept_job_goes_back_when_the_caller_that_took_it_leaves_before_its_slo
         "one-key".to_string(),
         JobStatus::processing("Other", "one-key"),
     );
+    queue
+        .attempts
+        .claim_tokens
+        .insert("one-key".to_string(), holder_token);
     drop(leaves);
     drop(held);
     assert!(
@@ -590,18 +596,47 @@ async fn a_mark_takes_the_failure_kept_under_its_id() {
     let queue = ScriptQueue::<Work>::new(false).queue;
     let marks = &queue.cancelled_before_start;
     let id = WorkerId::new();
+    let ended_by_delete = AtomicBool::new(false);
+    let run = JobRun {
+        cancelled_before_start: marks,
+        own_id: Some(&id),
+        ended_by_delete: &ended_by_delete,
+    };
+    let job = Work::Other("one-key");
     queue.set_cancel_mark(&id);
-    Queue::keep_own_failure(&statuses, marks, &id, false, "Other", "one-key", "refused");
+    Queue::keep_own_failure(
+        &statuses,
+        &queue.attempts,
+        &run,
+        None,
+        FailureRecordMode::ReplaceOlderForUrl,
+        &job,
+        "refused",
+    );
     assert!(statuses.is_empty());
     // A mark set after the failure was kept, by a `DELETE` answered while the job ends, makes the
     // job's end take the failure with the mark.
     queue.clear_cancel_mark(&id);
-    Queue::keep_own_failure(&statuses, marks, &id, false, "Other", "one-key", "refused");
+    Queue::keep_own_failure(
+        &statuses,
+        &queue.attempts,
+        &run,
+        None,
+        FailureRecordMode::ReplaceOlderForUrl,
+        &job,
+        "refused",
+    );
     assert!(statuses.contains_key(id.as_str()));
     queue.set_cancel_mark(&id);
     queue.set_cancel_mark(&id);
     queue.clear_cancel_mark(&id);
-    Queue::end_mark(&statuses, marks, &id);
+    Queue::end_mark(
+        &statuses,
+        &queue.attempts.failure_generations,
+        &id,
+        marks.remove(&id).is_some(),
+        None,
+    );
     assert!(statuses.is_empty() && marks.is_empty());
     queue.set_cancel_mark(&WorkerId::new());
     assert_eq!(queue.mark_holders.len(), 1);
@@ -862,6 +897,7 @@ async fn failed_job_passes_start_mark_id_so_late_release_keeps_retry_reservation
         &queue.status_map,
         &kept,
         &queue.cancelled_before_start,
+        &queue.attempts,
     )
     .await;
     let kept_retry = host
@@ -885,8 +921,6 @@ async fn failed_job_passes_start_mark_id_so_late_release_keeps_retry_reservation
 
 #[tokio::test]
 async fn failed_with_reservation_preserves_adopted_same_id_status_and_cancel_mark() {
-    use std::sync::Mutex;
-
     use crate::{
         registry::{ReleaseReservationOutcome, Reservation},
         test_support::WorkerRegistry,
@@ -894,9 +928,9 @@ async fn failed_with_reservation_preserves_adopted_same_id_status_and_cancel_mar
 
     struct GenerationHost {
         registry: Arc<WorkerRegistry>,
-        status_map: Mutex<Option<Arc<DashMap<String, JobStatus>>>>,
-        marks: Mutex<Option<Arc<DashSet<WorkerId>>>>,
+        queue: Mutex<Option<Weak<JobQueue<Self>>>>,
         adopt_on_execute: AtomicBool,
+        claim_retry_on_execute: AtomicBool,
         adopted: Mutex<Option<Reservation>>,
     }
 
@@ -916,14 +950,23 @@ async fn failed_with_reservation_preserves_adopted_same_id_status_and_cancel_mar
         ) -> Result<String, String> {
             if self.adopt_on_execute.load(Ordering::SeqCst) {
                 let retry = self.registry.reserve_for_url(job.key());
-                if let Some(status_map) = self.status_map.lock().unwrap().as_ref() {
-                    status_map.insert(
-                        job.key().to_string(),
-                        JobStatus::processing(job.job_type(), job.key()),
-                    );
-                }
-                if let Some(marks) = self.marks.lock().unwrap().as_ref() {
-                    marks.insert(retry.id().clone());
+                if let Some(queue) = self.queue.lock().unwrap().as_ref().and_then(Weak::upgrade) {
+                    if self.claim_retry_on_execute.load(Ordering::SeqCst) {
+                        queue.status_map.remove(job.key());
+                        let token = queue
+                            .claim_token_if_idle(job)
+                            .expect("retry claims queue key");
+                        JobQueue::<Self>::record_claimed_status(
+                            &queue.status_map,
+                            &queue.attempts.claim_tokens,
+                            job.key(),
+                            job.job_type(),
+                            token,
+                            Some(JobStatus::processing(job.job_type(), job.key())),
+                            false,
+                        );
+                    }
+                    queue.set_reservation_cancel_mark(&retry);
                 }
                 *self.adopted.lock().unwrap() = Some(retry);
             }
@@ -934,16 +977,20 @@ async fn failed_with_reservation_preserves_adopted_same_id_status_and_cancel_mar
             &self,
             job: &Work,
             reservation: &Reservation,
-            keep_failure: &mut dyn FnMut(),
+            keep_failure: &mut dyn FnMut(FailureRecordMode),
         ) -> bool {
-            match self.registry.release_reservation_if_generation(
-                job.key(),
-                reservation,
-                &mut *keep_failure,
-            ) {
+            match self
+                .registry
+                .release_reservation_if_generation(job.key(), reservation, || {
+                    keep_failure(FailureRecordMode::ReplaceOlderForUrl);
+                }) {
                 ReleaseReservationOutcome::Released => true,
                 ReleaseReservationOutcome::WorkerLive | ReleaseReservationOutcome::NotReserved => {
-                    keep_failure();
+                    keep_failure(FailureRecordMode::ReplaceOlderForUrl);
+                    true
+                }
+                ReleaseReservationOutcome::Rebound => {
+                    keep_failure(FailureRecordMode::InsertOnly);
                     true
                 }
                 ReleaseReservationOutcome::Superseded => false,
@@ -954,17 +1001,17 @@ async fn failed_with_reservation_preserves_adopted_same_id_status_and_cancel_mar
     let registry = Arc::new(WorkerRegistry::new());
     let host = Arc::new(GenerationHost {
         registry: Arc::clone(&registry),
-        status_map: Mutex::new(None),
-        marks: Mutex::new(None),
+        queue: Mutex::new(None),
         adopt_on_execute: AtomicBool::new(true),
+        claim_retry_on_execute: AtomicBool::new(true),
         adopted: Mutex::new(None),
     });
     let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
-    *host.status_map.lock().unwrap() = Some(Arc::clone(&queue.status_map));
-    *host.marks.lock().unwrap() = Some(Arc::clone(&queue.cancelled_before_start));
+    *host.queue.lock().unwrap() = Some(Arc::downgrade(&queue));
 
     let url = Work::Other("dp-first").key();
     let first = registry.reserve_for_url(url);
+    queue.set_reservation_cancel_mark(&first);
 
     let outcome = queue
         .submit_and_wait(Work::Other("dp-first"), Duration::from_secs(5))
@@ -997,11 +1044,16 @@ async fn failed_with_reservation_preserves_adopted_same_id_status_and_cancel_mar
         "superseded failed create must not overwrite retry's processing status"
     );
     assert!(
-        queue.cancelled_before_start.contains(retry.id()),
-        "superseded failed create must not consume retry's cancel mark"
+        !queue.attempts.reservation_cancel_marks.contains(&first),
+        "superseded failed create must retire its own generation's cancel mark"
+    );
+    assert!(
+        queue.attempts.reservation_cancel_marks.contains(&retry),
+        "superseded failed create must not consume retry's generation-scoped cancel mark"
     );
 
-    queue.cancelled_before_start.remove(retry.id());
+    queue.clear_reservation_cancel_mark(&retry);
+    assert!(!queue.attempts.reservation_cancel_marks.contains(&retry));
     queue.status_map.remove(url);
     let kept = DashMap::new();
     let mut slot = Kept::default();
@@ -1013,6 +1065,7 @@ async fn failed_with_reservation_preserves_adopted_same_id_status_and_cancel_mar
         &queue.status_map,
         &kept,
         &queue.cancelled_before_start,
+        &queue.attempts,
     )
     .await;
     let kept_retry = host
@@ -1033,9 +1086,42 @@ async fn failed_with_reservation_preserves_adopted_same_id_status_and_cancel_mar
         queue.get_status(url).map(|status| status.status),
         Some("processing".to_string())
     );
-    assert!(queue.cancelled_before_start.contains(kept_retry.id()));
+    assert!(queue
+        .attempts
+        .reservation_cancel_marks
+        .contains(&kept_retry));
 
-    queue.cancelled_before_start.remove(kept_retry.id());
+    // When the registry rebinds WITHOUT a replacement queue claim, run_kept must still mark its
+    // own queue claim failed instead of stranding the URL in processing.
+    queue.clear_reservation_cancel_mark(&kept_retry);
+    queue.status_map.remove(url);
+    host.claim_retry_on_execute.store(false, Ordering::SeqCst);
+    let kept_rebind = DashMap::new();
+    let mut slot = Kept::default();
+    slot.place(Work::Other("dp-kept-no-claim"), true);
+    kept_rebind.insert(url.to_string(), slot);
+    JobQueue::run_kept(
+        url,
+        &host,
+        &queue.status_map,
+        &kept_rebind,
+        &queue.cancelled_before_start,
+        &queue.attempts,
+    )
+    .await;
+    let rebind_res = host
+        .adopted
+        .lock()
+        .unwrap()
+        .take()
+        .expect("run_kept rebind bumped generation");
+    assert_eq!(
+        queue.get_status(url).map(|status| status.status),
+        Some("failed".to_string()),
+        "run_kept must transition its own claim to failed when registry rebinds without a new queue claim"
+    );
+    queue.clear_reservation_cancel_mark(&rebind_res);
+
     host.adopt_on_execute.store(false, Ordering::SeqCst);
     let final_outcome = queue
         .submit_and_wait(Work::Other("dp-final"), Duration::from_secs(5))
@@ -1051,7 +1137,7 @@ async fn failed_with_reservation_preserves_adopted_same_id_status_and_cancel_mar
     );
     assert_eq!(
         queue
-            .get_status(kept_retry.id().as_str())
+            .get_status(rebind_res.id().as_str())
             .map(|status| status.status),
         Some("failed".to_string()),
         "non-superseded failure must record failure under its released id"

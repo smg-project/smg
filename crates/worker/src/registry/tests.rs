@@ -6328,6 +6328,22 @@ fn release_reservation_if_generation_preserves_adopted_same_id_and_orders_before
     );
     assert!(!empty_hook_ran);
 
+    let fresh = registry.reserve_for_url(url);
+    assert_ne!(fresh.id(), adopted.id());
+    let mut rebound_hook_ran = false;
+    assert_eq!(
+        registry.release_reservation_if_generation(url, &adopted, || {
+            rebound_hook_ran = true;
+        }),
+        ReleaseReservationOutcome::Rebound
+    );
+    assert!(!rebound_hook_ran);
+    assert_eq!(registry.get_reservation_by_url(url), Some(fresh.clone()));
+    assert_eq!(
+        registry.release_reservation_if_generation(url, &fresh, || {}),
+        ReleaseReservationOutcome::Released
+    );
+
     let live_res = registry.reserve_for_url(url);
     let live: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new(url)

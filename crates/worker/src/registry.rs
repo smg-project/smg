@@ -100,7 +100,7 @@ impl Default for WorkerId {
 }
 
 /// Reserved URL binding carrying both the [`WorkerId`] and the monotonic claim generation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Reservation {
     id: WorkerId,
     generation: u64,
@@ -123,6 +123,7 @@ pub enum ReleaseReservationOutcome {
     WorkerLive,
     NotReserved,
     Superseded,
+    Rebound,
 }
 
 /// Iteration order is unspecified: `remove` swaps the last entry into the freed slot.
@@ -2305,9 +2306,10 @@ impl<G: Generation> WorkerRegistry<G> {
         let Some(bound) = self.url_to_id.get(url).map(|id| id.clone()) else {
             return ReleaseReservationOutcome::NotReserved;
         };
-        if bound != reservation.id
-            || self.reservation_generations.get(url).map(|g| *g) != Some(reservation.generation)
-        {
+        if bound != reservation.id {
+            return ReleaseReservationOutcome::Rebound;
+        }
+        if self.reservation_generations.get(url).map(|g| *g) != Some(reservation.generation) {
             return ReleaseReservationOutcome::Superseded;
         }
         if self.workers.contains_key(&reservation.id) {

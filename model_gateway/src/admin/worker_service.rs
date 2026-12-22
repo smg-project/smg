@@ -709,7 +709,7 @@ impl WorkerService {
 
         // The queue's claim comes before the reservation, so a POST refused here reserves nothing
         // and no id without a job behind it is left for a DELETE to mark.
-        if !queue.claim_if_idle(&job) {
+        let Some(claim_token) = queue.claim_token_if_idle(&job) else {
             let worker_id = self
                 .worker_registry
                 .get_id_by_url_or_reservation(&worker_url);
@@ -717,7 +717,7 @@ impl WorkerService {
                 url: WorkerSpec::new(worker_url).redacted_url(),
                 worker_id,
             });
-        }
+        };
 
         // The stable id for the 202, reserved behind the claim. A mapping
         // found here has no job behind it: a reservation left over (a
@@ -726,15 +726,18 @@ impl WorkerService {
         let reservation = self.worker_registry.reserve_for_url(&worker_url);
         let worker_id = reservation.id().clone();
 
-        queue.submit_claimed(job).await.map_err(|e| {
-            // No 202 goes out, so nothing may keep this URL reserved (#1533).
-            self.worker_registry.release_reservation_if_generation(
-                &worker_url,
-                &reservation,
-                || {},
-            );
-            WorkerServiceError::QueueSubmitFailed { message: e }
-        })?;
+        queue
+            .submit_claimed_with_token(job, claim_token)
+            .await
+            .map_err(|e| {
+                // No 202 goes out, so nothing may keep this URL reserved (#1533).
+                self.worker_registry.release_reservation_if_generation(
+                    &worker_url,
+                    &reservation,
+                    || {},
+                );
+                WorkerServiceError::QueueSubmitFailed { message: e }
+            })?;
 
         let location = format!("/workers/{}", worker_id.as_str());
 

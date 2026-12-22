@@ -13,7 +13,7 @@ use smg_mcp::McpConfig;
 use smg_worker::{
     identity::endpoint::{grpc_registration_url, Endpoint},
     jobs::{
-        queue::{self, JobHost, JobRun, QueueJob},
+        queue::{self, FailureRecordMode, JobHost, JobRun, QueueJob, ReservationRun},
         WorkerJob, WorkerJobAsker,
     },
     registry::{ReleaseReservationOutcome, Reservation, WorkerId},
@@ -273,22 +273,33 @@ pub(crate) async fn cancel_registration(
     if cancelled > 0 || upsert_running || !add_worker_in_flight(queue, worker_url) {
         return Ok(cancelled);
     }
+    let Some(reservation) = context
+        .worker_registry
+        .get_reservation_by_url(worker_url)
+        .filter(|res| res.id() == worker_id)
+    else {
+        return Ok(0);
+    };
     // The job may have saved its state since the listing above: a second listing catches that, and
     // the job's own read after its save catches the rest.
-    queue.set_cancel_mark(worker_id);
+    queue.set_reservation_cancel_mark(&reservation);
     let (cancelled, upsert_running) = match cancel_registration_states(&context, worker_url).await {
         Ok(found) => found,
         Err(message) => {
-            queue.clear_cancel_mark(worker_id);
+            queue.clear_reservation_cancel_mark(&reservation);
             return Err(message);
         }
     };
     if cancelled > 0
         || upsert_running
         || !add_worker_in_flight(queue, worker_url)
-        || context.worker_registry.get_url_by_id(worker_id).as_deref() != Some(worker_url)
+        || context
+            .worker_registry
+            .get_reservation_by_url(worker_url)
+            .as_ref()
+            != Some(&reservation)
     {
-        queue.clear_cancel_mark(worker_id);
+        queue.clear_reservation_cancel_mark(&reservation);
         return Ok(cancelled);
     }
     Ok(1)
@@ -394,9 +405,9 @@ async fn queue_removal(
         ),
         asker,
     };
-    if queue.claim_if_idle(&job) {
+    if let Some(claim_token) = queue.claim_token_if_idle(&job) {
         return queue
-            .submit_claimed(job)
+            .submit_claimed_with_token(job, claim_token)
             .await
             .map(|()| CleanupRemoval::Queued);
     }
@@ -550,7 +561,7 @@ impl JobHost for AppContext {
         &self,
         job: &Job,
         reservation: &Reservation,
-        keep_failure: &mut dyn FnMut(),
+        keep_failure: &mut dyn FnMut(FailureRecordMode),
     ) -> bool {
         let Job::AddWorker {
             config,
@@ -558,17 +569,21 @@ impl JobHost for AppContext {
             ..
         } = job
         else {
-            keep_failure();
+            keep_failure(FailureRecordMode::ReplaceOlderForUrl);
             return true;
         };
         match self.worker_registry.release_reservation_if_generation(
             &config.url,
             reservation,
-            &mut *keep_failure,
+            || keep_failure(FailureRecordMode::ReplaceOlderForUrl),
         ) {
             ReleaseReservationOutcome::Released => true,
             ReleaseReservationOutcome::WorkerLive | ReleaseReservationOutcome::NotReserved => {
-                keep_failure();
+                keep_failure(FailureRecordMode::ReplaceOlderForUrl);
+                true
+            }
+            ReleaseReservationOutcome::Rebound => {
+                keep_failure(FailureRecordMode::InsertOnly);
                 true
             }
             ReleaseReservationOutcome::Superseded => false,
@@ -576,6 +591,27 @@ impl JobHost for AppContext {
     }
 
     async fn execute(self: &Arc<Self>, job: &Job, run: &JobRun<'_>) -> Result<String, String> {
+        self.execute_with_marks(job, run, None).await
+    }
+
+    async fn execute_with_reservation(
+        self: &Arc<Self>,
+        job: &Job,
+        run: &JobRun<'_>,
+        reservation_run: &ReservationRun<'_>,
+    ) -> Result<String, String> {
+        self.execute_with_marks(job, run, Some(reservation_run))
+            .await
+    }
+}
+
+impl AppContext {
+    async fn execute_with_marks(
+        self: &Arc<Self>,
+        job: &Job,
+        run: &JobRun<'_>,
+        reservation_run: Option<&ReservationRun<'_>>,
+    ) -> Result<String, String> {
         let context = self;
         match job {
             Job::AddWorker {
@@ -584,7 +620,9 @@ impl JobHost for AppContext {
                 asker,
                 expected_pool_tls_digest,
             } => {
-                if take_mark(run.cancelled_before_start, run.own_id) {
+                if reservation_run.is_some_and(ReservationRun::take_cancel_mark)
+                    || take_mark(run.cancelled_before_start, run.own_id)
+                {
                     run.ended_by_delete.store(true, Ordering::Relaxed);
                     return Err("Registration cancelled before it started".to_string());
                 }
@@ -612,7 +650,9 @@ impl JobHost for AppContext {
                     .map_err(|e| format!("Failed to start worker registration workflow: {e:?}"))?;
                 // A DELETE between the read above and the state's save found no state to cancel and
                 // left its mark: the workflow just started is cancelled here.
-                if take_mark(run.cancelled_before_start, run.own_id) {
+                if reservation_run.is_some_and(ReservationRun::take_cancel_mark)
+                    || take_mark(run.cancelled_before_start, run.own_id)
+                {
                     // The `DELETE` is answered already: whatever the cancel
                     // and the wait below return, a `DELETE` ended this job.
                     run.ended_by_delete.store(true, Ordering::Relaxed);

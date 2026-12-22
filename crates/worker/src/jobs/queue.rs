@@ -1,5 +1,6 @@
 use std::{
     collections::VecDeque,
+    hash::Hash,
     pin::pin,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -59,6 +60,15 @@ pub trait JobHost: Send + Sync + 'static {
     /// Runs the job to its end.
     async fn execute(self: &Arc<Self>, job: &Self::Job, run: &JobRun<'_>)
         -> Result<String, String>;
+    /// Runs the job to its end, with generation-scoped cancel marks for its captured reservation.
+    async fn execute_with_reservation(
+        self: &Arc<Self>,
+        job: &Self::Job,
+        run: &JobRun<'_>,
+        _reservation_run: &ReservationRun<'_>,
+    ) -> Result<String, String> {
+        self.execute(job, run).await
+    }
     /// The id whose cancel mark the job owns, if any.
     fn mark_id(&self, _job: &Self::Job) -> Option<WorkerId> {
         None
@@ -75,17 +85,41 @@ pub trait JobHost: Send + Sync + 'static {
     fn failed_with_id(&self, job: &Self::Job, _own_id: Option<&WorkerId>) {
         self.failed(job);
     }
-    /// Called on failure with [`Self::mark_reservation`]'s reservation; returns `false` if a newer
-    /// claim superseded it so late completion leaves the newer claim's status and mark untouched.
+    /// Called on failure with [`Self::mark_reservation`]'s reservation; returns `false` when a
+    /// newer claim superseded the same id so legacy id-only mark retirement leaves it untouched.
     fn failed_with_reservation(
         &self,
         job: &Self::Job,
         reservation: &Reservation,
-        keep_failure: &mut dyn FnMut(),
+        keep_failure: &mut dyn FnMut(FailureRecordMode),
     ) -> bool {
-        keep_failure();
+        keep_failure(FailureRecordMode::ReplaceOlderForUrl);
         self.failed_with_id(job, Some(reservation.id()));
         true
+    }
+}
+
+/// Opaque token identifying one queue claim on a job key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClaimToken(u64);
+
+/// How a failed job records its id-keyed failure status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureRecordMode {
+    ReplaceOlderForUrl,
+    InsertOnly,
+}
+
+/// Generation-scoped cancel marks available to a running job with a captured [`Reservation`].
+pub struct ReservationRun<'a> {
+    reservation: Option<&'a Reservation>,
+    cancelled_before_start: &'a DashSet<Reservation>,
+}
+
+impl ReservationRun<'_> {
+    pub fn take_cancel_mark(&self) -> bool {
+        self.reservation
+            .is_some_and(|res| self.cancelled_before_start.remove(res).is_some())
     }
 }
 
@@ -94,6 +128,32 @@ pub struct JobRun<'a> {
     pub cancelled_before_start: &'a DashSet<WorkerId>,
     pub own_id: Option<&'a WorkerId>,
     pub ended_by_delete: &'a AtomicBool,
+}
+
+struct AttemptState {
+    claim_tokens: DashMap<String, u64>,
+    next_claim_token: AtomicU64,
+    failure_generations: DashMap<String, u64>,
+    reservation_cancel_marks: DashSet<Reservation>,
+}
+
+impl Default for AttemptState {
+    fn default() -> Self {
+        Self {
+            claim_tokens: DashMap::new(),
+            next_claim_token: AtomicU64::new(1),
+            failure_generations: DashMap::new(),
+            reservation_cancel_marks: DashSet::new(),
+        }
+    }
+}
+
+impl AttemptState {
+    fn claim(&self, url: &str) -> ClaimToken {
+        let token = ClaimToken(self.next_claim_token.fetch_add(1, Ordering::Relaxed));
+        self.claim_tokens.insert(url.to_string(), token.0);
+        token
+    }
 }
 
 /// The queue capacity and the number of dispatcher permits.
@@ -123,12 +183,15 @@ pub struct JobQueue<H: JobHost> {
     kept: Arc<DashMap<String, Kept<H::Job>>>,
     cancelled_before_start: Arc<DashSet<WorkerId>>,
     mark_holders: DashMap<WorkerId, usize>,
+    attempts: Arc<AttemptState>,
+    reservation_mark_holders: DashMap<Reservation, usize>,
 }
 
 struct Queued<J> {
     job: J,
     waiter: Option<u64>,
     reservation: Option<Reservation>,
+    claim_token: ClaimToken,
 }
 
 /// Why [`JobQueue::submit_and_wait`] returned no success message.
@@ -251,6 +314,7 @@ struct Claim<'a, H: JobHost> {
     queue: &'a JobQueue<H>,
     url: &'a str,
     job_type: &'static str,
+    token: ClaimToken,
     held: bool,
     refused: bool,
 }
@@ -260,7 +324,15 @@ impl<H: JobHost> Drop for Claim<'_, H> {
         if self.held {
             return;
         }
-        JobQueue::<H>::record_own_status(&self.queue.status_map, self.url, self.job_type, None);
+        JobQueue::<H>::record_claimed_status(
+            &self.queue.status_map,
+            &self.queue.attempts.claim_tokens,
+            self.url,
+            self.job_type,
+            self.token,
+            None,
+            true,
+        );
         if !self.refused {
             self.queue.start_kept_turn(self.job_type, self.url);
         }
@@ -298,6 +370,7 @@ impl<H: JobHost> JobQueue<H> {
         let outcomes: Outcomes = Arc::new(DashMap::new());
         let kept: Arc<DashMap<String, Kept<H::Job>>> = Arc::new(DashMap::new());
         let cancelled_before_start = Arc::new(DashSet::new());
+        let attempts = Arc::new(AttemptState::default());
 
         let queue = Arc::new(Self {
             tx,
@@ -309,6 +382,8 @@ impl<H: JobHost> JobQueue<H> {
             kept: kept.clone(),
             cancelled_before_start: cancelled_before_start.clone(),
             mark_holders: DashMap::new(),
+            attempts: attempts.clone(),
+            reservation_mark_holders: DashMap::new(),
         });
 
         let host = host.clone();
@@ -316,6 +391,7 @@ impl<H: JobHost> JobQueue<H> {
         let sem = concurrency_limit.clone();
         let waiters = outcomes.clone();
         let marks = cancelled_before_start.clone();
+        let dispatch_attempts = attempts.clone();
 
         #[expect(
             clippy::disallowed_methods,
@@ -333,6 +409,7 @@ impl<H: JobHost> JobQueue<H> {
                 let waiters_clone = waiters.clone();
                 let kept_clone = kept.clone();
                 let marks_clone = marks.clone();
+                let attempts_clone = dispatch_attempts.clone();
 
                 #[expect(
                     clippy::disallowed_methods,
@@ -346,6 +423,7 @@ impl<H: JobHost> JobQueue<H> {
                         waiters_clone,
                         kept_clone,
                         marks_clone,
+                        attempts_clone,
                         permit,
                     )
                     .await;
@@ -356,12 +434,13 @@ impl<H: JobHost> JobQueue<H> {
         });
 
         let cleanup_status_map = Arc::downgrade(&status_map);
+        let cleanup_attempts = Arc::downgrade(&attempts);
         #[expect(
             clippy::disallowed_methods,
             reason = "Status cleanup expires terminal records at regular intervals"
         )]
         tokio::spawn(async move {
-            Self::cleanup_old_statuses(cleanup_status_map).await;
+            Self::cleanup_old_statuses(cleanup_status_map, cleanup_attempts).await;
         });
 
         queue
@@ -374,42 +453,94 @@ impl<H: JobHost> JobQueue<H> {
         (queue_depth, available_permits)
     }
 
+    /// Claims the job's key if idle and returns the claim token to pass to
+    /// [`Self::submit_claimed_with_token`].
+    pub fn claim_token_if_idle(&self, job: &H::Job) -> Option<ClaimToken> {
+        Self::claim_entry(
+            &self.status_map,
+            Some(&self.attempts),
+            job.key(),
+            job.job_type(),
+        )
+    }
+
     /// Only the caller that holds the claim can prepare the job and pass it to
     /// [`Self::submit_claimed`].
     pub fn claim_if_idle(&self, job: &H::Job) -> bool {
-        Self::claim(&self.status_map, job.key(), job.job_type())
+        self.claim_token_if_idle(job).is_some()
+    }
+
+    /// Submit a job whose key the caller claimed with [`Self::claim_token_if_idle`].
+    pub async fn submit_claimed_with_token(
+        &self,
+        job: H::Job,
+        token: ClaimToken,
+    ) -> Result<(), String> {
+        self.submit_inner(job, Some(token), None).await
     }
 
     /// Submit a job whose URL the caller claimed with [`Self::claim_if_idle`].
     /// A submission refused or dropped before it holds a slot owns no job, so
     /// its claim goes with it (`submit_inner`'s hold on the entry).
     pub async fn submit_claimed(&self, job: H::Job) -> Result<(), String> {
-        self.submit_inner(job, true, None).await
+        let token = match self.status_map.get(job.key()) {
+            Some(e) if e.job_type == job.job_type() && e.status == "pending" => self
+                .attempts
+                .claim_tokens
+                .get(job.key())
+                .map_or(ClaimToken(0), |t| ClaimToken(*t)),
+            _ => ClaimToken(0),
+        };
+        self.submit_inner(job, Some(token), None).await
     }
 
+    #[cfg(feature = "test-util")]
     fn claim(status_map: &DashMap<String, JobStatus>, url: &str, job_type: &'static str) -> bool {
+        Self::claim_entry(status_map, None, url, job_type).is_some()
+    }
+
+    fn claim_entry(
+        status_map: &DashMap<String, JobStatus>,
+        attempts: Option<&AttemptState>,
+        url: &str,
+        job_type: &'static str,
+    ) -> Option<ClaimToken> {
         match status_map.entry(url.to_string()) {
             Entry::Occupied(e)
                 if e.get().job_type == job_type
                     && matches!(e.get().status.as_str(), "pending" | "processing") =>
             {
-                false
+                None
             }
-            entry => {
-                entry.insert(JobStatus::pending(job_type, url));
-                true
-            }
+            entry => Some(Self::insert_claim(entry, attempts, url, job_type)),
         }
+    }
+
+    fn insert_claim(
+        entry: Entry<'_, String, JobStatus>,
+        attempts: Option<&AttemptState>,
+        url: &str,
+        job_type: &'static str,
+    ) -> ClaimToken {
+        let token = attempts.map_or(ClaimToken(0), |a| a.claim(url));
+        entry.insert(JobStatus::pending(job_type, url));
+        token
     }
 
     /// `Ok(false)` when a job of any type is in flight; the caller's next occasion submits again.
     pub async fn submit_unless_in_flight(&self, job: H::Job) -> Result<bool, String> {
         let worker_url = job.key().to_string();
-        let job_type = job.job_type();
-        if !Self::claim_unless_in_flight(&self.status_map, &worker_url, job_type) {
+        let Some(token) = Self::claim_unless_in_flight_entry(
+            &self.status_map,
+            Some(&self.attempts),
+            &worker_url,
+            job.job_type(),
+        ) else {
             return Ok(false);
-        }
-        self.submit_inner(job, true, None).await.map(|()| true)
+        };
+        self.submit_inner(job, Some(token), None)
+            .await
+            .map(|()| true)
     }
 
     /// `Ok(false)` when a registration holds the URL; any other entry (another type's, or an ended
@@ -417,31 +548,44 @@ impl<H: JobHost> JobQueue<H> {
     pub async fn submit_unless_registering(&self, job: H::Job) -> Result<bool, String> {
         let worker_url = job.key().to_string();
         let job_type = job.job_type();
-        match self.status_map.entry(worker_url.clone()) {
+        let token = match self.status_map.entry(worker_url.clone()) {
             Entry::Occupied(e)
                 if e.get().job_type == H::Job::REGISTRATION_TYPE
                     && matches!(e.get().status.as_str(), "pending" | "processing") =>
             {
                 return Ok(false);
             }
-            entry => {
-                entry.insert(JobStatus::pending(job_type, &worker_url));
-            }
-        }
-        self.submit_inner(job, true, None).await.map(|()| true)
+            entry => Self::insert_claim(entry, Some(&self.attempts), &worker_url, job_type),
+        };
+        self.submit_inner(job, Some(token), None)
+            .await
+            .map(|()| true)
     }
 
     /// Returns `Ok(true)` when it submits from the same group it kept; non-removals share a group
     /// and removals are grouped by asker.
     pub async fn submit_or_defer(&self, job: H::Job) -> Result<bool, String> {
         let worker_url = job.key().to_string();
-        if Self::claim_unless_in_flight(&self.status_map, &worker_url, job.job_type()) {
-            return self.submit_inner(job, true, None).await.map(|()| true);
+        if let Some(token) = Self::claim_unless_in_flight_entry(
+            &self.status_map,
+            Some(&self.attempts),
+            &worker_url,
+            job.job_type(),
+        ) {
+            return self
+                .submit_inner(job, Some(token), None)
+                .await
+                .map(|()| true);
         }
         let removal_asker = job.is_removal().then(|| job.asker().cloned());
         Self::keep(&self.kept, &worker_url, job);
-        let Some(next) = Self::take_next(&self.kept, &worker_url, |next| {
-            Self::claim_unless_in_flight(&self.status_map, &worker_url, next.job_type())
+        let Some((next, token)) = Self::take_next_with(&self.kept, &worker_url, |next| {
+            Self::claim_unless_in_flight_entry(
+                &self.status_map,
+                Some(&self.attempts),
+                &worker_url,
+                next.job_type(),
+            )
         }) else {
             return Ok(false);
         };
@@ -454,7 +598,7 @@ impl<H: JobHost> JobQueue<H> {
         };
         // Declared before the guard, so dropped after it: the job is put back first, then the
         // submission's claim goes and starts the kept jobs' turn.
-        let submission = pin!(self.submit_inner(next.clone(), true, None));
+        let submission = pin!(self.submit_inner(next.clone(), Some(token), None));
         let mut taken = Taken {
             queue: self,
             url: &worker_url,
@@ -482,10 +626,11 @@ impl<H: JobHost> JobQueue<H> {
         let status_map = self.status_map.clone();
         let kept = self.kept.clone();
         let marks = self.cancelled_before_start.clone();
+        let attempts = self.attempts.clone();
         // Like a job's task, this one is not waited for at shutdown.
         runtime.spawn(async move {
             if let Some(host) = host.upgrade() {
-                Self::run_kept(&url, &host, &status_map, &kept, &marks).await;
+                Self::run_kept(&url, &host, &status_map, &kept, &marks, &attempts).await;
             }
         });
     }
@@ -496,23 +641,32 @@ impl<H: JobHost> JobQueue<H> {
 
     /// Takes the next kept job and claims the URL under the same lock, so two runners cannot take
     /// jobs out of order.
+    #[cfg(feature = "test-util")]
     fn take_next(
         kept: &DashMap<String, Kept<H::Job>>,
         url: &str,
         claim: impl FnOnce(&H::Job) -> bool,
     ) -> Option<H::Job> {
+        Self::take_next_with(kept, url, |job| claim(job).then_some(())).map(|(job, ())| job)
+    }
+
+    fn take_next_with<T>(
+        kept: &DashMap<String, Kept<H::Job>>,
+        url: &str,
+        claim: impl FnOnce(&H::Job) -> Option<T>,
+    ) -> Option<(H::Job, T)> {
         let mut entry = kept.get_mut(url)?;
         let job = entry.take_next()?;
-        if !claim(&job) {
+        let Some(token) = claim(&job) else {
             entry.place(job, false);
             return None;
-        }
+        };
         let emptied = entry.is_empty();
         drop(entry);
         if emptied {
             kept.remove_if(url, |_, slots| slots.is_empty());
         }
-        Some(job)
+        Some((job, token))
     }
 
     async fn run_kept(
@@ -521,9 +675,15 @@ impl<H: JobHost> JobQueue<H> {
         status_map: &Arc<DashMap<String, JobStatus>>,
         kept: &DashMap<String, Kept<H::Job>>,
         cancelled_before_start: &DashSet<WorkerId>,
+        attempts: &AttemptState,
     ) {
-        while let Some(job) = Self::take_next(kept, worker_url, |next| {
-            Self::claim_unless_in_flight(status_map, worker_url, next.job_type())
+        while let Some((job, claim_token)) = Self::take_next_with(kept, worker_url, |next| {
+            Self::claim_unless_in_flight_entry(
+                status_map,
+                Some(attempts),
+                worker_url,
+                next.job_type(),
+            )
         }) {
             let job_type = job.job_type();
             debug!(
@@ -532,73 +692,71 @@ impl<H: JobHost> JobQueue<H> {
                 job_type,
                 H::Job::shown_key(job_type, worker_url)
             );
-            Self::record_own_status(
+            Self::record_claimed_status(
                 status_map,
+                &attempts.claim_tokens,
                 worker_url,
                 job_type,
+                claim_token,
                 Some(JobStatus::processing(job_type, worker_url)),
+                false,
             );
-            let start = std::time::Instant::now();
-            let (own_reservation, own_id) = Self::own_mark(host, &job, None);
-            let ended_by_delete = AtomicBool::new(false);
-            let run = JobRun {
-                cancelled_before_start,
-                own_id: own_id.as_ref(),
-                ended_by_delete: &ended_by_delete,
-            };
-            let result = host.execute(&job, &run).await;
-            if !Self::handle_failure(
+            let _ = Self::run_job(
                 host,
                 &job,
-                own_reservation.as_ref(),
-                &run,
-                &result,
+                None,
+                claim_token,
                 status_map,
-            ) {
-                continue;
-            }
-            Self::record_job_completion(job_type, worker_url, start.elapsed(), &result, status_map);
-            if let Some(id) = own_id {
-                Self::end_mark(status_map, cancelled_before_start, &id);
-            }
+                cancelled_before_start,
+                attempts,
+            )
+            .await;
         }
     }
 
+    #[cfg(feature = "test-util")]
     fn claim_unless_in_flight(
         status_map: &DashMap<String, JobStatus>,
         url: &str,
         job_type: &'static str,
     ) -> bool {
+        Self::claim_unless_in_flight_entry(status_map, None, url, job_type).is_some()
+    }
+
+    fn claim_unless_in_flight_entry(
+        status_map: &DashMap<String, JobStatus>,
+        attempts: Option<&AttemptState>,
+        url: &str,
+        job_type: &'static str,
+    ) -> Option<ClaimToken> {
         match status_map.entry(url.to_string()) {
             Entry::Occupied(e) if matches!(e.get().status.as_str(), "pending" | "processing") => {
-                false
+                None
             }
-            entry => {
-                entry.insert(JobStatus::pending(job_type, url));
-                true
-            }
+            entry => Some(Self::insert_claim(entry, attempts, url, job_type)),
         }
     }
 
     /// Submits a job without first claiming its key.
     pub async fn submit(&self, job: H::Job) -> Result<(), String> {
-        self.submit_inner(job, false, None).await
+        self.submit_inner(job, None, None).await
     }
 
     async fn submit_inner(
         &self,
         job: H::Job,
-        claimed: bool,
+        claimed: Option<ClaimToken>,
         waiter: Option<u64>,
     ) -> Result<(), String> {
         let job_type = job.job_type();
         let worker_url = job.key().to_string();
         // A plain submission builds no guard: built eagerly, it would drop at once and take another
         // job's same-type entry with it.
-        let mut claim = claimed.then(|| Claim {
+        let mut claim = claimed.map(|token| Claim {
             queue: self,
             url: &worker_url,
             job_type,
+            token,
             held: false,
             refused: false,
         });
@@ -623,12 +781,32 @@ impl<H: JobHost> JobQueue<H> {
         if let Some(claim) = claim.as_mut() {
             claim.held = true;
         }
-        Self::write_pending(&self.status_map, &worker_url, job_type, claimed);
+        let claim_token = match claimed {
+            Some(token) => {
+                Self::record_claimed_status(
+                    &self.status_map,
+                    &self.attempts.claim_tokens,
+                    &worker_url,
+                    job_type,
+                    token,
+                    Some(JobStatus::pending(job_type, &worker_url)),
+                    false,
+                );
+                token
+            }
+            None => Self::insert_claim(
+                self.status_map.entry(worker_url.clone()),
+                Some(&self.attempts),
+                &worker_url,
+                job_type,
+            ),
+        };
         host.accepted(&job);
         permit.send(Queued {
             job,
             waiter,
             reservation,
+            claim_token,
         });
 
         let (queue_depth, available_permits) = self.get_load_info();
@@ -667,7 +845,7 @@ impl<H: JobHost> JobQueue<H> {
             key,
             id,
         };
-        if let Err(reason) = self.submit_inner(job, false, Some(id)).await {
+        if let Err(reason) = self.submit_inner(job, None, Some(id)).await {
             return Err(JobOutcomeError::NotQueued(reason));
         }
         match tokio::time::timeout(timeout, rx).await {
@@ -704,29 +882,62 @@ impl<H: JobHost> JobQueue<H> {
 
     /// Sets the cancel mark a job of this id reads when it starts.
     pub fn set_cancel_mark(&self, id: &WorkerId) {
-        let marks = &self.cancelled_before_start;
+        Self::set_mark_in(&self.cancelled_before_start, &self.mark_holders, id);
+    }
+
+    /// Takes back the mark one `DELETE` set for this id.
+    pub fn clear_cancel_mark(&self, id: &WorkerId) {
+        Self::clear_mark_in(&self.cancelled_before_start, &self.mark_holders, id);
+    }
+
+    /// Sets a generation-scoped cancel mark for this reservation.
+    pub fn set_reservation_cancel_mark(&self, reservation: &Reservation) {
+        Self::set_mark_in(
+            &self.attempts.reservation_cancel_marks,
+            &self.reservation_mark_holders,
+            reservation,
+        );
+    }
+
+    /// Takes back one generation-scoped cancel mark for this reservation.
+    pub fn clear_reservation_cancel_mark(&self, reservation: &Reservation) {
+        Self::clear_mark_in(
+            &self.attempts.reservation_cancel_marks,
+            &self.reservation_mark_holders,
+            reservation,
+        );
+    }
+
+    fn set_mark_in<K: Eq + Hash + Clone>(marks: &DashSet<K>, holders: &DashMap<K, usize>, key: &K) {
         // A mark its job or the job's end took leaves its count behind.
-        self.mark_holders.retain(|held, _| marks.contains(held));
+        holders.retain(|held, _| marks.contains(held));
         // The set changes under the count's lock, here and in a take-back.
-        let mut count = self.mark_holders.entry(id.clone()).or_insert(0);
-        *count = if marks.insert(id.clone()) {
+        let mut count = holders.entry(key.clone()).or_insert(0);
+        *count = if marks.insert(key.clone()) {
             1
         } else {
             *count + 1
         };
     }
 
-    /// Takes back the mark one `DELETE` set for this id.
-    pub fn clear_cancel_mark(&self, id: &WorkerId) {
-        if let Entry::Occupied(mut count) = self.mark_holders.entry(id.clone()) {
+    fn clear_mark_in<K: Eq + Hash + Clone>(
+        marks: &DashSet<K>,
+        holders: &DashMap<K, usize>,
+        key: &K,
+    ) {
+        if let Entry::Occupied(mut count) = holders.entry(key.clone()) {
             *count.get_mut() -= 1;
             if *count.get() == 0 {
-                self.cancelled_before_start.remove(id);
+                marks.remove(key);
                 count.remove();
             }
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Dispatcher hands owned queue handles to each spawned job task"
+    )]
     async fn process_job(
         queued: Queued<H::Job>,
         host: Weak<H>,
@@ -734,22 +945,26 @@ impl<H: JobHost> JobQueue<H> {
         outcomes: Outcomes,
         kept: Arc<DashMap<String, Kept<H::Job>>>,
         cancelled_before_start: Arc<DashSet<WorkerId>>,
+        attempts: Arc<AttemptState>,
         permit: tokio::sync::OwnedSemaphorePermit,
     ) {
         let Queued {
             job,
             waiter,
             reservation,
+            claim_token,
         } = queued;
         let job_type = job.job_type();
         let worker_url = job.key().to_string();
-        let start = std::time::Instant::now();
 
-        Self::record_own_status(
+        Self::record_claimed_status(
             &status_map,
+            &attempts.claim_tokens,
             &worker_url,
             job_type,
+            claim_token,
             Some(JobStatus::processing(job_type, &worker_url)),
+            false,
         );
 
         debug!(
@@ -765,35 +980,16 @@ impl<H: JobHost> JobQueue<H> {
 
         match host.upgrade() {
             Some(host) => {
-                // Read the id first. The host can release it when the job fails.
-                let (own_reservation, own_id) = Self::own_mark(&host, &job, reservation);
-                let ended_by_delete = AtomicBool::new(false);
-                let run = JobRun {
-                    cancelled_before_start: &cancelled_before_start,
-                    own_id: own_id.as_ref(),
-                    ended_by_delete: &ended_by_delete,
-                };
-                let result = host.execute(&job, &run).await;
-                let duration = start.elapsed();
-                if Self::handle_failure(
+                let result = Self::run_job(
                     &host,
                     &job,
-                    own_reservation.as_ref(),
-                    &run,
-                    &result,
+                    reservation,
+                    claim_token,
                     &status_map,
-                ) {
-                    Self::record_job_completion(
-                        job_type,
-                        &worker_url,
-                        duration,
-                        &result,
-                        &status_map,
-                    );
-                    if let Some(id) = own_id {
-                        Self::end_mark(&status_map, &cancelled_before_start, &id);
-                    }
-                }
+                    &cancelled_before_start,
+                    &attempts,
+                )
+                .await;
                 Self::deliver_outcome(&outcomes, &worker_url, waiter, result);
                 Self::run_kept(
                     &worker_url,
@@ -801,14 +997,20 @@ impl<H: JobHost> JobQueue<H> {
                     &status_map,
                     &kept,
                     &cancelled_before_start,
+                    &attempts,
                 )
                 .await;
             }
             None => {
                 let error_msg = format!("{} dropped", H::NAME);
-                status_map.insert(
-                    worker_url.clone(),
-                    JobStatus::failed(job_type, &worker_url, error_msg.clone()),
+                Self::record_claimed_status(
+                    &status_map,
+                    &attempts.claim_tokens,
+                    &worker_url,
+                    job_type,
+                    claim_token,
+                    Some(JobStatus::failed(job_type, &worker_url, error_msg.clone())),
+                    true,
                 );
                 Self::deliver_outcome(&outcomes, &worker_url, waiter, Err(error_msg));
                 error!(
@@ -819,6 +1021,72 @@ impl<H: JobHost> JobQueue<H> {
                 );
             }
         }
+    }
+
+    async fn run_job(
+        host: &Arc<H>,
+        job: &H::Job,
+        queued_reservation: Option<Reservation>,
+        claim_token: ClaimToken,
+        status_map: &DashMap<String, JobStatus>,
+        cancelled_before_start: &DashSet<WorkerId>,
+        attempts: &AttemptState,
+    ) -> Result<String, String> {
+        let start = std::time::Instant::now();
+        // Read the id first. The host can release it when the job fails.
+        let (own_reservation, own_id) = Self::own_mark(host, job, queued_reservation);
+        let ended_by_delete = AtomicBool::new(false);
+        let run = JobRun {
+            cancelled_before_start,
+            own_id: own_id.as_ref(),
+            ended_by_delete: &ended_by_delete,
+        };
+        let reservation_run = ReservationRun {
+            reservation: own_reservation.as_ref(),
+            cancelled_before_start: &attempts.reservation_cancel_marks,
+        };
+        let result = host
+            .execute_with_reservation(job, &run, &reservation_run)
+            .await;
+        let duration = start.elapsed();
+        let same_id_superseded = !Self::handle_failure(
+            host,
+            job,
+            own_reservation.as_ref(),
+            &run,
+            &result,
+            status_map,
+            attempts,
+        );
+        Self::record_job_completion(
+            job.job_type(),
+            job.key(),
+            duration,
+            &result,
+            status_map,
+            Some((&attempts.claim_tokens, claim_token)),
+        );
+        if let Some(res) = own_reservation.as_ref() {
+            Self::end_mark(
+                status_map,
+                &attempts.failure_generations,
+                res.id(),
+                attempts.reservation_cancel_marks.remove(res).is_some(),
+                Some(res.generation()),
+            );
+        }
+        if !same_id_superseded {
+            if let Some(id) = own_id {
+                Self::end_mark(
+                    status_map,
+                    &attempts.failure_generations,
+                    &id,
+                    cancelled_before_start.remove(&id).is_some(),
+                    own_reservation.as_ref().map(Reservation::generation),
+                );
+            }
+        }
+        result
     }
 
     fn own_mark(
@@ -841,66 +1109,115 @@ impl<H: JobHost> JobQueue<H> {
         run: &JobRun<'_>,
         result: &Result<String, String>,
         status_map: &DashMap<String, JobStatus>,
+        attempts: &AttemptState,
     ) -> bool {
         let Err(error) = result else {
             return true;
         };
-        let (job_type, worker_url) = (job.job_type(), job.key());
-        let mut keep_id = run.own_id;
-        let ended_by_delete = run.ended_by_delete.load(Ordering::Relaxed);
-        let mut keep_failure = || {
-            if let Some(id) = keep_id.take() {
+        let mut kept_once = false;
+        let mut keep_failure = |mode: FailureRecordMode| {
+            if !kept_once {
+                kept_once = true;
                 Self::keep_own_failure(
                     status_map,
-                    run.cancelled_before_start,
-                    id,
-                    ended_by_delete,
-                    job_type,
-                    worker_url,
+                    attempts,
+                    run,
+                    own_reservation,
+                    mode,
+                    job,
                     error,
                 );
             }
         };
         let Some(reservation) = own_reservation else {
-            keep_failure();
+            keep_failure(FailureRecordMode::ReplaceOlderForUrl);
             host.failed_with_id(job, run.own_id);
             return true;
         };
-        let still_owned = host.failed_with_reservation(job, reservation, &mut keep_failure);
-        if !still_owned {
-            warn!(
-                "Failed job superseded: type={job_type}, worker={}, error={error}",
-                H::Job::shown_key(job_type, worker_url)
-            );
-        }
-        still_owned
+        host.failed_with_reservation(job, reservation, &mut keep_failure)
     }
 
     /// Keeps the failure under the id before the host releases it, so a reader of the id meets no
     /// gap between pending and failed; a job a `DELETE` ended keeps none.
     fn keep_own_failure(
         status_map: &DashMap<String, JobStatus>,
-        marks: &DashSet<WorkerId>,
-        id: &WorkerId,
-        ended_by_delete: bool,
-        job_type: &'static str,
-        worker_url: &str,
+        attempts: &AttemptState,
+        run: &JobRun<'_>,
+        own_reservation: Option<&Reservation>,
+        mode: FailureRecordMode,
+        job: &H::Job,
         error: &str,
     ) {
-        if !ended_by_delete && !marks.contains(id) {
-            status_map.retain(|key, kept| key == worker_url || kept.worker_url != worker_url);
-            status_map.insert(
-                id.as_str().to_string(),
-                JobStatus::failed(job_type, worker_url, error.to_string()),
-            );
+        let Some(id) = run.own_id else { return };
+        let marked = run.cancelled_before_start.contains(id)
+            || own_reservation.is_some_and(|res| attempts.reservation_cancel_marks.contains(res));
+        if run.ended_by_delete.load(Ordering::Relaxed) || marked {
+            return;
         }
+        let own_generation = own_reservation.map(Reservation::generation);
+        if let Some(generation) = own_generation {
+            if attempts
+                .failure_generations
+                .get(id.as_str())
+                .is_some_and(|recorded| *recorded > generation)
+            {
+                return;
+            }
+        }
+        let (job_type, worker_url) = (job.job_type(), job.key());
+        if mode == FailureRecordMode::ReplaceOlderForUrl {
+            status_map.retain(|key, kept| {
+                let keep = key == worker_url
+                    || key == id.as_str()
+                    || kept.worker_url != worker_url
+                    || own_generation.is_some_and(|generation| {
+                        attempts
+                            .failure_generations
+                            .get(key)
+                            .is_some_and(|recorded| *recorded >= generation)
+                    });
+                if !keep {
+                    attempts.failure_generations.remove(key);
+                }
+                keep
+            });
+        }
+        let entry = status_map.entry(id.as_str().to_string());
+        if let Some(generation) = own_generation {
+            if attempts
+                .failure_generations
+                .get(id.as_str())
+                .is_some_and(|recorded| *recorded > generation)
+            {
+                return;
+            }
+            attempts
+                .failure_generations
+                .insert(id.as_str().to_string(), generation);
+        }
+        entry.insert(JobStatus::failed(job_type, worker_url, error.to_string()));
     }
 
     /// A mark still set was set after the job's reads by a `DELETE` told it ended the registration,
-    /// so the failure kept under the id goes with it.
-    fn end_mark(status_map: &DashMap<String, JobStatus>, marks: &DashSet<WorkerId>, id: &WorkerId) {
-        if marks.remove(id).is_some() {
-            status_map.remove(id.as_str());
+    /// so the failure kept under the id goes with it when owned by this attempt.
+    fn end_mark(
+        status_map: &DashMap<String, JobStatus>,
+        failure_generations: &DashMap<String, u64>,
+        id: &WorkerId,
+        removed: bool,
+        own_generation: Option<u64>,
+    ) {
+        if !removed {
+            return;
+        }
+        let key = id.as_str();
+        if let Entry::Occupied(entry) = status_map.entry(key.to_string()) {
+            let owned = own_generation
+                .is_none_or(|g| failure_generations.get(key).is_some_and(|r| *r == g));
+            if owned {
+                failure_generations.remove(key);
+                entry.remove();
+            }
         }
     }
 
@@ -909,35 +1226,40 @@ impl<H: JobHost> JobQueue<H> {
         worker_url: &str,
         _duration: Duration,
         result: &Result<String, String>,
-        status_map: &Arc<DashMap<String, JobStatus>>,
+        status_map: &DashMap<String, JobStatus>,
+        claim: Option<(&DashMap<String, u64>, ClaimToken)>,
     ) {
-        match result {
+        let status = match result {
             Ok(message) => {
-                Self::record_own_status(status_map, worker_url, job_type, None);
                 debug!(
                     "Completed job: type={}, worker={}, result={}",
                     job_type,
                     H::Job::shown_key(job_type, worker_url),
                     message
                 );
+                None
             }
             Err(error) => {
-                Self::record_own_status(
-                    status_map,
-                    worker_url,
-                    job_type,
-                    Some(JobStatus::failed(job_type, worker_url, error.clone())),
-                );
                 warn!(
                     "Failed job: type={}, worker={}, error={}",
                     job_type,
                     H::Job::shown_key(job_type, worker_url),
                     error
                 );
+                Some(JobStatus::failed(job_type, worker_url, error.clone()))
             }
+        };
+        match claim {
+            Some((tokens, token)) => {
+                Self::record_claimed_status(
+                    status_map, tokens, worker_url, job_type, token, status, true,
+                );
+            }
+            None => Self::record_own_status(status_map, worker_url, job_type, status),
         }
     }
 
+    #[cfg(feature = "test-util")]
     fn write_pending(
         status_map: &DashMap<String, JobStatus>,
         url: &str,
@@ -953,6 +1275,37 @@ impl<H: JobHost> JobQueue<H> {
             );
         } else {
             status_map.insert(url.to_string(), JobStatus::pending(job_type, url));
+        }
+    }
+
+    /// Updates or removes `status_map[url]` only while `token` still owns the queue claim.
+    fn record_claimed_status(
+        status_map: &DashMap<String, JobStatus>,
+        claim_tokens: &DashMap<String, u64>,
+        url: &str,
+        job_type: &'static str,
+        token: ClaimToken,
+        status: Option<JobStatus>,
+        release: bool,
+    ) {
+        match status_map.entry(url.to_string()) {
+            Entry::Occupied(mut e)
+                if e.get().job_type == job_type
+                    && claim_tokens.get(url).is_some_and(|t| *t == token.0) =>
+            {
+                if release {
+                    claim_tokens.remove(url);
+                }
+                if let Some(s) = status {
+                    e.insert(s);
+                } else {
+                    e.remove();
+                }
+            }
+            _ if release => {
+                claim_tokens.remove_if(url, |_, t| *t == token.0);
+            }
+            _ => {}
         }
     }
 
@@ -996,13 +1349,17 @@ impl<H: JobHost> JobQueue<H> {
             && now.saturating_sub(status.timestamp) >= ttl
     }
 
-    async fn cleanup_old_statuses(status_map: Weak<DashMap<String, JobStatus>>) {
+    async fn cleanup_old_statuses(
+        status_map: Weak<DashMap<String, JobStatus>>,
+        attempts: Weak<AttemptState>,
+    ) {
         const CLEANUP_INTERVAL: Duration = Duration::from_secs(60); // Run every minute
         const STATUS_TTL: u64 = 300; // 5 minutes in seconds
 
         loop {
             tokio::time::sleep(CLEANUP_INTERVAL).await;
-            let Some(status_map) = status_map.upgrade() else {
+            let (Some(status_map), Some(attempts)) = (status_map.upgrade(), attempts.upgrade())
+            else {
                 debug!("Job status cleanup stopped");
                 return;
             };
@@ -1012,7 +1369,13 @@ impl<H: JobHost> JobQueue<H> {
                 .unwrap_or_default()
                 .as_secs();
 
-            status_map.retain(|_key, value| !Self::status_expired(value, now, STATUS_TTL));
+            status_map.retain(|key, value| {
+                let keep = !Self::status_expired(value, now, STATUS_TTL);
+                if !keep {
+                    attempts.failure_generations.remove(key);
+                }
+                keep
+            });
 
             debug!(
                 "Cleaned up old job statuses, remaining: {}",

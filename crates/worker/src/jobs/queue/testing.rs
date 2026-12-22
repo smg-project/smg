@@ -4,7 +4,7 @@ use dashmap::{DashMap, DashSet};
 use tokio::sync::{mpsc, Semaphore};
 
 pub use super::slots::{Kept, Outcomes, Waiter, WaiterSlot};
-use super::{JobHost, JobQueue, Queued};
+use super::{AttemptState, JobHost, JobQueue, Queued};
 use crate::{registry::WorkerId, worker::JobStatus};
 
 pub struct QueueTest<'a, H: JobHost> {
@@ -39,6 +39,8 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
             kept: Arc::default(),
             cancelled_before_start: Arc::default(),
             mark_holders: DashMap::new(),
+            attempts: Arc::default(),
+            reservation_mark_holders: DashMap::new(),
         });
         (queue, move || rx.try_recv().ok().map(|queued| queued.job))
     }
@@ -100,7 +102,8 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         kept: &DashMap<String, Kept<H::Job>>,
         marks: &DashSet<WorkerId>,
     ) {
-        JobQueue::<H>::run_kept(url, host, status_map, kept, marks).await;
+        let attempts = AttemptState::default();
+        JobQueue::<H>::run_kept(url, host, status_map, kept, marks, &attempts).await;
     }
 
     pub fn deliver_outcome(
@@ -119,7 +122,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         result: &Result<String, String>,
         status_map: &Arc<DashMap<String, JobStatus>>,
     ) {
-        JobQueue::<H>::record_job_completion(job_type, url, duration, result, status_map);
+        JobQueue::<H>::record_job_completion(job_type, url, duration, result, status_map, None);
     }
 
     pub fn write_pending(
