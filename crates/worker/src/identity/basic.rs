@@ -707,8 +707,18 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         self.metadata().default_provider()
     }
 
+    /// Spec-only provider for `model_id`; prefer [`Self::effective_provider_for_model`] on dispatch.
     fn provider_for_model(&self, model_id: &str) -> Option<&ProviderType> {
         self.metadata().provider_for_model(model_id)
+    }
+
+    /// Effective provider for `model_id`, reading active `set_models` cards before spec cards and
+    /// [`Self::default_provider`].
+    fn effective_provider_for_model(&self, model_id: &str) -> Option<ProviderType> {
+        self.known_card_provider(model_id)
+            .flatten()
+            .or_else(|| self.provider_for_model(model_id).cloned())
+            .or_else(|| self.default_provider().cloned())
     }
 
     /// Recorded provider for `model_id`: `None` if no card names it, `Some(None)` if a card has no
@@ -2003,6 +2013,22 @@ impl Worker for BasicWorker {
         )
         .and_then(|c| c.provider.as_ref())
         .or(self.metadata.spec.provider.as_ref())
+    }
+
+    fn effective_provider_for_model(&self, model_id: &str) -> Option<ProviderType> {
+        let active = self.card_index.active.load();
+        card_by_name(&active.models, &active.index, model_id)
+            .and_then(|c| c.provider.as_ref())
+            .or_else(|| {
+                card_by_name(
+                    &self.metadata.spec.models,
+                    &self.card_index.spec_index,
+                    model_id,
+                )
+                .and_then(|c| c.provider.as_ref())
+            })
+            .or(self.metadata.spec.provider.as_ref())
+            .cloned()
     }
 
     fn supports_model(&self, model_id: &str) -> bool {
