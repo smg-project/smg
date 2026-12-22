@@ -431,6 +431,33 @@ fn the_restarts_wait_is_bounded() {
         "a waiting block is re-marked, not refused"
     );
     assert_eq!(view.dropped_blocks(), 2);
+    drop(view);
+
+    let cap = state_groups(&[1, 2, 3]);
+    let c = ContentHash(101);
+    let root = request_prefix_hashes(&[c]);
+    let a = SequenceHash(PENDING_CAP as u64 + 10);
+    let b = SequenceHash(PENDING_CAP as u64 + 11);
+    cap.main_stored(None, &[(a, c)]);
+    cap.main_stored(None, &[(b, c)]);
+    cap.stored(0b1110, &[a, b]);
+    cap.main_removed(&[b]);
+    assert_eq!(
+        cap.waiting(0b10, &signal[..PENDING_CAP - 1]),
+        PENDING_CAP - 1
+    );
+    cap.restarted();
+    assert_eq!(cap.pending_blocks(), PENDING_CAP);
+    assert_eq!(cap.dropped_blocks(), 1);
+
+    assert_eq!(cap.main_stored(None, &[(signal[0], c)]), 1);
+    cap.group_stored(2, &[signal[0]]);
+    assert_eq!(cap.waiting(0b1010, &[signal[0]]), 1);
+    cap.restarted();
+    assert_eq!(cap.pending_blocks(), PENDING_CAP);
+    assert_eq!(cap.dropped_blocks(), 1);
+    assert_eq!(cap.main_stored(None, &[(signal[0], c)]), 1);
+    assert_eq!(cap.cap(&root, 1, 16).depth, 1);
 }
 
 #[test]
@@ -543,6 +570,227 @@ fn a_bucket_of_the_group_maps_does_not_follow_from_the_key_alone() {
     }
 }
 
+fn state_groups(groups: &[u32]) -> WorkerGroups {
+    let view = WorkerGroups::new();
+    for &g in groups {
+        view.learn(g, Some(GroupKind::State), 0);
+    }
+    view
+}
+
+#[test]
+fn moving_a_single_retained_block_updates_cap_without_adding_extra_copies() {
+    let c = ContentHash(101);
+    let (chain, root) = (prefixes(2), request_prefix_hashes(&[c]));
+    let view = view(1, GroupKind::State, 2, &[1]);
+
+    view.main_stored(None, &[(engine(1), c)]);
+    assert_eq!(view.retained_blocks(), 1);
+    assert_eq!(view.cap(&chain, 2, 16).depth, 0);
+    assert_eq!(view.cap(&root, 1, 16).depth, 1);
+    view.group_removed(1, &[engine(1)]);
+    assert_eq!(view.retained_blocks(), 0);
+    assert_eq!(view.cap(&root, 1, 16).depth, 0);
+
+    view.main_stored(Some(engine(0)), &[(engine(1), c)]);
+    assert_eq!(view.retained_blocks(), 0);
+
+    view.group_stored(1, &[engine(1), engine(1)]);
+    view.main_stored(Some(engine(0)), &[(engine(1), c)]);
+    view.group_removed(1, &[engine(1)]);
+    assert_eq!(view.cap(&chain, 2, 16).depth, 2);
+    view.group_removed(1, &[engine(1)]);
+    assert_eq!(view.retained_blocks(), 0);
+}
+
+#[test]
+fn moving_a_retained_block_migrates_extra_copies_to_the_new_prefix() {
+    let c = ContentHash(101);
+    let (chain, root) = (prefixes(2), request_prefix_hashes(&[c]));
+    for linger in [false, true] {
+        let view = view(1, GroupKind::State, 2, &[1]);
+        if linger {
+            view.main_removed(&[engine(1)]);
+        }
+        assert_eq!(view.group_stored(1, &[engine(1)]), (1, 0));
+        view.main_stored(None, &[(engine(1), c)]);
+        assert_eq!(view.cap(&chain, 2, 16).depth, 0);
+        assert_eq!(view.cap(&root, 1, 16).depth, 1);
+        view.group_removed(1, &[engine(1)]);
+        assert_eq!(view.cap(&root, 1, 16).depth, 1, "linger={linger}");
+        view.group_removed(1, &[engine(1)]);
+        assert_eq!(view.retained_blocks(), 0);
+    }
+}
+
+#[test]
+fn moving_a_retained_block_leaves_no_stale_extra_copies_at_the_old_prefix() {
+    let (c, chain) = (ContentHash(101), prefixes(2));
+    for linger in [false, true] {
+        let view = view(1, GroupKind::State, 2, &[1]);
+        view.group_stored(1, &[engine(1)]);
+        if linger {
+            view.main_removed(&[engine(1)]);
+        }
+        view.main_stored(None, &[(engine(1), c)]);
+        view.main_stored(Some(engine(0)), &[(engine(2), c)]);
+        view.group_stored(1, &[engine(2)]);
+        view.group_removed(1, &[engine(2)]);
+        assert_eq!(view.cap(&chain, 2, 16).depth, 0, "linger={linger}");
+        assert_eq!(view.retained_blocks(), 1);
+    }
+}
+
+#[test]
+fn moving_a_retained_block_onto_an_occupied_prefix_keeps_each_hash_copies() {
+    let c = ContentHash(101);
+    let (chain, root) = (prefixes(2), request_prefix_hashes(&[c]));
+    let view = state_groups(&[1, 2, 3]);
+    view.main_stored(None, &[(engine(0), ContentHash(100)), (engine(1), c)]);
+    view.main_stored(None, &[(engine(2), c)]);
+    view.main_stored(None, &[(engine(3), c)]);
+    view.group_stored(1, &[engine(1), engine(1), engine(2), engine(2), engine(3)]);
+    view.group_stored(2, &[engine(1), engine(1)]);
+    view.group_stored(3, &[engine(2), engine(2)]);
+
+    view.main_stored(None, &[(engine(1), c)]);
+    assert_eq!(view.retained_blocks(), 1);
+    assert_eq!(view.cap(&chain, 2, 16).depth, 0);
+    view.group_removed(1, &[engine(1), engine(1), engine(1)]);
+    assert_eq!(view.cap(&root, 1, 16).depth, 1);
+    view.group_removed(1, &[engine(3), engine(2)]);
+    view.group_removed(2, &[engine(1)]);
+    view.group_removed(3, &[engine(2)]);
+    assert_eq!(view.cap(&root, 1, 16).depth, 1);
+    view.group_removed(1, &[engine(2)]);
+    assert_eq!(view.cap(&root, 1, 16).by, Some(1));
+    assert_eq!(view.cap(&root, 1, 16).depth, 0);
+    view.group_removed(2, &[engine(1)]);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(3, &[engine(2)]);
+    assert_eq!(view.retained_blocks(), 0);
+
+    let capped = self::view(1, GroupKind::State, 2, &[]);
+    capped.main_stored(None, &[(engine(2), c)]);
+    capped.group_stored(1, &[engine(1); COPIES_CAP as usize + 2]);
+    capped.group_stored(1, &[engine(2), engine(2)]);
+    capped.main_stored(None, &[(engine(1), c)]);
+    capped.group_removed(1, &[engine(2), engine(2)]);
+    capped.group_removed(1, &[engine(1); COPIES_CAP as usize - 1]);
+    assert_eq!(capped.cap(&root, 1, 16).depth, 1);
+    capped.group_removed(1, &[engine(1)]);
+    assert_eq!(capped.retained_blocks(), 0);
+}
+
+#[test]
+fn clearing_or_restarting_forgets_shared_holders() {
+    let c = ContentHash(101);
+    for restart in [false, true] {
+        let shared = state_groups(&[1]);
+        shared.main_stored(None, &[(engine(1), c)]);
+        shared.main_stored(None, &[(engine(2), c)]);
+        shared.group_stored(1, &[engine(1), engine(2)]);
+        if restart {
+            shared.restarted();
+            assert_eq!(shared.pending_blocks(), 2);
+            assert_eq!(shared.main_stored(None, &[(engine(1), c)]), 1);
+        } else {
+            shared.clear();
+            shared.main_stored(None, &[(engine(1), c)]);
+            shared.group_stored(1, &[engine(1)]);
+        }
+        shared.group_removed(1, &[engine(1)]);
+        assert_eq!(shared.retained_blocks(), 0, "restart={restart}");
+    }
+}
+
+#[test]
+fn replaying_a_shifted_chain_moves_each_block_once() {
+    let c = ContentHash(101);
+    let path = request_prefix_hashes(&[c, c, c]);
+    let (a, b, c_eng) = (engine(0), engine(1), engine(2));
+
+    for linger in [false, true] {
+        let view = state_groups(&[1]);
+        view.main_stored(None, &[(b, c), (c_eng, c)]);
+        view.group_stored(1, &[b, b, c_eng, c_eng, c_eng]);
+        if linger {
+            view.main_removed(&[b, c_eng]);
+        }
+        view.main_stored(None, &[(a, c), (b, c), (c_eng, c)]);
+        assert_eq!((view.named_blocks(), view.retained_blocks()), (3, 2));
+        view.group_removed(1, &[c_eng, c_eng]);
+        assert_eq!(view.cap(&path, 3, 16).depth, 3, "linger={linger}");
+        view.group_removed(1, &[c_eng]);
+        assert_eq!(view.cap(&path, 3, 16).depth, 2, "linger={linger}");
+        view.group_removed(1, &[b]);
+        assert_eq!(view.cap(&path, 3, 16).depth, 2, "linger={linger}");
+        view.group_removed(1, &[b]);
+        assert_eq!(view.retained_blocks(), 0, "linger={linger}");
+    }
+
+    for linger in [false, true] {
+        let split = state_groups(&[1]);
+        split.main_stored(None, &[(b, c)]);
+        split.group_stored(1, &[b, b]);
+        if linger {
+            split.main_removed(&[b]);
+        }
+        assert_eq!(split.group_stored(1, &[a]), (0, 1));
+        assert_eq!(split.main_stored(None, &[(a, c)]), 1);
+        split.main_stored(Some(a), &[(b, c)]);
+        assert_eq!(split.retained_blocks(), 2, "linger={linger}");
+        split.group_removed(1, &[b]);
+        assert_eq!(split.cap(&path, 2, 16).depth, 2, "linger={linger}");
+        split.group_removed(1, &[b]);
+        assert_eq!(split.cap(&path, 2, 16).depth, 1, "linger={linger}");
+        split.group_removed(1, &[a]);
+        assert_eq!(split.retained_blocks(), 0, "linger={linger}");
+    }
+}
+
+#[test]
+fn a_pending_block_named_at_a_retained_prefix_keeps_both_hashes() {
+    let c = ContentHash(101);
+    let path = request_prefix_hashes(&[c]);
+    let (a, b) = (engine(0), engine(1));
+
+    for (first, second, mid_named) in [(b, a, 1), (a, b, 2)] {
+        let view = state_groups(&[1]);
+        view.main_stored(None, &[(b, c)]);
+        view.group_stored(1, &[b]);
+        view.main_removed(&[b]);
+        assert_eq!(view.group_stored(1, &[a]), (0, 1));
+        assert_eq!(view.main_stored(None, &[(a, c)]), 1);
+        view.group_removed(1, &[first]);
+        assert_eq!(view.named_blocks(), mid_named);
+        assert_eq!(view.cap(&path, 1, 16).depth, 1);
+        view.group_removed(1, &[second]);
+        assert_eq!((view.named_blocks(), view.retained_blocks()), (1, 0));
+        assert_eq!(view.group_stored(1, &[b]), (0, 1));
+        assert_eq!(view.retained_blocks(), 0);
+    }
+
+    let multi = state_groups(&[1, 2, 3]);
+    multi.main_stored(None, &[(b, c)]);
+    multi.stored(0b110, &[b]);
+    multi.main_removed(&[b]);
+    multi.main_stored(None, &[(a, c)]);
+    multi.main_removed(&[a]);
+    assert_eq!(multi.named_blocks(), 1);
+    multi.main_stored(None, &[(a, c)]);
+    multi.group_stored(3, &[a]);
+    multi.group_removed(3, &[b]);
+    assert_eq!(multi.cap(&path, 1, 16).depth, 1);
+    multi.group_removed(1, &[b]);
+    assert_eq!((multi.named_blocks(), multi.retained_blocks()), (2, 1));
+    multi.group_removed(2, &[b]);
+    assert_eq!(multi.named_blocks(), 1);
+    assert_eq!(multi.group_stored(2, &[b]), (0, 1));
+    multi.group_removed(3, &[a]);
+    assert_eq!(multi.retained_blocks(), 0);
+}
+
 #[test]
 fn pending_duplicate_stores_survive_partial_removal_and_transfer_to_extra_copies() {
     let view = WorkerGroups::new();
@@ -636,16 +884,26 @@ fn clear_and_restarted_handle_pending_extra_copies_consistently() {
     view.group_removed(1, &[engine(2)]);
     assert_eq!(view.retained_blocks(), 0);
 
-    view.main_stored(None, &[(engine(3), ContentHash(103))]);
-    view.group_stored(1, &[engine(3)]);
-    view.group_stored(1, &[engine(4)]);
-    view.group_stored(1, &[engine(4)]);
-    assert_eq!(view.main_stored(None, &[(engine(4), ContentHash(103))]), 1);
-    view.group_removed(1, &[engine(3)]);
+    view.main_stored(None, &[(engine(5), ContentHash(105))]);
+    view.group_stored(1, &[engine(5), engine(5)]);
+    assert_eq!(view.waiting(mask_of(1), &[engine(5)]), 1);
+    view.restarted();
+    assert_eq!(view.main_stored(None, &[(engine(5), ContentHash(105))]), 1);
+    view.group_removed(1, &[engine(5)]);
     assert_eq!(view.retained_blocks(), 1);
-    view.group_removed(1, &[engine(4)]);
+    view.group_removed(1, &[engine(5)]);
     assert_eq!(view.retained_blocks(), 1);
-    view.group_removed(1, &[engine(4)]);
+    view.group_removed(1, &[engine(5)]);
+    assert_eq!(view.retained_blocks(), 0);
+
+    view.main_stored(None, &[(engine(6), ContentHash(106))]);
+    view.group_stored(1, &[engine(6)]);
+    assert_eq!(view.waiting(mask_of(1), &[engine(6)]), 1);
+    view.restarted();
+    assert_eq!(view.main_stored(None, &[(engine(6), ContentHash(106))]), 1);
+    view.group_removed(1, &[engine(6)]);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(1, &[engine(6)]);
     assert_eq!(view.retained_blocks(), 0);
 }
 
@@ -685,56 +943,6 @@ fn restarted_preserves_per_engine_copy_ownership_at_shared_prefix() {
     view.group_removed(1, &[engine(6)]);
     assert_eq!(view.retained_blocks(), 1);
     view.group_removed(1, &[engine(5)]);
-    assert_eq!(view.retained_blocks(), 0);
-}
-
-#[test]
-fn reparenting_moves_and_merges_copy_counts_without_stranding_old_prefix() {
-    let view = WorkerGroups::new();
-    view.learn(1, Some(GroupKind::State), 0);
-
-    view.group_stored(1, &[engine(1)]);
-    view.group_stored(1, &[engine(1)]);
-    assert_eq!(
-        view.main_stored(
-            None,
-            &[(engine(0), ContentHash(100)), (engine(1), ContentHash(101))],
-        ),
-        1
-    );
-    view.main_stored(None, &[(engine(1), ContentHash(101))]);
-
-    let root_path = request_prefix_hashes(&[ContentHash(101)]);
-    let old_path = request_prefix_hashes(&[ContentHash(100), ContentHash(101)]);
-    assert_eq!(view.cap(&root_path, 1, 16).depth, 1);
-    assert_eq!(view.cap(&old_path, 2, 16).depth, 0);
-
-    view.group_removed(1, &[engine(1)]);
-    assert_eq!(view.retained_blocks(), 1);
-    assert_eq!(view.cap(&root_path, 1, 16).depth, 1);
-    view.group_removed(1, &[engine(1)]);
-    assert_eq!(view.retained_blocks(), 0);
-
-    view.main_stored(Some(engine(0)), &[(engine(2), ContentHash(101))]);
-    view.group_stored(1, &[engine(2)]);
-    assert_eq!(view.retained_blocks(), 1);
-    view.group_removed(1, &[engine(2)]);
-    assert_eq!(view.retained_blocks(), 0);
-
-    view.main_stored(None, &[(engine(3), ContentHash(102))]);
-    view.group_stored(1, &[engine(3)]);
-    view.group_stored(1, &[engine(4)]);
-    view.group_stored(1, &[engine(4)]);
-    assert_eq!(
-        view.main_stored(Some(engine(0)), &[(engine(4), ContentHash(102))]),
-        1
-    );
-    view.main_stored(None, &[(engine(4), ContentHash(102))]);
-    view.group_removed(1, &[engine(4)]);
-    assert_eq!(view.retained_blocks(), 1);
-    view.group_removed(1, &[engine(4)]);
-    assert_eq!(view.retained_blocks(), 1);
-    view.group_removed(1, &[engine(3)]);
     assert_eq!(view.retained_blocks(), 0);
 }
 
@@ -782,25 +990,6 @@ fn restarted_respects_pending_cap_for_new_and_existing_hashes() {
 }
 
 #[test]
-fn shared_prefix_survives_until_third_engine_hash_is_removed() {
-    let view = WorkerGroups::new();
-    view.learn(1, Some(WINDOW), 0);
-
-    view.main_stored(None, &[(engine(0), ContentHash(100))]);
-    view.main_stored(None, &[(engine(1), ContentHash(100))]);
-    view.main_stored(None, &[(engine(2), ContentHash(100))]);
-    view.group_stored(1, &[engine(0), engine(1), engine(2)]);
-    assert_eq!(view.retained_blocks(), 1);
-
-    view.group_removed(1, &[engine(0)]);
-    assert_eq!(view.retained_blocks(), 1);
-    view.group_removed(1, &[engine(1)]);
-    assert_eq!(view.retained_blocks(), 1);
-    view.group_removed(1, &[engine(2)]);
-    assert_eq!(view.retained_blocks(), 0);
-}
-
-#[test]
 fn removing_pending_hash_from_unrelated_group_preserves_pending_and_copies() {
     let view = WorkerGroups::new();
     view.learn(1, Some(WINDOW), 0);
@@ -820,37 +1009,4 @@ fn removing_pending_hash_from_unrelated_group_preserves_pending_and_copies() {
     assert_eq!(view.pending_blocks(), 1);
     view.group_removed(1, &[engine(1)]);
     assert_eq!(view.pending_blocks(), 0);
-}
-
-#[test]
-fn a_main_removal_keeps_the_name_only_for_a_hash_that_owns_a_group_copy() {
-    let view = WorkerGroups::new();
-    view.learn(1, Some(WINDOW), 0);
-    view.main_stored(None, &[(engine(0), ContentHash(100))]);
-    view.main_stored(None, &[(engine(1), ContentHash(100))]);
-    view.group_stored(1, &[engine(1)]);
-
-    view.main_removed(&[engine(0)]);
-    assert_eq!(
-        view.named_blocks(),
-        1,
-        "engine(0) owns no copy, so its name goes"
-    );
-    assert_eq!(
-        view.group_stored(1, &[engine(0)]),
-        (0, 1),
-        "its next group store waits for a main store"
-    );
-    assert_eq!(view.pending_blocks(), 1);
-    assert_eq!(view.retained_blocks(), 1);
-
-    view.main_removed(&[engine(1)]);
-    assert_eq!(
-        view.named_blocks(),
-        1,
-        "engine(1) owns a copy, so its name lingers"
-    );
-    view.group_removed(1, &[engine(1)]);
-    assert_eq!(view.named_blocks(), 0);
-    assert_eq!(view.retained_blocks(), 0);
 }

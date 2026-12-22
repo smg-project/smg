@@ -92,6 +92,7 @@ pub(crate) struct ChatResponseSpec {
     /// Stop token IDs the table sends the engine beyond the request's own
     /// (`helpers::table_stop_ids`); the decoder does not stop on them.
     pub engine_stop_ids: Vec<u32>,
+    pub marked_by_the_model: bool,
 }
 
 /// A `tool_choice` of `none` is the drivers' to check.
@@ -163,6 +164,7 @@ impl ChatResponseSpec {
             symphony: assignment,
             stop_rest: None,
             engine_stop_ids: Vec::new(),
+            marked_by_the_model: false,
         }
     }
 }

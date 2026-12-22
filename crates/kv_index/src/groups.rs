@@ -93,37 +93,28 @@ pub struct GroupCap {
     pub group: u32,
 }
 
+#[derive(Clone, Copy)]
+struct Named {
+    prefix: SequenceHash,
+    mask: u16,
+}
+
 #[derive(Default)]
 struct Memberships {
     groups: Vec<Group>,
-    by_engine: KeyedMap<SequenceHash, SequenceHash>,
-    lingering: KeyedMap<SequenceHash, SequenceHash>,
+    by_engine: KeyedMap<SequenceHash, Named>,
+    lingering: KeyedMap<SequenceHash, Named>,
     retained: KeyedMap<SequenceHash, u16>,
     pending: KeyedMap<SequenceHash, u16>,
     dropped: u64,
     unnamed: u64,
     incomplete: bool,
-    /// Extra copies past the first; entries exist only for bits set in `owned`.
-    extra_copies: KeyedMap<(SequenceHash, u8), u32>,
-    /// Extra copies past the first; entries exist only for bits set in `pending`.
-    pending_extra: KeyedMap<(SequenceHash, u8), u32>,
-    /// Groups each named engine hash holds; `retained[p]` is their union over hashes at `p`.
-    owned: KeyedMap<SequenceHash, u16>,
-    /// Owners past the first per `(prefix, group)`; `retained` drops a bit only with the last.
-    shared_prefix: KeyedMap<(SequenceHash, u8), u32>,
-}
-
-fn dec_extra(map: &mut KeyedMap<(SequenceHash, u8), u32>, key: SequenceHash, mask: u16) -> u16 {
-    let mut gone = 0u16;
-    for g in bits(mask) {
-        let k = (key, g as u8);
-        if let Some(n) = map.get_mut(&k).filter(|n| **n > 1) {
-            *n -= 1;
-        } else if map.remove(&k).is_none() {
-            gone |= 1 << g;
-        }
-    }
-    gone
+    /// Duplicate copies beyond the first per worker hash and group.
+    extra_copies: KeyedMap<(SequenceHash, u8), u8>,
+    /// Duplicate copies beyond the first per pending worker hash and group.
+    pending_extra: KeyedMap<(SequenceHash, u8), u8>,
+    /// Extra worker hashes beyond the first retaining a group at the same prefix.
+    shared_holders: KeyedMap<(SequenceHash, u8), usize>,
 }
 
 impl Memberships {
@@ -141,49 +132,102 @@ impl Memberships {
         self.groups.len() - 1
     }
 
-    fn prefix_of(&self, hash: SequenceHash) -> Option<SequenceHash> {
-        self.by_engine
-            .get(&hash)
-            .or_else(|| self.lingering.get(&hash))
-            .copied()
-    }
-
-    fn move_copies(&mut self, h: SequenceHash, mask: u16, to_owned: bool) -> u16 {
-        let (o, p) = (&mut self.owned, &mut self.pending);
-        let (e, pe) = (&mut self.extra_copies, &mut self.pending_extra);
-        let (dst, de, se) = if to_owned { (o, e, pe) } else { (p, pe, e) };
-        let held = dst.entry(h).or_insert(0);
-        let (added, overlap) = (mask & !*held, *held & mask);
+    fn add_prefix_bits(&mut self, prefix: SequenceHash, mask: u16) {
+        let held = self.retained.entry(prefix).or_insert(0);
+        let overlap = *held & mask;
         *held |= mask;
-        for g in bits(mask) {
-            let k = (h, g as u8);
-            let add = se.remove(&k).unwrap_or(0) + u32::from(overlap & (1 << g) != 0);
-            if add > 0 {
-                let n = de.entry(k).or_insert(0);
-                *n = n.saturating_add(add).min(u32::from(COPIES_CAP - 1));
-            }
-        }
-        added
-    }
-
-    fn retain_prefix(&mut self, prefix: SequenceHash, mask: u16) {
-        if mask != 0 {
-            let held = self.retained.entry(prefix).or_insert(0);
-            for g in bits(*held & mask) {
-                *self.shared_prefix.entry((prefix, g as u8)).or_insert(0) += 1;
-            }
-            *held |= mask;
+        for group in bits(overlap) {
+            *self
+                .shared_holders
+                .entry((prefix, group as u8))
+                .or_insert(0) += 1;
         }
     }
 
-    fn release_prefix(&mut self, prefix: SequenceHash, mask: u16) {
+    fn remove_prefix_bits(&mut self, prefix: SequenceHash, mask: u16) {
+        let mut gone = 0u16;
+        for group in bits(mask) {
+            if let Some(extra) = self.shared_holders.get_mut(&(prefix, group as u8)) {
+                *extra -= 1;
+                if *extra == 0 {
+                    self.shared_holders.remove(&(prefix, group as u8));
+                }
+            } else {
+                gone |= 1 << group;
+            }
+        }
         if let Some(held) = self.retained.get_mut(&prefix) {
-            *held &= !dec_extra(&mut self.shared_prefix, prefix, *held & mask);
+            *held &= !gone;
             if *held == 0 {
                 self.retained.remove(&prefix);
             }
         }
     }
+
+    fn place_mask(&mut self, hash: SequenceHash, mask: u16) -> bool {
+        let Some(named) = self
+            .by_engine
+            .get_mut(&hash)
+            .or_else(|| self.lingering.get_mut(&hash))
+        else {
+            return false;
+        };
+        let prefix = named.prefix;
+        let again = named.mask & mask;
+        let fresh = mask & !named.mask;
+        named.mask |= mask;
+        self.add_prefix_bits(prefix, fresh);
+        for group in bits(again) {
+            add_copies(&mut self.extra_copies, hash, group, 1);
+        }
+        true
+    }
+
+    fn pend_mask(&mut self, hash: SequenceHash, mask: u16) {
+        if self.pending.len() < PENDING_CAP || self.pending.contains_key(&hash) {
+            let held = self.pending.entry(hash).or_insert(0);
+            let again = *held & mask;
+            *held |= mask;
+            for group in bits(mask) {
+                let more = self.extra_copies.remove(&(hash, group as u8)).unwrap_or(0)
+                    + u8::from(again & (1 << group) != 0);
+                if more > 0 {
+                    add_copies(&mut self.pending_extra, hash, group, more);
+                }
+            }
+        } else {
+            self.dropped += 1;
+        }
+    }
+}
+
+fn add_copies(
+    extra_copies: &mut KeyedMap<(SequenceHash, u8), u8>,
+    hash: SequenceHash,
+    group: u32,
+    more: u8,
+) {
+    let extra = extra_copies.entry((hash, group as u8)).or_insert(0);
+    *extra = extra.saturating_add(more).min(COPIES_CAP - 1);
+}
+
+fn take_copies(
+    extra_copies: &mut KeyedMap<(SequenceHash, u8), u8>,
+    hash: SequenceHash,
+    present: u16,
+) -> u16 {
+    let mut gone = 0u16;
+    for group in bits(present) {
+        if let Some(extra) = extra_copies.get_mut(&(hash, group as u8)) {
+            *extra -= 1;
+            if *extra == 0 {
+                extra_copies.remove(&(hash, group as u8));
+            }
+        } else {
+            gone |= 1 << group;
+        }
+    }
+    gone
 }
 
 /// One worker's non-main memberships, written by its event stream and read during routing.
@@ -227,8 +271,8 @@ impl WorkerGroups {
     ) -> usize {
         let inner = &mut *self.inner.write();
         let mut prev = match parent {
-            Some(parent) => match inner.by_engine.get(&parent).copied() {
-                Some(prefix) => Some(prefix),
+            Some(parent) => match inner.by_engine.get(&parent) {
+                Some(named) => Some(named.prefix),
                 None => {
                     inner.unnamed += blocks.len() as u64;
                     inner.incomplete = true;
@@ -247,17 +291,23 @@ impl WorkerGroups {
                 .lingering
                 .remove(&hash)
                 .or_else(|| inner.by_engine.get(&hash).copied());
-            if let Some(old) = old.filter(|&old| old != prefix) {
-                if let Some(&mask) = inner.owned.get(&hash) {
-                    inner.release_prefix(old, mask);
-                    inner.retain_prefix(prefix, mask);
+            let mask = match old {
+                Some(old) => {
+                    if old.prefix != prefix && old.mask != 0 {
+                        inner.remove_prefix_bits(old.prefix, old.mask);
+                        inner.add_prefix_bits(prefix, old.mask);
+                    }
+                    old.mask
                 }
-            }
-            inner.by_engine.insert(hash, prefix);
-            if let Some(mask) = inner.pending.remove(&hash) {
-                let added = inner.move_copies(hash, mask, true);
-                inner.retain_prefix(prefix, added);
-                for group in bits(mask) {
+                None => 0,
+            };
+            inner.by_engine.insert(hash, Named { prefix, mask });
+            if let Some(pending) = inner.pending.remove(&hash) {
+                inner.place_mask(hash, pending);
+                for group in bits(pending) {
+                    if let Some(more) = inner.pending_extra.remove(&(hash, group as u8)) {
+                        add_copies(&mut inner.extra_copies, hash, group, more);
+                    }
                     let at = inner.group_at(group);
                     inner.groups[at].placed += 1;
                 }
@@ -272,9 +322,9 @@ impl WorkerGroups {
     pub fn main_removed(&self, hashes: &[SequenceHash]) {
         let inner = &mut *self.inner.write();
         for &hash in hashes {
-            if let Some(prefix) = inner.by_engine.remove(&hash) {
-                if inner.owned.contains_key(&hash) {
-                    inner.lingering.insert(hash, prefix);
+            if let Some(named) = inner.by_engine.remove(&hash) {
+                if named.mask != 0 {
+                    inner.lingering.insert(hash, named);
                 }
             }
         }
@@ -299,25 +349,12 @@ impl WorkerGroups {
                 unplaced += 1;
                 continue;
             }
-            let Some(prefix) = inner.prefix_of(hash) else {
+            if inner.place_mask(hash, mask) {
+                placed += 1;
+            } else {
                 unplaced += 1;
-                if inner.pending.len() < PENDING_CAP || inner.pending.contains_key(&hash) {
-                    inner.move_copies(hash, mask, false);
-                } else {
-                    inner.dropped += 1;
-                }
-                continue;
-            };
-            placed += 1;
-            let held = inner.owned.entry(hash).or_insert(0);
-            let added = mask & !*held;
-            let again = *held & mask;
-            *held |= mask;
-            for group in bits(again) {
-                let extra = inner.extra_copies.entry((hash, group as u8)).or_insert(0);
-                *extra = extra.saturating_add(1).min(u32::from(COPIES_CAP - 1));
+                inner.pend_mask(hash, mask);
             }
-            inner.retain_prefix(prefix, added);
         }
         for group in bits(mask) {
             let at = inner.group_at(group);
@@ -334,24 +371,29 @@ impl WorkerGroups {
         }
         let inner = &mut *self.inner.write();
         for &hash in hashes {
-            let Some(prefix) = inner.prefix_of(hash) else {
+            let (prefix, gone) = if let Some(named) = inner.by_engine.get_mut(&hash) {
+                let gone = take_copies(&mut inner.extra_copies, hash, named.mask & mask);
+                named.mask &= !gone;
+                (named.prefix, gone)
+            } else if let Some(named) = inner.lingering.get_mut(&hash) {
+                let gone = take_copies(&mut inner.extra_copies, hash, named.mask & mask);
+                named.mask &= !gone;
+                let prefix = named.prefix;
+                if named.mask == 0 {
+                    inner.lingering.remove(&hash);
+                }
+                (prefix, gone)
+            } else {
                 if let Some(waiting) = inner.pending.get_mut(&hash) {
-                    *waiting &= !dec_extra(&mut inner.pending_extra, hash, *waiting & mask);
+                    let gone = take_copies(&mut inner.pending_extra, hash, *waiting & mask);
+                    *waiting &= !gone;
                     if *waiting == 0 {
                         inner.pending.remove(&hash);
                     }
                 }
                 continue;
             };
-            if let Some(held) = inner.owned.get_mut(&hash) {
-                let dropped = dec_extra(&mut inner.extra_copies, hash, *held & mask);
-                *held &= !dropped;
-                if *held == 0 {
-                    inner.owned.remove(&hash);
-                    inner.lingering.remove(&hash);
-                }
-                inner.release_prefix(prefix, dropped);
-            }
+            inner.remove_prefix_bits(prefix, gone);
         }
     }
 
@@ -364,26 +406,24 @@ impl WorkerGroups {
         inner.pending.clear();
         inner.extra_copies.clear();
         inner.pending_extra.clear();
-        inner.owned.clear();
-        inner.shared_prefix.clear();
+        inner.shared_holders.clear();
         inner.incomplete = false;
     }
 
-    /// Moves per-engine retained memberships and extra-copy counts back to pending until main stores rename them.
+    /// Moves retained memberships and extra-copy counts back to pending until main stores rename
+    /// them.
     pub fn restarted(&self) {
         let inner = &mut *self.inner.write();
-        inner.by_engine.clear();
-        inner.lingering.clear();
-        inner.retained.clear();
-        inner.shared_prefix.clear();
-        for (hash, mask) in std::mem::take(&mut inner.owned) {
-            if inner.pending.len() < PENDING_CAP || inner.pending.contains_key(&hash) {
-                inner.move_copies(hash, mask, false);
-            } else {
-                inner.dropped += 1;
+        let by_engine = std::mem::take(&mut inner.by_engine);
+        let lingering = std::mem::take(&mut inner.lingering);
+        for (hash, named) in by_engine.into_iter().chain(lingering) {
+            if named.mask != 0 {
+                inner.pend_mask(hash, named.mask);
             }
         }
+        inner.retained.clear();
         inner.extra_copies.clear();
+        inner.shared_holders.clear();
         inner.incomplete = false;
     }
 
