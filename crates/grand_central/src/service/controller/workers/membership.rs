@@ -4,6 +4,8 @@
 use std::{cell::RefCell, sync::Arc};
 
 use parking_lot::Mutex;
+#[cfg(feature = "discovery")]
+use smg_worker::identity::endpoint::EndpointKey;
 use smg_worker::identity::{
     basic::{ConnectionMode, Worker},
     builder::rank_url,
@@ -869,6 +871,11 @@ impl Turn for ReplicaTurn<'_> {
 
     fn rows_of(&self, engine: &str) -> Vec<WorkerRow> {
         self.host.door.rows_of(engine)
+    }
+
+    #[cfg(feature = "discovery")]
+    fn discovery_rows_at(&self, endpoint: &EndpointKey) -> Vec<WorkerRow> {
+        self.host.door.objects.discovery_records_at(endpoint)
     }
 
     fn upsert(&self, facts: WorkerFacts, maker: Registrant) -> Option<MembershipChange> {

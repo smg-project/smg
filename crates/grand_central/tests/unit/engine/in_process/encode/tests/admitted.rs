@@ -878,3 +878,172 @@ fn a_ticket_filed_under_an_unheld_encode_pairs_late_mark_has_its_turn_behind_it(
         .expect("its turn came");
     drop((pair, third));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn saturated_encoder_request_limit_does_not_block_text_only_tickets_in_first_fit_or_best_fit()
+{
+    use std::{
+        collections::HashMap,
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    use crate::{
+        engine::{in_process::request::Prompt, Ticket, Turn, Unplaced},
+        tracking::{
+            lease::{Outcome, TransportClass},
+            Placement,
+        },
+    };
+
+    let ok = Outcome::reported(200, TransportClass::Ok);
+    let mut cx = Context::from_waker(Waker::noop());
+    let tokens50 = vec![1_u32; 50];
+    let tokens5 = vec![1_u32; 5];
+    let tokens1 = vec![1_u32; 1];
+
+    for order in ["first-fit", "best-fit"] {
+        let mut document =
+            PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").expect("presets");
+        let admission: Admission = serde_json::from_value(json!({
+            "load_limits": {
+                "prefill": [{
+                    "limit": 100,
+                    "metrics": [
+                        { "name": "sent.tokens" },
+                        { "name": "request.max_output_tokens" }
+                    ]
+                }],
+                "decode": [{
+                    "limit": 100,
+                    "metrics": [{ "name": "sent.requests" }]
+                }],
+                "encode": [{
+                    "limit": 10,
+                    "metrics": [
+                        { "name": "load.queued" },
+                        { "name": "request.prompt_tokens" }
+                    ]
+                }]
+            },
+            "scheduler": {
+                "mode": "enforce",
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{
+                    "priority": -1,
+                    "size": 8,
+                    "timeout_ms": 5000,
+                    "starvation_threshold_ms": 4000,
+                    "order": order
+                }]
+            }
+        }))
+        .expect("admission");
+        document.generation = 1;
+        document.admissions.insert("batch".to_owned(), admission);
+        document.bindings[0].admission = Some("batch".to_owned());
+        let catalog = StageRegistry::builtin().holding_requests();
+        let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates");
+        let host: &'static Host = Box::leak(Box::new(Host::under(spec, 1, 1, 1)));
+        let encoders: &'static [EncoderFacts] = Box::leak(Box::new([of(1)]));
+        let classes: &'static [u32] = &[1];
+        let keys: &'static [Identity<'static>] = Box::leak(Box::new([Identity::plain("item")]));
+        let engine = &host.engine;
+
+        let initial_reports = HashMap::from([
+            (url(0, 0), one_rank_load_reqs_only(0, 0.0, 0.0)),
+            (url(1, 0), one_rank_load_reqs_only(0, 0.0, 0.0)),
+            (url(2, 0), one_rank_load_reqs_only(0, 0.0, 0.0)),
+        ]);
+        publish_reports(engine, &initial_reports);
+
+        let prime_epd = engine
+            .place(&PlaceRequest {
+                priority: 0,
+                prompt: Prompt {
+                    tokens: Some(&tokens1),
+                    ..Prompt::NONE
+                },
+                media: MediaCounts {
+                    images: 1,
+                    ..MediaCounts::NONE
+                },
+                encode: Some(EncodeItems {
+                    keys,
+                    ..EncodeItems::default()
+                }),
+                ..PlaceRequest::of(
+                    "model-a",
+                    WorkerLists::Encode(host.lists((encoders, classes))),
+                )
+            })
+            .expect("prime staffs encoder pool");
+        drop(prime_epd);
+        assert!(
+            encoders_asked(host),
+            "{order}: encoder list must be staffed"
+        );
+
+        let saturated_encoder = HashMap::from([
+            (url(0, 0), one_rank_load_reqs_only(0, 0.0, 0.0)),
+            (url(1, 0), one_rank_load_reqs_only(0, 0.0, 0.0)),
+            (url(2, 0), one_rank_load_reqs_only(10, 0.0, 0.0)),
+        ]);
+        publish_reports(engine, &saturated_encoder);
+
+        let place_pair = |tokens: &[u32], max_out: u32, ticket: Option<Ticket>| {
+            engine
+                .place(&PlaceRequest {
+                    priority: -100,
+                    ticket,
+                    prompt: Prompt {
+                        tokens: Some(tokens),
+                        ..Prompt::NONE
+                    },
+                    max_output_tokens: max_out,
+                    ..PlaceRequest::of(
+                        "model-a",
+                        WorkerLists::Pair(host.lists((encoders, classes)).pair),
+                    )
+                })
+                .map(Placement::kept)
+        };
+
+        let mut a = place_pair(&tokens50, 0, None).expect("first 50 tokens");
+        a.sent(Side::Prefill);
+        a.sent(Side::Decode);
+        let mut b = place_pair(&tokens50, 0, None).expect("second 50 tokens fill prefill");
+        b.sent(Side::Prefill);
+        b.sent(Side::Decode);
+
+        let Err(Unplaced::Held(t60)) = place_pair(&tokens5, 60, None) else {
+            panic!("{order}: 60-token output head must wait while prefill is full");
+        };
+        let Err(Unplaced::Held(t30)) = place_pair(&tokens5, 30, None) else {
+            panic!("{order}: 30-token output ticket must wait while prefill is full");
+        };
+        let mut placed30 = {
+            let mut wait60 = pin!(engine.turn(t60));
+            let mut wait30 = pin!(engine.turn(t30));
+            assert!(wait60.as_mut().poll(&mut cx).is_pending());
+            assert!(wait30.as_mut().poll(&mut cx).is_pending());
+
+            a.ended(Side::Prefill, ok);
+            a.ended(Side::Decode, ok);
+            assert!(
+                wait60.as_mut().poll(&mut cx).is_pending(),
+                "{order}: 60-token output exceeds 50 prefill room"
+            );
+            assert_eq!(
+                wait30.as_mut().poll(&mut cx),
+                Poll::Ready(Turn::Now),
+                "{order}: saturated encoder must not block fitting text-only ticket"
+            );
+            place_pair(&tokens5, 30, Some(t30)).expect("text-only ticket places")
+        };
+        placed30.sent(Side::Prefill);
+        placed30.sent(Side::Decode);
+        drop((a, b, placed30));
+    }
+}
