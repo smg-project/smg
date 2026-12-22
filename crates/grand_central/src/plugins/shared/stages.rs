@@ -51,9 +51,9 @@ pub trait BoundPlugin: DecisionScope + 'static {
     fn sizes_leases(&self) -> bool {
         self.needs().prompt_size && self.observes().intersects(EventSet::LEASE)
     }
-    fn plugin_id(&self) -> usize {
-        std::ptr::from_ref(self).cast::<()>() as usize
-    }
+    /// The same for every binding of one plugin, and distinct between the plugins of one build:
+    /// a filter sizes leases only where a scorer or picker forwards them to this id.
+    fn plugin_id(&self) -> usize;
     /// `true` for the first scorer or picker made through one binder, so an event reaches the
     /// plugin once at most through them.
     fn take_observer(&self) -> bool;
@@ -222,6 +222,12 @@ impl<B: BoundPlugin> Lifecycle for Forwards<B> {
     fn hears(&self) -> EventSet {
         self.observes
     }
+
+    fn forwarded_lease_plugins(&self, _depth: u8, visit: &mut dyn FnMut(usize)) {
+        if self.observes.intersects(EventSet::LEASE) {
+            visit(self.bound.plugin_id());
+        }
+    }
 }
 
 /// A filter is not a lifecycle stage of the framework, so a filter-only binding observes nothing,
@@ -386,15 +392,6 @@ impl<B: BoundPlugin> Scorer for PluginScorer<B> {
                 .is_some_and(|fallback| fallback.sizes_leases())
     }
 
-    fn forwarded_lease_plugins(&self, visit: &mut dyn FnMut(usize)) {
-        if self.forwards.observes.intersects(EventSet::LEASE) {
-            visit(self.bound.plugin_id());
-        }
-        if let Some(fallback) = &self.fallback {
-            fallback.forwarded_lease_plugins(visit);
-        }
-    }
-
     fn scope(&self) -> Option<&dyn DecisionScope> {
         Some(self.bound.as_ref())
     }
@@ -511,15 +508,6 @@ impl<B: BoundPlugin> Picker for PluginPicker<B> {
                 .is_some_and(|fallback| fallback.sizes_leases())
     }
 
-    fn forwarded_lease_plugins(&self, visit: &mut dyn FnMut(usize)) {
-        if self.forwards.observes.intersects(EventSet::LEASE) {
-            visit(self.bound.plugin_id());
-        }
-        if let Some(fallback) = &self.fallback {
-            fallback.forwarded_lease_plugins(visit);
-        }
-    }
-
     fn scope(&self) -> Option<&dyn DecisionScope> {
         Some(self.bound.as_ref())
     }
@@ -603,8 +591,18 @@ macro_rules! forward_lifecycle {
 
             // The plugin outlives the stage, and a fallback does not.
             fn lasting_part(&self) -> Option<&dyn Lifecycle> {
-                let part: &dyn Lifecycle = &self.forwards;
-                (!self.forwards.observes.is_empty()).then_some(part)
+                if !self.forwards.observes.is_empty() {
+                    Some(&self.forwards)
+                } else {
+                    self.fallback.as_deref().and_then(Lifecycle::lasting_part)
+                }
+            }
+
+            fn forwarded_lease_plugins(&self, depth: u8, visit: &mut dyn FnMut(usize)) {
+                self.forwards.forwarded_lease_plugins(depth, visit);
+                if let Some(fallback) = &self.fallback {
+                    fallback.forwarded_lease_plugins(depth, visit);
+                }
             }
         }
     };

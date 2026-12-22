@@ -12,6 +12,7 @@ use std::{
 
 use rustc_hash::FxHashMap;
 
+use self::builder::SentOf;
 #[cfg(feature = "in-process")]
 use super::{
     decision::PairFallback,
@@ -21,6 +22,8 @@ use super::{
 };
 #[cfg(feature = "in-process")]
 use crate::policies::cache_aware::DEFAULT_THRESHOLD;
+#[cfg(feature = "in-process")]
+use crate::stages::lifecycle::forwarded_lease_plugins;
 use crate::{
     document::spec::{Assignment, Needs},
     engine::{
@@ -423,9 +426,6 @@ pub trait Scorer: Lifecycle + Debug {
     fn sizes_leases(&self) -> bool {
         self.needs().prompt_size && self.hears().intersects(EventSet::LEASE)
     }
-
-    #[doc(hidden)]
-    fn forwarded_lease_plugins(&self, _visit: &mut dyn FnMut(usize)) {}
 }
 
 /// Two counts over the survivors a picker's narrowing reordered, not a list
@@ -611,9 +611,6 @@ pub trait Picker: Lifecycle + Debug {
     fn sizes_leases(&self) -> bool {
         self.needs().prompt_size && self.hears().intersects(EventSet::LEASE)
     }
-
-    #[doc(hidden)]
-    fn forwarded_lease_plugins(&self, _visit: &mut dyn FnMut(usize)) {}
 
     /// As [`Scorer::reads_request`], for a picker: whether it reads a fact of the request it picks
     /// for beside the request's seed and the decision's instant.
@@ -824,6 +821,7 @@ impl Profile {
             sent: needs.affinity && needs.sent_prefixes,
             sent_alone: self.reads_sent_alone(),
             tree_alone: self.reads_tree_alone(),
+            sizes_sends: false,
             accounting: 0,
             held,
         }
@@ -4385,7 +4383,12 @@ impl Engine {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn leave_unasked(&mut self, sent_of: &[Option<usize>]) {
+        self.leave_unasked_by(sent_of.iter().map(Option::is_some));
+    }
+
+    fn leave_unasked_by(&mut self, asked: impl Iterator<Item = bool>) {
         let only_scores = |stage: &WeightedScorer| {
             let scorer = &stage.scorer;
             scorer.name() == ONLY_SCORES
@@ -4395,10 +4398,10 @@ impl Engine {
                 && scorer.scope().is_none()
                 && !scorer.owns()
         };
-        let profiles = self.profiles.iter().zip(sent_of);
-        for (unasked, (profile, sent)) in self.unasked.iter_mut().zip(profiles) {
+        let profiles = self.profiles.iter().zip(asked);
+        for (unasked, (profile, asked)) in self.unasked.iter_mut().zip(profiles) {
             *unasked = PICKS_BY_NO_SCORE.contains(&profile.picker.name())
-                && sent.is_none()
+                && !asked
                 && profile.scorers.iter().all(only_scores);
         }
     }
@@ -5459,6 +5462,7 @@ pub(crate) struct NamedBy {
     pub(crate) sent: bool,
     pub(crate) sent_alone: bool,
     pub(crate) tree_alone: bool,
+    pub(crate) sizes_sends: bool,
     pub(crate) accounting: u32,
     held: Held,
 }
@@ -5700,7 +5704,6 @@ pub struct Engine {
     #[cfg(feature = "in-process")]
     shadow_rings: bool,
     profile_needs: Vec<Needs>,
-    profile_sizes_sends: Box<[bool]>,
     named_by: Vec<NamedBy>,
     /// Per profile, its match threshold if it reads affinity, else `-1.0`. Empty if none reads it.
     #[cfg(feature = "in-process")]
@@ -5767,7 +5770,7 @@ pub struct Engine {
     #[cfg(feature = "in-process")]
     tenant_bands: Option<Arc<TenantBands>>,
     #[cfg(feature = "in-process")]
-    sent_of: Vec<Option<usize>>,
+    sent_of: Vec<SentOf>,
     #[cfg(feature = "in-process")]
     sent_born: Vec<u64>,
     #[cfg(feature = "in-process")]
@@ -7188,7 +7191,6 @@ impl Engine {
                 .collect(),
             most_rows: u16::from(profile_needs.iter().any(|own| own.affinity)),
             profile_needs,
-            profile_sizes_sends: Box::new([]),
             named_by,
             #[cfg(feature = "in-process")]
             selection_thresholds,
@@ -7388,6 +7390,16 @@ impl Engine {
             let picker = (picker.name(), picker.needs(), picker.hears(), calls);
             filters.chain(scorers).chain([picker]).collect::<Vec<_>>()
         };
+        let checks_forwarded = self.stages_hear.intersects(EventSet::LEASE)
+            || standing.stages_hear.intersects(EventSet::LEASE);
+        let forwarded = |of: &Profile| {
+            let mut ids = Vec::new();
+            for (stage, weighted) in of.scorers.iter().enumerate() {
+                forwarded_lease_plugins(&*weighted.scorer, &mut |id| ids.push((stage, id)));
+            }
+            forwarded_lease_plugins(&*of.picker, &mut |id| ids.push((usize::MAX, id)));
+            ids
+        };
         let mut places = HashMap::with_capacity(standing.profiles.len());
         for (at, stood) in standing.profiles.iter().enumerate() {
             places.entry(stood.name.as_str()).or_insert(at);
@@ -7397,6 +7409,7 @@ impl Engine {
             let like = tables
                 && same(&built.name)
                 && said(built) == said(&standing.profiles[stood])
+                && (!checks_forwarded || forwarded(built) == forwarded(&standing.profiles[stood]))
                 && self.read_as(at, standing, stood);
             like.then_some(stood)
         };
@@ -7404,7 +7417,7 @@ impl Engine {
         let mut kept: Vec<Option<usize>> = profiles.map(twin).collect();
         let (takes, gives) = self.lines_first(standing, &mut kept);
         debug_assert_eq!(self.sent_of.len(), self.profiles.len());
-        let read = |of: &Self, at: usize| of.sent_of.get(at).copied().flatten();
+        let read = |of: &Self, at: usize| of.sent_of.get(at).and_then(|sent| sent.credit());
         self.sent_born = vec![self.generation; self.sent_credits.len()];
         let own = self.sent_credits.iter().map(|count| count.settings);
         self.sent_under = own.collect();
@@ -7456,7 +7469,7 @@ impl Engine {
             return (takes, gives);
         };
         let free = |count: &DispatchCredit| count.takes_ends() && !count.credits_remainder();
-        let read = |of: &Self, at: usize| of.sent_of.get(at).copied().flatten();
+        let read = |of: &Self, at: usize| of.sent_of.get(at).and_then(|sent| sent.credit());
         let places = 0..self.profiles.len();
         let reads = |at: usize, count: usize| read(self, at) == Some(count);
         let readers = |count| places.clone().filter(move |&at| reads(at, count));
@@ -7555,8 +7568,11 @@ impl Engine {
 
     #[cfg(feature = "in-process")]
     fn read_as(&self, at: usize, standing: &Self, stood: usize) -> bool {
-        let asked = |of: &Self, at: usize| of.sent_of.get(at).is_some_and(Option::is_some);
-        let sizes = |of: &Self, at: usize| of.profile_sizes_sends.get(at) == Some(&true);
+        let asked = |of: &Self, at: usize| {
+            of.sent_of
+                .get(at)
+                .is_some_and(|sent| sent.credit().is_some())
+        };
         let threshold =
             |of: &Self, at: usize| of.selection_thresholds.get(at).copied().unwrap_or(-1.0);
         let listed = || {
@@ -7575,7 +7591,6 @@ impl Engine {
             && self.plans[at].same_as(&standing.plans[stood])
             && self.head_places[at] == standing.head_places[stood]
             && asked(self, at) == asked(standing, stood)
-            && sizes(self, at) == sizes(standing, stood)
             && listed()
     }
 
@@ -7890,7 +7905,7 @@ impl Engine {
     pub(crate) fn sends_serve_load_limits(&self) -> bool {
         self.owes_sends_unadmitted()
             && self.seat_flags & ADMISSIONS != 0
-            && self.sent_of.iter().all(Option::is_none)
+            && self.sent_of.iter().all(|sent| sent.credit().is_none())
             && !self.admitted_reads_in_flight()
     }
 
@@ -8272,7 +8287,11 @@ impl Engine {
 
     /// Whether any reachable [`Phase::Prefill`] binding reads prompt-sized send counts or bookings on prefill workers.
     pub fn sizes_prefill_sends(&self) -> bool {
-        let sizes = |i: u16| self.profile_sizes_sends.get(usize::from(i)) == Some(&true);
+        let sizes = |i: u16| {
+            self.named_by
+                .get(usize::from(i))
+                .is_some_and(|by| by.sizes_sends)
+        };
         for (at, entry) in (0_u32..).zip(&self.bindings) {
             let binding = &entry.binding;
             if !binding.covers(Phase::Prefill) {
@@ -8281,7 +8300,7 @@ impl Engine {
             if sizes(binding.profile)
                 || shadow_index(binding, Phase::Prefill).is_some_and(sizes)
                 || entry.canary.as_ref().is_some_and(|c| sizes(c.profile))
-                || (entry.override_allowed && self.profile_sizes_sends.iter().any(|&s| s))
+                || (entry.override_allowed && self.named_by.iter().any(|by| by.sizes_sends))
             {
                 return true;
             }

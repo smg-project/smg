@@ -5,14 +5,40 @@ use std::sync::Arc;
 use super::{Binding, Engine, Profile};
 use crate::{
     document::spec::Needs,
-    tracking::dispatch_credit::{DispatchCredit, SentSettings},
+    stages::lifecycle::forwarded_lease_plugins,
+    tracking::{
+        dispatch_credit::{DispatchCredit, SentSettings},
+        lease::EventSet,
+    },
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SentOf {
+    None(bool),
+    Credit(usize, bool),
+}
+
+const _: () = assert!(size_of::<SentOf>() == size_of::<Option<usize>>());
+
+impl SentOf {
+    pub(super) const fn credit(self) -> Option<usize> {
+        match self {
+            Self::Credit(at, _) => Some(at),
+            Self::None(_) => None,
+        }
+    }
+
+    const fn sizes_sends(self) -> bool {
+        match self {
+            Self::None(sizes) | Self::Credit(_, sizes) => sizes,
+        }
+    }
+}
 
 pub(crate) struct EngineBuilder {
     profiles: Vec<Profile>,
     sent_credits: Vec<Arc<DispatchCredit>>,
-    sent_of: Vec<Option<usize>>,
-    profile_sizes_sends: Vec<bool>,
+    sent_of: Vec<SentOf>,
     #[cfg(feature = "in-process")]
     stage_table: u64,
 }
@@ -25,7 +51,6 @@ impl EngineBuilder {
             profiles: Vec::new(),
             sent_credits: Vec::new(),
             sent_of: Vec::new(),
-            profile_sizes_sends: Vec::new(),
             #[cfg(feature = "in-process")]
             stage_table,
         }
@@ -68,8 +93,10 @@ impl EngineBuilder {
                 }
             }
         });
-        self.sent_of.push(read);
-        self.profile_sizes_sends.push(sizes_sends);
+        let sent = read.map_or(SentOf::None(sizes_sends), |at| {
+            SentOf::Credit(at, sizes_sends)
+        });
+        self.sent_of.push(sent);
         self.profiles.push(profile);
     }
 }
@@ -87,33 +114,34 @@ impl Engine {
         generation: u64,
         needs: Needs,
     ) -> Self {
-        let mut forwarded = Vec::new();
-        for profile in &build.profiles {
-            for weighted in &profile.scorers {
-                weighted
-                    .scorer
-                    .forwarded_lease_plugins(&mut |id| forwarded.push(id));
-            }
-            profile
-                .picker
-                .forwarded_lease_plugins(&mut |id| forwarded.push(id));
-        }
-        let has = |id: usize| forwarded.contains(&id);
-        let mut profile_sizes_sends = build.profile_sizes_sends;
-        for (profile, sizes) in build.profiles.iter().zip(&mut profile_sizes_sends) {
-            if !*sizes {
-                *sizes = profile
-                    .filters
-                    .iter()
-                    .any(|filter| filter.sizes_leases_when(&has));
-            }
-        }
         let mut engine = Self::new(build.profiles, bindings, generation, needs);
+        for (named, &sent) in engine.named_by.iter_mut().zip(&build.sent_of) {
+            named.sizes_sends = sent.sizes_sends();
+        }
+        if engine.stages_hear.intersects(EventSet::LEASE) {
+            let mut forwarded = Vec::new();
+            for profile in &engine.profiles {
+                for weighted in &profile.scorers {
+                    forwarded_lease_plugins(&*weighted.scorer, &mut |id| forwarded.push(id));
+                }
+                forwarded_lease_plugins(&*profile.picker, &mut |id| forwarded.push(id));
+            }
+            if !forwarded.is_empty() {
+                let has = |id: usize| forwarded.contains(&id);
+                for (profile, named) in engine.profiles.iter().zip(&mut engine.named_by) {
+                    if !named.sizes_sends {
+                        named.sizes_sends = profile
+                            .filters
+                            .iter()
+                            .any(|filter| filter.sizes_leases_when(&has));
+                    }
+                }
+            }
+        }
         engine.sent_credits = build.sent_credits;
-        engine.profile_sizes_sends = profile_sizes_sends.into_boxed_slice();
         engine.count_sends();
         engine.made_by_a_catalog();
-        engine.leave_unasked(&build.sent_of);
+        engine.leave_unasked_by(build.sent_of.iter().map(|sent| sent.credit().is_some()));
         #[cfg(feature = "in-process")]
         {
             engine.sent_of = build.sent_of;

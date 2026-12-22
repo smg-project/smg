@@ -63,6 +63,23 @@ pub trait Lifecycle: Send + Sync {
     fn lasting_part(&self) -> Option<&dyn Lifecycle> {
         None
     }
+
+    #[doc(hidden)]
+    fn forwarded_lease_plugins(&self, depth: u8, visit: &mut dyn FnMut(usize)) {
+        if !self.hears().intersects(EventSet::LEASE) {
+            return;
+        }
+        if let Some(next) = depth.checked_sub(1) {
+            if let Some(part) = self.lasting_part() {
+                part.forwarded_lease_plugins(next, visit);
+            }
+        }
+    }
+}
+
+pub(crate) fn forwarded_lease_plugins(stage: &dyn Lifecycle, visit: &mut dyn FnMut(usize)) {
+    const MAX_LASTING_DEPTH: u8 = 8;
+    stage.forwarded_lease_plugins(MAX_LASTING_DEPTH, visit);
 }
 
 impl<T: Lifecycle + ?Sized> Lifecycle for Box<T> {
@@ -110,6 +127,10 @@ impl<T: Lifecycle + ?Sized> Lifecycle for Box<T> {
 
     fn lasting_part(&self) -> Option<&dyn Lifecycle> {
         (**self).lasting_part()
+    }
+
+    fn forwarded_lease_plugins(&self, depth: u8, visit: &mut dyn FnMut(usize)) {
+        (**self).forwarded_lease_plugins(depth, visit);
     }
 }
 

@@ -963,3 +963,173 @@ fn wasm_direct_filter_only_does_not_size_prefill_sends() {
         );
     }
 }
+
+#[test]
+fn wasm_wrapped_scorer_sizes_direct_filter_prefill_sends() {
+    use smg_grand_central::{
+        document::{Needs, PolicySpec},
+        engine::{Candidate, Pick, Scorer, TieBand},
+        plugins::wasm::{WasmFilter, WasmScorer},
+        stages::StageRegistry,
+    };
+
+    #[derive(Debug)]
+    struct HostWrapper(WasmScorer);
+
+    impl Lifecycle for HostWrapper {
+        fn on_decision_issued(&self, lease: &Lease, decision: &Decision) {
+            self.0.on_decision_issued(lease, decision);
+        }
+
+        fn hears(&self) -> EventSet {
+            self.0.hears()
+        }
+
+        fn lasting_part(&self) -> Option<&dyn Lifecycle> {
+            self.0.lasting_part()
+        }
+    }
+
+    impl Scorer for HostWrapper {
+        fn name(&self) -> &'static str {
+            "wrapped-adapter"
+        }
+
+        fn score(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            self.0.score(facts, candidates, kept, out)
+        }
+
+        fn needs(&self) -> Needs {
+            self.0.needs()
+        }
+    }
+
+    let runtime = runtime();
+    let mut cfg = spec("adapter", guest::record_guest(), mode::KEEP_EVEN);
+    cfg.needs.prompt_size = true;
+    cfg.observes = EventSet::of([EventKind::Issued]);
+    let plugin = loaded(&runtime, cfg);
+
+    for (prefill, decode) in [("a_prefill", "z_decode"), ("z_prefill", "a_decode")] {
+        let mut stages = StageRegistry::builtin();
+        stages
+            .filter_with("adapter", {
+                let plugin = Arc::clone(&plugin);
+                move |_| Ok(Box::new(WasmFilter::new(plugin.bind(), None)))
+            })
+            .expect("a free name");
+        stages
+            .scorer_with("wrapped-adapter", {
+                let plugin = Arc::clone(&plugin);
+                move |_| Ok(Box::new(HostWrapper(WasmScorer::new(plugin.bind(), None))))
+            })
+            .expect("a free name");
+        let json = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+                "profiles":{{
+                    "{prefill}":{{"filter":["healthy","adapter"],"pick":"round-robin"}},
+                    "{decode}":{{"filter":["healthy"],"score":["wrapped-adapter"],"pick":"best"}},
+                    "plain":{{"filter":["healthy"],"pick":"round-robin"}}
+                }},
+                "bindings":[
+                    {{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"{prefill}","decode":"{decode}"}}}},
+                    {{"match":{{"model":"*"}},"profile":"plain"}}
+                ]}}"#
+        );
+        let doc: PolicySpec = serde_json::from_str(&json).expect("valid policy spec");
+        let engine = doc.validate_in(&stages, &[]).expect("spec validates");
+        assert!(
+            engine.sizes_prefill_sends(),
+            "host wrapper delegating WasmScorer lifecycle must size prefill sends ({prefill}, {decode})"
+        );
+        let before = plugin.stats().observed;
+        engine.on_decision_issued(&Lease::default(), &Decision::Pick(Pick::default()));
+        assert_eq!(plugin.stats().observed - before, 1);
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn wasm_reload_rebuilds_decode_profile_when_cached_fallback_stops_forwarding() {
+    use smg_grand_central::{
+        document::{AppliedSpec, PolicySpec},
+        engine::{InProcess, Pick},
+        plugins::wasm::{WasmFilter, WasmScorer},
+        stages::StageRegistry,
+    };
+
+    let runtime = runtime();
+    let mut cfg_a = spec("plugin_a", guest::record_guest(), mode::KEEP_EVEN);
+    cfg_a.needs.prompt_size = true;
+    cfg_a.observes = EventSet::of([EventKind::Issued]);
+    let plugin_a = loaded(&runtime, cfg_a);
+    let cached_a = plugin_a.bind();
+
+    let mut cfg_b = spec("plugin_b", guest::record_guest(), mode::LEAST_IN_FLIGHT);
+    cfg_b.observes = EventSet::of([EventKind::Issued]);
+    let plugin_b = loaded(&runtime, cfg_b);
+
+    let mut stages = StageRegistry::builtin();
+    stages
+        .filter_with("plugin_a", {
+            let cached_a = Arc::clone(&cached_a);
+            move |_| Ok(Box::new(WasmFilter::new(Arc::clone(&cached_a), None)))
+        })
+        .expect("a free name");
+    stages
+        .scorer_with("plugin_b", {
+            let plugin_b = Arc::clone(&plugin_b);
+            let cached_a = Arc::clone(&cached_a);
+            move |_| {
+                let fallback = Box::new(WasmScorer::new(Arc::clone(&cached_a), None));
+                Ok(Box::new(WasmScorer::new(plugin_b.bind(), Some(fallback))))
+            }
+        })
+        .expect("a free name");
+
+    let doc_of = |generation: u64| -> PolicySpec {
+        serde_json::from_str(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+                "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+                "profiles":{{
+                    "a_prefill":{{"filter":["healthy","plugin_a"],"pick":"round-robin"}},
+                    "z_decode":{{"filter":["healthy"],"score":["plugin_b"],"pick":"best"}},
+                    "plain":{{"filter":["healthy"],"pick":"round-robin"}}
+                }},
+                "bindings":[
+                    {{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"a_prefill","decode":"z_decode"}}}},
+                    {{"match":{{"model":"*"}},"profile":"plain"}}
+                ]}}"#
+        ))
+        .expect("valid policy spec")
+    };
+
+    let gen1 = AppliedSpec::validate_in(&doc_of(1), &stages, &[]).expect("gen 1 validates");
+    let host = InProcess::new(gen1);
+    assert!(host.spec().engine().sizes_prefill_sends());
+    host.spec()
+        .engine()
+        .on_decision_issued(&Lease::default(), &Decision::Pick(Pick::default()));
+    assert_eq!(plugin_a.stats().observed, 1);
+    assert_eq!(plugin_b.stats().observed, 1);
+
+    let gen2 = AppliedSpec::validate_in(&doc_of(2), &stages, &[]).expect("gen 2 validates");
+    host.apply(gen2).expect("gen 2 applies");
+    assert!(!host.spec().engine().sizes_prefill_sends());
+    host.spec()
+        .engine()
+        .on_decision_issued(&Lease::default(), &Decision::Pick(Pick::default()));
+    assert_eq!(
+        plugin_a.stats().observed,
+        1,
+        "gen 2 must not retain old decode scorer forwarding to plugin_a"
+    );
+    assert_eq!(plugin_b.stats().observed, 2);
+}
