@@ -1023,9 +1023,14 @@ async fn grpcs_http2_ping_timeout_reports_timed_out_without_peer() {
 
     let tls = GrpcTlsConfig::from_pem(&[pki.ca_pem], None).expect("tls");
     let url = format!("grpcs://{addr}");
+    let ping_timeout = Duration::from_secs(5);
+    assert!(
+        ping_timeout < DEFAULT_CONNECT_TIMEOUT,
+        "test timeout must stay below DEFAULT_CONNECT_TIMEOUT so hardcoded defaults fail"
+    );
     let ch = connect_channel_with_tls(
         &url,
-        DEFAULT_CONNECT_TIMEOUT,
+        ping_timeout,
         &EngineDial::default(),
         Some(tls.clone()),
     )
@@ -1056,7 +1061,7 @@ async fn grpcs_http2_ping_timeout_reports_timed_out_without_peer() {
                 .expect_err("redial fails on HTTP/2 ping timeout")
         }
     });
-    let status = advance_once_ping_seen(&mut redial, redial_ping_rx, DEFAULT_CONNECT_TIMEOUT).await;
+    let status = advance_once_ping_seen(&mut redial, redial_ping_rx, ping_timeout).await;
     let client_msg = dial_failure_without_peer(&status).expect("dial failure without peer");
     assert_eq!(client_msg, "HTTP/2 ping timed out");
     assert!(!client_msg.contains("127.0.0.1"));
@@ -1069,19 +1074,13 @@ async fn grpcs_http2_ping_timeout_reports_timed_out_without_peer() {
     assert!(has_timed_out, "expected TimedOut source on {status:?}");
 
     let mut initial_dial = std::pin::pin!(async {
-        connect_channel_with_tls(
-            &url,
-            DEFAULT_CONNECT_TIMEOUT,
-            &EngineDial::default(),
-            Some(tls),
-        )
-        .await
-        .map(drop)
-    });
-    let initial_err =
-        advance_once_ping_seen(&mut initial_dial, initial_ping_rx, DEFAULT_CONNECT_TIMEOUT)
+        connect_channel_with_tls(&url, ping_timeout, &EngineDial::default(), Some(tls))
             .await
-            .expect_err("initial dial fails on HTTP/2 ping timeout");
+            .map(drop)
+    });
+    let initial_err = advance_once_ping_seen(&mut initial_dial, initial_ping_rx, ping_timeout)
+        .await
+        .expect_err("initial dial fails on HTTP/2 ping timeout");
     assert_eq!(
         initial_err
             .downcast_ref::<std::io::Error>()
