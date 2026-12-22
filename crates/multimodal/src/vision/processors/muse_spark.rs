@@ -259,10 +259,7 @@ fn resized_frame<'a>(
     }
     #[cfg(target_arch = "x86_64")]
     let resized = {
-        let frame_bytes = frame_byte_len(plan)?;
-        let mut out = Vec::new();
-        out.try_reserve_exact(frame_bytes).map_err(refused_frame)?;
-        out.resize(frame_bytes, 0);
+        let mut out = frame_buffer(plan)?;
         transforms::resize_lanczos_torch_aa_rgb_into(
             &data,
             width as u32,
@@ -353,6 +350,17 @@ fn frame_byte_len(plan: ResizePlan) -> Result<usize, TransformError> {
         .checked_mul(plan.height)
         .and_then(|pixels| pixels.checked_mul(CHANNELS))
         .ok_or_else(|| TransformError::ShapeError("Muse Spark resized frame size overflow".into()))
+}
+
+/// A zero-filled frame for `plan`, reserved fallibly so a refused frame errs instead of aborting.
+fn frame_buffer(plan: ResizePlan) -> Result<Vec<u8>, TransformError> {
+    let frame_bytes = frame_byte_len(plan)?;
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(frame_bytes)
+        .map_err(refused_frame)?;
+    buffer.resize(frame_bytes, 0);
+    Ok(buffer)
 }
 
 fn refused(error: TryReserveError) -> TransformError {
@@ -464,12 +472,8 @@ impl MuseSparkVisionProcessor {
                 return Err(TransformError::InconsistentShapes);
             }
             let last_of_group = if let Some(kernels) = shared.as_ref() {
-                let frame_bytes = frame_byte_len(plan)?;
                 if slot_count == slot_bufs.len() {
-                    let mut buf = Vec::new();
-                    buf.try_reserve_exact(frame_bytes).map_err(refused_frame)?;
-                    buf.resize(frame_bytes, 0);
-                    slot_bufs.push(buf);
+                    slot_bufs.push(frame_buffer(plan)?);
                 }
                 if !resize_scratch.resize_into(
                     kernels,
