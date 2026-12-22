@@ -3871,3 +3871,555 @@ async fn keyed_wake_first_fit_checks_only_verified_member_without_scanning_obser
     engine.give_up(t_second, ReleaseReason::ClientGone);
     engine.give_up(t_arr, ReleaseReason::ClientGone);
 }
+
+#[tokio::test]
+async fn keyed_partial_wake_first_fit_rejects_verified_member_mid_restate() {
+    use std::{sync::mpsc, time::Duration};
+
+    use crate::engine::{
+        framework::admission::{
+            at_the_put_out_look,
+            booked::tests::{at_the_partial_read, reopened_for_test},
+        },
+        in_process::tickets::Wake,
+        Target,
+    };
+
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "rr": { "filter": ["healthy"], "pick": "round-robin" }
+        },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "single": [
+                        { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
+                        { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] },
+                        { "limit": 1000, "metrics": [{ "name": "sent.tokens" }] }
+                    ]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{
+                        "priority": -1,
+                        "size": 8,
+                        "timeout_ms": 5000,
+                        "starvation_threshold_ms": 1000,
+                        "order": "first-fit"
+                    }]
+                }
+            },
+            "gate": {
+                "load_limits": {
+                    "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 4, "timeout_ms": 5000 }]
+                }
+            }
+        },
+        "bindings": [
+            { "match": { "model": MODEL }, "profile": "rr", "admission": "batch" },
+            { "match": { "model": "gate-model" }, "profile": "rr", "admission": "gate" }
+        ]
+    }))
+    .expect("first-fit spec");
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+
+    let raw = pool(3);
+    let u0 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[0]));
+    let u1 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[1]));
+    let all: &'static PublishedList = Box::leak(Box::new(PublishedList::new(Arc::from([
+        Arc::clone(&u0),
+        Arc::clone(&u1),
+    ]))));
+    let gate_list: &'static PublishedList =
+        Box::leak(Box::new(PublishedList::new(Arc::from([Arc::clone(
+            &raw[2],
+        )]))));
+    let gate_fill = engine
+        .place(&PlaceRequest {
+            priority: -100,
+            ..PlaceRequest::of("gate-model", WorkerLists::Single(gate_list.lent()))
+        })
+        .expect("fill gate worker")
+        .kept();
+    let Err(Unplaced::Held(t_gate)) = engine.place(&PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("gate-model", WorkerLists::Single(gate_list.lent()))
+    }) else {
+        panic!("expected gate ticket to queue");
+    };
+    let tokens100: Vec<u32> = (0..100).collect();
+    let tokens500: Vec<u32> = (0..500).collect();
+    let tokens900: Vec<u32> = (0..900).collect();
+    let place_on = |worker: &Arc<dyn Worker>, toks: Option<&[u32]>| {
+        let admits = |candidate: &dyn Worker| candidate.url() == worker.url();
+        engine
+            .place(&PlaceRequest {
+                priority: -100,
+                admits: Some(&admits),
+                prompt: Prompt {
+                    tokens: toks,
+                    ..Prompt::NONE
+                },
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(all.lent()))
+            })
+            .map(Placement::kept)
+    };
+
+    // u1 is full (2/2); u0 holds a dispatched 900-token send (in `sent` and `on`, not yet restated).
+    // `fill_u0` carries 0 tokens so u0 crosses only `sent.requests`/`sent.in_flight` and reopens
+    // cleanly on drop without tripping `sent.tokens` hysteresis.
+    let u1_a = place_on(&u1, None).expect("u1_a");
+    let u1_b = place_on(&u1, None).expect("u1_b");
+    let mut first = place_on(&u0, Some(&tokens900)).expect("first 900-token send on u0");
+    first.sent(Side::Single);
+    let fill_u0 = place_on(&u0, None).expect("fill u0 second slot");
+
+    let Err(Unplaced::Held(t_500)) = engine.place(&PlaceRequest {
+        priority: -100,
+        prompt: Prompt {
+            tokens: Some(&tokens500),
+            ..Prompt::NONE
+        },
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(all.lent()))
+    }) else {
+        panic!("expected 500-token first-fit ticket to queue while both workers are full");
+    };
+    drop(fill_u0);
+
+    let mut turn_500 = pin!(engine.turn(t_500));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(
+        turn_500.as_mut().poll(&mut noop_cx).is_pending(),
+        "500-token ticket must not fit behind 900 tokens on u0"
+    );
+
+    let doc = engine.in_force();
+    let admitted = Arc::clone(doc.spec.engine().admitted().expect("admitted"));
+    let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("batch room");
+    let gate_room = Rooms::room(&*doc, "gate", "gate-model", FIRST).expect("gate room");
+    let u0_id = worker_id(u0.as_ref());
+    let _ = admitted.recheck_unobservable_member(&room, reopened_for_test(u0_id, 0));
+    assert!(room.unobservable_partial());
+
+    // Drive a keyed partial wake whose `wake_partial` -> `takes_verified` runs while u0's restate
+    // has bumped `restating` to odd and drained its 900 dispatched tokens before publishing them.
+    let wait = Duration::from_secs(5);
+    let (in_recheck_tx, in_recheck_rx) = mpsc::channel();
+    let (proceed_recheck_tx, proceed_recheck_rx) = mpsc::channel();
+    let (holding_file_tx, holding_file_rx) = mpsc::channel();
+    let (release_file_tx, release_file_rx) = mpsc::channel();
+
+    let room_t1 = Arc::clone(&room);
+    let t1 = std::thread::spawn(move || {
+        let doc_t1 = engine.in_force();
+        let paused = AtomicBool::new(false);
+        let _hook = on_worker_load(move |_| {
+            if !paused.swap(true, Ordering::SeqCst) {
+                in_recheck_tx.send(()).expect("signal recheck entered");
+                proceed_recheck_rx
+                    .recv_timeout(wait)
+                    .expect("proceed past recheck");
+            }
+        });
+        engine.tickets.wake_one(
+            (&room_t1, MODEL),
+            Wake::Keyed(reopened_for_test(u0_id, 0)),
+            &*doc_t1,
+            Instant::now(),
+        );
+    });
+
+    in_recheck_rx
+        .recv_timeout(wait)
+        .expect("t1 entered keyed recheck");
+
+    let t2 = std::thread::spawn(move || {
+        let doc_t2 = engine.in_force();
+        at_the_partial_read(move || {
+            holding_file_tx.send(()).expect("signal file locked");
+            release_file_rx
+                .recv_timeout(wait)
+                .expect("release file lock");
+        });
+        engine.tickets.wake_one(
+            (&gate_room, "gate-model"),
+            Wake::Full,
+            &*doc_t2,
+            Instant::now(),
+        );
+    });
+
+    holding_file_rx
+        .recv_timeout(wait)
+        .expect("t2 holds Tickets::file");
+    proceed_recheck_tx
+        .send(())
+        .expect("let t1 release kept and wait on Tickets::file");
+
+    let t1_cell = std::sync::Mutex::new(Some(t1));
+    at_the_put_out_look(move || {
+        release_file_tx
+            .send(())
+            .expect("release file lock while u0 is mid-restate");
+        t1_cell
+            .lock()
+            .expect("t1 slot")
+            .take()
+            .expect("t1 handle")
+            .join()
+            .expect("keyed wake_one finished mid-restate");
+    });
+
+    let target = Target {
+        id: u0_id,
+        ..Target::default()
+    };
+    let woke = admitted.restated_of_added(&target, &engine.clock, Instant::now());
+    t2.join().expect("woken thread finished");
+
+    assert!(
+        turn_500.as_mut().poll(&mut noop_cx).is_pending(),
+        "keyed partial wake must not grant 500-token first-fit ticket over 1000-token limit mid-restate"
+    );
+    assert!(
+        woke,
+        "mid-restate rejection in takes_verified must arm leave_to_restate so restate requests a recheck"
+    );
+
+    // Once restate has settled on an even turn, a 100-token ticket fits behind the 900 tokens.
+    let Err(Unplaced::Held(t_100)) = engine.place(&PlaceRequest {
+        priority: -100,
+        prompt: Prompt {
+            tokens: Some(&tokens100),
+            ..Prompt::NONE
+        },
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(all.lent()))
+    }) else {
+        panic!("expected 100-token ticket to queue behind t_500");
+    };
+    let mut turn_100 = pin!(engine.turn(t_100));
+    engine.tickets.wake_one(
+        (&room, MODEL),
+        Wake::Keyed(reopened_for_test(u0_id, 0)),
+        &*doc,
+        Instant::now(),
+    );
+    assert_eq!(
+        turn_100.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "post-restate keyed partial wake must admit a fitting 100-token ticket"
+    );
+    assert!(
+        turn_500.as_mut().poll(&mut noop_cx).is_pending(),
+        "500-token ticket still exceeds u0's 1000-token limit"
+    );
+
+    drop((first, u1_a, u1_b, gate_fill));
+    engine.give_up(t_500, ReleaseReason::ClientGone);
+    engine.give_up(t_100, ReleaseReason::ClientGone);
+    engine.give_up(t_gate, ReleaseReason::ClientGone);
+}
+
+#[tokio::test]
+async fn pinned_rank_release_wakes_fifo_waiter_on_covering_wide_admission_room() {
+    use crate::engine::framework::admission::booked::tests::reopened_for_test;
+
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "rr": { "filter": ["healthy"], "pick": "round-robin" }
+        },
+        "admissions": {
+            "wide_room": {
+                "load_limits": {
+                    "single": [
+                        { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
+                        { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }
+                    ]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 8, "timeout_ms": 5000 }]
+                }
+            },
+            "pinned_room": {
+                "load_limits": {
+                    "single": [
+                        { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
+                        { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }
+                    ]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 8, "timeout_ms": 5000 }]
+                }
+            }
+        },
+        "bindings": [
+            { "match": { "model": "wide-model" }, "profile": "rr", "admission": "wide_room" },
+            { "match": { "model": "pinned-model" }, "profile": "rr", "admission": "pinned_room" }
+        ]
+    }))
+    .expect("wide and pinned spec");
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+
+    let ranked = |addr: &str, rank: Option<usize>, ranks: Option<usize>| -> Arc<dyn Worker> {
+        let mut spec = WorkerSpec::new(addr.to_owned());
+        (spec.dp_rank, spec.dp_size) = (rank, ranks);
+        let worker = <BasicWorkerBuilder>::from_spec(spec)
+            .health_config(no_health_check())
+            .build();
+        worker.set_status(WorkerStatus::Ready);
+        smg_worker::test_support::without_runtime_state(Arc::new(worker))
+    };
+
+    let wide_w0 = ranked("http://wide-dp:8000", None, Some(4));
+    let wide_w1 = ranked("http://wide-other:8000", None, None);
+    let pinned_r2 = ranked("http://wide-dp:8000", Some(2), None);
+    let wide_id = worker_id(wide_w0.as_ref());
+    assert_eq!(worker_id(pinned_r2.as_ref()), wide_id);
+
+    let wide_url = wide_w0.url().to_owned();
+    let other_url = wide_w1.url().to_owned();
+    let wide_list: &'static PublishedList = Box::leak(Box::new(PublishedList::new(Arc::from([
+        Arc::clone(&wide_w0),
+        Arc::clone(&wide_w1),
+    ]))));
+    let pinned_list: &'static PublishedList =
+        Box::leak(Box::new(PublishedList::new(Arc::from([Arc::clone(
+            &pinned_r2,
+        )]))));
+
+    let place_on = |model: &'static str, list: &'static PublishedList, worker: &Arc<dyn Worker>| {
+        let admits = |candidate: &dyn Worker| candidate.url() == worker.url();
+        engine
+            .place(&PlaceRequest {
+                priority: -100,
+                admits: Some(&admits),
+                ..PlaceRequest::of(model, WorkerLists::Single(list.lent()))
+            })
+            .map(Placement::kept)
+    };
+
+    let mut w1_a = place_on("wide-model", wide_list, &wide_w1).expect("w1_a");
+    w1_a.sent(Side::Single);
+    let mut w1_b = place_on("wide-model", wide_list, &wide_w1).expect("w1_b");
+    w1_b.sent(Side::Single);
+    let mut wide_req = place_on("wide-model", wide_list, &wide_w0).expect("wide_req");
+    wide_req.sent(Side::Single);
+
+    // A send on pinned rank 2 shares `senders[(wide_id, 2)]` with the covering wide (wide_id, 0).
+    let mut pinned_req = place_on("pinned-model", pinned_list, &pinned_r2).expect("pinned_req");
+    pinned_req.sent(Side::Single);
+
+    let Err(Unplaced::Held(t_wide)) = engine.place(&PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("wide-model", WorkerLists::Single(wide_list.lent()))
+    }) else {
+        panic!("expected wide-room FIFO waiter to queue while wide_w0 and wide_w1 are full");
+    };
+    let mut turn = pin!(engine.turn(t_wide));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(turn.as_mut().poll(&mut noop_cx).is_pending());
+
+    let doc = engine.in_force();
+    let admitted = Arc::clone(doc.spec.engine().admitted().expect("admitted"));
+    let wide_room = Rooms::room(&*doc, "wide_room", "wide-model", FIRST).expect("wide_room");
+    let _ = admitted.recheck_unobservable_member(&wide_room, reopened_for_test(wide_id, 0));
+    assert!(wide_room.unobservable_partial());
+
+    let wide_w0_reads = Arc::new(AtomicUsize::new(0));
+    let wide_w1_reads = Arc::new(AtomicUsize::new(0));
+    let full_scans = Arc::new(AtomicUsize::new(0));
+    let saw_file_locked = Arc::new(AtomicBool::new(false));
+    let w0_reads_hook = Arc::clone(&wide_w0_reads);
+    let w1_reads_hook = Arc::clone(&wide_w1_reads);
+    let locked_hook = Arc::clone(&saw_file_locked);
+    let _load_hook = on_worker_load(move |worker| {
+        if worker.url() == wide_url {
+            w0_reads_hook.fetch_add(1, Ordering::SeqCst);
+        } else if worker.url() == other_url {
+            w1_reads_hook.fetch_add(1, Ordering::SeqCst);
+        }
+        if engine.tickets.file_locked() {
+            locked_hook.store(true, Ordering::SeqCst);
+        }
+    });
+    let scans_hook = Arc::clone(&full_scans);
+    at_the_unobservable_recheck(move |_| {
+        scans_hook.fetch_add(1, Ordering::SeqCst);
+    });
+
+    // Out-of-span rank 4 must NOT match the wide `(wide_id, 0)` registration with `ranks = 4`.
+    let _ = admitted.recheck_unobservable_member(&wide_room, reopened_for_test(wide_id, 4));
+    assert_eq!(
+        wide_w0_reads.load(Ordering::SeqCst),
+        0,
+        "out-of-span rank 4 must not resolve to wide (id, 0) covering 0..4"
+    );
+
+    // Ending the pinned rank-2 send must resolve covering `(wide_id, 0)` and wake `t_wide`.
+    pinned_req.ended(
+        Side::Single,
+        Outcome {
+            side: Side::Single,
+            served: wide_id,
+            status: 200,
+            class: TransportClass::Ok,
+            ttft_micros: 0,
+            duration_micros: 0,
+            tokens_in: 1,
+            tokens_out: 1,
+            tokens_cached: 0,
+        },
+    );
+
+    assert_eq!(
+        turn.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "pinned rank-2 release must wake FIFO waiter on covering wide (id, 0) admission room"
+    );
+    assert_eq!(full_scans.load(Ordering::SeqCst), 0);
+    assert_eq!(wide_w1_reads.load(Ordering::SeqCst), 0);
+    assert!(wide_w0_reads.load(Ordering::SeqCst) > 0);
+    assert!(!saw_file_locked.load(Ordering::SeqCst));
+
+    drop((pinned_req, wide_req, w1_a, w1_b));
+    engine.give_up(t_wide, ReleaseReason::ClientGone);
+}
+
+#[tokio::test]
+async fn steadily_panicking_unobservable_member_does_not_pin_partial_room() {
+    use crate::engine::framework::admission::booked::tests::reopened_for_test;
+
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "rr": { "filter": ["healthy", "not-overloaded", "not-tried"], "pick": "round-robin" }
+        },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "single": [
+                        { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
+                        { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }
+                    ]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 8, "timeout_ms": 5000 }]
+                }
+            }
+        },
+        "bindings": [
+            { "match": { "model": MODEL }, "profile": "rr", "admission": "batch" }
+        ]
+    }))
+    .expect("three-worker unobservable spec");
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+
+    let raw = pool(3);
+    let w0 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[0]));
+    let w1 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[1]));
+    let w2 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[2]));
+    let w2_url = w2.url().to_owned();
+    let all: &'static PublishedList = Box::leak(Box::new(PublishedList::new(Arc::from([
+        Arc::clone(&w0),
+        Arc::clone(&w1),
+        Arc::clone(&w2),
+    ]))));
+
+    // Staff all three workers while healthy, then arm a steady panic on w2.
+    let seed = engine
+        .place(&request(-100, 0, None, WorkerLists::Single(all.lent())))
+        .expect("seed placement");
+    drop(seed);
+
+    let panic_w2 = Arc::new(AtomicBool::new(false));
+    let panic_flag = Arc::clone(&panic_w2);
+    let panic_url = w2_url.clone();
+    let _load_hook = on_worker_load(move |worker| {
+        if worker.url() == panic_url && panic_flag.load(Ordering::SeqCst) {
+            std::panic::panic_any("steady panic on w2 load");
+        }
+    });
+
+    let doc = engine.in_force();
+    let admitted = Arc::clone(doc.spec.engine().admitted().expect("admitted"));
+    let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("batch room");
+    let w0_id = worker_id(w0.as_ref());
+
+    let _ = admitted.recheck_unobservable_member(&room, reopened_for_test(w0_id, 0));
+    assert!(room.unobservable_partial());
+
+    panic_w2.store(true, Ordering::SeqCst);
+
+    // Full recheck observes w2 fail-closed (`i64::MAX`) and w0+w1 steadily open: must clear partial.
+    let _ = admitted.recheck_unobservable_in_flight(&room);
+    assert!(
+        !room.unobservable_partial(),
+        "steadily panicking w2 (i64::MAX, fail-closed) must not pin unobservable_partial forever"
+    );
+
+    // Healthy siblings w0 and w1 must serve their full 4-slot capacity while w2 stays excluded.
+    let mut kept = Vec::new();
+    for i in 0..4 {
+        let placed = engine
+            .place(&request(-100, 0, None, WorkerLists::Single(all.lent())))
+            .unwrap_or_else(|e| panic!("healthy placement {i} should succeed, got {e:?}"))
+            .kept();
+        assert_ne!(
+            placed.worker.url(),
+            w2_url,
+            "panicking w2 must remain fail-closed"
+        );
+        kept.push(placed);
+    }
+    let Err(Unplaced::Held(t_fifth)) =
+        engine.place(&request(-100, 0, None, WorkerLists::Single(all.lent())))
+    else {
+        panic!("5th placement must queue while healthy siblings are full and w2 is fail-closed");
+    };
+    drop(kept);
+    engine.give_up(t_fifth, ReleaseReason::ClientGone);
+
+    // Whole restate via sweep must also clear partial under steady w2 panic.
+    let _ = admitted.recheck_unobservable_member(&room, reopened_for_test(w0_id, 0));
+    assert!(room.unobservable_partial());
+    engine.sweep(Instant::now());
+    assert!(
+        !room.unobservable_partial(),
+        "sweep confirmation must also clear unobservable_partial with steady i64::MAX member"
+    );
+    let after_sweep = engine
+        .place(&request(-100, 0, None, WorkerLists::Single(all.lent())))
+        .expect("healthy sibling serves after sweep")
+        .kept();
+    assert_ne!(after_sweep.worker.url(), w2_url);
+    drop(after_sweep);
+}

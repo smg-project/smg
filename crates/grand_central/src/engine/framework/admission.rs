@@ -2867,8 +2867,7 @@ impl Admitted {
             reopened |= since.recheck_unobservable(true);
             let now_over = since.load.over.load(SeqCst);
             let now_in_flight = since.last_unobservable_in_flight.load(SeqCst);
-            if now_over != prev_over || now_in_flight != prev_in_flight || now_in_flight == i64::MAX
-            {
+            if now_over != prev_over || now_in_flight != prev_in_flight {
                 consistent = false;
             }
         }
@@ -2931,7 +2930,13 @@ impl Admitted {
             load_limits.set_unobservable_partial(false);
             return booked::Verified::default();
         };
-        let Some(since) = reopened.first().and_then(|key| room.get(&key)) else {
+        let Some(since) = reopened.first().and_then(|(id, rank)| {
+            room.get(&(id, rank)).or_else(|| {
+                (rank != 0)
+                    .then(|| room.get(&(id, 0)).filter(|s| rank < s.worker.2))
+                    .flatten()
+            })
+        }) else {
             load_limits.set_unobservable_partial(true);
             return booked::Verified::default();
         };

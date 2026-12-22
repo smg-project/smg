@@ -497,27 +497,46 @@ impl LoadLimits {
         let Some((s, checked, in_f)) = v.member.as_ref() else {
             return false;
         };
-        let (w, q) = (s.load.over.load(SeqCst), self.queue_rules);
-        if w & RETIRED != 0 || !has_room(*checked & q, level) || !has_room(w & q, level) {
+        let q = self.queue_rules;
+        if !has_room(*checked & q, level) {
             return false;
         }
-        let (turn, counted) = (s.load.restating.load(SeqCst), self.counted(0, part));
-        self.readings(&s.load).all(|(rule, stated)| {
-            if rule.pool != 0 || !rule.reads_sends() {
-                return true;
+        let counted = self.counted(0, part);
+        let mut turn = s.load.restating.load(SeqCst);
+        loop {
+            let w = s.load.over.load(SeqCst);
+            if w & RETIRED != 0 || !has_room(w & q, level) {
+                return false;
             }
-            let (held, cap) = stated.read();
-            let (held, added) = rule.live_cached(&s.load, turn, held, stated, *in_f);
-            let (marks, asked) = (
-                rule.marks(&self.hold.entries, level, cap),
-                rule.added(counted),
-            );
-            if fits(asked, cap, 0.0) {
-                fits(held.0 + added + asked, marks.0, 0.0)
-            } else {
-                self.is_back(marks, held, added, 0.0)
+            if turn & 1 != 0 {
+                if s.load.leave_to_restate(turn) {
+                    return false;
+                }
+                turn = s.load.restating.load(SeqCst);
+                continue;
             }
-        })
+            let takes = self.readings(&s.load).all(|(rule, stated)| {
+                if rule.pool != 0 || !rule.reads_sends() {
+                    return true;
+                }
+                let (held, cap) = stated.read();
+                let (held, added) = rule.live_cached(&s.load, turn, held, stated, *in_f);
+                let (marks, asked) = (
+                    rule.marks(&self.hold.entries, level, cap),
+                    rule.added(counted),
+                );
+                if fits(asked, cap, 0.0) {
+                    fits(held.0 + added + asked, marks.0, 0.0)
+                } else {
+                    self.is_back(marks, held, added, 0.0)
+                }
+            });
+            let next = s.load.restating.load(SeqCst);
+            if next == turn {
+                return takes;
+            }
+            turn = next;
+        }
     }
 
     pub(super) fn counted(&self, pool: usize, part: Part) -> (i64, i64, i64) {
