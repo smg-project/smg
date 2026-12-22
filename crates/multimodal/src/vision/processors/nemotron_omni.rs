@@ -637,6 +637,7 @@ fn write_kept_half_patches<W: StripWriter>(
 #[cfg(test)]
 thread_local! {
     static KEPT_F32_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static KEPT_F32_FUSED_AVX2_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -644,15 +645,55 @@ fn kept_f32_entries() -> usize {
     KEPT_F32_ENTRIES.get()
 }
 
-fn write_kept_f32_plane_scalar(
-    dst: &mut [u8; PATCH_SIZE * PATCH_SIZE * 4],
-    src: &[u8; PATCH_SIZE * PATCH_SIZE],
-    mean: f32,
-    std: f32,
-) {
-    for (out, &value) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
-        *out = ((f32::from(value) / 255.0 - mean) / std).to_le_bytes();
+#[cfg(test)]
+fn kept_f32_fused_avx2_calls() -> usize {
+    KEPT_F32_FUSED_AVX2_CALLS.get()
+}
+
+fn write_kept_f32_strip_scalar(
+    strip: &[u8],
+    cols: usize,
+    mean: [f32; 3],
+    std: [f32; 3],
+    runs: &mut std::slice::ChunksExactMut<'_, u8>,
+) -> bool {
+    const PLANE_BYTES: usize = PATCH_SIZE * PATCH_SIZE * 4;
+    const ROW_BYTES: usize = PATCH_SIZE * 4;
+    let row_bytes_in = cols * PATCH_SIZE * 3;
+    let Some(strip_rows) = strip.get(..PATCH_SIZE * row_bytes_in) else {
+        return false;
+    };
+    for j in 0..cols {
+        let Some(run) = runs.next() else {
+            return false;
+        };
+        let Some([p_r, p_g, p_b]) = run
+            .get_mut(..3 * PLANE_BYTES)
+            .and_then(|r| r.as_chunks_mut::<PLANE_BYTES>().0.first_chunk_mut::<3>())
+        else {
+            return false;
+        };
+        let (r_rows, _) = p_r.as_chunks_mut::<ROW_BYTES>();
+        let (g_rows, _) = p_g.as_chunks_mut::<ROW_BYTES>();
+        let (b_rows, _) = p_b.as_chunks_mut::<ROW_BYTES>();
+        let col_byte = j * PATCH_SIZE * 3;
+        for (dy, row_in) in strip_rows.chunks_exact(row_bytes_in).enumerate() {
+            let Some(chunk) = row_in[col_byte..].first_chunk::<48>() else {
+                return false;
+            };
+            let pixels = chunk.as_chunks::<3>().0;
+            for (c, dst_row) in [&mut r_rows[dy], &mut g_rows[dy], &mut b_rows[dy]]
+                .into_iter()
+                .enumerate()
+            {
+                let (m, s) = (mean[c], std[c]);
+                for (out, px) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
+                    *out = ((f32::from(px[c]) / 255.0 - m) / s).to_le_bytes();
+                }
+            }
+        }
     }
+    true
 }
 
 #[inline(never)]
@@ -668,33 +709,17 @@ fn write_kept_f32_patches(
     debug_assert_eq!(width, cols * PATCH_SIZE);
     debug_assert_eq!(height % PATCH_SIZE, 0);
     torch_bicubic_source(raw, width, height)?;
-    const PLANE_BYTES: usize = PATCH_SIZE * PATCH_SIZE * 4;
-    let splitter = RgbSplitter::detect();
     let mean = CLIP_MEAN.map(|m| m as f32);
     let std = CLIP_STD.map(|s| s as f32);
-    let mut planes = [[0_u8; PATCH_SIZE * PATCH_SIZE]; 3];
     for strip in raw.chunks_exact(PATCH_SIZE * width * 3) {
-        for j in 0..cols {
-            let Some(run) = runs.next() else {
-                return Err(TransformError::ShapeError(format!(
-                    "more Nemotron-H Omni patch values than the {planned_values} planned"
-                )));
-            };
-            debug_assert_eq!(run.len(), 3 * PLANE_BYTES);
-            let first = j * PATCH_SIZE * 3;
-            let end = ((PATCH_SIZE - 1) * width + (j + 1) * PATCH_SIZE) * 3;
-            let [r, g, b] = &mut planes;
-            splitter.split_rows(&strip[first..end], width, r, g, b, PATCH_SIZE);
-            for (channel, (plane, dst)) in planes
-                .iter()
-                .zip(run.as_chunks_mut::<PLANE_BYTES>().0)
-                .enumerate()
-            {
-                #[cfg(target_arch = "x86_64")]
-                avx2::write_kept_f32_plane(dst, plane, mean[channel], std[channel]);
-                #[cfg(not(target_arch = "x86_64"))]
-                write_kept_f32_plane_scalar(dst, plane, mean[channel], std[channel]);
-            }
+        #[cfg(target_arch = "x86_64")]
+        let ok = avx2::write_kept_f32_strip(strip, cols, mean, std, runs);
+        #[cfg(not(target_arch = "x86_64"))]
+        let ok = write_kept_f32_strip_scalar(strip, cols, mean, std, runs);
+        if !ok {
+            return Err(TransformError::ShapeError(format!(
+                "more Nemotron-H Omni patch values than the {planned_values} planned"
+            )));
         }
     }
     Ok(())
@@ -1023,40 +1048,80 @@ mod avx2 {
     }
 
     #[multiversion::multiversion(targets("x86_64+avx2"))]
-    pub(super) fn write_kept_f32_plane(
-        dst: &mut [u8; PATCH_SIZE * PATCH_SIZE * 4],
-        src: &[u8; PATCH_SIZE * PATCH_SIZE],
-        mean: f32,
-        std: f32,
-    ) {
+    pub(super) fn write_kept_f32_strip(
+        strip: &[u8],
+        cols: usize,
+        mean: [f32; 3],
+        std: [f32; 3],
+        runs: &mut std::slice::ChunksExactMut<'_, u8>,
+    ) -> bool {
         crate::vision::rgb_runs::avx2::kernel_or_plain!(
-            write_kept_f32_plane_avx2(dst, src, mean, std),
-            super::write_kept_f32_plane_scalar(dst, src, mean, std)
-        );
+            write_kept_f32_strip_avx2(strip, cols, mean, std, runs),
+            super::write_kept_f32_strip_scalar(strip, cols, mean, std, runs)
+        )
     }
 
     #[target_feature(enable = "avx2")]
-    fn write_kept_f32_plane_avx2(
-        dst: &mut [u8; PATCH_SIZE * PATCH_SIZE * 4],
-        src: &[u8; PATCH_SIZE * PATCH_SIZE],
-        mean: f32,
-        std: f32,
-    ) {
+    fn write_kept_f32_strip_avx2(
+        strip: &[u8],
+        cols: usize,
+        mean: [f32; 3],
+        std: [f32; 3],
+        runs: &mut std::slice::ChunksExactMut<'_, u8>,
+    ) -> bool {
+        #[cfg(test)]
+        super::KEPT_F32_FUSED_AVX2_CALLS.set(super::KEPT_F32_FUSED_AVX2_CALLS.get() + 1);
+        const PLANE_BYTES: usize = PATCH_SIZE * PATCH_SIZE * 4;
+        const ROW_BYTES: usize = PATCH_SIZE * 4;
+        let row_bytes_in = cols * PATCH_SIZE * 3;
+        let Some(strip_rows) = strip.get(..PATCH_SIZE * row_bytes_in) else {
+            return false;
+        };
         let inv_scale = _mm256_set1_ps(255.0);
-        let vmean = _mm256_set1_ps(mean);
-        let vstd = _mm256_set1_ps(std);
-        let (chunks, _) = src.as_chunks::<16>();
-        let (out, _) = dst.as_chunks_mut::<64>();
-        for (chunk, slot) in chunks.iter().zip(out.iter_mut()) {
-            let raw: __m128i = bytemuck::must_cast(*chunk);
-            let lo = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(raw));
-            let hi = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(raw)));
-            let n0 = _mm256_div_ps(_mm256_sub_ps(_mm256_div_ps(lo, inv_scale), vmean), vstd);
-            let n1 = _mm256_div_ps(_mm256_sub_ps(_mm256_div_ps(hi, inv_scale), vmean), vstd);
-            let (d0, d1) = slot.split_at_mut(32);
-            d0.copy_from_slice(&bytemuck::must_cast::<__m256, [u8; 32]>(n0));
-            d1.copy_from_slice(&bytemuck::must_cast::<__m256, [u8; 32]>(n1));
+        let vmean = mean.map(|m| _mm256_set1_ps(m));
+        let vstd = std.map(|s| _mm256_set1_ps(s));
+        for j in 0..cols {
+            let Some(run) = runs.next() else {
+                return false;
+            };
+            let Some([p_r, p_g, p_b]) = run
+                .get_mut(..3 * PLANE_BYTES)
+                .and_then(|r| r.as_chunks_mut::<PLANE_BYTES>().0.first_chunk_mut::<3>())
+            else {
+                return false;
+            };
+            let (r_rows, _) = p_r.as_chunks_mut::<ROW_BYTES>();
+            let (g_rows, _) = p_g.as_chunks_mut::<ROW_BYTES>();
+            let (b_rows, _) = p_b.as_chunks_mut::<ROW_BYTES>();
+            let col_byte = j * PATCH_SIZE * 3;
+            for (dy, row_in) in strip_rows.chunks_exact(row_bytes_in).enumerate() {
+                let Some(chunk) = row_in[col_byte..].first_chunk::<48>() else {
+                    return false;
+                };
+                let chans = crate::vision::rgb_runs::avx2::deinterleave16(*chunk);
+                for (c, (chan, dst_row)) in chans
+                    .into_iter()
+                    .zip([&mut r_rows[dy], &mut g_rows[dy], &mut b_rows[dy]])
+                    .enumerate()
+                {
+                    let raw: __m128i = bytemuck::must_cast(chan);
+                    let lo = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(raw));
+                    let hi = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(raw)));
+                    let n0 = _mm256_div_ps(
+                        _mm256_sub_ps(_mm256_div_ps(lo, inv_scale), vmean[c]),
+                        vstd[c],
+                    );
+                    let n1 = _mm256_div_ps(
+                        _mm256_sub_ps(_mm256_div_ps(hi, inv_scale), vmean[c]),
+                        vstd[c],
+                    );
+                    let (d0, d1) = dst_row.split_at_mut(32);
+                    d0.copy_from_slice(&bytemuck::must_cast::<__m256, [u8; 32]>(n0));
+                    d1.copy_from_slice(&bytemuck::must_cast::<__m256, [u8; 32]>(n1));
+                }
+            }
         }
+        true
     }
 
     #[multiversion::multiversion(targets("x86_64+avx2"))]
@@ -4281,17 +4346,29 @@ mod tests {
         assert_eq!(resized_f32_entries() - br, usize::from(has_avx2));
         assert_same_bytes(&got_batch, &want_batch, "mixed f32 batch");
 
-        let all_bytes: [u8; PATCH_SIZE * PATCH_SIZE] = std::array::from_fn(|i| i as u8);
-        for c in 0..3 {
-            let (m, s) = (CLIP_MEAN[c] as f32, CLIP_STD[c] as f32);
-            let mut want = [0xA5u8; PATCH_SIZE * PATCH_SIZE * 4];
-            write_kept_f32_plane_scalar(&mut want, &all_bytes, m, s);
-            #[cfg(target_arch = "x86_64")]
-            {
-                let mut got = [0xA5u8; PATCH_SIZE * PATCH_SIZE * 4];
-                avx2::write_kept_f32_plane(&mut got, &all_bytes, m, s);
-                assert_same_bytes(&got, &want, &format!("kept f32 all 256 ch={c}"));
-            }
+        let all_strip: [u8; PATCH_SIZE * PATCH_SIZE * 3] =
+            std::array::from_fn(|idx| ((idx / 3 + idx % 3 * 37) % 256) as u8);
+        let mean_f = CLIP_MEAN.map(|m| m as f32);
+        let std_f = CLIP_STD.map(|s| s as f32);
+        let mut want_strip = [0xA5u8; PATCH_VALUES * 4];
+        assert!(write_kept_f32_strip_scalar(
+            &all_strip,
+            1,
+            mean_f,
+            std_f,
+            &mut want_strip.chunks_exact_mut(PATCH_VALUES * 4),
+        ));
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut got_strip = [0xA5u8; PATCH_VALUES * 4];
+            assert!(avx2::write_kept_f32_strip(
+                &all_strip,
+                1,
+                mean_f,
+                std_f,
+                &mut got_strip.chunks_exact_mut(PATCH_VALUES * 4),
+            ));
+            assert_same_bytes(&got_strip, &want_strip, "kept f32 strip all 256");
         }
         #[cfg(target_arch = "x86_64")]
         {
