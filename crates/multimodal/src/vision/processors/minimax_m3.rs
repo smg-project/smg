@@ -981,6 +981,14 @@ mod tests {
     }
 
     #[test]
+    fn an_aligned_size_whose_tensor_passes_the_allocation_limit_is_refused() {
+        let mut config = m3_config();
+        config.temporal_patch_size = Some(128);
+        let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&config).unwrap();
+        assert!(processor.calculate_num_tokens(4096, 4096).is_err());
+    }
+
+    #[test]
     fn tiny_and_extreme_aspect_images_take_the_checkpoint_processors_grid() {
         // The grids and token counts of the checkpoint's image processor, whose
         // `smart_resize` plans one resize from the source size: each side rounded

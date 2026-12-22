@@ -985,10 +985,6 @@ impl QwenVLProcessorBase {
                 actual: vec![height, width],
             });
         }
-        if let Some(long_side) = self.aligned_image_long_side {
-            let (w, h) = crate::minimax_resize::aligned(width as u32, height as u32, long_side);
-            return Ok((h as usize, w as usize));
-        }
 
         // Round to nearest factor multiple using Python-compatible rounding
         // Python uses banker's rounding (round half to even), which affects
@@ -1034,6 +1030,10 @@ impl QwenVLProcessorBase {
         // the image laid over the whole temporal patch: a pixel budget that
         // plans past it is refused here, before any buffer is built.
         let pixel_bytes = TENSOR_PIXEL_BYTES.saturating_mul(self.config.temporal_patch_size as u64);
+        if let Some(long_side) = self.aligned_image_long_side {
+            let (w, h) = crate::minimax_resize::aligned(width as u32, height as u32, long_side);
+            (h_bar, w_bar) = (h as usize, w as usize);
+        }
         if let Some((bytes, limit)) =
             buffer_over_decoder_limit(w_bar as u64, h_bar as u64, pixel_bytes)
         {
