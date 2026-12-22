@@ -158,6 +158,7 @@ _CACHE_LEVEL = {
     common_pb2.KV_CACHE_TIER_DISK: 2,
     common_pb2.KV_CACHE_TIER_EXTERNAL: 3,
 }
+_INDEXED_TIERS = (common_pb2.KV_CACHE_TIER_DEVICE, common_pb2.KV_CACHE_TIER_HOST)
 
 
 class Engine(Enum):
@@ -513,7 +514,8 @@ def _extra_key_proto(key: tuple) -> common_pb2.KvBlockExtraKey | None:
 class _KindlessLayer:
     """Copies of one (tier, hash) recorded together; layers run oldest first. At most
     ``cap`` copies of this layer and below remain live, with caps rising strictly.
-    ``counts`` bounds each holder's copies: ``int`` group_idx, ``_MAIN_GROUP`` (main),
+    ``counts`` bounds each holder's copies: ``int >= 0`` (unclassified/non-main group_idx),
+    ``~group_idx`` (``< 0``, named main group), ``_MAIN_GROUP`` (unnamed/prior main),
     ``_ANON_GROUP`` (groupless stores), or ``_OVERFLOW_GROUP`` (evicted groups)."""
 
     cap: int
@@ -524,7 +526,15 @@ _Branch = list[_KindlessLayer]
 
 
 class _RankState:
-    __slots__ = ("tiers", "groups", "kindless_by_group", "kindless_layers", "anon_prior")
+    __slots__ = (
+        "tiers",
+        "groups",
+        "kindless_by_group",
+        "kindless_layers",
+        "anon_prior",
+        "grouped",
+        "block_of_record",
+    )
 
     def __init__(self) -> None:
         # tier -> engine hash -> ((lora_name, cache_salt), recomputed digest or
@@ -539,10 +549,12 @@ class _RankState:
         self.kindless_by_group: dict[int, set[tuple[int, int]]] = {}
         self.kindless_layers: dict[tuple[int, int], list[_Branch]] = {}
         self.anon_prior: dict[tuple[int, int], int] = {}
+        self.grouped = False
+        self.block_of_record = 0
 
     @staticmethod
     def _branch_groups(branches: list[_Branch]) -> set[int]:
-        return {g for b in branches for x in b for g in x.counts if type(g) is int}
+        return {g for b in branches for x in b for g in x.counts if type(g) is int and g >= 0}
 
     @staticmethod
     def _move_member(branches: list[_Branch], src: object, dst: object) -> None:
@@ -616,7 +628,9 @@ class _RankState:
             del layers[idx + 1 :]
             return
 
-    def _evict_overflow_group(self, key: tuple[int, int], branches: list[_Branch]) -> None:
+    def _evict_overflow_group(
+        self, key: tuple[int, int], branches: list[_Branch], *, confirmed_main: bool = False
+    ) -> None:
         protected: set[object] = {_MAIN_GROUP, _ANON_GROUP, _OVERFLOW_GROUP}
         for layers in branches:
             top_cap, rem_sum, suffix = layers[-1].cap, 0, {}
@@ -626,13 +640,27 @@ class _RankState:
                 missing = prev_cap + rem_sum - top_cap
                 for g, count in layer.counts.items():
                     suffix[g] = suffix.get(g, 0) + count
-                    if suffix[g] > missing or (type(g) is int and self.groups.get(g) is False):
+                    if (
+                        suffix[g] > missing
+                        or (type(g) is int and g >= 0 and self.groups.get(g) is False)
+                        or (confirmed_main and i > 0)
+                    ):
                         protected.add(g)
-        v = next((g for b in branches for x in b for g in x.counts if g not in protected), None)
+        v = next(
+            (
+                g
+                for b in branches
+                for x in b
+                for g in x.counts
+                if type(g) is int and (g < 0) == confirmed_main and g not in protected
+            ),
+            None,
+        )
         if v is None:
             raise RelayFailure("KV event fallback candidate groups saturated by non-main holders")
-        self._move_member(branches, v, _OVERFLOW_GROUP)
-        self._drop_group_key(v, key)
+        self._move_member(branches, v, _MAIN_GROUP if confirmed_main else _OVERFLOW_GROUP)
+        if not confirmed_main:
+            self._drop_group_key(v, key)
 
     @staticmethod
     def _append_copy(layers: _Branch, member: object) -> None:
@@ -656,12 +684,22 @@ class _RankState:
             del counts[member]
         return _RankState._normalize_branch(cloned)
 
-    def record_main(self, key: tuple[int, int], *, anonymous: bool = False) -> None:
+    def record_main(
+        self, key: tuple[int, int], *, group_idx: int | None = None, anonymous: bool = False
+    ) -> None:
         if branches := self.kindless_layers.get(key):
-            member = _ANON_GROUP if anonymous else _MAIN_GROUP
+            member: object = (
+                _ANON_GROUP if anonymous else (_MAIN_GROUP if group_idx is None else ~group_idx)
+            )
+            if type(member) is int:
+                mains = {
+                    g for b in branches for x in b for g in x.counts if type(g) is int and g < 0
+                }
+                if member not in mains and len(mains) >= KINDLESS_GROUPS_CAP:
+                    self._evict_overflow_group(key, branches, confirmed_main=True)
             for b in branches:
                 self._append_copy(b, member)
-        elif anonymous:
+        elif anonymous and self.grouped:
             self.anon_prior[key] = min(self.anon_prior.get(key, 0) + 1, COPIES_CAP)
 
     def record_kindless(self, group_idx: int, key: tuple[int, int], prior: int) -> None:
@@ -689,7 +727,7 @@ class _RankState:
             if not (branches := self.kindless_layers.get(key)):
                 continue
             old_groups = self._branch_groups(branches)
-            self._move_member(branches, group_idx, _MAIN_GROUP)
+            self._move_member(branches, group_idx, ~group_idx)
             self._set_branches(key, old_groups, [self._normalize_branch(b) for b in branches])
 
     def consume_kindless(
@@ -710,7 +748,8 @@ class _RankState:
         if group_idx is not None:
             learned = self.groups.get(group_idx)
             non_main = kind_main is False or (kind_main is None and learned is False)
-            primary: object = _MAIN_GROUP if learned is True else group_idx
+            is_main = learned is True or kind_main is True
+            primary: object = ~group_idx if learned is True else group_idx
             old_groups, updated = self._branch_groups(branches), []
             for b in branches:
                 if non_main:
@@ -718,7 +757,7 @@ class _RankState:
                 else:
                     base = primary if any(primary in x.counts for x in b) else _OVERFLOW_GROUP
                     targets = [base, _ANON_GROUP]
-                    if kind_main is True and primary is not _MAIN_GROUP:
+                    if is_main:
                         targets.append(_MAIN_GROUP)
                 updated.extend(
                     nxt for t in targets if (nxt := self._contract_member(b, t)) is not None
@@ -785,7 +824,9 @@ class Normalizer:
                 and _locality_of(event.locality) is not None
                 and tier_of(event.medium) is not None
             ):
-                self.ranks.setdefault(rank, _RankState()).groups.setdefault(event.group_idx, False)
+                state = self.ranks.setdefault(rank, _RankState())
+                state.groups.setdefault(event.group_idx, False)
+                state.grouped = True
             logger.debug("KV event %d field unreadable: %s", event_id, event.missing)
             self._drop("malformed", event_id)
             return None
@@ -831,22 +872,21 @@ class Normalizer:
             ):
                 self._drop("malformed", event_id)
                 return None
-            state = self.ranks.setdefault(rank, _RankState())
+            state = self.ranks.get(rank)
             if event.kv_cache_spec_kind is not None:
                 main = event.kv_cache_spec_kind in MAIN_ATTENTION_KINDS
-                if learn_group:
-                    newly_main = main and state.groups.get(event.group_idx) is not True
-                    state.groups[event.group_idx] = main
-                    if newly_main:
-                        state.clear_kindless_group(event.group_idx)
             else:
                 # A kind-less event follows its learned group; an unknown
                 # group counts as main, as a single-group publisher's does.
-                main = state.groups.get(event.group_idx, True)
+                main = state.groups.get(event.group_idx, True) if state is not None else True
             if not main:
                 # Forward removals of unknown-group fallback copies (Rust kv_wire does not track).
                 matched: list[int] = []
-                if not learn_group and (bucket := state.kindless_by_group.get(event.group_idx)):
+                if (
+                    not learn_group
+                    and state is not None
+                    and (bucket := state.kindless_by_group.get(event.group_idx))
+                ):
                     remaining: dict[tuple[int, int], int] = {}
                     for bh in event.block_hashes:
                         if (key := (tier, bh)) not in bucket:
@@ -857,6 +897,13 @@ class Normalizer:
                             matched.append(bh)
                             remaining[key] = avail - 1
                 if not matched:
+                    if event.kv_cache_spec_kind is not None:
+                        st = self.ranks.setdefault(rank, _RankState())
+                        st.grouped = True
+                        if learn_group:
+                            st.groups[event.group_idx] = False
+                        else:
+                            st.groups.setdefault(event.group_idx, False)
                     self._drop("non_main_attention_group", event_id)
                     return None
                 return tier, locality, matched, False
@@ -933,6 +980,23 @@ class Normalizer:
                 setattr(stored, name, value)
 
         state = self.ranks.setdefault(rank, _RankState())
+        if event.group_idx is not None:
+            state.grouped = True
+            if event.kv_cache_spec_kind is not None:
+                newly_main = state.groups.get(event.group_idx) is not True
+                state.groups[event.group_idx] = True
+                if newly_main:
+                    state.clear_kindless_group(event.group_idx)
+        if tier in _INDEXED_TIERS:
+            if width > state.block_of_record:
+                state.block_of_record = width
+            elif width < state.block_of_record:
+                if event.bigrams:
+                    self.counts.bigram_stores += 1
+                if self.hash_check is not None:
+                    self._verify_hashes({}, event, width, lora_name, cache_salt)
+                self.counts.forwarded_stored += 1
+                return stored
         blocks_state = state.tiers.setdefault(tier, {})
         kindless_fallback = (
             event.group_idx is not None
@@ -957,8 +1021,8 @@ class Normalizer:
                 key = (tier, block_hash)
                 if kindless_fallback and event.group_idx is not None:
                     state.record_kindless(event.group_idx, key, prior_copies)
-                elif state.kindless_layers or anon:
-                    state.record_main(key, anonymous=anon)
+                elif state.kindless_layers or (anon and state.grouped):
+                    state.record_main(key, group_idx=event.group_idx, anonymous=anon)
         if all_seen:
             self.counts.duplicate_stores += 1
         if event.bigrams:
@@ -988,6 +1052,8 @@ class Normalizer:
                 setattr(removed, name, value)
         state = self.ranks.get(rank)
         if state is not None:
+            if event.group_idx is not None and event.kv_cache_spec_kind is not None and not main:
+                state.groups.setdefault(event.group_idx, False)
             blocks_state = state.tiers.get(tier)
             # One physical copy goes; the record goes with the last.
             for block_hash in block_hashes:
