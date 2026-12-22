@@ -21,7 +21,8 @@ use super::{
     defer_contained, defer_or_release, fits, has_room, member_among, over_bit, reaches,
     uncounted_bit, under, Admitted, BandEntries, DeferredPayloads, Held, Key, LoadDefer,
     LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, Update, NOT_READY,
-    OVER_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED, USAGE_WARNED,
+    OVER_MASK, RETIRED, SLACK, SUSPENDED, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED,
+    USAGE_WARNED,
 };
 use crate::{
     engine::{
@@ -164,12 +165,16 @@ impl Verdicts<'_> {
         }
         let member = member_among(&self.senders, self.limits, pool, key)?;
         if member.memberships(key) == 0 {
-            return None;
+            let word = member.load.over.load(SeqCst);
+            return (word & RETIRED == 0 || word & SUSPENDED != 0).then_some(Err(()));
         }
         if self.shut && self.limits.queue_pools & (1 << pool) != 0 {
             return Some(Err(()));
         }
         let mut word = member.load.over.load(SeqCst) & !NOT_READY;
+        if word & SUSPENDED != 0 {
+            return Some(Err(()));
+        }
         if word & UNREPORTED != 0 {
             word &= !self.limits.report_rules;
         }
@@ -421,6 +426,11 @@ impl LoadLimits {
 
     fn add_free(&self, pool: usize, level: usize, by: i32) {
         self.pools[pool].free[level].fetch_add(by, SeqCst);
+    }
+
+    fn open_uncounted(&self, rule: &LoadLimitRule, over: u64) -> bool {
+        self.counts_nothing(rule)
+            || (rule.reads_report() && over & UNREPORTED != 0 && over & RETIRED == 0)
     }
 
     fn moved_counted(&self, pool: usize, was: u64, is: u64) {
@@ -762,16 +772,22 @@ impl Since {
                 continue;
             }
             let over = self.load.over.load(SeqCst);
-            let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
+            let mut rooms = [[f64::NEG_INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
             for (at, ((rule, stated), row)) in
                 limits.readings(&self.load).zip(&mut rooms).enumerate()
             {
+                if rule.pool != self.pool || stated.room.is_none() {
+                    continue;
+                }
+                if over & uncounted_bit(at) != 0 || limits.counts_nothing(rule) {
+                    if limits.open_uncounted(rule, over) {
+                        row.fill(f64::INFINITY);
+                    }
+                    continue;
+                }
                 let (held, cap) = stated.read();
-                let skip = rule.pool != self.pool
-                    || stated.room.is_none()
-                    || cap.is_infinite()
-                    || over & uncounted_bit(at) != 0;
-                if skip || limits.counts_nothing(rule) {
+                if cap.is_infinite() {
+                    row.fill(f64::INFINITY);
                     continue;
                 }
                 let live = if rule.reads_sends() {
@@ -952,12 +968,21 @@ impl Since {
             }
             let was = self.load.over.load(SeqCst);
             let mut next = was;
-            let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
+            let mut rooms = [[f64::NEG_INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
             let rules = load_limits.readings(&self.load);
             for (at, ((rule, stated), row)) in rules.zip(&mut rooms).enumerate() {
+                if rule.pool != self.pool {
+                    continue;
+                }
                 let counts = was & uncounted_bit(at) == 0;
                 let track = stated.room.is_some() && !load_limits.counts_nothing(rule);
-                if rule.pool != self.pool || !counts || (!rule.reads_sends() && !track) {
+                if stated.room.is_some()
+                    && (!counts || !track)
+                    && load_limits.open_uncounted(rule, was)
+                {
+                    row.fill(f64::INFINITY);
+                }
+                if !counts || (!rule.reads_sends() && !track) {
                     continue;
                 }
                 let (held, cap) = stated.read();
@@ -974,7 +999,7 @@ impl Since {
                 };
                 for (level, slot) in row[..entries.levels()].iter_mut().enumerate() {
                     let (over, back) = rule.marks(entries, level, cap);
-                    if track && !cap.is_infinite() {
+                    if track {
                         *slot = load_limits.room_of(over, held, added);
                     }
                     if !rule.reads_sends() {
@@ -1087,16 +1112,43 @@ impl Since {
     /// revives it under `Admitted::kept` for the identical registration; `sync_senders` restores
     /// `memberships`.
     pub(super) fn gone(&self) {
-        self.memberships.store(0, SeqCst);
+        self.retire_with(false);
+    }
+
+    pub(super) fn suspend(&self) {
+        self.retire_with(true);
+    }
+
+    fn retire_with(&self, suspended: bool) {
         let slot = self.sizing_slot.swap(super::sizing::NO_SLOT, SeqCst);
         if slot != super::sizing::NO_SLOT {
             if let Some(sizing) = self.load_limits.sizing(self.pool) {
                 sizing.unregister(slot, &self.load);
             }
         }
-        let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
-        self.load_limits.moved_over(was, was | RETIRED);
-        let _ = self.load_limits.moved(self.pool, was, was | UNCOUNTED);
+        let mut was = self.load.over.load(SeqCst);
+        loop {
+            let next = if suspended {
+                ((was | UNCOUNTED | RETIRED) & !UNREPORTED) | SUSPENDED
+            } else {
+                (was | UNCOUNTED | RETIRED) & !SUSPENDED
+            };
+            match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
+                Ok(_) => {
+                    self.load_limits.moved_over(was, next);
+                    let _ = self.load_limits.moved(self.pool, was, next);
+                    break;
+                }
+                Err(now) => was = now,
+            }
+        }
+        self.memberships.store(0, SeqCst);
+        if suspended {
+            if let Some(lock) = self.load.room_lock.as_deref() {
+                let _guard = lock.lock();
+                self.invalidate_rooms();
+            }
+        }
     }
 
     pub(super) fn is_retired(&self) -> bool {
@@ -1106,18 +1158,15 @@ impl Since {
     /// Clears `RETIRED` while preserving overload marks for the first restate under
     /// `Admitted::kept`, balancing retired-member accounting.
     pub(super) fn revive(&self) {
+        let _room = self.load.room_lock.as_deref().map(|l| l.lock());
+        let _turn = Turn::begin(&self.load.restating);
         for stated in &*self.load.stated {
             stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
-        }
-        if let Some(lock) = self.load.room_lock.as_deref() {
-            let _guard = lock.lock();
-            let _ =
-                self.store_rooms(&[[f64::INFINITY; BandEntries::LEVELS]; super::put_out::RULES]);
         }
         self.load.near.state((i64::MAX, i64::MAX, i64::MAX));
         let mut was = self.load.over.load(SeqCst);
         loop {
-            let next = (was & OVER_MASK) | UNCOUNTED | UNREPORTED;
+            let next = (was & OVER_MASK) | UNCOUNTED;
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
                     self.load_limits.moved_over(was, next);
@@ -1126,6 +1175,9 @@ impl Since {
                 }
                 Err(now) => was = now,
             }
+        }
+        if _room.is_some() {
+            self.invalidate_rooms();
         }
         self.last_unobservable_in_flight.store(0, SeqCst);
     }

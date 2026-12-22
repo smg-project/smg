@@ -613,6 +613,9 @@ impl Booking {
         let Some(member) = member_among(senders, load_limits, pool, named) else {
             return;
         };
+        if member.is_retired() {
+            return;
+        }
         member.picked(self.part, self.left_in(pool));
         if let Some(on) = self.on.get_mut(pool) {
             *on = Some(Arc::clone(member));
@@ -1063,6 +1066,7 @@ impl Admitted {
         let senders = self.senders.load();
         let member = |pool, named| {
             member_among(&senders, load_limits, pool, named)
+                .filter(|member| !member.is_retired())
                 .map(|member| Arc::downgrade(&member.load))
         };
         let first = if pools & FIRST_POOL == 0 {
@@ -1537,7 +1541,8 @@ impl Admitted {
         let mut reopened = false;
         if let Some(members) = self.senders.load().get(&worker) {
             for since in &**members {
-                if since.load.live_worker.is_some()
+                if !since.is_retired()
+                    && since.load.live_worker.is_some()
                     && !but.is_some_and(|but| Arc::ptr_eq(but, since))
                 {
                     reopened |= since.judged();
@@ -1551,7 +1556,7 @@ impl Admitted {
     pub(crate) fn rejudge_in_flight(&self, worker: (WorkerId, u16)) {
         if let Some(members) = self.senders.load().get(&worker) {
             for since in &**members {
-                if since.load.live_worker.is_some() {
+                if !since.is_retired() && since.load.live_worker.is_some() {
                     since.rejudged();
                 }
             }
@@ -1566,7 +1571,7 @@ impl Admitted {
             .map_or_else(Vec::new, |members| {
                 members
                     .iter()
-                    .filter(|since| since.load.live_worker.is_some())
+                    .filter(|since| !since.is_retired() && since.load.live_worker.is_some())
                     .map(|since| since.load.in_flight())
                     .collect()
             })

@@ -3817,3 +3817,160 @@ async fn a_worker_read_panic_in_restate_counts_upkeep_fault_publishes_latch_and_
         drop(place(Some(ticket)).expect("turned request places after sweep"));
     }
 }
+
+#[tokio::test]
+async fn failed_automatic_rebind_preserves_request_size_veto_without_restoring_queue_capacity() {
+    use std::{
+        future::Future,
+        pin::pin,
+        sync::atomic::{AtomicU8, Ordering::SeqCst},
+        task::{Context, Poll},
+        time::Duration,
+    };
+
+    use smg_worker::test_support::{panicking_reads, PANIC_METADATA};
+
+    let doc: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "default": {
+                "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                "pick": "round-robin"
+            }
+        },
+        "admissions": {
+            "adm": {
+                "load_limits": {
+                    "single": [{
+                        "limit": 1000,
+                        "metrics": [
+                            { "name": "sent.tokens" },
+                            { "name": "request.prompt_tokens" }
+                        ]
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 4, "timeout_ms": 5000 }]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": MODEL }, "profile": "default", "admission": "adm" }]
+    }))
+    .expect("valid policy spec");
+    let engine = hosted(&doc);
+
+    let url_ab = "http://rebind-req-veto-ab:8000";
+    let mask_b = Arc::new(AtomicU8::new(0));
+    let w_b = panicking_reads(ready_worker(url_ab, MODEL), Arc::clone(&mask_b));
+    let list_b = PublishedList::new(Arc::from([Arc::clone(&w_b)]));
+    let tokens_100 = vec![1_u32; 100];
+    let tokens_500 = vec![1_u32; 500];
+    let tokens_1100 = vec![1_u32; 1100];
+    fn sized<'a>(
+        list: &'a PublishedList,
+        priority: i32,
+        tokens: &'a [u32],
+        ticket: Option<Ticket>,
+    ) -> PlaceRequest<'a> {
+        PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(tokens),
+                ..Prompt::NONE
+            },
+            ..request(priority, 0, ticket, WorkerLists::Single(list.lent()))
+        }
+    }
+
+    drop(
+        engine
+            .place(&sized(&list_b, 0, &tokens_100, None))
+            .expect("register B and cache list_b"),
+    );
+
+    let w_a = ready_worker(url_ab, MODEL);
+    let list_a = PublishedList::new(Arc::from([w_a]));
+    drop(
+        engine
+            .place(&sized(&list_a, 0, &tokens_100, None))
+            .expect("rebind same-key A"),
+    );
+    drop(list_a);
+
+    let before = engine.upkeep_faults();
+    mask_b.store(PANIC_METADATA, SeqCst);
+    engine.upkeep(Instant::now() + Duration::from_secs(1));
+    assert_eq!(
+        engine.upkeep_faults(),
+        before + 1,
+        "B metadata panic during automatic rebind must count one upkeep fault"
+    );
+    mask_b.store(0, SeqCst);
+
+    let oversized = engine.place(&sized(&list_b, 0, &tokens_1100, None));
+    assert!(
+        matches!(
+            oversized,
+            Err(Unplaced::Shed {
+                reason: ShedReason::Saturated,
+                ..
+            })
+        ),
+        "suspended binding must keep request-size veto on cached surviving B: {oversized:?}"
+    );
+
+    let Err(Unplaced::Held(t1)) = engine.place(&sized(&list_b, -100, &tokens_100, None)) else {
+        panic!("held-band request must queue while binding is suspended");
+    };
+    let (woke1, waker1) = in_flight::recording_waker();
+    let mut cx1 = Context::from_waker(&waker1);
+    let mut turn1 = pin!(engine.turn(t1));
+    assert_eq!(
+        turn1.as_mut().poll(&mut cx1),
+        Poll::Pending,
+        "suspended binding must not restore queue capacity"
+    );
+    assert!(!woke1.0.load(SeqCst));
+
+    let mut reported_workers = None;
+    engine.admission_load_limits(|use_row| {
+        reported_workers = Some(use_row.workers);
+    });
+    assert_eq!(
+        reported_workers,
+        Some(0),
+        "suspended binding must stay excluded from capacity accounting"
+    );
+
+    engine.upkeep(Instant::now() + Duration::from_secs(2));
+    assert!(
+        woke1.0.load(SeqCst),
+        "reconciling idle B on next sweep must wake waiting ticket"
+    );
+    assert_eq!(turn1.as_mut().poll(&mut cx1), Poll::Ready(Turn::Now));
+    drop(
+        engine
+            .place(&sized(&list_b, -100, &tokens_100, Some(t1)))
+            .expect("turned ticket places on reconciled B"),
+    );
+
+    let still_oversized = engine.place(&sized(&list_b, 0, &tokens_1100, None));
+    assert!(
+        matches!(
+            still_oversized,
+            Err(Unplaced::Shed {
+                reason: ShedReason::Saturated,
+                ..
+            })
+        ),
+        "reconciled idle B must still refuse 1100-token request against 1000 limit: {still_oversized:?}"
+    );
+    drop(
+        engine
+            .place(&sized(&list_b, 0, &tokens_500, None))
+            .expect("reconciled idle B must accept 500-token request"),
+    );
+    drop(list_b);
+}

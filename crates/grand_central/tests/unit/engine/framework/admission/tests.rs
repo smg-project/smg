@@ -4135,6 +4135,144 @@ fn revival_preserves_band_overload_marks_and_balances_owes() {
 }
 
 #[test]
+fn revived_member_keeps_request_room_invalid_until_restated_including_across_concurrent_rejudges() {
+    use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+
+    use smg_worker::test_support::{panicking_reads, PANIC_ROUTING_STATE};
+
+    let t0 = Instant::now();
+    let clock = DecisionClock::new();
+    let sent = Arc::new(DispatchCredit::new(SentSettings {
+        ttl_ms: None,
+        report_delay_ms: Some(0),
+        ..SentSettings::default()
+    }));
+    let mut rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&sent));
+    rule.request_terms = super::RequestTerms {
+        prompt: 1.0,
+        output: 0.0,
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.admit("cap", (1, 0), vec![rule], COUNT_ONLY, [0]);
+    let lim = admitted.load_limits(0, MODEL).expect("load limits");
+
+    let url = "http://revive-room-a:8000";
+    let mask_a = Arc::new(AtomicU8::new(0));
+    let worker_a = panicking_reads(ready_worker(url, MODEL), Arc::clone(&mask_a));
+    let id = worker_id(&*worker_a);
+    let slice_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker_a)]);
+    let token_a1 = Arc::new(());
+    let mut deferred = super::DeferredDrops::default();
+    admitted.staffed_into(
+        &lim,
+        0,
+        (&slice_a, Some(Arc::downgrade(&token_a1)), &[id], None),
+        None,
+        (&clock, t0),
+        &mut deferred,
+    );
+
+    // Retain A's `Since` as a reader paused between `standing()` and `room_for()`.
+    let since_a = admitted.member_of(&lim, 0, (id, 0)).expect("member A");
+    let rule = &lim.rules[0];
+    let stated_a = &since_a.load.stated[0];
+    assert!(
+        !rule.room_for(0, stated_a, (1100, 0)),
+        "initial 1000-token room must reject 1100-token prompt"
+    );
+
+    // Rebind A -> B so A's `Since` is retired and parked.
+    let worker_b = ready_worker(url, MODEL);
+    let list_b: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker_b)]);
+    admitted.staffed_into(
+        &lim,
+        0,
+        (&list_b, None, &[id], None),
+        None,
+        (&clock, t0 + Duration::from_millis(1)),
+        &mut deferred,
+    );
+    assert!(
+        since_a.is_retired(),
+        "A -> B rebind must retire and park A's Since"
+    );
+
+    // Rebind B -> A while A's routing_state read panics once so `revive()` runs without completing restate.
+    drop(token_a1);
+    mask_a.store(PANIC_ROUTING_STATE, SeqCst);
+    let token_a2 = Arc::new(());
+    let (_, faults) = admitted.staffed_into(
+        &lim,
+        0,
+        (&slice_a, Some(Arc::downgrade(&token_a2)), &[id], None),
+        None,
+        (&clock, t0 + Duration::from_millis(2)),
+        &mut deferred,
+    );
+    assert_eq!(faults, 1, "restate status panic must be isolated");
+    let revived = admitted.member_of(&lim, 0, (id, 0)).expect("revived A");
+    assert!(
+        Arc::ptr_eq(&since_a, &revived),
+        "B -> A rebind must revive A's parked Arc<Since>"
+    );
+    assert!(
+        !rule.room_for(0, stated_a, (1100, 0)),
+        "revive must keep request room invalid before restatement completes"
+    );
+
+    // Concurrent rejudge and room publication while uncounted bits are set must keep room invalid.
+    let _ = since_a.rejudged();
+    assert!(
+        !rule.room_for(0, stated_a, (1100, 0)),
+        "concurrent rejudge before restatement must not publish infinity room"
+    );
+    let _ = since_a.publish_request_room();
+    assert!(
+        !rule.room_for(0, stated_a, (1100, 0)),
+        "concurrent publish_request_room before restatement must not publish infinity room"
+    );
+
+    // Once restatement succeeds, valid 1000-token room rejects 1100 and accepts 500.
+    mask_a.store(0, SeqCst);
+    assert_eq!(admitted.swept(&clock, t0 + Duration::from_secs(1)).1, 0);
+    assert_eq!(
+        admitted
+            .verdicts(&lim, None)
+            .for_request(1100, 0)
+            .overloaded(Role::Single, (id, 0)),
+        Some(true),
+        "restated 1000-token room must still reject 1100-token prompt"
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&lim, None)
+            .for_request(500, 0)
+            .overloaded(Role::Single, (id, 0)),
+        Some(false),
+        "restated 1000-token room must accept 500-token prompt"
+    );
+
+    // Rejudge/publish on a retired parked Since must also keep request room invalid.
+    let list_b2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker_b)]);
+    admitted.staffed_into(
+        &lim,
+        0,
+        (&list_b2, None, &[id], None),
+        None,
+        (&clock, t0 + Duration::from_secs(2)),
+        &mut deferred,
+    );
+    assert!(since_a.is_retired());
+    let _ = since_a.rejudged();
+    let _ = since_a.publish_request_room();
+    assert!(
+        !rule.room_for(0, stated_a, (1100, 0)),
+        "rejudge/publish on retired parked Since must not publish infinity room"
+    );
+    drop((deferred, list_b, list_b2, token_a2, slice_a));
+}
+
+#[test]
 fn rebind_runtime_state_panic_preserves_other_models_live_in_flight_pool() {
     let mut admitted = Admitted::new(2);
     for (at, name) in ["model-a-if", "model-b-if"].into_iter().enumerate() {

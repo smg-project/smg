@@ -104,9 +104,10 @@ const UNCOUNTED: u64 =
 /// out the load limits that read one ([`LoadLimits::report_rules`]).
 const UNREPORTED: u64 = uncounted_bit(put_out::RULES + 1);
 const OVER_MASK: u64 = (1 << (put_out::RULES * BandEntries::LEVELS)) - 1;
+const SUSPENDED: u64 = 1 << 62;
 const RETIRED: u64 = 1 << 63;
 
-const _: () = assert!(put_out::RULES * (BandEntries::LEVELS + 1) + 1 < 63);
+const _: () = assert!(put_out::RULES * (BandEntries::LEVELS + 1) + 1 < 62);
 
 const fn has_room(word: u64, level: usize) -> bool {
     word & (UNCOUNTED | OVER << level) == 0
@@ -1014,6 +1015,7 @@ impl LoadLimits {
     fn unstated(&self) -> Box<[Stated]> {
         let levels = self.hold.entries.levels();
         let inf = || AtomicU64::new(f64::INFINITY.to_bits());
+        let neg_inf = || AtomicU64::new(f64::NEG_INFINITY.to_bits());
         let unstated = |rule: &LoadLimitRule| Stated {
             load: AtomicU64::new(0.0_f64.to_bits()),
             sends: AtomicU64::new(0.0_f64.to_bits()),
@@ -1021,7 +1023,7 @@ impl LoadLimits {
             cap: inf(),
             room: rule
                 .reads_request()
-                .then(|| (0..levels).map(|_| inf()).collect()),
+                .then(|| (0..levels).map(|_| neg_inf()).collect()),
             before_end: (self.outs.is_some() && rule.reads_sends()).then(Box::default),
         };
         self.rules.iter().map(unstated).collect()
@@ -1620,6 +1622,11 @@ impl Member {
         self.since.gone();
         self.retired = true;
     }
+
+    fn suspend(&mut self) {
+        self.since.suspend();
+        self.retired = true;
+    }
 }
 
 impl Drop for Member {
@@ -2037,10 +2044,18 @@ impl Held {
             // Publish only the minimum over all rules, before rechecking the tally.
             load.near.state(near);
             let mut freed_sized_room = false;
-            let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; put_out::RULES];
+            let mut rooms = [[f64::NEG_INFINITY; BandEntries::LEVELS]; put_out::RULES];
             for (at, ((rule, _), part)) in load_limits.readings(load).zip(&member.parts).enumerate()
             {
                 let Some((used, cap, sends)) = *part else {
+                    if rule.pool == pool
+                        && rule.reads_request()
+                        && at < rooms.len()
+                        && (load_limits.counts_nothing(rule)
+                            || (rule.reads_report() && report.is_none()))
+                    {
+                        rooms[at].fill(f64::INFINITY);
+                    }
                     continue;
                 };
                 #[cfg(test)]
@@ -2100,9 +2115,12 @@ impl Held {
                     let (over, back) = rule.marks(entries, level, cap);
                     let bit = over_bit(at, level);
                     let held = (used, sends);
-                    let track = rule.reads_request() && !load_limits.counts_nothing(rule);
-                    if track && at < rooms.len() {
-                        rooms[at][level] = load_limits.room_of(over, held, added);
+                    if rule.reads_request() && at < rooms.len() {
+                        rooms[at][level] = if load_limits.counts_nothing(rule) {
+                            f64::INFINITY
+                        } else {
+                            load_limits.room_of(over, held, added)
+                        };
                     }
                     let overloaded = if was & bit != 0 {
                         !load_limits.is_back((over, back), held, added, 0.0)
@@ -2208,7 +2226,9 @@ impl Held {
     ) -> Arc<dyn Worker> {
         let mut old = std::mem::replace(self, new);
         for member in &mut old.of {
-            member.retire();
+            if !member.retired {
+                member.retire();
+            }
             park_member(parked, &old.worker, key, member);
         }
         for m in old.of {
@@ -2305,6 +2325,9 @@ impl Held {
     }
 
     fn new_share(&self) {
+        if self.rebind_failed {
+            return;
+        }
         for member in &self.of {
             if member.load_limits.hold.follows() {
                 member.since.load.near.state((0, 0, 0));
@@ -2357,7 +2380,7 @@ impl Held {
             if member.unobservable {
                 unindex_unobservable(unobservable, member.load_limits.number(), key);
             }
-            member.retire();
+            member.suspend();
             member.parts.fill(None);
             member._observer = None;
         }
@@ -2365,6 +2388,9 @@ impl Held {
     }
 
     fn set_memberships(&self, count: usize) {
+        if self.rebind_failed {
+            return;
+        }
         for member in &self.of {
             let memberships = &member.since.memberships;
             if memberships.load(Relaxed) != count {
@@ -2601,7 +2627,7 @@ fn sync_senders(
     fn live(ws: &FxHashMap<Key, Held>, k: Key) -> Option<&Held> {
         #[cfg(test)]
         tests::count_sender_probe();
-        ws.get(&k).filter(|h| h.in_a_pool() && !h.rebind_failed)
+        ws.get(&k).filter(|h| h.in_a_pool())
     }
     let pack = |h: &Held| -> Arc<[_]> { h.of.iter().map(|m| Arc::clone(&m.since)).collect() };
     let prev = senders.load();
@@ -3279,7 +3305,7 @@ impl Admitted {
         }
         if stale_gen != 0 {
             let stale = |m: &&Member| !m.unobservable && std::ptr::eq(&*m.load_limits, load_limits);
-            for held in kept.workers.values() {
+            for held in kept.workers.values().filter(|h| !h.rebind_failed) {
                 for m in held.of.iter().filter(stale) {
                     reopened |= m.since.rejudged();
                 }
@@ -3405,7 +3431,12 @@ impl Admitted {
                     known.load_limits.share_among(among);
                 }
             }
-            for m in kept.workers.values().flat_map(|w| &w.of) {
+            for m in kept
+                .workers
+                .values()
+                .filter(|w| !w.rebind_failed)
+                .flat_map(|w| &w.of)
+            {
                 if m.load_limits.reads_request() && m.load_limits.hold.follows() {
                     m.since.publish_request_room();
                 }
@@ -3856,7 +3887,7 @@ impl Admitted {
             #[cfg(test)]
             tests::run_the_set_step();
             for since in &**pools {
-                if but.is_some_and(|but| Arc::ptr_eq(but, since)) {
+                if since.is_retired() || but.is_some_and(|but| Arc::ptr_eq(but, since)) {
                     continue;
                 }
                 since.sent(part, since.left_of(part, held));
@@ -3912,6 +3943,9 @@ impl Admitted {
                     continue;
                 }
                 let over = since.load.over.load(SeqCst);
+                if over & RETIRED != 0 {
+                    continue;
+                }
                 if over & OVER_MASK != 0
                     || since.load.restating.load(SeqCst) & 1 != 0
                     || since.load.load_panicked.load(SeqCst)
