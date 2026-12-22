@@ -19,9 +19,8 @@ use crate::service::{
     proto::{
         controller_frame, decide_answer, gateway_frame, grand_central_client::GrandCentralClient,
         Busy, Completed, ControllerFrame, DecideAnswer, DecideRequest, Decision, Dispatched,
-        EncodePlaced, FlushWorkerCacheRequest, FlushWorkerCacheResponse, GatewayFrame, Hello,
-        LeaderInfo, LeaderRequest, Released, VetoAssertion, WatchWorkersRequest, Welcome,
-        WorkerEvent,
+        EncodePlaced, GatewayFrame, Hello, LeaderInfo, LeaderRequest, Released, VetoAssertion,
+        WatchWorkersRequest, Welcome, WorkerEvent,
     },
     protocol::{
         frame_ranges::{MAX_FRAME, MAX_REQUEST_ID, VETOES_MAX},
@@ -38,6 +37,7 @@ pub use link::{DecisionUnavailable, Link, SpecPushes};
 pub use pushes::apply_pushes;
 pub(crate) use pushes::PushReader;
 
+use crate::service::proto::{FlushWorkerCacheRequest, FlushWorkerCacheResponse};
 pub use crate::service::protocol::{ANSWER_WAIT, KEEPALIVE, MAX_FLUSH_WORKERS};
 
 const SESSION_QUEUE: usize = 16;
@@ -620,8 +620,8 @@ async fn flush_worker_cache(
 ) -> Result<FlushWorkerCacheResponse, Error> {
     let mut rpc = Request::new(request);
     rpc.set_timeout(wait);
-    let response = answered("the cache flush", wait, stub.flush_worker_cache(rpc)).await??;
-    Ok(response.into_inner())
+    let r = answered("the cache flush", wait, stub.flush_worker_cache(rpc)).await??;
+    Ok(r.into_inner())
 }
 
 /// One gateway's side of the protocol over one channel.
@@ -860,14 +860,6 @@ pub mod blocking {
             request: super::WatchWorkersRequest,
         ) -> Result<super::Watch, Error> {
             self.runtime.drive(self.inner.watch_workers(request))
-        }
-
-        /// [`super::Client::flush_worker_cache`].
-        pub fn flush_worker_cache(
-            &mut self,
-            request: super::FlushWorkerCacheRequest,
-        ) -> Result<super::FlushWorkerCacheResponse, Error> {
-            self.runtime.drive(self.inner.flush_worker_cache(request))
         }
 
         /// [`super::Watch::next`] of a watch this client opened, on the client's runtime.

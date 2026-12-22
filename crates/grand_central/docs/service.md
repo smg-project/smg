@@ -79,7 +79,7 @@ Choose exactly one of `--spec-file` and `--spec-store`.
 
 | Flag | Default | Effect |
 |---|---|---|
-| `--gateway-listen` | `0.0.0.0:30100` | The gateway scope: gateways' sessions, decisions and worker list. |
+| `--gateway-listen` | `0.0.0.0:30100` | The gateway scope: gateways' sessions, decisions, worker list and `FlushWorkerCache`. |
 | `--control-listen` | `0.0.0.0:30101` | The control scope: worker registration, snapshots, explain, the spec's calls and a step-down, for operators. |
 | `--replication-listen` | `0.0.0.0:30102` | The replication scope: standby controllers. |
 | `--admin-listen` | `0.0.0.0:30103` | Probes and `/metrics`, over HTTP. |

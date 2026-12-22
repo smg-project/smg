@@ -1,12 +1,9 @@
+use std::collections::BTreeMap;
+
 use super::*;
 use crate::{
-    document::spec::{AppliedSpec, PolicySpec},
     engine::view::{Role, WireModes, WorkerId},
-    service::{
-        client::{Client, Error as ClientError, Link},
-        controller::wire::Decided,
-        protocol::MAX_FLUSH_WORKERS,
-    },
+    service::{controller::wire::Decided, protocol::MAX_FLUSH_WORKERS},
     store::WorkerFacts,
     worker_host::EventIndexes,
 };
@@ -197,10 +194,10 @@ async fn flush_worker_cache_purges_sent_trees_and_prefix_records_for_flushed_wor
     expected_both.sort_unstable();
     assert_eq!(held_prefixes(&leader, "m"), expected_both);
 
-    let (flushed_url, flushed_id, kept_url, kept_id) = if first == id_a {
-        (A, id_a, B, id_b)
+    let (flushed_url, kept_url, kept_id) = if first == id_a {
+        (A, B, id_b)
     } else {
-        (B, id_b, A, id_a)
+        (B, A, id_a)
     };
     let reply = leader
         .flush_worker_cache(flush_req(&[flushed_url, flushed_url], ""))
@@ -211,7 +208,6 @@ async fn flush_worker_cache_purges_sent_trees_and_prefix_records_for_flushed_wor
     assert_eq!(tree.tenant_token_size(&flushed_url.into()), 0);
     assert_eq!(tree.tenant_token_size(&kept_url.into()), 4);
     assert_eq!(held_prefixes(&leader, "m"), vec![kept_id]);
-    assert_ne!(flushed_id, kept_id);
 
     let unknown = leader
         .flush_worker_cache(flush_req(&["http://unknown:9999"], ""))
@@ -262,6 +258,9 @@ async fn flush_worker_cache_model_filter_scopes_purge_to_named_model_and_workers
     let p2_second = decide_on(&leader, "m2", &[211, 212, 213, 214], 4).await;
     assert_ne!(p2_first, p2_second);
 
+    let mut expected_m1 = vec![id_a, id_c];
+    expected_m1.sort_unstable();
+    assert_eq!(held_prefixes(&leader, "m1"), expected_m1);
     let mut expected_m2 = vec![id_b, id_c];
     expected_m2.sort_unstable();
     assert_eq!(held_prefixes(&leader, "m2"), expected_m2);
@@ -292,11 +291,202 @@ async fn flush_worker_cache_model_filter_scopes_purge_to_named_model_and_workers
     assert_eq!(t2.tenant_token_size(&B.into()), 4);
     assert_eq!(t2.tenant_token_size(&C.into()), 4);
     assert_eq!(held_prefixes(&leader, "m2"), expected_m2);
-    assert_ne!(id_a, id_b);
 }
 
 #[tokio::test]
+async fn flush_worker_cache_requires_exact_registration_key_and_dedups_once() {
+    let (mut elector, _standing, leader) = service_alone(&[Scope::Gateway, Scope::Control]);
+    elector.lead_at(Instant::now());
+    leader.shared.store.set_term(1);
+    let trees = lend_trees(&leader);
+    leader
+        .shared
+        .store
+        .apply(bed::keyed_cache_aware(1))
+        .expect("applied");
+
+    let id_a = register_ready(&leader, A, &["m"]);
+    let tree = trees.token_tree("m");
+    tree.insert_tokens(&[1, 2, 3, 4], A);
+    assert_eq!(decide_on(&leader, "m", &[11, 12, 13, 14], 1).await, id_a);
+    assert_eq!(held_prefixes(&leader, "m"), vec![id_a]);
+
+    let bare = A.strip_prefix("http://").expect("scheme");
+    let reply = leader
+        .flush_worker_cache(flush_req(&[bare], ""))
+        .await
+        .expect("bare url call")
+        .into_inner();
+    assert_eq!(
+        reply.workers_flushed, 0,
+        "bare address must not match scheme-qualified registration key"
+    );
+    assert_eq!(tree.tenant_token_size(&A.into()), 4);
+    assert_eq!(held_prefixes(&leader, "m"), vec![id_a]);
+
+    let reply = leader
+        .flush_worker_cache(flush_req(&[bare, A], ""))
+        .await
+        .expect("bare and canonical url call")
+        .into_inner();
+    assert_eq!(
+        reply.workers_flushed, 1,
+        "bare plus canonical URL must count registered worker once"
+    );
+    assert_eq!(tree.tenant_token_size(&A.into()), 0);
+    assert!(held_prefixes(&leader, "m").is_empty());
+}
+
+#[tokio::test]
+async fn flush_worker_cache_model_filter_matches_cardless_worker_label() {
+    let (mut elector, _standing, leader) = service_alone(&[Scope::Control]);
+    elector.lead_at(Instant::now());
+    leader.shared.store.set_term(1);
+    let trees = lend_trees(&leader);
+    leader
+        .shared
+        .store
+        .apply(bed::keyed_cache_aware(1))
+        .expect("applied");
+
+    let register_cardless = |url: &str, label_model: &str| {
+        let facts = WorkerFacts {
+            key: url.to_owned(),
+            engine: url.to_owned(),
+            incarnation: 1,
+            role: Role::Single,
+            wire_modes: WireModes::HTTP,
+            models: Vec::new(),
+            labels: BTreeMap::from([("model_id".to_owned(), label_model.to_owned())]),
+            dp_size: 1,
+            max_running: Some(4),
+            ..WorkerFacts::default()
+        };
+        bed::written_ready(&leader.shared.store, &leader.shared.objects, facts)
+    };
+    let id_a = register_cardless(A, "m1");
+    let id_b = register_cardless(B, "m2");
+
+    let t1 = trees.token_tree("m1");
+    t1.insert_tokens(&[1, 2, 3, 4], A);
+    let t2 = trees.token_tree("m2");
+    t2.insert_tokens(&[5, 6, 7, 8], B);
+
+    assert_eq!(
+        decide_on(&leader, "m1", &[101, 102, 103, 104], 1).await,
+        id_a
+    );
+    assert_eq!(
+        decide_on(&leader, "m2", &[201, 202, 203, 204], 2).await,
+        id_b
+    );
+    assert_eq!(held_prefixes(&leader, "m1"), vec![id_a]);
+    assert_eq!(held_prefixes(&leader, "m2"), vec![id_b]);
+
+    let reply = leader
+        .flush_worker_cache(flush_req(&[A, B], "m1"))
+        .await
+        .expect("named cardless flush")
+        .into_inner();
+    assert_eq!(
+        reply.workers_flushed, 1,
+        "cardless worker with model_id=m1 must match m1 filter"
+    );
+    assert_eq!(t1.tenant_token_size(&A.into()), 0);
+    assert!(held_prefixes(&leader, "m1").is_empty());
+    assert_eq!(t2.tenant_token_size(&B.into()), 4);
+    assert_eq!(held_prefixes(&leader, "m2"), vec![id_b]);
+
+    t1.insert_tokens(&[9, 10], A);
+    assert_eq!(
+        decide_on(&leader, "m1", &[111, 112, 113, 114], 3).await,
+        id_a
+    );
+    let reply = leader
+        .flush_worker_cache(flush_req(&[], "m1"))
+        .await
+        .expect("all-workers cardless flush")
+        .into_inner();
+    assert_eq!(reply.workers_flushed, 1);
+    assert_eq!(t1.total_token_size(), 0);
+    assert!(held_prefixes(&leader, "m1").is_empty());
+    assert_eq!(t2.tenant_token_size(&B.into()), 4);
+    assert_eq!(held_prefixes(&leader, "m2"), vec![id_b]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn returning_leader_clears_retained_trees_and_affinity_on_new_term() {
+    let lease = MemoryLease::new();
+    let settings = ElectionSettings {
+        duration: Duration::from_millis(200),
+        renew_period: Duration::from_millis(10),
+        renew_deadline: Duration::from_millis(150),
+    };
+    let elector = Elector::new(Box::new(lease.clone()), IDENTITY, settings)
+        .expect("the settings are in order");
+    let (standing, stood) = watch::channel(ElectionObservation::default());
+    let (store, log, feed) = journaled_at(&LeasePlace::Process, 0, 2);
+    let shared = Arc::new(
+        Shared::new(
+            ID.to_owned(),
+            ADDRESS.to_owned(),
+            &elector,
+            bed::unserved(stood),
+            bed::followed((Arc::clone(&store), log, feed)),
+            (Arc::new(StageRegistry::builtin()), &LeasePlace::Process),
+            2,
+        )
+        .expect("the deciders start"),
+    );
+    let leader = Service::new(vec![Scope::Gateway, Scope::Control], Arc::clone(&shared));
+    let trees = lend_trees(&leader);
+    store.apply(bed::keyed_cache_aware(1)).expect("applied");
+    let id_a = register_ready(&leader, A, &["m"]);
+
+    let mut running = shared.elect(elector, standing).expect("election thread");
+    let wait = Duration::from_secs(10);
+    let begun = Instant::now();
+    while shared.leading(Instant::now()) != Some(1) {
+        assert!(begun.elapsed() < wait, "replica did not acquire term 1");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let tree = trees.token_tree("m");
+    tree.insert_tokens(&[1, 2, 3, 4], A);
+    assert_eq!(decide_on(&leader, "m", &[11, 12, 13, 14], 1).await, id_a);
+    assert_eq!(tree.tenant_token_size(&A.into()), 4);
+    assert_eq!(held_prefixes(&leader, "m"), vec![id_a]);
+
+    lease.lose();
+    let retake = Instant::now();
+    while !shared.leading(Instant::now()).is_some_and(|t| t >= 2) {
+        assert!(retake.elapsed() < wait, "replica did not acquire term >= 2");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    assert_eq!(
+        tree.total_token_size(),
+        0,
+        "returning leader must clear SentTrees before serving a new term"
+    );
+    assert!(
+        held_prefixes(&leader, "m").is_empty(),
+        "returning leader must clear Affinity predictor records before serving a new term"
+    );
+
+    running.stop();
+    tokio::time::timeout(Duration::from_secs(20), running.ended())
+        .await
+        .expect("election thread ends");
+}
+
+#[cfg(feature = "follower")]
+#[tokio::test]
 async fn flush_worker_cache_over_client_and_link() {
+    use crate::{
+        document::spec::{AppliedSpec, PolicySpec},
+        service::client::{Client, Error as ClientError, Link},
+    };
     let err = Link::idle()
         .flush_worker_cache(
             proto::FlushWorkerCacheRequest::default(),

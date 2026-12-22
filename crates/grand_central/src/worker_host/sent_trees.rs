@@ -61,42 +61,23 @@ impl SentTrees {
 
     fn trees_for(&self, model: Option<&str>) -> Vec<Arc<TokenTree>> {
         let standing = self.standing.lock();
+        let pick = |kept: &Kept| Arc::clone(&kept.tree);
         match model {
-            Some(name) => standing
-                .models
-                .get(name)
-                .into_iter()
-                .map(|kept| Arc::clone(&kept.tree))
-                .collect(),
-            None => standing
-                .models
-                .values()
-                .map(|kept| Arc::clone(&kept.tree))
-                .collect(),
+            Some(name) => standing.models.get(name).map(pick).into_iter().collect(),
+            None => standing.models.values().map(pick).collect(),
         }
     }
 
-    /// Synchronously removes `addresses` from the matching model tree(s).
     pub(crate) fn forget_workers<S: AsRef<str>>(&self, addresses: &[S], model: Option<&str>) {
-        if addresses.is_empty() {
-            return;
-        }
-        let trees = self.trees_for(model);
-        if trees.is_empty() {
-            return;
-        }
-        let tenants: Vec<TenantId> = addresses
-            .iter()
-            .map(|address| TenantId::from(address.as_ref()))
-            .collect();
-        for tree in &trees {
-            for tenant in &tenants {
-                tree.remove_tenant_all(tenant);
+        if !addresses.is_empty() {
+            for tree in self.trees_for(model) {
+                for a in addresses {
+                    tree.remove_tenant_all(&TenantId::from(a.as_ref()));
+                }
             }
         }
     }
 
-    /// Synchronously empties the matching model tree(s).
     pub(crate) fn forget_all(&self, model: Option<&str>) {
         for tree in self.trees_for(model) {
             tree.evict_tenant_by_size(0);

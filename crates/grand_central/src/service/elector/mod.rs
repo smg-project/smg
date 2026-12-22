@@ -384,6 +384,7 @@ pub struct Elector {
     named: Option<Named>,
     held_take: Option<(Take, bool, Instant)>,
     started: bool,
+    before_stamp: Option<Box<dyn Fn() + Send>>,
     at_take: Option<Box<dyn Fn() + Send>>,
     unsynced: Option<Box<dyn Fn(Instant) -> Option<bool> + Send>>,
     tell: Option<Teller>,
@@ -481,6 +482,7 @@ impl Elector {
             named: None,
             held_take: None,
             started: false,
+            before_stamp: None,
             at_take: None,
             unsynced: None,
             tell: None,
@@ -518,6 +520,12 @@ impl Elector {
 
     pub fn fence(&self) -> Arc<Fence> {
         Arc::clone(&self.fence)
+    }
+
+    /// Runs on the tick's thread at each started take before the fence opens, never at a renewal.
+    #[cfg(any(test, feature = "controller"))]
+    pub(crate) fn before_stamp(&mut self, step: impl Fn() + Send + 'static) {
+        self.before_stamp = Some(Box::new(step));
     }
 
     /// Runs on the tick's thread at each started take, never at a renewal; `step` must check the
@@ -1415,6 +1423,9 @@ impl Elector {
                 self.started = taken(term, synced);
                 if self.started {
                     self.carried_unsynced = false;
+                    if let Some(step) = &self.before_stamp {
+                        step();
+                    }
                     self.stamp(term, take, now);
                     if let Some(step) = &self.at_take {
                         step();

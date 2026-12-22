@@ -467,12 +467,17 @@ async fn flush_cache_cleanup_join_error_returns_500_preserving_worker_outcomes()
         zmq_workers: 0,
         message: "Successfully flushed cache on all 1 workers".to_string(),
     };
-    let ok_response =
-        finish_flush_cache(ok_result.clone(), Some(tokio::task::spawn_blocking(|| {}))).await;
+    let ok_response = finish_flush_cache(
+        None,
+        ok_result.clone(),
+        &[],
+        Some(tokio::task::spawn_blocking(|| {})),
+    )
+    .await;
     assert_eq!(ok_response.status(), StatusCode::OK);
 
     let panicked = tokio::task::spawn_blocking(|| panic!("simulated cleanup panic"));
-    let response = finish_flush_cache(ok_result, Some(panicked)).await;
+    let response = finish_flush_cache(None, ok_result, &[], Some(panicked)).await;
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
         .await
@@ -503,7 +508,7 @@ async fn flush_cache_cleanup_join_error_returns_500_preserving_worker_outcomes()
         message: "Cache flush: 1 succeeded, 1 failed".to_string(),
     };
     let panicked = tokio::task::spawn_blocking(|| panic!("simulated partial panic"));
-    let response = finish_flush_cache(partial, Some(panicked)).await;
+    let response = finish_flush_cache(None, partial, &[], Some(panicked)).await;
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
         .await
@@ -749,7 +754,7 @@ async fn flush_cache_500_redacts_worker_urls_and_matches_206_shape() {
     assert!(raw_keys.iter().any(|u| u == &ok_url));
 
     let panicked = tokio::task::spawn_blocking(|| panic!("simulated all-ok cleanup panic"));
-    let response = finish_flush_cache(all_ok, Some(panicked)).await;
+    let response = finish_flush_cache(None, all_ok, &[], Some(panicked)).await;
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
         .await
@@ -783,7 +788,7 @@ async fn flush_cache_500_redacts_worker_urls_and_matches_206_shape() {
     assert_eq!(raw_keys, vec![ok_url]);
 
     let panicked = tokio::task::spawn_blocking(|| panic!("simulated cleanup panic"));
-    let response = finish_flush_cache(partial, Some(panicked)).await;
+    let response = finish_flush_cache(None, partial, &[], Some(panicked)).await;
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
         .await
@@ -1836,6 +1841,7 @@ mod remote_controller_flush {
     #[tokio::test]
     async fn flush_cache_ignores_unimplemented_from_older_controller() {
         let ok_url = spawn_flush_stub(StatusCode::OK).await;
+        let fail_url = spawn_flush_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
         let (addr, recorded, server) =
             spawn_stub_controller(FlushOutcome::Error(Code::Unimplemented, "older controller"))
                 .await;
@@ -1845,9 +1851,74 @@ mod remote_controller_flush {
             .register(http_worker(&ok_url, "llama", WorkerType::Regular))
             .unwrap();
 
-        let status = post_flush_cache(app_of(Arc::clone(&context))).await;
+        let (status, body) = post_flush_cache_json(app_of(Arc::clone(&context))).await;
         assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "success");
+        assert_eq!(body["controller_cache"], "unsupported", "{body}");
         assert_eq!(recorded.lock().expect("recorded").len(), 1);
+
+        context
+            .worker_registry
+            .register(http_worker(&fail_url, "llama", WorkerType::Regular))
+            .unwrap();
+        let (status, body) = post_flush_cache_json(app_of(Arc::clone(&context))).await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(body["status"], "partial_success");
+        assert_eq!(body["controller_cache"], "unsupported", "{body}");
+        assert_eq!(recorded.lock().expect("recorded").len(), 2);
+
+        keeper.stop().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn flush_cache_splits_large_url_batches_under_transport_limit() {
+        use prost::Message as _;
+
+        let (addr, recorded, server) = spawn_stub_controller(FlushOutcome::Ok).await;
+        let (context, keeper) = context_under_controller(&addr).await;
+        let gateway = Gateway::new(context.worker_registry.clone());
+        let state = AppState {
+            router: Arc::new(gateway),
+            probe_state: ProbeState::new(context.inflight_tracker.clone()),
+            context: Arc::clone(&context),
+            admission_queue: None,
+            gateway: None,
+            mesh_handler: None,
+            mesh_adapters: None,
+            secret_sources: Default::default(),
+            secrets: None,
+        };
+        let urls: Vec<String> = (0..2_048)
+            .map(|i| {
+                let prefix = format!("http://w{i:04}.example.invalid:8000/");
+                format!("{prefix}{}", "x".repeat(2_048 - prefix.len()))
+            })
+            .collect();
+        assert!(urls.iter().all(|u| u.len() == 2_048));
+
+        let outcome = flush_controller_cache(&state, &urls).await;
+        assert_eq!(
+            outcome,
+            Ok(false),
+            "expected chunked flush to succeed: {outcome:?}"
+        );
+        let calls = recorded.lock().expect("recorded").clone();
+        assert!(
+            calls.len() > 1,
+            "expected multiple batches, got {}",
+            calls.len()
+        );
+        let mut received = Vec::with_capacity(urls.len());
+        for call in &calls {
+            assert!(
+                call.encoded_len() <= 2 * 1024 * 1024,
+                "batch encoded to {} bytes (> 2 MiB)",
+                call.encoded_len()
+            );
+            received.extend(call.worker_urls.iter().cloned());
+        }
+        assert_eq!(received, urls);
 
         keeper.stop().await;
         server.abort();
@@ -1881,5 +1952,56 @@ mod remote_controller_flush {
         assert_eq!(body["status"], "error");
         let err = body["cache_cleanup_error"].as_str().unwrap_or("");
         assert!(err.contains("controller link is unavailable"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn flush_cache_runs_controller_purge_even_when_local_cleanup_panics() {
+        let (addr, recorded, server) =
+            spawn_stub_controller(FlushOutcome::Error(Code::Unavailable, "controller down")).await;
+        let (context, keeper) = context_under_controller(&addr).await;
+        let gateway = Gateway::new(context.worker_registry.clone());
+        let state = AppState {
+            router: Arc::new(gateway),
+            probe_state: ProbeState::new(context.inflight_tracker.clone()),
+            context: Arc::clone(&context),
+            admission_queue: None,
+            gateway: None,
+            mesh_handler: None,
+            mesh_adapters: None,
+            secret_sources: Default::default(),
+            secrets: None,
+        };
+        let flushed = vec!["http://w1:8000".to_owned()];
+        let result = FlushCacheResult {
+            successful: flushed.clone(),
+            failed: vec![],
+            total_workers: 1,
+            http_workers: 1,
+            grpc_workers: 0,
+            zmq_workers: 0,
+            message: "Successfully flushed cache on all 1 workers".to_owned(),
+        };
+        let panicked = tokio::task::spawn_blocking(|| panic!("simulated local cleanup panic"));
+        let response = finish_flush_cache(Some(&state), result, &flushed, Some(panicked)).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let calls = recorded.lock().expect("recorded").clone();
+        assert_eq!(
+            calls.len(),
+            1,
+            "controller purge must still run when local cleanup fails to join"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        let err = body["cache_cleanup_error"].as_str().unwrap_or("");
+        assert!(
+            err.contains("simulated local cleanup panic")
+                && err.contains("controller cache flush failed"),
+            "expected both local and controller errors joined, got {body}"
+        );
+
+        keeper.stop().await;
+        server.abort();
     }
 }

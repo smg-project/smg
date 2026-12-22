@@ -4,8 +4,12 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use parking_lot::MutexGuard;
+#[cfg(feature = "controller")]
+use rustc_hash::FxHashSet;
 #[cfg(feature = "discovery")]
 use smg_worker::identity::endpoint::EndpointKey;
+#[cfg(feature = "controller")]
+use smg_worker::registry::worker_model_ids;
 use smg_worker::registry::Generation;
 #[cfg(any(test, feature = "controller"))]
 use smg_worker::{identity::basic::Worker, worker::WorkerStatus as ObjectStatus};
@@ -124,53 +128,41 @@ impl<G: Generation> Objects<G> {
         }
     }
 
-    /// Resolves `urls` (or every standing worker when empty), optionally filtered to workers that
-    /// list `model`, returning `(urls_to_purge, worker_ids, matched_count)`.
+    /// Resolves `urls` (or all standing workers) filtered by `model`, returning `(urls, ids)`.
     #[cfg(feature = "controller")]
     pub(crate) fn flush_targets(
         &self,
         urls: &[String],
         model: Option<&str>,
-    ) -> (Vec<String>, Vec<WorkerId>, u32) {
-        let serves = |worker: &dyn Worker| {
-            model.is_none_or(|wanted| worker.any_model(&mut |card| card.id == wanted))
-        };
-        if urls.is_empty() {
-            let held = self.held.read();
-            let mut target_urls = Vec::new();
-            let mut ids = Vec::new();
-            for (&id, (_, laid)) in &held.objects {
-                if serves(laid.object.as_ref()) {
-                    target_urls.push(laid.object.url().to_owned());
-                    ids.push(id);
-                }
-            }
-            let matched = u32::try_from(ids.len()).unwrap_or(u32::MAX);
-            return (target_urls, ids, matched);
-        }
-        let mut seen = rustc_hash::FxHashSet::default();
-        let looked_up: Vec<(&str, Option<smg_worker::registry::WorkerId>)> = urls
+    ) -> (Vec<String>, Vec<WorkerId>) {
+        let serves = |w| model.is_none_or(|m| worker_model_ids(w).iter().any(|id| id == m));
+        let mut seen = FxHashSet::default();
+        let found: Vec<_> = urls
             .iter()
-            .map(String::as_str)
-            .filter(|url| seen.insert(*url))
-            .map(|url| (url, self.registry.get_id_by_url(url)))
+            .filter(|u| seen.insert(u.as_str()))
+            .map(|u| (u.as_str(), self.registry.get_id_by_url_or_reservation(u)))
             .collect();
         let held = self.held.read();
-        let mut target_urls = Vec::with_capacity(looked_up.len());
-        let mut ids = Vec::with_capacity(looked_up.len());
-        let mut matched = 0u32;
-        for (url, object_id) in looked_up {
-            match object_id.and_then(|id| held.rows.get(&id)) {
-                Some(laid) if serves(laid.object.as_ref()) => {
-                    ids.push(laid.remainder.standing.row);
-                    target_urls.push(url.to_owned());
-                    matched = matched.saturating_add(1);
+        if urls.is_empty() {
+            return held
+                .objects
+                .iter()
+                .filter(|(_, (_, l))| serves(&l.object))
+                .map(|(&id, (_, l))| (l.object.url().to_owned(), id))
+                .unzip();
+        }
+        let (mut seen_ids, mut out, mut ids) = (FxHashSet::default(), Vec::new(), Vec::new());
+        for (url, oid) in found {
+            match oid.and_then(|id| held.rows.get(&id)) {
+                Some(l) if serves(&l.object) && seen_ids.insert(l.remainder.standing.row) => {
+                    ids.push(l.remainder.standing.row);
+                    out.push(l.object.url().to_owned());
                 }
                 Some(_) => {}
-                None => target_urls.push(url.to_owned()),
+                None => out.push(url.to_owned()),
             }
         }
-        (target_urls, ids, matched)
+        (out, ids)
     }
 
     /// Runs `after` under the holder's turn with `acc` populated from standing discovery rows

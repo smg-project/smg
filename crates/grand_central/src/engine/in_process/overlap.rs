@@ -333,30 +333,38 @@ struct RecordEpochs {
     flush: u64,
 }
 
+type WorkerEpochs = FxHashMap<WorkerId, u64>;
+type FlushedEpochs = (WorkerEpochs, FxHashMap<Box<str>, WorkerEpochs>);
+
 #[derive(Default)]
 struct FlushEpochs {
     epoch: AtomicU64,
-    by_worker: ArcSwapOption<FxHashMap<WorkerId, u64>>,
+    by_worker: ArcSwapOption<FlushedEpochs>,
     updating: Mutex<()>,
 }
 
 impl FlushEpochs {
     #[cold]
     #[inline(never)]
-    fn flushed_after(&self, worker: WorkerId, since: u64) -> bool {
+    fn flushed_after(&self, model: &str, worker: WorkerId, since: u64) -> bool {
         let map = self.by_worker.load();
+        let after = |e: &WorkerEpochs| e.get(&worker).is_some_and(|&at| at > since);
         map.as_deref()
-            .is_some_and(|m| m.get(&worker).is_some_and(|&at| at > since))
+            .is_some_and(|(all, by)| after(all) || by.get(model).is_some_and(after))
     }
 
     /// The caller holds `updating` through the whole pass, so `forget`/`keep`/`forget_prefixes`
     /// stay serial and a record's `flushed_at` never names a flush it has not taken; the map is
     /// stored ahead of the epoch, which a reader checks first.
-    fn advance(&self, workers: &[WorkerId]) -> u64 {
+    fn advance(&self, model: Option<&str>, workers: &[WorkerId]) -> u64 {
         let next = self.epoch.load(Ordering::Relaxed) + 1;
         let prev = self.by_worker.load();
         let mut map = prev.as_deref().cloned().unwrap_or_default();
-        map.extend(workers.iter().map(|&w| (w, next)));
+        let target = match model {
+            Some(name) => map.1.entry(name.into()).or_default(),
+            None => &mut map.0,
+        };
+        target.extend(workers.iter().map(|&w| (w, next)));
         self.by_worker.store(Some(Arc::new(map)));
         self.epoch.store(next, Ordering::Release);
         next
@@ -477,10 +485,10 @@ impl Affinity {
 
     /// `leaves` is read again after the flush map; see [`PrefixRecord::stands`].
     #[inline(always)]
-    fn stands(&self, worker: WorkerId, epochs: AffinityEpochs) -> bool {
+    fn stands(&self, model: &str, worker: WorkerId, epochs: AffinityEpochs) -> bool {
         self.leaves.load(Ordering::Acquire) == epochs.leaves
             && (self.flushes.epoch.load(Ordering::Acquire) == epochs.flush
-                || (!self.flushes.flushed_after(worker, epochs.flush)
+                || (!self.flushes.flushed_after(model, worker, epochs.flush)
                     && self.leaves.load(Ordering::Acquire) == epochs.leaves))
     }
 
@@ -507,12 +515,10 @@ impl Affinity {
             return;
         }
         let _updating = self.flushes.updating.lock();
-        let epoch = self.flushes.advance(workers);
+        let epoch = self.flushes.advance(model, workers);
         for (recorded, record) in self.records.lock().iter() {
             if model.is_none_or(|name| recorded.as_ref() == name) {
                 record.forget_many(workers, Some(epoch));
-            } else {
-                record.flushed_at.fetch_max(epoch, Ordering::Release);
             }
         }
     }
@@ -630,6 +636,7 @@ impl Affinity {
                 let left = self.left_past.load(Ordering::Relaxed);
                 let flushes = Arc::clone(&self.flushes);
                 let record = Arc::new(PrefixRecord::new(
+                    model.into(),
                     bound(size),
                     left,
                     generation,
@@ -652,6 +659,7 @@ impl Affinity {
 }
 
 struct PrefixRecord {
+    model: Box<str>,
     predictor: RwLock<PrefixPredictor>,
     boundaries: Option<Box<[u32]>>,
     bound: AtomicUsize,
@@ -788,6 +796,7 @@ impl PrefixRecord {
     const SWEEP: usize = 64;
 
     fn new(
+        model: Box<str>,
         bound: usize,
         left: u64,
         generation: u64,
@@ -796,6 +805,7 @@ impl PrefixRecord {
     ) -> Self {
         let flushed_at = flushes.epoch.load(Ordering::Acquire);
         Self {
+            model,
             predictor: RwLock::new(PrefixPredictor::new(bound)),
             boundaries: boundaries.map(Into::into),
             bound: AtomicUsize::new(bound),
@@ -833,7 +843,9 @@ impl PrefixRecord {
         !self.retired()
             && self.left.load(Ordering::Relaxed) == epochs.left
             && (self.flushed_at.load(Ordering::Acquire) == epochs.flush
-                || (!self.flushes.flushed_after(target, epochs.flush)
+                || (!self
+                    .flushes
+                    .flushed_after(&self.model, target, epochs.flush)
                     && self.left.load(Ordering::Acquire) == epochs.left))
     }
 
@@ -2943,6 +2955,17 @@ pub(super) fn decide_behind<'p, 'h>(
     epochs: AffinityEpochs,
     made: Decision,
 ) -> Decision {
+    let mut named = None;
+    let registered = workers.first().map_or(facts.model, |first| {
+        first.any_model(&mut |c| {
+            if c.id == facts.model || (named.is_none() && c.matches(facts.model)) {
+                named = Some(c.id.clone());
+            }
+            c.id == facts.model
+        });
+        first.model_id()
+    });
+    let model = named.as_deref().unwrap_or(registered);
     let refused = Cell::new(false);
     decide_hashed::<Never>(
         affinity,
@@ -2961,7 +2984,7 @@ pub(super) fn decide_behind<'p, 'h>(
             {
                 return false;
             }
-            let stands = affinity.stands(target.id, epochs);
+            let stands = affinity.stands(model, target.id, epochs);
             refused.set(!stands);
             stands
         },

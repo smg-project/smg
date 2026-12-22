@@ -368,17 +368,26 @@ async fn a_next_life_that_moved_a_fact_of_its_row_hides_no_other_workers_match()
 }
 
 #[tokio::test]
-async fn a_replica_that_leads_again_reads_the_tree_it_wrote_before() {
-    let (mut bed, _trees) = tree_bed();
-    let sent = picked(&bed.ask(hashed(1, 100)).await);
+async fn a_replica_that_leads_again_clears_the_tree_it_wrote_before() {
+    use crate::service::controller::replication::election;
+
+    let (mut bed, trees) = tree_bed();
+    let _sent = picked(&bed.ask(hashed(1, 100)).await);
+    assert_eq!(trees.token_tree(MODEL).total_token_size(), ENTRY);
     assert!(bed.elector.release().expect("the release"));
     let answer = bed.ask(hashed(2, 101)).await;
     assert_eq!(busy(&answer), Reason::NotLeader);
-    let tick = bed.elector.tick(bed.script.taken).expect("the take");
+    let tick = bed
+        .elector
+        .tick_taking(bed.script.taken, |term, synced| {
+            trees.forget_all(None);
+            election::taken(&bed.store, term, synced)
+        })
+        .expect("the take");
     assert_eq!(tick, TickOutcome::Acquired { term: 2 });
-    bed.store.set_term(2);
+    assert_eq!(trees.token_tree(MODEL).total_token_size(), 0);
     let again = bed.ask(hashed(3, 102)).await;
-    assert_eq!((again.term, picked(&again)), (2, sent));
+    assert_eq!(again.term, 2);
 }
 
 /// When the total exceeds 32 bits here, the full match and prompt size both cap at `u32::MAX`.
