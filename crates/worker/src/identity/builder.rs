@@ -3,6 +3,8 @@ use std::{collections::HashMap, marker::PhantomData, sync::Arc, time::Duration};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use tokio::sync::mpsc;
 
+#[cfg(feature = "workflow")]
+use super::basic::ExplicitCardFields;
 use super::{
     basic::{
         BasicWorker, CardIndex, ConnectionMode, RuntimeType, WorkerMetadata, WorkerRuntime,
@@ -71,9 +73,9 @@ pub struct BasicWorkerBuilder<D = NoConnector> {
     connect_signal_tx: Option<mpsc::UnboundedSender<WorkerSignal>>,
     overload_defaults: OverloadThresholds,
     discovered_labels: HashMap<String, String>,
-    /// The operator's raw card from registration; carried by `carrying`,
-    /// cleared by `from_spec`.
-    pub(crate) operator_card: Option<Arc<ModelCard>>,
+    /// Card fields set by hand at registration; carried by `carrying`, cleared by `from_spec`.
+    #[cfg(feature = "workflow")]
+    pub(crate) explicit_card_fields: ExplicitCardFields,
 }
 
 impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
@@ -106,7 +108,8 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             connect_signal_tx: None,
             overload_defaults: OverloadThresholds::default(),
             discovered_labels: HashMap::new(),
-            operator_card: None,
+            #[cfg(feature = "workflow")]
+            explicit_card_fields: ExplicitCardFields::empty(),
         }
     }
 
@@ -139,7 +142,10 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             builder.key_check = previous.key_check.clone();
             builder = builder.circuit_breaker_config(previous.circuit_breaker_config());
             builder.zmq_rank_discovery = previous.zmq_rank_discovery.clone();
-            builder.operator_card.clone_from(&previous.operator_card);
+            #[cfg(feature = "workflow")]
+            {
+                builder.explicit_card_fields = previous.explicit_card_fields;
+            }
             builder
                 .http_request_base_url
                 .clone_from(&previous.http_request_base_url);
@@ -382,14 +388,21 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
 
     /// Set models this worker can serve.
     pub fn models(mut self, models: impl Into<WorkerModels>) -> Self {
-        self.spec.models = models.into();
+        let models = models.into();
+        #[cfg(feature = "workflow")]
+        if !matches!(
+            (&self.spec.models, &models),
+            (WorkerModels::Single(prev), WorkerModels::Single(next)) if prev.id == next.id
+        ) {
+            self.explicit_card_fields = ExplicitCardFields::empty();
+        }
+        self.spec.models = models;
         self
     }
 
     /// Set a single model this worker can serve.
-    pub fn model(mut self, model: ModelCard) -> Self {
-        self.spec.models = WorkerModels::Single(Box::new(model));
-        self
+    pub fn model(self, model: ModelCard) -> Self {
+        self.models(WorkerModels::Single(Box::new(model)))
     }
 
     /// Make the worker data-parallel rank `rank` of `size`, its URL becoming that rank's URL.
@@ -519,7 +532,8 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             resilience,
             completion_sink: Arc::new(std::sync::RwLock::new(None)),
             metric_handles,
-            operator_card: self.operator_card,
+            #[cfg(feature = "workflow")]
+            explicit_card_fields: self.explicit_card_fields,
         }
     }
 }

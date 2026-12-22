@@ -1702,6 +1702,361 @@ async fn carrying_a_worker_keeps_its_card_record_and_reregistering_replaces_it()
 }
 
 #[tokio::test]
+async fn hand_set_card_fields_stand_at_registration_and_over_label_changes_or_removals() {
+    let host = ordinary_host();
+    let labels_map = HashMap::from([(0, "neg".to_string()), (1, "pos".to_string())]);
+    let matching = [
+        ("model_type", "llama"),
+        ("architectures", r#"["LlamaForCausalLM"]"#),
+        ("id2label_json", r#"{"0":"neg","1":"pos"}"#),
+        ("context_length", "4096"),
+        ("tokenizer_path", "/tok/a"),
+        ("tool_parser", "json"),
+        ("reasoning_parser", "qwen3"),
+    ];
+    let moved = [
+        ("model_type", "qwen3"),
+        ("architectures", r#"["Qwen3ForCausalLM"]"#),
+        ("num_labels", "3"),
+        ("context_length", "8192"),
+        ("tokenizer_path", "/tok/b"),
+        ("tool_parser", "steptml"),
+        ("reasoning_parser", "deepseek-r1"),
+    ];
+    let own = ModelCard::new("m")
+        .with_hf_model_type("llama")
+        .with_architectures(vec!["LlamaForCausalLM".to_string()])
+        .with_id2label(labels_map.clone())
+        .with_context_length(4096)
+        .with_tokenizer_path("/tok/a")
+        .with_tool_parser("json")
+        .with_reasoning_parser("qwen3");
+
+    let worker = registered_local(Some(own.clone()), &matching, &host).await;
+    let card = worker.models().remove(0);
+    for target in [&moved[..], &[][..]] {
+        let (next, changed) = card_for_worker_labels(
+            worker.as_ref(),
+            &card,
+            &labels_of(&matching),
+            &labels_of(target),
+        );
+        assert_eq!(next.hf_model_type.as_deref(), Some("llama"));
+        assert_eq!(next.architectures, ["LlamaForCausalLM"]);
+        assert_eq!(next.id2label, labels_map);
+        assert_eq!(next.num_labels, 2);
+        assert_eq!(next.context_length, Some(4096));
+        assert_eq!(next.tokenizer_path.as_deref(), Some("/tok/a"));
+        assert_eq!(next.tool_parser.as_deref(), Some("json"));
+        assert_eq!(next.reasoning_parser.as_deref(), Some("qwen3"));
+        assert!(changed.is_empty(), "target={target:?} changed={changed:?}");
+    }
+
+    let conflicting = registered_local(Some(own), &moved, &host).await;
+    let conflicting_card = conflicting.models().remove(0);
+    assert_eq!(conflicting_card.hf_model_type.as_deref(), Some("llama"));
+    assert_eq!(conflicting_card.architectures, ["LlamaForCausalLM"]);
+    assert_eq!(conflicting_card.id2label, labels_map);
+    assert_eq!(conflicting_card.num_labels, 2);
+
+    let count_only = registered_local(
+        Some(ModelCard::new("m").with_num_labels(3)),
+        &[("num_labels", "3")],
+        &host,
+    )
+    .await;
+    let count_card = count_only.models().remove(0);
+    assert!(count_card.id2label.is_empty());
+    assert_eq!(count_card.num_labels, 3);
+    for (before, target) in [
+        (&[("num_labels", "3")][..], &[("num_labels", "5")][..]),
+        (&[("num_labels", "3")][..], &[][..]),
+        (&[][..], &[("id2label_json", r#"{"0":"a","1":"b"}"#)][..]),
+    ] {
+        let (next, changed) = card_for_worker_labels(
+            count_only.as_ref(),
+            &count_card,
+            &labels_of(before),
+            &labels_of(target),
+        );
+        assert!(
+            next.id2label.is_empty(),
+            "before={before:?} target={target:?}"
+        );
+        assert_eq!(next.num_labels, 3);
+        assert!(changed.is_empty(), "before={before:?} target={target:?}");
+    }
+}
+
+#[tokio::test]
+async fn hand_set_model_type_stands_while_label_derived_vision_follows() {
+    let host = ordinary_host();
+    let (emb, emb_changed) = updated_registered(
+        ModelCard::new("m").with_model_type(ModelType::EMBEDDINGS),
+        &[("is_embedding", "true")],
+        &[],
+        &host,
+    )
+    .await;
+    assert_eq!(
+        (emb.model_type, emb_changed),
+        (ModelType::EMBEDDINGS, Vec::new())
+    );
+
+    let (rerank, rerank_changed) = updated_registered(
+        ModelCard::new("m").with_model_type(ModelType::RERANK),
+        &[("is_generation", "false"), ("model_type", "reranker")],
+        &[],
+        &host,
+    )
+    .await;
+    assert_eq!(
+        (rerank.model_type, rerank.hf_model_type, rerank_changed),
+        (ModelType::RERANK, None, vec!["hf_model_type"])
+    );
+
+    for target in [&[("supports_vision", "false")][..], &[][..]] {
+        let (vision, vision_changed) = updated_registered(
+            ModelCard::new("m").with_model_type(ModelType::VISION_LLM),
+            &[("supports_vision", "true")],
+            target,
+            &host,
+        )
+        .await;
+        assert_eq!(
+            (vision.model_type, vision_changed),
+            (ModelType::VISION_LLM, Vec::new())
+        );
+    }
+
+    let (llm, llm_changed) =
+        updated_registered(ModelCard::new("m"), &[], &[("is_embedding", "true")], &host).await;
+    assert_eq!((llm.model_type, llm_changed), (ModelType::LLM, Vec::new()));
+
+    let vlm = registered_local(
+        Some(ModelCard::new("m").with_context_length(4096)),
+        &[],
+        &host,
+    )
+    .await;
+    let card = vlm.models().remove(0);
+    let (with_vision, gained) = card_for_worker_labels(
+        vlm.as_ref(),
+        &card,
+        &HashMap::new(),
+        &labels_of(&[("supports_vision", "true")]),
+    );
+    assert_eq!(
+        (with_vision.model_type, with_vision.context_length, gained),
+        (ModelType::VISION_LLM, Some(4096), vec!["model_type"])
+    );
+    let carried: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::carrying(&vlm)
+            .model(with_vision.clone())
+            .build(),
+    );
+    let (without_vision, dropped) = card_for_worker_labels(
+        carried.as_ref(),
+        &with_vision,
+        &labels_of(&[("supports_vision", "true")]),
+        &HashMap::new(),
+    );
+    assert_eq!(
+        (
+            without_vision.model_type,
+            without_vision.context_length,
+            dropped
+        ),
+        (ModelType::LLM, Some(4096), vec!["model_type"])
+    );
+
+    let (mm_emb, mm_changed) = updated_registered(
+        ModelCard::new("m").with_model_type(ModelType::EMBEDDINGS),
+        &[("is_embedding", "true"), ("supports_vision", "true")],
+        &[("is_embedding", "true")],
+        &host,
+    )
+    .await;
+    assert_eq!(
+        (mm_emb.model_type, mm_changed),
+        (ModelType::EMBEDDINGS, vec!["model_type"])
+    );
+}
+
+#[tokio::test]
+async fn unset_card_fields_follow_label_changes_and_removals() {
+    let host = ordinary_host();
+    let initial = [
+        ("served_model_name", "m"),
+        ("model_type", "llama"),
+        ("architectures", r#"["LlamaForCausalLM"]"#),
+        ("id2label_json", r#"{"0":"neg","1":"pos"}"#),
+        ("context_length", "4096"),
+        ("tokenizer_path", "/tok/a"),
+        ("tool_parser", "json"),
+        ("reasoning_parser", "qwen3"),
+        ("supports_vision", "true"),
+    ];
+    let updated = [
+        ("served_model_name", "m"),
+        ("model_type", "qwen3"),
+        ("architectures", r#"["Qwen3ForCausalLM"]"#),
+        ("num_labels", "3"),
+        ("context_length", "8192"),
+        ("tokenizer_path", "/tok/b"),
+        ("tool_parser", "steptml"),
+        ("reasoning_parser", "deepseek-r1"),
+        ("is_embedding", "true"),
+    ];
+    let wildcard = registered_local(None, &initial, &host).await;
+    let card = wildcard.models().remove(0);
+    let (moved, changed) = card_for_worker_labels(
+        wildcard.as_ref(),
+        &card,
+        &labels_of(&initial),
+        &labels_of(&updated),
+    );
+    assert_eq!(moved.model_type, ModelType::EMBEDDINGS);
+    assert_eq!(moved.hf_model_type.as_deref(), Some("qwen3"));
+    assert_eq!(moved.architectures, ["Qwen3ForCausalLM"]);
+    assert_eq!(moved.num_labels, 3);
+    assert_eq!(moved.id2label.len(), 3);
+    assert_eq!(moved.context_length, Some(8192));
+    assert_eq!(moved.tokenizer_path.as_deref(), Some("/tok/b"));
+    assert_eq!(moved.tool_parser.as_deref(), Some("steptml"));
+    assert_eq!(moved.reasoning_parser.as_deref(), Some("deepseek-r1"));
+    assert_eq!(
+        changed,
+        vec![
+            "model_type",
+            "hf_model_type",
+            "architectures",
+            "id2label",
+            "num_labels",
+            "context_length",
+            "tokenizer_path",
+            "tool_parser",
+            "reasoning_parser",
+        ]
+    );
+
+    let (cleared, cleared_fields) = card_for_worker_labels(
+        wildcard.as_ref(),
+        &moved,
+        &labels_of(&updated),
+        &labels_of(&[("served_model_name", "m")]),
+    );
+    assert_eq!(cleared.model_type, ModelType::LLM);
+    assert_eq!(cleared.hf_model_type, None);
+    assert!(cleared.architectures.is_empty());
+    assert!(cleared.id2label.is_empty());
+    assert_eq!(cleared.num_labels, 0);
+    assert_eq!(cleared.context_length, None);
+    assert_eq!(cleared.tokenizer_path, None);
+    assert_eq!(cleared.tool_parser, None);
+    assert_eq!(cleared.reasoning_parser, None);
+    assert_eq!(cleared_fields, changed);
+
+    let partial = registered_local(
+        Some(ModelCard::new("m").with_context_length(4096)),
+        &initial,
+        &host,
+    )
+    .await;
+    let partial_card = partial.models().remove(0);
+    let (partial_next, partial_changed) = card_for_worker_labels(
+        partial.as_ref(),
+        &partial_card,
+        &labels_of(&initial),
+        &labels_of(&updated),
+    );
+    assert_eq!(partial_next.context_length, Some(4096));
+    assert_eq!(partial_next.model_type, ModelType::LLM);
+    assert_eq!(partial_next.hf_model_type.as_deref(), Some("qwen3"));
+    assert_eq!(partial_next.architectures, ["Qwen3ForCausalLM"]);
+    assert_eq!(partial_next.num_labels, 3);
+    assert_eq!(partial_next.tokenizer_path.as_deref(), Some("/tok/b"));
+    assert_eq!(partial_next.tool_parser.as_deref(), Some("steptml"));
+    assert_eq!(
+        partial_next.reasoning_parser.as_deref(),
+        Some("deepseek-r1")
+    );
+    assert!(!partial_changed.contains(&"context_length"));
+    assert!(partial_changed.contains(&"hf_model_type"));
+    assert!(partial_changed.contains(&"architectures"));
+    assert!(partial_changed.contains(&"id2label"));
+    assert!(partial_changed.contains(&"num_labels"));
+}
+
+#[tokio::test]
+async fn carrying_cloning_and_retargeting_card_provenance() {
+    let host = ordinary_host();
+    let before = labels_of(&[
+        ("model_type", "llama"),
+        ("architectures", r#"["LlamaForCausalLM"]"#),
+        ("context_length", "4096"),
+    ]);
+    let now = labels_of(&[
+        ("model_type", "qwen3"),
+        ("architectures", r#"["Qwen3ForCausalLM"]"#),
+        ("context_length", "8192"),
+    ]);
+    let pinned = registered_local(
+        Some(
+            ModelCard::new("m")
+                .with_hf_model_type("llama")
+                .with_architectures(vec!["LlamaForCausalLM".to_string()])
+                .with_context_length(4096),
+        ),
+        &[
+            ("model_type", "llama"),
+            ("architectures", r#"["LlamaForCausalLM"]"#),
+            ("context_length", "4096"),
+        ],
+        &host,
+    )
+    .await;
+
+    let cloned: Arc<dyn Worker> = Arc::new(
+        pinned
+            .as_any()
+            .downcast_ref::<BasicWorker>()
+            .unwrap()
+            .clone(),
+    );
+    let carried: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::carrying(&pinned)
+            .models(WorkerModels::Single(Box::new(pinned.models().remove(0))))
+            .build(),
+    );
+    for worker in [&cloned, &carried] {
+        let card = worker.models().remove(0);
+        let (next, changed) = card_for_worker_labels(worker.as_ref(), &card, &before, &now);
+        assert_eq!(next.hf_model_type.as_deref(), Some("llama"));
+        assert_eq!(next.architectures, ["LlamaForCausalLM"]);
+        assert_eq!(next.context_length, Some(4096));
+        assert!(changed.is_empty());
+    }
+
+    let other_card = ModelCard::new("other").with_context_length(4096);
+    let (other_next, other_changed) =
+        card_for_worker_labels(pinned.as_ref(), &other_card, &before, &now);
+    assert_eq!(other_next.context_length, Some(8192));
+    assert!(other_changed.contains(&"context_length"));
+
+    let retargeted: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::carrying(&pinned)
+            .model(ModelCard::new("other").with_context_length(4096))
+            .build(),
+    );
+    let retargeted_card = retargeted.models().remove(0);
+    let (retargeted_next, retargeted_changed) =
+        card_for_worker_labels(retargeted.as_ref(), &retargeted_card, &before, &now);
+    assert_eq!(retargeted_next.context_length, Some(8192));
+    assert!(retargeted_changed.contains(&"context_length"));
+}
+
+#[tokio::test]
 async fn prefill_and_encode_adopt_discovered_bootstrap_port_unless_configured() {
     for (worker_type, configured, discovered, expected) in [
         (WorkerType::Prefill, None, Some("8999"), Some(8999)),
