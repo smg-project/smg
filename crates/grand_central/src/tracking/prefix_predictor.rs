@@ -134,6 +134,19 @@ fn stamp_at(stamp: u64, ends: &[(usize, Option<u64>)], depth: usize) -> u64 {
     })
 }
 
+#[cfg(any(test, feature = "in-process"))]
+pub(crate) struct SweepSim {
+    offset: usize,
+    waiting_head: u32,
+    oldest_head: u32,
+    push_waiting: Vec<u32>,
+    push_oldest: Vec<u32>,
+    cleared: FxHashSet<u32>,
+    dropped: FxHashSet<u32>,
+    unlinked: FxHashSet<u32>,
+    dec_after: FxHashMap<u32, u32>,
+}
+
 /// What a read found: the deepest block of the request that a worker of the pool was sent, and the
 /// workers sent it.
 #[derive(Clone, Copy, Debug)]
@@ -512,62 +525,264 @@ impl PrefixPredictor {
     }
 
     #[cfg(any(test, feature = "in-process"))]
+    pub(crate) fn sweep_sim(&self) -> SweepSim {
+        SweepSim {
+            offset: 0,
+            waiting_head: self.waiting,
+            oldest_head: self.oldest,
+            push_waiting: Vec::new(),
+            push_oldest: Vec::new(),
+            cleared: FxHashSet::default(),
+            dropped: FxHashSet::default(),
+            unlinked: FxHashSet::default(),
+            dec_after: FxHashMap::default(),
+        }
+    }
+
+    #[cfg(any(test, feature = "in-process"))]
+    fn pop_waiting(&self, sim: &mut SweepSim, keep: u32, touched: &[u32]) -> Option<u32> {
+        while let Some(at) = sim.push_waiting.pop() {
+            if at != keep && !sim.dropped.contains(&at) {
+                return Some(at);
+            }
+        }
+        while sim.waiting_head != NONE {
+            let at = sim.waiting_head;
+            sim.waiting_head = self.block(at).newer;
+            if at != keep && !sim.dropped.contains(&at) && !touched.contains(&at) {
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    #[cfg(any(test, feature = "in-process"))]
+    fn has_live_waiting(&self, mut head: u32, dropped: &FxHashSet<u32>) -> bool {
+        while head != NONE {
+            if !dropped.contains(&head) {
+                return true;
+            }
+            head = self.block(head).newer;
+        }
+        false
+    }
+
+    #[cfg(any(test, feature = "in-process"))]
+    fn sim_drop_parent(&self, sim: &mut SweepSim, at: u32, keep: u32, touched: &[u32]) {
+        let parent = self.block(at).before;
+        if parent == NONE {
+            return;
+        }
+        let dec = sim.dec_after.entry(parent).or_default();
+        *dec += 1;
+        let pb = self.block(parent);
+        if pb.after != *dec || parent == keep {
+            return;
+        }
+        if pb.unheld() || sim.cleared.contains(&parent) {
+            sim.unlinked.insert(parent);
+            sim.push_waiting.push(parent);
+        } else {
+            let still_listed = !sim.dropped.contains(&parent)
+                && !sim.unlinked.contains(&parent)
+                && (pb.older != UNLISTED || touched.contains(&parent));
+            if !still_listed {
+                sim.push_oldest.push(parent);
+            }
+        }
+    }
+
+    #[cfg(any(test, feature = "in-process"))]
+    pub(crate) fn record_eviction_victims(
+        &self,
+        sim: &mut SweepSim,
+        (keep, own): (Option<u32>, Option<u32>),
+        touched: &[u32],
+        (excess, max_steps): (usize, usize),
+        budget: &mut usize,
+    ) -> bool {
+        let (keep, own) = (keep.unwrap_or(NONE), own.unwrap_or(NONE));
+        let max_steps = max_steps.min(Self::REPLAY_WINDOW_CAP);
+        let (mut freed, mut steps, mut touched_idx) = (0usize, 0usize, 0usize);
+        while freed < excess && steps < max_steps {
+            if *budget == 0 {
+                return false;
+            }
+            let mut from_waiting = true;
+            let at = match self.pop_waiting(sim, keep, touched) {
+                Some(at) => at,
+                None => {
+                    from_waiting = false;
+                    let mut found = None;
+                    while let Some(at) = sim.push_oldest.pop() {
+                        if at != keep && !sim.dropped.contains(&at) {
+                            found = Some(at);
+                            break;
+                        }
+                    }
+                    if found.is_none() {
+                        while sim.oldest_head != NONE {
+                            let at = sim.oldest_head;
+                            sim.oldest_head = self.block(at).newer;
+                            if at != keep
+                                && !sim.dropped.contains(&at)
+                                && !sim.unlinked.contains(&at)
+                                && !touched.contains(&at)
+                            {
+                                found = Some(at);
+                                break;
+                            }
+                        }
+                    }
+                    if found.is_none() {
+                        while touched_idx < touched.len() {
+                            let at = touched[touched_idx];
+                            touched_idx += 1;
+                            if at != keep && !sim.dropped.contains(&at) {
+                                found = Some(at);
+                                break;
+                            }
+                        }
+                    }
+                    let Some(at) = found else {
+                        break;
+                    };
+                    at
+                }
+            };
+            *budget -= 1;
+            #[cfg(test)]
+            tests::note_walk_steps(1);
+            steps += 1;
+            let b = self.block(at);
+            let eff_after = b
+                .after
+                .saturating_sub(sim.dec_after.get(&at).copied().unwrap_or(0));
+            if !from_waiting && eff_after != 0 {
+                sim.unlinked.insert(at);
+                continue;
+            }
+            if !from_waiting && at == own {
+                break;
+            }
+            sim.dropped.insert(at);
+            if !b.unheld() && !sim.cleared.contains(&at) {
+                freed += self.holders(b).len();
+            }
+            self.sim_drop_parent(sim, at, keep, &touched[touched_idx..]);
+        }
+        true
+    }
+
+    #[cfg(any(test, feature = "in-process"))]
+    pub(crate) fn sweep_step(
+        &self,
+        sim: &mut SweepSim,
+        limit: usize,
+        budget: &mut usize,
+    ) -> (usize, usize, bool) {
+        let pass1 = self.to_visit as usize;
+        let pass2 = if self.to_visit == 0 || self.gone.is_empty() {
+            0
+        } else {
+            self.span as usize
+        };
+        let total = pass1 + pass2;
+        let (p1_start, p1_end) = (self.cursor, self.cursor + self.to_visit);
+        let (mut freed, mut visited, mut steps) = (0usize, 0usize, 0usize);
+        while steps < limit {
+            if let Some(at) = self.pop_waiting(sim, NONE, &[]) {
+                if *budget == 0 {
+                    return (freed, visited, false);
+                }
+                *budget -= 1;
+                #[cfg(test)]
+                tests::note_walk_steps(1);
+                steps += 1;
+                sim.dropped.insert(at);
+                self.sim_drop_parent(sim, at, NONE, &[]);
+                continue;
+            }
+            if self.to_visit == 0 || sim.offset >= total {
+                return (freed, visited, true);
+            }
+            let pos = sim.offset;
+            let (at, skip_pass2) = if pos < pass1 {
+                (p1_start + pos as u32, false)
+            } else {
+                let id = (pos - pass1) as u32;
+                (id, (p1_start..p1_end).contains(&id))
+            };
+            if skip_pass2 || sim.dropped.contains(&at) {
+                if *budget == 0 {
+                    return (freed, visited, false);
+                }
+                *budget -= 1;
+                #[cfg(test)]
+                tests::note_walk_steps(1);
+                sim.offset += 1;
+                visited += 1;
+                steps += 1;
+                continue;
+            }
+            let b = self.block(at);
+            let cost = if b.after == FREE || b.unheld() || b.group == NONE {
+                1
+            } else {
+                self.groups[b.group as usize].len().max(1)
+            };
+            if *budget < cost {
+                *budget = 0;
+                return (freed, visited, false);
+            }
+            *budget -= cost;
+            #[cfg(test)]
+            tests::note_walk_steps(cost);
+            sim.offset += 1;
+            visited += 1;
+            steps += 1;
+            if b.after == FREE || b.unheld() {
+                continue;
+            }
+            let (dead, live) = if b.group == NONE {
+                let d = usize::from(!self.is_live(b.lone));
+                (d, 1 - d)
+            } else {
+                let mut d = 0usize;
+                let group = &self.groups[b.group as usize];
+                for &p in group {
+                    d += usize::from(!self.is_live(p));
+                }
+                (d, group.len() - d)
+            };
+            freed += dead;
+            if live == 0 {
+                sim.cleared.insert(at);
+                let eff_after = b
+                    .after
+                    .saturating_sub(sim.dec_after.get(&at).copied().unwrap_or(0));
+                if eff_after == 0 {
+                    sim.dropped.insert(at);
+                    self.sim_drop_parent(sim, at, NONE, &[]);
+                }
+            }
+        }
+        let done = (self.to_visit == 0 || sim.offset >= total)
+            && sim.push_waiting.is_empty()
+            && !self.has_live_waiting(sim.waiting_head, &sim.dropped);
+        (freed, visited, done)
+    }
+
+    #[cfg(test)]
     pub(crate) fn sweep_dead_placements(
         &self,
         offset: usize,
         limit: usize,
         budget: &mut usize,
     ) -> (usize, usize, bool) {
-        if self.to_visit == 0 {
-            return (0, 0, true);
-        }
-        let pass1 = self.to_visit as usize;
-        let pass2 = if self.gone.is_empty() {
-            0
-        } else {
-            self.span as usize
-        };
-        let total = pass1 + pass2;
-        if offset >= total {
-            return (0, 0, true);
-        }
-        let take = limit.min(total - offset);
-        let (p1_start, p1_end) = (self.cursor, self.cursor + self.to_visit);
-        let (mut freed, mut visited) = (0usize, 0usize);
-        for step in 0..take {
-            if *budget == 0 {
-                return (freed, visited, false);
-            }
-            *budget -= 1;
-            #[cfg(test)]
-            tests::note_walk_steps(1);
-            visited += 1;
-            let pos = offset + step;
-            let at = if pos < pass1 {
-                p1_start + pos as u32
-            } else {
-                let id = (pos - pass1) as u32;
-                if (p1_start..p1_end).contains(&id) {
-                    continue;
-                }
-                id
-            };
-            let b = self.block(at);
-            if b.after == FREE || b.unheld() {
-                continue;
-            }
-            if b.group == NONE {
-                if !self.is_live(b.lone) {
-                    freed += 1;
-                }
-            } else {
-                freed += self.groups[b.group as usize]
-                    .iter()
-                    .filter(|&&p| !self.is_live(p))
-                    .count();
-            }
-        }
-        (freed, visited, offset + visited >= total)
+        let mut sim = self.sweep_sim();
+        sim.offset = offset;
+        self.sweep_step(&mut sim, limit, budget)
     }
 
     #[cfg(any(test, feature = "in-process"))]
@@ -804,10 +1019,16 @@ impl PrefixPredictor {
             budget.saturating_add(1),
         );
         let (mut seen, mut order) = (FxHashMap::<u32, u32>::default(), Vec::<u32>::new());
-        let mut add =
-            |seen: &mut FxHashMap<u32, u32>, order: &mut Vec<u32>, mut at: u32, mut left: usize| {
-                while at != NONE && left != 0 && !seen.contains_key(&at) {
-                    let b = self.block(at);
+        let mut charged = FxHashSet::<u32>::default();
+        let add = |seen: &mut FxHashMap<u32, u32>,
+                   order: &mut Vec<u32>,
+                   charged: &mut FxHashSet<u32>,
+                   work: &mut usize,
+                   mut at: u32,
+                   mut left: usize| {
+            while at != NONE && left != 0 && !seen.contains_key(&at) {
+                let b = self.block(at);
+                if !charged.remove(&at) {
                     let cost = match b.group {
                         NONE => 1,
                         group => self.groups[group as usize].len().max(1),
@@ -816,17 +1037,18 @@ impl PrefixPredictor {
                         return false;
                     }
                     *work += cost;
-                    seen.insert(at, order.len() as u32);
-                    order.push(at);
-                    at = b.before;
-                    left -= 1;
                 }
-                true
-            };
+                seen.insert(at, order.len() as u32);
+                order.push(at);
+                at = b.before;
+                left -= 1;
+            }
+            true
+        };
         let (mut waiting, mut lru) = (Vec::new(), Vec::new());
         for (mut cur, out) in [(self.waiting, &mut waiting), (self.oldest, &mut lru)] {
             while cur != NONE && out.len() < limit {
-                if !add(&mut seen, &mut order, cur, depth) {
+                if !add(&mut seen, &mut order, &mut charged, work, cur, depth) {
                     return None;
                 }
                 out.push(cur);
@@ -838,7 +1060,7 @@ impl PrefixPredictor {
                 let Some(at) = self.find(k) else {
                     continue;
                 };
-                if !add(&mut seen, &mut order, at, depth) {
+                if !add(&mut seen, &mut order, &mut charged, work, at, depth) {
                     return None;
                 }
             }
@@ -864,12 +1086,26 @@ impl PrefixPredictor {
                 };
             let full_sweep = pass1 + pass2 >= total_rem;
             sweep_slots.reserve(pass1 + pass2 + usize::from(!full_sweep));
-            let mut push_sweep = |at: Option<u32>| {
+            let mut push_sweep = |at: Option<u32>| -> bool {
                 let Some(at) = at else {
                     sweep_slots.push(None);
-                    return;
+                    return true;
                 };
-                let (dead, all_dead) = self.has_dead(self.block(at));
+                let b = self.block(at);
+                if b.after != FREE
+                    && !b.unheld()
+                    && b.group != NONE
+                    && !seen.contains_key(&at)
+                    && !charged.contains(&at)
+                {
+                    let cost = self.groups[b.group as usize].len().max(1);
+                    if work.saturating_add(cost) > cap {
+                        return false;
+                    }
+                    *work += cost;
+                    charged.insert(at);
+                }
+                let (dead, all_dead) = self.has_dead(b);
                 if dead {
                     if all_dead {
                         sweep_all_dead.push(at);
@@ -880,25 +1116,30 @@ impl PrefixPredictor {
                 } else {
                     sweep_slots.push(None);
                 }
+                true
             };
             for k in 0..pass1 {
-                push_sweep(Some(p1_start + k as u32));
+                if !push_sweep(Some(p1_start + k as u32)) {
+                    return None;
+                }
             }
             for k in 0..pass2 {
                 let at = k as u32;
-                push_sweep((!(p1_start..p1_end).contains(&at)).then_some(at));
+                if !push_sweep((!(p1_start..p1_end).contains(&at)).then_some(at)) {
+                    return None;
+                }
             }
-            if !full_sweep {
-                push_sweep(None);
+            if !full_sweep && !push_sweep(None) {
+                return None;
             }
         }
         for at in sweep_all_dead {
-            if !add(&mut seen, &mut order, at, depth) {
+            if !add(&mut seen, &mut order, &mut charged, work, at, depth) {
                 return None;
             }
         }
         for at in sweep_partial_dead {
-            if !add(&mut seen, &mut order, at, 1) {
+            if !add(&mut seen, &mut order, &mut charged, work, at, 1) {
                 return None;
             }
         }
@@ -906,7 +1147,7 @@ impl PrefixPredictor {
             let Some(at) = self.find(k) else {
                 continue;
             };
-            if !add(&mut seen, &mut order, at, 1) {
+            if !add(&mut seen, &mut order, &mut charged, work, at, 1) {
                 return None;
             }
         }

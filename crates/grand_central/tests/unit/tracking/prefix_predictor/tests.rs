@@ -1533,3 +1533,54 @@ fn replay_window_preserves_pending_sweep_order_and_second_pass() {
     assert_eq!(sim2.len(), two_pass.len());
     sim2.check();
 }
+
+#[test]
+fn sweep_dead_placements_preserves_waiting_parent_priority() {
+    let cap = PrefixPredictor::REPLAY_WINDOW_CAP;
+
+    // 33-block chain followed by unrelated singleton: real sweep(64) frees 33 and spends 31 steps
+    // dropping waiting parents without reaching the singleton.
+    let mut chain_pred = PrefixPredictor::new(64);
+    let chain_raw: Vec<u64> = (1..=33).collect();
+    let chain = keys(SEED, &chain_raw);
+    let singleton = keys(SEED + 1, &[1]);
+    chain_pred.record(&chain, worker(1), 1);
+    chain_pred.record(&singleton, worker(1), 1);
+    chain_pred.forget(worker(1));
+    let mut budget = cap;
+    let (freed, visited, done) = chain_pred.sweep_dead_placements(0, 64, &mut budget);
+    assert_eq!((freed, visited, done), (33, 33, false));
+}
+
+#[test]
+fn sweep_scan_and_replay_window_charge_wide_group_holders_before_scanning() {
+    let cap = PrefixPredictor::REPLAY_WINDOW_CAP;
+
+    // Wide groups: 64 blocks each shared by 300 live workers plus a forgotten worker must not
+    // bypass REPLAY_WINDOW_CAP in sweep_dead_placements or replay_window.
+    let mut wide = PrefixPredictor::new(30_000);
+    let shared_raw: Vec<u64> = (1..=64).collect();
+    let shared = keys(SEED + 2, &shared_raw);
+    for w in 1..=300u64 {
+        wide.record(&shared, worker(w), 1);
+    }
+    let gone = keys(SEED + 3, &[1]);
+    wide.record(&gone, worker(301), 1);
+    wide.forget(worker(301));
+
+    let mut budget = cap;
+    reset_walk_steps();
+    let (wide_freed, wide_visited, wide_done) = wide.sweep_dead_placements(0, 64, &mut budget);
+    assert_eq!((wide_freed, wide_visited, wide_done), (0, 0, false));
+    assert_eq!(budget, 0);
+    assert!(walk_steps() <= cap);
+
+    reset_replay_window_stats();
+    let other = keys(SEED + 4, &[1]);
+    assert!(wide
+        .replay_window([other.as_slice()].into_iter(), &[], 64, cap)
+        .is_none());
+    let (calls, built, work) = replay_window_stats();
+    assert_eq!((calls, built), (1, 0));
+    assert!(work <= cap);
+}
