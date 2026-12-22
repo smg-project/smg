@@ -1048,15 +1048,9 @@ fn detect_all_with_ast(
     let namespaces = namespaces(&sets);
     let writes_built_constants =
         built_values_read_plainly(&ast, &computed_statements(sets).0, &namespaces);
-    let emit_lowered = emit_split::split_emit_concats_from_nodes(&template, &nodes).0;
-    let slice_lowered = lower::materialize_indexed_slices_from_ast(&template, &ast);
-    let lowered = match (emit_lowered, slice_lowered) {
-        (None, slice) => slice.map(|s| (s, false)),
-        (Some(emit_src), None) => Some((emit_src, true)),
-        (Some(emit_src), Some(_)) => Some((
-            lower::materialize_indexed_slices(&emit_src).into_owned(),
-            true,
-        )),
+    let lowered = match emit_split::split_emit_concats_from_nodes(&template, &nodes).0 {
+        Some(s) => Some((lower::materialize_indexed_slices(&s).into_owned(), true)),
+        None => lower::materialize_indexed_slices_from_ast(&template, &ast).map(|s| (s, false)),
     };
     (
         content_format,
@@ -3729,16 +3723,12 @@ fn probes(raw_tool_call_arguments: bool) -> [Probe; 5] {
 /// environment carries no borrows.
 fn build_environment(template: String) -> Result<Environment<'static>> {
     let plain = plain_generation_blocks(&template);
-    let emit_lowered = emit_split::split_emit_concats(&plain);
-    let slice_lowered =
-        match lower::materialize_indexed_slices(emit_lowered.as_deref().unwrap_or(&plain)) {
-            Cow::Owned(rewritten) => Some(rewritten),
+    let lowered = match emit_split::split_emit_concats(&plain) {
+        Some(s) => Some((lower::materialize_indexed_slices(&s).into_owned(), true)),
+        None => match lower::materialize_indexed_slices(&plain) {
+            Cow::Owned(s) => Some((s, false)),
             Cow::Borrowed(_) => None,
-        };
-    let lowered = match (emit_lowered, slice_lowered) {
-        (Some(_), Some(s)) | (Some(s), None) => Some((s, true)),
-        (None, Some(s)) => Some((s, false)),
-        (None, None) => None,
+        },
     };
     build_environment_with_lowered(template, lowered)
 }
