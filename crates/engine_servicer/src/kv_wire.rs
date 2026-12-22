@@ -984,6 +984,12 @@ impl OmittedBlocks {
         self.clear_omitted(hash, COPIES_CAP_U8);
     }
 
+    fn has_suppressed(&self, hash: i64) -> bool {
+        self.entries
+            .get(&hash)
+            .is_some_and(|entry| entry.suppressed > 0)
+    }
+
     fn take_suppressed(&mut self, hash: i64) -> bool {
         let (taken, drop_entry) = match self.entries.get_mut(&hash) {
             Some(entry) if entry.suppressed > 0 => {
@@ -1003,6 +1009,12 @@ struct TierState {
     namespaces: FxHashMap<i64, Arc<Namespace>>,
     digests: FxHashMap<i64, Digest32>,
     omitted: OmittedBlocks,
+}
+
+impl TierState {
+    fn is_empty(&self) -> bool {
+        self.copies.is_empty() && self.omitted.is_empty()
+    }
 }
 
 const _: () = assert!(COPIES_CAP <= u8::MAX as u32);
@@ -1551,7 +1563,6 @@ impl Normalizer {
             state.window_tiers.clear();
             state.unknown_group_copies.clear();
             state.unknown_group_omitted.clear();
-            state.window_signal_seen = false;
         }
     }
 
@@ -1616,11 +1627,123 @@ impl Normalizer {
         }
     }
 
-    fn record_malformed_omitted(&mut self, rank: i32, tail: &EventTail, hashes: &[BlockHash]) {
-        let Ok(Admitted { tier, lane, .. }) = self.classify(tail, rank, true) else {
+    fn record_invalid_group_omitted(&mut self, rank: i32, tail: &EventTail, hashes: &[BlockHash]) {
+        if tail.group_idx != Some(u32::MAX)
+            || !tail
+                .kv_cache_spec_kind
+                .as_deref()
+                .is_some_and(|kind| MAIN_ATTENTION_KINDS.contains(&kind))
+            || is_residency_agent(tail.ownership.as_deref())
+            || locality_of(tail.locality.as_deref()).is_err()
+        {
+            return;
+        }
+        let Some(tier) = tier_of(tail.medium.as_deref()) else {
             return;
         };
-        self.record_omitted(rank, tier, lane, tail.group_idx, hashes, true);
+        self.record_omitted(rank, tier, Lane::Main, None, hashes, false);
+    }
+
+    fn record_malformed_omitted(&mut self, rank: i32, tail: &EventTail, hashes: &[BlockHash]) {
+        match self.classify(tail, rank, true) {
+            Ok(Admitted { tier, lane, .. }) => {
+                self.record_omitted(rank, tier, lane, tail.group_idx, hashes, true);
+            }
+            Err(DropReason::Malformed) => {
+                self.record_invalid_group_omitted(rank, tail, hashes);
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn reconcile_malformed_removed(&mut self, rank: i32, tail: &EventTail, hashes: &[BlockHash]) {
+        if hashes.is_empty()
+            || tail.group_idx != Some(u32::MAX)
+            || is_residency_agent(tail.ownership.as_deref())
+            || locality_of(tail.locality.as_deref()).is_err()
+        {
+            return;
+        }
+        let Some(tier) = tier_of(tail.medium.as_deref()) else {
+            return;
+        };
+        let Some(state) = self.ranks.get_mut(&rank) else {
+            return;
+        };
+        let tier_key = tier as i32;
+        let explicit_main = tail
+            .kv_cache_spec_kind
+            .as_deref()
+            .map(|kind| MAIN_ATTENTION_KINDS.contains(&kind));
+        let mut unknown_group: Option<u32> = None;
+        for &(group, _) in state
+            .unknown_group_copies
+            .keys()
+            .chain(state.unknown_group_omitted.keys())
+        {
+            match unknown_group {
+                None => unknown_group = Some(group),
+                Some(prev) if prev == group => {}
+                Some(_) => return,
+            }
+        }
+        let has_non_main = state.groups.values().any(|info| !info.main);
+        let main_groups = state.groups.values().filter(|info| info.main).count();
+        if unknown_group.is_none()
+            && main_groups <= 1
+            && explicit_main != Some(false)
+            && (explicit_main == Some(true) || !has_non_main)
+            && state.window_tiers.values().all(TierState::is_empty)
+        {
+            if let Some(blocks) = state.tiers.get_mut(&tier_key) {
+                for hash in hashes {
+                    if !blocks.copies.contains_key(&hash.0) {
+                        blocks.omitted.take_suppressed(hash.0);
+                    }
+                }
+            }
+        } else if unknown_group.is_none()
+            && explicit_main != Some(true)
+            && !state.main_seen()
+            && state.groups.len() == 1
+            && state.tiers.values().all(|b| b.copies.is_empty())
+        {
+            for hash in hashes {
+                let main_suppressed = state
+                    .tiers
+                    .get(&tier_key)
+                    .is_some_and(|b| b.omitted.has_suppressed(hash.0));
+                if !main_suppressed {
+                    if let Some(blocks) = state.window_tiers.get_mut(&tier_key) {
+                        if !blocks.copies.contains_key(&hash.0) {
+                            blocks.omitted.take_suppressed(hash.0);
+                        }
+                    }
+                }
+            }
+        } else if let Some(group) = unknown_group {
+            if explicit_main != Some(false)
+                && state.groups.is_empty()
+                && !state.main_seen
+                && state.window_tiers.values().all(TierState::is_empty)
+            {
+                let key = (group, tier_key);
+                if let Some(omitted) = state.unknown_group_omitted.get_mut(&key) {
+                    let main_tier = state.tiers.get(&tier_key);
+                    for hash in hashes {
+                        let main_has = main_tier.is_some_and(|b| {
+                            b.copies.contains_key(&hash.0) || b.omitted.has_suppressed(hash.0)
+                        });
+                        if !main_has {
+                            omitted.take_suppressed(hash.0);
+                        }
+                    }
+                    if omitted.is_empty() {
+                        state.unknown_group_omitted.remove(&key);
+                    }
+                }
+            }
+        }
     }
 
     pub fn normalize(
@@ -1865,7 +1988,14 @@ impl Normalizer {
             tier,
             locality,
             lane,
-        } = self.admit(&stored.tail, rank, event_id, true)?;
+        } = match self.admit(&stored.tail, rank, event_id, true) {
+            Ok(admitted) => admitted,
+            Err(DropReason::Malformed) => {
+                self.record_invalid_group_omitted(rank, &stored.tail, &stored.block_hashes);
+                return Err(DropReason::Malformed);
+            }
+            Err(reason) => return Err(reason),
+        };
         if lane == Lane::Group {
             return self.forward_group_stored(stored, rank, tier, locality, event_id);
         }
@@ -2155,7 +2285,14 @@ impl Normalizer {
             tier,
             locality,
             lane,
-        } = self.admit(&removed.tail, rank, event_id, false)?;
+        } = match self.admit(&removed.tail, rank, event_id, false) {
+            Ok(admitted) => admitted,
+            Err(DropReason::Malformed) => {
+                self.reconcile_malformed_removed(rank, &removed.tail, &removed.block_hashes);
+                return Err(DropReason::Malformed);
+            }
+            Err(reason) => return Err(reason),
+        };
         let block_hashes: Vec<i64> = removed.block_hashes.iter().map(|hash| hash.0).collect();
         let reconciled = match self.ranks.get_mut(&rank) {
             Some(state) => state

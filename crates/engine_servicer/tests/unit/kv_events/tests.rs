@@ -5767,3 +5767,217 @@ async fn a_large_lost_gap_clears_normalizer_suppressed_counts_before_post_gap_re
     );
     assert!(stored_hashes(&chunk).is_empty());
 }
+
+#[tokio::test]
+async fn a_large_lost_gap_clears_unknown_group_copies_before_post_gap_main_store() {
+    let payload = |ts: f64, event: serde_json::Value| {
+        rmp_serde::to_vec_named(&serde_json::json!([ts, [event], 0])).expect("encodes")
+    };
+    let kindless_g2_h = payload(
+        1.0,
+        serde_json::json!({
+            "type": "BlockStored",
+            "block_hashes": [77],
+            "parent_block_hash": null,
+            "token_ids": [1, 2],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+            "group_idx": 2,
+        }),
+    );
+    let main_g0_h = payload(
+        1_027.0,
+        serde_json::json!({
+            "type": "BlockStored",
+            "block_hashes": [77],
+            "parent_block_hash": null,
+            "token_ids": [1, 2],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+            "group_idx": 0,
+            "kv_cache_spec_kind": "full_attention",
+        }),
+    );
+    let win_g2_x = payload(
+        1_028.0,
+        serde_json::json!({
+            "type": "BlockStored",
+            "block_hashes": [78],
+            "parent_block_hash": null,
+            "token_ids": [3, 4],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+            "group_idx": 2,
+            "kv_cache_spec_kind": "sliding_window",
+        }),
+    );
+    let remove_g2_h = payload(
+        1_029.0,
+        serde_json::json!({
+            "type": "BlockRemoved",
+            "block_hashes": [77],
+            "medium": "GPU",
+            "group_idx": 2,
+        }),
+    );
+
+    let mut lab = start_lab(DEFAULT_HISTORY_BATCHES, false).await;
+    lab.prime().await;
+    let mut stream = lab.subscribe(0).expect("live stream");
+    assert_eq!(read(&mut stream).await.sequence_number, 0);
+
+    lab.publish(1, &kindless_g2_h).await;
+    wait_relayed(&lab.relay, 2).await;
+    assert_eq!(read(&mut stream).await.sequence_number, 1);
+
+    lab.publish(1_027, &main_g0_h).await;
+    lab.publish(1_028, &win_g2_x).await;
+    lab.publish(1_029, &remove_g2_h).await;
+    wait_relayed(&lab.relay, 5).await;
+
+    assert_eq!(read(&mut stream).await.sequence_number, 1_027);
+    assert_eq!(read(&mut stream).await.sequence_number, 1_028);
+    let removed = read(&mut stream).await;
+    assert_eq!(removed.sequence_number, 1_029);
+    let removals: Vec<(Option<u32>, Vec<i64>)> = removed
+        .events
+        .iter()
+        .filter_map(|event| match &event.data {
+            Some(kv_cache_event::Data::Removed(r)) => Some((r.group_idx, r.block_hashes.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        removals,
+        vec![(Some(2), vec![77])],
+        "pre-gap unknown_group_copies must not redirect post-gap group-2 removal to main"
+    );
+
+    let mut fresh = lab
+        .subscribe(0)
+        .expect("fresh snapshot after group-2 removal");
+    let chunk = read(&mut fresh).await;
+    assert_eq!(chunk.sequence_number, 1_029);
+    assert!(
+        stored_hashes(&chunk).contains(&(None, vec![77])),
+        "sole post-gap main copy of 77 must remain live"
+    );
+}
+
+#[tokio::test]
+async fn a_large_lost_gap_preserves_window_signal_so_provisional_group_removal_does_not_evict_main()
+{
+    let payload = |ts: f64, event: serde_json::Value| {
+        rmp_serde::to_vec_named(&serde_json::json!([ts, [event], 0])).expect("encodes")
+    };
+    let win_g1 = payload(
+        1.0,
+        serde_json::json!({
+            "type": "BlockStored",
+            "block_hashes": [81],
+            "parent_block_hash": null,
+            "token_ids": [1, 2],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+            "group_idx": 1,
+            "kv_cache_spec_kind": "sliding_window",
+        }),
+    );
+    let kindless_g2_h = payload(
+        1_027.0,
+        serde_json::json!({
+            "type": "BlockStored",
+            "block_hashes": [88],
+            "parent_block_hash": null,
+            "token_ids": [3, 4],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+            "group_idx": 2,
+        }),
+    );
+    let main_g0_h = payload(
+        1_028.0,
+        serde_json::json!({
+            "type": "BlockStored",
+            "block_hashes": [88],
+            "parent_block_hash": null,
+            "token_ids": [3, 4],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+            "group_idx": 0,
+            "kv_cache_spec_kind": "full_attention",
+        }),
+    );
+    let win_g2_x = payload(
+        1_029.0,
+        serde_json::json!({
+            "type": "BlockStored",
+            "block_hashes": [89],
+            "parent_block_hash": null,
+            "token_ids": [5, 6],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+            "group_idx": 2,
+            "kv_cache_spec_kind": "sliding_window",
+        }),
+    );
+    let remove_g2_h = payload(
+        1_030.0,
+        serde_json::json!({
+            "type": "BlockRemoved",
+            "block_hashes": [88],
+            "medium": "GPU",
+            "group_idx": 2,
+        }),
+    );
+
+    let empty_batch = rmp_serde::to_vec_named(&serde_json::json!([0.0, [], 0])).expect("encodes");
+    let mut lab = start_lab(DEFAULT_HISTORY_BATCHES, false).await;
+    for _ in 0..250 {
+        lab.publish(0, &empty_batch).await;
+        if lab.relay.counts().relayed >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(lab.relay.counts().relayed, 1);
+    let mut stream = lab.subscribe(0).expect("live stream");
+    assert_eq!(read(&mut stream).await.sequence_number, 0);
+
+    lab.publish(1, &win_g1).await;
+    wait_relayed(&lab.relay, 2).await;
+    assert_eq!(read(&mut stream).await.sequence_number, 1);
+    assert_eq!(lab.relay.wire_counts().window_only_stores, 1);
+
+    lab.publish(1_027, &kindless_g2_h).await;
+    lab.publish(1_028, &main_g0_h).await;
+    lab.publish(1_029, &win_g2_x).await;
+    lab.publish(1_030, &remove_g2_h).await;
+    wait_relayed(&lab.relay, 6).await;
+
+    assert_eq!(read(&mut stream).await.sequence_number, 1_027);
+    assert_eq!(read(&mut stream).await.sequence_number, 1_028);
+    assert_eq!(read(&mut stream).await.sequence_number, 1_029);
+    let removed = read(&mut stream).await;
+    assert_eq!(removed.sequence_number, 1_030);
+    let removals: Vec<(Option<u32>, Vec<i64>)> = removed
+        .events
+        .iter()
+        .filter_map(|event| match &event.data {
+            Some(kv_cache_event::Data::Removed(r)) => Some((r.group_idx, r.block_hashes.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        removals,
+        vec![(Some(2), vec![88])],
+        "pending window signal must survive gap clear so group-2 removal is not redirected to main"
+    );
+}

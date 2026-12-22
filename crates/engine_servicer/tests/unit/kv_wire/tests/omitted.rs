@@ -1903,3 +1903,401 @@ fn provisional_unknown_group_suppression_does_not_swallow_main_removal() {
     live.apply(&b13);
     assert!(!wb.blocks.contains_key(SequenceHash::from(985i64)));
 }
+
+#[test]
+fn invalid_group_idx_explicit_main_store_records_omitted_without_learning_group() {
+    let mut normalizer = Normalizer::new();
+    let indexer = ChainIndexer::new();
+    let w1 = indexer.intern("http://w1");
+    let mut wb = WorkerIndexState::<HeldMap>::default();
+    let mut event_id = 0;
+
+    let malformed_a = wide_store(&[1001], None);
+    let invalid_b = with(
+        with(
+            store(&[1002], Some(1001), &[5, 6, 7, 8]),
+            "group_idx",
+            json!(-1),
+        ),
+        "kv_cache_spec_kind",
+        json!("full_attention"),
+    );
+    let valid_c = with(
+        with(
+            store(&[1003], Some(1002), &[9, 10, 11, 12]),
+            "group_idx",
+            json!(0),
+        ),
+        "kv_cache_spec_kind",
+        json!("full_attention"),
+    );
+    let invalid_malformed_b2 = with(
+        with(wide_store(&[1004], Some(1001)), "group_idx", json!(-1)),
+        "kv_cache_spec_kind",
+        json!("full_attention"),
+    );
+    let valid_c2 = with(
+        with(
+            store(&[1005], Some(1004), &[13, 14, 15, 16]),
+            "group_idx",
+            json!(0),
+        ),
+        "kv_cache_spec_kind",
+        json!("full_attention"),
+    );
+
+    for (seq, batch_val) in [
+        one(vec![malformed_a]),
+        one(vec![invalid_b, invalid_malformed_b2]),
+        one(vec![valid_c, valid_c2]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let batch = normalize(&mut normalizer, batch_val, seq as u64, &mut event_id);
+        apply_events(&batch.events, w1, &indexer, &mut wb);
+    }
+
+    assert_eq!(normalizer.counts().dropped(DropReason::Malformed), 3);
+    assert_eq!(
+        normalizer.counts().dropped(DropReason::DroppedParent),
+        2,
+        "children of invalid-group explicitly main stores must be dropped, not re-rooted"
+    );
+    assert_eq!(
+        wb.blocks.len(),
+        0,
+        "no descendant should be re-rooted in worker index"
+    );
+    assert!(!normalizer.ranks[&0].groups.contains_key(&u32::MAX));
+
+    let restore_b = with(
+        with(store(&[1002], None, &[5, 6, 7, 8]), "group_idx", json!(0)),
+        "kv_cache_spec_kind",
+        json!("full_attention"),
+    );
+    let remove_b = with(remove(&[1002]), "group_idx", json!(0));
+    let b3 = normalize(
+        &mut normalizer,
+        one(vec![restore_b, remove_b]),
+        3,
+        &mut event_id,
+    );
+    apply_events(&b3.events, w1, &indexer, &mut wb);
+    assert_eq!(b3.events.len(), 2);
+    assert_eq!(normalizer.counts().dropped(DropReason::SuppressedCopy), 0);
+    assert!(!wb.blocks.contains_key(SequenceHash::from(1002i64)));
+
+    let live_store = with(
+        with(store(&[1010], None, &[1, 2, 3, 4]), "group_idx", json!(0)),
+        "kv_cache_spec_kind",
+        json!("full_attention"),
+    );
+    let invalid_live_dup = with(
+        with(store(&[1010], None, &[1, 2, 3, 4]), "group_idx", json!(-1)),
+        "kv_cache_spec_kind",
+        json!("full_attention"),
+    );
+    let child_of_live = with(
+        with(
+            store(&[1011], Some(1010), &[5, 6, 7, 8]),
+            "group_idx",
+            json!(0),
+        ),
+        "kv_cache_spec_kind",
+        json!("full_attention"),
+    );
+    let b4 = normalize(
+        &mut normalizer,
+        one(vec![
+            live_store,
+            invalid_live_dup,
+            child_of_live,
+            with(remove(&[1010]), "group_idx", json!(0)),
+        ]),
+        4,
+        &mut event_id,
+    );
+    apply_events(&b4.events, w1, &indexer, &mut wb);
+    assert_eq!(b4.events.len(), 3);
+    assert_eq!(normalizer.counts().dropped(DropReason::SuppressedCopy), 0);
+    assert!(!wb.blocks.contains_key(SequenceHash::from(1010i64)));
+    assert!(wb.blocks.contains_key(SequenceHash::from(1011i64)));
+
+    let invalid_non_main = with(
+        with(store(&[1020], None, &[1, 2, 3, 4]), "group_idx", json!(-1)),
+        "kv_cache_spec_kind",
+        json!("sliding_window"),
+    );
+    let invalid_kindless = with(
+        with(store(&[1021], None, &[1, 2, 3, 4]), "group_idx", json!(-1)),
+        "kv_cache_spec_kind",
+        Value::Null,
+    );
+    let child_non_main = with(
+        with(
+            store(&[1022], Some(1020), &[5, 6, 7, 8]),
+            "group_idx",
+            json!(0),
+        ),
+        "kv_cache_spec_kind",
+        json!("full_attention"),
+    );
+    let child_kindless = with(
+        with(
+            store(&[1023], Some(1021), &[9, 10, 11, 12]),
+            "group_idx",
+            json!(0),
+        ),
+        "kv_cache_spec_kind",
+        json!("full_attention"),
+    );
+    let b5 = normalize(
+        &mut normalizer,
+        one(vec![
+            invalid_non_main,
+            invalid_kindless,
+            child_non_main,
+            child_kindless,
+        ]),
+        5,
+        &mut event_id,
+    );
+    assert_eq!(b5.events.len(), 2);
+    assert_eq!(normalizer.counts().dropped(DropReason::DroppedParent), 2);
+}
+
+#[test]
+fn malformed_group_removal_consumes_unambiguous_suppressed_only_copy() {
+    let run_single_group = |malformed: Value, restore: Value, valid_remove: Value, hash: i64| {
+        let mut normalizer = Normalizer::new();
+        let indexer = ChainIndexer::new();
+        let w1 = indexer.intern("http://w1");
+        let mut wb = WorkerIndexState::<HeldMap>::default();
+        let mut live = LiveState::new();
+        let mut event_id = 0;
+
+        let b0 = normalize(&mut normalizer, one(vec![malformed]), 0, &mut event_id);
+        let b1 = normalize(
+            &mut normalizer,
+            one(vec![with(remove(&[hash]), "group_idx", json!(-1))]),
+            1,
+            &mut event_id,
+        );
+        let b2 = normalize(&mut normalizer, one(vec![restore]), 2, &mut event_id);
+        let b3 = normalize(&mut normalizer, one(vec![valid_remove]), 3, &mut event_id);
+        for batch in [&b0, &b1, &b2, &b3] {
+            apply_events(&batch.events, w1, &indexer, &mut wb);
+            live.apply(batch);
+        }
+        assert!(b0.events.is_empty());
+        assert!(b1.events.is_empty());
+        assert_eq!(b2.events.len(), 1);
+        assert_eq!(
+            b3.events.len(),
+            1,
+            "final valid removal must be forwarded, not swallowed as suppressed_copy"
+        );
+        assert_eq!(normalizer.counts().dropped(DropReason::SuppressedCopy), 0);
+        assert!(!wb.blocks.contains_key(SequenceHash::from(hash)));
+        assert_eq!(live.copies(Some(0), KvCacheTier::Device, hash), 0);
+    };
+
+    run_single_group(
+        with(
+            with(wide_store(&[1101], None), "group_idx", Value::Null),
+            "kv_cache_spec_kind",
+            Value::Null,
+        ),
+        store(&[1101], None, &[1, 2, 3, 4]),
+        remove(&[1101]),
+        1101,
+    );
+    run_single_group(
+        wide_store(&[1102], None),
+        with(
+            with(store(&[1102], None, &[1, 2, 3, 4]), "group_idx", json!(0)),
+            "kv_cache_spec_kind",
+            json!("full_attention"),
+        ),
+        with(remove(&[1102]), "group_idx", json!(0)),
+        1102,
+    );
+    run_single_group(
+        with(
+            with(wide_store(&[1103], None), "group_idx", json!(0)),
+            "kv_cache_spec_kind",
+            Value::Null,
+        ),
+        with(
+            with(store(&[1103], None, &[1, 2, 3, 4]), "group_idx", json!(0)),
+            "kv_cache_spec_kind",
+            Value::Null,
+        ),
+        with(remove(&[1103]), "group_idx", json!(0)),
+        1103,
+    );
+    run_single_group(
+        with(
+            with(wide_store(&[1104], None), "group_idx", json!(1)),
+            "kv_cache_spec_kind",
+            json!("sliding_window"),
+        ),
+        with(
+            with(store(&[1104], None, &[1, 2, 3, 4]), "group_idx", json!(1)),
+            "kv_cache_spec_kind",
+            json!("sliding_window"),
+        ),
+        with(remove(&[1104]), "group_idx", json!(1)),
+        1104,
+    );
+
+    let mut live_norm = Normalizer::new();
+    let mut eid = 0;
+    let b_live = normalize(
+        &mut live_norm,
+        one(vec![
+            store(&[1110], None, &[1, 2, 3, 4]),
+            with(
+                with(wide_store(&[1110], None), "group_idx", Value::Null),
+                "kv_cache_spec_kind",
+                Value::Null,
+            ),
+            with(remove(&[1110]), "group_idx", json!(-1)),
+            remove(&[1110]),
+        ]),
+        0,
+        &mut eid,
+    );
+    assert_eq!(b_live.events.len(), 1);
+    assert_eq!(live_norm.counts().dropped(DropReason::SuppressedCopy), 1);
+    assert_eq!(
+        live_norm.ranks[&0].tiers[&(KvCacheTier::Device as i32)].copies[&1110],
+        1
+    );
+    let b_live_evict = normalize(&mut live_norm, one(vec![remove(&[1110])]), 1, &mut eid);
+    assert_eq!(b_live_evict.events.len(), 1);
+
+    let mut hybrid_norm = Normalizer::new();
+    let mut heid = 0;
+    let learn_win = with(
+        with(store(&[1121], None, &[5, 6, 7, 8]), "group_idx", json!(1)),
+        "kv_cache_spec_kind",
+        json!("sliding_window"),
+    );
+    let _ = normalize(
+        &mut hybrid_norm,
+        one(vec![
+            wide_store(&[1120], None),
+            learn_win,
+            with(remove(&[1120]), "group_idx", json!(-1)),
+        ]),
+        0,
+        &mut heid,
+    );
+    let h_restore = with(
+        with(store(&[1120], None, &[1, 2, 3, 4]), "group_idx", json!(0)),
+        "kv_cache_spec_kind",
+        json!("full_attention"),
+    );
+    let b_hyb = normalize(
+        &mut hybrid_norm,
+        one(vec![
+            h_restore,
+            with(remove(&[1120]), "group_idx", json!(0)),
+        ]),
+        1,
+        &mut heid,
+    );
+    assert_eq!(b_hyb.events.len(), 1);
+    assert_eq!(hybrid_norm.counts().dropped(DropReason::SuppressedCopy), 1);
+    let b_hyb_evict = normalize(
+        &mut hybrid_norm,
+        one(vec![with(remove(&[1120]), "group_idx", json!(0))]),
+        2,
+        &mut heid,
+    );
+    assert_eq!(b_hyb_evict.events.len(), 1);
+
+    let mut child_norm = Normalizer::new();
+    let mut ceid = 0;
+    let b_child = normalize(
+        &mut child_norm,
+        one(vec![
+            with(
+                with(wide_store(&[1130], None), "group_idx", Value::Null),
+                "kv_cache_spec_kind",
+                Value::Null,
+            ),
+            with(remove(&[1130]), "group_idx", json!(-1)),
+            store(&[1131], Some(1130), &[5, 6, 7, 8]),
+        ]),
+        0,
+        &mut ceid,
+    );
+    assert!(b_child.events.is_empty());
+    assert_eq!(child_norm.counts().dropped(DropReason::DroppedParent), 1);
+}
+
+#[test]
+fn clear_blocks_preserves_window_signal_for_main_discovery_cleanup() {
+    let mut normalizer = Normalizer::new();
+    let indexer = ChainIndexer::new();
+    let w1 = indexer.intern("http://w1");
+    let mut wb = WorkerIndexState::<HeldMap>::default();
+    let mut event_id = 0;
+
+    let win_g1 = with(
+        with(store(&[1201], None, &[1, 2, 3, 4]), "group_idx", json!(1)),
+        "kv_cache_spec_kind",
+        json!("sliding_window"),
+    );
+    let kindless_g2 = with(
+        with(store(&[1202], None, &[5, 6, 7, 8]), "group_idx", json!(2)),
+        "kv_cache_spec_kind",
+        Value::Null,
+    );
+    let main_g0 = with(
+        with(store(&[1202], None, &[5, 6, 7, 8]), "group_idx", json!(0)),
+        "kv_cache_spec_kind",
+        json!("full_attention"),
+    );
+    let win_g2 = with(
+        with(
+            store(&[1203], None, &[9, 10, 11, 12]),
+            "group_idx",
+            json!(2),
+        ),
+        "kv_cache_spec_kind",
+        json!("sliding_window"),
+    );
+    let rem_g2 = with(remove(&[1202]), "group_idx", json!(2));
+
+    let batches: Vec<_> = [
+        one(vec![win_g1]),
+        one(vec![json!({"type": "AllBlocksCleared"})]),
+        one(vec![kindless_g2]),
+        one(vec![main_g0]),
+        one(vec![win_g2]),
+        one(vec![rem_g2]),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(seq, val)| {
+        let batch = normalize(&mut normalizer, val, seq as u64, &mut event_id);
+        apply_events(&batch.events, w1, &indexer, &mut wb);
+        batch
+    })
+    .collect();
+
+    assert_eq!(batches[5].events.len(), 1);
+    assert_eq!(
+        removed(&batches[5].events[0]).group_idx,
+        Some(2),
+        "post-clear provisional group-2 removal must stay a group removal, not evict main"
+    );
+    assert!(
+        wb.blocks.contains_key(SequenceHash::from(1202i64)),
+        "worker must keep the sole valid main copy of 1202"
+    );
+}

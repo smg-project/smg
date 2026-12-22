@@ -554,6 +554,10 @@ class _OmittedBlocks:
         else:
             self._entries[block_hash] = (entry[0], suppressed)
 
+    def has_suppressed(self, block_hash: int) -> bool:
+        entry = self._entries.get(block_hash)
+        return entry is not None and entry[1] > 0
+
     def take_suppressed(self, block_hash: int) -> bool:
         entry = self._entries.get(block_hash)
         if entry is None or entry[1] == 0:
@@ -680,6 +684,19 @@ class Normalizer:
                 max_suppressed=max_suppressed,
             )
 
+    def _record_invalid_group_omitted(self, event: WireEvent, rank: int) -> None:
+        if (
+            not event.block_hashes
+            or event.kv_cache_spec_kind not in MAIN_ATTENTION_KINDS
+            or _is_residency_agent(event.ownership)
+            or _locality_of(event.locality) is None
+        ):
+            return
+        tier = tier_of(event.medium)
+        if tier is None:
+            return
+        self._record_omitted(rank, tier, event.block_hashes, group_idx=None, suppressed=False)
+
     def _record_malformed_omitted(self, event: WireEvent, rank: int) -> None:
         reason, admitted = self._classify(event, rank, learn_group=True)
         if reason is None and admitted is not None and event.block_hashes:
@@ -690,6 +707,59 @@ class Normalizer:
                 group_idx=event.group_idx,
                 suppressed=True,
             )
+        elif reason == "malformed":
+            self._record_invalid_group_omitted(event, rank)
+
+    def _reconcile_malformed_removed(self, event: WireEvent, rank: int) -> None:
+        if (
+            not event.block_hashes
+            or _is_residency_agent(event.ownership)
+            or _locality_of(event.locality) is None
+        ):
+            return
+        tier = tier_of(event.medium)
+        if tier is None:
+            return
+        explicit_main: bool | None = None
+        if event.kv_cache_spec_kind is not None:
+            explicit_main = event.kv_cache_spec_kind in MAIN_ATTENTION_KINDS
+            if not explicit_main:
+                return
+        state = self.ranks.get(rank)
+        if state is None:
+            return
+        unknown_groups = {g for g, _ in state.unknown_group_copies} | {
+            g for g, _ in state.unknown_group_omitted
+        }
+        main_groups = sum(1 for is_main in state.groups.values() if is_main)
+        if (
+            not unknown_groups
+            and main_groups <= 1
+            and (explicit_main is True or all(state.groups.values()))
+        ):
+            omitted = state.omitted.get(tier)
+            if omitted is None:
+                return
+            live = state.tiers.get(tier)
+            for block_hash in event.block_hashes:
+                if live is None or block_hash not in live:
+                    omitted.take_suppressed(block_hash)
+            if not omitted:
+                del state.omitted[tier]
+        elif not state.groups and len(unknown_groups) == 1:
+            key = (next(iter(unknown_groups)), tier)
+            unk_omitted = state.unknown_group_omitted.get(key)
+            if unk_omitted is None:
+                return
+            live = state.tiers.get(tier)
+            omitted = state.omitted.get(tier)
+            for block_hash in event.block_hashes:
+                if (live is None or block_hash not in live) and (
+                    omitted is None or not omitted.has_suppressed(block_hash)
+                ):
+                    unk_omitted.take_suppressed(block_hash)
+            if not unk_omitted:
+                del state.unknown_group_omitted[key]
 
     def normalize_batch(
         self, batch: WireBatch, sequence_number: int, dp_rank: int | None = None
@@ -824,6 +894,8 @@ class Normalizer:
     def _admit(self, event: WireEvent, rank: int, event_id: int, learn_group: bool):
         reason, admitted = self._classify(event, rank, learn_group=learn_group)
         if reason is not None:
+            if reason == "malformed" and event.kind == "BlockStored":
+                self._record_invalid_group_omitted(event, rank)
             self._drop(reason, event_id)
             return None
         return admitted
@@ -978,6 +1050,8 @@ class Normalizer:
             ):
                 reconciled_unknown = True
             else:
+                if reason == "malformed":
+                    self._reconcile_malformed_removed(event, rank)
                 self._drop(reason, event_id)
                 return None
         assert admitted is not None
