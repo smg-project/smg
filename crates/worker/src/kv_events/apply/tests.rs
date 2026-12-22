@@ -1550,3 +1550,177 @@ fn a_snapshot_chunk_does_not_observe_event_lag() {
         );
     });
 }
+
+#[test]
+fn groups_shown_is_bounded_for_many_distinct_group_indices() {
+    let mut non_main = GroupsShown::default();
+    assert_eq!(
+        non_main.admit(Some("full_attention"), Some(0), true, None, None),
+        Admission::Main
+    );
+    for group in 1..256u32 {
+        assert_eq!(
+            non_main.admit(Some("sliding_window"), Some(group), false, None, None),
+            Admission::Group(group)
+        );
+    }
+    let known: Vec<u32> = (1..256u32)
+        .filter(|&group| non_main.knows_group(group))
+        .collect();
+    assert_eq!(known.len(), 63, "only indices below 64 are retained");
+    assert_eq!(known.first().copied(), Some(1));
+    assert_eq!(known.last().copied(), Some(63));
+    assert!(!non_main.knows_group(64));
+
+    let mut signals = GroupsShown::default();
+    for group in 0..256u32 {
+        assert_eq!(
+            signals.admit(Some("sliding_window"), Some(group), true, None, None),
+            Admission::MainSignal
+        );
+    }
+    let tracked_signals = (0..256u32)
+        .filter(|&group| signals.is_main_signal(group))
+        .count();
+    assert_eq!(
+        tracked_signals, 64,
+        "main-signal tracking is bounded at 64 indices"
+    );
+
+    let mut main = stored_event(1, &TOKENS);
+    main.group_idx = Some(0);
+    main.kv_cache_spec_kind = Some("full_attention".to_string());
+    let (restarted, hybrid) = signals.show_batch(&[store_event(main)]);
+    assert!(hybrid);
+    assert_eq!(restarted, Some((0, 65)));
+    assert_eq!(
+        (0..256u32).filter(|&g| signals.is_main_signal(g)).count(),
+        0
+    );
+    assert_eq!((0..256u32).filter(|&g| signals.knows_group(g)).count(), 64);
+}
+
+#[test]
+fn groups_shown_preserves_in_range_groups_clear_and_main_reclaim() {
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+
+    let mut main = stored_event(1, &TOKENS);
+    main.group_idx = Some(0);
+    main.kv_cache_spec_kind = Some("full_attention".to_string());
+    let boundary_groups = [1u32, 15, 16, 17, 63];
+    let mut batch = vec![store_event(main)];
+    for &group in &boundary_groups {
+        batch.push(group_store(group, Some("mamba"), None, &[1]));
+    }
+    apply_events(&batch, w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 1);
+
+    for &group in &boundary_groups {
+        assert!(wb.shown.knows_group(group));
+        let kindless_store = KvBlocksStored {
+            group_idx: Some(group),
+            ..Default::default()
+        };
+        assert!(wb.shown.is_group_store(&kindless_store));
+        apply_event(&removal_in(group, 1), w1, &indexer, &mut wb);
+    }
+    assert_eq!(indexer.current_size(), 1, "main block stays indexed");
+    assert_eq!(wb.counters.group_removals, boundary_groups.len() as u64);
+
+    apply_cleared(w1, &indexer, &mut wb);
+    assert!(wb.shown.main_shown);
+    for &group in &boundary_groups {
+        assert!(
+            wb.shown.knows_group(group),
+            "learned groups survive a clear"
+        );
+    }
+
+    let mut reclaimed = stored_event(2, &SECOND);
+    reclaimed.group_idx = Some(63);
+    reclaimed.kv_cache_spec_kind = Some("full_attention".to_string());
+    apply_event(&store_event(reclaimed), w1, &indexer, &mut wb);
+    assert!(!wb.shown.knows_group(63));
+    assert!(wb.shown.knows_group(1));
+    assert_eq!(
+        wb.shown.admit(None, Some(63), false, None, None),
+        Admission::Main
+    );
+}
+
+#[test]
+fn groups_shown_restarts_correctly_for_in_range_and_out_of_range_signals() {
+    let mut reverse = GroupsShown::default();
+    assert_eq!(
+        reverse.admit(Some("sliding_window"), Some(2), true, None, None),
+        Admission::MainSignal
+    );
+    assert_eq!(
+        reverse.admit(Some("sliding_window"), Some(0), true, None, None),
+        Admission::MainSignal
+    );
+    assert_eq!(
+        reverse.admit(Some("sliding_window"), Some(2), false, None, None),
+        Admission::Group(2)
+    );
+    assert_eq!(
+        reverse.admit(None, Some(2), false, None, None),
+        Admission::MainAndGroup(2)
+    );
+    let kindless_two = KvBlocksStored {
+        group_idx: Some(2),
+        ..Default::default()
+    };
+    assert!(!reverse.is_group_store(&kindless_two));
+
+    let mut main = stored_event(1, &TOKENS);
+    main.group_idx = Some(1);
+    main.kv_cache_spec_kind = Some("full_attention".to_string());
+    let (restarted, hybrid) = reverse.show_batch(&[store_event(main.clone())]);
+    assert_eq!(restarted, Some((2, 2)));
+    assert!(hybrid);
+    assert_eq!(
+        reverse.admit(None, Some(2), false, None, None),
+        Admission::Group(2)
+    );
+    assert!(reverse.is_group_store(&kindless_two));
+
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+    apply_events(
+        &[window_only_store(100, 1, None, &TOKENS)],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    assert_eq!(indexer.current_size(), 1);
+    apply_events(&[store_event(main.clone())], w1, &indexer, &mut wb);
+    let view = wb.groups.clone().expect("restart creates the view");
+    assert!(!view.is_complete());
+    assert_eq!(wb.counters.main_signal_dropped, 1);
+    assert_eq!(wb.counters.group_view_late, 1);
+
+    let w2 = indexer.intern_worker("http://w2:8000").unwrap();
+    let mut wb2 = WorkerIndexState::default();
+    apply_events(
+        &[
+            window_only_store(0, 1, None, &TOKENS),
+            window_only_store(100, 2, None, &SECOND),
+        ],
+        w2,
+        &indexer,
+        &mut wb2,
+    );
+    apply_events(&[store_event(main)], w2, &indexer, &mut wb2);
+    let view2 = wb2.groups.clone().expect("restart creates the view");
+    assert!(
+        !view2.is_complete(),
+        "out-of-range signal alongside group 0 must not attribute all blocks to group 0"
+    );
+    assert_eq!(wb2.counters.main_signal_dropped, 2);
+    assert_eq!(wb2.counters.group_view_late, 1);
+    assert!(wb2.shown.knows_group(0));
+}

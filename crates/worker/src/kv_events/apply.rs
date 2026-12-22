@@ -703,15 +703,23 @@ impl Copies {
     }
 }
 
+#[inline]
+fn shown_bit(group: u32) -> u64 {
+    1u64.checked_shl(group).unwrap_or(0)
+}
+
 /// What a worker's stream has shown about its cache groups.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GroupsShown {
-    /// A removal never names its kind, so a kind-less event of a group here is the group's, never
-    /// the main group's.
-    non_main_groups: Vec<u32>,
+    /// Non-main cache groups shown so far, one bit per index `< 64` (matching the wire
+    /// `group_mask` width and covering `kv_index::MAX_GROUPS`).
+    non_main_groups: u64,
     /// Kept across clears, like the groups, so a snapshot replay reads as the stream did.
     main_shown: bool,
-    main_signal_groups: Vec<u32>,
+    /// Tokenful non-main groups shown before a main group, one bit per index `< 64`.
+    main_signal_groups: u64,
+    main_signal_first: Option<u32>,
+    main_signal_overflow: bool,
 }
 
 impl GroupsShown {
@@ -736,7 +744,7 @@ impl GroupsShown {
             (Some(kind), group) if MAIN_ATTENTION_KINDS.contains(&kind) => {
                 self.main_shown = true;
                 if let Some(group) = group {
-                    self.non_main_groups.retain(|&known| known != group);
+                    self.non_main_groups &= !shown_bit(group);
                 }
                 Admission::Main
             }
@@ -758,23 +766,29 @@ impl GroupsShown {
         }
     }
 
+    #[inline]
     fn knows_group(&self, group: u32) -> bool {
-        self.non_main_groups.contains(&group)
+        self.non_main_groups & shown_bit(group) != 0
     }
 
+    #[inline]
     fn show_group(&mut self, group: u32) {
-        if !self.non_main_groups.contains(&group) {
-            self.non_main_groups.push(group);
-        }
+        self.non_main_groups |= shown_bit(group);
     }
 
+    #[inline]
     fn is_main_signal(&self, group: u32) -> bool {
-        self.main_signal_groups.contains(&group)
+        self.main_signal_groups & shown_bit(group) != 0
     }
 
+    #[inline]
     fn main_signal(&mut self, group: u32) {
-        if !self.main_signal_groups.contains(&group) {
-            self.main_signal_groups.push(group);
+        self.main_signal_first.get_or_insert(group);
+        let bit = shown_bit(group);
+        if bit != 0 {
+            self.main_signal_groups |= bit;
+        } else {
+            self.main_signal_overflow = true;
         }
     }
 
@@ -791,19 +805,18 @@ impl GroupsShown {
         }
     }
 
-    /// `true` when this first main group restarts a worker whose main signal was a window group.
-    fn main_group_shown(&mut self) -> bool {
+    fn main_group_shown(&mut self) -> Option<(u32, usize)> {
         if self.main_shown {
-            return false;
+            return None;
         }
         self.main_shown = true;
-        if self.main_signal_groups.is_empty() {
-            return false;
-        }
-        for group in std::mem::take(&mut self.main_signal_groups) {
-            self.show_group(group);
-        }
-        true
+        let count =
+            self.main_signal_groups.count_ones() as usize + usize::from(self.main_signal_overflow);
+        let first = self.main_signal_first.take();
+        self.non_main_groups |= self.main_signal_groups;
+        self.main_signal_groups = 0;
+        self.main_signal_overflow = false;
+        first.map(|group| (group, count))
     }
 
     /// On restart, returns the first group and group count of the old main signal; the flag says
@@ -825,12 +838,8 @@ impl GroupsShown {
                     (None, Some(_)) => false,
                 };
                 if main && !self.main_shown {
-                    let signal_groups = &self.main_signal_groups;
-                    let signal = signal_groups
-                        .first()
-                        .map(|&group| (group, signal_groups.len()));
-                    if self.main_group_shown() {
-                        restarted = signal;
+                    if let Some(signal) = self.main_group_shown() {
+                        restarted = Some(signal);
                         hybrid = true;
                     }
                 }
