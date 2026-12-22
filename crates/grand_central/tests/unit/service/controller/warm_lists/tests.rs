@@ -1,8 +1,11 @@
 use std::{
+    future::Future,
+    pin::pin,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
+    task::{Context, Waker},
     thread,
     time::{Duration, Instant},
 };
@@ -1019,14 +1022,34 @@ fn toggle_status(
 
 struct FloodGuard {
     done: Arc<AtomicBool>,
-    handle: Option<thread::JoinHandle<()>>,
+    handle: Option<thread::JoinHandle<bool>>,
+}
+
+impl FloodGuard {
+    fn finish(mut self) {
+        self.done.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let timed_out = handle.join().expect("flood producer thread must not panic");
+            assert!(
+                !timed_out,
+                "flood producer hit its independent deadline before warmer finished"
+            );
+        }
+    }
 }
 
 impl Drop for FloodGuard {
     fn drop(&mut self) {
         self.done.store(true, Ordering::Relaxed);
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            let res = handle.join();
+            if !thread::panicking() {
+                let timed_out = res.expect("flood producer thread must not panic");
+                assert!(
+                    !timed_out,
+                    "flood producer hit its independent deadline before warmer finished"
+                );
+            }
         }
     }
 }
@@ -1132,6 +1155,176 @@ fn ring_spec_reload_keeps_global_generation_lazy_on_tagged_only_fleet() {
         "UNKNOWN_MODEL_ID decision after mixed-fleet ring reload performs zero made_of builds"
     );
     assert!(first_target(&warm_fleet).is_some());
+}
+
+#[test]
+fn multi_model_tagged_fleet_prefills_already_cut_global_generation_on_reload() {
+    let (store, objects, door) = stating_controller();
+    ready(
+        &store,
+        &objects,
+        "mm-a",
+        MODEL,
+        Role::Single,
+        WireModes::GRPC,
+    );
+    ready(
+        &store,
+        &objects,
+        "mm-b",
+        OTHER_MODEL,
+        Role::Single,
+        WireModes::GRPC,
+    );
+
+    // Before any wildcard decision, an uncut multi-model tagged fleet keeps global_generation lazy.
+    let _ = take_made_of_calls();
+    door.apply(POWER_OF_TWO_YAML.as_bytes().to_vec(), Format::Yaml)
+        .expect("gen 1 applies");
+    assert_eq!(
+        take_made_of_calls(),
+        2,
+        "uncut multi-model fleet warms only its two model generations on non-ring apply"
+    );
+    assert!(
+        objects
+            .registry()
+            .global_generation()
+            .lent_if_cut(Role::Single)
+            .is_none(),
+        "uncut multi-model fleet must stay lazy before global_generation is cut"
+    );
+
+    // First wildcard UNKNOWN_MODEL_ID decision cuts and lazily fills global_generation once.
+    let now = Instant::now();
+    let _ = take_made_of_calls();
+    let first_wildcard = decide_single(&store, &objects, frame_for(UNKNOWN_MODEL_ID, 1, 1), now);
+    assert_eq!(
+        take_made_of_calls(),
+        1,
+        "first wildcard decision lazily builds the uncut multi-model fleet cell once"
+    );
+    assert!(first_target(&first_wildcard).is_some());
+
+    // Policy reload preserves the fleet cut and must prefill it so the next wildcard decision
+    // does zero made_of work on the deciding thread.
+    let _ = take_made_of_calls();
+    door.apply(LEAST_LOAD_YAML.as_bytes().to_vec(), Format::Yaml)
+        .expect("gen 2 applies");
+    let reload_builds = take_made_of_calls();
+    let global_reloaded = objects.registry().global_generation();
+    let fleet_lent = global_reloaded
+        .lent_if_cut(Role::Single)
+        .expect("policy reload preserves the multi-model fleet cut");
+    let fleet_warmed = store.snapshot().front().members_kept(fleet_lent).is_some();
+
+    let _ = take_made_of_calls();
+    let after_reload = decide_single(&store, &objects, frame_for(UNKNOWN_MODEL_ID, 2, 2), now);
+    assert_eq!(
+        take_made_of_calls(),
+        0,
+        "wildcard UNKNOWN_MODEL_ID decision after multi-model policy reload must perform zero made_of builds"
+    );
+    assert!(first_target(&after_reload).is_some());
+    assert!(
+        fleet_warmed,
+        "multi-model reload must prefill the already-cut global_generation ListCell"
+    );
+    assert_eq!(
+        reload_builds, 3,
+        "multi-model reload over an already-cut fleet warms both models and the fleet cell"
+    );
+
+    // A ring-spec reload cuts global_generation during warm_rings and prefills it on a multi-model
+    // tagged fleet before the first wildcard decision.
+    let (r_store, r_objects, r_door) = stating_controller();
+    ready(
+        &r_store,
+        &r_objects,
+        "rmm-a",
+        MODEL,
+        Role::Single,
+        WireModes::GRPC,
+    );
+    ready(
+        &r_store,
+        &r_objects,
+        "rmm-b",
+        OTHER_MODEL,
+        Role::Single,
+        WireModes::GRPC,
+    );
+    let _ = take_made_of_calls();
+    r_door
+        .apply(CONSISTENT_HASHING_YAML.as_bytes().to_vec(), Format::Yaml)
+        .expect("ring spec applies");
+    let ring_reload_builds = take_made_of_calls();
+    let r_global = r_objects.registry().global_generation();
+    let r_pos = r_objects
+        .ring(&r_global, UNKNOWN_MODEL_ID)
+        .position("mm-fleet-k1");
+    let _ = take_made_of_calls();
+    let ring_wildcard = decide_single(
+        &r_store,
+        &r_objects,
+        ring_frame(UNKNOWN_MODEL_ID, 3, "mm-fleet-k1", r_pos),
+        now,
+    );
+    assert_eq!(
+        take_made_of_calls(),
+        0,
+        "first wildcard decision after multi-model ring reload must perform zero made_of builds"
+    );
+    assert!(first_target(&ring_wildcard).is_some());
+    assert_eq!(
+        ring_reload_builds, 3,
+        "multi-model ring reload warms both models and the fleet cell cut by warm_rings"
+    );
+
+    // An uncut single-model tagged fleet stays lazy across policy reloads.
+    let (s_store, s_objects, s_door) = stating_controller();
+    ready(
+        &s_store,
+        &s_objects,
+        "sm-a",
+        MODEL,
+        Role::Single,
+        WireModes::GRPC,
+    );
+    ready(
+        &s_store,
+        &s_objects,
+        "sm-b",
+        MODEL,
+        Role::Single,
+        WireModes::GRPC,
+    );
+    let _ = take_made_of_calls();
+    s_door
+        .apply(POWER_OF_TWO_YAML.as_bytes().to_vec(), Format::Yaml)
+        .expect("single-model spec applies");
+    assert_eq!(take_made_of_calls(), 1);
+    assert!(
+        s_objects
+            .registry()
+            .global_generation()
+            .lent_if_cut(Role::Single)
+            .is_none(),
+        "uncut single-model tagged fleet must stay lazy on initial apply"
+    );
+    let _ = take_made_of_calls();
+    s_door
+        .apply(LEAST_LOAD_YAML.as_bytes().to_vec(), Format::Yaml)
+        .expect("single-model reload applies");
+    assert_eq!(take_made_of_calls(), 1);
+    assert!(
+        s_objects
+            .registry()
+            .global_generation()
+            .lent_if_cut(Role::Single)
+            .is_none(),
+        "uncut single-model tagged fleet must stay lazy across policy reload"
+    );
 }
 
 #[test]
@@ -1331,23 +1524,37 @@ async fn sustained_registry_traffic_never_starves_warming_or_shutdown() {
         .get_id_by_url("http://t0:8000")
         .expect("t0 registered");
 
-    // Deterministic current-thread yield + stop recheck after one bounded batch.
+    // Deterministic pinned poll: startup, one bounded batch with an observable registration,
+    // yield, then stop before batch 2.
     let warmer = ListWarmer::new(Arc::clone(&store), Arc::clone(&objects));
     registry.publish_again();
     let cold_gen = model_gen(&objects, MODEL);
     let (stop_tx, stop_rx) = watch::channel(false);
-    let mut tasks = JoinSet::new();
-    tasks.spawn(warmer.run(stop_rx));
-    settled(|| {
+    let mut run = pin!(warmer.run(stop_rx));
+    let mut cx = Context::from_waker(Waker::noop());
+
+    assert!(
+        run.as_mut().poll(&mut cx).is_pending(),
+        "startup poll must warm standing cells and park on select"
+    );
+    assert!(
         store
             .snapshot()
             .front()
             .members_kept(objects.lent(&cold_gen, Role::Single))
-            .is_some()
-    })
-    .await;
+            .is_some(),
+        "startup poll must warm rotated standing generation"
+    );
 
-    toggle_status(&registry, &t0_obj, MAX_BATCH_EVENTS);
+    toggle_status(&registry, &t0_obj, MAX_BATCH_EVENTS - 2);
+    ready(
+        &store,
+        &objects,
+        "in-batch",
+        "in-batch-model",
+        Role::Single,
+        WireModes::GRPC,
+    );
     ready(
         &store,
         &objects,
@@ -1356,8 +1563,29 @@ async fn sustained_registry_traffic_never_starves_warming_or_shutdown() {
         Role::Single,
         WireModes::GRPC,
     );
-    tokio::task::yield_now().await;
+    let in_batch_gen = model_gen(&objects, "in-batch-model");
     let after_stop_gen = model_gen(&objects, "after-stop-model");
+    assert!(
+        store
+            .snapshot()
+            .front()
+            .members_kept(objects.lent(&in_batch_gen, Role::Single))
+            .is_none(),
+        "in-batch-model must start cold before batch 1 runs"
+    );
+
+    assert!(
+        run.as_mut().poll(&mut cx).is_pending(),
+        "batch 1 poll must process one bounded batch and yield"
+    );
+    assert!(
+        store
+            .snapshot()
+            .front()
+            .members_kept(objects.lent(&in_batch_gen, Role::Single))
+            .is_some(),
+        "batch 1 must have processed and warmed in-batch-model"
+    );
     assert!(
         store
             .snapshot()
@@ -1366,12 +1594,12 @@ async fn sustained_registry_traffic_never_starves_warming_or_shutdown() {
             .is_none(),
         "run() must yield after one bounded batch instead of draining past the event budget"
     );
+
     stop_tx.send_replace(true);
-    timeout(Duration::from_secs(5), tasks.join_next())
-        .await
-        .expect("warmer exits promptly after yield")
-        .expect("warmer task ran")
-        .expect("warmer task exits cleanly");
+    assert!(
+        run.as_mut().poll(&mut cx).is_ready(),
+        "run() must observe stop immediately after yield and exit"
+    );
     assert!(
         store
             .snapshot()
@@ -1403,11 +1631,15 @@ async fn sustained_registry_traffic_never_starves_warming_or_shutdown() {
     let flood_sent = Arc::clone(&sent);
     let flood_reg = Arc::clone(&registry);
     let flood_id = t0_obj.clone();
+    let flood_deadline = Instant::now() + Duration::from_secs(10);
     let flood_guard = FloodGuard {
         done: Arc::clone(&done),
         handle: Some(thread::spawn(move || {
             let mut flip = false;
             while !flood_done.load(Ordering::Relaxed) {
+                if Instant::now() >= flood_deadline {
+                    return true;
+                }
                 let next = if flip {
                     ObjectStatus::Ready
                 } else {
@@ -1418,6 +1650,7 @@ async fn sustained_registry_traffic_never_starves_warming_or_shutdown() {
                     flood_sent.fetch_add(1, Ordering::Relaxed);
                 }
             }
+            false
         })),
     };
 
@@ -1454,7 +1687,7 @@ async fn sustained_registry_traffic_never_starves_warming_or_shutdown() {
         .expect("warmer must observe shutdown under sustained registry traffic")
         .expect("warmer2 task ran")
         .expect("warmer2 task exits cleanly on stop");
-    drop(flood_guard);
+    flood_guard.finish();
 
     let now = Instant::now();
     let _ = take_made_of_calls();

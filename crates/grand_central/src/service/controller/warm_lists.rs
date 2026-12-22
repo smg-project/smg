@@ -49,10 +49,12 @@ fn warm_fleet(
     force: bool,
 ) {
     let registry = objects.registry();
-    if !force && !registry.contains_canonical_model(UNKNOWN_MODEL_ID) {
+    let cut_lazy = force || registry.contains_canonical_model(UNKNOWN_MODEL_ID);
+    let global = registry.global_generation();
+    if !cut_lazy && registry.model_count() <= 1 {
         return;
     }
-    warm_generation(store, world, objects, &registry.global_generation(), true);
+    warm_generation(store, world, objects, &global, cut_lazy);
 }
 
 fn warm_generation(
@@ -189,6 +191,7 @@ impl ListWarmer {
             }
         }
         if lagged {
+            // Subscribe before `warm_all`: a write it misses still reaches the new receiver.
             self.events = self.objects.registry().subscribe_events();
             warm_all(&self.store, &self.objects);
         } else if !self.models.is_empty() || fleet {
