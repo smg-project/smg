@@ -318,3 +318,29 @@ async fn grpc_server_builder_advertises_16_mib_stream_window() {
     let _ = shutdown_tx.send(());
     server.await.expect("server join").expect("clean exit");
 }
+
+#[tokio::test(start_paused = true)]
+async fn await_handshake_release_waits_for_endpoint_removal_up_to_bound() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("handshake");
+    let path_str = path.display().to_string();
+    std::fs::write(&path, b"").expect("create endpoint file");
+
+    let remove_path = path.clone();
+    #[expect(clippy::disallowed_methods, reason = "awaited at the end of the test")]
+    let remover = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        std::fs::remove_file(&remove_path).expect("remove endpoint file");
+    });
+    let started = tokio::time::Instant::now();
+    await_handshake_release(&path_str, HANDSHAKE_RELEASE_BOUND).await;
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert!(std::fs::metadata(&path).is_err());
+    remover.await.expect("remover join");
+
+    std::fs::write(&path, b"").expect("recreate persistent file");
+    let started = tokio::time::Instant::now();
+    await_handshake_release(&path_str, Duration::from_millis(20)).await;
+    assert!(started.elapsed() >= Duration::from_millis(20));
+    assert!(std::fs::metadata(&path).is_ok());
+}

@@ -37,7 +37,8 @@ pub(crate) fn grpc_server_builder() -> transport::Server {
         .max_frame_size(Some(1_048_576))
 }
 
-/// Enable `TCP_NODELAY` on accepted connections; tonic sets it only on listeners it owns.
+/// Enable `TCP_NODELAY` on accepted connections, which tonic sets only on listeners it owns:
+/// without it, Nagle coalesces per-token frames into bursts on a lightly loaded connection.
 pub(crate) fn tcp_incoming(
     listener: TcpListener,
 ) -> impl futures::Stream<Item = std::io::Result<tokio::net::TcpStream>> + Send + 'static {
@@ -299,11 +300,10 @@ impl Shared {
         }
     }
 
-    pub(crate) fn install_kv_relay(&self, relay: Arc<KvEventRelay>) {
+    pub(crate) fn store_kv_relay(&self, relay: Arc<KvEventRelay>) {
         if let Some(source) = self.kv_load_source.get() {
             relay.set_default_load_source(Arc::clone(source));
         }
-        relay.start_at_boot();
         // Drop any replaced relay outside the write guard so its Drop impl
         // never runs while holding the `kv_relay` lock.
         let _replaced = std::mem::replace(
@@ -313,6 +313,11 @@ impl Shared {
                 .unwrap_or_else(PoisonError::into_inner),
             KvRelayState::Ready(relay),
         );
+    }
+
+    pub(crate) fn install_kv_relay(&self, relay: Arc<KvEventRelay>) {
+        self.store_kv_relay(Arc::clone(&relay));
+        relay.start_at_boot();
     }
 
     pub(crate) fn disable_kv_relay(&self) {
@@ -407,17 +412,18 @@ pub(crate) struct Server {
 
 /// Half the stop margin at most, so a file that stays cannot turn a stop that drained in time into
 /// a timeout.
-const HANDSHAKE_RELEASE_BOUND: Duration = Duration::from_millis(500);
+pub(crate) const HANDSHAKE_RELEASE_BOUND: Duration = Duration::from_millis(500);
 const _: () = assert!(HANDSHAKE_RELEASE_BOUND.as_millis() * 2 <= STOP_MARGIN.as_millis());
 
 /// `None` when the address names no file, or when another process's file already sits at the path.
-async fn own_handshake_endpoint(handshake_address: &str) -> Option<String> {
+pub(crate) async fn own_handshake_endpoint(handshake_address: &str) -> Option<String> {
     let path = handshake_address.strip_prefix("ipc://")?;
     (std::fs::metadata(path).is_err() || is_leftover_handshake_socket(handshake_address).await)
         .then(|| path.to_owned())
 }
 
-async fn await_handshake_release(path: &str, bound: Duration) {
+pub(crate) async fn await_handshake_release(path: &str, bound: Duration) {
+    let (started, grace) = (Instant::now(), Duration::from_millis(20));
     let deadline = tokio::time::Instant::now() + bound;
     while std::fs::metadata(path).is_ok() {
         if tokio::time::Instant::now() >= deadline {
@@ -427,7 +433,11 @@ async fn await_handshake_release(path: &str, bound: Duration) {
             );
             return;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        if grace.checked_sub(started.elapsed()).is_some() {
+            tokio::task::yield_now().await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }
 

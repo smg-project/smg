@@ -144,8 +144,7 @@ commands_of() {
             # The Gateway API crate without its Kubernetes controller: the pure compiler and matcher.
             echo "-p smg-gateway-api --no-default-features" ;;
         engine)
-            # `smg-grpc-client/engine-port` is on for the client crate's engine port, and
-            # `smg-grpc-client/test-util` and `engine-servicer/test-util` for `in_memory_transport`
+            # `engine-port` and both `test-util` features are on for engine-port, `in_memory_transport`,
             # and `in_process_servicer`: no package of the shard asks for them, so nothing else would turn them on.
             echo "-p smg-grpc-client -p engine-zmq-client -p engine-zmq-adapter -p engine-servicer -p mock-worker -p gateway-perf -p grand-central-perf -p gateway-e2e --features engine-zmq-client/mock-engine,smg-grpc-client/engine-port,smg-grpc-client/test-util,engine-servicer/test-util" ;;
         kv)
@@ -248,8 +247,7 @@ lint() {
             for features in $(discovery_feature_sets) test-util; do
                 (set -x; cargo clippy -p smg-service-discovery --features "$features" --all-targets -- -D warnings)
             done
-            # The engine shard builds engine-servicer with `test-util` on; keep checking its
-            # test targets under default features too.
+            # Also clippy engine-servicer test targets without `test-util`.
             (set -x; cargo clippy -p engine-servicer --all-targets -- -D warnings)
             # The Grand Central crate's `operator` feature is what a host calls in its own process. It
             # builds with no controller behind it, and nothing of it is left unused there.
