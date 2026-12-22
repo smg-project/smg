@@ -410,7 +410,7 @@ mod tests {
         DISABLE_FOR_TEST.with(Cell::get)
     }
 
-    pub(super) fn with_slice_lowering_disabled<T>(f: impl FnOnce() -> T) -> T {
+    pub fn with_slice_lowering_disabled<T>(f: impl FnOnce() -> T) -> T {
         struct Reset(bool);
         impl Drop for Reset {
             fn drop(&mut self) {
