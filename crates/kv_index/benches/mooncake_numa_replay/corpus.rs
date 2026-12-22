@@ -1,0 +1,843 @@
+//! `SMGMCK01` v1 corpus codec, synthetic generator, and deadline/window validation.
+
+use std::{
+    env,
+    ffi::OsString,
+    fs::{self, File},
+    io::{self, BufReader, BufWriter, Cursor, Read, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+use anyhow::{bail, ensure, Context, Result};
+use kv_index::{
+    compute_content_hash, request_prefix_hashes, ContentHash, SequenceHash, StoredBlock,
+};
+
+const MAGIC: &[u8; 8] = b"SMGMCK01";
+const FORMAT_VERSION: u32 = 1;
+static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Totals {
+    requests: u64,
+    stored_events: u64,
+    removed_events: u64,
+    cleared_events: u64,
+    request_blocks: u64,
+    stored_blocks: u64,
+    removed_blocks: u64,
+}
+
+impl Totals {
+    fn add(&mut self, kind: OpKind) -> Result<()> {
+        let inc = |dst: &mut u64, delta: u64, label: &str| -> Result<()> {
+            *dst = dst
+                .checked_add(delta)
+                .with_context(|| format!("{label} overflow"))?;
+            Ok(())
+        };
+        match kind {
+            OpKind::Query { len, .. } => {
+                inc(&mut self.requests, 1, "request count")?;
+                inc(&mut self.request_blocks, len as u64, "request block total")
+            }
+            OpKind::Stored { len, .. } => {
+                inc(&mut self.stored_events, 1, "stored event count")?;
+                inc(&mut self.stored_blocks, len as u64, "stored block total")
+            }
+            OpKind::Removed { len, .. } => {
+                inc(&mut self.removed_events, 1, "removed event count")?;
+                inc(&mut self.removed_blocks, len as u64, "removed block total")
+            }
+            OpKind::Cleared => inc(&mut self.cleared_events, 1, "cleared event count"),
+        }
+    }
+
+    fn block_ops(&self) -> Result<u64> {
+        self.request_blocks
+            .checked_add(self.stored_blocks)
+            .and_then(|s| s.checked_add(self.removed_blocks))
+            .context("corpus block-op total overflow")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct WorkerKey {
+    pub(super) worker: u64,
+    pub(super) dp_rank: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OpKind {
+    Query {
+        start: usize,
+        len: usize,
+    },
+    Stored {
+        parent: Option<SequenceHash>,
+        start: usize,
+        len: usize,
+    },
+    Removed {
+        start: usize,
+        len: usize,
+    },
+    Cleared,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CorpusOp {
+    pub(super) id: u32,
+    pub(super) deadline_ns: u64,
+    pub(super) worker: WorkerKey,
+    pub(super) kind: OpKind,
+}
+
+pub(super) struct Corpus {
+    pub(super) source: String,
+    pub(super) result_source: String,
+    pub(super) ref_ns: u64,
+    totals: Totals,
+    pub(super) block_ops: u64,
+    pub(super) query_hashes: Vec<ContentHash>,
+    pub(super) stored_blocks: Vec<StoredBlock>,
+    pub(super) removed_hashes: Vec<SequenceHash>,
+    pub(super) ops: Vec<CorpusOp>,
+}
+
+impl Corpus {
+    pub(super) fn from_parts(
+        name: &str,
+        ref_ns: u64,
+        query_hashes: Vec<ContentHash>,
+        stored_blocks: Vec<StoredBlock>,
+        removed_hashes: Vec<SequenceHash>,
+        ops: Vec<CorpusOp>,
+    ) -> Result<Self> {
+        ensure!(ref_ns > 0, "zero reference window in {name}");
+        let mut totals = Totals::default();
+        for op in &ops {
+            ensure!(
+                op.deadline_ns <= ref_ns,
+                "operation {} deadline {} exceeds reference window {ref_ns} in {name}",
+                op.id,
+                op.deadline_ns
+            );
+            totals.add(op.kind)?;
+        }
+        let block_ops = totals.block_ops()?;
+        Ok(Self {
+            source: name.to_owned(),
+            result_source: name.to_owned(),
+            ref_ns,
+            totals,
+            block_ops,
+            query_hashes,
+            stored_blocks,
+            removed_hashes,
+            ops,
+        })
+    }
+}
+
+pub(super) fn blk(s: u64, c: u64) -> StoredBlock {
+    StoredBlock {
+        seq_hash: SequenceHash(s),
+        content_hash: ContentHash(c),
+    }
+}
+
+pub(super) fn resolve_trace_path(
+    cli: Option<PathBuf>,
+    env_val: Option<OsString>,
+) -> Option<PathBuf> {
+    cli.or_else(|| env_val.map(PathBuf::from))
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
+pub(super) fn validate_timed_corpus(corpus: &Corpus) -> Result<()> {
+    ensure!(
+        corpus.ref_ns > 0,
+        "zero reference window in {}",
+        corpus.source
+    );
+    ensure!(
+        !corpus.ops.is_empty() && corpus.block_ops > 0,
+        "cannot run timed replay on zero-work corpus {} (ops={}, block_ops={})",
+        corpus.source,
+        corpus.ops.len(),
+        corpus.block_ops
+    );
+    Ok(())
+}
+
+pub(super) fn scale_deadline_ns(deadline_ns: u64, win_ns: u64, ref_ns: u64) -> Result<u64> {
+    ensure!(ref_ns > 0, "zero corpus reference window");
+    ensure!(
+        deadline_ns <= ref_ns,
+        "operation deadline {deadline_ns} exceeds reference window {ref_ns}"
+    );
+    if win_ns == 0 {
+        return Ok(0);
+    }
+    let scaled = (u128::from(deadline_ns) * u128::from(win_ns)) / u128::from(ref_ns);
+    u64::try_from(scaled).context("scaled deadline overflow")
+}
+
+fn sanitize_source(path: &Path) -> String {
+    let base = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("trace");
+    base.chars()
+        .map(|c| if c.is_whitespace() { '_' } else { c })
+        .collect()
+}
+
+fn read_u8<R: Read>(r: &mut R) -> Result<u8> {
+    let mut b = [0u8; 1];
+    r.read_exact(&mut b)?;
+    Ok(b[0])
+}
+
+fn read_u32<R: Read>(r: &mut R) -> Result<u32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn read_u64<R: Read>(r: &mut R) -> Result<u64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)?;
+    Ok(u64::from_le_bytes(b))
+}
+
+fn read_slab<R: Read, T>(
+    r: &mut R,
+    words: usize,
+    mut build: impl FnMut(&[u64]) -> T,
+) -> Result<Vec<T>> {
+    let cnt = usize::try_from(read_u64(r)?).context("corpus slab count overflow")?;
+    let elem_bytes = words
+        .checked_mul(8)
+        .context("slab element width overflow")?;
+    let _total_bytes = cnt
+        .checked_mul(elem_bytes)
+        .context("corpus slab byte-size overflow")?;
+    let mut out = Vec::with_capacity(cnt.min(1 << 20));
+    let chunk_elems = (65_536 / elem_bytes).max(1);
+    let mut buf = vec![0u8; chunk_elems * elem_bytes];
+    let mut ws = [0u64; 2];
+    let mut rem = cnt;
+    while rem > 0 {
+        let take = rem.min(chunk_elems);
+        let slice = &mut buf[..take * elem_bytes];
+        r.read_exact(slice)?;
+        for raw in slice.chunks_exact(elem_bytes) {
+            for (dst, c) in ws[..words].iter_mut().zip(raw.as_chunks::<8>().0) {
+                *dst = u64::from_le_bytes(*c);
+            }
+            out.push(build(&ws[..words]));
+        }
+        rem -= take;
+    }
+    Ok(out)
+}
+
+fn check_slab_bounds(start: u64, len: u32, cap: usize, label: &str) -> Result<(usize, usize)> {
+    let s = usize::try_from(start).with_context(|| format!("{label} slab offset overflow"))?;
+    let l = len as usize;
+    ensure!(
+        s.checked_add(l).is_some_and(|e| e <= cap),
+        "{label} slab slice {s}..+{l} out of bounds (len {cap})"
+    );
+    Ok((s, l))
+}
+
+fn load_smgmck01_reader<R: Read>(
+    r: &mut R,
+    source: String,
+    result_source: String,
+) -> Result<Corpus> {
+    let mut magic = [0u8; 8];
+    r.read_exact(&mut magic)
+        .with_context(|| format!("truncated header in {source}"))?;
+    ensure!(&magic == MAGIC, "not an SMGMCK01 corpus: {source}");
+    let version = read_u32(r)?;
+    ensure!(
+        version == FORMAT_VERSION,
+        "unsupported SMGMCK01 version {version} (expected {FORMAT_VERSION}) in {source}"
+    );
+    let _block_size = read_u32(r)?;
+    let ref_ns = read_u64(r)?;
+    ensure!(ref_ns > 0, "zero reference window in {source}");
+    for _ in 0..4 {
+        let _header_meta = read_u64(r)?;
+    }
+    let want = Totals {
+        requests: read_u64(r)?,
+        stored_events: read_u64(r)?,
+        removed_events: read_u64(r)?,
+        cleared_events: read_u64(r)?,
+        request_blocks: read_u64(r)?,
+        stored_blocks: read_u64(r)?,
+        removed_blocks: read_u64(r)?,
+    };
+    let _want_bops = want.block_ops()?;
+    let plen = read_u64(r)?;
+    let got_path = io::copy(&mut r.by_ref().take(plen), &mut io::sink())?;
+    ensure!(got_path == plen, "truncated trace path in {source}");
+
+    let query_hashes = read_slab(r, 1, |w| ContentHash(w[0]))?;
+    let stored_blocks = read_slab(r, 2, |w| blk(w[0], w[1]))?;
+    let removed_hashes = read_slab(r, 1, |w| SequenceHash(w[0]))?;
+
+    let nops = usize::try_from(read_u64(r)?).context("corpus operation count overflow")?;
+    let mut ops = Vec::with_capacity(nops.min(1 << 20));
+    let mut got = Totals::default();
+    let mut prev_dl = 0u64;
+    let mut prev_was_event = false;
+    for exp in 0..nops {
+        let id = read_u32(r)?;
+        let dl = read_u64(r)?;
+        let wid = read_u64(r)?;
+        let k = read_u8(r)?;
+        ensure!(
+            id as usize == exp,
+            "non-dense operation id {id} (expected {exp}) in {source}"
+        );
+        ensure!(
+            dl <= ref_ns,
+            "operation {exp} deadline {dl} exceeds reference window {ref_ns} in {source}"
+        );
+        if exp > 0 {
+            ensure!(
+                dl >= prev_dl,
+                "operations not deadline-sorted at op {exp} ({dl} < {prev_dl}) in {source}"
+            );
+            ensure!(
+                !(dl == prev_dl && prev_was_event && k == 0),
+                "query follows event at equal deadline {dl} (op {exp}) in {source}"
+            );
+        }
+        prev_was_event = if exp > 0 && dl == prev_dl {
+            prev_was_event || k != 0
+        } else {
+            k != 0
+        };
+        prev_dl = dl;
+        let (dp_rank, kind) = match k {
+            0 => {
+                let (s, l) =
+                    check_slab_bounds(read_u64(r)?, read_u32(r)?, query_hashes.len(), "query")?;
+                (0, OpKind::Query { start: s, len: l })
+            }
+            1 => {
+                let dp = read_u32(r)?;
+                let _event_id = read_u64(r)?;
+                let has_parent = read_u8(r)? != 0;
+                let parent_raw = read_u64(r)?;
+                let _has_start = read_u8(r)?;
+                let _start_pos = read_u32(r)?;
+                let (s, l) =
+                    check_slab_bounds(read_u64(r)?, read_u32(r)?, stored_blocks.len(), "stored")?;
+                (
+                    dp,
+                    OpKind::Stored {
+                        parent: has_parent.then_some(SequenceHash(parent_raw)),
+                        start: s,
+                        len: l,
+                    },
+                )
+            }
+            2 => {
+                let dp = read_u32(r)?;
+                let _event_id = read_u64(r)?;
+                let (s, l) =
+                    check_slab_bounds(read_u64(r)?, read_u32(r)?, removed_hashes.len(), "removed")?;
+                (dp, OpKind::Removed { start: s, len: l })
+            }
+            3 => {
+                let dp = read_u32(r)?;
+                let _event_id = read_u64(r)?;
+                (dp, OpKind::Cleared)
+            }
+            other => bail!("unknown operation kind {other} at op {exp} in {source}"),
+        };
+        got.add(kind)?;
+        ops.push(CorpusOp {
+            id,
+            deadline_ns: dl,
+            worker: WorkerKey {
+                worker: wid,
+                dp_rank,
+            },
+            kind,
+        });
+    }
+    let trailing = io::copy(&mut r.by_ref().take(1), &mut io::sink())?;
+    ensure!(trailing == 0, "trailing bytes in corpus: {source}");
+    ensure!(
+        got == want,
+        "corpus header totals mismatch in {source}: header={want:?}, decoded={got:?}"
+    );
+    let block_ops = got.block_ops()?;
+    Ok(Corpus {
+        source,
+        result_source,
+        ref_ns,
+        totals: got,
+        block_ops,
+        query_hashes,
+        stored_blocks,
+        removed_hashes,
+        ops,
+    })
+}
+
+pub(super) fn load_smgmck01(path: &Path) -> Result<Corpus> {
+    let file =
+        File::open(path).with_context(|| format!("failed to open corpus {}", path.display()))?;
+    let mut reader = BufReader::with_capacity(1 << 20, file);
+    load_smgmck01_reader(
+        &mut reader,
+        path.display().to_string(),
+        sanitize_source(path),
+    )
+}
+
+fn encode_smgmck01<W: Write>(corpus: &Corpus, w: &mut W) -> Result<()> {
+    let max_worker = corpus
+        .ops
+        .iter()
+        .map(|op| op.worker.worker.saturating_add(1))
+        .max()
+        .unwrap_or(1);
+    w.write_all(MAGIC)?;
+    w.write_all(&FORMAT_VERSION.to_le_bytes())?;
+    w.write_all(&16u32.to_le_bytes())?;
+    w.write_all(&corpus.ref_ns.to_le_bytes())?;
+    for v in [1u64, 1, 1, max_worker] {
+        w.write_all(&v.to_le_bytes())?;
+    }
+    for v in [
+        corpus.totals.requests,
+        corpus.totals.stored_events,
+        corpus.totals.removed_events,
+        corpus.totals.cleared_events,
+        corpus.totals.request_blocks,
+        corpus.totals.stored_blocks,
+        corpus.totals.removed_blocks,
+    ] {
+        w.write_all(&v.to_le_bytes())?;
+    }
+    let path_bytes = corpus.source.as_bytes();
+    w.write_all(&(path_bytes.len() as u64).to_le_bytes())?;
+    w.write_all(path_bytes)?;
+
+    w.write_all(&(corpus.query_hashes.len() as u64).to_le_bytes())?;
+    for h in &corpus.query_hashes {
+        w.write_all(&h.0.to_le_bytes())?;
+    }
+    w.write_all(&(corpus.stored_blocks.len() as u64).to_le_bytes())?;
+    for b in &corpus.stored_blocks {
+        w.write_all(&b.seq_hash.0.to_le_bytes())?;
+        w.write_all(&b.content_hash.0.to_le_bytes())?;
+    }
+    w.write_all(&(corpus.removed_hashes.len() as u64).to_le_bytes())?;
+    for h in &corpus.removed_hashes {
+        w.write_all(&h.0.to_le_bytes())?;
+    }
+    w.write_all(&(corpus.ops.len() as u64).to_le_bytes())?;
+    for op in &corpus.ops {
+        w.write_all(&op.id.to_le_bytes())?;
+        w.write_all(&op.deadline_ns.to_le_bytes())?;
+        w.write_all(&op.worker.worker.to_le_bytes())?;
+        match op.kind {
+            OpKind::Query { start, len } => {
+                w.write_all(&[0u8])?;
+                w.write_all(&(start as u64).to_le_bytes())?;
+                w.write_all(&(len as u32).to_le_bytes())?;
+            }
+            OpKind::Stored { parent, start, len } => {
+                w.write_all(&[1u8])?;
+                w.write_all(&op.worker.dp_rank.to_le_bytes())?;
+                w.write_all(&u64::from(op.id).to_le_bytes())?;
+                w.write_all(&[u8::from(parent.is_some())])?;
+                w.write_all(&parent.map_or(0, |p| p.0).to_le_bytes())?;
+                w.write_all(&[0u8])?;
+                w.write_all(&0u32.to_le_bytes())?;
+                w.write_all(&(start as u64).to_le_bytes())?;
+                w.write_all(&(len as u32).to_le_bytes())?;
+            }
+            OpKind::Removed { start, len } => {
+                w.write_all(&[2u8])?;
+                w.write_all(&op.worker.dp_rank.to_le_bytes())?;
+                w.write_all(&u64::from(op.id).to_le_bytes())?;
+                w.write_all(&(start as u64).to_le_bytes())?;
+                w.write_all(&(len as u32).to_le_bytes())?;
+            }
+            OpKind::Cleared => {
+                w.write_all(&[3u8])?;
+                w.write_all(&op.worker.dp_rank.to_le_bytes())?;
+                w.write_all(&u64::from(op.id).to_le_bytes())?;
+            }
+        }
+    }
+    w.flush()?;
+    Ok(())
+}
+
+pub(super) fn truncate_corpus(corpus: &mut Corpus, max_ops: usize) -> Result<()> {
+    if max_ops >= corpus.ops.len() {
+        return Ok(());
+    }
+    corpus.ops.truncate(max_ops);
+    let mut totals = Totals::default();
+    for op in &corpus.ops {
+        totals.add(op.kind)?;
+    }
+    corpus.totals = totals;
+    corpus.block_ops = totals.block_ops()?;
+    corpus.ref_ns = corpus.ops.last().map_or(corpus.ref_ns, |op| {
+        if op.deadline_ns > 0 {
+            op.deadline_ns
+        } else {
+            corpus.ref_ns
+        }
+    });
+    corpus.source = format!("{}[..{max_ops}]", corpus.source);
+    corpus.result_source = format!("{}[..{max_ops}]", corpus.result_source);
+    Ok(())
+}
+
+pub(super) fn synthetic(workers: usize, reqs: usize, ref_ns: u64) -> Corpus {
+    let ref_ns = ref_ns.max(1);
+    let (mut hs, mut bs, mut rs, mut ops) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut live = vec![Vec::new(); workers];
+    let mut totals = Totals::default();
+    let mut next_id = 0u32;
+    let denom = reqs.max(1) as u128;
+    for r in 0..reqs {
+        let (w, g) = ((r * 7 + 3) % workers, (r / 8) as u32 % 16);
+        let dl = ((r as u128 * u128::from(ref_ns)) / denom) as u64;
+        let wk = WorkerKey {
+            worker: w as u64,
+            dp_rank: 0,
+        };
+        let mk = |p| compute_content_hash(&[if p < 8 { g } else { r as u32 + 16 }, p]);
+        let req: Vec<_> = (0..24u32).map(mk).collect();
+        let seqs = request_prefix_hashes(&req);
+        ops.push(CorpusOp {
+            id: next_id,
+            deadline_ns: dl,
+            worker: wk,
+            kind: OpKind::Query {
+                start: hs.len(),
+                len: 24,
+            },
+        });
+        next_id += 1;
+        hs.extend_from_slice(&req);
+        totals.requests += 1;
+        totals.request_blocks += 24;
+        if !live[w].is_empty() {
+            let n = live[w].len();
+            ops.push(CorpusOp {
+                id: next_id,
+                deadline_ns: dl,
+                worker: wk,
+                kind: OpKind::Removed {
+                    start: rs.len(),
+                    len: n,
+                },
+            });
+            next_id += 1;
+            rs.extend(live[w].drain(..).rev());
+            totals.removed_events += 1;
+            totals.removed_blocks += n as u64;
+        }
+        ops.push(CorpusOp {
+            id: next_id,
+            deadline_ns: dl,
+            worker: wk,
+            kind: OpKind::Stored {
+                parent: None,
+                start: bs.len(),
+                len: 24,
+            },
+        });
+        next_id += 1;
+        bs.extend(req.iter().zip(&seqs).map(|(&c, &s)| blk(s.0, c.0)));
+        live[w].extend_from_slice(&seqs);
+        totals.stored_events += 1;
+        totals.stored_blocks += 24;
+    }
+    let src = format!("synthetic({workers}w,{reqs}r)");
+    let block_ops = totals.request_blocks + totals.stored_blocks + totals.removed_blocks;
+    Corpus {
+        source: src.clone(),
+        result_source: src,
+        ref_ns,
+        totals,
+        block_ops,
+        query_hashes: hs,
+        stored_blocks: bs,
+        removed_hashes: rs,
+        ops,
+    }
+}
+
+fn make_temp_path(tag: &str) -> TempFile {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    TempFile(env::temp_dir().join(format!(
+        "smg-mooncake-numa-{}-{}-{seq}.smgmck01",
+        tag,
+        std::process::id()
+    )))
+}
+
+pub(super) fn roundtrip_temp(corpus: &Corpus, tag: &str) -> Result<Corpus> {
+    let tmp = make_temp_path(tag);
+    {
+        let mut w = BufWriter::new(File::create(&tmp.0)?);
+        encode_smgmck01(corpus, &mut w)?;
+    }
+    load_smgmck01(&tmp.0)
+}
+
+pub(super) fn self_test_loader() -> Result<()> {
+    let c0 = compute_content_hash(&[1, 0]);
+    let c1 = compute_content_hash(&[1, 1]);
+    let seqs = request_prefix_hashes(&[c0, c1]);
+    let wk = WorkerKey {
+        worker: 7,
+        dp_rank: 2,
+    };
+    let q_wk = WorkerKey {
+        worker: wk.worker,
+        dp_rank: 0,
+    };
+    let op = |id, deadline_ns, worker, kind| CorpusOp {
+        id,
+        deadline_ns,
+        worker,
+        kind,
+    };
+    let all_kinds = Corpus::from_parts(
+        "fixture",
+        1_000,
+        vec![c0, c1],
+        vec![blk(seqs[0].0, c0.0), blk(seqs[1].0, c1.0)],
+        vec![seqs[1]],
+        vec![
+            op(0, 10, q_wk, OpKind::Query { start: 0, len: 2 }),
+            op(
+                1,
+                10,
+                wk,
+                OpKind::Stored {
+                    parent: None,
+                    start: 0,
+                    len: 1,
+                },
+            ),
+            op(
+                2,
+                20,
+                wk,
+                OpKind::Stored {
+                    parent: Some(seqs[0]),
+                    start: 1,
+                    len: 1,
+                },
+            ),
+            op(3, 30, wk, OpKind::Removed { start: 0, len: 1 }),
+            op(4, 40, wk, OpKind::Cleared),
+        ],
+    )?;
+    let dec = roundtrip_temp(&all_kinds, "all-kinds")?;
+    let blks_eq = dec.stored_blocks.len() == all_kinds.stored_blocks.len()
+        && dec
+            .stored_blocks
+            .iter()
+            .zip(&all_kinds.stored_blocks)
+            .all(|(a, b)| a.seq_hash == b.seq_hash && a.content_hash == b.content_hash);
+    ensure!(
+        dec.totals == all_kinds.totals
+            && dec.ops == all_kinds.ops
+            && dec.query_hashes == all_kinds.query_hashes
+            && dec.removed_hashes == all_kinds.removed_hashes
+            && blks_eq,
+        "SMGMCK01 all-kinds roundtrip mismatch"
+    );
+
+    let store_then_clear = Corpus::from_parts(
+        "stc",
+        100,
+        Vec::new(),
+        vec![blk(seqs[0].0, c0.0)],
+        Vec::new(),
+        vec![
+            op(
+                0,
+                0,
+                wk,
+                OpKind::Stored {
+                    parent: None,
+                    start: 0,
+                    len: 1,
+                },
+            ),
+            op(1, 10, wk, OpKind::Cleared),
+        ],
+    )?;
+    let mut raw = Vec::new();
+    encode_smgmck01(&store_then_clear, &mut raw)?;
+    // Offset of nops: 120 header + 3 path + 8 q(0) + (8 + 16) s(1) + 8 r(0) = 163.
+    let nops_off = 120 + store_then_clear.source.len() + 8 + (8 + 16) + 8;
+    ensure!(
+        raw[nops_off..nops_off + 8] == 2u64.to_le_bytes(),
+        "unexpected nops offset in fixture"
+    );
+    let mut dropped_trailing = raw.clone();
+    dropped_trailing[nops_off..nops_off + 8].copy_from_slice(&1u64.to_le_bytes());
+    ensure!(
+        load_smgmck01_reader(
+            &mut Cursor::new(&dropped_trailing),
+            "t1".into(),
+            "t1".into()
+        )
+        .is_err(),
+        "loader accepted omitted clear with trailing bytes"
+    );
+    let clear_op_bytes = 21 + 12;
+    let mut dropped_eof = dropped_trailing[..dropped_trailing.len() - clear_op_bytes].to_vec();
+    ensure!(
+        load_smgmck01_reader(&mut Cursor::new(&dropped_eof), "t2".into(), "t2".into()).is_err(),
+        "loader accepted omitted clear at clean EOF"
+    );
+    dropped_eof[80..88].copy_from_slice(&0u64.to_le_bytes());
+    dropped_eof.push(0xAA);
+    let err = load_smgmck01_reader(&mut Cursor::new(&dropped_eof), "t3".into(), "t3".into())
+        .err()
+        .context("loader accepted trailing bytes")?;
+    ensure!(
+        format!("{err:#}").contains("trailing bytes"),
+        "expected trailing bytes error, got: {err:#}"
+    );
+
+    let mut bad_magic = raw.clone();
+    bad_magic[0] = b'X';
+    let mag_err = load_smgmck01_reader(&mut Cursor::new(&bad_magic), "m".into(), "m".into())
+        .err()
+        .context("loader accepted bad magic")?;
+    ensure!(
+        format!("{mag_err:#}").contains("SMGMCK01"),
+        "expected magic error, got: {mag_err:#}"
+    );
+
+    let mut bad_ver = raw.clone();
+    bad_ver[8..12].copy_from_slice(&2u32.to_le_bytes());
+    let ver_err = load_smgmck01_reader(&mut Cursor::new(&bad_ver), "v2".into(), "v2".into())
+        .err()
+        .context("loader accepted version 2")?;
+    ensure!(
+        format!("{ver_err:#}").contains("version 2"),
+        "expected version error, got: {ver_err:#}"
+    );
+
+    let mut zero_win = raw.clone();
+    zero_win[16..24].copy_from_slice(&0u64.to_le_bytes());
+    let zw_err = load_smgmck01_reader(&mut Cursor::new(&zero_win), "zw".into(), "zw".into())
+        .err()
+        .context("loader accepted zero reference window")?;
+    ensure!(
+        format!("{zw_err:#}").contains("zero reference window"),
+        "expected zero reference window error, got: {zw_err:#}"
+    );
+
+    let mut oob_dl = raw;
+    // First op deadline starts at nops_off + 8 (nops) + 4 (id).
+    let op0_dl_off = nops_off + 12;
+    oob_dl[op0_dl_off..op0_dl_off + 8].copy_from_slice(&101u64.to_le_bytes());
+    let dl_err = load_smgmck01_reader(&mut Cursor::new(&oob_dl), "dl".into(), "dl".into())
+        .err()
+        .context("loader accepted out-of-window deadline")?;
+    ensure!(
+        format!("{dl_err:#}").contains("exceeds reference window"),
+        "expected out-of-window deadline error, got: {dl_err:#}"
+    );
+    ensure!(
+        Corpus::from_parts("z", 0, Vec::new(), Vec::new(), Vec::new(), Vec::new()).is_err(),
+        "Corpus::from_parts accepted zero reference window"
+    );
+    ensure!(
+        Corpus::from_parts(
+            "oob",
+            10,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![op(0, 11, wk, OpKind::Cleared)],
+        )
+        .is_err(),
+        "Corpus::from_parts accepted out-of-window deadline"
+    );
+    ensure!(
+        scale_deadline_ns(1_000_000_000, 1_000_000_000, 0).is_err()
+            && scale_deadline_ns(101, 100, 100).is_err(),
+        "scale_deadline_ns accepted malformed window/deadline"
+    );
+
+    let mut bad_order = store_then_clear;
+    bad_order.query_hashes.push(c0);
+    bad_order.totals.requests = 1;
+    bad_order.totals.request_blocks = 1;
+    bad_order.totals.cleared_events = 0;
+    bad_order.ops[1] = CorpusOp {
+        id: 1,
+        deadline_ns: 0,
+        worker: wk,
+        kind: OpKind::Query { start: 0, len: 1 },
+    };
+    let mut bad_order_raw = Vec::new();
+    encode_smgmck01(&bad_order, &mut bad_order_raw)?;
+    ensure!(
+        load_smgmck01_reader(&mut Cursor::new(&bad_order_raw), "ord".into(), "ord".into()).is_err(),
+        "loader accepted query after event at equal deadline"
+    );
+
+    let missing = Path::new("/nonexistent-smg-mooncake-corpus.smgmck01");
+    let open_err = load_smgmck01(missing)
+        .err()
+        .context("loader accepted missing path")?;
+    ensure!(
+        format!("{open_err:#}").contains("nonexistent-smg-mooncake-corpus.smgmck01"),
+        "expected missing path in open error, got: {open_err:#}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let non_utf8 = OsString::from_vec(vec![b'/', b't', b'm', b'p', b'/', 0xFF]);
+        ensure!(
+            resolve_trace_path(None, Some(non_utf8)).is_some(),
+            "non-UTF-8 SMG_MOONCAKE_TRACE was dropped"
+        );
+    }
+    ensure!(
+        resolve_trace_path(None, Some(OsString::new())).is_none(),
+        "empty SMG_MOONCAKE_TRACE must be treated as unset"
+    );
+    Ok(())
+}
