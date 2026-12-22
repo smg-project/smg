@@ -48,11 +48,13 @@ use crate::{
 };
 
 mod bands;
+mod decision_guard_owed_wakes;
 mod decode_call;
 mod dispatched;
 mod each_worker;
 mod earlier_leases;
 mod in_flight;
+mod in_flight_pair;
 mod limits;
 mod order;
 mod owed_wakes;
@@ -1891,5 +1893,191 @@ async fn a_deferred_drop_panic_in_join_or_sweep_still_delivers_ticket_wakes() {
             () = tokio::task::yield_now() => panic!("sweep drop panic skipped tickets.sweep wake"),
         }
         drop(list_standing);
+    }
+}
+
+#[tokio::test]
+async fn a_worker_read_panic_in_restate_counts_upkeep_fault_publishes_latch_and_runs_tickets_sweep()
+{
+    use std::{
+        pin::pin,
+        sync::atomic::{AtomicU8, Ordering::SeqCst},
+        task::{Context, Poll, Waker},
+        time::Duration,
+    };
+
+    use smg_worker::{
+        identity::basic::ConnectionMode,
+        load::state::{one_rank_load_reqs_only, LoadSnapshot},
+        model_card::ModelCard,
+        test_support::{
+            panicking_reads, PANIC_METADATA, PANIC_ROUTING_STATE, PANIC_STATUS, PANIC_URL,
+        },
+    };
+
+    fn poll_once<F: std::future::Future>(fut: std::pin::Pin<&mut F>) -> Poll<F::Output> {
+        let mut cx = Context::from_waker(Waker::noop());
+        fut.poll(&mut cx)
+    }
+    let snapshot = |entries: &[(usize, i32)], at: Instant| {
+        let reports = entries.iter().map(|&(place, running)| {
+            let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+            report.sampled_at = Some(at);
+            report.loads[0].num_running_reqs = running;
+            report.loads[0].max_running_requests = 0;
+            (url(place), report)
+        });
+        LoadSnapshot::from_loads_for_test(reports.collect())
+    };
+    let load_limits = json!({ "single": [{
+        "limit": "load.max_running",
+        "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }],
+        "reopen_at_percent": 50,
+    }] });
+
+    for panic_bit in [PANIC_URL, PANIC_ROUTING_STATE, PANIC_STATUS, PANIC_METADATA] {
+        for panicker in [0_usize, 1] {
+            let other = 1 - panicker;
+            let engine = hosted(&holding(stock("round_robin"), 1, load_limits.clone(), 8));
+            let masks = [Arc::new(AtomicU8::new(0)), Arc::new(AtomicU8::new(0))];
+            let workers: Arc<[Arc<dyn Worker>]> = (0..2)
+                .map(|at| {
+                    let w = <BasicWorkerBuilder>::new(url(at))
+                        .worker_type(WorkerType::Regular)
+                        .connection_mode(ConnectionMode::Http)
+                        .model(ModelCard::new(MODEL))
+                        .health_config(no_health_check())
+                        .label("max_running_requests", "4")
+                        .build();
+                    w.set_status(WorkerStatus::Ready);
+                    panicking_reads(Arc::new(w), Arc::clone(&masks[at]))
+                })
+                .collect();
+            let members = PublishedList::new(Arc::clone(&workers));
+            let place = |ticket: Option<Ticket>| {
+                let req = request(-100, 0, ticket, WorkerLists::Single(members.lent()));
+                engine.place(&req)
+            };
+
+            let t0 = Instant::now();
+            engine.reported(&snapshot(&[(0, 4), (1, 4)], t0), t0);
+            let Err(Unplaced::Held(ticket1)) = place(None).map(|_| ()) else {
+                panic!("bit={panic_bit} panicker={panicker}: both workers must hold at 4/4");
+            };
+            if panic_bit == PANIC_STATUS {
+                workers[panicker].set_status(WorkerStatus::NotReady);
+            }
+
+            // Publication pass: panicker faults, other worker opens, latch publishes, ticket1 wakes.
+            let t1 = t0 + Duration::from_millis(50);
+            let open_other = snapshot(&[(panicker, 4), (other, 0)], t1);
+            let before_pub = engine.upkeep_faults();
+            masks[panicker].store(panic_bit, SeqCst);
+            engine.reported(&open_other, t1);
+            assert_eq!(
+                engine.upkeep_faults(),
+                before_pub + 1,
+                "bit={panic_bit} panicker={panicker}: publication panic must count one upkeep fault"
+            );
+            assert_eq!(engine.faults(), 0, "no decision fault");
+            let wait1 = pin!(engine.turn(ticket1));
+            assert_eq!(
+                poll_once(wait1),
+                Poll::Ready(Turn::Now),
+                "bit={panic_bit} panicker={panicker}: publication must publish latch and wake ticket"
+            );
+
+            // End ticket1's turn, close `other` via NotReady, enqueue ticket2, then sweep `other` Ready.
+            masks[panicker].store(0, SeqCst);
+            drop(place(Some(ticket1)).expect("turned request places on open other worker"));
+            if panic_bit == PANIC_URL {
+                // `url()` on sweep is only read by `warn_of_no_window` (tested below).
+                continue;
+            }
+            let t2 = t1 + Duration::from_millis(50);
+            workers[other].set_status(WorkerStatus::NotReady);
+            engine.upkeep(t2);
+            let Err(Unplaced::Held(ticket2)) = place(None).map(|_| ()) else {
+                panic!("bit={panic_bit} panicker={panicker}: both workers must hold again");
+            };
+
+            workers[other].set_status(WorkerStatus::Ready);
+            let before_sweep = engine.upkeep_faults();
+            masks[panicker].store(panic_bit, SeqCst);
+            engine.upkeep(t2 + Duration::from_secs(1));
+            assert_eq!(
+                engine.upkeep_faults(),
+                before_sweep + 1,
+                "bit={panic_bit} panicker={panicker}: sweep panic must count one upkeep fault"
+            );
+            assert_eq!(engine.faults(), 0, "no decision fault on sweep");
+            let wait2 = pin!(engine.turn(ticket2));
+            assert_eq!(
+                poll_once(wait2),
+                Poll::Ready(Turn::Now),
+                "bit={panic_bit} panicker={panicker}: sweep must restate other, publish latch, and run tickets.sweep"
+            );
+            masks[panicker].store(0, SeqCst);
+            drop(place(Some(ticket2)).expect("second turned request places on other worker"));
+        }
+    }
+
+    // Sweep pass with `url()` panicking in `warn_of_no_window` still runs `tickets.sweep`.
+    let no_window_limits = json!({ "single": [{
+        "limit": "load.max_running",
+        "metrics": [{ "name": "sent.requests" }],
+        "reopen_at_percent": 50,
+    }] });
+    for panicker in [0_usize, 1] {
+        let other = 1 - panicker;
+        let engine = hosted(&holding(
+            stock("round_robin"),
+            1,
+            no_window_limits.clone(),
+            8,
+        ));
+        let masks = [Arc::new(AtomicU8::new(0)), Arc::new(AtomicU8::new(0))];
+        let workers: Arc<[Arc<dyn Worker>]> = (0..2)
+            .map(|at| {
+                let mut builder = <BasicWorkerBuilder>::new(url(at))
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Http)
+                    .model(ModelCard::new(MODEL))
+                    .health_config(no_health_check());
+                if at != panicker {
+                    builder = builder.label("max_running_requests", "4");
+                }
+                let w = builder.build();
+                w.set_status(WorkerStatus::NotReady);
+                panicking_reads(Arc::new(w), Arc::clone(&masks[at]))
+            })
+            .collect();
+        let members = PublishedList::new(Arc::clone(&workers));
+        let place = |ticket: Option<Ticket>| {
+            let req = request(-100, 0, ticket, WorkerLists::Single(members.lent()));
+            engine.place(&req)
+        };
+        let Err(Unplaced::Held(ticket)) = place(None).map(|_| ()) else {
+            panic!("panicker={panicker}: both workers NotReady must hold");
+        };
+        workers[panicker].set_status(WorkerStatus::Ready);
+        workers[other].set_status(WorkerStatus::Ready);
+        let before = engine.upkeep_faults();
+        masks[panicker].store(PANIC_URL, SeqCst);
+        engine.upkeep(Instant::now() + Duration::from_secs(1));
+        assert_eq!(
+            engine.upkeep_faults(),
+            before + 1,
+            "panicker={panicker}: warn_of_no_window url() panic must count one upkeep fault"
+        );
+        assert_eq!(engine.faults(), 0, "no decision fault");
+        let wait = pin!(engine.turn(ticket));
+        assert_eq!(
+            poll_once(wait),
+            Poll::Ready(Turn::Now),
+            "panicker={panicker}: warn_of_no_window url() panic must still publish latch and run tickets.sweep"
+        );
+        masks[panicker].store(0, SeqCst);
+        drop(place(Some(ticket)).expect("turned request places after sweep"));
     }
 }

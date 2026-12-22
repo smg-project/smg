@@ -689,7 +689,7 @@ fn a_turn_that_came_starved_before_a_take_keeps_its_request_starved() {
         starvation_threshold_ms: 500,
         queue_size: 3,
         queue_order: QueueOrder::Fifo,
-        reserved_share: 0.0,
+        limit_percent: 100,
     };
     let pool = Pool {
         entries: BandEntries::of([ages]),
@@ -783,7 +783,7 @@ fn a_request_whose_turn_came_starved_before_a_take_is_never_put_out() {
         starvation_threshold_ms: 500,
         queue_size: 3,
         queue_order: QueueOrder::Fifo,
-        reserved_share: 0.0,
+        limit_percent: 100,
     };
     let spec = || {
         let entries = BandEntries::of([ages]).putting_out([(true, QueuePreemptible::Never)]);

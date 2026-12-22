@@ -49,6 +49,7 @@ mod ended;
 mod fleet;
 mod labels;
 mod limits;
+mod request_terms;
 mod sent_counts;
 mod shared;
 mod told;
@@ -322,7 +323,12 @@ fn a_pair_under_an_admission_is_judged_once_and_keeps_its_draws() {
     let engine = hosted(&admitted);
     let prefills = side("prefill", WorkerType::Prefill, 8);
     let decodes = side("decode", WorkerType::Decode, 8);
-    let published = [&prefills, &decodes].map(|list| PublishedList::new(Arc::clone(list)));
+    let published = [&prefills, &decodes].map(|list| {
+        PublishedList::with_summary(
+            Arc::clone(list),
+            smg_worker::runtime::PoolRoutingSummary::from_workers(list),
+        )
+    });
     let all: Vec<u32> = (0..8).collect();
     let classes = PartnerClasses::number(8, (0..8).map(|_| all.as_slice()));
     let written = || {

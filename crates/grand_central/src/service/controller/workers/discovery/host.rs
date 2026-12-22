@@ -4,7 +4,7 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use smg_service_discovery::DiscoveryHost;
+use smg_service_discovery::{DiscoveryHost, DISCOVERY_ID_LABEL};
 use smg_worker::{
     identity::{
         basic::Worker,
@@ -28,33 +28,108 @@ pub(crate) struct Owed(Mutex<Marks>);
 
 #[derive(Default)]
 struct Marks {
-    owed: HashMap<EndpointKey, String>,
+    owed: HashMap<EndpointKey, (String, Option<String>)>,
     asked: HashSet<EndpointKey>,
 }
 
 impl Owed {
-    pub(super) fn owe(&self, url: &str) -> bool {
+    pub(super) fn owe(&self, url: &str, id: Option<&str>) -> bool {
         let Ok((endpoint, _)) = Endpoint::parse_with_rank(url) else {
             return false;
         };
         let mut marks = self.0.lock();
-        marks.owed.insert(endpoint.key(), endpoint.render());
+        marks
+            .owed
+            .insert(endpoint.key(), (endpoint.render(), id.map(str::to_owned)));
         true
     }
 
-    /// A pass skips registration while a job holds that address, including the refresh job until it
-    /// ends; keep it owed until free.
+    /// Stands in for a pass in tests, taking every unheld mark regardless of discovery id.
+    #[cfg(test)]
     pub(super) fn take_free(&self, held: impl Fn(&str) -> bool) -> HashSet<EndpointKey> {
         let mut marks = self.0.lock();
         let free: HashSet<EndpointKey> = marks
             .owed
             .iter()
-            .filter(|(_, form)| !held(form))
+            .filter(|(_, (form, _))| !held(form))
             .map(|(endpoint, _)| endpoint.clone())
             .collect();
         marks.owed.retain(|endpoint, _| !free.contains(endpoint));
         marks.asked.extend(free.iter().cloned());
         free
+    }
+
+    /// Consumes a refresh mark for the worker standing under `id` once its address is free: a mark
+    /// owed under another id is dropped, and a matching mark whose address a job holds stays owed.
+    fn take_one(&self, key: &EndpointKey, id: &str, held: impl Fn(&str) -> bool) -> bool {
+        let mut marks = self.0.lock();
+        let Some((form, owed)) = marks.owed.get(key) else {
+            return false;
+        };
+        let same = owed.as_deref().is_none_or(|owed| owed == id);
+        if same && held(form) {
+            return false;
+        }
+        marks.owed.remove(key);
+        if same {
+            marks.asked.insert(key.clone());
+        }
+        same
+    }
+
+    /// Drops marks with no matching discovery row, confirmed under the holder's turn.
+    pub(super) fn retain_standing(&self, objects: &Objects<Members>) {
+        self.retain_in_scope(objects, None);
+    }
+
+    /// Drops `url`'s mark if no matching discovery row stands at its endpoint or ranks.
+    pub(super) fn retain_standing_for(&self, objects: &Objects<Members>, url: &str) {
+        self.retain_in_scope(objects, Some(url));
+    }
+
+    fn retain_in_scope(&self, objects: &Objects<Members>, only: Option<&str>) {
+        let wanted: HashSet<EndpointKey> = match only {
+            None => {
+                let m = self.0.lock();
+                m.owed.keys().chain(&m.asked).cloned().collect()
+            }
+            Some(url) => {
+                let Ok((ep, _)) = Endpoint::parse_with_rank(url) else {
+                    return;
+                };
+                let key = ep.key();
+                let m = self.0.lock();
+                if !(m.owed.contains_key(&key) || m.asked.contains(&key)) {
+                    return;
+                }
+                HashSet::from([key])
+            }
+        };
+        if wanted.is_empty() {
+            return;
+        }
+        let visit = |live: &mut HashMap<EndpointKey, Vec<Option<String>>>,
+                     key: &EndpointKey,
+                     w: &dyn Worker| {
+            let id = w.metadata().spec.labels.get(DISCOVERY_ID_LABEL).cloned();
+            live.entry(key.clone()).or_default().push(id);
+        };
+        objects.with_discovery_workers(&wanted, HashMap::new(), visit, |live| {
+            let mut marks = self.0.lock();
+            for key in &wanted {
+                let live_ids = live.get(key);
+                if live_ids.is_none() {
+                    marks.asked.remove(key);
+                }
+                let stale = marks
+                    .owed
+                    .get(key)
+                    .is_some_and(|(_, o)| !live_ids.is_some_and(|i| o.is_none() || i.contains(o)));
+                if stale {
+                    marks.owed.remove(key);
+                }
+            }
+        });
     }
 
     pub(super) fn answer(&self, url: &str) -> bool {
@@ -95,7 +170,6 @@ impl Host {
 }
 
 impl DiscoveryHost for Host {
-    /// Without a queue the pass cannot request registration, so it spends no marks.
     fn workers(&self) -> Vec<(WorkerId, Arc<dyn Worker>)> {
         let mut workers = self.objects.registry().get_all_with_ids();
         workers.retain(|(id, _)| {
@@ -103,17 +177,13 @@ impl DiscoveryHost for Host {
                 |row| matches!(&row.maker, Registrant::Provider(by) if by.provider() == DISCOVERY),
             )
         });
-        let Some(jobs) = self.queue() else {
-            return workers;
-        };
-        let owed = self.owed.take_free(|asked| jobs.job_in_flight(asked));
-        if !owed.is_empty() {
-            workers.retain(|(_, worker)| {
-                let endpoint = Endpoint::parse_with_rank(worker.url());
-                !endpoint.is_ok_and(|(endpoint, _)| owed.contains(&endpoint.key()))
-            });
-        }
+        self.owed.retain_standing(&self.objects);
         workers
+    }
+
+    fn take_refresh(&self, key: &EndpointKey, id: &str) -> bool {
+        self.queue()
+            .is_some_and(|jobs| self.owed.take_one(key, id, |url| jobs.job_in_flight(url)))
     }
 
     fn origin_of(&self, worker_id: &WorkerId) -> Option<WorkerOrigin> {

@@ -4,7 +4,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use smg_worker::worker::{NamedValue, WorkerLoadResponse};
+use smg_worker::{
+    identity::running_window::{StatedWindow, WindowAccumulator},
+    worker::{NamedValue, SchedulerLoadSnapshot, WorkerLoadResponse},
+};
 
 use crate::{
     document::spec::AcrossRanks,
@@ -19,8 +22,8 @@ use crate::{
 /// the scorer prices the worker at the fleet's nominal rate. Any other
 /// role's drain is the generation rate of the ranks with a request running.
 /// A known rate under one token a second reads as one, zero being unknown.
-/// The resident tokens are counted by such a complete report alone: a
-/// rank the report leaves out holds tokens no sum of the others states.
+/// The resident tokens are counted by a complete report alone, and `max_running`
+/// additionally requires every rank to state a positive window.
 /// Their sum over the ranks is exact in any order of the ranks, in a count
 /// wider than a rank's: the row's field reads a sum past it as the most it
 /// states and one under zero as none, and nothing wraps.
@@ -50,7 +53,6 @@ pub(crate) fn sampled_row(
     let mut running: i64 = 0;
     let mut queued: i64 = 0;
     let mut uncached: i64 = 0;
-    let mut max_running: i64 = 0;
     let mut kv_usage = 0.0f64;
     let mut active_kv = 0.0f64;
     let mut live_rate = 0.0f64;
@@ -59,6 +61,7 @@ pub(crate) fn sampled_row(
     let complete = report.lists_every_rank() && counted == report.loads.len();
     let mut prefill_rate: Option<f64> = complete.then_some(0.0);
     let mut resident: Option<i128> = complete.then_some(0);
+    let mut window = WindowAccumulator::default();
     let mut queue_complete = complete
         && !report.dp_rank_count_unverified
         && usize::try_from(report.dp_rank_count).ok() == Some(counted);
@@ -92,7 +95,9 @@ pub(crate) fn sampled_row(
         running += i64::from(rank.num_running_reqs);
         queued += i64::from(rank.num_waiting_reqs);
         uncached += i64::from(rank.num_waiting_uncached_tokens);
-        max_running += i64::from(rank.max_running_requests);
+        if complete {
+            window.push(rank.max_running_requests);
+        }
         kv_usage += rank.token_usage;
         active_kv += rank.active_token_usage.unwrap_or(rank.token_usage);
         match role {
@@ -114,6 +119,14 @@ pub(crate) fn sampled_row(
     if role == Role::Prefill {
         live_rate = prefill_rate.unwrap_or(0.0);
     }
+    let max_running = if complete {
+        match window.finish() {
+            StatedWindow::Known(window) => window,
+            StatedWindow::None | StatedWindow::Incomplete => 0,
+        }
+    } else {
+        0
+    };
     let ranks = counted.max(1) as f64;
     let row = LoadRow {
         running: narrow(running),
@@ -134,7 +147,7 @@ pub(crate) fn sampled_row(
         resident_counted: resident.is_some(),
         report_age_ms: 0,
         source,
-        max_running: narrow(max_running),
+        max_running,
     };
     (row, oldest.unwrap_or(sampled_at))
 }
@@ -148,6 +161,7 @@ pub(crate) enum ReportSample {
     Report {
         width: i32,
         at: Instant,
+        revision: u64,
     },
     Rank {
         id: i32,
@@ -156,16 +170,18 @@ pub(crate) enum ReportSample {
     },
 }
 
-/// Returns whether `report` at `at` differs from `previous` (always, when `previous` is empty), and
-/// leaves `previous` holding its samples.
+/// Returns whether `report` at `at` and `revision` differs from `previous` (always, when
+/// `previous` is empty), and leaves `previous` holding its samples.
 pub(crate) fn report_samples(
     report: &WorkerLoadResponse,
     at: Instant,
+    revision: u64,
     previous: &mut Vec<ReportSample>,
 ) -> bool {
     let header = ReportSample::Report {
         width: report.dp_rank_count,
         at,
+        revision,
     };
     let ranks = || {
         report.loads.iter().map(|rank| ReportSample::Rank {
@@ -202,16 +218,32 @@ pub fn signal_values(
     report: &WorkerLoadResponse,
     columns: &[SignalColumn],
     sampled_at: Instant,
+    each: impl FnMut(&SignalColumn, &str, f64, Instant),
+) {
+    signal_values_with_freshness(report, columns, sampled_at, None, each);
+}
+
+pub(crate) fn signal_values_with_freshness(
+    report: &WorkerLoadResponse,
+    columns: &[SignalColumn],
+    sampled_at: Instant,
+    rank_fresh_at: Option<&[Option<Instant>]>,
     mut each: impl FnMut(&SignalColumn, &str, f64, Instant),
 ) {
     // A rank out of the current ones states no value, so no name has every rank.
     if columns.is_empty() || report.current_ranks().count() < report.loads.len() {
         return;
     }
+    let own_at = |i: usize, rank: &SchedulerLoadSnapshot| {
+        rank_fresh_at
+            .and_then(|fresh| fresh.get(i).copied().flatten())
+            .or(rank.sampled_at)
+            .unwrap_or(sampled_at)
+    };
     let ranks = match report.loads.as_slice() {
         [] => return,
         [rank] if columns.len() <= u64::BITS as usize => {
-            let own = rank.sampled_at.unwrap_or(sampled_at);
+            let own = own_at(0, rank);
             let mut read = 0u64;
             for stated in rank.named_values() {
                 let Some(at) = column_of(columns, &stated.name) else {
@@ -230,7 +262,7 @@ pub fn signal_values(
     };
     let mut made: Vec<Option<Made>> = vec![None; columns.len()];
     for (nth, rank) in (0u32..).zip(ranks) {
-        let own = rank.sampled_at.unwrap_or(sampled_at);
+        let own = own_at(nth as usize, rank);
         for stated in rank.named_values() {
             let Some(at) = column_of(columns, &stated.name) else {
                 continue;

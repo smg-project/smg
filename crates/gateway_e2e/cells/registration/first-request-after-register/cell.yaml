@@ -1,0 +1,57 @@
+shows: Under a controller and an enforced load limit, the first request to a newly registered gRPC worker at startup and immediately after join is placed with no warm-up.
+
+controller: { replicas: [lead] }
+
+gateway:
+  args: [--grand-central-answer-wait-ms, "50"]
+
+not_under:
+  - file: not-under-count-only.yaml
+    why: Without enforcement, the full-pool refusal step passes instead of proving the load limit is active.
+
+workers:
+  - name: a
+    wire: grpc
+  - name: b
+    wire: grpc
+    joins: later
+
+script:
+  - send: { as: first }
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  - state_load: { worker: a, load: { num_waiting_reqs: 1 } }
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 1
+  - send: { as: full }
+  - join: b
+  - send: { as: after-join }
+
+expect:
+  - answers: { of: first, status: 200, worker: { a: 1 } }
+  - answers:
+      of: full
+      status: 429
+      code: policy_hold_timeout
+      worker: { a: 0 }
+      headers:
+        retry-after: { min: 1, max: 5 }
+  - answers: { of: after-join, status: 200, worker: { b: 1 } }
+  - received: { a: 1, b: 1 }
+  - metric:
+      of: lead
+      name: smg_policy_admission_load_limit_workers
+      labels: { admission: gate }
+      is: 2
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: controller, connection_mode: grpc }
+      is: 2

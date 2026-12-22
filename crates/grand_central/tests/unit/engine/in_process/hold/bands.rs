@@ -206,12 +206,16 @@ fn reserving(document: PolicySpec) -> PolicySpec {
     let scheduler = batch.scheduler.as_ref().expect("a scheduler");
     let (size, wait) = (scheduler.queues[0].size, scheduler.queues[0].timeout_ms);
     let queues = json!([
-        { "priority": -11, "size": size, "timeout_ms": wait },
+        {
+            "priority": -11,
+            "size": size,
+            "timeout_ms": wait,
+            "limit_percent": 50,
+        },
         {
             "priority": -1,
             "size": size,
             "timeout_ms": wait,
-            "reserved_share": 0.5,
         },
     ]);
     queued(document, queues)
@@ -271,19 +275,19 @@ async fn a_starved_ticket_takes_the_room_a_reserve_keeps_from_its_band() {
     let load_limits =
         json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let queues = json!([
-        { "priority": -101, "size": 3, "timeout_ms": 1000 },
+        { "priority": -101, "size": 3, "timeout_ms": 1000, "limit_percent": 25 },
         {
             "priority": -100,
             "size": 3,
             "timeout_ms": 1000,
+            "limit_percent": 25,
             "starvation_threshold_ms": 100,
         },
-        { "priority": -11, "size": 3, "timeout_ms": 1000 },
+        { "priority": -11, "size": 3, "timeout_ms": 1000, "limit_percent": 25 },
         {
             "priority": -1,
             "size": 3,
             "timeout_ms": 1000,
-            "reserved_share": 0.75,
         },
     ]);
     let mut document = queued(holding(stock("round_robin"), 1, load_limits, 3), queues);
@@ -356,6 +360,7 @@ fn a_queue_covering_every_priority_sizes_a_ticket_only_until_it_starves() {
         let turn = Part {
             tokens: 40,
             uncached: 0,
+            output: 0,
         };
         assert!(Room::book(&room, turn, FIRST, Some(i32::MAX)));
         let facts = RequestFacts {
@@ -411,6 +416,7 @@ fn a_rooms_look_says_what_its_booking_says_over_each_kind_of_load_limit() {
         let part = Part {
             tokens: 500,
             uncached: 100,
+            output: 0,
         };
         let lower = if reserves { 1 } else { 2 };
         for (band, free) in [(-100, lower), (-5, 2)] {
@@ -659,4 +665,43 @@ fn a_limit_under_no_headroom_stands_as_written() {
     engine.admission_load_limits(|load_limit| ceilings.push(load_limit.ceiling.to_bits()));
     assert_eq!(ceilings, [0.007_f64.to_bits()]);
     drop(placed);
+}
+
+#[tokio::test]
+async fn a_starved_ticket_passes_over_the_highest_queues_limit_percent() {
+    let load_limits =
+        json!({ "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }] });
+    let queues = json!([
+        {
+            "priority": -11,
+            "size": 4,
+            "timeout_ms": 1000,
+            "limit_percent": 50,
+            "starvation_threshold_ms": 50,
+        },
+        {
+            "size": 4,
+            "timeout_ms": 1000,
+            "limit_percent": 75,
+        },
+    ]);
+    let document = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
+    let engine = hosted(&document);
+    let members = PublishedList::new(pool(1));
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        let request = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    let placed: Vec<_> = (0..3).map(|_| place(0, None).expect("under 75%")).collect();
+    let Err(Unplaced::Held(low)) = place(-100, None).map(|_| ()) else {
+        panic!("lower queue must wait at 75% load");
+    };
+    let Err(Unplaced::Held(high)) = place(0, None).map(|_| ()) else {
+        panic!("top queue must wait at its own 75% ceiling");
+    };
+    engine.sweep(Instant::now() + Duration::from_millis(60));
+    assert_eq!(engine.turn(low).await, Turn::Now);
+    let turned = place(-100, Some(low)).expect("starved ticket takes whole room");
+    assert!(!engine.tickets.turned_for(high.id, MODEL, FIRST));
+    drop((turned, placed));
 }
