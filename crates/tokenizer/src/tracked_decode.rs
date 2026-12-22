@@ -8,17 +8,22 @@ use crate::{
     byte_level::{cut_start, push_token_bytes_with_owners},
 };
 
-/// A piece of decoded text with one `(start_tok, end_tok)` half-open input-token range per byte.
-/// All bytes belonging to a single UTF-8 character share the same range.
+/// A piece of decoded text with one `(start_tok, end_tok)` half-open input-token range per byte
+/// and its original source range `source` (retained even when `text` is empty).
 pub(crate) struct TrackedPiece {
     pub(crate) text: String,
     pub(crate) owners: Vec<(u32, u32)>,
+    pub(crate) source: (u32, u32),
 }
 
 impl TrackedPiece {
     pub(crate) fn new(text: String, owner: (u32, u32)) -> Self {
         let owners = vec![owner; text.len()];
-        Self { text, owners }
+        Self {
+            text,
+            owners,
+            source: owner,
+        }
     }
 }
 
@@ -29,6 +34,21 @@ fn union_owners(slice: &[(u32, u32)]) -> (u32, u32) {
     for &(s, e) in slice {
         start = start.min(s);
         end = end.max(e);
+    }
+    if start == u32::MAX {
+        (0, 0)
+    } else {
+        (start, end)
+    }
+}
+
+#[inline]
+fn union_sources(pieces: &[TrackedPiece]) -> (u32, u32) {
+    let mut start = u32::MAX;
+    let mut end = 0u32;
+    for p in pieces {
+        start = start.min(p.source.0);
+        end = end.max(p.source.1);
     }
     if start == u32::MAX {
         (0, 0)
@@ -64,6 +84,35 @@ pub(crate) fn close_byte_run_into(
     run_owners.clear();
 }
 
+/// Lossily decodes `raw_bytes` identically to `String::from_utf8_lossy`, propagating each
+/// character's unioned byte ownership from `raw_owners`.
+pub(crate) fn decode_lossy_utf8_tracked(
+    raw_bytes: &[u8],
+    raw_owners: &[(u32, u32)],
+) -> (String, Vec<(u32, u32)>) {
+    let mut text = String::with_capacity(raw_bytes.len());
+    let mut owners = Vec::with_capacity(raw_bytes.len());
+    let mut raw_pos = 0;
+    for chunk in raw_bytes.utf8_chunks() {
+        let valid = chunk.valid();
+        for (off, ch) in valid.char_indices() {
+            let len = ch.len_utf8();
+            let own = union_owners(&raw_owners[raw_pos + off..raw_pos + off + len]);
+            text.push(ch);
+            owners.extend(std::iter::repeat_n(own, len));
+        }
+        raw_pos += valid.len();
+        let invalid = chunk.invalid();
+        if !invalid.is_empty() {
+            let own = union_owners(&raw_owners[raw_pos..raw_pos + invalid.len()]);
+            text.push('\u{FFFD}');
+            owners.extend(std::iter::repeat_n(own, '\u{FFFD}'.len_utf8()));
+            raw_pos += invalid.len();
+        }
+    }
+    (text, owners)
+}
+
 /// Runs `pieces` through `decoder` (or space-joins them when `None`), returning the final text
 /// and per-byte `(start_tok, end_tok)` ownership ranges.
 pub(crate) fn decode_chain_tracked(
@@ -76,12 +125,7 @@ pub(crate) fn decode_chain_tracked(
         let mut owners = Vec::new();
         for (idx, piece) in pieces.into_iter().enumerate() {
             if idx > 0 {
-                let sep_owner = piece
-                    .owners
-                    .first()
-                    .or_else(|| owners.last())
-                    .copied()
-                    .unwrap_or((0, 0));
+                let sep_owner = piece.owners.first().copied().unwrap_or(piece.source);
                 text.push(' ');
                 owners.push(sep_owner);
             }
@@ -115,6 +159,7 @@ fn apply_stage(
             Some(cur)
         }
         DecoderWrapper::Fuse(_) => {
+            let source = union_sources(&pieces);
             let total: usize = pieces.iter().map(|p| p.text.len()).sum();
             let mut text = String::with_capacity(total);
             let mut owners = Vec::with_capacity(total);
@@ -122,7 +167,11 @@ fn apply_stage(
                 text.push_str(&piece.text);
                 owners.extend_from_slice(&piece.owners);
             }
-            Some(vec![TrackedPiece { text, owners }])
+            Some(vec![TrackedPiece {
+                text,
+                owners,
+                source,
+            }])
         }
         DecoderWrapper::Strip(rule) => Some(
             pieces
@@ -146,23 +195,13 @@ fn apply_stage(
                     .collect(),
             )
         }
-        DecoderWrapper::WordPiece(wp) => {
-            let mut prev_owner = (0u32, 0u32);
-            Some(
-                pieces
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, piece)| {
-                        let out =
-                            apply_wordpiece_piece(piece, idx, &wp.prefix, wp.cleanup, prev_owner);
-                        if let Some(&last) = out.owners.last() {
-                            prev_owner = (last.1, last.1);
-                        }
-                        out
-                    })
-                    .collect(),
-            )
-        }
+        DecoderWrapper::WordPiece(wp) => Some(
+            pieces
+                .into_iter()
+                .enumerate()
+                .map(|(idx, piece)| apply_wordpiece_piece(piece, idx, &wp.prefix, wp.cleanup))
+                .collect(),
+        ),
         DecoderWrapper::BPE(bpe) => {
             if pieces.is_empty() {
                 return Some(pieces);
@@ -191,27 +230,24 @@ fn apply_stage(
 
 fn strip_piece(piece: TrackedPiece, content: char, start: usize, stop: usize) -> TrackedPiece {
     let mut start_byte = 0;
-    for (idx, (off, ch)) in piece.text.char_indices().enumerate().take(start) {
-        if ch == content {
-            start_byte = off + ch.len_utf8();
-        } else {
-            let _ = idx;
+    for (off, ch) in piece.text.char_indices().take(start) {
+        if ch != content {
             break;
         }
+        start_byte = off + ch.len_utf8();
     }
     let mut stop_byte = piece.text.len();
-    for (idx, (off, ch)) in piece.text.char_indices().rev().enumerate().take(stop) {
-        if ch == content {
-            stop_byte = off;
-        } else {
-            let _ = idx;
+    for (off, ch) in piece.text.char_indices().rev().take(stop) {
+        if ch != content {
             break;
         }
+        stop_byte = off;
     }
     let stop_byte = stop_byte.max(start_byte);
     TrackedPiece {
         text: piece.text[start_byte..stop_byte].to_string(),
         owners: piece.owners[start_byte..stop_byte].to_vec(),
+        source: piece.source,
     }
 }
 
@@ -232,7 +268,12 @@ fn close_byte_fallback_pieces(
             text.push(ch);
             owners.extend(std::iter::repeat_n(own, len));
         }
-        out.push(TrackedPiece { text, owners });
+        let source = union_owners(run_owners);
+        out.push(TrackedPiece {
+            text,
+            owners,
+            source,
+        });
     } else {
         for &own in run_owners.iter() {
             out.push(TrackedPiece::new("\u{FFFD}".to_string(), own));
@@ -260,6 +301,7 @@ fn apply_byte_fallback(pieces: Vec<TrackedPiece>) -> Vec<TrackedPiece> {
 }
 
 fn apply_byte_level(pieces: Vec<TrackedPiece>, finish: bool) -> TrackedPiece {
+    let source = union_sources(&pieces);
     let total: usize = pieces.iter().map(|p| p.text.len()).sum();
     let mut raw_bytes = Vec::with_capacity(total);
     let mut raw_owners = Vec::with_capacity(total);
@@ -271,27 +313,12 @@ fn apply_byte_level(pieces: Vec<TrackedPiece>, finish: bool) -> TrackedPiece {
         raw_bytes.truncate(end);
         raw_owners.truncate(end);
     }
-    let mut text = String::with_capacity(raw_bytes.len());
-    let mut owners = Vec::with_capacity(raw_bytes.len());
-    let mut raw_pos = 0;
-    for chunk in raw_bytes.utf8_chunks() {
-        let valid = chunk.valid();
-        for (off, ch) in valid.char_indices() {
-            let len = ch.len_utf8();
-            let own = union_owners(&raw_owners[raw_pos + off..raw_pos + off + len]);
-            text.push(ch);
-            owners.extend(std::iter::repeat_n(own, len));
-        }
-        raw_pos += valid.len();
-        let invalid = chunk.invalid();
-        if !invalid.is_empty() {
-            let own = union_owners(&raw_owners[raw_pos..raw_pos + invalid.len()]);
-            text.push('\u{FFFD}');
-            owners.extend(std::iter::repeat_n(own, '\u{FFFD}'.len_utf8()));
-            raw_pos += invalid.len();
-        }
+    let (text, owners) = decode_lossy_utf8_tracked(&raw_bytes, &raw_owners);
+    TrackedPiece {
+        text,
+        owners,
+        source,
     }
-    TrackedPiece { text, owners }
 }
 
 fn apply_replace(
@@ -321,6 +348,58 @@ fn apply_replace(
     Some(pieces)
 }
 
+fn push_replaced_segment(
+    matched: &str,
+    matched_owners: &[(u32, u32)],
+    content: &str,
+    out_text: &mut String,
+    out_owners: &mut Vec<(u32, u32)>,
+) {
+    if content.is_empty() {
+        return;
+    }
+    let mut pfx = 0;
+    for (a, b) in matched.chars().zip(content.chars()) {
+        if a != b {
+            break;
+        }
+        pfx += a.len_utf8();
+    }
+    let mut sfx = 0;
+    for (a, b) in matched[pfx..]
+        .chars()
+        .rev()
+        .zip(content[pfx..].chars().rev())
+    {
+        if a != b {
+            break;
+        }
+        sfx += a.len_utf8();
+    }
+    if pfx > 0 {
+        out_text.push_str(&matched[..pfx]);
+        out_owners.extend_from_slice(&matched_owners[..pfx]);
+    }
+    let repl_mid = &content[pfx..content.len() - sfx];
+    if !repl_mid.is_empty() {
+        let orig_mid_end = matched.len() - sfx;
+        let own = if pfx < orig_mid_end {
+            union_owners(&matched_owners[pfx..orig_mid_end])
+        } else if sfx > 0 {
+            matched_owners[orig_mid_end]
+        } else {
+            matched_owners[pfx - 1]
+        };
+        out_text.push_str(repl_mid);
+        out_owners.extend(std::iter::repeat_n(own, repl_mid.len()));
+    }
+    if sfx > 0 {
+        let orig_sfx = matched.len() - sfx;
+        out_text.push_str(&matched[orig_sfx..]);
+        out_owners.extend_from_slice(&matched_owners[orig_sfx..]);
+    }
+}
+
 fn replace_literal(piece: &mut TrackedPiece, pattern: &str, content: &str) {
     if pattern.is_empty() || !piece.text.contains(pattern) {
         return;
@@ -334,11 +413,13 @@ fn replace_literal(piece: &mut TrackedPiece, pattern: &str, content: &str) {
             new_text.push_str(&piece.text[last..start]);
             new_owners.extend_from_slice(&piece.owners[last..start]);
         }
-        if !content.is_empty() {
-            let own = union_owners(&piece.owners[start..stop]);
-            new_text.push_str(content);
-            new_owners.extend(std::iter::repeat_n(own, content.len()));
-        }
+        push_replaced_segment(
+            matched,
+            &piece.owners[start..stop],
+            content,
+            &mut new_text,
+            &mut new_owners,
+        );
         last = stop;
     }
     if last < piece.text.len() {
@@ -357,13 +438,28 @@ fn replace_regex(piece: &mut TrackedPiece, regex: &SysRegex, content: &str) -> O
         if !is_match {
             new_text.push_str(&piece.text[start..stop]);
             new_owners.extend_from_slice(&piece.owners[start..stop]);
+        } else if start < stop {
+            push_replaced_segment(
+                &piece.text[start..stop],
+                &piece.owners[start..stop],
+                content,
+                &mut new_text,
+                &mut new_owners,
+            );
         } else if !content.is_empty() {
-            let own = if start < stop {
-                union_owners(&piece.owners[start..stop])
-            } else if start > 0 {
-                piece.owners[start - 1]
+            let own = if start == 0 {
+                piece.owners.first().copied().unwrap_or(piece.source)
+            } else if start == piece.text.len() {
+                piece.owners.last().copied().unwrap_or(piece.source)
             } else {
-                piece.owners.first().copied().unwrap_or((0, 0))
+                let left_matches = regex
+                    .find_iter(&piece.text[..start])
+                    .any(|(s, e)| s == start && e == start);
+                if left_matches {
+                    piece.owners[start - 1]
+                } else {
+                    piece.owners[start]
+                }
             };
             new_text.push_str(content);
             new_owners.extend(std::iter::repeat_n(own, content.len()));
@@ -389,7 +485,11 @@ fn apply_metaspace_piece(piece: TrackedPiece, marker: char, drop_marker: bool) -
             owners.extend(std::iter::repeat_n(own, ch.len_utf8()));
         }
     }
-    TrackedPiece { text, owners }
+    TrackedPiece {
+        text,
+        owners,
+        source: piece.source,
+    }
 }
 
 fn cleanup_tracked(piece: &mut TrackedPiece) {
@@ -416,7 +516,6 @@ fn apply_wordpiece_piece(
     idx: usize,
     prefix: &str,
     cleanup: bool,
-    fallback_owner: (u32, u32),
 ) -> TrackedPiece {
     if idx != 0 {
         if piece.text.starts_with(prefix) {
@@ -424,7 +523,7 @@ fn apply_wordpiece_piece(
             piece.text.drain(..cut);
             piece.owners.drain(..cut);
         } else {
-            let own = piece.owners.first().copied().unwrap_or(fallback_owner);
+            let own = piece.owners.first().copied().unwrap_or(piece.source);
             piece.text.insert(0, ' ');
             piece.owners.insert(0, own);
         }
@@ -448,6 +547,10 @@ fn apply_ctc(
                 a.0 = a.0.min(b.0);
                 a.1 = a.1.max(b.1);
             }
+            prev.source = (
+                prev.source.0.min(piece.source.0),
+                prev.source.1.max(piece.source.1),
+            );
         } else {
             deduped.push(piece);
         }

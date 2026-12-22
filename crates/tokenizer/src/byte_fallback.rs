@@ -329,27 +329,44 @@ impl PieceTable {
         out
     }
 
-    /// Renders `ids` alongside per-byte `(start_tok, end_tok)` ownership ranges.
+    /// Renders `ids` alongside per-byte dense ownership ranges, pending dense boundary map, and
+    /// `base_dense` (number of non-skipped tokens in `ids[..held]`).
     pub(crate) fn render_tracked(
         &self,
         ids: &[TokenIdType],
+        held: usize,
         skip_special_tokens: bool,
-    ) -> (String, Vec<(u32, u32)>) {
+    ) -> (String, Vec<(u32, u32)>, Vec<u32>, u32) {
         let mut out = String::with_capacity(ids.len() * 4);
         let mut owners = Vec::with_capacity(ids.len() * 4);
         let mut run_bytes = Vec::new();
         let mut run_owners = Vec::new();
+        let mut pending_dense = Vec::with_capacity(ids.len().saturating_sub(held) + 1);
+        let mut dense = 0u32;
+        let mut base_dense = 0u32;
         for (tok_idx, &id) in ids.iter().enumerate() {
-            let own = (tok_idx as u32, (tok_idx + 1) as u32);
+            if tok_idx == held {
+                base_dense = dense;
+                pending_dense.push(0);
+            }
             let entry = self.entry(id);
             let flag = entry.flag();
+            if (skip_special_tokens && flag >= SPECIAL_PLAIN)
+                || (!skip_special_tokens && flag == ABSENT)
+            {
+                if tok_idx >= held {
+                    pending_dense.push(dense - base_dense);
+                }
+                continue;
+            }
+            let own = (dense, dense + 1);
+            dense += 1;
+            if tok_idx >= held {
+                pending_dense.push(dense - base_dense);
+            }
             if flag == BYTE {
                 run_bytes.push(entry.byte_value());
                 run_owners.push(own);
-            } else if (skip_special_tokens && flag >= SPECIAL_PLAIN)
-                || (!skip_special_tokens && flag == ABSENT)
-            {
-                continue;
             } else if !skip_special_tokens && flag >= SPECIAL_PLAIN {
                 let text = self.text_of(entry);
                 if let Some(byte) = byte_token(text) {
@@ -377,6 +394,10 @@ impl PieceTable {
                 owners.extend(std::iter::repeat_n(own, text.len()));
             }
         }
+        if pending_dense.is_empty() {
+            base_dense = dense;
+            pending_dense.push(0);
+        }
         crate::tracked_decode::close_byte_run_into(
             &mut run_bytes,
             &mut run_owners,
@@ -387,7 +408,7 @@ impl PieceTable {
             out.remove(0);
             owners.remove(0);
         }
-        (out, owners)
+        (out, owners, pending_dense, base_dense)
     }
 
     /// `run` is left empty and holds the bytes of a byte run until it closes.

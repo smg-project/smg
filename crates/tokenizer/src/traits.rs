@@ -255,6 +255,14 @@ pub struct AppendedStep {
     pub prefix_mismatch: bool,
 }
 
+/// Per-byte dense token ownership for a window flush: `byte_owners[b]` holds the half-open
+/// non-skipped pending-token range for byte `b` of `emitted`, and `pending_dense[k]` maps
+/// pending token boundary `k` (`0..=pending.len()`) to its dense index.
+pub struct WindowOwners {
+    pub byte_owners: Vec<(u32, u32)>,
+    pub pending_dense: Vec<u32>,
+}
+
 pub(crate) fn append_step_text(text: Option<String>, out: &mut String) -> bool {
     match text {
         Some(text) if !text.is_empty() => {
@@ -842,8 +850,8 @@ pub trait Decoder: Send + Sync {
         self.incremental_decoder(skip_special_tokens)
     }
 
-    /// Returns one `(start_tok, end_tok)` half-open pending-token owner range per byte of
-    /// `emitted` (for `ids[prefix_index..]`), or `None` to fall back to prefix-diff resolution.
+    /// Returns per-byte dense pending-token ownership for `emitted` (produced by
+    /// `ids[prefix_index..]`), or `None` to fall back to prefix-diff resolution.
     fn decode_window_owners(
         &self,
         ids: &[TokenIdType],
@@ -852,7 +860,7 @@ pub trait Decoder: Send + Sync {
         emitted: &str,
         skip_special_tokens: bool,
         finish: Option<bool>,
-    ) -> Option<Vec<(u32, u32)>> {
+    ) -> Option<WindowOwners> {
         let _ = (
             ids,
             prefix_index,

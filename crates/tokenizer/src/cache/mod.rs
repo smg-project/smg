@@ -365,7 +365,7 @@ impl Decoder for CachedTokenizer {
         emitted: &str,
         skip_special_tokens: bool,
         finish: Option<bool>,
-    ) -> Option<Vec<(u32, u32)>> {
+    ) -> Option<crate::traits::WindowOwners> {
         self.inner.decode_window_owners(
             ids,
             prefix_index,

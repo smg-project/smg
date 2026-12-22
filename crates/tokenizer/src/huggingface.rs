@@ -3445,6 +3445,20 @@ thread_local! {
     /// The skip tests of this thread (`skipped_in_window`): what a unit test
     /// counts to tell which tokens a step asks.
     static SKIP_TESTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Total owner bytes constructed by `decode_window_owners` on this thread.
+    static TRACKED_OWNER_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `bytes` of tracked window ownership built on this thread.
+#[cfg(test)]
+fn count_tracked_owner_bytes(bytes: usize) {
+    TRACKED_OWNER_BYTES.with(|count| count.set(count.get() + bytes as u64));
+}
+
+/// Total owner bytes built by `decode_window_owners` on this thread so far.
+#[cfg(test)]
+pub(crate) fn tracked_owner_bytes() -> u64 {
+    TRACKED_OWNER_BYTES.with(std::cell::Cell::get)
 }
 
 /// Counts one skip test on this thread.
@@ -4102,7 +4116,7 @@ impl Decoder for HuggingFaceTokenizer {
         emitted: &str,
         skip_special_tokens: bool,
         finish: Option<bool>,
-    ) -> Option<Vec<(u32, u32)>> {
+    ) -> Option<crate::traits::WindowOwners> {
         let held = prefix_index.min(ids.len());
         let active_ids = match finish {
             Some(unseeded) if self.has_byte_fallback => {
@@ -4125,29 +4139,49 @@ impl Decoder for HuggingFaceTokenizer {
         } else {
             prefix
         };
-        let (full_text, full_owners) = if let Some(table) = &self.pieces {
-            table.render_tracked(active_ids, skip_special_tokens)
+        let (full_text, full_owners, pending_dense, base_dense) = if let Some(table) = &self.pieces
+        {
+            table.render_tracked(active_ids, held, skip_special_tokens)
         } else {
             let added = self.core.tokenizer.get_added_vocabulary();
             let mut pieces = Vec::with_capacity(active_ids.len());
+            let mut pending_dense = Vec::with_capacity(active_ids.len().saturating_sub(held) + 1);
+            let mut dense = 0u32;
+            let mut base_dense = 0u32;
             for (tok_idx, &id) in active_ids.iter().enumerate() {
+                if tok_idx == held {
+                    base_dense = dense;
+                    pending_dense.push(0);
+                }
                 let Some(token) = self.core.pipeline().id_to_token(id) else {
+                    if tok_idx >= held {
+                        pending_dense.push(dense - base_dense);
+                    }
                     continue;
                 };
                 if skip_special_tokens && added.is_special_token(&token) {
+                    if tok_idx >= held {
+                        pending_dense.push(dense - base_dense);
+                    }
                     continue;
                 }
-                let idx = u32::try_from(tok_idx).ok()?;
-                pieces.push(crate::tracked_decode::TrackedPiece::new(
-                    token,
-                    (idx, idx + 1),
-                ));
+                let own = (dense, dense + 1);
+                dense += 1;
+                if tok_idx >= held {
+                    pending_dense.push(dense - base_dense);
+                }
+                pieces.push(crate::tracked_decode::TrackedPiece::new(token, own));
             }
-            crate::tracked_decode::decode_chain_tracked(
+            if pending_dense.is_empty() {
+                base_dense = dense;
+                pending_dense.push(0);
+            }
+            let (text, owners) = crate::tracked_decode::decode_chain_tracked(
                 self.core.tokenizer.get_decoder(),
                 pieces,
                 finish.is_some(),
-            )?
+            )?;
+            (text, owners, pending_dense, base_dense)
         };
         let skip_bytes = if full_text.starts_with(prefix) {
             prefix.len()
@@ -4159,28 +4193,40 @@ impl Decoder for HuggingFaceTokenizer {
             full_text.len() - rest.len()
         };
         if &full_text[skip_bytes..] == emitted {
-            let base = u32::try_from(held).ok()?;
-            return Some(
-                full_owners[skip_bytes..]
-                    .iter()
-                    .map(|&(s, e)| (s.saturating_sub(base), e.saturating_sub(base)))
-                    .collect(),
-            );
+            let byte_owners: Vec<(u32, u32)> = full_owners[skip_bytes..]
+                .iter()
+                .map(|&(s, e)| (s.saturating_sub(base_dense), e.saturating_sub(base_dense)))
+                .collect();
+            #[cfg(test)]
+            count_tracked_owner_bytes(byte_owners.len());
+            return Some(crate::traits::WindowOwners {
+                byte_owners,
+                pending_dense,
+            });
         }
         if self.has_byte_fallback && emitted.len().is_multiple_of(3) {
             let (chunks, _) = emitted.as_bytes().as_chunks::<3>();
             if chunks.iter().all(|c| *c == [0xEF, 0xBF, 0xBD]) {
-                let mut owners = Vec::with_capacity(emitted.len());
-                for (offset, &id) in active_ids[held..].iter().enumerate() {
+                let mut byte_owners = Vec::with_capacity(emitted.len());
+                let mut lost_dense = Vec::with_capacity(active_ids.len().saturating_sub(held) + 1);
+                let mut dense = 0u32;
+                lost_dense.push(0);
+                for &id in &active_ids[held..] {
                     if !self.skipped_in_window(id, skip_special_tokens)
                         && self.byte_fallback_value(id).is_some()
                     {
-                        let idx = u32::try_from(offset).ok()?;
-                        owners.extend(std::iter::repeat_n((idx, idx + 1), 3));
+                        byte_owners.extend(std::iter::repeat_n((dense, dense + 1), 3));
+                        dense += 1;
                     }
+                    lost_dense.push(dense);
                 }
-                if owners.len() == emitted.len() {
-                    return Some(owners);
+                if byte_owners.len() == emitted.len() {
+                    #[cfg(test)]
+                    count_tracked_owner_bytes(byte_owners.len());
+                    return Some(crate::traits::WindowOwners {
+                        byte_owners,
+                        pending_dense: lost_dense,
+                    });
                 }
             }
         }

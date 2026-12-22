@@ -1061,7 +1061,7 @@ fn a_framing_table_streams_post_eot_text_when_past_the_end() {
 fn stop_tokenizer_resolution_verifies_vocab_rejects_unk_and_uses_model_fallback() {
     use llm_tokenizer::{
         stop::{SequenceDecoderOutput, StopSequenceConfig},
-        traits::{AppendedStep, DecodeStep, IncrementalDecoder},
+        traits::{AppendedStep, DecodeStep, IncrementalDecoder, WindowOwners},
         Decoder, Encoder, Encoding, HuggingFaceTokenizer, SpecialTokens,
     };
 
@@ -1426,7 +1426,7 @@ fn stop_tokenizer_resolution_verifies_vocab_rejects_unk_and_uses_model_fallback(
             emitted: &str,
             skip_special_tokens: bool,
             finish: Option<bool>,
-        ) -> Option<Vec<(u32, u32)>> {
+        ) -> Option<WindowOwners> {
             self.inner.decode_window_owners(
                 ids,
                 prefix_index,
@@ -1833,6 +1833,19 @@ fn stop_tokenizer_resolution_verifies_vocab_rejects_unk_and_uses_model_fallback(
             ]
         }
     });
+    let zw_bf_def = serde_json::json!({
+        "version": "1.0",
+        "added_tokens": [],
+        "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": bf_vocab},
+        "decoder": {
+            "type": "Sequence",
+            "decoders": [
+                {"type": "ByteFallback"},
+                {"type": "Fuse"},
+                {"type": "Replace", "pattern": {"Regex": "(?=d)"}, "content": "+"}
+            ]
+        }
+    });
     for (def, eos_id, ids, expected) in [
         (&strip_bf_def, 196u32, vec![33u32, 196, 170, 260], "de"),
         (&seq_bl_def, 0, vec![0, 3], "h"),
@@ -1840,6 +1853,7 @@ fn stop_tokenizer_resolution_verifies_vocab_rejects_unk_and_uses_model_fallback(
         (&strip_x_bf_def, 121, vec![121, 98], "a"),
         (&repl_fffd_bf_def, 129, vec![129, 260], "de"),
         (&del_bl_def, 0, vec![0, 3], "ñ"),
+        (&zw_bf_def, 257, vec![257, 260], "+de"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let tok_path = dir.path().join("tokenizer.json");

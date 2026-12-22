@@ -677,12 +677,32 @@ pub(crate) fn resolve_window_marks(
         flush.skip_special_tokens,
         finish,
     ) {
-        let prior = owners.partition_point(|&(_, end)| (end as usize) <= pending_before);
+        let map_boundary = |k: usize| -> usize {
+            owners
+                .pending_dense
+                .get(k)
+                .copied()
+                .or_else(|| owners.pending_dense.last().copied())
+                .unwrap_or(0) as usize
+        };
+        let prior_dense = map_boundary(pending_before);
+        let prior = owners
+            .byte_owners
+            .partition_point(|&(_, end)| (end as usize) <= prior_dense);
         for (s, e) in marks.drain(..) {
-            let start = owners.partition_point(|&(_, end)| (end as usize) <= s);
-            let end = owners
-                .partition_point(|&(start_tok, _)| (start_tok as usize) < e)
-                .max(start);
+            let ds = map_boundary(s);
+            let de = map_boundary(e);
+            let start = owners
+                .byte_owners
+                .partition_point(|&(_, end)| (end as usize) <= ds);
+            let end = if ds == de {
+                start
+            } else {
+                owners
+                    .byte_owners
+                    .partition_point(|&(start_tok, _)| (start_tok as usize) < de)
+                    .max(start)
+            };
             resolved.push(start..end);
         }
         return prior;

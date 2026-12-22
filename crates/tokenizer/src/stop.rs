@@ -2426,15 +2426,29 @@ mod tests {
             dec.process_token_into_tracking(257, &mut out, false, None)
                 .unwrap();
         }
+        let tracked_before = crate::huggingface::tracked_owner_bytes();
+        let rendered_before = crate::huggingface::rendered_ids();
         let (_, prior) = dec
             .process_token_into_tracking(260, &mut out, false, None)
             .unwrap();
+        let tracked_delta = crate::huggingface::tracked_owner_bytes() - tracked_before;
+        let rendered_delta = crate::huggingface::rendered_ids() - rendered_before;
         assert_eq!(out.len(), 4096 * 6 + 2);
         assert_eq!(prior, 4096 * 6);
+        assert_eq!(
+            tracked_delta,
+            out.len() as u64,
+            "final window resolution must allocate O(output) owners, not quadratic prefixes"
+        );
+        assert!(
+            rendered_delta <= (4096 * 2 + 1) * 3,
+            "expected linear window render, got {rendered_delta} rendered IDs"
+        );
 
         // 11. Single-char CJK ByteFallback flush without marks returns prior == 0 on fast path.
         let mut dec = StopSequenceDecoder::new(linear_tok, StopSequenceConfig::default(), false);
         let mut out = String::new();
+        let tracked_before = crate::huggingface::tracked_owner_bytes();
         let mut prior = 0;
         for &id in &[0xE4u32 + 1, 0xB8 + 1, 0xAD + 1] {
             let (_, p) = dec
@@ -2444,5 +2458,146 @@ mod tests {
         }
         assert_eq!(out, "中");
         assert_eq!(prior, 0);
+        assert_eq!(
+            crate::huggingface::tracked_owner_bytes() - tracked_before,
+            0,
+            "single-char CJK flush with no marks must skip provenance allocation"
+        );
+
+        // 12. Multi-token Fuse -> Replace("midtail", "mid tail") with skipped EOS: [1, 2 (EOS), 6].
+        let mt_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [{"id": 2, "content": "[S]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}],
+            "model": {
+                "type": "WordPiece",
+                "unk_token": "[UNK]",
+                "continuing_subword_prefix": "##",
+                "max_input_chars_per_word": 100,
+                "vocab": {"##": 0, "mid": 1, "[S]": 2, "[UNK]": 3, "end\u{FFFD}": 4, "tail": 6, "": 7}
+            },
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "Fuse"},
+                    {"type": "Replace", "pattern": {"String": "midtail"}, "content": "mid tail"}
+                ]
+            }
+        });
+        let mt_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(mt_file.path(), serde_json::to_vec(&mt_def).unwrap()).unwrap();
+        let mt_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(mt_file.path().to_str().unwrap()).unwrap(),
+        );
+        let mut dec = StopSequenceDecoder::new(mt_tok, StopSequenceConfig::default(), true);
+        let mut out = String::new();
+        for (idx, &id) in [1u32, 2, 6].iter().enumerate() {
+            dec.process_token_into_tracking(id, &mut out, idx == 1, None)
+                .unwrap();
+        }
+        assert_eq!(out, "mid tail");
+        assert_eq!(
+            dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+            vec![3..3]
+        );
+
+        // 13. Zero-width regex lookahead `Regex("(?=d)") -> "+"`: [257 (EOS), 260] -> "\u{FFFD}+de", stop 0..3.
+        let zw_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [],
+            "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": strip_x_vocab},
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "ByteFallback"},
+                    {"type": "Fuse"},
+                    {"type": "Replace", "pattern": {"Regex": "(?=d)"}, "content": "+"}
+                ]
+            }
+        });
+        let zw_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(zw_file.path(), serde_json::to_vec(&zw_def).unwrap()).unwrap();
+        let zw_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(zw_file.path().to_str().unwrap()).unwrap(),
+        );
+        let mut dec = StopSequenceDecoder::new(zw_tok, StopSequenceConfig::default(), false);
+        let mut out = String::new();
+        for (idx, &id) in [257u32, 260].iter().enumerate() {
+            dec.process_token_into_tracking(id, &mut out, idx == 0, None)
+                .unwrap();
+        }
+        assert_eq!(out, "\u{FFFD}+de");
+        assert_eq!(
+            dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+            vec![0..3]
+        );
+
+        // 14. Sequence([WordPiece]) with skipped EOS before empty token 7: [1, 2 (EOS), 7] -> "mid ", stop 3..3.
+        let seq_wp_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [{"id": 2, "content": "[S]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}],
+            "model": {
+                "type": "WordPiece",
+                "unk_token": "[UNK]",
+                "continuing_subword_prefix": "##",
+                "max_input_chars_per_word": 100,
+                "vocab": {"##": 0, "mid": 1, "[S]": 2, "[UNK]": 3, "end\u{FFFD}": 4, "tail": 6, "": 7}
+            },
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [{"type": "WordPiece", "prefix": "##", "cleanup": true}]
+            }
+        });
+        let seq_wp_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(seq_wp_file.path(), serde_json::to_vec(&seq_wp_def).unwrap()).unwrap();
+        let seq_wp_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(seq_wp_file.path().to_str().unwrap()).unwrap(),
+        );
+        let mut dec = StopSequenceDecoder::new(seq_wp_tok, StopSequenceConfig::default(), true);
+        let mut out = String::new();
+        for (idx, &id) in [1u32, 2, 7].iter().enumerate() {
+            dec.process_token_into_tracking(id, &mut out, idx == 1, None)
+                .unwrap();
+        }
+        assert_eq!(out, "mid ");
+        assert_eq!(
+            dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+            vec![3..3]
+        );
+
+        // 15. Sparse Tiktoken parity with dense incremental decoder: [5 (EOS), 3, 0] -> " éa", stop 0..3.
+        let model = "YQ== 0\nYg== 1\nww== 2\nqQ== 3\n77+9 4\nIMM= 5\n";
+        let dense_dir = tempfile::tempdir().unwrap();
+        std::fs::write(dense_dir.path().join("tiktoken.model"), model).unwrap();
+        std::fs::write(
+            dense_dir.path().join("tokenizer_config.json"),
+            r#"{"added_tokens_decoder": {"6": {"content": "[EOS]", "special": true}}}"#,
+        )
+        .unwrap();
+        let sparse_dir = tempfile::tempdir().unwrap();
+        std::fs::write(sparse_dir.path().join("tiktoken.model"), model).unwrap();
+        std::fs::write(
+            sparse_dir.path().join("tokenizer_config.json"),
+            r#"{"added_tokens_decoder": {"6": {"content": "[EOS]", "special": true}, "100000000": {"content": "[FAR]", "special": true}}}"#,
+        )
+        .unwrap();
+        let dense_tok: Arc<dyn crate::traits::Tokenizer> =
+            Arc::new(crate::TiktokenTokenizer::from_dir(dense_dir.path()).unwrap());
+        let sparse_tok: Arc<dyn crate::traits::Tokenizer> =
+            Arc::new(crate::TiktokenTokenizer::from_dir(sparse_dir.path()).unwrap());
+        assert!(dense_tok.incremental_decoder(false).is_some());
+        assert!(sparse_tok.incremental_decoder(false).is_none());
+        for tok in [dense_tok, sparse_tok] {
+            let mut dec = StopSequenceDecoder::new(tok, StopSequenceConfig::default(), false);
+            let mut out = String::new();
+            for (idx, &id) in [5u32, 3, 0].iter().enumerate() {
+                dec.process_token_into_tracking(id, &mut out, idx == 0, None)
+                    .unwrap();
+            }
+            assert_eq!(out, " éa");
+            assert_eq!(
+                dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+                vec![0..3]
+            );
+        }
     }
 }
