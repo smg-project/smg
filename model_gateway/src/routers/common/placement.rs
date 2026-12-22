@@ -279,8 +279,8 @@ impl<'a> Narrowed<'a> {
     }
 
     /// Keeps the candidates `keep` accepts only when it accepts some and refuses some; otherwise
-    /// they stay as they are. Returns whether any candidate matched `keep`.
-    fn narrow_to(&mut self, mut keep: impl FnMut(&dyn Worker) -> bool) -> bool {
+    /// they stay as they are.
+    fn narrow_to(&mut self, mut keep: impl FnMut(&dyn Worker) -> bool) {
         let mut kept = 0;
         for at in 0..self.workers.len() {
             if keep(self.workers[at].as_ref()) {
@@ -293,12 +293,6 @@ impl<'a> Narrowed<'a> {
             self.workers.truncate(kept);
             self.positions.truncate(kept);
         }
-        kept > 0
-    }
-
-    fn remove(&mut self, candidate: usize) {
-        self.positions.remove(candidate);
-        self.workers.remove(candidate);
     }
 }
 
@@ -3861,45 +3855,149 @@ fn pair_pass(
             ));
         }
     }
-    let mut retry_tier: Option<u8> = None;
+    struct ResolvedPrefill {
+        prefill: usize,
+        tier: u8,
+        decodes: Vec<usize>,
+        checked: bool,
+    }
+
+    let mut resolved_decodes: Option<Vec<ResolvedPrefill>> = None;
     if !inputs.tried.is_empty()
         && !strict_target(decode_policy.as_ref(), inputs.headers)
         && !strict_target(prefill_policy.as_ref(), inputs.headers)
     {
-        let mut saw_tried = false;
-        let mut best = 2u8;
-        let mut tiers = Vec::with_capacity(open.len());
-        for &i in &open {
+        let resolve_one = |i: usize| -> Option<(u8, Vec<usize>, bool, bool)> {
             let rt = on_own_runtime.then(|| pairs.prefill[i].metadata().spec.runtime_type);
-            let mut tier = 2u8;
-            for d in pairs.partners[i].iter() {
+            let partners = &pairs.partners[i];
+            let mut open_decodes = Vec::with_capacity(partners.len());
+            let mut entry_saw_tried = false;
+            let mut entry_saw_closed = false;
+            for (j, d) in partners.iter().enumerate() {
                 if !partner_open(d, rt) {
+                    entry_saw_closed = true;
                     continue;
                 }
                 if was_tried(d.as_ref(), inputs.tried) {
-                    saw_tried = true;
-                } else if tier > 0 {
-                    tier = if pd_admission::has_free_room(d.as_ref()) {
-                        0
-                    } else {
-                        1
-                    };
+                    entry_saw_tried = true;
                 }
-                if saw_tried && tier == 0 {
+                open_decodes.push(j);
+            }
+            if open_decodes.is_empty() {
+                return None;
+            }
+            let kept_room = narrow_indices(&mut open_decodes, |j| {
+                pd_admission::has_free_room(partners[j].as_ref())
+            });
+            let kept_untried = narrow_indices(&mut open_decodes, |j| {
+                !was_tried(partners[j].as_ref(), inputs.tried)
+            });
+            let tier = if kept_room && kept_untried {
+                0
+            } else if kept_untried {
+                1
+            } else {
+                2
+            };
+            Some((tier, open_decodes, entry_saw_tried, entry_saw_closed))
+        };
+
+        let mut saw_tried = false;
+        let mut saw_closed = false;
+        let mut resolved = Vec::with_capacity(open.len());
+        for &i in &open {
+            if let Some((tier, decodes, entry_saw_tried, entry_saw_closed)) = resolve_one(i) {
+                saw_tried |= entry_saw_tried;
+                saw_closed |= entry_saw_closed;
+                resolved.push(ResolvedPrefill {
+                    prefill: i,
+                    tier,
+                    decodes,
+                    checked: false,
+                });
+            } else {
+                saw_closed = true;
+            }
+        }
+        if resolved.is_empty() {
+            return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
+        }
+        if saw_tried {
+            let mut best = resolved.iter().map(|r| r.tier).min().unwrap_or(2);
+            let mut need_check = best < 2 || saw_closed;
+            let max_passes = resolved.len() + 3;
+            for _ in 0..max_passes {
+                if !need_check {
                     break;
                 }
+                let mut any_closed = false;
+                for entry in &mut resolved {
+                    if entry.tier != best || entry.checked {
+                        continue;
+                    }
+                    let rt = on_own_runtime
+                        .then(|| pairs.prefill[entry.prefill].metadata().spec.runtime_type);
+                    let partners = &pairs.partners[entry.prefill];
+                    let covered_all = entry.decodes.len() == partners.len();
+                    let mut closed = false;
+                    let mut room_kept = 0usize;
+                    let mut write = 0usize;
+                    for read in 0..entry.decodes.len() {
+                        let j = entry.decodes[read];
+                        if !partner_open(&partners[j], rt) {
+                            closed = true;
+                            continue;
+                        }
+                        entry.decodes[write] = j;
+                        if best == 0 && pd_admission::has_free_room(partners[j].as_ref()) {
+                            entry.decodes.swap(room_kept, write);
+                            room_kept += 1;
+                        }
+                        write += 1;
+                    }
+                    entry.decodes.truncate(write);
+                    any_closed |= closed;
+                    if best == 0 && room_kept > 0 {
+                        entry.decodes.truncate(room_kept);
+                        entry.checked = true;
+                    } else if best > 0 && !entry.decodes.is_empty() {
+                        entry.checked = true;
+                    } else if covered_all {
+                        if entry.decodes.is_empty() {
+                            entry.tier = u8::MAX;
+                        } else {
+                            entry.tier = 1;
+                            entry.checked = true;
+                        }
+                    } else if let Some((new_tier, new_decodes, _, _)) = resolve_one(entry.prefill) {
+                        entry.tier = new_tier;
+                        entry.decodes = new_decodes;
+                        entry.checked = true;
+                    } else {
+                        entry.tier = u8::MAX;
+                    }
+                }
+                resolved.retain(|r| r.tier != u8::MAX);
+                if resolved.is_empty() {
+                    return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
+                }
+                let new_best = resolved.iter().map(|r| r.tier).min().unwrap_or(2);
+                if any_closed {
+                    for entry in &mut resolved {
+                        entry.checked = false;
+                    }
+                }
+                best = new_best;
+                need_check = any_closed
+                    || (best < 2 && resolved.iter().any(|r| r.tier == best && !r.checked));
             }
-            best = best.min(tier);
-            tiers.push(tier);
-        }
-        if saw_tried && best < 2 {
-            let mut k = 0;
-            open.retain(|_| {
-                let keep = tiers[k] == best;
-                k += 1;
-                keep
-            });
-            retry_tier = Some(best);
+            if best < 2 {
+                resolved.retain(|r| r.tier == best);
+            }
+            open = resolved.iter().map(|r| r.prefill).collect();
+            resolved_decodes = Some(resolved);
+        } else {
+            open = resolved.iter().map(|r| r.prefill).collect();
         }
     }
     let mut prefill = Narrowed::at(&pairs.prefill, open);
@@ -3920,108 +4018,61 @@ fn pair_pass(
         hash_ring,
         role: WorkerRole::Prefill,
         overload_lifted: lift_prefill,
-        named: None,
+        named: Some(prefill.named()),
     };
     let declined = |role: WorkerRole, policy: &'static str| {
         fail(role, PlacementFailure::PolicyDeclined(policy))
     };
-    let mut fallback: Option<(u8, Arc<dyn Worker>, Narrowed<'_>)> = None;
-    let (selected_prefill, decode) = loop {
-        let picked = {
-            let prefill_info = SelectWorkerInfo {
-                named: Some(prefill.named()),
-                ..info.clone()
-            };
-            policies.select_worker_for_model(
-                &prefill_policy,
+    let Some(prefill_idx) =
+        policies.select_worker_for_model(&prefill_policy, model_id, prefill.workers(), &info)
+    else {
+        if lift_prefill {
+            let admitted = admitted_pool(&pairs.prefill, wire, inputs);
+            if let Some(pair) = relaxed_pair(
+                registry,
                 model_id,
-                prefill.workers(),
-                &prefill_info,
-            )
-        };
-        let Some(prefill_idx) = picked else {
-            if let Some((_, p, d)) = fallback {
-                break (p, d);
+                pairs,
+                wire,
+                prefill_capacity,
+                inputs,
+                &admitted,
+            ) {
+                return pair.map_err(PairMiss::Final);
             }
-            if lift_prefill {
-                let admitted = admitted_pool(&pairs.prefill, wire, inputs);
-                if let Some(pair) = relaxed_pair(
-                    registry,
-                    model_id,
-                    pairs,
-                    wire,
-                    prefill_capacity,
-                    inputs,
-                    &admitted,
-                ) {
-                    return pair.map_err(PairMiss::Final);
-                }
-            }
-            return Err(declined(WorkerRole::Prefill, prefill_policy.name()));
-        };
-        let selected_prefill = prefill.workers()[prefill_idx].clone();
-        if prefill_capacity.is_some_and(|capacity| !capacity.has_capacity(&selected_prefill)) {
-            if retry_tier.is_some() && prefill.workers().len() > 1 {
-                prefill.remove(prefill_idx);
-                continue;
-            }
-            if let Some((_, p, d)) = fallback {
-                break (p, d);
-            }
-            return Err(fail(
-                WorkerRole::Prefill,
-                PlacementFailure::PrefillAtCapacity,
-            ));
         }
+        return Err(declined(WorkerRole::Prefill, prefill_policy.name()));
+    };
+    let selected_prefill = prefill.workers()[prefill_idx].clone();
+    if prefill_capacity.is_some_and(|capacity| !capacity.has_capacity(&selected_prefill)) {
+        return Err(fail(
+            WorkerRole::Prefill,
+            PlacementFailure::PrefillAtCapacity,
+        ));
+    }
+    let prefill_pos = prefill.position(prefill_idx);
+    let decode = if let Some(entry) = resolved_decodes.and_then(|mut list| {
+        list.iter()
+            .position(|r| r.prefill == prefill_pos)
+            .map(|i| list.swap_remove(i))
+    }) {
+        Narrowed::at(&pairs.partners[prefill_pos], entry.decodes)
+    } else {
         let decode_runtime = on_own_runtime.then(|| selected_prefill.metadata().spec.runtime_type);
-        let mut decode = Narrowed::of(&pairs.partners[prefill.position(prefill_idx)], |d| {
+        let mut decode = Narrowed::of(&pairs.partners[prefill_pos], |d| {
             partner_open(d, decode_runtime)
         });
         if decode.workers().is_empty() {
-            if retry_tier.is_some() && prefill.workers().len() > 1 {
-                prefill.remove(prefill_idx);
-                continue;
-            }
-            if let Some((_, p, d)) = fallback {
-                break (p, d);
-            }
             debug!(
                 ?decode_runtime,
                 "The selected prefill's partners went unavailable"
             );
             return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
         }
-        let kept_room =
-            retain_decodes_with_a_room(decode_policy.as_ref(), inputs.headers, &mut decode);
-        let kept_untried =
-            if !inputs.tried.is_empty() && !strict_target(decode_policy.as_ref(), inputs.headers) {
-                decode.narrow_to(|d| !was_tried(d, inputs.tried))
-            } else {
-                false
-            };
-        let Some(wanted) = retry_tier else {
-            break (selected_prefill, decode);
-        };
-        let live_tier = if kept_room && kept_untried {
-            0
-        } else if kept_untried {
-            1
-        } else {
-            2
-        };
-        if live_tier <= wanted || prefill.workers().len() <= 1 {
-            if let Some((_, p, d)) = fallback.filter(|(fb_tier, _, _)| *fb_tier < live_tier) {
-                break (p, d);
-            }
-            break (selected_prefill, decode);
+        retain_decodes_with_a_room(decode_policy.as_ref(), inputs.headers, &mut decode);
+        if !inputs.tried.is_empty() && !strict_target(decode_policy.as_ref(), inputs.headers) {
+            decode.narrow_to(|d| !was_tried(d, inputs.tried));
         }
-        if fallback
-            .as_ref()
-            .is_none_or(|(fb_tier, _, _)| live_tier < *fb_tier)
-        {
-            fallback = Some((live_tier, selected_prefill, decode));
-        }
-        prefill.remove(prefill_idx);
+        decode
     };
     let selected_decode = if lift_decode {
         overload::least_loaded_uniform(decode.workers().iter(), &mut rand::rng())
@@ -4076,17 +4127,31 @@ fn pair_pass(
     })
 }
 
+fn narrow_indices(indices: &mut Vec<usize>, mut keep: impl FnMut(usize) -> bool) -> bool {
+    let mut kept = 0;
+    for at in 0..indices.len() {
+        if keep(indices[at]) {
+            indices.swap(kept, at);
+            kept += 1;
+        }
+    }
+    if kept > 0 && kept < indices.len() {
+        indices.truncate(kept);
+    }
+    kept > 0
+}
+
 /// Each candidate's gate is read once: a room taken between two reads of the same worker could
 /// otherwise narrow the list to nothing.
 pub(crate) fn retain_decodes_with_a_room(
     decode_policy: &dyn LoadBalancingPolicy,
     headers: Option<&HeaderMap>,
     decode: &mut Narrowed<'_>,
-) -> bool {
+) {
     if !admission_prefilters(decode_policy, headers) {
-        return false;
+        return;
     }
-    decode.narrow_to(pd_admission::has_free_room)
+    decode.narrow_to(pd_admission::has_free_room);
 }
 
 #[cfg(test)]

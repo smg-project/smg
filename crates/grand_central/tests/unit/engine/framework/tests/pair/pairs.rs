@@ -2436,6 +2436,44 @@ fn a_pairs_retry_narrows_prefill_tiers_in_a_single_pass() {
             "{name}: staged prefill must read each prefill pair_class once"
         );
     }
+
+    // Staged prefill must not build a worker-sized tier table before health filtering: when 31 of
+    // 32 prefills are unhealthy, only the single healthy survivor reads pair_class for tiering.
+    let staged_engine = make_engine(true);
+    let mut mostly_unhealthy: Vec<Candidate> = (0..32u32)
+        .map(|i| row(i, 500 + u64::from(i), if i == 31 { 2 } else { 1 }, true))
+        .collect();
+    for p in &mut mostly_unhealthy[..31] {
+        p.health.healthy = false;
+    }
+    let _ = take_prefill_tier_reads();
+    let decision = staged_engine.decide_pair(
+        &facts,
+        &PoolFacts::default(),
+        PairPools {
+            prefills: &mostly_unhealthy,
+            decodes: &decodes,
+            ..PairPools::default()
+        },
+        &Constraints::default(),
+        &Constraints::default(),
+        &mut Scratch::new(),
+    );
+    let reads = take_prefill_tier_reads();
+    let lead = decision
+        .pick()
+        .expect("pair")
+        .targets
+        .first()
+        .expect("lead");
+    assert_eq!(
+        (lead.position, lead.pair.expect("decode").decode_position),
+        (31, 2)
+    );
+    assert_eq!(
+        reads, 1,
+        "staged prefill must evaluate class tiers only on post-health survivors, not all workers"
+    );
 }
 
 #[test]
@@ -3849,4 +3887,369 @@ fn a_pairs_retry_exits_early_when_tried_class_is_exhausted() {
         visited_two <= 3,
         "exhausting class 1 on full D1 then opening class 2 on D2 must exit in 3 rows (visited {visited_two})"
     );
+}
+
+#[test]
+fn a_pairs_retry_detects_duplicate_id_tried_decoder_after_class_exhaustion() {
+    use crate::{
+        engine::framework::pair_classes::PartnerClasses,
+        policies::passthrough::Passthrough,
+        stages::filters::{HasCapacity, HasRoom, Healthy, NotOverloaded, NotTried},
+    };
+
+    let prefill_profile = Profile {
+        name: "prefill".into(),
+        filters: vec![
+            Box::new(Healthy),
+            Box::new(NotOverloaded),
+            Box::new(HasCapacity),
+            Box::new(NotTried),
+        ],
+        scorers: Vec::new(),
+        picker: Box::new(Passthrough),
+    };
+    let decode_profile = Profile {
+        name: "decode".into(),
+        filters: vec![
+            Box::new(Healthy),
+            Box::new(NotOverloaded),
+            Box::new(HasRoom),
+            Box::new(NotTried),
+        ],
+        scorers: Vec::new(),
+        picker: Box::new(Passthrough),
+    };
+    let engine = Engine::new(
+        vec![prefill_profile, decode_profile],
+        vec![Binding {
+            decode_profile: Some(1),
+            ..pair_binding()
+        }],
+        1,
+        Needs::default(),
+    );
+    let row = |pos: u32, id: u64, class: u32, room: bool| Candidate {
+        id: WorkerId(id),
+        position: pos,
+        pair_class: class,
+        has_capacity: true,
+        has_room: room,
+        ..candidate(pos, 0)
+    };
+    let pc = PartnerClasses::number(4, [&[0u32][..], &[1u32, 2, 3][..]]);
+    let prefills: Vec<Candidate> = pc
+        .prefills()
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| row(i as u32, 10 + i as u64, c, true))
+        .collect();
+    // Duplicate WorkerId(203) rows disable decode_places while sharing class 2 with free D2.
+    let decodes = [
+        row(0, 201, pc.decodes()[0], false),
+        row(1, 202, pc.decodes()[1], true),
+        row(2, 203, pc.decodes()[2], true),
+        row(3, 203, pc.decodes()[3], true),
+    ];
+
+    let _ = pair::take_decode_partner_rows();
+    let decision = engine.decide_pair(
+        &RequestFacts {
+            model: "m",
+            tried: &[WorkerId(203)],
+            ..RequestFacts::default()
+        },
+        &PoolFacts::default(),
+        PairPools {
+            prefills: &prefills,
+            decodes: &decodes,
+            table: pc.table(),
+            decode_places: None,
+            classes: Some(&pc),
+            ..PairPools::default()
+        },
+        &Constraints::default(),
+        &Constraints::default(),
+        &mut Scratch::new(),
+    );
+    let visited = pair::take_decode_partner_rows();
+    let lead = decision
+        .pick()
+        .expect("pair")
+        .targets
+        .first()
+        .expect("lead");
+    assert_eq!(
+        (lead.position, lead.pair.expect("decode").decode_position),
+        (1, 1),
+        "duplicate-id tried decoder must still trigger retry steering to free P2/D2"
+    );
+    assert!(
+        visited <= 3,
+        "scan must stop as soon as tried membership is confirmed (visited {visited})"
+    );
+}
+
+#[test]
+fn a_pairs_retry_does_not_contaminate_ordered_soft_filter_on_unhealthy_first_partner() {
+    use std::sync::{
+        atomic::{AtomicU32, AtomicUsize, Ordering},
+        Arc,
+    };
+
+    use crate::{
+        policies::passthrough::Passthrough,
+        stages::filters::{HasCapacity, HasRoom, Healthy, NotOverloaded, NotTried},
+    };
+
+    #[derive(Debug)]
+    struct FirstSeenClass {
+        latched: Arc<AtomicU32>,
+        retain_calls: Arc<AtomicUsize>,
+    }
+
+    impl Filter for FirstSeenClass {
+        fn name(&self) -> &'static str {
+            "first-seen-class"
+        }
+
+        fn soft(&self) -> bool {
+            true
+        }
+
+        fn row_wise(&self) -> bool {
+            false
+        }
+
+        fn refuses_by_reports(&self) -> bool {
+            false
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
+            let _ = self.latched.compare_exchange(
+                0,
+                c.pair_class,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+            c.pair_class == self.latched.load(Ordering::Relaxed)
+        }
+
+        fn retain(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            cx: &Constraints<'_>,
+            kept: &mut Vec<u32>,
+        ) {
+            self.retain_calls.fetch_add(1, Ordering::Relaxed);
+            kept.retain(|&i| self.keep(facts, &candidates[i as usize], cx));
+        }
+    }
+
+    let make_engine = |latched: Arc<AtomicU32>, retain_calls: Arc<AtomicUsize>| {
+        Engine::new(
+            vec![
+                Profile {
+                    name: "prefill".into(),
+                    filters: vec![
+                        Box::new(Healthy),
+                        Box::new(NotOverloaded),
+                        Box::new(HasCapacity),
+                        Box::new(NotTried),
+                    ],
+                    scorers: Vec::new(),
+                    picker: Box::new(Passthrough),
+                },
+                Profile {
+                    name: "decode".into(),
+                    filters: vec![
+                        Box::new(Healthy),
+                        Box::new(NotOverloaded),
+                        Box::new(HasRoom),
+                        Box::new(FirstSeenClass {
+                            latched,
+                            retain_calls,
+                        }),
+                        Box::new(NotTried),
+                    ],
+                    scorers: Vec::new(),
+                    picker: Box::new(Passthrough),
+                },
+            ],
+            vec![Binding {
+                decode_profile: Some(1),
+                ..pair_binding()
+            }],
+            1,
+            Needs::default(),
+        )
+    };
+    let row = |pos: u32, id: u64, class: u32, room: bool, healthy: bool| {
+        let mut c = Candidate {
+            id: WorkerId(id),
+            position: pos,
+            pair_class: class,
+            has_capacity: true,
+            has_room: room,
+            ..candidate(pos, 0)
+        };
+        c.health.healthy = healthy;
+        c
+    };
+
+    // Case A: Sole first-partner prefill P3 is unhealthy; speculative first-partner pass must not
+    // latch class 3 and leave full-table fallback to redial tried D1 on P1.
+    let latched_a = Arc::new(AtomicU32::new(0));
+    let calls_a = Arc::new(AtomicUsize::new(0));
+    let engine_a = make_engine(Arc::clone(&latched_a), Arc::clone(&calls_a));
+    let prefills_a = [
+        row(0, 10, 1, true, true),
+        row(1, 11, 2, true, true),
+        row(2, 12, 3, true, false),
+    ];
+    let decodes_a = [
+        row(0, 201, 1, true, true),
+        row(1, 204, 1, false, true),
+        row(2, 202, 2, true, true),
+        row(3, 203, 3, true, true),
+    ];
+    let ends_a = [1, 2, 3];
+    let classes_a = [1, 2, 3];
+    let first_ends_a = [0, 0, 1];
+    let first_classes_a = [3];
+    let decision_a = engine_a.decide_pair(
+        &RequestFacts {
+            model: "m",
+            tried: &[WorkerId(201)],
+            ..RequestFacts::default()
+        },
+        &PoolFacts::default(),
+        PairPools {
+            prefills: &prefills_a,
+            decodes: &decodes_a,
+            table: PairTable::new(&ends_a, &classes_a),
+            first: FirstPartners::new(&first_ends_a, &first_classes_a),
+            ..PairPools::default()
+        },
+        &Constraints::default(),
+        &Constraints::default(),
+        &mut Scratch::new(),
+    );
+    let lead_a = decision_a
+        .pick()
+        .expect("pair")
+        .targets
+        .first()
+        .expect("lead");
+    assert_eq!(
+        (
+            lead_a.position,
+            lead_a.pair.expect("decode").decode_position
+        ),
+        (1, 2),
+        "unhealthy first-partner P3 must fall back cleanly to P2/D2 without redialing D1"
+    );
+    assert_eq!(latched_a.load(Ordering::Relaxed), 2);
+
+    // Case B: Two unhealthy first-partner prefills P3 and P4 (firsts.len() > 1) must still avoid
+    // contaminating FirstSeenClass before full-table fallback.
+    let latched_b = Arc::new(AtomicU32::new(0));
+    let calls_b = Arc::new(AtomicUsize::new(0));
+    let engine_b = make_engine(Arc::clone(&latched_b), Arc::clone(&calls_b));
+    let prefills_b = [
+        row(0, 10, 1, true, true),
+        row(1, 11, 2, true, true),
+        row(2, 12, 3, true, false),
+        row(3, 13, 4, true, false),
+    ];
+    let decodes_b = [
+        row(0, 201, 1, true, true),
+        row(1, 204, 1, false, true),
+        row(2, 202, 2, true, true),
+        row(3, 203, 3, true, true),
+        row(4, 205, 4, true, true),
+    ];
+    let ends_b = [1, 2, 3, 4];
+    let classes_b = [1, 2, 3, 4];
+    let first_ends_b = [0, 0, 1, 2];
+    let first_classes_b = [3, 4];
+    let decision_b = engine_b.decide_pair(
+        &RequestFacts {
+            model: "m",
+            tried: &[WorkerId(201)],
+            ..RequestFacts::default()
+        },
+        &PoolFacts::default(),
+        PairPools {
+            prefills: &prefills_b,
+            decodes: &decodes_b,
+            table: PairTable::new(&ends_b, &classes_b),
+            first: FirstPartners::new(&first_ends_b, &first_classes_b),
+            ..PairPools::default()
+        },
+        &Constraints::default(),
+        &Constraints::default(),
+        &mut Scratch::new(),
+    );
+    let lead_b = decision_b
+        .pick()
+        .expect("pair")
+        .targets
+        .first()
+        .expect("lead");
+    assert_eq!(
+        (
+            lead_b.position,
+            lead_b.pair.expect("decode").decode_position
+        ),
+        (1, 2),
+        "multiple unhealthy first-partner prefills must fall back cleanly to P2/D2"
+    );
+    assert_eq!(latched_b.load(Ordering::Relaxed), 2);
+
+    // Case C: When first-partner prefills P1 and P3 are healthy, evaluate only the first-partner
+    // scope so non-first D2 does not contaminate FirstSeenClass and force a redial of D1.
+    let latched_c = Arc::new(AtomicU32::new(0));
+    let calls_c = Arc::new(AtomicUsize::new(0));
+    let engine_c = make_engine(Arc::clone(&latched_c), Arc::clone(&calls_c));
+    let prefills_c = [
+        row(0, 10, 1, true, true),
+        row(1, 11, 2, true, true),
+        row(2, 12, 3, true, true),
+    ];
+    let first_ends_c = [1, 1, 2];
+    let first_classes_c = [1, 3];
+    let decision_c = engine_c.decide_pair(
+        &RequestFacts {
+            model: "m",
+            tried: &[WorkerId(201)],
+            ..RequestFacts::default()
+        },
+        &PoolFacts::default(),
+        PairPools {
+            prefills: &prefills_c,
+            decodes: &decodes_a,
+            table: PairTable::new(&ends_a, &classes_a),
+            first: FirstPartners::new(&first_ends_c, &first_classes_c),
+            ..PairPools::default()
+        },
+        &Constraints::default(),
+        &Constraints::default(),
+        &mut Scratch::new(),
+    );
+    let lead_c = decision_c
+        .pick()
+        .expect("pair")
+        .targets
+        .first()
+        .expect("lead");
+    assert_eq!(
+        (
+            lead_c.position,
+            lead_c.pair.expect("decode").decode_position
+        ),
+        (2, 3),
+        "healthy first-partner scope must prefer free P3/D3 without non-first D2 contamination"
+    );
+    assert_eq!(latched_c.load(Ordering::Relaxed), 3);
 }

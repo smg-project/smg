@@ -454,6 +454,7 @@ fn scan_steered_decodes(
     (tried_facts, tried_cx): (&RequestFacts<'_>, &Constraints<'_>),
     asked_whole: bool,
     mode: SoftMode<'_>,
+    firsts_open: &mut dyn FnMut(&[u32]) -> bool,
     scratch: &mut Scratch,
 ) -> (u32, u32) {
     use std::cmp::Ordering;
@@ -580,10 +581,19 @@ fn scan_steered_decodes(
             }
         }
     }
+    let may_exit = |undone: usize, saw: bool, top: bool, top_n: usize, open_n: usize| {
+        tabled && !asked_whole && undone == 0 && (saw || (top && top_n == open_n))
+    };
     // Row-wise soft stages keep the lexicographic-max pass bitmask in one pass; non-row-wise soft
     // stages collect untried hard-passing rows and run ordered `retain_soft` after the loop.
     for d in places::rows(decodes, tried_cx) {
-        if tabled && !asked_whole && undone_classes == 0 {
+        if may_exit(
+            undone_classes,
+            saw_tried,
+            at_top,
+            soft_top_classes,
+            open_marks,
+        ) {
             break;
         }
         #[cfg(test)]
@@ -600,6 +610,9 @@ fn scan_steered_decodes(
             if scratch.retry.done.has(class) {
                 if !saw_tried && is_tried(d) {
                     saw_tried = true;
+                    if undone_classes == 0 {
+                        break;
+                    }
                 }
                 continue;
             }
@@ -756,7 +769,13 @@ fn scan_steered_decodes(
             any_first_untried = true;
         }
         any_untried = true;
-        if tabled && undone_classes == 0 && !asked_whole {
+        if may_exit(
+            undone_classes,
+            saw_tried,
+            at_top,
+            soft_top_classes,
+            open_marks,
+        ) {
             break;
         }
     }
@@ -784,15 +803,16 @@ fn scan_steered_decodes(
     if saw_tried && any_untried && (!tabled || !(at_top && soft_top_classes == open_marks)) {
         let mut use_first_soft = track_first;
         if matches!(mode, SoftMode::Ordered) {
-            let split_first =
-                track_first && firsts && any_first_untried && first_untried_count < untried_count;
+            // Non-row-wise soft filters may hold state, so run `run_soft_ordered` once on the
+            // scope that will actually place the prefill instead of speculatively running both.
+            let split_first = track_first
+                && firsts
+                && any_first_untried
+                && first_untried_count < untried_count
+                && scratch.firsts.len() > 1
+                && firsts_open(&scratch.firsts);
             use_first_soft = split_first;
             if split_first {
-                scratch.decode.counted.clear();
-                scratch
-                    .decode
-                    .counted
-                    .extend_from_slice(&scratch.decode.kept);
                 let first_words =
                     precomputed_first.unwrap_or_else(|| scratch.retry.first_listed.words());
                 scratch
@@ -806,26 +826,22 @@ fn scan_steered_decodes(
                         .first_soft
                         .insert(decodes[i as usize].pair_class);
                 }
-                scratch.decode.kept.clear();
-                scratch
-                    .decode
-                    .kept
-                    .extend_from_slice(&scratch.decode.counted);
-            }
-            run_soft_ordered(&profile, tried_facts, decodes, hard_cx, &mut scratch.decode);
-            if tabled {
-                for &i in &scratch.decode.kept {
-                    scratch.retry.soft.insert(decodes[i as usize].pair_class);
-                }
             } else {
-                scratch.retry.classes[0].clear();
-                scratch.retry.classes[0].extend(
-                    scratch
-                        .decode
-                        .kept
-                        .iter()
-                        .map(|&i| decodes[i as usize].pair_class),
-                );
+                run_soft_ordered(&profile, tried_facts, decodes, hard_cx, &mut scratch.decode);
+                if tabled {
+                    for &i in &scratch.decode.kept {
+                        scratch.retry.soft.insert(decodes[i as usize].pair_class);
+                    }
+                } else {
+                    scratch.retry.classes[0].clear();
+                    scratch.retry.classes[0].extend(
+                        scratch
+                            .decode
+                            .kept
+                            .iter()
+                            .map(|&i| decodes[i as usize].pair_class),
+                    );
+                }
             }
         }
         let nonzero = |mask: u64, slot: usize| match mode {
@@ -835,25 +851,31 @@ fn scan_steered_decodes(
             SoftMode::Words { .. } => scratch.retry.words[slot].iter().any(|&w| w != 0),
         };
         let best_nonzero = nonzero(best_mask, 1);
-        let [soft, hard] = &mut scratch.retry.classes;
-        if tabled {
-            table.open(scratch.retry.soft.as_bits(), soft);
-            if best_nonzero {
-                table.open(scratch.retry.hard.as_bits(), hard);
-            } else {
-                hard.clear();
-            }
+        let mut active = if matches!(mode, SoftMode::Ordered) && use_first_soft {
+            scratch.retry.classes[0].clear();
+            scratch.retry.classes[1].clear();
+            false
         } else {
-            soft.sort_unstable();
-            soft.dedup();
-            if best_nonzero {
-                hard.sort_unstable();
-                hard.dedup();
+            let [soft, hard] = &mut scratch.retry.classes;
+            if tabled {
+                table.open(scratch.retry.soft.as_bits(), soft);
+                if best_nonzero {
+                    table.open(scratch.retry.hard.as_bits(), hard);
+                } else {
+                    hard.clear();
+                }
             } else {
-                hard.clear();
+                soft.sort_unstable();
+                soft.dedup();
+                if best_nonzero {
+                    hard.sort_unstable();
+                    hard.dedup();
+                } else {
+                    hard.clear();
+                }
             }
-        }
-        let mut active = trim_tiers(scratch.classes.len(), &mut scratch.retry.classes);
+            trim_tiers(scratch.classes.len(), &mut scratch.retry.classes)
+        };
         let first_nonzero = track_first && any_first_untried && nonzero(first_best_mask, 2);
         let [first_soft, first_hard] = &mut scratch.retry.firsts;
         if firsts && (!track_first || any_first_untried) {
@@ -887,6 +909,7 @@ fn steer_open_decodes(
     (decode_profile, decode_facts, decode_cx): (Planned<'_>, &RequestFacts<'_>, &Constraints<'_>),
     asked_whole: bool,
     vetoed: AllVetoed,
+    firsts_open: &mut dyn FnMut(&[u32]) -> bool,
     scratch: &mut Scratch,
 ) -> (u32, u32) {
     let mode = soft_mode(&decode_profile);
@@ -896,6 +919,7 @@ fn steer_open_decodes(
         (decode_facts, decode_cx),
         asked_whole,
         mode,
+        firsts_open,
         scratch,
     );
     if scratch.classes.is_empty() {
@@ -920,6 +944,7 @@ fn steer_open_decodes(
                 (decode_facts, decode_cx),
                 asked_whole,
                 mode,
+                firsts_open,
                 scratch,
             );
         }
@@ -935,6 +960,7 @@ fn try_steer_decodes(
     prefill_target: Option<u32>,
     asked_whole: bool,
     vetoed: AllVetoed,
+    firsts_open: &mut dyn FnMut(&[u32]) -> bool,
     scratch: &mut Scratch,
 ) -> Option<(u32, u32)> {
     (prefill_target.or(decode_cx.target_worker).is_none()
@@ -945,6 +971,7 @@ fn try_steer_decodes(
             (decode_profile, decode_facts, decode_cx),
             asked_whole,
             vetoed,
+            firsts_open,
             scratch,
         )
     })
@@ -1137,12 +1164,28 @@ impl Engine {
         // The prefill pool narrows to prefills with a partner the decode hard filters keep, before
         // the prefill picker truncates to its targets, so a pair that exists is found.
         let steered = if !decode_facts.tried.is_empty() || !decode_cx.excluded.is_empty() {
+            let mut prefill_firsts_open = |first_classes: &[u32]| {
+                if self.places_side(entry, prefill_index, PairSide::Prefill, &prefill_facts)
+                    || !prefill_profile.hard_filters().all(|f| f.row_wise())
+                {
+                    return false;
+                }
+                let lifted = self.weighing_lift(prefill_index, vetoed, cx);
+                let run_cx = lifted.as_ref().unwrap_or(cx);
+                places::rows(prefills, run_cx).any(|p| {
+                    classed(first_classes, p.pair_class)
+                        && prefill_profile
+                            .hard_filters()
+                            .all(|f| f.keep(&prefill_facts, p, run_cx))
+                })
+            };
             try_steer_decodes(
                 &pools,
                 (decode_profile, &decode_facts, decode_cx),
                 cx.target_worker,
                 self.row_tests[usize::from(decode_index)].is_none(),
                 vetoed,
+                &mut prefill_firsts_open,
                 scratch,
             )
         } else {

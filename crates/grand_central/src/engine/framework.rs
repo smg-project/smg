@@ -1142,7 +1142,6 @@ struct Buffers {
     prefer: bool,
     counted: Vec<u32>,
     preferred: [Vec<u32>; 2],
-    tiers: Vec<u8>,
     #[cfg(feature = "in-process")]
     left: Option<DrawLeft>,
     #[cfg(feature = "in-process")]
@@ -1719,12 +1718,12 @@ impl Buffers {
 
     #[cold]
     #[inline(never)]
-    fn compact_tiers(&mut self) {
+    fn compact_tiers(&mut self, candidates: &[Candidate]) {
         let mut best = 2u8;
         let mut write = 0usize;
         for read in 0..self.kept.len() {
             let row = self.kept[read];
-            let tier = self.tiers[row as usize];
+            let tier = class_tier(&self.preferred, candidates[row as usize].pair_class, best);
             if tier < best {
                 best = tier;
                 write = 0;
@@ -1741,12 +1740,12 @@ impl Buffers {
 
     #[cold]
     #[inline(never)]
-    fn retain_pred_tiered(&mut self, mut keep: impl FnMut(u32) -> bool) {
+    fn retain_pred_tiered(&mut self, candidates: &[Candidate], mut keep: impl FnMut(u32) -> bool) {
         let mut best = 2u8;
         let mut write = 0usize;
         for read in 0..self.kept.len() {
             let row = self.kept[read];
-            let tier = self.tiers[row as usize];
+            let tier = class_tier(&self.preferred, candidates[row as usize].pair_class, best);
             if write > 0 && tier > best {
                 continue;
             }
@@ -1787,7 +1786,8 @@ impl Buffers {
         self.before_soft.clear();
         for read in 0..self.kept.len() {
             let row = self.kept[read];
-            let tier = self.tiers[row as usize];
+            let c = &candidates[row as usize];
+            let tier = class_tier(&self.preferred, c.pair_class, best);
             if write == 0 {
                 if tier < fb_best {
                     fb_best = tier;
@@ -1800,7 +1800,6 @@ impl Buffers {
             if write > 0 && tier > best {
                 continue;
             }
-            let c = &candidates[row as usize];
             let pass = match not_tried_ids {
                 Some(ids) => !ids.contains(c.id),
                 None => soft.keep(facts, c, cx),
@@ -2815,6 +2814,26 @@ fn filter(
     None
 }
 
+#[inline(always)]
+fn class_tier(preferred: &[Vec<u32>; 2], class: u32, best: u8) -> u8 {
+    #[cfg(test)]
+    PREFILL_TIER_READS.with(|n| n.set(n.get() + 1));
+    let [t0, t1] = preferred;
+    let has = |list: &[u32]| match only(list) {
+        Some(one) => class == one,
+        None => classed(list, class),
+    };
+    if !t0.is_empty() && has(t0) {
+        0
+    } else if best == 0 {
+        2
+    } else if !t1.is_empty() && has(t1) {
+        1
+    } else {
+        2
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn filter_preferred(
@@ -2834,50 +2853,26 @@ fn filter_preferred(
         FilterParts::InOrder(h, s) => (h.len(), s.len()),
         FilterParts::Reordered(h, s) => (h.len(), s.len()),
     };
-    if buf.tiers.len() < candidates.len() {
-        buf.tiers.resize(candidates.len(), 2);
-    }
     if let Some(p) = partnered {
-        let mut write = 0usize;
-        for read in 0..buf.kept.len() {
-            let row = buf.kept[read];
-            let c = candidates[row as usize].pair_class;
-            #[cfg(test)]
-            PREFILL_TIER_READS.with(|n| n.set(n.get() + 1));
-            let tier = if !buf.preferred[0].is_empty() && classed(&buf.preferred[0], c) {
-                0u8
-            } else if !buf.preferred[1].is_empty() && classed(&buf.preferred[1], c) {
-                1u8
-            } else if classed(p, c) {
-                2u8
-            } else {
-                continue;
-            };
-            buf.tiers[row as usize] = tier;
-            buf.kept[write] = row;
-            write += 1;
+        if !encode && hard_len == 0 && soft_len == 0 {
+            buf.retain_pred_tiered(candidates, |row| match only(p) {
+                Some(one) => candidates[row as usize].pair_class == one,
+                None => classed(p, candidates[row as usize].pair_class),
+            });
+            if buf.is_empty() {
+                return Some(PARTNERED);
+            }
+            return None;
         }
-        buf.kept.truncate(write);
+        match only(p) {
+            Some(one) => buf.retain(|i| candidates[i as usize].pair_class == one),
+            None => buf.retain(|i| classed(p, candidates[i as usize].pair_class)),
+        }
         if buf.is_empty() {
             return Some(PARTNERED);
         }
-    } else {
-        for &row in &buf.kept {
-            let c = candidates[row as usize].pair_class;
-            #[cfg(test)]
-            PREFILL_TIER_READS.with(|n| n.set(n.get() + 1));
-            buf.tiers[row as usize] =
-                if !buf.preferred[0].is_empty() && classed(&buf.preferred[0], c) {
-                    0
-                } else if !buf.preferred[1].is_empty() && classed(&buf.preferred[1], c) {
-                    1
-                } else {
-                    2
-                };
-        }
-    }
-    if !encode && hard_len == 0 && soft_len == 0 {
-        buf.compact_tiers();
+    } else if !encode && hard_len == 0 && soft_len == 0 {
+        buf.compact_tiers(candidates);
         return None;
     }
     if encode {
@@ -2886,7 +2881,9 @@ fn filter_preferred(
             return Some(EC_COMPATIBLE);
         }
         if hard_len == 0 && soft_len == 0 {
-            buf.retain_pred_tiered(|row| vision_fits(facts, &candidates[row as usize]));
+            buf.retain_pred_tiered(candidates, |row| {
+                vision_fits(facts, &candidates[row as usize])
+            });
             if buf.is_empty() {
                 return Some(VISION);
             }
@@ -2921,7 +2918,7 @@ fn filter_preferred(
             buf.retain_soft_tiered(&**last, facts, candidates, cx);
         } else {
             buf.retain_soft(last, facts, candidates, cx);
-            buf.compact_tiers();
+            buf.compact_tiers(candidates);
         }
         return None;
     }
@@ -2934,7 +2931,9 @@ fn filter_preferred(
     }
     let last = &**hard_at(hard_len - 1);
     if last.row_wise() {
-        buf.retain_pred_tiered(|row| last.keep(facts, &candidates[row as usize], cx));
+        buf.retain_pred_tiered(candidates, |row| {
+            last.keep(facts, &candidates[row as usize], cx)
+        });
         if buf.is_empty() {
             return Some(vetoed::emptied(last.name(), profile, facts, cx, buf, set));
         }
@@ -2943,7 +2942,7 @@ fn filter_preferred(
         if buf.is_empty() {
             return Some(vetoed::emptied(last.name(), profile, facts, cx, buf, set));
         }
-        buf.compact_tiers();
+        buf.compact_tiers(candidates);
     }
     None
 }

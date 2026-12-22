@@ -8833,3 +8833,388 @@ fn classic_pair_retry_reconsiders_tier_zero_prefill_when_partner_room_fills_mid_
         "untried full fallback P2/D3 must beat tried P1/D1"
     );
 }
+
+#[test]
+fn classic_pair_retry_aligns_mixed_room_tiering_and_preserves_first_policy_choice() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::policies::PassthroughPolicy;
+
+    #[derive(Debug)]
+    struct CountingPassthrough(Arc<AtomicUsize>);
+
+    impl LoadBalancingPolicy for CountingPassthrough {
+        fn select_worker(
+            &self,
+            workers: &[Arc<dyn Worker>],
+            info: &SelectWorkerInfo,
+        ) -> Option<usize> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            PassthroughPolicy::new().select_worker(workers, info)
+        }
+
+        fn name(&self) -> &'static str {
+            "counting_passthrough"
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    let make_worker = |url: &str, kind: WorkerType, proto: &str, max_reqs: Option<&str>| {
+        let mut b = BasicWorkerBuilder::new(url)
+            .model(ModelCard::new(MODEL))
+            .worker_type(kind)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .label("pairing_protocol", proto)
+            .health_config(no_health_check());
+        if let Some(m) = max_reqs {
+            b = b.label("max_running_requests", m);
+        }
+        Arc::new(b.build())
+    };
+
+    // Case A: P1 -> {D1 tried with room, D2 untried full}, P2 -> {D3 untried full}.
+    // Room-before-tried grades P1 tier 2 and P2 tier 1, so the prefill policy runs once on [P2].
+    let registry = WorkerRegistry::new();
+    let p1 = make_worker("grpc://p1:8000", WorkerType::Prefill, "pair-a", None);
+    let p2 = make_worker("grpc://p2:8000", WorkerType::Prefill, "pair-b", None);
+    let d1 = make_worker("grpc://d1:9000", WorkerType::Decode, "pair-a", Some("1"));
+    let d2 = make_worker("grpc://d2:9000", WorkerType::Decode, "pair-a", Some("1"));
+    let d3 = make_worker("grpc://d3:9000", WorkerType::Decode, "pair-b", Some("1"));
+    assert!(d2.try_admit_pd(1, 1));
+    assert!(d3.try_admit_pd(1, 1));
+    for w in [&p1, &p2, &d1, &d2, &d3] {
+        registry.register(Arc::clone(w) as Arc<dyn Worker>).unwrap();
+    }
+    let snapshot = registry.get_routing_snapshot(MODEL);
+    let pairs = snapshot.pd_pairs(PdWire::Grpc, PdPairingMode::Strict);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    policies.set_prefill_policy(Arc::new(CountingPassthrough(Arc::clone(&calls))));
+    let tried = ["grpc://d1:9000".to_string()];
+    let picked = select_pair(
+        &registry,
+        &policies,
+        MODEL,
+        &pairs,
+        None,
+        None,
+        PlacementInputs {
+            tried: &tried,
+            ..PlacementInputs::default()
+        },
+        Stated::nothing,
+        None,
+    )
+    .expect("must select tier-1 P2/D3");
+    assert_eq!(
+        (
+            picked.prefill.worker().base_url(),
+            picked.decode.worker().base_url()
+        ),
+        ("grpc://p2:8000", "grpc://d3:9000")
+    );
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        1,
+        "aligned room-before-tried tiering must call the prefill policy once"
+    );
+
+    // Case B: Both prefills share free tried D1 and full untried D2 (both tier 2).
+    // The policy runs once and its first choice (P1) must not be reversed to P2.
+    let registry_eq = WorkerRegistry::new();
+    let eq_p1 = make_worker("grpc://p1:8000", WorkerType::Prefill, "pair-a", None);
+    let eq_p2 = make_worker("grpc://p2:8000", WorkerType::Prefill, "pair-a", None);
+    let eq_d1 = make_worker("grpc://d1:9000", WorkerType::Decode, "pair-a", Some("1"));
+    let eq_d2 = make_worker("grpc://d2:9000", WorkerType::Decode, "pair-a", Some("1"));
+    assert!(eq_d2.try_admit_pd(1, 1));
+    for w in [&eq_p1, &eq_p2, &eq_d1, &eq_d2] {
+        registry_eq
+            .register(Arc::clone(w) as Arc<dyn Worker>)
+            .unwrap();
+    }
+    let snapshot_eq = registry_eq.get_routing_snapshot(MODEL);
+    let pairs_eq = snapshot_eq.pd_pairs(PdWire::Grpc, PdPairingMode::Strict);
+    let first_url = pairs_eq.prefill[0].base_url().to_string();
+    let calls_eq = Arc::new(AtomicUsize::new(0));
+    let policies_eq = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    policies_eq.set_prefill_policy(Arc::new(CountingPassthrough(Arc::clone(&calls_eq))));
+    let picked_eq = select_pair(
+        &registry_eq,
+        &policies_eq,
+        MODEL,
+        &pairs_eq,
+        None,
+        None,
+        PlacementInputs {
+            tried: &tried,
+            ..PlacementInputs::default()
+        },
+        Stated::nothing,
+        None,
+    )
+    .expect("equal tier-2 prefills must place");
+    assert_eq!(
+        picked_eq.prefill.worker().base_url(),
+        first_url,
+        "equal fallback tiers must preserve the policy's first valid prefill choice"
+    );
+    assert_eq!(picked_eq.decode.worker().base_url(), "grpc://d1:9000");
+    assert_eq!(
+        calls_eq.load(Ordering::Relaxed),
+        1,
+        "equal mixed-layout prefills must call the prefill policy once"
+    );
+}
+
+#[test]
+fn classic_pair_retry_room_flip_leaves_zero_phantom_least_load_accounting() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let registry = WorkerRegistry::new();
+    let make_worker = |url: &str, kind: WorkerType, proto: &str, max_reqs: Option<&str>| {
+        let mut b = BasicWorkerBuilder::new(url)
+            .model(ModelCard::new(MODEL))
+            .worker_type(kind)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .label("pairing_protocol", proto)
+            .health_config(no_health_check());
+        if let Some(m) = max_reqs {
+            b = b.label("max_running_requests", m);
+        }
+        Arc::new(b.build())
+    };
+    let p1 = make_worker("grpc://p1:8000", WorkerType::Prefill, "pair-a", None);
+    let p2 = make_worker("grpc://p2:8000", WorkerType::Prefill, "pair-b", None);
+    let d2 = make_worker(
+        "grpc://d0-free:9000",
+        WorkerType::Decode,
+        "pair-a",
+        Some("1"),
+    );
+    let d1 = make_worker(
+        "grpc://d1-tried:9000",
+        WorkerType::Decode,
+        "pair-a",
+        Some("1"),
+    );
+    let d3 = make_worker(
+        "grpc://d3-free:9000",
+        WorkerType::Decode,
+        "pair-b",
+        Some("1"),
+    );
+    for w in [&p1, &p2, &d2, &d1, &d3] {
+        registry.register(Arc::clone(w) as Arc<dyn Worker>).unwrap();
+    }
+
+    let snapshot = registry.get_routing_snapshot(MODEL);
+    let pairs = snapshot.pd_pairs(PdWire::Grpc, PdPairingMode::Strict);
+    let least_load = Arc::new(LeastLoadPolicy::new());
+    let feed = TestFeed::attached_to(|rx| least_load.set_load_receiver(rx));
+    // Give P2 higher reported load so LeastLoadPolicy deterministically prefers P1 if offered both.
+    feed.publish(&HashMap::from([
+        ("grpc://p1:8000".to_string(), one_rank_load(0, 0.0, 10.0)),
+        ("grpc://p2:8000".to_string(), one_rank_load(0, 0.0, 500.0)),
+    ]));
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    policies.set_prefill_policy(Arc::clone(&least_load) as Arc<dyn LoadBalancingPolicy>);
+    let d2_ref = Arc::clone(&d2);
+    let d2_seen = AtomicUsize::new(0);
+    let flipped = AtomicBool::new(false);
+    let filter = |w: &dyn Worker| {
+        if w.base_url() == "grpc://d0-free:9000" {
+            d2_seen.fetch_add(1, Ordering::Relaxed);
+        } else if w.base_url() == "grpc://d1-tried:9000"
+            && d2_seen.load(Ordering::Relaxed) >= 2
+            && !flipped.swap(true, Ordering::Relaxed)
+        {
+            assert!(d2_ref.try_admit_pd(1, 1));
+        }
+        true
+    };
+    let tokens: Vec<u32> = (0..1024).collect();
+    let tried = ["grpc://d1-tried:9000".to_string()];
+    let picked = select_pair(
+        &registry,
+        &policies,
+        MODEL,
+        &pairs,
+        None,
+        None,
+        PlacementInputs {
+            tokens: Some(&tokens),
+            tried: &tried,
+            candidate_filter: Some(&filter),
+            ..PlacementInputs::default()
+        },
+        Stated::nothing,
+        None,
+    )
+    .expect("must select P2/D3");
+    assert!(flipped.load(Ordering::Relaxed));
+    assert_eq!(
+        (
+            picked.prefill.worker().base_url(),
+            picked.decode.worker().base_url()
+        ),
+        ("grpc://p2:8000", "grpc://d3-free:9000")
+    );
+    assert_eq!(
+        p1.processed_requests(),
+        0,
+        "refused P1 must receive zero phantom LeastLoad processed accounting"
+    );
+
+    // Follow-up placement with P1 slightly lighter than P2 must still prefer P1, confirming
+    // LeastLoadPolicy recorded zero phantom dispatch tokens on P1 during the room flip.
+    d2.release_pd(1);
+    feed.publish(&HashMap::from([
+        ("grpc://p1:8000".to_string(), one_rank_load(0, 0.0, 10.0)),
+        ("grpc://p2:8000".to_string(), one_rank_load(0, 0.0, 15.0)),
+    ]));
+    let follow_up = select_pair(
+        &registry,
+        &policies,
+        MODEL,
+        &pairs,
+        None,
+        None,
+        PlacementInputs {
+            tokens: Some(&tokens),
+            ..PlacementInputs::default()
+        },
+        Stated::nothing,
+        None,
+    )
+    .expect("follow-up must place");
+    assert_eq!(
+        follow_up.prefill.worker().base_url(),
+        "grpc://p1:8000",
+        "P1 must carry no phantom LeastLoad dispatch-token penalty after the room flip"
+    );
+}
+
+#[test]
+fn classic_pair_retry_revalidates_saved_fallback_when_decode_becomes_not_ready() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    // Lenient pairing: P1 (pair-a) -> [D2 (pair-a)], P2 (unlabeled) -> [D1 (pair-b), D2 (pair-a)].
+    let registry = WorkerRegistry::new();
+    let p1 = Arc::new(
+        BasicWorkerBuilder::new("grpc://p1:8000")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Prefill)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .label("pairing_protocol", "pair-a")
+            .health_config(no_health_check())
+            .build(),
+    );
+    let p2 = Arc::new(
+        BasicWorkerBuilder::new("grpc://p2:8000")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Prefill)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .health_config(no_health_check())
+            .build(),
+    );
+    let d1 = Arc::new(
+        BasicWorkerBuilder::new("grpc://d1-tried:9000")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .label("pairing_protocol", "pair-b")
+            .label("max_running_requests", "1")
+            .health_config(no_health_check())
+            .build(),
+    );
+    let d2 = Arc::new(
+        BasicWorkerBuilder::new("grpc://d2-shared:9000")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .label("pairing_protocol", "pair-a")
+            .label("max_running_requests", "1")
+            .health_config(no_health_check())
+            .build(),
+    );
+    for w in [&p1, &p2, &d1, &d2] {
+        registry.register(Arc::clone(w) as Arc<dyn Worker>).unwrap();
+    }
+
+    let snapshot = registry.get_routing_snapshot(MODEL);
+    let pairs = snapshot.pd_pairs(PdWire::Grpc, PdPairingMode::Lenient);
+    let p1_idx = pairs
+        .prefill
+        .iter()
+        .position(|w| w.base_url() == "grpc://p1:8000")
+        .expect("p1");
+    let p2_idx = pairs
+        .prefill
+        .iter()
+        .position(|w| w.base_url() == "grpc://p2:8000")
+        .expect("p2");
+    assert_eq!(p1_idx, 0, "p1 must precede p2");
+    assert_eq!(pairs.partners[p1_idx].len(), 1, "P1 pairs only with D2");
+    assert_eq!(pairs.partners[p2_idx].len(), 2, "P2 pairs with D1 and D2");
+
+    // D2 fills after initial tiering (so P1 drops to tier 1 with [D2]), then becomes NotReady
+    // before P2 is re-checked (leaving only tried D1 at tier 2 on P2).
+    assert_eq!(
+        pairs.partners[p2_idx][0].base_url(),
+        "grpc://d1-tried:9000",
+        "D1 must precede D2 in P2's partner list so can_pair_on stops at D1"
+    );
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    policies.set_prefill_policy(Arc::new(crate::policies::PassthroughPolicy::new()));
+    let d2_ref = Arc::clone(&d2);
+    let base_d2 = usize::from(pairs.decode_pool[0].base_url() == "grpc://d2-shared:9000") + 3;
+    let d2_seen = AtomicUsize::new(0);
+    let filled = AtomicBool::new(false);
+    let downed = AtomicBool::new(false);
+    let filter = |w: &dyn Worker| {
+        if w.base_url() == "grpc://d2-shared:9000" {
+            let n = d2_seen.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == base_d2 + 1 && !filled.swap(true, Ordering::Relaxed) {
+                assert!(d2_ref.try_admit_pd(1, 1));
+            } else if n == base_d2 + 2 && !downed.swap(true, Ordering::Relaxed) {
+                d2_ref.set_status(WorkerStatus::NotReady);
+            }
+        }
+        true
+    };
+    let tried = ["grpc://d1-tried:9000".to_string()];
+    let picked = select_pair(
+        &registry,
+        &policies,
+        MODEL,
+        &pairs,
+        None,
+        None,
+        PlacementInputs {
+            tried: &tried,
+            candidate_filter: Some(&filter),
+            ..PlacementInputs::default()
+        },
+        Stated::nothing,
+        None,
+    )
+    .expect("must fall back to viable P2/D1 instead of restoring NotReady D2 and returning 503");
+    assert!(filled.load(Ordering::Relaxed));
+    assert!(downed.load(Ordering::Relaxed));
+    assert_eq!(
+        (
+            picked.prefill.worker().base_url(),
+            picked.decode.worker().base_url()
+        ),
+        ("grpc://p2:8000", "grpc://d1-tried:9000")
+    );
+}
