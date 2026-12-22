@@ -1440,7 +1440,8 @@ impl Normalizer {
         reason
     }
 
-    /// `event_id` advances once per event whether or not it is forwarded, so ids stay monotonic.
+    /// `event_id` advances once per wire event whether or not it is forwarded; split removals
+    /// share that id so ids stay within the batch's reserved run.
     pub fn normalize_batch(
         &mut self,
         batch: WireBatch,
@@ -1471,7 +1472,6 @@ impl Normalizer {
                         data: Some(first),
                     });
                     if let Some(second) = second {
-                        *event_id += 1;
                         events.push(common::KvCacheEvent {
                             event_id: *event_id,
                             data: Some(second),

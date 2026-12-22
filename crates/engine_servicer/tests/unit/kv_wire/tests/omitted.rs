@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use kv_index::{
     compute_request_content_hashes, salt::namespaced_request_content_hashes, ApplyError,
@@ -1309,6 +1309,7 @@ fn mixed_group_removal_splits_unknown_main_and_group_evictions() {
     assert_eq!(live.copies(Some(0), KvCacheTier::Device, 901), 1);
     assert_eq!(live.group_copies(Some(0), KvCacheTier::Device, 2, 902), 1);
 
+    let id_before_split = event_id;
     let b2 = normalize(
         &mut normalizer,
         one(vec![with(remove(&[901, 902]), "group_idx", json!(2))]),
@@ -1316,7 +1317,9 @@ fn mixed_group_removal_splits_unknown_main_and_group_evictions() {
         &mut event_id,
     );
     assert_eq!(b2.events.len(), 2, "mixed removal must split by lane");
-    assert!(b2.events[1].event_id > b2.events[0].event_id);
+    assert_eq!(b2.events[0].event_id, id_before_split + 1);
+    assert_eq!(b2.events[1].event_id, b2.events[0].event_id);
+    assert_eq!(event_id, id_before_split + 1);
     let main_rem = removed(&b2.events[0]);
     let group_rem = removed(&b2.events[1]);
     assert_eq!(main_rem.block_hashes, vec![901]);
@@ -1332,6 +1335,11 @@ fn mixed_group_removal_splits_unknown_main_and_group_evictions() {
     assert_eq!(live.copies(Some(0), KvCacheTier::Device, 901), 0);
     assert_eq!(live.group_copies(Some(0), KvCacheTier::Device, 2, 902), 0);
     assert_eq!(indexer.groups.retained_blocks(), 0);
+
+    let b3 = normalize(&mut normalizer, one(vec![remove(&[900])]), 3, &mut event_id);
+    assert_eq!(b3.events.len(), 1);
+    assert_eq!(b3.events[0].event_id, b2.events[0].event_id + 1);
+    assert_eq!(event_id, b2.events[0].event_id + 1);
 
     let mut win_norm = Normalizer::new();
     let mut win_live = LiveState::new();
@@ -1353,6 +1361,7 @@ fn mixed_group_removal_splits_unknown_main_and_group_evictions() {
         let b = normalize(&mut win_norm, batch_val, seq as u64, &mut win_event_id);
         win_live.apply(&b);
     }
+    let win_id_before_split = win_event_id;
     let b_win = normalize(
         &mut win_norm,
         one(vec![with(remove(&[903, 904]), "group_idx", json!(1))]),
@@ -1360,6 +1369,9 @@ fn mixed_group_removal_splits_unknown_main_and_group_evictions() {
         &mut win_event_id,
     );
     assert_eq!(b_win.events.len(), 2);
+    assert_eq!(b_win.events[0].event_id, win_id_before_split + 1);
+    assert_eq!(b_win.events[1].event_id, b_win.events[0].event_id);
+    assert_eq!(win_event_id, win_id_before_split + 1);
     assert_eq!(removed(&b_win.events[0]).block_hashes, vec![903]);
     assert_eq!(removed(&b_win.events[0]).group_idx, None);
     assert_eq!(removed(&b_win.events[1]).block_hashes, vec![904]);
@@ -1382,14 +1394,26 @@ fn repeated_kind_learning_updates_group_info_in_place() {
         "kv_cache_spec_kind",
         json!("sliding_window"),
     );
+    let g2_first = with(
+        with(
+            store(&[909], None, &[17, 18, 19, 20]),
+            "group_idx",
+            json!(2),
+        ),
+        "kv_cache_spec_kind",
+        json!("custom_window_kind"),
+    );
     normalize(
         &mut normalizer,
-        one(vec![store(&[906], None, &[5, 6, 7, 8]), g1_first]),
+        one(vec![store(&[906], None, &[5, 6, 7, 8]), g1_first, g2_first]),
         0,
         &mut event_id,
     );
-    let ptr0 = normalizer.ranks[&0].groups[&0].kind.as_ptr();
-    let ptr1 = normalizer.ranks[&0].groups[&1].kind.as_ptr();
+    assert!(matches!(
+        normalizer.ranks[&0].groups[&2].kind,
+        Cow::Owned(_)
+    ));
+    let ptr2 = normalizer.ranks[&0].groups[&2].kind.as_ptr();
 
     let g1_second = with(
         with(
@@ -1400,15 +1424,66 @@ fn repeated_kind_learning_updates_group_info_in_place() {
         "kv_cache_spec_sliding_window",
         json!(256),
     );
+    let g2_second = with(
+        with(
+            with(
+                store(&[910], None, &[21, 22, 23, 24]),
+                "group_idx",
+                json!(2),
+            ),
+            "kv_cache_spec_kind",
+            json!("custom_window_kind"),
+        ),
+        "kv_cache_spec_sliding_window",
+        json!(128),
+    );
     normalize(
         &mut normalizer,
-        one(vec![store(&[908], None, &[13, 14, 15, 16]), g1_second]),
+        one(vec![
+            store(&[908], None, &[13, 14, 15, 16]),
+            g1_second,
+            g2_second,
+        ]),
         1,
         &mut event_id,
     );
-    assert_eq!(normalizer.ranks[&0].groups[&0].kind.as_ptr(), ptr0);
-    assert_eq!(normalizer.ranks[&0].groups[&1].kind.as_ptr(), ptr1);
+
+    let g1_third = with(
+        with(
+            store(&[911], None, &[25, 26, 27, 28]),
+            "group_idx",
+            json!(1),
+        ),
+        "kv_cache_spec_kind",
+        json!("sliding_window"),
+    );
+    let g2_third = with(
+        with(
+            store(&[912], None, &[29, 30, 31, 32]),
+            "group_idx",
+            json!(2),
+        ),
+        "kv_cache_spec_kind",
+        json!("custom_window_kind"),
+    );
+    let b2 = normalize(
+        &mut normalizer,
+        one(vec![g1_third, g2_third]),
+        2,
+        &mut event_id,
+    );
+    assert_eq!(b2.events.len(), 2);
+    assert_eq!(
+        stored(&b2.events[0]).kv_cache_spec_sliding_window,
+        Some(256)
+    );
     assert_eq!(normalizer.ranks[&0].groups[&1].sliding_window, Some(256));
+    assert_eq!(
+        stored(&b2.events[1]).kv_cache_spec_sliding_window,
+        Some(128)
+    );
+    assert_eq!(normalizer.ranks[&0].groups[&2].sliding_window, Some(128));
+    assert_eq!(normalizer.ranks[&0].groups[&2].kind.as_ptr(), ptr2);
 }
 
 #[test]
