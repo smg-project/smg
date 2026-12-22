@@ -221,19 +221,21 @@ macro_rules! realtime_session_optional_fields {
         #[cfg(feature = "axum")]
         #[inline(always)]
         fn read_realtime_optional<'a>(
-            f: RealtimeSessionField, r: &mut RealtimeSessionCreateRequest, v: &'a str,
+            f: RealtimeSessionField, r: &mut RealtimeSessionCreateRequest, v: &'a str, bail: bool,
         ) -> Result<&'a str, bool> {
             use RealtimeSessionField as F;
             if matches!(f, F::Instructions) {
                 return dj::opt_str(v, &mut r.instructions);
             }
+            let g = u8::from(v.starts_with(['{', '[']))
+                * (1 + u8::from(bail && v.starts_with('{') && matches!(f, F::Tools | F::Prompt | F::Tracing | F::ToolChoice)));
             match f {
                 F::Type => {
                     let mut s = String::new();
                     dj::read_str(v, &mut s).filter(|_| s == "realtime").ok_or(false)
                 }
                 F::Model => dj::opt_str(v, &mut r.model),
-                $( F::$variant => dj::opt(v, &mut r.$field, v.starts_with(['{', '['])), )*
+                $( F::$variant => dj::opt(v, &mut r.$field, g), )*
             }
         }
     };
@@ -264,25 +266,23 @@ pub(crate) fn typed_poll_realtime_session(
     use RealtimeSessionField as F;
     type R = RealtimeSessionCreateRequest;
     #[inline(never)]
-    fn cold(rest: &str, t: Option<&str>, m: Option<&str>) -> Result<dj::DirectPoll<R>, bool> {
+    fn cold(r: &mut R, n: usize, s: &str, t: Option<&str>, m: Option<&str>) -> Result<(), bool> {
         let seen =
             (u16::from(t.is_some()) * F::Type.bit()) | (u16::from(m.is_some()) * F::Model.bit());
         dj::cold_obj(
-            rest,
+            s,
             seen,
-            wd,
+            r,
             |r| r.model = m.map(str::to_owned).or_else(|| r.model.take()),
             |req, seen, key, v| {
                 let Some(f) = F::from_str(key) else {
-                    if let Some(n) = dj::fj::skip_unknown(v) {
-                        return Ok(n);
-                    }
-                    return dj::serde_val::<de::IgnoredAny>(v, false).map(|(_, n)| n);
+                    return dj::serde_val::<de::IgnoredAny>(v, 0).map(|(_, rest)| rest);
                 };
                 let bit = f.bit();
                 (*seen & bit == 0).then_some(()).ok_or(false)?;
                 *seen |= bit;
-                read_realtime_optional(f, req, v)
+                let bail = v.len() >= 1024 && (n - v.len()) * 2 < v.len();
+                read_realtime_optional(f, req, v, bail)
             },
             |req, seen| {
                 if seen & F::OutputModalities.bit() == 0 {
@@ -298,11 +298,6 @@ pub(crate) fn typed_poll_realtime_session(
         wd,
         |r, d| R::deserialize(d).map(|v| *r = v),
         cold,
-        |_, r| {
-            r.len() < 254
-                || !matches!(r.as_bytes().get(1), Some(b't' | b'p'))
-                || dj::starts_compound(r) != Some(b'{')
-        },
         (
             |_, m| has_non_whitespace(m),
             |req, _, m| {
