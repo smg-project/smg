@@ -6277,6 +6277,65 @@ fn release_reservation_if_id_drops_only_matching_unused_id() {
     assert!(registry.is_current_handle(&live));
 }
 
+fn assert_reimport_survived_teardown(
+    registry: &WorkerRegistry,
+    id: &WorkerId,
+    url: &str,
+    events: &mut broadcast::Receiver<WorkerEvent>,
+) {
+    let current = registry
+        .get(id)
+        .expect("re-imported worker stays registered under the reused id");
+    assert_eq!(registry.get_id_by_url(url), Some(id.clone()));
+    assert_eq!(registry.origin_of(id), Some(WorkerOrigin::Mesh));
+    assert!(
+        registry
+            .get_by_type(WorkerType::Regular)
+            .iter()
+            .any(|w| Arc::ptr_eq(w, &current)),
+        "re-imported worker must remain in type_workers"
+    );
+    assert!(
+        registry
+            .get_by_connection(ConnectionMode::Http)
+            .iter()
+            .any(|w| Arc::ptr_eq(w, &current)),
+        "re-imported worker must remain in connection_workers"
+    );
+    assert!(
+        registry
+            .get_by_model("llama-3")
+            .iter()
+            .any(|w| Arc::ptr_eq(w, &current)),
+        "re-imported worker must remain in model_index"
+    );
+    assert!(
+        registry
+            .get_canonical_by_model("llama-3")
+            .iter()
+            .any(|w| Arc::ptr_eq(w, &current)),
+        "re-imported worker must remain in canonical model_index"
+    );
+
+    match events.try_recv().expect("first event is Removed") {
+        WorkerEvent::Removed { worker_id, .. } => assert_eq!(worker_id, *id),
+        other => panic!("expected Removed before Registered, got {other:?}"),
+    }
+    match events.try_recv().expect("second event is Registered") {
+        WorkerEvent::Registered { worker_id, worker } => {
+            assert_eq!(worker_id, *id);
+            assert!(Arc::ptr_eq(&worker, &current));
+        }
+        other => panic!("expected Registered after Removed, got {other:?}"),
+    }
+
+    assert!(registry.remove(id).is_some());
+    assert!(
+        registry.worker_mutation_locks.is_empty(),
+        "removing the re-imported worker leaves no mutation lock residue"
+    );
+}
+
 #[test]
 fn mesh_reimport_during_removal_teardown_keeps_secondary_indexes_and_event_order() {
     use std::{
@@ -6325,57 +6384,7 @@ fn mesh_reimport_during_removal_teardown_keeps_secondary_indexes_and_event_order
         reimport_handle.join().expect("mesh re-import finishes");
     });
 
-    let current = registry
-        .get(&id)
-        .expect("re-imported worker stays registered under the reused id");
-    assert_eq!(registry.get_id_by_url(url), Some(id.clone()));
-    assert_eq!(registry.origin_of(&id), Some(WorkerOrigin::Mesh));
-    assert!(
-        registry
-            .get_by_type(WorkerType::Regular)
-            .iter()
-            .any(|w| Arc::ptr_eq(w, &current)),
-        "re-imported worker must remain in type_workers"
-    );
-    assert!(
-        registry
-            .get_by_connection(ConnectionMode::Http)
-            .iter()
-            .any(|w| Arc::ptr_eq(w, &current)),
-        "re-imported worker must remain in connection_workers"
-    );
-    assert!(
-        registry
-            .get_by_model("llama-3")
-            .iter()
-            .any(|w| Arc::ptr_eq(w, &current)),
-        "re-imported worker must remain in model_index"
-    );
-    assert!(
-        registry
-            .get_canonical_by_model("llama-3")
-            .iter()
-            .any(|w| Arc::ptr_eq(w, &current)),
-        "re-imported worker must remain in canonical model_index"
-    );
-
-    match events.try_recv().expect("first event is Removed") {
-        WorkerEvent::Removed { worker_id, .. } => assert_eq!(worker_id, id),
-        other => panic!("expected Removed before Registered, got {other:?}"),
-    }
-    match events.try_recv().expect("second event is Registered") {
-        WorkerEvent::Registered { worker_id, worker } => {
-            assert_eq!(worker_id, id);
-            assert!(Arc::ptr_eq(&worker, &current));
-        }
-        other => panic!("expected Registered after Removed, got {other:?}"),
-    }
-
-    assert!(registry.remove(&id).is_some());
-    assert!(
-        registry.worker_mutation_locks.is_empty(),
-        "removing the re-imported worker leaves no mutation lock residue"
-    );
+    assert_reimport_survived_teardown(&registry, &id, url, &mut events);
 }
 
 #[test]
@@ -6465,47 +6474,7 @@ fn mesh_reimport_at_before_model_deindex_waits_for_removal_lock_and_keeps_all_in
         serialized_at_deindex,
         "mesh re-import arriving before model deindex must wait on remove_inner's mutation lock"
     );
-    let current = registry
-        .get(&id)
-        .expect("re-imported worker stays registered under the reused id");
-    assert!(
-        registry
-            .get_by_type(WorkerType::Regular)
-            .iter()
-            .any(|w| Arc::ptr_eq(w, &current)),
-        "re-imported worker must remain in type_workers"
-    );
-    assert!(
-        registry
-            .get_by_connection(ConnectionMode::Http)
-            .iter()
-            .any(|w| Arc::ptr_eq(w, &current)),
-        "re-imported worker must remain in connection_workers"
-    );
-    assert!(
-        registry
-            .get_by_model("llama-3")
-            .iter()
-            .any(|w| Arc::ptr_eq(w, &current)),
-        "re-imported worker must remain in model_index"
-    );
-    match events.try_recv().expect("first event is Removed") {
-        WorkerEvent::Removed { worker_id, .. } => assert_eq!(worker_id, id),
-        other => panic!("expected Removed before Registered, got {other:?}"),
-    }
-    match events.try_recv().expect("second event is Registered") {
-        WorkerEvent::Registered { worker_id, worker } => {
-            assert_eq!(worker_id, id);
-            assert!(Arc::ptr_eq(&worker, &current));
-        }
-        other => panic!("expected Registered after Removed, got {other:?}"),
-    }
-
-    assert!(registry.remove(&id).is_some());
-    assert!(
-        registry.worker_mutation_locks.is_empty(),
-        "removing the re-imported worker leaves no mutation lock residue"
-    );
+    assert_reimport_survived_teardown(&registry, &id, url, &mut events);
 }
 
 #[test]
@@ -6562,6 +6531,59 @@ fn remove_inner_reaps_mutation_lock_even_when_waiter_blocks_during_teardown() {
     assert!(
         registry.worker_mutation_locks.is_empty(),
         "mutation lock must be reaped once removal and blocked callers finish"
+    );
+}
+
+#[test]
+fn readiness_observer_removing_worker_during_status_transition_reaps_mutation_lock() {
+    use crate::runtime::WorkerReadinessObserver;
+
+    #[derive(Debug)]
+    struct RemovingObserver {
+        registry: Arc<WorkerRegistry>,
+        worker_id: WorkerId,
+        removed: AtomicBool,
+    }
+
+    impl WorkerReadinessObserver for RemovingObserver {
+        fn on_readiness_changed(&self) {
+            if self.registry.remove(&self.worker_id).is_some() {
+                self.removed.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://observer-removes-on-transition:8080")
+            .model(ModelCard::new("llama-3"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    let id = registry
+        .register(Arc::clone(&worker))
+        .expect("worker registers");
+    let observer = Arc::new(RemovingObserver {
+        registry: Arc::clone(&registry),
+        worker_id: id.clone(),
+        removed: AtomicBool::new(false),
+    });
+    let runtime = worker.runtime_state().expect("basic worker runtime");
+    let _obs_guard = runtime
+        .register_readiness_observer(Arc::clone(&observer) as Arc<dyn WorkerReadinessObserver>);
+
+    assert_eq!(
+        registry.transition_status(&id, WorkerStatus::NotReady),
+        Some((WorkerStatus::Ready, WorkerStatus::NotReady))
+    );
+    assert!(
+        observer.removed.load(Ordering::SeqCst),
+        "readiness observer must remove the worker during the status transition"
+    );
+    assert!(registry.get(&id).is_none());
+    assert!(
+        registry.worker_mutation_locks.is_empty(),
+        "mutation lock must be reaped when a readiness observer removes its worker on transition"
     );
 }
 
