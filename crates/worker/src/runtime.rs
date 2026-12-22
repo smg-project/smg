@@ -179,6 +179,9 @@ impl StallReason {
     }
 }
 
+const STALL_REASON_MASK: u8 = 0x7f;
+const STALL_PROVISIONAL_UNREACHABLE_BIT: u8 = 0x80;
+
 /// A worker's health, breaker, load, overload and stall facts, read together for one routing
 /// decision.
 #[derive(Clone, Copy, Debug)]
@@ -1410,14 +1413,24 @@ impl WorkerRuntime {
         if self.contact_age() < stall {
             return None;
         }
-        // Hold `publish_lock` across the provisional store and rollback so no publisher observes it.
+        // Hold `publish_lock` across the provisional check and commit while keeping the provisional
+        // bit private from lock-free `stall_reason()` readers.
         let _publish = self.publish_lock.lock();
-        self.set_stall_locked(&mut since, Some(StallReason::Unreachable));
+        let prev_raw = prev.map_or(0, |r| r as u8);
+        self.stall.store(
+            prev_raw | STALL_PROVISIONAL_UNREACHABLE_BIT,
+            Ordering::Release,
+        );
         fence(Ordering::SeqCst);
+        #[cfg(test)]
+        tests::fire_provisional_stall_hook(tests::ProvisionalStallPoint::BeforeEpochCheck);
         if self.contact_state.load(Ordering::Acquire) & CONTACT_EPOCH_MASK != observed_epoch {
-            self.set_stall_locked(&mut since, prev);
+            self.stall.store(prev_raw, Ordering::Release);
             return None;
         }
+        #[cfg(test)]
+        tests::fire_provisional_stall_hook(tests::ProvisionalStallPoint::BeforeCommit);
+        self.set_stall_locked(&mut since, Some(StallReason::Unreachable));
         Some(prev)
     }
 
@@ -1443,12 +1456,22 @@ impl WorkerRuntime {
     }
 
     pub fn stall_reason(&self) -> Option<StallReason> {
-        StallReason::from_u8(self.stall.load(Ordering::Acquire))
+        StallReason::from_u8(self.stall.load(Ordering::Acquire) & STALL_REASON_MASK)
+    }
+
+    pub(crate) fn unreachable_or_provisional(&self) -> bool {
+        let raw = self.stall.load(Ordering::Acquire);
+        raw & STALL_PROVISIONAL_UNREACHABLE_BIT != 0
+            || StallReason::from_u8(raw & STALL_REASON_MASK) == Some(StallReason::Unreachable)
+    }
+
+    pub(crate) fn has_stall_or_provisional(&self) -> bool {
+        self.stall.load(Ordering::Acquire) != 0
     }
 
     fn set_stall_locked(&self, since: &mut u64, reason: Option<StallReason>) -> bool {
         let next = reason.map_or(0, |r| r as u8);
-        if self.stall.swap(next, Ordering::AcqRel) == next {
+        if self.stall.swap(next, Ordering::AcqRel) & STALL_REASON_MASK == next {
             return false;
         }
         *since = (reason == Some(StallReason::Unreachable))
@@ -1750,8 +1773,7 @@ impl WorkerRuntime {
     /// [`published_word`] after the code is written and notifies when the publish guard drops.
     pub fn swap_published_state(&self, code: u8) -> u8 {
         let ready = (code & STALE_BIT == 0).then(|| {
-            matches!(code, AVAILABLE_CODE | OVERLOADED_CODE)
-                && self.stall.load(Ordering::Acquire) == 0
+            matches!(code, AVAILABLE_CODE | OVERLOADED_CODE) && self.stall_reason().is_none()
         });
         let (prev, notify) =
             self.update_published_state_raw(|p| (p != code).then_some(code), ready);
@@ -2699,14 +2721,36 @@ pub(crate) mod tests {
     use super::*;
     use crate::health::liveness::now_ms;
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum ProvisionalStallPoint {
+        BeforeEpochCheck,
+        BeforeCommit,
+    }
+
+    type ProvisionalStallHook = Box<dyn FnMut(ProvisionalStallPoint)>;
+
     std::thread_local! {
         pub(crate) static PROBE_EPOCH_HOOK: RefCell<Option<Box<dyn FnOnce()>>> =
+            const { RefCell::new(None) };
+        pub(crate) static PROVISIONAL_STALL_HOOK: RefCell<Option<ProvisionalStallHook>> =
             const { RefCell::new(None) };
     }
 
     pub(super) fn fire_probe_epoch_hook() {
         if let Some(hook) = PROBE_EPOCH_HOOK.with(|slot| slot.borrow_mut().take()) {
             hook();
+        }
+    }
+
+    pub(super) fn fire_provisional_stall_hook(point: ProvisionalStallPoint) {
+        let hook = PROVISIONAL_STALL_HOOK.with(|slot| slot.borrow_mut().take());
+        if let Some(mut hook) = hook {
+            hook(point);
+            PROVISIONAL_STALL_HOOK.with(|slot| {
+                if slot.borrow().is_none() {
+                    *slot.borrow_mut() = Some(hook);
+                }
+            });
         }
     }
 

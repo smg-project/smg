@@ -601,7 +601,10 @@ fn signal_if_demoted(worker: &Arc<dyn Worker>) {
 }
 
 fn clear_unreachable_on_contact(worker: &Arc<dyn Worker>, state: Option<&WorkerRuntime>) {
-    if stall_reason_of(worker, state) != Some(StallReason::Unreachable) {
+    if !state.map_or_else(
+        || worker.stall_reason() == Some(StallReason::Unreachable),
+        WorkerRuntime::unreachable_or_provisional,
+    ) {
         return;
     }
     let liveness = state.map(WorkerRuntime::liveness_lock);
@@ -674,7 +677,10 @@ pub(crate) fn on_probe_passed_if_seq(worker: &Arc<dyn Worker>, expected: Option<
             return;
         }
     }
-    if stall_reason_of(worker, state) == Some(StallReason::Unreachable) {
+    if state.map_or_else(
+        || worker.stall_reason() == Some(StallReason::Unreachable),
+        WorkerRuntime::unreachable_or_provisional,
+    ) {
         let _liveness = state.map(WorkerRuntime::liveness_lock);
         if stall_reason_of(worker, state) != Some(StallReason::Unreachable)
             || state.is_some_and(WorkerRuntime::contact_failure_active)
@@ -840,7 +846,10 @@ pub fn on_token_progress_at(worker: &Arc<dyn Worker>, now_ms: u64) {
     if let Some(state) = state {
         state.note_token_contact_at(now_ms);
     }
-    if worker.stall_reason().is_some() {
+    if state.map_or_else(
+        || worker.stall_reason().is_some(),
+        WorkerRuntime::has_stall_or_provisional,
+    ) {
         let _liveness = state.map(WorkerRuntime::liveness_lock);
         set(worker, state, None, "progress");
     }
@@ -863,7 +872,7 @@ pub fn on_token_contact_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, no
     }) {
         return;
     }
-    if runtime.stall_reason().is_none() {
+    if !runtime.has_stall_or_provisional() {
         return;
     }
     with_live_worker(runtime, worker, true, |target| {
@@ -5056,5 +5065,234 @@ mod tests {
             Some(StallReason::Wedged),
             "concurrent poll on engine-stalled predecessor must not clear Wedged before deindexing"
         );
+    }
+
+    #[test]
+    fn overloaded_readiness_observer_does_not_retain_rolled_back_provisional_unreachable() {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            mpsc::{self as sync_mpsc, Receiver, Sender},
+            Mutex,
+        };
+
+        use crate::runtime::{
+            tests::{ProvisionalStallPoint, PROVISIONAL_STALL_HOOK},
+            WorkerReadinessObserver,
+        };
+
+        #[derive(Debug)]
+        struct PausedObserver {
+            worker: Arc<dyn Worker>,
+            armed: AtomicBool,
+            entered: Mutex<Option<Sender<()>>>,
+            proceed: Mutex<Option<Receiver<()>>>,
+            done: Mutex<Option<Sender<()>>>,
+            last_stalled: AtomicBool,
+            last_eligible: AtomicBool,
+            calls: AtomicUsize,
+        }
+
+        impl WorkerReadinessObserver for PausedObserver {
+            fn on_readiness_changed(&self) {
+                if self.armed.swap(false, Ordering::AcqRel) {
+                    if let Some(tx) = self.entered.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.proceed.lock().unwrap().take() {
+                        rx.recv_timeout(Duration::from_secs(5))
+                            .expect("observer released during provisional rollback window");
+                    }
+                }
+                let state = self.worker.routing_state();
+                self.last_stalled.store(state.stalled, Ordering::Release);
+                self.last_eligible
+                    .store(state.eligible_ignoring_overload(), Ordering::Release);
+                self.calls.fetch_add(1, Ordering::AcqRel);
+                if let Some(tx) = self.done.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let stall = Duration::from_secs(1);
+        let elapsed = Duration::from_millis(now_ms());
+        thread::sleep((stall + Duration::from_millis(10)).saturating_sub(elapsed));
+
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-overloaded-observer-rollback:8000")
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    success_threshold: 1,
+                    timeout_duration: Duration::from_secs(60),
+                    window_duration: Duration::from_secs(60),
+                })
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        assert!(w.set_overloaded(true));
+        w.record_circuit_breaker_outcome(false);
+        assert!(
+            !w.routing_state().can_execute,
+            "breaker must be open before recovery notification"
+        );
+
+        let rt = w.runtime_state().unwrap();
+        let (entered_tx, entered_rx) = sync_mpsc::channel();
+        let (proceed_tx, proceed_rx) = sync_mpsc::channel();
+        let (done_tx, done_rx) = sync_mpsc::channel();
+        let observer = Arc::new(PausedObserver {
+            worker: Arc::clone(&w),
+            armed: AtomicBool::new(true),
+            entered: Mutex::new(Some(entered_tx)),
+            proceed: Mutex::new(Some(proceed_rx)),
+            done: Mutex::new(Some(done_tx)),
+            last_stalled: AtomicBool::new(false),
+            last_eligible: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+        });
+        let _guard = rt
+            .register_readiness_observer(Arc::clone(&observer) as Arc<dyn WorkerReadinessObserver>);
+
+        // Breaker recovery publishes OVERLOADED_CODE (not AVAILABLE_CODE) and invokes the observer
+        // outside publish_lock, pausing right before the observer calls routing_state().
+        let w_recover = Arc::clone(&w);
+        let recovery_thread = thread::spawn(move || {
+            w_recover.reset_circuit_breaker();
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("observer entered breaker-recovery callback");
+
+        rt.set_last_contact_for_test(1);
+        let w_fail = Arc::clone(&w);
+        let rt_fail = Arc::clone(&rt);
+        let fail_thread = thread::spawn(move || {
+            let mut proceed_tx = Some(proceed_tx);
+            let mut done_rx = Some(done_rx);
+            PROVISIONAL_STALL_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |point| {
+                    if point == ProvisionalStallPoint::BeforeEpochCheck {
+                        rt_fail.note_contact();
+                        proceed_tx
+                            .take()
+                            .unwrap()
+                            .send(())
+                            .expect("release paused observer");
+                        done_rx
+                            .take()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(5))
+                            .expect("observer read routing_state during provisional window");
+                    }
+                }));
+            });
+            on_contact_failed_with(&w_fail, "load poll", stall);
+            PROVISIONAL_STALL_HOOK.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+        });
+
+        fail_thread.join().unwrap();
+        recovery_thread.join().unwrap();
+
+        assert_eq!(w.stall_reason(), None);
+        assert!(w.routing_state().eligible_ignoring_overload());
+        assert!(
+            !observer.last_stalled.load(Ordering::Acquire),
+            "readiness observer on overloaded worker must not retain uncommitted provisional Unreachable"
+        );
+        assert!(
+            observer.last_eligible.load(Ordering::Acquire),
+            "readiness observer must see eligible_ignoring_overload() == true after rollback"
+        );
+        assert_eq!(observer.calls.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn provisional_unreachable_preserves_dekker_recovery_for_contact_probe_and_token() {
+        use std::sync::Mutex;
+
+        use crate::runtime::tests::{ProvisionalStallPoint, PROVISIONAL_STALL_HOOK};
+
+        let stall = Duration::from_secs(1);
+        let elapsed = Duration::from_millis(now_ms());
+        thread::sleep((stall + Duration::from_millis(10)).saturating_sub(elapsed));
+
+        type RecoveryFn = fn(&Arc<dyn Worker>, &Arc<WorkerRuntime>);
+
+        let cases: [(&str, RecoveryFn); 3] = [
+            ("contact", |w, _| on_contact(w)),
+            ("probe", |w, _| on_probe_passed(w)),
+            ("token", |w, rt| on_token_contact_on(rt, w, now_ms())),
+        ];
+
+        for (name, recover) in cases {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(format!("grpc://w-provisional-dekker-{name}:8000"))
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            let rt = w.runtime_state().unwrap();
+            rt.set_last_contact_for_test(1);
+
+            let recovery_handle: Arc<Mutex<Option<thread::JoinHandle<()>>>> =
+                Arc::new(Mutex::new(None));
+            let w_fail = Arc::clone(&w);
+            let rt_fail = Arc::clone(&rt);
+            let handle_slot = Arc::clone(&recovery_handle);
+            let fail_thread = thread::spawn(move || {
+                let w_hook = Arc::clone(&w_fail);
+                PROVISIONAL_STALL_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move |point| {
+                        if point == ProvisionalStallPoint::BeforeCommit {
+                            assert_eq!(
+                                rt_fail.stall_reason(),
+                                None,
+                                "{name}: provisional bit must stay private from stall_reason()"
+                            );
+                            assert!(rt_fail.unreachable_or_provisional());
+                            assert!(rt_fail.has_stall_or_provisional());
+                            let w_rec = Arc::clone(&w_hook);
+                            let rt_rec = Arc::clone(&rt_fail);
+                            let rec = thread::spawn(move || recover(&w_rec, &rt_rec));
+                            let deadline = Instant::now() + Duration::from_secs(5);
+                            while rt_fail.contact_failure_active() {
+                                assert!(
+                                    Instant::now() < deadline,
+                                    "{name}: recovery timed out advancing contact epoch"
+                                );
+                                thread::yield_now();
+                            }
+                            for _ in 0..100 {
+                                thread::yield_now();
+                            }
+                            *handle_slot.lock().unwrap() = Some(rec);
+                        }
+                    }));
+                });
+                on_contact_failed_with(&w_fail, "load poll", stall);
+                PROVISIONAL_STALL_HOOK.with(|slot| {
+                    *slot.borrow_mut() = None;
+                });
+            });
+
+            fail_thread.join().unwrap();
+            recovery_handle
+                .lock()
+                .unwrap()
+                .take()
+                .expect("BeforeCommit hook spawned recovery thread")
+                .join()
+                .unwrap();
+
+            assert_eq!(
+                w.stall_reason(),
+                None,
+                "{name}: concurrent recovery seeing provisional bit must clear committed Unreachable"
+            );
+            assert!(!rt.transport_failure_pending());
+        }
     }
 }
