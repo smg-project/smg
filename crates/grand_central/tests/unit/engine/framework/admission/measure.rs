@@ -1095,3 +1095,83 @@ fn fits_retries_when_completed_restate_updates_earlier_rule() {
     assert_eq!(member.load.restating.load(SeqCst), before + 2);
     assert!(room.load_limits.fits(of(100), FIRST));
 }
+
+#[test]
+fn stale_rejudge_after_restate_does_not_clear_recycled_sizing_slot() {
+    use smg_worker::identity::basic::WorkerLoadGuard;
+
+    let in_flight = load_limit(&[(CostTerm::InFlight, 1.0)], 2.0, None);
+    let room: &'static Room = Box::leak(Box::new(room_holding(
+        sizing(COUNT_ONLY),
+        |_| vec![in_flight],
+        1,
+    )));
+    let start = Instant::now();
+    room.load_limits.waits(true);
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+
+    let old = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("initial member");
+    assert_eq!(old.sizing_slot, 0);
+
+    let g1 = WorkerLoadGuard::with_key(Arc::clone(&room.workers[0]), None);
+    let g2 = WorkerLoadGuard::with_key(Arc::clone(&room.workers[0]), None);
+    assert!(room.overloaded(0), "two guards must overload limit 2");
+
+    let replacement_list = list(0, 1);
+    let replacement: Arc<std::sync::Mutex<Option<Arc<super::super::Since>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let replacement_slot = Arc::clone(&replacement);
+    let old_load = Arc::clone(&old.load);
+
+    let _defer = defer_in_flight_observers();
+    drop(g2);
+    at_the_rejudge(move || {
+        room.admitted.staffed(
+            &room.load_limits,
+            0,
+            (&replacement_list, &*room.ids, None),
+            None,
+            &room.clock,
+            start + Duration::from_secs(1),
+        );
+        let next = room
+            .admitted
+            .member_of(&room.load_limits, 0, (room.ids[0], 0))
+            .expect("replacement member");
+        assert!(
+            !Arc::ptr_eq(&next.load, &old_load),
+            "rebind must replace WorkerLoad"
+        );
+        assert_eq!(next.sizing_slot, 0, "replacement must recycle slot 0");
+        next.load.restating.fetch_add(1, SeqCst);
+        next.mark_sizing_dirty();
+        *replacement_slot.lock().expect("lock") = Some(next);
+    });
+
+    room.admitted
+        .rejudge_in_flight_after_restate((room.ids[0], 0), None, None);
+
+    let next = replacement
+        .lock()
+        .expect("lock")
+        .take()
+        .expect("rejudge hook must run and install replacement");
+    assert_eq!(
+        sizing_tests::dirty_slots(&room.load_limits, 0),
+        vec![0],
+        "retired Since refresh_sizing must not clear replacement worker's dirty sizing bit"
+    );
+    assert!(
+        !room.load_limits.fits(Part::default(), FIRST),
+        "restating replacement must defer fit"
+    );
+    assert!(
+        next.load.rejudge.load(SeqCst),
+        "drain_dirty must observe replacement's dirty bit and request post-restate rejudge"
+    );
+    next.load.restating.fetch_add(1, SeqCst);
+    drop((_defer, g1));
+}

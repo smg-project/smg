@@ -859,6 +859,8 @@ impl InProcess {
         self.reads_in_flight.load(Ordering::Acquire)
     }
 
+    /// `counter: None` skips the in-flight recheck here (unlike [`Self::in_flight_guard_dropped`],
+    /// where `None` matches every member on `(worker, rank)`).
     pub(crate) fn sent_ended(&self, sent: RankSend, ends: u32, counter: Option<&LoadCounter>) {
         let document = self.in_force();
         if document.ends_unleased == ends {

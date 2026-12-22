@@ -6995,3 +6995,141 @@ fn in_flight_guard_added_with_missing_counter_does_not_leak_live_guards() {
     );
     drop((extra, g_stay, stay, v0, wait_v0));
 }
+
+#[test]
+fn listed_primary_guard_drop_on_not_ready_worker_with_status_panic_does_not_evict() {
+    use std::sync::atomic::AtomicU8;
+
+    use smg_worker::{
+        test_support::{panicking_reads, PANIC_STATUS},
+        worker::WorkerStatus,
+    };
+
+    use crate::engine::framework::admission::LoadLimits;
+
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "single": { "filter": ["healthy"], "pick": "round-robin" }
+        },
+        "admissions": {
+            "adm": {
+                "load_limits": {
+                    "single": [{
+                        "limit": 3,
+                        "reopen_at_percent": 50,
+                        "metrics": [{ "name": "sent.in_flight" }]
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [
+                        {
+                            "priority": -1,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "starvation_threshold_ms": 5000,
+                            "order": "first-fit"
+                        },
+                        {
+                            "priority": -4,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "starvation_threshold_ms": 5000,
+                            "order": "first-fit",
+                            "can_preempt": true
+                        },
+                        {
+                            "priority": -11,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "preemptible": "before_first_byte"
+                        }
+                    ]
+                }
+            }
+        },
+        "bindings": [
+            { "match": { "model": "model-a" }, "profile": "single", "admission": "adm" }
+        ]
+    }))
+    .expect("first-fit sent.in_flight spec with 50% reopen");
+
+    let engine = in_flight::counting_hosted(&spec);
+    let raw = side("single-listed-status-panic", WorkerType::Regular, 2);
+    let mask = Arc::new(AtomicU8::new(0));
+    let w0 = panicking_reads(Arc::clone(&raw[0]), Arc::clone(&mask));
+    let single = PublishedList::new(Arc::from([w0, Arc::clone(&raw[1])]));
+    let place = |at: Option<usize>, priority: i32| {
+        let url_filter = at.map(|idx| single.workers()[idx].url().to_owned());
+        let rule = |candidate: &dyn Worker| {
+            url_filter
+                .as_deref()
+                .is_none_or(|wanted| candidate.url() == wanted)
+        };
+        let ask = PlaceRequest {
+            priority,
+            admits: Some(&rule),
+            ..PlaceRequest::of("model-a", WorkerLists::Single(single.lent()))
+        };
+        engine.place(&ask).map(Placement::kept)
+    };
+
+    let (v0, wait_v0) = engine.preemptible(|| place(Some(0), -100));
+    let (mut v0, wait_v0) = (v0.expect("victim v0"), wait_v0.expect("v0 listed"));
+    let g_v0 = v0.guard(None);
+
+    let (p_drop, wait_drop) = engine.preemptible(|| place(Some(0), -100));
+    let (mut p_drop, wait_drop) = (
+        p_drop.expect("listed primary drop"),
+        wait_drop.expect("p_drop listed"),
+    );
+    let g_drop = p_drop.guard(None);
+    assert!(wait_drop.first_byte(), "p_drop commits first byte");
+
+    let mut stay = place(Some(0), -2).expect("3rd guard on w0");
+    let g_stay = stay.guard(None);
+    assert_eq!(single.workers()[0].load(), 3);
+
+    let doc = engine.in_force();
+    let room = doc.room("adm", "model-a", FIRST).expect("room");
+    assert!(LoadLimits::book(&room, Part::default(), FIRST));
+    let Err(Unplaced::Held(h)) = place(None, -5).map(|_| ()) else {
+        panic!("preempting head h must queue and park in TurnsOut");
+    };
+    assert!(
+        put_out(&wait_v0).is_none(),
+        "v0 cannot reopen w0 while live in_flight is 3"
+    );
+
+    let before_faults = engine.upkeep_faults();
+    single.workers()[0].set_status(WorkerStatus::NotReady);
+    mask.store(PANIC_STATUS, Ordering::SeqCst);
+
+    drop(g_drop);
+    assert_eq!(single.workers()[0].load(), 2);
+    assert_eq!(
+        engine.upkeep_faults(),
+        before_faults + 1,
+        "status() panic during listed guard drop must count one upkeep fault"
+    );
+    assert!(
+        put_out(&wait_v0).is_none(),
+        "listed primary guard drop on NotReady worker with PANIC_STATUS must preserve NOT_READY and not evict v0"
+    );
+
+    // Dropping the third guard (2 -> 1 <= 1.5) while w0 remains NotReady must still not evict v0.
+    drop(g_stay);
+    assert_eq!(single.workers()[0].load(), 1);
+    assert!(
+        put_out(&wait_v0).is_none(),
+        "subsequent guard drop on NotReady worker must not evict v0"
+    );
+
+    mask.store(0, Ordering::SeqCst);
+    room.unbook(FIRST);
+    let _ = engine.tickets.give_up(h.id, &*doc, Instant::now());
+    drop((stay, p_drop, g_v0, v0, wait_v0));
+}

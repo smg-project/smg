@@ -603,7 +603,7 @@ impl Since {
     pub(super) fn refresh_sizing(&self) {
         if self.sizing_slot != super::sizing::NO_SLOT {
             if let Some(sizing) = self.load_limits.sizing(self.pool) {
-                sizing.refresh_slot(self.sizing_slot, &self.load);
+                sizing.refresh_owned_slot(self.sizing_slot, &self.load);
             }
         }
     }
@@ -778,7 +778,12 @@ impl Since {
         if notify_resized && !deferred && sampled != i64::MAX {
             self.handled_in_flight.fetch_min(sampled, SeqCst);
         }
-        if flushed || net_cleared != 0 {
+        if flushed
+            || (net_cleared != 0
+                && self.load.over.load(SeqCst)
+                    & ((UNCOUNTED & self.load_limits.queue_rules) | RETIRED)
+                    == 0)
+        {
             self.load_limits.latched();
             self.load_limits.owe();
             return true;
@@ -859,7 +864,7 @@ impl Since {
                 }
                 // A smaller part can let a ticket fit without clearing a mark.
                 self.mark_sizing_dirty();
-                if notify_resized {
+                if notify_resized && was & ((UNCOUNTED & load_limits.queue_rules) | RETIRED) == 0 {
                     let _ = load_limits.resized(self.pool);
                 }
                 return RecheckStep {

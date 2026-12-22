@@ -402,9 +402,22 @@ async fn routing_state_and_status_panics_still_restate_other_worker_across_passe
             );
             let mut counted = Vec::new();
             admitted.uses(|u| counted.push((u.used, u.workers)));
+            let expected = if panic_bit == PANIC_STATUS {
+                let m = admitted
+                    .member_of(&load_limits, 0, (ids[panicker], 0))
+                    .expect("panicker member");
+                assert_ne!(
+                    m.load.over.load(SeqCst) & NOT_READY,
+                    0,
+                    "panicker={panicker}: status() panic after healthy == false must publish NOT_READY"
+                );
+                [(0.0, 0)]
+            } else {
+                [(10.0, 1)]
+            };
             assert_eq!(
                 counted,
-                [(10.0, 1)],
+                expected,
                 "bit={panic_bit} panicker={panicker}: other worker's expired report must uncount in restate_expired"
             );
             assert_restating_even(&admitted, &load_limits, 0, &ids);
@@ -670,10 +683,33 @@ fn restate_panic_in_restated_of_still_restates_decode_and_publishes_latch() {
             1,
             "bit={panic_bit}: restated_of must count exactly one fault"
         );
-        assert!(
-            load_limits.open(),
-            "bit={panic_bit}: restated_of must still restate decode and publish latch"
+        let decode_member = admitted
+            .member_of(&load_limits, 1, (decode_ids[0], 0))
+            .expect("decode member");
+        assert_eq!(
+            decode_member.load.over.load(SeqCst) & NOT_READY,
+            0,
+            "bit={panic_bit}: restated_of must still restate decode"
         );
+        if panic_bit == PANIC_STATUS {
+            let prefill_member = admitted
+                .member_of(&load_limits, 0, (prefill_ids[0], 0))
+                .expect("prefill member");
+            assert_ne!(
+                prefill_member.load.over.load(SeqCst) & NOT_READY,
+                0,
+                "status() panic after observing healthy == false must still publish NOT_READY"
+            );
+            assert!(
+                !load_limits.open(),
+                "NotReady sole prefill worker must keep latch closed despite status() panic"
+            );
+        } else {
+            assert!(
+                load_limits.open(),
+                "bit={panic_bit}: restated_of must still restate decode and publish latch"
+            );
+        }
         assert_restating_even(&admitted, &load_limits, 0, &prefill_ids);
         assert_restating_even(&admitted, &load_limits, 1, &decode_ids);
         masks[0].store(0, SeqCst);

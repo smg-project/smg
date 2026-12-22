@@ -35,8 +35,7 @@ use crate::{
     document::spec::{RateLimitBy, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN},
     engine::{
         records::{
-            object_stated, stated_rank, stated_ranks, stated_report, stated_role, stated_signals,
-            DecisionClock,
+            stated_rank, stated_ranks, stated_report, stated_role, stated_signals, DecisionClock,
         },
         view::{Candidate, LoadRow, Phase, RequestFacts, Role, SignalSource, WorkerId},
     },
@@ -1745,13 +1744,6 @@ fn caught<T>(read: impl FnOnce() -> T, payloads: &mut DeferredPayloads) -> Optio
         .ok()
 }
 
-fn worker_ready(worker: &dyn Worker, payloads: &mut DeferredPayloads) -> Option<bool> {
-    caught(
-        || object_stated(worker).0.routable_ignoring_overload(),
-        payloads,
-    )
-}
-
 fn park_due(held: &mut Held, now_micros: u64) -> u64 {
     if held.valid_through == 0 || now_micros > held.valid_through {
         held.valid_through = u64::MAX;
@@ -1908,8 +1900,8 @@ impl Held {
         (wake_sized, mut url_faulted): (bool, bool),
         payloads: &mut DeferredPayloads,
     ) -> Option<bool> {
+        let ready = self.ready(payloads)?;
         let worker = &self.worker;
-        let ready = worker_ready(&**worker, payloads)?;
         let (ranks, report) = ((first, self.ranks), self.report);
         let needs_window = self.of.iter().any(|m| {
             m.load_limits.limits().any(|(r, _)| {
@@ -2140,8 +2132,20 @@ impl Held {
         }
     }
 
-    fn readiness_changed(&self, payloads: &mut DeferredPayloads) -> Option<bool> {
-        let ready = worker_ready(&*self.worker, payloads)?;
+    /// Publishes [`NOT_READY`] before returning `None` if `status()` panics after
+    /// `routing_state()` already observed `!healthy`.
+    fn ready(&mut self, payloads: &mut DeferredPayloads) -> Option<bool> {
+        let state = caught(|| self.worker.routing_state(), payloads)?;
+        let ready = state.eligible_ignoring_overload();
+        if !state.healthy && caught(|| self.worker.status(), payloads).is_none() {
+            self.mark_not_ready();
+            return None;
+        }
+        Some(ready)
+    }
+
+    fn readiness_changed(&mut self, payloads: &mut DeferredPayloads) -> Option<bool> {
+        let ready = self.ready(payloads)?;
         Some(
             self.of
                 .iter()

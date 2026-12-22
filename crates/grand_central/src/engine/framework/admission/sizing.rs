@@ -230,8 +230,25 @@ impl Sizing {
     pub(super) fn mark_dirty(&self, slot: u32) {
         self.dirty.mark(slot);
     }
+    /// Lock-free refresh for callers serialized against [`Self::unregister`] under `Admitted::kept`.
     pub(super) fn refresh_slot(&self, slot: u32, load: &WorkerLoad) {
         if slot != NO_SLOT {
+            self.dirty.clear(slot);
+            self.refresh_load(slot, load);
+        }
+    }
+    /// Ownership-checked refresh for callers outside `Admitted::kept`; guards against slot reuse.
+    pub(super) fn refresh_owned_slot(&self, slot: u32, load: &Arc<WorkerLoad>) {
+        if slot == NO_SLOT {
+            return;
+        }
+        let g = self.inner.lock();
+        let eq = |(cur, _): &(Arc<WorkerLoad>, bool)| Arc::ptr_eq(cur, load);
+        if g.members
+            .get(slot as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(eq)
+        {
             self.dirty.clear(slot);
             self.refresh_load(slot, load);
         }

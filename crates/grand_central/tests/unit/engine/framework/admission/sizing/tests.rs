@@ -486,3 +486,48 @@ fn mark_missing_overflow_page_triggers_debug_assert() {
     let sizing = Sizing::new();
     sizing.mark_dirty(u32::try_from(PAGE_SLOTS).expect("page size fits u32"));
 }
+
+#[test]
+fn stale_refresh_owned_slot_after_slot_reuse_preserves_replacement_dirty_bit() {
+    let sizing = Sizing::new();
+    let old = stub_load(1);
+    let replacement = stub_load(2);
+
+    let s_old = sizing.register(&old, false);
+    assert_eq!(s_old, 0);
+    sizing.unregister(s_old, &old);
+
+    let s_new = sizing.register(&replacement, false);
+    assert_eq!(s_new, 0, "replacement must recycle slot 0");
+    replacement.restating.store(1, SeqCst);
+    sizing.mark_dirty(s_new);
+
+    sizing.refresh_owned_slot(s_old, &old);
+    assert_eq!(
+        snapshot_dirty(&sizing),
+        vec![0],
+        "stale refresh_owned_slot must not clear replacement's dirty bit"
+    );
+    assert!(
+        !old.rejudge.load(SeqCst),
+        "stale refresh_owned_slot must not touch retired load"
+    );
+
+    {
+        let _members = sizing.members();
+    }
+    assert!(
+        replacement.rejudge.load(SeqCst),
+        "drain_dirty must see replacement's preserved dirty bit and request rejudge"
+    );
+    assert_eq!(snapshot_dirty(&sizing), vec![0]);
+
+    replacement.restating.store(2, SeqCst);
+    sizing.refresh_owned_slot(NO_SLOT, &replacement);
+    assert_eq!(snapshot_dirty(&sizing), vec![0]);
+    sizing.refresh_owned_slot(s_new, &replacement);
+    assert!(
+        snapshot_dirty(&sizing).is_empty(),
+        "owned refresh_owned_slot clears dirty bit once restating is even"
+    );
+}
