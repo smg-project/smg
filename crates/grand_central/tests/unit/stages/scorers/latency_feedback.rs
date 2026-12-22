@@ -738,3 +738,88 @@ fn two_worker_duration_fallback_ties_with_streaming_peer() {
         }
     }
 }
+
+#[test]
+fn parallel_pd_decode_fallback_short_and_long_outputs_tie_at_one() {
+    let scorer = LatencyFeedback::default();
+    let pool = [candidate(0), candidate(1)];
+    let kept = [0, 1];
+    let mut out = [0.0f32; 2];
+
+    let short_reply = ok_outcome(pool[0].id, Side::Decode, 0, 75_000, 1_000, 4);
+    let long_reply = ok_outcome(pool[1].id, Side::Decode, 0, 675_000, 1_000, 64);
+    scorer.on_completed(&lease_at(1_600_000, 1_000), &short_reply);
+    scorer.on_completed(&lease_at(1_000_000, 1_000), &long_reply);
+
+    let facts = RequestFacts {
+        now_micros: 1_675_000,
+        ..RequestFacts::default()
+    };
+    scorer.score(&facts, &pool, &kept, &mut out);
+    assert_eq!(
+        out,
+        [1.0, 1.0],
+        "non-streaming parallel PD decoders serving 4 vs 64 outputs should tie at 1.0"
+    );
+}
+
+#[test]
+fn parallel_pd_decode_fallback_mixed_prompts_and_long_prompt_tie_at_one() {
+    let pool: [Candidate; 16] = std::array::from_fn(|i| candidate(i as u32));
+    let kept: [u32; 16] = std::array::from_fn(|i| i as u32);
+    let mut out = [0.0f32; 16];
+
+    let warmed = LatencyFeedback::default();
+    let warm_lease = lease_at(1_000_000, 1_000);
+    for c in &pool {
+        let stream = ok_outcome(c.id, Side::Decode, 30_000, 120_000, 1_000, 10);
+        for _ in 0..3 {
+            warmed.on_completed(&warm_lease, &stream);
+        }
+    }
+    let long_prompt_one_out = ok_outcome(pool[0].id, Side::Decode, 0, 165_000, 5_000, 1);
+    warmed.on_completed(&lease_at(1_200_000, 5_000), &long_prompt_one_out);
+    warmed.score(
+        &RequestFacts {
+            now_micros: 1_500_000,
+            ..RequestFacts::default()
+        },
+        &pool,
+        &kept,
+        &mut out,
+    );
+    assert_eq!(
+        out, [1.0; 16],
+        "5000-token 1-output non-streaming PD decode penalized warmed 10ms TPOT worker"
+    );
+
+    let mixed = LatencyFeedback::default();
+    let mut rng: u64 = 0x5EED_CAFE_8765_4321;
+    let mut next_unit = || {
+        rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        ((rng >> 11) as f64) / ((1u64 << 53) as f64)
+    };
+    let (log_min, log_max) = (50.0f64.ln(), 5_000.0f64.ln());
+
+    for step in 0..400usize {
+        let idx = step % pool.len();
+        let u = next_unit();
+        let tokens_in = (log_min + u * (log_max - log_min)).exp().round() as u32;
+        let tokens_out = 1 + (next_unit() * 8.0).floor().min(7.0) as u32;
+        let dur = 15_000 + 30 * tokens_in + (tokens_out - 1) * 10_000;
+        let rec = ok_outcome(pool[idx].id, Side::Decode, 0, dur, tokens_in, tokens_out);
+        mixed.on_completed(&lease_at(1_000_000, tokens_in), &rec);
+
+        if step >= 64 {
+            let facts = RequestFacts {
+                now_micros: 1_500_000,
+                ..RequestFacts::default()
+            };
+            mixed.score(&facts, &pool, &kept, &mut out);
+            assert_eq!(
+                out, [1.0; 16],
+                "step {step} (in={tokens_in}, out={tokens_out}, dur={dur}) broke PD decode 1.0 tie"
+            );
+        }
+    }
+}
