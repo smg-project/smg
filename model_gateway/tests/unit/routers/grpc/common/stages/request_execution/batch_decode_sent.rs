@@ -581,6 +581,8 @@ async fn owed_send_sequential_pd_batch_sends_decode_once_without_double_charging
     );
 
     batch.report_through(workers.decode_end(Some(&guards)));
+    assert_eq!(prefill_worker.load(), 0);
+    assert_eq!(decode_worker.load(), 2);
     let ExecutionResult::Batch { results } = &mut batch else {
         panic!("expected batch result");
     };

@@ -1261,6 +1261,8 @@ pub(super) async fn execute_batch_dispatch(
             prefill.ahead_of_its_send(|| {
                 pd_batch_refusal(&requests, workers, language_model_reads_grids)
             })?;
+            // Said even where the refusal above is skipped: a prefill that owes no send pairs with
+            // a decode that keeps no side, whose send tells the engine nothing.
             if let Some(sent_at) = behind
                 .take()
                 .and_then(|behind| batch_decode_sent(behind, workers))
