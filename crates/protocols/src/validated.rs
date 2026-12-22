@@ -1136,11 +1136,11 @@ where
     }
     if stock_mode {
         std::task::Poll::Ready(stock(bytes))
+    } else if let Some(poll_fn) = direct_poll_messages_fn::<T>() {
+        poll_fn(bytes)
     } else if std::any::TypeId::of::<T>()
         == std::any::TypeId::of::<crate::chat::ChatCompletionRequest>()
         || std::any::TypeId::of::<T>() == std::any::TypeId::of::<crate::generate::GenerateRequest>()
-        || std::any::TypeId::of::<T>()
-            == std::any::TypeId::of::<crate::messages::CreateMessageRequest>()
     {
         typed_poll_direct(bytes)
     } else {
@@ -1426,9 +1426,10 @@ where
         if let Some(poll_fn) = direct_poll_chat_fn::<T>() {
             return poll_fn(bytes);
         }
+        if let Some(poll_fn) = direct_poll_messages_fn::<T>() {
+            return poll_fn(bytes);
+        }
         if std::any::TypeId::of::<T>() == std::any::TypeId::of::<crate::generate::GenerateRequest>()
-            || std::any::TypeId::of::<T>()
-                == std::any::TypeId::of::<crate::messages::CreateMessageRequest>()
         {
             return typed_poll_direct(bytes);
         }
@@ -1942,33 +1943,68 @@ fn direct_poll_chat_fn<T: DeserializeOwned + Validate + Normalizable + 'static>(
 }
 
 #[cfg(feature = "axum")]
-type MessagesPoll =
-    std::task::Poll<Result<ValidatedJson<crate::messages::CreateMessageRequest>, Response>>;
+#[inline(always)]
+fn direct_poll_messages_fn<T: DeserializeOwned + Validate + Normalizable + 'static>(
+) -> Option<DirectPollFn<T>> {
+    let mut out: Option<DirectPollFn<T>> = None;
+    if let Some(s) = (&mut out as &mut dyn std::any::Any)
+        .downcast_mut::<Option<DirectPollFn<crate::messages::CreateMessageRequest>>>()
+    {
+        *s = Some(typed_poll_messages);
+    }
+    out
+}
 
 #[cfg(feature = "axum")]
 #[inline(always)]
-fn try_fill_messages_fast(bytes: Bytes, slot: &mut MessagesPoll) -> Result<(), Bytes> {
+fn typed_poll_messages(
+    bytes: Bytes,
+) -> std::task::Poll<Result<ValidatedJson<crate::messages::CreateMessageRequest>, Response>> {
+    use std::task::Poll;
+
     use crate::messages::{fast_json, CreateMessageRequest};
 
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        return Err(bytes);
-    };
-    *slot = std::task::Poll::Ready(Ok(ValidatedJson(CreateMessageRequest::wire_default())));
-    if let std::task::Poll::Ready(Ok(ValidatedJson(req))) = slot {
-        if fast_json::try_deserialize(text, req) {
-            drop(bytes);
-            if let Err(err) = check(req) {
-                *slot = std::task::Poll::Ready(Err(err));
+    if let Ok(text) = std::str::from_utf8(&bytes) {
+        let mut out = Poll::Ready(Ok(ValidatedJson(CreateMessageRequest::wire_default())));
+        if let Poll::Ready(Ok(ValidatedJson(req))) = &mut out {
+            match fast_json::try_deserialize(text, req) {
+                Some(true) => {
+                    drop(bytes);
+                    return match check(req) {
+                        Ok(()) => out,
+                        Err(err) => Poll::Ready(Err(err)),
+                    };
+                }
+                Some(false) => {
+                    let mut de = serde_json::Deserializer::from_str(text);
+                    let guard = crate::kind_read::enter_direct::<CreateMessageRequest>();
+                    let mut parsed =
+                        <CreateMessageRequest as serde::Deserialize>::deserialize(&mut de);
+                    drop(guard);
+                    if let Ok(data) = &mut parsed {
+                        if de.end().is_ok() {
+                            drop(de);
+                            drop(bytes);
+                            if let Err(err) = check(data) {
+                                return Poll::Ready(Err(err));
+                            }
+                            return match parsed {
+                                Ok(data) => Poll::Ready(Ok(ValidatedJson(data))),
+                                Err(err) => Poll::Ready(Err(json_parse_rejection(&err))),
+                            };
+                        }
+                    }
+                    return Poll::Ready(stock(bytes));
+                }
+                None => {}
             }
-            return Ok(());
         }
     }
-    *slot = std::task::Poll::Pending;
-    Err(bytes)
+    poll_stock_ready(bytes)
 }
 
-/// Direct `Poll::Ready` fill path for `ChatCompletionRequest`, `GenerateRequest`, and
-/// `CreateMessageRequest` (`typed_poll_chat`, `deserialize_into`, or `try_fill_messages_fast`).
+/// Direct `Poll::Ready` fill path for `ChatCompletionRequest` (via `typed_poll_chat`) and
+/// `GenerateRequest` (in-place `wire_default` + `deserialize_into`).
 #[cfg(feature = "axum")]
 #[inline(always)]
 fn typed_poll_direct<T: DeserializeOwned + Validate + Normalizable + 'static>(
@@ -1991,13 +2027,6 @@ fn typed_poll_direct<T: DeserializeOwned + Validate + Normalizable + 'static>(
             Ok(()) => out,
             Err(bytes) => poll_stock_ready(bytes),
         };
-    }
-    if let Some(msg_out) = (&mut out as &mut dyn std::any::Any).downcast_mut::<MessagesPoll>() {
-        use crate::messages::fast_json;
-        if bytes.len() > fast_json::MAX_FAST_BYTES {
-            return typed_poll(bytes);
-        }
-        return try_fill_messages_fast(bytes, msg_out).map_or_else(poll_stock_ready, |()| out);
     }
     poll_stock_ready(bytes)
 }
@@ -2038,13 +2067,11 @@ fn typed_poll<T: DeserializeOwned + Validate + Normalizable + 'static>(
 fn typed<T: DeserializeOwned + Validate + Normalizable + 'static>(
     bytes: Bytes,
 ) -> Result<ValidatedJson<T>, Response> {
-    if std::any::TypeId::of::<T>()
-        == std::any::TypeId::of::<crate::messages::CreateMessageRequest>()
-    {
-        return match typed_poll_direct(bytes) {
-            std::task::Poll::Ready(res) => res,
-            std::task::Poll::Pending => stock(Bytes::new()),
-        };
+    if let Some(poll_fn) = direct_poll_messages_fn::<T>() {
+        if let std::task::Poll::Ready(res) = poll_fn(bytes) {
+            return res;
+        }
+        return stock(Bytes::new());
     }
     if let Ok(text) = std::str::from_utf8(&bytes) {
         let mut de = serde_json::Deserializer::from_str(text);
@@ -2121,7 +2148,7 @@ pub(crate) fn validation_rejection(validation_errors: &ValidationErrors) -> Resp
 }
 
 #[cfg(feature = "axum")]
-#[inline]
+#[inline(always)]
 pub(crate) fn check<T: Validate + Normalizable + 'static>(data: &mut T) -> Result<(), Response> {
     let validated = if let Some(chat) =
         (data as &mut dyn std::any::Any).downcast_mut::<crate::chat::ChatCompletionRequest>()
@@ -6357,7 +6384,7 @@ mod pool_tests {
         );
         let cases: &[(&[u8], usize)] = &[
             (large_ok.as_bytes(), 0),
-            (large_err.as_bytes(), 0),
+            (large_err.as_bytes(), 1),
             (br#"{"model":"m","max_tokens":1024,"messages":[{"role":"user","content":"Hello, world"}]}"#, 0),
             (br#"{"model":"m","max_tokens":0,"messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"},{"role":"assistant","content":"hello there!"}]}"#, 0),
             (br#"{"model":"m","max_tokens":4294967295,"messages":[{"role":"user","content":"a very long plain ascii string well past sixteen bytes to exercise SWAR scanning"}]}"#, 0),
@@ -6504,5 +6531,38 @@ mod pool_tests {
         assert_eq!(chunked.model, "m");
         assert_eq!(chunked.max_tokens, 1024);
         assert_eq!(chunked.messages.len(), 1);
+
+        const BAD_SPLIT: &[u8] =
+            br#"{"model":"m","max_tokens":1024,"messages":[{"role":"user","content":]}"#;
+        STOCK_FALLBACK_CALLS.with(|calls| calls.set(0));
+        let bad_chunked = Request::builder()
+            .method("POST")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::new(PendingBetween {
+                steps: std::collections::VecDeque::from([
+                    Some(Bytes::from_static(&BAD_SPLIT[..24])),
+                    None,
+                    Some(Bytes::from_static(&BAD_SPLIT[24..])),
+                ]),
+            }))
+            .unwrap_or_default();
+        let Err(bad_fast) =
+            ValidatedJson::<CreateMessageRequest>::from_request(bad_chunked, &()).await
+        else {
+            panic!("malformed multi-frame messages body must fail");
+        };
+        assert_eq!(STOCK_FALLBACK_CALLS.with(std::cell::Cell::get), 1);
+        let Err(bad_stock) = stock::<CreateMessageRequest>(Bytes::from_static(BAD_SPLIT)) else {
+            panic!("stock malformed messages body must fail");
+        };
+        assert_eq!(bad_fast.status(), bad_stock.status());
+        assert_eq!(
+            axum::body::to_bytes(bad_fast.into_body(), usize::MAX)
+                .await
+                .unwrap_or_default(),
+            axum::body::to_bytes(bad_stock.into_body(), usize::MAX)
+                .await
+                .unwrap_or_default()
+        );
     }
 }
