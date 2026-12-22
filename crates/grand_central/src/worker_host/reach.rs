@@ -178,6 +178,11 @@ mod cache {
         }
 
         #[inline]
+        pub(super) fn is_staged(&self) -> bool {
+            matches!(self, Self::Staged(_))
+        }
+
+        #[inline]
         pub(super) fn get(
             &self,
             wires: WireModes,
@@ -320,6 +325,16 @@ mod cache {
             }
         }
 
+        #[inline]
+        pub(super) fn is_staged(&self) -> bool {
+            let first = if self.any.all.is_empty() {
+                self.owners.values().next()
+            } else {
+                Some(&self.any)
+            };
+            first.is_none_or(|set| set.index.is_staged())
+        }
+
         pub(super) fn project<'a>(
             &'a self,
             reach: &ListReach,
@@ -435,36 +450,40 @@ impl ListReach {
         Self::build(workers, false)
     }
 
+    fn shared_index(&self) -> cache::WireIndex {
+        let places = (0_u32..).zip(self.workers.iter().map(|w| w.wires));
+        cache::WireIndex::build(self.or, !self.dialed_whole & ALL_WIRE_BITS, places)
+    }
+
     fn build(workers: impl IntoIterator<Item = Reach>, eager: bool) -> Self {
         let (workers, locals, or, miss) = scan_workers(workers);
-        let (local, by_wire) = if locals {
-            (
-                Some(Box::new(cache::LocalReach::of(&workers, eager))),
-                Default::default(),
-            )
-        } else if !workers.is_empty() {
-            let by_wire = cache::WireSlices::new(eager, || {
-                let places = (0_u32..).zip(workers.iter().map(|w| w.wires));
-                cache::WireIndex::build(or, miss, places)
-            });
-            (None, by_wire)
-        } else {
-            (None, Default::default())
-        };
-        Self {
+        let local = locals.then(|| Box::new(cache::LocalReach::of(&workers, eager)));
+        let mut this = Self {
             workers,
             locals,
             dialed_whole: !miss & ALL_WIRE_BITS,
             or,
-            by_wire,
+            by_wire: Default::default(),
             local,
             #[cfg(test)]
             stats: Default::default(),
+        };
+        if !this.locals && !this.workers.is_empty() {
+            this.by_wire = cache::WireSlices::new(eager, || this.shared_index());
         }
+        this
     }
 
-    pub(crate) fn same_workers(&self, workers: &[Reach]) -> bool {
-        self.workers.as_ref() == workers
+    #[inline]
+    pub(crate) fn workers(&self) -> &[Reach] {
+        &self.workers
+    }
+
+    #[inline]
+    pub(crate) fn is_staged(&self) -> bool {
+        self.local
+            .as_ref()
+            .map_or_else(|| self.by_wire.is_staged(), |l| l.is_staged())
     }
 
     #[inline]
@@ -499,10 +518,7 @@ impl ListReach {
         let Some(wires) = wires.filter(|&w| !self.whole(Some(w))) else {
             return Projected::Whole;
         };
-        let (places, _) = self.by_wire.get(wires, || {
-            let places = (0_u32..).zip(self.workers.iter().map(|w| w.wires));
-            cache::WireIndex::build(self.or, !self.dialed_whole & ALL_WIRE_BITS, places)
-        });
+        let (places, _) = self.by_wire.get(wires, || self.shared_index());
         let undialed = (self.workers.len() - places.len()) as u64;
         if places.is_empty() {
             Projected::Emptied(WIRES, undialed)

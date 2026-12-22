@@ -393,7 +393,7 @@ impl Members {
                 {
                     self.staged_reach
                         .as_ref()
-                        .filter(|pre| (0..4).all(|at| pre[at].same_workers(&reach[at])))
+                        .filter(|pre| (0..4).all(|at| pre[at].workers() == reach[at].as_slice()))
                         .map_or_else(
                             || {
                                 #[cfg(test)]
@@ -410,6 +410,66 @@ impl Members {
             });
             self.with_cells(cut)
         })
+    }
+
+    #[cfg(feature = "controller")]
+    fn has_staged_reach(&self, by_role: &ByRole) -> bool {
+        self.staged_reach.as_ref().map_or_else(
+            || by_role.cut.reach.iter().all(ListReach::is_staged),
+            |pre| Arc::ptr_eq(pre, &by_role.cut.reach),
+        )
+    }
+
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(super) fn is_staged_cut(&self) -> bool {
+        self.by_role
+            .get()
+            .is_some_and(|by_role| self.has_staged_reach(by_role))
+    }
+
+    #[cfg(feature = "controller")]
+    fn matches_staged(&self, stated: &[Option<Stated>], staged: &[ListReach; 4]) -> bool {
+        assert_eq!(stated.len(), self.members.len(), "one answer a member");
+        let mut seen = [0_usize; 4];
+        for (member, stated) in self.members.iter().zip(stated) {
+            let Some(stated) = stated else {
+                continue;
+            };
+            let at = place(Role::from(*member.worker_type()));
+            if staged[at].workers().get(seen[at]) != Some(&stated.reach) {
+                return false;
+            }
+            seen[at] += 1;
+        }
+        (0..4).all(|at| seen[at] == staged[at].worker_count())
+    }
+
+    #[cfg(feature = "controller")]
+    pub(super) fn try_cut_staged(
+        &self,
+        state: impl FnOnce(&[Arc<dyn Worker>]) -> (Box<[Option<Stated>]>, u64),
+        on_commit: impl FnOnce(u64),
+    ) -> bool {
+        if let Some(by_role) = self.by_role.get() {
+            return self.has_staged_reach(by_role);
+        }
+        if self.members.is_empty() {
+            return true;
+        }
+        let Some(staged) = self.staged_reach.as_ref() else {
+            return false;
+        };
+        let (stated, missed) = state(&self.members);
+        if !self.matches_staged(&stated, staged) {
+            return false;
+        }
+        let cut = self.cut(&stated, |_| Arc::clone(staged));
+        if self.by_role.set(self.with_cells(cut)).is_ok() {
+            on_commit(missed);
+            return true;
+        }
+        self.is_staged_cut()
     }
 
     #[inline]

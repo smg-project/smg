@@ -938,10 +938,12 @@ fn unfiltered_wildcard_fleet_cut_builds_zero_wire_slices() {
         (0, 0, 0)
     );
 
-    // Removing a worker before a stale uncut fleet generation is lazily cut counts a staging miss
-    // and defers wire indexing until a wire-filtered projection actually asks for it.
+    // Two wildcard requests holding a stale uncut fleet across a concurrent removal retry against
+    // the current staged generation so both unfiltered and filtered asks build zero wire indexes.
     upsert("stale-http", "model-c", any(HTTP));
     let stale_fleet = objects.registry().global_generation();
+    let stale_unfiltered = Arc::clone(&stale_fleet);
+    let stale_filtered = Arc::clone(&stale_fleet);
     assert!(!stale_fleet.is_cut());
     let stale_row = objects
         .read_row_under("http://stale-http:8000")
@@ -949,10 +951,19 @@ fn unfiltered_wildcard_fleet_cut_builds_zero_wire_slices() {
     assert!(objects
         .remove(&store, stale_row.id, stale_row.revision)
         .is_some());
+    let current_fleet = objects.registry().global_generation();
+    let unstated_before = objects.unstated();
     let _ = ListReach::take_wire_index_builds();
     let _ = Members::take_staged_reach_misses();
-    let stale_lent = objects.lent(&stale_fleet, Role::Single);
-    let stale_reach = objects.reach(&stale_fleet, Role::Single);
+    let retried_unfiltered = objects
+        .ready_generation(stale_unfiltered, || {
+            Some(objects.registry().global_generation())
+        })
+        .expect("current fleet generation");
+    assert!(Arc::ptr_eq(&retried_unfiltered, &current_fleet));
+    assert!(!stale_fleet.is_cut());
+    let stale_lent = objects.lent(&retried_unfiltered, Role::Single);
+    let stale_reach = objects.reach(&retried_unfiltered, Role::Single);
     let expected_stale_urls: Vec<&str> = stale_fleet
         .members()
         .iter()
@@ -963,7 +974,6 @@ fn unfiltered_wildcard_fleet_cut_builds_zero_wire_slices() {
     let actual_stale_urls: Vec<&str> = stale_lent.workers.iter().map(|w| w.url()).collect();
     assert_eq!(actual_stale_urls, expected_stale_urls);
     assert_eq!(stale_reach.worker_count(), stale_lent.workers.len());
-    assert_eq!(Members::take_staged_reach_misses(), 1);
     assert_eq!(
         Answer::from(buffers.taken(stale_reach, plain(ASKER), std::iter::empty())),
         held(None, &[], &[])
@@ -978,35 +988,132 @@ fn unfiltered_wildcard_fleet_cut_builds_zero_wire_slices() {
         held(Some(&expected_stale_any), &[], &[])
     );
     assert_eq!(
-        ListReach::take_wire_index_builds(),
-        0,
-        "unfiltered asks on a stale cut must build zero wire indexes"
+        (
+            ListReach::take_wire_index_builds(),
+            Members::take_staged_reach_misses(),
+            objects.unstated(),
+        ),
+        (0, 0, unstated_before),
+        "unfiltered asks across concurrent removal race must build zero wire indexes"
     );
-    assert_eq!(stale_reach.published_wire_slice(None, HTTP), None);
-    assert_eq!(stale_reach.published_wire_slice(Some(ASKER), HTTP), None);
+    assert!(stale_reach.published_wire_slice(None, HTTP).is_some());
+    assert!(stale_reach
+        .published_wire_slice(Some(ASKER), HTTP)
+        .is_some());
+
+    let retried_filtered = objects
+        .ready_generation(stale_filtered, || {
+            Some(objects.registry().global_generation())
+        })
+        .expect("current fleet generation");
+    assert!(Arc::ptr_eq(&retried_filtered, &retried_unfiltered));
+    let filtered_reach = objects.reach(&retried_filtered, Role::Single);
     let expected_stale_http: Vec<u32> = (0_u32..)
         .zip(stale_lent.workers.iter())
         .filter(|(_, w)| w.url().contains("-http"))
         .map(|(p, _)| p)
         .collect();
     assert_eq!(
-        Answer::from(buffers.taken(stale_reach, stating(ASKER, HTTP), std::iter::empty())),
+        Answer::from(buffers.taken(filtered_reach, stating(ASKER, HTTP), std::iter::empty())),
         held(Some(&expected_stale_http), &[], &[])
     );
-    assert_eq!(ListReach::take_wire_index_builds(), 2);
-    assert!(stale_reach.published_wire_slice(None, HTTP).is_some());
-    assert!(stale_reach
-        .published_wire_slice(Some(ASKER), HTTP)
-        .is_some());
     assert_eq!(
-        Answer::from(buffers.taken(stale_reach, stating(ASKER, HTTP), std::iter::empty())),
+        ListReach::take_wire_index_builds(),
+        0,
+        "wire-filtered ask across concurrent removal race must build zero wire indexes"
+    );
+    assert_eq!(
+        Answer::from(buffers.taken(filtered_reach, stating(ASKER, HTTP), std::iter::empty())),
         held(Some(&expected_stale_http), &[], &[])
     );
     assert_eq!(
         (
             ListReach::take_wire_index_builds(),
             Members::take_staged_reach_misses(),
-            stale_reach.takes_calls()
+            filtered_reach.takes_calls()
+        ),
+        (0, 0, 0)
+    );
+
+    // Concurrent removal plus addition also retries cleanly onto the newest staged generation.
+    upsert("churn-old-http", "model-d", any(HTTP));
+    let churn_stale_unfiltered = objects.registry().global_generation();
+    let churn_stale_filtered = Arc::clone(&churn_stale_unfiltered);
+    let churn_row = objects
+        .read_row_under("http://churn-old-http:8000")
+        .expect("churn row");
+    assert!(objects
+        .remove(&store, churn_row.id, churn_row.revision)
+        .is_some());
+    upsert("churn-new-http", "model-d", any(HTTP));
+    let _ = ListReach::take_wire_index_builds();
+    let _ = Members::take_staged_reach_misses();
+    let churn_unfiltered = objects
+        .ready_generation(churn_stale_unfiltered, || {
+            Some(objects.registry().global_generation())
+        })
+        .expect("newest fleet generation");
+    let churn_filtered = objects
+        .ready_generation(churn_stale_filtered, || {
+            Some(objects.registry().global_generation())
+        })
+        .expect("newest fleet generation");
+    assert!(Arc::ptr_eq(&churn_unfiltered, &churn_filtered));
+    let churn_lent = objects.lent(&churn_unfiltered, Role::Single);
+    let churn_reach = objects.reach(&churn_filtered, Role::Single);
+    assert!(churn_lent
+        .workers
+        .iter()
+        .any(|w| w.url() == "http://churn-new-http:8000"));
+    assert!(churn_lent
+        .workers
+        .iter()
+        .all(|w| w.url() != "http://churn-old-http:8000"));
+    assert!(matches!(
+        buffers.taken(churn_reach, plain(ASKER), std::iter::empty()),
+        Taken::Held(_)
+    ));
+    assert!(matches!(
+        buffers.taken(churn_reach, stating(ASKER, HTTP), std::iter::empty()),
+        Taken::Held(_)
+    ));
+    assert_eq!(
+        (
+            ListReach::take_wire_index_builds(),
+            Members::take_staged_reach_misses(),
+            churn_reach.takes_calls()
+        ),
+        (0, 0, 0)
+    );
+
+    // Bounded fallback when reload still returns the same stale generation keeps unfiltered
+    // builds at zero, and a later caller holding that lazily-cut generation still switches to
+    // the current staged generation once published.
+    let same_gen = objects
+        .ready_generation(Arc::clone(&stale_fleet), || Some(Arc::clone(&stale_fleet)))
+        .expect("bounded fallback");
+    assert!(Arc::ptr_eq(&same_gen, &stale_fleet));
+    let fallback_reach = objects.reach(&same_gen, Role::Single);
+    assert_eq!(Members::take_staged_reach_misses(), 1);
+    assert!(matches!(
+        buffers.taken(fallback_reach, plain(ASKER), std::iter::empty()),
+        Taken::Held(_)
+    ));
+    assert_eq!(ListReach::take_wire_index_builds(), 0);
+    let recovered = objects
+        .ready_generation(stale_fleet, || Some(objects.registry().global_generation()))
+        .expect("recovered staged generation");
+    assert!(Arc::ptr_eq(&recovered, &churn_unfiltered));
+    let recovered_reach = objects.reach(&recovered, Role::Single);
+    assert!(matches!(
+        buffers.taken(recovered_reach, stating(ASKER, HTTP), std::iter::empty()),
+        Taken::Held(_)
+    ));
+    assert_eq!(
+        (
+            ListReach::take_wire_index_builds(),
+            Members::take_staged_reach_misses(),
+            recovered_reach.takes_calls()
         ),
         (0, 0, 0)
     );

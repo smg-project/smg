@@ -1325,6 +1325,46 @@ impl Objects<Members> {
         pass()
     }
 
+    #[inline]
+    pub(crate) fn ready_generation(
+        &self,
+        generation: Arc<Members>,
+        reload: impl FnMut() -> Option<Arc<Members>>,
+    ) -> Option<Arc<Members>> {
+        if generation.is_staged_cut() {
+            return Some(generation);
+        }
+        self.ready_generation_slow(generation, reload)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ready_generation_slow(
+        &self,
+        mut generation: Arc<Members>,
+        mut reload: impl FnMut() -> Option<Arc<Members>>,
+    ) -> Option<Arc<Members>> {
+        const MAX_STALE_RETRIES: usize = 4;
+        for _ in 0..MAX_STALE_RETRIES {
+            if generation.try_cut_staged(
+                |members| self.lookup_stated(members),
+                |missed| {
+                    if missed > 0 {
+                        self.unstated.fetch_add(missed, Relaxed);
+                    }
+                },
+            ) {
+                return Some(generation);
+            }
+            let next = reload()?;
+            if Arc::ptr_eq(&generation, &next) {
+                break;
+            }
+            generation = next;
+        }
+        Some(generation)
+    }
+
     pub(crate) fn warm_rings(&self) {
         let _ = self.warm_all(false);
     }
@@ -1374,7 +1414,11 @@ impl Objects<Members> {
             }
             Some(Arc::clone(ring))
         };
-        let fleet = warm(&self.registry.global_generation(), UNKNOWN_MODEL_ID, None);
+        let fleet = self
+            .ready_generation(self.registry.global_generation(), || {
+                Some(self.registry.global_generation())
+            })
+            .and_then(|fleet| warm(&fleet, UNKNOWN_MODEL_ID, None));
         let models = self.registry.get_models();
         for model in models.iter().filter(|m| m.as_str() != UNKNOWN_MODEL_ID) {
             if let Some(m) = self.registry.model_generation(model) {
@@ -1434,11 +1478,12 @@ impl<G: Generation> Objects<G> {
         }
     }
 
-    fn fixed_facts(&self, members: &[Arc<dyn Worker>]) -> Box<[Option<Stated>]> {
+    fn lookup_stated(&self, members: &[Arc<dyn Worker>]) -> (Box<[Option<Stated>]>, u64) {
         #[cfg(test)]
         FIXED_FACTS_CALLS.with(|calls| calls.set(calls.get() + 1));
         let held = self.held.read();
-        members
+        let mut missed = 0_u64;
+        let stated = members
             .iter()
             .map(|member| {
                 let stated = held
@@ -1447,12 +1492,19 @@ impl<G: Generation> Objects<G> {
                     .and_then(|row| held.objects.get(row))
                     .filter(|(_, laid)| Arc::ptr_eq(&laid.object, member))
                     .map(|(_, laid)| laid.stated);
-                if stated.is_none() {
-                    self.unstated.fetch_add(1, Relaxed);
-                }
+                missed += u64::from(stated.is_none());
                 stated
             })
-            .collect()
+            .collect();
+        (stated, missed)
+    }
+
+    fn fixed_facts(&self, members: &[Arc<dyn Worker>]) -> Box<[Option<Stated>]> {
+        let (stated, missed) = self.lookup_stated(members);
+        if missed > 0 {
+            self.unstated.fetch_add(missed, Relaxed);
+        }
+        stated
     }
 }
 
