@@ -34,7 +34,7 @@ use crate::{
             Asker, Loaded, PoolMembers, WorkerLists,
         },
         records::PoolRecords,
-        view::{Identity, Phase, RequestFacts, Role, Session, WorkerId},
+        view::{HashKind, Identity, Phase, RequestFacts, Role, Session, WorkerId},
         EncodeLists, LentList, PairLists,
     },
     policies::consistent_hashing::LentRing,
@@ -602,33 +602,40 @@ fn ignored_name_ring_matches(
     over_none: &FrameRequest<'_>,
     est: u32,
 ) -> bool {
-    let own = world.spec().engine();
-    let model = frame.model();
-    let profiles = own.ring_profiles_of(model, Phase::Prefill, || frame.facts(read, 0, 0));
+    let (own, model) = (world.spec().engine(), frame.model());
+    let mut facts = frame.facts(read, 0, 0);
+    let profiles = own.ring_profiles_of(model, Phase::Prefill, || facts);
     if own.key_place_of(profiles)
-        || (own.matches_by_estimate()
-            && own.estimates_binding(&frame.facts(read, 0, 0), Phase::Prefill))
+        || (own.matches_by_estimate() && own.estimates_binding(&facts, Phase::Prefill))
     {
         return true;
     }
-    let facts_at = || {
-        let mut facts = frame.facts(read, 0, 0);
-        facts.held_tokens = est;
-        facts
-    };
-    let Some(base_rule) = own.head_rule_of(own.ring_profiles_of(model, Phase::Prefill, facts_at))
-    else {
-        return false;
-    };
-    let Some((named, _)) = world
+    facts.held_tokens = est;
+    let base = own.head_rule_of(own.ring_profiles_of(model, Phase::Prefill, || facts));
+    let named = world
         .front()
-        .naming(over_none, Phase::Prefill, frame.named_profile())
-    else {
+        .naming(over_none, Phase::Prefill, frame.named_profile());
+    let (Some(base), Some((named, _))) = (base, named) else {
         return false;
     };
     let named = named.deciding_spec().engine();
-    let chosen = named.ring_profiles_of(model, Phase::Prefill, facts_at);
-    !named.key_place_of(chosen) && named.head_rule_of(chosen) == Some(base_rule)
+    let chosen = named.ring_profiles_of(model, Phase::Prefill, || facts);
+    let (false, Some(rule)) = (named.key_place_of(chosen), named.head_rule_of(chosen)) else {
+        return false;
+    };
+    if base == rule || (!facts.session_key.is_none() && !facts.session_key_from_rid) {
+        return true;
+    }
+    let len = facts.prompt_tokens;
+    let base_b = &base.boundaries[..base.boundaries.partition_point(|&at| at <= len)];
+    let named_b = &rule.boundaries[..rule.boundaries.partition_point(|&at| at <= len)];
+    let shallow = base.depth.min(rule.depth);
+    let text = facts.hash_kind == HashKind::Text;
+    let same = match base_b.first() {
+        Some(&first) => !text || first <= shallow || first <= len / 4,
+        None => len < shallow || (!text && len == shallow),
+    };
+    len > 0 && base_b == named_b && (base.depth == rule.depth || same)
 }
 
 fn generation_of(objects: &Objects<Members>, model: &str) -> Option<Arc<Members>> {
@@ -1475,7 +1482,7 @@ pub(crate) fn decide_decode(
                         (Phase::Prefill, est),
                     );
                     // Prefill ignored the name; drop the ring only if the gateway could
-                    // have cut positions under a different head rule after reload.
+                    // have cut a different effective head after reload.
                     if !held_pair.named
                         && frame.names_profile()
                         && ring.is_some()
