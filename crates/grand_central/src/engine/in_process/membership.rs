@@ -35,10 +35,9 @@ use crate::{
 };
 
 /// The engine's task calls every method, so a blocking call delays upkeep and load snapshots.
-/// [`InProcess::apply`] calls [`Self::standing`] and [`Self::facts_of`] on its caller's thread
-/// under `telling`: neither may call [`InProcess::forget`], [`InProcess::joined`] or
-/// [`InProcess::apply`]. A host that wraps each worker anew must hand on
-/// [`Worker::runtime_state`], else a whole read takes it for a new worker.
+/// [`InProcess::apply`] calls [`Self::standing`] and [`Self::facts_of`] under `telling`: neither
+/// may call [`InProcess::forget`], [`InProcess::joined`] or [`InProcess::apply`]. A wrapping host
+/// must hand on [`Worker::runtime_state`] and override [`Self::load_source`] for its monitor.
 pub trait Members: Send + Sync {
     /// A subscription to the registry's events from this call on.
     fn events(&self) -> Receiver<WorkerEvent>;
@@ -61,6 +60,12 @@ pub trait Members: Send + Sync {
     /// `Some`: the standing worker under `id` from [`Self::standing`] or events, if one stands.
     /// `None`: no id index here, so an expired handle falls back to a [`Self::standing`] scan.
     fn worker(&self, _id: &ObjectId) -> Option<Option<Arc<dyn Worker>>> {
+        None
+    }
+
+    /// `Some`: the monitor's publishing handle for `worker` under `id`, if this host wraps it.
+    /// `None`: `worker` itself is the handle the load monitor samples.
+    fn load_source(&self, _id: &ObjectId, _w: &Arc<dyn Worker>) -> Option<Option<Arc<dyn Worker>>> {
         None
     }
 }
@@ -134,15 +139,15 @@ fn lost_models(held: &[String], worker: &dyn Worker) -> Vec<String> {
     held.iter().filter(|model| !kept(model)).cloned().collect()
 }
 
-pub(super) struct Joined<'a>(
-    pub(super) Arc<dyn Worker>,
-    pub(super) &'a RefCell<Vec<ReportSample>>,
-);
+type Samples = RefCell<Vec<ReportSample>>;
+type WorkerPair = (Arc<dyn Worker>, Arc<dyn Worker>);
+pub(super) type Joined<'a> = (Arc<dyn Worker>, Arc<dyn Worker>, &'a Samples);
 
 /// The pointers are weak: each keeps its address from reuse while the follow holds it.
 struct Held {
     id: WorkerId,
     object: Weak<dyn Worker>,
+    source: Option<Weak<dyn Worker>>,
     state: Option<Weak<WorkerRuntime>>,
     models: Option<Vec<String>>,
     told: Option<RefCell<Vec<ReportSample>>>,
@@ -152,6 +157,7 @@ impl Held {
     fn of(
         id: WorkerId,
         worker: &Arc<dyn Worker>,
+        source: Option<&Arc<dyn Worker>>,
         models: Option<Vec<String>>,
         keeps_loads: bool,
     ) -> Self {
@@ -159,14 +165,21 @@ impl Held {
         Self {
             id,
             object: Arc::downgrade(worker),
+            source: source.map(Arc::downgrade),
             state: state.as_ref().map(Arc::downgrade),
             models,
             told: keeps_loads.then(RefCell::default),
         }
     }
 
+    fn holds_source(&self, w: &Arc<dyn Worker>) -> bool {
+        self.source
+            .as_ref()
+            .is_some_and(|s| ptr::addr_eq(s.as_ptr(), Arc::as_ptr(w)))
+    }
+
     fn holds(&self, worker: &Arc<dyn Worker>) -> bool {
-        ptr::addr_eq(self.object.as_ptr(), Arc::as_ptr(worker))
+        ptr::addr_eq(self.object.as_ptr(), Arc::as_ptr(worker)) || self.holds_source(worker)
     }
 
     fn is(&self, worker: &Arc<dyn Worker>) -> bool {
@@ -197,7 +210,7 @@ pub(super) struct Follow {
     pub(super) tell_all: bool,
 }
 
-pub(super) type StandingCache = Option<Option<FxHashMap<ObjectId, Arc<dyn Worker>>>>;
+pub(super) type StandingCache = Option<Result<FxHashMap<ObjectId, Arc<dyn Worker>>, ()>>;
 
 impl Follow {
     fn id_of(&mut self, worker: &Arc<dyn Worker>) -> WorkerId {
@@ -211,17 +224,14 @@ impl Follow {
         (self.under.get(&held.id) == Some(&1)).then_some((held.id, told))
     }
 
-    pub(super) fn id_by_url(&self, address: &str) -> Option<Option<ObjectId>> {
-        self.registry.id_by_url(address)
-    }
-
     /// While two workers are held under one id, neither is named: nothing says which of the two the
     /// id is now.
     #[cfg(test)]
-    pub(super) fn joined(&self) -> impl Iterator<Item = (WorkerId, Joined<'_>)> + '_ {
-        self.workers.values().filter_map(|held| {
-            let (id, told) = self.alone(held)?;
-            Some((id, Joined(held.object.upgrade()?, told)))
+    pub(super) fn joined(&self) -> impl Iterator<Item = WorkerId> + '_ {
+        self.workers.values().filter_map(|h| {
+            self.alone(h)
+                .filter(|_| h.object.strong_count() > 0)
+                .map(|(id, _)| id)
         })
     }
 
@@ -294,49 +304,114 @@ pub(super) async fn next(follow: Option<&mut Follow>) -> Result<WorkerEvent, Rec
 }
 
 impl InProcess {
-    fn resolve_held<'a>(
+    pub(super) fn delta_objects<'a>(
         &self,
-        follow: &'a Follow,
-        object: &ObjectId,
-        held: &'a Held,
-        standing: &mut StandingCache,
-    ) -> Option<(WorkerId, Joined<'a>)> {
-        let (id, told) = follow.alone(held)?;
-        let worker = match held.object.upgrade() {
-            Some(worker) => worker,
-            None => match self.held(|| follow.registry.worker(object))? {
-                Some(found) => found?,
-                None => standing
-                    .get_or_insert_with(|| {
-                        self.held(|| follow.registry.standing().into_iter().collect())
-                    })
-                    .as_ref()?
-                    .get(object)
-                    .cloned()?,
-            },
-        };
-        Some((id, Joined(worker, told)))
+        follow: &mut Follow,
+        mut changed: impl Iterator<Item = &'a str>,
+    ) -> Option<Vec<ObjectId>> {
+        changed.try_fold(Vec::new(), |mut urls, url| {
+            let found = self.held(|| follow.registry.id_by_url(url));
+            if found.is_none() {
+                (follow.unread, follow.late) = (true, true);
+            }
+            urls.extend(found??.filter(|obj| !follow.untold.contains(obj)));
+            Some(urls)
+        })
     }
 
     pub(super) fn joined_object<'a>(
         &self,
-        follow: &'a Follow,
+        follow: &'a mut Follow,
         object: &ObjectId,
         standing: &mut StandingCache,
     ) -> Option<(WorkerId, Joined<'a>)> {
-        let held = follow.workers.get(object)?;
-        self.resolve_held(follow, object, held, standing)
+        let mut run = || -> Result<Option<WorkerPair>, ()> {
+            let Some(held) = follow.workers.get(object).filter(|h| h.told.is_some()) else {
+                return Ok(None);
+            };
+            let mut worker = match held.object.upgrade() {
+                Some(_) if follow.alone(held).is_none() => return Ok(None),
+                upgraded => upgraded,
+            };
+            let mut reacquired = false;
+            let (worker, source) = loop {
+                let w = match worker.take() {
+                    Some(w) => w,
+                    None => {
+                        reacquired = true;
+                        let found = match self.held(|| follow.registry.worker(object)).ok_or(())? {
+                            Some(found) => found,
+                            None => standing
+                                .get_or_insert_with(|| {
+                                    self.held(|| follow.registry.standing().into_iter().collect())
+                                        .ok_or(())
+                                })
+                                .as_ref()
+                                .ok()
+                                .ok_or(())?
+                                .get(object)
+                                .cloned(),
+                        };
+                        let Some(w) = found else {
+                            return Ok(None);
+                        };
+                        w
+                    }
+                };
+                let s = self
+                    .held(|| follow.registry.load_source(object, &w))
+                    .ok_or(())?;
+                let Some(src) = s.unwrap_or_else(|| Some(Arc::clone(&w))) else {
+                    return Ok(None);
+                };
+                if reacquired || follow.workers[object].holds_source(&src) {
+                    break (w, src);
+                }
+            };
+            if reacquired {
+                let new_id = self.held(|| follow.id_of(&worker)).ok_or(())?;
+                let h = &follow.workers[object];
+                if new_id != h.id || !h.holds_source(&source) {
+                    let lost_from = (h.id == new_id).then(|| h.models.clone()).flatten();
+                    self.held(|| self.stands(follow, object.clone(), &worker, new_id, true))
+                        .ok_or(())?;
+                    if let Some(models) = lost_from {
+                        let lost = self.held(|| lost_models(&models, worker.as_ref()));
+                        self.took(follow, new_id, object.clone(), lost);
+                    }
+                    self.names_left(follow);
+                    follow.debug_assert_counts();
+                    follow.unread |= follow.stating;
+                    follow.untold.remove(object);
+                }
+            }
+            Ok(Some((worker, source)))
+        };
+        let (worker, source) = run().unwrap_or_else(|()| {
+            (follow.unread, follow.late) = (true, true);
+            follow.untold.insert(object.clone());
+            None
+        })?;
+        let (id, told) = follow.alone(&follow.workers[object])?;
+        Some((id, (worker, source, told)))
     }
 
     pub(super) fn for_each_joined(
         &self,
-        follow: &Follow,
+        follow: &mut Follow,
         standing: &mut StandingCache,
         mut tell: impl FnMut(WorkerId, Joined<'_>),
     ) {
-        for (object, held) in &follow.workers {
-            if let Some((id, worker)) = self.resolve_held(follow, object, held, standing) {
-                tell(id, worker);
+        for pass in 0..2 {
+            for object in follow.workers.keys().cloned().collect::<Vec<_>>() {
+                if pass == 0 || !follow.untold.contains(&object) {
+                    if let Some((id, w)) = self.joined_object(follow, &object, standing) {
+                        tell(id, w);
+                    }
+                }
+            }
+            if !mem::take(&mut follow.tell_all) {
+                break;
             }
         }
     }
@@ -385,7 +460,7 @@ impl InProcess {
             read = self.held(|| self.read_whole(follow)).is_some();
             follow.unread = !read;
         }
-        let again = follow.late;
+        let again = follow.late && !follow.unread;
         follow.late = follow.unread;
         if handed && !follow.filling {
             let owed = read || self.held(|| self.owes_standing(follow)).is_some();
@@ -413,22 +488,15 @@ impl InProcess {
                     return unstated;
                 }
                 for (_, worker) in follow.registry.standing() {
-                    if unstated.is_empty() {
-                        break;
-                    }
-                    let stated = worker.model_id();
-                    if let Some((model, _)) = unstated.remove_entry(stated) {
-                        follow.listing.push((model, Arc::downgrade(&worker)));
-                    }
-                    if unstated.is_empty() {
-                        break;
-                    }
-                    worker.any_model(&mut |card| {
-                        if let Some((model, _)) = unstated.remove_entry(card.id.as_str()) {
+                    let mut take = |name: &str| {
+                        if let Some((model, _)) = unstated.remove_entry(name) {
                             follow.listing.push((model, Arc::downgrade(&worker)));
                         }
                         unstated.is_empty()
-                    });
+                    };
+                    if take(worker.model_id()) || worker.any_model(&mut |card| take(&card.id)) {
+                        break;
+                    }
                 }
                 unstated
             });
@@ -577,9 +645,11 @@ impl InProcess {
             follow.owed.extend(models.iter().flatten().cloned());
         }
         let keeps_loads = self.document.load().spec.engine().keeps_loads();
+        let src = follow.registry.load_source(&object, worker);
+        let source = src.unwrap_or_else(|| Some(Arc::clone(worker)));
         // Built before the count: a panic of the object's code here
         // leaves the follow's count as it was.
-        let record = Held::of(id, worker, models, keeps_loads);
+        let record = Held::of(id, worker, source.as_ref(), models, keeps_loads);
         let previous = follow.workers.insert(object.clone(), record);
         if keeps_loads {
             if !follow.tell_all {
