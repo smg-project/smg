@@ -4763,6 +4763,65 @@ mod avx2 {
                 );
             }
         }
+
+        #[test]
+        fn paired_g1_group_dispatch_1_to_8() {
+            if !std::arch::is_x86_feature_detected!("avx2") {
+                return;
+            }
+            // Wide source row keeps `safe == out_w` (`has_tail == false`), where `h_whole_band`
+            // allocates `2 * reach` scratch bytes while `h_whole_band_long` leaves scratch empty.
+            let out_w = 100usize;
+            for target_g in 1..=8usize {
+                let mut found = false;
+                for k_in_w in (out_w..=1_200).step_by(8) {
+                    let k = FixedKernel::new(
+                        k_in_w,
+                        out_w,
+                        PilResizeFilter::Bicubic,
+                        KernelQuantization::TorchUint8,
+                    );
+                    let split = SplitTaps::of_width::<3>(&k);
+                    if !split.whole || split.pairs / 2 != target_g {
+                        continue;
+                    }
+                    let reach = 4 * 3 * (target_g - 1) + 16;
+                    let in_w = k_in_w + reach;
+                    let src = make_pixels::<3>(in_w, 4, target_g);
+                    let mut want = vec![0x5a_u8; 4 * out_w * 3];
+                    WidthPass::Portable.rows::<3>(
+                        &src,
+                        &k,
+                        in_w,
+                        out_w,
+                        0,
+                        &mut want,
+                        &mut BandScratch::default(),
+                    );
+                    let mut got = vec![0xa5_u8; 4 * out_w * 3];
+                    let mut sc = BandScratch::default();
+                    PAIRED_G1_CALLS.with(|c| c.set(0));
+                    WidthPass::Avx2(split).rows::<3>(&src, &k, in_w, out_w, 0, &mut got, &mut sc);
+                    let calls = PAIRED_G1_CALLS.with(std::cell::Cell::get);
+                    assert_eq!(got, want, "G={target_g} k_in_w={k_in_w} parity mismatch");
+                    let want_calls = if target_g == 1 { 2 } else { 0 };
+                    assert_eq!(calls, want_calls, "G={target_g} paired call count");
+                    let want_scratch = if target_g <= super::super::SPLIT_FOURS_MAX_GROUPS {
+                        2 * reach
+                    } else {
+                        0
+                    };
+                    assert_eq!(
+                        sc.bytes.len(),
+                        want_scratch,
+                        "G={target_g} took wrong band walk (expected scratch={want_scratch})"
+                    );
+                    found = true;
+                    break;
+                }
+                assert!(found, "did not construct G={target_g} whole-tap kernel");
+            }
+        }
     }
 }
 
