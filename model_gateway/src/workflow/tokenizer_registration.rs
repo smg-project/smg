@@ -2,6 +2,7 @@
 //! deduplication and caching agree.
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Weak},
     time::Duration,
@@ -119,13 +120,28 @@ pub(crate) struct PendingReadyRecovery {
 pub(crate) struct DeferredReadyRecovery {
     pub(crate) model: String,
     pub(crate) handoff_id: String,
-    pub(crate) error: String,
 }
 
 enum FailedLoadMode<'a> {
-    PickReady(&'a dyn Fn(&PendingReadyRecovery) -> bool),
-    ResolveDeferred(&'a dyn Fn(&PendingReadyRecovery) -> bool),
-    DeferToEvents,
+    PickReady {
+        error: &'a str,
+        is_ready: &'a dyn Fn(&PendingReadyRecovery) -> bool,
+    },
+    ResolveDeferred {
+        is_ready: &'a dyn Fn(&PendingReadyRecovery) -> bool,
+    },
+    DeferToEvents {
+        error: &'a str,
+    },
+}
+
+impl<'a> FailedLoadMode<'a> {
+    fn error(&self) -> Option<&'a str> {
+        match self {
+            Self::PickReady { error, .. } | Self::DeferToEvents { error } => Some(error),
+            Self::ResolveDeferred { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -133,7 +149,9 @@ struct ModelLoadState {
     in_flight: u32,
     failure: Option<TokenizerLoadFailure>,
     removed_during_flight: bool,
+    no_source_during_flight: bool,
     handoff_job_id: Option<String>,
+    deferred_error: Option<String>,
     active_candidates: HashMap<String, TokenizerCandidate>,
     pending_recoveries: VecDeque<PendingReadyRecovery>,
 }
@@ -145,7 +163,9 @@ impl ModelLoadState {
 
     fn clear_flight(&mut self) {
         self.removed_during_flight = false;
+        self.no_source_during_flight = false;
         self.handoff_job_id = None;
+        self.deferred_error = None;
         self.active_candidates.clear();
         self.pending_recoveries.clear();
     }
@@ -155,6 +175,7 @@ impl ModelLoadState {
             self.active_candidates.remove(id);
             if self.handoff_job_id.as_deref() == Some(id) {
                 self.handoff_job_id = None;
+                self.deferred_error = None;
             }
         }
     }
@@ -176,6 +197,7 @@ impl ModelLoadState {
                 let handoff_id = TokenizerRegistry::generate_id();
                 self.in_flight = 1;
                 self.handoff_job_id = Some(handoff_id.clone());
+                self.deferred_error = None;
                 self.active_candidates.clear();
                 self.active_candidates
                     .insert(handoff_id.clone(), r.candidate.clone());
@@ -227,16 +249,19 @@ impl TokenizerLoadFailures {
         state.in_flight += 1;
         state.failure = None;
         state.removed_during_flight = false;
+        state.no_source_during_flight = false;
     }
 
     pub(crate) fn load_started_job(&self, model: &str, job_id: &str, cand: TokenizerCandidate) {
         let mut state = self.by_model.entry(model.to_string()).or_default();
         if state.handoff_job_id.as_deref() == Some(job_id) {
             state.handoff_job_id = None;
+            state.deferred_error = None;
         } else {
             state.in_flight += 1;
             state.failure = None;
             state.removed_during_flight = false;
+            state.no_source_during_flight = false;
         }
         state.active_candidates.insert(job_id.to_owned(), cand);
     }
@@ -269,11 +294,14 @@ impl TokenizerLoadFailures {
         last
     }
 
-    /// Ignore failures while a load is in flight. Otherwise return `true` only when the failure
-    /// changes or first appears, so callers can log it once per model and entry.
+    /// Defer [`TokenizerLoadFailure::NoSource`] and ignore other failures while a load is in
+    /// flight. Otherwise return `true` only when the failure changes or first appears.
     pub fn record(&self, model: &str, failure: TokenizerLoadFailure) -> bool {
         let mut state = self.by_model.entry(model.to_string()).or_default();
         if state.in_flight > 0 {
+            if matches!(failure, TokenizerLoadFailure::NoSource) {
+                state.no_source_during_flight = true;
+            }
             return false;
         }
         let newly = state.failure.as_ref() != Some(&failure);
@@ -311,8 +339,8 @@ impl TokenizerLoadFailures {
         had
     }
 
-    /// Remove idle state for `model`, or clear stale deletion state while preserving in-flight
-    /// counts, only when `should_clear` still holds under the entry lock.
+    /// Remove idle state for `model`, or clear stale in-flight failure markers while preserving
+    /// in-flight counts, only when `should_clear` still holds under the entry lock.
     pub(crate) fn clear_if_idle(&self, model: &str, should_clear: impl FnOnce() -> bool) -> bool {
         let Entry::Occupied(mut entry) = self.by_model.entry(model.to_owned()) else {
             return false;
@@ -326,6 +354,7 @@ impl TokenizerLoadFailures {
         }
         let state = entry.get_mut();
         state.removed_during_flight = false;
+        state.no_source_during_flight = false;
         state.failure = None;
         state.pending_recoveries.clear();
         false
@@ -386,7 +415,8 @@ impl TokenizerLoadFailures {
     }
 
     /// Finalize a successful load under the entry lock, retiring `job_id`'s candidate and
-    /// preserving [`TokenizerLoadFailure::Removed`] while `model` is absent from `registry`.
+    /// preserving [`TokenizerLoadFailure::Removed`] or [`TokenizerLoadFailure::NoSource`]
+    /// while `model` is absent from `registry`.
     pub(crate) fn finish_successful_load(
         &self,
         registry: &TokenizerRegistry,
@@ -395,6 +425,7 @@ impl TokenizerLoadFailures {
         job_id: Option<&str>,
     ) {
         let mut warn_removed = false;
+        let mut warn_no_source = false;
         let Some(mut s) = self.by_model.get_mut(model) else {
             return;
         };
@@ -402,9 +433,11 @@ impl TokenizerLoadFailures {
         s.in_flight = s.in_flight.saturating_sub(1);
         let published = registry.contains(model);
         let removed = s.is_removed();
+        let no_source = s.no_source_during_flight;
         if published {
             s.failure = None;
             s.removed_during_flight = false;
+            s.no_source_during_flight = false;
             s.pending_recoveries.clear();
             if s.in_flight == 0 {
                 s.clear_flight();
@@ -421,6 +454,15 @@ impl TokenizerLoadFailures {
             } else {
                 s.removed_during_flight = true;
             }
+        } else if no_source {
+            if s.in_flight == 0 {
+                s.clear_flight();
+                if workers.contains_canonical_model(model) {
+                    warn_no_source = s.set_terminal(TokenizerLoadFailure::NoSource);
+                } else {
+                    s.failure = None;
+                }
+            }
         } else {
             s.failure = None;
             if s.in_flight == 0 {
@@ -431,6 +473,8 @@ impl TokenizerLoadFailures {
         self.forget_if_blank(model);
         if warn_removed {
             warn_tokenizer_removed(model);
+        } else if warn_no_source {
+            warn_tokenizer_no_source(model);
         }
     }
 
@@ -450,8 +494,10 @@ impl TokenizerLoadFailures {
             workers,
             model,
             job_id,
-            error,
-            FailedLoadMode::PickReady(&is_ready),
+            FailedLoadMode::PickReady {
+                error,
+                is_ready: &is_ready,
+            },
         )
     }
 
@@ -468,8 +514,9 @@ impl TokenizerLoadFailures {
             workers,
             &deferred.model,
             Some(&deferred.handoff_id),
-            &deferred.error,
-            FailedLoadMode::ResolveDeferred(&is_ready),
+            FailedLoadMode::ResolveDeferred {
+                is_ready: &is_ready,
+            },
         )
     }
 
@@ -485,8 +532,7 @@ impl TokenizerLoadFailures {
             workers,
             model,
             None,
-            error,
-            FailedLoadMode::DeferToEvents,
+            FailedLoadMode::DeferToEvents { error },
         );
     }
 
@@ -501,11 +547,11 @@ impl TokenizerLoadFailures {
         if !self.send_deferred_recovery(DeferredReadyRecovery {
             model: model.to_owned(),
             handoff_id: handoff_id.clone(),
-            error: error.to_owned(),
         }) {
             return false;
         }
         state.handoff_job_id = Some(handoff_id);
+        state.deferred_error = Some(error.to_owned());
         true
     }
 
@@ -515,38 +561,44 @@ impl TokenizerLoadFailures {
         workers: &WorkerRegistry,
         model: &str,
         job_id: Option<&str>,
-        error: &str,
         mode: FailedLoadMode<'_>,
     ) -> Option<(String, TokenizerCandidate)> {
         let mut warn_removed = false;
-        let mut warn_failed = false;
-        let mut debug_unserved = false;
+        let mut warn_failed = None;
+        let mut debug_unserved = None;
         if let Some(mut s) = self.by_model.get_mut(model) {
-            if matches!(mode, FailedLoadMode::ResolveDeferred(_))
-                && s.handoff_job_id.as_deref() != job_id
-            {
-                return None;
-            }
+            let error = match mode.error() {
+                Some(error) => Cow::Borrowed(error),
+                None => {
+                    if s.handoff_job_id.as_deref() != job_id {
+                        return None;
+                    }
+                    Cow::Owned(s.deferred_error.take()?)
+                }
+            };
             s.retire_job(job_id);
             if s.in_flight > 1 {
+                if s.deferred_error.is_some() {
+                    s.deferred_error = Some(error.into_owned());
+                }
                 s.in_flight -= 1;
                 return None;
             }
-            if matches!(mode, FailedLoadMode::DeferToEvents) && s.handoff_job_id.is_some() {
+            if matches!(mode, FailedLoadMode::DeferToEvents { .. }) && s.handoff_job_id.is_some() {
                 return None;
             }
             let published = registry.contains(model);
             let removed = s.is_removed();
             if !published && !removed {
                 match mode {
-                    FailedLoadMode::PickReady(is_ready)
-                    | FailedLoadMode::ResolveDeferred(is_ready) => {
+                    FailedLoadMode::PickReady { is_ready, .. }
+                    | FailedLoadMode::ResolveDeferred { is_ready } => {
                         if let Some(handoff) = s.take_ready_handoff(is_ready) {
                             return Some(handoff);
                         }
                     }
-                    FailedLoadMode::DeferToEvents => {
-                        if self.try_defer_failed_load(&mut s, model, error) {
+                    FailedLoadMode::DeferToEvents { .. } => {
+                        if self.try_defer_failed_load(&mut s, model, &error) {
                             return None;
                         }
                     }
@@ -560,32 +612,36 @@ impl TokenizerLoadFailures {
                 let failure = if removed {
                     TokenizerLoadFailure::Removed
                 } else {
-                    TokenizerLoadFailure::Failed(error.to_owned())
+                    TokenizerLoadFailure::Failed(error.as_ref().to_owned())
                 };
                 let newly = s.set_terminal(failure);
                 warn_removed = removed && newly;
-                warn_failed = !removed && newly;
+                if !removed && newly {
+                    warn_failed = Some(error.into_owned());
+                }
             } else {
                 s.failure = None;
-                debug_unserved = true;
+                debug_unserved = Some(error.into_owned());
             }
             drop(s);
             self.forget_if_blank(model);
-        } else if !matches!(mode, FailedLoadMode::ResolveDeferred(_)) && !registry.contains(model) {
+        } else if let Some(error) = mode.error().filter(|_| !registry.contains(model)) {
             if workers.contains_canonical_model(model) {
-                warn_failed = self.record(model, TokenizerLoadFailure::Failed(error.to_owned()));
+                if self.record(model, TokenizerLoadFailure::Failed(error.to_owned())) {
+                    warn_failed = Some(error.to_owned());
+                }
             } else {
-                debug_unserved = true;
+                debug_unserved = Some(error.to_owned());
             }
         }
         if warn_removed {
             warn_tokenizer_removed(model);
-        } else if warn_failed {
-            warn_tokenizer_failed(model, error);
-        } else if debug_unserved {
+        } else if let Some(err) = warn_failed {
+            warn_tokenizer_failed(model, &err);
+        } else if let Some(err) = debug_unserved {
             debug!(
                 name = %model,
-                error = %error,
+                error = %err,
                 "Tokenizer load failed for a name no served model carries; nothing to record"
             );
         }
@@ -633,13 +689,15 @@ impl TokenizerLoadFailures {
         }
     }
 
-    /// Models holding a terminal failure or an in-flight removal marker to reconcile.
+    /// Models holding a terminal failure or an in-flight failure marker to reconcile.
     pub(crate) fn failed_models(&self) -> Vec<String> {
         self.by_model
             .iter()
             .filter(|entry| {
                 let state = entry.value();
-                (state.in_flight == 0 && state.failure.is_some()) || state.removed_during_flight
+                (state.in_flight == 0 && state.failure.is_some())
+                    || state.removed_during_flight
+                    || state.no_source_during_flight
             })
             .map(|entry| entry.key().clone())
             .collect()
@@ -664,6 +722,13 @@ fn warn_tokenizer_removed(model: &str) {
     warn!(
         model = %model,
         "Tokenizer removed for a served model; its requests answer 503 tokenizer_load_failed until a tokenizer is registered"
+    );
+}
+
+fn warn_tokenizer_no_source(model: &str) {
+    warn!(
+        model = %model,
+        "No tokenizer source for a served model; its requests answer 503 tokenizer_load_failed until a tokenizer is registered"
     );
 }
 
