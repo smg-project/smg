@@ -664,3 +664,134 @@ async fn tonic_encode_body_flushes_one_load_batch_per_frame_under_backpressure()
         "rank 1 must be stamped lazily after the 200ms transport backpressure wait"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn terminal_engine_disconnect_ends_load_stream_immediately_without_heartbeats() {
+    use std::sync::atomic::AtomicBool;
+
+    use tonic::Code;
+
+    struct LiveRanks {
+        inner: Arc<Ranks>,
+        alive: AtomicBool,
+        closed_tx: watch::Sender<bool>,
+    }
+
+    impl RankedLoads for LiveRanks {
+        fn rank_ids(&self, ranks: &mut Vec<i32>) {
+            self.inner.rank_ids(ranks);
+        }
+
+        fn rank_record(&self, rank: i32) -> Option<common::EngineLoad> {
+            self.alive
+                .load(Ordering::Acquire)
+                .then(|| self.inner.rank_record(rank))
+                .flatten()
+        }
+
+        fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
+            Some(self.closed_tx.subscribe())
+        }
+    }
+
+    let (closed_tx, _) = watch::channel(false);
+    let source = Arc::new(LiveRanks {
+        inner: Ranks::new(vec![Some(idle(1)), Some(idle(2))]),
+        alive: AtomicBool::new(true),
+        closed_tx,
+    });
+    let mut queued = load_records(
+        Arc::clone(&source) as Arc<dyn RankedLoads>,
+        Some(source.inner.signal.clone()),
+        production(),
+    );
+    let first = read(&mut queued).await;
+    assert_eq!(rank_of(&first), 0);
+
+    let (parked_tx, _) = watch::channel(false);
+    let parked_source = Arc::new(LiveRanks {
+        inner: Ranks::new(vec![Some(idle(3))]),
+        alive: AtomicBool::new(true),
+        closed_tx: parked_tx,
+    });
+    let mut parked = load_records(
+        Arc::clone(&parked_source) as Arc<dyn RankedLoads>,
+        Some(parked_source.inner.signal.clone()),
+        production(),
+    );
+    let _ = read(&mut parked).await;
+
+    source.alive.store(false, Ordering::Release);
+    source.closed_tx.send_replace(true);
+    let queued_err = queued
+        .next()
+        .await
+        .expect("error item")
+        .expect_err("buffered rank 1 must be discarded on terminal disconnect");
+    assert_eq!(queued_err.code(), Code::Unavailable);
+    assert_eq!(queued_err.message(), "engine is not alive");
+    assert!(queued.next().await.is_none());
+
+    let (min_gap_tx, _) = watch::channel(false);
+    let min_gap_source = Arc::new(LiveRanks {
+        inner: Ranks::new(vec![Some(idle(4))]),
+        alive: AtomicBool::new(true),
+        closed_tx: min_gap_tx,
+    });
+    let mut min_gap_parked = load_records(
+        Arc::clone(&min_gap_source) as Arc<dyn RankedLoads>,
+        Some(min_gap_source.inner.signal.clone()),
+        production(),
+    );
+    let _ = read(&mut min_gap_parked).await;
+    {
+        let min_gap_next = min_gap_parked.next();
+        tokio::pin!(min_gap_next);
+        assert!(
+            futures::poll!(min_gap_next.as_mut()).is_pending(),
+            "stream must yield once before entering min_gap wait"
+        );
+        assert!(
+            futures::poll!(min_gap_next.as_mut()).is_pending(),
+            "stream must enter its min_gap wait before disconnect"
+        );
+        let dead_at = Instant::now();
+        min_gap_source.alive.store(false, Ordering::Release);
+        min_gap_source.closed_tx.send_replace(true);
+        let err = tokio::time::timeout(Duration::from_secs(1), min_gap_next)
+            .await
+            .expect("min_gap stream resolves immediately")
+            .expect("error item")
+            .expect_err("min_gap stream ends with Unavailable");
+        assert_eq!(err.code(), Code::Unavailable);
+        assert_eq!(err.message(), "engine is not alive");
+        assert_eq!(dead_at.elapsed(), Duration::ZERO);
+    }
+    assert!(min_gap_parked.next().await.is_none());
+
+    tokio::time::advance(production().min_gap).await;
+    {
+        let parked_next = parked.next();
+        tokio::pin!(parked_next);
+        assert!(
+            futures::poll!(parked_next.as_mut()).is_pending(),
+            "parked stream must yield once before entering its wait"
+        );
+        assert!(
+            futures::poll!(parked_next.as_mut()).is_pending(),
+            "parked stream must enter its wait before disconnect"
+        );
+        let dead_at = Instant::now();
+        parked_source.alive.store(false, Ordering::Release);
+        parked_source.closed_tx.send_replace(true);
+        let parked_err = tokio::time::timeout(Duration::from_secs(1), parked_next)
+            .await
+            .expect("parked stream resolves immediately")
+            .expect("error item")
+            .expect_err("parked stream ends with Unavailable");
+        assert_eq!(parked_err.code(), Code::Unavailable);
+        assert_eq!(parked_err.message(), "engine is not alive");
+        assert_eq!(dead_at.elapsed(), Duration::ZERO);
+    }
+    assert!(parked.next().await.is_none());
+}
