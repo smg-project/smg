@@ -140,7 +140,7 @@ Otherwise it asks for the load records alone, and opens no stream where its load
 A controller asks a worker for its cache events where the worker's registration asks for them, or, for a worker its own discovery found, where the document in force reads cache events for the worker's first model: its record states that at the find, and again behind each document applied later.
 Otherwise it asks for the load records alone, on every replica: its load monitor wants the loads of every worker the replica dials.
 It asks for an engine's cache events on one stream: a data-parallel engine's rank 0 streams every rank's events.
-For the ranks above 0 it opens one stream of load records alone, and each rank takes its own records from it.
+Each upper rank takes its load records from that stream, or all ranks share one stream of load records alone when none reads cache events.
 
 The collector hands the load records to the load monitor and the cache events to the index of cache events (section 4.5).
 Only a worker dialed over gRPC has such a stream; the monitor polls the others.
