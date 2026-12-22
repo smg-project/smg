@@ -130,7 +130,7 @@ fn decode_prices_active_kv_after_credit_release() {
     let workers = ["http://a:1", "http://b:2", "http://c:3"]
         .map(|url| worker_with_model_aliases(url, "model", &[], WorkerType::Decode));
     let at = Instant::now() + Duration::from_millis(2);
-    COUNT_WAITS.set(Vec::new());
+    DECODE_WAITS.set(Vec::new());
     let mut storage = None;
     for third in [Some(128_000), Some(0), None] {
         let records = PoolRecords::new(&workers, &spec, &clock);
@@ -188,10 +188,10 @@ fn decode_prices_active_kv_after_credit_release() {
             });
             assert_eq!(reads.get(), 3);
             // Switching from complete to mixed coverage must reuse the same allocation.
-            let waits = COUNT_WAITS.take();
+            let waits = DECODE_WAITS.take();
             assert!(waits.capacity() >= workers.len());
             assert_eq!(*storage.get_or_insert(waits.as_ptr()), waits.as_ptr());
-            COUNT_WAITS.set(waits);
+            DECODE_WAITS.set(waits);
             assert_eq!(all[0] > all[1], third == Some(0));
             if third.is_none() {
                 assert_eq!(
@@ -252,6 +252,45 @@ fn decode_work_rounds_once_above_f32_integer_precision() {
         let mut full = [0.0; 2];
         ll.score_front(&facts, &pool, &[0, 1], &[0, 1], &mut full);
         assert_eq!([pair, full], [expected; 2]);
+    }
+}
+
+#[test]
+fn decode_price_bounds_match_subtracting_kv_already_used_by_transfers() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let sent = SentCredit {
+        requests: 2,
+        tokens: 5_000,
+        unsized_requests: 1,
+    };
+    for (running, queued, waiting) in [(0, 0, 0), (0, 1, 35_000), (2, 1, 0), (2, 1, 128), (4, 0, 0)]
+    {
+        let row = LoadRow {
+            running,
+            queued,
+            waiting_uncached_tokens: waiting,
+            ..Default::default()
+        };
+        let reported = f64::from(running + queued);
+        let base = ll.decode_base_reported(&row);
+        for active in [0, 1024, 35_000, 40_000, 60_000, 450_000, u32::MAX] {
+            for in_flight in [0, 3, 4, 7, 16, 1024] {
+                let missing = (f64::from(in_flight) - reported - 2.0).max(0.0);
+                for pool_mean in [0, 512, 1024, 1025, 10_000, 150_000, u32::MAX] {
+                    let price = f64::from(pool_mean).max(1024.0);
+                    let excess = (f64::from(active) - base.max(reported * price)).max(0.0);
+                    let extra = (missing * price - excess).max(missing * 1024.0);
+                    let expected = (base.max(f64::from(active)) + 6024.0 + extra) as f32;
+                    let owed =
+                        ll.owed_row(&row, in_flight, sent, 1024.0, Some((active, pool_mean)));
+                    assert_eq!(
+                        owed.to_bits(),
+                        expected.to_bits(),
+                        "{row:?} {active} {in_flight} {pool_mean}"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -2784,7 +2823,7 @@ fn scoped_walk_repricing_matches_owed_row_and_absorbs_transfer_excess() {
         "walk repricing must match wait_of(owed_row) to the bit"
     );
 
-    // A second lookup would lose both sends and price three unaccounted requests instead of one.
+    // A send landing on d1 while d2 is read must not change the price of d1.
     use crate::tracking::rank_credit::SendSize;
     struct RacingSends {
         calls: [Cell<u32>; 3],
@@ -2799,7 +2838,10 @@ fn scoped_walk_repricing_matches_owed_row_and_absorbs_transfer_excess() {
         fn entry(&self, row: &Candidate) -> Option<(&RankCredit, u64)> {
             let slot = &self.calls[row.position as usize];
             slot.set(slot.get() + 1);
-            (row.position == 1 && slot.get() == 1).then_some((&self.credit, 0))
+            if row.position == 2 {
+                self.credit.record(3, SendSize::stated(1_024));
+            }
+            (row.position == 1).then_some((&self.credit, 0))
         }
     }
     let racing = RacingSends {
@@ -2812,15 +2854,20 @@ fn scoped_walk_repricing_matches_owed_row_and_absorbs_transfer_excess() {
     credited[1].in_flight = 4;
     let mut raced_waits = [0.0f32; 3];
     let mut raced_walked = Walked::default();
+    let reads = Cell::new(0);
     ll.walk::<true, true>(
         &facts,
         &credited,
         &[0, 1, 2],
         &mut raced_waits,
-        |c| c.load.as_ref(),
+        |c| {
+            reads.set(reads.get() + 1);
+            c.load.as_ref()
+        },
         &racing,
         &mut raced_walked,
     );
+    assert_eq!(reads.get(), credited.len());
     assert_eq!(
         racing.calls.each_ref().map(Cell::get),
         [1, 1, 1],
@@ -2833,6 +2880,11 @@ fn scoped_walk_repricing_matches_owed_row_and_absorbs_transfer_excess() {
     };
     let owed = ll.owed_row(r1, 4, credit, 1024.0, Some((35_000, 10_000)));
     assert_eq!(owed, 51_024.0);
+    let late = racing.credit.sent_now();
+    assert_eq!(
+        ll.owed_row(r1, 4, late, 1024.0, Some((35_000, 10_000))),
+        42_048.0
+    );
     assert_eq!(
         raced_waits[1].to_bits(),
         ll.wait_of(r1, owed, ll.default_throughput).to_bits(),
