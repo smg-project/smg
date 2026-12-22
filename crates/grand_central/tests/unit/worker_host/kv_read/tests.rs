@@ -1,7 +1,15 @@
-use std::time::Instant;
+use std::{
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    time::Instant,
+};
 
+use kv_index::{
+    ChainBlockMap, ContentHash, GroupKind, GroupViews, SequenceHash, ShardedChainIndex, StoredBlock,
+};
 use smg_worker::{
-    identity::basic::Worker, kv_events::port::BatchOutcome, registry::WorkerRegistry,
+    identity::basic::Worker,
+    kv_events::port::{BatchFacts, BatchOutcome},
+    registry::WorkerRegistry,
     test_support::ready_worker,
 };
 
@@ -541,15 +549,29 @@ fn multi_shard_event_index_lookup_and_reuse_stay_dense_across_shards() {
     assert_eq!(kept, [(peer, 2)]);
 }
 
+fn blk(h: u64) -> StoredBlock {
+    StoredBlock {
+        seq_hash: SequenceHash(h),
+        content_hash: ContentHash(h),
+    }
+}
+
+fn clear_lane(tables: &KvTables, row: WorkerId, seq: u64) {
+    let facts = BatchFacts {
+        sequence: seq,
+        ..BatchFacts::default()
+    };
+    let outcome = tables.admit_through(row, 0, facts, &mut |lane| {
+        let mut map = std::mem::take(lane.map());
+        lane.cleared(&mut map);
+        *lane.map() = map;
+    });
+    assert_eq!(outcome, BatchOutcome::Applied);
+}
+
 #[test]
 fn cross_shard_handoff_keeps_holds_a_block_true() {
-    use std::sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Barrier,
-    };
-
-    use kv_index::SequenceHash;
-    use smg_worker::kv_events::port::BatchFacts;
+    use std::sync::Barrier;
 
     let bed = Bed::new();
     let rows: Vec<_> = (0..9usize)
@@ -569,18 +591,6 @@ fn cross_shard_handoff_keeps_holds_a_block_true() {
         let outcome = bed.tables.admit_through(row, 0, facts, &mut |lane| {
             let mut map = std::mem::take(lane.map());
             lane.removed(&[SequenceHash(1_000 * stored_seq + content)], &mut map);
-            *lane.map() = map;
-        });
-        assert_eq!(outcome, BatchOutcome::Applied);
-    };
-    let clear_lane = |row: WorkerId, seq: u64| {
-        let facts = BatchFacts {
-            sequence: seq,
-            ..BatchFacts::default()
-        };
-        let outcome = bed.tables.admit_through(row, 0, facts, &mut |lane| {
-            let mut map = std::mem::take(lane.map());
-            lane.cleared(&mut map);
             *lane.map() = map;
         });
         assert_eq!(outcome, BatchOutcome::Applied);
@@ -632,7 +642,7 @@ fn cross_shard_handoff_keeps_holds_a_block_true() {
                 BatchOutcome::Applied
             );
             seq0 += 1;
-            clear_lane(rows[0], seq0);
+            clear_lane(&bed.tables, rows[0], seq0);
 
             seq0 += 1;
             assert_eq!(
@@ -701,7 +711,7 @@ fn cross_shard_handoff_keeps_holds_a_block_true() {
                 break;
             }
             seq0 += 1;
-            clear_lane(rows[0], seq0);
+            clear_lane(&bed.tables, rows[0], seq0);
             seq0 += 1;
             assert_eq!(
                 stored_chain(&bed.tables, rows[0], seq0, &[11]),
@@ -736,23 +746,53 @@ fn cross_shard_handoff_keeps_holds_a_block_true() {
     assert!(!index.holds_a_block());
 }
 
-#[test]
-fn cross_shard_prefix_handoff_never_false_misses() {
-    use std::sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Barrier,
-    };
+fn run_coordinated_rounds<S>(
+    rounds: usize,
+    state: &mut S,
+    mut writer_step: impl FnMut(&mut S, usize),
+    mut cleanup: impl FnMut(&mut S, usize),
+    mut reader_round: impl FnMut(&AtomicBool) + Send,
+) {
+    use std::sync::mpsc;
 
-    use kv_index::{ContentHash, SequenceHash, StoredBlock};
-    use smg_worker::kv_events::port::BatchFacts;
-
-    struct Stop<'a>(&'a AtomicBool);
-    impl Drop for Stop<'_> {
+    struct Finish<'a>(&'a AtomicBool);
+    impl Drop for Finish<'_> {
         fn drop(&mut self) {
             self.0.store(true, Ordering::Release);
         }
     }
 
+    let round_done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let (go_tx, go_rx) = mpsc::sync_channel::<()>(0);
+        let (settle_tx, settle_rx) = mpsc::sync_channel::<()>(0);
+        let _finish = Finish(&round_done);
+        let round_done_ref = &round_done;
+        scope.spawn(move || {
+            while go_rx.recv().is_ok() {
+                reader_round(round_done_ref);
+                if settle_tx.send(()).is_err() {
+                    break;
+                }
+            }
+        });
+        for round in 0..rounds {
+            round_done.store(false, Ordering::Release);
+            if go_tx.send(()).is_err() {
+                break;
+            }
+            writer_step(state, round);
+            round_done.store(true, Ordering::Release);
+            if settle_rx.recv().is_err() {
+                break;
+            }
+            cleanup(state, round);
+        }
+    });
+}
+
+#[test]
+fn cross_shard_prefix_handoff_never_false_misses() {
     let bed = Bed::new();
     let rows: Vec<_> = (0..10usize)
         .map(|at| bed.row(&format!("http://p{at}:8000"), MODEL))
@@ -776,18 +816,6 @@ fn cross_shard_prefix_handoff_never_false_misses() {
         BatchOutcome::Applied
     );
 
-    let clear_lane = |row: WorkerId, seq: u64| {
-        let facts = BatchFacts {
-            sequence: seq,
-            ..BatchFacts::default()
-        };
-        let outcome = bed.tables.admit_through(row, 0, facts, &mut |lane| {
-            let mut map = std::mem::take(lane.map());
-            lane.cleared(&mut map);
-            *lane.map() = map;
-        });
-        assert_eq!(outcome, BatchOutcome::Applied);
-    };
     let remove_pair = |row: WorkerId, seq: u64, stored_seq: u64| {
         let facts = BatchFacts {
             sequence: seq,
@@ -811,14 +839,33 @@ fn cross_shard_prefix_handoff_never_false_misses() {
     both[n0 as usize / 64] |= 1u64 << (n0 % 64);
     both[n8 as usize / 64] |= 1u64 << (n8 % 64);
 
-    let started = Barrier::new(2);
-    let done = AtomicBool::new(false);
+    // One single-direction handoff per coordinated round settles well below the 16-pass bound.
     let reads = AtomicUsize::new(0);
     let (mut seq0, mut seq8) = (1u64, 0u64);
-    std::thread::scope(|scope| {
-        let _stop = Stop(&done);
-        scope.spawn(|| {
-            started.wait();
+    run_coordinated_rounds(
+        500,
+        &mut (),
+        |(), round| {
+            if round % 2 == 0 {
+                seq8 += 1;
+                assert_eq!(
+                    stored_chain(&bed.tables, rows[8], seq8, &[11, 22]),
+                    BatchOutcome::Applied
+                );
+                seq0 += 1;
+                clear_lane(&bed.tables, rows[0], seq0);
+            } else {
+                seq0 += 1;
+                assert_eq!(
+                    stored_chain(&bed.tables, rows[0], seq0, &[11, 22]),
+                    BatchOutcome::Applied
+                );
+                seq8 += 1;
+                remove_pair(rows[8], seq8, seq8 - 1);
+            }
+        },
+        |(), _| {},
+        |round_done| {
             let mut kept = Vec::new();
             loop {
                 index.deepest_into(&[11, 22], 4, &both, 4, &mut |_| 0, &mut kept);
@@ -827,30 +874,12 @@ fn cross_shard_prefix_handoff_never_false_misses() {
                     "false miss during cross-shard prefix handoff: {kept:?}"
                 );
                 reads.fetch_add(1, Ordering::Relaxed);
-                if done.load(Ordering::Acquire) {
+                if round_done.load(Ordering::Acquire) {
                     break;
                 }
             }
-        });
-        started.wait();
-        for _ in 0..500 {
-            seq8 += 1;
-            assert_eq!(
-                stored_chain(&bed.tables, rows[8], seq8, &[11, 22]),
-                BatchOutcome::Applied
-            );
-            seq0 += 1;
-            clear_lane(rows[0], seq0);
-
-            seq0 += 1;
-            assert_eq!(
-                stored_chain(&bed.tables, rows[0], seq0, &[11, 22]),
-                BatchOutcome::Applied
-            );
-            seq8 += 1;
-            remove_pair(rows[8], seq8, seq8 - 1);
-        }
-    });
+        },
+    );
     assert!(reads.load(Ordering::Relaxed) > 0);
 
     let extend_22 = |row: WorkerId, seq: u64, base_seq: u64| {
@@ -894,13 +923,28 @@ fn cross_shard_prefix_handoff_never_false_misses() {
         BatchOutcome::Applied
     );
     let mut seq0_22 = base0;
-    let started = Barrier::new(2);
-    let done = AtomicBool::new(false);
+    let mut seq8_22 = 0u64;
     let suffix_reads = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        let _stop = Stop(&done);
-        scope.spawn(|| {
-            started.wait();
+    run_coordinated_rounds(
+        500,
+        &mut (),
+        |(), round| {
+            if round % 2 == 0 {
+                seq8 += 1;
+                seq8_22 = seq8;
+                extend_22(rows[8], seq8_22, base8);
+                seq0 += 1;
+                drop_22(rows[0], seq0, seq0_22);
+            } else {
+                seq0 += 1;
+                seq0_22 = seq0;
+                extend_22(rows[0], seq0_22, base0);
+                seq8 += 1;
+                drop_22(rows[8], seq8, seq8_22);
+            }
+        },
+        |(), _| {},
+        |round_done| {
             let mut kept = Vec::new();
             loop {
                 index.deepest_into(&[11, 22], 4, &both, 1, &mut |_| 0, &mut kept);
@@ -909,44 +953,21 @@ fn cross_shard_prefix_handoff_never_false_misses() {
                     "partial depth drop during cross-shard suffix handoff: {kept:?}"
                 );
                 suffix_reads.fetch_add(1, Ordering::Relaxed);
-                if done.load(Ordering::Acquire) {
+                if round_done.load(Ordering::Acquire) {
                     break;
                 }
             }
-        });
-        started.wait();
-        for _ in 0..500 {
-            seq8 += 1;
-            let s8 = seq8;
-            extend_22(rows[8], s8, base8);
-            seq0 += 1;
-            drop_22(rows[0], seq0, seq0_22);
-
-            seq0 += 1;
-            seq0_22 = seq0;
-            extend_22(rows[0], seq0_22, base0);
-            seq8 += 1;
-            drop_22(rows[8], seq8, s8);
-        }
-    });
+        },
+    );
     assert!(suffix_reads.load(Ordering::Relaxed) > 0);
 }
 
 #[test]
 fn deepest_sharded_retries_negative_probe_when_generation_changes() {
-    use kv_index::{
-        ChainBlockMap, ContentHash, GroupKind, GroupViews, SequenceHash, ShardedChainIndex,
-        StoredBlock,
-    };
-
     let index = ShardedChainIndex::new(2, 128);
     let w0 = index.intern_worker_in(0, "w0").expect("w0");
     let w1 = index.intern_worker_in(1, "w1").expect("w1");
     let (mut m0, mut m1) = (ChainBlockMap::new(), ChainBlockMap::new());
-    let blk = |h: u64| StoredBlock {
-        seq_hash: SequenceHash(h),
-        content_hash: ContentHash(h),
-    };
     index
         .apply_stored(w0, &[blk(99)], None, &mut m0)
         .expect("anchor shard 0");
@@ -965,7 +986,7 @@ fn deepest_sharded_retries_negative_probe_when_generation_changes() {
         &groups,
         |_| {
             calls += 1;
-            7
+            (7, false)
         },
         &[11, 22],
         4,
@@ -984,7 +1005,7 @@ fn deepest_sharded_retries_negative_probe_when_generation_changes() {
         &groups,
         |_| {
             single_calls += 1;
-            0
+            (0, false)
         },
         &[11, 22],
         4,
@@ -1003,7 +1024,7 @@ fn deepest_sharded_retries_negative_probe_when_generation_changes() {
         &groups,
         |_| {
             tick += 1;
-            tick
+            (tick, false)
         },
         &[11, 22],
         4,
@@ -1031,7 +1052,7 @@ fn deepest_sharded_retries_negative_probe_when_generation_changes() {
                     .apply_stored(w0, &[blk(11), blk(22)], None, &mut m0)
                     .expect("handoff store");
             }
-            u64::from(handoff_calls >= 3 && shard == 0)
+            (u64::from(handoff_calls >= 3 && shard == 0), false)
         },
         &[11, 22],
         4,
@@ -1061,7 +1082,7 @@ fn deepest_sharded_retries_negative_probe_when_generation_changes() {
                     .apply_stored(w0, &[blk(31), blk(32)], None, &mut m0)
                     .expect("walk handoff");
             }
-            u64::from(walk_calls >= 4 && shard == 1)
+            (u64::from(walk_calls >= 4 && shard == 1), false)
         },
         &[31, 32],
         4,
@@ -1091,7 +1112,7 @@ fn deepest_sharded_retries_negative_probe_when_generation_changes() {
                     .apply_stored(w0, &[blk(62)], Some(SequenceHash(61)), &mut m0)
                     .expect("deeper handoff");
             }
-            u64::from(partial_calls >= 3 && shard == 0)
+            (u64::from(partial_calls >= 3 && shard == 0), false)
         },
         &[61, 62],
         4,
@@ -1122,7 +1143,7 @@ fn deepest_sharded_retries_negative_probe_when_generation_changes() {
                     .apply_stored(ew0, &[blk(41)], None, &mut em0)
                     .expect("active-0 handoff");
             }
-            u64::from(empty_calls >= 4 && shard == 1)
+            (u64::from(empty_calls >= 4 && shard == 1), false)
         },
         &[41],
         4,
@@ -1148,7 +1169,7 @@ fn deepest_sharded_retries_negative_probe_when_generation_changes() {
                     .apply_stored(w0, &[blk(51), blk(52)], None, &mut m0)
                     .expect("score_into handoff");
             }
-            u64::from(score_calls >= 4 && shard == 1)
+            (u64::from(score_calls >= 4 && shard == 1), false)
         },
         &[51, 52],
         4,
@@ -1178,7 +1199,7 @@ fn deepest_sharded_retries_negative_probe_when_generation_changes() {
                     .apply_stored(w1, &[blk(71), blk(72)], None, &mut m1)
                     .expect("uncapped handoff");
             }
-            u64::from(capped_calls >= 4 && shard == 1)
+            (u64::from(capped_calls >= 4 && shard == 1), false)
         },
         &[71, 72],
         4,
@@ -1193,20 +1214,6 @@ fn deepest_sharded_retries_negative_probe_when_generation_changes() {
 
 #[test]
 fn first_stores_after_clear_never_select_shallower_prefix() {
-    use std::sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Barrier,
-    };
-
-    use smg_worker::kv_events::port::BatchFacts;
-
-    struct Stop<'a>(&'a AtomicBool);
-    impl Drop for Stop<'_> {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
-        }
-    }
-
     let bed = Bed::new();
     let rows: Vec<_> = (0..9usize)
         .map(|at| bed.row(&format!("http://f{at}:8000"), MODEL))
@@ -1215,19 +1222,6 @@ fn first_stores_after_clear_never_select_shallower_prefix() {
     let n0 = index.worker_number("http://f0:8000").expect("shard 0");
     let n8 = index.worker_number("http://f8:8000").expect("shard 1");
     assert!(n0 < 128 && (128..256).contains(&n8));
-
-    let clear_lane = |row: WorkerId, seq: u64| {
-        let facts = BatchFacts {
-            sequence: seq,
-            ..BatchFacts::default()
-        };
-        let outcome = bed.tables.admit_through(row, 0, facts, &mut |lane| {
-            let mut map = std::mem::take(lane.map());
-            lane.cleared(&mut map);
-            *lane.map() = map;
-        });
-        assert_eq!(outcome, BatchOutcome::Applied);
-    };
 
     // Prime and clear both lanes so both remain in the cached eligibility mask while empty.
     assert_eq!(
@@ -1238,22 +1232,41 @@ fn first_stores_after_clear_never_select_shallower_prefix() {
         stored_chain(&bed.tables, rows[8], 1, &[11]),
         BatchOutcome::Applied
     );
-    clear_lane(rows[8], 2);
-    clear_lane(rows[0], 2);
+    clear_lane(&bed.tables, rows[8], 2);
+    clear_lane(&bed.tables, rows[0], 2);
     assert!(!index.holds_a_block());
 
     let mut both = vec![0u64; (n8 as usize + 1).div_ceil(64)];
     both[n0 as usize / 64] |= 1u64 << (n0 % 64);
     both[n8 as usize / 64] |= 1u64 << (n8 % 64);
 
-    let started = Barrier::new(2);
-    let done = AtomicBool::new(false);
     let reads = AtomicUsize::new(0);
     let (mut seq0, mut seq8) = (2u64, 2u64);
-    std::thread::scope(|scope| {
-        let _stop = Stop(&done);
-        scope.spawn(|| {
-            started.wait();
+    run_coordinated_rounds(
+        500,
+        &mut (),
+        |(), round| {
+            // Invariant at every instant: either empty or n0 holds depth 2 (never n8 alone at 1).
+            if round % 2 == 0 {
+                seq0 += 1;
+                assert_eq!(
+                    stored_chain(&bed.tables, rows[0], seq0, &[11, 22]),
+                    BatchOutcome::Applied
+                );
+                seq8 += 1;
+                assert_eq!(
+                    stored_chain(&bed.tables, rows[8], seq8, &[11]),
+                    BatchOutcome::Applied
+                );
+            } else {
+                seq8 += 1;
+                clear_lane(&bed.tables, rows[8], seq8);
+                seq0 += 1;
+                clear_lane(&bed.tables, rows[0], seq0);
+            }
+        },
+        |(), _| {},
+        |round_done| {
             let mut kept = Vec::new();
             loop {
                 index.deepest_into(&[11, 22], 4, &both, 1, &mut |_| 0, &mut kept);
@@ -1262,47 +1275,21 @@ fn first_stores_after_clear_never_select_shallower_prefix() {
                     "first stores after clear exposed shallower prefix: {kept:?}"
                 );
                 reads.fetch_add(1, Ordering::Relaxed);
-                if done.load(Ordering::Acquire) {
+                if round_done.load(Ordering::Acquire) {
                     break;
                 }
             }
-        });
-        started.wait();
-        for _ in 0..500 {
-            // Invariant at every instant: either empty or n0 holds depth 2 (never n8 alone at 1).
-            seq0 += 1;
-            assert_eq!(
-                stored_chain(&bed.tables, rows[0], seq0, &[11, 22]),
-                BatchOutcome::Applied
-            );
-            seq8 += 1;
-            assert_eq!(
-                stored_chain(&bed.tables, rows[8], seq8, &[11]),
-                BatchOutcome::Applied
-            );
-            seq8 += 1;
-            clear_lane(rows[8], seq8);
-            seq0 += 1;
-            clear_lane(rows[0], seq0);
-        }
-    });
+        },
+    );
     assert!(reads.load(Ordering::Relaxed) > 0);
 }
 
 #[test]
 fn discarded_passes_do_not_consume_rng_and_hits_bound_retries() {
-    use kv_index::{
-        ChainBlockMap, ContentHash, GroupViews, SequenceHash, ShardedChainIndex, StoredBlock,
-    };
-
     let index = ShardedChainIndex::new(2, 128);
     let w0 = index.intern_worker_in(0, "w0").expect("w0");
     let w1 = index.intern_worker_in(1, "w1").expect("w1");
     let (mut m0, mut m1) = (ChainBlockMap::new(), ChainBlockMap::new());
-    let blk = |h: u64| StoredBlock {
-        seq_hash: SequenceHash(h),
-        content_hash: ContentHash(h),
-    };
     index
         .apply_stored(w0, &[blk(11), blk(22)], None, &mut m0)
         .expect("w0");
@@ -1325,7 +1312,7 @@ fn discarded_passes_do_not_consume_rng_and_hits_bound_retries() {
             &index,
             2,
             groups,
-            |_| 0,
+            |_| (0, false),
             &[11, 22, 33],
             4,
             &both,
@@ -1349,7 +1336,7 @@ fn discarded_passes_do_not_consume_rng_and_hits_bound_retries() {
             groups,
             |_| {
                 tick += 1;
-                tick
+                (tick, false)
             },
             &[11, 22, 33],
             4,
@@ -1379,7 +1366,7 @@ fn discarded_passes_do_not_consume_rng_and_hits_bound_retries() {
             groups,
             |_| {
                 full_calls += 1;
-                full_calls
+                (full_calls, false)
             },
             &[11, 22],
             4,
@@ -1404,13 +1391,6 @@ fn discarded_passes_do_not_consume_rng_and_hits_bound_retries() {
 
 #[test]
 fn first_store_publishes_holds_only_after_worker_credit() {
-    use std::sync::{
-        atomic::{AtomicBool, Ordering},
-        Barrier,
-    };
-
-    use smg_worker::kv_events::port::BatchFacts;
-
     let bed = Bed::new();
     let rows: Vec<_> = (0..9usize)
         .map(|at| bed.row(&format!("http://c{at}:8000"), MODEL))
@@ -1420,89 +1400,70 @@ fn first_store_publishes_holds_only_after_worker_credit() {
     let n8 = index.worker_number("http://c8:8000").expect("shard 1");
     assert!(n0 < 128 && (128..256).contains(&n8));
 
-    let clear_lane = |row: WorkerId, seq: u64| {
-        let facts = BatchFacts {
-            sequence: seq,
-            ..BatchFacts::default()
-        };
-        let outcome = bed.tables.admit_through(row, 0, facts, &mut |lane| {
-            let mut map = std::mem::take(lane.map());
-            lane.cleared(&mut map);
-            *lane.map() = map;
-        });
-        assert_eq!(outcome, BatchOutcome::Applied);
-    };
-
     let mut seq = 0u64;
-    let go = Barrier::new(2);
-    let settle = Barrier::new(2);
-    let round_done = AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            for _ in 0..1_000 {
-                go.wait();
-                while !index.holds_a_block() && !round_done.load(Ordering::Acquire) {
-                    std::hint::spin_loop();
-                }
-                if index.holds_a_block() {
-                    assert!(
-                        index.worker_blocks(n0) > 0,
-                        "holds_a_block became true before worker was credited"
-                    );
-                }
-                settle.wait();
-            }
-        });
-        for _ in 0..1_000 {
-            assert!(!index.holds_a_block() && index.worker_blocks(n0) == 0);
-            round_done.store(false, Ordering::Release);
-            go.wait();
-            seq += 1;
+    assert!(!index.holds_a_block() && index.worker_blocks(n0) == 0);
+    run_coordinated_rounds(
+        1_000,
+        &mut seq,
+        |seq, _| {
+            *seq += 1;
             assert_eq!(
-                stored_chain(&bed.tables, rows[0], seq, &[11, 22, 33, 44]),
+                stored_chain(&bed.tables, rows[0], *seq, &[11, 22, 33, 44]),
                 BatchOutcome::Applied
             );
-            round_done.store(true, Ordering::Release);
-            settle.wait();
-            seq += 1;
-            clear_lane(rows[0], seq);
-        }
-    });
+        },
+        |seq, _| {
+            *seq += 1;
+            clear_lane(&bed.tables, rows[0], *seq);
+            assert!(!index.holds_a_block() && index.worker_blocks(n0) == 0);
+        },
+        |round_done| {
+            while !index.holds_a_block() && !round_done.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            if index.holds_a_block() {
+                assert!(
+                    index.worker_blocks(n0) > 0,
+                    "holds_a_block became true before worker was credited"
+                );
+            }
+        },
+    );
 
     // Debit transition: once the sole worker's block count reads zero, holds_a_block is false.
-    let go = Barrier::new(2);
-    let settle = Barrier::new(2);
-    let round_done = AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            for _ in 0..1_000 {
-                go.wait();
-                while index.worker_blocks(n0) != 0 && !round_done.load(Ordering::Acquire) {
-                    std::hint::spin_loop();
-                }
-                if index.worker_blocks(n0) == 0 {
-                    assert!(
-                        !index.holds_a_block(),
-                        "holds_a_block stayed true after sole worker debited to zero"
-                    );
-                }
-                settle.wait();
+    seq += 1;
+    assert_eq!(
+        stored_chain(&bed.tables, rows[0], seq, &[11, 22]),
+        BatchOutcome::Applied
+    );
+    run_coordinated_rounds(
+        1_000,
+        &mut seq,
+        |seq, _| {
+            *seq += 1;
+            clear_lane(&bed.tables, rows[0], *seq);
+        },
+        |seq, round| {
+            if round + 1 < 1_000 {
+                *seq += 1;
+                assert_eq!(
+                    stored_chain(&bed.tables, rows[0], *seq, &[11, 22]),
+                    BatchOutcome::Applied
+                );
             }
-        });
-        for _ in 0..1_000 {
-            seq += 1;
-            assert_eq!(
-                stored_chain(&bed.tables, rows[0], seq, &[11, 22]),
-                BatchOutcome::Applied
-            );
-            round_done.store(false, Ordering::Release);
-            go.wait();
-            seq += 1;
-            clear_lane(rows[0], seq);
-            round_done.store(true, Ordering::Release);
-            settle.wait();
-        }
-    });
+        },
+        |round_done| {
+            while index.worker_blocks(n0) != 0 && !round_done.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            if index.worker_blocks(n0) == 0 {
+                assert!(
+                    !index.holds_a_block(),
+                    "holds_a_block stayed true after sole worker debited to zero"
+                );
+            }
+        },
+    );
 
     // Multi-worker credit/debit transitions keep holds_a_block accurate across shards.
     seq += 1;
@@ -1517,28 +1478,15 @@ fn first_store_publishes_holds_only_after_worker_credit() {
     );
     assert!(index.holds_a_block());
     seq += 1;
-    clear_lane(rows[0], seq);
+    clear_lane(&bed.tables, rows[0], seq);
     assert!(index.holds_a_block());
-    clear_lane(rows[8], 2);
+    clear_lane(&bed.tables, rows[8], 2);
     assert!(!index.holds_a_block());
 }
 
 #[test]
 fn deepest_sharded_validates_partial_full_and_appearing_groups() {
-    use std::sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        Barrier,
-    };
-
-    use kv_index::{
-        ChainBlockMap, ContentHash, GroupKind, GroupViews, SequenceHash, ShardedChainIndex,
-        StoredBlock,
-    };
-
-    let blk = |h: u64| StoredBlock {
-        seq_hash: SequenceHash(h),
-        content_hash: ContentHash(h),
-    };
+    use std::sync::atomic::{fence, AtomicU64};
 
     // Thread 3: second partial hit must validate generations instead of returning a torn depth.
     let index = ShardedChainIndex::new(2, 128);
@@ -1571,11 +1519,7 @@ fn deepest_sharded_validates_partial_full_and_appearing_groups() {
                     .expect("extend");
                 g0 += 1;
             }
-            if shard == 0 {
-                g0
-            } else {
-                0
-            }
+            (if shard == 0 { g0 } else { 0 }, false)
         },
         &[11, 22, 33],
         4,
@@ -1614,7 +1558,7 @@ fn deepest_sharded_validates_partial_full_and_appearing_groups() {
             if full_calls == 3 && shard == 0 {
                 index.apply_cleared(w1, &mut m1);
             }
-            u64::from(full_calls >= 3 && shard == 0)
+            (u64::from(full_calls >= 3 && shard == 0), false)
         },
         &[11, 22],
         4,
@@ -1662,7 +1606,7 @@ fn deepest_sharded_validates_partial_full_and_appearing_groups() {
                     .apply_stored(w0, &[blk(11), blk(22)], None, &mut m0)
                     .expect("hybrid store");
             }
-            u64::from(g_calls >= 3 && shard == 0)
+            (u64::from(g_calls >= 3 && shard == 0), false)
         },
         &[11, 22],
         4,
@@ -1674,6 +1618,7 @@ fn deepest_sharded_validates_partial_full_and_appearing_groups() {
     assert_eq!(kept, [(0, 1)], "newly created state group caps depth at 1");
 
     // Thread 5b: view created concurrently during a pruned scan triggers an unpruned rerun.
+    const ACTIVE_MASK: u64 = (1 << 20) - 1;
     for within in [&[1u64, 0][..], &both[..]] {
         let index = ShardedChainIndex::new(2, 128);
         let w0 = index.intern_worker_in(0, "w0").expect("w0");
@@ -1684,38 +1629,10 @@ fn deepest_sharded_validates_partial_full_and_appearing_groups() {
             .expect("anchor");
         let groups = GroupViews::new();
         let gens = [AtomicU64::new(0), AtomicU64::new(0)];
-        let go = Barrier::new(2);
-        let settle = Barrier::new(2);
-        let round_done = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let mut local_kept = Vec::new();
-                for _ in 0..400 {
-                    go.wait();
-                    while !round_done.load(Ordering::Acquire) {
-                        overlap::deepest_sharded_within_groups(
-                            &index,
-                            2,
-                            &groups,
-                            |s| gens[s].load(Ordering::Acquire),
-                            &[11, 22],
-                            4,
-                            within,
-                            2,
-                            &mut |_| 0,
-                            &mut local_kept,
-                        );
-                        assert!(
-                            local_kept.is_empty() || local_kept == [(0, 1)],
-                            "uncapped depth leaked when group view appeared: {local_kept:?}"
-                        );
-                    }
-                    settle.wait();
-                }
-            });
-            for _ in 0..400 {
-                round_done.store(false, Ordering::Release);
-                go.wait();
+        run_coordinated_rounds(
+            400,
+            &mut m0,
+            |m0, _| {
                 let view = groups.get_or_create(0);
                 view.learn(1, Some(GroupKind::State), 4);
                 view.main_stored(
@@ -1727,15 +1644,307 @@ fn deepest_sharded_validates_partial_full_and_appearing_groups() {
                 );
                 view.group_stored(1, &[SequenceHash(11)]);
                 gens[0].fetch_add(1, Ordering::AcqRel);
+                fence(Ordering::Release);
                 index
-                    .apply_stored(w0, &[blk(11), blk(22)], None, &mut m0)
+                    .apply_stored(w0, &[blk(11), blk(22)], None, m0)
                     .expect("store");
-                gens[0].fetch_add(1, Ordering::Release);
-                round_done.store(true, Ordering::Release);
-                settle.wait();
-                index.apply_cleared(w0, &mut m0);
+                gens[0].fetch_add(ACTIVE_MASK, Ordering::Release);
+            },
+            |m0, _| {
+                index.apply_cleared(w0, m0);
                 groups.remove(0);
-            }
-        });
+            },
+            |round_done| {
+                let mut local_kept = Vec::new();
+                while !round_done.load(Ordering::Acquire) {
+                    overlap::deepest_sharded_within_groups(
+                        &index,
+                        2,
+                        &groups,
+                        |s| {
+                            let raw = gens[s].load(Ordering::Acquire);
+                            (raw >> 20, raw & ACTIVE_MASK != 0)
+                        },
+                        &[11, 22],
+                        4,
+                        within,
+                        2,
+                        &mut |_| 0,
+                        &mut local_kept,
+                    );
+                    assert!(
+                        local_kept.is_empty() || local_kept == [(0, 1)],
+                        "uncapped depth leaked when group view appeared: {local_kept:?}"
+                    );
+                }
+            },
+        );
     }
+}
+
+#[test]
+fn deepest_sharded_retries_busy_active_writers_with_equal_generations() {
+    let groups = GroupViews::new();
+    let both = [1u64, 0, 1u64, 0];
+    let mut kept = Vec::new();
+
+    // Equal generations while writers remain active across both shards must still retry.
+    let index = ShardedChainIndex::new(2, 128);
+    let w0 = index.intern_worker_in(0, "w0").expect("w0");
+    let w1 = index.intern_worker_in(1, "w1").expect("w1");
+    let (mut m0, mut m1) = (ChainBlockMap::new(), ChainBlockMap::new());
+    index
+        .apply_stored(w0, &[blk(11)], None, &mut m0)
+        .expect("w0");
+    index
+        .apply_stored(w1, &[blk(11)], None, &mut m1)
+        .expect("w1");
+    let mut calls = 0usize;
+    overlap::deepest_sharded_within_groups(
+        &index,
+        2,
+        &groups,
+        |shard| {
+            calls += 1;
+            if calls == 4 {
+                index
+                    .apply_stored(w0, &[blk(22)], Some(SequenceHash(11)), &mut m0)
+                    .expect("handoff finish");
+            }
+            if calls <= 4 {
+                (0, true)
+            } else {
+                (u64::from(shard == 0), false)
+            }
+        },
+        &[11, 22],
+        4,
+        &both,
+        1,
+        &mut |_| 0,
+        &mut kept,
+    );
+    assert_eq!(kept, [(0, 2)]);
+    assert_eq!(
+        calls, 8,
+        "initial busy + post-pass1 busy + post-pass2 settled + post-pass3 clean"
+    );
+
+    // Pre-pass busy must retry even when post-pass reports the same generation as idle.
+    index.apply_removed(w0, &[SequenceHash(22)], &mut m0);
+    let mut pre_busy_calls = 0usize;
+    overlap::deepest_sharded_within_groups(
+        &index,
+        2,
+        &groups,
+        |shard| {
+            pre_busy_calls += 1;
+            if pre_busy_calls == 3 && shard == 0 {
+                index
+                    .apply_stored(w0, &[blk(22)], Some(SequenceHash(11)), &mut m0)
+                    .expect("store before pass 2");
+            }
+            (0, pre_busy_calls <= 2 && shard == 0)
+        },
+        &[11, 22],
+        4,
+        &both,
+        1,
+        &mut |_| 0,
+        &mut kept,
+    );
+    assert_eq!(kept, [(0, 2)]);
+    assert_eq!(pre_busy_calls, 6);
+
+    // Post-pass busy with an equal generation must retry until the writer finishes.
+    index.apply_removed(w0, &[SequenceHash(22)], &mut m0);
+    let mut post_busy_calls = 0usize;
+    overlap::deepest_sharded_within_groups(
+        &index,
+        2,
+        &groups,
+        |shard| {
+            post_busy_calls += 1;
+            if post_busy_calls == 4 && shard == 1 {
+                index
+                    .apply_stored(w1, &[blk(22)], Some(SequenceHash(11)), &mut m1)
+                    .expect("shard 1 store");
+            }
+            match post_busy_calls {
+                1..=2 => (0, false),
+                3..=4 => (0, shard == 1),
+                _ => (u64::from(shard == 1), false),
+            }
+        },
+        &[11, 22],
+        4,
+        &both,
+        1,
+        &mut |_| 0,
+        &mut kept,
+    );
+    assert_eq!(kept, [(128, 2)]);
+    assert_eq!(post_busy_calls, 8);
+
+    // Persistent active writer exhausts at the 16-pass bound and draws RNG at most once.
+    index
+        .apply_stored(w0, &[blk(22)], Some(SequenceHash(11)), &mut m0)
+        .expect("tie w0");
+    let mut exhaust_calls = 0usize;
+    let mut draws = 0usize;
+    let mut seq = [0u32, 1].into_iter();
+    overlap::deepest_sharded_within_groups(
+        &index,
+        2,
+        &groups,
+        |_| {
+            exhaust_calls += 1;
+            (0, true)
+        },
+        &[11, 22],
+        4,
+        &both,
+        1,
+        &mut |n| {
+            assert_eq!(n, 2);
+            draws += 1;
+            seq.next().expect("draw")
+        },
+        &mut kept,
+    );
+    assert_eq!(exhaust_calls, 2 + 2 * 15);
+    assert_eq!(draws, 1);
+    assert_eq!(kept, [(0, 2)]);
+}
+
+#[test]
+fn single_shard_discarded_pass_never_advances_rng_when_group_view_appears() {
+    let index = ShardedChainIndex::new(2, 128);
+    let w0 = index.intern_worker_in(0, "w0").expect("w0");
+    let w1 = index.intern_worker_in(0, "w1").expect("w1");
+    let w2 = index.intern_worker_in(1, "w2").expect("w2");
+    let (mut m0, mut m1, mut m2) = (
+        ChainBlockMap::new(),
+        ChainBlockMap::new(),
+        ChainBlockMap::new(),
+    );
+    for (w, m) in [(w0, &mut m0), (w1, &mut m1), (w2, &mut m2)] {
+        index
+            .apply_stored(w, &[blk(11), blk(22)], None, m)
+            .expect("store");
+    }
+
+    // Single-shard tied lookup with empty or unrelated group views draws exactly once.
+    let single = [0b11u64, 0];
+    let groups = GroupViews::new();
+    for with_group in [false, true] {
+        if with_group {
+            let _ = groups.get_or_create(9);
+        } else {
+            groups.remove(9);
+        }
+        for (first, expected) in [(0u32, (0, 2)), (1u32, (1, 2))] {
+            let mut gen_calls = 0usize;
+            let mut draws = 0usize;
+            let mut seq = [first, 1 - first].into_iter();
+            let mut kept = Vec::new();
+            overlap::deepest_sharded_within_groups(
+                &index,
+                2,
+                &groups,
+                |_| {
+                    gen_calls += 1;
+                    (0, false)
+                },
+                &[11, 22],
+                4,
+                &single,
+                1,
+                &mut |n| {
+                    assert_eq!(n, 2);
+                    draws += 1;
+                    seq.next().expect("draw")
+                },
+                &mut kept,
+            );
+            assert_eq!(gen_calls, 0);
+            assert_eq!(draws, 1);
+            assert_eq!(kept, [expected]);
+        }
+    }
+    groups.remove(9);
+
+    // Concurrent unrelated group insertion during single-shard lookup never double-draws RNG.
+    let reads = AtomicUsize::new(0);
+    run_coordinated_rounds(
+        1_000,
+        &mut (),
+        |(), _| {
+            let _ = groups.get_or_create(9);
+        },
+        |(), _| {
+            groups.remove(9);
+        },
+        |round_done| {
+            let mut kept = Vec::new();
+            loop {
+                let mut draws = 0usize;
+                let mut seq = [0u32, 1].into_iter();
+                overlap::deepest_sharded_within_groups(
+                    &index,
+                    2,
+                    &groups,
+                    |_| (0, false),
+                    &[11, 22],
+                    4,
+                    &single,
+                    1,
+                    &mut |n| {
+                        assert_eq!(n, 2);
+                        draws += 1;
+                        seq.next().expect("draw")
+                    },
+                    &mut kept,
+                );
+                assert_eq!(draws, 1, "discarded single-shard pass must not consume RNG");
+                assert_eq!(kept, [(0, 2)]);
+                reads.fetch_add(1, Ordering::Relaxed);
+                if round_done.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        },
+    );
+    assert!(reads.load(Ordering::Relaxed) > 0);
+
+    // Deterministic multi-shard equivalent: unrelated group view appears during pass 1.
+    let both = [1u64, 0, 1u64, 0];
+    let mut g_calls = 0usize;
+    let mut draws = 0usize;
+    let mut seq = [0u32, 1].into_iter();
+    let mut kept = Vec::new();
+    overlap::deepest_sharded_within_groups(
+        &index,
+        2,
+        &groups,
+        |shard| {
+            g_calls += 1;
+            if g_calls == 3 && shard == 0 {
+                let _ = groups.get_or_create(9);
+            }
+            (u64::from(g_calls >= 3 && shard == 0), false)
+        },
+        &[11, 22],
+        4,
+        &both,
+        1,
+        &mut |n| {
+            assert_eq!(n, 2);
+            draws += 1;
+            seq.next().expect("draw")
+        },
+        &mut kept,
+    );
+    assert_eq!(draws, 1);
+    assert_eq!(kept, [(0, 2)]);
 }

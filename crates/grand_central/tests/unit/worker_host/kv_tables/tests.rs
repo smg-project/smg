@@ -1869,59 +1869,63 @@ fn dense_sharded_tracks_nonempty_and_shard_gens() {
         content_hash: ContentHash(h),
     };
     assert!(sharded.is_empty());
-    assert_eq!(sharded.shard_gen(0), 0);
+    assert_eq!(sharded.shard_gen(0), (0, false));
 
     sharded.apply_removed(w0, &[SequenceHash(9)], &mut map);
     sharded.apply_cleared(w0, &mut map);
     assert!(sharded.is_empty());
-    assert_eq!(sharded.shard_gen(0), 0);
+    assert_eq!(sharded.shard_gen(0), (0, false));
 
     sharded
         .apply_stored(w0, &[], None, &mut map)
         .expect("empty store");
     assert!(sharded.is_empty());
-    assert_eq!(sharded.shard_gen(0), 0);
+    assert_eq!(sharded.shard_gen(0), (0, false));
 
     sharded
         .apply_stored(w0, &[blk(1)], None, &mut map)
         .expect("first store");
     assert!(!sharded.is_empty());
-    assert_eq!(sharded.shard_gen(0), 2, "first store advances shard_gen");
+    assert_eq!(
+        sharded.shard_gen(0),
+        (1, false),
+        "first store advances shard_gen"
+    );
 
     sharded
         .apply_stored(w0, &[blk(2)], None, &mut map)
         .expect("second store");
-    assert_eq!(sharded.shard_gen(0), 4);
+    assert_eq!(sharded.shard_gen(0), (2, false));
 
     // Ignored removal on a populated lane leaves shard_gen unchanged.
     sharded.apply_removed(w0, &[SequenceHash(999)], &mut map);
-    assert_eq!(sharded.shard_gen(0), 4);
+    assert_eq!(sharded.shard_gen(0), (2, false));
 
     sharded.apply_removed(w0, &[SequenceHash(2)], &mut map);
     assert!(!sharded.is_empty());
-    assert_eq!(sharded.shard_gen(0), 6);
+    assert_eq!(sharded.shard_gen(0), (3, false));
 
     // Removing the last block leaves an empty map with retained capacity; clearing it must drop
     // that allocation without advancing shard_gen.
     sharded.apply_removed(w0, &[SequenceHash(1)], &mut map);
     assert!(sharded.is_empty());
     assert!(map.is_empty() && map.capacity() > 0);
-    assert_eq!(sharded.shard_gen(0), 8);
+    assert_eq!(sharded.shard_gen(0), (4, false));
     sharded.apply_cleared(w0, &mut map);
     assert!(sharded.is_empty());
     assert_eq!(map.capacity(), 0, "clear frees drained map storage");
-    assert_eq!(sharded.shard_gen(0), 8);
-    assert_eq!(sharded.shard_gen(1), 0);
+    assert_eq!(sharded.shard_gen(0), (4, false));
+    assert_eq!(sharded.shard_gen(1), (0, false));
 
     let refused = sharded.apply_stored(w0, &[blk(3)], Some(SequenceHash(7)), &mut map);
     assert!(matches!(refused, Err(ApplyError::WorkerNotTracked)));
     assert!(sharded.is_empty());
-    assert_eq!(sharded.shard_gen(0), 8);
+    assert_eq!(sharded.shard_gen(0), (4, false));
 
     let id0 = super::to_sharded(w0).expect("sharded id");
     sharded.bump_gen(id0, || {
         assert!(sharded.is_empty(), "empty until credited");
-        assert_eq!(sharded.shard_gen(0), 9);
+        assert_eq!(sharded.shard_gen(0), (4, true));
         sharded
             .index
             .apply_stored(id0, &[blk(6)], None, &mut map)
@@ -1929,11 +1933,11 @@ fn dense_sharded_tracks_nonempty_and_shard_gens() {
         assert!(!sharded.is_empty(), "nonempty once credited");
     });
     assert!(!sharded.is_empty());
-    assert_eq!(sharded.shard_gen(0), 10);
+    assert_eq!(sharded.shard_gen(0), (5, false));
     sharded.apply_cleared(w0, &mut map);
     assert!(sharded.is_empty());
     assert_eq!(map.capacity(), 0);
-    assert_eq!(sharded.shard_gen(0), 12);
+    assert_eq!(sharded.shard_gen(0), (6, false));
 
     let mut w8 = 0;
     for at in 1..=8 {
@@ -1946,10 +1950,25 @@ fn dense_sharded_tracks_nonempty_and_shard_gens() {
             .apply_stored(w8, &[blk(hash)], None, &mut map8)
             .expect("shard 1 store");
     }
-    let (g0, g1) = (sharded.shard_gen(0), sharded.shard_gen(1));
-    assert_eq!(g1, 4, "first and second stores each bump shard 1 twice");
+    let ((g0, b0), (g1, b1)) = (sharded.shard_gen(0), sharded.shard_gen(1));
+    assert!(!b0 && !b1);
+    assert_eq!(g1, 2, "first and second stores each advance shard 1 once");
     let id8 = super::to_sharded(w8).expect("sharded id");
-    sharded.bump_gen(id8, || assert_eq!(sharded.shard_gen(1), g1 + 1));
-    assert_eq!(sharded.shard_gen(1), g1 + 2);
-    assert_eq!(sharded.shard_gen(0), g0);
+    sharded.bump_gen(id8, || {
+        assert_eq!(sharded.shard_gen(1), (g1, true));
+        sharded.bump_gen(id8, || assert_eq!(sharded.shard_gen(1), (g1, true)));
+        assert_eq!(
+            sharded.shard_gen(1),
+            (g1 + 1, true),
+            "still busy while outer writer holds guard"
+        );
+    });
+    assert_eq!(sharded.shard_gen(1), (g1 + 2, false));
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        sharded.bump_gen(id8, || panic!("simulated op failure"));
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(sharded.shard_gen(1), (g1 + 3, false));
+    assert_eq!(sharded.shard_gen(0), (g0, false));
 }

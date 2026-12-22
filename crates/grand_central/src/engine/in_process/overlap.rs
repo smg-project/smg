@@ -244,17 +244,23 @@ impl Cut {
 }
 
 #[cfg(feature = "controller")]
-fn load_gens(gens: &mut [u64; 64], mut mask: u64, gen_of: &mut impl FnMut(usize) -> u64) -> bool {
+fn load_gens(
+    gens: &mut [u64; 64],
+    busy: &mut bool,
+    mut mask: u64,
+    gen_of: &mut impl FnMut(usize) -> (u64, bool),
+) -> bool {
     use std::sync::atomic::fence;
     fence(Ordering::Acquire);
-    let mut changed = false;
+    let mut retry = mem::replace(busy, false);
     while mask != 0 {
         let s = mask.trailing_zeros() as usize;
         mask &= mask - 1;
-        let now = gen_of(s);
-        changed |= mem::replace(&mut gens[s], now) != now;
+        let (g, active) = gen_of(s);
+        *busy |= active;
+        retry |= mem::replace(&mut gens[s], g) != g || active;
     }
-    changed
+    retry
 }
 
 /// [`deepest_within_groups`] over a sharded index whose caller numbers workers densely: worker
@@ -267,7 +273,7 @@ pub(crate) fn deepest_sharded_within_groups(
     index: &kv_index::ShardedChainIndex,
     words_per_shard: usize,
     groups: &GroupViews,
-    mut shard_gen: impl FnMut(usize) -> u64,
+    mut shard_gen: impl FnMut(usize) -> (u64, bool),
     hashes: &[u64],
     block_size: u32,
     within: &[u64],
@@ -285,20 +291,9 @@ pub(crate) fn deepest_sharded_within_groups(
         return;
     }
     let multi = !within_mask.is_power_of_two();
-    if !multi && groups.is_empty() {
-        let s = within_mask.trailing_zeros() as usize;
-        let base = s * words_per_shard;
-        let slice = &within[base..(base + words_per_shard).min(within.len())];
-        let shard = index.shard(s);
-        shard.deepest_into(hashes, |h| *h, slice, cap, &mut *below, kept);
-        if groups.is_empty() {
-            kept.iter_mut().for_each(|(w, _)| *w += (base * 64) as u32);
-            return;
-        }
-    }
-    let mut gens = [0u64; 64];
+    let (mut gens, mut busy) = ([0u64; 64], false);
     if multi {
-        load_gens(&mut gens, within_mask, &mut shard_gen);
+        load_gens(&mut gens, &mut busy, within_mask, &mut shard_gen);
     }
     let (mut cut, mut can_prune, mut attempt) = (Cut::default(), within.len() <= 16, 0usize);
     let mut use_top;
@@ -310,16 +305,14 @@ pub(crate) fn deepest_sharded_within_groups(
         while mask != 0 {
             let s = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            let shard = index.shard(s);
+            let (shard, base) = (index.shard(s), s * words_per_shard);
             if shard.is_empty() {
                 continue;
             }
-            let base = s * words_per_shard;
             let slice = &within[base..(base + words_per_shard).min(within.len())];
-            let off = (base * 64) as u32;
             let mut hit = |local, d| {
                 if is_set(slice, local as usize) {
-                    cut.record(use_top, kept, cap, off + local, d);
+                    cut.record(use_top, kept, cap, (base * 64) as u32 + local, d);
                 }
             };
             shard.score_into(hashes, |h| *h, false, &mut hit);
@@ -328,7 +321,7 @@ pub(crate) fn deepest_sharded_within_groups(
             if use_top {
                 can_prune = false;
                 if multi {
-                    load_gens(&mut gens, within_mask, &mut shard_gen);
+                    load_gens(&mut gens, &mut busy, within_mask, &mut shard_gen);
                 }
                 continue;
             }
@@ -336,7 +329,8 @@ pub(crate) fn deepest_sharded_within_groups(
             keep_within_groups(g, hashes, block_size, usize::MAX, &mut |_| 0, kept);
         }
         attempt += 1;
-        if !multi || attempt >= 16 || !load_gens(&mut gens, within_mask, &mut shard_gen) {
+        if !multi || attempt >= 16 || !load_gens(&mut gens, &mut busy, within_mask, &mut shard_gen)
+        {
             break;
         }
     }

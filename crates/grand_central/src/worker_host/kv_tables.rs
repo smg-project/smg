@@ -39,6 +39,8 @@ const INDEX_SHARDS: usize = 8;
 const SHARD_WORKERS: usize = INDEX_WORKERS / INDEX_SHARDS;
 const WORDS_PER_SHARD: usize = SHARD_WORKERS / 64;
 const SHARD_BAND: usize = 8;
+const ACTIVE_BITS: u32 = 20;
+const ACTIVE_MASK: u64 = (1 << ACTIVE_BITS) - 1;
 const _: () = assert!(WORDS_PER_SHARD == 2 && INDEX_WORKERS == INDEX_SHARDS * 128);
 
 fn to_sharded(dense: u32) -> Option<u32> {
@@ -62,6 +64,16 @@ fn pick_shard(live: &[u64; INDEX_WORKERS / 64]) -> Option<usize> {
 #[repr(align(64))]
 struct ShardGen(AtomicU64);
 
+struct GenGuard<'a>(&'a AtomicU64);
+
+impl Drop for GenGuard<'_> {
+    fn drop(&mut self) {
+        // Active writers occupy bits 0..ACTIVE_BITS (>= 1), so adding ACTIVE_MASK decrements
+        // active by 1 and carries +1 into the generation bits above.
+        self.0.fetch_add(ACTIVE_MASK, Ordering::Release);
+    }
+}
+
 struct DenseSharded {
     index: ShardedChainIndex,
     live: Mutex<[u64; INDEX_WORKERS / 64]>,
@@ -80,11 +92,12 @@ impl DenseSharded {
     }
 
     fn bump_gen<R>(&self, id: u32, op: impl FnOnce() -> R) -> R {
-        let shard_gen = &self.gens[ShardedChainIndex::shard_of(id)].0;
-        shard_gen.fetch_add(1, Ordering::AcqRel);
-        let out = op();
-        shard_gen.fetch_add(1, Ordering::Release);
-        out
+        use std::sync::atomic::fence;
+        let state = &self.gens[ShardedChainIndex::shard_of(id)].0;
+        state.fetch_add(1, Ordering::AcqRel);
+        fence(Ordering::Release);
+        let _guard = GenGuard(state);
+        op()
     }
 
     fn apply_stored(
@@ -135,8 +148,9 @@ impl DenseSharded {
     }
 
     #[cfg(any(feature = "controller", test))]
-    fn shard_gen(&self, shard: usize) -> u64 {
-        self.gens[shard].0.load(Ordering::Acquire)
+    fn shard_gen(&self, shard: usize) -> (u64, bool) {
+        let raw = self.gens[shard].0.load(Ordering::Acquire);
+        (raw >> ACTIVE_BITS, raw & ACTIVE_MASK != 0)
     }
 
     #[cfg(feature = "controller")]
@@ -148,18 +162,18 @@ impl DenseSharded {
     fn is_empty(&self) -> bool {
         self.index.is_empty()
     }
+}
 
-    #[cfg(test)]
+#[cfg(test)]
+impl DenseSharded {
     fn current_size(&self) -> usize {
         self.index.current_size()
     }
 
-    #[cfg(test)]
     fn stats(&self) -> ChainIndexStats {
         self.index.stats()
     }
 
-    #[cfg(test)]
     fn score_into<T>(
         &self,
         hashes: &[T],
