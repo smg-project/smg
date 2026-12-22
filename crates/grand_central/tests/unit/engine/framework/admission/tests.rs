@@ -4301,11 +4301,11 @@ fn recheck_unobservable_in_flight_adds_no_extra_worker_load_reads_for_request_ru
     let (req_up, req_down) = measure(true);
     assert_eq!(
         req_up, plain_up,
-        "request-reading sent.in_flight rule must add zero extra worker.load() reads on recheck"
+        "request-reading candidate.in_flight rule must add zero extra worker.load() reads on recheck"
     );
     assert_eq!(
         req_down, plain_down,
-        "request-reading sent.in_flight rule must add zero extra worker.load() reads on load drop"
+        "request-reading candidate.in_flight rule must add zero extra worker.load() reads on load drop"
     );
 }
 

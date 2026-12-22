@@ -1187,7 +1187,7 @@ fn dirty_slot_retry_panic_on_unbound_running_window_marks_finite_in_flight_full(
     assert_ne!(
         member.load.over.load(SeqCst) & over_bit(0, 0),
         0,
-        "finite sent.in_flight rule must be marked overloaded after dirty-slot retry panic"
+        "finite candidate.in_flight rule must be marked overloaded after dirty-slot retry panic"
     );
     assert!(
         room.overloaded(0),
@@ -1257,7 +1257,7 @@ fn unsized_retry_panic_on_unbound_running_window_marks_finite_in_flight_full() {
     assert_ne!(
         member.load.over.load(SeqCst) & over_bit(0, 0),
         0,
-        "finite sent.in_flight rule must be marked overloaded after unsized retry panic"
+        "finite candidate.in_flight rule must be marked overloaded after unsized retry panic"
     );
     assert!(
         room.overloaded(0),
@@ -1331,7 +1331,7 @@ fn follow_hosts_request_in_flight_load_panic_drops_after_locks_and_allows_reentr
                     "single": [{
                         "limit": 1000,
                         "metrics": [
-                            { "name": "sent.in_flight", "multiplier": 100 },
+                            { "name": "candidate.in_flight", "multiplier": 100 },
                             { "name": "request.prompt_tokens" }
                         ]
                     }]

@@ -8,7 +8,7 @@ fn sized_queue_above_4096_slots_tracks_overflow_and_sweep_clears_it() {
             "limit": 100,
             "metrics": [
                 { "name": "sent.tokens", "multiplier": 1.0 },
-                { "name": "sent.in_flight", "multiplier": 1.0 }
+                { "name": "candidate.in_flight", "multiplier": 1.0 }
             ]
         }]
     });
@@ -73,7 +73,7 @@ fn sized_queue_listed_guard_drop_refreshes_room_with_external_guard() {
     let load_limits = json!({
         "single": [{
             "limit": 2.5,
-            "metrics": [{ "name": "sent.in_flight", "multiplier": 1.0 }]
+            "metrics": [{ "name": "candidate.in_flight", "multiplier": 1.0 }]
         }]
     });
     let queues = json!([
@@ -150,7 +150,7 @@ async fn sized_queue_records_unobservable_slot_and_wakes_on_capacity_gain() {
             "limit": 100,
             "metrics": [
                 { "name": "sent.tokens", "multiplier": 1.0 },
-                { "name": "sent.in_flight", "multiplier": 10.0 }
+                { "name": "candidate.in_flight", "multiplier": 10.0 }
             ]
         }]
     });

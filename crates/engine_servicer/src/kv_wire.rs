@@ -389,11 +389,7 @@ impl DecodeField for KeyElem {
     }
     fn seq<'de, A: SeqAccess<'de>>(seq: &mut A) -> Result<Self::Out, A::Error> {
         Ok(read_pair(seq)?.and_then(|(a, b)| {
-            let offset = match b {
-                Loose::Unsigned(o) => i64::try_from(o).unwrap_or(i64::MAX),
-                Loose::Signed(o) => o,
-                _ => return None,
-            };
+            let offset = b.signed()?;
             let identifier = a.text()?;
             Some(ExtraKey::Multimodal { identifier, offset })
         }))
@@ -498,9 +494,15 @@ const TAIL_KEYS: [&str; 8] = [
 
 fn tail_from(slots: [Option<Loose>; 8]) -> EventTail {
     let [medium, group_idx, kind, sliding, locality, ownership, session_id, group_mask] = slots;
+    let group_idx = match group_idx {
+        None | Some(Loose::Nil) => None,
+        // `kv_state::LiveState::lane_of` maps non-main groups to `group_idx + 1` in `u32`, so
+        // `u32::MAX` is never valid and marks any unreadable/out-of-range group for `admit`.
+        Some(raw) => Some(raw.unsigned32().unwrap_or(u32::MAX)),
+    };
     EventTail {
         medium: medium.and_then(Loose::cow_text),
-        group_idx: group_idx.and_then(Loose::unsigned32),
+        group_idx,
         kv_cache_spec_kind: kind.and_then(Loose::cow_text),
         kv_cache_spec_sliding_window: sliding.and_then(Loose::unsigned32),
         locality: locality.and_then(Loose::cow_text),
@@ -704,6 +706,17 @@ pub enum DropReason {
 }
 
 impl DropReason {
+    pub(crate) const ALL: [Self; 8] = [
+        Self::UnknownType,
+        Self::UnsupportedOwnership,
+        Self::NonLocalLocality,
+        Self::UnknownMedium,
+        Self::UnalignedBlocks,
+        Self::SelfReferencingHashes,
+        Self::Placeholder,
+        Self::Malformed,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::UnknownType => "unknown_type",
@@ -718,8 +731,23 @@ impl DropReason {
     }
 }
 
+struct DroppedByReason<'a>(&'a [u64; DropReason::ALL.len()]);
+
+impl fmt::Debug for DroppedByReason<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut map = f.debug_map();
+        for reason in DropReason::ALL {
+            let count = self.0[reason as usize];
+            if count != 0 {
+                map.entry(&reason.as_str(), &count);
+            }
+        }
+        map.finish()
+    }
+}
+
 /// What one stream has forwarded and dropped, by reason.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Counts {
     pub forwarded_stored: u64,
     pub forwarded_removed: u64,
@@ -733,7 +761,42 @@ pub struct Counts {
     pub tail_aligned_stores: u64,
     pub group_stores: u64,
     pub group_removals: u64,
-    pub dropped: [u64; 8],
+    pub dropped: [u64; DropReason::ALL.len()],
+}
+
+impl fmt::Debug for Counts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            forwarded_stored,
+            forwarded_removed,
+            forwarded_cleared,
+            duplicate_stores,
+            bigram_stores,
+            hash_checked,
+            hash_mismatch,
+            hash_unverifiable,
+            window_only_stores,
+            tail_aligned_stores,
+            group_stores,
+            group_removals,
+            dropped,
+        } = self;
+        f.debug_struct("Counts")
+            .field("forwarded_stored", forwarded_stored)
+            .field("forwarded_removed", forwarded_removed)
+            .field("forwarded_cleared", forwarded_cleared)
+            .field("duplicate_stores", duplicate_stores)
+            .field("bigram_stores", bigram_stores)
+            .field("hash_checked", hash_checked)
+            .field("hash_mismatch", hash_mismatch)
+            .field("hash_unverifiable", hash_unverifiable)
+            .field("window_only_stores", window_only_stores)
+            .field("tail_aligned_stores", tail_aligned_stores)
+            .field("group_stores", group_stores)
+            .field("group_removals", group_removals)
+            .field("dropped", &DroppedByReason(dropped))
+            .finish()
+    }
 }
 
 impl Counts {
@@ -971,7 +1034,7 @@ impl Normalizer {
         for event in &batch.events {
             if let WireEvent::BlockStored(stored) = event {
                 if let (Some(group), Some(kind)) = (
-                    stored.tail.group_idx,
+                    stored.tail.group_idx.filter(|&group| group != u32::MAX),
                     stored.tail.kv_cache_spec_kind.as_deref(),
                 ) {
                     self.ranks
@@ -1055,6 +1118,9 @@ impl Normalizer {
             .ok_or_else(|| self.drop(DropReason::UnknownMedium, event_id))?;
         let mut lane = Lane::Main;
         if let Some(group) = tail.group_idx {
+            if group == u32::MAX {
+                return Err(self.drop(DropReason::Malformed, event_id));
+            }
             let state = self.ranks.entry(rank).or_default();
             let main = match tail.kv_cache_spec_kind.as_deref() {
                 Some(kind) => {
