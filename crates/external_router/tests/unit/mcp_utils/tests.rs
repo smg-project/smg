@@ -1403,20 +1403,34 @@ async fn sse_classification_checks_url_path_not_hostname_or_query() {
 #[tokio::test]
 async fn a_refused_server_url_is_named_masked() {
     let (orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
-    let inputs = [McpServerInput {
-        label: "tools".to_string(),
-        url: Some("wss://user:secret@127.0.0.1:1/sse".to_string()),
-        authorization: None,
-        headers: HashMap::new(),
-        allowed_tools: None,
-    }];
+    let inputs = [
+        McpServerInput {
+            label: "tools".to_string(),
+            url: Some("wss://user:secret@127.0.0.1:1/sse".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "bad-scheme".to_string(),
+            url: Some("wss://user:secret@my host/mcp".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+    ];
 
     let bindings = connect_mcp_servers(&orchestrator, &format_registry, &inputs).await;
 
     assert!(!logs_contain("secret"));
     assert!(bindings.is_empty());
+    assert!(logs_contain("label=tools"));
     assert!(logs_contain(
         "Ignoring MCP server_url with unsupported scheme: wss://***@127.0.0.1:1/sse"
+    ));
+    assert!(logs_contain("label=bad-scheme"));
+    assert!(logs_contain(
+        "Ignoring MCP server_url with unsupported scheme: <redacted-url>"
     ));
 }
 
@@ -1446,9 +1460,11 @@ async fn a_malformed_server_url_is_ignored_without_selecting_transport() {
     assert!(bindings.is_empty());
     assert!(!logs_contain("secret"));
     assert!(!logs_contain("Failed to connect MCP server"));
+    assert!(logs_contain("label=bad-port"));
     assert!(logs_contain(
         "Ignoring malformed MCP server_url: https://example.com:65536/sse"
     ));
+    assert!(logs_contain("label=bad-host"));
     assert!(logs_contain(
         "Ignoring malformed MCP server_url: <redacted-url>"
     ));
@@ -2566,6 +2582,54 @@ fn adjacent_quoted_urls_keep_later_spaced_annotations() {
         ),
     ] {
         assert_eq!(redact_label(raw), expected, "{raw}");
+    }
+}
+
+#[test]
+fn redact_label_preserves_single_quoted_hosts_and_masks_merged_authority_queries() {
+    for (raw, expected) in [
+        (
+            "url='https://user@one:8443?k=',env=prod channel='#ops'",
+            "url='https://***@one:8443',env=prod channel='#ops'",
+        ),
+        (
+            "url='https://token@tools.example:8443',env='prod'",
+            "url='https://***@tools.example:8443',env='prod'",
+        ),
+        (
+            "url='https://user@one:8443?k=',other='wss://tok@two:9443?a=1',env='prod'",
+            "url='https://***@one:8443',other='wss://***@two:9443',env='prod'",
+        ),
+        (
+            "[\"https://one\",\"http:bob@two/mcp\"]",
+            "[\"https://one\",\"http://***@two/mcp\"]",
+        ),
+        (
+            "['https://one','http:bob@two/mcp']",
+            "['https://one','http://***@two/mcp']",
+        ),
+        (
+            "\"https://one\";<http:user:pw@two/mcp?x=\",'https://z/',&api_key=QSEC>",
+            "\"https://***@two/mcp",
+        ),
+        (
+            "\"https://one\",<http:user:pw@two/mcp?\",'https://z/',&api_key=QSEC>",
+            "\"https://***@two/mcp",
+        ),
+        (
+            "`https://one`,http:user:pw@two/mcp?`,tag='api_key=QSEC",
+            "`https://***@two/mcp",
+        ),
+        (
+            "\"https://one\",http:user:pw@two/mcp?x=\",\"https://z/\",&api_key=QSEC",
+            "\"https://***@two/mcp",
+        ),
+    ] {
+        let shown = redact_label(raw);
+        assert_eq!(shown, expected, "{raw}");
+        for secret in ["pw", "QSEC", "bob", "token", "api_key"] {
+            assert!(!shown.contains(secret), "{raw} -> {shown}");
+        }
     }
 }
 

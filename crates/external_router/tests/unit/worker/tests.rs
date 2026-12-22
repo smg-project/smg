@@ -941,3 +941,67 @@ fn adjacent_urls_with_mixed_quote_styles_preserve_both_hosts() {
         "`https://one/mcp`,'https://two/mcp'"
     );
 }
+
+#[test]
+fn quoted_url_before_quoted_bare_http_url_preserves_both_hosts() {
+    for (raw, expected) in [
+        (
+            "[\"https://one\",\"http:bob@two/mcp\"]",
+            "[\"https://one\",\"http://***@two/mcp\"]",
+        ),
+        (
+            "[\"https://one\",'http:bob@two/mcp']",
+            "[\"https://one\",'http://***@two/mcp']",
+        ),
+        (
+            "['https://one','http:bob@two/mcp']",
+            "['https://one','http://***@two/mcp']",
+        ),
+        (
+            "[\"https://one:8443\",\"http:bob:pw@two:9443/mcp?k=v\"]",
+            "[\"https://one:8443\",\"http://***@two:9443/mcp\"]",
+        ),
+        (
+            "\"https://alice:80\",http:\"two@host/mcp\"",
+            "\"https://***@host/mcp\"",
+        ),
+        (
+            "\"https://alice:o\",\"http:two@host/mcp\"",
+            "\"https://***@host/mcp\"",
+        ),
+    ] {
+        let shown = redact_http_urls_in_text(raw);
+        assert_eq!(shown, expected, "{raw}");
+        for secret in ["bob", "pw", "alice", "k=v"] {
+            assert!(!shown.contains(secret), "{raw} -> {shown}");
+        }
+    }
+}
+
+#[test]
+fn closer_held_in_authority_cannot_close_later_query() {
+    for (raw, expected) in [
+        (
+            "\"https://one\";<http:user:pw@two/mcp?x=\",'https://z/',&api_key=QSEC>",
+            "\"https://***@two/mcp",
+        ),
+        (
+            "\"https://one\",<http:user:pw@two/mcp?\",'https://z/',&api_key=QSEC>",
+            "\"https://***@two/mcp",
+        ),
+        (
+            "`https://one`,http:user:pw@two/mcp?`,tag='api_key=QSEC",
+            "`https://***@two/mcp",
+        ),
+        (
+            "\"https://one\",http:user:pw@two/mcp?x=\",\"https://z/\",&api_key=QSEC",
+            "\"https://***@two/mcp",
+        ),
+    ] {
+        let shown = redact_http_urls_in_text(raw);
+        assert_eq!(shown, expected, "{raw}");
+        for secret in ["pw", "QSEC", "api_key"] {
+            assert!(!shown.contains(secret), "{raw} -> {shown}");
+        }
+    }
+}

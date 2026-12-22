@@ -84,6 +84,7 @@ pub async fn connect_mcp_servers(
         {
             if !is_http_server_url(server_url) {
                 warn!(
+                    label = %redact_label(&input.label),
                     "Ignoring MCP server_url with unsupported scheme: {}",
                     redacted_url(server_url)
                 );
@@ -99,6 +100,7 @@ pub async fn connect_mcp_servers(
 
             let Ok(parsed_url) = Url::parse(server_url) else {
                 warn!(
+                    label = %redact_label(&input.label),
                     "Ignoring malformed MCP server_url: {}",
                     redacted_url(server_url)
                 );
@@ -190,10 +192,9 @@ pub async fn connect_mcp_servers(
 
 fn redact_label(label: &str) -> Cow<'_, str> {
     let trimmed = label.trim_matches(|c: char| c.is_whitespace() || c.is_ascii_control());
-    // HTTP(S) first: the `://` pass ends a URL at a `"` in its query and leaves the rest.
     match redact_http_urls_in_text(trimmed) {
-        Cow::Owned(masked) => Cow::Owned(redact_urls_in_text(&masked).into_owned()),
-        Cow::Borrowed(_) => redact_urls_in_text(label),
+        Cow::Owned(masked) => Cow::Owned(masked),
+        Cow::Borrowed(_) => Cow::Borrowed(label),
     }
 }
 

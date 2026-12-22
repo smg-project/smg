@@ -430,7 +430,17 @@ fn is_closing_delim(
     let next_open = text.as_bytes()[text.len() - after_open.len() - 1];
     let is_scheme = (had_punct || after_open.len() != after_punct.len())
         && next_is_url
-        && (state.in_query || state.in_path || !cache.has_authority_at(text, at + 1))
+        && (state.in_query
+            || state.in_path
+            || !if !state.invalid_host
+                && quote_idx(close).is_some()
+                && quote_idx(next_open).is_some()
+                && cache.suffix_quotes_valid(text, at + 1, close)
+            {
+                cache.unquoted_authority_at(text, at + 1, next_open)
+            } else {
+                cache.has_authority_at(text, at + 1)
+            })
         && (!state.in_query
             || if next_open == open {
                 cache.suffix_quotes_valid(text, at + 1, close)
@@ -511,11 +521,14 @@ fn url_span_end(
     let (mut in_brackets, mut in_port, mut invalid_host, mut query_param_state) =
         (false, false, false, 0u8);
     let (mut port, mut port_digits, mut has_host) = (0u16, false, false);
+    // A wrapper closer kept inside the authority cannot bound the query that follows.
+    let mut closer_in_authority = false;
     for (offset, ch) in text[after_prefix..].char_indices() {
         let at = after_prefix + offset;
         in_query |= matches!(ch, '?' | '#');
         in_path |= !in_query && at >= authority_start && ch == '/';
-        let nested = in_query && (query_nested != [0; 3] || inner_quote_open);
+        let nested =
+            in_query && (query_nested != [0; 3] || inner_quote_open || closer_in_authority);
         let closing_wrapper = match closing {
             Some((Some(open), _)) if ch == char::from(open) => {
                 depth += 1;
@@ -541,6 +554,7 @@ fn url_span_end(
                         &mut skip,
                         cache,
                     );
+                    closer_in_authority |= !closed && !in_query && !in_path;
                     if !closed
                         && in_query
                         && open.is_none()
