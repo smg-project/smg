@@ -24,6 +24,7 @@ impl Read {
         part: Part {
             tokens: 0,
             uncached: 0,
+            output: 0,
         },
         pools: 0,
         lost: false,

@@ -104,7 +104,6 @@ enum Owed {
         side: Side,
         sent: Instant,
         worker: WorkerId,
-        index: u8,
     },
 }
 
@@ -353,8 +352,13 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             let mut decision = answer.decision;
             // Only target 0 credited cached tokens at prefill dispatch; preserve that overlap for
             // prefill send-end accounting across the decode pick replacement.
-            if let (Owed::Completion { index: 0, .. }, Some(prev), Decision::Pick(pick)) =
-                (self.owed, self.decided.decision.pick(), &mut decision)
+            let target_index = self
+                .decided
+                .lease
+                .as_ref()
+                .map(|held| held.lease.target_index);
+            if let (Some(0), Some(prev), Decision::Pick(pick)) =
+                (target_index, self.decided.decision.pick(), &mut decision)
             {
                 pick.targets.keep_overlap(prev.overlap());
             }
@@ -371,13 +375,11 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         Ok(Some(answer.decision))
     }
 
-    /// A pick not taken, also where `sendable` panics, is released as
-    /// [`ReleaseReason::CommitFailed`] and `stands_again` gets the restored handle; the panic goes
-    /// on to the caller.
+    /// A pick not taken, also where `sendable` panics, hands the rejected decode to `stands_again`
+    /// and restores the handle; the panic goes on to the caller.
     #[cfg(feature = "in-process")]
     pub(crate) fn decode_placed_under(
         &mut self,
-        now: Instant,
         decide: impl FnOnce(
             &D::Target,
             GatewayId,
@@ -401,15 +403,17 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         if first.and_then(|index| self.take_decode(index)).is_some() {
             return Ok(None);
         }
-        self.released_decode(ReleaseReason::CommitFailed, now);
         let unsent = self.decided.decision;
+        let recovered = catch_unwind(AssertUnwindSafe(|| {
+            if let Some(held) = self.held() {
+                stands_again(&held);
+            }
+        }));
         (self.decided.decision, self.decided.lease) = (decision, lease);
         (self.decided.decode_session, self.stated, self.index) = before;
         (self.target, self.decode) = (target, chosen);
-        // The handle stands as before the call, and its door hears so,
-        // behind the release and on both roads.
-        if let Some(held) = self.held() {
-            stands_again(&held);
+        if let Err(panic) = recovered {
+            resume_unwind(panic);
         }
         match walked {
             Ok(_) => Ok(Some(unsent)),
@@ -624,7 +628,12 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// A dispatch said after the deadline ended the lease books it again only while the
     /// controller's file remembers that end (`REMEMBERED_FOR`, among its last `REMEMBERED` ends).
     pub fn dispatched(&mut self, now: Instant) {
-        self.owed = self.dispatch(self.owed, self.target.id, now);
+        if matches!(self.owed, Owed::Dispatch { .. }) {
+            self.owed = self.dispatch(self.owed, self.target.id, now);
+            if let Some(leased) = &mut self.decided.lease {
+                leased.lease.target_index = self.index;
+            }
+        }
     }
 
     /// The host sent the decode to the target it took, at `now`.
@@ -679,7 +688,6 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             side,
             sent: now,
             worker,
-            index: self.index,
         }
     }
 
@@ -776,7 +784,6 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
                 side,
                 sent,
                 worker,
-                ..
             } => {
                 let cancelled = Outcome {
                     side,

@@ -197,10 +197,9 @@ Each refusal that prints "is not in this build" has an item here.
   They are a provider's request, and a call that the gateway sends to every worker or to the first healthy one.
   Where the gateway serves more than one model, its regular HTTP router states a request that names none under the wildcard `unknown`: a labelled binding that names a model does not take it.
 
-- A match by a request's estimated uncached tokens (`match.uncached_tokens`) under a host that states no estimate, on a `pd-pair` or an `epd` binding under the standalone service, and beside the things below.
+- A match by a request's estimated uncached tokens (`match.uncached_tokens`) under a host that states no estimate, and beside the things below.
   The engine's placing calls take the estimate, so a host that asks by them takes the field on a binding of any plan: `StageRegistry::asking_by_placing_calls`.
-  The standalone service takes the field on a `single` binding alone: no frame carries an estimate, so the service takes one where it decides the frame, by its own index of cache events.
-  It refuses the field on a `pd-pair` and on an `epd` binding: no frame of theirs is estimated.
+  The standalone service takes the field on a binding of any plan too: no frame carries an estimate, so the service takes one where it decides the frame, by its own index of cache events.
   Every other host refuses the field.
   In a host's own process the field stands beside `override: allowed`: a request that names its profile is estimated once, where the binding that takes it is looked up.
   The standalone service refuses `override: allowed` on a binding that matches by the estimate, and on a later binding that can take the same request.
@@ -307,7 +306,7 @@ Each refusal that prints "is not in this build" has an item here.
   Every build refuses a load limit of the encoders' pool that names a `sent.` term.
   A load limit of the `single` side reads `sent.uncached_tokens`, in a host's own process and in the standalone service.
   The standalone service takes a request's size there from its own index of cache events: the prompt's tokens less what the deepest holder holds.
-  A load limit of the `prefill` or `decode` side reads it in a host's own process alone, where `pd-pair` and `epd` bindings alone name its admission.
+  A load limit of the `prefill` or `decode` side reads it too, in a host's own process and in the standalone service, where `pd-pair` and `epd` bindings alone name its admission.
   Every other load limit refuses the name.
   What an admission runs stands under [Admissions](#admissions).
 
@@ -449,7 +448,7 @@ Each refusal that prints "is not in this build" has an item here.
 - These things of a followed worker's dial, on an SMG gateway under a controller.
   The gateway presents no client certificate to a followed worker, so `--client-cert-path` and `--client-key-path` reach none.
   It gives a followed worker no key: `--api-key` is no such worker's key.
-  And a followed worker that discovery did not find by an `http://` address is dialed over HTTP/1.1 on a clear-text URL, also under `--upstream-http2`: its row states no HTTP/2.
+  And a followed worker registered by a control call is dialed over HTTP/1.1 on a clear-text URL, also under `--upstream-http2`: its row states no HTTP/2.
   The gateway's request timeout, the idle timeout of its pooled connections and its private CAs do reach a followed HTTP worker.
 
 - A session id that the engine issues (`issue_session_id`), sent back under `x-request-id`, at an SMG gateway: the gateway writes its own id of each request under that header.

@@ -296,7 +296,7 @@ impl RouterConfig {
             .filter(|(_, binding)| binding.overload.is_some())
             .map(|(at, _)| format!("bindings[{at}].overload.enabled"))
             .collect();
-        if !switches.is_empty() {
+        if self.grand_central_address.is_none() && !switches.is_empty() {
             warnings.push(format!("The gateway ignores {}", switches.join(", ")));
         }
         for (path, role) in spec.overload_without_load_limits(document) {
@@ -321,9 +321,11 @@ impl RouterConfig {
     }
 
     fn check_refusal_headers(document: &PolicySpec) -> Result<(), SpecError> {
-        use smg_grand_central::document::RefusalSpec;
+        use smg_grand_central::document::{FilterSpec, FilterStage, RefusalSpec};
 
         use crate::middleware::request_id::REQUEST_ID;
+
+        const RESERVED: &str = "a header a refusal may set (the gateway reserves this name)";
 
         // Every `x-smg-` name is the gateway's own, including any it adds later; a refused request
         // reached no worker, so a block may not claim one.
@@ -344,7 +346,7 @@ impl RouterConfig {
             let conflict = |field: &str, header: &str| SpecError::BadField {
                 path: format!("admissions.{name}.{field}.refusal.headers"),
                 value: header.to_owned(),
-                reason: "a header a refusal may set (the gateway reserves this name)",
+                reason: RESERVED,
             };
             for (index, limit) in admission.rate_limits.iter().enumerate() {
                 if let Some(header) = reserved(&limit.refusal) {
@@ -354,6 +356,24 @@ impl RouterConfig {
             let scheduler = admission.scheduler.as_ref();
             if let Some(header) = scheduler.and_then(|scheduler| reserved(&scheduler.refusal)) {
                 return Err(conflict("scheduler", header));
+            }
+        }
+        let mut reached = None;
+        for (name, profile) in &document.profiles {
+            for (index, filter) in profile.filter.iter().enumerate() {
+                if let FilterSpec::Params(FilterStage::HasCapacity(p)) = filter {
+                    if let Some(header) = reserved(&p.refusal) {
+                        if reached.get_or_insert_with(|| document.reached_profiles())(name) {
+                            return Err(SpecError::BadField {
+                                path: format!(
+                                    "profiles.{name}.filter[{index}].has-capacity.refusal.headers"
+                                ),
+                                value: header.to_owned(),
+                                reason: RESERVED,
+                            });
+                        }
+                    }
+                }
             }
         }
         Ok(())

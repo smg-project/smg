@@ -1740,7 +1740,7 @@ fn a_delayed_demotion_from_an_older_term_does_not_drain_a_newer_terms_tickets() 
 async fn a_controller_wake_grants_a_first_fit_follower_after_starved_promotion_before_the_sweep() {
     use crate::{
         document::spec::Admission,
-        service::controller::lifecycle,
+        service::controller::{frame_loads::tests::silent, lifecycle},
         stages::registry::StageRegistry,
         store::Hand,
         tracking::lease::{ReleaseReason, Said, Side},
@@ -1748,7 +1748,7 @@ async fn a_controller_wake_grants_a_first_fit_follower_after_starved_promotion_b
 
     let (_elector, store, gateways, _) = leading(GRACE);
     let objects = slot_tests::holder(&store);
-    assert!(lifecycle::tells(&store, &objects));
+    assert!(lifecycle::tells(&store, &objects, silent()));
     slot_tests::ready(&store, &objects, "w0", "m", Role::Single, WireModes::HTTP);
     slot_tests::ready(&store, &objects, "w1", "m", Role::Single, WireModes::HTTP);
 

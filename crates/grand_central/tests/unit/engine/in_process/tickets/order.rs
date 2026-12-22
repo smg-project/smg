@@ -6,6 +6,7 @@ const AGE: Duration = Duration::from_millis(500);
 const LARGE: Part = Part {
     tokens: 64,
     uncached: 0,
+    output: 0,
 };
 
 fn entry(bands: (i32, i32)) -> BandTerms {
@@ -85,6 +86,7 @@ fn of_sizes<const N: usize>(
         let part = Part {
             tokens,
             uncached: 0,
+            output: 0,
         };
         let asked = Asked {
             part,
@@ -298,6 +300,7 @@ fn a_starved_ticket_over_the_measures_room_ends_the_pass() {
         let part = Part {
             tokens,
             uncached: 0,
+            output: 0,
         };
         let asked = Asked {
             part,
@@ -1010,6 +1013,7 @@ fn a_starved_promotion_schedules_an_off_request_wake_without_measuring_another_b
             part: Part {
                 tokens,
                 uncached: 0,
+                output: 0,
             },
             ..asked(band, seed)
         };
@@ -1163,6 +1167,7 @@ fn a_deferred_order_wake_scans_only_the_owed_model_and_falls_back_over_cap() {
         part: Part {
             tokens,
             uncached: 0,
+            output: 0,
         },
         ..asked(band, seed)
     };
@@ -1236,6 +1241,7 @@ fn a_deferred_order_wake_scans_only_the_owed_model_and_falls_back_over_cap() {
                 part: Part {
                     tokens,
                     uncached: 0,
+                    output: 0,
                 },
                 ..asked(band, s)
             };

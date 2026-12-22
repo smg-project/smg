@@ -129,15 +129,16 @@ Set the limits in the policy instead.
 
 With protection off or both thresholds unset, the generated spec omits the limits and writes `overload.enabled: false` on each binding.
 This keeps a standalone controller's default thresholds off.
-The gateway ignores that switch in supplied overload blocks, even where it defaults to true.
-One startup warning names all such switches.
+A standalone gateway ignores that switch in supplied overload blocks, even where it defaults to true, and names all such switches in one startup warning.
+Under a controller, the gateway honors that switch for default-judged followed workers.
 
 The gateway warns if a profile steers with `not-overloaded` or refuses overloaded pools and its role has no load limit.
 The warning names the role and binding, or the profile for an implicit binding.
 A bare `has-capacity` inherits its binding's refusal, including on a shadow's unchanged sides.
 Turning protection off without requesting refusal suppresses the missing-limit warning.
 
-Under Grand Central, `/readiness` ignores overload and `smg_workers_overloaded` reads 0.
+On a standalone gateway, `/readiness` ignores overload and `smg_workers_overloaded` reads 0.
+Under a controller, followed workers' vetoes count in `smg_workers_overloaded` while the link stands and, with shedding on, filter EPD `/readiness`.
 Watch `smg_policy_admission_load_limit_use_ratio` and `smg_policy_admission_load_limit_workers`.
 
 The command line refuses a replaced flag once you type it, even at its default value.
@@ -360,7 +361,7 @@ It refuses to start on any of these, and names the field:
 | A `header:` tenant while the trusted tenant header is off (`--trust-tenant-header`) | No request has that form then. |
 | An [admission](glossary.md#holding-requests) in `enforce` together with the gateway's priority scheduler | Only one of the two may hold requests. |
 | A profile whose name begins with `audit/` | A controller keeps that prefix for the profiles of an [audit](guarantees.md#an-audit). |
-| Any spec, beside `--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` or `--prefill-queue-timeout-secs` | Under a spec that cap is a load limit of the `prefill` role on `sent.in_flight`, and a pair waits in the spec's queue: see [With the gateway's own waits](hold-low-priority-requests.md#with-the-gateways-own-waits). |
+| Any spec, beside `--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` or `--prefill-queue-timeout-secs` | Under a spec that cap is a load limit of the `prefill` role on `candidate.in_flight`, and a pair waits in the spec's queue: see [With the gateway's own waits](hold-low-priority-requests.md#with-the-gateways-own-waits). |
 
 The table is not the whole list.
 For a field's own rules, see [the policy spec's page](policy-spec.md).

@@ -121,6 +121,7 @@ fn a_starved_earliest_ticket_ends_the_pass_ahead_of_the_order() {
         part: Part {
             tokens: 64,
             uncached: 0,
+            output: 0,
         },
         ..asked(BAND, 1)
     };
