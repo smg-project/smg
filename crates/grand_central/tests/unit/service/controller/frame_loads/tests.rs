@@ -1970,6 +1970,7 @@ type DeferredHook = Box<dyn FnOnce() + Send>;
 
 static BEFORE_TELL: Mutex<Vec<(WorkerId, BeforeTellHook)>> = Mutex::new(Vec::new());
 static DEFERRED_HOOKS: Mutex<Vec<(usize, DeferredHook)>> = Mutex::new(Vec::new());
+static BEFORE_DRAIN: Mutex<Vec<(usize, DeferredHook)>> = Mutex::new(Vec::new());
 
 fn on_before_tell_load(id: WorkerId, hook: impl FnOnce() + Send + 'static) {
     BEFORE_TELL.lock().push((id, Box::new(hook)));
@@ -2001,6 +2002,25 @@ pub(super) fn deferred_for_gen(store: &MemoryStore) {
             .iter()
             .position(|(target, _)| *target == key)
             .map(|idx| hooks.swap_remove(idx).1)
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+fn on_before_drain_events(store: &MemoryStore, hook: impl FnOnce() + Send + 'static) {
+    let key = std::ptr::from_ref(store).addr();
+    BEFORE_DRAIN.lock().push((key, Box::new(hook)));
+}
+
+pub(super) fn before_drain_events(store: &MemoryStore) {
+    let key = std::ptr::from_ref(store).addr();
+    let hook = {
+        let mut hooks = BEFORE_DRAIN.lock();
+        hooks
+            .iter()
+            .position(|(target, _)| *target == key)
+            .map(|idx| hooks.remove(idx).1)
     };
     if let Some(hook) = hook {
         hook();
@@ -2667,6 +2687,171 @@ async fn keeps_loads_in_flight_decision_rejects_kept_snapshot_from_newer_worker_
         decide_once(&store, &objects, 3),
         w0,
         "decision after unrelated removal still reads re-tagged kept snapshot"
+    );
+
+    stop_tx.send_replace(true);
+    task.join_next()
+        .await
+        .expect("one task")
+        .expect("tell_engine stopped");
+}
+
+#[tokio::test]
+async fn keeps_loads_retries_after_eight_pass_list_revision_burst_and_keeps_snapshot() {
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::{
+        document::spec::PolicySpec,
+        service::controller::{
+            decision_slots::{
+                tests::{frame_for, holder, taken_at, GATEWAY},
+                Part,
+            },
+            frame_decision::{self, FrameBuffers},
+            wire::Checked,
+        },
+        stages::StageRegistry,
+    };
+
+    let inbox = Arc::new(KeeperInbox::default());
+    let mut catalog = StageRegistry::builtin();
+    let i_ref = Arc::clone(&inbox);
+    catalog
+        .scorer("keeper", move || {
+            Box::new(TestKeeper {
+                name: "keeper",
+                inbox: Arc::clone(&i_ref),
+                column: None,
+                panics: false,
+            })
+        })
+        .expect("free scorer name");
+    let doc: PolicySpec = serde_json::from_str(
+        r#"{
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": { "p": {
+                "score": [{ "least-load": { "weight": 8 } }, "keeper"],
+                "pick": "best"
+            } },
+            "bindings": [{ "profile": "p" }]
+        }"#,
+    )
+    .expect("valid policy json");
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid spec"))
+        .expect("apply gen 1");
+
+    let w0 = register_worker(&store, &objects, "http://br0:8000", Role::Single, 0, 1, 1);
+    let w1 = register_worker(&store, &objects, "http://br1:8000", Role::Single, 0, 1, 1);
+    let w0_obj = objects.object_of(w0).expect("w0 handle");
+    for _ in 0..10 {
+        w0_obj.increment_load();
+    }
+
+    let t0 = Instant::now();
+    let s0 = LoadSnapshot::from_loads_for_test(vec![
+        (
+            "http://br0:8000".to_owned(),
+            load_report(t0, 900_000, 10.0, 0, None),
+        ),
+        (
+            "http://br1:8000".to_owned(),
+            load_report(t0, 0, 100.0, 0, None),
+        ),
+    ]);
+    let (tx, rx) = watch::channel(s0);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut task = JoinSet::new();
+    task.spawn(tell_engine(
+        Arc::clone(&store),
+        Arc::clone(&objects),
+        rx,
+        stop_rx,
+    ));
+    tokio::time::timeout(Duration::from_secs(2), inbox.wait_for_len(2))
+        .await
+        .expect("initial snapshot delivered");
+
+    let decide_once = |store: &Arc<MemoryStore>, objects: &Arc<Objects<Members>>, req_id: u8| {
+        let world = store.snapshot();
+        let req = Checked::new(frame_for("m", req_id, u64::from(req_id))).expect("checked frame");
+        let now = Instant::now();
+        let taken = taken_at(&req, GATEWAY, (now, now), None);
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let empty = Arc::new(LoadSnapshot::default());
+        let (decision, _) =
+            frame_decision::decide(store, &world, objects, &taken, &mut frames, &empty, &own)
+                .expect("decision succeeds");
+        decision
+            .pick()
+            .expect("pick")
+            .targets
+            .first()
+            .expect("target")
+            .id
+    };
+
+    assert_eq!(decide_once(&store, &objects, 1), w1);
+
+    let burst_hits = Arc::new(AtomicUsize::new(0));
+    let burst7_id = Arc::new(Mutex::new(None));
+    let t1 = t0 + Duration::from_millis(10);
+    let mut loads = vec![
+        (
+            "http://br0:8000".to_owned(),
+            load_report(t1, 0, 100.0, 0, None),
+        ),
+        (
+            "http://br1:8000".to_owned(),
+            load_report(t1, 900_000, 10.0, 0, None),
+        ),
+    ];
+    for i in 0..8 {
+        let url = format!("http://burst-{i}:8000");
+        loads.push((url.clone(), load_report(t1, 900_000, 10.0, 0, None)));
+        let h_store = Arc::clone(&store);
+        let h_objects = Arc::clone(&objects);
+        let h_hits = Arc::clone(&burst_hits);
+        let h_burst7 = Arc::clone(&burst7_id);
+        on_before_drain_events(&store, move || {
+            let id = register_worker(&h_store, &h_objects, &url, Role::Single, 0, 1, 1);
+            if i == 7 {
+                *h_burst7.lock() = Some(id);
+            }
+            h_hits.fetch_add(1, Ordering::Release);
+        });
+    }
+
+    tx.send_replace(LoadSnapshot::from_loads_for_test(loads));
+
+    let burst_deadline = TokioInstant::now() + Duration::from_secs(2);
+    while burst_hits.load(Ordering::Acquire) < 8 && TokioInstant::now() < burst_deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        burst_hits.load(Ordering::Acquire),
+        8,
+        "all 8 passes must observe a concurrent list revision move before drain_events"
+    );
+
+    let keep_deadline = TokioInstant::now() + Duration::from_millis(300);
+    while decide_once(&store, &objects, 2) != w0 && TokioInstant::now() < keep_deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        decide_once(&store, &objects, 2),
+        w0,
+        "tell_engine must retry after 8-pass revision burst and keep snapshot without waiting for next load publication"
+    );
+
+    let burst7 = burst7_id.lock().expect("burst-7 registered");
+    assert!(
+        inbox.events.lock().iter().any(|ev| ev.worker == burst7),
+        "retry full scan must deliver load report for burst-7 whose event was drained on pass 8"
     );
 
     stop_tx.send_replace(true);

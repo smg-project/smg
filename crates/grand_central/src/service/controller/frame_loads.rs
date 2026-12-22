@@ -82,9 +82,10 @@ pub(crate) async fn tell_engine(
     let (mut told, mut gens) = (ToldLoads::default(), store.generations());
     let _ = *gens.borrow_and_update();
     let initial = Arc::clone(&channel.borrow_and_update());
+    let mut retry = false;
     if !initial.is_empty() {
         store.deciding(|w| tell(w, &objects, &initial, Instant::now()));
-        told.tell_keepers((&store, &objects, &gens), &initial, Vec::new(), false);
+        retry = !told.tell_keepers((&store, &objects, &gens), &initial, Vec::new(), false);
     }
     let mut open = [true; 2];
     loop {
@@ -92,14 +93,14 @@ pub(crate) async fn tell_engine(
             ok = channel.changed(), if open[0] => if ok.is_ok() {
                 let newest = Arc::clone(&channel.borrow_and_update());
                 store.deciding(|w| tell(w, &objects, &newest, Instant::now()));
-                told.tell_keepers((&store, &objects, &gens), &newest, Vec::new(), false);
+                retry = !told.tell_keepers((&store, &objects, &gens), &newest, Vec::new(), retry);
             } else {
                 open[0] = false;
             },
             ok = gens.changed(), if open[1] => if ok.is_ok() {
                 let _ = *gens.borrow_and_update();
                 let newest = Arc::clone(&channel.borrow());
-                told.tell_keepers((&store, &objects, &gens), &newest, Vec::new(), false);
+                retry = !told.tell_keepers((&store, &objects, &gens), &newest, Vec::new(), retry);
             } else {
                 open[1] = false;
             },
@@ -108,10 +109,19 @@ pub(crate) async fn tell_engine(
                 let (full, changed) = told.apply_event(ev, &objects, &mut pending);
                 if full || changed || !pending.is_empty() {
                     let newest = Arc::clone(&channel.borrow());
-                    told.tell_keepers((&store, &objects, &gens), &newest, pending, full);
+                    retry = !told.tell_keepers(
+                        (&store, &objects, &gens),
+                        &newest,
+                        pending,
+                        full || retry,
+                    );
                 } else {
                     told.maybe_shrink();
                 }
+            }
+            () = tokio::task::yield_now(), if retry => {
+                let newest = Arc::clone(&channel.borrow());
+                retry = !told.tell_keepers((&store, &objects, &gens), &newest, Vec::new(), true);
             }
             _ = stop.wait_for(|stop| *stop) => break,
         }
@@ -256,26 +266,28 @@ impl ToldLoads {
         true
     }
 
+    /// Returns `false` when a concurrent worker-list write prevented keeping the snapshot and
+    /// the caller should yield and retry with a full scan.
     fn tell_keepers(
         &mut self,
         (store, objects, gens): KeepCtx<'_>,
         newest: &Arc<LoadSnapshot>,
         mut pending: Vec<Arc<dyn Worker>>,
         mut full_scan: bool,
-    ) {
+    ) -> bool {
         store.deciding(|world| {
             if !world.spec().engine().keeps_loads() {
                 if self.generation != 0 {
                     *self = Self::default();
                 }
-                return;
+                return true;
             }
             let generation = world.spec().generation();
             // Wait until `MemoryStore::apply_at` finishes `tell_built_new` and publishes `generation`.
             if *gens.borrow() < generation {
                 #[cfg(test)]
                 tests::deferred_for_gen(store);
-                return;
+                return true;
             }
             if self.generation != generation {
                 // Subscribe before scanning so a change during the scan arrives on `events`.
@@ -288,11 +300,12 @@ impl ToldLoads {
             }
             let (ctx, cursor) = ((store, world, objects), newest.cursor());
             for _ in 0..8 {
-                let mut rev_before = objects.list_revision();
-                while rev_before & 1 != 0 {
-                    std::thread::yield_now();
-                    rev_before = objects.list_revision();
+                let rev_before = objects.list_revision();
+                if rev_before & 1 != 0 {
+                    return false;
                 }
+                #[cfg(test)]
+                tests::before_drain_events(store);
                 full_scan |= self.drain_events(objects, &mut pending);
                 if let Some(changed) = (!full_scan)
                     .then(|| newest.changed_since(self.cursor))
@@ -301,7 +314,7 @@ impl ToldLoads {
                     let changed = changed.filter_map(|url| objects.registry().get_by_url(url));
                     for worker in pending.drain(..).chain(changed) {
                         if !self.deliver_worker(ctx, &worker, newest, None) {
-                            return;
+                            return true;
                         }
                     }
                 } else {
@@ -309,7 +322,7 @@ impl ToldLoads {
                     let stamp = self.scan;
                     for worker in objects.registry().get_all() {
                         if !self.deliver_worker(ctx, &worker, newest, Some(stamp)) {
-                            return;
+                            return true;
                         }
                     }
                     self.delivered.retain(|_, d| d.seen == stamp);
@@ -320,11 +333,12 @@ impl ToldLoads {
                     self.maybe_shrink();
                     self.cursor = cursor;
                     world.front().keep_loads_if_reads(newest, rev_before);
-                    return;
+                    return true;
                 }
                 full_scan = true;
             }
-        });
+            false
+        })
     }
 }
 

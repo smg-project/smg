@@ -371,6 +371,16 @@ pub(crate) fn pushed_against(
     Ok((checked.next, read))
 }
 
+#[cfg(feature = "controller")]
+struct DrainKeepers<'a>(&'a MemoryStore);
+
+#[cfg(feature = "controller")]
+impl Drop for DrainKeepers<'_> {
+    fn drop(&mut self) {
+        self.0.drain_keepers();
+    }
+}
+
 fn publish_local(store: &MemoryStore, spec: AppliedSpec) -> Result<bool, StaleGeneration> {
     #[cfg(feature = "controller")]
     {
@@ -568,6 +578,8 @@ impl DocumentManager {
         let (standing, previous) = self.standing();
         #[cfg(feature = "controller")]
         let needs = next.needs();
+        #[cfg(feature = "controller")]
+        let drain = DrainKeepers(&self.store);
         let mut run = Some(|| {
             let mut held = self.held.lock();
             if !publish(&self.store, next)? {
@@ -589,7 +601,7 @@ impl DocumentManager {
             return Ok(false);
         }
         #[cfg(feature = "controller")]
-        self.store.drain_keepers();
+        drop(drain);
         #[cfg(feature = "controller")]
         {
             if let Some(previous) = previous {
