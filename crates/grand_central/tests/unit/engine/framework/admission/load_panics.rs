@@ -1717,17 +1717,20 @@ fn publish_request_room_panic_during_restate_preserves_leave_to_restate_handoff_
     let restate_woke = Arc::new(AtomicBool::new(false));
     let rejudge_observed = Arc::new(AtomicBool::new(false));
 
+    let wait = Duration::from_secs(2);
     let room_b = Arc::clone(&room);
     let member_b = Arc::clone(&member);
     let restate_woke_b = Arc::clone(&restate_woke);
     let rejudge_observed_b = Arc::clone(&rejudge_observed);
     let restate_thread = thread::spawn(move || {
-        start_restate_rx.recv().expect("start restate");
+        start_restate_rx.recv_timeout(wait).expect("start restate");
         let member_step = Arc::clone(&member_b);
         let rejudge_step = Arc::clone(&rejudge_observed_b);
         look::at_the_look(move || {
             in_turn_tx.send(()).expect("signal odd restating turn");
-            release_restate_rx.recv().expect("release restate");
+            release_restate_rx
+                .recv_timeout(wait)
+                .expect("release restate");
             rejudge_step.store(member_step.load.rejudge.load(SeqCst), SeqCst);
         });
         let (woke, _) = room_b.admitted.restated_of_added(
@@ -1745,7 +1748,7 @@ fn publish_request_room_panic_during_restate_preserves_leave_to_restate_handoff_
     let in_turn_rx = RefCell::new(Some(in_turn_rx));
     let done_rx = RefCell::new(Some(restate_done_rx));
     let release_tx_cb = Arc::clone(&release_tx);
-    let _hook = on_worker_load(move |_| {
+    let hook = on_worker_load(move |_| {
         if armed_cb.swap(false, SeqCst) {
             start_tx
                 .borrow_mut()
@@ -1757,7 +1760,7 @@ fn publish_request_room_panic_during_restate_preserves_leave_to_restate_handoff_
                 .borrow_mut()
                 .take()
                 .expect("in_turn_rx")
-                .recv()
+                .recv_timeout(wait)
                 .expect("wait for odd restating turn");
             let release_step = Arc::clone(&release_tx_cb);
             let done_rx = done_rx.borrow_mut().take().expect("done_rx");
@@ -1765,7 +1768,9 @@ fn publish_request_room_panic_during_restate_preserves_leave_to_restate_handoff_
                 if let Some(tx) = release_step.lock().take() {
                     let _ = tx.send(());
                 }
-                let _ = done_rx.recv();
+                done_rx
+                    .recv_timeout(wait)
+                    .expect("wait for restate completion");
             });
             panic_any("publish_request_room panics while restate is in turn");
         }
@@ -1774,6 +1779,7 @@ fn publish_request_room_panic_during_restate_preserves_leave_to_restate_handoff_
     assert!(room
         .admitted
         .sent_booked((0, Key::Seed(1)), FIRST, (room.ids[0], 0), (tok300, None),));
+    drop(hook);
     super::at_the_room_step(|| {});
     super::run_the_room_step();
     if let Some(tx) = release_tx.lock().take() {
@@ -1855,6 +1861,80 @@ fn publish_request_room_panic_recovery_before_stabilize_wakes_waiters_from_raise
             .overloaded(Role::Single, (room.ids[0], 0)),
         Some(false)
     );
+}
+
+#[test]
+fn healthy_restate_keeping_hysteresis_overload_mark_does_not_wake_sized_waiters() {
+    let settings = SentSettings {
+        report_delay_ms: Some(0),
+        ..SentSettings::default()
+    };
+    let tally = Arc::new(DispatchCredit::new(settings));
+    let mut request_rule = live(0, 10.0);
+    request_rule.request_terms = super::super::RequestTerms {
+        prompt: 1.0,
+        output: 0.0,
+    };
+    let mut tokens = load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&tally));
+    tokens.index = 1;
+    let (room, member, start) = single(measure::sizing(COUNT_ONLY), vec![request_rule, tokens], 0);
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    for seed in 1..=6 {
+        assert!(room.pick(seed, 0, Part::default()));
+    }
+    let (_, faults) =
+        room.admitted
+            .restated_of_added(&target, &room.clock, start + Duration::from_secs(1));
+    assert_eq!(faults, 0);
+    assert_eq!(member.load.over.load(SeqCst), 0);
+    assert!(member.load.stated[0].room(0) > 3.0);
+
+    room.load_limits.waits(true);
+    let _ = room.admitted.takes_owed();
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let armed_cb = Arc::clone(&armed);
+    let _hook = on_worker_load(move |_| {
+        if armed_cb.load(SeqCst) {
+            panic_any("standalone publish_request_room panic at six in flight");
+        }
+    });
+    room.admitted.ended_on((room.ids[0], 0));
+    assert!(member.load.load_panicked.load(SeqCst));
+    assert_ne!(member.load.over.load(SeqCst) & over_bit(0, 0), 0);
+    assert_eq!(member.load.stated[0].room(0), f64::NEG_INFINITY);
+    assert!(!room.admitted.takes_owed());
+
+    armed.store(false, SeqCst);
+    let (reopened, faults) =
+        room.admitted
+            .restated_of_added(&target, &room.clock, start + Duration::from_secs(2));
+    assert_eq!(faults, 0);
+    assert!(!member.load.load_panicked.load(SeqCst));
+    assert_ne!(
+        member.load.over.load(SeqCst) & over_bit(0, 0),
+        0,
+        "six of ten stays closed above reopen mark of five"
+    );
+    assert!(member.load.stated[0].room(0) > 3.0);
+    assert!(
+        !reopened,
+        "healthy restate keeping hysteresis overload mark must not wake sized waiters"
+    );
+    assert!(!room.admitted.takes_owed());
+
+    room.admitted.unbook(Key::Seed(6), FIRST);
+    assert_eq!(
+        member.load.over.load(SeqCst),
+        0,
+        "five of ten reaches reopen mark"
+    );
+    assert!(room.admitted.takes_owed());
+    room.load_limits.waits(false);
+    assert!(room.load_limits.open());
 }
 
 #[test]

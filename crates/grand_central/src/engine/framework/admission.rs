@@ -2119,11 +2119,7 @@ impl Held {
                 let _guard = lock.lock();
                 if load.rejudge.load(SeqCst) {
                     since.invalidate_rooms();
-                } else if since.store_rooms(&rooms)
-                    && ready
-                    && !reads_full
-                    && is & (UNCOUNTED & load_limits.queue_rules) == 0
-                {
+                } else if since.store_rooms(&rooms) && ready && !reads_full {
                     freed_sized_room = true;
                 }
             }
@@ -2149,6 +2145,10 @@ impl Held {
                     .readings(load)
                     .zip(&member.parts)
                     .any(|((rule, _), part)| finite_in_flight(rule, part));
+            }
+            if sized_pool && !reads_full && freed_sized_room {
+                let over = load.over.load(SeqCst) & load_limits.queue_rules;
+                freed_sized_room = (0..entries.levels()).any(|level| has_room(over, level));
             }
             if let Some(sizing) = load_limits.sizing(pool) {
                 sizing.refresh_slot(since.sizing_slot, load);
