@@ -256,6 +256,21 @@ def resolve_server_args(server_args: Any) -> None:
         resolve_once()
 
 
+def resolve_auto_parsers(server_args: Any) -> None:
+    """Detect an ``auto`` reasoning or tool-call parser before publishing, as
+    SGLang's own launcher does; a scheduler takes an unresolved ``auto`` as a
+    parser name and fails to start. A parser already resolved is left alone."""
+    resolved = resolved_server_args(server_args)
+    if "auto" not in (
+        getattr(resolved, "reasoning_parser", None),
+        getattr(resolved, "tool_call_parser", None),
+    ):
+        return
+    from sglang.srt.parser.template_detection import resolve_auto_parsers as detect
+
+    detect(server_args)
+
+
 _OVERRIDES_MODULES = frozenset(
     {
         "sglang",

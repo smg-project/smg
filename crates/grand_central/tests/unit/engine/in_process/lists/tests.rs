@@ -154,9 +154,8 @@ fn first_of(cell: &ListCell) -> Option<&PoolMembers> {
     cell.0.get().map(|made| &made.members)
 }
 
-/// Allow two words for engine values, one for the pre-built routing summary, and, in follower
-/// builds, two more for worker places.
-const CELL_WORDS: usize = if cfg!(feature = "follower") { 5 } else { 3 };
+/// Two words for engine values, two for the tagged summary or membership, and two for follower places.
+const CELL_WORDS: usize = if cfg!(feature = "follower") { 6 } else { 4 };
 
 fn take_images(engine: &InProcess, members: &PoolMembers) -> Vec<bool> {
     let records = members.records(engine.standing_spec(), engine.clock());
