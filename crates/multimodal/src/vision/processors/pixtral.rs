@@ -1091,6 +1091,7 @@ fn write_f32_planes_split(
     }
 }
 
+// Required by kernel_or_plain! and called by unit tests; no production build reaches it.
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 fn write_f32_planes_scalar(
     dst: &mut [u8],
