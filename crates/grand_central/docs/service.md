@@ -413,15 +413,19 @@ The stock image holds neither command, so the provider cannot start there: run i
   A gateway takes such a value under the same flag: the controller differs from it there.
   The timeout keeps its range.
 
-- A registration finds the HTTP version of a worker whose address states `http://`.
-  It probes HTTP/2 by prior knowledge beside HTTP/1.1, and the worker's row states what answered.
-  No flag turns that probe off.
+- A registration still running 30 seconds past its timeout and delay is cancelled, where a gateway's discovery lets its run finish.
+  A short timeout can therefore end ahead of three attempts.
+  Where a returning instance still stands, the source's next pass asks again.
 
-- At a bare address the controller probes HTTP/1.1 and gRPC.
-  It skips HTTP/2 because a gRPC server can answer that probe with a success status.
+- A registration probes clear-text HTTP workers (`http://` or bare) over HTTP/2 by prior knowledge beside HTTP/1.1.
+  The row states HTTP/2 where both answered; no flag turns this probe off.
+  It refuses an HTTP/2-only worker: controller health checks and gateways without `--upstream-http2` dial HTTP/1.1.
+
+- At a bare address the controller probes HTTP/2, HTTP/1.1 and gRPC.
+  A gRPC server's answer is refused on the HTTP probes by its gRPC headers.
 
 - A registration's own reads of a worker follow the version its probe found.
-  The object that stands for the worker's row is dialed over HTTP/1.1.
+  The object that stands for a clear-text row is dialed over HTTP/1.1, and an HTTPS row negotiates its version at the TLS handshake.
 
 - A found worker's row states the worker crate's default health checks.
 
@@ -872,7 +876,8 @@ It builds the protocol and the clients, and no part of the controller.
   A file it cannot read, one with a block that does not decode, or one that holds no certificate refuses the start.
   A certificate that does not parse is passed over beside one that does.
 
-- A gRPC worker of the list gets its tokenizer from its row's `tokenizer_path` or `model_path` label, else from the gateway's `--tokenizer-path` or `--model-path`.
+- A gRPC worker of the list gets each advertised model's tokenizer from its `tokenizer_path` or `model_path` label, else `--tokenizer-path` or `--model-path`, else its `model_id` label or that model's ID.
+  If loading that source fails, the gateway fetches the worker's bundle via `GetTokenizer`.
 
 - An HTTP worker of the list is dialed with the gateway's own client settings, as a worker it registers is: `--request-timeout-secs`, `--upstream-pool-idle-timeout-secs` and `--ca-cert-paths`.
   A request such a worker does not answer inside the request timeout ends in 504.
@@ -888,7 +893,7 @@ It builds the protocol and the clients, and no part of the controller.
 
 - Under `--upstream-http2`, a worker of the list on a clear-text URL is dialed over HTTP/2 where its row states that it answered HTTP/2.
   The gateway probes none.
-  A row that states no HTTP/2 is dialed over HTTP/1.1: a control call's row, and one found by an address with no scheme.
+  A control call's row states no HTTP/2 and is dialed over HTTP/1.1.
 
 - Without mutual TLS, it states `<HOSTNAME>-<port>` (or a random name with no `HOSTNAME` or port 0); under mutual TLS, it states its certificate subject.
   Its start logs `Grand Central: gateway <name> follows the workers of the controller at <address>`, ending `, under TLS` or `, under mutual TLS`.
@@ -1092,8 +1097,8 @@ The call takes no principal.
   The controller estimates them when deciding a single, pair or encode frame.
   It subtracts the deepest cached prefix in its cache-event index (for pairs and `epd`, over the prefill list).
 
-- So the controller takes a [`match.uncached_tokens`](policy-spec.md#the-estimated-uncached-tokens) on `single`, `pd-pair` and `epd` bindings, and still refuses `override: allowed` beside it.
-  The same section says what else it refuses there, and what a gateway that decides by itself estimates.
+- So the controller takes [`match.uncached_tokens`](policy-spec.md#the-estimated-uncached-tokens) on `single`, `pd-pair` and `epd` bindings, beside `override: allowed` too.
+  The same section says what it refuses there, and what a gateway that decides by itself estimates.
 
 - The controller pushes such a spec too.
   A host whose catalog does not say `asking_by_placing_calls` refuses the push by the field's path, and its own engine keeps the spec it ran before.

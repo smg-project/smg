@@ -413,9 +413,9 @@ At that poll the worker's report is no longer live, and classic's reads skip it.
 Classic then scores the worker as one with no report: `least_load` starts it from the score of its best reporting peer.
 So a worker that had stated a full queue can be drawn again at the first failed call.
 
-The worker's entry stays, and where its report states a running or waiting request, that report stays eligible for scoring.
+The worker's entry stays, and a report whose running or waiting work was sampled in the last 30 seconds stays eligible for scoring.
 The kept report ends when the worker's load call answers again, when a load record of the worker arrives on its event stream, and when the worker leaves or is no longer ready.
-It ends no later than the first poll that finds its sample 30 seconds old: at the default poll of 10 seconds, about 40 seconds after the sample.
+It ends no later than the first poll finding the report or that work 30 seconds old: at the default 10-second poll, about 40 seconds after that sample.
 One read gives it for a worker object, `LoadSnapshot::report_or_kept_for_worker`, and the engine's signal cells and every row but a decode worker's take that read.
 A decode worker's row takes `LoadSnapshot::decode_report`, which gives the same report with the row's decode position.
 Both answer only for the worker object that produced the report, so a worker restarted at the same URL reads no report of its last life until the monitor publishes its own.

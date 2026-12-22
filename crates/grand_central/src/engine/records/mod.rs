@@ -27,7 +27,7 @@ use rustc_hash::FxHashMap;
 use smg_worker::{
     identity::basic::{BasicWorker, Worker},
     load::state::LoadSnapshot,
-    runtime::{PoolRoutingSummary, WorkerRuntime},
+    runtime::{DecodeMembers, PoolRoutingSummary, WorkerRuntime},
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
 };
 
@@ -178,27 +178,40 @@ thread_local! {
 }
 
 impl<'a> Live<'a> {
-    pub(crate) fn decode_kv(&self, engine: &Engine, rows: usize) -> Option<DecodeKv<'a>> {
+    pub(crate) fn decode_kv(
+        &self,
+        engine: &Engine,
+        decode_records: &PoolRecords,
+        model: &str,
+    ) -> Option<DecodeKv<'a>> {
         if !engine.needs_for_phase(Phase::Decode).loads {
             return None;
         }
-        reserve_decode_waits(rows);
+        reserve_decode_waits(decode_records.ids.len());
         let loads = self.loads?;
         let pages = loads.decode_pages();
-        (!pages.is_empty()).then(|| DecodeKv {
+        if pages.is_empty() {
+            return None;
+        }
+        let members = decode_records.decode_members;
+        let (mean_active_tokens, pool_rows) = if members.count() > 0 {
+            let (mean, matches) = loads.decode_active_kv_mean_for_pool(model, members);
+            (mean, if matches { members.count() } else { 0 })
+        } else {
+            (0, 0)
+        };
+        Some(DecodeKv {
             pages,
             covered: loads.all_decodes_measured(),
+            mean_active_tokens,
+            pool_rows,
         })
     }
 
     #[must_use]
-    pub(crate) fn judged_by(
-        mut self,
-        role: Role,
-        verdicts: Option<&'a impl WorkerVerdict>,
-    ) -> Self {
+    pub(crate) fn judged_by(mut self, role: Role, verdicts: Option<&'a dyn WorkerVerdict>) -> Self {
         self.role = role;
-        self.verdicts = verdicts.map(|v| v as &dyn WorkerVerdict);
+        self.verdicts = verdicts;
         self
     }
 
@@ -651,6 +664,7 @@ pub struct PoolRecords {
     conversions: AtomicU64,
     serial: NonZeroU64,
     summary: Option<Arc<PoolRoutingSummary>>,
+    decode_members: DecodeMembers,
     /// The word shifted left by eight, with the remaining skips in the low eight bits. Zero from
     /// the build, because the word starts at one.
     #[cfg(feature = "in-process")]
@@ -787,6 +801,7 @@ impl PoolRecords {
             conversions: AtomicU64::new(0),
             serial: serial(),
             summary: None,
+            decode_members: DecodeMembers::default(),
             #[cfg(feature = "in-process")]
             lost: AtomicU64::new(0),
             no_draw_before: AtomicU64::new(0),
@@ -795,9 +810,14 @@ impl PoolRecords {
 
     pub(crate) fn set_summary(&mut self, summary: &Arc<PoolRoutingSummary>) {
         debug_assert_eq!(summary.len(), self.fixed.len());
+        self.decode_members = summary.decode_members();
         if !self.states.is_empty() {
             self.summary = Some(Arc::clone(summary));
         }
+    }
+
+    pub(crate) fn set_decode_members(&mut self, members: DecodeMembers) {
+        self.decode_members = members;
     }
 
     #[inline]

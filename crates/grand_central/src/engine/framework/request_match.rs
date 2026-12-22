@@ -988,6 +988,50 @@ impl Engine {
         self.seat_flags & super::ESTIMATES != 0
     }
 
+    #[cfg(any(feature = "follower", feature = "controller"))]
+    pub(crate) fn estimate_takers<'a, 'f>(
+        &'a self,
+        facts: &'f RequestFacts<'f>,
+        phase: Phase,
+    ) -> impl Iterator<Item = usize> + 'f
+    where
+        'a: 'f,
+    {
+        let by_model = self
+            .matches_by_estimate()
+            .then_some(self.by_model.as_deref())
+            .flatten()
+            .filter(|_| self.binding_position(facts.model, phase).is_none());
+        let band = by_model
+            .and_then(|m| m.bands.as_ref())
+            .map_or(facts.priority, |b| b.cut(facts.tenant, facts.priority));
+        let size = facts.prompt_size();
+        let (bindings, asked): (&[Entry], &[RequestMatch]) =
+            by_model.map_or((&[], &[]), |m| (&self.bindings, &m.asked));
+        let mut open = true;
+        bindings
+            .iter()
+            .zip(asked)
+            .enumerate()
+            .filter_map(move |(at, (entry, asks))| {
+                if !open || !entry.takes(facts.model, phase) || !asks.holds::<false>(facts, band) {
+                    return None;
+                }
+                open = match asks.uncached {
+                    None => false,
+                    Some((least, _)) if least > size => return None,
+                    Some((0, most)) if most >= size => false,
+                    Some(_) => true,
+                };
+                Some(at)
+            })
+    }
+
+    #[cfg(any(feature = "follower", feature = "controller"))]
+    pub(crate) fn estimates_binding(&self, facts: &RequestFacts<'_>, phase: Phase) -> bool {
+        self.estimate_takers(facts, phase).nth(1).is_some()
+    }
+
     /// A host may read the tenant or band only where this says the document reads it: nothing of
     /// the document reads what it leaves out.
     #[must_use]
