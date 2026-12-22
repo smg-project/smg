@@ -3764,7 +3764,7 @@ fn build_environment_with_lowered(
             Err(error) => {
                 tracing::debug!(
                     error = %error,
-                    "emit_split rewrite did not compile; using the template as written"
+                    "load-time template lowering did not compile; using the template as written"
                 );
                 (env.add_template_owned("chat".to_owned(), template), false)
             }
@@ -6223,8 +6223,8 @@ pub struct ChatTemplateState {
     /// control spellings marked, and the load reads no other for one (see
     /// [`Self::control_bindings`]).
     writes_built_constants: bool,
-    /// Unlowered source kept when `emit_split` rewrote `env`; all post-load analyses read this so
-    /// every observable of a loaded template other than render speed equals the unlowered build.
+    /// Unlowered source kept when load-time lowering rewrote `env`; all post-load analyses read
+    /// this so every observable of a loaded template other than render speed equals the unlowered build.
     original_source: Option<String>,
 }
 
@@ -6738,8 +6738,8 @@ impl ChatTemplateState {
         render_chat_template(env, messages, params, &self.output_len, wide)
     }
 
-    /// Returns the unlowered source when `emit_split` rewrote `env`, so every post-load analysis
-    /// sees the original template and all observables other than render speed stay unchanged.
+    /// Returns the unlowered source when load-time lowering rewrote `env`, so every post-load
+    /// analysis sees the original template and all observables other than render speed stay unchanged.
     fn source_of<'a>(&'a self, tmpl: &'a Template<'_, '_>) -> &'a str {
         self.original_source
             .as_deref()

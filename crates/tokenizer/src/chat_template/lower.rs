@@ -11,12 +11,6 @@ use minijinja::{
     syntax::SyntaxConfig,
 };
 
-const TEMPLATE_WHITESPACE: WhitespaceConfig = WhitespaceConfig {
-    keep_trailing_newline: false,
-    lstrip_blocks: true,
-    trim_blocks: true,
-};
-
 /// Whole-template binding and usage facts for verifying slice materialization.
 /// Any unsupported construct sets `abort` so the template is left untouched.
 #[derive(Default)]
@@ -45,6 +39,9 @@ impl<'a> TemplateFacts<'a> {
     }
 
     fn record_binding(&mut self, name: &'a str, allow_slice: bool) {
+        if name == "debug" {
+            self.abort = true;
+        }
         if name == "messages" {
             self.messages_rebound = true;
         }
@@ -179,6 +176,11 @@ impl<'a> TemplateFacts<'a> {
     fn visit_expr(&mut self, expr: &'a Expr<'a>, in_loop: bool, allowed_slice_use: bool) {
         match expr {
             Expr::Var(var) => {
+                // `debug()` dumps all frame locals without naming them (`<iterator>` vs `[...]`).
+                if var.id == "debug" {
+                    self.abort = true;
+                    return;
+                }
                 if !allowed_slice_use {
                     self.disqualified_slice_vars.insert(var.id);
                 }
@@ -302,12 +304,39 @@ fn may_slice_messages(template: &str) -> bool {
     false
 }
 
+fn apply_splices(template: &str, mut splices: Vec<(usize, usize, String)>) -> Option<String> {
+    if splices.is_empty() {
+        return None;
+    }
+    splices.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut rewritten = template.to_owned();
+    let mut last_start = usize::MAX;
+    for (start, end, replacement) in splices {
+        if start <= end
+            && end <= last_start
+            && end <= rewritten.len()
+            && rewritten.is_char_boundary(start)
+            && rewritten.is_char_boundary(end)
+        {
+            rewritten.replace_range(start..end, &replacement);
+            last_start = start;
+        } else {
+            return None;
+        }
+    }
+    Some(rewritten)
+}
+
 /// Materializes loop-indexed non-negative constant slices of unshadowed
 /// `messages` using an already-parsed AST, returning `None` if untouched.
 pub(super) fn materialize_indexed_slices_from_ast(
     template: &str,
     ast: &Stmt<'_>,
 ) -> Option<String> {
+    #[cfg(test)]
+    if DISABLE_FOR_TEST.with(std::cell::Cell::get) {
+        return None;
+    }
     if !may_slice_messages(template) {
         return None;
     }
@@ -321,41 +350,110 @@ pub(super) fn materialize_indexed_slices_from_ast(
     let mut splices: Vec<(usize, usize, String)> = Vec::new();
     for &(target, start, end) in &facts.slice_candidates {
         if facts.is_materializable_slice_var(target) {
-            if let Some(original) = template.get(start..end) {
-                splices.push((start, end, format!("({original} | list)")));
-            }
+            let original = template.get(start..end)?;
+            splices.push((start, end, format!("({original} | list)")));
         }
     }
-    if splices.is_empty() {
-        return None;
-    }
-    splices.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    let mut rewritten = template.to_owned();
-    let mut last_start = usize::MAX;
-    for (start, end, replacement) in splices {
-        if end <= last_start
-            && end <= rewritten.len()
-            && rewritten.is_char_boundary(start)
-            && rewritten.is_char_boundary(end)
-        {
-            rewritten.replace_range(start..end, &replacement);
-            last_start = start;
-        }
-    }
-    Some(rewritten)
+    apply_splices(template, splices)
 }
 
 /// Parses `template` (when it may slice `messages`) and materializes verified
 /// loop-indexed constant slices of `messages`.
 pub(super) fn materialize_indexed_slices(template: &str) -> Cow<'_, str> {
+    #[cfg(test)]
+    if DISABLE_FOR_TEST.with(std::cell::Cell::get) {
+        return Cow::Borrowed(template);
+    }
     if !may_slice_messages(template) {
         return Cow::Borrowed(template);
     }
-    let Ok(ast) = parse(template, "chat", SyntaxConfig, TEMPLATE_WHITESPACE) else {
+    let Ok(ast) = parse(template, "chat", SyntaxConfig, WhitespaceConfig::default()) else {
         return Cow::Borrowed(template);
     };
     match materialize_indexed_slices_from_ast(template, &ast) {
         Some(rewritten) => Cow::Owned(rewritten),
         None => Cow::Borrowed(template),
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static DISABLE_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn with_slice_lowering_disabled<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DISABLE_FOR_TEST.with(|cell| cell.set(self.0));
+        }
+    }
+    let previous = DISABLE_FOR_TEST.with(|cell| cell.replace(true));
+    let _guard = Reset(previous);
+    f()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splice_bounds_and_overlaps_abort_whole_rewrite() {
+        let base = "{%- set a = messages[1:] -%}{%- set b = messages[2:] -%}";
+        let p1 = base.find("messages[1:]").unwrap();
+        let e1 = p1 + "messages[1:]".len();
+        let p2 = base.find("messages[2:]").unwrap();
+        let e2 = p2 + "messages[2:]".len();
+
+        // Sanity: two disjoint valid splices apply cleanly.
+        let ok = apply_splices(
+            base,
+            vec![
+                (p1, e1, "(messages[1:] | list)".to_owned()),
+                (p2, e2, "(messages[2:] | list)".to_owned()),
+            ],
+        )
+        .expect("valid disjoint splices");
+        assert!(ok.contains("(messages[1:] | list)") && ok.contains("(messages[2:] | list)"));
+
+        // Overlap with a valid splice must abort the whole rewrite.
+        assert!(apply_splices(
+            base,
+            vec![
+                (p1, e1, "(messages[1:] | list)".to_owned()),
+                (p1 + 2, e1 + 2, "(overlap | list)".to_owned()),
+            ],
+        )
+        .is_none());
+
+        // Out-of-bounds splice paired with a valid splice must abort.
+        assert!(apply_splices(
+            base,
+            vec![
+                (p1, e1, "(messages[1:] | list)".to_owned()),
+                (base.len(), base.len() + 4, "(oob | list)".to_owned()),
+            ],
+        )
+        .is_none());
+
+        // Mid-UTF-8 boundary paired with a valid splice must abort.
+        let utf8 = "é{%- set a = messages[1:] -%}";
+        let u1 = utf8.find("messages[1:]").unwrap();
+        let ue1 = u1 + "messages[1:]".len();
+        assert!(apply_splices(
+            utf8,
+            vec![
+                (u1, ue1, "(messages[1:] | list)".to_owned()),
+                (0, 1, "x".to_owned()),
+            ],
+        )
+        .is_none());
+
+        // Mismatched AST spans where the second candidate exceeds template len must abort.
+        let full = "{%- set v = messages[1:] -%}{%- if true -%}{%- set v = messages[2:] -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}";
+        let ast = parse(full, "chat", SyntaxConfig, WhitespaceConfig::default()).unwrap();
+        let cut = full.find("messages[2:]").unwrap() + 4;
+        assert!(materialize_indexed_slices_from_ast(&full[..cut], &ast).is_none());
     }
 }
