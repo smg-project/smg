@@ -717,6 +717,10 @@ impl PushedFile {
         advertised > 0 && load.current_ranks().count() > advertised
     }
 
+    /// A remap union that states no whole window keeps current only the `advertised` ranks it
+    /// heard from last (policy version, then receipt or ask instant), so the running count covers
+    /// no more ranks than the window it is held to. A tie at the cut keeps only the ranks heard
+    /// strictly later; push order breaks the tie only when no rank was heard later.
     fn exclude_superseded_remap_ranks(
         &self,
         load: &mut WorkerLoadResponse,
@@ -9831,6 +9835,12 @@ mod native_loads_tests {
             if old_mask.is_some() {
                 assert_eq!(rank_ids_of(&after_ph), [0], "{url}");
                 assert_eq!(shape(&after_ph), (1, 2, false), "{url}");
+            } else {
+                let current_ids: Vec<i32> = after_ph.current_ranks().map(|r| r.dp_rank).collect();
+                let current_running: i32 =
+                    after_ph.current_ranks().map(|r| r.num_running_reqs).sum();
+                assert_eq!(current_ids, [0], "{url}");
+                assert_eq!(current_running, 0, "{url}");
             }
 
             mon.apply_pushed_load(
