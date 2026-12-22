@@ -3,7 +3,10 @@ use std::{
     io::ErrorKind,
     net::{Ipv6Addr, SocketAddr},
     path::Path,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -1991,7 +1994,9 @@ async fn spawned_tls_servers_use_ipv4_loopback_and_ignore_ipv6_same_port_decoy()
         }
         let (url, parsed, handle, decoy) =
             decoy_and_server.expect("spawn server and optional IPv6 decoy");
-        let decoy_tasks = decoy.map(|listener| {
+        let decoy_state = decoy.map(|listener| {
+            let hit = Arc::new(AtomicBool::new(false));
+            let hit_flag = Arc::clone(&hit);
             let mut tasks = task::JoinSet::new();
             tasks.spawn(async move {
                 use tokio::io::AsyncWriteExt;
@@ -1999,6 +2004,7 @@ async fn spawned_tls_servers_use_ipv4_loopback_and_ignore_ipv6_same_port_decoy()
                 loop {
                     match listener.accept().await {
                         Ok((mut stream, _)) => {
+                            hit_flag.store(true, Ordering::SeqCst);
                             let _ = stream
                                 .write_all(
                                     b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nplain",
@@ -2010,7 +2016,7 @@ async fn spawned_tls_servers_use_ipv4_loopback_and_ignore_ipv6_same_port_decoy()
                     }
                 }
             });
-            tasks
+            (hit, tasks)
         });
 
         let body = slot
@@ -2028,7 +2034,11 @@ async fn spawned_tls_servers_use_ipv4_loopback_and_ignore_ipv6_same_port_decoy()
             Some("127.0.0.1"),
             "TLS test server URL must pin IPv4 loopback instead of localhost: {url}"
         );
-        if let Some(mut tasks) = decoy_tasks {
+        if let Some((hit, mut tasks)) = decoy_state {
+            assert!(
+                !hit.load(Ordering::SeqCst),
+                "client for {url} unexpectedly dialed plain TCP decoy on [::1]"
+            );
             match tasks.try_join_next() {
                 None => {}
                 Some(Ok(err)) => {
