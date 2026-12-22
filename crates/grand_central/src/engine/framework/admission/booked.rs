@@ -1220,6 +1220,30 @@ impl Admitted {
         }
     }
 
+    pub(super) fn booked_decode_in_flight(&self, key: Key) -> Option<Arc<Since>> {
+        if self.in_flight_pools & DECODE_POOL == 0 {
+            return None;
+        }
+        let table = self.bookings.get()?;
+        let kept = table.of(key).lock();
+        let booking = kept.booked.get(&key)?;
+        if booking.pools & DECODE_POOL == 0 {
+            return None;
+        }
+        let active = match booking.in_flight[1].as_ref() {
+            None => true,
+            Some(super::UnsentInFlight::Ahead(state)) => state.carries_unit(),
+            Some(super::UnsentInFlight::Taken) => false,
+        };
+        if !active {
+            return None;
+        }
+        booking.on[1]
+            .as_ref()
+            .filter(|member| member.load.live_worker.is_some())
+            .cloned()
+    }
+
     /// Ends the booking under `key` on those of `pools` it still books:
     /// its part leaves their load limits. A pool ends once, whatever word says
     /// it again, and a key that keeps no booking ends nothing: a lease of

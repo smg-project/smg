@@ -40,6 +40,7 @@ impl InProcess {
         held: &mut DecisionGuard<&'static Self>,
         request: &PlaceRequest<'a>,
         prefill: &Arc<dyn Worker>,
+        decode: Option<&Arc<dyn Worker>>,
         named: Option<NonZeroU16>,
         counted: Option<u64>,
     ) -> Result<(Arc<dyn Worker>, Option<&'a str>), Unplaced> {
@@ -71,7 +72,7 @@ impl InProcess {
                     return Ok(gone);
                 }
             }
-            let held = (lease, counted);
+            let held = (lease, counted, decode);
             let mut used = None;
             let answer = match named {
                 None => {
@@ -162,7 +163,7 @@ impl InProcess {
         named: NonZeroU16,
         request: &PlaceRequest<'_>,
         maker: &Made<'_, '_>,
-        held: (&HeldDecision<'_>, Option<u64>),
+        held: (&HeldDecision<'_>, Option<u64>, Option<&Arc<dyn Worker>>),
         now: Instant,
         used: &mut Option<(AtEntry, Option<u32>)>,
     ) -> Result<DecideOutcome, DecisionRefused> {

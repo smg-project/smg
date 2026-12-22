@@ -20,6 +20,8 @@ use super::{
     overlap, signals, single, InProcess, Loaded, PoolMembers,
 };
 pub(super) use crate::engine::framework::undecided;
+#[cfg(test)]
+use crate::engine::records::KeptPrep;
 use crate::{
     engine::{
         affinity_feed::Feed,
@@ -500,7 +502,7 @@ impl<'a> PairLists<'a> {
             loads,
             now,
             request,
-            (held, None),
+            (held, None, None),
             |_| None,
             overlap::no_list,
             |_| true,
@@ -548,7 +550,7 @@ impl<'a> PairLists<'a> {
             loads,
             now,
             request,
-            (None, None),
+            (None, None, None),
             |_| None,
             overlap::no_list,
             |_| true,
@@ -578,7 +580,11 @@ impl<'a> PairLists<'a> {
         loads: Option<&Arc<LoadSnapshot>>,
         now: Instant,
         request: &mut Request<'_>,
-        (held, decided): (Option<&Target>, Option<&HeldDecision<'_>>),
+        (held, decided, decode_worker): (
+            Option<&Target>,
+            Option<&HeldDecision<'_>>,
+            Option<&Arc<dyn Worker>>,
+        ),
         token_key: impl overlap::SideKeys<'p>,
         hashed: impl FnOnce() -> Option<&'h PromptHashes>,
         sends_to: impl Fn(&Target) -> bool,
@@ -598,14 +604,21 @@ impl<'a> PairLists<'a> {
         } else {
             [None; 2]
         };
-        let booked_decode = decided.is_some_and(|d| {
-            d.lease.generation == spec.generation()
-                && lease_events::booked_decode_in_flight(d.decision)
+        let discount = held.and_then(|h| {
+            let admitted = spec.engine().admitted()?;
+            let booking = decided
+                .filter(|d| {
+                    d.lease.generation == spec.generation()
+                        && lease_events::booked_decode_in_flight(d.decision)
+                })
+                .and_then(|d| lease_events::booked(d.decision, d.lease));
+            let (ahead_worker, ahead_key) =
+                match h.pair.filter(|_| request.constraints.counted_on_decode) {
+                    Some(p) => (decode_worker, Some((p.decode_id, p.decode_dp_rank))),
+                    None => (None, None),
+                };
+            admitted.decode_discount(booking, ahead_worker, ahead_key)
         });
-        let counted_decode = held
-            .filter(|_| request.constraints.counted_on_decode || booked_decode)
-            .and_then(|h| h.pair)
-            .map(|p| (p.decode_id, p.decode_dp_rank));
         let read = || {
             engine
                 .worker_verdicts(
@@ -615,7 +628,7 @@ impl<'a> PairLists<'a> {
                     now,
                     held.is_none(),
                 )
-                .map(|v| v.discount_decode(counted_decode))
+                .map(|v| v.discount_decode(discount.as_ref()))
         };
         let verdicts = (!flags.passed()).then(read).flatten();
         let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key)
@@ -759,10 +772,14 @@ impl<'a> PairLists<'a> {
                 }
             }
             let counted = held.filter(|_| cx.counted_on_decode).and_then(|h| h.pair);
-            let keep = counted_decode.is_none();
+            let keep = counted.is_none();
             let (pk, dk) = (prefill_key.is_some(), decode_key.is_some());
             let decode_prep =
                 decode_records.prepare_kept((decode_workers, &live), (decodes, dk, keep));
+            #[cfg(test)]
+            if matches!(decode_prep, KeptPrep::Copied(_)) {
+                DECODE_KEPT_COPIES.with(|copies| copies.set(copies.get() + 1));
+            }
             let prefill_prep = match held {
                 Some(h) => {
                     let rows = prefills.taken();
@@ -1179,6 +1196,13 @@ thread_local! {
 
     static SAID_APART: Cell<Option<ShedOver>> = const { Cell::new(None) };
     static SAID_APART_TURN: Cell<PairTurns> = const { Cell::new((None, None)) };
+    #[cfg(test)]
+    static DECODE_KEPT_COPIES: Cell<u32> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_decode_kept_copies() -> u32 {
+    DECODE_KEPT_COPIES.with(|copies| copies.replace(0))
 }
 
 /// Save a nested decision's shed result before its private scratch goes away.
@@ -1731,7 +1755,7 @@ pub(super) fn decide<'p>(
     said: Option<Room<'_, '_>>,
 ) -> Decision {
     let hashed = overlap::no_list;
-    let held = (target, None);
+    let held = (target, None, None);
     let mut decision = undecided();
     let room = &mut decision;
     let flags = AskFlags::NONE;
@@ -1781,7 +1805,11 @@ pub(super) fn decide_with<'p, 'h>(
     own: Loaded<'_, '_>,
     lists: &PairLists<'_>,
     request: &mut Request<'_>,
-    held: (Option<&Target>, Option<&HeldDecision<'_>>),
+    held: (
+        Option<&Target>,
+        Option<&HeldDecision<'_>>,
+        Option<&Arc<dyn Worker>>,
+    ),
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
     token_key: impl overlap::SideKeys<'p>,
@@ -1981,6 +2009,12 @@ fn judged_first<'m>(
     Road::On
 }
 
+type HeldAgain<'a, 'b> = (
+    &'a HeldDecision<'b>,
+    &'a HeldDecision<'b>,
+    Option<&'a Arc<dyn Worker>>,
+);
+
 #[expect(
     clippy::too_many_arguments,
     reason = "a pair's decode call as its host takes it, its maker's three words and its trace's word"
@@ -1989,7 +2023,7 @@ pub(super) fn decided_again<'p, 'h, const DEFER: bool>(
     own: Loaded<'_, '_>,
     lists: &PairLists<'_>,
     request: &mut Request<'_>,
-    held: (&HeldDecision<'_>, &HeldDecision<'_>),
+    held: HeldAgain<'_, '_>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
     token_key: impl overlap::SideKeys<'p>,
@@ -2019,7 +2053,7 @@ fn decided_beside<'p, 'h, const DEFER: bool>(
     own: Loaded<'_, '_>,
     lists: &PairLists<'_>,
     request: &mut Request<'_>,
-    held: Option<(&HeldDecision<'_>, &HeldDecision<'_>)>,
+    held: Option<HeldAgain<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
     token_key: impl overlap::SideKeys<'p>,
@@ -2032,11 +2066,14 @@ fn decided_beside<'p, 'h, const DEFER: bool>(
     shadowed: bool,
     answer: &mut DecideOutcome,
 ) {
-    let (held, lent) = held.unzip();
+    let (held, lent, decode_worker) = match held {
+        Some((held, lent, decode_worker)) => (Some(held), Some(lent), decode_worker),
+        None => (None, None, None),
+    };
     let target = held.map(|held| held.target);
     let mut said: SidesSaid = [None; 2];
     let room = shadowed.then_some((&mut said, lends));
-    let pair = (target, lent);
+    let pair = (target, lent, decode_worker);
     let into = &mut answer.decision;
     decide_with(
         own, lists, request, pair, loads, now, token_key, hashed, sends_to, counted, room, unread,
@@ -2091,7 +2128,7 @@ fn decided_holding<'p, 'h>(
     let mut said: SidesSaid = [None; 2];
     let room = shadowed.then_some((&mut said, lends));
     let counted = move || counted();
-    let first = (None, None);
+    let first = (None, None, None);
     let into = &mut answer.decision;
     let flags = late.map_or(AskFlags::NONE, Made::flags);
     decide_with(
@@ -2163,7 +2200,7 @@ fn decided_sizing<'p, 'h>(
             })
         },
     );
-    let first = (None, None);
+    let first = (None, None, None);
     let into = &mut answer.decision;
     let flags = late.map_or(AskFlags::NONE, Made::flags);
     decide_with(
@@ -2242,7 +2279,7 @@ fn decided_settling<'p, 'h>(
     let mut said: SidesSaid = [None; 2];
     let room = shadowed.then_some((&mut said, lends));
     let counted = move || counted();
-    let first = (None, None);
+    let first = (None, None, None);
     let into = &mut answer.decision;
     let flags = late.map_or(AskFlags::NONE, Made::flags);
     decide_with(

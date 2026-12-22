@@ -1395,6 +1395,7 @@ type UnobservableRecheckStep = Box<dyn FnOnce(bool)>;
 #[cfg(test)]
 thread_local! {
     static IN_FLIGHT_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static DISCOUNTED_READ_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static AHEAD_JOIN_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static AHEAD_RELEASE_STEP: RefCell<Option<AheadReleaseStep>> = const { RefCell::new(None) };
     static UNOBSERVABLE_RECHECK_STEP: RefCell<Option<UnobservableRecheckStep>> = const { RefCell::new(None) };
@@ -1408,6 +1409,22 @@ pub(crate) fn at_the_in_flight_read(step: impl FnOnce() + 'static) {
 #[cfg(test)]
 fn run_the_in_flight_step() {
     if let Some(step) = IN_FLIGHT_STEP
+        .try_with(|slot| slot.borrow_mut().take())
+        .ok()
+        .flatten()
+    {
+        step();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn at_the_discounted_read(step: impl FnOnce() + 'static) {
+    DISCOUNTED_READ_STEP.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
+#[cfg(test)]
+pub(super) fn run_the_discounted_read_step() {
+    if let Some(step) = DISCOUNTED_READ_STEP
         .try_with(|slot| slot.borrow_mut().take())
         .ok()
         .flatten()
@@ -1495,6 +1512,13 @@ impl AheadState {
             .outstanding
             .try_update(SeqCst, SeqCst, |guards| (guards > 0).then_some(guards + 1))
             .is_ok()
+    }
+
+    pub(super) fn carries_unit(&self) -> bool {
+        matches!(
+            self.0.state.load(SeqCst),
+            AHEAD_ACTIVE | AHEAD_GUARD_RELEASING | AHEAD_GUARD_RELEASED
+        )
     }
 
     /// Pass `false` for send or guard takeover, `true` for unsent cancellation. Remove the

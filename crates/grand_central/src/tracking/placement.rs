@@ -975,7 +975,14 @@ impl Placement<'_> {
         // than the pair's first decision read.
         let first = held.decode_session();
         let prefill = &self.worker;
-        let (decode, key) = InProcess::decode_placed(held, request, prefill, self.named, counted)?;
+        let (decode, key) = InProcess::decode_placed(
+            held,
+            request,
+            prefill,
+            self.decode.as_ref(),
+            self.named,
+            counted,
+        )?;
         let key = key.filter(|_| held.decode_session() != first);
         // The tell read the first decode's row: the taken decode's end is told nobody unless the
         // call's holder reads its row (`Self::tells_decode`).

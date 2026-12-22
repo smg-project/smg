@@ -8,7 +8,8 @@ use std::{
         Arc,
     },
     task::{Context, Poll},
-    time::Instant,
+    thread,
+    time::{Duration, Instant},
 };
 
 use smg_worker::{
@@ -29,10 +30,12 @@ use super::{
 };
 use crate::{
     engine::{
-        decision::{Pair, Target},
+        decision::{Pair, ShedReason, Target},
         framework::admission::{
-            at_the_unobservable_recheck, booked::tests::records, on_worker_load,
+            at_the_discounted_read, at_the_unobservable_recheck, booked::tests::records,
+            clear_set_step, on_set_step, on_worker_load,
         },
+        in_process::pair::take_decode_kept_copies,
         worker_id,
     },
     tracking::{PlacedPair, Placement, RequestEnd, Stated},
@@ -1333,4 +1336,583 @@ async fn unobservable_decode_publish_request_room_panic_closes_enforced_queue() 
         "reentrant panic payload must still leave unobservable decode queue closed"
     );
     drop(p3);
+}
+
+fn ready_decode(url: &str) -> Arc<dyn Worker> {
+    let built = <BasicWorkerBuilder>::from_spec(WorkerSpec {
+        worker_type: WorkerType::Decode,
+        ..WorkerSpec::new(url.to_owned())
+    })
+    .connection_mode(ConnectionMode::Grpc)
+    .model(ModelCard::new(MODEL))
+    .health_config(no_health_check())
+    .build();
+    built.set_status(WorkerStatus::Ready);
+    Arc::new(built)
+}
+
+#[tokio::test]
+async fn decode_again_discounts_only_booked_or_live_ahead_member() {
+    let mut spec = pair_spec(json!({
+        "decode": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }],
+    }));
+    spec.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    spec.bindings[0]
+        .overload
+        .get_or_insert_default()
+        .shed_when_all_vetoed = true;
+
+    let place_taking_alternate = |engine: &'static InProcess,
+                                  sides: &Sides,
+                                  decode_a: &Arc<dyn Worker>,
+                                  decode_b: &Arc<dyn Worker>| {
+        let url_a = decode_a.url().to_owned();
+        let url_b = decode_b.url().to_owned();
+        let seen_a = AtomicBool::new(false);
+        let seen_b = AtomicBool::new(false);
+        let rejected_first = AtomicBool::new(false);
+        let reject_target_zero = |w: &dyn Worker| {
+            let url = w.url();
+            let seen = if url == url_a {
+                seen_a.swap(true, Ordering::SeqCst)
+            } else if url == url_b {
+                seen_b.swap(true, Ordering::SeqCst)
+            } else {
+                return true;
+            };
+            if !seen {
+                return true;
+            }
+            rejected_first.swap(true, Ordering::SeqCst)
+        };
+        let req = PlaceRequest {
+            admits: Some(&reject_target_zero),
+            ..sides.request(true)
+        };
+        let placed = engine.place(&req).expect("takes alternate decode").kept();
+        if placed.decode_id() == Some(worker_id(decode_b.as_ref())) {
+            (placed, Arc::clone(decode_a), Arc::clone(decode_b))
+        } else {
+            (placed, Arc::clone(decode_b), Arc::clone(decode_a))
+        }
+    };
+
+    let engine = counting_hosted(&spec);
+    let prefills = side("prefill", WorkerType::Prefill, 1);
+    let decode_a = ready_decode("grpc://decode-0:9000");
+    let decode_b = ready_decode("grpc://decode-1:9001");
+    let sides = Sides {
+        published: [
+            Arc::clone(&prefills),
+            Arc::from([Arc::clone(&decode_a), Arc::clone(&decode_b)]),
+        ]
+        .map(PublishedList::new),
+        classes: PartnerClasses::number(2, [&[0_u32, 1][..]]),
+    };
+
+    let (mut direct, booked_d, taken_d) =
+        place_taking_alternate(engine, &sides, &decode_a, &decode_b);
+    assert_eq!(
+        direct.decode_id(),
+        Some(worker_id(taken_d.as_ref())),
+        "walk must have selected alternate decode while target 0 booked the other"
+    );
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted");
+    assert_eq!(
+        admitted.in_flight_of((worker_id(booked_d.as_ref()), 0)),
+        vec![1],
+        "booking must remain on target 0 decode"
+    );
+    assert_eq!(
+        admitted.in_flight_of((worker_id(taken_d.as_ref()), 0)),
+        vec![0],
+        "alternate decode must hold no unsent booking unit"
+    );
+    let other_taken = WorkerLoadGuard::with_key(Arc::clone(&taken_d), None);
+    let other_booked = WorkerLoadGuard::with_key(Arc::clone(&booked_d), None);
+    direct.sent(Side::Prefill);
+    let again = direct.decode_again(&sides.request(true));
+    assert!(
+        matches!(
+            again,
+            Err(Unplaced::Shed {
+                reason: ShedReason::Saturated,
+                emptied_by: "not-overloaded",
+                ..
+            })
+        ),
+        "direct decode_again must not discount alternate decode's unrelated guard: {again:?}"
+    );
+    drop((other_booked, other_taken, direct));
+
+    let engine_to_booked = counting_hosted(&spec);
+    let (mut direct_to_booked, booked_d2, taken_d2) =
+        place_taking_alternate(engine_to_booked, &sides, &decode_a, &decode_b);
+    assert_eq!(
+        direct_to_booked.decode_id(),
+        Some(worker_id(taken_d2.as_ref()))
+    );
+    let other_taken2 = WorkerLoadGuard::with_key(Arc::clone(&taken_d2), None);
+    direct_to_booked.sent(Side::Prefill);
+    direct_to_booked
+        .decode_again(&sides.request(true))
+        .expect("booked target-0 decode must still be discounted");
+    assert_eq!(
+        direct_to_booked.decode_id(),
+        Some(worker_id(booked_d2.as_ref()))
+    );
+    drop((other_taken2, direct_to_booked));
+
+    let engine_alt_ahead = counting_hosted(&spec);
+    let (alt_with_ahead, booked_d3, taken_d3) =
+        place_taking_alternate(engine_alt_ahead, &sides, &decode_a, &decode_b);
+    assert_eq!(
+        alt_with_ahead.decode_id(),
+        Some(worker_id(taken_d3.as_ref()))
+    );
+    let pair_alt = PlacedPair::by_engine(alt_with_ahead, Stated::nothing()).expect("placed pair");
+    let d_alt = pair_alt.decode.ahead(None);
+    let p_alt = pair_alt.prefill.guard(None);
+    let other_booked3 = WorkerLoadGuard::with_key(Arc::clone(&booked_d3), None);
+    let mut alt_res = None;
+    let (_, d_alt) = pair_alt.decode.decode_again(d_alt, |s, _, _| {
+        let mut r = sides.request(true);
+        r.counted_on_decode = true;
+        let res = s.decode_again(&r);
+        let worker = res.as_ref().ok().cloned();
+        alt_res = Some(res);
+        worker
+    });
+    let chosen_alt = alt_res
+        .expect("alt decode_again ran")
+        .expect("live ahead guard on alternate decode must discount it separately");
+    assert_eq!(worker_id(chosen_alt.as_ref()), worker_id(taken_d3.as_ref()));
+    drop((other_booked3, p_alt, d_alt, pair_alt));
+
+    let engine_rep = counting_hosted(&spec);
+    let prefill_rep = side("prefill", WorkerType::Prefill, 1);
+    let decode_old = ready_decode("grpc://decode-0:9000");
+    let sides_old = Sides {
+        published: [
+            Arc::clone(&prefill_rep),
+            Arc::from([Arc::clone(&decode_old)]),
+        ]
+        .map(PublishedList::new),
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    };
+    let mut direct_rep = engine_rep
+        .place(&sides_old.request(true))
+        .expect("places on original decode");
+    direct_rep.sent(Side::Prefill);
+
+    let decode_new = ready_decode("grpc://decode-0:9000");
+    let sides_new = Sides {
+        published: [
+            Arc::clone(&prefill_rep),
+            Arc::from([Arc::clone(&decode_new)]),
+        ]
+        .map(PublishedList::new),
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    };
+    let other_new = WorkerLoadGuard::with_key(Arc::clone(&decode_new), None);
+    let rep_again = direct_rep.decode_again(&sides_new.request(true));
+    assert!(
+        matches!(
+            rep_again,
+            Err(Unplaced::Shed {
+                reason: ShedReason::Saturated,
+                emptied_by: "not-overloaded",
+                ..
+            })
+        ),
+        "same-address replacement must not inherit retired booking discount: {rep_again:?}"
+    );
+    drop((other_new, direct_rep));
+
+    let engine_rep_ahead = counting_hosted(&spec);
+    let prefill_rep2 = side("prefill", WorkerType::Prefill, 1);
+    let decode_old2 = ready_decode("grpc://decode-0:9000");
+    let sides_old2 = Sides {
+        published: [
+            Arc::clone(&prefill_rep2),
+            Arc::from([Arc::clone(&decode_old2)]),
+        ]
+        .map(PublishedList::new),
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    };
+    let first_rep2 = engine_rep_ahead
+        .place(&sides_old2.request(true))
+        .expect("places on original decode for ahead");
+    let pair_rep2 = PlacedPair::by_engine(first_rep2, Stated::nothing()).expect("placed pair");
+    let d_old2 = pair_rep2.decode.ahead(None);
+    let p_old2 = pair_rep2.prefill.guard(None);
+
+    let decode_new2 = ready_decode("grpc://decode-0:9000");
+    let sides_new2 = Sides {
+        published: [
+            Arc::clone(&prefill_rep2),
+            Arc::from([Arc::clone(&decode_new2)]),
+        ]
+        .map(PublishedList::new),
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    };
+    let other_new2 = WorkerLoadGuard::with_key(Arc::clone(&decode_new2), None);
+    let mut rep_ahead_res = None;
+    let (_, d_old2) = pair_rep2.decode.decode_again(d_old2, |s, _, _| {
+        let mut r = sides_new2.request(true);
+        r.counted_on_decode = true;
+        let res = s.decode_again(&r);
+        let worker = res.as_ref().ok().cloned();
+        rep_ahead_res = Some(res);
+        worker
+    });
+    assert!(
+        matches!(
+            rep_ahead_res,
+            Some(Err(Unplaced::Shed {
+                reason: ShedReason::Saturated,
+                emptied_by: "not-overloaded",
+                ..
+            }))
+        ),
+        "same-address replacement must not inherit retired ahead guard discount: {rep_ahead_res:?}"
+    );
+    drop((other_new2, p_old2, d_old2, pair_rep2));
+}
+
+#[tokio::test]
+async fn decode_again_discounted_verdict_honors_reopen_at_percent() {
+    let mut spec = pair_spec(json!({
+        "decode": [{
+            "limit": 4,
+            "reopen_at_percent": 25,
+            "metrics": [{ "name": "candidate.in_flight" }],
+        }],
+    }));
+    spec.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    spec.bindings[0]
+        .overload
+        .get_or_insert_default()
+        .shed_when_all_vetoed = true;
+
+    let engine = counting_hosted(&spec);
+    let sides = one_each_sides(None, false);
+    let decode = Arc::clone(&sides.published[1].workers()[0]);
+
+    let first = engine.place(&sides.request(true)).expect("first places");
+    let pair = PlacedPair::by_engine(first, Stated::nothing()).expect("placed pair");
+    let d_ahead = pair.decode.ahead(None);
+    let p_guard = pair.prefill.guard(None);
+
+    let mut others: Vec<_> = (0..4)
+        .map(|_| WorkerLoadGuard::with_key(Arc::clone(&decode), None))
+        .collect();
+    others.truncate(2);
+
+    let mut band_res = None;
+    let (_, d_ahead) = pair.decode.decode_again(d_ahead, |s, _, _| {
+        let mut r = sides.request(true);
+        r.counted_on_decode = true;
+        let res = s.decode_again(&r);
+        let worker = res.as_ref().ok().cloned();
+        band_res = Some(res);
+        worker
+    });
+    assert!(
+        matches!(
+            band_res,
+            Some(Err(Unplaced::Shed {
+                reason: ShedReason::Saturated,
+                emptied_by: "not-overloaded",
+                ..
+            }))
+        ),
+        "discounted load 2 inside hysteresis band (reopen 1, limit 4) must stay overloaded: {band_res:?}"
+    );
+
+    others.truncate(1);
+    let mut reopened_res = None;
+    let (_, d_ahead) = pair.decode.decode_again(d_ahead, |s, _, _| {
+        let mut r = sides.request(true);
+        r.counted_on_decode = true;
+        let res = s.decode_again(&r);
+        let worker = res.as_ref().ok().cloned();
+        reopened_res = Some(res);
+        worker
+    });
+    assert!(
+        reopened_res.expect("reopened decode_again ran").is_ok(),
+        "discounted load 1 at reopen_at_percent=25 mark must reopen"
+    );
+    drop((others, p_guard, d_ahead, pair));
+
+    let mut direct = engine.place(&sides.request(true)).expect("direct places");
+    let mut others2: Vec<_> = (0..4)
+        .map(|_| WorkerLoadGuard::with_key(Arc::clone(&decode), None))
+        .collect();
+    others2.truncate(2);
+    direct.sent(Side::Prefill);
+    let direct_band = direct.decode_again(&sides.request(true));
+    assert!(
+        matches!(
+            direct_band,
+            Err(Unplaced::Shed {
+                reason: ShedReason::Saturated,
+                emptied_by: "not-overloaded",
+                ..
+            })
+        ),
+        "booking-only decode_again inside hysteresis band must stay overloaded: {direct_band:?}"
+    );
+    others2.truncate(1);
+    direct
+        .decode_again(&sides.request(true))
+        .expect("booking-only decode_again at reopen mark must succeed");
+    drop((others2, direct));
+}
+
+#[tokio::test]
+async fn decode_again_discounted_verdict_coherent_across_concurrent_sweep() {
+    let mut spec = pair_spec(json!({
+        "decode": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }],
+    }));
+    spec.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    spec.bindings[0]
+        .overload
+        .get_or_insert_default()
+        .shed_when_all_vetoed = true;
+
+    let engine = counting_hosted(&spec);
+    let sides = one_each_sides(None, false);
+    let mut direct = engine.place(&sides.request(true)).expect("first places");
+    direct.sent(Side::Prefill);
+
+    let in_restate = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+    let in_restate_bg = Arc::clone(&in_restate);
+    let started_bg = Arc::clone(&started);
+    let done_bg = Arc::clone(&done);
+
+    let sweeper = thread::spawn(move || {
+        on_set_step(move || {
+            in_restate_bg.store(true, Ordering::SeqCst);
+            while !started_bg.load(Ordering::SeqCst) {
+                thread::yield_now();
+            }
+            let deadline = Instant::now() + Duration::from_millis(50);
+            while !done_bg.load(Ordering::SeqCst) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        engine.sweep(Instant::now());
+        clear_set_step();
+    });
+
+    while !in_restate.load(Ordering::SeqCst) {
+        thread::yield_now();
+    }
+    started.store(true, Ordering::SeqCst);
+    let again = direct.decode_again(&sides.request(true));
+    done.store(true, Ordering::SeqCst);
+    sweeper.join().expect("sweeper finished");
+
+    again.expect("concurrent sweep must not veto caller's own sole decode reservation");
+    drop(direct);
+
+    let mut sized_spec = pair_spec(json!({
+        "decode": [{
+            "limit": 1000,
+            "metrics": [
+                { "name": "candidate.in_flight", "multiplier": 100.0 },
+                { "name": "request.max_output_tokens", "multiplier": 1.0 },
+            ],
+        }],
+    }));
+    sized_spec.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    sized_spec.bindings[0]
+        .overload
+        .get_or_insert_default()
+        .shed_when_all_vetoed = true;
+    let sized_engine = counting_hosted(&sized_spec);
+    let sized_sides = one_each_sides(None, false);
+    let sized_req = || PlaceRequest {
+        max_output_tokens: 950,
+        ..sized_sides.request(true)
+    };
+    let mut direct_sized = sized_engine
+        .place(&sized_req())
+        .expect("sized first places");
+    direct_sized.sent(Side::Prefill);
+
+    let in_restate2 = Arc::new(AtomicBool::new(false));
+    let started2 = Arc::new(AtomicBool::new(false));
+    let done2 = Arc::new(AtomicBool::new(false));
+    let in_restate2_bg = Arc::clone(&in_restate2);
+    let started2_bg = Arc::clone(&started2);
+    let done2_bg = Arc::clone(&done2);
+
+    let sweeper2 = thread::spawn(move || {
+        on_set_step(move || {
+            in_restate2_bg.store(true, Ordering::SeqCst);
+            while !started2_bg.load(Ordering::SeqCst) {
+                thread::yield_now();
+            }
+            let deadline = Instant::now() + Duration::from_millis(50);
+            while !done2_bg.load(Ordering::SeqCst) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        sized_engine.sweep(Instant::now());
+        clear_set_step();
+    });
+
+    while !in_restate2.load(Ordering::SeqCst) {
+        thread::yield_now();
+    }
+    started2.store(true, Ordering::SeqCst);
+    let again_sized = direct_sized.decode_again(&sized_req());
+    done2.store(true, Ordering::SeqCst);
+    sweeper2.join().expect("sized sweeper finished");
+
+    again_sized.expect("concurrent sweep must not veto sized RequestVerdicts on sole reservation");
+    drop(direct_sized);
+}
+
+#[tokio::test]
+async fn decode_again_renewed_load_panic_closes_shared_admission() {
+    let mut spec = pair_spec(json!({
+        "decode": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }],
+    }));
+    spec.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    spec.bindings[0]
+        .overload
+        .get_or_insert_default()
+        .shed_when_all_vetoed = true;
+
+    let engine = counting_hosted(&spec);
+    let sides = one_each_sides(None, false);
+    let decode_url = sides.published[1].workers()[0].url().to_owned();
+
+    let mut direct = engine.place(&sides.request(true)).expect("first places");
+    direct.sent(Side::Prefill);
+
+    let fail = Arc::new(AtomicBool::new(true));
+    let fail_hook = Arc::clone(&fail);
+    let url_hook = decode_url.clone();
+    let _hook = on_worker_load(move |w| {
+        if w.url() == url_hook {
+            assert!(
+                !fail_hook.load(Ordering::SeqCst),
+                "simulated decode load() panic"
+            );
+        }
+    });
+
+    engine.sweep(Instant::now());
+
+    let fail_step = Arc::clone(&fail);
+    at_the_discounted_read(move || {
+        fail_step.store(false, Ordering::SeqCst);
+        engine.sweep(Instant::now());
+        fail_step.store(true, Ordering::SeqCst);
+    });
+
+    let again = direct.decode_again(&sides.request(true));
+    assert!(
+        matches!(
+            again,
+            Err(Unplaced::Shed {
+                reason: ShedReason::Saturated,
+                emptied_by: "not-overloaded",
+                ..
+            })
+        ),
+        "renewed panic during discounted read must veto decode_again: {again:?}"
+    );
+
+    let next = engine.place(&sides.request(true));
+    let Err(Unplaced::Held(ticket)) = next else {
+        panic!("renewed load() panic in discounted read must close shared admission: {next:?}");
+    };
+    let mut turn = pin!(engine.turn(ticket));
+    let (woke, waker) = recording_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+    fail.store(false, Ordering::SeqCst);
+    engine.sweep(Instant::now());
+    assert!(woke.0.load(Ordering::SeqCst), "recovery sweep wakes waiter");
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    let recovered = engine
+        .place(&PlaceRequest {
+            ticket: Some(ticket),
+            ..sides.request(true)
+        })
+        .expect("recovered arrival places");
+    drop((recovered, direct));
+}
+
+#[test]
+fn booking_only_decode_again_reuses_kept_decode_rows() {
+    let mut spec = pair_spec(json!({
+        "decode": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }],
+    }));
+    spec.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    spec.bindings[0]
+        .overload
+        .get_or_insert_default()
+        .shed_when_all_vetoed = true;
+
+    let engine = counting_hosted(&spec);
+    let sides = one_each_sides(None, false);
+
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let _ = take_decode_kept_copies();
+                let mut direct = engine.place(&sides.request(true)).expect("first places");
+                assert_eq!(
+                    take_decode_kept_copies(),
+                    1,
+                    "first decision copies decode rows into fresh thread buffer"
+                );
+
+                direct.sent(Side::Prefill);
+                direct
+                    .decode_again(&sides.request(true))
+                    .expect("booking-only decode_again succeeds");
+                assert_eq!(
+                    take_decode_kept_copies(),
+                    0,
+                    "booking-only decode_again must reuse standing decode rows without copying"
+                );
+
+                let second = engine.place(&sides.request(true)).expect("second places");
+                assert_eq!(
+                    take_decode_kept_copies(),
+                    0,
+                    "booking-only decode_again must preserve kept.stands for subsequent decisions"
+                );
+
+                let pair = PlacedPair::by_engine(second, Stated::nothing()).expect("placed pair");
+                let d_ahead = pair.decode.ahead(None);
+                let p_guard = pair.prefill.guard(None);
+                let _ = take_decode_kept_copies();
+                let (_, d_ahead) = pair.decode.decode_again(d_ahead, |s, _, _| {
+                    let mut r = sides.request(true);
+                    r.counted_on_decode = true;
+                    s.decode_again(&r).ok()
+                });
+                assert_eq!(
+                    take_decode_kept_copies(),
+                    1,
+                    "counted_on_decode decode_again must copy rows before mutating in_flight"
+                );
+                drop((p_guard, d_ahead, pair, direct));
+            })
+            .join()
+            .expect("worker thread completed");
+    });
 }

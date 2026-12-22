@@ -1881,7 +1881,7 @@ impl Loaded<'_, '_> {
                                 &|s| maker.shadow_ring(&o.document.spec, s);
                             let room = sides.filter(|_| o.document.any_shadow).map(|s| (s, l));
                             let (mut d, no) = (pair::undecided(), overlap::no_list);
-                            let (send, held) = (|t: &_| maker.sends_to(t), (None, None));
+                            let (send, held) = (|t: &_| maker.sends_to(t), (None, None, None));
                             let tok = overlap::MakerKeys(maker);
                             let cnt = || maker.session_counted_under();
                             let (none, step) = (made::AskFlags::NONE, pair::StepBy(f));
@@ -2647,7 +2647,7 @@ impl<M: LendsLists> Decides<M> for InProcess {
         now: Instant,
     ) -> Result<DecideOutcome, DecisionRefused> {
         let doc = self.in_force_for(held.lease.generation);
-        self.decode_decided::<false>(&doc, maker, (held, None), now)
+        self.decode_decided::<false>(&doc, maker, (held, None, None), now)
     }
 }
 
@@ -2658,7 +2658,7 @@ impl InProcess {
         document: &InForce,
         #[cfg(not(test))] maker: &impl LendsLists,
         #[cfg(test)] maker: &dyn LendsLists,
-        held: (&HeldDecision<'_>, Option<u64>),
+        held: (&HeldDecision<'_>, Option<u64>, Option<&Arc<dyn Worker>>),
         now: Instant,
     ) -> Result<DecideOutcome, DecisionRefused> {
         #[cfg(test)]
@@ -2674,7 +2674,7 @@ impl InProcess {
                     let counted = || maker.session_counted_under();
                     let spec = &own.document.spec;
                     let lends = |shadow| maker.shadow_ring(spec, shadow);
-                    let (first, key) = held;
+                    let (first, key, decode_worker) = held;
                     let keyed;
                     let lent = match key {
                         Some(hash) => {
@@ -2687,7 +2687,7 @@ impl InProcess {
                         own,
                         &lists,
                         &mut request,
-                        (first, lent),
+                        (first, lent, decode_worker),
                         loads,
                         now,
                         |page| maker.token_key(page),
