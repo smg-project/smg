@@ -150,16 +150,20 @@ fn gemma4_still_wire_pools_resize_buffers_and_keeps_refusals_and_video_fresh() {
         }
     }
 
-    // Confirm identity and bilinear roads pool zero resized frame/band buffers (wire only).
-    for (label, proc_ref, img) in [
-        ("identity-768x768", &processor, &identity),
-        ("bilinear-640x480", &bilinear_proc, &medium),
+    // Confirm identity and bilinear roads pool zero resized frame/band buffers (wire only), and
+    // identity avoids copying the source RGB buffer (one large allocation: the wire buffer alone).
+    for (label, proc_ref, img, expected_large) in [
+        ("identity-768x768", &processor, &identity, 1usize),
+        ("bilinear-640x480", &bilinear_proc, &medium, 2usize),
     ] {
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
-        let bytes = proc_ref
-            .preprocess_wire(&[img], EncoderDtype::BFloat16)
-            .unwrap_or_else(|| panic!("{label}: missing wire"))
-            .unwrap_or_else(|e| panic!("{label}: {e}"))
+        let (out, delta) = counted(|| {
+            proc_ref
+                .preprocess_wire(&[img], EncoderDtype::BFloat16)
+                .unwrap_or_else(|| panic!("{label}: missing wire"))
+                .unwrap_or_else(|e| panic!("{label}: {e}"))
+        });
+        let bytes = out
             .encoder_input
             .into_bytes_as(EncoderDtype::BFloat16)
             .unwrap_or_else(|e| panic!("{label} bytes: {e}"));
@@ -169,6 +173,10 @@ fn gemma4_still_wire_pools_resize_buffers_and_keeps_refusals_and_video_fresh() {
         assert_eq!(
             freed, wire_cap,
             "{label}: must pool wire only (no frame/band): freed={freed} wire_cap={wire_cap}"
+        );
+        assert_eq!(
+            delta.large, expected_large,
+            "{label}: unexpected large allocations: got={delta:?} expected_large={expected_large}"
         );
     }
 
