@@ -850,6 +850,37 @@ fn a_slot_freed_before_the_cut_and_reused_mid_copy_is_copied_as_at_the_cut() {
 }
 
 #[test]
+fn a_window_restart_mid_copy_is_copied_as_at_the_cut() {
+    let device = KvCacheTier::Device;
+    let mut state = LiveState::new();
+    let chain: Vec<i64> = (1..=100).collect();
+    let mut kindless_g2 = stored(None, &chain, device);
+    if let Some(kv_cache_event::Data::Stored(s)) = &mut kindless_g2.data {
+        s.group_idx = Some(2);
+        s.kv_cache_spec_kind = None;
+    }
+    let mut window_g2 = stored(None, &[50, 101], device);
+    if let Some(kv_cache_event::Data::Stored(s)) = &mut window_g2.data {
+        s.group_idx = Some(2);
+        s.kv_cache_spec_kind = Some("sliding_window".to_string());
+        s.kv_cache_spec_sliding_window = Some(8);
+    }
+    state.apply(&batch(1, Some(0), vec![kindless_g2]));
+    state.apply(&batch(2, Some(0), vec![window_g2]));
+
+    let at_cut = snapshot_view(state.snapshot());
+    let mut copy = state.begin_snapshot();
+    assert!(!state.copy_snapshot(&mut copy, 10).0);
+    state.apply(&batch(3, Some(0), vec![stored(None, &[1_000], device)]));
+    assert!(state.copy_snapshot(&mut copy, 1_000).0);
+    assert_eq!(snapshot_view(copy.finish()), at_cut);
+    assert_eq!(state.copies(Some(0), device, 1), 0);
+    assert_eq!(state.copies(Some(0), device, 1_000), 1);
+    assert_eq!(state.group_copies(Some(0), device, 2, 1), 1);
+    assert_eq!(state.group_copies(Some(0), device, 2, 50), 2);
+}
+
+#[test]
 fn two_stepped_snapshots_in_flight_are_each_the_state_at_their_own_cut() {
     let device = KvCacheTier::Device;
     let mut state = LiveState::new();

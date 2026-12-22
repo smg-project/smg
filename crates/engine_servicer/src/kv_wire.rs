@@ -946,6 +946,15 @@ impl RankState {
     fn main_seen(&self) -> bool {
         self.groups.values().any(|&main| main)
     }
+
+    fn show_main(&mut self) {
+        self.main_shown = true;
+        if self.window_signal {
+            self.window_signal = false;
+            self.tiers.clear();
+            self.window_forwarded.clear();
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1101,13 +1110,15 @@ fn valid_non_main_store(s: &WireStored, main_seen: bool) -> Option<(&str, Option
         .then_some((kind, s.tail.kv_cache_spec_sliding_window))
 }
 
+fn is_main_store(tail: &EventTail) -> bool {
+    match tail.kv_cache_spec_kind.as_deref() {
+        Some(kind) => MAIN_ATTENTION_KINDS.contains(&kind),
+        None => tail.group_idx.is_none(),
+    }
+}
+
 fn valid_main_store(s: &WireStored) -> bool {
-    let main = match (s.tail.kv_cache_spec_kind.as_deref(), s.tail.group_idx) {
-        (Some(kind), _) => MAIN_ATTENTION_KINDS.contains(&kind),
-        (None, None) => true,
-        (None, Some(_)) => false,
-    };
-    main && valid_store_blocks(s, true)
+    is_main_store(&s.tail) && valid_store_blocks(s, true)
 }
 
 impl Normalizer {
@@ -1259,10 +1270,7 @@ impl Normalizer {
                 .any(|e| matches!(e, WireEvent::BlockStored(s) if valid_main_store(s)))
         {
             if let Some(state) = self.ranks.get_mut(&rank) {
-                state.main_shown = true;
-                state.window_signal = false;
-                state.tiers.clear();
-                state.window_forwarded.clear();
+                state.show_main();
             }
         }
         let mut kinds: HashMap<u32, (String, Option<u32>)> = HashMap::new();
@@ -1582,16 +1590,8 @@ impl Normalizer {
             cache_salt,
         };
         let rank_state = self.ranks.entry(rank).or_default();
-        if !window_only
-            && (stored.tail.kv_cache_spec_kind.is_some() || stored.tail.group_idx.is_none())
-            && !rank_state.main_shown
-        {
-            rank_state.main_shown = true;
-            if rank_state.window_signal {
-                rank_state.window_signal = false;
-                rank_state.tiers.clear();
-                rank_state.window_forwarded.clear();
-            }
+        if !window_only && is_main_store(&stored.tail) && !rank_state.main_shown {
+            rank_state.show_main();
         }
         let blocks_state = rank_state.tiers.entry(tier as i32).or_default();
         // A chain stays in one namespace, so a child fills what it omits from its parent:
@@ -1612,8 +1612,11 @@ impl Normalizer {
             }
         }
         let stored_namespace = (!namespace.is_empty()).then(|| Arc::new(namespace.clone()));
-        let main_group = (!window_only).then_some(stored.tail.group_idx).flatten();
         let explicit_main = stored.tail.kv_cache_spec_kind.is_some();
+        let main_group = (!window_only
+            && (!explicit_main || !blocks_state.kindless_copies.is_empty()))
+        .then_some(stored.tail.group_idx)
+        .flatten();
         let mut all_seen = true;
         for hash in &stored.block_hashes {
             match blocks_state.copies.get_mut(&hash.0) {

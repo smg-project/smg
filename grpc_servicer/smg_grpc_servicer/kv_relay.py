@@ -780,10 +780,11 @@ class Normalizer:
         if event.group_idx is not None:
             rank_state = self.ranks[rank]
             explicit = event.kv_cache_spec_kind is not None
-            for block_hash in event.block_hashes:
-                rank_state.add_copy(
-                    tier, event.group_idx, block_hash, blocks_state[block_hash][2], explicit
-                )
+            if not explicit or rank_state.kindless_copies:
+                for block_hash in event.block_hashes:
+                    rank_state.add_copy(
+                        tier, event.group_idx, block_hash, blocks_state[block_hash][2], explicit
+                    )
         if event.bigrams:
             self.counts.bigram_stores += 1
         if self.hash_check is not None:

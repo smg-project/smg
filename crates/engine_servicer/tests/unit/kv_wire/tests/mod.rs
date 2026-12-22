@@ -2792,6 +2792,43 @@ fn window_only_switch_to_main_retires_fallback_credits() {
 }
 
 #[test]
+fn nameless_non_main_store_does_not_flip_main_shown() {
+    use crate::kv_state::LiveState;
+
+    let nameless_window = with(
+        window(&[99], None, &[9, 10, 11, 12]),
+        "group_idx",
+        Value::Null,
+    );
+    let kindless_g2 = with(
+        with(store(&[1], None, &[1, 2, 3, 4]), "group_idx", json!(2)),
+        "kv_cache_spec_kind",
+        Value::Null,
+    );
+    let window_g2 = with(window(&[2], None, &[5, 6, 7, 8]), "group_idx", json!(2));
+
+    let (batches, normalizer) = normalize_all(vec![
+        one(vec![nameless_window]),
+        one(vec![kindless_g2]),
+        one(vec![window_g2]),
+        one(vec![store(&[1], None, &[1, 2, 3, 4])]),
+        one(vec![remove_in(&[1], 2)]),
+    ]);
+    assert_eq!(batches[4].events.len(), 1, "{:?}", batches[4].events);
+    let ev = removed(&batches[4].events[0]);
+    assert_eq!(ev.block_hashes, vec![1]);
+    assert_eq!(ev.group_idx, Some(2));
+    assert_eq!(normalizer.counts().group_removals, 1);
+
+    let mut state = LiveState::new();
+    for batch in &batches {
+        state.apply(batch);
+    }
+    assert_eq!(state.copies(Some(0), KvCacheTier::Device, 1), 1);
+    assert_eq!(state.group_copies(Some(0), KvCacheTier::Device, 2, 1), 0);
+}
+
+#[test]
 fn snapshot_preserves_fallback_main_lane_identity() {
     use crate::kv_state::{LiveState, SnapshotChunks};
 
