@@ -59,7 +59,7 @@ use crate::{
     observability::metrics::metrics_labels,
     routers::{
         common::{
-            json_response, placement,
+            json_response, lora, placement,
             snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         error,
@@ -265,20 +265,23 @@ impl GrpcRouter {
 
         let canonical = self.worker_registry.resolve_model_alias(model_id);
         let served = canonical.as_deref().unwrap_or(model_id);
-        if let Err(refusal) = self.check_inference_pool_scope(tenant_meta, served) {
-            const ENDPOINT: &str = metrics_labels::ENDPOINT_CHAT;
-            self.pipeline.record_request(ENDPOINT, served, body.stream);
-            self.pipeline.record_error(Some(ENDPOINT), served, &refusal);
-            return Err(refusal);
-        }
-        // LoRA selection replaced the ingress name with a live base. Never follow a
-        // configured outbound alias on that base when the registry serves it directly.
-        let target = canonical
-            .as_deref()
-            .or_else(|| body.lora_path.as_ref().map(|_| served));
+        let target = canonical.as_deref().or_else(|| {
+            body.lora_path.as_ref()?;
+            tenant_meta
+                .extension::<lora::NormalizedChatBase>()
+                .map(|_| served)
+        });
         let provider = ProviderProfile::for_resolved_model(model_id, target);
         if let Err(err) = provider.prepare_resolved_chat(Arc::make_mut(&mut body), model_id, target)
         {
+            // Scope outranks a new validation refusal. A valid request must still reach
+            // placement so Grand Central can account for an empty pool.
+            if let Err(refusal) = self.check_inference_pool_scope(tenant_meta, served) {
+                const ENDPOINT: &str = metrics_labels::ENDPOINT_CHAT;
+                self.pipeline.record_request(ENDPOINT, served, body.stream);
+                self.pipeline.record_error(Some(ENDPOINT), served, &refusal);
+                return Err(refusal);
+            }
             return Err(openai_protocol::validated::validation_error_response(&err));
         }
         let model_id_cloned = served.to_owned();

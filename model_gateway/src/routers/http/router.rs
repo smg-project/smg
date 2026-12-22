@@ -3710,24 +3710,22 @@ impl RouterTrait for Router {
     ) -> Response {
         let model = ResolvedModel::new(&self.worker_registry, model_id);
         let mut body = Arc::unwrap_or_clone(body);
-        let streaming = body.stream;
-        let check_scope = |served: &str| {
+        if let Err(validation) = model.prepare_chat(&mut body) {
+            // A valid buffered request must reach carried_handback, even if its pool emptied.
             if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
+                let served = model.id();
                 if !self.has_selection_candidates(served, Some(scope)) {
                     let refusal = self.report_refusal(
                         "Router::route_typed_request",
                         served,
                         placement_response(served, Some(scope), PlacementFailure::NoCandidates),
                     );
-                    self.begin_route("/v1/chat/completions", served, streaming)
+                    self.begin_route("/v1/chat/completions", served, body.stream)
                         .answered_typed(&refusal, Instant::now());
-                    return Err(refusal);
+                    return refusal;
                 }
             }
-            Ok(())
-        };
-        if let Err(refusal) = model.prepare_chat(&mut body, check_scope) {
-            return refusal;
+            return validation;
         }
         self.route_resolved_request(
             headers,

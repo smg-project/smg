@@ -1515,7 +1515,8 @@ async fn a_direct_lora_base_checks_the_original_thinking_type() {
         .expect("adapter");
         assert_eq!(normalized, base);
         assert!(ctx.worker_registry.resolve_model_alias(base).is_none());
-        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"))
+            .with_extension(lora::NormalizedChatBase);
         let refusal = router
             .chat_request_for_pipeline(&tenant, Arc::new(chat), base)
             .expect_err("adaptive is unsupported");
@@ -1687,7 +1688,8 @@ async fn a_direct_k31_adapter_ignores_the_bases_inactive_deepseek_mapping() {
     assert_eq!(base, BASE);
     assert_eq!(ProviderProfile::for_model(BASE), ProviderProfile::DeepSeek);
     assert!(ctx.worker_registry.resolve_model_alias(BASE).is_none());
-    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"))
+        .with_extension(lora::NormalizedChatBase);
     let (prepared, target, profile) = router
         .chat_request_for_pipeline(&tenant, Arc::new(chat), &base)
         .expect("live K3.1 base");
@@ -1723,4 +1725,103 @@ async fn a_direct_k3_outside_the_grpc_pool_cannot_refuse_medium() {
         "inference_pool_unavailable"
     );
     assert!(prompt_sent(&seen).is_none());
+}
+
+#[tokio::test]
+async fn explicit_lora_path_keeps_the_ingress_kimi_message_tools() {
+    use crate::routers::grpc::spec::scans_for_tool_calls_for;
+
+    const PROD: &str = "explicit-path/prod";
+    ProviderProfile::register_model_aliases([(PROD, "explicit-path/kimi-k3")]);
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let worker = BasicWorkerBuilder::new("grpc://127.0.0.1:1")
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Sglang)
+        .model(ModelCard::new(PROD))
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        })
+        .build();
+    ctx.worker_registry
+        .register(Arc::new(worker))
+        .expect("register worker");
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    for choice in ["required", "auto"] {
+        let mut chat: ChatCompletionRequest = validated(json!({
+            "model":PROD, "lora_path":"adapter", "messages":[
+                {"role":"system","content":"","tools":[tool("weather")]},
+                {"role":"user","content":"hi"}
+            ], "tool_choice":choice
+        }))
+        .await;
+        assert_eq!(
+            lora::normalize_model(
+                &ctx.worker_registry,
+                false,
+                None,
+                &mut chat.model,
+                &mut chat.lora_path
+            )
+            .expect("selector"),
+            None
+        );
+        let (prepared, target, profile) = router
+            .chat_request_for_pipeline(&tenant, Arc::new(chat), PROD)
+            .expect("valid Kimi tool choice");
+        assert_eq!(target, PROD);
+        assert_eq!(profile, ProviderProfile::Kimi);
+        assert_eq!(
+            prepared.callable_tools_for(profile)[0].function.name,
+            "weather"
+        );
+        assert!(scans_for_tool_calls_for(&prepared, profile, false));
+    }
+}
+
+#[cfg(feature = "gateway-api")]
+#[tokio::test]
+async fn a_valid_direct_grpc_chat_keeps_the_empty_pool_decision() {
+    use smg_grand_central::document::PolicySpec;
+    use smg_worker::inference_pool::InferencePoolKey;
+
+    use crate::routers::{
+        common::placement::hold::engine_under, inference_pool::InferencePoolScope,
+    };
+
+    const MODEL: &str = "scoped-decision/direct";
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(MODEL)).await;
+    let policy = PolicySpec::preset("round_robin").expect("policy");
+    let engine = engine_under(&ctx.worker_registry, &policy);
+    ctx.policy_registry.set_engine(engine);
+    tokio::task::yield_now().await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("router");
+    let scope = InferencePoolScope::new(InferencePoolKey::new("ml", "empty").expect("pool"), None);
+    let tenant =
+        TenantRequestMeta::new(TenantKey::new("test-tenant")).with_extension(Arc::new(scope));
+    let chat: ChatCompletionRequest =
+        validated(json!({"model":MODEL,"messages":[{"role":"user","content":"hi"}]})).await;
+    let response = router
+        .route_chat(None, &tenant, Arc::new(chat), MODEL)
+        .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        error::extract_error_code_from_response(&response),
+        "inference_pool_unavailable"
+    );
+    assert!(prompt_sent(&seen).is_none());
+    let mut page = String::new();
+    engine.render_series(&mut page);
+    assert!(
+        page.lines()
+            .any(|line| line.starts_with("smg_policy_sheds_total{")
+                && line.contains(r#"reason="no-endpoints""#)
+                && line.contains(r#"name="admits""#)
+                && line.ends_with(" 1")),
+        "{page}"
+    );
 }

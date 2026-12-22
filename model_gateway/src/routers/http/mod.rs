@@ -38,11 +38,7 @@ impl<'a> ResolvedModel<'a> {
     }
 
     /// Keep the alias in the typed body for the stream wire. Serialization writes the worker id.
-    fn prepare_chat(
-        &self,
-        body: &mut ChatCompletionRequest,
-        check_scope: impl FnOnce(&str) -> Result<(), Response>,
-    ) -> Result<(), Response> {
+    fn prepare_chat(&self, body: &mut ChatCompletionRequest) -> Result<(), Response> {
         let canonical = self.canonical.as_deref();
         let provider = if canonical.is_some() {
             ProviderProfile::for_resolved_model(self.requested, canonical)
@@ -51,9 +47,6 @@ impl<'a> ResolvedModel<'a> {
         };
         // A registered K3.1 mapping may have been shadowed by a directly served K3 id.
         if canonical.is_some() || (provider == ProviderProfile::Kimi && body.thinking.is_some()) {
-            // Only a new validation refusal can preempt placement. Otherwise leave empty-pool
-            // accounting to the policy engine, including for a buffered handback.
-            check_scope(self.id())?;
             provider
                 .prepare_resolved_chat(body, self.requested, canonical)
                 .map_err(|err| openai_protocol::validated::validation_error_response(&err))?;

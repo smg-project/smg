@@ -452,7 +452,7 @@ impl ProviderProfile {
             && self.is_resolved_series(requested, canonical, zai::is_glm53_flash_name);
         let k3 =
             self == Self::Kimi && self.is_resolved_series(requested, canonical, kimi::is_k3_name);
-        let routed = canonical.is_some() || req.lora_path.is_some();
+        let routed = canonical.is_some();
         if let Some(original) = req.profile_rewrites.take() {
             if !flash {
                 original.restore_sampling(req, k3)?;
