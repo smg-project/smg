@@ -552,9 +552,9 @@ fn sized_queue_unobservable_pool_reads_bounded() {
 
     assert_eq!(room.measure(0).room, 90.0);
     let pruned_measure = reads.swap(0, Ordering::SeqCst);
-    assert_eq!(
-        pruned_measure, 1,
-        "branch-and-bound measure on 64 unobservable workers scanned {pruned_measure} loads (expected 1)"
+    assert!(
+        pruned_measure <= 1,
+        "clean measure on 64 unobservable workers scanned {pruned_measure} loads (expected <= 1)"
     );
     assert!(room.fits(
         Part {
@@ -595,6 +595,25 @@ fn sized_queue_unobservable_pool_reads_bounded() {
         .expect("sized pool room");
     let _ = room2.measure(0);
     let _ = reads.swap(0, Ordering::SeqCst);
+    assert_eq!(room2.measure(0).room, 40.0);
+    let uniform_measure = reads.swap(0, Ordering::SeqCst);
+    assert_eq!(
+        uniform_measure, 0,
+        "clean measure on 64 uniform unobservable workers scanned {uniform_measure} loads (expected 0)"
+    );
+    assert!(!room2.fits(
+        Part {
+            tokens: 35,
+            uncached: 0,
+            output: 0,
+        },
+        FIRST
+    ));
+    let tight_failed = reads.swap(0, Ordering::SeqCst);
+    assert_eq!(
+        tight_failed, 0,
+        "cost-45 failed fit on 64 uniform unobservable workers scanned {tight_failed} loads (expected 0)"
+    );
     assert!(!room2.fits(
         Part {
             tokens: 55,
@@ -719,4 +738,241 @@ async fn sized_queue_maintenance_refresh_panic_closes_worker_for_starved_ticket(
         "starved ticket must stay pending while worker load is panicked"
     );
     drop((ext, p0));
+}
+
+#[test]
+fn sized_queue_query_refresh_panic_closes_worker_for_starved_ticket() {
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::engine::framework::admission::booked::Measure;
+
+    let load_limits = json!({
+        "single": [
+            {
+                "limit": 100,
+                "metrics": [
+                    { "name": "sent.tokens", "multiplier": 1.0 },
+                    { "name": AdmissionLoadLimit::IN_FLIGHT, "multiplier": 10.0 }
+                ]
+            },
+            {
+                "limit": 100,
+                "metrics": [
+                    { "name": AdmissionLoadLimit::IN_FLIGHT, "multiplier": 10.0 }
+                ]
+            }
+        ]
+    });
+    let queues = json!([{
+        "priority": -1,
+        "size": 8,
+        "timeout_ms": 600_000,
+        "starvation_threshold_ms": 100,
+        "order": "first-fit",
+    }]);
+    let spec = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
+    let engine = counting_hosted(&spec);
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens50 = [7_u32; 50];
+    let p0 = engine
+        .place(&PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&tokens50),
+                ..Prompt::NONE
+            },
+            ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+        })
+        .map(Placement::kept)
+        .expect("worker at 60/100");
+    let room = engine
+        .document
+        .load()
+        .room("batch", MODEL, FIRST)
+        .expect("sized pool room");
+    assert_eq!(room.measure(0).room, 40.0);
+
+    // Increment load to mark slot 0 dirty while keeping both rules open.
+    let ext = Placed::from(Arc::clone(&list[0])).guard(None);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    let _hook = on_worker_load(move |_| {
+        if calls_cb.fetch_add(1, Ordering::SeqCst) == 1 {
+            panic_any("worker load panics on second rule during query refresh");
+        }
+    });
+    let _ = room.measure(0);
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "2nd rule read must panic");
+    drop(_hook);
+
+    assert!(
+        !room.book(
+            Part {
+                tokens: 1,
+                uncached: 0,
+                output: 0,
+            },
+            FIRST
+        ),
+        "query-time load panic must close worker for starved unsized booking"
+    );
+    assert_eq!(
+        room.measure(0),
+        Measure::FULL,
+        "query-time load panic must rebuild all rules' leaves as full"
+    );
+    drop((ext, p0));
+}
+
+#[test]
+fn sized_queue_racing_refresh_does_not_overwrite_newer_leaf() {
+    use parking_lot::Mutex;
+
+    use crate::engine::framework::admission::at_the_in_flight_read;
+
+    let load_limits = json!({
+        "single": [{
+            "limit": 100,
+            "metrics": [
+                { "name": "sent.tokens", "multiplier": 1.0 },
+                { "name": AdmissionLoadLimit::IN_FLIGHT, "multiplier": 10.0 }
+            ]
+        }]
+    });
+    let queues = json!([{
+        "priority": -1,
+        "size": 8,
+        "timeout_ms": 600_000,
+        "starvation_threshold_ms": 599_999,
+        "order": "first-fit",
+    }]);
+    let spec = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
+    let engine = counting_hosted(&spec);
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    drop(
+        engine
+            .place(&request(-100, 0, None, WorkerLists::Single(members.lent())))
+            .map(Placement::kept)
+            .expect("staffs worker"),
+    );
+    let room = engine
+        .document
+        .load()
+        .room("batch", MODEL, FIRST)
+        .expect("sized pool room");
+    let keep = Placed::from(Arc::clone(&list[0])).guard(None);
+    let drop_me: Arc<Mutex<Option<Vec<_>>>> = Arc::new(Mutex::new(Some(
+        (0..8)
+            .map(|_| Placed::from(Arc::clone(&list[0])).guard(None))
+            .collect(),
+    )));
+    assert_eq!(sizing_tests::dirty_slots(&room, 0), vec![0]);
+
+    let saw_root = Arc::new(Mutex::new(None::<f64>));
+    let saw_fit = Arc::new(AtomicBool::new(false));
+    let room_inner = Arc::clone(&room);
+    let drop_cb = Arc::clone(&drop_me);
+    let saw_root_cb = Arc::clone(&saw_root);
+    let saw_fit_cb = Arc::clone(&saw_fit);
+    at_the_in_flight_read(move || {
+        // Drop 8 guards so room rises 10 -> 90, then let a racing refresh install room 90.
+        drop(drop_cb.lock().take());
+        assert_eq!(room_inner.measure(0).room, 90.0);
+        let room_retry = Arc::clone(&room_inner);
+        let root_out = Arc::clone(&saw_root_cb);
+        let fit_out = Arc::clone(&saw_fit_cb);
+        at_the_in_flight_read(move || {
+            *root_out.lock() = Some(sizing_tests::root_room(&room_retry, 0, 0));
+            fit_out.store(
+                room_retry.fits(
+                    Part {
+                        tokens: 50,
+                        uncached: 0,
+                        output: 0,
+                    },
+                    FIRST,
+                ),
+                Ordering::SeqCst,
+            );
+        });
+    });
+
+    assert_eq!(room.measure(0).room, 90.0);
+    assert_eq!(
+        *saw_root.lock(),
+        Some(90.0),
+        "stale racing refresh must not overwrite newer room-90 leaf before retry"
+    );
+    assert!(
+        saw_fit.load(Ordering::SeqCst),
+        "concurrent fits(cost 60) during stale refresh retry must see room 90"
+    );
+    drop(keep);
+}
+
+#[test]
+fn sized_queue_concurrent_query_during_unlocked_refresh_sees_fresh_leaf() {
+    use crate::engine::framework::admission::at_the_in_flight_read;
+
+    let load_limits = json!({
+        "single": [{
+            "limit": 100,
+            "metrics": [
+                { "name": "sent.tokens", "multiplier": 1.0 },
+                { "name": AdmissionLoadLimit::IN_FLIGHT, "multiplier": 10.0 }
+            ]
+        }]
+    });
+    let queues = json!([{
+        "priority": -1,
+        "size": 8,
+        "timeout_ms": 600_000,
+        "starvation_threshold_ms": 599_999,
+        "order": "first-fit",
+    }]);
+    let spec = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
+    let engine = counting_hosted(&spec);
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    drop(
+        engine
+            .place(&request(-100, 0, None, WorkerLists::Single(members.lent())))
+            .map(Placement::kept)
+            .expect("staffs worker"),
+    );
+    let room = engine
+        .document
+        .load()
+        .room("batch", MODEL, FIRST)
+        .expect("sized pool room");
+    let mut ext: Vec<_> = (0..9)
+        .map(|_| Placed::from(Arc::clone(&list[0])).guard(None))
+        .collect();
+    assert_eq!(room.measure(0).room, 10.0);
+
+    // Free 40 room (10 -> 50); slot 0 is dirty while cached leaf still holds room 10.
+    ext.truncate(5);
+    let saw_fit = Arc::new(AtomicBool::new(false));
+    let room_inner = Arc::clone(&room);
+    let saw_fit_cb = Arc::clone(&saw_fit);
+    at_the_in_flight_read(move || {
+        saw_fit_cb.store(
+            room_inner.fits(
+                Part {
+                    tokens: 30,
+                    uncached: 0,
+                    output: 0,
+                },
+                FIRST,
+            ),
+            Ordering::SeqCst,
+        );
+    });
+    assert_eq!(room.measure(0).room, 50.0);
+    assert!(
+        saw_fit.load(Ordering::SeqCst),
+        "concurrent fits() while another query unlocked refresh must see fresh room 50"
+    );
+    drop(ext);
 }

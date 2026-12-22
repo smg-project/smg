@@ -729,13 +729,17 @@ fn sizing_share_change_does_not_traverse_clean_slots_on_ticket_lookup() {
         .admitted
         .member_of(&room.load_limits, 0, (room.ids[1], 0))
         .expect("worker 1");
+    room.admitted.turn(|| 1, &room.clock, now);
     member1.load.restating.store(1, SeqCst);
     member1.load.rejudge.store(false, SeqCst);
 
-    room.admitted.turn(|| 1, &room.clock, now);
     assert!(
         room.load_limits.fits(of(10), FIRST),
         "first worker fits without scanning clean slot 1"
+    );
+    assert!(
+        room.load_limits.fits(of(200), FIRST),
+        "oversized ask fits without triggering a full-pool rebuild on ticket lookup"
     );
     assert!(
         !member1.load.rejudge.load(SeqCst)
@@ -1478,6 +1482,69 @@ fn segtree_matches_linear_scan_across_rules_levels_churn_share_and_panics() {
     }
     req_room.admitted.hear_no_report();
     assert_matches_oracle(&req_room.load_limits, 2, &req_parts, "req hear_no_report");
+
+    // 4. Unobservable `without_runtime_state` workers with heterogeneous capacities and equal ties.
+    use smg_worker::test_support::without_runtime_state;
+    let mut unobs_room = room_holding(
+        sizing(COUNT_ONLY),
+        |_| {
+            vec![
+                LoadLimitRule {
+                    capacity: Some(OwnLimit::RunningWindow),
+                    rest: 100,
+                    ..load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None)
+                },
+                LoadLimitRule {
+                    index: 1,
+                    ..load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, None)
+                },
+            ]
+        },
+        4,
+    );
+    unobs_room.workers = unobs_room
+        .workers
+        .iter()
+        .map(|w| without_runtime_state(Arc::clone(w)))
+        .collect();
+    unobs_room.load_limits.waits(true);
+    let t3 = now + Duration::from_secs(4);
+    let unobs_snap = |windows: [i32; 4], at: Instant| {
+        let reports = windows.into_iter().enumerate().map(|(w, win)| {
+            let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+            report.sampled_at = Some(at);
+            report.loads[0].max_running_requests = win;
+            (unobs_room.workers[w].url().to_owned(), report)
+        });
+        LoadSnapshot::from_loads_for_test(reports.collect())
+    };
+    unobs_room.staffed(&unobs_snap([10, 20, 15, 30], t3), t3);
+    let unobs_parts = [of(0), of(20), of(40), of(60), of(101)];
+    for step in 0..24_usize {
+        match step % 3 {
+            0 => {
+                let w = step % 4;
+                unobs_room.workers[w].increment_load();
+            }
+            1 => {
+                let w = step % 4;
+                let _ = unobs_room.pick(step as u64 + 1, w, of(15));
+            }
+            _ => {
+                let w = step % 4;
+                unobs_room.workers[w].decrement_load();
+            }
+        }
+        let _ = unobs_room
+            .admitted
+            .recheck_unobservable_in_flight(&unobs_room.load_limits);
+        assert_matches_oracle(
+            &unobs_room.load_limits,
+            1,
+            &unobs_parts,
+            &format!("unobs step={step}"),
+        );
+    }
 }
 
 #[test]
@@ -1607,4 +1674,196 @@ fn segtree_search_probes_scale_logarithmically_with_worker_count() {
             2 * log_w + 2
         );
     }
+}
+
+#[test]
+fn sizing_shared_credit_release_invalidates_cached_fit_bounds() {
+    use crate::engine::view::{Candidate, LoadRow, RequestFacts};
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    tally.count_ended();
+    let tally_rule = Arc::clone(&tally);
+    let room = room_holding(
+        sizing(COUNT_ONLY),
+        move |_| {
+            vec![load_limit(
+                &[(CostTerm::SentTokens, 1.0)],
+                100.0,
+                Some(&tally_rule),
+            )]
+        },
+        1,
+    );
+    room.load_limits.waits(true);
+    restated(&room);
+
+    let send_at = Instant::now();
+    let sent_micros = room.clock.micros(send_at);
+    let lease = Lease {
+        issued_micros: sent_micros,
+        tokens: 80,
+        ..Lease::default()
+    };
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    assert!(room.pick(1, 0, of(80)));
+    tally.dispatched(&lease, &target, Side::Single, 0, || true);
+    assert!(room
+        .admitted
+        .sent_booked((0, Key::Seed(1)), FIRST, (room.ids[0], 0), (of(80), None)));
+    assert_eq!(room.load_limits.measure(0).room, 20.0);
+    assert!(!room.load_limits.fits(of(50), FIRST));
+
+    // A scorer reading a newer supplied snapshot releases the 80-token credit without dirtying sizing.
+    let candidate = Candidate {
+        id: room.ids[0],
+        load: Some(LoadRow::default()),
+        load_sampled_at_micros: sent_micros + 1_000,
+        ..Candidate::default()
+    };
+    let released = tally.pass(&RequestFacts::default()).counts(&candidate);
+    assert_eq!(released.tokens, 0);
+
+    assert!(
+        room.load_limits.fits(of(50), FIRST),
+        "50-token ticket must fit after shared DispatchCredit release lowers held tokens to 0"
+    );
+    assert_eq!(room.load_limits.measure(0).room, 100.0);
+}
+
+#[test]
+fn sizing_unobservable_measure_breaks_equal_most_ties_by_lowest_slot() {
+    use smg_worker::test_support::without_runtime_state;
+
+    let mut room = room_holding(
+        sizing(COUNT_ONLY),
+        |_| {
+            vec![
+                LoadLimitRule {
+                    capacity: Some(OwnLimit::RunningWindow),
+                    rest: 100,
+                    ..load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None)
+                },
+                LoadLimitRule {
+                    index: 1,
+                    ..load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, None)
+                },
+            ]
+        },
+        2,
+    );
+    room.workers = room
+        .workers
+        .iter()
+        .map(|w| without_runtime_state(Arc::clone(w)))
+        .collect();
+    room.load_limits.waits(true);
+
+    // Slot 0: cap 10, 4 guards + 1 pick = live 5 -> most 5, mark 10 (ratio 0.5).
+    // Slot 1: cap 20, 14 guards + 1 pick = live 15 -> most 5, mark 20 (ratio 0.25).
+    // Rule 1: both at 60/100 tokens -> most 40, mark 100 (ratio 0.4).
+    let now = Instant::now();
+    let reports = [10_i32, 20].into_iter().enumerate().map(|(w, win)| {
+        let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+        report.sampled_at = Some(now);
+        report.loads[0].max_running_requests = win;
+        (room.workers[w].url().to_owned(), report)
+    });
+    room.staffed(&LoadSnapshot::from_loads_for_test(reports.collect()), now);
+    for _ in 0..4 {
+        room.workers[0].increment_load();
+    }
+    for _ in 0..14 {
+        room.workers[1].increment_load();
+    }
+    assert!(room.pick(1, 0, of(60)));
+    assert!(room.pick(2, 1, of(60)));
+    let _ = room
+        .admitted
+        .recheck_unobservable_in_flight(&room.load_limits);
+
+    let got = room.load_limits.measure(0);
+    let oracle = sizing_tests::linear_oracle_measure(&room.load_limits, 0);
+    assert_eq!(
+        got, oracle,
+        "unobservable equal-most tie must keep slot 0 (5/10 = 0.5 > 0.4) so token rule wins"
+    );
+    assert_eq!(got.token, 1.0);
+    assert_eq!(got.room, 40.0);
+}
+
+#[test]
+fn sizing_unobservable_measure_tree_growth_with_unbounded_worker_omits_rule() {
+    use smg_worker::test_support::without_runtime_state;
+
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "batch",
+        (i32::MIN, -1),
+        vec![LoadLimitRule {
+            capacity: Some(OwnLimit::RunningWindow),
+            rest: 100,
+            ..load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None)
+        }],
+        sizing(COUNT_ONLY),
+        [0],
+    );
+    let limits = admitted.load_limits(0, MODEL).expect("admission on");
+    limits.waits(true);
+    let admitted = Arc::new(admitted);
+    let clock = Arc::new(DecisionClock::new());
+    let w3: Arc<[Arc<dyn Worker>]> = list(0, 3)
+        .iter()
+        .map(|w| without_runtime_state(Arc::clone(w)))
+        .collect();
+    let ids3: Vec<_> = w3.iter().map(|w| worker_id(&**w)).collect();
+    let w2: Arc<[Arc<dyn Worker>]> = w3[..2].iter().cloned().collect();
+    let ids2 = ids3[..2].to_vec();
+    let snap = |ws: &[Arc<dyn Worker>], wins: &[i32], at: Instant| {
+        let reports = ws.iter().zip(wins).map(|(w, &win)| {
+            let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+            report.sampled_at = Some(at);
+            report.loads[0].max_running_requests = win;
+            (w.url().to_owned(), report)
+        });
+        Arc::new(LoadSnapshot::from_loads_for_test(reports.collect()))
+    };
+    let now = Instant::now();
+    let s2 = snap(&w2, &[100, 100], now);
+    admitted.staffed(&limits, 0, (&w2, &*ids2, None), Some(&s2), &clock, now);
+    assert_eq!(limits.measure(0).room, 100.0);
+
+    // Dirty slot 0 via pick so both old (unobs_max) and new (drain) unlock inside `measure`.
+    let target0 = Target {
+        id: ids2[0],
+        ..Target::default()
+    };
+    assert!(admitted.record(Key::Seed(1), &limits, of(0), FIRST, &target0));
+
+    let adm_cb = Arc::clone(&admitted);
+    let lim_cb = Arc::clone(&limits);
+    let clk_cb = Arc::clone(&clock);
+    let w3_cb = Arc::clone(&w3);
+    let ids3_cb = ids3.clone();
+    let t1 = now + Duration::from_secs(1);
+    at_the_in_flight_read(move || {
+        // Join unbounded worker at slot 2, growing SegTree 2 -> 4 with cap = INF.
+        let s3 = snap(&w3_cb, &[100, 100, 0], t1);
+        adm_cb.staffed(
+            &lim_cb,
+            0,
+            (&w3_cb, &*ids3_cb, None),
+            Some(&s3),
+            &clk_cb,
+            t1,
+        );
+    });
+
+    assert_eq!(
+        limits.measure(0),
+        Measure::NONE,
+        "unbounded worker joining across unlock must omit rule rather than mixing old root with INF"
+    );
 }

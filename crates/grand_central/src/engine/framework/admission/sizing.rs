@@ -2,24 +2,24 @@
 
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
-    Arc,
+    Arc, Weak,
 };
 
 use arc_swap::ArcSwapOption;
 use parking_lot::{Mutex, MutexGuard};
 
 use super::{
-    fits, has_room, put_out::RULES, reaches, Hold, LoadLimitRule, LoadLimits, Part, WorkerLoad,
-    SLACK,
+    fits, has_room, put_out::RULES, reaches, Hold, LoadLimitRule, LoadLimits, Part, Since,
+    WorkerLoad, SLACK,
 };
+use crate::tracking::rank_credit::CREDIT_RELEASES;
 
 pub(super) const NO_SLOT: u32 = u32::MAX;
 const PAGE_SLOTS: usize = 4096;
 const INF: f64 = f64::INFINITY;
 type Query = (usize, usize, Part, bool);
 type Pair = (f64, f64);
-type Leaf = ((Pair, f64), f64, bool);
-type Triple = (usize, usize, usize);
+type Leaf = ((Pair, f64), f64);
 type Guard<'a> = MutexGuard<'a, Inner>;
 
 #[derive(Debug)]
@@ -185,9 +185,11 @@ impl Dirty {
 struct Inner {
     members: Vec<Option<(Arc<WorkerLoad>, bool)>>,
     free: Vec<u32>,
-    seq: Vec<(u32, u32)>,
+    seq: Vec<(u32, u32, Weak<Since>)>,
     trees: Box<[SegTree]>,
-    back_share: u64,
+    pending: Vec<usize>,
+    busy: Vec<(usize, u32)>,
+    credit_rev: u64,
 }
 
 /// Dense recycled-slot member list with a lock-free paged dirty bitmask.
@@ -204,11 +206,9 @@ impl Sizing {
         let on = |&i: &usize| rs[i].pool == p && (rs[i].reads_sends() || rs[i].reads_request());
         let rule_at: Box<[usize]> = (0..rs.len().min(RULES)).filter(on).collect();
         let reads_if = rule_at.iter().any(|&i| rs[i].terms.in_flight != 0.0);
-        let inner = Inner {
-            trees: vec![SegTree::default(); hold.entries.levels() * rule_at.len()].into(),
-            back_share: hold.share.to_bits(),
-            ..Inner::default()
-        };
+        let (mut inner, n) = (Inner::default(), hold.entries.levels() * rule_at.len());
+        inner.trees = vec![SegTree::default(); n].into();
+        inner.credit_rev = CREDIT_RELEASES.load(SeqCst);
         Box::new(Self {
             rule_at,
             reads_if,
@@ -227,61 +227,83 @@ impl Sizing {
         if slot != NO_SLOT {
             self.dirty.ensure_slot(slot);
             g.members.push(entry);
-            g.seq.push((0, 0));
+            g.seq.push((0, 0, Weak::new()));
         }
         slot
+    }
+    pub(super) fn attach(&self, slot: u32, s: &Arc<Since>) {
+        let mut g = self.inner.lock();
+        let _ = g
+            .seq
+            .get_mut(slot as usize)
+            .map(|e| e.2 = Arc::downgrade(s));
     }
     pub(super) fn unregister(&self, slot: u32, load: &Arc<WorkerLoad>) {
         let (mut g, idx) = (self.inner.lock(), slot as usize);
         let eq = |(cur, _): &(Arc<WorkerLoad>, bool)| Arc::ptr_eq(cur, load);
         if g.members.get(idx).and_then(Option::as_ref).is_some_and(eq) {
             g.members[idx] = None;
+            g.seq[idx] = (g.seq[idx].0.wrapping_add(1), 0, Weak::new());
             g.trees.iter_mut().for_each(|t| t.set(idx, Node::EMPTY));
             self.dirty.clear(slot);
             g.free.push(slot);
         }
     }
-    /// Callers must mark after writing load or mark state so [`Dirty::drain`] observes it.
+    /// Callers must mark after writing load or mark state so [`Self::drain_dirty`] observes it.
     #[inline(always)]
     pub(super) fn mark_dirty(&self, slot: u32) {
         self.dirty.mark(slot);
     }
-    pub(super) fn refresh_slot(&self, lim: &LoadLimits, slot: u32) {
+    pub(super) fn refresh_slot(&self, lim: &LoadLimits, slot: u32) -> bool {
         if slot != NO_SLOT {
+            let mut g = self.inner.lock();
             self.dirty.clear(slot);
-            self.refresh(lim, &mut self.inner.lock(), slot as usize);
+            return self.refresh(lim, &mut g, slot as usize);
+        }
+        false
+    }
+    pub(super) fn refresh_all(&self, lim: &LoadLimits) {
+        let mut g = self.inner.lock();
+        (0..g.members.len()).for_each(|s| _ = self.refresh(lim, &mut g, s));
+    }
+    fn drain_dirty(&self, lim: &LoadLimits, g: &mut Guard<'_>) {
+        let rev = CREDIT_RELEASES.load(SeqCst);
+        if lim.takes_ends && rev != g.credit_rev {
+            let m = &mut **g;
+            m.credit_rev = rev;
+            let has = |e: &(_, _, Weak<Since>)| e.2.upgrade().is_some_and(|s| s.has_sends());
+            m.pending
+                .extend((0..m.seq.len()).filter(|&s| has(&m.seq[s])));
+        }
+        self.dirty.drain(|s| g.pending.push(s));
+        while let Some(s) = g.pending.pop() {
+            self.refresh(lim, g, s);
+        }
+        let busy = (!g.busy.is_empty()).then(|| g.busy.clone());
+        for (s, gen) in busy.into_iter().flatten() {
+            let same = g.seq.get(s).is_some_and(|e| e.0 == gen);
+            let _ = same.then(|| self.refresh(lim, g, s));
         }
     }
-    fn read_rules(&self, l: &LoadLimits, w: &WorkerLoad, (t, unobs): (u32, bool)) -> [Leaf; RULES] {
-        let mut vals = [(((0.0, 0.0), 0.0), 0.0, false); RULES];
+    fn read_rules(&self, l: &LoadLimits, w: &WorkerLoad, t: u32) -> [Leaf; RULES] {
+        let mut vals = [(((0.0, 0.0), 0.0), 0.0); RULES];
         for (i, &at) in self.rule_at.iter().enumerate() {
-            let (r, st) = (&l.rules[at], &w.stated[at]);
-            let (held, cap) = st.read();
-            vals[i] = if !r.reads_sends() {
-                (((0.0, 0.0), 0.0), cap, false)
-            } else if !unobs || r.terms.in_flight == 0.0 {
-                (r.live(w, t, held, st), cap, false)
-            } else {
-                // Conservative `in_flight = 0` bound avoids live reads on unobservable updates.
-                let (p, (rq, tk, lf)) = (w.load_panicked.load(SeqCst), w.on.read());
-                let (fb, live) = (
-                    [rq as f64, tk as f64, lf as f64],
-                    r.live_units(w, t, held.1),
-                );
-                let (b, u) = live.map_or((held, fb), |u| ((st.reported(), 0.0), u));
-                let a = r.weighed_units([u[0], u[1], u[2], if p { INF } else { 0.0 }]);
-                ((b, a), cap, !p)
-            };
+            let ((r, st), (h, c)) = ((&l.rules[at], &w.stated[at]), w.stated[at].read());
+            vals[i].1 = c;
+            let _ = r.reads_sends().then(|| vals[i].0 = r.live(w, t, h, st));
         }
         vals
     }
-    fn refresh(&self, lim: &LoadLimits, g: &mut Guard<'_>, slot: usize) {
-        let (n, levels) = (self.rule_at.len(), lim.hold.entries.levels());
+    fn panics(w: &WorkerLoad, s: &Weak<Since>, was: bool) -> (bool, bool) {
+        let p = !was && w.load_panicked.load(SeqCst);
+        (p, p && s.upgrade().is_some_and(|s| s.rejudged()))
+    }
+    fn refresh(&self, lim: &LoadLimits, g: &mut Guard<'_>, slot: usize) -> bool {
+        let (n, levels, mut cl) = (self.rule_at.len(), lim.hold.entries.levels(), false);
         loop {
             let m = &mut **g;
-            let Some((w, unobs)) = m.members.get(slot).and_then(Option::as_ref) else {
-                return;
-            };
+            let cur = m.members.get(slot).and_then(Option::as_ref);
+            let Some((w, _)) = cur else { return cl };
             let (turn, over) = (w.restating.load(SeqCst), w.over.load(SeqCst));
             if turn & 1 != 0 || !(0..levels).any(|lv| has_room(over & lim.queue_rules, lv)) {
                 if turn & 1 != 0 && !w.leave_to_restate(turn) {
@@ -289,25 +311,35 @@ impl Sizing {
                 }
                 m.trees.iter_mut().for_each(|t| t.set(slot, Node::EMPTY));
                 if turn & 1 != 0 {
-                    return self.dirty.mark(u32::try_from(slot).unwrap_or(NO_SLOT));
+                    self.dirty.mark(u32::try_from(slot).unwrap_or(NO_SLOT));
+                    return cl;
                 } else if w.restating.load(SeqCst) == turn && w.over.load(SeqCst) == over {
-                    m.seq[slot] = (m.seq[slot].0.wrapping_add(1), turn);
-                    return;
+                    (m.seq[slot].0, m.seq[slot].1) = (m.seq[slot].0.wrapping_add(1), turn);
+                    return cl;
                 }
                 continue;
             }
-            let (gen, unobs, load) = (m.seq[slot].0, *unobs, self.reads_if.then(|| Arc::clone(w)));
-            let vals = match &load {
-                Some(l) => MutexGuard::unlocked(g, || self.read_rules(lim, l, (turn, unobs))),
-                None => self.read_rules(lim, w, (turn, false)),
+            let (gen, load) = (m.seq[slot].0, self.reads_if.then(|| Arc::clone(w)));
+            let (vals, p) = match &load {
+                Some(l) => {
+                    let (s, was) = (m.seq[slot].2.clone(), l.load_panicked.load(SeqCst));
+                    m.busy.push((slot, gen));
+                    let f = || (self.read_rules(lim, l, turn), Self::panics(l, &s, was));
+                    let (v, (p, c)) = MutexGuard::unlocked(g, f);
+                    let pos = g.busy.iter().rposition(|&x| x == (slot, gen));
+                    let _ = pos.map(|i| g.busy.swap_remove(i));
+                    cl |= c;
+                    (v, p)
+                }
+                None => (self.read_rules(lim, w, turn), false),
             };
             let m = &mut **g;
             let cur = m.members[slot].as_ref();
-            let Some((w, _)) = cur.filter(|(w, _)| load.is_none_or(|l| Arc::ptr_eq(w, &l))) else {
-                return;
-            };
-            if lim.hold.share < 1.0 && lim.share.load(SeqCst) != m.back_share {
-                m.back_share = u64::MAX;
+            let cur = cur.filter(|(w, _)| load.is_none_or(|l| Arc::ptr_eq(w, &l)));
+            let Some((w, _)) = cur else { return cl };
+            let ok = !p && m.seq[slot].0 == gen && w.restating.load(SeqCst) == turn;
+            if !ok || w.over.load(SeqCst) != over {
+                continue;
             }
             for lv in 0..levels {
                 let ok = has_room(over & lim.queue_rules, lv);
@@ -316,74 +348,23 @@ impl Sizing {
                     m.trees[lv * n + i].set(slot, leaf.unwrap_or(Node::EMPTY));
                 }
             }
-            let same = m.seq[slot].0 == gen && w.restating.load(SeqCst) == turn;
-            if same && w.over.load(SeqCst) == over {
-                m.seq[slot] = (gen.wrapping_add(1), turn);
-                return;
-            }
+            (m.seq[slot].0, m.seq[slot].1) = (gen.wrapping_add(1), turn);
+            return cl;
         }
     }
     pub(super) fn measure(&self, l: &LoadLimits, at: (usize, usize)) -> Option<(Pair, Pair, f64)> {
         let ti = at.0 * self.rule_at.len() + self.rule_at.iter().position(|&r| r == at.1)?;
         let mut g = self.inner.lock();
-        self.dirty.drain(|s| self.refresh(l, &mut g, s));
-        let r = g.trees.get(ti)?.1.get(1).copied()?;
-        let (rm, mm) = match (r.0 != NO_SLOT && r.2[1].1.is_finite(), r.1) {
-            (false, _) => return None,
-            (true, false) => (r.2[0].0, r.2[1]),
-            (true, true) => self.unobs_max(l, &mut g, (at.0, at.1, ti))?,
-        };
-        Some(((rm, r.2[0].1), mm, r.2[2].0))
-    }
-    #[cold]
-    fn unobs_max(&self, l: &LoadLimits, g: &mut Guard<'_>, a: Triple) -> Option<(f64, Pair)> {
-        let ((lv, r, ti), mut stack, mut sp, mut best) = (a, [1_usize; 64], 1, None::<(f64, Pair)>);
-        let (mut size, rule) = (g.trees[ti].0, &l.rules[r]);
-        let (ent, rr) = (&l.hold.entries, rule.reads_request());
-        let keep = |b: Option<(f64, Pair)>, x: f64, y: Pair| {
-            Some(b.map_or((x, y), |(r, m)| (r.max(x), if y.0 > m.0 { y } else { m })))
-        };
-        while sp > 0 {
-            sp -= 1;
-            let (idx, n) = (stack[sp], g.trees[ti].1[stack[sp]]);
-            if n.0 == NO_SLOT || best.is_some_and(|(br, bm)| n.2[0].0 <= br && n.2[1].0 <= bm.0) {
-                continue;
-            } else if !n.1 {
-                best = keep(best, n.2[0].0, n.2[1]);
-            } else if idx < size {
-                let (lc, rc, ns) = (idx * 2, idx * 2 + 1, &g.trees[ti].1);
-                let hi = (ns[lc].1, ns[rc].2[1].0) > (ns[rc].1, ns[lc].2[1].0);
-                ((stack[sp], stack[sp + 1]), sp) = (if hi { (lc, rc) } else { (rc, lc) }, sp + 2);
-            } else if let Some((w, _)) = g.members.get(idx - size).and_then(Option::as_ref) {
-                let (w, was) = (Arc::clone(w), w.load_panicked.load(SeqCst));
-                let live = MutexGuard::unlocked(g, || {
-                    if !has_room(w.over.load(SeqCst) & l.queue_rules, lv) {
-                        return Some(None);
-                    }
-                    let (st, turn) = (&w.stated[r], w.restating.load(SeqCst));
-                    let (held, cap) = st.read();
-                    let m = cap.is_finite().then(|| ent.ceiling_of(lv, cap))?;
-                    let ((u, _), a) = rule.live(&w, turn, held, st);
-                    let rm = (m - (u + a)).min(if reaches(u + a, m, 0.0) { 0.0 } else { INF });
-                    let q = if rr { st.room(lv) } else { INF };
-                    Some(Some((rm, (rm.min(q), m))))
-                })?;
-                if !was && w.load_panicked.load(SeqCst) {
-                    self.refresh(l, g, idx - size);
-                }
-                best = live.map_or(best, |(rm, mm)| keep(best, rm, mm));
-                if g.trees[ti].0 != size {
-                    (size, best, stack[0], sp) = (g.trees[ti].0, None, 1, 1);
-                }
-            }
-        }
-        best
+        self.drain_dirty(l, &mut g);
+        let r = g.trees.get(ti)?.nodes.get(1).copied()?;
+        let (rm, mm) = ((r.room, r.request_room), (r.most, r.mark));
+        (r.best != NO_SLOT && r.mark.is_finite()).then_some((rm, mm, r.min_cap))
     }
     #[inline(never)]
     fn search(&self, l: &LoadLimits, g: &mut Guard<'_>, q: Query, k: &[Pair; RULES]) -> bool {
-        let ((pool, lv, part, rejudge), n) = (q, self.rule_at.len());
-        let (b, mut size, mut stack, mut sp) = (lv * n, g.trees[lv * n].0, [1_usize; 64], 1);
-        let ok = |t: &[SegTree], i: usize, f| (0..n).all(|r| t[b + r].1[i].can_fit(k[r], f));
+        let ((pool, lv, part, rj), n) = (q, self.rule_at.len());
+        let (b, mut size, mut stack, mut sp) = (lv * n, g.trees[lv * n].size, [1_usize; 64], 1);
+        let ok = |t: &[SegTree], i: usize, f| (0..n).all(|r| t[b + r].nodes[i].can_fit(k[r], f));
         while sp > 0 {
             sp -= 1;
             let idx = stack[sp];
@@ -391,30 +372,29 @@ impl Sizing {
             tests::record_probe();
             if idx < size {
                 let (lc, rc) = (idx * 2, idx * 2 + 1);
-                let hi = g.trees[b].1[rc].2[1].0 > g.trees[b].1[lc].2[1].0;
+                let hi = g.trees[b].nodes[rc].most > g.trees[b].nodes[lc].most;
                 for c in if hi { [lc, rc] } else { [rc, lc] } {
-                    if ok(&g.trees, c, false) {
-                        (stack[sp], sp) = (c, sp + 1);
-                    }
+                    let _ = ok(&g.trees, c, false).then(|| (stack[sp], sp) = (c, sp + 1));
                 }
             } else if ok(&g.trees, idx, true) {
-                if let Some((w, _)) = g.members.get(idx - size).and_then(Option::as_ref) {
-                    let hit = if self.reads_if {
-                        let (w, was) = (Arc::clone(w), w.load_panicked.load(SeqCst));
-                        let h = MutexGuard::unlocked(g, || l.takes(&w, pool, (lv, part), rejudge));
-                        if !was && w.load_panicked.load(SeqCst) {
-                            self.refresh(l, g, idx - size);
-                        }
-                        h
-                    } else {
-                        l.takes(w, pool, (lv, part), rejudge)
-                    };
-                    if hit {
-                        return true;
-                    } else if g.trees[b].0 != size {
-                        (size, stack[0], sp) = (g.trees[b].0, 1, 1);
-                    }
+                let slot = idx - size;
+                let cur = g.members.get(slot).and_then(Option::as_ref);
+                let Some((w, _)) = cur else { continue };
+                let hit = if self.reads_if {
+                    let (w, s) = (Arc::clone(w), g.seq[slot].2.clone());
+                    let was = w.load_panicked.load(SeqCst);
+                    let f = || l.takes(&w, pool, (lv, part), rj);
+                    let (h, p) = MutexGuard::unlocked(g, || (f(), Self::panics(&w, &s, was).0));
+                    let _ = p.then(|| self.refresh(l, g, slot));
+                    h
+                } else {
+                    l.takes(w, pool, (lv, part), rj)
+                };
+                if hit {
+                    return true;
                 }
+                let nsz = g.trees[b].size;
+                let _ = (nsz != size).then(|| (size, stack[0], sp) = (nsz, 1, 1));
             }
         }
         false
@@ -422,25 +402,18 @@ impl Sizing {
     pub(super) fn any_member(&self, lim: &LoadLimits, q: Query) -> bool {
         let ((pool, lv, part, _), n) = (q, self.rule_at.len());
         let (mut g, base) = (self.inner.lock(), lv * n);
-        self.dirty.drain(|s| self.refresh(lim, &mut g, s));
-        if n == 0 || g.trees.get(base).map_or(0, |t| t.0) == 0 {
-            return false;
-        }
+        self.drain_dirty(lim, &mut g);
+        let t0 = g.trees.get(base).filter(|t| t.size != 0);
+        let Some(t0) = t0 else { return false };
+        let (size, s) = (t0.size, t0.nodes[1].best as usize);
         let (mut k, c) = ([(0.0_f64, f64::NAN); RULES], lim.counted(pool, part));
         for (l, &at) in self.rule_at.iter().enumerate() {
             let r = &lim.rules[at];
-            let sa = if r.reads_sends() { r.added(c) } else { 0.0 };
-            let q = r.reads_request() && !lim.counts_nothing(r);
             let rt = r.request_terms.load_of(part.tokens, part.output);
-            k[l] = (sa, if q { rt } else { f64::NAN });
+            let _ = r.reads_sends().then(|| k[l].0 = r.added(c));
+            let _ = (r.reads_request() && !lim.counts_nothing(r)).then(|| k[l].1 = rt);
         }
-        let over = |l: usize| !k[l].1.is_nan() || !fits(k[l].0, g.trees[base + l].1[1].2[2].0, 0.0);
-        if lim.hold.share < 1.0 && g.back_share != lim.share.load(SeqCst) && (0..n).any(over) {
-            g.back_share = lim.share.load(SeqCst);
-            (0..g.members.len()).for_each(|s| self.refresh(lim, &mut g, s));
-        }
-        let (size, s) = (g.trees[base].0, g.trees[base].1[1].0 as usize);
-        let ok = |t: &[SegTree], i: usize, f| (0..n).all(|l| t[base + l].1[i].can_fit(k[l], f));
+        let ok = |t: &[SegTree], i: usize, f| (0..n).all(|l| t[base + l].nodes[i].can_fit(k[l], f));
         let same = |(w, _): &(Arc<WorkerLoad>, bool)| {
             w.restating.load(SeqCst) == g.seq[s].1
                 && has_room(w.over.load(SeqCst) & lim.queue_rules, lv)
@@ -451,82 +424,100 @@ impl Sizing {
     }
 }
 
-/// `(best_slot, has_unobs, [rooms, tight, caps, fits], load)`.
+/// Range summary: rooms/fits max, caps min, `(best, most, mark)` argmax `most` (lowest slot on ties; `mark = INF` if any child's mark is infinite).
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Node(u32, bool, [Pair; 4], f64);
+struct Node {
+    best: u32,
+    room: f64,
+    request_room: f64,
+    most: f64,
+    mark: f64,
+    min_cap: f64,
+    back_cap: f64,
+    max_fit: f64,
+    fit_req: f64,
+    load: f64,
+}
 
 impl Node {
-    const E: [Pair; 4] = [(-INF, -INF), (-INF, 0.0), (INF, INF), (-INF, -INF)];
-    const EMPTY: Self = Self(NO_SLOT, false, Self::E, INF);
-    fn leaf(lim: &LoadLimits, w: &WorkerLoad, (at, lv, s): Triple, v: Leaf) -> Self {
-        let (rule, st, ((held, add), cap, u)) = (&lim.rules[at], &w.stated[at], v);
+    const EMPTY: Self = Self {
+        best: NO_SLOT,
+        room: -INF,
+        request_room: -INF,
+        most: -INF,
+        mark: 0.0,
+        min_cap: INF,
+        back_cap: INF,
+        max_fit: -INF,
+        fit_req: -INF,
+        load: INF,
+    };
+    fn leaf(lim: &LoadLimits, w: &WorkerLoad, (at, lv, s): (usize, usize, usize), v: Leaf) -> Self {
+        let (rule, st, ((held, add), cap)) = (&lim.rules[at], &w.stated[at], v);
         let (rr, cf, ci) = (rule.reads_request(), cap.is_finite(), cap.is_infinite());
         let (req, mut n) = (if rr { st.room(lv) } else { INF }, Self::EMPTY);
-        (n.0, n.2[0].1, n.2[2].0, n.2[3].1) = (s as u32, req, if cf { cap } else { INF }, req);
+        (n.best, n.request_room, n.fit_req) = (s as u32, req, req);
+        n.min_cap = if cf { cap } else { INF };
         if ci || !rule.reads_sends() {
             let m = lim.hold.entries.ceiling_of(lv, cap);
             let bad = ci || req == INF || !m.is_finite();
-            let t = (if ci { INF } else { req }, if bad { INF } else { m });
-            (n.2[0].0, n.2[1], n.2[3].0, n.3) = (INF, t, INF, 0.0);
+            (n.room, n.most, n.mark) = (INF, if ci { INF } else { req }, if bad { INF } else { m });
+            (n.max_fit, n.load) = (INF, 0.0);
             return n;
         }
         let (mk, x) = (rule.marks(&lim.hold.entries, lv, cap), held.0 + add);
         let (m, mf, bk) = (mk.0, mk.0.is_finite(), lim.is_back(mk, held, add, 0.0));
-        (n.2[1].1, n.2[2].1) = (if mf { m } else { 0.0 }, if bk { n.2[2].0 } else { INF });
-        n.2[3].1 = req.min(if rr { lim.room_of(m, held, add) } else { INF });
+        (n.mark, n.back_cap) = (if mf { m } else { 0.0 }, if bk { n.min_cap } else { INF });
+        n.fit_req = req.min(if rr { lim.room_of(m, held, add) } else { INF });
         if x.is_finite() && cf && mf {
             let rm = (m - x).min(if reaches(x, m, 0.0) { 0.0 } else { INF });
-            (n.2[0].0, n.2[1].0) = (rm, rm.min(req));
-            (n.2[3].0, n.3, n.1) = ((m * SLACK).next_up() - x, x, u);
+            (n.room, n.most, n.max_fit, n.load) = (rm, rm.min(req), (m * SLACK).next_up() - x, x);
         }
         n
     }
     #[inline(always)]
     fn merge(a: Self, b: Self) -> Self {
-        if a.0 == NO_SLOT || b.0 == NO_SLOT {
-            return if a.0 == NO_SLOT { b } else { a };
+        if a.best == NO_SLOT || b.best == NO_SLOT {
+            return if a.best == NO_SLOT { b } else { a };
         }
-        let mut n = if b.2[1].0 > a.2[1].0 { b } else { a };
-        let mx = |x: Pair, y: Pair| (x.0.max(y.0), x.1.max(y.1));
-        let fin = (a.2[1].1 + b.2[1].1).is_finite();
-        let mk = if fin { n.2[1].1 } else { INF };
-        (n.1, n.2[0], n.2[1].1, n.2[3]) = (a.1 || b.1, mx(a.2[0], b.2[0]), mk, mx(a.2[3], b.2[3]));
-        n.2[2] = (a.2[2].0.min(b.2[2].0), a.2[2].1.min(b.2[2].1));
+        let mut n = if b.most > a.most { b } else { a };
+        let _ = (!(a.mark + b.mark).is_finite()).then(|| n.mark = INF);
+        (n.room, n.request_room) = (a.room.max(b.room), a.request_room.max(b.request_room));
+        (n.min_cap, n.back_cap) = (a.min_cap.min(b.min_cap), a.back_cap.min(b.back_cap));
+        (n.max_fit, n.fit_req) = (a.max_fit.max(b.max_fit), a.fit_req.max(b.fit_req));
         n
     }
     #[inline(always)]
     fn can_fit(&self, (a, req): Pair, leaf: bool) -> bool {
-        let base = !fits(a, self.2[2].1, 0.0)
-            || (!leaf && a <= self.2[3].0)
-            || (leaf && fits(a, self.2[2].0, 0.0) && fits(self.3 + a, self.2[1].1, 0.0));
-        self.0 != NO_SLOT && (req.is_nan() || req < self.2[3].1) && base
+        let base = !fits(a, self.back_cap, 0.0)
+            || (!leaf && a <= self.max_fit)
+            || (leaf && fits(a, self.min_cap, 0.0) && fits(self.load + a, self.mark, 0.0));
+        self.best != NO_SLOT && (req.is_nan() || req < self.fit_req) && base
     }
 }
 
 #[derive(Clone, Debug, Default)]
-struct SegTree(usize, Vec<Node>);
+struct SegTree {
+    size: usize,
+    nodes: Vec<Node>,
+}
 
 impl SegTree {
     #[cold]
     fn grow(&mut self, slot: usize) {
-        let next = (slot + 1).next_power_of_two();
-        let mut nodes = vec![Node::EMPTY; next * 2];
-        if self.0 != 0 {
-            nodes[next..next + self.0].copy_from_slice(&self.1[self.0..self.0 * 2]);
-            (1..next)
-                .rev()
-                .for_each(|i| nodes[i] = Node::merge(nodes[i * 2], nodes[i * 2 + 1]));
-        }
-        (self.0, self.1) = (next, nodes);
+        let (next, old) = ((slot + 1).next_power_of_two(), self.size);
+        let mut ns = vec![Node::EMPTY; next * 2];
+        ns[next..next + old].copy_from_slice(&self.nodes[old..old * 2]);
+        let r = (1..next).rev();
+        r.for_each(|i| ns[i] = Node::merge(ns[i * 2], ns[i * 2 + 1]));
+        (self.size, self.nodes) = (next, ns);
     }
     fn set(&mut self, slot: usize, leaf: Node) {
-        if slot >= self.0 {
-            self.grow(slot);
-        }
-        let (mut i, mut v) = (self.0 + slot, leaf);
-        while i > 0 && self.1[i] != v {
-            (self.1[i], i) = (v, i >> 1);
-            v = Node::merge(self.1[i * 2], self.1[i * 2 + 1]);
+        let _ = (slot >= self.size).then(|| self.grow(slot));
+        let (mut i, mut v) = (self.size + slot, leaf);
+        while i > 0 && self.nodes[i] != v {
+            (self.nodes[i], i) = (v, i >> 1);
+            v = Node::merge(self.nodes[i * 2], self.nodes[i * 2 + 1]);
         }
     }
 }

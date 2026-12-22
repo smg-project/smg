@@ -300,6 +300,7 @@ thread_local! {
 }
 
 static NEXT_LANE: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static CREDIT_RELEASES: AtomicU64 = AtomicU64::new(0);
 
 fn lane_of_this_thread() -> usize {
     LANE.with(|lane| {
@@ -876,6 +877,7 @@ impl RankCredit {
         ended.sends[0].store(i64::from(counts.requests), Ordering::SeqCst);
         let tokens = i64::try_from(counts.tokens).unwrap_or(i64::MAX);
         ended.sends[1].store(tokens, Ordering::SeqCst);
+        CREDIT_RELEASES.fetch_add(1, Ordering::SeqCst);
     }
 
     fn newest_held(&self) -> u64 {
@@ -1100,6 +1102,7 @@ impl RankCredit {
         let read_from = if counts { READ_CALLED_FOR } else { u64::MAX };
         self.oldest_micros
             .store(oldest.min(read_from), Ordering::Release);
+        CREDIT_RELEASES.fetch_add(1, Ordering::SeqCst);
     }
 
     #[cold]

@@ -2709,3 +2709,61 @@ fn nested_load_defer_only_drains_live_load_payload_on_outermost_exit() {
         );
     }
 }
+
+#[test]
+fn sized_queue_metadata_panic_mark_not_ready_excludes_worker_from_measure() {
+    use super::Key;
+    let masks = [Arc::new(AtomicU8::new(0)), Arc::new(AtomicU8::new(0))];
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([
+        panicking_worker(0, Some(100), Arc::clone(&masks[0])),
+        panicking_worker(1, Some(100), Arc::clone(&masks[1])),
+    ]);
+    let ids: Vec<_> = workers.iter().map(|w| worker_id(&**w)).collect();
+    let mut admitted = Admitted::new(1);
+    let rule = LoadLimitRule {
+        capacity: Some(OwnLimit::RunningWindow),
+        rest: 100,
+        ..load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, None)
+    };
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], sizing(COUNT_ONLY), [0]);
+    let limits = admitted.load_limits(0, MODEL).expect("sized admission");
+    limits.waits(true);
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    // Both workers start with max_running == 0 in report so RunningWindow reads metadata() = 100.
+    let initial = running_snapshot(&[(0, 0, 0), (1, 0, 0)], t0);
+    admitted.staffed(
+        &limits,
+        0,
+        (&workers, &*ids, None),
+        Some(&initial),
+        &clock,
+        t0,
+    );
+    let target1 = Target {
+        id: ids[1],
+        ..Target::default()
+    };
+    assert!(admitted.record(
+        Key::Seed(1),
+        &limits,
+        Part {
+            tokens: 50,
+            uncached: 0,
+            output: 0,
+        },
+        FIRST,
+        &target1,
+    ));
+    assert_eq!(limits.measure(0).room, 100.0);
+
+    masks[0].store(PANIC_METADATA, SeqCst);
+    workers[0].set_status(WorkerStatus::NotReady);
+    let t1 = t0 + Duration::from_secs(1);
+    assert_eq!(admitted.swept(&clock, t1).1, 1);
+    assert_eq!(
+        limits.measure(0).room,
+        50.0,
+        "metadata-panic mark_not_ready must dirty w0 so measure reflects only ready w1's 50 room"
+    );
+}

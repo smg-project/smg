@@ -302,6 +302,14 @@ pub(crate) fn refresh_slot(limits: &LoadLimits, pool: usize, slot: u32) {
         .refresh_slot(limits, slot);
 }
 
+pub(crate) fn root_room(limits: &LoadLimits, pool: usize, tree: usize) -> f64 {
+    let g = limits.sizing(pool).expect("sized pool").inner.lock();
+    g.trees
+        .get(tree)
+        .and_then(|t| t.nodes.get(1))
+        .map_or(f64::NEG_INFINITY, |n| n.room)
+}
+
 #[test]
 fn register_recycles_freed_slots_and_guards_double_and_stale_unregister() {
     let lim = stub_limits();
@@ -527,7 +535,9 @@ fn sparse_overflow_drain_visits_only_dirty_pages_after_growth() {
     sizing.mark_dirty(target_u32);
     {
         let mut g = sizing.inner.lock();
-        sizing.dirty.drain(|s| sizing.refresh(&lim, &mut g, s));
+        sizing.dirty.drain(|s| {
+            let _ = sizing.refresh(&lim, &mut g, s);
+        });
     }
     assert!(loads[target].rejudge.load(SeqCst));
     for (i, page) in pages.iter().enumerate() {
@@ -549,7 +559,9 @@ fn sparse_overflow_drain_visits_only_dirty_pages_after_growth() {
     loads[target].restating.store(2, SeqCst);
     {
         let mut g = sizing.inner.lock();
-        sizing.dirty.drain(|s| sizing.refresh(&lim, &mut g, s));
+        sizing.dirty.drain(|s| {
+            let _ = sizing.refresh(&lim, &mut g, s);
+        });
     }
     assert!(snapshot_dirty(&sizing).is_empty());
 }

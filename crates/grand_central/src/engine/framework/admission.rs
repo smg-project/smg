@@ -896,6 +896,9 @@ impl LoadLimits {
         if among != Hold::FOLLOWS.to_bits() {
             self.latch.fetch_and(!BEFORE_COUNT, SeqCst);
         }
+        self.pools
+            .iter()
+            .for_each(|r| _ = r.sizing.as_deref().map(|s| s.refresh_all(self)));
     }
 
     fn publish_levels(&self, before: u64, closed: u64) -> Result<u64, u64> {
@@ -2115,12 +2118,7 @@ impl Held {
                 }
             }
             if let Some(sizing) = load_limits.sizing(pool) {
-                let was_panicked = load.load_panicked.load(SeqCst);
-                sizing.refresh_slot(load_limits, since.sizing_slot);
-                if !was_panicked && load.load_panicked.load(SeqCst) {
-                    cleared |= since.rejudged();
-                    sizing.refresh_slot(load_limits, since.sizing_slot);
-                }
+                cleared |= sizing.refresh_slot(load_limits, since.sizing_slot);
             }
             if (cleared || (sized_pool && (wake_sized || wake_recheck || freed_sized_room)))
                 && load_limits.latch.load(SeqCst) & WAITS != 0
@@ -2150,6 +2148,7 @@ impl Held {
             let was = m.since.load.over.fetch_or(NOT_READY, SeqCst);
             if was & NOT_READY == 0 {
                 m.since.load_limits.moved(m.pool, was, was | NOT_READY);
+                m.since.mark_sizing_dirty();
             }
         }
     }
@@ -2227,6 +2226,7 @@ impl Held {
                 sizing_slot,
                 last_unobservable_in_flight: AtomicI64::new(0),
             });
+            let _ = sizing.map(|s| s.attach(sizing_slot, &since));
             let observer = runtime.map(|runtime| {
                 let obs: Arc<dyn WorkerLoadObserver> = Arc::new(InFlightMemberObserver {
                     since: Arc::downgrade(&since),

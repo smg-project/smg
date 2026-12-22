@@ -2022,7 +2022,8 @@ impl File {
         let mut to_refresh = Vec::new();
         locked.each_order(rooms, |tickets, told, (order, waiting), room| {
             if let Some(room) = room {
-                if refresh && rooms.needs_unobservable_refresh(&room) {
+                let sync = refresh || room.entries().sizes_tickets();
+                if sync && rooms.needs_unobservable_refresh(&room) {
                     if let Some(t) = order.first().and_then(|(_, id)| tickets.get(id)) {
                         to_refresh.push((Arc::clone(&t.admission), Arc::clone(&t.model), room));
                     }
