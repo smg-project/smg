@@ -1029,6 +1029,7 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
         let chat_template = config.chat_template_path.clone();
         let cache_config = config.cache_config.clone();
         let for_worker = config.for_worker;
+        let attempt = context.attempt();
 
         let result = app_context
             .tokenizer_registry
@@ -1047,6 +1048,7 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
                         &source,
                         chat_template.as_deref(),
                         cache_cfg,
+                        attempt,
                     )
                     .await?;
                     // Record ownership under the per-name lock before publication so readers
@@ -1099,6 +1101,7 @@ async fn load_tokenizer(
     source: &str,
     chat_template: Option<&str>,
     cache_cfg: Option<TokenizerCacheConfig>,
+    attempt: u32,
 ) -> Result<Arc<dyn Tokenizer>, String> {
     let config = &app_context.router_config;
     // Only the source selected at startup may execute checkpoint code.
@@ -1150,13 +1153,19 @@ async fn load_tokenizer(
                     source, local_err
                 );
 
-            fetch_tokenizer_from_worker(app_context, tokenizer_id, model_id, chat_template)
-                    .await
-                    .map_err(|worker_err| {
-                        format!(
-                            "Failed to load tokenizer locally ({local_err}) and remotely from worker ({worker_err})"
-                        )
-                    })?
+            fetch_tokenizer_from_worker(
+                app_context,
+                tokenizer_id,
+                model_id,
+                chat_template,
+                attempt,
+            )
+            .await
+            .map_err(|worker_err| {
+                format!(
+                    "Failed to load tokenizer locally ({local_err}) and remotely from worker ({worker_err})"
+                )
+            })?
         }
     };
 
@@ -1432,11 +1441,27 @@ fn tokenizer_worker_key(worker: &dyn Worker) -> TokenizerWorkerKey {
     }
 }
 
+const TOKENIZER_REGISTRATION_MAX_ATTEMPTS: u32 = 3;
+
+fn worker_rotation_offset(len: usize, attempt: u32, max_attempts: u32) -> usize {
+    if len <= 1 || max_attempts <= 1 {
+        return 0;
+    }
+    let retry = u128::from(attempt.saturating_sub(1) % max_attempts);
+    let len_u128 = len as u128;
+    let max_u128 = u128::from(max_attempts);
+    ((retry * len_u128).div_ceil(max_u128) % len_u128) as usize
+}
+
 /// Lists the model's ready gRPC workers, then its pending ones, deduplicated by engine `base_url`,
 /// runtime, and effective dial authentication (all identically configured DP ranks of one engine
-/// dial the same address with a rankless `GetTokenizer` request).
-/// A newly registered worker can serve its tokenizer before health checks promote it.
-fn tokenizer_workers(registry: &WorkerRegistry, model_id: &str) -> Vec<Arc<dyn Worker>> {
+/// dial the same address with a rankless `GetTokenizer` request). Retry attempts rotate ready and
+/// pending slices independently while keeping ready workers ahead of pending ones.
+fn tokenizer_workers(
+    registry: &WorkerRegistry,
+    model_id: &str,
+    attempt: u32,
+) -> Vec<Arc<dyn Worker>> {
     let mut ready = Vec::new();
     let mut pending = Vec::new();
     for worker in registry.get_by_model(model_id).iter() {
@@ -1449,9 +1474,16 @@ fn tokenizer_workers(registry: &WorkerRegistry, model_id: &str) -> Vec<Arc<dyn W
             WorkerStatus::NotReady | WorkerStatus::Failed | WorkerStatus::Draining => {}
         }
     }
-    ready.extend(pending);
     let mut seen = HashSet::new();
     ready.retain(|worker| seen.insert(tokenizer_worker_key(worker.as_ref())));
+    pending.retain(|worker| seen.insert(tokenizer_worker_key(worker.as_ref())));
+    let ready_offset =
+        worker_rotation_offset(ready.len(), attempt, TOKENIZER_REGISTRATION_MAX_ATTEMPTS);
+    ready.rotate_left(ready_offset);
+    let pending_offset =
+        worker_rotation_offset(pending.len(), attempt, TOKENIZER_REGISTRATION_MAX_ATTEMPTS);
+    pending.rotate_left(pending_offset);
+    ready.extend(pending);
     ready
 }
 
@@ -1460,8 +1492,9 @@ async fn fetch_tokenizer_from_worker(
     tokenizer_id: &str,
     model_id: &str,
     chat_template_path: Option<&str>,
+    attempt: u32,
 ) -> Result<Arc<dyn Tokenizer>, String> {
-    let workers = tokenizer_workers(&app_context.worker_registry, model_id);
+    let workers = tokenizer_workers(&app_context.worker_registry, model_id, attempt);
 
     if workers.is_empty() {
         return Err(format!(
@@ -1649,7 +1682,7 @@ pub fn create_tokenizer_registration_workflow() -> WorkflowDefinition<TokenizerW
             Arc::new(LoadTokenizerStep),
         )
         .with_retry(RetryPolicy {
-            max_attempts: 3,
+            max_attempts: TOKENIZER_REGISTRATION_MAX_ATTEMPTS,
             backoff: BackoffStrategy::Fixed(Duration::from_secs(2)),
         })
         .with_timeout(Duration::from_secs(300)) // 5 min for HuggingFace downloads
