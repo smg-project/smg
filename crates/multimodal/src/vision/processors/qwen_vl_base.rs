@@ -5,6 +5,8 @@ use ndarray::Array2;
 #[cfg(test)]
 use ndarray::Array3;
 
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+use crate::pixel_convert::VerifiedBf16Affine;
 use crate::{
     buffer_pool,
     encoder_inputs::{EncoderDtype, EncoderInput, PixelNorm},
@@ -1761,7 +1763,7 @@ impl QwenVLProcessorBase {
         }
         #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
         if temporal_patch_size == 2 && matches!(patch_size, 14 | 16) {
-            if let Some((slope, intercept)) = writer.bf16_affine_params() {
+            if let Some(params) = writer.bf16_affine_params() {
                 use std::sync::atomic::{AtomicBool, Ordering};
 
                 use crate::pixel_convert::avx2::write_bf16_affine_patch_grid;
@@ -1779,8 +1781,7 @@ impl QwenVLProcessorBase {
                             pc_blocks,
                             block_start,
                             band,
-                            slope,
-                            intercept,
+                            params,
                         ),
                         (14, true) => write_bf16_affine_patch_grid::<14, 2, true>(
                             raw,
@@ -1789,8 +1790,7 @@ impl QwenVLProcessorBase {
                             pc_blocks,
                             block_start,
                             band,
-                            slope,
-                            intercept,
+                            params,
                         ),
                         (14, false) => write_bf16_affine_patch_grid::<14, 2, false>(
                             raw,
@@ -1799,8 +1799,7 @@ impl QwenVLProcessorBase {
                             pc_blocks,
                             block_start,
                             band,
-                            slope,
-                            intercept,
+                            params,
                         ),
                         _ => false,
                     };
@@ -1949,7 +1948,7 @@ impl QwenVLProcessorBase {
 
 trait QwenRunWriter: StripWriter {
     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-    fn bf16_affine_params(&self) -> Option<([f32; 3], [f32; 3])> {
+    fn bf16_affine_params(&self) -> Option<VerifiedBf16Affine> {
         None
     }
     fn uses_bf16_affine_twin(&self, _patch: usize, _temporal: usize, _wire_bytes: usize) -> bool {
@@ -1966,7 +1965,7 @@ trait QwenRunWriter: StripWriter {
 impl QwenRunWriter for WireWriter {
     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
     #[inline(always)]
-    fn bf16_affine_params(&self) -> Option<([f32; 3], [f32; 3])> {
+    fn bf16_affine_params(&self) -> Option<VerifiedBf16Affine> {
         WireWriter::bf16_affine_params(self)
     }
 
