@@ -1635,8 +1635,8 @@ fn closed_decode_plugin_failure_preserves_no_stage_shed_when_prefills_empty() {
     );
     assert_eq!(
         shed_of(&decision),
-        (ShedReason::NoEndpoints, framework::NO_STAGE),
-        "empty prefill places must keep NO_STAGE even after a decode plugin fails closed"
+        (ShedReason::NoEndpoints, NO_STAGE),
+        "direct decide_pair with empty prefill places keeps NO_STAGE after a closed decode failure"
     );
     assert_eq!(scratch.closed_failure, Some("fails-closed"));
     assert_eq!(plugin.opens.load(Ordering::Relaxed), 1);
@@ -1646,8 +1646,8 @@ fn closed_decode_plugin_failure_preserves_no_stage_shed_when_prefills_empty() {
     let decision = pair_engine.decide_pair(&facts, &pool, bed.pools(), &open, &open, &mut scratch);
     assert_eq!(
         shed_of(&decision),
-        (ShedReason::NoEndpoints, framework::NO_STAGE),
-        "empty prefill list must keep NO_STAGE for controller unproven-list Busy"
+        (ShedReason::NoEndpoints, NO_STAGE),
+        "empty prefill list keeps NO_STAGE for controller unproven-list Busy"
     );
     assert_eq!(scratch.closed_failure, Some("fails-closed"));
 
@@ -1658,6 +1658,117 @@ fn closed_decode_plugin_failure_preserves_no_stage_shed_when_prefills_empty() {
         shed_of(&decision),
         (ShedReason::NoEndpoints, "fails-closed"),
         "non-NO_STAGE shed still attributes closed decode plugin failure to the plugin"
+    );
+}
+
+#[cfg(any(feature = "wasm", feature = "controller"))]
+#[test]
+fn populated_epd_closed_decode_plugin_failure_attributes_to_plugin_when_widening_blocked() {
+    let plugin = FailsFromScope::new(1);
+    let registry = plugin.registry();
+    let mut spec = document();
+    spec.profiles
+        .get_mut("decode")
+        .expect("decode")
+        .filter
+        .push("fails-closed".into());
+    let steering = spec.validate_in(&registry, &[]).expect("valid steering");
+    let mut shedding = spec.validate_in(&registry, &[]).expect("valid shedding");
+    shedding.shed_when_all_vetoed(0);
+
+    let mut bed = Bed::new();
+    bed.encoders = vec![
+        row(0, Role::Encode, 0, 0),
+        overloaded(row(1, Role::Encode, 0, 0)),
+    ];
+    bed.facts = vec![pushing(1), pushing(2)];
+    bed.prefills = vec![row(0, Role::Prefill, 1, 0)];
+    bed.prefill_classes = vec![2];
+    bed.decodes = vec![row(0, Role::Decode, 1, 0)];
+
+    let (decision, placed) = bed.decide_with(&steering);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, "fails-closed"),
+        "populated EPD shed whose widening was blocked only by a closed plugin must not stay NO_STAGE"
+    );
+    assert!(placed.encoders().is_empty());
+
+    let (facts, _) = bed.asked();
+    let open = Constraints::default();
+    let held_prefill = Constraints {
+        places: Some(&[0]),
+        ..Constraints::default()
+    };
+    let (decision, placed) = decide_under(
+        &bed,
+        &steering,
+        &facts,
+        bed.pools(),
+        [&held_prefill, &open, &open],
+    );
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, "fails-closed"),
+        "explicit prefill place served by the overloaded encoder still attributes to the plugin"
+    );
+    assert!(placed.encoders().is_empty());
+
+    let empty_places = Constraints {
+        places: Some(&[]),
+        ..Constraints::default()
+    };
+    let (decision, placed) = decide_under(
+        &bed,
+        &steering,
+        &facts,
+        bed.pools(),
+        [&empty_places, &open, &open],
+    );
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, NO_STAGE),
+        "empty caller prefill places keep NO_STAGE"
+    );
+    assert!(placed.encoders().is_empty());
+
+    let (decision, placed) = bed.decide_with(&shedding);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, NO_STAGE),
+        "shedding binding cannot widen to overloaded encoders, so NO_STAGE stands"
+    );
+    assert!(placed.encoders().is_empty());
+
+    bed.encoders[1] = unready(overloaded(row(1, Role::Encode, 0, 0)));
+    let (decision, _) = bed.decide_with(&steering);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, NO_STAGE),
+        "an unready overloaded encoder cannot widen, so NO_STAGE stands"
+    );
+
+    let mut unready_compatible = Bed::new();
+    unready_compatible.encoders = vec![
+        unready(row(0, Role::Encode, 0, 0)),
+        row(1, Role::Encode, 0, 0),
+    ];
+    unready_compatible.facts = vec![pushing(1), pushing(2)];
+    let (decision, _) = unready_compatible.decide_with(&steering);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, NO_STAGE),
+        "unready compatible encoder beside open incompatible encoder keeps NO_STAGE"
+    );
+
+    bed.encoders[1] = overloaded(row(1, Role::Encode, 0, 0));
+    bed.prefills.clear();
+    bed.prefill_classes.clear();
+    let (decision, _) = bed.decide_with(&steering);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, NO_STAGE),
+        "genuinely empty prefill pool keeps NO_STAGE"
     );
 }
 

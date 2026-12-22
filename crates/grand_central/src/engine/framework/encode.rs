@@ -14,7 +14,7 @@ use crate::{
         decision::{
             Decision, LiftedVeto, Pick, Shed, ShedReason, Target, Trace, AFFINITY_COLUMN, BINDING,
             DECODE_VISION, EC_COMPATIBLE, ENCODERS, ENCODE_COLUMN, ENCODE_MEDIA, ENCODE_SCOPE,
-            ENCODE_VISION, PLACES, TARGET_WORKER,
+            ENCODE_VISION, NO_STAGE, PLACES, TARGET_WORKER,
         },
         demands::{DemandFacts, Demands, References, UnmetDemand},
         sticky_sessions::SessionVerdict,
@@ -993,6 +993,32 @@ impl Engine {
             }
         }
         let Decision::Pick(pick) = room else {
+            // Attribute an internally emptied pass whose widening only a fail-closed plugin
+            // stopped so an unproven controller list does not convert the refusal into Busy.
+            if let (Decision::Shed(r), Some(stage)) = (&mut *room, scratch.closed_failure) {
+                let blocked =
+                    !widened && may_widen && prefill_narrowed && side.prefill_places.is_empty();
+                if blocked && r.reason == ShedReason::NoEndpoints && r.emptied_by == NO_STAGE {
+                    std::hint::cold_path();
+                    let classes = encode.prefill_classes;
+                    let any = oc.places.map_or(!classes.is_empty(), |p| {
+                        p.first().is_some_and(|&i| (i as usize) < classes.len())
+                    });
+                    if any && widen(&mut side.encoders) {
+                        let serves = |c| side.encoders.serves_widened(c);
+                        let admits = match oc.places {
+                            None => classes.iter().copied().any(serves),
+                            Some(p) => p
+                                .iter()
+                                .map_while(|&i| classes.get(i as usize).copied())
+                                .any(serves),
+                        };
+                        if admits {
+                            r.emptied_by = stage;
+                        }
+                    }
+                }
+            }
             return;
         };
         if !needs {
