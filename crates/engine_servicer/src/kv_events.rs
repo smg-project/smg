@@ -881,6 +881,7 @@ pub struct RelayCounts {
     pub unknown_before_start: u64,
     pub primed_batches: u64,
     pub publisher_restarts: u64,
+    /// Live-channel lag refills: one per rank on which a subscriber's receiver fell behind.
     pub subscribers_lagged: u64,
     pub live_duplicates: u64,
 }
@@ -1116,6 +1117,7 @@ struct RelayCore {
     global: CachePadded<parking_lot::Mutex<GlobalState>>,
     ranks: Box<[CachePadded<parking_lot::Mutex<RankRecord>>]>,
     event_id: CachePadded<AtomicU64>,
+    live_cap: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1243,6 +1245,7 @@ impl RelayCore {
             global: CachePadded(parking_lot::Mutex::new(GlobalState::default())),
             ranks: (0..ranks).map(make).collect(),
             event_id: CachePadded(AtomicU64::new(0)),
+            live_cap,
         }
     }
 
@@ -2175,7 +2178,7 @@ enum LiveRecvErr {
 /// rank lock or [`AllRanks`], because `Drop` acquires every rank lock to deregister its waker.
 struct LiveReceivers {
     rxs: Vec<broadcast::Receiver<Live>>,
-    wake: Option<Arc<SubWake>>,
+    wake: Arc<SubWake>,
     next_rank: usize,
     sub_id: u64,
     shared: Arc<RelayCore>,
@@ -2184,25 +2187,18 @@ struct LiveReceivers {
 impl Drop for LiveReceivers {
     fn drop(&mut self) {
         self.rxs.clear();
-        if self.sub_id != 0 {
-            self.shared.deregister_waker(self.sub_id);
-        }
+        self.shared.deregister_waker(self.sub_id);
     }
 }
 
 impl LiveReceivers {
     fn subscribe(shared: &Arc<RelayCore>, all: &mut AllRanks<'_>) -> Self {
         let rxs: Option<Vec<_>> = all.ranks.iter().map(|r| r.live.subscribe()).collect();
-        let (sub_id, wake) = if all.ranks.len() > 1 {
-            all.global.next_sub_id = all.global.next_sub_id.wrapping_add(1);
-            let (id, wake) = (all.global.next_sub_id, Arc::new(SubWake::default()));
-            for r in &mut all.ranks {
-                r.live.register_waker(id, Arc::clone(&wake));
-            }
-            (id, Some(wake))
-        } else {
-            (0, None)
-        };
+        all.global.next_sub_id = all.global.next_sub_id.wrapping_add(1);
+        let (sub_id, wake) = (all.global.next_sub_id, Arc::new(SubWake::default()));
+        for r in &mut all.ranks {
+            r.live.register_waker(sub_id, Arc::clone(&wake));
+        }
         Self {
             rxs: rxs.unwrap_or_default(),
             wake,
@@ -2237,17 +2233,13 @@ impl LiveReceivers {
     }
 
     async fn recv(&mut self) -> Result<Live, LiveRecvErr> {
-        if self.rxs.len() == 1 {
-            return self.rxs[0].recv().await.map_err(|err| match err {
-                broadcast::error::RecvError::Lagged(skipped) => LiveRecvErr::Lagged(0, skipped),
-                broadcast::error::RecvError::Closed => LiveRecvErr::Closed,
-            });
-        }
-        let Some(wake) = self.wake.as_deref() else {
-            return Err(LiveRecvErr::Closed);
-        };
-        wake.wait_after(|| Self::try_poll_all(&mut self.rxs, &mut self.next_rank))
+        self.wake
+            .wait_after(|| Self::try_poll_all(&mut self.rxs, &mut self.next_rank))
             .await
+    }
+
+    fn is_lagged(&self, rank: usize) -> bool {
+        self.rxs[rank].len() > self.shared.live_cap
     }
 
     fn resubscribe_rank(
@@ -2255,7 +2247,10 @@ impl LiveReceivers {
         rank: usize,
         record: &RankRecord,
     ) -> Option<broadcast::Receiver<Live>> {
-        let fresh = record.live.subscribe()?;
+        let Some(fresh) = record.live.subscribe() else {
+            let _ = self.rxs[rank].try_recv();
+            return None;
+        };
         Some(std::mem::replace(&mut self.rxs[rank], fresh))
     }
 }
@@ -2501,7 +2496,14 @@ impl Subscriber {
                     return Some(Ok(self.stamped(batch)));
                 }
                 Ok(Live::Restart { generation }) if generation <= self.generation => continue,
-                Ok(Live::Restart { generation }) => return Some(self.restarted(generation)),
+                Ok(Live::Restart { generation }) => {
+                    let failed = self.shared.global().failed.clone();
+                    if let Some(error) = failed {
+                        self.done = true;
+                        return Some(Err(relay_down(&self.endpoint, &error)));
+                    }
+                    return Some(self.restarted(generation));
+                }
                 Ok(Live::Failed(error)) => {
                     self.done = true;
                     return Some(Err(relay_down(&self.endpoint, &error)));
@@ -2509,7 +2511,8 @@ impl Subscriber {
                 Err(LiveRecvErr::Lagged(rank, skipped)) => {
                     // A rank this stream sent nothing of yet is owed its whole window, which only a
                     // window from the publisher's start can be.
-                    let refill = (|| -> Result<_, RefillRefused> {
+                    let mut stale = Vec::new();
+                    let refill: Result<Vec<EncodedBatch>, RefillRefused> = (|| {
                         let mut shared = self.shared.global();
                         if let Some(error) = &shared.failed {
                             return Err(RefillRefused::Failed(error.clone()));
@@ -2518,21 +2521,31 @@ impl Subscriber {
                         if shared.generation != self.generation {
                             return Err(RefillRefused::Restarted(shared.generation));
                         }
-                        let record = self.shared.rank(rank);
-                        let batches = match self.sent.get(&Some(self.ranks[rank])) {
-                            Some(&last) => record.history.after(last),
-                            None if record.history.complete_from_start() => {
-                                Ok(record.history.all())
+                        let mut batches = Vec::new();
+                        for (idx, &dp_rank) in self.ranks.iter().enumerate() {
+                            if idx != rank {
+                                if !self.rx.is_lagged(idx) {
+                                    continue;
+                                }
+                                shared.counts.subscribers_lagged += 1;
                             }
-                            None => Err(Window::Empty),
+                            let record = self.shared.rank(idx);
+                            let owed = match self.sent.get(&Some(dp_rank)) {
+                                Some(&last) => record.history.after(last),
+                                None if record.history.complete_from_start() => {
+                                    Ok(record.history.all())
+                                }
+                                None => Err(Window::Empty),
+                            }
+                            .map_err(|_| RefillRefused::Behind)?;
+                            batches.extend(owed);
+                            stale.extend(self.rx.resubscribe_rank(idx, &record));
                         }
-                        .map_err(|_| RefillRefused::Behind)?;
-                        let stale = self.rx.resubscribe_rank(rank, &record);
-                        Ok((batches, stale))
+                        Ok(batches)
                     })();
+                    drop(stale);
                     match refill {
-                        Ok((batches, stale)) => {
-                            drop(stale);
+                        Ok(batches) => {
                             debug!(
                                 endpoint = %self.endpoint,
                                 skipped,
