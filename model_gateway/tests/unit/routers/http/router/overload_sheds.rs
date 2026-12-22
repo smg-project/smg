@@ -533,8 +533,10 @@ async fn a_hidden_filter_keeps_its_shed_reason_and_a_named_refusal_keeps_its_ans
         let (answer, rows) = with_rows(family, send).await;
         assert_eq!(told(&answer), expected, "{reason:?} under {emptied_by}");
         assert_eq!(rows, counted.as_slice());
-        let workers = router.worker_registry.get_all();
-        let audio = async { router.transcription_refusal("m", &workers, None, miss) };
+        let snapshot = router.worker_registry.get_routing_snapshot("m");
+        let audio = async {
+            router.transcription_refusal("m", &snapshot, RoutingPool::HttpRegular, None, miss)
+        };
         let (answer, rows) = with_rows(family, audio).await;
         assert_eq!(
             told(&answer),
