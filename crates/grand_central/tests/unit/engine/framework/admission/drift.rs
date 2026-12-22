@@ -389,9 +389,9 @@ impl Bed {
             uncached: 0,
         };
         let stated = if pool == 0 { held } else { 0 };
-        let moved =
-            self.admitted
-                .sent_booked((0, key), (bit, false), (id, 0), (tokens, Some(stated)));
+        let moved = self
+            .admitted
+            .sent_booked((0, key), bit, (id, 0), (tokens, Some(stated)));
         let kept = &mut self.kept[pool][worker];
         let member = Some(Stands::Picked {
             worker,

@@ -217,6 +217,11 @@ Other roles without a live rate drain at the eligible compared peers' mean rate,
 On `single` workers, each reported running request, and each in-flight request when unreported beside reporting peers, counts at a quarter of `mean_prefill_tokens`.
 Queued requests of unknown size, unsized sends, unaccounted in-flight requests and the other roles count all of `mean_prefill_tokens`.
 
+When active KV pricing is enabled for a decode pool, unaccounted decode requests count at the compared decoders' mean active KV per request, floored at `mean_prefill_tokens`.
+That mean uses only clean samples (`local <= reported`) when any exist, and falls back to `reported.max(local)` across reporting decoders otherwise.
+Under `power_of_two` forms that draw two workers (`LeastRequests` uses `count-first` instead), the mean covers only those two decoders.
+Excess active KV already allocated for pre-enqueue transfers is absorbed before charging them, keeping `mean_prefill_tokens` as the floor.
+
 ### `prefix-affinity`
 
 - A hit the index names counts at any depth.

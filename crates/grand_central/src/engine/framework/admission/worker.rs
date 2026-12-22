@@ -534,6 +534,7 @@ impl Since {
             self.moved_by(booked, sent);
         } else {
             self.load.sent.add(sent.0, sent.1);
+            self.mark_sizing_dirty();
         }
     }
 
@@ -572,6 +573,16 @@ impl Since {
             self.load.add_unsent(-1);
         }
         self.load_limits.mark_unobservable_stale();
+        self.mark_sizing_dirty();
+    }
+
+    #[inline(always)]
+    pub(super) fn mark_sizing_dirty(&self) {
+        if self.sizing_slot != super::sizing::NO_SLOT {
+            if let Some(sizing) = self.load_limits.sizing(self.pool) {
+                sizing.mark_dirty(self.sizing_slot);
+            }
+        }
     }
 
     /// A pick adds before reading the thresholds. A restate publishes the complete
@@ -593,6 +604,7 @@ impl Since {
                 return self.stabilize(false);
             }
         }
+        self.mark_sizing_dirty();
         false
     }
 
@@ -639,6 +651,7 @@ impl Since {
             return 0;
         }
         load_limits.moved_over(was, was | marks);
+        self.mark_sizing_dirty();
         let should_close = match pending {
             Some(pending) => pending.apply_closing(was, was | marks),
             None => {
@@ -733,6 +746,7 @@ impl Since {
             // A restate under way holds its sends in neither the tally nor what it states.
             if turn & 1 != 0 {
                 if self.load.leave_to_restate(turn) {
+                    self.mark_sizing_dirty();
                     return RecheckStep {
                         cleared: 0,
                         added: 0,
@@ -780,6 +794,7 @@ impl Since {
                     }
                 }
                 // A smaller part can let a ticket fit without clearing a mark.
+                self.mark_sizing_dirty();
                 if notify_resized {
                     let _ = load_limits.resized(self.pool);
                 }
@@ -794,6 +809,7 @@ impl Since {
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
                     load_limits.moved_over(was, next);
+                    self.mark_sizing_dirty();
                     let added = next & !was;
                     let cleared = was & !next;
                     let mid = was | next;
@@ -851,8 +867,9 @@ impl Since {
     /// A booking can outlive the worker. A retired member never counts again.
     pub(super) fn gone(&self) {
         self.memberships.store(0, SeqCst);
-        let (id, first, _) = self.worker;
-        self.load_limits.size_on(self.pool, (id, first), None);
+        if let Some(sizing) = self.load_limits.sizing(self.pool) {
+            sizing.unregister(self.sizing_slot, &self.load);
+        }
         let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
         self.load_limits.moved_over(was, was | RETIRED);
         self.load_limits.moved(self.pool, was, was | UNCOUNTED);
