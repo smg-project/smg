@@ -3623,3 +3623,131 @@ fn failed_deferred_publish_thread_spawn_repairs_post_unlock_without_writer() {
     assert!(worker.published_available());
     assert!(worker.routing_state().healthy);
 }
+
+#[test]
+fn retained_basic_worker_clone_cannot_reclaim_publish_ownership_after_different_breaker_swap() {
+    use crate::{
+        registry::{RoutingPool, RoutingSnapshot, WorkerRegistry},
+        runtime::PoolRoutingSummary,
+    };
+
+    // Case 1: registry swap with different breaker configs while a BasicWorker clone is retained.
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let old_bw = BasicWorkerBuilder::new("grpc://127.0.0.1:9759")
+        .model(ModelCard::new("m"))
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Sglang)
+        .health_config(no_health_check())
+        .circuit_breaker_config(CircuitBreakerConfig {
+            failure_threshold: 1,
+            ..CircuitBreakerConfig::default()
+        })
+        .build();
+    old_bw.set_status(WorkerStatus::Ready);
+    let retained_clone = old_bw.clone();
+    let old: Arc<dyn Worker> = Arc::new(old_bw);
+    let id = registry.register(Arc::clone(&old)).expect("registers");
+
+    let next: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9759")
+            .model(ModelCard::new("m"))
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(no_health_check())
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 10,
+                ..CircuitBreakerConfig::default()
+            })
+            .build(),
+    );
+    assert!(registry.replace(&id, Arc::clone(&next)));
+
+    let rt = next.runtime_state().expect("shared runtime");
+    let successor_owner = rt.published_breaker();
+    assert_ne!(successor_owner, retained_clone.breaker_id());
+    let gen_summary = registry
+        .generation("m")
+        .pool_summary(RoutingPool::GrpcPipelineRegular)
+        .expect("successor generation summary")
+        .clone();
+    let direct_summary =
+        PoolRoutingSummary::from_workers(&[Arc::clone(&next)]).expect("successor summary");
+    assert!(gen_summary.all_available());
+    assert!(direct_summary.all_available());
+
+    assert!(retained_clone.routing_state().can_execute);
+    assert!(retained_clone.is_available());
+    assert!(!retained_clone.published_available());
+    assert_eq!(
+        rt.published_breaker(),
+        successor_owner,
+        "retained clone reading routing_state/is_available must not reclaim publication ownership"
+    );
+    assert!(
+        gen_summary.try_snapshot().is_some() && gen_summary.all_available(),
+        "retained clone reads must not invalidate successor's generation PoolRoutingSummary"
+    );
+    assert!(direct_summary.try_snapshot().is_some() && direct_summary.all_available());
+    assert!(
+        PoolRoutingSummary::from_workers(&[Arc::new(retained_clone.clone()) as Arc<dyn Worker>])
+            .is_none(),
+        "stale-generation retained clone must not attach a PoolRoutingSummary"
+    );
+
+    // Mutating the retained clone's old breaker or calling republish_state must not steal ownership.
+    retained_clone.record_circuit_breaker_outcome(false);
+    retained_clone.republish_state();
+    assert!(!retained_clone.routing_state().can_execute);
+    assert!(!retained_clone.is_available());
+    assert_eq!(
+        rt.published_breaker(),
+        successor_owner,
+        "retained clone writes must not overwrite successor's published breaker owner"
+    );
+    assert!(
+        gen_summary.try_snapshot().is_some(),
+        "retained clone writes must not permanently invalidate successor's PoolRoutingSummary"
+    );
+    assert!(next.routing_state().can_execute);
+    assert_eq!(rt.published_state(), AVAILABLE_CODE);
+    assert_eq!(rt.published_breaker(), successor_owner);
+    assert!(gen_summary.all_available());
+    assert!(direct_summary.all_available());
+
+    // Case 2: direct inherit_shared_state_from with an open successor breaker and closed clone.
+    let old2 = BasicWorkerBuilder::new("http://worker-retained-clone-direct:8000")
+        .health_config(no_health_check())
+        .circuit_breaker_config(CircuitBreakerConfig {
+            failure_threshold: 1,
+            ..CircuitBreakerConfig::default()
+        })
+        .build();
+    old2.set_status(WorkerStatus::Ready);
+    let clone2 = old2.clone();
+    let next2: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://worker-retained-clone-direct:8000")
+            .health_config(no_health_check())
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 2,
+                ..CircuitBreakerConfig::default()
+            })
+            .build(),
+    );
+    next2.record_circuit_breaker_outcome(false);
+    next2.record_circuit_breaker_outcome(false);
+    assert!(next2.inherit_shared_state_from(&old2));
+    old2.abort_background_tasks();
+
+    let rt2 = next2.runtime_state().expect("rt2");
+    let owner2 = rt2.published_breaker();
+    assert_eq!(rt2.published_state(), CIRCUIT_OPEN_CODE);
+    let summary2 =
+        PoolRoutingSummary::from_workers(&[Arc::clone(&next2)]).expect("successor2 summary");
+    assert!(summary2.try_snapshot().is_some() && !summary2.all_available());
+
+    assert!(clone2.routing_state().can_execute);
+    assert!(clone2.is_available());
+    assert_eq!(rt2.published_state(), CIRCUIT_OPEN_CODE);
+    assert_eq!(rt2.published_breaker(), owner2);
+    assert!(summary2.try_snapshot().is_some() && !summary2.all_available());
+}

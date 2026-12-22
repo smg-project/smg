@@ -465,8 +465,8 @@ impl PoolRoutingSummary {
         if workers.is_empty()
             || !workers.iter().all(|w| {
                 basic_of(w).is_some_and(|b| {
-                    !b.superseded.load(Ordering::Acquire)
-                        && b.owns_published_breaker(&b.runtime.load())
+                    let runtime = b.runtime.load();
+                    b.is_active_publisher(&runtime) && b.owns_published_breaker(&runtime)
                 })
             })
         {
@@ -483,8 +483,8 @@ impl PoolRoutingSummary {
             {
                 initial[state as usize] += 1;
             }
-            // `SeqCst` load pairs with `abort_background_tasks` + `invalidate_handle_summaries`.
-            if basic.superseded.load(Ordering::SeqCst)
+            // `SeqCst` loads pair with `abort_background_tasks` / `advance_publish_generation`.
+            if !basic.is_active_publisher_seqcst(&runtime)
                 || !basic.owns_published_breaker(&runtime)
                 || summary.is_invalidated()
             {
@@ -1052,6 +1052,7 @@ pub struct WorkerRuntime {
     /// breaker is open and `STALE_BIT` on retired/contended marks. High 56 bits: publishing
     /// breaker id (0 = raw/unowned).
     published_state: AtomicU64,
+    publish_generation: AtomicU64,
     retry_flags: AtomicU8,
     routing_seq: AtomicU64,
     /// Held from the read of the facts to the last gauge write: racing publishes would otherwise
@@ -1422,6 +1423,7 @@ impl WorkerRuntime {
             liveness_lock: Mutex::new(()),
             liveness_signalled: AtomicBool::new(false),
             published_state: AtomicU64::new(0),
+            publish_generation: AtomicU64::new(1),
             retry_flags: AtomicU8::new(0),
             routing_seq: AtomicU64::new(0),
             publish_lock: Mutex::new(()),
@@ -1686,6 +1688,20 @@ impl WorkerRuntime {
     #[inline(always)]
     pub(crate) fn published_breaker(&self) -> u64 {
         published_breaker_of(self.published_state.load(Ordering::Acquire))
+    }
+
+    #[inline(always)]
+    pub(crate) fn publish_generation(&self) -> u64 {
+        self.publish_generation.load(Ordering::Acquire)
+    }
+
+    #[inline(always)]
+    pub(crate) fn publish_generation_seqcst(&self) -> u64 {
+        self.publish_generation.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn advance_publish_generation(&self) -> u64 {
+        self.publish_generation.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     #[inline(always)]

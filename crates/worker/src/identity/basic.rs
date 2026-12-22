@@ -839,6 +839,12 @@ fn basic_worker<W: Worker + ?Sized>(worker: &W) -> Option<&BasicWorker> {
         .flatten()
 }
 
+#[inline]
+pub(crate) fn concrete_basic_worker(worker: &dyn Worker) -> Option<&BasicWorker> {
+    let object: &dyn Any = worker;
+    object.downcast_ref::<BasicWorker>()
+}
+
 /// A worker's HTTP client for an ask that can answer a failure: the client, or why the host built
 /// none for the worker.
 pub fn try_http_client<W: Worker + ?Sized>(worker: &W) -> Result<Arc<reqwest::Client>, &str> {
@@ -1004,6 +1010,7 @@ pub(crate) fn next_breaker_id() -> u64 {
 pub struct BasicWorker {
     pub(crate) handle_id: u64,
     pub(crate) breaker_id: AtomicU64,
+    pub(crate) publish_generation: AtomicU64,
     pub(crate) grpc_dial: OnceLock<Result<EngineDial, &'static str>>,
     pub(crate) key_check: WorkerKeyCheck,
     pub(crate) zmq_rank_discovery: ZmqRankDiscovery,
@@ -1052,6 +1059,7 @@ impl Clone for BasicWorker {
         Self {
             handle_id: next_worker_handle_id(),
             breaker_id: AtomicU64::new(self.breaker_id.load(Ordering::Acquire)),
+            publish_generation: AtomicU64::new(self.publish_generation.load(Ordering::Acquire)),
             grpc_dial: self.grpc_dial.clone(),
             key_check: self.key_check.clone(),
             metadata: self.metadata.clone(),
@@ -1218,8 +1226,7 @@ impl BasicWorker {
             return self.breaker_state_when_open(rt, breaker);
         }
         drop(breaker);
-        if rt.published_state() & BREAKER_OPEN_BIT != 0 && !self.superseded.load(Ordering::Acquire)
-        {
+        if rt.published_state() & BREAKER_OPEN_BIT != 0 && self.is_active_publisher(rt) {
             self.publish_state_under(rt, false);
         }
         state
@@ -1243,7 +1250,7 @@ impl BasicWorker {
         if transitioned
             || (state != CircuitState::Open
                 && rt.published_state() & (BREAKER_OPEN_BIT | STALE_BIT) != 0
-                && !self.superseded.load(Ordering::Acquire))
+                && self.is_active_publisher(rt))
         {
             self.publish_state_under(rt, false);
         }
@@ -1281,6 +1288,28 @@ impl BasicWorker {
     }
 
     #[inline]
+    pub(crate) fn publish_generation(&self) -> u64 {
+        self.publish_generation.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn is_active_publisher(&self, rt: &WorkerRuntime) -> bool {
+        !self.superseded.load(Ordering::Acquire)
+            && self.publish_generation.load(Ordering::Acquire) == rt.publish_generation()
+    }
+
+    #[inline]
+    pub(crate) fn is_active_publisher_seqcst(&self, rt: &WorkerRuntime) -> bool {
+        !self.superseded.load(Ordering::SeqCst)
+            && self.publish_generation.load(Ordering::SeqCst) == rt.publish_generation_seqcst()
+    }
+
+    pub(crate) fn claim_publish_generation(&self, rt: &WorkerRuntime) {
+        let generation = rt.advance_publish_generation();
+        self.publish_generation.store(generation, Ordering::Release);
+    }
+
+    #[inline]
     pub(crate) fn owns_published_breaker(&self, rt: &WorkerRuntime) -> bool {
         let owner = rt.published_breaker();
         owner == 0 || owner == self.breaker_id()
@@ -1293,7 +1322,7 @@ impl BasicWorker {
         forget_previous: bool,
         on_snapshot: impl FnMut(),
     ) -> bool {
-        if self.superseded.load(Ordering::Acquire) {
+        if !self.is_active_publisher(rt) {
             return rt
                 .update_published_state_raw(
                     |p| (p & STALE_BIT == 0).then_some(p | STALE_BIT),
@@ -1316,7 +1345,7 @@ impl BasicWorker {
             .update_published_state_raw(
                 |p| (p & STALE_BIT == 0).then_some(p | STALE_BIT),
                 None,
-                None,
+                Some(breaker_id),
             )
             .1;
         if rt.arm_publish_retry(self.url(), Arc::clone(&breaker), breaker_id) {
@@ -1406,9 +1435,20 @@ impl BasicWorker {
             self.circuit_breaker.store(other_cb);
             self.breaker_id.store(other.breaker_id(), Ordering::Release);
         }
-        if same_breaker || publish_on_different_breaker || other.superseded.load(Ordering::Acquire)
-        {
+        if publish_on_different_breaker || other.superseded.load(Ordering::Acquire) {
+            let notify = {
+                let _publish = shared_runtime.publish_lock();
+                shared_runtime.clear_pending_publish();
+                self.claim_publish_generation(&shared_runtime);
+                self.publish_state_locked(&shared_runtime, false)
+            };
+            shared_runtime.notify_or_defer_readiness(usize::from(notify));
+        } else if same_breaker {
+            self.publish_generation
+                .store(shared_runtime.publish_generation(), Ordering::Release);
             self.publish_state();
+        } else {
+            self.publish_generation.store(0, Ordering::Release);
         }
 
         self.adopt_backend_client_from(other);
@@ -1609,9 +1649,7 @@ impl BasicWorker {
             breaker.record_outcome_while_closed(success)
         });
         if (recorded && breaker.peek_state() == CircuitState::Open)
-            || (!success
-                && rt.published_state() & STALE_BIT != 0
-                && !self.superseded.load(Ordering::Acquire))
+            || (!success && rt.published_state() & STALE_BIT != 0 && self.is_active_publisher(&rt))
         {
             self.publish_state_under(&rt, false);
         }
@@ -2056,7 +2094,7 @@ impl Worker for BasicWorker {
         breaker.clear_failure_streak();
         let rt = self.runtime.load();
         if rt.published_state() & (BREAKER_OPEN_BIT | STALE_BIT) != 0
-            && !self.superseded.load(Ordering::Acquire)
+            && self.is_active_publisher(&rt)
         {
             self.publish_state_under(&rt, false);
         }
@@ -2103,7 +2141,7 @@ impl Worker for BasicWorker {
         if code == AVAILABLE_CODE && !superseded && owns_code {
             return true;
         }
-        if !superseded && (code & STALE_BIT != 0 || !owns_code) {
+        if code & STALE_BIT != 0 && owns_code && self.is_active_publisher(&rt) {
             self.publish_state_under(&rt, false);
         }
         !rt.is_overloaded() && self.routing_state_slow(&rt).eligible()
@@ -2131,7 +2169,7 @@ impl Worker for BasicWorker {
     fn routing_state(&self) -> RoutingState {
         let rt = self.runtime.load();
         // Every writer of a veto publishes, so an `available` code answers without the breaker's
-        // guard; a stale or foreign-breaker code is published again from the facts first.
+        // guard; an active owner republishes a stale code, while foreign readers use their facts.
         let (code, owner) = rt.published_state_and_breaker();
         let superseded = self.superseded.load(Ordering::Acquire);
         let owns_code = owner == 0 || owner == self.breaker_id();
@@ -2145,7 +2183,7 @@ impl Worker for BasicWorker {
                 stalled: false,
             };
         }
-        if !superseded && (code & STALE_BIT != 0 || !owns_code) {
+        if code & STALE_BIT != 0 && owns_code && self.is_active_publisher(&rt) {
             self.publish_state_under(&rt, false);
         }
         self.routing_state_slow(&rt)
@@ -2170,9 +2208,7 @@ impl Worker for BasicWorker {
         // to half-open, and the series to available, between the peek and the record.
         if after != before
             || after == CircuitState::Open
-            || (!success
-                && rt.published_state() & STALE_BIT != 0
-                && !self.superseded.load(Ordering::Acquire))
+            || (!success && rt.published_state() & STALE_BIT != 0 && self.is_active_publisher(&rt))
         {
             self.publish_state_under(&rt, false);
         }

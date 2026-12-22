@@ -1677,11 +1677,11 @@ impl<G: Generation> WorkerRegistry<G> {
             || new_worker.metadata().spec.runtime_type != old_worker.metadata().spec.runtime_type
             || new_worker.metadata().base_url() != old_worker.metadata().base_url();
         let prepare = || {
-            use crate::identity::basic::BasicWorker;
+            use crate::identity::basic::concrete_basic_worker;
 
             let inherited = match (
-                new_worker.as_any().downcast_ref::<BasicWorker>(),
-                old_worker.as_any().downcast_ref::<BasicWorker>(),
+                concrete_basic_worker(&*new_worker),
+                concrete_basic_worker(&*old_worker),
             ) {
                 (Some(next), Some(old)) => {
                     next.inherit_shared_state_for_registry_swap(old);
@@ -1746,13 +1746,7 @@ impl<G: Generation> WorkerRegistry<G> {
             // records cannot undo the retirement; `write_worker_entry` supersedes the others.
             if retire_engine {
                 if !Arc::ptr_eq(&old_worker, &new_worker) {
-                    if let Some(rt) = new_worker.runtime_state() {
-                        let _publish = rt.publish_lock();
-                        old_worker.abort_background_tasks();
-                        rt.clear_pending_publish();
-                    } else {
-                        old_worker.abort_background_tasks();
-                    }
+                    Self::retire_superseded_predecessor(&old_worker, &new_worker);
                 }
                 retire_engine_wedge = liveness::retire_engine_load_records(&new_worker);
             }
@@ -3639,7 +3633,10 @@ mod overload_edge {
     use super::{
         worker_model_ids, FleetUpdate, Generation, Metrics, Worker, WorkerId, WorkerRegistry,
     };
-    use crate::{identity::basic::BasicWorker, runtime::WorkerRuntime};
+    use crate::{
+        identity::basic::{concrete_basic_worker, BasicWorker},
+        runtime::WorkerRuntime,
+    };
 
     pub(super) type CountedModels = FxHashMap<String, FxHashSet<String>>;
 
@@ -3731,24 +3728,62 @@ mod overload_edge {
             (left, update)
         }
 
+        pub(super) fn retire_superseded_predecessor(
+            old: &Arc<dyn Worker>,
+            new_worker: &Arc<dyn Worker>,
+        ) {
+            if let Some((rt, _)) = old
+                .runtime_state()
+                .zip(new_worker.runtime_state())
+                .filter(|(a, b)| Arc::ptr_eq(a, b))
+            {
+                let _publish = rt.publish_lock();
+                old.abort_background_tasks();
+                if old
+                    .as_any()
+                    .downcast_ref::<BasicWorker>()
+                    .is_none_or(|b| b.publish_generation() == rt.publish_generation())
+                {
+                    rt.clear_pending_publish();
+                }
+            } else {
+                Self::retire_removed_worker(old);
+            }
+        }
+
         fn retire_predecessor_for_swap(
             old: &Arc<dyn Worker>,
             new_worker: &Arc<dyn Worker>,
             runtime: Option<&Arc<WorkerRuntime>>,
         ) {
-            if let Some(rt) = runtime {
+            if let Some((_, rt)) = old
+                .runtime_state()
+                .as_ref()
+                .zip(runtime)
+                .filter(|(a, b)| Arc::ptr_eq(a, b))
+            {
                 let notify = {
                     let _publish = rt.publish_lock();
                     old.abort_background_tasks();
-                    rt.clear_pending_publish();
-                    new_worker
-                        .as_any()
-                        .downcast_ref::<BasicWorker>()
-                        .is_some_and(|b| b.publish_state_locked(rt, false))
+                    if let Some(next) = concrete_basic_worker(&**new_worker) {
+                        rt.clear_pending_publish();
+                        next.claim_publish_generation(rt);
+                        next.publish_state_locked(rt, false)
+                    } else {
+                        if old
+                            .as_any()
+                            .downcast_ref::<BasicWorker>()
+                            .is_none_or(|b| b.publish_generation() == rt.publish_generation())
+                        {
+                            rt.clear_pending_publish();
+                            rt.advance_publish_generation();
+                        }
+                        false
+                    }
                 };
                 rt.notify_or_defer_readiness(usize::from(notify));
             } else {
-                old.abort_background_tasks();
+                Self::retire_removed_worker(old);
             }
         }
 
@@ -3757,6 +3792,7 @@ mod overload_edge {
                 let _publish = rt.publish_lock();
                 worker.abort_background_tasks();
                 rt.clear_pending_publish();
+                rt.advance_publish_generation();
             } else {
                 worker.abort_background_tasks();
             }

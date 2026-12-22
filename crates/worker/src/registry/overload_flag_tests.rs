@@ -907,3 +907,298 @@ fn supersession_advances_published_word_and_invalidates_outgoing_handle_summarie
         PoolRoutingSummary::from_workers(&[Arc::clone(&reg_next)]).expect("successor summary");
     assert!(reg_next_summary.all_available());
 }
+
+#[test]
+fn contended_different_breaker_replace_preserves_generation_pool_summary() {
+    use crate::{
+        health::circuit_breaker::CircuitBreakerConfig,
+        identity::basic::{ConnectionMode, RuntimeType},
+        registry::{RoutingPool, RoutingSnapshot, WorkerRegistry as GenericWorkerRegistry},
+        runtime::{PoolRoutingSummary, PublishedRouting, AVAILABLE_CODE, STALE_BIT},
+        test_support::no_health_check,
+    };
+
+    let make_grpc = |url: &str, model: &str, failure_threshold| -> Arc<dyn Worker> {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new(model))
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold,
+                    ..CircuitBreakerConfig::default()
+                })
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+
+    let registry = GenericWorkerRegistry::<RoutingSnapshot>::new();
+    let old = make_grpc("grpc://127.0.0.1:9755", "m", 1);
+    let old_rt = old.runtime_state().expect("old runtime");
+    let id = registry.register(Arc::clone(&old)).expect("registers");
+    assert_eq!(old_rt.published_state(), AVAILABLE_CODE);
+    let old_gen_summary = registry
+        .generation("m")
+        .pool_summary(RoutingPool::GrpcPipelineRegular)
+        .expect("initial generation summary")
+        .clone();
+    assert!(old_gen_summary.all_available());
+
+    let next = make_grpc("grpc://127.0.0.1:9755", "m", 10);
+    let writer = old_rt.begin_routing_write();
+    assert!(registry.replace(&id, Arc::clone(&next)));
+
+    assert_ne!(
+        old_rt.published_state() & STALE_BIT,
+        0,
+        "contended replace must mark published_state stale until writer exits"
+    );
+    assert!(
+        old_gen_summary.try_snapshot().is_none(),
+        "predecessor generation summary must be invalidated on swap"
+    );
+
+    let direct_summary = PoolRoutingSummary::from_workers(&[Arc::clone(&next)])
+        .expect("from_workers must attach to successor before corrective publish runs");
+    assert_eq!(
+        direct_summary
+            .try_snapshot()
+            .expect("quiescent stale snapshot")
+            .count(PublishedRouting::Other),
+        1,
+        "stale summary must remain conservative until corrective publish lands"
+    );
+    let gen_summary = registry
+        .generation("m")
+        .pool_summary(RoutingPool::GrpcPipelineRegular)
+        .expect(
+            "new generation must keep O(1) pool summary across contended different-breaker replace",
+        )
+        .clone();
+    assert!(!gen_summary.all_available());
+
+    drop(writer);
+    assert_eq!(old_rt.published_state(), AVAILABLE_CODE);
+    assert!(
+        gen_summary.all_available(),
+        "new generation summary must flip available after writer-drop repair"
+    );
+    assert!(direct_summary.all_available());
+
+    // Already-stale predecessor word must still transfer breaker ownership on contended replace.
+    let old2 = make_grpc("grpc://127.0.0.1:9756", "m2", 1);
+    let old2_rt = old2.runtime_state().expect("old2 runtime");
+    let id2 = registry.register(Arc::clone(&old2)).expect("registers 2");
+    old2_rt.with_publish_lock(|| old2_rt.mark_published_stale());
+    let next2 = make_grpc("grpc://127.0.0.1:9756", "m2", 10);
+    let writer2 = old2_rt.begin_routing_write();
+    assert!(registry.replace(&id2, Arc::clone(&next2)));
+
+    let gen2_summary = registry
+        .generation("m2")
+        .pool_summary(RoutingPool::GrpcPipelineRegular)
+        .expect(
+            "already-stale contended replace must still transfer ownership for generation summary",
+        )
+        .clone();
+    assert!(!gen2_summary.all_available());
+
+    drop(writer2);
+    assert_eq!(old2_rt.published_state(), AVAILABLE_CODE);
+    assert!(gen2_summary.all_available());
+}
+
+#[test]
+fn replace_preserves_custom_wrapper_inherit_shared_state_policy() {
+    use std::{
+        any::Any,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    use crate::{
+        connection::engine::EngineConnection,
+        health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+        identity::{
+            basic::{BasicWorker, ConnectionMode, Worker, WorkerType},
+            error::WorkerResult,
+            metadata::WorkerMetadata,
+        },
+        test_support::no_health_check,
+    };
+
+    #[derive(Debug)]
+    struct ForwardingAsAnyWrapper {
+        inner: BasicWorker,
+        allow_inherit: bool,
+        inherit_called: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl Worker for ForwardingAsAnyWrapper {
+        fn as_any(&self) -> &dyn Any {
+            self.inner.as_any()
+        }
+        fn url(&self) -> &str {
+            self.inner.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.inner.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.inner.status()
+        }
+        fn revision(&self) -> u64 {
+            self.inner.revision()
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            self.inner.set_status(status);
+        }
+        fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
+            self.inner.runtime_state()
+        }
+        fn inherit_shared_state_from(&self, other: &dyn Worker) -> bool {
+            self.inherit_called.store(true, Ordering::SeqCst);
+            self.allow_inherit && self.inner.inherit_shared_state_from(other)
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.inner.routing_key_load()
+        }
+        fn routing_key_inflight(&self, routing_key: &str) -> usize {
+            self.inner.routing_key_inflight(routing_key)
+        }
+        fn increment_routing_key_load(&self, routing_key: &str) {
+            self.inner.increment_routing_key_load(routing_key);
+        }
+        fn decrement_routing_key_load(&self, routing_key: &str) {
+            self.inner.decrement_routing_key_load(routing_key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed();
+        }
+        fn metadata(&self) -> &WorkerMetadata {
+            self.inner.metadata()
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.inner.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.inner.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.inner.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.inner.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.inner.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.inner.http_client_handle_if_initialized()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.inner.engine_connection().await
+        }
+        fn models(&self) -> Vec<ModelCard> {
+            self.inner.models()
+        }
+        fn any_model(&self, pred: &mut dyn FnMut(&ModelCard) -> bool) -> bool {
+            self.inner.any_model(pred)
+        }
+    }
+
+    let registry = WorkerRegistry::new();
+    let old: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://127.0.0.1:9757")
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    old.set_status(WorkerStatus::Ready);
+    let old_rt = old.runtime_state().expect("old runtime");
+    let id = registry.register(Arc::clone(&old)).expect("registers");
+
+    // Case 1: wrapper forwarding as_any() whose inherit_shared_state_from() returns false
+    // must keep its own Pending runtime instead of silently inheriting Ready from old.
+    let declined_called = Arc::new(AtomicBool::new(false));
+    let declined_inner = BasicWorkerBuilder::new("http://127.0.0.1:9757")
+        .model(ModelCard::new("m"))
+        .build();
+    assert_eq!(declined_inner.status(), WorkerStatus::Pending);
+    let declined_rt = declined_inner.runtime_state().expect("declined runtime");
+    let declined: Arc<dyn Worker> = Arc::new(ForwardingAsAnyWrapper {
+        inner: declined_inner,
+        allow_inherit: false,
+        inherit_called: Arc::clone(&declined_called),
+    });
+
+    assert!(registry.replace(&id, Arc::clone(&declined)));
+    assert!(
+        declined_called.load(Ordering::SeqCst),
+        "replace() must dispatch inherit_shared_state_from() on wrapper workers"
+    );
+    assert_eq!(
+        declined.status(),
+        WorkerStatus::Pending,
+        "Pending wrapper declining state inheritance must not inherit predecessor's Ready runtime"
+    );
+    assert!(
+        Arc::ptr_eq(&declined.runtime_state().expect("rt"), &declined_rt),
+        "declining wrapper must retain its own runtime"
+    );
+    assert!(
+        !Arc::ptr_eq(&declined.runtime_state().expect("rt"), &old_rt),
+        "declining wrapper must not adopt predecessor runtime"
+    );
+    assert!(!old.published_available());
+
+    // Case 2: wrapper whose inherit_shared_state_from() delegates still inherits Ready.
+    let old2: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://127.0.0.1:9758")
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    old2.set_status(WorkerStatus::Ready);
+    let old2_rt = old2.runtime_state().expect("old2 runtime");
+    let id2 = registry.register(Arc::clone(&old2)).expect("registers 2");
+    let accepted_called = Arc::new(AtomicBool::new(false));
+    let accepted: Arc<dyn Worker> = Arc::new(ForwardingAsAnyWrapper {
+        inner: BasicWorkerBuilder::new("http://127.0.0.1:9758")
+            .model(ModelCard::new("m"))
+            .build(),
+        allow_inherit: true,
+        inherit_called: Arc::clone(&accepted_called),
+    });
+    assert!(registry.replace(&id2, Arc::clone(&accepted)));
+    assert!(accepted_called.load(Ordering::SeqCst));
+    assert_eq!(accepted.status(), WorkerStatus::Ready);
+    assert!(Arc::ptr_eq(
+        &accepted.runtime_state().expect("rt"),
+        &old2_rt
+    ));
+}

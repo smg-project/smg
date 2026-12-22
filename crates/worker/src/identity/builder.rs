@@ -492,6 +492,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         BasicWorker {
             handle_id: next_worker_handle_id(),
             breaker_id: AtomicU64::new(next_breaker_id()),
+            publish_generation: AtomicU64::new(1),
             grpc_dial: Default::default(),
             key_check: self.key_check,
             zmq_rank_discovery: self.zmq_rank_discovery,
