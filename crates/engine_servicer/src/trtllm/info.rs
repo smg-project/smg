@@ -4,7 +4,7 @@ use tonic::Status;
 
 use super::{State, HEALTHY};
 use crate::{
-    load_report::{rank_entries_verified, rank_entry_with_status, Capacity, RankFigures},
+    load_report::{rank_entries_verified, rank_entry_with_status, RankFigures, Sample},
     load_tracker::LoadEstimate,
 };
 
@@ -115,16 +115,23 @@ fn world_of(tensor: i32, pipeline: i32, context: i32) -> i32 {
 
 pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<trt::GetLoadsResponse, Status> {
     let client = state.shared.loads_engine()?;
-    let capacity = Capacity::of(&state.shared, state.model.max_running_requests);
-    let ranks = state.shared.rank_count(state.model.data_parallel_size);
+    let max_running_requests = state
+        .shared
+        .running_window(state.model.max_running_requests);
+    let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     let (loads, _, dp_rank_count_verified) = rank_entries_verified(
         client.get_loads(),
-        capacity.max_total_num_tokens,
-        ranks,
+        |rank| state.shared.kv_capacity_tokens_for_rank(rank),
+        &ranks,
         dp_rank,
-        |load, figures| reported_entry(state, load, figures, &capacity),
-        |dp_rank| unreported_entry(state, dp_rank, &capacity),
+        |load, figures| reported_entry(state, load, figures, max_running_requests),
+        |dp_rank, max_total_num_tokens| {
+            unreported_entry(state, dp_rank, max_running_requests, max_total_num_tokens)
+        },
     );
+    if !client.is_alive() {
+        return Err(Status::unavailable("engine is not alive"));
+    }
     Ok(trt::GetLoadsResponse {
         timestamp: chrono::Utc::now().to_rfc3339(),
         version: state
@@ -136,27 +143,32 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<trt::GetLoads
     })
 }
 
-/// A `dp_rank` of `None` names rank 0; no entry before the engine connects or for a rank past the
-/// connected ones.
+/// A `dp_rank` of `None` names the lowest managed rank; no entry before the engine connects or for
+/// an unmanaged rank.
 pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,
-) -> Option<(trt::SchedulerLoad, bool)> {
-    let client = state.shared.engine().ok()?;
-    let capacity = Capacity::of(&state.shared, state.model.max_running_requests);
+) -> Option<(trt::SchedulerLoad, Sample)> {
+    let client = state.shared.live_engine().ok()?;
+    let max_running_requests = state
+        .shared
+        .running_window(state.model.max_running_requests);
+    let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     rank_entry_with_status(
-        |index| client.rank_load(index),
-        capacity.max_total_num_tokens,
-        state.shared.rank_count(state.model.data_parallel_size),
+        |index| crate::load_report::client_sample(client, index),
+        |rank| state.shared.kv_capacity_tokens_for_rank(rank),
+        &ranks,
         dp_rank,
-        |load, figures| reported_entry(state, load, figures, &capacity),
-        |rank| unreported_entry(state, rank, &capacity),
+        |sample, figures| reported_entry(state, &sample.snapshot, figures, max_running_requests),
+        |rank, max_total_num_tokens| {
+            unreported_entry(state, rank, max_running_requests, max_total_num_tokens)
+        },
     )
 }
 
 fn entry(
     figures: &RankFigures,
-    capacity: &Capacity,
+    max_running_requests: i32,
     estimate: LoadEstimate,
     is_placeholder: bool,
 ) -> trt::SchedulerLoad {
@@ -167,10 +179,10 @@ fn entry(
         num_waiting_reqs: figures.waiting,
         num_total_reqs: figures.total,
         num_used_tokens: figures.used_tokens,
-        max_total_num_tokens: capacity.max_total_num_tokens,
+        max_total_num_tokens: figures.max_total_num_tokens,
         token_usage: figures.usage,
         utilization: figures.usage,
-        max_running_requests: capacity.max_running_requests,
+        max_running_requests,
         num_waiting_uncached_tokens: estimate.queued_token_work,
         gen_throughput: estimate.gen_throughput,
         prefill_throughput: estimate.prefill_throughput,
@@ -182,11 +194,11 @@ fn reported_entry(
     state: &State,
     load: &SchedulerLoadSnapshot,
     figures: &RankFigures,
-    capacity: &Capacity,
+    max_running_requests: i32,
 ) -> trt::SchedulerLoad {
     entry(
         figures,
-        capacity,
+        max_running_requests,
         state
             .shared
             .loads
@@ -195,18 +207,24 @@ fn reported_entry(
     )
 }
 
-fn unreported_entry(state: &State, dp_rank: i32, capacity: &Capacity) -> trt::SchedulerLoad {
+fn unreported_entry(
+    state: &State,
+    dp_rank: i32,
+    max_running_requests: i32,
+    max_total_num_tokens: i32,
+) -> trt::SchedulerLoad {
     let zero = RankFigures {
         dp_rank,
         running: 0,
         waiting: 0,
         total: 0,
         used_tokens: 0,
+        max_total_num_tokens,
         usage: 0.0,
     };
     entry(
         &zero,
-        capacity,
+        max_running_requests,
         state.shared.loads.estimate(dp_rank, i32::MAX),
         true,
     )

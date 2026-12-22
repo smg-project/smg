@@ -699,8 +699,8 @@ fn profile_routes_responses_match_wire_shapes_for_200_206_and_404() {
         "message": "Profile start: 1 succeeded, 1 failed",
         "workers_profiled": 1,
         "total_workers": 2,
-        "successful": ["http://worker1:8000"],
-        "failed": [{"worker": "http://worker2:8000", "error": "timeout"}]
+        "successful": ["http://***@worker1:8000"],
+        "failed": [{"worker": "http://***@worker2:8000", "error": "timeout"}]
     });
     let not_found_body = json!({
         "status": "error",
@@ -871,6 +871,20 @@ fn profile_routes_responses_match_wire_shapes_for_200_206_and_404() {
         )
         .unwrap_err()
         .contains("unexpected property `failed`"));
+
+        let successful_desc = partial_schema["properties"]["successful"]["description"]
+            .as_str()
+            .expect("successful description");
+        let failed_worker_desc = partial_schema["properties"]["failed"]["items"]["properties"]
+            ["worker"]["description"]
+            .as_str()
+            .expect("failed worker description");
+        for desc in [successful_desc, failed_worker_desc] {
+            assert!(
+                desc.contains("credentials") && desc.contains("query"),
+                "{path} 206 description should explain URL masking: {desc}"
+            );
+        }
     }
 }
 

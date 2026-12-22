@@ -552,6 +552,10 @@ impl EngineConnector for BackendConnector {
             .map(drop)
             .map_err(|e| e.to_string())
     }
+
+    fn is_key_independent_connect_failure(&self, reason: &str) -> bool {
+        smg_grpc_client::channel::is_key_independent_connect_failure(reason)
+    }
 }
 
 fn check_every_rank_is_pinnable(client: &BackendClient) -> Result<(), String> {
@@ -849,6 +853,14 @@ impl EngineConnector for Fronting {
 
     async fn dial_grpc(&self, base_url: &str, timeout: Duration) -> Result<(), String> {
         self.0.dial_grpc(base_url, timeout).await
+    }
+
+    fn supports_tls(&self) -> bool {
+        self.0.supports_tls()
+    }
+
+    fn is_key_independent_connect_failure(&self, reason: &str) -> bool {
+        self.0.is_key_independent_connect_failure(reason)
     }
 
     async fn http_load_source(
@@ -1690,6 +1702,14 @@ mod tests {
         async fn http_load_source(&self, _: &str, _: RuntimeType) -> Option<Arc<dyn LoadSource>> {
             Some(Arc::clone(&self.0))
         }
+
+        fn supports_tls(&self) -> bool {
+            true
+        }
+
+        fn is_key_independent_connect_failure(&self, reason: &str) -> bool {
+            reason == "dial timed out"
+        }
     }
 
     #[tokio::test]
@@ -1703,6 +1723,26 @@ mod tests {
         let wrap = Fronting::around(Arc::new(Hosts));
         let none = wrap.http_load_source(url, RuntimeType::Generic).await;
         assert!(none.is_none());
+    }
+
+    #[test]
+    fn the_wrap_forwards_supports_tls_from_the_hosts_connector() {
+        let source: Arc<dyn LoadSource> = Arc::new(NoLoads);
+        let tls_wrap = Fronting::around(Arc::new(Sourced(source)));
+        assert!(tls_wrap.supports_tls());
+        assert!(tls_wrap.is_key_independent_connect_failure("dial timed out"));
+        assert!(!tls_wrap.is_key_independent_connect_failure("auth rejected"));
+
+        let plain_wrap = Fronting::around(Arc::new(Hosts));
+        assert!(!plain_wrap.supports_tls());
+        assert!(!plain_wrap.is_key_independent_connect_failure("dial timed out"));
+
+        assert!(
+            BackendConnector.is_key_independent_connect_failure("no connection to peer within 10s")
+        );
+        assert!(!BackendConnector.is_key_independent_connect_failure(
+            "the worker's API key is not a valid header value"
+        ));
     }
 
     /// A host's connection that tells each call it takes, and answers as a

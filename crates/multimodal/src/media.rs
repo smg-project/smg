@@ -5595,7 +5595,7 @@ pub(crate) fn decode_frame_bytes(
                             break 'general image;
                         }
                     }
-                    let is_bmp = reader.format() == Some(image::ImageFormat::Bmp);
+                    let format = reader.format();
                     let mut decoder = reader.into_decoder()?;
                     // `ImageReader::decode` reserves the decoded buffer against the
                     // crate's allocation limit (512 MiB by default) before it
@@ -5606,20 +5606,37 @@ pub(crate) fn decode_frame_bytes(
                     // coefficients a JPEG decode holds beside the buffer are
                     // reserved with it.
                     let mut limits = image::Limits::default();
-                    limits.reserve(decoder.total_bytes().saturating_add(held as u64))?;
+                    let total_bytes = decoder.total_bytes();
+                    limits.reserve(total_bytes.saturating_add(held as u64))?;
+                    // The cap `TiffDecoder::set_limits` puts on one strip's stored bytes
+                    // (`tiff`'s `intermediate_buffer_size`); the TIFF fast path keeps to it.
+                    let tiff_intermediate_limit = limits
+                        .max_alloc
+                        .unwrap_or(u64::MAX)
+                        .saturating_sub(total_bytes);
                     decoder.set_limits(limits)?;
                     let orientation = decoder
                         .orientation()
                         .unwrap_or(image::metadata::Orientation::NoTransforms);
-                    // A bitmap of the plain kind is read here, behind the
-                    // decoder's own reading of the header and the reservation
-                    // above; any other one stays with the decoder.
-                    let plain_bmp = if is_bmp {
-                        plain_bmp_into_pool(bytes, decoder.dimensions())
-                    } else {
-                        None
+                    // Plain BMP and uncompressed baseline RGB TIFF are read here,
+                    // behind the decoder's header parse and allocation limit; any
+                    // other file stays with the crate's decoder.
+                    let direct = match format {
+                        Some(image::ImageFormat::Bmp) => {
+                            plain_bmp_into_pool(bytes, decoder.dimensions())
+                        }
+                        Some(image::ImageFormat::Tiff)
+                            if decoder.color_type() == image::ColorType::Rgb8 =>
+                        {
+                            plain_tiff_into_pool(
+                                bytes,
+                                decoder.dimensions(),
+                                tiff_intermediate_limit,
+                            )
+                        }
+                        _ => None,
                     };
-                    let image = if let Some(image) = plain_bmp {
+                    let image = if let Some(image) = direct {
                         image
                     } else {
                         // No decoder here is held to write every byte of the image it reports (a
@@ -5982,6 +5999,282 @@ fn plain_bmp_into_pool(bytes: &[u8], dimensions: (u32, u32)) -> Option<image::Dy
     let stored = bytes.get(offset..)?.get(..stride.checked_mul(rows)?)?;
     let mut pixels = buffer_pool::take(row_len.checked_mul(rows)?);
     bgr_rows_into_rgb(stored, stride, stored_height < 0, row_len, &mut pixels);
+    image::RgbImage::from_raw(width, height, pixels).map(image::DynamicImage::ImageRgb8)
+}
+
+#[derive(Clone, Copy)]
+enum TiffEndian {
+    Little,
+    Big,
+}
+
+impl TiffEndian {
+    fn u16(self, b: [u8; 2]) -> u16 {
+        match self {
+            Self::Little => u16::from_le_bytes(b),
+            Self::Big => u16::from_be_bytes(b),
+        }
+    }
+
+    fn u32(self, b: [u8; 4]) -> u32 {
+        match self {
+            Self::Little => u32::from_le_bytes(b),
+            Self::Big => u32::from_be_bytes(b),
+        }
+    }
+
+    fn read_u16(self, bytes: &[u8], off: usize) -> Option<u16> {
+        Some(self.u16(bytes.get(off..off.checked_add(2)?)?.try_into().ok()?))
+    }
+
+    fn read_u32(self, bytes: &[u8], off: usize) -> Option<u32> {
+        Some(self.u32(bytes.get(off..off.checked_add(4)?)?.try_into().ok()?))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TiffEntry {
+    ty: u16,
+    count: usize,
+    raw: [u8; 4],
+}
+
+fn tiff_read_uint(bytes: &[u8], endian: TiffEndian, entry: TiffEntry, idx: usize) -> Option<u32> {
+    let elem = match entry.ty {
+        1 => 1_usize,
+        3 => 2,
+        4 => 4,
+        _ => return None,
+    };
+    if idx >= entry.count {
+        return None;
+    }
+    let total = entry.count.checked_mul(elem)?;
+    let slice = if total <= 4 {
+        &entry.raw[..total]
+    } else {
+        let off = usize::try_from(endian.u32(entry.raw)).ok()?;
+        bytes.get(off..)?.get(..total)?
+    };
+    let at = idx * elem;
+    match entry.ty {
+        1 => Some(u32::from(slice[at])),
+        3 => Some(u32::from(endian.u16([slice[at], slice[at + 1]]))),
+        4 => Some(endian.u32([slice[at], slice[at + 1], slice[at + 2], slice[at + 3]])),
+        _ => None,
+    }
+}
+
+/// Decodes classic 32-bit (`II`/`MM`, magic 42, `next_ifd == 0`) uncompressed RGB8 TIFFs into
+/// the byte pool without `TiffDecoder`'s zeroed buffer. Accepts tags 256/257 (dimensions),
+/// 258 (8), 259 (1), 262 (2 RGB), 266 (1), 273/279 (monotonic non-overlapping strips matching
+/// `intermediate_limit`), 277 (3), 278 (>0), 284 (1), 317 (1), 339 (1), and ignores other tags;
+/// tiles, palettes, extra samples, unknown field types and repeated checked tags fall back.
+fn plain_tiff_into_pool(
+    bytes: &[u8],
+    dimensions: (u32, u32),
+    intermediate_limit: u64,
+) -> Option<image::DynamicImage> {
+    let endian = match bytes.get(..2)? {
+        b"II" => TiffEndian::Little,
+        b"MM" => TiffEndian::Big,
+        _ => return None,
+    };
+    if endian.read_u16(bytes, 2)? != 42 {
+        return None;
+    }
+    let ifd_off = usize::try_from(endian.read_u32(bytes, 4)?).ok()?;
+    if ifd_off < 8 {
+        return None;
+    }
+    let num_entries = usize::from(endian.read_u16(bytes, ifd_off)?);
+    let entries_start = ifd_off.checked_add(2)?;
+    let next_ifd_off = entries_start.checked_add(num_entries.checked_mul(12)?)?;
+    if endian.read_u32(bytes, next_ifd_off)? != 0 {
+        return None;
+    }
+
+    let (width, height) = dimensions;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let mut seen = 0_u32;
+    let mut mark = |bit: u32| -> Option<()> {
+        if seen & bit != 0 {
+            return None;
+        }
+        seen |= bit;
+        Some(())
+    };
+    let mut rows_per_strip = height;
+    let mut strip_offsets: Option<TiffEntry> = None;
+    let mut strip_byte_counts: Option<TiffEntry> = None;
+
+    for i in 0..num_entries {
+        let off = entries_start + i * 12;
+        let tag = endian.read_u16(bytes, off)?;
+        let ty = endian.read_u16(bytes, off + 2)?;
+        if ty == 0 || ty > 13 {
+            return None;
+        }
+        let count = usize::try_from(endian.read_u32(bytes, off + 4)?).ok()?;
+        let raw: [u8; 4] = bytes.get(off + 8..off + 12)?.try_into().ok()?;
+        let entry = TiffEntry { ty, count, raw };
+        let scalar = || -> Option<u32> {
+            (entry.count == 1)
+                .then(|| tiff_read_uint(bytes, endian, entry, 0))
+                .flatten()
+        };
+        match tag {
+            256 => {
+                mark(1 << 0)?;
+                if scalar()? != width {
+                    return None;
+                }
+            }
+            257 => {
+                mark(1 << 1)?;
+                if scalar()? != height {
+                    return None;
+                }
+            }
+            258 => {
+                mark(1 << 2)?;
+                if entry.count != 1 && entry.count != 3 {
+                    return None;
+                }
+                for j in 0..entry.count {
+                    if tiff_read_uint(bytes, endian, entry, j)? != 8 {
+                        return None;
+                    }
+                }
+            }
+            259 => {
+                mark(1 << 3)?;
+                if scalar()? != 1 {
+                    return None;
+                }
+            }
+            262 => {
+                mark(1 << 4)?;
+                if scalar()? != 2 {
+                    return None;
+                }
+            }
+            266 => {
+                mark(1 << 5)?;
+                if scalar()? != 1 {
+                    return None;
+                }
+            }
+            273 => {
+                mark(1 << 6)?;
+                if entry.count == 0 {
+                    return None;
+                }
+                strip_offsets = Some(entry);
+            }
+            277 => {
+                mark(1 << 7)?;
+                if scalar()? != 3 {
+                    return None;
+                }
+            }
+            278 => {
+                mark(1 << 8)?;
+                let rps = scalar()?;
+                if rps == 0 {
+                    return None;
+                }
+                rows_per_strip = rps;
+            }
+            279 => {
+                mark(1 << 9)?;
+                if entry.count == 0 {
+                    return None;
+                }
+                strip_byte_counts = Some(entry);
+            }
+            284 => {
+                mark(1 << 10)?;
+                if scalar()? != 1 {
+                    return None;
+                }
+            }
+            317 => {
+                mark(1 << 11)?;
+                if scalar()? != 1 {
+                    return None;
+                }
+            }
+            339 => {
+                mark(1 << 12)?;
+                if entry.count != 1 && entry.count != 3 {
+                    return None;
+                }
+                for j in 0..entry.count {
+                    if tiff_read_uint(bytes, endian, entry, j)? != 1 {
+                        return None;
+                    }
+                }
+            }
+            // Reject tiles, palettes, transfer functions, extra samples, JPEG tables, YCbCr.
+            301 | 320 | 322..=325 | 338 | 347 | 530 => return None,
+            _ => {}
+        }
+    }
+
+    const REQUIRED: u32 =
+        (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 9);
+    if seen & REQUIRED != REQUIRED {
+        return None;
+    }
+    let (offsets, counts) = (strip_offsets?, strip_byte_counts?);
+    let row_bytes = usize::try_from(width).ok()?.checked_mul(3)?;
+    let total_bytes = row_bytes.checked_mul(usize::try_from(height).ok()?)?;
+    let strip_count = usize::try_from((height - 1) / rows_per_strip + 1).ok()?;
+    if offsets.count != strip_count || counts.count != strip_count {
+        return None;
+    }
+
+    // Validate every strip range and limit before taking a pooled buffer.
+    let mut prev_end = 8_usize;
+    let mut rem_rows = height;
+    for idx in 0..strip_count {
+        let strip_rows = usize::try_from(rows_per_strip.min(rem_rows)).ok()?;
+        let expected = strip_rows.checked_mul(row_bytes)?;
+        let offset = usize::try_from(tiff_read_uint(bytes, endian, offsets, idx)?).ok()?;
+        let count = usize::try_from(tiff_read_uint(bytes, endian, counts, idx)?).ok()?;
+        if count != expected || u64::try_from(count).ok()? > intermediate_limit || offset < prev_end
+        {
+            return None;
+        }
+        let end = offset.checked_add(expected)?;
+        if end > bytes.len() {
+            return None;
+        }
+        prev_end = end;
+        rem_rows -= strip_rows as u32;
+    }
+    if rem_rows != 0 {
+        return None;
+    }
+
+    let mut pixels = buffer_pool::take(total_bytes);
+    let mut written = 0_usize;
+    let mut rem_rows = height;
+    for idx in 0..strip_count {
+        let strip_rows = usize::try_from(rows_per_strip.min(rem_rows)).ok()?;
+        let expected = strip_rows * row_bytes;
+        let offset = usize::try_from(tiff_read_uint(bytes, endian, offsets, idx)?).ok()?;
+        pixels[written..written + expected].copy_from_slice(&bytes[offset..offset + expected]);
+        written += expected;
+        rem_rows -= strip_rows as u32;
+    }
+    debug_assert_eq!(
+        written, total_bytes,
+        "plain TIFF must write every pooled byte"
+    );
     image::RgbImage::from_raw(width, height, pixels).map(image::DynamicImage::ImageRgb8)
 }
 
@@ -6599,6 +6892,16 @@ mod blend_avx2 {
 #[cfg(not(target_arch = "x86_64"))]
 fn blend_over_white(pixels: &[[u8; 4]], out: &mut [u8]) {
     blend_over_white_by_table(pixels, out);
+}
+
+/// Composite an image carrying an alpha channel over opaque white using
+/// Pillow's integer paste blend, matching `mistral_common._convert_to_rgb`.
+pub(crate) fn composite_over_white_rgb(image: &image::DynamicImage) -> image::RgbImage {
+    match image {
+        image::DynamicImage::ImageRgba8(rgba) => composite_over_white(rgba),
+        image::DynamicImage::ImageLumaA8(la) => composite_luma_a_over_white(la),
+        other => composite_over_white(&other.to_rgba8()),
+    }
 }
 
 /// Composite straight-alpha RGBA over opaque white with the reference's

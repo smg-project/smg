@@ -91,6 +91,11 @@ impl SglangGenerateStream {
         self.inner.engine_index()
     }
 
+    /// The ZMQ identity of the engine serving this choice.
+    pub fn engine_id(&self) -> &engine_zmq_client::EngineId {
+        self.inner.engine_id()
+    }
+
     /// True only after a terminal scheduler output, including an acknowledged abort.
     pub fn native_terminal_received(&self) -> bool {
         self.native_terminal_received

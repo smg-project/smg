@@ -23,11 +23,12 @@ use smg_worker::{
     },
     model_card::ModelCard,
     registry::{RoutingPool, RoutingSnapshot, WorkerRegistry},
-    runtime::{PoolRoutingSummary, PublishedRouting},
+    runtime::{PoolRoutingSummary, PublishedRouting, WorkerReadinessObserver},
     worker::{HealthCheckConfig, WorkerStatus},
 };
 
 const AVAILABLE_CODE: u8 = 1;
+const DRAINING_CODE: u8 = 5;
 const OVERLOADED_CODE: u8 = 6;
 
 thread_local! {
@@ -174,6 +175,77 @@ fn three_model_worker_set_overloaded_does_not_toggle_allocations_across_fleet_sw
         vec![per_join[0]; 5],
         "3-model worker set_overloaded toggled allocations across fleet swaps: {per_join:?}"
     );
+}
+
+#[test]
+fn readiness_observer_allocates_nothing_on_transitions_or_overload_toggles() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug, Default)]
+    struct Counter(AtomicUsize);
+
+    impl WorkerReadinessObserver for Counter {
+        fn on_readiness_changed(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let worker = build_worker("grpc://alloc-ready-obs:8000", vec![ModelCard::new("m0")]);
+    let rt = worker.runtime_state().expect("basic worker runtime");
+    registry
+        .register(Arc::clone(&worker))
+        .expect("register worker");
+
+    let counter = Arc::new(Counter::default());
+    let _guard =
+        rt.register_readiness_observer(Arc::clone(&counter) as Arc<dyn WorkerReadinessObserver>);
+
+    assert_eq!(
+        rt.with_publish_lock(|| rt.swap_published_state(DRAINING_CODE)),
+        AVAILABLE_CODE
+    );
+    assert_eq!(
+        rt.with_publish_lock(|| rt.swap_published_state(AVAILABLE_CODE)),
+        DRAINING_CODE
+    );
+    assert_eq!(counter.0.load(Ordering::Relaxed), 2);
+
+    let (_, allocs_over_on) =
+        calls_of(|| rt.with_publish_lock(|| rt.swap_published_state(OVERLOADED_CODE)));
+    let (_, allocs_over_off) =
+        calls_of(|| rt.with_publish_lock(|| rt.swap_published_state(AVAILABLE_CODE)));
+    let (_, allocs_drain) =
+        calls_of(|| rt.with_publish_lock(|| rt.swap_published_state(DRAINING_CODE)));
+    let (_, allocs_ready) =
+        calls_of(|| rt.with_publish_lock(|| rt.swap_published_state(AVAILABLE_CODE)));
+    let ((), allocs_stale) = calls_of(|| {
+        let guard = rt.publish_lock();
+        rt.mark_published_stale();
+        drop(guard);
+    });
+    let (_, allocs_recover) =
+        calls_of(|| rt.with_publish_lock(|| rt.swap_published_state(AVAILABLE_CODE)));
+    let ((), allocs_multi) = calls_of(|| {
+        rt.with_publish_lock(|| {
+            let _ = rt.swap_published_state(DRAINING_CODE);
+            let _ = rt.swap_published_state(AVAILABLE_CODE);
+        });
+    });
+
+    assert_eq!(
+        (
+            allocs_over_on,
+            allocs_over_off,
+            allocs_drain,
+            allocs_ready,
+            allocs_stale,
+            allocs_recover,
+            allocs_multi,
+        ),
+        (0, 0, 0, 0, 0, 0, 0)
+    );
+    assert_eq!(counter.0.load(Ordering::Relaxed), 8);
 }
 
 fn parse_positive_usize(name: &str, raw: Option<&str>, default: usize) -> Result<usize, String> {

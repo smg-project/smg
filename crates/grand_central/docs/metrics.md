@@ -100,7 +100,7 @@ A spec source adds the four spec series.
 | `smg_grand_central_start_time_seconds` | Startup time since the Unix epoch. |
 | `smg_grand_central_replication_synced` | 1 for a synced standby. |
 | `smg_grand_central_replication_off` | 1 on a replica under a shared lease that follows no leader and copies nothing from it. |
-| `smg_grand_central_settings_mismatches` | Open gateway and replication streams whose settings differed from the controller's when they connected. |
+| `smg_grand_central_settings_mismatches` | Open gateway and replication streams whose settings differed from the controller's when they connected and have not converged. |
 | `smg_grand_central_replication_lag_seconds` | Seconds since the standby last applied a frame and stood at the head its leader stated, as a rule. 0 when leading or before such a frame. |
 | `smg_grand_central_replication_restores_asked_total` | Standby's restore requests. |
 | `smg_grand_central_lease_takeovers_total` | Takes of another replica's lease, by `synced`: the standby's sync as of first seeing the record or its loss; no standby counts unsynced. Fresh and own leases go uncounted. |
@@ -139,6 +139,7 @@ A spec source adds the four spec series.
 | `smg_engine_cache_hit_rate` | Prefix cache hit rate (0.0–1.0) with the same labels. Averages across downstream rows sharing a rank. |
 | `smg_engine_kv_capacity_tokens` | KV cache capacity in tokens with the same labels. Absent until every row of the rank reports a positive token capacity. |
 | `smg_workers_overloaded` | Overloaded workers by `model`. Each worker counts once per distinct label. A label with no overloaded workers shows 0 until its last worker leaves. |
+| `smg_worker_stalled` | Liveness veto on a worker, by `worker` and `reason` (`unreachable` or `wedged`): 1 while this replica leads and routing skips the worker, absent otherwise. |
 | `smg_grand_central_circuit_breakers_open` | Workers whose circuit breaker on this controller is open and inside its timeout. A filter that reads the breaker, such as `healthy`, keeps them out of a decision. |
 | `smg_kv_index_blocks` | Blocks the controller's KV index holds, by `worker`. Present for each registered worker with an indexed lane. |
 | `smg_kv_index_entries` | Distinct blocks held by the controller's KV index, by `model`. Shares the process model label limit. |
@@ -150,9 +151,9 @@ A spec source adds the four spec series.
 | `smg_kv_event_degraded_ranks` | Degraded KV event ranks per indexed `worker`: 1 while the index may be stale after a kept unreplayed gap or partial relay snapshot (`unknown_before`), 0 otherwise. |
 | `smg_kv_events_unavailable` | 1 while a worker answers `UNIMPLEMENTED` or `FAILED_PRECONDITION` to `SubscribeKvEvents`, 0 on active event streams. Leaves with the worker. |
 
-After a failed poll, the engine load gauges disappear if every rank last reported zero running and waiting requests.
-If any rank reported work, they keep their last values.
-The controller drops that report when the worker answers again or leaves, or on the first poll that finds the sample at least 30 seconds old.
+After a failed poll, the engine load gauges disappear unless the report and its newest running or waiting work were sampled within the last 30 seconds.
+While that report stands, the gauges keep their last values.
+The controller drops it when the worker answers again or leaves, or on the first poll finding either the report or that work 30 seconds old.
 A rank the load report excludes (omitted by a newer poll with no push since) shows no engine load gauges and adds nothing to a gateway rollup.
 
 The `worker` label masks URL user information and drops the query and fragment.
@@ -217,6 +218,9 @@ For Consul the digest includes the resolved service URL, datacenter and check in
 The controller skips peers that send no digest, including older peers and clients without a running engine.
 A host that never names its breaker settings (`Link::state_breaker_settings`) sends none either; a keeper names them from its `Objects`.
 Each mismatch logs one warning naming the peer and counts until the stream ends.
+
+A mismatch in the spec alone clears once a gateway accepts the standing generation or a standby acknowledges it.
+Only peers running no spec or one of the last 64 specs this controller ran or keeps on file clear this way.
 While the gauge is positive, `/readiness` includes the same count as `settings_mismatches`.
 The stream stays open and the readiness status stays the same.
 
@@ -256,7 +260,7 @@ This is the family an embedded gateway publishes.
 - At every other word it counts in `smg_grand_central_lifecycle_faults_total`, a decode call's issue among them.
   So does one at the release of a lease a decision gives up.
 
-- `upkeep` is a run of the engine's upkeep that panicked at the controller's sweep, or the engine's read of a load report that panicked.
+- `upkeep` is a run of the engine's upkeep, a load report read, or a worker read isolated during an admission restate that panicked.
 
 **`smg_policy_shadow_decisions_total`.**
 This is the family an embedded gateway publishes, with its labels and their values.
@@ -567,7 +571,7 @@ It is read from the engine at each scrape.
 
 - `event` is a stage that panicked at a lease event or a change of membership (`InProcess::unheard`).
 
-- `upkeep` is a step of the engine's upkeep that panicked: its sweep, the registry's follow, a load report or a fill of worker lists (`InProcess::upkeep_faults`).
+- `upkeep` is a step of the engine's upkeep that panicked, or a worker read isolated during an admission restate across upkeep, decisions, request ends, and send events (`InProcess::upkeep_faults`).
 
 - A classic gateway publishes no such family.
 
@@ -655,7 +659,8 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   It reads 0 under a load limit whose `limit` is not `load.max_running`.
 
 - `smg_policy_admission_load_limit_workers{admission,model,role,load_limit}` is the workers the load limit counts.
-  Zero says its reports are stale, or that the encoders' pool has no list that holds a worker.
+  Zero means no worker qualified: none is ready, a needed report field or fresh signal is missing, or a `limit` signal reads 0 or less.
+  An `encode` limit also reads 0 with no encode worker.
 
 - `smg_policy_admission_tickets_total{admission,band,end}` counts the tickets that ended, each once.
   `end` is `turn`, `waited`, `closed`, `client` or `abandoned`, and `aged` under a queue that ages.

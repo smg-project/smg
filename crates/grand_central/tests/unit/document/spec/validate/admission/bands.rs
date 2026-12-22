@@ -247,7 +247,7 @@ fn a_queues_threshold_stands_under_its_longest_wait() {
 }
 
 #[test]
-fn a_queues_order_but_fifo_needs_its_threshold() {
+fn a_queue_states_any_order_with_a_threshold_or_with_none() {
     let ordered = |order: &str, starves: Option<u32>| {
         let mut words = json!({ "order": order });
         if let Some(starves) = starves {
@@ -255,28 +255,21 @@ fn a_queues_order_but_fifo_needs_its_threshold() {
         }
         queues(json!([queue_with(0, words)]))
     };
-    let path = "admissions.held.scheduler.queues[0].order";
-    let plain = ordered("fifo", None);
-    assert!(plain.validate().is_ok());
-    assert_eq!(listed(&plain)[0].order, Some(QueueOrder::Fifo));
-    assert!(ordered("fifo", Some(500)).validate().is_ok());
-
-    let passing = [
+    let all = [
+        ("fifo", QueueOrder::Fifo),
         ("first-fit", QueueOrder::FirstFit),
         ("best-fit", QueueOrder::BestFit),
         ("smallest-first", QueueOrder::SmallestFirst),
         ("tenant-fair", QueueOrder::TenantFair),
     ];
-    for (word, order) in passing {
-        let stated = ordered(word, Some(500));
-        assert!(stated.validate().is_ok(), "{word}");
-        assert_eq!(listed(&stated)[0].order, Some(order));
-        assert_eq!(written(&stated)[0]["order"], word);
-
-        let unaged = ordered(word, None);
-        assert_eq!(refused_field(&unaged), bad(path, word));
-        let words = refusal(&unaged).to_string();
-        assert!(words.contains("`starvation_threshold_ms`"), "{words}");
+    for (word, order) in all {
+        for starves in [None, Some(500)] {
+            let stated = ordered(word, starves);
+            assert!(stated.validate().is_ok(), "{word} starves={starves:?}");
+            assert_eq!(listed(&stated)[0].order, Some(order));
+            assert_eq!(listed(&stated)[0].starvation_threshold_ms, starves);
+            assert_eq!(written(&stated)[0]["order"], word);
+        }
     }
 
     let unordered = queues(json!([queue(0)]));
@@ -428,59 +421,82 @@ fn a_queue_says_how_far_a_put_out_reaches_into_its_own_requests() {
 }
 
 #[test]
-fn a_queues_reserve_is_held_to_its_range() {
-    let reserving = |share: Value| {
+fn a_queue_that_writes_reserved_share_is_told_its_limit_percent() {
+    let old = queue_with(-1, json!({ "reserved_share": 0.25 }));
+    let written = queues(json!([old]));
+    let path = "admissions.held.scheduler.queues[0].reserved_share";
+    assert_eq!(refused_field(&written), bad(path, "0.25"));
+    let told = refusal(&written).to_string();
+    assert!(told.contains("`limit_percent`"), "{told}");
+    assert!(told.contains("not the same number"), "{told}");
+}
+
+#[test]
+fn a_queues_limit_percent_is_held_to_its_range() {
+    let stating = |percent: Value| {
         queues(json!([
-            queue_with(100, json!({ "reserved_share": share })),
-            queue(99)
+            queue(100),
+            queue_with(99, json!({ "limit_percent": percent }))
         ]))
     };
-    assert!(reserving(json!(0)).validate().is_ok());
-    assert!(reserving(json!(0.25)).validate().is_ok());
-    assert!(reserving(json!(0.999)).validate().is_ok());
-    let path = "admissions.held.scheduler.queues[0].reserved_share";
-    assert_eq!(refused_field(&reserving(json!(-0.1))), bad(path, "-0.1"));
-    assert_eq!(refused_field(&reserving(json!(1))), bad(path, "1"));
-    assert_eq!(refused_field(&reserving(json!(1.5))), bad(path, "1.5"));
-    assert_eq!(
-        written(&reserving(json!(0.25)))[0]["reserved_share"],
-        json!(0.25)
+    for taken in [json!(1), json!(25), json!(99), json!(100)] {
+        assert!(stating(taken.clone()).validate().is_ok(), "{taken}");
+    }
+    let path = "admissions.held.scheduler.queues[1].limit_percent";
+    assert_eq!(refused_field(&stating(json!(0))), bad(path, "0"));
+    assert_eq!(refused_field(&stating(json!(101))), bad(path, "101"));
+    assert_eq!(written(&stating(json!(25)))[1]["limit_percent"], json!(25));
+    assert_eq!(written(&stating(json!(100)))[1].get("limit_percent"), None);
+    let alone = queue_with(100, json!({ "limit_percent": 50 }));
+    assert!(queues(json!([alone])).validate().is_ok());
+}
+
+#[test]
+fn a_queues_limit_percent_takes_no_fraction() {
+    let fractions = [0.5, 5.1, 99.9, 100.5, 0.003_942_871_093_75];
+    let unread = fractions.into_iter().map(|fraction| json!(fraction));
+    for unread in unread.chain([json!(-1)]) {
+        let stating = json!({ "limit_percent": unread });
+        let fraction = queue_with(-1, stating);
+        let written = json!({
+            "apiVersion": "smg.policy/v1",
+            "profiles": { "p": { "score": ["least-load"], "pick": "best" } },
+            "admissions": { "held": scheduled(json!({ "queues": [fraction] })) }
+        });
+        let refused = serde_json::from_value::<PolicySpec>(written).expect_err("no whole percent");
+        assert!(refused.to_string().contains("u8"), "{unread}: {refused}");
+    }
+}
+
+#[test]
+fn a_queue_that_states_more_than_the_queue_above_it_is_refused() {
+    // Percents of [highest, middle, lowest]; middle is listed first to test priority ordering.
+    let stating = |percents: [Option<u8>; 3]| {
+        let of = |priority: i32, percent: Option<u8>| match percent {
+            Some(percent) => queue_with(priority, json!({ "limit_percent": percent })),
+            None => queue(priority),
+        };
+        queues(json!([
+            of(0, percents[1]),
+            of(100, percents[0]),
+            of(-1, percents[2]),
+        ]))
+    };
+    assert!(stating([None, Some(70), Some(50)]).validate().is_ok());
+    assert!(stating([None, Some(70), Some(70)]).validate().is_ok());
+    assert!(stating([Some(80), Some(80), Some(1)]).validate().is_ok());
+    assert!(stating([None, None, Some(50)]).validate().is_ok());
+    let path = "admissions.held.scheduler.queues[0].limit_percent";
+    let over = stating([Some(70), Some(80), Some(50)]);
+    assert_eq!(refused_field(&over), bad(path, "80"));
+    let unsaid = stating([Some(70), None, Some(50)]);
+    assert_eq!(refused_field(&unsaid), bad(path, "100"));
+    let path = "admissions.held.scheduler.queues[2].limit_percent";
+    let lowest = stating([None, Some(50), Some(60)]);
+    assert_eq!(refused_field(&lowest), bad(path, "60"));
+    let words = refusal(&lowest).to_string();
+    assert!(
+        words.contains("at most the `limit_percent` of the queue above it"),
+        "{words}"
     );
-    assert_eq!(written(&reserving(json!(0)))[0].get("reserved_share"), None);
-}
-
-#[test]
-fn reserves_that_sum_to_a_whole_load_limit_are_refused_at_the_list() {
-    let reserving = |shares: [f64; 2]| {
-        queues(json!([
-            queue_with(100, json!({ "reserved_share": shares[0] })),
-            queue(99),
-            queue_with(0, json!({ "reserved_share": shares[1] })),
-            queue(-1)
-        ]))
-    };
-    assert!(reserving([0.25, 0.1]).validate().is_ok());
-    assert!(reserving([0.5, 0.25]).validate().is_ok());
-    let path = "admissions.held.scheduler.queues";
-    assert_eq!(refused_field(&reserving([0.5, 0.5])), bad(path, "1"));
-    assert_eq!(refused_field(&reserving([0.75, 0.5])), bad(path, "1.25"));
-}
-
-#[test]
-fn a_reserve_with_no_held_band_under_its_queue_is_refused() {
-    let reserve = json!({ "reserved_share": 0.25 });
-    let above = queue(100);
-    let path = "admissions.held.scheduler.queues[0].reserved_share";
-    let least = queues(json!([queue_with(0, reserve.clone()), above.clone()]));
-    assert_eq!(refused_field(&least), bad(path, "0.25"));
-    let over = queues(json!([
-        queue_with(0, reserve.clone()),
-        queue(-50),
-        above.clone()
-    ]));
-    assert!(over.validate().is_ok());
-    let no_reserve = queues(json!([queue(0), above]));
-    assert!(no_reserve.validate().is_ok());
-    let alone = queues(json!([queue_with(100, reserve)]));
-    assert_eq!(refused_field(&alone), bad(path, "0.25"));
 }

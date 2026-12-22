@@ -25,7 +25,7 @@ use self::{
 use super::{picked, sendable, target, GivenUp, Made, PlaceRequest, Ticket, Unplaced};
 use crate::{
     engine::{
-        decision::{Decision, Target, ADMISSION_LIMIT},
+        decision::{Decision, ShedReason, Target, ADMISSION_LIMIT},
         decision_engine::{DecisionRefused, DecodeRefused, RequestMaker},
         in_process::{
             document::InForce,
@@ -462,6 +462,7 @@ fn frame<G: Generation>(
     let rows = tried_rows(objects, lists.into_iter().flatten(), request.tried);
     let made = Made {
         budget_micros,
+        asking: Some(link),
         ..Made::new(engine, request, &[])
     };
     let again;
@@ -469,7 +470,10 @@ fn frame<G: Generation>(
     stated.facts.tried = &rows;
     let places = &mut stated.facts.ring_positions;
     if names_profile {
-        again = Made::new(engine, request, &[]);
+        again = Made {
+            asking: Some(link),
+            ..Made::new(engine, request, &[])
+        };
         *places = named_places(engine, &document, request, name, &again, places);
     } else if !places.is_empty() {
         let engine = spec.engine();
@@ -576,6 +580,12 @@ fn named_places<'m>(
     let (model, phase) = (request.model, request.phase());
     let profiles = base.ring_profiles_of(model, phase, || again.matched(&document.spec));
     if base.key_place_of(profiles) {
+        return made;
+    }
+    if base.matches_by_estimate()
+        && base.estimates_binding(&again.matched_whole(&document.spec), phase)
+        && base.head_rule_of(profiles).is_some()
+    {
         return made;
     }
     match engine
@@ -685,6 +695,25 @@ impl<G: Generation> Asked<'_, G> {
     #[must_use]
     pub fn refused(&self) -> bool {
         matches!(&self.answer, Ok((held, _)) if picked(held.decision()).is_err())
+    }
+
+    /// The non-zero controller session that answered this ask, or `None` when no controller answered.
+    #[must_use]
+    pub fn session(&self) -> Option<u64> {
+        self.answer
+            .as_ref()
+            .ok()
+            .and_then(|(held, _)| held.session())
+    }
+
+    /// Whether the controller shed the request for having no endpoints.
+    #[must_use]
+    pub fn shed_no_endpoints(&self) -> bool {
+        matches!(
+            &self.answer,
+            Ok((held, _))
+                if matches!(held.decision(), Decision::Shed(s) if s.reason == ShedReason::NoEndpoints)
+        )
     }
 
     /// Places `request` by the controller's answer, restated against the current lists.
@@ -837,15 +866,31 @@ impl<G: Generation> Asked<'_, G> {
         }
         let document = engine.in_force();
         let spec = &engine.under(&document).document.spec;
-        let keys = Made::new(engine, request, &[]).keys(spec, |_, _| None);
+        let made = Made::new(engine, request, &[]);
+        let keys = made.keys(spec, |_, _| None);
         placement.routing_key = keys.session.and_then(|derived| derived.key.plain);
         if !named.is_empty() && placement.decode.is_some() {
             // Keep even the binding's own profile number. The controller's binding may
             // name a different default at decode time.
-            let binding = engine.naming_binding(&document, request).ok();
-            let binding = binding.and_then(|(binding, _)| binding);
-            let numbered = |binding| document.named(binding, &named).ok().flatten()?.1;
-            placement.named = binding.and_then(numbered);
+            let phase = request.phase();
+            let engine_ref = spec.engine();
+            placement.named = match engine_ref.binding_position(request.model, phase) {
+                Some(binding) => document
+                    .named(binding, &named)
+                    .ok()
+                    .flatten()
+                    .and_then(|(_, number)| number),
+                None if engine_ref.matches_by_estimate() => {
+                    let whole = made.matched_whole(spec);
+                    document.number_for(engine_ref.estimate_takers(&whole, phase), &named)
+                }
+                None => {
+                    let binding = engine.naming_binding(&document, request).ok();
+                    let binding = binding.and_then(|(binding, _)| binding);
+                    let numbered = |binding| document.named(binding, &named).ok().flatten()?.1;
+                    binding.and_then(numbered)
+                }
+            };
         }
         Ok(placement)
     }

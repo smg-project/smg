@@ -172,7 +172,10 @@ fn a_send_kept_from_the_profile_that_booked_no_part_is_told_alike_beside_a_booki
     let read = |share: f64| {
         let mut document = admitted_at(share, AdmissionMode::CountOnly);
         document.view.headers = vec!["x-talk".to_owned()];
-        let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
+        document.view.routing_key = Some(
+            serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"),
+        );
+        let rule = serde_json::from_str(r#"{"rule_placed":"untold"}"#);
         document.set_rule(0, Some(rule.expect("a sessions rule")));
         let (engine, list, members) = hosting(&document, AdmissionMode::CountOnly);
         let talks = [("x-talk", "talk-1")];

@@ -1629,3 +1629,686 @@ fn exact_one_percent_instruction_change_stays_ok_through_json_replay() {
     assert_eq!(run_pair("exact-1pct", 36_362_626.0), (0, 0, 0));
     assert_eq!(run_pair("over-1-insn", 36_362_627.0), (1, 1, 0));
 }
+
+#[test]
+fn a_run_refuses_an_explicit_growth_bound_for_an_unknown_cell() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_cells = [cell("plain", "", ""), cell("cache-aware-held", "", "")].concat();
+    let program = stand_in("1.0000");
+    let base = side("base", &dir.path().join("base"), &table_cells, &program);
+    let head = side("pr", &dir.path().join("head"), &table_cells, &program);
+    let out = dir.path().join("out");
+    let bad_growth = dir.path().join("bad-growth.toml");
+    fs::write(
+        &bad_growth,
+        "[[bound]]\ncell = \"cache-aware-hled\"\nunder = 1.12\n",
+    )
+    .unwrap();
+    for cells in [Vec::new(), vec!["plain".to_string()]] {
+        let asked = Settings {
+            cells,
+            repeats: 1,
+            ..settings(&out, base.clone(), head.clone())
+        };
+        let err = format!(
+            "{:#}",
+            run_cells(&asked, None, None, Some(&bad_growth)).unwrap_err()
+        );
+        assert!(
+            err.contains("cache-aware-hled") && err.contains("bound"),
+            "{err}"
+        );
+        assert!(!out.exists());
+    }
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
+fn a_filtered_run_accepts_an_explicit_growth_bound_for_another_head_table_cell() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_cells = [cell("plain", "", ""), cell("cache-aware-held", "", "")].concat();
+    let program = stand_in("1.0000");
+    let base = side("base", &dir.path().join("base"), &table_cells, &program);
+    let head = side("pr", &dir.path().join("head"), &table_cells, &program);
+    let out = dir.path().join("out");
+    let no_bars = dir.path().join("no-bars.toml");
+    let good_growth = dir.path().join("good-growth.toml");
+    fs::write(&no_bars, "").unwrap();
+    fs::write(
+        &good_growth,
+        "[[bound]]\ncell = \"cache-aware-held\"\nunder = 1.12\n",
+    )
+    .unwrap();
+    let asked = Settings {
+        cells: vec!["plain".to_string()],
+        repeats: 1,
+        ..settings(&out, base, head)
+    };
+    let code = run_cells(&asked, None, Some(&no_bars), Some(&good_growth)).unwrap();
+    assert_eq!(code, 0);
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
+fn a_filtered_custom_head_run_replays_its_explicit_growth_file_through_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_cells = [cell("plain", "", ""), cell("custom-cell", "", "")].concat();
+    let program = stand_in("1.0000");
+    let base = side("base", &dir.path().join("base"), &table_cells, &program);
+    let head = side("pr", &dir.path().join("head"), &table_cells, &program);
+    let out = dir.path().join("out");
+    let no_bars = dir.path().join("no-bars.toml");
+    let bound_growth = dir.path().join("bound-growth.toml");
+    let full_pass_growth = dir.path().join("full-pass-growth.toml");
+    let bad_full_pass = dir.path().join("bad-full-pass.toml");
+    let other_table_growth = dir.path().join("other-table-growth.toml");
+    fs::write(&no_bars, "").unwrap();
+    fs::write(
+        &bound_growth,
+        "[[bound]]\ncell = \"custom-cell\"\nunder = 1.12\n",
+    )
+    .unwrap();
+    fs::write(
+        &full_pass_growth,
+        "per_candidate_under = 1.02\nfull_pass = [\"custom-cell\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        &bad_full_pass,
+        "per_candidate_under = 1.02\nfull_pass = [\"custom-cel\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        &other_table_growth,
+        "[[bound]]\ncell = \"cache-aware-held\"\nunder = 1.12\n",
+    )
+    .unwrap();
+
+    let asked = Settings {
+        cells: vec!["plain".to_string()],
+        repeats: 1,
+        ..settings(&out, base.clone(), head.clone())
+    };
+    let code = run_cells(&asked, None, Some(&no_bars), Some(&bound_growth)).unwrap();
+    assert_eq!(code, 0);
+
+    let failing = FailingMetrics::default();
+    let (replayed, warned) =
+        finished(&out, None, Some(&no_bars), Some(&bound_growth), &failing).unwrap();
+    assert_eq!((replayed.code, warned), (0, 0));
+
+    let (replayed_full, warned) = finished(
+        &out,
+        None,
+        Some(&no_bars),
+        Some(&full_pass_growth),
+        &failing,
+    )
+    .unwrap();
+    assert_eq!((replayed_full.code, warned), (0, 0));
+
+    let (replayed_default, warned) = finished(&out, None, Some(&no_bars), None, &failing).unwrap();
+    assert_eq!((replayed_default.code, warned), (0, 0));
+
+    let other_err = format!(
+        "{:#}",
+        finished(
+            &out,
+            None,
+            Some(&no_bars),
+            Some(&other_table_growth),
+            &failing
+        )
+        .err()
+        .unwrap()
+    );
+    assert!(
+        other_err.contains("cache-aware-held") && other_err.contains("bound"),
+        "{other_err}"
+    );
+
+    let bad_fp_err = format!(
+        "{:#}",
+        finished(&out, None, Some(&no_bars), Some(&bad_full_pass), &failing)
+            .err()
+            .unwrap()
+    );
+    assert!(
+        bad_fp_err.contains("custom-cel") && bad_fp_err.contains("full_pass"),
+        "{bad_fp_err}"
+    );
+
+    let bad_out = dir.path().join("bad-out");
+    let bad_asked = Settings {
+        cells: vec!["plain".to_string()],
+        repeats: 1,
+        ..settings(&bad_out, base, head)
+    };
+    let run_err = format!(
+        "{:#}",
+        run_cells(&bad_asked, None, Some(&no_bars), Some(&bad_full_pass)).unwrap_err()
+    );
+    assert!(
+        run_err.contains("custom-cel") && run_err.contains("full_pass"),
+        "{run_err}"
+    );
+    assert!(!bad_out.exists());
+
+    fs::write(out.join(HEAD_CELLS_FILE), "not json").unwrap();
+    let corrupt_err = format!(
+        "{:#}",
+        finished(&out, None, Some(&no_bars), Some(&bound_growth), &failing)
+            .err()
+            .unwrap()
+    );
+    assert!(corrupt_err.contains(HEAD_CELLS_FILE), "{corrupt_err}");
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
+fn legacy_filtered_run_without_head_cells_replays_custom_full_pass_through_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_cells = [cell("plain", "", ""), cell("custom-cell", "", "")].concat();
+    let program = stand_in("1.0000");
+    let base = side("base", &dir.path().join("base"), &table_cells, &program);
+    let head = side("pr", &dir.path().join("head"), &table_cells, &program);
+    let out = dir.path().join("out");
+    let no_bars = dir.path().join("no-bars.toml");
+    let full_pass_only = dir.path().join("full-pass-only.toml");
+    let full_pass_with_flat = dir.path().join("full-pass-with-flat.toml");
+    let bad_bound = dir.path().join("bad-bound.toml");
+    fs::write(&no_bars, "").unwrap();
+    fs::write(
+        &full_pass_only,
+        "per_candidate_under = 1.02\nfull_pass = [\"custom-cell\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        &full_pass_with_flat,
+        "flat_under = 1.02\nper_candidate_under = 1.02\nfull_pass = [\"custom-cell\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        &bad_bound,
+        "[[bound]]\ncell = \"cache-aware-hled\"\nunder = 1.12\n",
+    )
+    .unwrap();
+
+    let asked = Settings {
+        cells: vec!["plain".to_string()],
+        repeats: 1,
+        ..settings(&out, base, head)
+    };
+    assert_eq!(
+        run_cells(&asked, None, Some(&no_bars), Some(&full_pass_only)).unwrap(),
+        0
+    );
+    fs::remove_file(out.join(HEAD_CELLS_FILE)).unwrap();
+
+    let failing = FailingMetrics::default();
+    let (replayed, warned) =
+        finished(&out, None, Some(&no_bars), Some(&full_pass_only), &failing).unwrap();
+    assert_eq!((replayed.code, warned), (0, 0));
+
+    let (with_flat, warned) = finished(
+        &out,
+        None,
+        Some(&no_bars),
+        Some(&full_pass_with_flat),
+        &failing,
+    )
+    .unwrap();
+    assert_eq!((with_flat.code, warned), (0, 0));
+
+    let bad_err = format!(
+        "{:#}",
+        finished(&out, None, Some(&no_bars), Some(&bad_bound), &failing)
+            .err()
+            .unwrap()
+    );
+    assert!(
+        bad_err.contains("cache-aware-hled") && bad_err.contains("bound"),
+        "{bad_err}"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
+fn failed_initial_head_cells_write_does_not_publish_results_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_cells = cell("plain", "", "");
+    let ran = dir.path().join("ran");
+    let program = format!(
+        "#!/bin/sh\n: > '{}'\n{}",
+        ran.display(),
+        stand_in("1.0000").strip_prefix("#!/bin/sh\n").unwrap()
+    );
+    let base = side("base", &dir.path().join("base"), &table_cells, &program);
+    let head = side("pr", &dir.path().join("head"), &table_cells, &program);
+    let out = dir.path().join("out");
+    fs::create_dir_all(out.join(HEAD_CELLS_FILE).join("keep")).unwrap();
+    let asked = Settings {
+        repeats: 1,
+        ..settings(&out, base, head)
+    };
+    let gates = report::gates_of(None).unwrap();
+    let bars = Bars::default();
+    let growth = Growth::default();
+    let no_counts = |_: &Count, _: &Path| -> Result<(Executed, f64)> { bail!("no counters") };
+    let err = format!(
+        "{:#}",
+        run_cells_with(&asked, &gates, &bars, &growth, &no_counts).unwrap_err()
+    );
+    assert!(err.contains(HEAD_CELLS_FILE), "{err}");
+    assert!(!ran.exists(), "must fail before measuring any cell");
+    assert!(!out.join(CELLS_FILE).exists());
+    assert!(!out.join(RESULTS_FILE).exists());
+}
+
+#[test]
+fn confirm_targets_selects_explicit_growth_from_and_to_sizes() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_cells = cell("plain", "", "");
+    let program = stand_in("1.0000");
+    let base_side = side("base", &dir.path().join("base"), &table_cells, &program);
+    let head_side = side("pr", &dir.path().join("head"), &table_cells, &program);
+    let plan = head_side.table.plan(&base_side.table, &[]).unwrap();
+    let growth = Growth::builtin().unwrap();
+    let gates = report::gates_of(None).unwrap();
+    let failing = FailingMetrics::new(vec!["valgrind_instructions_per_decision".to_string()]);
+    let run = report::tests::results(
+        &[
+            ("plain/8/valgrind_instructions_per_decision", &[2_300.0]),
+            ("plain/64/valgrind_instructions_per_decision", &[2_390.0]),
+            ("plain/512/valgrind_instructions_per_decision", &[2_400.0]),
+        ],
+        &[
+            ("plain/8/valgrind_instructions_per_decision", &[2_300.0]),
+            ("plain/64/valgrind_instructions_per_decision", &[2_390.0]),
+            ("plain/512/valgrind_instructions_per_decision", &[2_400.0]),
+        ],
+    );
+    let targets = confirm_targets(&run, &gates, &growth, &failing, &plan).unwrap();
+    let expected: BTreeSet<(String, String, u32)> = [("pr", "plain", 8), ("pr", "plain", 512)]
+        .into_iter()
+        .map(|(s, c, w)| (s.to_string(), c.to_string(), w))
+        .collect();
+    assert_eq!(targets, expected);
+}
+
+#[test]
+fn a_run_refuses_an_explicit_growth_rule_with_unknown_cell_or_out_of_range_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_cells = [
+        cell("plain", "", ""),
+        cell("ticket", "", "smallest_size = 2"),
+        cell("cache-aware-held", "", "largest_size = 1024"),
+    ]
+    .concat();
+    let program = stand_in("1.0000");
+    let base = side("base", &dir.path().join("base"), &table_cells, &program);
+    let head = side("pr", &dir.path().join("head"), &table_cells, &program);
+    let out = dir.path().join("out");
+    let cases = [
+        (
+            "[[growth]]\ncell = \"unknown-cell\"\nmetric = \"valgrind_instructions_per_decision\"\nfrom = 8\nto = 512\nunder = 1.02\n",
+            "unknown-cell",
+        ),
+        (
+            "[[growth]]\ncell = \"ticket\"\nmetric = \"valgrind_instructions_per_decision\"\nfrom = 1\nto = 512\nunder = 1.02\n",
+            "2 workers at the least",
+        ),
+        (
+            "[[growth]]\ncell = \"cache-aware-held\"\nmetric = \"valgrind_instructions_per_decision\"\nfrom = 64\nto = 4096\nunder = 1.12\n",
+            "1024 workers at the most",
+        ),
+    ];
+    for (index, (text, word)) in cases.into_iter().enumerate() {
+        let file = dir.path().join(format!("bad-growth-{index}.toml"));
+        fs::write(&file, text).unwrap();
+        let asked = Settings {
+            cells: vec!["plain".to_string()],
+            repeats: 1,
+            ..settings(&out, base.clone(), head.clone())
+        };
+        let err = format!(
+            "{:#}",
+            run_cells(&asked, None, None, Some(&file)).unwrap_err()
+        );
+        assert!(err.contains(word), "{text:?} -> {err:?} lacks {word:?}");
+        assert!(!out.exists());
+    }
+}
+
+#[test]
+fn a_run_refuses_an_explicit_growth_rule_whose_sizes_or_metric_are_not_measured() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_cells = [cell("plain", "", ""), cell("admitted", "", "")].concat();
+    let program = stand_in("1.0000");
+    let make_side = |name: &'static str, folder: &Path| {
+        fs::create_dir_all(folder).unwrap();
+        let head = "sizes = [8, 64, 512]\ncounts = [100, 300]\n\
+                    [program.engine]\npackage = \"p\"\nbench = \"b\"\ncounted = \"decisions\"\n\
+                    allocations = \"allocations_per_decision\"\nnanos = \"ns_per_decision\"\n";
+        fs::write(folder.join("cells.toml"), format!("{head}{table_cells}")).unwrap();
+        fs::write(folder.join("engine"), &program).unwrap();
+        fs::set_permissions(folder.join("engine"), Permissions::from_mode(0o755)).unwrap();
+        Side::open(name, folder).unwrap()
+    };
+    let base = make_side("base", &dir.path().join("base"));
+    let head = make_side("pr", &dir.path().join("head"));
+
+    let gates = report::gates_of(None).unwrap();
+    let bars = Bars::default();
+    let no_counts = |_: &Count, _: &Path| -> Result<(Executed, f64)> { bail!("must not measure") };
+
+    let rule_16 = dir.path().join("rule-16.toml");
+    fs::write(
+        &rule_16,
+        "[[growth]]\ncell = \"plain\"\nmetric = \"valgrind_instructions_per_decision\"\nfrom = 16\nto = 512\nunder = 1.02\n",
+    )
+    .unwrap();
+    let loaded_16 = Growth::load_for_run(Some(&rule_16), &head.table).unwrap();
+    let out_16 = dir.path().join("out-16");
+    let asked_16 = Settings {
+        repeats: 1,
+        counters: Some(Counter::Valgrind),
+        ..settings(&out_16, base.clone(), head.clone())
+    };
+    let err_16 = format!(
+        "{:#}",
+        run_cells_with(&asked_16, &gates, &bars, &loaded_16, &no_counts).unwrap_err()
+    );
+    assert!(
+        err_16.contains("plain") && err_16.contains("16") && err_16.contains("[8, 64, 512]"),
+        "{err_16}"
+    );
+    assert!(!out_16.exists());
+
+    let rule_8 = dir.path().join("rule-8.toml");
+    fs::write(
+        &rule_8,
+        "[[growth]]\ncell = \"plain\"\nmetric = \"valgrind_instructions_per_decision\"\nfrom = 8\nto = 512\nunder = 1.02\n",
+    )
+    .unwrap();
+    let loaded_8 = Growth::load_for_run(Some(&rule_8), &head.table).unwrap();
+    let out_subset = dir.path().join("out-subset");
+    let asked_subset = Settings {
+        sizes: vec![64, 512],
+        repeats: 1,
+        counters: Some(Counter::Valgrind),
+        ..settings(&out_subset, base.clone(), head.clone())
+    };
+    let err_subset = format!(
+        "{:#}",
+        run_cells_with(&asked_subset, &gates, &bars, &loaded_8, &no_counts).unwrap_err()
+    );
+    assert!(
+        err_subset.contains("plain")
+            && err_subset.contains("8")
+            && err_subset.contains("[64, 512]"),
+        "{err_subset}"
+    );
+    assert!(!out_subset.exists());
+
+    let out_counter = dir.path().join("out-counter");
+    let asked_counter = Settings {
+        repeats: 1,
+        counters: Some(Counter::Perf),
+        ..settings(&out_counter, base, head)
+    };
+    let err_counter = format!(
+        "{:#}",
+        run_cells_with(&asked_counter, &gates, &bars, &loaded_8, &no_counts).unwrap_err()
+    );
+    assert!(
+        err_counter.contains("valgrind_instructions_per_decision")
+            && err_counter.contains("user_instructions_per_decision"),
+        "{err_counter}"
+    );
+    assert!(!out_counter.exists());
+
+    // Filtering `--cells admitted` leaves the rule for `plain` out of this run.
+    assert!(loaded_16
+        .check_run(
+            &["admitted"],
+            &[8, 64, 512],
+            Some(Counter::Valgrind.metric()),
+            "",
+        )
+        .is_ok());
+}
+
+#[test]
+fn mixed_metric_explicit_growth_file_runs_under_either_counter_and_marks_other_not_judged() {
+    let dir = tempfile::tempdir().unwrap();
+    let mixed_path = dir.path().join("mixed-growth.toml");
+    let mixed_toml = "\
+        [[growth]]\n\
+        cell = \"plain\"\n\
+        metric = \"valgrind_instructions_per_decision\"\n\
+        from = 8\n\
+        to = 512\n\
+        under = 1.02\n\
+        [[growth]]\n\
+        cell = \"plain\"\n\
+        metric = \"user_instructions_per_decision\"\n\
+        from = 8\n\
+        to = 512\n\
+        under = 1.02\n";
+    fs::write(&mixed_path, mixed_toml).unwrap();
+    let mixed = Growth::parse(mixed_toml).unwrap();
+
+    assert!(mixed
+        .check_run(&["plain"], &[8, 64, 512], Some(Counter::Perf.metric()), "")
+        .is_ok());
+    assert!(mixed
+        .check_run(
+            &["plain"],
+            &[8, 64, 512],
+            Some(Counter::Valgrind.metric()),
+            "",
+        )
+        .is_ok());
+
+    let no_counter_err = mixed
+        .check_run(&["plain"], &[8, 64, 512], None, "perf is not installed")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        no_counter_err.contains("perf is not installed"),
+        "{no_counter_err}"
+    );
+
+    let mismatched_sizes = Growth::parse(
+        "[[growth]]\n\
+         cell = \"plain\"\n\
+         metric = \"valgrind_instructions_per_decision\"\n\
+         from = 8\n\
+         to = 512\n\
+         under = 1.02\n\
+         [[growth]]\n\
+         cell = \"plain\"\n\
+         metric = \"user_instructions_per_decision\"\n\
+         from = 64\n\
+         to = 512\n\
+         under = 1.02\n",
+    )
+    .unwrap();
+    assert!(mismatched_sizes
+        .check_run(&["plain"], &[8, 64, 512], Some(Counter::Perf.metric()), "")
+        .is_err());
+
+    let no_bars = dir.path().join("no-bars.toml");
+    fs::write(&no_bars, "").unwrap();
+    let perf_run = report::tests::results(
+        &[],
+        &[
+            ("plain/8/user_instructions_per_decision", &[2_300.0]),
+            ("plain/64/user_instructions_per_decision", &[2_310.0]),
+            ("plain/512/user_instructions_per_decision", &[2_320.0]),
+        ],
+    );
+    let perf_rows = Scaling::of(&perf_run).judge(&mixed);
+    assert_eq!(perf_rows.len(), 2, "{perf_rows:?}");
+    assert_eq!(
+        perf_rows
+            .iter()
+            .find(|r| r.metric == "user_instructions_per_decision")
+            .unwrap()
+            .verdict,
+        crate::scaling::GrowthVerdict::Within
+    );
+    assert_eq!(
+        perf_rows
+            .iter()
+            .find(|r| r.metric == "valgrind_instructions_per_decision")
+            .unwrap()
+            .verdict,
+        crate::scaling::GrowthVerdict::NotJudged
+    );
+    let perf_pages = report::pages(
+        &perf_run,
+        &["plain"],
+        &[],
+        None,
+        Some(&no_bars),
+        Some(&mixed_path),
+        &FailingMetrics::default(),
+    )
+    .unwrap();
+    assert_eq!(perf_pages.code, 0, "{}", perf_pages.failures);
+    assert!(
+        perf_pages.scaling.contains("### Growth gate: PASS")
+            && perf_pages.scaling.contains("Not judged:")
+            && perf_pages
+                .scaling
+                .contains("`plain` (512/8, valgrind_instructions_per_decision):")
+            && !perf_pages.scaling.contains("(FAIL missing)"),
+        "{}",
+        perf_pages.scaling
+    );
+
+    let valgrind_run = report::tests::results(
+        &[],
+        &[
+            ("plain/8/valgrind_instructions_per_decision", &[2_300.0]),
+            ("plain/64/valgrind_instructions_per_decision", &[2_310.0]),
+            ("plain/512/valgrind_instructions_per_decision", &[2_320.0]),
+        ],
+    );
+    let valgrind_pages = report::pages(
+        &valgrind_run,
+        &["plain"],
+        &[],
+        None,
+        Some(&no_bars),
+        Some(&mixed_path),
+        &FailingMetrics::default(),
+    )
+    .unwrap();
+    assert_eq!(valgrind_pages.code, 0, "{}", valgrind_pages.failures);
+    assert!(
+        valgrind_pages.scaling.contains("### Growth gate: PASS")
+            && valgrind_pages
+                .scaling
+                .contains("`plain` (512/8, user_instructions_per_decision):")
+            && !valgrind_pages.scaling.contains("(FAIL missing)"),
+        "{}",
+        valgrind_pages.scaling
+    );
+
+    let uncounted_run = report::tests::results(
+        &[],
+        &[
+            ("plain/8/allocation_calls_per_decision", &[1.0]),
+            ("plain/64/allocation_calls_per_decision", &[1.0]),
+            ("plain/512/allocation_calls_per_decision", &[1.0]),
+        ],
+    );
+    let uncounted_pages = report::pages(
+        &uncounted_run,
+        &["plain"],
+        &[],
+        None,
+        Some(&no_bars),
+        Some(&mixed_path),
+        &FailingMetrics::default(),
+    )
+    .unwrap();
+    assert_eq!(uncounted_pages.code, 1, "{}", uncounted_pages.scaling);
+    assert!(
+        uncounted_pages.scaling.contains("(FAIL missing)"),
+        "{}",
+        uncounted_pages.scaling
+    );
+}
+
+#[test]
+fn a_run_with_unavailable_counter_includes_counters_note_in_growth_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_cells = cell("plain", "", "");
+    let program = stand_in("1.0000");
+    let make_side = |name: &'static str, folder: &Path| {
+        fs::create_dir_all(folder).unwrap();
+        let head = "sizes = [8, 64, 512]\ncounts = [100, 300]\n\
+                    [program.engine]\npackage = \"p\"\nbench = \"b\"\ncounted = \"decisions\"\n\
+                    allocations = \"allocations_per_decision\"\nnanos = \"ns_per_decision\"\n";
+        fs::write(folder.join("cells.toml"), format!("{head}{table_cells}")).unwrap();
+        fs::write(folder.join("engine"), &program).unwrap();
+        fs::set_permissions(folder.join("engine"), Permissions::from_mode(0o755)).unwrap();
+        Side::open(name, folder).unwrap()
+    };
+    let base = make_side("base", &dir.path().join("base"));
+    let head = make_side("pr", &dir.path().join("head"));
+    let gates = report::gates_of(None).unwrap();
+    let bars = Bars::default();
+    let no_counts = |_: &Count, _: &Path| -> Result<(Executed, f64)> { bail!("must not measure") };
+    let rule = dir.path().join("rule.toml");
+    fs::write(
+        &rule,
+        "[[growth]]\ncell = \"plain\"\nmetric = \"user_instructions_per_decision\"\nfrom = 8\nto = 512\nunder = 1.02\n",
+    )
+    .unwrap();
+    let loaded = Growth::load_for_run(Some(&rule), &head.table).unwrap();
+
+    for (note, expected) in [
+        ("perf is not installed", "perf is not installed"),
+        (
+            "instructions not counted, by request",
+            "instructions not counted, by request",
+        ),
+        ("", "no counter available"),
+    ] {
+        let out = dir.path().join(format!("out-{}", expected.len()));
+        let asked = Settings {
+            repeats: 1,
+            counters: None,
+            counters_note: note.to_string(),
+            ..settings(&out, base.clone(), head.clone())
+        };
+        let err = format!(
+            "{:#}",
+            run_cells_with(&asked, &gates, &bars, &loaded, &no_counts).unwrap_err()
+        );
+        assert!(
+            err.contains("user_instructions_per_decision")
+                && err.contains(expected)
+                && !err.contains("(none)"),
+            "note={note:?} -> {err:?}"
+        );
+        assert!(!out.exists());
+    }
+}

@@ -10,11 +10,11 @@ use smg_worker::{
 
 use super::*;
 use crate::{
-    document::spec::{Needs, PolicySpec},
+    document::spec::{BindingSpec, Needs, PolicySpec},
     engine::{
         decision::Targets,
         framework::{InTheWay, TieBand},
-        in_process::lists::PublishedList,
+        in_process::{lists::PublishedList, request::PlaceRequest},
         view::RequestFacts,
     },
     policies::random::Random,
@@ -28,16 +28,11 @@ impl InProcess {
 }
 
 thread_local! {
-    static LOOKUPS: Cell<u32> = const { Cell::new(0) };
     static KEEPING_ADMITTED: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
-pub(super) fn looked_up() {
-    LOOKUPS.with(|count| count.set(count.get() + 1));
-}
-
 pub(super) fn lookups() -> u32 {
-    LOOKUPS.with(Cell::get)
+    booked::tests::lookups()
 }
 
 pub(super) fn run_keeping_admitted() {
@@ -862,4 +857,68 @@ fn a_request_is_made_from_the_document_its_decision_is_made_under() {
     let generation = maker.generation.get().expect("the maker ran");
     assert_eq!(generation, document.generation);
     assert_eq!(pick.trace.generation, generation);
+}
+
+fn two_model_engine(first: &str, second: &str) -> &'static InProcess {
+    let mut doc = PolicySpec::preset("round_robin").expect("round_robin preset");
+    let pass = PolicySpec::preset("passthrough").expect("passthrough preset");
+    doc.profiles
+        .insert("second".to_owned(), pass.profiles["passthrough"].clone());
+    doc.bindings[0].matcher.model = first.to_owned();
+    let mut other = BindingSpec::default();
+    other.matcher.model = second.to_owned();
+    other.profile = Some("second".into());
+    doc.bindings.push(other);
+    Box::leak(Box::new(engine_of(&doc)))
+}
+
+#[test]
+fn another_model_takes_its_own_path_on_the_same_list() {
+    let workers = pool(4);
+    let pairs = [
+        ("a", "b"),
+        ("ab", "ac"),
+        ("abc", "axc"),
+        ("m-04", "m-05"),
+        ("model-7", "modxl-7"),
+        ("model-08", "modxl-08"),
+        ("bench-model", "bench-modex"),
+        ("bench-model", "bexch-model"),
+        ("model-len-16-aaa", "model-len-16-aab"),
+        ("model-len-17-aaaa", "model-len-17-aaab"),
+        ("model-len-17-aaaa", "model-lxn-17-aaaa"),
+        (
+            "meta-llama/Llama-3.1-8B-Instruct",
+            "meta-llama/Llama-3.1-8B-Instrucx",
+        ),
+        (
+            "deepseek-ai/DeepSeek-R1-Distill-Llama-70B",
+            "deepseek-ai/DeepSeek-R1-Distill-Llama-70X",
+        ),
+        (
+            "a-very-long-model-name-over-sixty-four-bytes-for-fallback-coverage-a",
+            "a-very-long-model-name-over-sixty-four-bytes-for-fallback-coverage-b",
+        ),
+        ("bench-model", "bench-model-2"),
+    ];
+    for (first, second) in pairs {
+        let engine = two_model_engine(first, second);
+        let list = PublishedList::new(Arc::clone(&workers));
+        let lent = list.lent();
+        let req_a = PlaceRequest::of(first, WorkerLists::Single(lent));
+        let placed_a = engine.place(&req_a).expect("first model places");
+        assert_eq!(placed_a.profile, "round_robin", "{first} vs {second}");
+
+        let req_b = PlaceRequest::of(second, WorkerLists::Single(lent));
+        let placed_b = engine.place(&req_b).expect("second model places");
+        assert_eq!(placed_b.profile, "second", "{first} vs {second}");
+        assert_eq!(
+            engine
+                .in_force()
+                .spec
+                .engine()
+                .binding_position(second, Phase::Single),
+            Some(1)
+        );
+    }
 }

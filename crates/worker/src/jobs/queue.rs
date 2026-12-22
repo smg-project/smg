@@ -64,6 +64,10 @@ pub trait JobHost: Send + Sync + 'static {
     fn accepted(&self, _job: &Self::Job) {}
     /// Called on failure before the job's status turns terminal.
     fn failed(&self, _job: &Self::Job) {}
+    /// Called on failure before the job's status turns terminal, with [`Self::mark_id`]'s id.
+    fn failed_with_id(&self, job: &Self::Job, _own_id: Option<&WorkerId>) {
+        self.failed(job);
+    }
 }
 
 /// The cancel marks available to a running job.
@@ -535,7 +539,7 @@ impl<H: JobHost> JobQueue<H> {
                 );
             }
             if result.is_err() {
-                host.failed(&job);
+                host.failed_with_id(&job, own_id.as_ref());
             }
             Self::record_job_completion(job_type, worker_url, start.elapsed(), &result, status_map);
             if let Some(id) = own_id {
@@ -758,7 +762,7 @@ impl<H: JobHost> JobQueue<H> {
                     );
                 }
                 if result.is_err() {
-                    host.failed(&job);
+                    host.failed_with_id(&job, own_id.as_ref());
                 }
                 Self::record_job_completion(job_type, &worker_url, duration, &result, &status_map);
                 if let Some(id) = own_id {

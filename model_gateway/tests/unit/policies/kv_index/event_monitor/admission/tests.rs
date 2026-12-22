@@ -10,8 +10,12 @@ use smg_worker::kv_events::{apply::convert_kv_block, batch_facts};
 use super::*;
 use crate::{
     policies::kv_index::event_monitor::recovery::{Cursor, GAP_CLEAR_THRESHOLD, RESTART_WINDOW},
-    routers::common::snapshot::test_support::kv_cache_cleared,
+    routers::{
+        common::snapshot::test_support::kv_cache_cleared, grpc::backend_client::BasicWorkerBuilder,
+    },
 };
+
+mod memory_returned;
 
 fn tokens_for(id: i64) -> Vec<u32> {
     (0..4u32).map(|i| (id as u32) * 16 + i).collect()
@@ -1622,6 +1626,7 @@ fn a_shared_stream_isolates_rank_restarts_and_routes_unranked_to_rank_zero() {
             RankTarget {
                 worker_id: sim.worker,
                 worker_url: "grpc://w1:9000".to_string(),
+                worker: Arc::new(BasicWorkerBuilder::new("grpc://w1:9000").build()),
                 index: WorkerIndexState::default(),
             },
         ),
@@ -1630,6 +1635,7 @@ fn a_shared_stream_isolates_rank_restarts_and_routes_unranked_to_rank_zero() {
             RankTarget {
                 worker_id: rank1_id,
                 worker_url: rank1_url.to_string(),
+                worker: Arc::new(BasicWorkerBuilder::new(rank1_url).build()),
                 index: WorkerIndexState::default(),
             },
         ),
@@ -1712,6 +1718,7 @@ fn a_shared_stream_records_sibling_stale_replay_and_resync_metrics_on_sibling_ur
                 RankTarget {
                     worker_id: sim.worker,
                     worker_url: "grpc://w1:9000".to_string(),
+                    worker: Arc::new(BasicWorkerBuilder::new("grpc://w1:9000").build()),
                     index: WorkerIndexState::default(),
                 },
             ),
@@ -1720,6 +1727,7 @@ fn a_shared_stream_records_sibling_stale_replay_and_resync_metrics_on_sibling_ur
                 RankTarget {
                     worker_id: rank1_id,
                     worker_url: rank1_url.to_string(),
+                    worker: Arc::new(BasicWorkerBuilder::new(rank1_url).build()),
                     index: WorkerIndexState::default(),
                 },
             ),

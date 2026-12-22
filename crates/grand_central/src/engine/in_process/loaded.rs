@@ -15,7 +15,7 @@ use crate::engine::{decision_engine::RequestMaker, view::Phase};
 use crate::{
     document::spec::AppliedSpec,
     engine::{
-        framework::admission::Admitted,
+        framework::admission::booked::Bookings,
         view::{FixedFacts, WorkerId},
     },
     store::GatewayId,
@@ -65,16 +65,16 @@ impl<'d> Loaded<'_, 'd> {
         self.reserved == Some(room)
     }
 
-    /// Tells `word` the admissions that keep the bookings of the leases of `generation`: this
-    /// document's own, read of it alone, or another's while it lives ([`InProcess::admitted_of`]).
-    pub(crate) fn booked_under(self, generation: u64, word: impl FnOnce(&Admitted)) {
+    /// Runs `word` on `generation`'s booking table: own document directly, else the index
+    /// ([`InProcess::bookings_of`]).
+    pub(crate) fn booked_under(self, generation: u64, word: impl FnOnce(&Bookings)) {
         let document = self.document;
         if generation == document.spec.generation() {
-            if let Some(admitted) = document.spec.engine().admitted() {
-                word(admitted);
+            if let Some(admitted) = document.spec.engine().admitted().filter(|on| on.holds()) {
+                word(admitted.bookings());
             }
-        } else if let Some(admitted) = self.object.admitted_of(generation) {
-            word(&admitted);
+        } else if let Some(table) = self.object.bookings_of(generation) {
+            word(&table);
         }
     }
 
@@ -113,7 +113,7 @@ impl<'d> Loaded<'_, 'd> {
         maker: &impl RequestMaker,
         phase: Phase,
         name: &[u8],
-    ) -> Option<Self> {
+    ) -> Option<(Self, bool)> {
         let document = self.document;
         let engine = document.spec.engine();
         let binding = match engine.binding_position(maker.model(), phase) {
@@ -123,14 +123,16 @@ impl<'d> Loaded<'_, 'd> {
             found => found,
         };
         let Some(binding) = binding else {
-            return Some(self);
+            return Some((self, false));
         };
-        let named = document.named(binding, name).ok()?;
-        let named = named.and_then(|(named, _)| named);
-        Some(named.map_or(self, |named| Self {
+        let found = document.named(binding, name).ok()?;
+        let accepted = found.is_some();
+        let named = found.and_then(|(named, _)| named);
+        let deciding = named.map_or(self, |named| Self {
             document: named,
             ..self
-        }))
+        });
+        Some((deciding, accepted))
     }
 }
 
@@ -200,8 +202,12 @@ impl InProcess {
         let mut stated = lent.facts.unwrap_or_default().iter();
         let facts_of = |_: &Arc<dyn Worker>| stated.next().copied().unwrap_or_default();
         let mut members = self.pool_members_with_fixed_facts(spec, lent.workers, facts_of);
-        if let (Some(records), Some(summary)) = (members.records.get_mut(), lent.cell.summary()) {
-            records.set_summary(summary);
+        if let Some(records) = members.records.get_mut() {
+            if let Some(summary) = lent.cell.summary() {
+                records.set_summary(summary);
+            } else if let Some(decode_members) = lent.cell.standalone_members() {
+                records.set_decode_members(decode_members);
+            }
         }
         members
     }
