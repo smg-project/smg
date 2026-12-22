@@ -759,36 +759,45 @@ class Normalizer:
         cache_salt = (event.cache_salt or None) or _salt_from_extra_keys(
             event.extra_keys, lora_name
         )
-        blocks_state = self.ranks.setdefault(rank, _RankState()).tiers.setdefault(tier, {})
-        if (lora_name is None or cache_salt is None) and event.parent_block_hash is not None:
-            parent = blocks_state.get(event.parent_block_hash)
-            if parent is not None:
-                lora_name = lora_name if lora_name is not None else parent[0][0]
-                cache_salt = cache_salt if cache_salt is not None else parent[0][1]
-        namespace = (lora_name, cache_salt)
-        all_seen = True
-        for block_hash in event.block_hashes:
-            record = blocks_state.get(block_hash)
-            if record is None:
-                all_seen = False
-                blocks_state[block_hash] = (namespace, None, 1)
-            else:
-                # A second physical copy: the digest stays, one more copy counted.
-                blocks_state[block_hash] = (namespace, record[1], min(record[2] + 1, COPIES_CAP))
-        if all_seen:
-            self.counts.duplicate_stores += 1
-        if event.group_idx is not None:
-            rank_state = self.ranks[rank]
-            explicit = event.kv_cache_spec_kind is not None
-            if not explicit or rank_state.kindless_copies:
-                for block_hash in event.block_hashes:
-                    rank_state.add_copy(
-                        tier, event.group_idx, block_hash, blocks_state[block_hash][2], explicit
-                    )
         if event.bigrams:
             self.counts.bigram_stores += 1
-        if self.hash_check is not None:
-            self._verify_hashes(blocks_state, event, width, lora_name, cache_salt)
+        if (
+            event.group_idx is not None
+            or event.kv_cache_spec_kind is None
+            or event.kv_cache_spec_kind in MAIN_ATTENTION_KINDS
+        ):
+            blocks_state = self.ranks.setdefault(rank, _RankState()).tiers.setdefault(tier, {})
+            if (lora_name is None or cache_salt is None) and event.parent_block_hash is not None:
+                parent = blocks_state.get(event.parent_block_hash)
+                if parent is not None:
+                    lora_name = lora_name if lora_name is not None else parent[0][0]
+                    cache_salt = cache_salt if cache_salt is not None else parent[0][1]
+            namespace = (lora_name, cache_salt)
+            all_seen = True
+            for block_hash in event.block_hashes:
+                record = blocks_state.get(block_hash)
+                if record is None:
+                    all_seen = False
+                    blocks_state[block_hash] = (namespace, None, 1)
+                else:
+                    # A second physical copy: the digest stays, one more copy counted.
+                    blocks_state[block_hash] = (
+                        namespace,
+                        record[1],
+                        min(record[2] + 1, COPIES_CAP),
+                    )
+            if all_seen:
+                self.counts.duplicate_stores += 1
+            if event.group_idx is not None:
+                rank_state = self.ranks[rank]
+                explicit = event.kv_cache_spec_kind is not None
+                if not explicit or rank_state.kindless_copies:
+                    for block_hash in event.block_hashes:
+                        rank_state.add_copy(
+                            tier, event.group_idx, block_hash, blocks_state[block_hash][2], explicit
+                        )
+            if self.hash_check is not None:
+                self._verify_hashes(blocks_state, event, width, lora_name, cache_salt)
 
         cache_level = _CACHE_LEVEL[tier]
         extra_keys = event.extra_keys or []

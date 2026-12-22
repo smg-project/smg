@@ -1675,6 +1675,38 @@ def test_unresolved_kindless_group_tracking_is_bounded_by_cap():
     assert norm.counts.dropped == {"malformed": 2, "non_main_attention_group": 1}
 
 
+def test_nameless_non_main_store_excluded_from_tier_accounting():
+    batches, counts = _normalize(
+        [
+            _batch(
+                [
+                    _store([1], [1, 2, 3, 4], group_idx=2),
+                    _store([1], [1, 2, 3, 4], kv_cache_spec_kind="sliding_window"),
+                ]
+            ),
+            _batch([{"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU"}]),
+            _batch(
+                [
+                    _store([1], [1, 2, 3, 4], group_idx=0, kv_cache_spec_kind="full_attention"),
+                    _store(
+                        [1],
+                        [1, 2, 3, 4],
+                        parent_block_hash="bad",
+                        group_idx=2,
+                        kv_cache_spec_kind="sliding_window",
+                    ),
+                ]
+            ),
+            _batch(
+                [{"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU", "group_idx": 2}]
+            ),
+        ]
+    )
+    assert len(batches[3].events) == 0
+    assert counts.duplicate_stores == 0
+    assert counts.dropped == {"malformed": 1, "non_main_attention_group": 1}
+
+
 # ---------------------------------------------------------------------------
 # Streaming: ranks, cursors, replay
 # ---------------------------------------------------------------------------

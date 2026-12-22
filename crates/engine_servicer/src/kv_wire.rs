@@ -944,7 +944,7 @@ struct RankState {
 
 impl RankState {
     fn main_seen(&self) -> bool {
-        self.groups.values().any(|&main| main)
+        self.main_shown || self.groups.values().any(|&main| main)
     }
 
     fn show_main(&mut self) {
@@ -1111,9 +1111,15 @@ fn valid_non_main_store(s: &WireStored, main_seen: bool) -> Option<(&str, Option
 }
 
 fn is_main_store(tail: &EventTail) -> bool {
-    match tail.kv_cache_spec_kind.as_deref() {
+    names_main(tail.kv_cache_spec_kind.as_deref(), tail.group_idx)
+}
+
+/// Whether a store shows its rank's main group. Must match `GroupsShown::show_batch` in
+/// `smg_worker`, whose first such store restarts a window-only worker.
+pub(crate) fn names_main(kind: Option<&str>, group_idx: Option<u32>) -> bool {
+    match kind {
         Some(kind) => MAIN_ATTENTION_KINDS.contains(&kind),
-        None => tail.group_idx.is_none(),
+        None => group_idx.is_none(),
     }
 }
 
@@ -1260,18 +1266,13 @@ impl Normalizer {
                 _ => {}
             }
         }
-        if self
-            .ranks
-            .get(&rank)
-            .is_some_and(|s| s.window_signal && !s.main_shown)
+        if !self.ranks.get(&rank).is_some_and(|s| s.main_shown)
             && batch
                 .events
                 .iter()
                 .any(|e| matches!(e, WireEvent::BlockStored(s) if valid_main_store(s)))
         {
-            if let Some(state) = self.ranks.get_mut(&rank) {
-                state.show_main();
-            }
+            self.ranks.entry(rank).or_default().show_main();
         }
         let mut kinds: HashMap<u32, (String, Option<u32>)> = HashMap::new();
         if let Some(state) = self
@@ -1589,85 +1590,93 @@ impl Normalizer {
             lora_name,
             cache_salt,
         };
-        let rank_state = self.ranks.entry(rank).or_default();
-        if !window_only && is_main_store(&stored.tail) && !rank_state.main_shown {
-            rank_state.show_main();
-        }
-        let blocks_state = rank_state.tiers.entry(tier as i32).or_default();
-        // A chain stays in one namespace, so a child fills what it omits from its parent:
-        // vLLM names the salt on block 0 only, while SGLang repeats it.
-        if (namespace.lora_name.is_none() || namespace.cache_salt.is_none())
-            && !blocks_state.namespaces.is_empty()
-        {
-            if let Some(parent) = stored
-                .parent_block_hash
-                .and_then(|parent| blocks_state.namespaces.get(&parent.0))
-            {
-                if namespace.lora_name.is_none() {
-                    namespace.lora_name.clone_from(&parent.lora_name);
-                }
-                if namespace.cache_salt.is_none() {
-                    namespace.cache_salt.clone_from(&parent.cache_salt);
-                }
-            }
-        }
-        let stored_namespace = (!namespace.is_empty()).then(|| Arc::new(namespace.clone()));
-        let explicit_main = stored.tail.kv_cache_spec_kind.is_some();
-        let main_group = (!window_only
-            && (!explicit_main || !blocks_state.kindless_copies.is_empty()))
-        .then_some(stored.tail.group_idx)
-        .flatten();
-        let mut all_seen = true;
-        for hash in &stored.block_hashes {
-            match blocks_state.copies.get_mut(&hash.0) {
-                Some(copies) => {
-                    *copies = copies.saturating_add(1).min(COPIES_CAP_U8);
-                    if let Some(ns) = &stored_namespace {
-                        blocks_state.namespaces.insert(hash.0, Arc::clone(ns));
-                    } else if !blocks_state.namespaces.is_empty() {
-                        blocks_state.namespaces.remove(&hash.0);
-                    }
-                }
-                None => {
-                    all_seen = false;
-                    blocks_state.copies.insert(hash.0, 1);
-                    if let Some(ns) = &stored_namespace {
-                        blocks_state.namespaces.insert(hash.0, Arc::clone(ns));
-                    }
-                }
-            }
-            if let Some(group) = main_group {
-                blocks_state.add_copy(group, hash.0, blocks_state.copies[&hash.0], explicit_main);
-            }
-        }
-        if let Some(g) = window_only.then_some(stored.tail.group_idx).flatten() {
-            blocks_state.add_kindless_window(g, &stored.block_hashes);
-        }
-        if all_seen {
-            self.counts.duplicate_stores += 1;
-        }
         if bigrams {
             self.counts.bigram_stores += 1;
         }
         if tail_aligned {
             self.counts.tail_aligned_stores += 1;
         }
-        if let Some(check) = self.hash_check {
-            verify_hashes(
-                check,
-                blocks_state,
-                &mut self.counts,
-                HashInput {
-                    hashes: &stored.block_hashes,
-                    parent: stored.parent_block_hash,
-                    tokens: &token_ids,
-                    width,
-                    bigram_words: bigram_words.as_deref(),
-                    extra_keys: stored.extra_keys.as_deref(),
-                    lora: stored.lora_id.is_some() || namespace.lora_name.is_some(),
-                    cache_salt: namespace.cache_salt.as_deref(),
-                },
-            );
+        let main_store = is_main_store(&stored.tail);
+        if main_store || stored.tail.group_idx.is_some() {
+            let rank_state = self.ranks.entry(rank).or_default();
+            if !window_only && main_store && !rank_state.main_shown {
+                rank_state.show_main();
+            }
+            let blocks_state = rank_state.tiers.entry(tier as i32).or_default();
+            // A chain stays in one namespace, so a child fills what it omits from its parent:
+            // vLLM names the salt on block 0 only, while SGLang repeats it.
+            if (namespace.lora_name.is_none() || namespace.cache_salt.is_none())
+                && !blocks_state.namespaces.is_empty()
+            {
+                if let Some(parent) = stored
+                    .parent_block_hash
+                    .and_then(|parent| blocks_state.namespaces.get(&parent.0))
+                {
+                    if namespace.lora_name.is_none() {
+                        namespace.lora_name.clone_from(&parent.lora_name);
+                    }
+                    if namespace.cache_salt.is_none() {
+                        namespace.cache_salt.clone_from(&parent.cache_salt);
+                    }
+                }
+            }
+            let stored_namespace = (!namespace.is_empty()).then(|| Arc::new(namespace.clone()));
+            let explicit_main = stored.tail.kv_cache_spec_kind.is_some();
+            let main_group = (!window_only
+                && (!explicit_main || !blocks_state.kindless_copies.is_empty()))
+            .then_some(stored.tail.group_idx)
+            .flatten();
+            let mut all_seen = true;
+            for hash in &stored.block_hashes {
+                match blocks_state.copies.get_mut(&hash.0) {
+                    Some(copies) => {
+                        *copies = copies.saturating_add(1).min(COPIES_CAP_U8);
+                        if let Some(ns) = &stored_namespace {
+                            blocks_state.namespaces.insert(hash.0, Arc::clone(ns));
+                        } else if !blocks_state.namespaces.is_empty() {
+                            blocks_state.namespaces.remove(&hash.0);
+                        }
+                    }
+                    None => {
+                        all_seen = false;
+                        blocks_state.copies.insert(hash.0, 1);
+                        if let Some(ns) = &stored_namespace {
+                            blocks_state.namespaces.insert(hash.0, Arc::clone(ns));
+                        }
+                    }
+                }
+                if let Some(group) = main_group {
+                    blocks_state.add_copy(
+                        group,
+                        hash.0,
+                        blocks_state.copies[&hash.0],
+                        explicit_main,
+                    );
+                }
+            }
+            if let Some(g) = window_only.then_some(stored.tail.group_idx).flatten() {
+                blocks_state.add_kindless_window(g, &stored.block_hashes);
+            }
+            if all_seen {
+                self.counts.duplicate_stores += 1;
+            }
+            if let Some(check) = self.hash_check {
+                verify_hashes(
+                    check,
+                    blocks_state,
+                    &mut self.counts,
+                    HashInput {
+                        hashes: &stored.block_hashes,
+                        parent: stored.parent_block_hash,
+                        tokens: &token_ids,
+                        width,
+                        bigram_words: bigram_words.as_deref(),
+                        extra_keys: stored.extra_keys.as_deref(),
+                        lora: stored.lora_id.is_some() || namespace.lora_name.is_some(),
+                        cache_salt: namespace.cache_salt.as_deref(),
+                    },
+                );
+            }
         }
 
         if window_only {

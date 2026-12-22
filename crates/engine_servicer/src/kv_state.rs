@@ -12,7 +12,7 @@ use prost::Message;
 use rustc_hash::FxHashMap;
 use smg_grpc_client::common_proto::{self as common, kv_cache_event, KvCacheTier};
 
-use crate::kv_wire::MAIN_ATTENTION_KINDS;
+use crate::kv_wire::{names_main, MAIN_ATTENTION_KINDS};
 
 /// The gateway's `COPIES_CAP` in `crates/worker/src/kv_events/apply.rs`, mirrored so a snapshot
 /// rebuilds the counts the gateway would hold.
@@ -507,11 +507,7 @@ impl LiveState {
                 return false;
             };
             !stored.blocks.is_empty()
-                && match (stored.kv_cache_spec_kind.as_deref(), stored.group_idx) {
-                    (Some(kind), _) => MAIN_ATTENTION_KINDS.contains(&kind),
-                    (None, None) => true,
-                    (None, Some(_)) => false,
-                }
+                && names_main(stored.kv_cache_spec_kind.as_deref(), stored.group_idx)
         });
         if has_main {
             let (main_shown, signals) = self.rank_signals.entry(batch.dp_rank).or_default();
@@ -619,7 +615,10 @@ impl LiveState {
     }
 
     fn store(&mut self, rank: Option<i32>, stored: &common::KvBlocksStored) {
-        if stored.blocks.is_empty() {
+        if stored.blocks.is_empty()
+            || (stored.group_idx.is_none()
+                && !names_main(stored.kv_cache_spec_kind.as_deref(), stored.group_idx))
+        {
             return;
         }
         let tier = tier_key(
