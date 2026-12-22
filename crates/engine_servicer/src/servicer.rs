@@ -373,6 +373,15 @@ impl Shared {
             state: Some(self.lifecycle_state()),
         }
     }
+
+    /// Moves the cached prompt tokens by source into their counters; a scrape calls it first.
+    pub(crate) fn take_cache_hits(&self) {
+        if let Some(client) = self.engine.client.get() {
+            for (engine_index, hits) in client.take_cache_hits() {
+                self.metrics.cache_hits(engine_index, &hits);
+            }
+        }
+    }
 }
 
 /// A running servicer's server: the gRPC listener on its runtime thread and
@@ -437,7 +446,11 @@ impl Server {
                     Arc::new(move || {
                         probe
                             .upgrade()
-                            .map(|state| state.shared().snapshot())
+                            .map(|state| {
+                                let shared = state.shared();
+                                shared.take_cache_hits();
+                                shared.snapshot()
+                            })
                             .unwrap_or_default()
                     }),
                 )
