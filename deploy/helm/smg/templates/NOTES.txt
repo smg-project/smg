@@ -3,7 +3,11 @@
 Router:
   Endpoint: http://{{ $fullname }}-router:{{ .Values.router.service.port }}
   Metrics:  http://{{ $fullname }}-router:{{ .Values.router.metrics.port }}/metrics
+{{- if include "smg.routerPolicySpec" . }}
+  Policy:   the policy spec in ConfigMap {{ $fullname }}-router-policy-spec (router.policySpec)
+{{- else }}
   Policy:   {{ .Values.router.policy }}
+{{- end }}
 
 {{- $sharedKey := or .Values.auth.apiKey .Values.auth.existingSecret }}
 {{- $controlPlaneKeys := or (.Values.auth.controlPlane).apiKeys (.Values.auth.controlPlane).existingSecret }}
