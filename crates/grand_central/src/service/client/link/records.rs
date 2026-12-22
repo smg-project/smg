@@ -201,12 +201,15 @@ impl Decode {
     }
 
     #[inline]
-    pub(super) fn restore(&mut self, call: u64, previous: Held) -> bool {
+    pub(super) fn restore(&mut self, call: u64, previous: Held, prefill: bool) -> bool {
         if self.call != call || self.side.sent.is_some() {
             return false;
         }
         self.call = 0;
         let _ = self.side.replaced_by(previous);
+        if !prefill {
+            self.side.dated_anew();
+        }
         true
     }
 

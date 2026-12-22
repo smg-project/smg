@@ -1246,11 +1246,11 @@ impl Shared {
             });
             if provisional.is_for(lease.id) {
                 let mut state = self.state.lock();
-                // Undo a lease or decode replacement `read_decide` provisionally entered before
-                // send failed, even while its release waits in `line`: it was never dispatched and
-                // the release still follows, whereas other late releases stay listed until sent.
-                state.rollback(mem::take(&mut provisional), ended(&frame));
-                Self::report_locked(state, frame, side == Side::Single);
+                // Undo a provisional `read_decide` entry on failed delivery; skip reporting when a
+                // provisional decode replacement was superseded or already ended.
+                if state.rollback(mem::take(&mut provisional), ended(&frame)) {
+                    Self::report_locked(state, frame, side == Side::Single);
+                }
             } else {
                 self.report(frame, side == Side::Single);
             }

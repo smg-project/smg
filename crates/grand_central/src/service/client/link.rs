@@ -812,25 +812,23 @@ impl State {
         }
     }
 
-    fn rollback(&mut self, provisional: Provisional, ended: Option<(u64, Side)>) {
+    fn rollback(&mut self, provisional: Provisional, ended: Option<(u64, Side)>) -> bool {
         if provisional.entered.is_some() {
             self.left(ended);
-            return;
+            return true;
         }
-        if let Some(ReplacedDecode {
+        let Some(ReplacedDecode {
             lease,
             call,
             previous,
         }) = provisional.decode
-        {
-            let restored = self
-                .decodes
-                .get_mut(&lease)
-                .is_some_and(|decode| decode.restore(call, previous));
-            if restored && !self.leases.contains_key(&lease) {
-                self.left(Some((lease, Side::Decode)));
-            }
-        }
+        else {
+            return true;
+        };
+        let prefill = self.leases.contains_key(&lease);
+        self.decodes
+            .get_mut(&lease)
+            .is_some_and(|decode| decode.restore(call, previous, prefill))
     }
 
     fn waits(&mut self, lease: u64) -> Option<Arc<Mark>> {

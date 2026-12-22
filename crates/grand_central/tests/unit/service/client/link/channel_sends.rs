@@ -14,7 +14,10 @@ use parking_lot::Mutex;
 use tokio::{runtime::Builder, sync::Notify};
 
 use super::*;
-use crate::service::proto::{Dispatched, LeaseKind, Pair, Pick};
+use crate::{
+    service::proto::{Dispatched, LeaseKind, Pair, Pick},
+    tracking::lease::LeaseId,
+};
 
 struct FnWaker<F: Fn() + Send + Sync> {
     ran: AtomicBool,
@@ -178,6 +181,7 @@ fn picked_prefill_with_chosen_decode(
     decide_answer::Answer::Decision(Decision {
         leases: vec![Lease {
             id: lease,
+            term: lease >> LeaseId::MINTED_UNDER,
             kind: LeaseKind::Credit.into(),
             side: Side::Prefill.into(),
             dispatch_ttl_ms: 10_000,
@@ -201,6 +205,7 @@ fn picked_decode_call(lease: u64, prefill: u64, decode: u64) -> decide_answer::A
     decide_answer::Answer::Decision(Decision {
         leases: vec![Lease {
             id: lease,
+            term: lease >> LeaseId::MINTED_UNDER,
             kind: LeaseKind::Credit.into(),
             side: Side::Decode.into(),
             session_key: 10,
@@ -879,11 +884,12 @@ fn late_decode_of_reply_with_closed_reports_preserves_pair_decode_on_hello() {
 }
 
 #[test]
-fn raced_decode_of_rollback_skips_superseded_and_prunes_after_prefill_end() {
+fn raced_decode_of_rollback_skips_superseded_and_reconciles_ended_prefill() {
     block_in_thread(
         "raced decode_of rollback guards superseding retry and ended prefill",
         || async {
-            // Superseding retry (`again: true`) with the same request id and worker must stay.
+            // Superseding retry (`again: true`) after redial with writable reports must not be
+            // overwritten or ended by the stale session's failed delivery.
             let mut peer = Peer::speaking(8, PAGED_FROM);
             peer.read_hello().await;
             let link = peer.link.clone();
@@ -930,13 +936,21 @@ fn raced_decode_of_rollback_skips_superseded_and_prunes_after_prefill_end() {
             let _ = within(peer.requests.next())
                 .await
                 .expect("decode_of ask sent");
-            peer.reports = Box::pin(tokio_stream::empty());
 
-            let retry_slot = Arc::new(Mutex::new(None));
-            let retry_hook = Arc::clone(&retry_slot);
+            let peer_slot = Rc::new(RefCell::new(Some(peer)));
+            let old_slot = Rc::new(RefCell::new(None));
+            let retry_slot = Rc::new(RefCell::new(None));
+            let peer_hook = Rc::clone(&peer_slot);
+            let old_hook = Rc::clone(&old_slot);
+            let retry_hook = Rc::clone(&retry_slot);
             let link_hook = link.clone();
             let _clear = session::test_hook::on_before_decide_send(move || {
                 drop(raced_decode);
+                let mut peer_ref = peer_hook.borrow_mut();
+                let peer_mut = peer_ref.as_mut().expect("peer stands");
+                *old_hook.borrow_mut() = Some(peer_mut.redial_speaking(8, PAGED_FROM));
+                let next_session = link_hook.session().expect("replacement session stands");
+                assert_ne!(next_session, session);
                 let retry = link_hook
                     .shared
                     .begin_kept(
@@ -950,15 +964,15 @@ fn raced_decode_of_rollback_skips_superseded_and_prunes_after_prefill_end() {
                     )
                     .expect("retry decode_of queued");
                 link_hook.shared.read_decide(
-                    session,
+                    next_session,
                     DecideAnswer {
                         request_id: vec![2],
                         term: WELCOME_TERM,
-                        answer: Some(picked_decode_call(93, 70, 82)),
+                        answer: Some(picked_decode_call(93, 70, 84)),
                         encode: None,
                     },
                 );
-                *retry_hook.lock() = Some(retry);
+                *retry_hook.borrow_mut() = Some(retry);
             });
             link.shared.read_decide(
                 session,
@@ -969,14 +983,32 @@ fn raced_decode_of_rollback_skips_superseded_and_prunes_after_prefill_end() {
                     encode: None,
                 },
             );
-            let retry = retry_slot.lock().take().expect("retry installed");
+            drop(old_slot.borrow_mut().take());
+            let mut next_peer = peer_slot.borrow_mut().take().expect("replacement peer");
+            let retry = retry_slot.borrow_mut().take().expect("retry installed");
             let _ = within(retry.wait()).await.expect("retry delivered");
+            // Drain replacement Hello and its page; no stale Released may follow.
+            let _ = within(next_peer.reports.next())
+                .await
+                .expect("replacement hello");
+            let page = within(next_peer.reports.next())
+                .await
+                .expect("replacement hello page");
+            assert!(matches!(
+                page.frame,
+                Some(gateway_frame::Frame::HelloPage(_))
+            ));
+            assert!(
+                poll(pin!(next_peer.reports.next())).is_pending(),
+                "stale decode_of failure must not send Released on replacement session"
+            );
+            assert!(link.shared.state().line.is_empty());
             let (count, listed) = hello_leases(&link);
             assert_eq!(count, 2);
             let decode = listed
                 .iter()
                 .find(|a| a.lease.as_ref().map(Lease::side) == Some(Side::Decode))
-                .expect("decode listed");
+                .expect("retry decode stays listed");
             assert_eq!(
                 (
                     decode.worker_id,
@@ -985,10 +1017,190 @@ fn raced_decode_of_rollback_skips_superseded_and_prunes_after_prefill_end() {
                     decode.request_id.as_slice(),
                     decode.lease.as_ref().map(|l| (l.kind(), l.session_key)),
                 ),
-                (82, false, false, &[2u8][..], Some((LeaseKind::Credit, 10)))
+                (84, false, false, &[2u8][..], Some((LeaseKind::Credit, 10)))
             );
 
-            // Prefill completing while unlocked must not leave a restored chosen decode behind.
+            // An in-flight `again: true` retry after redial (taken_back ran, answer not yet back)
+            // must also suppress the stale release.
+            let mut flight_peer = Peer::speaking(8, PAGED_FROM);
+            flight_peer.read_hello().await;
+            let flight_link = flight_peer.link.clone();
+            let flight_session = flight_link.session().expect("session stands");
+            let pair_pending = flight_link
+                .shared
+                .begin_kept(request(10), None, 0)
+                .expect("pair ask queued");
+            let _ = within(flight_peer.requests.next()).await.expect("pair ask");
+            flight_link.shared.read_decide(
+                flight_session,
+                DecideAnswer {
+                    request_id: vec![10],
+                    term: WELCOME_TERM,
+                    answer: Some(picked_prefill_with_chosen_decode(95, 70, 80)),
+                    encode: None,
+                },
+            );
+            let _ = within(pair_pending.wait()).await.expect("pair delivered");
+            flight_link.queue_frame(gateway_frame::Frame::Dispatched(Dispatched {
+                lease_id: 95,
+                target_index: 0,
+                side: Side::Prefill.into(),
+                since_decision_micros: 0,
+            }));
+            let _ = within(flight_peer.reports.next()).await.expect("dispatch");
+            let raced_flight = flight_link
+                .shared
+                .begin_kept(
+                    DecideRequest {
+                        decode_of: Some(95),
+                        ..request(11)
+                    },
+                    None,
+                    0,
+                )
+                .expect("decode_of queued");
+            let _ = within(flight_peer.requests.next())
+                .await
+                .expect("decode_of sent");
+            let f_peer_slot = Rc::new(RefCell::new(Some(flight_peer)));
+            let f_old_slot = Rc::new(RefCell::new(None));
+            let f_retry_slot = Rc::new(RefCell::new(None));
+            let f_peer_hook = Rc::clone(&f_peer_slot);
+            let f_old_hook = Rc::clone(&f_old_slot);
+            let f_retry_hook = Rc::clone(&f_retry_slot);
+            let f_link_hook = flight_link.clone();
+            let _clear = session::test_hook::on_before_decide_send(move || {
+                drop(raced_flight);
+                let mut peer_ref = f_peer_hook.borrow_mut();
+                let peer_mut = peer_ref.as_mut().expect("peer stands");
+                *f_old_hook.borrow_mut() = Some(peer_mut.redial_speaking(8, PAGED_FROM));
+                let retry = f_link_hook
+                    .shared
+                    .begin_kept(
+                        DecideRequest {
+                            decode_of: Some(95),
+                            again: true,
+                            ..request(11)
+                        },
+                        None,
+                        0,
+                    )
+                    .expect("in-flight retry queued");
+                *f_retry_hook.borrow_mut() = Some(retry);
+            });
+            flight_link.shared.read_decide(
+                flight_session,
+                DecideAnswer {
+                    request_id: vec![11],
+                    term: WELCOME_TERM,
+                    answer: Some(picked_decode_call(95, 70, 82)),
+                    encode: None,
+                },
+            );
+            drop(f_old_slot.borrow_mut().take());
+            let mut next_flight = f_peer_slot.borrow_mut().take().expect("replacement peer");
+            let _retry_in_flight = f_retry_slot.borrow_mut().take().expect("retry in flight");
+            let _ = within(next_flight.reports.next()).await.expect("hello");
+            let _ = within(next_flight.reports.next()).await.expect("page");
+            assert!(
+                poll(pin!(next_flight.reports.next())).is_pending(),
+                "stale decode_of must not release an in-flight again retry"
+            );
+            assert!(flight_link.shared.state().line.is_empty());
+            let (f_count, f_listed) = hello_leases(&flight_link);
+            assert_eq!(f_count, 2);
+            let f_decode = f_listed
+                .iter()
+                .find(|a| a.lease.as_ref().map(Lease::side) == Some(Side::Decode))
+                .expect("chosen decode stays while again is in flight");
+            assert_eq!((f_decode.worker_id, f_decode.chosen), (80, true));
+
+            // Prefill completing while unlocked with reports open removes decode immediately and
+            // reports only Side::Decode (no whole-pair double release).
+            let mut open_peer = Peer::speaking(8, PAGED_FROM);
+            open_peer.read_hello().await;
+            let open_link = open_peer.link.clone();
+            let open_session = open_link.session().expect("session stands");
+            let pair_pending = open_link
+                .shared
+                .begin_kept(request(12), None, 0)
+                .expect("pair queued");
+            let _ = within(open_peer.requests.next()).await.expect("pair sent");
+            open_link.shared.read_decide(
+                open_session,
+                DecideAnswer {
+                    request_id: vec![12],
+                    term: WELCOME_TERM,
+                    answer: Some(picked_prefill_with_chosen_decode(96, 70, 80)),
+                    encode: None,
+                },
+            );
+            let _ = within(pair_pending.wait()).await.expect("pair delivered");
+            let open_wait = open_link.waits_put_out(96).expect("pair wait");
+            open_link.queue_frame(gateway_frame::Frame::Dispatched(Dispatched {
+                lease_id: 96,
+                target_index: 0,
+                side: Side::Prefill.into(),
+                since_decision_micros: 0,
+            }));
+            let _ = within(open_peer.reports.next()).await.expect("dispatch");
+            let raced_open = open_link
+                .shared
+                .begin_kept(
+                    DecideRequest {
+                        decode_of: Some(96),
+                        ..request(13)
+                    },
+                    None,
+                    0,
+                )
+                .expect("decode_of queued");
+            let _ = within(open_peer.requests.next()).await.expect("decode_of");
+            let open_hook = open_link.clone();
+            let _clear = session::test_hook::on_before_decide_send(move || {
+                drop(raced_open);
+                open_hook.queue_frame(gateway_frame::Frame::Completed(Completed {
+                    lease_id: 96,
+                    side: Side::Prefill.into(),
+                    ..Completed::default()
+                }));
+            });
+            open_link.shared.read_decide(
+                open_session,
+                DecideAnswer {
+                    request_id: vec![13],
+                    term: WELCOME_TERM,
+                    answer: Some(picked_decode_call(96, 70, 82)),
+                    encode: None,
+                },
+            );
+            assert!(!open_link.shared.state().leases.contains_key(&96));
+            assert!(!open_link.shared.state().decodes.contains_key(&96));
+            assert!(open_link.shared.state().line.is_empty());
+            assert!(!open_wait.put_out());
+            assert_eq!(hello_leases(&open_link), (0, Vec::new()));
+            let completed_frame = within(open_peer.reports.next())
+                .await
+                .expect("prefill completion");
+            assert_eq!(
+                completed_frame.frame,
+                Some(gateway_frame::Frame::Completed(Completed {
+                    lease_id: 96,
+                    side: Side::Prefill.into(),
+                    ..Completed::default()
+                }))
+            );
+            let released_frame = within(open_peer.reports.next())
+                .await
+                .expect("decode release");
+            assert_eq!(
+                released_frame.frame,
+                Some(release(96, Side::Decode, released::Reason::LateDecision))
+            );
+
+            // Prefill completing while unlocked before reports close (unread Completed dropped by
+            // hand_back) with a ticket held keeps the restored decode listed while its release
+            // waits in `line` so the next Hello still pages a pair, then removes it on redial.
             let mut end_peer = Peer::speaking(8, PAGED_FROM);
             end_peer.read_hello().await;
             let end_link = end_peer.link.clone();
@@ -1013,6 +1225,25 @@ fn raced_decode_of_rollback_skips_superseded_and_prunes_after_prefill_end() {
             let _ = within(pair_pending.wait())
                 .await
                 .expect("prefill pair delivered");
+            let ticket_pending = end_link
+                .shared
+                .begin_kept(request(14), None, 0)
+                .expect("ticket ask queued");
+            let _ = within(end_peer.requests.next())
+                .await
+                .expect("ticket ask sent");
+            end_link.shared.read_decide(
+                end_session,
+                DecideAnswer {
+                    request_id: vec![14],
+                    term: WELCOME_TERM,
+                    answer: Some(queued_ticket(500)),
+                    encode: None,
+                },
+            );
+            let _ = within(ticket_pending.wait())
+                .await
+                .expect("ticket delivered");
             let wait = end_link.waits_put_out(94).expect("pair wait stands");
             end_link.queue_frame(gateway_frame::Frame::Dispatched(Dispatched {
                 lease_id: 94,
@@ -1023,6 +1254,18 @@ fn raced_decode_of_rollback_skips_superseded_and_prunes_after_prefill_end() {
             let _ = within(end_peer.reports.next())
                 .await
                 .expect("prefill dispatch reported");
+            // Age the chosen decode past REMEMBERED_FOR to prove rollback dates it anew.
+            if let Some(aged) = Instant::now().checked_sub(REMEMBERED_FOR + Duration::from_secs(30))
+            {
+                end_link
+                    .shared
+                    .state()
+                    .decodes
+                    .get_mut(&94)
+                    .expect("decode")
+                    .side
+                    .made = aged;
+            }
 
             let raced_decode = end_link
                 .shared
@@ -1062,18 +1305,388 @@ fn raced_decode_of_rollback_skips_superseded_and_prunes_after_prefill_end() {
                 let state = end_link.shared.state();
                 assert!(!state.leases.contains_key(&94));
                 assert!(
-                    !state.decodes.contains_key(&94),
-                    "restored chosen decode must leave once its prefill already ended"
+                    state.decodes.contains_key(&94),
+                    "restored decode stays listed while its release waits in line"
                 );
                 assert_eq!(state.line.len(), 1);
             }
-            assert!(
-                !wait.put_out(),
-                "wait mark ends with restored chosen decode"
+            assert!(!wait.put_out(), "wait mark ends when release joins line");
+            let frames = end_link.shared.hello(GATEWAY, WELCOME_TERM, PAGED_FROM);
+            let Some(gateway_frame::Frame::Hello(hello)) =
+                frames.first().and_then(|f| f.frame.as_ref())
+            else {
+                panic!("hello frame missing");
+            };
+            assert!(!hello.resume, "held ticket suppresses Hello.resume");
+            let (count, listed) = hello_leases(&end_link);
+            assert_eq!(
+                count, 1,
+                "hello still pages a pair side so unlisted prefill frees"
             );
+            assert_eq!(listed.len(), 1);
+            assert_eq!(
+                (
+                    listed[0].worker_id,
+                    listed[0].dispatched,
+                    listed[0].chosen,
+                    listed[0].lease.as_ref().map(|l| (l.side(), l.kind())),
+                ),
+                (80, false, true, Some((Side::Decode, LeaseKind::Credit)))
+            );
+
+            let _old = end_peer.redial_speaking(8, PAGED_FROM);
+            let _ = within(end_peer.reports.next()).await.expect("redial hello");
+            let _ = within(end_peer.reports.next()).await.expect("redial page");
+            let replayed = within(end_peer.reports.next())
+                .await
+                .expect("replayed decode release");
+            assert_eq!(
+                replayed.frame,
+                Some(release(94, Side::Decode, released::Reason::LateDecision))
+            );
+            assert!(end_link.shared.state().leases.is_empty());
+            assert!(end_link.shared.state().decodes.is_empty());
+            assert!(end_link.shared.state().line.is_empty());
             assert_eq!(hello_leases(&end_link), (0, Vec::new()));
         },
     );
+}
+
+#[cfg(feature = "controller")]
+#[tokio::test]
+async fn raced_decode_of_ended_prefill_redial_with_ticket_frees_controller_pair() {
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    use tokio::sync::oneshot;
+    use tokio_stream::wrappers::ReceiverStream;
+    use tonic::{metadata::AsciiMetadataValue, Request};
+
+    use crate::{
+        engine::{
+            decision::{Pair as EnginePair, Target as EngineTarget, Targets},
+            sticky_sessions::SessionVerdict,
+            view::{fingerprint, Session as EngineSession, WorkerId},
+        },
+        service::{
+            client::hello,
+            controller::{
+                Config, Controller, Listener, Scope, State as ControllerState, PRINCIPAL_ENTRY,
+            },
+        },
+        store::{
+            DecodeMark, DecodeSide, GatewayId, LeaseRecord, LeaseState, MemoryStore, PickRecord,
+        },
+        tracking::lease::{
+            Dispatch, Lease as TrackedLease, LeaseKind as TrackedKind, Side as TrackedSide,
+        },
+    };
+
+    let loopback = || SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let mut cfg = Config::of(
+        "test-controller".to_owned(),
+        vec![
+            Listener::of("gateway".to_owned(), loopback(), vec![Scope::Gateway], None),
+            Listener::of("control".to_owned(), loopback(), vec![Scope::Control], None),
+            Listener::of(
+                "replication".to_owned(),
+                loopback(),
+                vec![Scope::Replication],
+                None,
+            ),
+        ],
+        loopback(),
+    );
+    cfg.shutdown_settle = Duration::from_millis(50);
+    cfg.shutdown_grace = Duration::from_secs(5);
+    cfg.decide_shards = 1;
+
+    let mut controller = Controller::bind(cfg).await.expect("bind");
+    controller
+        .identity_as_told("gateway")
+        .expect("gateway listener");
+    let addresses = controller.addresses();
+    let mut readiness = controller.readiness();
+    let store = controller.store();
+    let gateway = GatewayId(fingerprint(GATEWAY.as_bytes()));
+
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let probe = async {
+        assert_eq!(
+            readiness.wait_for(ControllerState::Leader).await,
+            Some(ControllerState::Leader)
+        );
+        let addr = addresses.of(Scope::Gateway).expect("gateway listener");
+        let mut client = GrandCentralClient::connect(format!("http://{addr}"))
+            .await
+            .expect("connect");
+
+        let stating = |stream: ReceiverStream<GatewayFrame>| {
+            let mut req = Request::new(stream);
+            req.metadata_mut()
+                .insert(PRINCIPAL_ENTRY, AsciiMetadataValue::from_static(GATEWAY));
+            req
+        };
+
+        // Open initial session to learn leading term and establish gateway seat.
+        let (first_tx, first_rx) = mpsc::channel(8);
+        let mut first_in = client
+            .session(stating(ReceiverStream::new(first_rx)))
+            .await
+            .expect("first session")
+            .into_inner();
+        let initial_hello = hello(GATEWAY, 0, 0, Vec::new());
+        first_tx.send(initial_hello).await.expect("send hello");
+        let welcome_frame = within(first_in.message())
+            .await
+            .expect("welcome ok")
+            .expect("welcome frame");
+        let leading = welcome_frame.term;
+        assert!(matches!(
+            welcome_frame.frame,
+            Some(controller_frame::Frame::Welcome(_))
+        ));
+
+        // File pair on controller: Prefill 70 dispatched, Decode 82 issued by decode_of call.
+        let lease_id = (leading << LeaseId::MINTED_UNDER) | 94;
+        let now = StdInstant::now();
+        let mut chosen_targets = Targets::new();
+        chosen_targets.push(EngineTarget {
+            id: WorkerId(70),
+            dp_rank: 0,
+            pair: Some(EnginePair {
+                decode_id: WorkerId(80),
+                decode_dp_rank: 1,
+                ..EnginePair::default()
+            }),
+            ..EngineTarget::default()
+        });
+        let prefill_record = LeaseRecord {
+            lease: TrackedLease {
+                id: LeaseId(lease_id),
+                kind: TrackedKind::Credit,
+                side: TrackedSide::Prefill,
+                booked: WorkerId(70),
+                ..TrackedLease::default()
+            },
+            gateway,
+            request: 3,
+            target: WorkerId(70),
+            picked: PickRecord::of(&chosen_targets),
+            decode: Some(DecodeMark),
+            untold: false,
+            term: leading,
+            issued_at: now,
+            dispatch_deadline: now + Duration::from_secs(600),
+            state: LeaseState::ISSUED,
+        };
+        let chosen_decode = DecodeSide {
+            target: WorkerId(80),
+            picked: PickRecord::of_decodes(&chosen_targets),
+            session: EngineSession::NONE,
+            session_verdict: SessionVerdict::None,
+            state: LeaseState::Chosen,
+            tokens: 0,
+            target_index: 0,
+            untold: false,
+        };
+        store
+            .issue_pair(prefill_record, chosen_decode)
+            .expect("issue pair");
+        assert!(store.dispatched(
+            gateway,
+            LeaseId(lease_id),
+            Dispatch {
+                target_index: 0,
+                side: TrackedSide::Prefill,
+                ..Dispatch::default()
+            },
+            now,
+        ));
+        let mut called_targets = Targets::new();
+        called_targets.push(EngineTarget {
+            id: WorkerId(70),
+            dp_rank: 0,
+            pair: Some(EnginePair {
+                decode_id: WorkerId(82),
+                decode_dp_rank: 1,
+                ..EnginePair::default()
+            }),
+            ..EngineTarget::default()
+        });
+        let issued_decode = DecodeSide {
+            target: WorkerId(82),
+            picked: PickRecord::of_decodes(&called_targets),
+            session: EngineSession::from_raw(10),
+            session_verdict: SessionVerdict::None,
+            state: LeaseState::ISSUED,
+            tokens: 0,
+            target_index: 0,
+            untold: false,
+        };
+        store
+            .issue_decode(gateway, LeaseId(lease_id), issued_decode, now)
+            .expect("issue decode");
+        assert_eq!(MemoryStore::live(&store, gateway), 1);
+        assert_eq!(
+            store.dispatched_sides(gateway, true),
+            vec![(LeaseId(lease_id), Some(TrackedSide::Prefill))]
+        );
+
+        // Drop first session so controller enters grace period.
+        drop(first_tx);
+        drop(first_in);
+
+        // Reproduce the gateway race: ticket held (`Hello.resume == false`), unread Prefill
+        // Completed dropped by `hand_back`, and `decode_of` send failing after `enter`.
+        let mut peer = Peer::speaking(8, PAGED_FROM);
+        peer.read_hello().await;
+        let link = peer.link.clone();
+        let link_session = link.session().expect("session stands");
+
+        let pair_pending = link
+            .shared
+            .begin_kept(request(3), None, 0)
+            .expect("pair queued");
+        let _ = within(peer.requests.next()).await.expect("pair sent");
+        link.shared.read_decide(
+            link_session,
+            DecideAnswer {
+                request_id: vec![3],
+                term: WELCOME_TERM,
+                answer: Some(picked_prefill_with_chosen_decode(lease_id, 70, 80)),
+                encode: None,
+            },
+        );
+        let _ = within(pair_pending.wait()).await.expect("pair delivered");
+        let ticket_pending = link
+            .shared
+            .begin_kept(request(4), None, 0)
+            .expect("ticket queued");
+        let _ = within(peer.requests.next()).await.expect("ticket sent");
+        link.shared.read_decide(
+            link_session,
+            DecideAnswer {
+                request_id: vec![4],
+                term: WELCOME_TERM,
+                answer: Some(queued_ticket(500)),
+                encode: None,
+            },
+        );
+        let _ = within(ticket_pending.wait())
+            .await
+            .expect("ticket delivered");
+        link.queue_frame(gateway_frame::Frame::Dispatched(Dispatched {
+            lease_id,
+            target_index: 0,
+            side: Side::Prefill.into(),
+            since_decision_micros: 0,
+        }));
+        let _ = within(peer.reports.next()).await.expect("dispatch");
+        let raced_decode = link
+            .shared
+            .begin_kept(
+                DecideRequest {
+                    decode_of: Some(lease_id),
+                    ..request(5)
+                },
+                None,
+                0,
+            )
+            .expect("decode_of queued");
+        let _ = within(peer.requests.next()).await.expect("decode_of sent");
+        let reports = mem::replace(&mut peer.reports, Box::pin(tokio_stream::empty()));
+        let hook_link = link.clone();
+        let _clear = session::test_hook::on_before_decide_send(move || {
+            drop(raced_decode);
+            hook_link.queue_frame(gateway_frame::Frame::Completed(Completed {
+                lease_id,
+                side: Side::Prefill.into(),
+                ..Completed::default()
+            }));
+            drop(reports);
+        });
+        link.shared.read_decide(
+            link_session,
+            DecideAnswer {
+                request_id: vec![5],
+                term: WELCOME_TERM,
+                answer: Some(picked_decode_call(lease_id, 70, 82)),
+                encode: None,
+            },
+        );
+
+        // Redial within grace to the real controller using the link's actual Hello + pages
+        // and replayed line frames.
+        let _old = peer.redial_speaking(8, PAGED_FROM);
+        let (second_tx, second_rx) = mpsc::channel(16);
+        let mut second_in = client
+            .session(stating(ReceiverStream::new(second_rx)))
+            .await
+            .expect("second session")
+            .into_inner();
+        let first_frame = within(peer.reports.next()).await.expect("redial hello");
+        let Some(gateway_frame::Frame::Hello(ref said_hello)) = first_frame.frame else {
+            panic!("expected Hello, got {first_frame:?}");
+        };
+        assert!(!said_hello.resume, "ticket 500 keeps Hello.resume false");
+        let page_count = usize::from(said_hello.lease_count > 0);
+        let mut hello_frame = first_frame;
+        hello_frame.term_floor = leading;
+        second_tx.send(hello_frame).await.expect("send hello");
+        for _ in 0..page_count {
+            let mut page = within(peer.reports.next()).await.expect("hello page");
+            page.term_floor = leading;
+            second_tx.send(page).await.expect("send page");
+        }
+        let redial_welcome = within(second_in.message())
+            .await
+            .expect("redial welcome ok")
+            .expect("redial welcome frame");
+        assert!(matches!(
+            redial_welcome.frame,
+            Some(controller_frame::Frame::Welcome(_))
+        ));
+        assert!(
+            store.dispatched_sides(gateway, true).is_empty(),
+            "completed prefill must be released across redial even with ticket held"
+        );
+
+        let mut replayed = within(peer.reports.next())
+            .await
+            .expect("replayed decode release");
+        replayed.term_floor = leading;
+        second_tx.send(replayed).await.expect("send release");
+        // Send a second Hello as a barrier: the controller rejects it only after reading the
+        // release ahead of it.
+        second_tx
+            .send(hello(GATEWAY, leading, 0, Vec::new()))
+            .await
+            .expect("send barrier hello");
+        let barrier = within(second_in.message()).await;
+        assert_eq!(
+            barrier.expect_err("barrier status").code(),
+            Code::FailedPrecondition
+        );
+
+        assert_eq!(
+            MemoryStore::live(&store, gateway),
+            0,
+            "pair must not stay booked after redial within grace"
+        );
+        assert!(store.dispatched_sides(gateway, true).is_empty());
+        assert!(link.shared.state().leases.is_empty());
+        assert!(link.shared.state().decodes.is_empty());
+        assert!(link.shared.state().line.is_empty());
+
+        let _ = stop.send(());
+    };
+
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("clean controller stop");
 }
 
 #[test]
