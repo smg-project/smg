@@ -1578,12 +1578,18 @@ impl<G: Generation> WorkerMonitor<G> {
             .snapshot()
             .sample_has_pushed(worker)
             .is_some_and(|has_pushed| had_pushed || has_pushed || !loads_wanted);
+        let key = Arc::as_ptr(worker).addr();
         {
             let mut order = self.polls.lock();
-            order.retired += 1;
-            let retired = order.retired;
-            let key = Arc::as_ptr(worker).addr();
-            order.last.entry(key).or_default().retired = retired;
+            let had_evicted_push = order
+                .evicted_pushers
+                .remove(&key)
+                .is_some_and(|w| same_worker_weak(&w, worker));
+            if had_pushed || had_evicted_push || withdraw || !loads_wanted {
+                order.retired += 1;
+                let retired = order.retired;
+                order.last.entry(key).or_default().retired = retired;
+            }
         }
         if had_pushed
             || ((withdraw || !loads_wanted)
@@ -1700,6 +1706,7 @@ impl<G: Generation> WorkerMonitor<G> {
         }
     }
 
+    /// Floors `dp_rank_count`; returns whether `file`'s width raised it past non-file rules.
     fn floor_rank_count(
         &self,
         worker: &Arc<dyn Worker>,
@@ -1746,8 +1753,7 @@ impl<G: Generation> WorkerMonitor<G> {
         if min_count > 0 {
             let floor = i32::try_from(min_count).unwrap_or(i32::MAX);
             if floor > load.dp_rank_count {
-                let raised_by_file =
-                    non_file == 0 || floor > i32::try_from(non_file).unwrap_or(i32::MAX);
+                let raised_by_file = file_learned > non_file;
                 load.dp_rank_count = floor;
                 load.dp_rank_count_unverified = true;
                 return raised_by_file;
@@ -2590,6 +2596,7 @@ impl<G: Generation> WorkerMonitor<G> {
         self.evict_lost_pushers();
         self.flush_pending_evictions();
 
+        let clear_evicted = ready.is_none();
         match ready {
             Some(workers) => self.publish_ready(workers, true),
             None => self.load_state.clear(),
@@ -2599,6 +2606,14 @@ impl<G: Generation> WorkerMonitor<G> {
             w.upgrade()
                 .is_some_and(|w| self.load_state.is_current_incarnation(&w))
         });
+        if clear_evicted {
+            self.polls.lock().evicted_pushers.clear();
+        } else {
+            self.polls.lock().evicted_pushers.retain(|_, w| {
+                w.upgrade()
+                    .is_some_and(|w| self.worker_registry.is_current_handle(&w))
+            });
+        }
         self.sink.reset();
     }
 
@@ -2679,9 +2694,7 @@ impl<G: Generation> WorkerMonitor<G> {
     }
 
     fn evict_worker_loads(&self, worker: &Arc<dyn Worker>) {
-        if !self.worker_registry.is_current_handle(worker) {
-            self.polls.lock().last.remove(&Arc::as_ptr(worker).addr());
-        }
+        let key = Arc::as_ptr(worker).addr();
         let url = worker.url();
         self.native_loads_memo
             .remove_if(url, |_, file| file.is_of(worker));
@@ -2696,6 +2709,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     polled.remove(url);
                 }
             }
+            let mut evicted_push = false;
             if reports.get(url).is_none_or(|file| file.pushed_by(worker)) {
                 // The sink forgets under this hold, so a record of the next worker at the URL lands
                 // behind it and keeps its receipt.
@@ -2703,7 +2717,18 @@ impl<G: Generation> WorkerMonitor<G> {
                 self.sink.forget(worker);
                 if let Some(file) = report {
                     self.unqueue(&file);
+                    evicted_push = true;
                 }
+            }
+            if !self.worker_registry.is_current_handle(worker) {
+                let mut order = self.polls.lock();
+                order.last.remove(&key);
+                order.evicted_pushers.remove(&key);
+            } else if evicted_push {
+                self.polls
+                    .lock()
+                    .evicted_pushers
+                    .insert(key, Arc::downgrade(worker));
             }
         }
         self.load_state.enqueue_eviction(Arc::clone(worker));
@@ -3630,6 +3655,7 @@ struct PollOrder {
     run: u64,
     retired: u64,
     last: FxHashMap<usize, PollCompletions>,
+    evicted_pushers: FxHashMap<usize, Weak<dyn Worker>>,
     delivering: Option<ThreadId>,
     resets_behind: Vec<Option<Vec<Arc<dyn Worker>>>>,
 }
@@ -12775,6 +12801,128 @@ mod native_loads_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn retire_pushed_loads_keeps_in_flight_poll_for_enabled_poll_only_http_worker() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let overload = OverloadUpdate {
+            waiting_requests: Some(5),
+            token_usage: None,
+        };
+        let (guarded_http, http_started, http_release) = gated_worker(
+            "http://in-flight-reconcile-http.invalid:8000",
+            ConnectionMode::Http,
+            overload,
+            waiting_answer(9),
+        );
+        let (guarded_grpc, grpc_started, grpc_release) = gated_worker(
+            "grpc://in-flight-reconcile-grpc.invalid:50051",
+            ConnectionMode::Grpc,
+            overload,
+            waiting_answer(9),
+        );
+        for w in [&guarded_http, &guarded_grpc] {
+            registry.register(Arc::clone(w)).unwrap();
+        }
+
+        let http_group = WorkerGroupKey {
+            model_id: "m".to_string(),
+            worker_type: WorkerType::Regular,
+            connection_mode: ConnectionMode::Http,
+        };
+        let grpc_group = WorkerGroupKey {
+            model_id: "m".to_string(),
+            worker_type: WorkerType::Regular,
+            connection_mode: ConnectionMode::Grpc,
+        };
+        let interval = Duration::from_secs(60);
+        let mut http_open = OpenFetches::new(&monitor);
+        let mut grpc_open = OpenFetches::new(&monitor);
+
+        let http_fut = poll_group(
+            &monitor,
+            &http_group,
+            interval,
+            Instant::now(),
+            &mut http_open,
+            None,
+            None,
+        );
+        let grpc_fut = poll_group(
+            &monitor,
+            &grpc_group,
+            interval,
+            Instant::now(),
+            &mut grpc_open,
+            None,
+            None,
+        );
+        let drive_fut = async {
+            tokio::join!(http_started.notified(), grpc_started.notified());
+            monitor.retire_pushed_loads(&guarded_http);
+            monitor.retire_pushed_loads(&guarded_grpc);
+            http_release.notify_one();
+            grpc_release.notify_one();
+        };
+        tokio::join!(http_fut, grpc_fut, drive_fut);
+
+        {
+            let snap = monitor.load_snapshot();
+            let http_sample = snap.sample_for(&guarded_http).expect(
+                "reconciling a still-enabled poll-only HTTP worker must preserve its in-flight load answer",
+            );
+            assert_eq!(http_sample.load.total_waiting_reqs(), 9);
+            assert!(
+                guarded_http.is_overloaded(),
+                "preserved HTTP load answer of 9 waiting requests must trip overload threshold 5"
+            );
+            let grpc_sample = snap.sample_for(&guarded_grpc).expect(
+                "reconciling a still-enabled poll-only gRPC worker must preserve its in-flight load answer",
+            );
+            assert_eq!(grpc_sample.load.total_waiting_reqs(), 9);
+            assert!(
+                guarded_grpc.is_overloaded(),
+                "preserved gRPC load answer of 9 waiting requests must trip overload threshold 5"
+            );
+        }
+
+        guarded_http.set_status(WorkerStatus::NotReady);
+        monitor.evict_worker_loads(&guarded_http);
+        monitor.flush_pending_evictions();
+        guarded_http.set_status(WorkerStatus::Ready);
+        assert!(monitor.load_snapshot().sample_for(&guarded_http).is_none());
+        assert!(!guarded_http.is_overloaded());
+
+        let http_fut = poll_group(
+            &monitor,
+            &http_group,
+            interval,
+            Instant::now(),
+            &mut http_open,
+            None,
+            None,
+        );
+        let drive_fut = async {
+            http_started.notified().await;
+            monitor.retire_pushed_loads(&guarded_http);
+            http_release.notify_one();
+        };
+        tokio::join!(http_fut, drive_fut);
+
+        let snap = monitor.load_snapshot();
+        let recovered = snap.sample_for(&guarded_http).expect(
+            "evicting a poll-only HTTP worker must not make a later no-op reconcile fence its in-flight poll",
+        );
+        assert_eq!(recovered.load.total_waiting_reqs(), 9);
+        assert!(guarded_http.is_overloaded());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn retire_pushed_loads_fences_pre_retirement_poll_across_bounce_reload() {
         let registry = Arc::new(WorkerRegistry::new());
         let needs_loads = Arc::new(AtomicBool::new(true));
@@ -14330,7 +14478,7 @@ mod native_loads_tests {
             sample.publication
         };
 
-        let mut placeholder_poll = make_poll(4, &[0, 1, 2, 3], 10, 48, false);
+        let mut placeholder_poll = make_poll(4, &[0, 1, 2, 3], 10, 48, true);
         placeholder_poll.loads[3].is_placeholder = true;
         let _ = publish_poll_under(&mon, &w, placeholder_poll, t2, None);
         let placeholder_pub = {
@@ -14370,6 +14518,7 @@ mod native_loads_tests {
         mon.apply_pushed_load(&w_higher, 0, &masked_record(10, 48, Some(6), None), t0);
         mon.flush_pushed();
         let mut higher_poll = polled_with_load(4, &[0, 1, 2, 3], 10, 48, 0);
+        higher_poll.dp_rank_count_unverified = true;
         higher_poll.loads[3].is_placeholder = true;
         let _ = publish_poll_under(&mon, &w_higher, higher_poll, t1, None);
         {
