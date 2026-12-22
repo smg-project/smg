@@ -153,3 +153,32 @@ class TestMlxBackend:
         )
         assert response.choices[0].finish_reason == "length"
         assert response.usage.completion_tokens == 10
+
+    def test_chat_logprobs_with_zero_alternatives(self, model, api_client):
+        # top_logprobs=0 asks for each sampled token's logprob and no alternatives.
+        response = api_client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": "Reply with the single word 'OK'."}],
+            max_tokens=5,
+            temperature=0,
+            logprobs=True,
+            top_logprobs=0,
+            extra_body=self.NO_THINKING,
+        )
+        logprobs = response.choices[0].logprobs
+        assert logprobs is not None and logprobs.content, "top_logprobs=0 returned no logprobs"
+        assert all(entry.top_logprobs == [] for entry in logprobs.content)
+
+    def test_completion_logprobs_with_zero_alternatives(self, model, api_client):
+        # logprobs=0 asks for each sampled token's logprob and no other candidate.
+        response = api_client.completions.create(
+            model=model,
+            prompt="The capital of France is",
+            max_tokens=5,
+            temperature=0,
+            logprobs=0,
+        )
+        logprobs = response.choices[0].logprobs
+        assert logprobs is not None and logprobs.tokens, "logprobs=0 returned no logprobs"
+        assert len(logprobs.token_logprobs) == len(logprobs.tokens)
+        assert all(len(candidates) == 1 for candidates in logprobs.top_logprobs)
