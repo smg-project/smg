@@ -632,7 +632,10 @@ fn a_shadow_leaves_a_pick_of_two_as_it_is_under_the_floor_of_the_draws() {
         });
         let snapshot = LoadSnapshot::from_loads_for_test(reports.collect());
         let answer = |engine: &InProcess, loads: &Option<Arc<LoadSnapshot>>, seed: u64| {
-            let members = PublishedList::new(Arc::clone(&list));
+            let members = PublishedList::with_summary(
+                Arc::clone(&list),
+                smg_worker::runtime::PoolRoutingSummary::from_workers(&list),
+            );
             let asks = Asks {
                 loads: loads.clone(),
                 ..Asks::of(request(seed), Some(&members))

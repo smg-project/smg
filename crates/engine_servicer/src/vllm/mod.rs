@@ -13,6 +13,13 @@ mod service;
 #[path = "../../tests/unit/vllm/tests.rs"]
 mod tests;
 
+#[cfg(feature = "test-util")]
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::Weak,
+    task::{Context, Poll},
+};
 use std::{sync::Arc, time::Duration};
 
 use engine::connect_engine;
@@ -28,6 +35,11 @@ pub use media::{
 };
 use service::VllmEngineService;
 use smg_grpc_client::vllm_proto::vllm_engine_server::VllmEngineServer;
+#[cfg(feature = "test-util")]
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    sync::{mpsc, watch},
+};
 use tonic::service::Routes;
 #[cfg(feature = "test-util")]
 use tonic::transport::server::Connected;
@@ -390,14 +402,122 @@ impl VllmServicerServer {
 }
 
 #[cfg(feature = "test-util")]
-const IN_PROCESS_STREAM_WINDOW_SIZE: u32 = 16_777_216;
+struct CancelIo<IO> {
+    inner: IO,
+    cancel: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    _live: mpsc::UnboundedSender<()>,
+}
+
 #[cfg(feature = "test-util")]
-const IN_PROCESS_CONNECTION_WINDOW_SIZE: u32 = 67_108_864;
+impl<IO> CancelIo<IO> {
+    fn new(inner: IO, mut rx: watch::Receiver<()>, live: mpsc::UnboundedSender<()>) -> Self {
+        let cancel = Some(Box::pin(async move {
+            let _ = rx.changed().await;
+        }) as Pin<Box<dyn Future<Output = ()> + Send>>);
+        Self {
+            inner,
+            cancel,
+            _live: live,
+        }
+    }
+
+    fn cancel_check<T>(&mut self, cx: &mut Context<'_>) -> Option<Poll<std::io::Result<T>>> {
+        use std::io;
+
+        if let Some(cancel) = self.cancel.as_mut() {
+            if cancel.as_mut().poll(cx).is_pending() {
+                return None;
+            }
+            self.cancel = None;
+        }
+        Some(Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "in-process servicer stopped",
+        ))))
+    }
+}
+
 #[cfg(feature = "test-util")]
-const IN_PROCESS_MAX_FRAME_SIZE: u32 = 1_048_576;
+impl<IO: Connected> Connected for CancelIo<IO> {
+    type ConnectInfo = IO::ConnectInfo;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.inner.connect_info()
+    }
+}
+
+#[cfg(feature = "test-util")]
+impl<IO: AsyncRead + Unpin> AsyncRead for CancelIo<IO> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        self.cancel_check(cx)
+            .unwrap_or_else(|| Pin::new(&mut self.inner).poll_read(cx, buf))
+    }
+}
+
+#[cfg(feature = "test-util")]
+impl<IO: AsyncWrite + Unpin> AsyncWrite for CancelIo<IO> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        self.cancel_check(cx)
+            .unwrap_or_else(|| Pin::new(&mut self.inner).poll_write(cx, buf))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.cancel_check(cx)
+            .unwrap_or_else(|| Pin::new(&mut self.inner).poll_flush(cx))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.cancel_check(cx)
+            .unwrap_or_else(|| Pin::new(&mut self.inner).poll_shutdown(cx))
+    }
+}
 
 #[cfg(feature = "test-util")]
 #[derive(Clone)]
+pub struct VllmInProcessHandle {
+    state: Weak<State>,
+}
+
+#[cfg(feature = "test-util")]
+impl VllmInProcessHandle {
+    pub fn engine_ready(&self) -> bool {
+        self.state
+            .upgrade()
+            .is_some_and(|s| s.shared.engine_ready())
+    }
+
+    pub fn set_serving(&self, serving: bool) {
+        if let Some(s) = self.state.upgrade() {
+            s.shared.set_serving(serving);
+        }
+    }
+
+    pub fn set_ready(&self, ready: bool) {
+        if let Some(s) = self.state.upgrade() {
+            s.shared.set_ready(ready);
+        }
+    }
+
+    pub fn kv_relay(&self) -> Option<Arc<crate::kv_events::KvEventRelay>> {
+        self.state.upgrade().and_then(|s| s.shared.kv_relay())
+    }
+
+    pub fn install_kv_relay(&self, relay: Arc<crate::kv_events::KvEventRelay>) {
+        if let Some(s) = self.state.upgrade() {
+            s.shared.install_kv_relay(relay);
+        }
+    }
+}
+
+#[cfg(feature = "test-util")]
 pub struct VllmInProcessServicer {
     state: Arc<State>,
     routes: Routes,
@@ -416,22 +536,36 @@ impl VllmInProcessServicer {
         config.servicer.metrics_bind_address = None;
         let parallel_config = std::mem::take(&mut config.parallel_config);
         let (state, routes, config) = VllmServicerServer::build_parts(config, tokenizer)?;
-        let load_source = Arc::new(crate::kv_events::LoadFromState(Arc::downgrade(&state)));
-        state.shared.set_kv_load_source(load_source);
-        let probe = Arc::clone(&state);
-        let serving = Arc::new(move || probe.shared.is_serving());
+        state
+            .shared
+            .set_kv_load_source(Arc::new(crate::kv_events::LoadFromState(Arc::downgrade(
+                &state,
+            ))));
+        let probe = Arc::downgrade(&state);
+        let serving = Arc::new(move || probe.upgrade().is_some_and(|s| s.shared.is_serving()));
         let health = crate::health::HealthReporter::new(&["", SERVICE_NAME], serving);
-        let routes = routes.add_service(HealthServer::new(health));
         Ok(Self {
             state,
-            routes,
+            routes: routes.add_service(HealthServer::new(health)),
             config,
             parallel_config,
         })
     }
 
-    pub fn routes(&self) -> Routes {
-        self.routes.clone()
+    pub fn handle(&self) -> VllmInProcessHandle {
+        VllmInProcessHandle {
+            state: Arc::downgrade(&self.state),
+        }
+    }
+
+    pub fn into_routes(self) -> Routes {
+        self.routes
+    }
+
+    pub fn tcp_incoming(
+        listener: tokio::net::TcpListener,
+    ) -> impl futures::Stream<Item = std::io::Result<tokio::net::TcpStream>> + Send + 'static {
+        servicer::tcp_incoming(listener)
     }
 
     pub async fn serve_with_incoming_shutdown<I, IO, IE, F>(
@@ -441,68 +575,68 @@ impl VllmInProcessServicer {
     ) -> Result<(), ServicerError>
     where
         I: futures::Stream<Item = Result<IO, IE>> + Send + 'static,
-        IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Connected + Unpin + Send + 'static,
+        IO: AsyncRead + AsyncWrite + Connected + Unpin + Send + 'static,
         IE: Into<Box<dyn std::error::Error + Send + Sync>>,
-        F: std::future::Future<Output = Duration> + Send + 'static,
+        F: Future<Output = Duration> + Send + 'static,
     {
-        use futures::FutureExt;
+        use futures::{FutureExt, StreamExt};
 
-        if let Some(relay) = self.kv_relay() {
-            relay.start_at_boot();
-        }
-        let inputs = crate::engine_link::ConnectInputs {
-            silence: self.config.silence_bounds(),
-            ipc_base_url: self.config.ipc_base_url,
-            handshake_address: self.config.handshake_address,
-            engine_count: self.config.engine_count,
-            parallel_config: self.parallel_config,
-            startup_timeout: self.config.engine_startup_timeout,
-            startup_ceiling: self.config.engine_startup_ceiling,
-            last_error: Default::default(),
-        };
-        let drain = Arc::clone(&self.state);
-        let shutdown: crate::Shutdown = shutdown
-            .map(move |grace| {
-                drain.shared.set_serving(false);
-                let _ = drain.shared.registry.cancel_all();
-                grace
-            })
-            .boxed()
-            .shared();
-        let graceful = tonic::transport::Server::builder()
-            .initial_stream_window_size(Some(IN_PROCESS_STREAM_WINDOW_SIZE))
-            .initial_connection_window_size(Some(IN_PROCESS_CONNECTION_WINDOW_SIZE))
-            .max_frame_size(Some(IN_PROCESS_MAX_FRAME_SIZE))
-            .add_routes(self.routes)
-            .serve_with_incoming_shutdown(incoming, shutdown.clone().map(|_| ()));
-        let result = tokio::select! {
-            result = servicer::serve_with_grace(graceful, shutdown) => result,
-            () = async {
-                connect_engine(Arc::clone(&self.state), inputs).await;
-                std::future::pending::<()>().await;
-            } => Ok(()),
+        let weak_state = Arc::downgrade(&self.state);
+        let (cancel_tx, cancel_rx) = watch::channel(());
+        let (conn_tx, mut conn_rx) = mpsc::unbounded_channel();
+        let result = {
+            if let Some(relay) = self.state.shared.kv_relay() {
+                relay.start_at_boot();
+            }
+            let inputs = crate::engine_link::ConnectInputs {
+                silence: self.config.silence_bounds(),
+                ipc_base_url: self.config.ipc_base_url,
+                handshake_address: self.config.handshake_address,
+                engine_count: self.config.engine_count,
+                parallel_config: self.parallel_config,
+                startup_timeout: self.config.engine_startup_timeout,
+                startup_ceiling: self.config.engine_startup_ceiling,
+                last_error: Default::default(),
+            };
+            let drain = Arc::clone(&self.state);
+            let shutdown: crate::Shutdown = shutdown
+                .map(move |grace| {
+                    drain.shared.set_serving(false);
+                    if let Err(error) = drain.shared.registry.cancel_all() {
+                        tracing::warn!(%error, "could not cancel active in-process requests");
+                    }
+                    grace
+                })
+                .boxed()
+                .shared();
+            let incoming = incoming.map(move |conn| {
+                conn.map(|io| CancelIo::new(io, cancel_rx.clone(), conn_tx.clone()))
+            });
+            let graceful = servicer::grpc_server_builder()
+                .add_routes(self.routes)
+                .serve_with_incoming_shutdown(incoming, shutdown.clone().map(|_| ()));
+            let result = tokio::select! {
+                result = servicer::serve_with_grace(graceful, shutdown) => result,
+                () = async {
+                    connect_engine(Arc::clone(&self.state), inputs).await;
+                    std::future::pending::<()>().await;
+                } => Ok(()),
+                () = info::log_engine_stats(Arc::clone(&self.state)) => Ok(()),
+            };
+            drop(cancel_tx);
+            result
         };
         self.state.shared.disable_kv_relay();
+        drop(self.state);
+        // Drain force-closed connection tasks so `State` (and `EngineLink`'s ZMQ client) drops.
+        while conn_rx.recv().await.is_some() {}
+        for _ in 0..64 {
+            if weak_state.upgrade().is_none() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        tokio::task::yield_now().await;
         result.map_err(ServicerError::Startup)
-    }
-
-    pub fn engine_ready(&self) -> bool {
-        self.state.shared.engine_ready()
-    }
-
-    pub fn set_serving(&self, serving: bool) {
-        self.state.shared.set_serving(serving);
-    }
-
-    pub fn set_ready(&self, ready: bool) {
-        self.state.shared.set_ready(ready);
-    }
-
-    pub fn kv_relay(&self) -> Option<Arc<crate::kv_events::KvEventRelay>> {
-        self.state.shared.kv_relay()
-    }
-
-    pub fn install_kv_relay(&self, relay: Arc<crate::kv_events::KvEventRelay>) {
-        self.state.shared.install_kv_relay(relay);
     }
 }

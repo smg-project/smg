@@ -32,7 +32,7 @@ use smg_grpc_client::{
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::UnboundedReceiverStream;
-use tonic::{codegen::http, Request, Response, Status};
+use tonic::{codegen::http, transport::server::Connected, Request, Response, Status};
 use tonic_health::pb::{
     health_check_response::ServingStatus, health_client::HealthClient, HealthCheckRequest,
     HealthCheckResponse,
@@ -51,8 +51,15 @@ struct GrpcStream<T> {
 }
 
 impl H2Client {
-    async fn connect(io: tokio::io::DuplexStream) -> Self {
-        let (send, conn) = h2::client::handshake(io).await.expect("h2 handshake");
+    async fn connect<IO>(io: IO) -> Self
+    where
+        IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let (send, conn) = h2::client::Builder::new()
+            .max_send_buffer_size(16_777_216)
+            .handshake(io)
+            .await
+            .expect("h2 handshake");
         #[expect(
             clippy::disallowed_methods,
             reason = "test connection driver lives only for the test"
@@ -104,6 +111,24 @@ impl H2Client {
         let mut stream = GrpcStream::<Resp>::new(body);
         let msg = stream.next().await.expect("unary body")?;
         Ok(msg)
+    }
+
+    async fn stream_window_capacity(&mut self, path: &str, request_bytes: usize) -> usize {
+        let http_req = http::Request::builder()
+            .method(http::Method::POST)
+            .uri(format!("http://inproc.test{path}"))
+            .header("content-type", "application/grpc")
+            .body(())
+            .expect("request");
+        let mut ready = self.send.clone().ready().await.expect("h2 ready");
+        let (_resp, mut send_stream) = ready
+            .send_request(http_req, false)
+            .expect("send h2 headers");
+        send_stream.reserve_capacity(request_bytes);
+        std::future::poll_fn(|cx| send_stream.poll_capacity(cx))
+            .await
+            .expect("stream open")
+            .expect("capacity")
     }
 
     async fn server_stream<Req: Message, Resp: Message + Default>(
@@ -344,32 +369,97 @@ async fn timed<F: std::future::Future>(label: &str, fut: F) -> F::Output {
     tokio::time::timeout(TEST_TIMEOUT, fut).await.expect(label)
 }
 
+struct TrackedDuplex {
+    inner: tokio::io::DuplexStream,
+    flushes: Arc<AtomicUsize>,
+    shutdowns: Arc<AtomicUsize>,
+}
+
+impl Connected for TrackedDuplex {
+    type ConnectInfo = <tokio::io::DuplexStream as Connected>::ConnectInfo;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.inner.connect_info();
+    }
+}
+
+impl tokio::io::AsyncRead for TrackedDuplex {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for TrackedDuplex {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        self.flushes.fetch_add(1, Ordering::Relaxed);
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        self.shutdowns.fetch_add(1, Ordering::Relaxed);
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+async fn wait_ipc_closed(label: &str, address: &str) {
+    let path = address.strip_prefix("ipc://").expect("ipc address");
+    timed(label, async {
+        while tokio::net::UnixStream::connect(path).await.is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn vllm_in_process_serves_over_duplex_on_callers_paused_runtime() {
     let start = tokio::time::Instant::now();
     let dir = tempfile::tempdir().expect("tempdir");
     let servicer = VllmInProcessServicer::new(test_config(dir.path()), None).expect("servicer");
-    assert!(!servicer.engine_ready());
+    let handle = servicer.handle();
+    assert!(!handle.engine_ready());
     let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<Duration>();
     #[expect(clippy::disallowed_methods, reason = "awaited at the end of the test")]
     let server = tokio::spawn(
         servicer
-            .clone()
             .serve_with_incoming_shutdown(UnboundedReceiverStream::new(incoming_rx), async move {
                 shutdown_rx.await.unwrap_or(Duration::ZERO)
             }),
     );
 
-    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let flushes = Arc::new(AtomicUsize::new(0));
+    let shutdowns = Arc::new(AtomicUsize::new(0));
+    let (probe_client_io, probe_server_io) = tokio::io::duplex(64 * 1024);
     incoming_tx
-        .send(Ok::<_, io::Error>(server_io))
-        .expect("send io");
-    let mut client = timed("h2 connect", H2Client::connect(client_io)).await;
-
+        .send(Ok::<_, io::Error>(TrackedDuplex {
+            inner: probe_server_io,
+            flushes: Arc::clone(&flushes),
+            shutdowns: Arc::clone(&shutdowns),
+        }))
+        .expect("send probe io");
+    let mut probe = timed("probe h2 connect", H2Client::connect(probe_client_io)).await;
     let info: vllm::GetModelInfoResponse = timed(
         "get_model_info",
-        client.unary(
+        probe.unary(
             "/vllm.grpc.engine.VllmEngine/GetModelInfo",
             &vllm::GetModelInfoRequest {},
         ),
@@ -378,6 +468,33 @@ async fn vllm_in_process_serves_over_duplex_on_callers_paused_runtime() {
     .expect("model info");
     assert_eq!(info.model_path, "org/model");
     assert_eq!(info.max_context_length, 4096);
+    assert_eq!(
+        timed(
+            "stream window capacity",
+            probe.stream_window_capacity("/vllm.grpc.engine.VllmEngine/GetModelInfo", 16_777_216),
+        )
+        .await,
+        16_777_216
+    );
+    drop(probe);
+    for _ in 0..256 {
+        if shutdowns.load(Ordering::Relaxed) > 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(shutdowns.load(Ordering::Relaxed) >= 1);
+    assert!(flushes.load(Ordering::Relaxed) >= 1);
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    incoming_tx
+        .send(Ok::<_, io::Error>(TrackedDuplex {
+            inner: server_io,
+            flushes,
+            shutdowns,
+        }))
+        .expect("send io");
+    let mut client = timed("h2 connect", H2Client::connect(client_io)).await;
 
     let health: vllm::HealthCheckResponse = timed(
         "health_check starting",
@@ -391,7 +508,7 @@ async fn vllm_in_process_serves_over_duplex_on_callers_paused_runtime() {
     assert!(!health.healthy);
     assert_eq!(health.message, "Engine is starting");
 
-    servicer.set_ready(false);
+    handle.set_ready(false);
     let warming: vllm::HealthCheckResponse = timed(
         "health_check warming",
         client.unary(
@@ -403,7 +520,7 @@ async fn vllm_in_process_serves_over_duplex_on_callers_paused_runtime() {
     .expect("warming");
     assert_eq!(warming.message, "Warming up");
 
-    servicer.set_serving(false);
+    handle.set_serving(false);
     let draining: vllm::HealthCheckResponse = timed(
         "health_check draining",
         client.unary(
@@ -414,8 +531,8 @@ async fn vllm_in_process_serves_over_duplex_on_callers_paused_runtime() {
     .await
     .expect("draining");
     assert_eq!(draining.message, "Draining");
-    servicer.set_ready(true);
-    servicer.set_serving(true);
+    handle.set_ready(true);
+    handle.set_serving(true);
 
     let grpc_health: HealthCheckResponse = timed(
         "grpc health check",
@@ -473,6 +590,15 @@ async fn vllm_in_process_serves_over_duplex_on_callers_paused_runtime() {
         .expect("server join")
         .expect("clean shutdown");
     assert_eq!(drain_started.elapsed(), grace);
+    assert!(
+        !matches!(
+            timed("health watch closed at deadline", watch.next()).await,
+            Some(Ok(_))
+        ),
+        "open Watch stream must terminate once forced drain finishes"
+    );
+    assert!(!handle.engine_ready());
+    assert!(handle.kv_relay().is_none());
     drop(watch);
     drop(client);
     drop(incoming_tx);
@@ -483,8 +609,10 @@ async fn vllm_in_process_routes_and_relay_attachment_work_directly() {
     let start = tokio::time::Instant::now();
     let dir = tempfile::tempdir().expect("tempdir");
     let servicer = VllmInProcessServicer::new(test_config(dir.path()), None).expect("servicer");
+    let handle = servicer.handle();
+    let routes = servicer.into_routes();
 
-    let mut vllm_client = VllmEngineClient::new(servicer.routes());
+    let mut vllm_client = VllmEngineClient::new(routes.clone());
     let info = timed(
         "direct get_model_info",
         vllm_client.get_model_info(vllm::GetModelInfoRequest {}),
@@ -494,7 +622,7 @@ async fn vllm_in_process_routes_and_relay_attachment_work_directly() {
     .into_inner();
     assert_eq!(info.served_model_name, "served");
 
-    let mut health_client = HealthClient::new(servicer.routes());
+    let mut health_client = HealthClient::new(routes);
     let status = timed(
         "direct health check",
         health_client.check(HealthCheckRequest {
@@ -509,28 +637,80 @@ async fn vllm_in_process_routes_and_relay_attachment_work_directly() {
     assert_eq!(start.elapsed(), Duration::ZERO);
 
     let unbound = format!("ipc://{}", dir.path().join("unbound.ipc").display());
-    let cfg = RelayConfig::from_sources(
-        vec![RankSource {
-            rank: 0,
-            endpoint: unbound,
-            replay_endpoint: None,
-            topic: None,
-        }],
-        "kv",
-    );
-    let relay = KvEventRelay::with_live_channel_capacity(cfg, 4);
-    assert!(servicer.kv_relay().is_none());
-    servicer.install_kv_relay(Arc::clone(&relay));
+    let make_cfg = || {
+        RelayConfig::from_sources(
+            vec![RankSource {
+                rank: 0,
+                endpoint: unbound.clone(),
+                replay_endpoint: None,
+                topic: None,
+            }],
+            "kv",
+        )
+    };
+    let test_thread = std::thread::current().id();
+    let custom = Arc::new(ThreadCheckedLoads {
+        expected: test_thread,
+        calls: AtomicUsize::new(0),
+    });
+    let relay = KvEventRelay::with_live_channel_capacity(make_cfg(), 4);
+    assert!(relay
+        .set_load_source(Arc::clone(&custom) as Arc<dyn LoadSource>)
+        .is_ok());
+    assert!(relay
+        .set_load_source(Arc::clone(&custom) as Arc<dyn LoadSource>)
+        .is_err());
+    assert!(handle.kv_relay().is_none());
+    handle.install_kv_relay(Arc::clone(&relay));
     assert!(Arc::ptr_eq(
-        &servicer.kv_relay().expect("installed relay"),
+        &handle.kv_relay().expect("installed relay"),
         &relay
     ));
-    let _accepts_tcp = VllmInProcessServicer::serve_with_incoming_shutdown::<
-        tokio_stream::wrappers::TcpListenerStream,
-        _,
-        _,
-        std::future::Pending<Duration>,
-    >;
+
+    let attached = KvEventRelay::with_live_channel_capacity(make_cfg(), 4);
+    handle.install_kv_relay(Arc::clone(&attached));
+    assert!(attached
+        .set_load_source(custom as Arc<dyn LoadSource>)
+        .is_err());
+}
+
+#[tokio::test]
+async fn vllm_in_process_serves_over_tcp_incoming_with_nodelay() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let servicer = VllmInProcessServicer::new(test_config(dir.path()), None).expect("servicer");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind tcp");
+    let addr = listener.local_addr().expect("local addr");
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<Duration>();
+    #[expect(clippy::disallowed_methods, reason = "awaited at the end of the test")]
+    let server =
+        tokio::spawn(servicer.serve_with_incoming_shutdown(
+            VllmInProcessServicer::tcp_incoming(listener),
+            async move { shutdown_rx.await.unwrap_or(Duration::ZERO) },
+        ));
+
+    let tcp = timed("tcp connect", tokio::net::TcpStream::connect(addr))
+        .await
+        .expect("tcp connect");
+    let mut client = timed("tcp h2 connect", H2Client::connect(tcp)).await;
+    let info: vllm::GetModelInfoResponse = timed(
+        "tcp get_model_info",
+        client.unary(
+            "/vllm.grpc.engine.VllmEngine/GetModelInfo",
+            &vllm::GetModelInfoRequest {},
+        ),
+    )
+    .await
+    .expect("model info");
+    assert_eq!(info.served_model_name, "served");
+
+    drop(client);
+    shutdown_tx.send(Duration::ZERO).expect("shutdown");
+    timed("tcp server shutdown", server)
+        .await
+        .expect("server join")
+        .expect("clean exit");
 }
 
 #[tokio::test(start_paused = true)]
@@ -549,7 +729,9 @@ async fn kv_event_relay_streams_heartbeats_over_duplex_on_paused_clock() {
         calls: AtomicUsize::new(0),
     });
     let relay = KvEventRelay::with_live_channel_capacity(cfg, 2);
-    relay.set_load_source(Arc::clone(&loads) as Arc<dyn LoadSource>);
+    assert!(relay
+        .set_load_source(Arc::clone(&loads) as Arc<dyn LoadSource>)
+        .is_ok());
 
     let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -633,33 +815,37 @@ async fn in_process_vllm_with_low_live_channel_refills_slow_subscriber_over_dupl
     let config = test_config(dir.path());
     let handshake = config.servicer.handshake_address.clone();
     let servicer = VllmInProcessServicer::new(config, None).expect("servicer");
-    servicer.install_kv_relay(Arc::clone(&relay));
+    let handle = servicer.handle();
+    handle.install_kv_relay(Arc::clone(&relay));
 
     let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<Duration>();
     #[expect(clippy::disallowed_methods, reason = "awaited at the end of the test")]
     let server = tokio::spawn(
         servicer
-            .clone()
             .serve_with_incoming_shutdown(UnboundedReceiverStream::new(incoming_rx), async move {
                 shutdown_rx.await.unwrap_or(Duration::ZERO)
             }),
     );
 
-    let _engine = timed(
+    let engine = timed(
         "mock engine handshake",
         connect_to_frontend(&handshake, b"engine-0", default_ready_response()),
     )
     .await
     .expect("mock engine handshake");
     timed("engine ready and relay subscribed", async {
-        while !(servicer.engine_ready() && relay.subscribed()) {
+        while !(handle.engine_ready() && relay.subscribed()) {
             tokio::task::yield_now().await;
         }
     })
     .await;
-    assert!(servicer.engine_ready());
+    assert!(handle.engine_ready());
     assert!(relay.subscribed());
+    let input_path = engine.init.addresses.inputs[0]
+        .strip_prefix("ipc://")
+        .expect("ipc input");
+    assert!(tokio::net::UnixStream::connect(input_path).await.is_ok());
 
     timed("relay receives seq 0", async {
         let mut attempt = 0u32;
@@ -757,7 +943,97 @@ async fn in_process_vllm_with_low_live_channel_refills_slow_subscriber_over_dupl
         .await
         .expect("server join")
         .expect("clean exit");
-    assert!(servicer.kv_relay().is_none());
+    assert!(!handle.engine_ready());
+    assert!(handle.kv_relay().is_none());
+    wait_ipc_closed("zmq input socket closed", &engine.init.addresses.inputs[0]).await;
+    wait_ipc_closed(
+        "zmq output socket closed",
+        &engine.init.addresses.outputs[0],
+    )
+    .await;
+    assert!(!handle.engine_ready());
+    drop(engine);
+    drop(handle);
+}
+
+#[tokio::test]
+async fn in_process_vllm_abort_disconnects_zmq_and_closes_open_watch() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = test_config(dir.path());
+    let handshake = config.servicer.handshake_address.clone();
+    let servicer = VllmInProcessServicer::new(config, None).expect("servicer");
+    let handle = servicer.handle();
+    let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "aborted and awaited in this test"
+    )]
+    let server = tokio::spawn(servicer.serve_with_incoming_shutdown(
+        UnboundedReceiverStream::new(incoming_rx),
+        std::future::pending(),
+    ));
+
+    let engine = timed(
+        "mock engine handshake",
+        connect_to_frontend(&handshake, b"engine-0", default_ready_response()),
+    )
+    .await
+    .expect("mock engine handshake");
+    timed("engine ready", async {
+        while !handle.engine_ready() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    incoming_tx
+        .send(Ok::<_, io::Error>(server_io))
+        .expect("send io");
+    let mut client = timed("h2 connect", H2Client::connect(client_io)).await;
+    let mut watch = timed(
+        "health watch open",
+        client.server_stream::<_, HealthCheckResponse>(
+            "/grpc.health.v1.Health/Watch",
+            &HealthCheckRequest {
+                service: "vllm.grpc.engine.VllmEngine".to_string(),
+            },
+        ),
+    )
+    .await
+    .expect("health watch");
+    let initial = timed("health watch initial", watch.next())
+        .await
+        .expect("initial status")
+        .expect("ok");
+    assert_eq!(initial.status, ServingStatus::Serving as i32);
+
+    server.abort();
+    assert!(timed("aborted server join", server).await.is_err());
+    assert!(
+        !matches!(
+            timed("watch closed on abort", watch.next()).await,
+            Some(Ok(_))
+        ),
+        "open Watch stream must terminate when server future is cancelled"
+    );
+    wait_ipc_closed(
+        "zmq input closed on abort",
+        &engine.init.addresses.inputs[0],
+    )
+    .await;
+    wait_ipc_closed(
+        "zmq output closed on abort",
+        &engine.init.addresses.outputs[0],
+    )
+    .await;
+    assert!(!handle.engine_ready());
+    assert!(handle.kv_relay().is_none());
+    drop(watch);
+    drop(client);
+    drop(incoming_tx);
+    drop(engine);
+    drop(handle);
 }
 
 #[test]

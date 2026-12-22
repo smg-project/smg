@@ -579,7 +579,7 @@ async fn start_lab_with_loads_at(
         heartbeat_interval: heartbeat,
         heartbeat_backoff: backoff,
     });
-    relay.set_load_source(loads);
+    assert!(relay.set_load_source(loads).is_ok());
     relay.start();
     let mut lab = Lab {
         publisher,
@@ -635,7 +635,7 @@ async fn every_batch_a_subscriber_receives_carries_the_load_record() {
     let live = read(&mut stream).await;
     assert_eq!((live.sequence_number, record_of(&live).sample), (2, 3));
     let mut two_rank = start_rank_lab(2, 100).await;
-    two_rank.relay.set_load_source(StubLoads::new(2, 0));
+    assert!(two_rank.relay.set_load_source(StubLoads::new(2, 0)).is_ok());
     two_rank.prime().await;
     two_rank
         .publish(0, 1, &store_payload(1.0, &[2], Some(1)))
@@ -824,8 +824,10 @@ async fn a_live_batch_is_the_engines_progress_a_duplicate_a_heartbeat_and_a_repl
     );
     let late_loads = StubLoads::new(1, 0);
     let mut late = start_lab(100, true).await;
-    late.relay
-        .set_load_source(Arc::<StubLoads>::clone(&late_loads));
+    assert!(late
+        .relay
+        .set_load_source(Arc::<StubLoads>::clone(&late_loads))
+        .is_ok());
     let request = late.publish_until_replay_requested(3, &batch2, 0).await;
     late.send_replay(
         &request,
@@ -2157,7 +2159,7 @@ async fn every_rank_of_a_quiet_publisher_keeps_its_own_heartbeat() {
         ],
     )
     .await;
-    lab.relay.set_load_source(Arc::new(RankedLoads));
+    assert!(lab.relay.set_load_source(Arc::new(RankedLoads)).is_ok());
     lab.relay.start();
     lab.prime().await;
     lab.publish(0, 1, &store_payload(1.0, &[2], Some(1))).await;
@@ -2203,7 +2205,7 @@ async fn a_quiet_rank_keeps_its_own_heartbeat_while_another_publishes() {
         ],
     )
     .await;
-    lab.relay.set_load_source(Arc::new(RankedLoads));
+    assert!(lab.relay.set_load_source(Arc::new(RankedLoads)).is_ok());
     lab.relay.start();
     lab.prime().await;
     let mut stream = lab.subscribe(0).expect("both windows");
@@ -3796,7 +3798,10 @@ async fn the_replay_tips_sequence_live_with_another_payload_is_a_restart() {
 async fn the_live_copies_of_replayed_batches_are_the_engines_progress_once() {
     let loads = StubLoads::new(1, 0);
     let mut lab = start_lab_unanswered(100, true).await;
-    lab.relay.set_load_source(Arc::<StubLoads>::clone(&loads));
+    assert!(lab
+        .relay
+        .set_load_source(Arc::<StubLoads>::clone(&loads))
+        .is_ok());
     let batch2 = golden::bytes(golden::BATCH2);
     let request = lab.replay_requested(0).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -4881,7 +4886,7 @@ async fn queued_due_records_include_queue_wait_in_age_ms() {
         ],
     )
     .await;
-    lab.relay.set_load_source(Arc::new(AgedRanks));
+    assert!(lab.relay.set_load_source(Arc::new(AgedRanks)).is_ok());
     lab.relay.start();
 
     let mut stream = lab
@@ -4936,7 +4941,7 @@ async fn buffered_due_rank_age_excludes_earlier_rank_read_time() {
         ],
     )
     .await;
-    lab.relay.set_load_source(Arc::new(SlowRank0));
+    assert!(lab.relay.set_load_source(Arc::new(SlowRank0)).is_ok());
     lab.relay.start();
 
     let mut stream = lab
@@ -4998,8 +5003,10 @@ async fn subscriber_reemits_identical_positive_prefill_work_on_new_sample_instan
         ],
     )
     .await;
-    lab.relay
-        .set_load_source(Arc::clone(&source) as Arc<dyn LoadSource>);
+    assert!(lab
+        .relay
+        .set_load_source(Arc::clone(&source) as Arc<dyn LoadSource>)
+        .is_ok());
     lab.relay.start();
 
     let mut stream = lab
@@ -5062,7 +5069,7 @@ async fn first_due_record_includes_post_measurement_delay_in_age_ms() {
         ],
     )
     .await;
-    lab.relay.set_load_source(Arc::new(SlowRank1));
+    assert!(lab.relay.set_load_source(Arc::new(SlowRank1)).is_ok());
     lab.relay.start();
 
     let mut stream = lab
@@ -5116,7 +5123,7 @@ async fn due_records_include_construction_delay_after_measurement_in_age_ms() {
         ],
     )
     .await;
-    lab.relay.set_load_source(Arc::new(SlowBuild));
+    assert!(lab.relay.set_load_source(Arc::new(SlowBuild)).is_ok());
     lab.relay.start();
 
     let mut stream = lab

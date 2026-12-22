@@ -1332,18 +1332,21 @@ impl KvEventRelay {
         })
     }
 
-    fn install_load_source(&self, source: Arc<dyn LoadSource>) {
+    pub(crate) fn set_default_load_source(&self, source: Arc<dyn LoadSource>) {
         let _ = self.load_source.set(source);
     }
 
-    #[cfg(not(feature = "test-util"))]
-    pub(crate) fn set_load_source(&self, source: Arc<dyn LoadSource>) {
-        self.install_load_source(source);
+    #[cfg(all(test, not(feature = "test-util")))]
+    pub(crate) fn set_load_source(
+        &self,
+        source: Arc<dyn LoadSource>,
+    ) -> Result<(), Arc<dyn LoadSource>> {
+        self.load_source.set(source)
     }
 
     #[cfg(feature = "test-util")]
-    pub fn set_load_source(&self, source: Arc<dyn LoadSource>) {
-        self.install_load_source(source);
+    pub fn set_load_source(&self, source: Arc<dyn LoadSource>) -> Result<(), Arc<dyn LoadSource>> {
+        self.load_source.set(source)
     }
 
     pub(crate) fn for_publisher(

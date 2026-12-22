@@ -849,6 +849,13 @@ class LintModeTests(unittest.TestCase):
             f"gateway's feature set ({sorted(gw_closure)}); calls: {calls}",
         )
 
+    def test_default_build_lints_engine_servicer_without_test_util(self):
+        calls = self._run_lint_default_build()
+        self.assertIn(
+            "clippy -p engine-servicer --all-targets -- -D warnings",
+            calls,
+        )
+
 
 class SetupRustParallelismTests(unittest.TestCase):
     """`setup-rust` caps Cargo parallelism using cgroup limits as well as host RAM."""
