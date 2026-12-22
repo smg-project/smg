@@ -264,3 +264,246 @@ async fn dead_engine_link_makes_subscribe_kv_events_and_get_loads_unavailable() 
 
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
+
+#[tokio::test]
+async fn open_subscribe_kv_events_streams_terminate_on_terminal_engine_disconnect() {
+    use crate::kv_events::RankLoads;
+
+    let (_publisher, endpoint) = bound_publisher().await;
+    let dir = tempfile::tempdir().expect("servicer directory");
+    let handshake = handshake_address(dir.path());
+    let mut model = model_info();
+    model.kv_events_endpoint = endpoint;
+    model.kv_events_topic = "kv".to_string();
+    let server = SglangServicerServer::start(config(dir.path(), &handshake, model))
+        .expect("servicer starts");
+    let mut client = SglangSchedulerClient::new(grpc_channel(server.address()).await);
+
+    let engine = connect_to_frontend(
+        &handshake,
+        EngineId::from_engine_index(0),
+        sglang_ready_response(),
+    )
+    .await
+    .expect("engine handshake");
+    wait_until(|| server.engine_ready()).await;
+    wait_until(|| server.kv_relay_subscribed()).await;
+    let (mut engine_in, mut engine_out) = engine.split();
+
+    let mut gen = client
+        .generate(generate_request("dead-load", true, Vec::new()))
+        .await
+        .expect("generate")
+        .into_inner();
+    recv_add(&mut engine_in).await;
+    send(
+        &mut engine_out,
+        &batch("dead-load", vec![10], 1, None, Some((3, 2, 400, 1000))),
+    )
+    .await;
+    chunk(gen.message().bounded().await.unwrap().unwrap());
+
+    let mut loads_stream = client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            loads_only: true,
+            ..Default::default()
+        })
+        .await
+        .expect("loads_only subscribes")
+        .into_inner();
+    let mut events_stream = client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            loads_only: false,
+            load_records_before_first_batch: true,
+            ..Default::default()
+        })
+        .await
+        .expect("kv events subscribes")
+        .into_inner();
+
+    let initial_load = next_batch(&mut loads_stream).await;
+    assert_eq!(
+        initial_load
+            .load
+            .as_ref()
+            .map(|l| (l.running_requests, l.waiting_requests)),
+        Some((3, 2))
+    );
+    let initial_event_load = next_batch(&mut events_stream).await;
+    assert_eq!(
+        initial_event_load
+            .load
+            .as_ref()
+            .map(|l| (l.running_requests, l.waiting_requests)),
+        Some((3, 2))
+    );
+
+    let live_beat = next_batch(&mut loads_stream).await;
+    assert!(live_beat.load.as_ref().is_some_and(|l| l.load_only));
+    let live_event_beat = next_batch(&mut events_stream).await;
+    assert!(live_event_beat.load.as_ref().is_some_and(|l| l.load_only));
+
+    engine_out
+        .send_frames(vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)])
+        .await
+        .expect("send dead sentinel");
+    wait_until(|| {
+        !server
+            .state
+            .shared
+            .engine()
+            .expect("engine link stays set after death")
+            .is_alive()
+    })
+    .await;
+
+    for (label, stream) in [
+        ("loads_only", &mut loads_stream),
+        ("kv_events", &mut events_stream),
+    ] {
+        let next = tokio::time::timeout(Duration::from_secs(3), stream.message())
+            .await
+            .unwrap_or_else(|_| panic!("{label} stream hung after terminal disconnect"));
+        match next {
+            Err(status) => {
+                assert_eq!(status.code(), Code::Unavailable, "{label}: {status:?}");
+                assert_eq!(status.message(), "engine is not alive", "{label}");
+            }
+            other => panic!("{label} stream must terminate with Unavailable, got {other:?}"),
+        }
+    }
+
+    assert!(
+        server.state.rank_load_with_status(Some(0)).is_none(),
+        "dead engine must return no rank load or cold-rank placeholder"
+    );
+
+    drop(gen);
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn open_subscribe_kv_events_streams_survive_drain_and_kv_publisher_rebind() {
+    use zeromq::prelude::*;
+
+    let (publisher, endpoint) = bound_publisher().await;
+    let port = bound_port(&endpoint);
+    let dir = tempfile::tempdir().expect("servicer directory");
+    let handshake = handshake_address(dir.path());
+    let mut model = model_info();
+    model.kv_events_endpoint = endpoint;
+    model.kv_events_topic = "kv".to_string();
+    let server = SglangServicerServer::start(config(dir.path(), &handshake, model))
+        .expect("servicer starts");
+    let mut client = SglangSchedulerClient::new(grpc_channel(server.address()).await);
+
+    let _engine = connect_to_frontend(
+        &handshake,
+        EngineId::from_engine_index(0),
+        sglang_ready_response(),
+    )
+    .await
+    .expect("engine handshake");
+    wait_until(|| server.engine_ready()).await;
+    wait_until(|| server.kv_relay_subscribed()).await;
+
+    let mut loads_stream = client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            loads_only: true,
+            ..Default::default()
+        })
+        .await
+        .expect("loads_only subscribes")
+        .into_inner();
+    let mut events_stream = client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            loads_only: false,
+            load_records_before_first_batch: true,
+            ..Default::default()
+        })
+        .await
+        .expect("kv events subscribes")
+        .into_inner();
+
+    let _ = next_batch(&mut loads_stream).await;
+    let _ = next_batch(&mut events_stream).await;
+
+    server.set_serving(false);
+    let drain_loads_beat = next_batch(&mut loads_stream).await;
+    assert!(drain_loads_beat.load.as_ref().is_some_and(|l| l.load_only));
+    let drain_events_beat = next_batch(&mut events_stream).await;
+    assert!(drain_events_beat.load.as_ref().is_some_and(|l| l.load_only));
+
+    publisher.close().await;
+    let mut rebound = zeromq::PubSocket::new();
+    rebound
+        .bind(&format!("tcp://127.0.0.1:{port}"))
+        .await
+        .expect("rebind kv publisher");
+    let rebind_events_beat = next_batch(&mut events_stream).await;
+    assert!(rebind_events_beat
+        .load
+        .as_ref()
+        .is_some_and(|l| l.load_only));
+    rebound.close().await;
+
+    drop((loads_stream, events_stream));
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn get_loads_returns_unavailable_when_engine_disconnects_mid_collection() {
+    let dir = tempfile::tempdir().expect("servicer directory");
+    let handshake = handshake_address(dir.path());
+    let server = SglangServicerServer::start(config(dir.path(), &handshake, model_info()))
+        .expect("servicer starts");
+    let mut client = SglangSchedulerClient::new(grpc_channel(server.address()).await);
+
+    let engine = connect_to_frontend(
+        &handshake,
+        EngineId::from_engine_index(0),
+        sglang_ready_response(),
+    )
+    .await
+    .expect("engine handshake");
+    wait_until(|| server.engine_ready()).await;
+    let (mut engine_in, mut engine_out) = engine.split();
+
+    let mut gen = client
+        .generate(generate_request("sglang-mid-loads", true, Vec::new()))
+        .await
+        .expect("generate")
+        .into_inner();
+    recv_add(&mut engine_in).await;
+    send(
+        &mut engine_out,
+        &batch(
+            "sglang-mid-loads",
+            vec![10],
+            1,
+            None,
+            Some((3, 2, 400, 1000)),
+        ),
+    )
+    .await;
+    chunk(gen.message().bounded().await.unwrap().unwrap());
+
+    let state = Arc::clone(&server.state);
+    let err = crate::testing::get_loads_across_disconnect(
+        move || info::loads(&state, None),
+        || async {
+            engine_out
+                .send_frames(vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)])
+                .await
+                .expect("send dead sentinel");
+            wait_until(|| !server.state.shared.engine().expect("engine set").is_alive()).await;
+        },
+    )
+    .await
+    .expect_err("mid-GetLoads disconnect must return Unavailable instead of placeholders");
+    assert_eq!(err.code(), Code::Unavailable);
+    assert_eq!(err.message(), "engine is not alive");
+
+    drop(gen);
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}
