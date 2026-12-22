@@ -2062,7 +2062,7 @@
           "maximum": 100
         },
         "starvation_threshold_ms": {
-          "description": "After this many milliseconds, the first waiting ticket goes ahead of higher\nbands when a worker has room. It can use the worker's whole ceiling,\nignoring `limit_percent`. From 1 to under the queue's `timeout_ms`.",
+          "description": "After this many milliseconds, the first waiting ticket goes ahead of higher\nbands when a worker has room. It can use the worker's whole ceiling,\nignoring `limit_percent`. From 1 to under the queue's `timeout_ms`; optional on every order.",
           "type": [
             "integer",
             "null"
@@ -2072,7 +2072,7 @@
           "maximum": 3599998
         },
         "order": {
-          "description": "The order of the queue's waiting tickets:\n`fifo`, or `first-fit`, `best-fit`, `smallest-first` or\n`tenant-fair`, each of which needs the queue's\n`starvation_threshold_ms`. Left out, it is `fifo`.",
+          "description": "The order of the queue's waiting tickets: `fifo`, `first-fit`, `best-fit`,\n`smallest-first` or `tenant-fair`. Left out, it is `fifo`.",
           "anyOf": [
             {
               "$ref": "#/$defs/QueueOrder"
@@ -2102,7 +2102,7 @@
       ]
     },
     "QueueOrder": {
-      "description": "Higher queues go first unless a ticket has starved. Within a queue, `first-fit`\nand `best-fit` require a ticket to fit one worker in each required role.\nThat worker must have room under each limit that counts sends.",
+      "description": "Higher queues go first unless a ticket has starved. Under every order but `fifo`, a ticket\nstops being passed once it waited half of `timeout_ms`, rounded up to a whole millisecond.\nWithin a queue, `first-fit` and `best-fit` require a ticket to fit one worker in each required role.\nThat worker must have room under each limit that counts sends.",
       "oneOf": [
         {
           "description": "The earliest ticket goes, and no ticket passes it.",
@@ -2110,22 +2110,22 @@
           "const": "fifo"
         },
         {
-          "description": "The earliest of the queue's first 32 tickets whose part fits goes.\nNo ticket passes a starved one.",
+          "description": "The earliest of the queue's first 32 tickets whose part fits goes.",
           "type": "string",
           "const": "first-fit"
         },
         {
-          "description": "Of the candidates in the first 32 tickets, choose the one leaving the least room on\nthe tightest load limit. Ties go to the earliest. No ticket passes a starved one.",
+          "description": "Of the candidates in the first 32 tickets, choose the one leaving the least room on\nthe tightest load limit. Ties go to the earliest.",
           "type": "string",
           "const": "best-fit"
         },
         {
-          "description": "Take the smallest of the queue's 32 smallest tickets, by tokens left to prefill\nwhere a load limit counts them, otherwise by prompt tokens. Ties go to the\nearliest. No ticket passes a starved one.",
+          "description": "Take the smallest of the queue's 32 smallest tickets, by tokens left to prefill\nwhere a load limit counts them, otherwise by prompt tokens. Ties go to the earliest.",
           "type": "string",
           "const": "smallest-first"
         },
         {
-          "description": "Take the next tenant's earliest ticket. Requests without a tenant share a turn\nin the ring. No ticket passes a starved one.",
+          "description": "Take the next tenant's earliest ticket. Requests without a tenant share a turn\nin the ring.",
           "type": "string",
           "const": "tenant-fair"
         }

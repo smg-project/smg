@@ -1044,7 +1044,7 @@ mod tests {
             counts.duplicate_stores, 0,
             "a group lane's store is not a second copy on the main lane"
         );
-        assert_eq!(counts.dropped, [0; 8], "{:?}", counts.dropped);
+        assert_eq!(counts.dropped, [0; 9], "{:?}", counts.dropped);
     }
 
     #[test]
