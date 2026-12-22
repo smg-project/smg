@@ -543,268 +543,217 @@ fn a_bucket_of_the_group_maps_does_not_follow_from_the_key_alone() {
     }
 }
 
+fn state_groups(groups: &[u32]) -> WorkerGroups {
+    let view = WorkerGroups::new();
+    for &g in groups {
+        view.learn(g, Some(GroupKind::State), 0);
+    }
+    view
+}
+
 #[test]
 fn moving_a_single_retained_block_updates_cap_without_adding_extra_copies() {
-    let chain = prefixes(2);
-    let root = request_prefix_hashes(&[ContentHash(101)]);
+    let c = ContentHash(101);
+    let (chain, root) = (prefixes(2), request_prefix_hashes(&[c]));
     let view = view(1, GroupKind::State, 2, &[1]);
 
-    view.main_stored(None, &[(engine(1), ContentHash(101))]);
+    view.main_stored(None, &[(engine(1), c)]);
     assert_eq!(view.retained_blocks(), 1);
     assert_eq!(view.cap(&chain, 2, 16).depth, 0);
     assert_eq!(view.cap(&root, 1, 16).depth, 1);
-
     view.group_removed(1, &[engine(1)]);
     assert_eq!(view.retained_blocks(), 0);
     assert_eq!(view.cap(&root, 1, 16).depth, 0);
 
-    // Re-storing at the same prefix leaves its duplicate copy count unchanged.
+    view.main_stored(Some(engine(0)), &[(engine(1), c)]);
+    assert_eq!(view.retained_blocks(), 0);
+
     view.group_stored(1, &[engine(1), engine(1)]);
-    view.main_stored(None, &[(engine(1), ContentHash(101))]);
+    view.main_stored(Some(engine(0)), &[(engine(1), c)]);
     view.group_removed(1, &[engine(1)]);
-    assert_eq!(view.retained_blocks(), 1);
-    assert_eq!(view.cap(&root, 1, 16).depth, 1);
+    assert_eq!(view.cap(&chain, 2, 16).depth, 2);
     view.group_removed(1, &[engine(1)]);
     assert_eq!(view.retained_blocks(), 0);
 }
 
 #[test]
 fn moving_a_retained_block_migrates_extra_copies_to_the_new_prefix() {
-    let chain = prefixes(2);
-    let root = request_prefix_hashes(&[ContentHash(101)]);
+    let c = ContentHash(101);
+    let (chain, root) = (prefixes(2), request_prefix_hashes(&[c]));
     for linger in [false, true] {
         let view = view(1, GroupKind::State, 2, &[1]);
-        view.group_stored(1, &[engine(1)]);
         if linger {
             view.main_removed(&[engine(1)]);
         }
-
-        view.main_stored(None, &[(engine(1), ContentHash(101))]);
-        assert_eq!(view.retained_blocks(), 1);
+        assert_eq!(view.group_stored(1, &[engine(1)]), (1, 0));
+        view.main_stored(None, &[(engine(1), c)]);
         assert_eq!(view.cap(&chain, 2, 16).depth, 0);
         assert_eq!(view.cap(&root, 1, 16).depth, 1);
-
         view.group_removed(1, &[engine(1)]);
-        assert_eq!(
-            view.retained_blocks(),
-            1,
-            "second copy moved with the block (linger={linger})"
-        );
-        assert_eq!(view.cap(&root, 1, 16).depth, 1);
+        assert_eq!(view.cap(&root, 1, 16).depth, 1, "linger={linger}");
         view.group_removed(1, &[engine(1)]);
         assert_eq!(view.retained_blocks(), 0);
-        assert_eq!(view.cap(&root, 1, 16).depth, 0);
     }
 }
 
 #[test]
 fn moving_a_retained_block_leaves_no_stale_extra_copies_at_the_old_prefix() {
-    let chain = prefixes(2);
+    let (c, chain) = (ContentHash(101), prefixes(2));
     for linger in [false, true] {
         let view = view(1, GroupKind::State, 2, &[1]);
         view.group_stored(1, &[engine(1)]);
         if linger {
             view.main_removed(&[engine(1)]);
         }
-
-        view.main_stored(None, &[(engine(1), ContentHash(101))]);
-        view.main_stored(Some(engine(0)), &[(engine(2), ContentHash(101))]);
+        view.main_stored(None, &[(engine(1), c)]);
+        view.main_stored(Some(engine(0)), &[(engine(2), c)]);
         view.group_stored(1, &[engine(2)]);
-        assert_eq!(view.cap(&chain, 2, 16).depth, 2);
-
         view.group_removed(1, &[engine(2)]);
-        assert_eq!(
-            view.cap(&chain, 2, 16).depth,
-            0,
-            "no stale extra copy left at old prefix (linger={linger})"
-        );
+        assert_eq!(view.cap(&chain, 2, 16).depth, 0, "linger={linger}");
         assert_eq!(view.retained_blocks(), 1);
     }
 }
 
 #[test]
 fn moving_a_retained_block_onto_an_occupied_prefix_merges_and_caps_copies() {
-    let chain = prefixes(2);
-    let root = request_prefix_hashes(&[ContentHash(101)]);
-    let view = view(1, GroupKind::State, 2, &[]);
-    view.learn(2, Some(GroupKind::State), 0);
-    view.learn(3, Some(GroupKind::State), 0);
-    view.main_stored(None, &[(engine(2), ContentHash(101))]);
-
-    // Group 1 overlaps (2 at old + 2 at dest = 4); group 2 only moves (2); group 3 only stays (2).
-    view.group_stored(1, &[engine(1), engine(1), engine(2), engine(2)]);
+    let c = ContentHash(101);
+    let (chain, root) = (prefixes(2), request_prefix_hashes(&[c]));
+    let view = state_groups(&[1, 2, 3]);
+    view.main_stored(None, &[(engine(0), ContentHash(100)), (engine(1), c)]);
+    view.main_stored(None, &[(engine(2), c)]);
+    view.main_stored(None, &[(engine(3), c)]);
+    view.group_stored(1, &[engine(1), engine(1), engine(2), engine(2), engine(3)]);
     view.group_stored(2, &[engine(1), engine(1)]);
     view.group_stored(3, &[engine(2), engine(2)]);
 
-    view.main_stored(None, &[(engine(1), ContentHash(101))]);
+    view.main_stored(None, &[(engine(1), c)]);
     assert_eq!(view.retained_blocks(), 1);
     assert_eq!(view.cap(&chain, 2, 16).depth, 0);
+    view.group_removed(1, &[engine(1), engine(1), engine(1)]);
     assert_eq!(view.cap(&root, 1, 16).depth, 1);
-
-    for left in (1..=3).rev() {
-        view.group_removed(1, &[engine(1)]);
-        assert_eq!(
-            view.cap(&root, 1, 16).depth,
-            1,
-            "group 1 still retains {left} copy(ies)"
-        );
-    }
+    view.group_removed(1, &[engine(3), engine(2)]);
+    assert_eq!(view.cap(&root, 1, 16).depth, 1);
     view.group_removed(1, &[engine(2)]);
-    assert_eq!(
-        view.cap(&root, 1, 16),
-        Cap {
-            depth: 0,
-            by: Some(1)
-        }
-    );
+    assert_eq!(view.cap(&root, 1, 16).by, Some(1));
+    assert_eq!(view.cap(&root, 1, 16).depth, 0);
+    view.group_removed(2, &[engine(1), engine(1)]);
     assert_eq!(view.retained_blocks(), 1);
-
-    view.group_removed(2, &[engine(1)]);
-    assert_eq!(view.retained_blocks(), 1);
-    view.group_removed(2, &[engine(1)]);
-    assert_eq!(
-        view.retained_blocks(),
-        1,
-        "group 3 still retains two copies"
-    );
-
-    view.group_removed(3, &[engine(2)]);
-    assert_eq!(view.retained_blocks(), 1);
-    view.group_removed(3, &[engine(2)]);
+    view.group_removed(3, &[engine(2), engine(2)]);
     assert_eq!(view.retained_blocks(), 0);
 
-    view.main_stored(Some(engine(0)), &[(engine(3), ContentHash(101))]);
-    view.group_stored(1, &[engine(3)]);
-    view.group_removed(1, &[engine(3)]);
-    assert_eq!(
-        view.retained_blocks(),
-        0,
-        "no stale extra copy left at old prefix after overlapping move"
-    );
-
-    // Merged copy counts saturate at COPIES_CAP when neither side is saturated alone.
     let capped = self::view(1, GroupKind::State, 2, &[]);
-    capped.main_stored(None, &[(engine(2), ContentHash(101))]);
-    let per_side = COPIES_CAP / 2 + 1;
-    for _ in 0..per_side {
-        capped.group_stored(1, &[engine(1), engine(2)]);
-    }
-    capped.main_stored(None, &[(engine(1), ContentHash(101))]);
-    for _ in 0..COPIES_CAP - 1 {
-        capped.group_removed(1, &[engine(1)]);
-        assert_eq!(capped.retained_blocks(), 1);
-        assert_eq!(capped.cap(&root, 1, 16).depth, 1);
-    }
+    capped.main_stored(None, &[(engine(2), c)]);
+    capped.group_stored(1, &[engine(1); COPIES_CAP as usize + 2]);
+    capped.group_stored(1, &[engine(2), engine(2)]);
+    capped.main_stored(None, &[(engine(1), c)]);
+    capped.group_removed(1, &[engine(2), engine(2)]);
+    capped.group_removed(1, &[engine(1); COPIES_CAP as usize - 1]);
+    assert_eq!(capped.cap(&root, 1, 16).depth, 1);
     capped.group_removed(1, &[engine(1)]);
     assert_eq!(capped.retained_blocks(), 0);
-    assert_eq!(capped.cap(&root, 1, 16).depth, 0);
+
+    for restart in [false, true] {
+        let shared = state_groups(&[1]);
+        shared.main_stored(None, &[(engine(1), c)]);
+        shared.main_stored(None, &[(engine(2), c)]);
+        shared.group_stored(1, &[engine(1), engine(2)]);
+        if restart {
+            shared.restarted();
+            assert_eq!(shared.pending_blocks(), 2);
+            assert_eq!(shared.main_stored(None, &[(engine(1), c)]), 1);
+        } else {
+            shared.clear();
+            shared.main_stored(None, &[(engine(1), c)]);
+            shared.group_stored(1, &[engine(1)]);
+        }
+        shared.group_removed(1, &[engine(1)]);
+        assert_eq!(shared.retained_blocks(), 0, "restart={restart}");
+    }
 }
 
 #[test]
 fn replaying_a_shifted_chain_moves_each_block_once() {
-    let content = ContentHash(101);
-    let path = request_prefix_hashes(&[content, content, content]);
-    let (a, b, c) = (engine(0), engine(1), engine(2));
+    let c = ContentHash(101);
+    let path = request_prefix_hashes(&[c, c, c]);
+    let (a, b, c_eng) = (engine(0), engine(1), engine(2));
 
     for linger in [false, true] {
-        let view = WorkerGroups::new();
-        view.learn(1, Some(GroupKind::State), 0);
-        view.main_stored(None, &[(b, content), (c, content)]);
-        view.group_stored(1, &[b, c]);
+        let view = state_groups(&[1]);
+        view.main_stored(None, &[(b, c), (c_eng, c)]);
+        view.group_stored(1, &[b, b, c_eng, c_eng, c_eng]);
         if linger {
-            view.main_removed(&[b, c]);
+            view.main_removed(&[b, c_eng]);
         }
-
-        view.main_stored(None, &[(a, content), (b, content), (c, content)]);
-        assert_eq!(view.named_blocks(), 3, "linger={linger}");
-        assert_eq!(view.retained_blocks(), 2, "linger={linger}");
+        view.main_stored(None, &[(a, c), (b, c), (c_eng, c)]);
+        assert_eq!((view.named_blocks(), view.retained_blocks()), (3, 2));
+        view.group_removed(1, &[c_eng, c_eng]);
         assert_eq!(view.cap(&path, 3, 16).depth, 3, "linger={linger}");
-
-        view.group_removed(1, &[b, c]);
-        assert_eq!(
-            view.cap(&path, 3, 16),
-            Cap {
-                depth: 0,
-                by: Some(1)
-            },
-            "linger={linger}"
-        );
+        view.group_removed(1, &[c_eng]);
+        assert_eq!(view.cap(&path, 3, 16).depth, 2, "linger={linger}");
+        view.group_removed(1, &[b]);
+        assert_eq!(view.cap(&path, 3, 16).depth, 2, "linger={linger}");
+        view.group_removed(1, &[b]);
         assert_eq!(view.retained_blocks(), 0, "linger={linger}");
     }
 
-    let order = WorkerGroups::new();
-    order.learn(1, Some(GroupKind::State), 0);
-    order.main_stored(None, &[(b, content), (c, content)]);
-    order.group_stored(1, &[b, c]);
-    order.main_stored(None, &[(a, content), (b, content), (c, content)]);
-    assert_eq!(order.cap(&path, 3, 16).depth, 3);
-    order.group_removed(1, &[c]);
-    assert_eq!(order.retained_blocks(), 1, "removing C before B keeps B");
-    assert_eq!(order.cap(&path, 3, 16).depth, 2);
-    order.group_removed(1, &[b]);
-    assert_eq!(order.retained_blocks(), 0);
-    assert_eq!(order.cap(&path, 3, 16).depth, 0);
-
-    let multi = WorkerGroups::new();
-    multi.learn(1, Some(GroupKind::State), 0);
-    multi.main_stored(None, &[(b, content), (c, content)]);
-    multi.group_stored(1, &[b, b, c, c, c]);
-    multi.main_stored(None, &[(a, content), (b, content), (c, content)]);
-    assert_eq!(multi.retained_blocks(), 2);
-    assert_eq!(multi.cap(&path, 3, 16).depth, 3);
-    for _ in 0..2 {
-        multi.group_removed(1, &[c]);
-        assert_eq!(multi.cap(&path, 3, 16).depth, 3, "C keeps remaining copies");
+    for linger in [false, true] {
+        let split = state_groups(&[1]);
+        split.main_stored(None, &[(b, c)]);
+        split.group_stored(1, &[b, b]);
+        if linger {
+            split.main_removed(&[b]);
+        }
+        assert_eq!(split.group_stored(1, &[a]), (0, 1));
+        assert_eq!(split.main_stored(None, &[(a, c)]), 1);
+        split.main_stored(Some(a), &[(b, c)]);
+        assert_eq!(split.retained_blocks(), 2, "linger={linger}");
+        split.group_removed(1, &[b]);
+        assert_eq!(split.cap(&path, 2, 16).depth, 2, "linger={linger}");
+        split.group_removed(1, &[b]);
+        assert_eq!(split.cap(&path, 2, 16).depth, 1, "linger={linger}");
+        split.group_removed(1, &[a]);
+        assert_eq!(split.retained_blocks(), 0, "linger={linger}");
     }
-    multi.group_removed(1, &[c]);
-    assert_eq!(multi.retained_blocks(), 1);
-    assert_eq!(multi.cap(&path, 3, 16).depth, 2);
+}
+
+#[test]
+fn a_pending_block_named_at_a_retained_prefix_keeps_both_hashes() {
+    let c = ContentHash(101);
+    let path = request_prefix_hashes(&[c]);
+    let (a, b) = (engine(0), engine(1));
+
+    for (first, second, mid_named) in [(b, a, 1), (a, b, 2)] {
+        let view = state_groups(&[1]);
+        view.main_stored(None, &[(b, c)]);
+        view.group_stored(1, &[b]);
+        view.main_removed(&[b]);
+        assert_eq!(view.group_stored(1, &[a]), (0, 1));
+        assert_eq!(view.main_stored(None, &[(a, c)]), 1);
+        view.group_removed(1, &[first]);
+        assert_eq!(view.named_blocks(), mid_named);
+        assert_eq!(view.cap(&path, 1, 16).depth, 1);
+        view.group_removed(1, &[second]);
+        assert_eq!((view.named_blocks(), view.retained_blocks()), (1, 0));
+        assert_eq!(view.group_stored(1, &[b]), (0, 1));
+        assert_eq!(view.retained_blocks(), 0);
+    }
+
+    let multi = state_groups(&[1, 2, 3]);
+    multi.main_stored(None, &[(b, c)]);
+    multi.stored(0b110, &[b]);
+    multi.main_removed(&[b]);
+    multi.main_stored(None, &[(a, c)]);
+    multi.main_removed(&[a]);
+    assert_eq!(multi.named_blocks(), 1);
+    multi.main_stored(None, &[(a, c)]);
+    multi.group_stored(3, &[a]);
+    multi.group_removed(3, &[b]);
+    assert_eq!(multi.cap(&path, 1, 16).depth, 1);
     multi.group_removed(1, &[b]);
-    assert_eq!(multi.retained_blocks(), 1, "B keeps its second copy");
-    assert_eq!(multi.cap(&path, 3, 16).depth, 2);
-    multi.group_removed(1, &[b]);
+    assert_eq!((multi.named_blocks(), multi.retained_blocks()), (2, 1));
+    multi.group_removed(2, &[b]);
+    assert_eq!(multi.named_blocks(), 1);
+    assert_eq!(multi.group_stored(2, &[b]), (0, 1));
+    multi.group_removed(3, &[a]);
     assert_eq!(multi.retained_blocks(), 0);
-    assert_eq!(multi.cap(&path, 3, 16).depth, 0);
-
-    let pending = WorkerGroups::new();
-    pending.learn(1, Some(GroupKind::State), 0);
-    pending.main_stored(None, &[(b, content)]);
-    pending.group_stored(1, &[b]);
-    assert_eq!(pending.group_stored(1, &[a]), (0, 1));
-    assert_eq!(pending.main_stored(None, &[(a, content), (b, content)]), 1);
-    assert_eq!(
-        pending.retained_blocks(),
-        2,
-        "pending A and moved B occupy distinct prefixes"
-    );
-    assert_eq!(pending.cap(&path, 2, 16).depth, 2);
-    pending.group_removed(1, &[b]);
-    assert_eq!(pending.retained_blocks(), 1);
-    assert_eq!(pending.cap(&path, 2, 16).depth, 1);
-    pending.group_removed(1, &[a]);
-    assert_eq!(pending.retained_blocks(), 0);
-    assert_eq!(pending.cap(&path, 2, 16).depth, 0);
-
-    let overlap_pending = WorkerGroups::new();
-    overlap_pending.learn(1, Some(GroupKind::State), 0);
-    overlap_pending.main_stored(None, &[(b, content)]);
-    overlap_pending.group_stored(1, &[b]);
-    assert_eq!(overlap_pending.group_stored(1, &[a]), (0, 1));
-    assert_eq!(overlap_pending.main_stored(None, &[(a, content)]), 1);
-    assert_eq!(overlap_pending.retained_blocks(), 1);
-    assert_eq!(
-        overlap_pending.cap(&path, 1, 16).depth,
-        1,
-        "placing pending A onto an already-retained prefix keeps it retained"
-    );
-    overlap_pending.group_removed(1, &[a]);
-    assert_eq!(
-        overlap_pending.retained_blocks(),
-        1,
-        "removing pending A leaves B's copy at the shared prefix"
-    );
-    assert_eq!(overlap_pending.cap(&path, 1, 16).depth, 1);
-    overlap_pending.group_removed(1, &[b]);
-    assert_eq!(overlap_pending.retained_blocks(), 0);
-    assert_eq!(overlap_pending.cap(&path, 1, 16).depth, 0);
 }
