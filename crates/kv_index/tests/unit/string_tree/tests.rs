@@ -1625,7 +1625,7 @@ fn iter_entries_skips_detached_and_replaced_queued_children() {
     let hel = Arc::clone(tree.root.children.get(&'h').unwrap().value());
     let replacement = Arc::new(Node {
         children: new_children_map(),
-        text: RwLock::new(NodeText::new("p".to_string())),
+        text: RwLock::new(NodeText::new("p")),
         tenant_last_access_time: new_tenant_map(),
         parent: RwLock::new(Some(Arc::downgrade(&hel))),
         parent_ptr: AtomicUsize::new(Arc::as_ptr(&hel) as usize),
@@ -1635,11 +1635,15 @@ fn iter_entries_skips_detached_and_replaced_queued_children() {
     replacement
         .tenant_last_access_time
         .insert(intern_tenant("w2"), 2);
-    hel.children.insert('p', replacement);
+    let kept_old_p = hel
+        .children
+        .insert('p', replacement)
+        .expect("replaced 'p' child must exist");
 
     let remaining: Vec<(String, Vec<String>)> = iter
         .map(|(p, ts)| (p, ts.into_iter().map(|(t, _)| t.to_string()).collect()))
         .collect();
+    drop(kept_old_p);
     assert!(
         remaining.is_empty(),
         "iterator must skip detached/replaced queued child 'p', got: {remaining:?}"
@@ -1772,10 +1776,15 @@ fn entries_iter_skips_branch_replaced_by_concurrent_merge_and_guards_utf8_prefix
     // `merge_tree` would; the parked `hel` frame still owns its old `'p'` child.
     let remote = Tree::new();
     remote.insert_text("zzz", "w2");
-    tree.root.children.remove(&'h');
+    let kept_h = tree
+        .root
+        .children
+        .remove(&'h')
+        .expect("removed 'h' branch must exist");
     tree.merge_tree(&remote);
 
     let remaining: Vec<String> = iter.map(|(p, _)| p).collect();
+    drop(kept_h);
     assert!(
         remaining.is_empty(),
         "iterator must skip descendants of a branch replaced during merge_tree, got: {remaining:?}"
@@ -2708,8 +2717,16 @@ fn the_scans_count_whole_characters_around_the_word_edges() {
                             format!("{wide:?} lead {lead} count {count} at {at} {replacement:?}");
                         assert_eq!(shared_prefix_count(&a, &b), chars, "{case}");
                         assert_eq!(shared_prefix_count(&b, &a), chars, "{case}");
-                        assert_eq!(shared_prefix_len(&a, &b), (chars, bytes), "{case}");
-                        assert_eq!(shared_prefix_len(&b, &a), (chars, bytes), "{case}");
+                        assert_eq!(
+                            shared_prefix_len(&a, b.as_bytes()),
+                            (chars, bytes),
+                            "{case}"
+                        );
+                        assert_eq!(
+                            shared_prefix_len(&b, a.as_bytes()),
+                            (chars, bytes),
+                            "{case}"
+                        );
                     }
                 }
             }
@@ -3189,7 +3206,7 @@ fn path_from_root_status_distinguishes_live_detached_replaced_and_retry_exhauste
     let old_split = Arc::clone(tree.root.children.get(&'a').unwrap().value());
     let replacement = Arc::new(Node {
         children: new_children_map(),
-        text: RwLock::new(NodeText::new("apex".to_string())),
+        text: RwLock::new(NodeText::new("apex")),
         tenant_last_access_time: new_tenant_map(),
         parent: RwLock::new(Some(Arc::downgrade(&tree.root))),
         parent_ptr: AtomicUsize::new(Arc::as_ptr(&tree.root) as usize),
@@ -3240,7 +3257,7 @@ fn path_from_root_status_does_not_confirm_detach_while_merge_is_active() {
     // `Detached`.
     let split_node = Arc::new(Node {
         children: new_children_map(),
-        text: RwLock::new(NodeText::new("al".to_string())),
+        text: RwLock::new(NodeText::new("al")),
         tenant_last_access_time: new_tenant_map(),
         parent: RwLock::new(Some(Arc::downgrade(&tree.root))),
         parent_ptr: AtomicUsize::new(Arc::as_ptr(&tree.root) as usize),
@@ -3250,7 +3267,7 @@ fn path_from_root_status_does_not_confirm_detach_while_merge_is_active() {
     *leaf.parent.write() = Some(Arc::downgrade(&split_node));
     leaf.parent_ptr
         .store(Arc::as_ptr(&split_node) as usize, Ordering::Release);
-    *leaf.text.write() = NodeText::new("pha".to_string());
+    *leaf.text.write() = NodeText::new("pha");
 
     tree.active_merges.fetch_add(1, Ordering::AcqRel);
     PATH_LOOKUP_RETRY_OVERRIDE.with(|cell| cell.set(Some(1)));
@@ -3409,7 +3426,7 @@ fn node_parent_is_and_stale_parent_ptr_retries_probe() {
     let fresh_key = intern_tenant("fresh-w");
     let split_node = Arc::new(Node {
         children: new_children_map(),
-        text: RwLock::new(NodeText::new("abc".to_string())),
+        text: RwLock::new(NodeText::new("abc")),
         tenant_last_access_time: new_tenant_map(),
         parent: RwLock::new(Some(Arc::downgrade(&tree.root))),
         parent_ptr: AtomicUsize::new(Arc::as_ptr(&tree.root) as usize),
@@ -3429,7 +3446,7 @@ fn node_parent_is_and_stale_parent_ptr_retries_probe() {
         child
             .parent_ptr
             .store(Arc::as_ptr(&split_node) as usize, Ordering::Release);
-        *text_guard = NodeText::new("def".to_string());
+        *text_guard = NodeText::new("def");
         tree.root.children.insert('a', Arc::clone(&split_node));
         drop(text_guard);
         reader.join().unwrap()
@@ -5788,5 +5805,306 @@ fn merge_tree_concurrent_lookup_after_eviction_does_not_recreate_membership() {
         assert_eq!(local.tenant_char_size(&t), 0);
         assert_tenant_counts_match(&remote);
         assert_tenant_counts_match(&local);
+    }
+}
+
+#[test]
+fn paused_iter_entries_drops_evicted_subtrees() {
+    let tree = Tree::new();
+    let big = "a".repeat(1 << 16);
+    tree.insert_text(&big, "t_big");
+    let leaf_weak = {
+        let leaf = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+        Arc::downgrade(&leaf)
+    };
+
+    let mut iter = tree.iter_entries();
+    assert_eq!(iter.next().expect("root entry").0, "");
+
+    tree.insert_text(&big[..big.len() - 1], "t_big");
+    tree.remove_tenant_all(&tenant("t_big"));
+    assert!(
+        leaf_weak.upgrade().is_none(),
+        "paused iterator must not retain evicted split suffix node"
+    );
+    assert!(iter.next().is_none());
+
+    let sibling = Tree::new();
+    sibling.insert_text("alpha", "t1");
+    sibling.insert_text("beta", "t2");
+    let mut sib_iter = sibling.iter_entries();
+    assert_eq!(sib_iter.next().expect("root entry").0, "");
+    sibling.remove_tenant_all(&tenant("t1"));
+    let rest: Vec<String> = sib_iter.map(|(p, _)| p).collect();
+    assert_eq!(rest, vec!["beta"]);
+
+    let active = Tree::new();
+    let kx = format!("{big}x");
+    active.insert_text(&big, "t_big");
+    active.insert_text(&kx, "t_big");
+    active.insert_text("beta", "t_keep");
+    let active_node_weak = {
+        let node_k = Arc::clone(active.root.children.get(&'a').unwrap().value());
+        Arc::downgrade(&node_k)
+    };
+    let mut active_iter = active.iter_entries();
+    assert_eq!(active_iter.next().expect("root entry").0, "");
+    assert_eq!(active_iter.next().expect("K entry").0, big);
+    active.insert_text(&big[..big.len() - 1], "t_big");
+    active.remove_tenant_all(&tenant("t_big"));
+    assert!(
+        active_node_weak.upgrade().is_none(),
+        "paused iterator active frame must not retain evicted split node"
+    );
+    let tail: Vec<String> = active_iter.map(|(p, _)| p).collect();
+    assert_eq!(tail, vec!["beta"]);
+}
+
+#[test]
+fn snapshot_concurrent_split_purge_evict_and_child_insert_preserve_invariants() {
+    struct SetOnDrop<'a>(&'a AtomicBool);
+    impl Drop for SetOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    // Subcase 1: concurrent split never emits a truncated root edge (`"de"`).
+    let tree = Tree::new();
+    tree.insert_text("0lpha", "t_a");
+    tree.insert_text("bcde", "t_b");
+    let blk = Arc::clone(tree.root.children.get(&'0').unwrap().value());
+    let tgt = Arc::clone(tree.root.children.get(&'b').unwrap().value());
+    let done = AtomicBool::new(false);
+    let snap = thread::scope(|scope| {
+        let hold = blk.text.write();
+        let handle = scope.spawn(|| {
+            let _done = SetOnDrop(&done);
+            tree.snapshot()
+        });
+        while !tree.root.children.try_get_mut(&'0').is_locked() && !done.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        assert!(!done.load(Ordering::Acquire));
+        tree.insert_text("bcX", "t_split");
+        assert_eq!(tgt.text.read().as_str(), "de");
+        drop(hold);
+        handle.join().unwrap()
+    });
+    let restored = Tree::from_snapshot(&snap);
+    assert!(restored.root.children.get(&'d').is_none());
+    assert_eq!(
+        restored.match_prefix_with_counts("de").matched_char_count,
+        0
+    );
+    assert_eq!(
+        restored.match_prefix_with_counts("bcde").matched_char_count,
+        4
+    );
+    assert_eq!(
+        restored.match_prefix_with_counts("bcX").matched_char_count,
+        3
+    );
+    assert_eq!(
+        restored
+            .match_prefix_with_counts("0lpha")
+            .matched_char_count,
+        5
+    );
+    assert_tenant_counts_match(&restored);
+
+    // Subcase 2: concurrent split + purge preserves prefix-closed tenants.
+    let purge_tree = Tree::new();
+    purge_tree.insert_text("0lpha", "t_a");
+    purge_tree.insert_text("carpet", "A");
+    let p_blk = Arc::clone(purge_tree.root.children.get(&'0').unwrap().value());
+    let p_done = AtomicBool::new(false);
+    let p_snap = thread::scope(|scope| {
+        let hold = p_blk.text.write();
+        let handle = scope.spawn(|| {
+            let _done = SetOnDrop(&p_done);
+            purge_tree.snapshot()
+        });
+        while !purge_tree.root.children.try_get_mut(&'0').is_locked()
+            && !p_done.load(Ordering::Acquire)
+        {
+            thread::yield_now();
+        }
+        assert!(!p_done.load(Ordering::Acquire));
+        purge_tree.insert_text("car", "B");
+        purge_tree.remove_tenant_all(&tenant("A"));
+        drop(hold);
+        handle.join().unwrap()
+    });
+    let p_restored = Tree::from_snapshot(&p_snap);
+    assert_eq!(p_restored.prefix_match_tenant("car", "B"), "car");
+    assert_eq!(p_restored.tenant_char_size(&tenant("A")), 0);
+    assert_tenant_counts_match(&p_restored);
+
+    // Subcase 3: split prefix survives when suffix loses ownership via targeted eviction.
+    let pfx_tree = Tree::new();
+    pfx_tree.insert_text("0lpha", "t_a");
+    pfx_tree.insert_text("a", "A");
+    pfx_tree.insert_text("acde", "X");
+    pfx_tree.insert_text("acdef", "X");
+    let x_blk = Arc::clone(pfx_tree.root.children.get(&'0').unwrap().value());
+    let x_done = AtomicBool::new(false);
+    let x_snap = thread::scope(|scope| {
+        let hold = x_blk.text.write();
+        let handle = scope.spawn(|| {
+            let _done = SetOnDrop(&x_done);
+            pfx_tree.snapshot()
+        });
+        while !pfx_tree.root.children.try_get_mut(&'0').is_locked()
+            && !x_done.load(Ordering::Acquire)
+        {
+            thread::yield_now();
+        }
+        assert!(!x_done.load(Ordering::Acquire));
+        pfx_tree.insert_text("ac", "X");
+        pfx_tree.evict_by_tenant(&tenant("X"), NODE_WEIGHT + 1);
+        drop(hold);
+        handle.join().unwrap()
+    });
+    let x_restored = Tree::from_snapshot(&x_snap);
+    assert_eq!(
+        x_restored.match_prefix_with_counts("ac").matched_char_count,
+        2
+    );
+    assert_eq!(x_restored.tenant_char_size(&tenant("X")), NODE_WEIGHT + 1);
+    assert_tenant_counts_match(&x_restored);
+
+    // Subcase 4: concurrent child insert + reinsertion under continuous churn keeps prefix closure.
+    let churn_tree = Tree::new();
+    churn_tree.insert_text("a", "A");
+    churn_tree.insert_text("ab", "A");
+    let stop = AtomicBool::new(false);
+    let snaps: Vec<TreeSnapshot> = thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let mut round = 0u64;
+            while !stop.load(Ordering::Acquire) {
+                let name = format!("T{}", round % 4);
+                churn_tree.insert_text("abdsz", &name);
+                churn_tree.remove_tenant_all(&tenant(&name));
+                churn_tree.insert_text("abdsz", &name);
+                round += 1;
+            }
+        });
+        let mut out = Vec::with_capacity(8);
+        for _ in 0..8 {
+            out.push(churn_tree.snapshot());
+        }
+        stop.store(true, Ordering::Release);
+        writer.join().unwrap();
+        out
+    });
+    for s in &snaps {
+        let r = Tree::from_snapshot(s);
+        assert_eq!(r.prefix_match_tenant("ab", "A"), "ab");
+        for i in 0..4 {
+            let name = format!("T{i}");
+            let sz = r.tenant_char_size(&tenant(&name));
+            let matched = r.prefix_match_tenant("abdsz", &name);
+            assert!(
+                (sz == 0 && matched.is_empty()) || matched == "abdsz",
+                "tenant {name} broke prefix closure: size={sz}, matched={matched:?}"
+            );
+        }
+        assert_tenant_counts_match(&r);
+    }
+
+    // Also verify non-empty root edge restoration and clear via `from_snapshot`.
+    let root_snap = TreeSnapshot {
+        nodes: vec![
+            SnapshotNode {
+                edge: "root".to_string(),
+                tenants: vec![("t1".to_string(), 1)],
+                child_count: 1,
+            },
+            SnapshotNode {
+                edge: "leaf".to_string(),
+                tenants: vec![("t1".to_string(), 2)],
+                child_count: 0,
+            },
+        ],
+    };
+    let root_tree = Tree::from_snapshot(&root_snap);
+    assert_eq!(root_tree.root.text.read().as_str(), "root");
+    assert_eq!(root_tree.root.text.read().char_count(), 4);
+    assert_eq!(
+        root_tree.tenant_char_size(&tenant("t1")),
+        4 + 4 + NODE_WEIGHT
+    );
+    root_tree.clear();
+    assert_eq!(root_tree.root.text.read().as_str(), "");
+    assert_eq!(root_tree.root.text.read().char_count(), 0);
+}
+
+#[test]
+fn prefix_match_tenant_retries_stale_child_after_split_and_evict() {
+    struct SetOnDrop<'a>(&'a AtomicBool);
+    impl Drop for SetOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let tree = Tree::new();
+    tree.insert_text("abcd", "T");
+    let t = intern_tenant("T");
+    let abcd = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+    let done = AtomicBool::new(false);
+
+    let matched = thread::scope(|scope| {
+        let Entry::Occupied(occ) = abcd.tenant_last_access_time.entry(TenantKey::clone(&t)) else {
+            panic!("expected T on abcd");
+        };
+        let handle = scope.spawn(|| {
+            let _done = SetOnDrop(&done);
+            tree.prefix_match_tenant("abcd", "T")
+        });
+        while Arc::strong_count(&abcd) < 3 && !done.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        if done.load(Ordering::Acquire) {
+            drop(occ);
+            let _ = handle.join();
+            panic!("prefix_match_tenant returned without capturing abcd");
+        }
+        let ab_tenants = new_tenant_map();
+        ab_tenants.insert(TenantKey::clone(&t), get_epoch());
+        let ab = Arc::new(Node {
+            children: new_children_map(),
+            text: RwLock::new(NodeText::new("ab")),
+            tenant_last_access_time: ab_tenants,
+            parent: RwLock::new(Some(Arc::downgrade(&tree.root))),
+            parent_ptr: AtomicUsize::new(Arc::as_ptr(&tree.root) as usize),
+            last_tenant: RwLock::new(Some(TenantKey::clone(&t))),
+            path_hash: AtomicU64::new(0),
+        });
+        let mut text_guard = abcd.text.write();
+        ab.children.insert('c', Arc::clone(&abcd));
+        *abcd.parent.write() = Some(Arc::downgrade(&ab));
+        abcd.parent_ptr
+            .store(Arc::as_ptr(&ab) as usize, Ordering::Release);
+        *text_guard = NodeText::new("cd");
+        drop(text_guard);
+        tree.root.children.insert('a', Arc::clone(&ab));
+        occ.remove();
+        handle.join().unwrap()
+    });
+    assert_eq!(matched, "ab");
+
+    for _ in 0..50 {
+        let live = Tree::new();
+        live.insert_text("abcd", "T");
+        let t = tenant("T");
+        let res = thread::scope(|scope| {
+            let reader = scope.spawn(|| live.prefix_match_tenant("abcd", "T"));
+            live.insert_text("ab", "T");
+            live.evict_by_tenant(&t, 2 + NODE_WEIGHT);
+            reader.join().unwrap()
+        });
+        assert!(res == "ab" || res == "abcd", "unexpected match: {res:?}");
     }
 }

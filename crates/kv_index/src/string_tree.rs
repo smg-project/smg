@@ -154,9 +154,12 @@ struct NodeText {
 
 impl NodeText {
     #[inline]
-    fn new(text: String) -> Self {
+    fn new(text: &str) -> Self {
         let char_count = text.chars().count();
-        Self { text, char_count }
+        Self {
+            text: text.to_string(),
+            char_count,
+        }
     }
 
     #[inline]
@@ -289,6 +292,19 @@ impl Drop for Node {
 }
 
 impl Node {
+    /// Prefix probe verifying `parent_ptr == parent`; `None` signals a stale edge.
+    #[inline(always)]
+    fn probe_prefix(&self, remaining: &str, parent: &NodeRef) -> Option<((usize, usize), usize)> {
+        let guard = self.text.read();
+        if self.parent_ptr.load(Ordering::Acquire) != Arc::as_ptr(parent) as usize {
+            return None;
+        }
+        Some((
+            shared_prefix_len(remaining, guard.as_str().as_bytes()),
+            guard.char_count(),
+        ))
+    }
+
     fn matched_tenants(&self) -> Vec<TenantId> {
         self.tenant_last_access_time
             .iter()
@@ -407,14 +423,14 @@ impl PartialEq for EvictionEntry {
 
 #[inline]
 fn shared_prefix_count(a: &str, b: &str) -> usize {
-    shared_prefix_len(a, b).0
+    shared_prefix_len(a, b.as_bytes()).0
 }
 
 /// Common prefix of `a` and `b` as (chars, bytes); `#[inline]` outlines it across callers.
 #[inline(always)]
-fn shared_prefix_len(a: &str, b: &str) -> (usize, usize) {
+fn shared_prefix_len(a: &str, b: &[u8]) -> (usize, usize) {
     let a_bytes = a.as_bytes();
-    let common_byte_len = common_byte_prefix(a_bytes, b.as_bytes());
+    let common_byte_len = common_byte_prefix(a_bytes, b);
     counted_prefix(a, &a_bytes[..common_byte_len])
 }
 
@@ -744,7 +760,7 @@ impl Tree {
 
                     let new_node = Arc::new(Node {
                         children: new_children_map(),
-                        text: RwLock::new(NodeText::new(remaining.to_string())),
+                        text: RwLock::new(NodeText::new(remaining)),
                         tenant_last_access_time: new_tenant_map(),
                         parent: RwLock::new(Some(Arc::downgrade(&prev))),
                         parent_ptr: AtomicUsize::new(Arc::as_ptr(&prev) as usize),
@@ -770,7 +786,7 @@ impl Tree {
                     let matched_node_text_str = matched_node_text.as_str();
 
                     let (shared_count, shared_bytes) =
-                        shared_prefix_len(remaining, matched_node_text_str);
+                        shared_prefix_len(remaining, matched_node_text_str.as_bytes());
 
                     if shared_count < matched_node_text_count {
                         let (matched_text, contracted_text) =
@@ -879,19 +895,12 @@ impl Tree {
             let child_node = prev.children.get(&first_char).map(|e| e.value().clone());
 
             if let Some(matched_node) = child_node {
-                let matched_text_guard = matched_node.text.read();
-                // A parent no longer equal to `prev` means a split is mid-publish and this text may
-                // start deeper than the edge; re-probe the edge until the split publishes.
-                if !node_parent_is(&matched_node, &prev) {
-                    drop(matched_text_guard);
+                let Some(((shared_count, shared_bytes), matched_node_text_count)) =
+                    matched_node.probe_prefix(remaining, &prev)
+                else {
                     std::hint::spin_loop();
                     continue;
-                }
-                let matched_node_text_count = matched_text_guard.char_count();
-
-                let (shared_count, shared_bytes) =
-                    shared_prefix_len(remaining, matched_text_guard.as_str());
-                drop(matched_text_guard);
+                };
 
                 if shared_count == matched_node_text_count {
                     matched_chars += shared_count;
@@ -1195,20 +1204,19 @@ impl Tree {
                     .tenant_last_access_time
                     .contains_key(&tenant_id)
                 {
+                    if !node_parent_is(&matched_node, &prev) {
+                        std::hint::spin_loop();
+                        continue;
+                    }
                     break;
                 }
 
-                let matched_text_guard = matched_node.text.read();
-                if !node_parent_is(&matched_node, &prev) {
-                    drop(matched_text_guard);
+                let Some(((shared_count, shared_bytes), matched_node_text_count)) =
+                    matched_node.probe_prefix(remaining, &prev)
+                else {
                     std::hint::spin_loop();
                     continue;
-                }
-                let matched_node_text_count = matched_text_guard.char_count();
-
-                let (shared_count, shared_bytes) =
-                    shared_prefix_len(remaining, matched_text_guard.as_str());
-                drop(matched_text_guard);
+                };
 
                 if shared_count == matched_node_text_count {
                     matched_chars += shared_count;
@@ -1638,7 +1646,7 @@ impl Tree {
         self.root_tenants.clear();
         self.total_char_count.store(0, Ordering::Relaxed);
         self.hashed.clear();
-        *self.root.text.write() = NodeText::new(String::new());
+        *self.root.text.write() = NodeText::empty();
         // Advance after clearing root so iterators created concurrently never
         // observe pre-clear entries as valid after clear() returns.
         self.clear_epoch.fetch_add(1, Ordering::Release);
@@ -1722,43 +1730,30 @@ impl Tree {
     ///
     /// # Concurrency
     ///
-    /// This traversal is NOT atomic — concurrent `insert_text` calls may
-    /// split or replace nodes during the walk.  The per-node DashMap and
-    /// RwLock guards ensure individual reads are safe, but the snapshot
-    /// may reflect a mix of pre-split and post-split state.  This is
-    /// acceptable for mesh sync (eventual consistency).
+    /// Captures a consistent point-in-time view via optimistic retry, falling
+    /// back to quiescing new mutations while writers stay active.
     pub fn snapshot(&self) -> TreeSnapshot {
-        let mut nodes = Vec::new();
-        let mut stack = vec![Arc::clone(&self.root)];
-        let mut children: Vec<(char, NodeRef)> = Vec::new();
+        let remote_nodes = Self::clone_remote_for_merge(self);
+        let mut nodes = Vec::with_capacity(remote_nodes.len());
+        let mut stack = vec![0usize];
 
-        while let Some(node) = stack.pop() {
-            let edge = node.text.read().as_str().to_string();
-
+        while let Some(idx) = stack.pop() {
+            let node = &remote_nodes[idx];
             let tenants: Vec<(String, u64)> = node
-                .tenant_last_access_time
+                .tenants
                 .iter()
-                .map(|entry| (entry.key().to_string(), *entry.value()))
+                .map(|(k, &epoch)| (k.to_string(), epoch))
                 .collect();
 
-            // Capture children before writing child_count so the count matches visited nodes.
-            children.clear();
-            children.extend(
-                node.children
-                    .iter()
-                    .map(|entry| (*entry.key(), entry.value().clone())),
-            );
-            children.sort_by_key(|(c, _)| *c);
-
             nodes.push(SnapshotNode {
-                edge,
+                edge: node.text.as_str().to_string(),
                 tenants,
-                child_count: children.len() as u32,
+                child_count: node.children.len() as u32,
             });
 
             // Reverse so stack pop visits children in ascending char order.
-            for (_, child) in children.drain(..).rev() {
-                stack.push(child);
+            for &(_, child_idx) in node.children.iter().rev() {
+                stack.push(child_idx);
             }
         }
 
@@ -1891,8 +1886,8 @@ pub struct EntriesIter {
 }
 
 struct EntryFrame {
-    node: NodeRef,
-    remaining_children: std::vec::IntoIter<NodeRef>,
+    node: Weak<Node>,
+    remaining_children: std::vec::IntoIter<Weak<Node>>,
     prefix_len: usize,
     verified_merge_epoch: u64,
 }
@@ -1918,7 +1913,7 @@ impl EntriesIter {
             Vec::new()
         } else {
             vec![EntryFrame {
-                node: Arc::clone(&tree.root),
+                node: Arc::downgrade(&tree.root),
                 remaining_children: children.into_iter(),
                 prefix_len: 0,
                 verified_merge_epoch: initial_merge_epoch,
@@ -1961,16 +1956,16 @@ impl Iterator for EntriesIter {
             let Some((frame_node, mut frame_prefix_len, mut frame_merge_epoch, child)) =
                 self.stack.last_mut().map(|frame| {
                     (
-                        Arc::clone(&frame.node),
+                        frame.node.upgrade(),
                         frame.prefix_len,
                         frame.verified_merge_epoch,
-                        frame.remaining_children.next(),
+                        frame.remaining_children.by_ref().find_map(|w| w.upgrade()),
                     )
                 })
             else {
                 return self.finish();
             };
-            let Some(child) = child else {
+            let (Some(frame_node), Some(child)) = (frame_node, child) else {
                 self.stack.pop();
                 if let Some(parent_frame) = self.stack.last() {
                     if self.path.len() >= parent_frame.prefix_len
@@ -2137,7 +2132,7 @@ impl Iterator for EntriesIter {
                     }
                 };
                 self.stack.push(EntryFrame {
-                    node: child,
+                    node: Arc::downgrade(&child),
                     remaining_children: grandchildren.into_iter(),
                     prefix_len: child_prefix_len,
                     verified_merge_epoch: child_merge_epoch,
@@ -2191,11 +2186,11 @@ fn snapshot_tenants(node: &NodeRef) -> Vec<(TenantId, u64)> {
     tenants
 }
 
-fn collect_sorted_children(node: &NodeRef) -> Vec<NodeRef> {
-    let mut children: Vec<(char, NodeRef)> = node
+fn collect_sorted_children(node: &NodeRef) -> Vec<Weak<Node>> {
+    let mut children: Vec<(char, Weak<Node>)> = node
         .children
         .iter()
-        .map(|entry| (*entry.key(), entry.value().clone()))
+        .map(|entry| (*entry.key(), Arc::downgrade(entry.value())))
         .collect();
     children.sort_by_key(|(c, _)| *c);
     children.into_iter().map(|(_, n)| n).collect()
@@ -2205,13 +2200,16 @@ impl Tree {
     /// The snapshot must be in pre-order (parent before children) with `child_count` giving the
     /// structure.
     pub fn from_snapshot(snapshot: &TreeSnapshot) -> Self {
-        let tree = Tree::new();
+        let mut tree = Tree::new();
         if snapshot.nodes.is_empty() {
             return tree;
         }
 
         let nodes = &snapshot.nodes;
         let mut idx = 0usize;
+        if let Some(root) = Arc::get_mut(&mut tree.root) {
+            root.text = RwLock::new(NodeText::new(&nodes[0].edge));
+        }
         let root_children = tree.populate_restored_node(&tree.root, &nodes[idx]);
         idx += 1;
 
@@ -2235,7 +2233,7 @@ impl Tree {
 
             let child_node = Arc::new(Node {
                 children: new_children_map(),
-                text: RwLock::new(NodeText::empty()),
+                text: RwLock::new(NodeText::new(&child_snap.edge)),
                 tenant_last_access_time: new_tenant_map(),
                 parent: RwLock::new(Some(Arc::downgrade(target))),
                 parent_ptr: AtomicUsize::new(Arc::as_ptr(target) as usize),
@@ -2260,9 +2258,7 @@ impl Tree {
     }
 
     fn populate_restored_node(&self, target: &NodeRef, snap_node: &SnapshotNode) -> u32 {
-        *target.text.write() = NodeText::new(snap_node.edge.clone());
-
-        let edge_chars = snap_node.edge.chars().count();
+        let edge_chars = target.text.read().char_count();
         for (tenant_str, epoch) in &snap_node.tenants {
             let tenant_id = intern_tenant(tenant_str);
             let listed_before = target
@@ -2551,7 +2547,7 @@ impl Tree {
                                     pending: PendingRemote::Remainder {
                                         node_idx: remote_idx,
                                         key: rem_first,
-                                        text: Some(NodeText::new(remote_remainder.to_string())),
+                                        text: Some(NodeText::new(remote_remainder)),
                                     },
                                 });
                             }
@@ -2609,7 +2605,7 @@ impl Tree {
                                     pending: PendingRemote::Remainder {
                                         node_idx: remote_idx,
                                         key: rem_first,
-                                        text: Some(NodeText::new(remote_remainder.to_string())),
+                                        text: Some(NodeText::new(remote_remainder)),
                                     },
                                 });
                             } else if !remote_node.children.is_empty() {
