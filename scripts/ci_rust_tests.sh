@@ -247,7 +247,8 @@ lint() {
             for features in $(discovery_feature_sets) test-util; do
                 (set -x; cargo clippy -p smg-service-discovery --features "$features" --all-targets -- -D warnings)
             done
-            # Also clippy engine-servicer test targets without `test-util`.
+            # The `engine` shard and the all-features leg build engine-servicer's tests with
+            # `test-util` on; this is where they build and lint without it.
             (set -x; cargo clippy -p engine-servicer --all-targets -- -D warnings)
             # The Grand Central crate's `operator` feature is what a host calls in its own process. It
             # builds with no controller behind it, and nothing of it is left unused there.

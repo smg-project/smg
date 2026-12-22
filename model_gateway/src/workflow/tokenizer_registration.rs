@@ -45,7 +45,7 @@ use crate::{
             backend_client::get_backend_client,
             multimodal::{
                 load_image_preprocessor_config, load_video_preprocessor_config,
-                MultimodalModelConfig,
+                multimodal_config_from_tekken, MultimodalModelConfig,
             },
         },
     },
@@ -1109,8 +1109,38 @@ async fn load_tokenizer(
             .or(config.model_path.as_deref())
             == Some(source)
     });
-    let base_tokenizer = match load_from_source(source, chat_template, trust_remote_code).await {
-        Ok(tok) => tok,
+    let base_tokenizer = match load_from_source_with_multimodal(
+        source,
+        chat_template,
+        trust_remote_code,
+    )
+    .await
+    {
+        Ok((tokenizer, preloaded)) => {
+            match preloaded {
+                PreloadedMultimodal::Config(cfg) => {
+                    app_context
+                        .multimodal_config_registry
+                        .insert(tokenizer_id.to_string(), cfg);
+                    info!(
+                        tokenizer_id = %tokenizer_id,
+                        tokenizer_name = %model_id,
+                        "Preloaded multimodal config from tekken.json snapshot"
+                    );
+                }
+                PreloadedMultimodal::PinnedHubConfig { revision, subdir } => {
+                    app_context
+                        .multimodal_config_registry
+                        .register_pinned_hub_config(tokenizer_id.to_string(), revision, subdir);
+                }
+                PreloadedMultimodal::ConfigJsonOnly => {
+                    app_context
+                        .multimodal_config_registry
+                        .register_config_json_only(tokenizer_id.to_string());
+                }
+            }
+            tokenizer
+        }
         Err(error) if trust_remote_code.is_some() && error.is::<ChatTemplateLoadError>() => {
             return Err(error.to_string())
         }
@@ -1133,29 +1163,111 @@ async fn load_tokenizer(
     Ok(with_optional_cache(base_tokenizer, cache_cfg))
 }
 
+enum PreloadedMultimodal {
+    Config(Arc<MultimodalModelConfig>),
+    PinnedHubConfig { revision: String, subdir: String },
+    ConfigJsonOnly,
+}
+
+/// Load a tokenizer from a local or Hub source and map its `ModelConfigSource` to registration
+/// state: preload from `TekkenFile` (propagating errors to worker fallback), pin Hub configs
+/// (refusing a nested subdir on a non-commit revision), or record `ConfigJsonOnly`.
+async fn load_from_source_with_multimodal(
+    source: &str,
+    chat_template: Option<&str>,
+    trust_remote_code: Option<bool>,
+) -> anyhow::Result<(Arc<dyn Tokenizer>, PreloadedMultimodal)> {
+    let loaded =
+        load_from_source_with_config_source(source, chat_template, trust_remote_code).await?;
+    let preloaded = match loaded.config_source {
+        factory::ModelConfigSource::TekkenFile(tekken_path) => {
+            PreloadedMultimodal::Config(Arc::new(
+                on_the_pool(move || multimodal_config_from_tekken(&tekken_path))
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "failed to derive multimodal config from tekken.json snapshot: {e}"
+                        )
+                    })?,
+            ))
+        }
+        factory::ModelConfigSource::PinnedHubConfig { revision, subdir } => {
+            // Lazy loading reads `snapshots/<revision>/<subdir>`, which requires a commit SHA.
+            if !subdir.is_empty()
+                && (revision.is_empty() || !revision.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                anyhow::bail!(
+                    "Hub model '{source}' keeps its config in '{subdir}' at revision \
+                     '{revision}', which is not a commit"
+                );
+            }
+            PreloadedMultimodal::PinnedHubConfig { revision, subdir }
+        }
+        factory::ModelConfigSource::ConfigJson | factory::ModelConfigSource::None => {
+            PreloadedMultimodal::ConfigJsonOnly
+        }
+    };
+    Ok((loaded.tokenizer, preloaded))
+}
+
 /// [`tokenizer_shares`] rereads files to check for reuse, avoiding a second parse on a hit.
 /// With remote code disabled (`None`), the factory skips Python renderer discovery.
+#[cfg(test)]
 async fn load_from_source(
     source: &str,
     chat_template: Option<&str>,
     trust_remote_code: Option<bool>,
 ) -> anyhow::Result<Arc<dyn Tokenizer>> {
+    load_from_source_with_config_source(source, chat_template, trust_remote_code)
+        .await
+        .map(|loaded| loaded.tokenizer)
+}
+
+async fn load_from_source_with_config_source(
+    source: &str,
+    chat_template: Option<&str>,
+    trust_remote_code: Option<bool>,
+) -> anyhow::Result<factory::LoadedTokenizer> {
     let read = {
         let (source, chat_template) = (source.to_owned(), chat_template.map(str::to_owned));
         move || FilesRead::of(&source, chat_template.as_deref())
     };
-    tokenizer_shares::shares(trust_remote_code)
+    let resolved: Arc<std::sync::Mutex<Option<factory::ModelConfigSource>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let resolved_in_closure = Arc::clone(&resolved);
+    let tokenizer = tokenizer_shares::shares(trust_remote_code)
         .load(read, || async move {
-            match trust_remote_code {
+            let loaded = match trust_remote_code {
                 Some(trust) => {
-                    factory::create_registered_tokenizer(source, chat_template, trust).await
+                    factory::create_registered_tokenizer_with_config_source(
+                        source,
+                        chat_template,
+                        trust,
+                    )
+                    .await?
                 }
                 None => {
-                    factory::create_tokenizer_async_with_chat_template(source, chat_template).await
+                    factory::create_tokenizer_async_with_chat_template_and_config_source(
+                        source,
+                        chat_template,
+                    )
+                    .await?
                 }
-            }
+            };
+            *resolved_in_closure
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(loaded.config_source);
+            Ok::<_, anyhow::Error>(loaded.tokenizer)
         })
-        .await
+        .await?;
+    let config_source = match resolved.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        Some(source) => source,
+        None => factory::local_model_config_source(source),
+    };
+    Ok(factory::LoadedTokenizer {
+        tokenizer,
+        config_source,
+    })
 }
 
 /// Look up vocabulary size by the outcome ID, which can differ from the requested ID
@@ -1243,34 +1355,45 @@ fn load_tokenizer_from_bundle(
             factory::note_worker_bundle(&*tokenizer, tokenizer_dir);
         }
 
-        let mm_config = try_load_multimodal_config(tokenizer_dir);
+        let mm_config = try_load_multimodal_config(tokenizer_dir)?;
 
         Ok((tokenizer, mm_config))
     })
     .map_err(|e| format!("bundle extraction/load failed: {e}"))
 }
 
-/// Return `None` only if `config.json` is missing, unreadable or fails to parse as JSON.
-/// Image processors supply model-specific defaults, so `preprocessor_config.json` is optional.
-fn try_load_multimodal_config(tokenizer_dir: &std::path::Path) -> Option<MultimodalModelConfig> {
+/// Preload multimodal config from an extracted bundle (`config.json`, or `tekken.json` when
+/// `config.json` is absent). Returns `Ok(None)` when neither applies or `config.json` cannot be
+/// parsed; returns `Err` on a malformed `tekken.json` so failover tries another worker.
+fn try_load_multimodal_config(
+    tokenizer_dir: &std::path::Path,
+) -> Result<Option<MultimodalModelConfig>, String> {
     let config_path = tokenizer_dir.join("config.json");
     if !config_path.exists() {
+        let tekken_path = tokenizer_dir.join("tekken.json");
+        if tekken_path.exists() {
+            return multimodal_config_from_tekken(&tekken_path)
+                .map(Some)
+                .map_err(|e| {
+                    format!("failed to derive multimodal config from tekken.json in bundle: {e}")
+                });
+        }
         debug!("Bundle has no config.json; skipping multimodal config preload");
-        return None;
+        return Ok(None);
     }
 
     let config_str = match std::fs::read_to_string(&config_path) {
         Ok(s) => s,
         Err(e) => {
             warn!("Failed to read config.json from bundle: {e}");
-            return None;
+            return Ok(None);
         }
     };
     let config: serde_json::Value = match serde_json::from_str(&config_str) {
         Ok(v) => v,
         Err(e) => {
             warn!("Failed to parse config.json from bundle: {e}");
-            return None;
+            return Ok(None);
         }
     };
 
@@ -1280,11 +1403,11 @@ fn try_load_multimodal_config(tokenizer_dir: &std::path::Path) -> Option<Multimo
     });
     let video_preprocessor_config = load_video_preprocessor_config(tokenizer_dir);
 
-    Some(MultimodalModelConfig::new(
+    Ok(Some(MultimodalModelConfig::new(
         config,
         preprocessor_config,
         video_preprocessor_config,
-    ))
+    )))
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -1467,15 +1590,22 @@ async fn install_bundle(
         load_tokenizer_from_bundle(&bundle, chat_template_path.as_deref(), trust_remote_code)
     })
     .await?;
-    if let Some(cfg) = mm_config {
-        app_context
-            .multimodal_config_registry
-            .insert(tokenizer_id.to_string(), Arc::new(cfg));
-        info!(
-            tokenizer_id = %tokenizer_id,
-            tokenizer_name = %model_id,
-            "Preloaded multimodal config from GetTokenizer bundle"
-        );
+    match mm_config {
+        Some(cfg) => {
+            app_context
+                .multimodal_config_registry
+                .insert(tokenizer_id.to_string(), Arc::new(cfg));
+            info!(
+                tokenizer_id = %tokenizer_id,
+                tokenizer_name = %model_id,
+                "Preloaded multimodal config from GetTokenizer bundle"
+            );
+        }
+        None => {
+            app_context
+                .multimodal_config_registry
+                .register_config_json_only(tokenizer_id.to_string());
+        }
     }
     Ok(tokenizer)
 }

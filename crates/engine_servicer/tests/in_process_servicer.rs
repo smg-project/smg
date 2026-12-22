@@ -13,150 +13,37 @@ use std::{
     time::Duration,
 };
 
-use bytes::{BufMut, Bytes, BytesMut};
 use engine_servicer::{kv_events::RankSource, KvEventRelay, LoadSample, LoadSource, RelayConfig};
 use futures::StreamExt;
-use prost::Message;
 use serde_json::json;
 use smg_grpc_client::{
-    common_proto as common, h2,
+    common_proto as common,
     vllm_proto::{
         self as vllm,
         vllm_engine_server::{VllmEngine, VllmEngineServer},
     },
+    Channel, NoopTraceInjector, VllmEngineClient,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::UnboundedReceiverStream;
-use tonic::{codegen::http, Request, Response, Status};
+use tonic::{Request, Response, Status};
 use zeromq::{prelude::*, PubSocket, ZmqMessage};
 
-struct H2Client {
-    send: h2::client::SendRequest<Bytes>,
-    _driver: tokio::task::JoinHandle<()>,
-}
-
-struct GrpcStream<T> {
-    body: h2::RecvStream,
-    buf: BytesMut,
-    _marker: std::marker::PhantomData<T>,
-}
-
-impl H2Client {
-    async fn connect<IO>(io: IO) -> Self
-    where
-        IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-    {
-        let (send, conn) = h2::client::Builder::new()
-            .max_send_buffer_size(16_777_216)
-            .handshake(io)
-            .await
-            .expect("h2 handshake");
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "test connection driver lives only for the test"
-        )]
-        let driver = tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        Self {
-            send,
-            _driver: driver,
+async fn connect_vllm(
+    incoming_tx: mpsc::UnboundedSender<io::Result<tokio::io::DuplexStream>>,
+) -> VllmEngineClient {
+    let channel = Channel::connect_with_connector(move || {
+        let tx = incoming_tx.clone();
+        async move {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            tx.send(Ok(server_io))
+                .map_err(|_| io::Error::new(io::ErrorKind::ConnectionRefused, "server stopped"))?;
+            Ok(client_io)
         }
-    }
-
-    async fn open(&mut self, path: &str, req: &impl Message) -> (http::HeaderMap, h2::RecvStream) {
-        let mut framed = BytesMut::with_capacity(5 + req.encoded_len());
-        framed.put_u8(0);
-        framed.put_u32(u32::try_from(req.encoded_len()).expect("len fits u32"));
-        req.encode(&mut framed).expect("encode request");
-        let http_req = http::Request::builder()
-            .method(http::Method::POST)
-            .uri(format!("http://inproc.test{path}"))
-            .header("content-type", "application/grpc")
-            .header("te", "trailers")
-            .body(())
-            .expect("request");
-        let mut ready = self.send.clone().ready().await.expect("h2 ready");
-        let (resp_fut, mut send_stream) = ready
-            .send_request(http_req, false)
-            .expect("send h2 headers");
-        send_stream
-            .send_data(framed.freeze(), true)
-            .expect("send h2 body");
-        let resp = resp_fut.await.expect("response headers");
-        let (parts, body) = resp.into_parts();
-        (parts.headers, body)
-    }
-
-    async fn server_stream<Req: Message, Resp: Message + Default>(
-        &mut self,
-        path: &str,
-        req: &Req,
-    ) -> Result<GrpcStream<Resp>, (i32, String)> {
-        let (headers, body) = self.open(path, req).await;
-        if let Some(status) = grpc_status(&headers) {
-            if status != 0 {
-                return Err((status, grpc_message(&headers)));
-            }
-        }
-        Ok(GrpcStream::new(body))
-    }
-}
-
-impl<T: Message + Default> GrpcStream<T> {
-    fn new(body: h2::RecvStream) -> Self {
-        Self {
-            body,
-            buf: BytesMut::new(),
-            _marker: std::marker::PhantomData,
-        }
-    }
-
-    async fn next(&mut self) -> Option<Result<T, (i32, String)>> {
-        loop {
-            if self.buf.len() >= 5 {
-                let len = u32::from_be_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]])
-                    as usize;
-                if self.buf.len() >= 5 + len {
-                    let _ = self.buf.split_to(5);
-                    let frame = self.buf.split_to(len);
-                    return Some(Ok(T::decode(frame).expect("decode protobuf")));
-                }
-            }
-            match self.body.data().await {
-                Some(Ok(chunk)) => {
-                    let _ = self.body.flow_control().release_capacity(chunk.len());
-                    self.buf.extend_from_slice(&chunk);
-                }
-                Some(Err(err)) => return Some(Err((2, err.to_string()))),
-                None => {
-                    if let Ok(Some(trailers)) = self.body.trailers().await {
-                        if let Some(code) = grpc_status(&trailers) {
-                            if code != 0 {
-                                return Some(Err((code, grpc_message(&trailers))));
-                            }
-                        }
-                    }
-                    return None;
-                }
-            }
-        }
-    }
-}
-
-fn grpc_status(headers: &http::HeaderMap) -> Option<i32> {
-    headers
-        .get("grpc-status")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse().ok())
-}
-
-fn grpc_message(headers: &http::HeaderMap) -> String {
-    headers
-        .get("grpc-message")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string()
+    })
+    .await
+    .expect("connect in-memory channel");
+    VllmEngineClient::from_channel(channel, Arc::new(NoopTraceInjector))
 }
 
 fn kv_frame(seq: u64) -> ZmqMessage {
@@ -345,31 +232,20 @@ async fn kv_event_relay_streams_heartbeats_over_duplex_on_paused_clock() {
             .await
     });
 
-    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-    incoming_tx
-        .send(Ok::<_, io::Error>(server_io))
-        .expect("send io");
-    let mut client = timed("h2 connect", H2Client::connect(client_io)).await;
+    let client = timed("connect vllm", connect_vllm(incoming_tx.clone())).await;
     let mut stream = timed(
         "subscribe heartbeats",
-        client.server_stream::<_, common::KvEventBatch>(
-            "/vllm.grpc.engine.VllmEngine/SubscribeKvEvents",
-            &common::SubscribeKvEventsRequest {
-                start_sequence_number: 0,
-                load_records_before_first_batch: true,
-                loads_only: false,
-            },
-        ),
+        client.subscribe_kv_events_with_load_records(0),
     )
     .await
     .expect("subscribe");
     assert_eq!(start.elapsed(), Duration::ZERO);
 
     tokio::time::advance(Duration::from_millis(100)).await;
-    let first = timed("first heartbeat", stream.next())
+    let first = timed("first heartbeat", stream.message())
         .await
-        .expect("first heartbeat")
-        .expect("ok batch");
+        .expect("ok batch")
+        .expect("first heartbeat");
     assert_eq!(start.elapsed(), Duration::from_millis(100));
     let first_load = first.load.expect("load record");
     assert!(first_load.load_only);
@@ -377,10 +253,10 @@ async fn kv_event_relay_streams_heartbeats_over_duplex_on_paused_clock() {
     assert_eq!(first_load.running_requests, 7);
 
     tokio::time::advance(Duration::from_secs(1)).await;
-    let second = timed("second heartbeat", stream.next())
+    let second = timed("second heartbeat", stream.message())
         .await
-        .expect("second heartbeat")
-        .expect("ok batch");
+        .expect("ok batch")
+        .expect("second heartbeat");
     assert_eq!(start.elapsed(), Duration::from_millis(1_100));
     let second_load = second.load.expect("second load");
     assert!(second_load.load_only);
@@ -417,18 +293,19 @@ async fn kv_event_relay_from_sources_and_late_set_load_source_reaches_open_subsc
     cfg.heartbeat_backoff = Duration::from_secs(5);
 
     let relay = KvEventRelay::with_live_channel_capacity(cfg, 4);
-    let mut stream = relay
-        .subscribe(common::SubscribeKvEventsRequest {
-            start_sequence_number: 0,
-            load_records_before_first_batch: true,
-            loads_only: false,
-        })
-        .expect("subscribe");
-    let mut next_fut = std::pin::pin!(stream.next());
-    assert!(futures::poll!(next_fut.as_mut()).is_pending());
+    let req = || common::SubscribeKvEventsRequest {
+        start_sequence_number: 0,
+        load_records_before_first_batch: true,
+        loads_only: false,
+        content_hashes_only: false,
+    };
+    let mut polled_before = relay.subscribe(req()).expect("subscribe polled_before");
+    let mut polled_after = relay.subscribe(req()).expect("subscribe polled_after");
+    let mut before_fut = std::pin::pin!(polled_before.next());
+    assert!(futures::poll!(before_fut.as_mut()).is_pending());
 
     tokio::time::advance(Duration::from_millis(50)).await;
-    assert!(futures::poll!(next_fut.as_mut()).is_pending());
+    assert!(futures::poll!(before_fut.as_mut()).is_pending());
 
     let primary = Arc::new(ThreadCheckedLoads {
         expected: test_thread,
@@ -445,21 +322,171 @@ async fn kv_event_relay_from_sources_and_late_set_load_source_reaches_open_subsc
     assert!(relay.set_load_source(Arc::clone(&primary) as Arc<dyn LoadSource>));
     assert!(!relay.set_load_source(Arc::clone(&ignored) as Arc<dyn LoadSource>));
 
-    assert!(futures::poll!(next_fut.as_mut()).is_pending());
+    let mut after_fut = std::pin::pin!(polled_after.next());
+    assert!(futures::poll!(before_fut.as_mut()).is_pending());
+    assert!(futures::poll!(after_fut.as_mut()).is_pending());
     tokio::time::advance(Duration::from_millis(50)).await;
-    assert!(futures::poll!(next_fut.as_mut()).is_pending());
+    assert!(futures::poll!(before_fut.as_mut()).is_pending());
+    assert!(futures::poll!(after_fut.as_mut()).is_pending());
 
     tokio::time::advance(Duration::from_millis(50)).await;
-    let batch = timed("late-install heartbeat", next_fut)
+    for (label, fut) in [("polled_before", before_fut), ("polled_after", after_fut)] {
+        let batch = timed(label, fut)
+            .await
+            .expect("heartbeat")
+            .expect("ok batch");
+        assert_eq!(start.elapsed(), Duration::from_millis(150));
+        let load = batch.load.expect("load record");
+        assert!(load.load_only);
+        assert_eq!(load.sample, 1);
+        assert_eq!(load.running_requests, 13);
+    }
+    assert_eq!(ignored.calls.load(Ordering::Relaxed), 0);
+
+    let mut subscribed_after = relay.subscribe(req()).expect("subscribe after install");
+    let mut late_sub_fut = std::pin::pin!(subscribed_after.next());
+    assert!(futures::poll!(late_sub_fut.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_millis(50)).await;
+    assert!(futures::poll!(late_sub_fut.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_millis(50)).await;
+    let late_batch = timed("subscribed_after", late_sub_fut)
         .await
         .expect("heartbeat")
         .expect("ok batch");
-    assert_eq!(start.elapsed(), Duration::from_millis(150));
-    let load = batch.load.expect("load record");
-    assert!(load.load_only);
-    assert_eq!(load.sample, 1);
-    assert_eq!(load.running_requests, 13);
-    assert_eq!(ignored.calls.load(Ordering::Relaxed), 0);
+    assert_eq!(start.elapsed(), Duration::from_millis(250));
+    assert_eq!(late_batch.load.expect("late load").running_requests, 13);
+}
+
+#[tokio::test(start_paused = true)]
+async fn load_sample_constructors_and_placeholder_default_preserve_queue_age() {
+    struct DefaultPlaceholderLoads;
+    impl LoadSource for DefaultPlaceholderLoads {
+        fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            match dp_rank? {
+                0 => Some(common::EngineLoad {
+                    running_requests: 1,
+                    dp_rank_count: Some(3),
+                    ..Default::default()
+                }),
+                1 => Some(common::EngineLoad {
+                    running_requests: 0,
+                    dp_rank_count: Some(0),
+                    ..Default::default()
+                }),
+                2 => Some(common::EngineLoad {
+                    running_requests: 2,
+                    dp_rank_count: Some(3),
+                    ..Default::default()
+                }),
+                _ => None,
+            }
+        }
+    }
+
+    struct ExplicitSampleLoads {
+        earlier: tokio::time::Instant,
+    }
+    impl LoadSource for ExplicitSampleLoads {
+        fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            let rank = dp_rank?;
+            Some(common::EngineLoad {
+                running_requests: u32::try_from(rank).ok()? + 1,
+                dp_rank_count: Some(3),
+                ..Default::default()
+            })
+        }
+
+        fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
+            let record = self.load(dp_rank)?;
+            match dp_rank? {
+                0 => Some(LoadSample::new(
+                    record,
+                    Some(self.earlier.into_std()),
+                    Some(self.earlier),
+                )),
+                1 => Some(LoadSample::unmeasured(record)),
+                2 => Some(LoadSample::measured_now(record)),
+                _ => None,
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let req = || common::SubscribeKvEventsRequest {
+        start_sequence_number: 0,
+        load_records_before_first_batch: true,
+        loads_only: false,
+        content_hashes_only: false,
+    };
+
+    let unbound_a = format!("ipc://{}", dir.path().join("placeholder-a.ipc").display());
+    let mut cfg_a = RelayConfig::for_publisher(&unbound_a, None, "kv", 3);
+    cfg_a.load_tick = Duration::from_millis(100);
+    cfg_a.heartbeat_interval = Duration::from_secs(1);
+    cfg_a.heartbeat_backoff = Duration::from_secs(5);
+    let relay_a = KvEventRelay::new(cfg_a);
+    assert!(relay_a.set_load_source(Arc::new(DefaultPlaceholderLoads)));
+
+    let mut stream_a = relay_a.subscribe(req()).expect("subscribe a");
+    tokio::time::advance(Duration::from_millis(100)).await;
+    let first = timed("rank 0", stream_a.next())
+        .await
+        .expect("rank 0")
+        .expect("ok");
+    assert_eq!(first.dp_rank, Some(0));
+    assert_eq!(first.load.expect("rank 0 load").age_ms, 0);
+
+    tokio::time::advance(Duration::from_millis(50)).await;
+    let placeholder = timed("rank 1 placeholder", stream_a.next())
+        .await
+        .expect("rank 1")
+        .expect("ok");
+    assert_eq!(placeholder.dp_rank, Some(1));
+    let placeholder_load = placeholder.load.expect("rank 1 load");
+    assert_eq!(placeholder_load.dp_rank_count, Some(0));
+    assert_eq!(placeholder_load.age_ms, 0);
+
+    let measured = timed("rank 2 measured", stream_a.next())
+        .await
+        .expect("rank 2")
+        .expect("ok");
+    assert_eq!(measured.dp_rank, Some(2));
+    let measured_load = measured.load.expect("rank 2 load");
+    assert_eq!(measured_load.dp_rank_count, Some(3));
+    assert_eq!(measured_load.age_ms, 50);
+
+    let earlier = tokio::time::Instant::now();
+    let unbound_b = format!("ipc://{}", dir.path().join("placeholder-b.ipc").display());
+    let mut cfg_b = RelayConfig::for_publisher(&unbound_b, None, "kv", 3);
+    cfg_b.load_tick = Duration::from_millis(100);
+    cfg_b.heartbeat_interval = Duration::from_secs(1);
+    cfg_b.heartbeat_backoff = Duration::from_secs(5);
+    let relay_b = KvEventRelay::new(cfg_b);
+    assert!(relay_b.set_load_source(Arc::new(ExplicitSampleLoads { earlier })));
+
+    let mut stream_b = relay_b.subscribe(req()).expect("subscribe b");
+    tokio::time::advance(Duration::from_millis(100)).await;
+    let explicit = timed("explicit rank 0", stream_b.next())
+        .await
+        .expect("explicit rank 0")
+        .expect("ok");
+    assert_eq!(explicit.dp_rank, Some(0));
+    assert_eq!(explicit.load.expect("explicit load").age_ms, 100);
+
+    tokio::time::advance(Duration::from_millis(40)).await;
+    let unmeasured = timed("unmeasured rank 1", stream_b.next())
+        .await
+        .expect("unmeasured rank 1")
+        .expect("ok");
+    assert_eq!(unmeasured.dp_rank, Some(1));
+    assert_eq!(unmeasured.load.expect("unmeasured load").age_ms, 0);
+
+    let measured_now = timed("measured_now rank 2", stream_b.next())
+        .await
+        .expect("measured_now rank 2")
+        .expect("ok");
+    assert_eq!(measured_now.dp_rank, Some(2));
+    assert_eq!(measured_now.load.expect("measured_now load").age_ms, 40);
 }
 
 #[tokio::test]
@@ -477,7 +504,9 @@ async fn kv_event_relay_with_low_live_channel_refills_slow_subscriber_over_zmq()
         calls: AtomicUsize::new(0),
         progress: AtomicUsize::new(0),
     });
-    let relay_cfg = RelayConfig::for_publisher(&kv_endpoint, None, "kv", 1);
+    let mut relay_cfg = RelayConfig::for_publisher(&kv_endpoint, None, "kv", 1);
+    relay_cfg.history_batches = 64;
+    relay_cfg.history_bytes = 1024 * 1024;
     let relay = KvEventRelay::with_live_channel_capacity(relay_cfg, 2);
     assert!(relay.set_load_source(Arc::clone(&loads) as Arc<dyn LoadSource>));
     relay.start();
@@ -518,29 +547,15 @@ async fn kv_event_relay_with_low_live_channel_refills_slow_subscriber_over_zmq()
             .await
     });
 
-    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-    incoming_tx
-        .send(Ok::<_, io::Error>(server_io))
-        .expect("send io");
-    let mut client = timed("h2 connect", H2Client::connect(client_io)).await;
-    let mut stream = timed(
-        "subscribe lag refill",
-        client.server_stream::<_, common::KvEventBatch>(
-            "/vllm.grpc.engine.VllmEngine/SubscribeKvEvents",
-            &common::SubscribeKvEventsRequest {
-                start_sequence_number: 0,
-                load_records_before_first_batch: false,
-                loads_only: false,
-            },
-        ),
-    )
-    .await
-    .expect("subscribe");
-
-    let first = timed("first batch seq 0", stream.next())
+    let client = timed("connect vllm", connect_vllm(incoming_tx.clone())).await;
+    let mut stream = timed("subscribe lag refill", client.subscribe_kv_events(0))
         .await
-        .expect("seq 0")
-        .expect("ok");
+        .expect("subscribe");
+
+    let first = timed("first batch seq 0", stream.message())
+        .await
+        .expect("ok")
+        .expect("seq 0");
     assert_eq!(first.sequence_number, 0);
     assert_eq!(first.load.expect("seq 0 load").running_requests, 5);
 
@@ -563,7 +578,7 @@ async fn kv_event_relay_with_low_live_channel_refills_slow_subscriber_over_zmq()
     let seqs = timed("read refilled burst", async {
         let mut seqs = Vec::new();
         while seqs.len() < 8 {
-            let batch = stream.next().await.expect("burst batch").expect("ok");
+            let batch = stream.message().await.expect("ok").expect("burst batch");
             if batch.load.as_ref().is_some_and(|load| load.load_only) {
                 continue;
             }

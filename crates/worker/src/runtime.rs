@@ -834,6 +834,19 @@ impl LoadTimeline {
             .all(|&(_, load)| load == baseline)
             .then_some(baseline)
     }
+
+    /// `None` if `earliest` predates retained history; otherwise the count at `at`.
+    fn load_at_if_retained(&self, earliest: Instant, at: Instant) -> Option<usize> {
+        if self
+            .entries
+            .front()
+            .is_none_or(|&(first, _)| first > earliest)
+        {
+            return None;
+        }
+        let idx = self.entries.partition_point(|&(t, _)| t <= at);
+        idx.checked_sub(1).map(|i| self.entries[i].1)
+    }
 }
 
 /// Shared mutable worker state preserved across same-URL replacements.
@@ -2236,6 +2249,15 @@ impl WorkerRuntime {
         self.load_timeline.lock().load_at_window(start, end)
     }
 
+    /// `None` when timeline recording is inactive or `earliest` predates retained history;
+    /// otherwise the local load at `at` under one timeline lock acquisition.
+    pub(crate) fn load_at_if_retained(&self, earliest: Instant, at: Instant) -> Option<usize> {
+        if !self.load_timeline_enabled.load(Ordering::Acquire) {
+            return None;
+        }
+        self.load_timeline.lock().load_at_if_retained(earliest, at)
+    }
+
     #[inline]
     fn maybe_record_load_transition(&self) {
         if self.load_timeline_enabled.load(Ordering::SeqCst) {
@@ -3563,15 +3585,23 @@ pub(crate) mod tests {
         ] {
             assert_eq!(tl.load_at_window(start, end), want, "{msg}");
         }
+        assert_eq!(tl.load_at_if_retained(ms(5), ms(25)), None);
+        assert_eq!(tl.load_at_if_retained(ms(15), ms(25)), Some(10));
+        assert_eq!(tl.load_at_if_retained(ms(25), ms(40)), Some(0));
 
         for i in 0..LOAD_TIMELINE_CAP as u64 {
             tl.record(ms(60 + i), (i % 2) as usize);
         }
         assert_eq!(tl.load_at_window(ms(25), ms(25)), None, "evicted instant");
+        assert_eq!(
+            tl.load_at_if_retained(ms(25), ms(60 + LOAD_TIMELINE_CAP as u64 - 1)),
+            None
+        );
 
         let runtime = WorkerRuntime::new("http://w1:8000", WorkerStatus::Ready);
         let before = Instant::now();
         assert_eq!(runtime.load_at_window(before, before), None, "disabled");
+        assert_eq!(runtime.load_at_if_retained(before, before), None);
         runtime.enable_load_timeline();
         let anchor = Instant::now();
         assert_eq!(runtime.load_at_window(anchor, anchor), Some(0));
@@ -3582,6 +3612,8 @@ pub(crate) mod tests {
         assert!(runtime.try_decrement_load());
         let at_one = Instant::now();
         assert_eq!(runtime.load_at_window(at_one, at_one), Some(1));
+        assert_eq!(runtime.load_at_if_retained(anchor, at_one), Some(1));
+        assert_eq!(runtime.load_at_if_retained(before, at_one), None);
     }
 
     #[test]

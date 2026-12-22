@@ -593,7 +593,10 @@ mod load_source {
 
         /// `sampled_at` and `measured_at` are `None` for unreported placeholders.
         fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
-            self.load(dp_rank).map(LoadSample::measured_now)
+            self.load(dp_rank).map(|record| match record.dp_rank_count {
+                Some(0) => LoadSample::unmeasured(record),
+                _ => LoadSample::measured_now(record),
+            })
         }
 
         /// Called only for a batch read live off a publisher socket, never for a replayed batch, a
@@ -608,11 +611,30 @@ pub(crate) use load_source::{LoadSample, LoadSource};
 pub use load_source::{LoadSample, LoadSource};
 
 impl LoadSample {
-    pub(crate) fn measured_now(record: common::EngineLoad) -> Self {
+    /// Build a load sample stamped as measured now on Tokio's clock.
+    pub fn measured_now(record: common::EngineLoad) -> Self {
         Self {
             record,
             sampled_at: None,
             measured_at: Some(tokio::time::Instant::now()),
+        }
+    }
+
+    /// Build an unmeasured placeholder load sample that accrues no queue age.
+    pub fn unmeasured(record: common::EngineLoad) -> Self {
+        Self::new(record, None, None)
+    }
+
+    /// Build a load sample with explicit sampling and measurement timestamps.
+    pub fn new(
+        record: common::EngineLoad,
+        sampled_at: Option<Instant>,
+        measured_at: Option<tokio::time::Instant>,
+    ) -> Self {
+        Self {
+            record,
+            sampled_at,
+            measured_at,
         }
     }
 }
@@ -1222,19 +1244,27 @@ impl RelayCore {
 }
 
 impl GlobalState {
-    fn lose_range(&mut self, record: &mut RankRecord, dp_rank: Option<i32>, from: u64, to: u64) {
+    fn lose_range(
+        &mut self,
+        record: &mut RankRecord,
+        dp_rank: Option<i32>,
+        from: u64,
+        to: u64,
+    ) -> bool {
         if to < from {
-            return;
+            return false;
         }
         let lost = (to - from).saturating_add(1);
         record.history.push_lost_range(from, to);
         record.cursor = Some(to);
         record.unknown_before = record.unknown_before.saturating_add(lost);
         record.counts.gap_batches_lost += lost;
-        if lost > GAP_CLEAR_THRESHOLD {
+        let cleared = lost > GAP_CLEAR_THRESHOLD;
+        if cleared {
             self.state.clear_rank(dp_rank);
         }
         self.snapshot_build = Weak::new();
+        cleared
     }
 }
 
@@ -1358,8 +1388,10 @@ impl LiveBatch {
     }
 }
 
+/// Subscribers must take a `watch::Receiver` via `subscribe` before their first `installed_at`
+/// check so a concurrent `set` wakes them; `set` ignores a send error (no open subscriber).
 struct LoadSourceSlot {
-    source: OnceLock<Arc<dyn LoadSource>>,
+    source: OnceLock<(Arc<dyn LoadSource>, tokio::time::Instant)>,
     installed: watch::Sender<()>,
 }
 
@@ -1371,18 +1403,12 @@ impl LoadSourceSlot {
         }
     }
 
-    fn is_set(&self) -> bool {
-        self.source.get().is_some()
+    fn get(&self) -> Option<&Arc<dyn LoadSource>> {
+        self.source.get().map(|(source, _)| source)
     }
 
-    fn load_sample(&self, rank: Option<i32>) -> Option<LoadSample> {
-        self.source.get()?.load_sample(rank)
-    }
-
-    fn note_progress(&self) {
-        if let Some(source) = self.source.get() {
-            source.note_engine_progress();
-        }
+    fn installed_at(&self) -> Option<tokio::time::Instant> {
+        self.source.get().map(|(_, at)| *at)
     }
 
     fn subscribe(&self) -> watch::Receiver<()> {
@@ -1390,12 +1416,12 @@ impl LoadSourceSlot {
     }
 
     fn set(&self, source: Arc<dyn LoadSource>) -> bool {
-        if self.source.set(source).is_ok() {
+        let at = tokio::time::Instant::now();
+        let ok = self.source.set((source, at)).is_ok();
+        if ok {
             let _ = self.installed.send(());
-            true
-        } else {
-            false
         }
+        ok
     }
 }
 
@@ -1818,7 +1844,8 @@ impl KvEventRelay {
                 .iter()
                 .map(|_| RankClock::new())
                 .collect(),
-            next_tick: tokio::time::Instant::now() + self.config.load_tick,
+            subscribed_at: tokio::time::Instant::now(),
+            next_tick: None,
             due: VecDeque::new(),
             sample: 0,
             last_telemetry_at: BTreeMap::new(),
@@ -2058,9 +2085,10 @@ struct Subscriber {
     heartbeat_backoff: Duration,
     /// A rank's `load_only` batch repeats the rank's last sequence in `sent`.
     clocks: Vec<RankClock>,
+    subscribed_at: tokio::time::Instant,
     /// A deadline that stands across batches, so a rank that publishes faster than the tick cannot
     /// keep the other ranks' records waiting.
-    next_tick: tokio::time::Instant,
+    next_tick: Option<tokio::time::Instant>,
     due: VecDeque<(common::KvEventBatch, Option<tokio::time::Instant>)>,
     sample: u64,
     last_telemetry_at: BTreeMap<Option<i32>, tokio::time::Instant>,
@@ -2107,7 +2135,7 @@ impl Subscriber {
     }
 
     fn current(&self, rank: Option<i32>) -> Option<LoadSample> {
-        self.source.load_sample(rank)
+        self.source.get()?.load_sample(rank)
     }
 
     fn record(
@@ -2239,8 +2267,9 @@ impl Subscriber {
                 self.sent.insert(batch.dp_rank, batch.sequence_number);
                 return Some(Ok(self.stamped(batch)));
             }
-            let waited = if self.source.is_set() {
-                let next_tick = self.next_tick;
+            let waited = if let Some(installed_at) = self.source.installed_at() {
+                let first = self.subscribed_at.max(installed_at) + self.load_tick;
+                let next_tick = *self.next_tick.get_or_insert(first);
                 tokio::select! {
                     received = self.rx.recv() => Waited::Live(received),
                     () = tokio::time::sleep_until(next_tick) => Waited::Tick,
@@ -2248,17 +2277,14 @@ impl Subscriber {
             } else {
                 tokio::select! {
                     received = self.rx.recv() => Waited::Live(received),
-                    Ok(()) = self.source_installed.changed() => {
-                        self.next_tick = tokio::time::Instant::now() + self.load_tick;
-                        continue;
-                    }
+                    Ok(()) = self.source_installed.changed() => continue,
                 }
             };
             let received = match waited {
                 Waited::Tick => {
                     // The next tick a whole period from this one, whatever
                     // batches arrive meanwhile.
-                    self.next_tick = tokio::time::Instant::now() + self.load_tick;
+                    self.next_tick = Some(tokio::time::Instant::now() + self.load_tick);
                     self.queue_due_records();
                     continue;
                 }
@@ -2578,7 +2604,9 @@ impl Relaying<'_> {
     }
 
     fn note_progress(&self) {
-        self.progress.note_progress();
+        if let Some(source) = self.progress.get() {
+            source.note_engine_progress();
+        }
     }
 
     fn relay(&mut self, sequence: u64, payload: &[u8]) {
@@ -2782,16 +2810,18 @@ impl Relaying<'_> {
                 };
                 // The publishers count from 0 (vLLM, SGLang) or 1 (the mock engine).
                 unknown_before = if head <= 1 { 0 } else { head };
-                {
+                let cleared = {
                     let mut global = self.shared.global();
                     let mut record = self.rank();
                     if record.cursor.is_some() {
                         // A live batch got in first and settled the start.
                         return true;
                     }
-                    if unknown_before > 0 {
-                        global.lose_range(&mut record, Some(self.source.rank), 0, head - 1);
-                    }
+                    unknown_before > 0
+                        && global.lose_range(&mut record, Some(self.source.rank), 0, head - 1)
+                };
+                if cleared {
+                    self.normalizer.clear_gap_blocks(Some(self.source.rank));
                 }
                 first = Some(head);
                 expected = head;
@@ -2927,9 +2957,15 @@ impl Relaying<'_> {
 
     /// `from..=to` passed without batches: holes in the rank's window.
     fn lose(&mut self, from: u64, to: u64) {
-        let mut global = self.shared.global();
-        let mut record = self.rank();
-        global.lose_range(&mut record, Some(self.source.rank), from, to);
+        let dp_rank = Some(self.source.rank);
+        let cleared = {
+            let mut global = self.shared.global();
+            let mut record = self.rank();
+            global.lose_range(&mut record, dp_rank, from, to)
+        };
+        if cleared {
+            self.normalizer.clear_gap_blocks(dp_rank);
+        }
     }
 }
 
