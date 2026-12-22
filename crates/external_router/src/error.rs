@@ -43,6 +43,18 @@ pub fn is_admission_refusal(code: &str) -> bool {
 #[derive(Clone)]
 struct GatewayErrorCode(String);
 
+#[derive(Clone, Copy)]
+struct ClientFault;
+
+/// Marks a non-400 error response (such as 424 for an unknown MCP server label) as a client fault.
+pub fn mark_client_fault<B>(response: &mut Response<B>) {
+    response.extensions_mut().insert(ClientFault);
+}
+
+pub fn is_client_fault<B>(response: &Response<B>) -> bool {
+    response.extensions().get::<ClientFault>().is_some()
+}
+
 /// Attach the gateway error code to `response` as a local extension and, when it is a valid header
 /// value, as `X-SMG-Error-Code`.
 pub fn attach_gateway_error_code<B>(response: &mut Response<B>, code: impl Into<String>) {
