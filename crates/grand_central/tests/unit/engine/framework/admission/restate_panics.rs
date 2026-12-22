@@ -6,8 +6,11 @@ use std::{
     io,
     panic::{catch_unwind, panic_any, AssertUnwindSafe},
     sync::{
-        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::SeqCst},
-        Arc, OnceLock,
+        atomic::{
+            AtomicBool, AtomicU8, AtomicUsize,
+            Ordering::{Acquire, SeqCst},
+        },
+        mpsc, Arc, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -3656,4 +3659,354 @@ fn restated_of_added_keeps_expiry_update_local_without_draining_stale_entries() 
             .count()
     };
     assert_eq!(swept_stale, 0, "sweep cleans up retired expiry entries");
+}
+
+#[tokio::test]
+async fn explicit_withdrawal_during_restate_panic_invalidates_all_report_rules_and_keeps_local_rule(
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    let rank_zero = get(|| async { Json(one_rank_load_reqs_only(2, 0.0, 0.0)) });
+    let routes = Router::new().route("/v1/loads", rank_zero);
+    let mut server = JoinSet::new();
+    server.spawn(async move { axum::serve(listener, routes).await });
+
+    let mask = Arc::new(AtomicU8::new(0));
+    let built = <BasicWorkerBuilder>::carrying(&ready_worker(&url, MODEL))
+        .dp_config(1, 2)
+        .build();
+    let worker = panicking_reads(Arc::new(built), Arc::clone(&mask));
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        3600,
+        false,
+        false,
+    ));
+
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let mut initial_report = one_rank_load_reqs_only(1, 0.0, 0.0);
+    initial_report.sampled_at = Some(t0);
+    initial_report.loads[0].dp_rank = 1;
+    initial_report.loads[0].values = vec![
+        NamedValue {
+            name: "fast".into(),
+            unit: "tokens".into(),
+            value: 10.0,
+            age_ms: None,
+        },
+        NamedValue {
+            name: "slow".into(),
+            unit: "tokens".into(),
+            value: 2.0,
+            age_ms: None,
+        },
+    ];
+    let p0 = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![(worker.url().to_owned(), initial_report)],
+        |_| Some(Arc::clone(&worker)),
+    );
+
+    let mut feed = monitor.subscribe();
+    monitor.start_event_loop();
+    let withdrawn = loop {
+        let snap = feed.borrow_and_update().clone();
+        if snap.report_for(&worker).is_none() && snap.update_for(&worker).is_some() {
+            break snap;
+        }
+        feed.changed().await.expect("withdrawal published");
+    };
+
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    let ids = [worker_id(&*worker)];
+    let uses_of = |a: &Admitted| {
+        let mut out = Vec::new();
+        a.uses(|u| out.push((u.used, u.workers)));
+        out
+    };
+
+    for withdraw_after in [Duration::from_secs(3), Duration::from_secs(1)] {
+        mask.store(0, SeqCst);
+        let fast = SignalColumn::new("fast", "tokens", 0, Some(2_000));
+        let slow = SignalColumn::new("slow", "tokens", 1, Some(60_000));
+        let cols = [fast.clone(), slow.clone()];
+        let mut admitted = Admitted::new(3);
+        admitted.name_signals(&cols);
+
+        let rule_fast = LoadLimitRule {
+            signals: Box::from([(fast, 1.0)]),
+            ..queued_and_sent(50.0)
+        };
+        let rule_slow = LoadLimitRule {
+            signals: Box::from([(slow, 1.0)]),
+            ..queued_and_sent(50.0)
+        };
+        let local_tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let rule_local = load_limit(&[(CostTerm::SentRequests, 1.0)], 50.0, Some(&local_tally));
+        admitted.admit("fast_adm", (i32::MIN, -1), vec![rule_fast], COUNT_ONLY, [0]);
+        admitted.admit("slow_adm", (i32::MIN, -1), vec![rule_slow], COUNT_ONLY, [1]);
+        admitted.admit(
+            "local_adm",
+            (i32::MIN, -1),
+            vec![rule_local],
+            COUNT_ONLY,
+            [2],
+        );
+        let fast_lim = admitted.load_limits(0, MODEL).expect("fast_adm");
+        let slow_lim = admitted.load_limits(1, MODEL).expect("slow_adm");
+        let local_lim = admitted.load_limits(2, MODEL).expect("local_adm");
+
+        admitted.staffed(&fast_lim, 0, (&list, &ids, None), Some(&p0), &clock, t0);
+        admitted.staffed(&slow_lim, 0, (&list, &ids, None), Some(&p0), &clock, t0);
+        admitted.staffed(&local_lim, 0, (&list, &ids, None), Some(&p0), &clock, t0);
+        assert_eq!(admitted.reported(&p0, &clock, t0), 0);
+        assert!(fast_lim.open());
+        assert!(slow_lim.open());
+        assert!(local_lim.open());
+        assert_eq!(uses_of(&admitted), [(11.0, 1), (3.0, 1), (0.0, 1)]);
+
+        mask.store(PANIC_ROUTING_STATE, SeqCst);
+        assert_eq!(
+            admitted.reported(&withdrawn, &clock, t0 + withdraw_after),
+            1
+        );
+
+        assert!(
+            !fast_lim.open(),
+            "2s admission must close on explicit withdrawal after {withdraw_after:?}"
+        );
+        assert!(!fast_lim.book(Part::default(), FIRST));
+        assert!(
+            !slow_lim.open(),
+            "60s admission must close immediately on explicit withdrawal after {withdraw_after:?}"
+        );
+        assert!(
+            !slow_lim.book(Part::default(), FIRST),
+            "60s admission must not remain bookable after explicit withdrawal"
+        );
+        assert!(
+            local_lim.open(),
+            "independent local admission must stay open on report withdrawal"
+        );
+        assert!(local_lim.book(Part::default(), FIRST));
+        local_lim.unbook(FIRST);
+        assert_eq!(uses_of(&admitted), [(0.0, 0), (0.0, 0), (0.0, 1)]);
+        assert_eq!(
+            admitted
+                .verdicts(&fast_lim, Some(-100))
+                .overloaded(Role::Single, (ids[0], 1)),
+            Some(false)
+        );
+        assert_eq!(
+            admitted
+                .verdicts(&slow_lim, Some(-100))
+                .overloaded(Role::Single, (ids[0], 1)),
+            Some(false)
+        );
+        assert_eq!(
+            admitted
+                .verdicts(&local_lim, Some(-100))
+                .overloaded(Role::Single, (ids[0], 1)),
+            Some(false)
+        );
+    }
+
+    monitor.stop().await;
+    server.abort_all();
+}
+
+#[test]
+fn targeted_expiry_closes_admission_latch_before_publishing_next_deadline() {
+    let held = SignalColumn::new("held", "tokens", 0, Some(100));
+    let mut admitted = Admitted::new(1);
+    admitted.name_signals(std::slice::from_ref(&held));
+    let rule = LoadLimitRule {
+        signals: Box::from([(held, 1.0)]),
+        ..queued_and_sent(5.0)
+    };
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    let admitted = Arc::new(admitted);
+    let limits = admitted.load_limits(0, MODEL).expect("batch");
+
+    let w0 = ready_worker(&url_of(0), MODEL);
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+    let ids = [worker_id(&*w0)];
+    let clock = Arc::new(DecisionClock::new());
+    let t0 = Instant::now();
+    let open0 = queued_snapshot(&[(0, 0)], t0);
+    admitted.staffed(&limits, 0, (&list, &ids, None), Some(&open0), &clock, t0);
+    assert!(limits.open());
+
+    let t_exp = t0 + Duration::from_millis(101);
+    let (go_tx, go_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let reader_saw_open = Arc::new(AtomicBool::new(false));
+    let saw_due_before_latch = Arc::new(AtomicBool::new(false));
+
+    let reader_admitted = Arc::clone(&admitted);
+    let reader_limits = Arc::clone(&limits);
+    let reader_clock = Arc::clone(&clock);
+    let reader_open = Arc::clone(&reader_saw_open);
+    let reader = std::thread::spawn(move || {
+        go_rx.recv().expect("start signal");
+        let _ = reader_admitted.refresh(&reader_clock, t_exp);
+        reader_open.store(reader_limits.open(), SeqCst);
+        let _ = done_tx.send(());
+    });
+
+    let hook_admitted = Arc::clone(&admitted);
+    let hook_clock = Arc::clone(&clock);
+    let hook_due = Arc::clone(&saw_due_before_latch);
+    super::at_the_latch(move || {
+        let through = hook_admitted.valid_through.load(Acquire);
+        hook_due.store(
+            through != u64::MAX && hook_clock.micros(t_exp) > through,
+            SeqCst,
+        );
+        go_tx.send(()).expect("wake reader");
+        let _ = done_rx.recv_timeout(Duration::from_millis(50));
+    });
+
+    let target = Target {
+        id: ids[0],
+        dp_rank: 0,
+        ..Target::default()
+    };
+    assert_eq!(admitted.restated_of(&target, &clock, t_exp), (false, 0));
+    reader.join().expect("reader finished");
+
+    assert!(
+        !reader_saw_open.load(SeqCst),
+        "concurrent refresh must not skip kept on u64::MAX and pass a stale open latch"
+    );
+    assert!(
+        saw_due_before_latch.load(SeqCst),
+        "valid_through must stay due until latched() closes the admission latch"
+    );
+    assert!(!limits.open());
+    assert_eq!(admitted.valid_through.load(Acquire), u64::MAX);
+}
+
+#[test]
+fn capacity_gain_recheck_panic_on_infinite_ceiling_rule_closes_admission() {
+    let sig = SignalColumn::new("x", "tokens", 0, Some(100));
+    let mut admitted = Admitted::new(1);
+    admitted.name_signals(std::slice::from_ref(&sig));
+
+    let rule_finite = LoadLimitRule {
+        signals: Box::from([(sig, 1.0)]),
+        ..load_limit(
+            &[(CostTerm::InFlight, 1.0), (CostTerm::SentTokens, 1.0)],
+            2.0,
+            None,
+        )
+    };
+    let rule_infinite = LoadLimitRule {
+        index: 1,
+        capacity: Some(OwnLimit::RunningWindow),
+        ..load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None)
+    };
+    admitted.admit(
+        "batch",
+        (i32::MIN, -1),
+        vec![rule_finite, rule_infinite],
+        COUNT_ONLY,
+        [0],
+    );
+    let limits = admitted.load_limits(0, MODEL).expect("batch");
+
+    let w0 = without_runtime_state(ready_worker(&url_of(0), MODEL));
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+    let ids = [worker_id(&*w0)];
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let _guard = Placed::from(Arc::clone(&w0)).guard(None);
+
+    let snap_at = |at: Instant| {
+        let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+        report.sampled_at = Some(at);
+        report.loads[0].values = vec![NamedValue {
+            name: "x".into(),
+            unit: "tokens".into(),
+            value: 0.0,
+            age_ms: None,
+        }];
+        LoadSnapshot::from_loads_for_test(vec![(url_of(0), report)])
+    };
+    let initial = snap_at(t0);
+    admitted.staffed(&limits, 0, (&list, &ids, None), Some(&initial), &clock, t0);
+    assert!(limits.open());
+    assert_eq!(
+        admitted
+            .verdicts(&limits, Some(-100))
+            .overloaded(Role::Single, (ids[0], 0)),
+        Some(false)
+    );
+
+    let t_exp = t0 + Duration::from_millis(101);
+    assert_eq!(admitted.refresh(&clock, t_exp), (false, 0));
+    assert!(!limits.open());
+    assert!(!limits.book(Part::default(), FIRST));
+
+    let in_crossing = Arc::new(AtomicBool::new(false));
+    let crossed_reads = Arc::new(AtomicUsize::new(0));
+    let armed = Arc::new(AtomicBool::new(true));
+
+    let cross_flag = Arc::clone(&in_crossing);
+    super::at_the_crossing(move || {
+        cross_flag.store(true, SeqCst);
+    });
+    let hook_crossing = Arc::clone(&in_crossing);
+    let hook_reads = Arc::clone(&crossed_reads);
+    let hook_armed = Arc::clone(&armed);
+    let _load_hook = on_worker_load(move |_| {
+        if hook_crossing.load(SeqCst)
+            && hook_armed.load(SeqCst)
+            && hook_reads.fetch_add(1, SeqCst) >= 1
+        {
+            panic_any("infinite-ceiling rule load read panicked during crossed()");
+        }
+    });
+
+    let t_rec = t0 + Duration::from_millis(110);
+    let fresh = snap_at(t_rec);
+    assert_eq!(admitted.reported(&fresh, &clock, t_rec), 0);
+
+    assert!(in_crossing.load(SeqCst), "recovery must enter crossed()");
+    assert_eq!(
+        crossed_reads.load(SeqCst),
+        2,
+        "rule 0 reads normally and rule 1 panics during crossed()"
+    );
+    assert!(
+        !limits.open(),
+        "latched load panic during capacity-gain recheck must close admission"
+    );
+    assert!(
+        !limits.book(Part::default(), FIRST),
+        "admission must not remain bookable after latched load panic"
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&limits, Some(-100))
+            .overloaded(Role::Single, (ids[0], 0)),
+        Some(true),
+        "finite rule must mark worker overloaded after post-turn rejudge"
+    );
+
+    armed.store(false, SeqCst);
+    let _ = admitted.swept(&clock, t_rec + Duration::from_millis(10));
+    assert!(
+        limits.open(),
+        "sweep must clear load_panicked and reopen admission once load() heals"
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&limits, Some(-100))
+            .overloaded(Role::Single, (ids[0], 0)),
+        Some(false)
+    );
 }

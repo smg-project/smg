@@ -714,8 +714,12 @@ impl Since {
     #[inline(always)]
     fn judged_with(&self, publish: bool) -> bool {
         if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
+            let live = self.load.live_worker.is_some();
+            let panicked = live && self.load.load_panicked.load(SeqCst);
             let newly_set = self.crossed();
-            if newly_set != 0 && (self.load.live_worker.is_some() || self.has_sends()) {
+            if (newly_set != 0 || (live && !panicked && self.load.load_panicked.load(SeqCst)))
+                && (live || self.has_sends())
+            {
                 return self.stabilize(false);
             }
         }

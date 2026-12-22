@@ -1835,6 +1835,7 @@ impl Held {
         self.report = None;
         self.samples.clear();
         self.cells = SignalCells::default();
+        self.valid_through = 0;
     }
 
     fn read(
@@ -2188,6 +2189,9 @@ impl Held {
     #[cold]
     fn expire_due(&mut self, now_micros: u64) {
         let unreported = self.report.is_none();
+        let due = |rule: &LoadLimitRule, through: u64| {
+            now_micros > through || (unreported && rule.reads_report())
+        };
         for member in &mut self.of {
             let (since, pool) = (&*member.since, member.pool);
             let load_limits = &*member.load_limits;
@@ -2197,7 +2201,7 @@ impl Held {
             for (at, ((rule, _), &through)) in
                 load_limits.limits().zip(&member.valid_through).enumerate()
             {
-                if rule.pool != pool || now_micros <= through {
+                if rule.pool != pool || !due(rule, through) {
                     continue;
                 }
                 any_expired = true;
@@ -2227,7 +2231,7 @@ impl Held {
                 .zip(&mut member.parts)
                 .zip(&member.valid_through)
             {
-                if rule.pool != pool || now_micros <= through {
+                if rule.pool != pool || !due(rule, through) {
                     continue;
                 }
                 *part = None;
@@ -2239,7 +2243,7 @@ impl Held {
                     load_limits.readings(load).zip(&member.valid_through)
                 {
                     if let (true, Some(dst)) = (
-                        rule.pool == pool && now_micros > through,
+                        rule.pool == pool && due(rule, through),
                         stated.room.as_deref(),
                     ) {
                         for slot in dst {
@@ -2249,7 +2253,7 @@ impl Held {
                 }
             }
             for (rule, through) in load_limits.rules.iter().zip(&mut member.valid_through) {
-                if rule.pool == pool && now_micros > *through {
+                if rule.pool == pool && due(rule, *through) {
                     *through = u64::MAX;
                 }
             }
@@ -3092,7 +3096,6 @@ impl Admitted {
         expiries.clear();
         for (&key, held) in workers.iter_mut() {
             held.forget_report();
-            held.valid_through = 0;
             expiries.insert((0, key));
         }
         *last_cursor = LoadCursor::default();
@@ -3696,6 +3699,8 @@ impl Admitted {
 
     /// Keep the restate lock through logging to preserve transition order.
     fn latched(&self, known: &mut [Known]) {
+        #[cfg(test)]
+        tests::run_the_latch_step();
         for known in known {
             known.load_limits.latched();
             if let Some(admission) = self.admissions.get(known.admission) {
@@ -3781,6 +3786,7 @@ impl Admitted {
                 }
             }
         }
+        self.latched(known);
         if expiry_moved {
             let cur = self.valid_through.load(Relaxed);
             let peek = expiries.first().map_or(u64::MAX, |&(at, _)| at);
@@ -3789,7 +3795,6 @@ impl Admitted {
                 self.valid_through.store(next, Release);
             }
         }
-        self.latched(known);
         let faults = defer.sink().faults;
         drop(kept);
         drop(defer);
