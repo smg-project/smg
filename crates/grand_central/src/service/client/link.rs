@@ -34,8 +34,8 @@ use crate::{
     },
     service::{
         proto::{
-            gateway_frame, gateway_veto, Busy, DecideRequest, Decision, Demands, EncodePlaced, Pin,
-            Side, SpecPush, WatchWorkersRequest, Welcome,
+            gateway_frame, gateway_veto, released, Busy, DecideRequest, Decision, Demands,
+            EncodePlaced, Pin, Released, Side, SpecPush, WatchWorkersRequest, Welcome,
         },
         protocol::{
             frame_ranges::{self, Refusal, HELLO_LEASES, MAX_FRAME, MAX_REQUEST_ID},
@@ -622,6 +622,42 @@ impl Drop for Wakes {
     }
 }
 
+/// Marks retired under `Shared::state`, dropped after unlocking so a user waker's destructor
+/// cannot re-enter `Shared::state`.
+#[derive(Debug, Default)]
+pub(super) struct Marks {
+    one: Option<Arc<Mark>>,
+    many: Vec<Arc<Mark>>,
+}
+
+impl Marks {
+    pub(super) fn push(&mut self, mark: Arc<Mark>) {
+        if let Some(one) = &self.one {
+            if Arc::ptr_eq(one, &mark) {
+                return;
+            }
+            self.many.push(mark);
+        } else {
+            self.one = Some(mark);
+        }
+    }
+
+    pub(super) fn take(&mut self, mark: Option<Arc<Mark>>) {
+        if let Some(mark) = mark {
+            self.push(mark);
+        }
+    }
+
+    pub(super) fn drop_into(mut self, first: &mut Option<Box<dyn Any + Send>>) {
+        if let Some(one) = self.one.take() {
+            catching(first, move || drop(one));
+        }
+        for mark in self.many.drain(..) {
+            catching(first, move || drop(mark));
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Filed {
     waiter: Arc<Waiter>,
@@ -740,7 +776,7 @@ impl State {
     /// Takes the open session's queues and waiters for the caller to drop outside the lock.
     fn close(&mut self, why: Error) -> Option<Open> {
         let mut open = self.open.take()?;
-        self.hand_back(open.unread.as_mut());
+        self.hand_back(open.unread.as_mut(), &mut open.retired);
         self.refused(&why);
         self.ended = Some(Arc::new(why));
         for (id, waiting) in &open.pending {
@@ -748,22 +784,25 @@ impl State {
                 self.unanswered.keep(id);
             }
         }
-        self.reconcile_provisional(None);
+        self.reconcile_provisional(None, &mut open.retired);
         Some(open)
     }
 
-    fn wait(&mut self, frame: gateway_frame::Frame, single: bool) {
-        self.make_room();
+    fn wait(&mut self, frame: gateway_frame::Frame, single: bool, retired: &mut Marks) {
+        self.make_room(retired);
         if let Some(wait) = ended(&frame).and_then(|(lease, _)| self.wait_of(lease)) {
             wait.ended();
         }
         self.line.push_back((Instant::now(), frame, single));
     }
 
-    fn make_room(&mut self) {
+    fn make_room(&mut self, retired: &mut Marks) {
         if self.line.len() == LINE {
             let dropped = self.line.pop_front();
-            self.left(dropped.as_ref().and_then(|(_, frame, _)| ended(frame)));
+            self.left(
+                dropped.as_ref().and_then(|(_, frame, _)| ended(frame)),
+                retired,
+            );
             self.dropped += 1;
         }
         debug_assert!(
@@ -773,13 +812,13 @@ impl State {
     }
 
     /// Every send to a queue holds the lock, so none is half made here.
-    fn hand_back(&mut self, unread: Option<&mut mpsc::Receiver<Queued>>) {
+    fn hand_back(&mut self, unread: Option<&mut mpsc::Receiver<Queued>>, retired: &mut Marks) {
         let Some(unread) = unread else {
             return;
         };
         while let Ok((frame, made)) = unread.try_recv() {
             if let Some(made) = made {
-                self.make_room();
+                self.make_room(retired);
                 self.line.push_back((made, frame, true));
             }
         }
@@ -792,7 +831,13 @@ impl State {
         self.open.as_mut().or(self.seated.as_mut())
     }
 
-    fn enter(&mut self, lease: u64, own: Option<Held>, decode: Option<Held>) -> Provisional {
+    fn enter(
+        &mut self,
+        lease: u64,
+        own: Option<Held>,
+        decode: Option<Held>,
+        retired: &mut Marks,
+    ) -> Provisional {
         let Some(own) = own else {
             if let (Some(called), Some(pair_decode)) = (decode, self.decodes.get_mut(&lease)) {
                 let call = self.decode_calls.wrapping_add(1).max(1);
@@ -803,9 +848,15 @@ impl State {
             }
             return Provisional::default();
         };
-        let entered = self.leases.insert(lease, own).is_none().then_some(lease);
+        let old_own = self.leases.insert(lease, own);
+        let entered = old_own.is_none().then_some(lease);
+        if let Some(mut old) = old_own {
+            retired.take(old.take_wait());
+        }
         if let Some(side) = decode {
-            self.decodes.insert(lease, Decode::of(side));
+            if let Some(mut old) = self.decodes.insert(lease, Decode::of(side)) {
+                retired.take(old.take_wait());
+            }
         }
         Provisional {
             entered,
@@ -813,28 +864,44 @@ impl State {
         }
     }
 
-    fn reconcile_provisional(&mut self, open_session: Option<u64>) {
+    fn reconcile_provisional(&mut self, open_session: Option<u64>, retired: &mut Marks) {
         let own = &self.leases;
         let unanswered = &mut self.unanswered;
-        self.decodes.retain(|lease, decode| {
-            let prefill = own.contains_key(lease);
+        let mut released = Vec::new();
+        self.decodes.retain(|&lease, decode| {
+            let prefill = own.contains_key(&lease);
             let (cancelled_id, remove) = decode.reconcile_provisional(open_session, prefill);
             if let Some(id) = cancelled_id {
                 unanswered.keep(&id);
             }
             if remove {
-                if let Some(wait) = decode.wait() {
+                if let Some(wait) = decode.take_wait() {
                     wait.ended();
+                    retired.push(wait);
                 }
+                released.push(lease);
                 return false;
             }
             true
         });
+        for lease in released {
+            let frame = gateway_frame::Frame::Released(Released {
+                what: Some(released::What::LeaseId(lease)),
+                reason: released::Reason::LateDecision.into(),
+                side: Side::Unspecified.into(),
+            });
+            self.wait(frame, true, retired);
+        }
     }
 
-    fn rollback(&mut self, provisional: Provisional, ended: Option<(u64, Side)>) -> bool {
+    fn rollback(
+        &mut self,
+        provisional: Provisional,
+        ended: Option<(u64, Side)>,
+        retired: &mut Marks,
+    ) -> bool {
         if provisional.entered.is_some() {
-            self.left(ended);
+            self.left(ended, retired);
             return true;
         }
         let Some((lease, call, _)) = provisional.decode else {
@@ -865,41 +932,51 @@ impl State {
         })
     }
 
-    fn left(&mut self, ended: Option<(u64, Side)>) {
+    fn left(&mut self, ended: Option<(u64, Side)>, retired: &mut Marks) {
         let Some((lease, side)) = ended else {
             return;
         };
         let mut wait = None;
         match side {
             Side::Single | Side::Prefill | Side::Unspecified => {
-                wait = self.leases.remove(&lease).as_ref().and_then(Held::wait);
+                wait = self.leases.remove(&lease).and_then(|mut h| h.take_wait());
             }
             Side::Decode | Side::Encode => {
                 if let Entry::Occupied(own) = self.leases.entry(lease) {
                     if own.get().single() {
-                        wait = own.remove().wait();
+                        wait = own.remove().take_wait();
                     }
                 }
             }
         }
         if !self.decodes.is_empty() {
-            wait = self.decode_left(lease, side).or(wait);
+            if let Some(decode_wait) = self.decode_left(lease, side) {
+                if let Some(prev) = wait.replace(decode_wait) {
+                    if self.wait_of(lease).is_none() {
+                        prev.ended();
+                    }
+                    retired.push(prev);
+                }
+            }
         }
-        if let Some(wait) = wait.filter(|_| self.wait_of(lease).is_none()) {
-            wait.ended();
+        if let Some(wait) = wait {
+            if self.wait_of(lease).is_none() {
+                wait.ended();
+            }
+            retired.push(wait);
         }
     }
 
     fn decode_left(&mut self, lease: u64, side: Side) -> Option<Arc<Mark>> {
         match side {
             Side::Decode | Side::Unspecified => {
-                let decode = self.decodes.remove(&lease)?;
-                decode.wait()
+                let mut decode = self.decodes.remove(&lease)?;
+                decode.take_wait()
             }
             Side::Prefill => {
                 if let Entry::Occupied(mut decode) = self.decodes.entry(lease) {
                     if !decode.get_mut().stays_behind_its_prefill() {
-                        decode.remove();
+                        return decode.remove().take_wait();
                     }
                 }
                 None
@@ -922,12 +999,28 @@ impl State {
     /// prefill left is listed only while a ticket keeps `resume` off (so `lists_pairs` still frees
     /// the missing prefill); without a ticket, omitting it lets an empty resuming `Hello` clear
     /// stale tickets while the queued decode release replays after `Hello`.
-    fn listed(&mut self, offered: u32, now: Instant) -> (Vec<Held>, Vec<Pin>, bool) {
-        self.reconcile_provisional(self.open.as_ref().map(|_| self.session));
-        self.leases.retain(|_, held| !held.lapsed(now));
+    fn listed(
+        &mut self,
+        offered: u32,
+        now: Instant,
+        retired: &mut Marks,
+    ) -> (Vec<Held>, Vec<Pin>, bool) {
+        self.reconcile_provisional(self.open.as_ref().map(|_| self.session), retired);
+        self.leases.retain(|_, held| {
+            let keep = !held.lapsed(now);
+            if !keep {
+                retired.take(held.take_wait());
+            }
+            keep
+        });
         let own = &self.leases;
-        self.decodes
-            .retain(|lease, decode| own.contains_key(lease) || !decode.lapsed(now));
+        self.decodes.retain(|lease, decode| {
+            let keep = own.contains_key(lease) || !decode.lapsed(now);
+            if !keep {
+                retired.take(decode.take_wait());
+            }
+            keep
+        });
         self.unfiled.retain(|(_, end)| *end > now);
         self.unfiled_until = self.unfiled_until.filter(|end| *end > now);
         let none_unfiled = self.unfiled.is_empty() && self.unfiled_until.is_none();
@@ -971,6 +1064,7 @@ struct Open {
     pending: FxHashMap<Id, Waiting>,
     // Dropped with the queues to wake both stream readers.
     _stop: watch::Sender<()>,
+    retired: Marks,
 }
 
 impl Open {
@@ -986,6 +1080,7 @@ impl Open {
             credit: _,
             pending,
             _stop: stop,
+            retired,
         } = self;
         let mut first = None;
         catching(&mut first, move || drop(stub));
@@ -996,6 +1091,7 @@ impl Open {
             catching(&mut first, move || drop(waiting));
         }
         catching(&mut first, move || drop(stop));
+        retired.drop_into(&mut first);
         if let Some(panic) = first {
             resume_unwind(panic);
         }

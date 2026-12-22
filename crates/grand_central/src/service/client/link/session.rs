@@ -31,9 +31,9 @@ use tracing::warn;
 use super::{
     catching,
     records::{ended, Held, Id, Keys, Pins, Unanswered},
-    states_demand, DecisionUnavailable, Delivered, Open, Provisional, Queued, State, Waiting,
-    Wakes, DECIDE_ENDED, ENTRY_MAX, LINE, PAGE_LEASES, PAGE_PINS, SESSION_ENDED, TICKET_KEPT,
-    TURNS, WINDOW_GRAIN,
+    states_demand, DecisionUnavailable, Delivered, Marks, Open, Provisional, Queued, State,
+    Waiting, Wakes, DECIDE_ENDED, ENTRY_MAX, LINE, PAGE_LEASES, PAGE_PINS, SESSION_ENDED,
+    TICKET_KEPT, TURNS, WINDOW_GRAIN,
 };
 use crate::{
     engine::{
@@ -130,11 +130,14 @@ impl Drop for Unread {
         let Some(shared) = self.shared.upgrade() else {
             return;
         };
+        let mut retired = Marks::default();
         let mut state = shared.state.lock();
         let mut unread = state
             .current(self.session)
             .and_then(|open| open.unread.take());
-        state.hand_back(unread.as_mut());
+        state.hand_back(unread.as_mut(), &mut retired);
+        drop(state);
+        drop(retired);
     }
 }
 
@@ -406,14 +409,15 @@ impl Shared {
             credit: 0,
             pending: FxHashMap::default(),
             _stop: stop,
+            retired: Marks::default(),
         });
         let (session, floor) = (state.session, state.floor);
         drop(state);
-        drop(before);
         let seat = SessionPlace {
             shared: self,
             session,
         };
+        drop(before);
         (seat, floor)
     }
 
@@ -500,6 +504,7 @@ impl Shared {
         decisions: impl Stream<Item = Result<DecideAnswer, Status>> + Send + 'static,
     ) -> Option<[JoinHandle<()>; 2]> {
         let mut wakes = Wakes::default();
+        let mut retired = Marks::default();
         let (stopped, line, welcome) = {
             let mut state = self.state.lock();
             if state.session != session {
@@ -519,7 +524,7 @@ impl Shared {
                     state.line = mem::take(&mut line);
                     break;
                 }
-                state.left(lease);
+                state.left(lease, &mut retired);
             }
             if term >= state.floor {
                 state.floor = term;
@@ -535,8 +540,17 @@ impl Shared {
         };
         // The line's buffer is freed outside the lock.
         drop(line);
+        let mut first = None;
+        retired.drop_into(&mut first);
         // Notify before spawning readers; close and arm grace fallback if a waker panics.
         if let Some(panic) = wakes.flush() {
+            if first.is_some() {
+                release(panic);
+            } else {
+                first = Some(panic);
+            }
+        }
+        if let Some(panic) = first {
             self.fail_on_panic(session, Some(welcome), panic);
         }
         Some([
@@ -626,6 +640,7 @@ impl Shared {
 
     pub(super) fn hello(&self, gateway_id: &str, floor: u64, offered: u32) -> Vec<GatewayFrame> {
         let now = Instant::now();
+        let mut retired = Marks::default();
         let (generation, settings, vetoes, (held, mut pins, states_all)) = {
             let mut state = self.state.lock();
             state.vetoes.retain(|_, end| *end > now);
@@ -656,9 +671,10 @@ impl Shared {
                 state.generation,
                 settings,
                 vetoes,
-                state.listed(offered, now),
+                state.listed(offered, now, &mut retired),
             )
         };
+        drop(retired);
         let mut first = hello(gateway_id, floor, generation, vetoes);
         if let Some(gateway_frame::Frame::Hello(hello_body)) = &mut first.frame {
             if let Some(settings) = settings {
@@ -829,13 +845,15 @@ impl Shared {
     }
 
     pub(super) fn report(&self, frame: gateway_frame::Frame, single: bool) {
-        Self::report_locked(self.state.lock(), frame, single);
+        let mut retired = Marks::default();
+        Self::report_locked(self.state.lock(), frame, single, &mut retired);
     }
 
     fn report_locked(
         mut state: MutexGuard<'_, State>,
         mut frame: gateway_frame::Frame,
         single: bool,
+        retired: &mut Marks,
     ) {
         if let gateway_frame::Frame::Completed(ended) = &mut frame {
             let cancelled = ended.class() == completed::Class::Cancelled;
@@ -866,19 +884,19 @@ impl Shared {
                 .and_then(|(lease, _)| state.leases.get(&lease))
                 .is_some_and(Held::single);
         let Some(open) = state.open.as_ref() else {
-            state.wait(frame, single);
+            state.wait(frame, single, retired);
             return;
         };
         match open.reports.try_send((frame, single.then(Instant::now))) {
-            Ok(()) => state.left(lease),
+            Ok(()) => state.left(lease, retired),
             Err(mpsc::error::TrySendError::Full((frame, _))) => {
                 let full = state.close(Error::FrameQueueFull);
-                state.wait(frame, single);
+                state.wait(frame, single, retired);
                 drop(state);
                 drop(full);
             }
             Err(mpsc::error::TrySendError::Closed((frame, _))) => {
-                state.wait(frame, single);
+                state.wait(frame, single, retired);
             }
         }
     }
@@ -1155,6 +1173,7 @@ impl Shared {
 
     pub(super) fn read_decide(&self, session: u64, frame: DecideAnswer) {
         let mut wakes = Wakes::default();
+        let mut retired = Marks::default();
         let mut state = self.state.lock();
         if state.session != session {
             return;
@@ -1208,7 +1227,7 @@ impl Shared {
         let mut provisional = Provisional::default();
         if deliver {
             if let Some((lease, own, decode)) = held {
-                provisional = state.enter(lease, own, decode);
+                provisional = state.enter(lease, own, decode, &mut retired);
             }
             if let Some((ticket, wait)) = queued {
                 let now = Instant::now();
@@ -1216,6 +1235,7 @@ impl Shared {
             }
         }
         drop(state);
+        drop(retired);
         #[cfg(test)]
         test_hook::before_decide_send();
         let delivered = match (sender, provisional.decode_gate()) {
@@ -1256,12 +1276,13 @@ impl Shared {
                 side: side.into(),
             });
             if provisional.is_for(lease.id) {
+                let mut retired = Marks::default();
                 let mut state = self.state.lock();
                 // Undo `read_decide`'s provisional entry; a new lease leaves the Hello even while
                 // its release waits in `line`, as it was never dispatched. A decode call's release
                 // is skipped once session close, `again`, a dispatch, or decode end retired it.
-                if state.rollback(mem::take(&mut provisional), ended(&frame)) {
-                    Self::report_locked(state, frame, side == Side::Single);
+                if state.rollback(mem::take(&mut provisional), ended(&frame), &mut retired) {
+                    Self::report_locked(state, frame, side == Side::Single, &mut retired);
                 }
             } else {
                 self.report(frame, side == Side::Single);
@@ -1322,6 +1343,7 @@ impl Shared {
 
     /// [`Self::lets_go`] and queues `frame` under one lock, ahead of any late answer for `id`.
     pub(super) fn lets_go_with(&self, id: u64, frame: Option<gateway_frame::Frame>) {
+        let mut retired = Marks::default();
         let mut state = self.state.lock();
         state.tickets.remove(&id);
         state.unfiled.retain(|(read, _)| *read != id);
@@ -1329,10 +1351,11 @@ impl Shared {
         state.gone.push_front(id);
         state.gone.truncate(TURNS);
         if let Some(frame) = frame {
-            Self::report_locked(state, frame, false);
+            Self::report_locked(state, frame, false, &mut retired);
         } else {
             drop(state);
         }
+        drop(retired);
         #[cfg(test)]
         test_hook::after_lets_go(id);
     }
@@ -1353,6 +1376,8 @@ impl<S: Deref<Target = Shared>> Pending<S> {
         delivered: Result<Delivered, oneshot::error::RecvError>,
     ) -> Result<Answer, DecisionUnavailable> {
         match delivered {
+            // Only a session close fails the gate: it already restored the chosen decode (or queued
+            // a whole-pair release if prefill left) and kept the id, so this answer drops unreleased.
             Ok((_, Some(gate))) if !gate.accept() => Err(DecisionUnavailable::Ended),
             Ok((answer, _)) => Ok(answer),
             Err(_) => Err(DecisionUnavailable::Ended),

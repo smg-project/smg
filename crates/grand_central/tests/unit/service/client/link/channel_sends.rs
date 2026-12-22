@@ -72,6 +72,48 @@ fn panic_waker(msg: &'static str) -> (Arc<PanicWaker>, Waker) {
     (state, waker)
 }
 
+struct DropWaker<F: Fn() + Send + Sync> {
+    dropped: Arc<AtomicBool>,
+    on_drop: F,
+}
+
+impl<F: Fn() + Send + Sync> Drop for DropWaker<F> {
+    fn drop(&mut self) {
+        (self.on_drop)();
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+#[expect(
+    clippy::manual_noop_waker,
+    reason = "custom Drop callback runs when Mark releases the waker"
+)]
+impl<F: Fn() + Send + Sync + 'static> Wake for DropWaker<F> {
+    fn wake(self: Arc<Self>) {}
+}
+
+fn drop_waker<F: Fn() + Send + Sync + 'static>(on_drop: F) -> (Arc<AtomicBool>, Waker) {
+    let dropped = Arc::new(AtomicBool::new(false));
+    let waker = Waker::from(Arc::new(DropWaker {
+        dropped: Arc::clone(&dropped),
+        on_drop,
+    }));
+    (dropped, waker)
+}
+
+#[cfg(feature = "controller")]
+async fn wait_applied(store: &crate::store::MemoryStore) {
+    let mut marks = Vec::new();
+    let deadline = StdInstant::now() + WAIT;
+    while !store.applied_through(&mut marks) {
+        assert!(
+            StdInstant::now() < deadline,
+            "controller never finished applying handed reports"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
 fn run_bounded(what: &'static str, body: impl FnOnce() + Send + 'static) {
     let (done_tx, done_rx) = std_mpsc::channel();
     let runner = thread::spawn(move || {
@@ -1701,6 +1743,7 @@ async fn raced_decode_of_ended_prefill_redial_with_ticket_frees_controller_pair(
             barrier.expect_err("barrier status").code(),
             Code::FailedPrecondition
         );
+        wait_applied(&store).await;
 
         assert_eq!(
             MemoryStore::live(&store, gateway),
@@ -2238,6 +2281,7 @@ bindings:
             }
         };
         assert_eq!(fb_barrier.code(), Code::FailedPrecondition);
+        wait_applied(&store).await;
         let chosen_after = holder.object_of(chosen_w).expect("chosen obj").load();
         let prov_after = holder.object_of(provisional_w).expect("prov obj").load();
         assert_eq!(
@@ -2413,6 +2457,7 @@ bindings:
             }
         };
         assert_eq!(ps_barrier.code(), Code::FailedPrecondition);
+        wait_applied(&store).await;
         let ps_chosen_after = holder.object_of(chosen_w).expect("chosen obj").load();
         let ps_prov_after = holder.object_of(provisional_w).expect("prov obj").load();
         assert_eq!(
@@ -3214,6 +3259,7 @@ bindings:
             }
         };
         assert_eq!(ticket_barrier.code(), Code::FailedPrecondition);
+        wait_applied(&store).await;
         assert_eq!(MemoryStore::live(&store, gateway), 0);
         assert!(link.shared.state().leases.is_empty());
         assert!(link.shared.state().decodes.is_empty());
@@ -4461,6 +4507,25 @@ fn cancelled_provisional_decode_panicking_waker_clears_record_and_wait_mark() {
             assert!(panicked2.is_err());
             assert!(pw2.ran.load(Ordering::SeqCst));
             drop(old2_slot.borrow_mut().take());
+            let mut final_peer = peer2_slot.borrow_mut().take().expect("final peer");
+            let _hello2 = within(final_peer.reports.next())
+                .await
+                .expect("final hello");
+            let replayed2 = within(final_peer.reports.next())
+                .await
+                .expect("replayed whole-pair release");
+            assert_eq!(
+                replayed2.frame,
+                Some(release(
+                    102,
+                    Side::Unspecified,
+                    released::Reason::LateDecision
+                ))
+            );
+            assert!(
+                poll(pin!(final_peer.reports.next())).is_pending(),
+                "no extra report after whole-pair release"
+            );
             assert!(
                 !link.shared.state().decodes.contains_key(&102),
                 "session cancellation after prefill completion must prune the restored chosen decode"
@@ -4471,6 +4536,600 @@ fn cancelled_provisional_decode_panicking_waker_clears_record_and_wait_mark() {
             );
             drop(pending);
             drop(pending2);
+        },
+    );
+}
+
+#[cfg(feature = "controller")]
+#[tokio::test]
+async fn session_cancelled_provisional_decode_after_ended_prefill_frees_controller_pair_with_ticket(
+) {
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    use tokio::sync::oneshot;
+    use tokio_stream::wrappers::ReceiverStream;
+    use tonic::{metadata::AsciiMetadataValue, Request};
+
+    use crate::{
+        engine::{
+            decision::{Pair as EnginePair, Target as EngineTarget, Targets},
+            sticky_sessions::SessionVerdict,
+            view::{fingerprint, Session as EngineSession, WorkerId},
+        },
+        service::{
+            client::hello,
+            controller::{
+                Config, Controller, Listener, Scope, State as ControllerState, PRINCIPAL_ENTRY,
+            },
+        },
+        store::{
+            DecodeMark, DecodeSide, GatewayId, LeaseRecord, LeaseState, MemoryStore, PickRecord,
+        },
+        tracking::lease::{
+            Dispatch, Lease as TrackedLease, LeaseKind as TrackedKind, Side as TrackedSide,
+        },
+    };
+
+    let loopback = || SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let mut cfg = Config::of(
+        "test-controller-live-pending".to_owned(),
+        vec![
+            Listener::of("gateway".to_owned(), loopback(), vec![Scope::Gateway], None),
+            Listener::of("control".to_owned(), loopback(), vec![Scope::Control], None),
+            Listener::of(
+                "replication".to_owned(),
+                loopback(),
+                vec![Scope::Replication],
+                None,
+            ),
+        ],
+        loopback(),
+    );
+    cfg.shutdown_settle = Duration::from_millis(50);
+    cfg.shutdown_grace = Duration::from_secs(5);
+    cfg.decide_shards = 1;
+
+    let mut controller = Controller::bind(cfg).await.expect("bind");
+    controller
+        .identity_as_told("gateway")
+        .expect("gateway listener");
+    let addresses = controller.addresses();
+    let mut readiness = controller.readiness();
+    let store = controller.store();
+    let gateway = GatewayId(fingerprint(GATEWAY.as_bytes()));
+
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let probe = async {
+        assert_eq!(
+            readiness.wait_for(ControllerState::Leader).await,
+            Some(ControllerState::Leader)
+        );
+        let addr = addresses.of(Scope::Gateway).expect("gateway listener");
+        let mut client = GrandCentralClient::connect(format!("http://{addr}"))
+            .await
+            .expect("connect");
+
+        let stating = |stream: ReceiverStream<GatewayFrame>| {
+            let mut req = Request::new(stream);
+            req.metadata_mut()
+                .insert(PRINCIPAL_ENTRY, AsciiMetadataValue::from_static(GATEWAY));
+            req
+        };
+
+        let (first_tx, first_rx) = mpsc::channel(8);
+        let mut first_in = client
+            .session(stating(ReceiverStream::new(first_rx)))
+            .await
+            .expect("first session")
+            .into_inner();
+        first_tx
+            .send(hello(GATEWAY, 0, 0, Vec::new()))
+            .await
+            .expect("send hello");
+        let welcome_frame = within(first_in.message())
+            .await
+            .expect("welcome ok")
+            .expect("welcome frame");
+        let leading = welcome_frame.term;
+        assert!(matches!(
+            welcome_frame.frame,
+            Some(controller_frame::Frame::Welcome(_))
+        ));
+
+        let lease_id = (leading << LeaseId::MINTED_UNDER) | 97;
+        let now = StdInstant::now();
+        let mut chosen_targets = Targets::new();
+        chosen_targets.push(EngineTarget {
+            id: WorkerId(70),
+            dp_rank: 0,
+            pair: Some(EnginePair {
+                decode_id: WorkerId(80),
+                decode_dp_rank: 1,
+                ..EnginePair::default()
+            }),
+            ..EngineTarget::default()
+        });
+        let prefill_record = LeaseRecord {
+            lease: TrackedLease {
+                id: LeaseId(lease_id),
+                kind: TrackedKind::Credit,
+                side: TrackedSide::Prefill,
+                booked: WorkerId(70),
+                ..TrackedLease::default()
+            },
+            gateway,
+            request: 3,
+            target: WorkerId(70),
+            picked: PickRecord::of(&chosen_targets),
+            decode: Some(DecodeMark),
+            untold: false,
+            term: leading,
+            issued_at: now,
+            dispatch_deadline: now + Duration::from_secs(600),
+            state: LeaseState::ISSUED,
+        };
+        let chosen_decode = DecodeSide {
+            target: WorkerId(80),
+            picked: PickRecord::of_decodes(&chosen_targets),
+            session: EngineSession::NONE,
+            session_verdict: SessionVerdict::None,
+            state: LeaseState::Chosen,
+            tokens: 0,
+            target_index: 0,
+            untold: false,
+        };
+        store
+            .issue_pair(prefill_record, chosen_decode)
+            .expect("issue pair");
+        assert!(store.dispatched(
+            gateway,
+            LeaseId(lease_id),
+            Dispatch {
+                target_index: 0,
+                side: TrackedSide::Prefill,
+                ..Dispatch::default()
+            },
+            now,
+        ));
+        let mut called_targets = Targets::new();
+        called_targets.push(EngineTarget {
+            id: WorkerId(70),
+            dp_rank: 0,
+            pair: Some(EnginePair {
+                decode_id: WorkerId(82),
+                decode_dp_rank: 1,
+                ..EnginePair::default()
+            }),
+            ..EngineTarget::default()
+        });
+        let issued_decode = DecodeSide {
+            target: WorkerId(82),
+            picked: PickRecord::of_decodes(&called_targets),
+            session: EngineSession::from_raw(10),
+            session_verdict: SessionVerdict::None,
+            state: LeaseState::ISSUED,
+            tokens: 0,
+            target_index: 0,
+            untold: false,
+        };
+        store
+            .issue_decode(gateway, LeaseId(lease_id), issued_decode, now)
+            .expect("issue decode");
+        assert_eq!(MemoryStore::live(&store, gateway), 1);
+        assert_eq!(
+            store.dispatched_sides(gateway, true),
+            vec![(LeaseId(lease_id), Some(TrackedSide::Prefill))]
+        );
+
+        drop(first_tx);
+        drop(first_in);
+
+        // Ticket 500 keeps Hello.resume false; Pending stays live while Completed(Prefill) sits
+        // unread in open.unread and the session redials within grace.
+        let mut peer = Peer::speaking(8, PAGED_FROM);
+        peer.read_hello().await;
+        let link = peer.link.clone();
+        let link_session = link.session().expect("session stands");
+
+        let pair_pending = link
+            .shared
+            .begin_kept(request(3), None, 0)
+            .expect("pair queued");
+        let _ = within(peer.requests.next()).await.expect("pair sent");
+        link.shared.read_decide(
+            link_session,
+            DecideAnswer {
+                request_id: vec![3],
+                term: WELCOME_TERM,
+                answer: Some(picked_prefill_with_chosen_decode(lease_id, 70, 80)),
+                encode: None,
+            },
+        );
+        let _ = within(pair_pending.wait()).await.expect("pair delivered");
+        let ticket_pending = link
+            .shared
+            .begin_kept(request(4), None, 0)
+            .expect("ticket queued");
+        let _ = within(peer.requests.next()).await.expect("ticket sent");
+        link.shared.read_decide(
+            link_session,
+            DecideAnswer {
+                request_id: vec![4],
+                term: WELCOME_TERM,
+                answer: Some(queued_ticket(500)),
+                encode: None,
+            },
+        );
+        let _ = within(ticket_pending.wait())
+            .await
+            .expect("ticket delivered");
+        link.queue_frame(gateway_frame::Frame::Dispatched(Dispatched {
+            lease_id,
+            target_index: 0,
+            side: Side::Prefill.into(),
+            since_decision_micros: 0,
+        }));
+        let _ = within(peer.reports.next()).await.expect("dispatch");
+
+        let live_pending = link
+            .shared
+            .begin_kept(
+                DecideRequest {
+                    decode_of: Some(lease_id),
+                    ..request(5)
+                },
+                None,
+                0,
+            )
+            .expect("decode_of queued");
+        let _ = within(peer.requests.next()).await.expect("decode_of sent");
+        link.shared.read_decide(
+            link_session,
+            DecideAnswer {
+                request_id: vec![5],
+                term: WELCOME_TERM,
+                answer: Some(picked_decode_call(lease_id, 70, 82)),
+                encode: None,
+            },
+        );
+        // Queue Completed(Prefill) without reading it from peer.reports so hand_back discards it.
+        link.queue_frame(gateway_frame::Frame::Completed(Completed {
+            lease_id,
+            side: Side::Prefill.into(),
+            ..Completed::default()
+        }));
+
+        // Redial while live_pending is still live and unaccepted.
+        let _old = peer.redial_speaking(8, PAGED_FROM);
+        let (second_tx, second_rx) = mpsc::channel(16);
+        let mut second_in = client
+            .session(stating(ReceiverStream::new(second_rx)))
+            .await
+            .expect("second session")
+            .into_inner();
+        let first_frame = within(peer.reports.next()).await.expect("redial hello");
+        let Some(gateway_frame::Frame::Hello(ref said_hello)) = first_frame.frame else {
+            panic!("expected Hello, got {first_frame:?}");
+        };
+        assert!(!said_hello.resume, "ticket 500 keeps Hello.resume false");
+        let page_count = usize::from(said_hello.lease_count > 0);
+        let mut hello_frame = first_frame;
+        hello_frame.term_floor = leading;
+        second_tx.send(hello_frame).await.expect("send hello");
+        for _ in 0..page_count {
+            let mut page = within(peer.reports.next()).await.expect("hello page");
+            page.term_floor = leading;
+            second_tx.send(page).await.expect("send page");
+        }
+        let redial_welcome = within(second_in.message())
+            .await
+            .expect("redial welcome ok")
+            .expect("redial welcome frame");
+        assert!(matches!(
+            redial_welcome.frame,
+            Some(controller_frame::Frame::Welcome(_))
+        ));
+
+        let mut replayed = Vec::new();
+        while let Poll::Ready(Some(mut frame)) = poll(pin!(peer.reports.next())) {
+            replayed.push(frame.frame.clone());
+            frame.term_floor = leading;
+            second_tx.send(frame).await.expect("send replayed report");
+        }
+        second_tx
+            .send(hello(GATEWAY, leading, 0, Vec::new()))
+            .await
+            .expect("send barrier hello");
+        let barrier = loop {
+            match within(second_in.message()).await {
+                Ok(Some(_)) => continue,
+                Ok(None) => panic!("second session closed before barrier"),
+                Err(status) => break status,
+            }
+        };
+        assert_eq!(barrier.code(), Code::FailedPrecondition);
+        wait_applied(&store).await;
+
+        assert!(
+            store.dispatched_sides(gateway, true).is_empty(),
+            "completed prefill must not remain booked on original controller after session cancel"
+        );
+        assert_eq!(
+            MemoryStore::live(&store, gateway),
+            0,
+            "both prefill and issued decode must be freed on original controller"
+        );
+        assert_eq!(
+            replayed,
+            vec![Some(release(
+                lease_id,
+                Side::Unspecified,
+                released::Reason::LateDecision
+            ))],
+            "session cancel after ended prefill must replay whole-pair release"
+        );
+        assert!(
+            matches!(
+                within(live_pending.wait()).await,
+                Err(DecisionUnavailable::Ended)
+            ),
+            "live Pending must observe Ended after session cancellation"
+        );
+        assert!(
+            poll(pin!(peer.reports.next())).is_pending(),
+            "accepting Ended must not emit a duplicate release"
+        );
+        assert!(link.shared.state().leases.is_empty());
+        assert!(link.shared.state().decodes.is_empty());
+        assert!(link.shared.state().line.is_empty());
+
+        let _ = stop.send(());
+    };
+
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("clean controller stop");
+}
+
+#[test]
+fn retiring_decode_mark_waker_drops_outside_state_lock() {
+    block_in_thread(
+        "retiring_decode_mark_waker_drops_outside_state_lock",
+        || async {
+            // Case 1: redial (Shared::seat -> State::close -> reconcile_provisional) drops the
+            // last Arc<Mark> after unlocking Shared::state so a re-entrant waker drop cannot deadlock.
+            let mut peer = Peer::speaking(8, PAGED_FROM);
+            peer.read_hello().await;
+            let link = peer.link.clone();
+            let session = link.session().expect("session stands");
+            let pair = link
+                .shared
+                .begin_kept(request(1), None, 0)
+                .expect("pair queued");
+            let _ = within(peer.requests.next()).await.expect("pair sent");
+            link.shared.read_decide(
+                session,
+                DecideAnswer {
+                    request_id: vec![1],
+                    term: WELCOME_TERM,
+                    answer: Some(picked_prefill_with_chosen_decode(103, 70, 80)),
+                    encode: None,
+                },
+            );
+            let _ = within(pair.wait()).await.expect("pair delivered");
+            let mark = link.waits_put_out(103).expect("pair wait mark");
+            let (dropped, waker) = drop_waker({
+                let link = link.clone();
+                move || {
+                    let _ = link.stands();
+                }
+            });
+            let mut cx = Context::from_waker(&waker);
+            assert!(mark.poll_put_out(&mut cx).is_pending());
+            drop(waker);
+            // Preemptible::drop only calls ended() and drops its Arc<Mark>, leaving State owning it.
+            mark.ended();
+            drop(mark);
+            assert!(!dropped.load(Ordering::SeqCst));
+
+            let live_pending = link
+                .shared
+                .begin_kept(
+                    DecideRequest {
+                        decode_of: Some(103),
+                        ..request(2)
+                    },
+                    None,
+                    0,
+                )
+                .expect("decode_of queued");
+            let _ = within(peer.requests.next()).await.expect("decode_of sent");
+            link.shared.read_decide(
+                session,
+                DecideAnswer {
+                    request_id: vec![2],
+                    term: WELCOME_TERM,
+                    answer: Some(picked_decode_call(103, 70, 82)),
+                    encode: None,
+                },
+            );
+            link.queue_frame(gateway_frame::Frame::Completed(Completed {
+                lease_id: 103,
+                side: Side::Prefill.into(),
+                ..Completed::default()
+            }));
+            assert!(
+                !dropped.load(Ordering::SeqCst),
+                "provisional decode must still own the last Arc<Mark> after prefill completion"
+            );
+
+            let _old = peer.redial_speaking(8, PAGED_FROM);
+            assert!(
+                dropped.load(Ordering::SeqCst),
+                "redial must drop retired decode Mark waker outside Shared::state"
+            );
+            assert!(matches!(
+                within(live_pending.wait()).await,
+                Err(DecisionUnavailable::Ended)
+            ));
+
+            // Case 2: Shared::end (stream close -> State::close -> reconcile_provisional) and
+            // State::listed (lapsed lease removal) also drop Mark wakers outside Shared::state.
+            let session2 = link.session().expect("session2 stands");
+            let pair2 = link
+                .shared
+                .begin_kept(request(3), None, 0)
+                .expect("pair2 queued");
+            let _ = within(peer.requests.next()).await.expect("pair2 sent");
+            link.shared.read_decide(
+                session2,
+                DecideAnswer {
+                    request_id: vec![3],
+                    term: WELCOME_TERM,
+                    answer: Some(picked_prefill_with_chosen_decode(104, 70, 80)),
+                    encode: None,
+                },
+            );
+            let _ = within(pair2.wait()).await.expect("pair2 delivered");
+            let mark2 = link.waits_put_out(104).expect("pair2 wait mark");
+            let (dropped2, waker2) = drop_waker({
+                let link = link.clone();
+                move || {
+                    let _ = link.stands();
+                }
+            });
+            let mut cx2 = Context::from_waker(&waker2);
+            assert!(mark2.poll_put_out(&mut cx2).is_pending());
+            drop(waker2);
+            mark2.ended();
+            drop(mark2);
+            let live_pending2 = link
+                .shared
+                .begin_kept(
+                    DecideRequest {
+                        decode_of: Some(104),
+                        ..request(4)
+                    },
+                    None,
+                    0,
+                )
+                .expect("decode_of2 queued");
+            let _ = within(peer.requests.next()).await.expect("decode_of2 sent");
+            link.shared.read_decide(
+                session2,
+                DecideAnswer {
+                    request_id: vec![4],
+                    term: WELCOME_TERM,
+                    answer: Some(picked_decode_call(104, 70, 82)),
+                    encode: None,
+                },
+            );
+            link.queue_frame(gateway_frame::Frame::Completed(Completed {
+                lease_id: 104,
+                side: Side::Prefill.into(),
+                ..Completed::default()
+            }));
+            assert!(!dropped2.load(Ordering::SeqCst));
+            peer.end_session().await;
+            assert!(
+                dropped2.load(Ordering::SeqCst),
+                "session end must drop retired decode Mark waker outside Shared::state"
+            );
+            assert!(matches!(
+                within(live_pending2.wait()).await,
+                Err(DecisionUnavailable::Ended)
+            ));
+
+            // Case 3: normal lease completion (report_locked -> State::left) and lapsed lease
+            // cleanup in State::listed drop Mark wakers outside Shared::state.
+            let mut peer3 = Peer::speaking(8, PAGED_FROM);
+            peer3.read_hello().await;
+            let link3 = peer3.link.clone();
+            let session3 = link3.session().expect("session3 stands");
+            let single = link3
+                .shared
+                .begin_kept(request(5), None, 0)
+                .expect("single queued");
+            let _ = within(peer3.requests.next()).await.expect("single sent");
+            link3.shared.read_decide(
+                session3,
+                DecideAnswer {
+                    request_id: vec![5],
+                    term: WELCOME_TERM,
+                    answer: Some(picked_single(105, 70)),
+                    encode: None,
+                },
+            );
+            let _ = within(single.wait()).await.expect("single delivered");
+            let mark3 = link3.waits_put_out(105).expect("single wait mark");
+            let (dropped3, waker3) = drop_waker({
+                let link = link3.clone();
+                move || {
+                    let _ = link.stands();
+                }
+            });
+            let mut cx3 = Context::from_waker(&waker3);
+            assert!(mark3.poll_put_out(&mut cx3).is_pending());
+            drop(waker3);
+            mark3.ended();
+            drop(mark3);
+            assert!(!dropped3.load(Ordering::SeqCst));
+            link3.queue_frame(gateway_frame::Frame::Completed(Completed {
+                lease_id: 105,
+                side: Side::Single.into(),
+                ..Completed::default()
+            }));
+            assert!(
+                dropped3.load(Ordering::SeqCst),
+                "State::left must drop retired Mark waker outside Shared::state"
+            );
+
+            let single2 = link3
+                .shared
+                .begin_kept(request(6), None, 0)
+                .expect("single2 queued");
+            let _ = within(peer3.requests.next()).await.expect("single2 sent");
+            link3.shared.read_decide(
+                session3,
+                DecideAnswer {
+                    request_id: vec![6],
+                    term: WELCOME_TERM,
+                    answer: Some(picked_single(106, 70)),
+                    encode: None,
+                },
+            );
+            let _ = within(single2.wait()).await.expect("single2 delivered");
+            let mark4 = link3.waits_put_out(106).expect("single2 wait mark");
+            let (dropped4, waker4) = drop_waker({
+                let link = link3.clone();
+                move || {
+                    let _ = link.stands();
+                }
+            });
+            let mut cx4 = Context::from_waker(&waker4);
+            assert!(mark4.poll_put_out(&mut cx4).is_pending());
+            drop(waker4);
+            mark4.ended();
+            drop(mark4);
+            if let Some(aged) = Instant::now().checked_sub(REMEMBERED_FOR + Duration::from_secs(30))
+            {
+                link3
+                    .shared
+                    .state()
+                    .leases
+                    .get_mut(&106)
+                    .expect("single2 held")
+                    .made = aged;
+            }
+            assert!(!dropped4.load(Ordering::SeqCst));
+            let _ = link3.shared.hello(GATEWAY, WELCOME_TERM, PAGED_FROM);
+            assert!(
+                dropped4.load(Ordering::SeqCst),
+                "State::listed must drop lapsed Mark waker outside Shared::state"
+            );
         },
     );
 }

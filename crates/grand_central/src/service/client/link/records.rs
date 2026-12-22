@@ -357,6 +357,11 @@ impl Decode {
     }
 
     #[inline]
+    pub(super) fn take_wait(&mut self) -> Option<Arc<Mark>> {
+        self.side.take_wait()
+    }
+
+    #[inline]
     #[must_use]
     pub(super) fn stays_behind_its_prefill(&mut self) -> bool {
         if self.side.still_chosen() && self.provisional.is_none() {
@@ -501,6 +506,10 @@ impl Held {
 
     pub(super) fn wait(&self) -> Option<Arc<Mark>> {
         self.wait.clone()
+    }
+
+    pub(super) fn take_wait(&mut self) -> Option<Arc<Mark>> {
+        self.wait.take()
     }
 
     pub(super) fn still_chosen(&self) -> bool {
