@@ -15,8 +15,9 @@ use arc_swap::ArcSwap;
 #[cfg(test)]
 use kv_index::PLACEMENT_HOLDER_CAP;
 use kv_index::{
-    compute_request_content_hashes, request_prefix_hashes, salt::request_content_hashes_with_seed,
-    ContentHash, ModelPlacements, ModelTrees, OverlapScores, TenantId, TokenTree, Tree,
+    compute_request_content_hashes, request_prefix_hashes,
+    salt::{request_content_hashes_with_media, request_content_hashes_with_seed},
+    ContentHash, ModelPlacements, ModelTrees, OverlapScores, TenantId, TokenTree, Tree, XXH3_SEED,
 };
 use parking_lot::RwLock;
 use rand::RngExt;
@@ -555,6 +556,12 @@ impl CacheAwarePolicy {
         tokens: &[u32],
         block_size: usize,
     ) -> Vec<ContentHash> {
+        if !info.media_spans.is_empty() {
+            let seed = info
+                .cache_namespace
+                .map_or(XXH3_SEED, CacheNamespace::event_seed);
+            return request_content_hashes_with_media(tokens, block_size, seed, info.media_spans);
+        }
         match info.cache_namespace {
             Some(namespace) => {
                 request_content_hashes_with_seed(tokens, block_size, namespace.event_seed())

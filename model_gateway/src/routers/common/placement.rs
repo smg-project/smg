@@ -17,6 +17,7 @@ use axum::{
     http::{header::RETRY_AFTER, HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::Response,
 };
+use kv_index::salt::MediaSpan;
 use rand::RngExt;
 pub(crate) use smg_external_router::error::{
     HOLD_FULL_CODE, HOLD_TIMEOUT_CODE, POLICY_RATE_LIMIT_CODE,
@@ -126,6 +127,42 @@ pub(crate) fn admission_prefilters(
 pub(crate) type CandidateFilter<'a> = &'a (dyn Fn(&dyn Worker) -> bool + Sync);
 
 pub(crate) type PairsAgain<'a> = &'a dyn Fn() -> Arc<PdPairIndex>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OwnedMediaSpan {
+    pub identifier: String,
+    pub offset: usize,
+    pub length: usize,
+}
+
+pub(crate) type MediaSpans = Arc<[OwnedMediaSpan]>;
+
+tokio::task_local! {
+    static MEDIA_SPANS: Option<MediaSpans>;
+}
+
+pub(crate) fn scope_media_spans<F: Future>(
+    spans: Option<MediaSpans>,
+    fut: F,
+) -> impl Future<Output = F::Output> {
+    MEDIA_SPANS.scope(spans, fut)
+}
+
+fn active_media_spans() -> Option<MediaSpans> {
+    MEDIA_SPANS.try_with(Clone::clone).ok().flatten()
+}
+
+fn borrowed_media_spans(spans: Option<&[OwnedMediaSpan]>) -> Vec<MediaSpan<'_>> {
+    spans
+        .unwrap_or_default()
+        .iter()
+        .map(|span| MediaSpan {
+            identifier: span.identifier.as_str(),
+            offset: span.offset,
+            length: span.length,
+        })
+        .collect()
+}
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PlacementInputs<'a> {
@@ -712,6 +749,8 @@ fn with_single_request<const REALTIME: bool, R>(
     let lacking = Cell::new(None);
     let block = Cell::new(None);
     let lifted = Cell::new(LiftedVeto::None);
+    let owned_media = active_media_spans();
+    let media_spans = borrowed_media_spans(owned_media.as_deref());
     let mut request = place_request(
         model_id,
         WorkerLists::Single(lent),
@@ -720,6 +759,7 @@ fn with_single_request<const REALTIME: bool, R>(
         wire,
         stated,
     );
+    request.prompt.media = &media_spans;
     if REALTIME {
         request.demands.realtime = true;
     }
@@ -1301,6 +1341,8 @@ fn select_pass(
     let accepted = accepted_by(candidates, inputs.candidate_filter);
     let candidates = accepted.as_deref().unwrap_or(candidates);
 
+    let owned_media = active_media_spans();
+    let media_spans = borrowed_media_spans(owned_media.as_deref());
     let mut info = SelectWorkerInfo {
         request_text: inputs.text,
         tokens: inputs.tokens,
@@ -1314,6 +1356,7 @@ fn select_pass(
         role: WorkerRole::Single,
         overload_lifted: false,
         named: None,
+        media_spans: &media_spans,
     };
     info.overload_lifted = !registry.overload_shed_enabled()
         && policy.routes_by_session_key(&info)
@@ -3040,6 +3083,8 @@ fn with_pair_request<'e, R>(
     let lacking = Cell::new(None);
     let block = Cell::new(None);
     let lifted = Cell::new(LiftedVeto::None);
+    let owned_media = active_media_spans();
+    let media_spans = borrowed_media_spans(owned_media.as_deref());
     let mut request = match encode {
         None => {
             let sides = [Phase::Prefill, Phase::Decode];
@@ -3073,6 +3118,7 @@ fn with_pair_request<'e, R>(
             request
         }
     };
+    request.prompt.media = &media_spans;
     request.ring = ring.lent();
     request.refusal_amount_kept = Some(&lacking);
     request.refusal_block_kept = Some(&block);
@@ -3861,6 +3907,8 @@ fn pair_pass(
         || policy_reads_hash_ring(decode_policy.as_ref()))
     .then(|| policies.hash_ring(registry, model_id))
     .flatten();
+    let owned_media = active_media_spans();
+    let media_spans = borrowed_media_spans(owned_media.as_deref());
     let mut info = SelectWorkerInfo {
         request_text: inputs.text,
         tokens: inputs.tokens,
@@ -3872,6 +3920,7 @@ fn pair_pass(
         role: WorkerRole::Prefill,
         overload_lifted: lift_prefill,
         named: Some(prefill.named()),
+        media_spans: &media_spans,
     };
     let declined = |role: WorkerRole, policy: &'static str| {
         fail(role, PlacementFailure::PolicyDeclined(policy))

@@ -848,6 +848,44 @@ async fn decided_by(
     said_since(said)
 }
 
+fn stores_pictured_blocks(index: &KvIndex, url: &str, blocks: i64) {
+    use smg_grpc_client::common_proto::{
+        kv_block_extra_key::Key, kv_cache_event::Data, KvBlock, KvBlockExtraKey, KvBlocksStored,
+        KvCacheEvent, KvEventBatch, KvMultimodalKey,
+    };
+
+    use crate::policies::kv_index::event_monitor::bench_support::IndexFeed;
+
+    let held = |offset: i64| KvBlock {
+        block_hash: 100 + offset,
+        token_ids: vec![7; BLOCK],
+        block_size: i32::try_from(BLOCK).expect("a block's size"),
+        extra_keys: if offset == 1 {
+            vec![KvBlockExtraKey {
+                key: Some(Key::Multimodal(KvMultimodalKey {
+                    identifier: "image-hash".to_owned(),
+                    offset: 0,
+                })),
+            }]
+        } else {
+            Vec::new()
+        },
+        ..Default::default()
+    };
+    let batch = KvEventBatch {
+        events: vec![KvCacheEvent {
+            event_id: 2,
+            data: Some(Data::Stored(KvBlocksStored {
+                blocks: (1..=blocks).map(held).collect(),
+                ..Default::default()
+            })),
+        }],
+        ..Default::default()
+    };
+    let mut feed = IndexFeed::new(index, url).expect("a free worker number");
+    feed.apply(index, &batch);
+}
+
 #[tokio::test]
 async fn an_encode_request_takes_the_binding_its_estimated_uncached_tokens_name() {
     let (stage, registry, said, index) = estimating_stage();
@@ -860,6 +898,9 @@ async fn an_encode_request_takes_the_binding_its_estimated_uncached_tokens_name(
     stores_blocks(&index, ENCODER, 2);
     stores_blocks(&index, DECODE, 2);
     stores_blocks(&index, PREFILL, 1);
+    stores_pictured_blocks(&index, ENCODER, 2);
+    stores_pictured_blocks(&index, DECODE, 2);
+    stores_pictured_blocks(&index, PREFILL, 1);
     for pictured in [true, false] {
         // The estimate lies past the prefill's block, once the list's
         // table of holders is read again.

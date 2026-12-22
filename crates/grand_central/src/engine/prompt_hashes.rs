@@ -2,7 +2,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use kv_index::{
-    salt::{request_content_hashes_with_seed, request_text_hashes_with_seed},
+    salt::{request_content_hashes_with_media, request_text_hashes_with_seed, MediaSpan},
     XXH3_SEED,
 };
 
@@ -53,13 +53,20 @@ pub struct PromptHashes {
 impl PromptHashes {
     /// A prompt with no whole block is one block, as the classic's prefix policy keys a short
     /// prompt too.
-    fn of_tokens(tokens: &[u32], block_size: u32, depth: usize, seeds: HashSeeds) -> Self {
+    fn of_tokens(
+        tokens: &[u32],
+        block_size: u32,
+        depth: usize,
+        media: &[MediaSpan<'_>],
+        seeds: HashSeeds,
+    ) -> Self {
         let size = block_size as usize;
         let end = tokens.len().min(depth.saturating_mul(size));
-        let blocks = request_content_hashes_with_seed(&tokens[..end], size.min(end), seeds.event)
-            .into_iter()
-            .map(|hash| hash.0)
-            .collect();
+        let blocks =
+            request_content_hashes_with_media(&tokens[..end], size.min(end), seeds.event, media)
+                .into_iter()
+                .map(|hash| hash.0)
+                .collect();
         Self {
             blocks,
             kind: HashKind::Token,
@@ -108,7 +115,21 @@ impl PromptHashes {
         text: Option<&str>,
         seeds: HashSeeds,
     ) -> Self {
-        Self::of_prompt(tokens, text, seeds, |kind| {
+        Self::of_prompt(tokens, text, &[], seeds, |kind| {
+            block_size_and_depth(spec, block_size_of_record, kind)
+        })
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn under_document_with_media(
+        spec: &AppliedSpec,
+        block_size_of_record: Option<u32>,
+        tokens: Option<&[u32]>,
+        text: Option<&str>,
+        media: &[MediaSpan<'_>],
+        seeds: HashSeeds,
+    ) -> Self {
+        Self::of_prompt(tokens, text, media, seeds, |kind| {
             block_size_and_depth(spec, block_size_of_record, kind)
         })
     }
@@ -121,14 +142,14 @@ impl PromptHashes {
         text: Option<&str>,
         seeds: HashSeeds,
     ) -> Self {
-        Self::of_prompt(tokens, text, seeds, |kind| {
+        Self::of_prompt(tokens, text, &[], seeds, |kind| {
             let (size, _, sized) = block_size_and_depth(spec, block_size_of_record, kind);
             (size, 0, sized)
         })
     }
 
     /// `None` where `spec` reads no block.
-    #[cfg(feature = "in-process")]
+    #[cfg(all(test, feature = "in-process"))]
     pub(crate) fn whole(
         &self,
         spec: &AppliedSpec,
@@ -136,21 +157,37 @@ impl PromptHashes {
         text: Option<&str>,
         seeds: HashSeeds,
     ) -> Option<Self> {
+        self.whole_with_media(spec, tokens, text, &[], seeds)
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn whole_with_media(
+        &self,
+        spec: &AppliedSpec,
+        tokens: Option<&[u32]>,
+        text: Option<&str>,
+        media: &[MediaSpan<'_>],
+        seeds: HashSeeds,
+    ) -> Option<Self> {
         let depth = spec.block_hashes_read(self.kind, self.block_size);
-        (depth > 0)
-            .then(|| Self::of_prompt(tokens, text, seeds, |_| (self.block_size, depth, false)))
+        (depth > 0).then(|| {
+            Self::of_prompt(tokens, text, media, seeds, |_| {
+                (self.block_size, depth, false)
+            })
+        })
     }
 
     fn of_prompt(
         tokens: Option<&[u32]>,
         text: Option<&str>,
+        media: &[MediaSpan<'_>],
         seeds: HashSeeds,
         read: impl FnOnce(HashKind) -> (u32, usize, bool),
     ) -> Self {
         match (tokens, text) {
             (Some(tokens), _) => {
                 let (block_size, depth, _) = read(HashKind::Token);
-                Self::of_tokens(tokens, block_size, depth, seeds)
+                Self::of_tokens(tokens, block_size, depth, media, seeds)
             }
             (None, Some(text)) => {
                 let (window, depth, sized) = read(HashKind::Text);

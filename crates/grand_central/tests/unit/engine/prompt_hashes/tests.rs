@@ -1,4 +1,8 @@
-use kv_index::{compute_request_content_hashes, salt::namespace_seed, XXH3_SEED};
+use kv_index::{
+    compute_request_content_hashes,
+    salt::{content_hash_with_seed, fold_multimodal_key, namespace_seed, MediaSpan},
+    XXH3_SEED,
+};
 
 use super::{prompt_token_count, HashSeeds, PromptHashes};
 use crate::{
@@ -328,11 +332,11 @@ fn a_text_is_hashed_under_the_partition_seed_alone() {
 #[test]
 fn the_hashing_alone_reads_the_block_size_and_the_depth_it_is_handed() {
     let tokens: Vec<u32> = (1..=40).collect();
-    let whole = PromptHashes::of_tokens(&tokens, BLOCK_SIZE, usize::MAX, HashSeeds::PLAIN);
+    let whole = PromptHashes::of_tokens(&tokens, BLOCK_SIZE, usize::MAX, &[], HashSeeds::PLAIN);
     assert_eq!(written(&whole).block_hashes, RECORDED_TOKENS);
-    let first = PromptHashes::of_tokens(&tokens, BLOCK_SIZE, 1, HashSeeds::PLAIN);
+    let first = PromptHashes::of_tokens(&tokens, BLOCK_SIZE, 1, &[], HashSeeds::PLAIN);
     assert_eq!(written(&first).block_hashes, &RECORDED_TOKENS[..1]);
-    let none = PromptHashes::of_tokens(&tokens, BLOCK_SIZE, 0, HashSeeds::PLAIN);
+    let none = PromptHashes::of_tokens(&tokens, BLOCK_SIZE, 0, &[], HashSeeds::PLAIN);
     assert_eq!(
         five(&none),
         (Vec::new(), HashKind::Token, BLOCK_SIZE, XXH3_SEED, 40)
@@ -363,7 +367,7 @@ fn token_ids_win_over_a_text_and_a_prompt_with_neither_has_no_hashes() {
         ..PromptHashes::default()
     };
     assert_eq!(five(&under(None, None)), five(&plain));
-    let neither = PromptHashes::of_prompt(None, None, HashSeeds::PLAIN, |kind| {
+    let neither = PromptHashes::of_prompt(None, None, &[], HashSeeds::PLAIN, |kind| {
         panic!("a prompt with neither asked for the size of a {kind:?} block")
     });
     assert_eq!(five(&neither), five(&plain));
@@ -371,7 +375,7 @@ fn token_ids_win_over_a_text_and_a_prompt_with_neither_has_no_hashes() {
         event: 3,
         partition: 7,
     };
-    let neither = PromptHashes::of_prompt(None, None, parted, |kind| {
+    let neither = PromptHashes::of_prompt(None, None, &[], parted, |kind| {
         panic!("a prompt with neither asked for the size of a {kind:?} block")
     });
     assert_eq!(written(&neither).namespace_seed, 7);
@@ -419,5 +423,199 @@ fn keep_held_tokens_round_trips_zero_and_u32_max() {
     for tokens in [0, 1, u32::MAX - 1, u32::MAX] {
         hashes.keep_held_tokens(tokens);
         assert_eq!(hashes.held_tokens(), Some(tokens));
+    }
+}
+
+#[test]
+fn of_tokens_with_media_matches_folded_blocks_and_preserves_text_prefix() {
+    let tokens: Vec<u32> = (1..=12).collect();
+    let mut seeds = HashSeeds::PLAIN;
+    seeds.event = namespace_seed(Some("adapter"), Some("tenant"));
+    let plain = PromptHashes::of_tokens(&tokens, 4, usize::MAX, &[], seeds);
+    let media_a = [MediaSpan {
+        identifier: "img-a",
+        offset: 4,
+        length: 8,
+    }];
+    let media_b = [MediaSpan {
+        identifier: "img-b",
+        offset: 4,
+        length: 8,
+    }];
+    let hashed_a = PromptHashes::of_tokens(&tokens, 4, usize::MAX, &media_a, seeds);
+    let hashed_b = PromptHashes::of_tokens(&tokens, 4, usize::MAX, &media_b, seeds);
+    let blocks_plain = written(&plain).block_hashes;
+    let blocks_a = written(&hashed_a).block_hashes;
+    let blocks_b = written(&hashed_b).block_hashes;
+
+    assert_eq!(blocks_a.len(), 3);
+    assert_eq!(blocks_a[0], blocks_plain[0]);
+    assert_eq!(blocks_b[0], blocks_plain[0]);
+    assert_eq!(
+        blocks_a[1],
+        content_hash_with_seed(&tokens[4..8], fold_multimodal_key(seeds.event, "img-a", 0)).0
+    );
+    assert_eq!(
+        blocks_a[2],
+        content_hash_with_seed(
+            &tokens[8..12],
+            fold_multimodal_key(seeds.event, "img-a", -4)
+        )
+        .0
+    );
+    assert_ne!(blocks_a[1], blocks_b[1]);
+    assert_ne!(blocks_a[2], blocks_b[2]);
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn in_process_placement_matches_multimodal_kv_events_with_and_without_entry() {
+    use std::{borrow::Cow, sync::Arc};
+
+    use kv_index::{ChainBlockMap, ChainIndex};
+    use smg_worker::{
+        common_proto::{kv_block_extra_key::Key, KvBlock, KvBlockExtraKey, KvMultimodalKey},
+        identity::{basic::Worker, builder::BasicWorkerBuilder},
+        kv_events::apply::convert_kv_block,
+        test_support::no_health_check,
+    };
+
+    use crate::engine::{
+        worker_id, CacheIndex, CacheIndexes, InProcess, LentList, ListCell, PlaceRequest, Prompt,
+        PromptEntry, TokenKey, WorkerLists,
+    };
+
+    struct Host(Arc<ChainIndex>);
+    impl CacheIndexes for Host {
+        fn index(&self, _: &str) -> Option<Arc<dyn CacheIndex>> {
+            Some(Arc::clone(&self.0) as Arc<dyn CacheIndex>)
+        }
+
+        fn block_size(&self, _: &str) -> Option<u32> {
+            Some(4)
+        }
+    }
+
+    struct PlainEntry<'a>(&'a [u32]);
+    impl PromptEntry for PlainEntry<'_> {
+        fn token_key(&self, _: usize) -> Option<TokenKey<'_>> {
+            Some(TokenKey::of(Cow::Borrowed(self.0), 0))
+        }
+    }
+
+    assert!(Prompt::NONE.media.is_empty());
+
+    let tokens: Vec<u32> = (1..=12).collect();
+    let index = Arc::new(ChainIndex::new());
+    let w0: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new("http://w0:8000")
+            .health_config(no_health_check())
+            .build(),
+    );
+    let w1: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new("http://w1:8000")
+            .health_config(no_health_check())
+            .build(),
+    );
+    let store_image = |worker: &dyn Worker, id: &str, base: i64| {
+        let num = index.intern_worker(worker.url()).expect("interned");
+        let blocks = vec![
+            convert_kv_block(
+                &KvBlock {
+                    block_hash: base,
+                    token_ids: tokens[0..4].to_vec(),
+                    block_size: 4,
+                    ..Default::default()
+                },
+                XXH3_SEED,
+            ),
+            convert_kv_block(
+                &KvBlock {
+                    block_hash: base + 1,
+                    token_ids: tokens[4..8].to_vec(),
+                    block_size: 4,
+                    extra_keys: vec![KvBlockExtraKey {
+                        key: Some(Key::Multimodal(KvMultimodalKey {
+                            identifier: id.to_string(),
+                            offset: 0,
+                        })),
+                    }],
+                    ..Default::default()
+                },
+                XXH3_SEED,
+            ),
+            convert_kv_block(
+                &KvBlock {
+                    block_hash: base + 2,
+                    token_ids: tokens[8..12].to_vec(),
+                    block_size: 4,
+                    extra_keys: vec![KvBlockExtraKey {
+                        key: Some(Key::Multimodal(KvMultimodalKey {
+                            identifier: id.to_string(),
+                            offset: -4,
+                        })),
+                    }],
+                    ..Default::default()
+                },
+                XXH3_SEED,
+            ),
+        ];
+        index
+            .apply_stored(num, &blocks, None, &mut ChainBlockMap::new())
+            .expect("stored");
+    };
+    store_image(w0.as_ref(), "img-a", 100);
+    store_image(w1.as_ref(), "img-b", 200);
+
+    let media_a = [MediaSpan {
+        identifier: "img-a",
+        offset: 4,
+        length: 8,
+    }];
+    let media_b = [MediaSpan {
+        identifier: "img-b",
+        offset: 4,
+        length: 8,
+    }];
+    let gc_hashes = PromptHashes::of_tokens(&tokens, 4, usize::MAX, &media_a, HashSeeds::PLAIN);
+    let expected_block1 = convert_kv_block(
+        &KvBlock {
+            block_hash: 101,
+            token_ids: tokens[4..8].to_vec(),
+            block_size: 4,
+            extra_keys: vec![KvBlockExtraKey {
+                key: Some(Key::Multimodal(KvMultimodalKey {
+                    identifier: "img-a".to_string(),
+                    offset: 0,
+                })),
+            }],
+            ..Default::default()
+        },
+        XXH3_SEED,
+    );
+    assert_eq!(
+        written(&gc_hashes).block_hashes[1],
+        expected_block1.content_hash.0
+    );
+
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(document())));
+    engine.affinity().set_indexes(Arc::new(Host(index)));
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0), Arc::clone(&w1)]);
+    let cell = ListCell::default();
+    let lent = LentList::of(&list, &cell);
+    let entry = PlainEntry(&tokens);
+
+    for with_entry in [false, true] {
+        for (media, expected) in [(&media_a[..], w0.as_ref()), (&media_b[..], w1.as_ref())] {
+            let mut request = PlaceRequest::of("m", WorkerLists::Single(lent));
+            request.prompt.tokens = Some(&tokens);
+            request.prompt.media = media;
+            if with_entry {
+                request.prompt.entry = Some(&entry);
+            }
+            assert!(format!("{:?}", request.prompt).contains("media: 1"));
+            let picked = engine.place(&request).expect("placed");
+            assert_eq!(picked.id(), worker_id(expected));
+        }
     }
 }

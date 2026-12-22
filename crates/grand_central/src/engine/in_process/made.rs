@@ -361,9 +361,9 @@ impl<'r, 'a> Made<'r, 'a> {
     pub(super) fn hashed_whole(&self, spec: &AppliedSpec) -> Option<&PromptHashes> {
         let call = self.of_call.filter(|_| self.leaves_hashes(spec))?;
         let (prompt, made) = (self.request.prompt, call.hashes.get()?);
-        let whole = call
-            .whole
-            .get_or_init(|| made.whole(spec, prompt.tokens, prompt.text, prompt.seeds));
+        let whole = call.whole.get_or_init(|| {
+            made.whole_with_media(spec, prompt.tokens, prompt.text, prompt.media, prompt.seeds)
+        });
         whole.as_ref()
     }
 
@@ -459,7 +459,14 @@ impl<'r, 'a> Made<'r, 'a> {
             if self.leaves_hashes(spec) || self.keyed_by_no_block(placed) {
                 PromptHashes::unhashed(spec, size, prompt.tokens, prompt.text, prompt.seeds)
             } else {
-                PromptHashes::under_document(spec, size, prompt.tokens, prompt.text, prompt.seeds)
+                PromptHashes::under_document_with_media(
+                    spec,
+                    size,
+                    prompt.tokens,
+                    prompt.text,
+                    prompt.media,
+                    prompt.seeds,
+                )
             }
         })
     }

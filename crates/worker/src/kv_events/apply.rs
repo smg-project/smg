@@ -5,15 +5,15 @@ use std::{
 };
 
 use kv_index::{
-    salt::{content_hash_with_seed, namespace_seed},
+    salt::{content_hash_with_seed, fold_multimodal_key, namespace_seed},
     ApplyError, ContentHash, GroupKind, SequenceHash, StoredBlock, WorkerGroups,
 };
 use tracing::warn;
 
 use crate::{
     common_proto::{
-        kv_cache_event, KvBlock, KvBlocksRemoved, KvBlocksStored, KvCacheEvent, KvCacheLocality,
-        KvCacheTier, KvEventBatch,
+        kv_block_extra_key, kv_cache_event, KvBlock, KvBlockExtraKey, KvBlocksRemoved,
+        KvBlocksStored, KvCacheEvent, KvCacheLocality, KvCacheTier, KvEventBatch,
     },
     metrics::writers::Metrics,
 };
@@ -497,13 +497,30 @@ pub fn apply_cleared<I: BlockIndex>(
     worker_blocks.index_emptied();
 }
 
-/// Turns a wire block into a stored block, hashing its tokens under `seed`.
+/// Turns a wire block into a stored block, hashing its tokens and any multimodal extra keys
+/// under `seed`.
 #[inline]
 pub fn convert_kv_block(block: &KvBlock, seed: u64) -> StoredBlock {
+    let block_seed = if block.extra_keys.is_empty() {
+        seed
+    } else {
+        fold_extra_keys(&block.extra_keys, seed)
+    };
     StoredBlock {
         seq_hash: SequenceHash::from(block.block_hash),
-        content_hash: content_hash_with_seed(&block.token_ids, seed),
+        content_hash: content_hash_with_seed(&block.token_ids, block_seed),
     }
+}
+
+#[cold]
+#[inline(never)]
+fn fold_extra_keys(extra_keys: &[KvBlockExtraKey], mut seed: u64) -> u64 {
+    for extra in extra_keys {
+        if let Some(kv_block_extra_key::Key::Multimodal(mm)) = &extra.key {
+            seed = fold_multimodal_key(seed, &mm.identifier, mm.offset);
+        }
+    }
+    seed
 }
 
 /// Disk and external copies are not indexed; a hit there costs an engine-side fetch the router

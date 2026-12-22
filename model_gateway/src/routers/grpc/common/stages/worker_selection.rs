@@ -72,6 +72,7 @@ use crate::{
                 RoutingSnapshot, WireConstraint, WorkerSelection,
             },
             multimodal::{self, pipeline_admits},
+            proto_wrapper::{ProtoGenerateRequest, ProtoRequest},
         },
         inference_pool::{
             backend_tls_unsupported, pool_unavailable, pool_unsupported_mode, scope_of_meta,
@@ -704,8 +705,91 @@ fn state_caller(
     callers.states_sized(stated, meta, size)
 }
 
+fn extract_media_spans(
+    intermediate: Option<&multimodal::MultimodalIntermediate>,
+) -> Option<placement::MediaSpans> {
+    let intermediate = intermediate?;
+    let mut spans: Vec<(usize, usize, placement::OwnedMediaSpan)> = Vec::new();
+    for batch in intermediate.batches() {
+        for binding in &batch.bindings {
+            if binding.structural.length == 0 {
+                continue;
+            }
+            let identifier = match &batch.media {
+                multimodal::MediaBatch::Images(items) => {
+                    items.get(binding.item_index).map(|item| item.hash.as_str())
+                }
+                multimodal::MediaBatch::Videos(items) => {
+                    items.get(binding.item_index).map(|item| item.hash.as_str())
+                }
+                multimodal::MediaBatch::Audios(items) => {
+                    items.get(binding.item_index).map(|item| item.hash.as_str())
+                }
+            };
+            if let Some(identifier) = identifier {
+                spans.push((
+                    binding.structural.offset,
+                    binding.prompt_ordinal,
+                    placement::OwnedMediaSpan {
+                        identifier: identifier.to_owned(),
+                        offset: binding.structural.offset,
+                        length: binding.structural.length,
+                    },
+                ));
+            }
+        }
+    }
+    if spans.is_empty() {
+        return None;
+    }
+    spans.sort_by_key(|(offset, ordinal, _)| (*offset, *ordinal));
+    Some(
+        spans
+            .into_iter()
+            .map(|(_, _, span)| span)
+            .collect::<Vec<_>>()
+            .into(),
+    )
+}
+
+fn extract_plan_media_spans(plan: &ExecutionPlan) -> Option<placement::MediaSpans> {
+    let request = match plan {
+        ExecutionPlan::Single(ProtoRequest::Generate(req))
+        | ExecutionPlan::PrefillDecode(req)
+        | ExecutionPlan::EncodePrefillDecode { request: req } => Some(req),
+        ExecutionPlan::Batch { requests, .. } => requests.first(),
+        ExecutionPlan::Single(ProtoRequest::Embed(_)) | ExecutionPlan::EmbedBatch { .. } => None,
+    }?;
+    let ProtoGenerateRequest::Vllm(vllm) = request else {
+        return None;
+    };
+    let mut spans = Vec::new();
+    for mm in vllm.mm_inputs.iter().chain(&vllm.extra_mm_inputs) {
+        for (placeholder, hash) in mm.mm_placeholders.iter().zip(&mm.mm_hashes) {
+            if placeholder.length == 0 {
+                continue;
+            }
+            spans.push(placement::OwnedMediaSpan {
+                identifier: hash.clone(),
+                offset: placeholder.offset as usize,
+                length: placeholder.length as usize,
+            });
+        }
+    }
+    if spans.is_empty() {
+        return None;
+    }
+    spans.sort_by_key(|span| span.offset);
+    Some(spans.into())
+}
+
 impl WorkerSelectionStage {
     async fn select(&self, ctx: &mut RequestContext) -> Result<(), Response> {
+        let media_spans = extract_media_spans(ctx.state.multimodal_intermediate.as_ref());
+        placement::scope_media_spans(media_spans, self.select_inner(ctx)).await
+    }
+
+    async fn select_inner(&self, ctx: &mut RequestContext) -> Result<(), Response> {
         if let Some(scope) = scope_of_meta(ctx.input.tenant_request_meta.as_ref()) {
             if self.mode != WorkerSelectionMode::Regular {
                 return Err(pool_unsupported_mode(format!(
@@ -1106,6 +1190,15 @@ impl WorkerSelectionStage {
     }
 
     async fn reselect_workers(
+        &self,
+        ctx: &mut DispatchContext,
+        plan: &ExecutionPlan,
+    ) -> Result<(), Response> {
+        let media_spans = extract_plan_media_spans(plan);
+        placement::scope_media_spans(media_spans, self.reselect_workers_inner(ctx, plan)).await
+    }
+
+    async fn reselect_workers_inner(
         &self,
         ctx: &mut DispatchContext,
         plan: &ExecutionPlan,
@@ -3925,6 +4018,7 @@ fn assign_prepared_encode_workers(
             role: WorkerRole::Single,
             overload_lifted,
             named: None,
+            media_spans: &[],
         };
         let Some(worker_idx) =
             selection_tag::kept(|| policy.select_worker_bounded(&candidates, &info))
@@ -3989,6 +4083,7 @@ fn assign_encode_workers(
                 role: WorkerRole::Single,
                 overload_lifted,
                 named: None,
+                media_spans: &[],
             };
             // An encoder never answers the prompt: its pick is never the request's selection tag.
             let worker_idx = selection_tag::kept(|| {
@@ -4368,7 +4463,6 @@ mod tests {
                 backend_client::BasicWorkerBuilder,
                 common::stages::execute_plan,
                 context::{ExecutionPlanKind, PreparationOutput, SharedComponents},
-                proto_wrapper::{ProtoGenerateRequest, ProtoRequest},
                 regular::symphony::template::Templates,
                 utils,
             },
@@ -19577,6 +19671,491 @@ mod tests {
             assert_eq!(assigned_b[0].worker.url(), "grpc://127.0.0.1:8970");
             assert_eq!(prefill_sel.url(), "grpc://127.0.0.1:8972");
             assert_eq!(decode_sel.url(), "grpc://127.0.0.1:8973");
+        }
+    }
+
+    #[test]
+    fn extract_media_spans_collects_all_modalities_in_prompt_order() {
+        use llm_multimodal::{
+            audio::DecodedAudio, AudioClip, AudioSource, EncoderFieldLayouts, ImageDetail,
+            ImageFrame, ImageSource, PlaceholderRange, PreprocessedEncoderInputs, VideoClip,
+            VideoSource,
+        };
+        use ndarray::{ArrayD, IxDyn};
+
+        use crate::routers::grpc::multimodal::{
+            MediaBatch, MultimodalIntermediate, PrecomputedMultimodalIntermediate, PromptBinding,
+        };
+
+        let dummy_pre = || PreprocessedEncoderInputs {
+            encoder_input: ArrayD::from_shape_vec(IxDyn(&[1, 1]), vec![1.0])
+                .unwrap()
+                .into(),
+            feature_token_counts: vec![1],
+            item_sizes: vec![(1, 1)],
+            model_specific: HashMap::new(),
+        };
+        let make_img = |hash: &str| {
+            Arc::new(ImageFrame::new(
+                image::DynamicImage::new_rgb8(1, 1),
+                bytes::Bytes::from_static(b"img"),
+                ImageDetail::Auto,
+                ImageSource::InlineBytes,
+                hash.to_string(),
+            ))
+        };
+        let make_vid = |hash: &str| {
+            Arc::new(VideoClip {
+                frames: Vec::new(),
+                rgb_video: None,
+                sample_fps: 1.0,
+                sampling: None,
+                raw_bytes: bytes::Bytes::from_static(b"vid"),
+                source: VideoSource::InlineBytes,
+                hash: hash.to_string(),
+                max_long_side_pixel: None,
+            })
+        };
+        let make_aud = |hash: &str| {
+            Arc::new(AudioClip {
+                raw_bytes: bytes::Bytes::from_static(b"aud"),
+                decoded: DecodedAudio {
+                    samples: vec![0.0],
+                    sample_rate: 16_000,
+                },
+                source: AudioSource::InlineBytes,
+                hash: hash.to_string(),
+            })
+        };
+        let intermediate = MultimodalIntermediate::try_new(vec![
+            PrecomputedMultimodalIntermediate {
+                preprocessed: dummy_pre(),
+                media: MediaBatch::Images(vec![make_img("img-late"), make_img("img-zero")]),
+                bindings: vec![
+                    PromptBinding {
+                        item_index: 0,
+                        prompt_ordinal: 2,
+                        structural: PlaceholderRange {
+                            offset: 12,
+                            length: 4,
+                        },
+                        patches: Vec::new(),
+                    },
+                    PromptBinding {
+                        item_index: 1,
+                        prompt_ordinal: 3,
+                        structural: PlaceholderRange {
+                            offset: 16,
+                            length: 0,
+                        },
+                        patches: Vec::new(),
+                    },
+                ],
+                placeholder_token_id: None,
+                field_layouts: EncoderFieldLayouts::default(),
+                keep_on_cpu_keys: Vec::new(),
+                encoder_input_key: None,
+            },
+            PrecomputedMultimodalIntermediate {
+                preprocessed: dummy_pre(),
+                media: MediaBatch::Videos(vec![make_vid("vid-mid")]),
+                bindings: vec![PromptBinding {
+                    item_index: 0,
+                    prompt_ordinal: 1,
+                    structural: PlaceholderRange {
+                        offset: 8,
+                        length: 4,
+                    },
+                    patches: Vec::new(),
+                }],
+                placeholder_token_id: None,
+                field_layouts: EncoderFieldLayouts::default(),
+                keep_on_cpu_keys: Vec::new(),
+                encoder_input_key: None,
+            },
+            PrecomputedMultimodalIntermediate {
+                preprocessed: dummy_pre(),
+                media: MediaBatch::Audios(vec![make_aud("aud-first")]),
+                bindings: vec![PromptBinding {
+                    item_index: 0,
+                    prompt_ordinal: 0,
+                    structural: PlaceholderRange {
+                        offset: 4,
+                        length: 4,
+                    },
+                    patches: Vec::new(),
+                }],
+                placeholder_token_id: None,
+                field_layouts: EncoderFieldLayouts::default(),
+                keep_on_cpu_keys: Vec::new(),
+                encoder_input_key: None,
+            },
+        ])
+        .unwrap();
+
+        let spans = extract_media_spans(Some(&intermediate)).unwrap();
+        assert_eq!(
+            spans.as_ref(),
+            &[
+                placement::OwnedMediaSpan {
+                    identifier: "aud-first".to_string(),
+                    offset: 4,
+                    length: 4,
+                },
+                placement::OwnedMediaSpan {
+                    identifier: "vid-mid".to_string(),
+                    offset: 8,
+                    length: 4,
+                },
+                placement::OwnedMediaSpan {
+                    identifier: "img-late".to_string(),
+                    offset: 12,
+                    length: 4,
+                },
+            ]
+        );
+        assert!(extract_media_spans(None).is_none());
+
+        let plan = ExecutionPlan::Single(ProtoRequest::Generate(ProtoGenerateRequest::Vllm(
+            Box::new(vllm::GenerateRequest {
+                mm_inputs: Some(vllm::MultimodalInputs {
+                    mm_hashes: vec!["img-late".to_string()],
+                    mm_placeholders: vec![vllm::PlaceholderRange {
+                        offset: 12,
+                        length: 4,
+                    }],
+                    ..Default::default()
+                }),
+                extra_mm_inputs: vec![vllm::MultimodalInputs {
+                    mm_hashes: vec!["aud-first".to_string(), "empty".to_string()],
+                    mm_placeholders: vec![
+                        vllm::PlaceholderRange {
+                            offset: 4,
+                            length: 4,
+                        },
+                        vllm::PlaceholderRange {
+                            offset: 8,
+                            length: 0,
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )));
+        let plan_spans = extract_plan_media_spans(&plan).unwrap();
+        assert_eq!(
+            plan_spans.as_ref(),
+            &[
+                placement::OwnedMediaSpan {
+                    identifier: "aud-first".to_string(),
+                    offset: 4,
+                    length: 4,
+                },
+                placement::OwnedMediaSpan {
+                    identifier: "img-late".to_string(),
+                    offset: 12,
+                    length: 4,
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_aware_and_grand_central_kv_index_route_identical_tokens_by_media_identity() {
+        use kv_index::salt::MediaSpan;
+        use llm_multimodal::{
+            EncoderFieldLayouts, ImageDetail, ImageFrame, ImageSource, PlaceholderRange,
+            PreprocessedEncoderInputs,
+        };
+        use ndarray::{ArrayD, IxDyn};
+        use smg_grand_central::{
+            document::{AppliedSpec, PolicySpec},
+            engine::{CacheIndex, CacheIndexes, Members, WorkerData},
+        };
+        use smg_worker::{
+            common_proto::{
+                kv_block_extra_key::Key, kv_cache_event::Data, KvBlock, KvBlockExtraKey,
+                KvBlocksStored, KvCacheEvent, KvMultimodalKey,
+            },
+            kv_events::apply::{apply_events, WorkerIndexState},
+            model_card::ModelCard,
+        };
+
+        use crate::{
+            policies::kv_index::{
+                event_monitor::KvEventMonitor,
+                index_backend::{KvIndex, WorkerBlocks},
+            },
+            routers::grpc::multimodal::{
+                MediaBatch, MultimodalIntermediate, PrecomputedMultimodalIntermediate,
+                PromptBinding,
+            },
+        };
+
+        let model_id = "mm-kv-model";
+        let tokens: Vec<u32> = vec![1, 2, 3, 4, 10, 20, 30, 40, 50, 60, 70, 80];
+        let w1_url = "grpc://127.0.0.1:18901";
+        let w2_url = "grpc://127.0.0.1:18902";
+        let registry = Arc::new(WorkerRegistry::new());
+        let w1: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(w1_url)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .model(ModelCard::new(model_id))
+                .health_config(no_health_check())
+                .build(),
+        );
+        let w2: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(w2_url)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .model(ModelCard::new(model_id))
+                .health_config(no_health_check())
+                .build(),
+        );
+        registry.register(Arc::clone(&w1)).unwrap();
+        registry.register(Arc::clone(&w2)).unwrap();
+
+        let indexer = Arc::new(KvIndex::chain());
+        let id1 = indexer.intern_worker(w1_url).unwrap();
+        let id2 = indexer.intern_worker(w2_url).unwrap();
+        let store_mm = |worker_id: u32, image_id: &str, base: i64| {
+            let mut state = WorkerIndexState::<WorkerBlocks>::default();
+            let event = KvCacheEvent {
+                data: Some(Data::Stored(KvBlocksStored {
+                    blocks: vec![
+                        KvBlock {
+                            block_hash: base,
+                            token_ids: tokens[0..4].to_vec(),
+                            block_size: 4,
+                            ..Default::default()
+                        },
+                        KvBlock {
+                            block_hash: base + 1,
+                            token_ids: tokens[4..8].to_vec(),
+                            block_size: 4,
+                            extra_keys: vec![KvBlockExtraKey {
+                                key: Some(Key::Multimodal(KvMultimodalKey {
+                                    identifier: image_id.to_string(),
+                                    offset: 0,
+                                })),
+                            }],
+                            ..Default::default()
+                        },
+                        KvBlock {
+                            block_hash: base + 2,
+                            token_ids: tokens[8..12].to_vec(),
+                            block_size: 4,
+                            extra_keys: vec![KvBlockExtraKey {
+                                key: Some(Key::Multimodal(KvMultimodalKey {
+                                    identifier: image_id.to_string(),
+                                    offset: -4,
+                                })),
+                            }],
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            apply_events(&[event], worker_id, indexer.as_ref(), &mut state);
+        };
+        store_mm(id1, "img-a", 100);
+        store_mm(id2, "img-b", 200);
+
+        let plain_prefix = kv_index::compute_request_content_hashes(&tokens, 4);
+        let plain_scores = indexer.find_matches(&plain_prefix, false);
+        assert_eq!(plain_scores.scores.get(&id1), Some(&1));
+        assert_eq!(plain_scores.scores.get(&id2), Some(&1));
+
+        let make_intermediate = |hash: &str| {
+            MultimodalIntermediate::try_new(vec![PrecomputedMultimodalIntermediate {
+                preprocessed: PreprocessedEncoderInputs {
+                    encoder_input: ArrayD::from_shape_vec(IxDyn(&[1, 1]), vec![1.0])
+                        .unwrap()
+                        .into(),
+                    feature_token_counts: vec![8],
+                    item_sizes: vec![(1, 1)],
+                    model_specific: HashMap::new(),
+                },
+                media: MediaBatch::Images(vec![Arc::new(ImageFrame::new(
+                    image::DynamicImage::new_rgb8(1, 1),
+                    bytes::Bytes::from_static(b"img"),
+                    ImageDetail::Auto,
+                    ImageSource::InlineBytes,
+                    hash.to_string(),
+                ))]),
+                bindings: vec![PromptBinding {
+                    item_index: 0,
+                    prompt_ordinal: 0,
+                    structural: PlaceholderRange {
+                        offset: 4,
+                        length: 8,
+                    },
+                    patches: Vec::new(),
+                }],
+                placeholder_token_id: None,
+                field_layouts: EncoderFieldLayouts::default(),
+                keep_on_cpu_keys: Vec::new(),
+                encoder_input_key: None,
+            }])
+            .unwrap()
+        };
+
+        let make_ctx = |hash: &str| {
+            let components = Arc::new(SharedComponents {
+                templates: Arc::new(Templates::new(Arc::new(TokenizerRegistry::new()))),
+                tokenizer_registry: Arc::new(TokenizerRegistry::new()),
+                worker_registry: Arc::clone(&registry),
+                parser_resolver: utils::ParserResolver::disabled(),
+                multimodal: None,
+                tokenizer_autoload: true,
+                tokenizer_load_failures: Arc::default(),
+            });
+            let request: GenerateRequest =
+                serde_json::from_value(serde_json::json!({"model": model_id, "text": "hi"}))
+                    .unwrap();
+            let mut ctx = RequestContext::for_generate(
+                Arc::new(request),
+                None,
+                model_id.to_string(),
+                components,
+            );
+            ctx.state.preparation = Some(PreparationOutput::Generate {
+                original_text: None,
+                token_ids: tokens.clone(),
+            });
+            ctx.state.multimodal_intermediate = Some(make_intermediate(hash));
+            ctx
+        };
+
+        let classic_policies = Arc::new(PolicyRegistry::new(PolicyConfig::cache_aware(
+            0.0, 32, 10.0, 0, 4096,
+        )));
+        let monitor = Arc::new(KvEventMonitor::new());
+        monitor
+            .indexers
+            .insert(model_id.to_string(), Arc::clone(&indexer));
+        monitor.set_block_size(model_id, 4);
+        classic_policies.set_kv_event_monitor(Some(monitor));
+
+        let classic_policy = classic_policies.get_policy_or_default(model_id);
+        let workers_slice: Vec<Arc<dyn Worker>> = vec![Arc::clone(&w1), Arc::clone(&w2)];
+        let span_a = [MediaSpan {
+            identifier: "img-a",
+            offset: 4,
+            length: 8,
+        }];
+        let span_b = [MediaSpan {
+            identifier: "img-b",
+            offset: 4,
+            length: 8,
+        }];
+        assert_eq!(
+            classic_policy.select_worker(
+                &workers_slice,
+                &SelectWorkerInfo {
+                    tokens: Some(&tokens),
+                    media_spans: &span_a,
+                    ..Default::default()
+                },
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            classic_policy.select_worker(
+                &workers_slice,
+                &SelectWorkerInfo {
+                    tokens: Some(&tokens),
+                    media_spans: &span_b,
+                    ..Default::default()
+                },
+            ),
+            Some(1)
+        );
+
+        let classic_stage = WorkerSelectionStage::new(
+            Arc::clone(&registry),
+            classic_policies,
+            WorkerSelectionMode::Regular,
+            None,
+        );
+        for (hash, expected_url) in [("img-a", w1_url), ("img-b", w2_url)] {
+            let mut ctx = make_ctx(hash);
+            classic_stage.execute(&mut ctx).await.unwrap();
+            let picked = match ctx.state.workers.as_ref().unwrap() {
+                WorkerSelection::Single { worker } => worker.worker().url().to_string(),
+                WorkerSelection::Disaggregated { .. } => panic!("expected regular selection"),
+            };
+            assert_eq!(picked, expected_url, "classic execute for {hash}");
+
+            let mut dctx = dispatch_ctx(model_id, grpc_wire(RuntimeType::Vllm));
+            let plan = ExecutionPlan::Single(ProtoRequest::Generate(ProtoGenerateRequest::Vllm(
+                Box::new(vllm::GenerateRequest {
+                    input: Some(vllm::generate_request::Input::Tokenized(
+                        vllm::TokenizedInput {
+                            original_text: String::new(),
+                            input_ids: tokens.clone(),
+                        },
+                    )),
+                    mm_inputs: Some(vllm::MultimodalInputs {
+                        mm_hashes: vec![hash.to_string()],
+                        mm_placeholders: vec![vllm::PlaceholderRange {
+                            offset: 4,
+                            length: 8,
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            )));
+            classic_stage.reselect(&mut dctx, &plan).await.unwrap();
+            let retried = match dctx.workers.as_ref().unwrap() {
+                WorkerSelection::Single { worker } => worker.worker().url().to_string(),
+                WorkerSelection::Disaggregated { .. } => panic!("expected regular retry"),
+            };
+            assert_eq!(retried, expected_url, "classic reselect for {hash}");
+        }
+
+        struct GcIndexes(Arc<KvIndex>);
+        impl CacheIndexes for GcIndexes {
+            fn index(&self, _: &str) -> Option<Arc<dyn CacheIndex>> {
+                Some(Arc::clone(&self.0) as Arc<dyn CacheIndex>)
+            }
+
+            fn block_size(&self, _: &str) -> Option<u32> {
+                Some(4)
+            }
+        }
+
+        let spec = AppliedSpec::validate(&PolicySpec::preset("cache_aware").unwrap()).unwrap();
+        let data = WorkerData::of(
+            Arc::clone(&registry) as Arc<dyn Members>,
+            None,
+            Some(Arc::new(GcIndexes(Arc::clone(&indexer))) as Arc<dyn CacheIndexes>),
+        );
+        let (engine, _task) = InProcess::start(spec, data);
+        let engine: &'static InProcess = Box::leak(Box::new(engine));
+        let gc_policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        gc_policies.set_engine(engine);
+        let gc_stage = WorkerSelectionStage::new(
+            Arc::clone(&registry),
+            gc_policies,
+            WorkerSelectionMode::Regular,
+            None,
+        );
+        for (hash, expected_url) in [("img-a", w1_url), ("img-b", w2_url)] {
+            let mut ctx = make_ctx(hash);
+            gc_stage.execute(&mut ctx).await.unwrap();
+            let picked = match ctx.state.workers.as_ref().unwrap() {
+                WorkerSelection::Single { worker } => worker.worker().url().to_string(),
+                WorkerSelection::Disaggregated { .. } => panic!("expected regular selection"),
+            };
+            assert_eq!(picked, expected_url, "grand central execute for {hash}");
         }
     }
 }
