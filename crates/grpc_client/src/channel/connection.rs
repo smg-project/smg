@@ -92,9 +92,36 @@ pub(super) struct Connection {
 #[derive(Debug, Default)]
 pub(super) struct End {
     keep_alive_timed_out: AtomicBool,
+    current_thread_runtime: Option<tokio::runtime::Id>,
 }
 
 impl End {
+    pub(super) fn on_current_runtime() -> Self {
+        let handle = tokio::runtime::Handle::current();
+        let current_thread_runtime = matches!(
+            handle.runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::CurrentThread
+        )
+        .then(|| handle.id());
+        Self {
+            keep_alive_timed_out: AtomicBool::new(false),
+            current_thread_runtime,
+        }
+    }
+
+    pub(super) fn usable_on_current(&self) -> bool {
+        self.current_thread_runtime
+            .is_none_or(|id| tokio::runtime::Handle::try_current().is_ok_and(|h| h.id() == id))
+    }
+
+    fn mark_keep_alive_timed_out(&self) {
+        self.keep_alive_timed_out.store(true, Ordering::Release);
+    }
+
+    fn is_keep_alive_timed_out(&self) -> bool {
+        self.keep_alive_timed_out.load(Ordering::Acquire)
+    }
+
     /// The error a call reports for `error`, an h2 fault on this connection.
     /// A fault with a frame reason (a GOAWAY, a stream reset, a protocol
     /// error) is h2's own error, so tonic picks the gRPC code from the
@@ -108,7 +135,7 @@ impl End {
         if error.reason().is_some() {
             return Box::new(error);
         }
-        if self.keep_alive_timed_out.load(Ordering::Acquire) {
+        if self.is_keep_alive_timed_out() {
             return Box::new(keep_alive_timeout_status());
         }
         Box::new(TransportError(error))
@@ -178,6 +205,16 @@ impl DialFailure {
         )
     }
 
+    pub(super) fn aborted(peer: &dyn fmt::Display) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            Self {
+                with_peer: format!("{peer}: dial ended without an outcome"),
+                without_peer: "dial ended without an outcome".to_owned(),
+            },
+        )
+    }
+
     fn no_address(host: &str) -> io::Error {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -194,16 +231,6 @@ impl DialFailure {
                 .downcast_ref::<io::Error>()
                 .and_then(io::Error::get_ref)
                 .and_then(|payload| payload.downcast_ref::<Self>())
-        })
-    }
-
-    pub(super) fn replay_of(error: &(dyn std::error::Error + 'static)) -> Self {
-        Self::of(error).cloned().unwrap_or_else(|| {
-            let text = error.to_string();
-            Self {
-                with_peer: text.clone(),
-                without_peer: text,
-            }
         })
     }
 
@@ -329,7 +356,7 @@ where
             return Err(DialFailure::tls(&peer, k, w, "TLS verification failed").into());
         }
     }
-    let end = Arc::new(End::default());
+    let end = Arc::new(End::on_current_runtime());
     let ended = Arc::clone(&end);
     #[expect(
         clippy::disallowed_methods,
@@ -338,7 +365,7 @@ where
     tokio::spawn(async move {
         match drive(driver, pings, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, &ended).await {
             Ok(()) => debug!("the connection to {peer} closed"),
-            Err(e) if ended.keep_alive_timed_out.load(Ordering::Acquire) => {
+            Err(e) if ended.is_keep_alive_timed_out() => {
                 warn!("the connection to {peer} was dropped: {e}");
             }
             Err(e) => info!("the connection to {peer} ended: {e}"),
@@ -455,7 +482,7 @@ where
             ended = &mut connection => return ended.map_err(Into::into),
             pong = poll_fn(|cx| pings.poll_pong(cx)) => { pong?; }
             () = &mut clock => {
-                end.keep_alive_timed_out.store(true, Ordering::Release);
+                end.mark_keep_alive_timed_out();
                 return Err(format!("no pong within {timeout:?}").into());
             }
         }
