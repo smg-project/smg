@@ -238,6 +238,14 @@ impl Reading {
         }
     }
 
+    fn baseline_at(&self, worker: &dyn Worker) -> Instant {
+        if worker.worker_type() == &WorkerType::Decode {
+            self.decode_sampled_at()
+        } else {
+            self.sampled_at
+        }
+    }
+
     fn measure_decode_with_models(
         &mut self,
         worker: &dyn Worker,
@@ -1172,6 +1180,9 @@ impl LoadSnapshot {
     }
 
     /// A test snapshot that records the worker behind each report at publication.
+    /// A report carrying a sample instant (on the report or on a rank row) gets a baseline
+    /// only if the worker's load timeline retains that instant (so with the timeline off its
+    /// decode slot is never clean); an unstamped report reads the worker's current load.
     #[cfg(any(test, feature = "test-util"))]
     pub fn from_loads_with_sources_for_test(
         loads: Vec<(String, WorkerLoadResponse)>,
@@ -1191,11 +1202,7 @@ impl LoadSnapshot {
                 let at = load.sampled_at.unwrap_or(published_at);
                 let mut sample = Reading::new(Arc::new(load), at, SampleState::Live);
                 if let Some(worker) = source.upgrade() {
-                    let baseline_at = if worker.worker_type() == &WorkerType::Decode {
-                        sample.decode_sampled_at()
-                    } else {
-                        at
-                    };
+                    let baseline_at = sample.baseline_at(worker.as_ref());
                     let has_explicit_timestamp = sample.load.sampled_at.is_some()
                         || sample.load.loads.iter().any(|r| r.sampled_at.is_some());
                     let baseline =
@@ -1331,11 +1338,7 @@ impl TestFeed {
                 let mut sample =
                     Reading::new(Arc::new(load.clone()), sampled_at, SampleState::Live);
                 if let Some(worker) = by_url.get(url.as_str()) {
-                    let baseline_at = if worker.worker_type() == &WorkerType::Decode {
-                        sample.decode_sampled_at()
-                    } else {
-                        sampled_at
-                    };
+                    let baseline_at = sample.baseline_at(worker.as_ref());
                     let baseline = reconcile_local_at_sample(worker.as_ref(), load, baseline_at);
                     sample.baseline_slot = baseline.and_then(|b| baselines.update(None, b));
                     sample.measure_decode(
@@ -1478,11 +1481,7 @@ impl<G: Generation> LoadState<G> {
         for (worker, outcome) in outcomes {
             if let LoadOutcome::Report(report, baseline) = outcome {
                 worker.enable_load_timeline();
-                let baseline_at = if worker.worker_type() == &WorkerType::Decode {
-                    report.decode_sampled_at()
-                } else {
-                    report.sampled_at
-                };
+                let baseline_at = report.baseline_at(worker.as_ref());
                 *baseline = reconcile_local_at_sample(worker.as_ref(), &report.load, baseline_at);
             }
         }
@@ -1956,11 +1955,7 @@ fn resolve_local_at_sample(
         return fresh;
     }
     let mut kept_older = false;
-    let same_baseline_at = if worker.worker_type() == &WorkerType::Decode {
-        new.decode_sampled_at() == old.decode_sampled_at()
-    } else {
-        new.sampled_at == old.sampled_at
-    };
+    let same_baseline_at = new.baseline_at(worker) == old.baseline_at(worker);
     for nr in new_loads {
         match old_loads.iter().find(|r| r.dp_rank == nr.dp_rank) {
             Some(or)
