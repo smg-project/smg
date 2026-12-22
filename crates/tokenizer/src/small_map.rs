@@ -70,3 +70,41 @@ pub(crate) fn get_mut<'a>(
         map.get_mut(key)
     }
 }
+
+/// Looks up two distinct keys in one linear scan up to `max_linear`; above it,
+/// hashes `k1` and only hashes `k2` when `need_k2(v1)` holds.
+#[inline(always)]
+pub(crate) fn get_pair<'a>(
+    map: &'a Map<String, Value>,
+    k1: &str,
+    k2: &str,
+    max_linear: usize,
+    need_k2: impl FnOnce(Option<&'a Value>) -> bool,
+) -> (Option<&'a Value>, Option<&'a Value>) {
+    if map.len() <= max_linear {
+        #[cfg(test)]
+        LINEAR_LOOKUPS.with(|n| n.set(n.get() + 1));
+        let (mut v1, mut v2) = (None, None);
+        for (entry_key, value) in map {
+            let key = entry_key.as_str();
+            if key == k1 {
+                v1 = Some(value);
+            } else if key == k2 {
+                v2 = Some(value);
+            }
+        }
+        (v1, v2)
+    } else {
+        #[cfg(test)]
+        HASHED_LOOKUPS.with(|n| n.set(n.get() + 1));
+        let v1 = map.get(k1);
+        let v2 = if need_k2(v1) {
+            #[cfg(test)]
+            HASHED_LOOKUPS.with(|n| n.set(n.get() + 1));
+            map.get(k2)
+        } else {
+            None
+        };
+        (v1, v2)
+    }
+}

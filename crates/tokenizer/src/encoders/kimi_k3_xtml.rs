@@ -46,14 +46,14 @@ use anyhow::{anyhow, Result};
 use serde::{ser::SerializeMap, Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use super::RendererProfile;
+use super::{deepseek_common::SMALL_OBJECT_MAX, RendererProfile};
 pub(crate) use super::{join_segments, PromptSegment};
 use crate::{
     chat_template::{
         developer_messages_as_system, serialize_with_python_json, ChatTemplateContentFormat,
         ChatTemplateParams, JsonSeparators, SystemRewrites, ThinkingKeyName, ThinkingToggle,
     },
-    json_dumps,
+    json_dumps, small_map,
     traits::RendererCapabilities,
 };
 
@@ -454,18 +454,21 @@ fn render_xtml(
             Some(o) => o,
             None => continue,
         };
-        let role = obj.get("role").and_then(Value::as_str).unwrap_or("");
-        match role {
-            "user" => push_user_message(&mut out, obj),
-            "system" => push_system_message(&mut out, obj)?,
-            "tool" => push_tool_message(&mut out, obj, &mut cursor)?,
-            "assistant" => {
-                cursor.start_turn(obj);
-                push_assistant_message(&mut out, obj, thinking)?;
+        match MessageFields::read(obj, thinking) {
+            MessageFields::Role(role, name, content) => {
+                push_role_message(&mut out, role, name, content);
+            }
+            MessageFields::SystemTools(tools) => push_tool_declare(&mut out, tools, true)?,
+            MessageFields::Tool(name, content) => {
+                push_tool_message(&mut out, name, content, &mut cursor)?;
+            }
+            MessageFields::Assistant(name, content, tool_calls, think) => {
+                cursor.start_turn(tool_calls);
+                push_assistant_message(&mut out, name, content, tool_calls, think)?;
             }
             // Unknown roles produce no output, matching the Python loop's lack
             // of a matching branch.
-            _ => {}
+            MessageFields::Other => {}
         }
     }
 
@@ -542,9 +545,99 @@ fn push_effort_directive(
     Ok(())
 }
 
+/// Per-role borrowed view of a Kimi K3 message; narrow and wide paths fill the
+/// same fields for every variant. `think` is `Some(reasoning)` when `<think>`
+/// is emitted and `None` when thinking is off.
+enum MessageFields<'a> {
+    Role(StaticAttr, Option<&'a str>, Option<&'a Value>),
+    SystemTools(&'a [Value]),
+    Tool(Option<&'a str>, Option<&'a Value>),
+    Assistant(
+        Option<&'a str>,
+        Option<&'a Value>,
+        Option<&'a Vec<Value>>,
+        Option<Option<&'a Value>>,
+    ),
+    Other,
+}
+
+impl<'a> MessageFields<'a> {
+    fn read(obj: &'a Map<String, Value>, thinking: bool) -> Self {
+        if obj.len() > SMALL_OBJECT_MAX {
+            return Self::read_wide(obj, thinking);
+        }
+        #[cfg(test)]
+        small_map::LINEAR_LOOKUPS.with(|c| c.set(c.get() + 1));
+        let (mut role, mut name, mut content, mut tools) = ("", None, None, None);
+        let (mut tool, mut tool_calls, mut rc, mut reasoning) = (None, None, None, None);
+        for (k, v) in obj {
+            match k.as_str() {
+                "role" => role = v.as_str().unwrap_or(""),
+                "name" => name = v.as_str(),
+                "content" => content = Some(v),
+                "tools" => tools = v.as_array(),
+                "tool" => tool = v.as_str(),
+                "tool_calls" => tool_calls = v.as_array(),
+                "reasoning_content" => rc = Some(v),
+                "reasoning" => reasoning = Some(v),
+                _ => {}
+            }
+        }
+        match role {
+            "user" => Self::Role(static_attr!("user"), name, content),
+            "system" => match tools.filter(|t| !t.is_empty()) {
+                Some(tools) => Self::SystemTools(tools),
+                None => Self::Role(static_attr!("system"), name, content),
+            },
+            "tool" => Self::Tool(tool.or(name), content),
+            "assistant" => Self::Assistant(
+                name,
+                content,
+                tool_calls,
+                thinking.then(|| rc.filter(|v| is_truthy(v)).or(reasoning)),
+            ),
+            _ => Self::Other,
+        }
+    }
+
+    fn read_wide(obj: &'a Map<String, Value>, thinking: bool) -> Self {
+        let str_field = |k| obj.get(k).and_then(Value::as_str);
+        match str_field("role").unwrap_or("") {
+            "user" => Self::Role(static_attr!("user"), str_field("name"), obj.get("content")),
+            "system" => match obj
+                .get("tools")
+                .and_then(Value::as_array)
+                .filter(|t| !t.is_empty())
+            {
+                Some(tools) => Self::SystemTools(tools),
+                None => Self::Role(
+                    static_attr!("system"),
+                    str_field("name"),
+                    obj.get("content"),
+                ),
+            },
+            "tool" => Self::Tool(
+                str_field("tool").or_else(|| str_field("name")),
+                obj.get("content"),
+            ),
+            "assistant" => Self::Assistant(
+                str_field("name"),
+                obj.get("content"),
+                obj.get("tool_calls").and_then(Value::as_array),
+                thinking.then(|| {
+                    obj.get("reasoning_content")
+                        .filter(|v| is_truthy(v))
+                        .or_else(|| obj.get("reasoning"))
+                }),
+            ),
+            _ => Self::Other,
+        }
+    }
+}
+
 /// Opens a `message` tag with its role and optional non-empty `name` attribute.
-fn push_open_message(out: &mut Vec<PromptSegment>, role: StaticAttr, obj: &Map<String, Value>) {
-    if let Some(name) = nonempty_name(obj) {
+fn push_open_message(out: &mut Vec<PromptSegment>, role: StaticAttr, name: Option<&str>) {
+    if let Some(name) = name.filter(|s| !s.is_empty()) {
         push_open_tag(
             out,
             "message",
@@ -559,9 +652,14 @@ fn push_open_message(out: &mut Vec<PromptSegment>, role: StaticAttr, obj: &Map<S
 }
 
 /// A whole `message` element with its role, optional non-empty `name`, and content.
-fn push_role_message(out: &mut Vec<PromptSegment>, role: StaticAttr, obj: &Map<String, Value>) {
-    push_open_message(out, role, obj);
-    push_content(out, obj.get("content"));
+fn push_role_message(
+    out: &mut Vec<PromptSegment>,
+    role: StaticAttr,
+    name: Option<&str>,
+    content: Option<&Value>,
+) {
+    push_open_message(out, role, name);
+    push_content(out, content);
     push_close_tag(out, "message");
     push_end_of_msg(out);
 }
@@ -579,26 +677,6 @@ fn push_message(
     push_end_of_msg(out);
 }
 
-/// A user message: a `message` element with its role and name.
-fn push_user_message(out: &mut Vec<PromptSegment>, obj: &Map<String, Value>) {
-    push_role_message(out, static_attr!("user"), obj);
-}
-
-/// A system message: a dynamic tool declaration when it carries tools, a
-/// `message` element with its role and name otherwise.
-fn push_system_message(out: &mut Vec<PromptSegment>, obj: &Map<String, Value>) -> Result<()> {
-    if let Some(tools) = obj
-        .get("tools")
-        .and_then(Value::as_array)
-        .filter(|tools| !tools.is_empty())
-    {
-        push_tool_declare(out, tools, true)?;
-    } else {
-        push_role_message(out, static_attr!("system"), obj);
-    }
-    Ok(())
-}
-
 /// The most recent assistant turn's `tool_calls` and how many tool results
 /// have followed it, so a tool message without a name resolves one by
 /// position (the Python module-local state).
@@ -611,8 +689,8 @@ struct ToolCallCursor<'a> {
 impl<'a> ToolCallCursor<'a> {
     /// An assistant turn: its tool calls are the current ones, the result
     /// count starts over.
-    fn start_turn(&mut self, assistant: &'a Map<String, Value>) {
-        self.current_tool_calls = assistant.get("tool_calls").and_then(Value::as_array);
+    fn start_turn(&mut self, tool_calls: Option<&'a Vec<Value>>) {
+        self.current_tool_calls = tool_calls;
         self.tool_index = 0;
     }
 
@@ -677,14 +755,12 @@ fn attr_index<'a>(n: usize, buf: &'a mut [u8; 20]) -> AttrVal<'a> {
 /// turn's results.
 fn push_tool_message(
     out: &mut Vec<PromptSegment>,
-    obj: &Map<String, Value>,
+    name: Option<&str>,
+    content: Option<&Value>,
     cursor: &mut ToolCallCursor<'_>,
 ) -> Result<()> {
     let tool_index = cursor.next_index();
-    let tool_name = obj
-        .get("tool")
-        .and_then(Value::as_str)
-        .or_else(|| obj.get("name").and_then(Value::as_str))
+    let tool_name = name
         .or_else(|| cursor.name_by_position(tool_index))
         .ok_or_else(|| {
             anyhow!(
@@ -701,7 +777,7 @@ fn push_tool_message(
             ("tool", AttrVal::Dynamic(tool_name)),
             ("index", idx),
         ],
-        obj.get("content"),
+        content,
     );
     Ok(())
 }
@@ -710,11 +786,13 @@ fn push_tool_message(
 /// body is the turn's channels ([`render_assistant_segments`]).
 fn push_assistant_message(
     out: &mut Vec<PromptSegment>,
-    obj: &Map<String, Value>,
-    thinking: bool,
+    name: Option<&str>,
+    content: Option<&Value>,
+    tool_calls: Option<&Vec<Value>>,
+    think: Option<Option<&Value>>,
 ) -> Result<()> {
-    push_open_message(out, static_attr!("assistant"), obj);
-    render_assistant_segments(out, obj, thinking)?;
+    push_open_message(out, static_attr!("assistant"), name);
+    render_assistant_segments(out, content, tool_calls, think)?;
     push_close_tag(out, "message");
     push_end_of_msg(out);
     Ok(())
@@ -922,10 +1000,15 @@ fn push_content(out: &mut Vec<PromptSegment>, content: Option<&Value>) {
         Some(Value::String(s)) => push_message_text(out, s),
         Some(Value::Array(parts)) => {
             for part in parts {
-                let ty = part.get("type").and_then(Value::as_str);
-                if matches!(ty, Some("image") | Some("image_url")) {
+                let Some(obj) = part.as_object() else {
+                    continue;
+                };
+                let (ty, text) = small_map::get_pair(obj, "type", "text", SMALL_OBJECT_MAX, |ty| {
+                    !matches!(ty.and_then(Value::as_str), Some("image" | "image_url"))
+                });
+                if matches!(ty.and_then(Value::as_str), Some("image" | "image_url")) {
                     push_static_control(out, MEDIA_ANCHOR);
-                } else if let Some(text) = part.get("text").and_then(Value::as_str) {
+                } else if let Some(text) = text.and_then(Value::as_str) {
                     push_message_text(out, text);
                 }
             }
@@ -1033,20 +1116,15 @@ fn push_response_format(
 
 fn render_assistant_segments(
     out: &mut Vec<PromptSegment>,
-    msg: &Map<String, Value>,
-    thinking: bool,
+    content: Option<&Value>,
+    tool_calls: Option<&Vec<Value>>,
+    think: Option<Option<&Value>>,
 ) -> Result<()> {
     // The `<think>` channel is structural: in thinking mode every assistant
     // message carries the open/close tags even when there is no reasoning content
     // to fill in. In non-thinking mode the channel is dropped entirely. Mirrors
     // the Python `_render_assistant_segments(..., thinking)`.
-    if thinking {
-        // `reasoning_content or reasoning` — Python truthiness picks the first
-        // non-falsy value, falling back to `reasoning` otherwise.
-        let reasoning = msg
-            .get("reasoning_content")
-            .filter(|v| is_truthy(v))
-            .or_else(|| msg.get("reasoning"));
+    if let Some(reasoning) = think {
         push_open_tag(out, "think", &[]);
         if let Some(rc) = reasoning {
             push_text_cow(out, plain_string(rc));
@@ -1055,19 +1133,20 @@ fn render_assistant_segments(
     }
 
     push_open_tag(out, "response", &[]);
-    push_content(out, msg.get("content"));
+    push_content(out, content);
     push_close_tag(out, "response");
 
-    if let Some(tool_calls) = msg
-        .get("tool_calls")
-        .and_then(Value::as_array)
-        .filter(|a| !a.is_empty())
-    {
+    if let Some(tool_calls) = tool_calls.filter(|a| !a.is_empty()) {
         push_open_tag(out, "tools", &[]);
         for (idx, tool_call) in tool_calls.iter().enumerate() {
             let fnobj = function_or_self(tool_call);
-            let name = fnobj
-                .get("name")
+            let (name, arguments) = match fnobj.as_object() {
+                Some(obj) => small_map::get_pair(obj, "name", "arguments", SMALL_OBJECT_MAX, |n| {
+                    n.and_then(Value::as_str).is_some()
+                }),
+                None => (None, None),
+            };
+            let name = name
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow!("Kimi K3 tool call is missing a function name"))?;
             let mut buf = [0u8; 20];
@@ -1077,7 +1156,7 @@ fn render_assistant_segments(
                 "call",
                 &[("tool", AttrVal::Dynamic(name)), ("index", idx)],
             );
-            let resolved = resolve_tool_arguments(fnobj.get("arguments"));
+            let resolved = resolve_tool_arguments(arguments);
             if let NormalizedArgs::JsonBlock(block) = resolved {
                 push_open_tag(
                     out,
@@ -1112,16 +1191,13 @@ fn render_assistant_segments(
 /// present, otherwise treat the tool-call object itself as the function shape
 /// (arguments are attached at the top level in that case).
 fn function_or_self(tool_call: &Value) -> &Value {
-    match tool_call.get("function") {
+    match tool_call
+        .as_object()
+        .and_then(|o| small_map::get(o, "function", SMALL_OBJECT_MAX))
+    {
         Some(f) if f.is_object() => f,
         _ => tool_call,
     }
-}
-
-fn nonempty_name(obj: &Map<String, Value>) -> Option<&str> {
-    obj.get("name")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
 }
 
 // ---------------------------------------------------------------------------
@@ -1326,9 +1402,15 @@ impl<'a> ToolCallIndex<'a> {
     }
 
     fn match_message(&self, msg: &Value) -> Option<(usize, Option<&'a str>)> {
-        let key = msg
-            .get("tool_call_id")
-            .or_else(|| msg.get("id"))
+        let (tool_call_id, id) = small_map::get_pair(
+            msg.as_object()?,
+            "tool_call_id",
+            "id",
+            SMALL_OBJECT_MAX,
+            |v| v.is_none(),
+        );
+        let key = tool_call_id
+            .or(id)
             .filter(|v| !v.is_null())
             .map(scalar_str)?;
         match self {
@@ -1342,17 +1424,20 @@ impl<'a> ToolCallIndex<'a> {
 }
 
 fn raw_call_id(tool_call: &Value) -> Option<&Value> {
-    tool_call.as_object()?.get("id").filter(|v| !v.is_null())
+    small_map::get(tool_call.as_object()?, "id", SMALL_OBJECT_MAX).filter(|v| !v.is_null())
 }
 
 fn tool_call_name(tool_call: &Value) -> Option<&str> {
-    function_or_self(tool_call)
-        .get("name")
-        .and_then(Value::as_str)
+    small_map::get(
+        function_or_self(tool_call).as_object()?,
+        "name",
+        SMALL_OBJECT_MAX,
+    )
+    .and_then(Value::as_str)
 }
 
 fn assistant_tool_calls(msg: &Value) -> Option<&[Value]> {
-    msg.get("tool_calls")
+    small_map::get(msg.as_object()?, "tool_calls", SMALL_OBJECT_MAX)
         .and_then(Value::as_array)
         .filter(|a| !a.is_empty())
         .map(Vec::as_slice)
@@ -1397,9 +1482,15 @@ fn find_dirty_tool_run<'a>(messages: &'a [Value]) -> Option<(usize, ToolCallInde
         if run.iter().enumerate().try_fold(false, |dirty, (off, msg)| {
             let (pos, name) = index.match_message(msg)?;
             let cur = msg
-                .get("tool")
-                .and_then(Value::as_str)
-                .or_else(|| msg.get("name").and_then(Value::as_str))
+                .as_object()
+                .and_then(|o| {
+                    let (tool, name) =
+                        small_map::get_pair(o, "tool", "name", SMALL_OBJECT_MAX, |t| {
+                            t.and_then(Value::as_str).is_none()
+                        });
+                    tool.and_then(Value::as_str)
+                        .or_else(|| name.and_then(Value::as_str))
+                })
                 .or_else(|| name_by_position(calls, base + off + 1));
             let changed = dirty || pos < prev || name.is_some_and(|nm| cur != Some(nm));
             prev = pos;
@@ -1492,7 +1583,7 @@ fn normalize_from<'a>(messages: &'a [Value], at: (usize, ToolCallIndex<'a>)) -> 
 fn role_of(message: &Value) -> Option<&str> {
     message
         .as_object()
-        .and_then(|o| o.get("role"))
+        .and_then(|o| small_map::get(o, "role", SMALL_OBJECT_MAX))
         .and_then(Value::as_str)
 }
 
