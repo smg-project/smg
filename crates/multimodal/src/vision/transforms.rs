@@ -4331,52 +4331,22 @@ mod avx2 {
             NEAR_STEPS, PAIRED_G1_CALLS,
         };
 
-        #[cfg(target_feature = "avx2")]
-        #[expect(
-            clippy::too_many_arguments,
-            reason = "mirrors the multiversioned helper signature"
-        )]
-        fn invoke_pair_g1_c3(
-            row_a: &[u8],
-            row_b: &[u8],
-            fours: usize,
-            near: usize,
-            kernel: &FixedKernel,
-            split: &SplitTaps,
-            out_a: &mut [u8],
-            out_b: &mut [u8],
-        ) {
-            let _ = (row_b, fours, near, kernel, split, out_a, out_b);
-            let _ = super::slice16(row_a, 0);
-        }
-
         #[cfg(not(target_feature = "avx2"))]
         #[multiversion::multiversion(targets("x86_64+avx2"))]
-        #[expect(
-            clippy::too_many_arguments,
-            reason = "forwards directly to h_whole_fours_pair_g1"
-        )]
         fn invoke_pair_g1_c3(
-            row_a: &[u8],
-            row_b: &[u8],
+            rows: (&[u8], &[u8]),
             fours: usize,
             near: usize,
             kernel: &FixedKernel,
             split: &SplitTaps,
-            out_a: &mut [u8],
-            out_b: &mut [u8],
+            outs: (&mut [u8], &mut [u8]),
         ) {
             multiversion::target::match_target! {
-                "x86_64+avx2" => super::h_whole_fours_pair_g1::<3>(
-                    (row_a, row_b),
-                    fours,
-                    near,
-                    kernel,
-                    split,
-                    (out_a, out_b),
-                ),
+                "x86_64+avx2" => {
+                    super::h_whole_fours_pair_g1::<3>(rows, fours, near, kernel, split, outs);
+                }
                 _ => {
-                    let _ = (row_a, row_b, fours, near, kernel, split, out_a, out_b);
+                    let _ = (rows, fours, near, kernel, split, outs);
                 }
             }
         }
@@ -4689,24 +4659,52 @@ mod avx2 {
         }
 
         #[test]
-        #[should_panic(expected = "paired width-pass input row too short")]
+        #[cfg_attr(
+            target_feature = "avx2",
+            ignore = "requires runtime AVX2 dispatch for the target_feature(avx2) kernel; runs on default build"
+        )]
         fn paired_g1_panics_on_short_row_instead_of_skipping_outputs() {
-            assert!(
-                std::arch::is_x86_feature_detected!("avx2"),
-                "paired width-pass input row too short"
-            );
-            let k = FixedKernel::new(
-                64,
-                64,
-                PilResizeFilter::Bicubic,
-                KernelQuantization::TorchUint8,
-            );
-            let split = SplitTaps::of_width::<3>(&k);
-            // Pass `near = 0` so all 4-output groups enter the far loop, with rows cut short of `x3 + 16`.
-            let short = vec![0x33_u8; 8];
-            let mut out_a = vec![0xa5_u8; 64 * 3];
-            let mut out_b = vec![0xa5_u8; 64 * 3];
-            invoke_pair_g1_c3(&short, &short, 8, 0, &k, &split, &mut out_a, &mut out_b);
+            #[cfg(not(target_feature = "avx2"))]
+            {
+                if !std::arch::is_x86_feature_detected!("avx2") {
+                    return;
+                }
+                let k = FixedKernel::new(
+                    64,
+                    64,
+                    PilResizeFilter::Bicubic,
+                    KernelQuantization::TorchUint8,
+                );
+                let split = SplitTaps::of_width::<3>(&k);
+                // Pass `near = 0` so all 4-output groups enter the far loop, with rows cut short of `x3 + 16`.
+                let short = vec![0x33_u8; 8];
+                let mut out_a = vec![0xa5_u8; 64 * 3];
+                let mut out_b = vec![0xa5_u8; 64 * 3];
+                PAIRED_G1_CALLS.with(|c| c.set(0));
+                let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    invoke_pair_g1_c3((&short, &short), 8, 0, &k, &split, (&mut out_a, &mut out_b));
+                }));
+                assert!(
+                    caught.is_err(),
+                    "short row must panic inside h_whole_fours_pair_g1"
+                );
+                if let Err(payload) = caught {
+                    let msg = payload
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("");
+                    assert!(
+                        msg.contains("paired width-pass input row too short"),
+                        "unexpected panic payload: {msg}"
+                    );
+                }
+                assert_eq!(
+                    PAIRED_G1_CALLS.with(std::cell::Cell::get),
+                    1,
+                    "panic must come from h_whole_fours_pair_g1"
+                );
+            }
         }
 
         #[test]
