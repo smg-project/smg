@@ -770,8 +770,10 @@ fn realtime_session_validated_json_direct_fast_path_matches_serde_parity() {
         ("flat_130_tools", format!(r#"{{"type":"realtime","model":"m","tools":{flat_130_tools}}}"#).into_bytes()),
         ("tool_choice_depth_125", format!(r#"{{"type":"realtime","model":"m","tool_choice":{{"type":"function","name":"f","x":{}}}}}"#, nested_arr(125)).into_bytes()),
         ("tool_choice_depth_126", format!(r#"{{"type":"realtime","model":"m","tool_choice":{{"type":"function","name":"f","x":{}}}}}"#, nested_arr(126)).into_bytes()),
-        ("tools_depth_124", format!(r#"{{"type":"realtime","model":"m","tools":[{{"type":"function","name":"f","x":{}}}]}}"#, nested_arr(124)).into_bytes()),
-        ("tools_depth_125", format!(r#"{{"type":"realtime","model":"m","tools":[{{"type":"function","name":"f","x":{}}}]}}"#, nested_arr(125)).into_bytes()),
+        ("tools_depth_124", format!(r#"{{"type":"realtime","model":"m","tools":{{"type":"function","name":"f","parameters":{{"items":{}}}}}}}"#, nested_arr(124)).into_bytes()),
+        ("tools_depth_125", format!(r#"{{"type":"realtime","model":"m","tools":{{"type":"function","name":"f","parameters":{{"items":{}}}}}}}"#, nested_arr(125)).into_bytes()),
+        ("tools_seq_depth_125", format!(r#"{{"type":"realtime","model":"m","tools":["function",null,null,{}]}}"#, nested_arr(125)).into_bytes()),
+        ("tools_seq_depth_126", format!(r#"{{"type":"realtime","model":"m","tools":["function",null,null,{}]}}"#, nested_arr(126)).into_bytes()),
         ("unknown_depth_126", format!(r#"{{"type":"realtime","model":"m","x":{}}}"#, nested_arr(126)).into_bytes()),
         ("unknown_depth_127", format!(r#"{{"type":"realtime","model":"m","x":{}}}"#, nested_arr(127)).into_bytes()),
         ("unknown_depth_128", format!(r#"{{"type":"realtime","model":"m","x":{}}}"#, nested_arr(128)).into_bytes()),
@@ -783,6 +785,11 @@ fn realtime_session_validated_json_direct_fast_path_matches_serde_parity() {
         let stock_ok = serde_json::from_slice::<RealtimeSessionCreateRequest>(raw)
             .ok()
             .filter(|r| r.validate().is_ok());
+        match *name {
+            "tools_depth_124" => assert!(stock_ok.is_some(), "tools_depth_124 must be accepted"),
+            "tools_depth_125" => assert!(stock_ok.is_none(), "tools_depth_125 must be rejected"),
+            _ => {}
+        }
         for (mode, body) in [
             ("single", Body::from(raw.clone())),
             ("pending_2frame", post_two_frame(raw)),

@@ -220,12 +220,9 @@ macro_rules! realtime_session_optional_fields {
 
         #[cfg(feature = "axum")] #[inline(always)]
         fn read_realtime_optional<'a>(f: RealtimeSessionField, req: &mut RealtimeSessionCreateRequest, v: &'a str, g: bool) -> Result<&'a str, bool> {
-            if matches!(f, RealtimeSessionField::Instructions) { return dj::opt_str(v, &mut req.instructions); }
-            match f {
-                RealtimeSessionField::Type => { let mut s = String::new(); dj::read_str(v, &mut s).filter(|_| s == "realtime").ok_or(false) }
-                RealtimeSessionField::Model => dj::opt_str(v, &mut req.model),
-                $( RealtimeSessionField::$variant => dj::into(v, &mut req.$field, g), )*
-            }
+            use RealtimeSessionField as F;
+            if matches!(f, F::Instructions) { return dj::opt_str(v, &mut req.instructions); }
+            match f { F::Type => { let mut s = String::new(); dj::read_str(v, &mut s).filter(|_| s == "realtime").ok_or(false) } F::Model => dj::opt_str(v, &mut req.model), $( F::$variant => dj::into(v, &mut req.$field, g), )* }
         }
     };
 }
@@ -251,6 +248,7 @@ realtime_session_optional_fields! {
 pub(crate) fn typed_poll_realtime_session<B: Into<bytes::Bytes>>(
     bytes: B,
 ) -> dj::DirectPoll<RealtimeSessionCreateRequest> {
+    use wire_default_realtime_session as wd;
     use RealtimeSessionField as F;
     type R = RealtimeSessionCreateRequest;
 
@@ -259,11 +257,14 @@ pub(crate) fn typed_poll_realtime_session<B: Into<bytes::Bytes>>(
         dj::cold_obj(
             rest,
             seen,
-            wire_default_realtime_session,
+            wd,
             seed,
             |req, seen, key, v| {
                 let Some(f) = F::from_str(key) else {
-                    return dj::skip_val(v);
+                    let s = dj::fj::skip_unknown(v);
+                    return s
+                        .or_else(|| dj::serde_val::<de::IgnoredAny>(v).map(|(_, n)| n))
+                        .ok_or(false);
                 };
                 let bit = f.bit();
                 (*seen & bit == 0).then_some(()).ok_or(false)?;
@@ -288,27 +289,29 @@ pub(crate) fn typed_poll_realtime_session<B: Into<bytes::Bytes>>(
         None => return dj::poll_stock_ready(bytes),
         Some(res) => {
             if let Err(((t, m), rest)) = res {
+                let c = dj::starts_compound(rest);
                 if rest.len() < 254
-                    || !dj::starts_compound(rest).is_some_and(|(k, _)| F::from_str(k).is_some())
+                    || !c.is_some_and(|(k, v)| v == b'{' && F::from_str(k).is_some())
                 {
-                    let s = (u16::from(t.is_some()) * F::Type.bit())
-                        | (u16::from(m.is_some()) * F::Model.bit());
-                    match cold(rest, s, |r| {
-                        r.model = m.map(str::to_owned).or_else(|| r.model.take());
-                    }) {
+                    let s = u16::from(t.is_some()) | (u16::from(m.is_some()) << 1);
+                    let f = |r: &mut R| r.model = m.map(str::to_owned).or_else(|| r.model.take());
+                    match cold(rest, s, f) {
                         Ok(p) => return p,
                         Err(false) => return dj::poll_stock_ready(bytes),
                         Err(true) => {}
                     }
                 }
             }
-            return dj::poll_in_place(bytes, wire_default_realtime_session, |r, d| {
-                r.deserialize_into(d)
-            });
+            let out = dj::poll_in_place(text, wd, |r, d| r.deserialize_into(d));
+            if out.is_ready() {
+                return out;
+            }
+            drop(out);
+            return dj::poll_stock_ready(bytes);
         }
     };
     drop(bytes);
-    let mut out = dj::Poll::Ready(Ok(dj::ValidatedJson(wire_default_realtime_session())));
+    let mut out = dj::Poll::Ready(Ok(dj::ValidatedJson(wd())));
     if let dj::Poll::Ready(Ok(dj::ValidatedJson(req))) = &mut out {
         (req.model, req.output_modalities) = (Some(model), audio());
         debug_assert!(req.validate().is_ok());
