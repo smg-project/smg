@@ -2518,8 +2518,9 @@ expect:
         refusal(&pair.replace("in_turn: true", "in_turn: true, attempts: 2")),
         format!("{shared}, so `attempts` cannot tell their requests apart")
     );
-    // Prefill worker counts are checked in the run alone; only the run knows single-worker routes.
+    // Prefill counts and `one_worker` check receipts in the run; only the run knows single-worker routes.
     parse(&pair.replace("in_turn: true", "worker: { p1: 1 }")).unwrap();
+    parse(&pair.replace("in_turn: true", "one_worker: true")).unwrap();
     // Without `in_turn: true`, or with single workers, no receipt is read.
     parse(&pair.replace(", in_turn: true", "")).unwrap();
     parse(
