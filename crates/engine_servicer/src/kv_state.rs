@@ -1406,8 +1406,19 @@ fn stored_event(
     .then(|| {
         tail.group_idx
             .and_then(|group| window_signals.iter().find(|(g, _, _)| *g == group))
+            .or(match window_signals {
+                [sole] => Some(sole),
+                _ => None,
+            })
     })
     .flatten();
+    let group_idx = if strip_group {
+        None
+    } else if let Some((group, _, _)) = signal {
+        Some(*group)
+    } else {
+        tail.group_idx
+    };
     let kv_cache_spec_kind = signal
         .map(|(_, kind, _)| kind.clone())
         .or_else(|| tail.kv_cache_spec_kind.clone());
@@ -1436,7 +1447,7 @@ fn stored_event(
             parent_block_hash: run[0].parent(),
             tier: tail.tier,
             medium: tail.medium.clone(),
-            group_idx: if strip_group { None } else { tail.group_idx },
+            group_idx,
             kv_cache_spec_kind,
             kv_cache_spec_sliding_window,
             locality: tail.locality,

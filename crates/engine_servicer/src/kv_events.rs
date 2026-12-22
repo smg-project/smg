@@ -1086,9 +1086,9 @@ impl Shared {
         self.generation
     }
 
-    fn lose_range(&mut self, index: usize, dp_rank: Option<i32>, from: u64, to: u64) {
+    fn lose_range(&mut self, index: usize, dp_rank: Option<i32>, from: u64, to: u64) -> bool {
         if to < from {
-            return;
+            return false;
         }
         let lost = (to - from).saturating_add(1);
         let record = &mut self.ranks[index];
@@ -1096,10 +1096,12 @@ impl Shared {
         record.cursor = Some(to);
         record.unknown_before = record.unknown_before.saturating_add(lost);
         self.counts.gap_batches_lost += lost;
-        if lost > GAP_CLEAR_THRESHOLD {
+        let cleared = lost > GAP_CLEAR_THRESHOLD;
+        if cleared {
             self.state.clear_rank(dp_rank);
         }
         self.snapshot_build = Weak::new();
+        cleared
     }
 
     /// Every source's normalizer counters summed.
@@ -2586,15 +2588,17 @@ impl Relaying<'_> {
                 };
                 // The publishers count from 0 (vLLM, SGLang) or 1 (the mock engine).
                 unknown_before = if head <= 1 { 0 } else { head };
-                {
+                let cleared = {
                     let mut shared = lock(self.shared);
                     if shared.ranks[self.index].cursor.is_some() {
                         // A live batch got in first and settled the start.
                         return true;
                     }
-                    if unknown_before > 0 {
-                        shared.lose_range(self.index, Some(self.source.rank), 0, head - 1);
-                    }
+                    unknown_before > 0
+                        && shared.lose_range(self.index, Some(self.source.rank), 0, head - 1)
+                };
+                if cleared {
+                    self.normalizer.clear_blocks(Some(self.source.rank));
                 }
                 first = Some(head);
                 expected = head;
@@ -2735,7 +2739,10 @@ impl Relaying<'_> {
 
     /// `from..=to` passed without batches: holes in the rank's window.
     fn lose(&mut self, from: u64, to: u64) {
-        lock(self.shared).lose_range(self.index, Some(self.source.rank), from, to);
+        let dp_rank = Some(self.source.rank);
+        if lock(self.shared).lose_range(self.index, dp_rank, from, to) {
+            self.normalizer.clear_blocks(dp_rank);
+        }
     }
 }
 

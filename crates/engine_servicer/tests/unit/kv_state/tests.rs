@@ -1844,3 +1844,54 @@ fn an_empty_multi_rank_snapshot_emits_chunks_for_whole_and_partial_ranks() {
         )
     );
 }
+
+#[test]
+fn sole_window_signal_stamps_different_group_fallback_blocks_in_snapshot() {
+    let device = KvCacheTier::Device;
+    let mut state = LiveState::new();
+    let mut window_g1 = stored(None, &[9], device);
+    if let Some(kv_cache_event::Data::Stored(s)) = &mut window_g1.data {
+        s.group_idx = Some(1);
+        s.kv_cache_spec_kind = Some("sliding_window".to_string());
+        s.kv_cache_spec_sliding_window = Some(128);
+    }
+    let mut kindless_g2 = stored(None, &[1], device);
+    if let Some(kv_cache_event::Data::Stored(s)) = &mut kindless_g2.data {
+        s.group_idx = Some(2);
+        s.kv_cache_spec_kind = None;
+    }
+
+    state.apply(&batch(1, Some(0), vec![window_g1]));
+    state.clear_rank(Some(0));
+    state.apply(&batch(2, Some(0), vec![kindless_g2]));
+
+    let direct: Vec<_> = SnapshotChunks::at(state.snapshot(), 2, 2.0, 1_025).collect();
+    let mut copy = state.begin_snapshot();
+    let _ = state.copy_snapshot(&mut copy, 1);
+    let mut real_main = stored(None, &[2], device);
+    if let Some(kv_cache_event::Data::Stored(s)) = &mut real_main.data {
+        s.group_idx = Some(0);
+        s.kv_cache_spec_kind = Some("full_attention".to_string());
+    }
+    state.apply(&batch(3, Some(0), vec![real_main]));
+    while !state.copy_snapshot(&mut copy, 10).0 {}
+    let stepped: Vec<_> = SnapshotChunks::at(copy.finish(), 2, 2.0, 1_025).collect();
+
+    for chunks in [&direct, &stepped] {
+        let block = chunks
+            .iter()
+            .flat_map(|c| &c.events)
+            .find_map(|ev| match &ev.data {
+                Some(kv_cache_event::Data::Stored(s))
+                    if s.blocks.iter().any(|b| b.block_hash == 1) =>
+                {
+                    Some(s)
+                }
+                _ => None,
+            })
+            .expect("hash 1 replayed");
+        assert_eq!(block.group_idx, Some(1));
+        assert_eq!(block.kv_cache_spec_kind.as_deref(), Some("sliding_window"));
+        assert_eq!(block.kv_cache_spec_sliding_window, Some(128));
+    }
+}

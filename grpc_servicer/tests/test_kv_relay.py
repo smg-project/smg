@@ -733,6 +733,10 @@ def test_out_of_range_multimodal_offsets_stay_opaque_and_unverifiable():
     assert kv_relay._extra_key(["mm", max_i64 + 1]) is None
     assert kv_relay._extra_key(["mm", min_i64 - 1]) is None
     assert kv_relay._extra_key(["mm", (1 << 64) - 1]) is None
+    assert kv_relay._extra_key(["mm", 1 << 64]) is None
+    assert kv_relay._extra_key(["mm", -(1 << 64) - 1]) is None
+    assert kv_relay._extra_keys([[["mm", 1 << 64]]]) == [[("opaque",)]]
+    assert kv_relay._vllm_hash_keys([("opaque",)], 0) is kv_relay._UNVERIFIABLE
 
     max_digest = kv_relay.vllm_block(None, [1, 2, 3, 4], [("mm", "mm-max", max_i64)])
     max_hash = kv_relay.vllm_event_int(max_digest)

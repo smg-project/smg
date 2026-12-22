@@ -4828,3 +4828,73 @@ fn late_lora_name_promotes_next_distinct_extra_key_as_salt() {
         assert_eq!(child.cache_salt.as_deref(), Some("tenant-a"));
     }
 }
+
+#[test]
+fn clear_blocks_suppresses_non_main_removals_until_valid_store_readvertises() {
+    let main_store = |hash: i64| {
+        with(
+            with(store(&[hash], None, &[1, 2, 3, 4]), "group_idx", json!(0)),
+            "kv_cache_spec_kind",
+            json!("full_attention"),
+        )
+    };
+    let window_g2 = |hash: i64, size: Value| {
+        with(
+            with(
+                with(store(&[hash], None, &[5, 6, 7, 8]), "group_idx", json!(2)),
+                "kv_cache_spec_kind",
+                json!("sliding_window"),
+            ),
+            "kv_cache_spec_sliding_window",
+            size,
+        )
+    };
+    let malformed_g2 = |hash: i64| {
+        with(
+            window_g2(hash, json!(128)),
+            "parent_block_hash",
+            json!("bad"),
+        )
+    };
+    let kindless_g2 = |hash: i64| {
+        with(
+            with(store(&[hash], None, &[1, 2, 3, 4]), "group_idx", json!(2)),
+            "kv_cache_spec_kind",
+            Value::Null,
+        )
+    };
+    let remove_g2 = |hash: i64| with(remove(&[hash]), "group_idx", json!(2));
+
+    // After AllBlocksCleared + rejected group-2 store, kind-less group-2 removals stay suppressed
+    // until a valid store (kinded or kind-less with cached spec) re-advertises group 2.
+    let (batches, normalizer) = normalize_all(vec![
+        one(vec![main_store(10), window_g2(9, json!(128))]),
+        one(vec![json!({"type": "AllBlocksCleared"}), main_store(1)]),
+        one(vec![malformed_g2(1), remove_g2(1)]),
+        one(vec![kindless_g2(2), window_g2(3, json!(0))]),
+        one(vec![remove_g2(1)]),
+    ]);
+
+    assert!(
+        batches[2].events.is_empty(),
+        "group-2 removal after clear and malformed store must be suppressed: {:?}",
+        batches[2].events
+    );
+    assert_eq!(
+        normalizer
+            .counts()
+            .dropped(DropReason::NonMainAttentionGroup),
+        1
+    );
+    assert_eq!(batches[3].events.len(), 2);
+    let kindless_readv = stored(&batches[3].events[0]);
+    assert_eq!(
+        kindless_readv.kv_cache_spec_kind.as_deref(),
+        Some("sliding_window")
+    );
+    assert_eq!(kindless_readv.kv_cache_spec_sliding_window, Some(128));
+    let zero_win_readv = stored(&batches[3].events[1]);
+    assert_eq!(zero_win_readv.kv_cache_spec_sliding_window, Some(128));
+    assert_eq!(batches[4].events.len(), 1);
+    assert_eq!(removed(&batches[4].events[0]).group_idx, Some(2));
+}

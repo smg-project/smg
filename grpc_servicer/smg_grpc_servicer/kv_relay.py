@@ -1273,8 +1273,6 @@ def _vllm_hash_keys(keys, index: int):
         if key[0] == "text" and index == 0:
             tagged.append(("cache_salt", key[1]))
         elif key[0] == "multimodal":
-            if not -(2**64) <= key[2] < 2**64:
-                return _UNVERIFIABLE
             tagged.append(("mm", key[1], key[2]))
         elif key[0] == "blob":
             tagged.append(("prompt_embeds", key[1]))

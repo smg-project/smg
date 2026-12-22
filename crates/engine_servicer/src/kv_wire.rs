@@ -1662,7 +1662,7 @@ impl Normalizer {
                     prefer_positive_window(*sliding_window, tail.kv_cache_spec_sliding_window);
             } else if tail.kv_cache_spec_kind.as_ref() == Some(kind) {
                 tail.kv_cache_spec_sliding_window =
-                    tail.kv_cache_spec_sliding_window.or(*sliding_window);
+                    prefer_positive_window(tail.kv_cache_spec_sliding_window, *sliding_window);
             }
         }
     }
@@ -1718,12 +1718,22 @@ impl Normalizer {
                 };
                 if state.suppressed_groups.contains(&g) {
                     if let Some((kind, win)) = valid_non_main_store(&mut self.seen, s, main_seen) {
-                        let prev = kinds
-                            .get(&g)
-                            .filter(|(prev_kind, _)| *prev_kind == kind)
-                            .and_then(|(_, prev_win)| *prev_win);
-                        if s.tail.kv_cache_spec_sliding_window.is_none() {
-                            s.tail.kv_cache_spec_sliding_window = win.or(prev);
+                        let prev = prefer_positive_window(
+                            kinds
+                                .get(&g)
+                                .filter(|(prev_kind, _)| *prev_kind == kind)
+                                .and_then(|(_, prev_win)| *prev_win),
+                            state
+                                .advertised_specs
+                                .get(&g)
+                                .filter(|(adv_kind, _)| *adv_kind == kind)
+                                .and_then(|(_, adv_win)| *adv_win),
+                        );
+                        if s.tail
+                            .kv_cache_spec_sliding_window
+                            .is_none_or(|size| size == 0)
+                        {
+                            s.tail.kv_cache_spec_sliding_window = prefer_positive_window(win, prev);
                         }
                         kinds.insert(g, (kind, prefer_positive_window(win, prev)));
                     } else if s.tail.kv_cache_spec_kind.is_none() {
@@ -1785,6 +1795,11 @@ impl Normalizer {
         if let Some(state) = self.ranks.get_mut(&rank) {
             state.tiers.clear();
             state.window_forwarded.clear();
+            for (&group, &main) in &state.groups {
+                if !main {
+                    state.suppressed_groups.insert(group);
+                }
+            }
         }
     }
 
@@ -1861,7 +1876,11 @@ impl Normalizer {
             };
             if !main {
                 let suppressed = state.suppressed_groups.contains(&group);
-                if learn_group && tail.kv_cache_spec_kind.is_none() && suppressed {
+                if learn_group
+                    && tail.kv_cache_spec_kind.is_none()
+                    && suppressed
+                    && !state.advertised_specs.contains_key(&group)
+                {
                     return Err(self.drop(DropReason::NonMainAttentionGroup, event_id));
                 }
                 lane = if !learn_group && (suppressed || state.groups.get(&group) != Some(&false)) {
@@ -1960,9 +1979,9 @@ impl Normalizer {
         if let (Some(g), Some(b)) = (stored.tail.group_idx, self.tier_mut(rank, tier)) {
             b.add_kindless_window(g, &stored.block_hashes);
         }
-        self.advertise_group(rank, &stored.tail);
         let mut tail = stored.tail;
         self.fill_advertised_spec(rank, &mut tail);
+        self.advertise_group(rank, &tail);
         Ok(self.forward_stored(
             blocks,
             stored.parent_block_hash,
@@ -2283,11 +2302,11 @@ impl Normalizer {
                     .unwrap_or_default(),
             })
             .collect();
-        self.advertise_group(rank, &stored.tail);
         let mut tail = stored.tail;
         if window_only {
             self.fill_advertised_spec(rank, &mut tail);
         }
+        self.advertise_group(rank, &tail);
         Ok(self.forward_stored(
             blocks,
             stored.parent_block_hash,
