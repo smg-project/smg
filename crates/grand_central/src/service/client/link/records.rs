@@ -6,7 +6,7 @@ use std::{
     sync::{
         atomic::{
             AtomicU8,
-            Ordering::{AcqRel, Acquire, Release},
+            Ordering::{AcqRel, Acquire},
         },
         Arc,
     },
@@ -179,22 +179,43 @@ pub(super) struct Held {
     wait: Option<Arc<Mark>>,
 }
 
-// Provisional decode delivery gate: 0 open, 1 sending, 2 cancelled.
 #[derive(Clone, Debug)]
 pub(super) struct DecodeGate(Arc<AtomicU8>);
 
 impl DecodeGate {
-    pub(super) fn begin_send(&self) -> bool {
-        self.0.compare_exchange(0, 1, AcqRel, Acquire).is_ok()
+    const OPEN: u8 = 0;
+    const ACCEPTED: u8 = 1;
+    const CALLER_CANCELLED: u8 = 2;
+    const SESSION_CLOSED: u8 = 3;
+
+    fn new() -> Self {
+        Self(Arc::new(AtomicU8::new(Self::OPEN)))
     }
 
-    pub(super) fn cancel(&self) {
-        self.0.store(2, Release);
+    pub(super) fn accept(&self) -> bool {
+        self.0
+            .compare_exchange(Self::OPEN, Self::ACCEPTED, AcqRel, Acquire)
+            .is_ok()
     }
 
-    fn aborted(&self, close: bool) -> bool {
-        self.0.load(Acquire) == 2
-            || (close && self.0.compare_exchange(0, 2, AcqRel, Acquire).is_ok())
+    pub(super) fn cancel_by_caller(&self) -> bool {
+        self.0
+            .compare_exchange(Self::OPEN, Self::CALLER_CANCELLED, AcqRel, Acquire)
+            .is_ok()
+    }
+
+    fn cancel_by_session(&self) -> Result<(), u8> {
+        self.0
+            .compare_exchange(Self::OPEN, Self::SESSION_CLOSED, AcqRel, Acquire)
+            .map(|_| ())
+    }
+
+    fn state(&self) -> u8 {
+        self.0.load(Acquire)
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.state() == Self::OPEN
     }
 }
 
@@ -229,7 +250,7 @@ impl Decode {
         if !self.side.still_chosen() {
             return None;
         }
-        let gate = DecodeGate(Arc::new(AtomicU8::new(0)));
+        let gate = DecodeGate::new();
         let previous = Some(self.side.replaced_by(called));
         self.provisional = Some(Box::new(ProvisionalDecode {
             call,
@@ -240,37 +261,71 @@ impl Decode {
         Some(gate)
     }
 
-    pub(super) fn cancel_provisional(&mut self, session: u64, id: &[u8], prefill: bool) {
-        if self.side.sent.is_none() && self.side.request.as_slice() == id {
-            if let Some(prev) = self
-                .provisional
-                .as_mut()
-                .filter(|p| p.session == session)
-                .and_then(|p| {
-                    p.gate.cancel();
-                    p.previous.take()
-                })
-            {
-                let _ = self.side.replaced_by(prev);
-                if !prefill {
-                    self.side.dated_anew();
-                }
-            }
+    fn restore_previous(&mut self, prev: Held, prefill: bool) -> Held {
+        let replaced = self.side.replaced_by(prev);
+        if !prefill {
+            self.side.dated_anew();
         }
+        replaced
     }
 
-    pub(super) fn restore_provisional(&mut self, open: Option<u64>, prefill: bool) {
+    pub(super) fn cancel_provisional(
+        &mut self,
+        session: u64,
+        id: &[u8],
+        prefill: bool,
+    ) -> Option<(u64, DecodeGate)> {
+        if self.side.sent.is_some() || self.side.request.as_slice() != id {
+            return None;
+        }
+        let p = self.provisional.as_mut().filter(|p| p.session == session)?;
+        if p.gate.state() != DecodeGate::CALLER_CANCELLED && !p.gate.cancel_by_caller() {
+            return None;
+        }
+        let (call, gate, prev) = (p.call, p.gate.clone(), p.previous.take());
+        if let Some(prev) = prev {
+            let _ = self.restore_previous(prev, prefill);
+        }
+        Some((call, gate))
+    }
+
+    pub(super) fn reconcile_provisional(
+        &mut self,
+        open_session: Option<u64>,
+        prefill: bool,
+    ) -> (Option<Id>, bool) {
         if self.side.sent.is_some() {
             self.provisional = None;
-        } else if let Some(prev) = self.provisional.as_mut().and_then(|p| {
-            p.previous
-                .take_if(|_| p.gate.aborted(open != Some(p.session)))
-        }) {
-            let _ = self.side.replaced_by(prev);
-            if !prefill {
-                self.side.dated_anew();
-            }
+            return (None, false);
         }
+        let Some(p) = self.provisional.as_mut() else {
+            return (None, false);
+        };
+        let state = if open_session == Some(p.session) {
+            p.gate.state()
+        } else {
+            match p.gate.cancel_by_session() {
+                Ok(()) => {
+                    let cancelled = self
+                        .provisional
+                        .take()
+                        .and_then(|p| p.previous)
+                        .map(|prev| self.restore_previous(prev, prefill).request);
+                    return (cancelled, !prefill && self.side.still_chosen());
+                }
+                Err(state) => state,
+            }
+        };
+        match state {
+            DecodeGate::OPEN => {}
+            DecodeGate::CALLER_CANCELLED => {
+                if let Some(prev) = p.previous.take() {
+                    let _ = self.restore_previous(prev, prefill);
+                }
+            }
+            _ => self.provisional = None,
+        }
+        (None, false)
     }
 
     #[inline]
@@ -282,11 +337,11 @@ impl Decode {
         let Some(p) = self.provisional.take_if(|p| p.call == call) else {
             return false;
         };
-        if let Some(prev) = p.previous {
-            let _ = self.side.replaced_by(prev);
+        if p.gate.state() != DecodeGate::CALLER_CANCELLED && !p.gate.cancel_by_caller() {
+            return false;
         }
-        if !prefill {
-            self.side.dated_anew();
+        if let Some(prev) = p.previous {
+            let _ = self.restore_previous(prev, prefill);
         }
         true
     }

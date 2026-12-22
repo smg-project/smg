@@ -1892,6 +1892,15 @@ bindings:
             .expect("decode_of queued");
         let _ = within(peer.requests.next()).await.expect("decode_of sent");
 
+        let decode_facts = || {
+            Some(RequestFacts {
+                model: MODEL.to_owned(),
+                phase: Phase::Decode.into(),
+                budget_micros: 5_000_000,
+                ..RequestFacts::default()
+            })
+        };
+
         let peer_slot = Rc::new(RefCell::new(Some(peer)));
         let old_slot = Rc::new(RefCell::new(None));
         let retry_slot = Rc::new(RefCell::new(None));
@@ -1912,6 +1921,7 @@ bindings:
                     DecideRequest {
                         decode_of: Some(retry_lease),
                         again: true,
+                        facts: decode_facts(),
                         ..request(2)
                     },
                     None,
@@ -1936,6 +1946,12 @@ bindings:
         drop(old_slot.borrow_mut().take());
         let mut next_peer = peer_slot.borrow_mut().take().expect("replacement peer");
         let _retry = retry_slot.borrow_mut().take().expect("retry in flight");
+        let emitted_retry = within(next_peer.requests.next())
+            .await
+            .expect("emitted retry request");
+        assert_eq!(emitted_retry.request_id, vec![2]);
+        assert_eq!(emitted_retry.decode_of, Some(retry_lease));
+        assert!(emitted_retry.again);
 
         let mut redial_hello = within(next_peer.reports.next())
             .await
@@ -1974,20 +1990,9 @@ bindings:
             .expect("decide stream")
             .into_inner();
         dec_tx
-            .send(DecideRequest {
-                request_id: vec![2],
-                decode_of: Some(retry_lease),
-                again: true,
-                facts: Some(RequestFacts {
-                    model: MODEL.to_owned(),
-                    phase: Phase::Decode.into(),
-                    budget_micros: 5_000_000,
-                    ..RequestFacts::default()
-                }),
-                ..DecideRequest::default()
-            })
+            .send(emitted_retry)
             .await
-            .expect("send again decode_of");
+            .expect("send emitted again decode_of");
         let again_answer = loop {
             let msg = within(dec_in.message())
                 .await
@@ -2050,9 +2055,8 @@ bindings:
         drop(fresh_tx);
         drop(fresh_in);
 
-        // Case 2: redial before Pending::drop (session closes while read_decide is unlocked)
-        // must also restore chosen_w before Hello, wake Pending with Ended, and charge chosen_w
-        // rather than provisional_w on fallback Dispatched(Decode, 0).
+        // Case 2: redial before Pending::drop restores chosen_w before Hello, wakes Pending with
+        // Ended without emitting Released(Decode), and auto-marks a post-Ended retry again:true.
         let fallback_lease = (1u64 << LeaseId::MINTED_UNDER) | 94;
         let mut fb_peer = Peer::speaking(8, PAGED_FROM);
         fb_peer.read_hello().await;
@@ -2101,30 +2105,11 @@ bindings:
 
         let fb_peer_slot = Rc::new(RefCell::new(Some(fb_peer)));
         let fb_old_slot = Rc::new(RefCell::new(None));
-        let fb_retry_slot = Rc::new(RefCell::new(None));
-        let (fb_peer_hook, fb_old_hook, fb_retry_hook, fb_link_hook) = (
-            Rc::clone(&fb_peer_slot),
-            Rc::clone(&fb_old_slot),
-            Rc::clone(&fb_retry_slot),
-            fb_link.clone(),
-        );
+        let (fb_peer_hook, fb_old_hook) = (Rc::clone(&fb_peer_slot), Rc::clone(&fb_old_slot));
         let _clear_fb = session::test_hook::on_before_decide_send(move || {
             let mut peer_ref = fb_peer_hook.borrow_mut();
             let peer_mut = peer_ref.as_mut().expect("peer stands");
             *fb_old_hook.borrow_mut() = Some(peer_mut.redial_speaking(8, PAGED_FROM));
-            let retry = fb_link_hook
-                .shared
-                .begin_kept(
-                    DecideRequest {
-                        decode_of: Some(fallback_lease),
-                        again: true,
-                        ..request(11)
-                    },
-                    None,
-                    0,
-                )
-                .expect("again retry queued");
-            *fb_retry_hook.borrow_mut() = Some(retry);
         });
         fb_link.shared.read_decide(
             fb_session,
@@ -2141,7 +2126,6 @@ bindings:
         );
         drop(fb_old_slot.borrow_mut().take());
         let mut fb_next = fb_peer_slot.borrow_mut().take().expect("replacement peer");
-        let _fb_retry = fb_retry_slot.borrow_mut().take().expect("retry");
         assert!(
             matches!(within(fb_pending.wait()).await, Err(DecisionUnavailable::Ended)),
             "session-closed provisional replacement must wake Pending with Ended instead of delivering provisional_w"
@@ -2149,6 +2133,35 @@ bindings:
 
         let mut fb_hello = within(fb_next.reports.next()).await.expect("fb hello");
         let mut fb_page = within(fb_next.reports.next()).await.expect("fb page");
+        assert!(
+            poll(pin!(fb_next.reports.next())).is_pending(),
+            "session-cancelled provisional decode must not emit Released(Decode) before asker retries"
+        );
+        assert!(fb_link.shared.state().line.is_empty());
+
+        // Retry only AFTER observing Ended, without manually setting again: true.
+        let _fb_retry = fb_link
+            .shared
+            .begin_kept(
+                DecideRequest {
+                    decode_of: Some(fallback_lease),
+                    facts: decode_facts(),
+                    ..request(11)
+                },
+                None,
+                0,
+            )
+            .expect("retry queued after Ended");
+        let emitted_fb_retry = within(fb_next.requests.next())
+            .await
+            .expect("emitted fb retry");
+        assert_eq!(emitted_fb_retry.request_id, vec![11]);
+        assert_eq!(emitted_fb_retry.decode_of, Some(fallback_lease));
+        assert!(
+            emitted_fb_retry.again,
+            "session-cancelled decode ask must be recorded unanswered so same-ID retry sets again:true"
+        );
+
         if let Some(gateway_frame::Frame::Hello(ref mut body)) = fb_hello.frame {
             body.gateway_id = FALLBACK_GW.to_owned();
         }
@@ -2170,6 +2183,33 @@ bindings:
             fb_welcome.frame,
             Some(controller_frame::Frame::Welcome(_))
         ));
+        let (fb_dec_tx, fb_dec_rx) = mpsc::channel(8);
+        let mut fb_dec_in = client
+            .decide(stating_decide(FALLBACK_GW, ReceiverStream::new(fb_dec_rx)))
+            .await
+            .expect("fb decide stream")
+            .into_inner();
+        fb_dec_tx
+            .send(emitted_fb_retry)
+            .await
+            .expect("send emitted fb retry");
+        let fb_again_answer = loop {
+            let msg = within(fb_dec_in.message())
+                .await
+                .expect("fb decide ok")
+                .expect("fb decide frame");
+            match msg.answer {
+                Some(decide_answer::Answer::Credit(_)) => continue,
+                other => break other,
+            }
+        };
+        assert!(
+            matches!(
+                fb_again_answer,
+                Some(decide_answer::Answer::Decision(ref d)) if d.leases.is_empty()
+            ),
+            "emitted retry after session cancellation must see chosen decode, got {fb_again_answer:?}"
+        );
 
         let chosen_before = holder.object_of(chosen_w).expect("chosen obj").load();
         let prov_before = holder.object_of(provisional_w).expect("prov obj").load();
@@ -2207,6 +2247,430 @@ bindings:
         );
         let fb_gateway = GatewayId(fingerprint(FALLBACK_GW.as_bytes()));
         assert_eq!(MemoryStore::live(&store, fb_gateway), 1);
+        drop(fb_dec_tx);
+        drop(fb_dec_in);
+        drop(fb_tx);
+        drop(fb_in);
+
+        // Case 3: redial after read_decide sent into Pending (before acceptance) cancels the gate,
+        // restores chosen_w before Hello, skips Released(Decode), and auto-marks retry again:true.
+        const POST_SEND_GW: &str = "gateway-post-send";
+        let ps_lease = (1u64 << LeaseId::MINTED_UNDER) | 95;
+        let mut ps_peer = Peer::speaking(8, PAGED_FROM);
+        ps_peer.read_hello().await;
+        let ps_link = ps_peer.link.clone();
+        let ps_session = ps_link.session().expect("session stands");
+        let ps_pair = ps_link
+            .shared
+            .begin_kept(request(20), None, 0)
+            .expect("pair queued");
+        let _ = within(ps_peer.requests.next()).await.expect("pair sent");
+        ps_link.shared.read_decide(
+            ps_session,
+            DecideAnswer {
+                request_id: vec![20],
+                term: WELCOME_TERM,
+                answer: Some(picked_prefill_with_chosen_decode(
+                    ps_lease,
+                    prefill_w.0,
+                    chosen_w.0,
+                )),
+                encode: None,
+            },
+        );
+        let _ = within(ps_pair.wait()).await.expect("pair delivered");
+        ps_link.queue_frame(gateway_frame::Frame::Dispatched(Dispatched {
+            lease_id: ps_lease,
+            target_index: 0,
+            side: Side::Prefill.into(),
+            since_decision_micros: 0,
+        }));
+        let _ = within(ps_peer.reports.next()).await.expect("dispatch");
+        let ps_pending = ps_link
+            .shared
+            .begin_kept(
+                DecideRequest {
+                    decode_of: Some(ps_lease),
+                    ..request(21)
+                },
+                None,
+                0,
+            )
+            .expect("decode_of queued");
+        let _ = within(ps_peer.requests.next())
+            .await
+            .expect("decode_of sent");
+        // read_decide runs all the way through sender.send before Pending polls.
+        ps_link.shared.read_decide(
+            ps_session,
+            DecideAnswer {
+                request_id: vec![21],
+                term: WELCOME_TERM,
+                answer: Some(picked_decode_call(ps_lease, prefill_w.0, provisional_w.0)),
+                encode: None,
+            },
+        );
+        let _ps_old = ps_peer.redial_speaking(8, PAGED_FROM);
+        drop(ps_pending);
+        let _ps_retry = ps_link
+            .shared
+            .begin_kept(
+                DecideRequest {
+                    decode_of: Some(ps_lease),
+                    facts: decode_facts(),
+                    ..request(21)
+                },
+                None,
+                0,
+            )
+            .expect("post-send retry queued");
+        let emitted_ps_retry = within(ps_peer.requests.next())
+            .await
+            .expect("emitted post-send retry");
+        assert!(
+            emitted_ps_retry.again,
+            "post-send pre-accept redial must mark cancelled ask unanswered so retry sets again:true"
+        );
+        let mut ps_hello = within(ps_peer.reports.next()).await.expect("ps hello");
+        let mut ps_page = within(ps_peer.reports.next()).await.expect("ps page");
+        assert!(
+            poll(pin!(ps_peer.reports.next())).is_pending(),
+            "dropping Pending after post-send session cancellation must not emit Released(Decode)"
+        );
+        assert!(ps_link.shared.state().line.is_empty());
+        if let Some(gateway_frame::Frame::Hello(ref mut body)) = ps_hello.frame {
+            body.gateway_id = POST_SEND_GW.to_owned();
+        }
+        let (ps_tx, ps_rx) = mpsc::channel(16);
+        let mut ps_in = client
+            .session(stating(POST_SEND_GW, ReceiverStream::new(ps_rx)))
+            .await
+            .expect("post-send session")
+            .into_inner();
+        ps_hello.term_floor = leading;
+        ps_page.term_floor = leading;
+        ps_tx.send(ps_hello).await.expect("send ps hello");
+        ps_tx.send(ps_page).await.expect("send ps page");
+        let ps_welcome = within(ps_in.message())
+            .await
+            .expect("ps welcome ok")
+            .expect("ps welcome frame");
+        assert!(matches!(
+            ps_welcome.frame,
+            Some(controller_frame::Frame::Welcome(_))
+        ));
+        let (ps_dec_tx, ps_dec_rx) = mpsc::channel(8);
+        let mut ps_dec_in = client
+            .decide(stating_decide(POST_SEND_GW, ReceiverStream::new(ps_dec_rx)))
+            .await
+            .expect("ps decide stream")
+            .into_inner();
+        ps_dec_tx
+            .send(emitted_ps_retry)
+            .await
+            .expect("send emitted ps retry");
+        let ps_again_answer = loop {
+            let msg = within(ps_dec_in.message())
+                .await
+                .expect("ps decide ok")
+                .expect("ps decide frame");
+            match msg.answer {
+                Some(decide_answer::Answer::Credit(_)) => continue,
+                other => break other,
+            }
+        };
+        assert!(
+            matches!(
+                ps_again_answer,
+                Some(decide_answer::Answer::Decision(ref d)) if d.leases.is_empty()
+            ),
+            "post-send pre-accept redial must restore chosen_w for fresh controller retry, got {ps_again_answer:?}"
+        );
+        let ps_chosen_before = holder.object_of(chosen_w).expect("chosen obj").load();
+        let ps_prov_before = holder.object_of(provisional_w).expect("prov obj").load();
+        ps_tx
+            .send(GatewayFrame {
+                seq: 3,
+                term_floor: leading,
+                frame: Some(gateway_frame::Frame::Dispatched(Dispatched {
+                    lease_id: ps_lease,
+                    target_index: 0,
+                    side: Side::Decode.into(),
+                    since_decision_micros: 0,
+                })),
+            })
+            .await
+            .expect("send ps fallback decode dispatch");
+        ps_tx
+            .send(hello(POST_SEND_GW, leading, 0, Vec::new()))
+            .await
+            .expect("send ps barrier hello");
+        let ps_barrier = loop {
+            match within(ps_in.message()).await {
+                Ok(Some(_)) => continue,
+                Ok(None) => panic!("ps session closed before barrier"),
+                Err(status) => break status,
+            }
+        };
+        assert_eq!(ps_barrier.code(), Code::FailedPrecondition);
+        let ps_chosen_after = holder.object_of(chosen_w).expect("chosen obj").load();
+        let ps_prov_after = holder.object_of(provisional_w).expect("prov obj").load();
+        assert_eq!(
+            (
+                ps_chosen_after - ps_chosen_before,
+                ps_prov_after - ps_prov_before,
+            ),
+            (1, 0),
+            "fallback Dispatched(Decode, 0) after post-send redial must charge chosen_w, not provisional_w"
+        );
+        drop(ps_dec_tx);
+        drop(ps_dec_in);
+        drop(ps_tx);
+        drop(ps_in);
+
+        // Case 4: redial to the original controller skips Released(Decode) and records the ask
+        // unanswered so a post-Ended again:false retry goes out with again:true and retakes it.
+        const ORIG_GW: &str = "gateway-orig";
+        let orig_gw = GatewayId(fingerprint(ORIG_GW.as_bytes()));
+        let (orig_tx1, orig_rx1) = mpsc::channel(16);
+        let mut orig_in1 = client
+            .session(stating(ORIG_GW, ReceiverStream::new(orig_rx1)))
+            .await
+            .expect("orig session 1")
+            .into_inner();
+        let mut orig_init = hello(ORIG_GW, leading, 0, Vec::new());
+        if let Some(gateway_frame::Frame::Hello(ref mut body)) = orig_init.frame {
+            body.resume = true;
+        }
+        orig_tx1.send(orig_init).await.expect("send orig hello 1");
+        let orig_w1 = within(orig_in1.message())
+            .await
+            .expect("orig welcome 1 ok")
+            .expect("orig welcome 1");
+        assert!(matches!(
+            orig_w1.frame,
+            Some(controller_frame::Frame::Welcome(_))
+        ));
+        let (orig_dec_tx1, orig_dec_rx1) = mpsc::channel(8);
+        let mut orig_dec_in1 = client
+            .decide(stating_decide(ORIG_GW, ReceiverStream::new(orig_dec_rx1)))
+            .await
+            .expect("orig decide 1")
+            .into_inner();
+        orig_dec_tx1
+            .send(DecideRequest {
+                request_id: vec![30],
+                decode_later: true,
+                facts: Some(RequestFacts {
+                    model: MODEL.to_owned(),
+                    phase: Phase::Prefill.into(),
+                    budget_micros: 5_000_000,
+                    ..RequestFacts::default()
+                }),
+                ..DecideRequest::default()
+            })
+            .await
+            .expect("send orig pair request");
+        let pair_decision = loop {
+            let msg = within(orig_dec_in1.message())
+                .await
+                .expect("orig pair ok")
+                .expect("orig pair frame");
+            match msg.answer {
+                Some(decide_answer::Answer::Credit(_)) => continue,
+                Some(decide_answer::Answer::Decision(decision)) => break decision,
+                other => panic!("expected pair Decision, got {other:?}"),
+            }
+        };
+        let orig_lease = pair_decision.leases[0].id;
+        orig_tx1
+            .send(GatewayFrame {
+                seq: 2,
+                term_floor: leading,
+                frame: Some(gateway_frame::Frame::Dispatched(Dispatched {
+                    lease_id: orig_lease,
+                    target_index: 0,
+                    side: Side::Prefill.into(),
+                    since_decision_micros: 0,
+                })),
+            })
+            .await
+            .expect("send orig prefill dispatch");
+        let wait_dispatched = Instant::now() + WAIT;
+        while store.dispatched_sides(orig_gw, true).is_empty() {
+            assert!(
+                Instant::now() < wait_dispatched,
+                "original controller never recorded prefill dispatch"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        let mut orig_peer = Peer::speaking(8, PAGED_FROM);
+        orig_peer.read_hello().await;
+        let orig_link = orig_peer.link.clone();
+        let orig_session = orig_link.session().expect("orig link stands");
+        let orig_pair_pending = orig_link
+            .shared
+            .begin_kept(request(30), None, 0)
+            .expect("orig pair queued");
+        let _ = within(orig_peer.requests.next())
+            .await
+            .expect("orig pair sent");
+        orig_link.shared.read_decide(
+            orig_session,
+            DecideAnswer {
+                request_id: vec![30],
+                term: WELCOME_TERM,
+                answer: Some(decide_answer::Answer::Decision(pair_decision)),
+                encode: None,
+            },
+        );
+        let _ = within(orig_pair_pending.wait())
+            .await
+            .expect("orig pair delivered");
+        orig_link.queue_frame(gateway_frame::Frame::Dispatched(Dispatched {
+            lease_id: orig_lease,
+            target_index: 0,
+            side: Side::Prefill.into(),
+            since_decision_micros: 0,
+        }));
+        let _ = within(orig_peer.reports.next())
+            .await
+            .expect("orig link dispatch");
+        let orig_decode_pending = orig_link
+            .shared
+            .begin_kept(
+                DecideRequest {
+                    decode_of: Some(orig_lease),
+                    facts: decode_facts(),
+                    ..request(31)
+                },
+                None,
+                0,
+            )
+            .expect("orig decode_of queued");
+        let orig_decode_req = within(orig_peer.requests.next())
+            .await
+            .expect("orig decode_of emitted");
+        orig_dec_tx1
+            .send(orig_decode_req)
+            .await
+            .expect("send orig decode_of");
+        let orig_decode_decision = loop {
+            let msg = within(orig_dec_in1.message())
+                .await
+                .expect("orig decode ok")
+                .expect("orig decode frame");
+            match msg.answer {
+                Some(decide_answer::Answer::Credit(_)) => continue,
+                Some(decide_answer::Answer::Decision(decision)) => break decision,
+                other => panic!("expected decode Decision, got {other:?}"),
+            }
+        };
+        assert_eq!(orig_decode_decision.leases.len(), 1);
+        // Deliver into link before Pending accepts, then redial.
+        orig_link.shared.read_decide(
+            orig_session,
+            DecideAnswer {
+                request_id: vec![31],
+                term: WELCOME_TERM,
+                answer: Some(decide_answer::Answer::Decision(orig_decode_decision)),
+                encode: None,
+            },
+        );
+        let _orig_old = orig_peer.redial_speaking(8, PAGED_FROM);
+        assert!(
+            matches!(
+                within(orig_decode_pending.wait()).await,
+                Err(DecisionUnavailable::Ended)
+            ),
+            "orig pending must observe Ended after session-cancelled provisional decode"
+        );
+        let mut orig_hello2 = within(orig_peer.reports.next())
+            .await
+            .expect("orig redial hello");
+        let mut orig_page2 = within(orig_peer.reports.next())
+            .await
+            .expect("orig redial page");
+        assert!(
+            poll(pin!(orig_peer.reports.next())).is_pending(),
+            "session-cancelled decode must not emit Released(Decode) ahead of original-controller retry"
+        );
+        assert!(orig_link.shared.state().line.is_empty());
+
+        // Retry after observing Ended with again:false; link must automatically mark again:true.
+        let _orig_retry = orig_link
+            .shared
+            .begin_kept(
+                DecideRequest {
+                    decode_of: Some(orig_lease),
+                    facts: decode_facts(),
+                    ..request(31)
+                },
+                None,
+                0,
+            )
+            .expect("orig retry queued");
+        let emitted_orig_retry = within(orig_peer.requests.next())
+            .await
+            .expect("emitted orig retry");
+        assert!(
+            emitted_orig_retry.again,
+            "same-ID retry after session cancellation must automatically carry again:true"
+        );
+
+        drop(orig_dec_tx1);
+        drop(orig_dec_in1);
+        drop(orig_tx1);
+        drop(orig_in1);
+        if let Some(gateway_frame::Frame::Hello(ref mut body)) = orig_hello2.frame {
+            body.gateway_id = ORIG_GW.to_owned();
+        }
+        let (orig_tx2, orig_rx2) = mpsc::channel(16);
+        let mut orig_in2 = client
+            .session(stating(ORIG_GW, ReceiverStream::new(orig_rx2)))
+            .await
+            .expect("orig session 2")
+            .into_inner();
+        orig_hello2.term_floor = leading;
+        orig_page2.term_floor = leading;
+        orig_tx2.send(orig_hello2).await.expect("send orig hello 2");
+        orig_tx2.send(orig_page2).await.expect("send orig page 2");
+        let orig_w2 = within(orig_in2.message())
+            .await
+            .expect("orig welcome 2 ok")
+            .expect("orig welcome 2");
+        assert!(matches!(
+            orig_w2.frame,
+            Some(controller_frame::Frame::Welcome(_))
+        ));
+        let (orig_dec_tx2, orig_dec_rx2) = mpsc::channel(8);
+        let mut orig_dec_in2 = client
+            .decide(stating_decide(ORIG_GW, ReceiverStream::new(orig_dec_rx2)))
+            .await
+            .expect("orig decide 2")
+            .into_inner();
+        orig_dec_tx2
+            .send(emitted_orig_retry)
+            .await
+            .expect("send emitted orig retry");
+        let orig_retry_answer = loop {
+            let msg = within(orig_dec_in2.message())
+                .await
+                .expect("orig retry ok")
+                .expect("orig retry frame");
+            match msg.answer {
+                Some(decide_answer::Answer::Credit(_)) => continue,
+                other => break other,
+            }
+        };
+        assert!(
+            matches!(
+                orig_retry_answer,
+                Some(decide_answer::Answer::Decision(ref d)) if d.leases.len() == 1
+            ),
+            "original controller must take back its outstanding decode issue on auto-again retry, got {orig_retry_answer:?}"
+        );
 
         let _ = stop.send(());
     };
@@ -3499,6 +3963,514 @@ fn delayed_spec_publisher_cannot_expose_replacement_spec_before_its_count() {
                     .generation,
                 9
             );
+        },
+    );
+}
+
+#[test]
+fn post_send_pre_accept_redial_and_abandonment_gate_transitions() {
+    block_in_thread(
+        "post_send_pre_accept_redial_and_abandonment_gate_transitions",
+        || async {
+            // Part A: read_decide completes sender.send before Pending polls; redial cancels the
+            // open gate, restores chosen decode 80 before Hello, wakes Pending::wait with Ended
+            // without emitting Released(Decode), and marks the ask unanswered so retry sets again.
+            let mut peer = Peer::speaking(8, PAGED_FROM);
+            peer.read_hello().await;
+            let link = peer.link.clone();
+            let session = link.session().expect("session stands");
+            let pair = link
+                .shared
+                .begin_kept(request(1), None, 0)
+                .expect("pair queued");
+            let _ = within(peer.requests.next()).await.expect("pair sent");
+            link.shared.read_decide(
+                session,
+                DecideAnswer {
+                    request_id: vec![1],
+                    term: WELCOME_TERM,
+                    answer: Some(picked_prefill_with_chosen_decode(96, 70, 80)),
+                    encode: None,
+                },
+            );
+            let _ = within(pair.wait()).await.expect("pair delivered");
+            link.queue_frame(gateway_frame::Frame::Dispatched(Dispatched {
+                lease_id: 96,
+                target_index: 0,
+                side: Side::Prefill.into(),
+                since_decision_micros: 0,
+            }));
+            let _ = within(peer.reports.next()).await.expect("dispatch");
+            let pending = link
+                .shared
+                .begin_kept(
+                    DecideRequest {
+                        decode_of: Some(96),
+                        ..request(2)
+                    },
+                    None,
+                    0,
+                )
+                .expect("decode_of queued");
+            let _ = within(peer.requests.next()).await.expect("decode_of sent");
+            link.shared.read_decide(
+                session,
+                DecideAnswer {
+                    request_id: vec![2],
+                    term: WELCOME_TERM,
+                    answer: Some(picked_decode_call(96, 70, 82)),
+                    encode: None,
+                },
+            );
+            let _old = peer.redial_speaking(8, PAGED_FROM);
+            let _hello = within(peer.reports.next()).await.expect("redial hello");
+            let page = within(peer.reports.next()).await.expect("redial page");
+            let Some(gateway_frame::Frame::HelloPage(redial_page)) = page.frame else {
+                panic!("expected HelloPage, got {page:?}");
+            };
+            let decode = redial_page
+                .leases
+                .iter()
+                .find(|a| a.lease.as_ref().map(Lease::side) == Some(Side::Decode))
+                .expect("redial page lists decode");
+            assert_eq!(
+                (decode.worker_id, decode.dispatched, decode.chosen),
+                (80, false, true),
+                "post-send pre-accept redial must restore chosen decode 80 before Hello"
+            );
+            assert!(
+                matches!(
+                    within(pending.wait()).await,
+                    Err(DecisionUnavailable::Ended)
+                ),
+                "Pending::wait must return Ended when redial cancelled the gate before acceptance"
+            );
+            assert!(
+                poll(pin!(peer.reports.next())).is_pending(),
+                "session-cancelled post-send decode must not emit Released(Decode)"
+            );
+            assert!(link.shared.state().line.is_empty());
+            let _retry = link
+                .shared
+                .begin_kept(
+                    DecideRequest {
+                        decode_of: Some(96),
+                        ..request(2)
+                    },
+                    None,
+                    0,
+                )
+                .expect("retry queued");
+            let emitted = within(peer.requests.next()).await.expect("emitted retry");
+            assert!(
+                emitted.again,
+                "post-send pre-accept redial must mark ask unanswered so retry sets again:true"
+            );
+
+            // Part B: Pending::answered_by must also return Ended after post-send pre-accept redial.
+            let mut peer_b = Peer::speaking(8, PAGED_FROM);
+            peer_b.read_hello().await;
+            let link_b = peer_b.link.clone();
+            let session_b = link_b.session().expect("session b stands");
+            let pair_b = link_b
+                .shared
+                .begin_kept(request(10), None, 0)
+                .expect("pair b queued");
+            let _ = within(peer_b.requests.next()).await.expect("pair b sent");
+            link_b.shared.read_decide(
+                session_b,
+                DecideAnswer {
+                    request_id: vec![10],
+                    term: WELCOME_TERM,
+                    answer: Some(picked_prefill_with_chosen_decode(97, 70, 80)),
+                    encode: None,
+                },
+            );
+            let _ = within(pair_b.wait()).await.expect("pair b delivered");
+            let mut pending_b = link_b
+                .shared
+                .begin_kept(
+                    DecideRequest {
+                        decode_of: Some(97),
+                        ..request(11)
+                    },
+                    None,
+                    0,
+                )
+                .expect("decode_of b queued");
+            let _ = within(peer_b.requests.next())
+                .await
+                .expect("decode_of b sent");
+            link_b.shared.read_decide(
+                session_b,
+                DecideAnswer {
+                    request_id: vec![11],
+                    term: WELCOME_TERM,
+                    answer: Some(picked_decode_call(97, 70, 82)),
+                    encode: None,
+                },
+            );
+            let _old_b = peer_b.redial_speaking(8, PAGED_FROM);
+            assert!(
+                matches!(within(pending_b.answered_by(None)).await, Ok(Err(_))),
+                "Pending::answered_by must return Ended when redial cancelled the gate"
+            );
+            let _ = within(peer_b.reports.next()).await.expect("b hello");
+            let _ = within(peer_b.reports.next()).await.expect("b page");
+            assert!(poll(pin!(peer_b.reports.next())).is_pending());
+            assert!(link_b.shared.state().line.is_empty());
+
+            // Part C (converse): once Pending::wait accepts the answer before redial, Hello keeps
+            // issued worker 82 and does not mark the ask unanswered.
+            let mut peer_c = Peer::speaking(8, PAGED_FROM);
+            peer_c.read_hello().await;
+            let link_c = peer_c.link.clone();
+            let session_c = link_c.session().expect("session c stands");
+            let pair_c = link_c
+                .shared
+                .begin_kept(request(20), None, 0)
+                .expect("pair c queued");
+            let _ = within(peer_c.requests.next()).await.expect("pair c sent");
+            link_c.shared.read_decide(
+                session_c,
+                DecideAnswer {
+                    request_id: vec![20],
+                    term: WELCOME_TERM,
+                    answer: Some(picked_prefill_with_chosen_decode(98, 70, 80)),
+                    encode: None,
+                },
+            );
+            let _ = within(pair_c.wait()).await.expect("pair c delivered");
+            let pending_c = link_c
+                .shared
+                .begin_kept(
+                    DecideRequest {
+                        decode_of: Some(98),
+                        ..request(21)
+                    },
+                    None,
+                    0,
+                )
+                .expect("decode_of c queued");
+            let _ = within(peer_c.requests.next())
+                .await
+                .expect("decode_of c sent");
+            link_c.shared.read_decide(
+                session_c,
+                DecideAnswer {
+                    request_id: vec![21],
+                    term: WELCOME_TERM,
+                    answer: Some(picked_decode_call(98, 70, 82)),
+                    encode: None,
+                },
+            );
+            assert!(
+                within(pending_c.wait()).await.is_ok(),
+                "accepted decode_of before redial must deliver normally"
+            );
+            let _old_c = peer_c.redial_speaking(8, PAGED_FROM);
+            let _ = within(peer_c.reports.next()).await.expect("c hello");
+            let page_c = within(peer_c.reports.next()).await.expect("c page");
+            let Some(gateway_frame::Frame::HelloPage(redial_c)) = page_c.frame else {
+                panic!("expected HelloPage, got {page_c:?}");
+            };
+            let decode_c = redial_c
+                .leases
+                .iter()
+                .find(|a| a.lease.as_ref().map(Lease::side) == Some(Side::Decode))
+                .expect("c page lists decode");
+            assert_eq!(
+                (decode_c.worker_id, decode_c.dispatched, decode_c.chosen),
+                (82, false, false),
+                "accepted decode_of before redial must stay issued at 82"
+            );
+            let _next_c = link_c
+                .shared
+                .begin_kept(
+                    DecideRequest {
+                        decode_of: Some(98),
+                        ..request(21)
+                    },
+                    None,
+                    0,
+                )
+                .expect("reused id queued");
+            let emitted_c = within(peer_c.requests.next()).await.expect("emitted c");
+            assert!(
+                !emitted_c.again,
+                "accepted decode_of must not be marked unanswered"
+            );
+
+            // Part D (converse): dropping Pending after read_decide sent with no redial is caller
+            // abandonment: restores chosen 80 while reports are closed and queues Released(Decode).
+            let mut peer_d = Peer::speaking(8, PAGED_FROM);
+            peer_d.read_hello().await;
+            let link_d = peer_d.link.clone();
+            let session_d = link_d.session().expect("session d stands");
+            let pair_d = link_d
+                .shared
+                .begin_kept(request(30), None, 0)
+                .expect("pair d queued");
+            let _ = within(peer_d.requests.next()).await.expect("pair d sent");
+            link_d.shared.read_decide(
+                session_d,
+                DecideAnswer {
+                    request_id: vec![30],
+                    term: WELCOME_TERM,
+                    answer: Some(picked_prefill_with_chosen_decode(99, 70, 80)),
+                    encode: None,
+                },
+            );
+            let _ = within(pair_d.wait()).await.expect("pair d delivered");
+            let pending_d = link_d
+                .shared
+                .begin_kept(
+                    DecideRequest {
+                        decode_of: Some(99),
+                        ..request(31)
+                    },
+                    None,
+                    0,
+                )
+                .expect("decode_of d queued");
+            let _ = within(peer_d.requests.next())
+                .await
+                .expect("decode_of d sent");
+            peer_d.reports = Box::pin(tokio_stream::empty());
+            link_d.shared.read_decide(
+                session_d,
+                DecideAnswer {
+                    request_id: vec![31],
+                    term: WELCOME_TERM,
+                    answer: Some(picked_decode_call(99, 70, 82)),
+                    encode: None,
+                },
+            );
+            drop(pending_d);
+            let (count_d, listed_d) = hello_leases(&link_d);
+            assert_eq!(count_d, 2);
+            let decode_d = listed_d
+                .iter()
+                .find(|a| a.lease.as_ref().map(Lease::side) == Some(Side::Decode))
+                .expect("d lists restored decode");
+            assert_eq!(
+                (decode_d.worker_id, decode_d.dispatched, decode_d.chosen),
+                (80, false, true),
+                "caller drop after send with reports closed must restore chosen 80"
+            );
+            assert_eq!(link_d.shared.state().line.len(), 1);
+            assert!(matches!(
+                &link_d.shared.state().line[0].1,
+                gateway_frame::Frame::Released(Released {
+                    what: Some(released::What::LeaseId(99)),
+                    ..
+                })
+            ));
+        },
+    );
+}
+
+#[test]
+fn cancelled_provisional_decode_panicking_waker_clears_record_and_wait_mark() {
+    block_in_thread(
+        "cancelled_provisional_decode_panicking_waker_clears_record_and_wait_mark",
+        || async {
+            let mut peer = Peer::speaking(8, PAGED_FROM);
+            peer.read_hello().await;
+            let link = peer.link.clone();
+            let session = link.session().expect("session stands");
+            let pair = link
+                .shared
+                .begin_kept(request(1), None, 0)
+                .expect("pair queued");
+            let _ = within(peer.requests.next()).await.expect("pair sent");
+            link.shared.read_decide(
+                session,
+                DecideAnswer {
+                    request_id: vec![1],
+                    term: WELCOME_TERM,
+                    answer: Some(picked_prefill_with_chosen_decode(101, 70, 80)),
+                    encode: None,
+                },
+            );
+            let _ = within(pair.wait()).await.expect("pair delivered");
+            let mark = link.waits_put_out(101).expect("pair wait mark");
+            link.queue_frame(gateway_frame::Frame::Dispatched(Dispatched {
+                lease_id: 101,
+                target_index: 0,
+                side: Side::Prefill.into(),
+                since_decision_micros: 0,
+            }));
+            let _ = within(peer.reports.next()).await.expect("dispatch");
+
+            let mut pending = link
+                .shared
+                .begin_kept(
+                    DecideRequest {
+                        decode_of: Some(101),
+                        ..request(2)
+                    },
+                    None,
+                    0,
+                )
+                .expect("decode_of queued");
+            let _ = within(peer.requests.next()).await.expect("decode_of sent");
+
+            let (pw, waker) = panic_waker("cancelled decode waiter panicked");
+            let mut cx = Context::from_waker(&waker);
+            assert!(Pin::new(&mut pending.answer).poll(&mut cx).is_pending());
+
+            let peer_slot = Rc::new(RefCell::new(Some(peer)));
+            let old_slot = Rc::new(RefCell::new(None));
+            let (peer_hook, old_hook) = (Rc::clone(&peer_slot), Rc::clone(&old_slot));
+            let _clear = session::test_hook::on_before_decide_send(move || {
+                let mut peer_ref = peer_hook.borrow_mut();
+                let peer_mut = peer_ref.as_mut().expect("peer stands");
+                *old_hook.borrow_mut() = Some(peer_mut.redial_speaking(8, PAGED_FROM));
+            });
+
+            let panicked = catch_unwind(AssertUnwindSafe(|| {
+                link.shared.read_decide(
+                    session,
+                    DecideAnswer {
+                        request_id: vec![2],
+                        term: WELCOME_TERM,
+                        answer: Some(picked_decode_call(101, 70, 82)),
+                        encode: None,
+                    },
+                );
+            }));
+            let payload = panicked.expect_err("dropping unsent sender must wake panicking waker");
+            assert_eq!(
+                payload.downcast_ref::<&'static str>(),
+                Some(&"cancelled decode waiter panicked")
+            );
+            assert!(pw.ran.load(Ordering::SeqCst));
+
+            drop(old_slot.borrow_mut().take());
+            let mut next_peer = peer_slot.borrow_mut().take().expect("replacement peer");
+            let _hello = within(next_peer.reports.next())
+                .await
+                .expect("replacement hello");
+            let page = within(next_peer.reports.next())
+                .await
+                .expect("replacement page");
+            let Some(gateway_frame::Frame::HelloPage(redial_page)) = page.frame else {
+                panic!("expected HelloPage, got {page:?}");
+            };
+            let decode = redial_page
+                .leases
+                .iter()
+                .find(|a| a.lease.as_ref().map(Lease::side) == Some(Side::Decode))
+                .expect("redial page lists decode");
+            assert_eq!((decode.worker_id, decode.chosen), (80, true));
+            assert!(
+                poll(pin!(next_peer.reports.next())).is_pending(),
+                "session-cancelled decode must not emit Released(Decode)"
+            );
+            assert!(link.shared.state().line.is_empty());
+
+            // Completing the prefill must remove the restored chosen decode and end its wait mark,
+            // proving no stale provisional record survived the waker unwind.
+            link.queue_frame(gateway_frame::Frame::Completed(Completed {
+                lease_id: 101,
+                side: Side::Prefill.into(),
+                ..Completed::default()
+            }));
+            let completed = within(next_peer.reports.next())
+                .await
+                .expect("prefill completed");
+            assert!(matches!(
+                completed.frame,
+                Some(gateway_frame::Frame::Completed(Completed {
+                    lease_id: 101,
+                    ..
+                }))
+            ));
+            assert!(
+                !link.shared.state().decodes.contains_key(&101),
+                "provisional record must not survive waker panic and retain decode after prefill completion"
+            );
+            assert!(
+                !mark.put_out(),
+                "wait mark must be ended once prefill completes after waker panic"
+            );
+
+            // Also verify prefill completing BEFORE redial (while read_decide is unlocked) cleans
+            // up the decode and its wait mark on session cancellation.
+            let pair2 = link
+                .shared
+                .begin_kept(request(3), None, 0)
+                .expect("pair2 queued");
+            let _ = within(next_peer.requests.next()).await.expect("pair2 sent");
+            let session2 = link.session().expect("session2 stands");
+            link.shared.read_decide(
+                session2,
+                DecideAnswer {
+                    request_id: vec![3],
+                    term: WELCOME_TERM,
+                    answer: Some(picked_prefill_with_chosen_decode(102, 70, 80)),
+                    encode: None,
+                },
+            );
+            let _ = within(pair2.wait()).await.expect("pair2 delivered");
+            let mark2 = link.waits_put_out(102).expect("pair2 wait mark");
+            let mut pending2 = link
+                .shared
+                .begin_kept(
+                    DecideRequest {
+                        decode_of: Some(102),
+                        ..request(4)
+                    },
+                    None,
+                    0,
+                )
+                .expect("decode_of2 queued");
+            let _ = within(next_peer.requests.next())
+                .await
+                .expect("decode_of2 sent");
+            let (pw2, waker2) = panic_waker("cancelled decode waiter 2 panicked");
+            let mut cx2 = Context::from_waker(&waker2);
+            assert!(Pin::new(&mut pending2.answer).poll(&mut cx2).is_pending());
+
+            let peer2_slot = Rc::new(RefCell::new(Some(next_peer)));
+            let old2_slot = Rc::new(RefCell::new(None));
+            let (p2_hook, o2_hook, l2_hook) =
+                (Rc::clone(&peer2_slot), Rc::clone(&old2_slot), link.clone());
+            let _clear2 = session::test_hook::on_before_decide_send(move || {
+                l2_hook.queue_frame(gateway_frame::Frame::Completed(Completed {
+                    lease_id: 102,
+                    side: Side::Prefill.into(),
+                    ..Completed::default()
+                }));
+                let mut peer_ref = p2_hook.borrow_mut();
+                let peer_mut = peer_ref.as_mut().expect("peer2 stands");
+                *o2_hook.borrow_mut() = Some(peer_mut.redial_speaking(8, PAGED_FROM));
+            });
+            let panicked2 = catch_unwind(AssertUnwindSafe(|| {
+                link.shared.read_decide(
+                    session2,
+                    DecideAnswer {
+                        request_id: vec![4],
+                        term: WELCOME_TERM,
+                        answer: Some(picked_decode_call(102, 70, 82)),
+                        encode: None,
+                    },
+                );
+            }));
+            assert!(panicked2.is_err());
+            assert!(pw2.ran.load(Ordering::SeqCst));
+            drop(old2_slot.borrow_mut().take());
+            assert!(
+                !link.shared.state().decodes.contains_key(&102),
+                "session cancellation after prefill completion must prune the restored chosen decode"
+            );
+            assert!(
+                !mark2.put_out(),
+                "session cancellation after prefill completion must end the pair wait mark"
+            );
+            drop(pending);
+            drop(pending2);
         },
     );
 }

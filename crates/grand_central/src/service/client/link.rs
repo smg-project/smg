@@ -350,7 +350,7 @@ impl Link {
         match answer {
             Ok(Ok(Answer::Decision(decision, encode))) => Ok((decision, encode, session)),
             Ok(Ok(Answer::Busy(busy))) => Err(DecisionUnavailable::Busy(busy)),
-            Ok(Err(_)) => Err(DecisionUnavailable::Ended),
+            Ok(Err(unavailable)) => Err(unavailable),
             Err(_) => {
                 *kept = Some(Kept(pending));
                 Err(DecisionUnavailable::Late)
@@ -493,6 +493,8 @@ fn states_demand(request: &DecideRequest) -> bool {
         .is_some_and(|demands| demands != Demands::default())
 }
 
+type Delivered = (Answer, Option<DecodeGate>);
+
 #[derive(Default)]
 struct Provisional {
     entered: Option<u64>,
@@ -500,16 +502,19 @@ struct Provisional {
 }
 
 impl Provisional {
+    fn decode(lease: u64, call: u64, gate: DecodeGate) -> Self {
+        Self {
+            entered: None,
+            decode: Some((lease, call, gate)),
+        }
+    }
+
     fn is_for(&self, lease: u64) -> bool {
         self.entered == Some(lease) || self.decode.as_ref().is_some_and(|(id, _, _)| *id == lease)
     }
 
-    fn send(&self, sender: oneshot::Sender<Answer>, answer: Answer) -> Option<Answer> {
-        match &self.decode {
-            Some((_, _, gate)) if !gate.begin_send() => Some(answer),
-            Some((_, _, gate)) => sender.send(answer).err().inspect(|_| gate.cancel()),
-            None => sender.send(answer).err(),
-        }
+    fn decode_gate(&self) -> Option<DecodeGate> {
+        self.decode.as_ref().map(|(_, _, gate)| gate.clone())
     }
 }
 
@@ -743,7 +748,7 @@ impl State {
                 self.unanswered.keep(id);
             }
         }
-        self.restore_provisional(None);
+        self.reconcile_provisional(None);
         Some(open)
     }
 
@@ -793,10 +798,7 @@ impl State {
                 let call = self.decode_calls.wrapping_add(1).max(1);
                 if let Some(gate) = pair_decode.called(called, call, self.session) {
                     self.decode_calls = call;
-                    return Provisional {
-                        entered: None,
-                        decode: Some((lease, call, gate)),
-                    };
+                    return Provisional::decode(lease, call, gate);
                 }
             }
             return Provisional::default();
@@ -811,11 +813,23 @@ impl State {
         }
     }
 
-    fn restore_provisional(&mut self, open_session: Option<u64>) {
+    fn reconcile_provisional(&mut self, open_session: Option<u64>) {
         let own = &self.leases;
-        for (lease, decode) in &mut self.decodes {
-            decode.restore_provisional(open_session, own.contains_key(lease));
-        }
+        let unanswered = &mut self.unanswered;
+        self.decodes.retain(|lease, decode| {
+            let prefill = own.contains_key(lease);
+            let (cancelled_id, remove) = decode.reconcile_provisional(open_session, prefill);
+            if let Some(id) = cancelled_id {
+                unanswered.keep(&id);
+            }
+            if remove {
+                if let Some(wait) = decode.wait() {
+                    wait.ended();
+                }
+                return false;
+            }
+            true
+        });
     }
 
     fn rollback(&mut self, provisional: Provisional, ended: Option<(u64, Side)>) -> bool {
@@ -904,9 +918,12 @@ impl State {
     }
 
     /// It lists nothing rather than a list cut short, which would have the controller free the
-    /// sides left out; it states all only with no ticket filed or handed out.
+    /// sides left out; it states all only with no ticket filed or handed out. A chosen decode whose
+    /// prefill left is listed only while a ticket keeps `resume` off (so `lists_pairs` still frees
+    /// the missing prefill); without a ticket, omitting it lets an empty resuming `Hello` clear
+    /// stale tickets while the queued decode release replays after `Hello`.
     fn listed(&mut self, offered: u32, now: Instant) -> (Vec<Held>, Vec<Pin>, bool) {
-        self.restore_provisional(self.open.as_ref().map(|_| self.session));
+        self.reconcile_provisional(self.open.as_ref().map(|_| self.session));
         self.leases.retain(|_, held| !held.lapsed(now));
         let own = &self.leases;
         self.decodes
@@ -997,12 +1014,12 @@ fn catching(first: &mut Option<Box<dyn Any + Send>>, f: impl FnOnce()) {
 #[derive(Debug)]
 struct Waiting {
     deadline: Option<Instant>,
-    answer: Option<oneshot::Sender<Answer>>,
+    answer: Option<oneshot::Sender<Delivered>>,
     answered: bool,
 }
 
 impl Waiting {
-    fn take(&mut self) -> Option<oneshot::Sender<Answer>> {
+    fn take(&mut self) -> Option<oneshot::Sender<Delivered>> {
         self.answered = true;
         if self.deadline.is_some_and(|at| Instant::now() >= at) {
             return None;

@@ -31,9 +31,9 @@ use tracing::warn;
 use super::{
     catching,
     records::{ended, Held, Id, Keys, Pins, Unanswered},
-    states_demand, DecisionUnavailable, Open, Provisional, Queued, State, Waiting, Wakes,
-    DECIDE_ENDED, ENTRY_MAX, LINE, PAGE_LEASES, PAGE_PINS, SESSION_ENDED, TICKET_KEPT, TURNS,
-    WINDOW_GRAIN,
+    states_demand, DecisionUnavailable, Delivered, Open, Provisional, Queued, State, Waiting,
+    Wakes, DECIDE_ENDED, ENTRY_MAX, LINE, PAGE_LEASES, PAGE_PINS, SESSION_ENDED, TICKET_KEPT,
+    TURNS, WINDOW_GRAIN,
 };
 use crate::{
     engine::{
@@ -938,7 +938,7 @@ impl Shared {
         mut request: DecideRequest,
         deadline: Option<Instant>,
         mut cut: usize,
-    ) -> Result<(u64, Id, oneshot::Receiver<Answer>), DecisionUnavailable> {
+    ) -> Result<(u64, Id, oneshot::Receiver<Delivered>), DecisionUnavailable> {
         let mut state = self.state.lock();
         let state = &mut *state;
         let protocol = state.welcome.protocol;
@@ -1218,12 +1218,19 @@ impl Shared {
         drop(state);
         #[cfg(test)]
         test_hook::before_decide_send();
-        let undelivered = match sender {
-            Some(sender) if deliver => provisional.send(sender, answer),
-            _ => Some(answer),
+        let delivered = match (sender, provisional.decode_gate()) {
+            (Some(sender), Some(gate)) if !gate.is_open() => Err((Some(sender), answer)),
+            (Some(sender), gate) if deliver => match sender.send((answer, gate)) {
+                Ok(()) => Ok(()),
+                Err((answer, _)) => Err((None, answer)),
+            },
+            (sender, _) => Err((sender, answer)),
         };
-        if let Some(Answer::Decision(decision, _)) = undelivered {
-            self.release_decision(decision, provisional);
+        if let Err((unsent, answer)) = delivered {
+            if let Answer::Decision(decision, _) = answer {
+                self.release_decision(decision, provisional);
+            }
+            drop(unsent);
         }
     }
 
@@ -1252,7 +1259,7 @@ impl Shared {
                 let mut state = self.state.lock();
                 // Undo `read_decide`'s provisional entry; a new lease leaves the Hello even while
                 // its release waits in `line`, as it was never dispatched. A decode call's release
-                // is skipped once `again` took it back, a dispatch named it, or the decode ended.
+                // is skipped once session close, `again`, a dispatch, or decode end retired it.
                 if state.rollback(mem::take(&mut provisional), ended(&frame)) {
                     Self::report_locked(state, frame, side == Side::Single);
                 }
@@ -1338,10 +1345,20 @@ pub(super) struct Pending<S: Deref<Target = Shared>> {
     id: Id,
     decode_of: Option<u64>,
     deadline: Option<Instant>,
-    pub(super) answer: oneshot::Receiver<Answer>,
+    pub(super) answer: oneshot::Receiver<Delivered>,
 }
 
 impl<S: Deref<Target = Shared>> Pending<S> {
+    fn accept(
+        delivered: Result<Delivered, oneshot::error::RecvError>,
+    ) -> Result<Answer, DecisionUnavailable> {
+        match delivered {
+            Ok((_, Some(gate))) if !gate.accept() => Err(DecisionUnavailable::Ended),
+            Ok((answer, _)) => Ok(answer),
+            Err(_) => Err(DecisionUnavailable::Ended),
+        }
+    }
+
     pub(super) async fn wait(mut self) -> Result<Answer, DecisionUnavailable> {
         let answer = match self.deadline {
             Some(at) => timeout_at(at, &mut self.answer)
@@ -1349,19 +1366,20 @@ impl<S: Deref<Target = Shared>> Pending<S> {
                 .map_err(|_| DecisionUnavailable::Late)?,
             None => (&mut self.answer).await,
         };
-        answer.map_err(|_| DecisionUnavailable::Ended)
+        Self::accept(answer)
     }
 
     #[inline]
     pub(super) async fn answered_by(
         &mut self,
         at: Option<Instant>,
-    ) -> Result<Result<Answer, oneshot::error::RecvError>, Elapsed> {
+    ) -> Result<Result<Answer, DecisionUnavailable>, Elapsed> {
         let end = &mut self.answer;
-        match at {
-            Some(at) => timeout_at(at, end).await,
-            None => Ok(end.await),
-        }
+        let received = match at {
+            Some(at) => timeout_at(at, end).await?,
+            None => end.await,
+        };
+        Ok(Self::accept(received))
     }
 
     #[inline]
@@ -1398,16 +1416,35 @@ impl<S: Deref<Target = Shared>> Drop for Pending<S> {
                 }
             }
         }
-        if let Some(lease) = self.decode_of.filter(|_| cancelled && delivered.is_none()) {
-            let prefill = state.leases.contains_key(&lease);
-            if let Some(decode) = state.decodes.get_mut(&lease) {
-                decode.cancel_provisional(self.session, self.id.as_slice(), prefill);
+        let release = match delivered {
+            Some((Answer::Decision(decision, _), Some(gate))) if gate.cancel_by_caller() => {
+                self.decode_of.and_then(|lease| {
+                    let prefill = state.leases.contains_key(&lease);
+                    let (call, gate) = state.decodes.get_mut(&lease)?.cancel_provisional(
+                        self.session,
+                        self.id.as_slice(),
+                        prefill,
+                    )?;
+                    Some((decision, Provisional::decode(lease, call, gate)))
+                })
             }
-        }
+            Some((Answer::Decision(decision, _), None)) => Some((decision, Provisional::default())),
+            None => {
+                if let Some(lease) = self.decode_of.filter(|_| cancelled) {
+                    let prefill = state.leases.contains_key(&lease);
+                    if let Some(decode) = state.decodes.get_mut(&lease) {
+                        let _ =
+                            decode.cancel_provisional(self.session, self.id.as_slice(), prefill);
+                    }
+                }
+                None
+            }
+            _ => None,
+        };
         drop(state);
         // A send that won the race with close may still be in the channel.
-        if let Some(Answer::Decision(decision, _)) = delivered {
-            self.shared.release(decision);
+        if let Some((decision, provisional)) = release {
+            self.shared.release_decision(decision, provisional);
         }
     }
 }
