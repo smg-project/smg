@@ -8,7 +8,7 @@ use std::{
             fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8,
             Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
-        Arc,
+        Arc, Weak,
     },
     time::Instant,
 };
@@ -833,7 +833,14 @@ impl Since {
             }
         }
         // Rules read before load_panicked latched saw live load, not full: mark every finite limit.
-        if self.load.live_worker.is_some() && self.load.load_panicked.load(SeqCst) {
+        if self.load.load_panicked.load(SeqCst)
+            && self
+                .load
+                .live_worker
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .is_some()
+        {
             for (at, (rule, stated)) in load_limits.readings(&self.load).enumerate() {
                 if rule.pool == self.pool
                     && rule.terms.in_flight != 0.0

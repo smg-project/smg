@@ -3116,3 +3116,50 @@ fn pick_record_and_record_charged_load_panic_drops_payload_after_booking_shard_u
         assert!(room.load_limits.open());
     }
 }
+
+#[test]
+fn orphaned_booking_unbook_after_worker_weak_expires_with_latched_panic_terminates() {
+    let near_zero = LoadLimitRule {
+        index: 1,
+        ..queued_and_sent(1.0)
+    };
+    let (room, member, start) = single(COUNT_ONLY, vec![live(0, 10.0), near_zero], 1);
+    assert_eq!(member.load.near.requests.load(SeqCst), 0);
+    assert!(room.pick(1, 0, Part::default()));
+    assert_eq!(member.load.unsent_in_flight.load(SeqCst), 1);
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let _hook = panic_load_while(&armed);
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(1));
+    drop(_hook);
+    assert!(member.load.load_panicked.load(SeqCst));
+    assert_ne!(member.load.over.load(SeqCst) & over_bit(0, 0), 0);
+    assert_eq!(member.load.near.requests.load(SeqCst), 0);
+
+    let bookings = room.admitted.shared_bookings();
+    drop(room);
+    assert!(
+        member
+            .load
+            .live_worker
+            .as_ref()
+            .is_some_and(|worker| worker.upgrade().is_none()),
+        "worker Weak must be expired once Admitted and worker Arcs drop"
+    );
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        bookings.unbook(Key::Seed(1), FIRST);
+        let _ = done_tx.send(());
+    });
+
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("orphaned booking release after Weak expires must not spin in stabilize");
+    handle
+        .join()
+        .expect("orphaned booking unbook thread panicked");
+    assert_eq!(member.load.over.load(SeqCst) & over_bit(0, 0), 0);
+    assert_eq!(member.load.unsent_in_flight.load(SeqCst), 0);
+}
