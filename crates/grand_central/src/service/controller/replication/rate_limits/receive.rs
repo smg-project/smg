@@ -4,7 +4,7 @@ use prost::Message as _;
 use tonic::metadata::BinaryMetadataValue;
 
 use super::{
-    super::{stream_now, MESSAGE_BYTES},
+    super::{standby::Halt, stream_now, MESSAGE_BYTES},
     grouping, limits, PAGE_ROWS,
 };
 use crate::{
@@ -18,10 +18,14 @@ use crate::{
     store::{MemoryStore, Position, StoreSnapshot},
 };
 
-const LIVE: Refused = Refused {
+const LIVE: Halt = Halt::Unread(Refused {
     path: "batch.events.rate_limits",
     why: "an invalid copy or a limit outside the running policy",
-};
+});
+const UNNEGOTIATED: Halt = Halt::Unread(Refused {
+    path: "batch.events.rate_limits.base_seq",
+    why: "a delta sent without negotiated delta replication",
+});
 const PAGE: Refused = Refused {
     path: "batch.snapshot.rate_limits",
     why: "an invalid or incomplete copy of the snapshot's rate limits",
@@ -151,7 +155,7 @@ impl Progress {
         head: u64,
         world: &'w StoreSnapshot,
         received: Instant,
-    ) -> Result<Checked<'w>, Refused> {
+    ) -> Result<Checked<'w>, Halt> {
         let spec = world.spec();
         let same = (self.term, self.generation) == (at.term, copy.generation);
         if copy.source_seq != at.seq || at.seq > head || copy.page != 0 || !copy.last_page {
@@ -163,9 +167,20 @@ impl Progress {
             .ok_or(LIVE)?;
         let next = copy.replacement_seq;
         let replacement = if next == 0 {
-            let ok = self.copies.get(index) == Some(&Received::Installed(copy.base_seq));
-            if copy.base_seq != 0 && (!self.deltas || copy.base_seq >= at.seq || !same || !ok) {
-                return Err(LIVE);
+            if copy.base_seq != 0 {
+                if !self.deltas {
+                    return Err(UNNEGOTIATED);
+                }
+                let installed = match self.copies.get(index) {
+                    Some(&Received::Installed(seq)) if same => seq,
+                    _ => 0,
+                };
+                if copy.base_seq >= at.seq || installed != copy.base_seq {
+                    return Err(Halt::DeltaBase {
+                        installed,
+                        claimed: copy.base_seq,
+                    });
+                }
             }
             Some(prepare(copy, limit, world, received).ok_or(LIVE)?)
         } else {

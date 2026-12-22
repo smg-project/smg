@@ -54,6 +54,7 @@ use crate::{
 pub(crate) enum Halt {
     Lost(Position),
     Unread(Refused),
+    DeltaBase { installed: u64, claimed: u64 },
 }
 
 const UNAPPLIED: Refused = Refused {
@@ -318,9 +319,7 @@ impl Follower {
                     if !progress.can_install(&self.store, &self.log) {
                         return Err(Halt::Lost(at));
                     }
-                    let checked = progress
-                        .check(copy, at, batch.head_seq, &world, now)
-                        .map_err(Halt::Unread)?;
+                    let checked = progress.check(copy, at, batch.head_seq, &world, now)?;
                     self.withdraw_unless_complete(checked.after(), at.term, world.spec());
                     if !checked.land(progress, &adopting) {
                         return Err(Halt::Lost(at));
@@ -1116,6 +1115,13 @@ impl Ended {
         Self::waits(landed, why)
     }
 
+    fn delta_base(installed: u64, claimed: u64, landed: bool) -> Ended {
+        let why = format!(
+            "the leader's rate-limit delta claimed base_seq {claimed}, but this standby has seq {installed} installed"
+        );
+        Self::waits(landed, why)
+    }
+
     const fn leads(applied: bool) -> Self {
         Self {
             next: Next::Lease,
@@ -1276,6 +1282,10 @@ impl Standby {
                         return self.lost(leader, at, landed || partly);
                     }
                     Err(Halt::Unread(refused)) => return sync.unread(refused, landed),
+                    Err(Halt::DeltaBase { installed, claimed }) => {
+                        self.lag.forget();
+                        return Ended::delta_base(installed, claimed, landed);
+                    }
                 }
                 if !landed {
                     let place = self.follower.place();

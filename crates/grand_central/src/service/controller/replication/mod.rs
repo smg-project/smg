@@ -34,7 +34,7 @@ use tracing::{info, warn};
 
 use self::{
     election::LeasePlace,
-    rate_limits::{Pages, Samples},
+    rate_limits::{Miss, Pages, Samples},
 };
 use super::{
     floor::{unbelieved, Floors, Told, FLOORS_SPENT_MAX, FLOOR_REACH},
@@ -379,7 +379,10 @@ impl Replication {
                     .documents
                     .as_ref()
                     .and_then(|door| door.standing_sent());
-                let full = set.and_then(|s| s.full_for(&self.store.snapshot()));
+                let full = set
+                    .map(|s| self.full_for(&s, term, &clock))
+                    .transpose()?
+                    .flatten();
                 let Some(pages) = Pages::new(document, full, number) else {
                     return Err(failed.unwrap_or_else(|| {
                         Status::unavailable("no sample counts the policy the cut runs")
@@ -1353,9 +1356,10 @@ impl Feed {
         let bound = MESSAGE_BYTES.saturating_sub(holder);
         let (world, d) = (self.source.store.snapshot(), self.deltas.as_ref());
         let copies = samples.as_deref().map(|s| (s, clock(), &*world, d));
-        let Some((events, last)) = fitting(first, head, &self.entries, bound, documents, copies)
-        else {
-            return self.resync(Why::Superseded, now);
+        let (events, last) = match fitting(first, head, &self.entries, bound, documents, copies) {
+            Ok(fit) => fit,
+            Err(Miss::TableChanged) => return self.idle_until(now + RECHECK),
+            Err(Miss::Superseded) => return self.resync(Why::Superseded, now),
         };
         if let (Some(set), Some(documents)) = (&samples, documents) {
             if !set.current(documents.generation()) {
@@ -1440,7 +1444,7 @@ fn fitting(
     bound: usize,
     documents: Option<&Generations>,
     copies: Option<(&Samples, Instant, &StoreSnapshot, Option<&Installed>)>,
-) -> Option<(Vec<proto::ReplicationEvent>, Position)> {
+) -> Result<(Vec<proto::ReplicationEvent>, Position), Miss> {
     let mut bytes = proto::ReplicationBatch {
         first_seq: first.seq,
         term: first.term,
@@ -1475,7 +1479,7 @@ fn fitting(
         last = entry.at;
         events.push(event);
     }
-    Some((events, last))
+    Ok((events, last))
 }
 
 pub(crate) struct Batches {

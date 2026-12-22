@@ -6,15 +6,15 @@ use std::{
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 
-use super::{
-    tell, Answer, Ask, Budget, Counter, End, Judged, LimitAmount, Marks, Passed, Size, TakingAlone,
-    Told, Wait, EVERY, TENANTS,
-};
 // `Charged` is named only by doc links of this module, and so is `Limit` without `controller`.
 #[cfg(doc)]
 use super::Charged;
 #[cfg(any(doc, feature = "controller"))]
 use super::Limit;
+use super::{
+    tell, Answer, Ask, Budget, Counter, End, Judged, LimitAmount, Marks, Passed, Size, TakingAlone,
+    Told, Wait, EVERY, TENANTS,
+};
 #[cfg(feature = "controller")]
 use super::{DIRTY, TIME};
 

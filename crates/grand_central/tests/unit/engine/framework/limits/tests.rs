@@ -82,6 +82,22 @@ impl Limit {
     }
 
     #[cfg(feature = "controller")]
+    pub(crate) fn plain_shard_is_locked(&self, index: usize) -> bool {
+        let Slot::Plain(Counters::Tenants(tenants)) = &self.state().counters else {
+            panic!("plain tenant limit");
+        };
+        tenants.shard_is_locked(index)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn plain_places(&self) -> usize {
+        let Slot::Plain(Counters::Tenants(tenants)) = &self.state().counters else {
+            panic!("plain tenant limit");
+        };
+        tenants.places()
+    }
+
+    #[cfg(feature = "controller")]
     pub(crate) fn dirty_is_reset(&self) -> bool {
         match &self.state().counters {
             Slot::Plain(Counters::Tenants(t)) => t.dirty_is_reset(),

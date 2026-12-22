@@ -25,6 +25,12 @@ impl Drop for Reset<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Miss {
+    Superseded,
+    TableChanged,
+}
+
 #[derive(Debug, Clone)]
 struct Sample {
     at: Instant,
@@ -223,6 +229,26 @@ impl Replication {
         self.leads_at(term, time()).map(|()| set)
     }
 
+    pub(in super::super) fn full_for(
+        &self,
+        set: &Arc<Samples>,
+        term: u64,
+        time: impl Fn() -> Instant,
+    ) -> Result<Option<Arc<Samples>>, Status> {
+        let mut res = set.full_for(&self.store.snapshot());
+        if matches!(res, Err(Miss::TableChanged)) {
+            self.leads_at(term, time())?;
+            res = set.full_for(&self.store.snapshot());
+        }
+        match res {
+            Ok(full) => Ok(Some(full)),
+            Err(Miss::Superseded) => Ok(None),
+            Err(Miss::TableChanged) => Err(Status::unavailable(
+                "the tenant table changed during the sample",
+            )),
+        }
+    }
+
     fn leads_at(&self, term: u64, at: Instant) -> Result<(), Status> {
         if self.fence.leader_term(at) == Some(term) {
             Ok(())
@@ -237,18 +263,21 @@ impl Samples {
         self.generation == generation
     }
 
-    pub(crate) fn full_for(self: &Arc<Self>, world: &StoreSnapshot) -> Option<Arc<Self>> {
+    pub(crate) fn full_for(self: &Arc<Self>, world: &StoreSnapshot) -> Result<Arc<Self>, Miss> {
         if self.samples.iter().all(|s| s.header.base_seq == 0) {
-            return Some(Arc::clone(self));
+            return Ok(Arc::clone(self));
         }
         let spec = world.spec();
-        let mut full = (spec.generation() == self.generation).then(|| (**self).clone())?;
+        if spec.generation() != self.generation {
+            return Err(Miss::Superseded);
+        }
+        let mut full = (**self).clone();
         for (s, (_, _, l)) in full.samples.iter_mut().zip(limits(spec)) {
             if s.header.base_seq != 0 {
-                *s = s.full(l, world)?;
+                *s = s.full(l, world).ok_or(Miss::TableChanged)?;
             }
         }
-        Some(Arc::new(full))
+        Ok(Arc::new(full))
     }
 
     pub(crate) fn positions(&self) -> impl Iterator<Item = u64> + Clone + '_ {
@@ -299,14 +328,14 @@ impl Samples {
         now: Instant,
         base_seq: u64,
         world: &StoreSnapshot,
-    ) -> Option<RateLimitCopy> {
-        let sample = self.samples.get(limit)?;
+    ) -> Result<RateLimitCopy, Miss> {
+        let sample = self.samples.get(limit).ok_or(Miss::Superseded)?;
         let seq = sample.header.source_seq;
         if (at.term, generation) != (self.term, self.generation) || at.seq > seq {
-            return None;
+            return Err(Miss::Superseded);
         }
         if at.seq < seq {
-            return Some(RateLimitCopy {
+            return Ok(RateLimitCopy {
                 source_seq: at.seq,
                 last_page: true,
                 replacement_seq: seq,
@@ -316,10 +345,15 @@ impl Samples {
         }
         if sample.header.base_seq != 0 && sample.header.base_seq != base_seq {
             let (_, _, l) = (world.spec().generation() == generation)
-                .then(|| limits(world.spec()).nth(limit))??;
-            return Some(sample.full(l, world)?.rows(now, 0, TENANTS));
+                .then(|| limits(world.spec()).nth(limit))
+                .flatten()
+                .ok_or(Miss::Superseded)?;
+            return sample
+                .full(l, world)
+                .map(|full| full.rows(now, 0, TENANTS))
+                .ok_or(Miss::TableChanged);
         }
-        Some(sample.rows(now, 0, TENANTS))
+        Ok(sample.rows(now, 0, TENANTS))
     }
 }
 
