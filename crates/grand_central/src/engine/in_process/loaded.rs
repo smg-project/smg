@@ -113,7 +113,7 @@ impl<'d> Loaded<'_, 'd> {
         maker: &impl RequestMaker,
         phase: Phase,
         name: &[u8],
-    ) -> Option<Self> {
+    ) -> Option<(Self, bool)> {
         let document = self.document;
         let engine = document.spec.engine();
         let binding = match engine.binding_position(maker.model(), phase) {
@@ -123,14 +123,16 @@ impl<'d> Loaded<'_, 'd> {
             found => found,
         };
         let Some(binding) = binding else {
-            return Some(self);
+            return Some((self, false));
         };
-        let named = document.named(binding, name).ok()?;
-        let named = named.and_then(|(named, _)| named);
-        Some(named.map_or(self, |named| Self {
+        let found = document.named(binding, name).ok()?;
+        let accepted = found.is_some();
+        let named = found.and_then(|(named, _)| named);
+        let deciding = named.map_or(self, |named| Self {
             document: named,
             ..self
-        }))
+        });
+        Some((deciding, accepted))
     }
 }
 
