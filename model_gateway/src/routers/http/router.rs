@@ -931,7 +931,7 @@ impl Router {
         if let Some(shed) = overload::shed_if_worker_overloaded(
             worker.as_ref(),
             attempt.model_id,
-            self.worker_registry.overload_shed_enabled(),
+            self.policy_registry.dispatch_shed(&self.worker_registry),
         ) {
             return self.report_refusal(site, route_id, shed);
         }
@@ -1641,7 +1641,7 @@ impl Router {
         if let Some(resp) = overload::shed_if_worker_overloaded(
             worker.as_ref(),
             attempt.model_id,
-            self.worker_registry.overload_shed_enabled(),
+            self.policy_registry.dispatch_shed(&self.worker_registry),
         ) {
             let resp = self.report_refusal(
                 "Router::route_multipart_transcription",
@@ -3325,7 +3325,7 @@ impl Router {
             }
             return Err(req);
         }
-        let shedding = self.worker_registry.overload_shed_enabled();
+        let shedding = self.policy_registry.dispatch_shed(&self.worker_registry);
         if let Some(shed) = overload::shed_if_worker_overloaded(worker.as_ref(), served, shedding) {
             let shed = self.report_refusal(STREAMED_SITE, served, shed);
             return Ok(self.refused_unread(route, stream_reason, shed));

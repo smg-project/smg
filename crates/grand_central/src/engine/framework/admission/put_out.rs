@@ -202,9 +202,8 @@ pub(crate) struct Listed {
     sent: AtomicU8,
     live_guards: AtomicU32,
     handoff: Mutex<Handoff>,
-    /// A listing must not keep a departed membership alive. `on[1]` keeps the first pick's decode
-    /// membership only for `restore_decode`; `gives` reads `decode`.
-    on: [Option<Weak<WorkerLoad>>; 2],
+    /// Pool 0 membership; `Weak` avoids keeping a departed worker alive.
+    on: Option<Weak<WorkerLoad>>,
     /// Active decode membership and token credit (`None` when not holding) under one lock.
     decode: Mutex<DecodeState>,
     class: u8,
@@ -389,13 +388,6 @@ impl Listed {
         }
     }
 
-    pub(crate) fn restore_decode(&self) {
-        if self.pools & DECODES != 0 {
-            let (on, tokens) = (self.on[1].clone(), Some(self.part.tokens));
-            *self.decode.lock() = DecodeState { on, tokens };
-        }
-    }
-
     fn take(&self, to: u8) -> bool {
         self.mark.take(to)
     }
@@ -510,6 +502,7 @@ impl List {
         let at = usize::try_from(turn % SHARDS as u64).unwrap_or(0);
         let shard = self.shards.get(at)?;
         let live = shard.live.get(class)?;
+        let [first, decode] = on;
         let listed = Arc::new(Listed {
             mark,
             band,
@@ -521,10 +514,10 @@ impl List {
             live_guards: AtomicU32::new(0),
             handoff: Mutex::new(Handoff::Pending),
             decode: Mutex::new(DecodeState {
-                on: on[1].clone(),
+                on: decode,
                 tokens: (pools & DECODES != 0).then_some(part.tokens),
             }),
-            on,
+            on: first,
             class: u8::try_from(class).unwrap_or(0),
             shard: u8::try_from(at).unwrap_or(0),
             always: reach == QueuePreemptible::Always && carried.is_some(),
@@ -950,7 +943,7 @@ impl LoadLimits {
         if listed.holding.load(Acquire) & FIRST == 0 {
             return ([0; 3], None);
         }
-        let on = listed.on[0].as_ref().and_then(Weak::upgrade);
+        let on = listed.on.as_ref().and_then(Weak::upgrade);
         let part = listed.first_part();
         let frees = if self.sized() {
             let whole = Left(part).whole();

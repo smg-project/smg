@@ -1155,6 +1155,14 @@ fn between(step: impl FnMut() + 'static) {
     BETWEEN.with(|between| *between.borrow_mut() = Some(Box::new(step)));
 }
 
+pub(crate) fn on_set_step(step: impl FnMut() + 'static) {
+    between(step);
+}
+
+pub(crate) fn clear_set_step() {
+    BETWEEN.with(|between| *between.borrow_mut() = None);
+}
+
 thread_local! {
     static AT_THE_REJUDGE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static AT_THE_ROOM_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
@@ -1938,14 +1946,14 @@ fn a_booked_send_reaches_every_admission_that_counts_its_worker() {
         [[1.0], [0.0]],
         "the pick stands on its own admission's member"
     );
-    assert!(admitted.sent_booked((0, key), (FIRST, false), (ids[0], 0), (part, None)));
+    assert!(admitted.sent_booked((0, key), FIRST, (ids[0], 0), (part, None)));
     assert_eq!(
         loads(),
         [[1.0], [1.0]],
         "the other admission's member takes the send"
     );
     assert!(admitted.record(key, &rooms[0], part, FIRST, &picked));
-    assert!(admitted.sent_booked((0, key), (FIRST, false), (ids[0], 0), (part, None)));
+    assert!(admitted.sent_booked((0, key), FIRST, (ids[0], 0), (part, None)));
     assert_eq!(loads(), [[2.0], [2.0]], "both memberships predate the pick");
     admitted.sent(ids[0], 0, part);
     assert_eq!(loads(), [[3.0], [3.0]], "an unbooked send reaches both");
@@ -3422,7 +3430,7 @@ fn overlapping_wide_and_pinned_ranks_notify_both_admissions_for_unbooked_and_boo
         let key_pin = Key::Seed(11);
         assert!(admitted.record(key_pin, &lim_pin, part, FIRST, &target));
         dispatch(1);
-        assert!(admitted.sent_booked((0, key_pin), (FIRST, false), (id, 2), (part, None)));
+        assert!(admitted.sent_booked((0, key_pin), FIRST, (id, 2), (part, None)));
         assert_eq!(member_pin.load.sent.requests.load(Relaxed), 1);
         assert_eq!(
             member_wide.load.sent.requests.load(Relaxed),
@@ -3434,7 +3442,7 @@ fn overlapping_wide_and_pinned_ranks_notify_both_admissions_for_unbooked_and_boo
         let key_wide = Key::Seed(12);
         assert!(admitted.record(key_wide, &lim_wide, part, FIRST, &target));
         dispatch(2);
-        assert!(admitted.sent_booked((0, key_wide), (FIRST, false), (id, 2), (part, None)));
+        assert!(admitted.sent_booked((0, key_wide), FIRST, (id, 2), (part, None)));
         assert_eq!(member_wide.load.sent.requests.load(Relaxed), 2);
         assert_eq!(
             member_pin.load.sent.requests.load(Relaxed),
@@ -3487,7 +3495,7 @@ fn overlapping_wide_and_pinned_ranks_notify_both_admissions_for_unbooked_and_boo
         };
         let key_wide3 = Key::Seed(13);
         assert!(admitted.record(key_wide3, &lim_wide, part, FIRST, &target3));
-        assert!(admitted.sent_booked((0, key_wide3), (FIRST, false), (id, 3), (part, None)));
+        assert!(admitted.sent_booked((0, key_wide3), FIRST, (id, 3), (part, None)));
         assert_eq!(
             member_pin3.load.sent.requests.load(Relaxed),
             1,
@@ -3867,7 +3875,7 @@ fn batched_pinned_rank_removals_update_wide_overlap_in_linear_probes() {
     };
     let key = Key::Seed(99);
     assert!(admitted.record(key, &lim_wide, part, FIRST, &target63));
-    assert!(admitted.sent_booked((0, key), (FIRST, false), (id, 63), (part, None)));
+    assert!(admitted.sent_booked((0, key), FIRST, (id, 63), (part, None)));
     assert_eq!(
         member_pin63.load.sent.requests.load(Relaxed),
         1,
@@ -4163,7 +4171,7 @@ fn equal_size_booking_conversion_recovers_double_counted_request_room_and_notifi
     tally.dispatched(&l0, &target, Side::Single, 0, || true);
     assert!(room.admitted.sent_booked(
         (0, Key::Seed(10)),
-        (FIRST, false),
+        FIRST,
         (room.ids[0], 0),
         (tok(100), None),
     ));
@@ -4184,7 +4192,7 @@ fn equal_size_booking_conversion_recovers_double_counted_request_room_and_notifi
     let _ = room.admitted.takes_owed();
     assert!(room.admitted.sent_booked(
         (0, Key::Seed(1)),
-        (FIRST, false),
+        FIRST,
         (room.ids[0], 0),
         (tok(300), None),
     ));
@@ -4205,7 +4213,7 @@ fn equal_size_booking_conversion_recovers_double_counted_request_room_and_notifi
     tally.dispatched(&l2, &target, Side::Single, 0, || true);
     assert!(room.admitted.sent_booked(
         (0, Key::Seed(2)),
-        (FIRST, false),
+        FIRST,
         (room.ids[0], 0),
         (tok(100), None),
     ));
@@ -4393,7 +4401,7 @@ fn concurrent_pick_between_sent_add_and_refreshed_room_still_notifies_sized_wait
     tally.dispatched(&l0, &target, Side::Single, 0, || true);
     assert!(room.admitted.sent_booked(
         (0, Key::Seed(10)),
-        (FIRST, false),
+        FIRST,
         (room.ids[0], 0),
         (tok(100), None),
     ));
@@ -4417,7 +4425,7 @@ fn concurrent_pick_between_sent_add_and_refreshed_room_still_notifies_sized_wait
     });
     assert!(room.admitted.sent_booked(
         (0, Key::Seed(1)),
-        (FIRST, false),
+        FIRST,
         (room.ids[0], 0),
         (tok(300), None),
     ));
