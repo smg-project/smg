@@ -607,6 +607,8 @@ fn clear_unreachable_on_contact(worker: &Arc<dyn Worker>, state: Option<&WorkerR
     ) {
         return;
     }
+    #[cfg(test)]
+    tests::fire_liveness_hook(tests::LivenessHook::ContactBeforeLivenessLock);
     let liveness = state.map(WorkerRuntime::liveness_lock);
     if stall_reason_of(worker, state) != Some(StallReason::Unreachable)
         || state.is_some_and(WorkerRuntime::contact_failure_active)
@@ -681,6 +683,8 @@ pub(crate) fn on_probe_passed_if_seq(worker: &Arc<dyn Worker>, expected: Option<
         || worker.stall_reason() == Some(StallReason::Unreachable),
         WorkerRuntime::unreachable_or_provisional,
     ) {
+        #[cfg(test)]
+        tests::fire_liveness_hook(tests::LivenessHook::ProbeBeforeLivenessLock);
         let _liveness = state.map(WorkerRuntime::liveness_lock);
         if stall_reason_of(worker, state) != Some(StallReason::Unreachable)
             || state.is_some_and(WorkerRuntime::contact_failure_active)
@@ -1192,6 +1196,8 @@ mod tests {
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(super) enum LivenessHook {
         SweepSelectedUnreachable,
+        ContactBeforeLivenessLock,
+        ProbeBeforeLivenessLock,
         TokenBeforeLivenessLock,
     }
 
@@ -5211,7 +5217,7 @@ mod tests {
 
     #[test]
     fn provisional_unreachable_preserves_dekker_recovery_for_contact_probe_and_token() {
-        use std::sync::Mutex;
+        use std::sync::{mpsc as std_mpsc, Mutex};
 
         use crate::runtime::tests::{ProvisionalStallPoint, PROVISIONAL_STALL_HOOK};
 
@@ -5221,13 +5227,23 @@ mod tests {
 
         type RecoveryFn = fn(&Arc<dyn Worker>, &Arc<WorkerRuntime>);
 
-        let cases: [(&str, RecoveryFn); 3] = [
-            ("contact", |w, _| on_contact(w)),
-            ("probe", |w, _| on_probe_passed(w)),
-            ("token", |w, rt| on_token_contact_on(rt, w, now_ms())),
+        let cases: [(&str, LivenessHook, RecoveryFn); 3] = [
+            (
+                "contact",
+                LivenessHook::ContactBeforeLivenessLock,
+                |w, _| {
+                    on_contact(w);
+                },
+            ),
+            ("probe", LivenessHook::ProbeBeforeLivenessLock, |w, _| {
+                on_probe_passed(w);
+            }),
+            ("token", LivenessHook::TokenBeforeLivenessLock, |w, rt| {
+                on_token_contact_on(rt, w, now_ms());
+            }),
         ];
 
-        for (name, recover) in cases {
+        for (name, expected_hook, recover) in cases {
             let w: Arc<dyn Worker> = Arc::new(
                 BasicWorkerBuilder::new(format!("grpc://w-provisional-dekker-{name}:8000"))
                     .health_config(no_health_check())
@@ -5254,20 +5270,36 @@ mod tests {
                             );
                             assert!(rt_fail.unreachable_or_provisional());
                             assert!(rt_fail.has_stall_or_provisional());
+                            let (at_lock_tx, at_lock_rx) = std_mpsc::channel();
                             let w_rec = Arc::clone(&w_hook);
                             let rt_rec = Arc::clone(&rt_fail);
-                            let rec = thread::spawn(move || recover(&w_rec, &rt_rec));
-                            let deadline = Instant::now() + Duration::from_secs(5);
-                            while rt_fail.contact_failure_active() {
-                                assert!(
-                                    Instant::now() < deadline,
-                                    "{name}: recovery timed out advancing contact epoch"
-                                );
-                                thread::yield_now();
-                            }
-                            for _ in 0..100 {
-                                thread::yield_now();
-                            }
+                            let rec = thread::spawn(move || {
+                                LIVENESS_HOOK.with(|slot| {
+                                    *slot.borrow_mut() = Some(Box::new(move |point| {
+                                        if point == expected_hook {
+                                            let _ = at_lock_tx.send(());
+                                        }
+                                    }));
+                                });
+                                recover(&w_rec, &rt_rec);
+                                LIVENESS_HOOK.with(|slot| *slot.borrow_mut() = None);
+                            });
+                            at_lock_rx
+                                .recv_timeout(Duration::from_secs(5))
+                                .unwrap_or_else(|err| {
+                                    panic!(
+                                        "{name}: recovery did not pass provisional check before commit ({err})"
+                                    )
+                                });
+                            assert!(
+                                !rt_fail.contact_failure_active(),
+                                "{name}: recovery must advance contact epoch before provisional check"
+                            );
+                            assert_eq!(
+                                rt_fail.stall_reason(),
+                                None,
+                                "{name}: stall must stay uncommitted while recovery checks provisional bit"
+                            );
                             *handle_slot.lock().unwrap() = Some(rec);
                         }
                     }));

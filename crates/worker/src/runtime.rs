@@ -180,6 +180,9 @@ impl StallReason {
 }
 
 const STALL_REASON_MASK: u8 = 0x7f;
+/// An uncommitted `Unreachable` in `stall`, set only inside `note_contact_failure` (under
+/// `unreachable_since_ms` and `publish_lock`). `stall_reason()` masks it; a contact path tests it
+/// after moving the epoch, then waits on `liveness_lock` for that failure to commit or roll back.
 const STALL_PROVISIONAL_UNREACHABLE_BIT: u8 = 0x80;
 
 /// A worker's health, breaker, load, overload and stall facts, read together for one routing
@@ -799,7 +802,8 @@ pub struct WorkerRuntime {
     revision: AtomicU64,
     drained_at: AtomicU64,
     overloaded: AtomicBool,
-    /// Liveness veto, a [`StallReason`] as `u8` (0 = none).
+    /// Liveness veto: low 7 bits hold a [`StallReason`] (0 = none); high bit is the private
+    /// `STALL_PROVISIONAL_UNREACHABLE_BIT` (masked by `stall_reason()`).
     stall: AtomicU8,
     /// Serializes liveness's moves of `stall` and `engine_stalled`. Taken inside the load
     /// monitor's reports lock, the registry's mutation lock, and the collector's slot lock,
