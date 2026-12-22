@@ -895,6 +895,7 @@ async fn queue_overdue_refreshes_guards_missing_source_and_excluded_rank() {
         prefer_live: false,
         sample: 0,
         last_telemetry_at: BTreeMap::new(),
+        yield_before_next: false,
     };
     without_source.clocks[0].schedule_trailing_refresh(t0);
     let due_at = without_source.clocks[0].trailing_refresh_at();
@@ -932,6 +933,7 @@ async fn queue_overdue_refreshes_guards_missing_source_and_excluded_rank() {
         prefer_live: false,
         sample: 0,
         last_telemetry_at: BTreeMap::new(),
+        yield_before_next: false,
     };
     with_source.clocks[0].schedule_trailing_refresh(t0);
     assert!(!with_source.queue_overdue_refreshes(Some(0)));
@@ -992,6 +994,7 @@ async fn subscriber_stamped_rate_limits_and_reused_tick_sleep_fires() {
         prefer_live: false,
         sample: 0,
         last_telemetry_at: BTreeMap::new(),
+        yield_before_next: false,
     };
     let send = |seq: u64| {
         let batch = common::KvEventBatch {
@@ -1127,6 +1130,7 @@ async fn suppressed_final_batch_schedules_trailing_refresh_cancelled_by_newer_st
         prefer_live: false,
         sample: 0,
         last_telemetry_at: BTreeMap::new(),
+        yield_before_next: false,
     };
     let send = |seq: u64| {
         let batch = common::KvEventBatch {
@@ -1331,6 +1335,7 @@ async fn slow_if_changed_read_crossing_max_gap_stamps_instead_of_suppressing() {
         prefer_live: false,
         sample: 0,
         last_telemetry_at: BTreeMap::new(),
+        yield_before_next: false,
     };
     let send = |seq: u64| {
         let batch = common::KvEventBatch {
@@ -1436,6 +1441,7 @@ async fn overdue_trailing_refresh_runs_before_routine_tick_heartbeat_on_late_wak
         prefer_live: false,
         sample: 0,
         last_telemetry_at: BTreeMap::new(),
+        yield_before_next: false,
     };
     let send = |rank: i32, seq: u64| {
         let batch = common::KvEventBatch {
@@ -1490,8 +1496,9 @@ async fn overdue_trailing_refresh_runs_before_routine_tick_heartbeat_on_late_wak
     assert_eq!(subscriber.clocks[1].trailing_refresh_at(), None);
     assert_eq!(
         subscriber.next_tick,
-        Some(t0 + Duration::from_millis(1_000))
+        Some(t0 + Duration::from_millis(2_005))
     );
+    assert_eq!(subscriber.due.len(), 1);
 
     let second = next_batch(&mut subscriber).await;
     assert_eq!(
@@ -1585,6 +1592,7 @@ async fn busy_rank_trailing_refreshes_cannot_starve_overdue_routine_load_tick() 
         prefer_live: false,
         sample: 0,
         last_telemetry_at: BTreeMap::new(),
+        yield_before_next: false,
     };
     let send = |rank: i32, seq: u64| {
         let batch = common::KvEventBatch {
@@ -1632,8 +1640,9 @@ async fn busy_rank_trailing_refreshes_cannot_starve_overdue_routine_load_tick() 
     assert_eq!((first.dp_rank, first.sequence_number), (Some(0), 3));
     assert_eq!(record_of(&first).running_requests, 4);
     assert_eq!(record_of(&first).max_total_num_tokens, None);
-    assert_eq!(subscriber.next_tick, Some(t0 + Duration::from_millis(100)));
-    assert!(!subscriber.prefer_live);
+    assert_eq!(subscriber.next_tick, Some(t0 + Duration::from_millis(210)));
+    assert!(subscriber.prefer_live);
+    assert_eq!(subscriber.due.len(), 1);
 
     let second = next_batch(&mut subscriber).await;
     assert!(load_only_marker(&second));
@@ -1764,6 +1773,7 @@ async fn unavailable_load_sample_retries_trailing_refresh_without_spinning() {
         prefer_live: false,
         sample: 0,
         last_telemetry_at: BTreeMap::new(),
+        yield_before_next: false,
     };
     let send = |rank: i32, seq: u64| {
         let batch = common::KvEventBatch {
@@ -1894,6 +1904,7 @@ async fn overdue_trailing_refresh_preempts_another_ranks_replay_and_snapshot() {
         prefer_live: false,
         sample: 0,
         last_telemetry_at: BTreeMap::new(),
+        yield_before_next: false,
     };
 
     let r0_1 = next_batch(&mut replay_sub).await;
@@ -2005,6 +2016,7 @@ async fn overdue_trailing_refresh_preempts_another_ranks_replay_and_snapshot() {
         prefer_live: false,
         sample: 0,
         last_telemetry_at: BTreeMap::new(),
+        yield_before_next: false,
     };
 
     let c0 = next_batch(&mut snap_sub).await;
@@ -2104,6 +2116,7 @@ async fn overdue_trailing_refresh_preempts_another_ranks_live_batch_under_backpr
         prefer_live: false,
         sample: 0,
         last_telemetry_at: BTreeMap::new(),
+        yield_before_next: false,
     };
     let send = |rank: i32, seq: u64| {
         let batch = common::KvEventBatch {
@@ -2275,6 +2288,7 @@ async fn slow_load_read_defers_batch_for_another_ranks_overdue_refresh() {
         prefer_live: false,
         sample: 0,
         last_telemetry_at: BTreeMap::new(),
+        yield_before_next: false,
     };
     let send = |rank: i32, seq: u64| {
         let batch = common::KvEventBatch {
@@ -2469,6 +2483,7 @@ async fn slow_load_read_defers_batch_for_another_ranks_overdue_refresh() {
         prefer_live: false,
         sample: 0,
         last_telemetry_at: BTreeMap::new(),
+        yield_before_next: false,
     };
 
     let c0 = next_batch(&mut snap_sub).await;
@@ -2612,6 +2627,7 @@ async fn rate_limited_stamps_and_trailing_refreshes_preserve_age_ms() {
         prefer_live: false,
         sample: 0,
         last_telemetry_at: BTreeMap::new(),
+        yield_before_next: false,
     };
     let send = |rank: i32, seq: u64| {
         let batch = common::KvEventBatch {
@@ -7170,6 +7186,7 @@ async fn buffered_due_rank_age_excludes_earlier_rank_read_time() {
         prefer_live: false,
         sample: 0,
         last_telemetry_at: BTreeMap::new(),
+        yield_before_next: false,
     };
     subscriber.queue_due_records(t0, true, None);
     assert_eq!(subscriber.due.len(), 2);
@@ -7220,6 +7237,7 @@ async fn buffered_due_rank_age_excludes_earlier_rank_read_time() {
         prefer_live: false,
         sample: 0,
         last_telemetry_at: BTreeMap::new(),
+        yield_before_next: false,
     };
     let Stamped::Ready(first_evt) = evt_sub.stamped(common::KvEventBatch {
         sequence_number: 1,
@@ -7360,6 +7378,147 @@ async fn first_due_record_includes_post_measurement_delay_in_age_ms() {
     assert!(
         age_ms >= 110,
         "rank 0 first due record must include delay after its measurement (got {age_ms})"
+    );
+}
+
+#[tokio::test]
+async fn tonic_encode_body_flushes_one_load_bearing_relay_batch_per_frame() {
+    use std::{future::poll_fn, pin::Pin};
+
+    use bytes::{Buf as _, Bytes};
+    use prost::Message as _;
+    use tonic::{
+        codec::{EncodeBody, EncodeBuf, Encoder, SingleMessageCompressionOverride},
+        codegen::Body as _,
+    };
+
+    struct BatchEncoder;
+    impl Encoder for BatchEncoder {
+        type Item = common::KvEventBatch;
+        type Error = Status;
+
+        fn encode(&mut self, item: Self::Item, dst: &mut EncodeBuf<'_>) -> Result<(), Self::Error> {
+            item.encode(dst)
+                .map_err(|err| Status::internal(err.to_string()))
+        }
+    }
+
+    fn decode_frame(mut frame: Bytes) -> Vec<common::KvEventBatch> {
+        let mut batches = Vec::new();
+        while frame.has_remaining() {
+            assert_eq!(frame.get_u8(), 0);
+            let len = usize::try_from(frame.get_u32()).expect("len fits usize");
+            batches.push(common::KvEventBatch::decode(frame.split_to(len)).expect("valid batch"));
+        }
+        batches
+    }
+
+    struct AgedRanks;
+    impl LoadSource for AgedRanks {
+        fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            Some(common::EngineLoad {
+                running_requests: u32::try_from(dp_rank?).ok()? + 1,
+                age_ms: 25,
+                ..Default::default()
+            })
+        }
+    }
+
+    let lab = rank_lab(
+        2,
+        100,
+        [
+            Duration::from_millis(20),
+            Duration::from_millis(100),
+            Duration::from_millis(300),
+        ],
+    )
+    .await;
+    lab.relay.set_load_source(Arc::new(AgedRanks));
+    lab.relay.start();
+
+    let stream = lab
+        .relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+            content_hashes_only: false,
+        })
+        .expect("two-rank stream");
+    let mut body: Pin<Box<EncodeBody<BatchEncoder, BoxStream<common::KvEventBatch>>>> =
+        Box::pin(EncodeBody::new_server(
+            BatchEncoder,
+            stream,
+            None,
+            SingleMessageCompressionOverride::default(),
+            None,
+        ));
+
+    let first_frame = poll_fn(|cx| body.as_mut().poll_frame(cx))
+        .await
+        .expect("stream open")
+        .expect("first frame")
+        .into_data()
+        .expect("data frame");
+    let first = decode_frame(first_frame);
+    assert_eq!(
+        first.len(),
+        1,
+        "tonic must flush rank 0 before polling rank 1 under backpressure"
+    );
+    assert_eq!(first[0].dp_rank, Some(0));
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let second_frame = poll_fn(|cx| body.as_mut().poll_frame(cx))
+        .await
+        .expect("stream open")
+        .expect("second frame")
+        .into_data()
+        .expect("data frame");
+    let second = decode_frame(second_frame);
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].dp_rank, Some(1));
+    assert!(
+        record_of(&second[0]).age_ms >= 150,
+        "queued rank 1 must include the 150ms backpressure wait (got {})",
+        record_of(&second[0]).age_ms
+    );
+
+    // A standalone relay without a LoadSource (test-only; production installs LoadFromState)
+    // carries no EngineLoad and still coalesces ready batches in tonic.
+    let no_load = start_rank_lab(1, 8).await;
+    no_load.relay.preload([
+        common::KvEventBatch {
+            sequence_number: 0,
+            dp_rank: Some(0),
+            ..Default::default()
+        },
+        common::KvEventBatch {
+            sequence_number: 1,
+            dp_rank: Some(0),
+            ..Default::default()
+        },
+    ]);
+    let raw_stream = no_load.subscribe(0).expect("load-free stream");
+    let mut raw_body: Pin<Box<EncodeBody<BatchEncoder, BoxStream<common::KvEventBatch>>>> =
+        Box::pin(EncodeBody::new_server(
+            BatchEncoder,
+            raw_stream,
+            None,
+            SingleMessageCompressionOverride::default(),
+            None,
+        ));
+    let coalesced = poll_fn(|cx| raw_body.as_mut().poll_frame(cx))
+        .await
+        .expect("raw stream open")
+        .expect("coalesced frame")
+        .into_data()
+        .expect("data frame");
+    assert_eq!(
+        decode_frame(coalesced).len(),
+        2,
+        "load-free KV event batches should keep coalescing in tonic without extra yields"
     );
 }
 
@@ -7531,6 +7690,10 @@ async fn terminal_engine_disconnect_terminates_open_kv_event_stream_without_hear
         let without_next = without_pre_batch.next();
         let building_next = building.next();
         tokio::pin!(with_next, without_next, building_next);
+        assert!(
+            futures::poll!(with_next.as_mut()).is_pending(),
+            "with_pre_batch must yield once before entering its wait"
+        );
         assert!(
             futures::poll!(with_next.as_mut()).is_pending(),
             "with_pre_batch must enter its wait before disconnect"
