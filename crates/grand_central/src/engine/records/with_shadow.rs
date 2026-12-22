@@ -233,17 +233,19 @@ fn draw_shadow(
     buffers: &mut Buffers,
 ) -> (Decision, Shadow) {
     let (rows, written, mark, scratch) = buffers.stamped(pool.len());
-    let mut singly = Singly::new(pool, workers, live);
+    let singly = Singly::new(pool, workers, live);
     let mut write = |fixed: &Candidate, row: &mut Candidate| {
         singly.write_once(fixed, row, written, mark);
     };
-    let decided = engine.decide_drawn::<false>(
+    let mut widen = || singly.convert_whole();
+    let decided = engine.decide_drawn_with::<false>(
         drawn.live(),
         facts,
         unsaid,
         &pool.fixed,
         rows,
         &mut write,
+        &mut widen,
         cx,
         scratch,
     );
@@ -274,6 +276,7 @@ fn draw_shadow(
             &pool.fixed,
             rows,
             &mut write,
+            &mut widen,
             cx,
             scratch,
         )

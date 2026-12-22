@@ -8,7 +8,7 @@ pub(crate) mod with_shadow;
 
 use std::{
     any::Any,
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::BTreeMap,
     mem,
     num::NonZeroU64,
@@ -1154,7 +1154,7 @@ impl PoolRecords {
     }
 
     /// How many times the list's reports were converted so far: once for each load snapshot a
-    /// decision wrote every record under ([`Self::write`]) or read signal cells.
+    /// decision wrote every record under ([`Self::write`], a widened draw, or signal cells).
     #[must_use]
     pub fn conversions(&self) -> u64 {
         self.conversions.load(Ordering::Relaxed)
@@ -1665,21 +1665,14 @@ impl PoolRecords {
         position: u32,
     ) -> Option<Candidate> {
         let fixed = self.fixed.get(position as usize)?;
-        let (at, worker) = (position as usize, workers.get(position as usize)?);
-        let held = live.loads.map(|_| self.reported.load());
-        let rep = held
-            .as_deref()
-            .and_then(|h| h.as_deref())
-            .filter(|r| live.loads.is_some_and(|l| r.is_of(l)))
-            .and_then(|r| r.rows.get(at));
-        let mut row = *rep.unwrap_or(fixed);
-        match (rep.is_some(), live.rest) {
-            (true, true) => live.object_as::<true>(None, worker.as_ref(), &mut row),
-            (true, false) => live.object_as::<false>(None, worker.as_ref(), &mut row),
-            (false, true) => _ = live.write::<true>(worker, &mut row),
-            (false, false) => _ = live.write::<false>(worker, &mut row),
+        workers.get(position as usize)?;
+        let mut row = *fixed;
+        let singly = Singly::of_one(self, workers, live);
+        if live.rest {
+            singly.write_as::<true>(fixed, &mut row);
+        } else {
+            singly.write_as::<false>(fixed, &mut row);
         }
-        rep.is_some().then(|| live.age(&mut row));
         Some(row)
     }
 
@@ -1761,56 +1754,13 @@ thread_local! {
     static CELLS: Cell<SignalCells> = Cell::new(SignalCells::default());
 }
 
-/// Thread-local direct-mapped cache of drawn workers' load rows for the latest snapshot.
-#[derive(Default)]
-struct DrawnCache {
-    snapshot: Weak<LoadSnapshot>,
-    clock_origin: Option<Instant>,
-    epoch: u64,
-    entries: Vec<((u64, u64, u32), Candidate)>,
-}
-
-impl DrawnCache {
-    #[cold]
-    #[inline(never)]
-    fn prepare(&mut self, loads: &Arc<LoadSnapshot>, origin: Instant, want: usize) {
-        if !ptr::eq(self.snapshot.as_ptr(), Arc::as_ptr(loads)) || self.clock_origin != Some(origin)
-        {
-            self.snapshot = Arc::downgrade(loads);
-            (self.clock_origin, self.epoch) = (Some(origin), self.epoch + 1);
-        }
-        if self.entries.len() < want {
-            self.entries = vec![((0, 0, 0), Candidate::default()); want];
-        }
-    }
-}
-
-type DrawnSlot = Cell<Option<Box<DrawnCache>>>;
-
-thread_local! {
-    static DRAWN: (Cell<u8>, [DrawnSlot; 2]) = const {
-        (Cell::new(0), [Cell::new(None), Cell::new(None)])
-    };
-}
-
 struct Singly<'a> {
-    pool: u64,
+    records: &'a PoolRecords,
     workers: &'a [Arc<dyn Worker>],
     live: &'a Live<'a>,
     states: Option<&'a [Arc<WorkerRuntime>]>,
-    cache: Option<Box<DrawnCache>>,
-    slot: u8,
-    simple: bool,
-}
-
-impl Drop for Singly<'_> {
-    #[inline(always)]
-    fn drop(&mut self) {
-        if self.slot < 2 {
-            let (s, cache) = (usize::from(self.slot), self.cache.take());
-            let _ = DRAWN.try_with(|(u, c)| (c[s].set(cache), u.set(u.get() & !(1 << s))));
-        }
-    }
+    held: Option<Held>,
+    converted: OnceCell<Arc<Reported>>,
 }
 
 impl<'a> Singly<'a> {
@@ -1821,6 +1771,15 @@ impl<'a> Singly<'a> {
             records.counted(workers)
         };
         Self::with(states, records, workers, live)
+    }
+
+    #[inline(always)]
+    fn of_one(
+        records: &'a PoolRecords,
+        workers: &'a [Arc<dyn Worker>],
+        live: &'a Live<'a>,
+    ) -> Self {
+        Self::with(None, records, workers, live)
     }
 
     fn rested(
@@ -1839,37 +1798,43 @@ impl<'a> Singly<'a> {
         workers: &'a [Arc<dyn Worker>],
         live: &'a Live<'a>,
     ) -> Self {
-        let (mut cache, mut slot) = (None, 2);
-        if let Some(loads) = live.loads {
-            let (mut own, s) = DRAWN.with(|(u, c)| match (!u.get()).trailing_zeros() as u8 {
-                s @ 0..=1 => {
-                    u.set(u.get() | (1 << s));
-                    (c[usize::from(s)].take().unwrap_or_default(), s)
-                }
-                _ => (Box::default(), 2),
-            });
-            let want = workers.len().min(512).next_power_of_two().max(16);
-            if !ptr::eq(own.snapshot.as_ptr(), Arc::as_ptr(loads))
-                || own.clock_origin != Some(live.clock.origin)
-                || own.entries.len() < want
-            {
-                own.prepare(loads, live.clock.origin, want);
-            }
-            (cache, slot) = (Some(own), s);
-        }
+        let held = live.loads.and_then(|loads| {
+            let held = records.reported.load();
+            held.as_deref()
+                .is_some_and(|reported| reported.is_of(loads))
+                .then_some(held)
+        });
         Self {
-            pool: records.serial.get(),
+            records,
             workers,
             live,
             states,
-            cache,
-            slot,
-            simple: !live.counts_sessions() && live.verdicts.is_none(),
+            held,
+            converted: OnceCell::new(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn convert_whole(&self) {
+        if self.held.is_some() || self.converted.get().is_some() {
+            return;
+        }
+        let Some(loads) = self.live.loads else {
+            return;
+        };
+        let held = self.records.reported.load();
+        let reported = match held.as_ref().filter(|reported| reported.is_of(loads)) {
+            Some(reported) => Some(Arc::clone(reported)),
+            None => self.records.convert(self.workers, loads, self.live, &held),
+        };
+        if let Some(reported) = reported {
+            let _ = self.converted.set(reported);
         }
     }
 
     #[inline]
-    fn write(&mut self, fixed: &Candidate, row: &mut Candidate) {
+    fn write(&self, fixed: &Candidate, row: &mut Candidate) {
         if self.live.rest {
             self.write_as::<true>(fixed, row);
         } else {
@@ -1878,8 +1843,8 @@ impl<'a> Singly<'a> {
     }
 
     #[inline(always)]
-    fn write_once(&mut self, fixed: &Candidate, row: &mut Candidate, seen: &mut [u32], mark: u32) {
-        if let Some(slot) = seen.get_mut(fixed.position as usize) {
+    fn write_once(&self, fixed: &Candidate, row: &mut Candidate, written: &mut [u32], mark: u32) {
+        if let Some(slot) = written.get_mut(fixed.position as usize) {
             if *slot == mark {
                 return;
             }
@@ -1888,39 +1853,37 @@ impl<'a> Singly<'a> {
         self.write(fixed, row);
     }
 
-    #[cold]
-    #[inline(never)]
-    fn fill(&mut self, slot: usize, key: (u64, u64, u32), fixed: &Candidate, row: &mut Candidate) {
-        *row = *fixed;
-        if let (Some(w), Some(loads)) = (self.workers.get(key.2 as usize), self.live.loads) {
-            report_into(w, loads, self.live.clock, row);
-        }
-        if let Some(e) = self.cache.as_mut().and_then(|c| c.entries.get_mut(slot)) {
-            *e = (key, *row);
-        }
-    }
-
     #[inline(always)]
-    fn write_as<const REST: bool>(&mut self, fixed: &Candidate, row: &mut Candidate) {
+    fn write_as<const REST: bool>(&self, fixed: &Candidate, row: &mut Candidate) {
         let at = fixed.position as usize;
         let Some(worker) = self.workers.get(at) else {
             *row = *fixed;
             return;
         };
-        if let Some(c) = self.cache.as_deref() {
-            let slot = at & c.entries.len().wrapping_sub(1);
-            let key = (c.epoch, self.pool, at as u32);
-            match c.entries.get(slot).filter(|(k, _)| *k == key) {
-                Some((_, cached)) => *row = *cached,
-                None => self.fill(slot, key, fixed, row),
+        let reported = self
+            .held
+            .as_deref()
+            .and_then(|held| held.as_deref())
+            .or_else(|| self.converted.get().map(Arc::as_ref))
+            .and_then(|reported| reported.rows.get(at));
+        let state = if REST { None } else { self.state_at(at) };
+        match reported {
+            Some(reported) => {
+                *row = *reported;
+                self.live.object_as::<REST>(state, worker.as_ref(), row);
+                self.live.age(row);
             }
-            self.live.age(row);
-        } else {
-            *row = *fixed;
-        }
-        match if REST { None } else { self.state_at(at) } {
-            Some(state) if self.simple => Live::state_as(state, row),
-            state => self.live.object_as::<REST>(state, worker.as_ref(), row),
+            None => {
+                *row = *fixed;
+                if self.live.loads.is_none() {
+                    self.live.object_as::<REST>(state, worker.as_ref(), row);
+                    return;
+                }
+                match state {
+                    Some(state) => self.live.write_counted(state, worker, row),
+                    None => self.live.write::<REST>(worker, row),
+                };
+            }
         }
     }
 

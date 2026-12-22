@@ -325,9 +325,8 @@ fn draws_never_convert_a_lists_reports_even_past_its_length() {
     }
 }
 
-/// Dropping a snapshot keeps its weak guard until the next draw advances the thread cache.
 #[test]
-fn a_later_snapshot_does_not_read_a_dropped_snapshots_cached_draws() {
+fn a_later_snapshot_reads_its_own_loads_after_dropping_the_first() {
     let (spec, clock) = (applied("power_of_two"), DecisionClock::new());
     let workers = fleet(64);
     let pool = PoolRecords::new(&workers, &spec, &clock);
@@ -336,7 +335,6 @@ fn a_later_snapshot_does_not_read_a_dropped_snapshots_cached_draws() {
     for seed in 1..=40 {
         let _ = drawn(&spec, &clock, &pool, &workers, &first, seed);
     }
-    let place = Arc::as_ptr(&first).addr();
     drop(first);
     for later in 0..64_usize {
         let heavy = (later + 1) % 64;
@@ -344,9 +342,6 @@ fn a_later_snapshot_does_not_read_a_dropped_snapshots_cached_draws() {
             .map(|at| if at == heavy { 90_000 } else { 0 })
             .collect();
         let (loads, _) = reports(&next_queued, Duration::from_millis(5));
-        if later == 0 {
-            assert_ne!(Arc::as_ptr(&loads).addr(), place, "the place is named");
-        }
         for seed in [100 + later as u64, 200 + later as u64] {
             let decision = drawn(&spec, &clock, &pool, &workers, &loads, seed);
             let first_target = picked(&decision).0 as usize;

@@ -25,7 +25,7 @@ pub(crate) fn pick_drawn(
             rows.resize(pool.len(), Candidate::default());
         }
         let rows = &mut rows[..pool.len()];
-        let mut singly = Singly::new(pool, workers, live);
+        let singly = Singly::new(pool, workers, live);
         engine.pick_drawn(
             profile,
             facts,
@@ -53,7 +53,7 @@ pub(crate) fn pick_drawn_ruled(
             rows.resize(pool.len(), Candidate::default());
         }
         let rows = &mut rows[..pool.len()];
-        let mut singly = Singly::new(pool, workers, live);
+        let singly = Singly::new(pool, workers, live);
         let mut write = |fixed: &Candidate, row: &mut Candidate| {
             let worker = workers.get(fixed.position as usize);
             let taken = worker.is_some_and(|worker| takes(worker.as_ref()));
@@ -96,15 +96,17 @@ impl PoolRecords {
             rows.resize(self.len(), Candidate::default());
         }
         let rows = &mut rows[..self.len()];
-        let mut singly = Singly::new(self, workers, live);
+        let singly = Singly::new(self, workers, live);
         let mut write = |fixed: &Candidate, row: &mut Candidate| singly.write(fixed, row);
-        engine.decide_drawn::<AGAIN>(
+        let mut widen = || singly.convert_whole();
+        engine.decide_drawn_with::<AGAIN>(
             drawn,
             facts,
             unsaid,
             &self.fixed,
             rows,
             &mut write,
+            &mut widen,
             cx,
             scratch,
         )
@@ -134,15 +136,17 @@ impl PoolRecords {
             rows.resize(self.len(), Candidate::default());
         }
         let rows = &mut rows[..self.len()];
-        let mut singly = Singly::new(self, workers, live);
+        let singly = Singly::new(self, workers, live);
         let mut write = |fixed: &Candidate, row: &mut Candidate| singly.write(fixed, row);
-        engine.decide_claimed(
+        let mut widen = || singly.convert_whole();
+        engine.decide_claimed_with(
             drawn,
             facts,
             unsaid,
             &self.fixed,
             rows,
             &mut write,
+            &mut widen,
             cx,
             scratch,
         )
@@ -432,17 +436,19 @@ fn by_canary_as<const VETOED: bool>(
                 if !drawn.claims() {
                     if cx.places.is_none() {
                         let (rows, written, mark, scratch) = buffers.stamped(pool.len());
-                        let mut singly = Singly::new(pool, workers, live);
+                        let singly = Singly::new(pool, workers, live);
                         let mut write = |fixed: &Candidate, row: &mut Candidate| {
                             singly.write_once(fixed, row, written, mark);
                         };
-                        return engine.decide_drawn::<false>(
+                        let mut widen = || singly.convert_whole();
+                        return engine.decide_drawn_with::<false>(
                             drawn,
                             facts,
                             &unsaid,
                             &pool.fixed,
                             rows,
                             &mut write,
+                            &mut widen,
                             cx,
                             scratch,
                         );

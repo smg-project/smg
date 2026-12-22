@@ -77,6 +77,7 @@ fn assert_drawn_as_written(
     assert_eq!(held(&drawn_pool).is_some(), converted);
     let mut scratch = Scratch::default();
     let mut draws = 0;
+    let mut widened = false;
     for seed in 0..seeds {
         let now = Instant::now();
         let request = RequestFacts {
@@ -102,6 +103,7 @@ fn assert_drawn_as_written(
             &mut facts,
             &cx,
         );
+        widened |= !drawn.trace().drew_first();
 
         let live = Live::at(writing.engine(), &clock, now, Some(loads), None);
         let mut facts = request;
@@ -122,7 +124,7 @@ fn assert_drawn_as_written(
         );
     }
     if draws as u64 == seeds {
-        assert_eq!(drawn_pool.conversions(), u64::from(converted));
+        assert_eq!(drawn_pool.conversions(), u64::from(converted || widened));
     }
     draws
 }

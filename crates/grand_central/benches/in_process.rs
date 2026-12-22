@@ -2706,9 +2706,8 @@ fn measure(
     };
     let draws = (run.cell.document)().profiles.values().any(|profile| {
         matches!(
-            &profile.pick,
-            PickSpec::Name(name)
-                if matches!(name.as_str(), "power-of-two" | "power-of-two-count-first")
+            profile.pick.name(),
+            "power-of-two" | "power-of-two-count-first" | "random" | "passthrough" | "round-robin"
         ) || matches!(
             &profile.pick,
             PickSpec::Params(PickStage::Best(best)) if best.sample > 0

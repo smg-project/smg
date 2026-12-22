@@ -1003,7 +1003,7 @@ fn a_whole_decode_pair_prices_only_the_permitted_reports() {
 }
 
 #[test]
-fn a_drawn_decode_pair_prices_active_kv_before_and_after_conversion() {
+fn a_drawn_decode_pair_prices_active_kv_without_converting() {
     let seed = 7;
     for verified in [false, true] {
         let host = drawing(8, 8);

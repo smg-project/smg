@@ -381,6 +381,28 @@ class InProcess(unittest.TestCase):
                 self.assertIn("conversions=0", words)
                 self.assertIn(f"limit_mode={mode}", words)
 
+    def test_composed_drawing_pickers_with_loads_do_not_require_warmup_conversion(self):
+        for profile, converted in [
+            ('{"score":["least-load"],"pick":"random"}', 0),
+            ('{"score":["least-load"],"pick":"passthrough"}', 0),
+            ('{"score":["least-load"],"pick":"round-robin"}', 0),
+            ('{"score":["least-load"],"pick":{"best":{"sample":4}}}', 0),
+            ('{"score":["least-load"],"pick":"best"}', 1),
+        ]:
+            with self.subTest(profile=profile):
+                run = self.bench(
+                    "--cell",
+                    "composed",
+                    "--workers",
+                    "64",
+                    "--profile",
+                    profile,
+                )
+                self.assertEqual(run.returncode, 0, run.stderr)
+                words = run.stdout.split()
+                self.assertIn(f"warmup_conversions={converted}", words)
+                self.assertIn("conversions=0", words)
+
     def test_only_turns_that_read_a_refusal_block_can_request_one(self):
         refused = "--limit admission --limit-mode refused"
         elsewhere = f"{refused} --limit-elsewhere 1"
