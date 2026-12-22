@@ -1698,8 +1698,7 @@ fn convolve_exact_phase_stride1_avx2(
 }
 
 /// Strip-local scratch length (`2 * samples.div_ceil(2)`) for AVX2 stride-2 deinterleaving, or `0`
-/// when unused. Static `+avx2` builds route `kernel.limbs` to `convolve_exact_strip_limbs_portable`
-/// (calling `#[target_feature]` from a static `+avx2` function fails `rustc E0133`), reserving `0`.
+/// when unused.
 #[inline(always)]
 fn stride2_deint_scratch_len(
     orig_freq: usize,
@@ -2139,7 +2138,6 @@ fn convolve_exact_strip_with_scratch(
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     if kernel.limbs {
         // Static +avx2 builds route to portable; calling #[target_feature] here fails rustc E0133.
-        let _ = deint_scratch;
         convolve_exact_strip_limbs_portable(
             quantized,
             kernel,
@@ -2155,10 +2153,7 @@ fn convolve_exact_strip_with_scratch(
     if kernel.limbs {
         multiversion::target::match_target! {
             "x86_64+avx2" => convolve_exact_strip_limbs_avx2(quantized, kernel, orig_freq, new_freq, blocks, output_scale, out, deint_scratch),
-            _ => {
-                let _ = deint_scratch;
-                convolve_exact_strip_limbs_portable(quantized, kernel, orig_freq, new_freq, blocks, output_scale, out);
-            }
+            _ => convolve_exact_strip_limbs_portable(quantized, kernel, orig_freq, new_freq, blocks, output_scale, out),
         }
         return;
     }
