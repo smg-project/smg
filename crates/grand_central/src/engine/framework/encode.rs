@@ -987,10 +987,15 @@ impl Engine {
                     .take_while(|&at| (at as usize) < whole)
                     .for_each(visit);
                 let names_a_row = stated.first().is_some_and(|&at| (at as usize) < whole);
-                let open = side.encoders.open();
+                let encoders = &side.encoders;
+                let open = encoders.open();
+                let verified_over = !any_over && widens && !encoders.has_deferred();
                 side.prefill_places.is_empty()
                     && names_a_row
-                    && rows.into_iter().any(|at| open.holds(class_of(at as usize)))
+                    && rows.into_iter().any(|at| {
+                        let c = class_of(at as usize);
+                        open.holds(c) || (verified_over && encoders.over_holds(c))
+                    })
             } else {
                 rows.for_each(visit);
                 false

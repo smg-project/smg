@@ -2663,3 +2663,148 @@ fn unscoped_pair_profiles_skip_deferred_over_match_queueing() {
         );
     }
 }
+
+#[test]
+fn places_refusal_holds_off_verified_overload_only_class_without_widening() {
+    let steering = engine();
+    let mut shedding = engine();
+    shedding.shed_when_all_vetoed(0);
+
+    let trailing_asks = Arc::new(AtomicU32::new(0));
+    let mut deferred = engine();
+    let enc = encode_profile(&deferred).expect("encode profile") as usize;
+    own(&mut deferred.profiles[enc])
+        .filters
+        .push(Box::new(CountsItsAsks(Arc::clone(&trailing_asks))));
+    refold(&mut deferred);
+
+    let open = Constraints::default();
+    let only_unserved = Constraints {
+        places: Some(&[0]),
+        ..Constraints::default()
+    };
+    let only_overloaded = Constraints {
+        places: Some(&[1]),
+        ..Constraints::default()
+    };
+    let empty_places = Constraints {
+        places: Some(&[]),
+        ..Constraints::default()
+    };
+
+    for class in [2u32, u32::MAX] {
+        let mut bed = Bed::new();
+        bed.encoders = vec![
+            row(0, Role::Encode, 0, 0),
+            overloaded(row(1, Role::Encode, 0, 0)),
+        ];
+        bed.facts = vec![pushing(1), pushing(class)];
+        bed.prefills = vec![row(0, Role::Prefill, 1, 0), row(1, Role::Prefill, 1, 0)];
+        bed.prefill_classes = vec![0, class];
+        bed.decodes = vec![row(0, Role::Decode, 1, 0)];
+        let (facts, _) = bed.asked();
+
+        let mut scratch = Scratch::new();
+        let (decision, placed) = decide_under_in(
+            &bed,
+            &steering,
+            &facts,
+            bed.pools(),
+            [&only_unserved, &open, &open],
+            &mut scratch,
+        );
+        assert_eq!(
+            shed_of(&decision),
+            (ShedReason::NoEndpoints, PLACES),
+            "class {class}: excluded verified overload-only prefill must shed PLACES, not NO_STAGE"
+        );
+        assert!(placed.encoders().is_empty());
+        let side = scratch.encode.as_ref().expect("encode scratch");
+        assert!(
+            side.encoders.can_widen(),
+            "class {class}: places refusal must not widen or retry excluded overloaded encoders"
+        );
+        assert_eq!(
+            side.pair_under, None,
+            "class {class}: places refusal must return before running an empty pair pass"
+        );
+
+        let mut scratch = Scratch::new();
+        let (decision, placed) = decide_under_in(
+            &bed,
+            &steering,
+            &facts,
+            bed.pools(),
+            [&only_overloaded, &open, &open],
+            &mut scratch,
+        );
+        let pick = decision
+            .pick()
+            .expect("allowing verified overload-only prefill still widens");
+        assert_eq!(pick.targets.first().map(|t| t.position), Some(1));
+        assert_eq!(pick.trace.lifted, LiftedVeto::Overload);
+        assert_eq!(placed.encoders()[0].position, 1);
+        assert!(!scratch
+            .encode
+            .as_ref()
+            .expect("encode scratch")
+            .encoders
+            .can_widen());
+
+        let (decision, placed) = decide_under(
+            &bed,
+            &shedding,
+            &facts,
+            bed.pools(),
+            [&only_unserved, &open, &open],
+        );
+        assert_eq!(
+            shed_of(&decision),
+            (ShedReason::NoEndpoints, NO_STAGE),
+            "class {class}: shedding binding cannot widen to overloaded class, so NO_STAGE stands"
+        );
+        assert!(placed.encoders().is_empty());
+
+        let (decision, placed) = decide_under(
+            &bed,
+            &steering,
+            &facts,
+            bed.pools(),
+            [&empty_places, &open, &open],
+        );
+        assert_eq!(
+            shed_of(&decision),
+            (ShedReason::NoEndpoints, NO_STAGE),
+            "class {class}: empty caller prefill places keep NO_STAGE"
+        );
+        assert!(placed.encoders().is_empty());
+
+        trailing_asks.store(0, Ordering::Relaxed);
+        let mut scratch = Scratch::new();
+        let (decision, placed) = decide_under_in(
+            &bed,
+            &deferred,
+            &facts,
+            bed.pools(),
+            [&only_unserved, &open, &open],
+            &mut scratch,
+        );
+        assert_eq!(
+            shed_of(&decision),
+            (ShedReason::NoEndpoints, NO_STAGE),
+            "class {class}: unverified deferred overload-only class does not forge a PLACES refusal"
+        );
+        assert!(placed.encoders().is_empty());
+        assert_eq!(
+            trailing_asks.load(Ordering::Relaxed),
+            1,
+            "class {class}: deferred filter must run only on open encoder 0, never excluded encoder 1"
+        );
+        assert!(scratch
+            .encode
+            .as_ref()
+            .expect("encode scratch")
+            .encoders
+            .can_widen());
+    }
+}
