@@ -722,8 +722,8 @@ impl Shared {
 
     async fn connected(self: &Arc<Self>) -> Result<Connection, BoxError> {
         let mut retried = false;
-        loop {
-            let runtime = tokio::runtime::Handle::current().id();
+        'acquire: loop {
+            let mut runtime = tokio::runtime::Handle::current().id();
             let slot = {
                 let mut current = unpoison(&self.dial);
                 if let Some(live) = self.live_ready() {
@@ -746,22 +746,32 @@ impl Shared {
                 }
             };
             let mut rx = slot.rx.clone();
-            let waited = {
-                let mut wait = pin!(timeout_at(slot.evict_at, rx.wait_for(Option::is_some)));
-                poll_fn(|cx| {
-                    if tokio::runtime::Handle::current().id() != runtime {
-                        return Poll::Ready(None);
-                    }
-                    wait.as_mut().poll(cx).map(|res| Some(res.is_err()))
-                })
-                .await
-            };
-            let Some(elapsed) = waited else {
+            let elapsed = loop {
+                let waited = {
+                    let mut wait = pin!(timeout_at(slot.evict_at, rx.wait_for(Option::is_some)));
+                    poll_fn(|cx| {
+                        if tokio::runtime::Handle::current().id() != runtime {
+                            return Poll::Ready(None);
+                        }
+                        wait.as_mut().poll(cx).map(|res| Some(res.is_err()))
+                    })
+                    .await
+                };
+                if let Some(elapsed) = waited {
+                    break elapsed;
+                }
+                runtime = tokio::runtime::Handle::current().id();
                 if let Some(live) = self.live_ready() {
                     return Ok(live);
                 }
-                if !std::mem::replace(&mut retried, true) {
+                if let Some(Err(failure)) = rx.borrow().clone() {
+                    return Err(ConnectError(Box::new(failure)).into());
+                }
+                if slot.usable_on(runtime) {
                     continue;
+                }
+                if !std::mem::replace(&mut retried, true) {
+                    continue 'acquire;
                 }
                 return Err(self.foreign_runtime_error());
             };
