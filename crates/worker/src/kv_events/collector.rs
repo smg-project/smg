@@ -304,13 +304,19 @@ enum Settled {
 
 const PRUNE_MIN: usize = 64;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingForget {
+    AtExit,
+    WhileStream(u64),
+}
+
 struct WorkerGenEntry {
     addr: usize,
     worker: Weak<dyn Worker>,
     generation: u64,
     adds_in_flight: usize,
     retire_pending: bool,
-    forget_pushed_pending: Option<u64>,
+    forget_pushed_pending: Option<PendingForget>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -330,6 +336,13 @@ enum RetireMode {
 enum DeferPushed<'a> {
     SameStream(&'a str, u64),
     AfterLift,
+}
+
+#[derive(Clone, Copy)]
+enum LeavingState {
+    None,
+    ActiveStream(u64),
+    Unrelated,
 }
 
 #[derive(Default)]
@@ -398,7 +411,7 @@ impl WorkerGenerations {
             if e.addr == addr {
                 e.adds_in_flight = e.adds_in_flight.saturating_sub(1);
                 if e.adds_in_flight > 0 && left_slot_gen == Some(e.generation) {
-                    e.forget_pushed_pending.get_or_insert(0);
+                    e.forget_pushed_pending = Some(PendingForget::AtExit);
                 }
                 let retire = e.adds_in_flight == 0 && std::mem::take(&mut e.retire_pending);
                 let forget = e.adds_in_flight == 0 && e.forget_pushed_pending.take().is_some();
@@ -436,7 +449,7 @@ impl WorkerGenerations {
                             action = clear_pushed.then_some(false);
                         }
                         RetireMode::PushOnly => {
-                            e.forget_pushed_pending.get_or_insert(0);
+                            e.forget_pushed_pending = Some(PendingForget::AtExit);
                             action = None;
                         }
                     }
@@ -459,11 +472,13 @@ impl WorkerGenerations {
         deferred
     }
 
-    fn defer_forget_pushed(&mut self, w: &Arc<dyn Worker>, stream_id: u64) -> bool {
+    fn defer_forget_pushed(&mut self, w: &Arc<dyn Worker>, pending: PendingForget) -> bool {
         let (addr, mut deferred) = (Self::addr(Arc::as_ptr(w)), false);
         self.retain_url(w.url(), |e| {
             if e.addr == addr && e.adds_in_flight > 0 {
-                e.forget_pushed_pending = Some(stream_id);
+                if e.forget_pushed_pending != Some(PendingForget::AtExit) {
+                    e.forget_pushed_pending = Some(pending);
+                }
                 deferred = true;
             }
             true
@@ -471,11 +486,16 @@ impl WorkerGenerations {
         deferred
     }
 
-    fn take_deferred_pushed(&mut self, w: &Arc<dyn Worker>) -> bool {
+    fn take_deferred_pushed(&mut self, w: &Arc<dyn Worker>, keep_stream: Option<u64>) -> bool {
         let (addr, mut had) = (Self::addr(Arc::as_ptr(w)), false);
         self.retain_url(w.url(), |e| {
             if e.addr == addr {
-                had = e.forget_pushed_pending.take().is_some();
+                let keep = keep_stream.is_some_and(|id| {
+                    e.forget_pushed_pending == Some(PendingForget::WhileStream(id))
+                });
+                if !keep {
+                    had = e.forget_pushed_pending.take().is_some();
+                }
             }
             true
         });
@@ -489,7 +509,7 @@ impl WorkerGenerations {
     ) -> Vec<Arc<dyn Worker>> {
         let mut out = Vec::new();
         self.retain_url(url, |e| {
-            if e.forget_pushed_pending == Some(stream_id) {
+            if e.forget_pushed_pending == Some(PendingForget::WhileStream(stream_id)) {
                 e.forget_pushed_pending = None;
                 if let Some(w) = e.worker.upgrade() {
                     out.push(w);
@@ -700,7 +720,20 @@ impl<'a, H: KvEventHost> RetireOnDrop<'a, H> {
         }
     }
 
-    fn take_promoted(&mut self) -> bool {
+    fn take_if_promoted(&mut self) -> bool {
+        let Some(state) = self.pending_state.as_ref() else {
+            return false;
+        };
+        if state.load(Ordering::Acquire) == PENDING_LOADS_PROMOTED {
+            self.pending_state = None;
+            self.worker = None;
+            self.tracked_add = None;
+            return true;
+        }
+        false
+    }
+
+    fn cancel_pending(&mut self) -> bool {
         let Some(state) = self.pending_state.take() else {
             return false;
         };
@@ -721,7 +754,7 @@ impl<'a, H: KvEventHost> RetireOnDrop<'a, H> {
     }
 
     fn finish(&mut self) {
-        if self.take_promoted() {
+        if self.cancel_pending() {
             return;
         }
         self.worker = None;
@@ -737,7 +770,7 @@ impl<'a, H: KvEventHost> RetireOnDrop<'a, H> {
 
 impl<H: KvEventHost> Drop for RetireOnDrop<'_, H> {
     fn drop(&mut self) {
-        if self.take_promoted() {
+        if self.cancel_pending() {
             return;
         }
         let (tracked, gs) = (self.tracked_add.take(), &self.collector.worker_generations);
@@ -977,6 +1010,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
             .track_add(worker);
         loop {
             let mut handles = self.worker_handles.lock().await;
+            if retire_on_drop.take_if_promoted() {
+                return;
+            }
             // Under the slot lock, on every turn: a stopped collector starts
             // nothing, so no task begins behind the stop that would have
             // ended it.
@@ -1021,13 +1057,23 @@ impl<H: KvEventHost> KvEventCollector<H> {
                         .is_some_and(|k| matches!(handles.get(k), Some(Slot::Active(_)))));
             if let Some(mut done) = Self::claim_leaving(&mut handles, worker, skip_delivery_only) {
                 retire_on_drop.sync(worker);
-                Self::flush_worker_deferred_pushed(&handles, &self.worker_generations, worker);
+                let keep_stream = match Self::leaving_defer_state(&handles, slot_key, &url) {
+                    LeavingState::ActiveStream(stream_id) => Some(stream_id),
+                    LeavingState::None | LeavingState::Unrelated => None,
+                };
+                Self::flush_worker_deferred_pushed(
+                    &mut handles,
+                    &self.worker_generations,
+                    worker,
+                    keep_stream,
+                );
                 drop(handles);
                 let _ = done.changed().await;
                 continue;
             }
             // Another object took the URL or this object switched stream kind; leave and rejoin.
             if let Some(old) = filed.as_ref().filter(|_| !again && !swap) {
+                let _ = retire_on_drop.cancel_pending();
                 let same = handles.holds(old, worker);
                 retire_on_drop.advance(worker, true);
                 let left = handles.leave(old, &url).map(|m| (url.as_str(), m));
@@ -1047,7 +1093,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     info!(worker_url = %Endpoint::redacted_str(&url), "Restarting KV event subscription for a re-registered worker");
                 }
                 self.finish_removal(old, left).await;
-                if retire_on_drop.take_promoted() {
+                if retire_on_drop.take_if_promoted() {
                     return;
                 }
                 continue;
@@ -1071,9 +1117,10 @@ impl<H: KvEventHost> KvEventCollector<H> {
                         }
                         let mut done = sub.done.clone();
                         Self::flush_worker_deferred_pushed(
-                            &handles,
+                            &mut handles,
                             &self.worker_generations,
                             worker,
+                            None,
                         );
                         drop(handles);
                         let _ = done.changed().await;
@@ -1083,9 +1130,10 @@ impl<H: KvEventHost> KvEventCollector<H> {
                         Some(result) => (None, Some(result)),
                         None => {
                             Self::flush_worker_deferred_pushed(
-                                &handles,
+                                &mut handles,
                                 &self.worker_generations,
                                 worker,
+                                None,
                             );
                             drop(handles);
                             tokio::task::yield_now().await;
@@ -1102,10 +1150,15 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     // requeues stall retirement, or terminal `retire_unstarted_stalls` does.
                     Self::take_forget(&mut handles, &key, worker);
                     retire_on_drop.sync(worker);
-                    Self::flush_worker_deferred_pushed(&handles, &self.worker_generations, worker);
+                    Self::flush_worker_deferred_pushed(
+                        &mut handles,
+                        &self.worker_generations,
+                        worker,
+                        None,
+                    );
                     drop(handles);
                     let _ = done.changed().await;
-                    if retire_on_drop.take_promoted() {
+                    if retire_on_drop.take_if_promoted() {
                         return;
                     }
                     continue;
@@ -1117,9 +1170,14 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     }
                     Self::take_forget(&mut handles, &key, worker);
                     retire_on_drop.sync(worker);
-                    Self::flush_worker_deferred_pushed(&handles, &self.worker_generations, worker);
+                    Self::flush_worker_deferred_pushed(
+                        &mut handles,
+                        &self.worker_generations,
+                        worker,
+                        None,
+                    );
                     Self::lift_reservation(&mut handles, &self.start(), &key, id);
-                    if retire_on_drop.take_promoted() {
+                    if retire_on_drop.cancel_pending() {
                         return;
                     }
                     continue;
@@ -1392,6 +1450,12 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 }
             });
         }
+        if retire_on_drop.pending_state.as_ref().is_some_and(|cur| {
+            cur.load(Ordering::Acquire) == PENDING_LOADS_WAITING
+                && res.pending_loads.iter().any(|p| Arc::ptr_eq(&p.state, cur))
+        }) {
+            return;
+        }
         let state = Arc::new(AtomicU8::new(PENDING_LOADS_WAITING));
         res.pending_loads.push(PendingLoads {
             worker: Arc::downgrade(worker),
@@ -1487,6 +1551,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
             .or_default()
             .push(Leaving {
                 id,
+                slot_key: slot_key.clone(),
+                stream_id,
                 done: done_rx.clone(),
                 forget_loads: forget.into_iter().map(|w| (w, true)).collect(),
                 delivery_only: ev.is_none(),
@@ -1517,7 +1583,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 let defer = Some(DeferPushed::SameStream(slot_key.as_str(), stream_id));
                 for (w, retire_stall) in &forgets {
                     Self::forget_loads_if_unfiled(
-                        &guard,
+                        &mut guard,
                         &registry,
                         &gens,
                         &target,
@@ -1768,11 +1834,12 @@ impl<H: KvEventHost> KvEventCollector<H> {
                                     Some(Slot::Active(s)) if s.id == id => {
                                         s.streamless = true;
                                         liveness::retire_stream_stalls(roster.load().all());
-                                        if let Some(Slot::Active(s)) = h.get(key) {
-                                            Self::flush_deferred_pushed(
-                                                &h, task_reg, task_gens, id, &s.served,
-                                            );
-                                        }
+                                        let pending = Self::take_stream_deferred_pushed(
+                                            task_gens, id, &s.served,
+                                        );
+                                        Self::flush_pending_pushed(
+                                            &mut h, task_reg, task_gens, pending,
+                                        );
                                         true
                                     }
                                     _ => false,
@@ -2056,15 +2123,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
         match handles.get_mut(key) {
             Some(Slot::Active(sub)) if sub.id == id => {
                 sub.ended = true;
-                if let Some(Slot::Active(sub)) = handles.get(key) {
-                    Self::flush_deferred_pushed(
-                        &handles,
-                        start.registry,
-                        start.gens,
-                        id,
-                        &sub.served,
-                    );
-                }
+                let pending = Self::take_stream_deferred_pushed(start.gens, id, &sub.served);
+                Self::flush_pending_pushed(&mut handles, start.registry, start.gens, pending);
                 let before = Self::roster(&handles, start, key);
                 if let Some(c) = refused {
                     handles.refuse(key, c);
@@ -2465,8 +2525,36 @@ impl<H: KvEventHost> KvEventCollector<H> {
         Self::wait_all(pending).await;
     }
 
+    fn leaving_defer_state(handles: &Slots<Slot>, slot_key: &str, url: &str) -> LeavingState {
+        let Some(list) = handles.leaving.get(url) else {
+            return LeavingState::None;
+        };
+        let mut live = list
+            .iter()
+            .filter(|e| e.done.has_changed().is_ok())
+            .peekable();
+        if live.peek().is_none() {
+            return LeavingState::None;
+        }
+        let Some(Slot::Active(sub)) = handles.get(slot_key) else {
+            return LeavingState::Unrelated;
+        };
+        if sub.ended
+            || sub.streamless
+            || sub.roster.strong_count() == 0
+            || !sub.served.contains(url)
+        {
+            return LeavingState::Unrelated;
+        }
+        if live.all(|e| e.slot_key == slot_key && e.stream_id == sub.id) {
+            LeavingState::ActiveStream(sub.id)
+        } else {
+            LeavingState::Unrelated
+        }
+    }
+
     fn forget_loads_if_unfiled(
-        handles: &Slots<Slot>,
+        handles: &mut Slots<Slot>,
         registry: &OnceLock<Weak<dyn WorkerLookup>>,
         gens: &parking_lot::Mutex<WorkerGenerations>,
         url: &str,
@@ -2490,7 +2578,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     liveness::retire_engine_stall(&w, "load stream disabled");
                 }
             } else {
-                let defer_id = match defer {
+                let defer_state = match defer {
                     Some(DeferPushed::SameStream(key, stream_id)) => matches!(
                         handles.get(key),
                         Some(Slot::Active(sub))
@@ -2499,48 +2587,63 @@ impl<H: KvEventHost> KvEventCollector<H> {
                                 && !sub.streamless
                                 && sub.roster.strong_count() > 0
                     )
-                    .then_some(stream_id),
+                    .then_some(PendingForget::WhileStream(stream_id)),
                     Some(DeferPushed::AfterLift) => {
-                        let blocked =
-                            matches!(handles.get(Self::slot_key(&w)), Some(Slot::Removing(_)))
-                                || handles.leaving.get(url).is_some_and(|list| {
-                                    list.iter().any(|e| e.done.has_changed().is_ok())
-                                });
-                        (!blocked).then_some(0)
+                        let slot_key = Self::slot_key(&w);
+                        if matches!(handles.get(slot_key), Some(Slot::Removing(_))) {
+                            None
+                        } else {
+                            match Self::leaving_defer_state(handles, slot_key, url) {
+                                LeavingState::None => Some(PendingForget::AtExit),
+                                LeavingState::ActiveStream(stream_id) => {
+                                    Some(PendingForget::WhileStream(stream_id))
+                                }
+                                LeavingState::Unrelated => None,
+                            }
+                        }
                     }
                     None => None,
                 };
-                if defer_id.is_none_or(|id| !gens.lock().defer_forget_pushed(&w, id)) {
+                if defer_state.is_none_or(|pending| !gens.lock().defer_forget_pushed(&w, pending)) {
                     let _ = w.runtime_state().inspect(|s| s.forget_load_records());
+                    let _ = queue_forget(handles, &w, false);
                 }
             }
         }
     }
 
     fn flush_worker_deferred_pushed(
-        handles: &Slots<Slot>,
+        handles: &mut Slots<Slot>,
         gens: &parking_lot::Mutex<WorkerGenerations>,
         worker: &Arc<dyn Worker>,
+        keep_stream: Option<u64>,
     ) {
-        if gens.lock().take_deferred_pushed(worker) && !roster_covers(handles, worker.url()) {
+        if gens.lock().take_deferred_pushed(worker, keep_stream)
+            && !roster_covers(handles, worker.url())
+        {
             let _ = worker.runtime_state().inspect(|s| s.forget_load_records());
+            let _ = queue_forget(handles, worker, false);
         }
     }
 
-    fn flush_deferred_pushed(
-        handles: &Slots<Slot>,
-        registry: &OnceLock<Weak<dyn WorkerLookup>>,
+    fn take_stream_deferred_pushed(
         gens: &parking_lot::Mutex<WorkerGenerations>,
         stream_id: u64,
         served: &HashSet<String>,
+    ) -> Vec<Arc<dyn Worker>> {
+        let mut gs = gens.lock();
+        served
+            .iter()
+            .flat_map(|url| gs.take_deferred_pushed_for_stream(url, stream_id))
+            .collect()
+    }
+
+    fn flush_pending_pushed(
+        handles: &mut Slots<Slot>,
+        registry: &OnceLock<Weak<dyn WorkerLookup>>,
+        gens: &parking_lot::Mutex<WorkerGenerations>,
+        pending: Vec<Arc<dyn Worker>>,
     ) {
-        let pending: Vec<_> = {
-            let mut gs = gens.lock();
-            served
-                .iter()
-                .flat_map(|url| gs.take_deferred_pushed_for_stream(url, stream_id))
-                .collect()
-        };
         for w in pending {
             let weak = Arc::downgrade(&w);
             Self::forget_loads_if_unfiled(handles, registry, gens, w.url(), &weak, false, None);
@@ -2619,13 +2722,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     let _g = start.avail_lock.lock();
                     roster.swap(Arc::new(EngineRoster::default()))
                 });
-                Self::flush_deferred_pushed(
-                    handles,
-                    start.registry,
-                    start.gens,
-                    sub.id,
-                    &sub.served,
-                );
+                let pending = Self::take_stream_deferred_pushed(start.gens, sub.id, &sub.served);
                 if sub.ended || sub.done.has_changed().is_err() {
                     Self::subscription_gone(
                         handles,
@@ -2636,6 +2733,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                         sub.kind,
                         sub.runtime.as_ref(),
                     );
+                    Self::flush_pending_pushed(handles, start.registry, start.gens, pending);
                     return Some(sub);
                 }
                 handles.insert(
@@ -2654,6 +2752,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                         _retained: retained.filter(|_| sub.kind == SubscriptionKind::Events),
                     }),
                 );
+                Self::flush_pending_pushed(handles, start.registry, start.gens, pending);
                 Some(sub)
             }
             Some(removing @ Slot::Removing(_)) => {

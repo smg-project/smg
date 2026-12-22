@@ -8044,7 +8044,7 @@ async fn canceled_retrying_carrier_switch_during_lift_lookup_clears_pushed_loads
     collector.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn concurrent_events_and_loads_adds_do_not_restart_shared_stream_indefinitely() {
     use std::{
         future::{poll_fn, Future},
@@ -8111,6 +8111,17 @@ async fn concurrent_events_and_loads_adds_do_not_restart_shared_stream_indefinit
                     Poll::Ready(())
                 })
                 .await;
+            }
+            if turn == 1 {
+                let handles = collector.worker_handles.lock().await;
+                assert!(
+                    matches!(
+                        handles.get(base),
+                        Some(Slot::Removing(res))
+                            if Some(res.id) == last_removing_id && res.pending_loads.len() == 1
+                    ),
+                    "passive Loads waiter must register before the first reservation lifts"
+                );
             }
             if events_done && loads_done {
                 break;
@@ -8444,9 +8455,9 @@ async fn canceled_passive_loads_retries_compact_during_registration_and_keep_cle
     }
     tokio::task::yield_now().await;
 
-    let mut live_r1 = Box::pin(collector.on_worker_added_retrying(&rank1, SubscriptionKind::Loads));
+    let mut live_r0 = Box::pin(collector.on_worker_added_retrying(&rank0, SubscriptionKind::Loads));
     poll_fn(|cx| {
-        assert!(live_r1.as_mut().poll(cx).is_pending());
+        assert!(live_r0.as_mut().poll(cx).is_pending());
         Poll::Ready(())
     })
     .await;
@@ -8470,9 +8481,23 @@ async fn canceled_passive_loads_retries_compact_during_registration_and_keep_cle
             empty_models, 2,
             "compacted canceled entries must release their model_id strings"
         );
+        let rank1_entries: Vec<_> = res
+            .pending_loads
+            .iter()
+            .filter(|p| p.worker.upgrade().is_some_and(|w| Arc::ptr_eq(&w, &rank1)))
+            .collect();
+        assert_eq!(
+            rank1_entries.len(),
+            1,
+            "rank 1 must depend solely on its single compacted entry"
+        );
+        assert!(
+            rank1_entries[0].model_id.is_empty(),
+            "rank 1's sole remaining entry must be the compacted canceled one"
+        );
     }
 
-    drop(live_r1);
+    drop(live_r0);
     let _ = sink_release_tx.send(());
     tokio::time::timeout(Duration::from_secs(5), &mut stop0)
         .await
@@ -8486,6 +8511,436 @@ async fn canceled_passive_loads_retries_compact_during_registration_and_keep_cle
         ),
         (Some(StallReason::Wedged), true, false),
         "retained cleanup obligation must clear pushed_loads on lift while preserving Wedged"
+    );
+    collector.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_canceled_retryable_switches_still_clear_late_in_flight_load_mark() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    let base = "grpc://two-canceled-retryable-switches:9000";
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        1,
+        false,
+        false,
+    ));
+    let (load_entered_tx, load_entered_rx) = oneshot::channel();
+    let (load_release_tx, load_release_rx) = sync_mpsc::channel();
+    let sink = GatedLoadSink::when(monitor, (load_entered_tx, load_release_rx), |r| {
+        r.running_requests == 2
+    });
+    let engine = ScriptedEngine::new(Script::Split {
+        events: Box::new(Script::Open),
+        loads: Box::new(Script::StreamOpen(vec![
+            Ok(load_of(0, 1)),
+            Ok(load_of(0, 2)),
+        ])),
+    });
+    let host = Arc::new(RecordingHost::default());
+    let collector = KvEventCollector::new(Arc::clone(&host));
+    collector.set_worker_registry(&registry);
+    collector.set_load_sink(&sink);
+
+    let worker = engine.rank_worker(base, 0, 4);
+    registry.register(Arc::clone(&worker)).expect("register");
+    collector
+        .on_worker_added(&worker, SubscriptionKind::Loads)
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), load_entered_rx)
+        .await
+        .expect("second Loads push paused inside GatedLoadSink")
+        .expect("load entered channel");
+    let rt = worker.runtime_state().expect("runtime");
+    assert!(rt.pushes_load_records());
+
+    let mut sw1 = Box::pin(collector.on_worker_added_retrying(&worker, SubscriptionKind::Events));
+    poll_fn(|cx| {
+        assert!(
+            sw1.as_mut().poll(cx).is_pending(),
+            "first retryable switch waits on gated Loads teardown"
+        );
+        Poll::Ready(())
+    })
+    .await;
+
+    let mut sw2 = Box::pin(collector.on_worker_added_retrying(&worker, SubscriptionKind::Events));
+    {
+        let _lock = collector.worker_handles.lock().await;
+        poll_fn(|cx| {
+            assert!(
+                sw2.as_mut().poll(cx).is_pending(),
+                "second retryable switch queues behind slot lock"
+            );
+            Poll::Ready(())
+        })
+        .await;
+        drop(sw1);
+    }
+
+    poll_fn(|cx| {
+        assert!(
+            sw2.as_mut().poll(cx).is_pending(),
+            "second retryable switch waits on Slot::Removing"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    drop(sw2);
+
+    let _ = load_release_tx.send(());
+    wait_until("gated Loads reservation lifts", || {
+        collector
+            .worker_handles
+            .try_lock()
+            .is_ok_and(|h| h.get(base).is_none())
+    })
+    .await;
+
+    assert!(
+        !rt.pushes_load_records(),
+        "late in-flight Loads push must still be cleared after both retryable switches cancel"
+    );
+    let stale = Duration::from_millis(1);
+    wait_until("contact ages past stale threshold", || {
+        rt.contact_age() >= stale
+    })
+    .await;
+    liveness::sweep_with(
+        &worker,
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        stale,
+    );
+    assert_eq!(
+        worker.stall_reason(),
+        None,
+        "canceled retryable switches must not leave pushed_loads set to cause a false Unreachable veto"
+    );
+    collector.stop().await;
+}
+
+#[tokio::test]
+async fn aborted_task_before_fallback_lift_still_promotes_live_loads_waiter() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    #[derive(Default)]
+    struct LoadAndConnectSink {
+        connected: parking_lot::Mutex<Vec<usize>>,
+        records: parking_lot::Mutex<Vec<(usize, i32, u32)>>,
+    }
+
+    impl LoadAndConnectSink {
+        fn clear(&self) {
+            self.connected.lock().clear();
+            self.records.lock().clear();
+        }
+    }
+
+    impl PushedLoadSink for LoadAndConnectSink {
+        fn push_load(
+            self: Arc<Self>,
+            worker: &Arc<dyn Worker>,
+            dp_rank: i32,
+            record: &EngineLoad,
+            _received_at: Instant,
+        ) {
+            self.records
+                .lock()
+                .push((object(worker), dp_rank, record.running_requests));
+        }
+
+        fn stream_connected(&self, worker: &Arc<dyn Worker>) {
+            self.connected.lock().push(object(worker));
+        }
+    }
+
+    let base = "grpc://aborted-task-promotes-live-waiter:9000";
+    let engine = FedEngine::default();
+    let registry = Arc::new(WorkerRegistry::new());
+    let collector = new_collector();
+    collector.set_worker_registry(&registry);
+    let sink = Arc::new(LoadAndConnectSink::default());
+    collector.set_load_sink(&sink);
+
+    let rank0 = engine.rank(base, 0);
+    let rank1 = engine.rank(base, 1);
+    registry.register(Arc::clone(&rank0)).expect("register r0");
+    registry.register(Arc::clone(&rank1)).expect("register r1");
+    collector
+        .on_worker_added(&rank0, SubscriptionKind::Loads)
+        .await;
+    wait_until("initial shared loads stream opens", || {
+        engine.calls() == 1 && !sink.connected.lock().is_empty()
+    })
+    .await;
+
+    sink.clear();
+    engine.set_cached(&[(0, 77), (1, 88)]);
+    let sub = {
+        let mut handles = collector.worker_handles.lock().await;
+        KvEventCollector::begin_removal(&mut handles, &collector.start(), base)
+            .expect("active subscription")
+    };
+
+    let mut loads_add = Box::pin(collector.on_worker_added(&rank1, SubscriptionKind::Loads));
+    poll_fn(|cx| {
+        assert!(
+            loads_add.as_mut().poll(cx).is_pending(),
+            "live Loads waiter registers on Slot::Removing and waits on done"
+        );
+        Poll::Ready(())
+    })
+    .await;
+
+    {
+        let mut handles = collector.worker_handles.lock().await;
+        sub.handle.abort();
+        let _ = sub.handle.await;
+
+        // Task aborted so `done` is already closed while fallback lift holds the slot lock.
+        poll_fn(|cx| {
+            assert!(
+                loads_add.as_mut().poll(cx).is_pending(),
+                "woken Loads waiter must wait for slot lock without canceling its token"
+            );
+            Poll::Ready(())
+        })
+        .await;
+
+        KvEventCollector::lift_reservation(&mut handles, &collector.start(), base, sub.id);
+    }
+
+    wait_until(
+        "successor stream connects and delivers cached sibling record before waiter resumes",
+        || engine.calls() == 2 && sink.records.lock().contains(&(object(&rank0), 0, 77)),
+    )
+    .await;
+
+    let connected = sink.connected.lock().clone();
+    assert!(
+        connected.contains(&object(&rank1)),
+        "live Loads waiter must stay promoted across aborted task fallback lift and receive stream_connected: {connected:?}"
+    );
+    let got = sink.records.lock().clone();
+    assert!(
+        got.contains(&(object(&rank1), 1, 88)),
+        "live Loads waiter must receive first cached load on successor stream: {got:?}"
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), loads_add)
+        .await
+        .expect("promoted Loads waiter completes");
+    assert_eq!(
+        reach(&collector, rank0.url()).await,
+        objects(&[Arc::clone(&rank0), Arc::clone(&rank1)])
+    );
+    let in_flight: usize = collector
+        .worker_generations
+        .lock()
+        .by_url
+        .get(rank1.url())
+        .map_or(0, |v| v.iter().map(|e| e.adds_in_flight).sum());
+    assert_eq!(in_flight, 0, "promoted waiter must exit worker_generations");
+    collector.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unrelated_zmq_reservation_lift_keeps_fresh_grpc_push_across_active_member_drain() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    struct DualGateLoadSink {
+        monitor: Arc<WorkerMonitor>,
+        zmq_gate: parking_lot::Mutex<Option<RemoveGate>>,
+        grpc_gate: parking_lot::Mutex<Option<RemoveGate>>,
+    }
+
+    impl PushedLoadSink for DualGateLoadSink {
+        fn push_load(
+            self: Arc<Self>,
+            worker: &Arc<dyn Worker>,
+            dp_rank: i32,
+            record: &EngineLoad,
+            received_at: Instant,
+        ) {
+            let gate = match record.running_requests {
+                10 => self.zmq_gate.lock().take(),
+                20 => self.grpc_gate.lock().take(),
+                _ => None,
+            };
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+            Arc::clone(&self.monitor).push_load(worker, dp_rank, record, received_at);
+        }
+
+        fn stream_connected(&self, worker: &Arc<dyn Worker>) {
+            self.monitor.stream_connected(worker);
+        }
+    }
+
+    let base = "grpc://zmq-lift-keeps-grpc-push:9000";
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        1,
+        false,
+        false,
+    ));
+    let (zmq_entered_tx, zmq_entered_rx) = oneshot::channel();
+    let (zmq_release_tx, zmq_release_rx) = sync_mpsc::channel();
+    let (grpc_entered_tx, grpc_entered_rx) = oneshot::channel();
+    let (grpc_release_tx, grpc_release_rx) = sync_mpsc::channel();
+    let sink = Arc::new(DualGateLoadSink {
+        monitor,
+        zmq_gate: parking_lot::Mutex::new(Some((zmq_entered_tx, zmq_release_rx))),
+        grpc_gate: parking_lot::Mutex::new(Some((grpc_entered_tx, grpc_release_rx))),
+    });
+    let engine = ScriptedEngine::new(Script::Split {
+        events: Box::new(Script::StreamOpen(vec![Ok(load_of(1, 20))])),
+        loads: Box::new(Script::StreamOpen(vec![Ok(load_of(1, 10))])),
+    });
+    let host = Arc::new(RecordingHost::default());
+    let collector = KvEventCollector::new(Arc::clone(&host));
+    collector.set_worker_registry(&registry);
+    collector.set_load_sink(&sink);
+
+    let rank1_zmq = zmq_scripted_rank(&engine, base, 1, 4);
+    let url1 = rank1_zmq.url().to_string();
+    registry
+        .register(Arc::clone(&rank1_zmq))
+        .expect("register rank1 zmq");
+    collector
+        .on_worker_added(&rank1_zmq, SubscriptionKind::Loads)
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), zmq_entered_rx)
+        .await
+        .expect("ZMQ load paused inside gate")
+        .expect("zmq entered channel");
+
+    {
+        let mut stop_zmq = Box::pin(collector.stop_worker_stream(&rank1_zmq));
+        poll_fn(|cx| {
+            assert!(
+                stop_zmq.as_mut().poll(cx).is_pending(),
+                "ZMQ rank stop waits on gated load drain"
+            );
+            Poll::Ready(())
+        })
+        .await;
+    }
+
+    let rank0_grpc = engine.rank_worker(base, 0, 4);
+    let rank1_grpc = engine.rank_worker(base, 1, 4);
+    registry
+        .register(Arc::clone(&rank0_grpc))
+        .expect("register rank0 grpc");
+    registry.register_or_replace(Arc::clone(&rank1_grpc));
+    let rt1 = rank1_grpc.runtime_state().expect("rank1 runtime");
+
+    seed_shared_slot(
+        &collector,
+        base,
+        &[
+            (&rank0_grpc, SubscriptionKind::Events),
+            (&rank1_grpc, SubscriptionKind::Events),
+        ],
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), grpc_entered_rx)
+        .await
+        .expect("gRPC in-flight load paused inside DeliveryGate")
+        .expect("grpc entered channel");
+
+    let (rm_entered_tx, rm_entered_rx) = oneshot::channel();
+    let (rm_release_tx, rm_release_rx) = sync_mpsc::channel();
+    *host.remove_gate.lock() = Some((rm_entered_tx, rm_release_rx));
+
+    {
+        let mut sw1 =
+            Box::pin(collector.on_worker_added_retrying(&rank1_grpc, SubscriptionKind::Loads));
+        poll_fn(|cx| {
+            assert!(
+                sw1.as_mut().poll(cx).is_pending(),
+                "switch to Loads waits on gated remove_member_count"
+            );
+            Poll::Ready(())
+        })
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), rm_entered_rx)
+            .await
+            .expect("remove_member_count entered")
+            .expect("remove entered channel");
+    }
+    assert!(
+        !rt1.pushes_load_records(),
+        "canceled switch clears pushed_loads before fresh gRPC load lands"
+    );
+
+    let mut retry =
+        Box::pin(collector.on_worker_added_retrying(&rank1_grpc, SubscriptionKind::Loads));
+    poll_fn(|cx| {
+        assert!(
+            retry.as_mut().poll(cx).is_pending(),
+            "retrying switch waits on active gRPC stream's member drain"
+        );
+        Poll::Ready(())
+    })
+    .await;
+
+    let _ = grpc_release_tx.send(());
+    wait_until("fresh gRPC in-flight load marks pushed_loads", || {
+        rt1.pushes_load_records()
+    })
+    .await;
+
+    let _ = zmq_release_tx.send(());
+    wait_until("unrelated ZMQ reservation lifts", || {
+        collector
+            .worker_handles
+            .try_lock()
+            .is_ok_and(|h| h.get(&url1).is_none())
+    })
+    .await;
+
+    let _ = rm_release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), retry)
+        .await
+        .expect("retry rejoins active gRPC stream");
+
+    assert!(
+        rt1.pushes_load_records(),
+        "unrelated ZMQ lift must not erase fresh gRPC pushed_loads mark across active stream's member drain"
+    );
+    let stale = Duration::from_millis(1);
+    wait_until("contact ages past stale threshold", || {
+        rt1.contact_age() >= stale
+    })
+    .await;
+    liveness::sweep_with(
+        &rank1_grpc,
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        stale,
+    );
+    assert_eq!(
+        rank1_grpc.stall_reason(),
+        Some(StallReason::Unreachable),
+        "stale detection must remain armed after rejoining active gRPC stream"
     );
     collector.stop().await;
 }
