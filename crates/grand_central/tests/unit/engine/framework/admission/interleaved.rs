@@ -62,7 +62,7 @@ fn a_send_of_another_size_than_its_pick_moves_the_tally_by_the_difference() {
     });
     let moved = room
         .admitted
-        .sent_booked((0, Key::Seed(1)), (FIRST, false), named, (of(61), None));
+        .sent_booked((0, Key::Seed(1)), FIRST, named, (of(61), None));
     drop(BETWEEN.with(RefCell::take));
     assert!(moved, "the part stood on the worker it went to");
     let most = seen.borrow().iter().copied().max();

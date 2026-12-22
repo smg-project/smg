@@ -72,7 +72,7 @@ impl PairingMismatch {
 }
 
 /// How a KV transport moves blocks between the workers of a pair.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KvTransferProfile {
     P2p,
     /// The gateway tags no side, hands no bootstrap port and probes none; whether the blocks arrive
@@ -122,7 +122,7 @@ enum Unreported {
 }
 
 /// What one PD worker offers a rendezvous partner.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PdPairing {
     runtime: RuntimeType,
     explicit: Option<String>,
