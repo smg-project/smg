@@ -1437,6 +1437,8 @@ mod in_process {
     #[test]
     fn publishing_with_a_routing_summary_allocates_nothing() {
         use smg_grand_central::engine::{FixedFacts, PublishedList};
+        #[cfg(feature = "follower")]
+        use smg_worker::registry::PoolMemberIndex;
         use smg_worker::runtime::PoolRoutingSummary;
 
         for n in [8, 64, 512] {
@@ -1452,10 +1454,26 @@ mod in_process {
 
             let facts: Box<[FixedFacts]> = vec![FixedFacts::default(); n].into_boxed_slice();
             let (stated, calls) = allocations_during(|| {
-                PublishedList::stating_with_summary(workers, facts, Some(summary))
+                PublishedList::stating_with_summary(
+                    Arc::clone(&workers),
+                    facts,
+                    Some(Arc::clone(&summary)),
+                )
             });
             assert_eq!(calls, 0, "publishing stated {n} workers");
             assert_eq!(stated.workers().len(), n);
+
+            #[cfg(feature = "follower")]
+            {
+                let index = PoolMemberIndex::from_workers(&workers);
+                let facts: Box<[FixedFacts]> = vec![FixedFacts::default(); n].into_boxed_slice();
+                let (indexed, calls) = allocations_during(|| {
+                    PublishedList::stating_with_summary(workers, facts, Some(summary))
+                        .with_member_index(Some(index))
+                });
+                assert_eq!(calls, 0, "publishing stated {n} workers with member index");
+                assert_eq!(indexed.workers().len(), n);
+            }
         }
     }
 

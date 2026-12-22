@@ -522,32 +522,54 @@ async fn an_encode_request_whose_number_no_side_reads_is_asked() {
 async fn a_named_encode_retry_resolves_tried_rows_without_scanning_the_pools() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use smg_worker::test_support::counting_url_reads;
+    use smg_worker::{
+        registry::{Generation, RoutingPool, RoutingSnapshot},
+        test_support::counting_url_reads,
+    };
+
+    use crate::engine::Role;
 
     const COUNT: usize = 32;
     let mut peer = Peer::new(8);
     peer.read_hello().await;
     let ring = "consistent_hashing";
     let document = PolicySpec::epd_presets("round_robin", ring, ring).expect("the presets");
-    let pair = PairHost::of(engine_of(&document), COUNT, COUNT, &peer);
-    let host = &pair.host;
+    let host = Host::stating(engine_of(&document), COUNT * 3, &peer, |at, stated| {
+        stated.wire_modes = WireModes::GRPC;
+        stated.role = match at / COUNT {
+            0 => Role::Prefill,
+            1 => Role::Decode,
+            _ => Role::Encode,
+        };
+    });
     let url_reads = Arc::new(AtomicUsize::new(0));
-    let counted = |workers: &[Arc<dyn Worker>]| {
-        let wrapped: Arc<[Arc<dyn Worker>]> = workers
-            .iter()
-            .map(|worker| counting_url_reads(Arc::clone(worker), Arc::clone(&url_reads)))
-            .collect();
-        PublishedList::with_facts(wrapped, |_| FixedFacts::default())
+    let wrapped: Arc<[Arc<dyn Worker>]> = host
+        .workers
+        .iter()
+        .map(|worker| counting_url_reads(Arc::clone(worker), Arc::clone(&url_reads)))
+        .collect();
+    let snapshot = RoutingSnapshot::of(Arc::clone(&wrapped));
+    let narrowed_snapshot = RoutingSnapshot::of(wrapped[..17].iter().cloned().collect());
+    url_reads.store(0, Ordering::Relaxed);
+    let published = |snap: &RoutingSnapshot, pool: RoutingPool| {
+        PublishedList::with_facts(Arc::clone(snap.pool(pool)), |_| FixedFacts::default())
+            .with_member_index(snap.pool_member_index(pool).cloned())
     };
-    let prefills = counted(pair.prefills.workers());
-    let decodes = counted(pair.decodes.workers());
-    let encoders = counted(pair.encoders.workers());
-    let narrowed_prefills = counted(&pair.prefills.workers()[..17]);
+    let prefills = published(&snapshot, RoutingPool::GrpcPrefill);
+    let decodes = published(&snapshot, RoutingPool::GrpcDecode);
+    let encoders = published(&snapshot, RoutingPool::GrpcEncode);
+    let narrowed_prefills = published(&narrowed_snapshot, RoutingPool::GrpcPrefill);
+    assert_eq!(prefills.workers().len(), COUNT);
+    assert_eq!(decodes.workers().len(), COUNT);
+    assert_eq!(encoders.workers().len(), COUNT);
+    assert_eq!(narrowed_prefills.workers().len(), 17);
     assert_eq!(
         url_reads.load(Ordering::Relaxed),
         0,
         "publishing lists reads no worker URLs"
     );
+    let own: Vec<[u32; 1]> = (0..).take(COUNT).map(|place| [place]).collect();
+    let pair_classes = PartnerClasses::number(COUNT, own.iter().map(|own| &own[..]));
     let facts = [HANDS; COUNT];
     let classes = [1u32; COUNT];
     let headers = [(target::TARGET, "1")];
@@ -558,7 +580,7 @@ async fn a_named_encode_retry_resolves_tried_rows_without_scanning_the_pools() {
     };
 
     let three = EncodeLists::of(
-        PairLists::of(prefills.lent(), decodes.lent(), &pair.classes, &Open),
+        PairLists::of(prefills.lent(), decodes.lent(), &pair_classes, &Open),
         encoders.lent(),
         &facts,
         &classes,
@@ -577,22 +599,7 @@ async fn a_named_encode_retry_resolves_tried_rows_without_scanning_the_pools() {
         "first attempt with empty tried reads no worker URLs"
     );
 
-    let tried = [worker_id(pair.workers(17).0.as_ref())];
-    let warm = PlaceRequest {
-        request_id: Some("\u{4}"),
-        headers: &headers,
-        attempt: 1,
-        tried: &tried,
-        encode: Some(items),
-        ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
-    };
-    let sent = host.frame(&mut peer, &warm);
-    assert_eq!(
-        sent.facts.expect("the request's facts").tried,
-        [pair.rows(17).0 .0]
-    );
-
-    url_reads.store(0, Ordering::Relaxed);
+    let tried = [worker_id(host.workers[17].as_ref())];
     let retry = PlaceRequest {
         request_id: Some("\u{1}"),
         headers: &headers,
@@ -604,7 +611,7 @@ async fn a_named_encode_retry_resolves_tried_rows_without_scanning_the_pools() {
     let sent = host.frame(&mut peer, &retry);
     let sent_facts = sent.facts.expect("the request's facts");
     assert_eq!((sent.named_worker, sent.encode.is_some()), (Some(1), true));
-    assert_eq!(sent_facts.tried, [pair.rows(17).0 .0]);
+    assert_eq!(sent_facts.tried, [host.rows[17].0]);
     assert!(
         url_reads.load(Ordering::Relaxed) <= tried.len(),
         "resolving one tried worker across {} pooled workers read {} URLs",
@@ -627,8 +634,7 @@ async fn a_named_encode_retry_resolves_tried_rows_without_scanning_the_pools() {
         "an unknown tried id scans no pool"
     );
 
-    let own: Vec<[u32; 1]> = (0u32..17).map(|place| [place]).collect();
-    let narrowed_classes = PartnerClasses::number(COUNT, own.iter().map(|own| &own[..]));
+    let narrowed_classes = PartnerClasses::number(COUNT, own[..17].iter().map(|own| &own[..]));
     let narrowed = EncodeLists::of(
         PairLists::of(
             narrowed_prefills.lent(),
@@ -640,20 +646,6 @@ async fn a_named_encode_retry_resolves_tried_rows_without_scanning_the_pools() {
         &facts,
         &classes[..17],
     );
-    let warm_narrowed = PlaceRequest {
-        request_id: Some("\u{5}"),
-        headers: &headers,
-        attempt: 1,
-        tried: &tried,
-        encode: Some(items),
-        ..PlaceRequest::of(MODEL, WorkerLists::Encode(narrowed))
-    };
-    assert!(host
-        .frame(&mut peer, &warm_narrowed)
-        .facts
-        .expect("the request's facts")
-        .tried
-        .is_empty());
     url_reads.store(0, Ordering::Relaxed);
     let outside = PlaceRequest {
         request_id: Some("\u{3}"),
