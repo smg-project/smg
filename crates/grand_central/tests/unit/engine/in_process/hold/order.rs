@@ -461,10 +461,10 @@ async fn returning_first_fit_and_best_fit_turns_revalidate_size_while_aged_skips
         let Err(Unplaced::Held(t_aged)) = place(-100, 50, None) else {
             panic!("{order}: 50-token arrival must wait");
         };
-        tokio::time::advance(Duration::from_millis(600)).await;
-        drop(filler);
-        let mut extra = place(0, 30, None).expect("70/100 while worker open");
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let mut extra = place(0, 30, None).expect("unheld 30 takes worker to 130/100");
         extra.sent(Side::Single);
+        drop(filler);
         assert_eq!(engine.turn(t_aged).await, Turn::Now);
         let aged_placed =
             place(-100, 50, Some(t_aged)).expect("aged sized turn skips size constraint");

@@ -10070,30 +10070,50 @@ async fn unobservable_returning_turn_rechecks_capacity_and_guards_unbook_refresh
     assert_eq!(turn.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
 
     // Another classic guard reclaims the sole slot before t1 returns.
-    let g2 = Placed::from(Arc::clone(&custom)).guard(None);
+    let g2 = Arc::new(std::sync::Mutex::new(Some(
+        Placed::from(Arc::clone(&custom)).guard(None),
+    )));
     assert_eq!(custom.load(), 1);
     let rechecks = Arc::new(AtomicUsize::new(0));
-    let rechecks_cb = Arc::clone(&rechecks);
-    at_the_unobservable_recheck(move |_| {
-        rechecks_cb.fetch_add(1, Ordering::SeqCst);
-    });
+    fn arm_recheck<T: Send + 'static>(
+        rechecks: Arc<AtomicUsize>,
+        g2: Arc<std::sync::Mutex<Option<T>>>,
+    ) {
+        at_the_unobservable_recheck(move |_| {
+            let n = rechecks.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 3 {
+                // Drop g2 during release_left's post-unbook guarded refresh so only that refresh
+                // can observe the freed slot and wake t1_again immediately.
+                drop(g2.lock().expect("g2 lock").take());
+            } else if n < 3 {
+                arm_recheck(Arc::clone(&rechecks), Arc::clone(&g2));
+            }
+        });
+    }
+    arm_recheck(Arc::clone(&rechecks), Arc::clone(&g2));
     let Err(Unplaced::Held(t1_again)) = place(Some(t1)) else {
         panic!(
             "returning turn in unobservable room must not over-admit when sole slot was reclaimed"
         );
     };
     assert_eq!(t1_again.id, t1.id);
+    assert_eq!(
+        rechecks.load(Ordering::SeqCst),
+        3,
+        "returning turn must run request-path refresh plus both release_left refreshes"
+    );
     assert!(
-        rechecks.load(Ordering::SeqCst) >= 1,
-        "returning turn must refresh unobservable capacity"
+        g2.lock().expect("g2 lock").is_none(),
+        "g2 must have been dropped inside release_left's post-unbook refresh"
     );
 
-    // Dropping g2 and rechecking wakes t1_again cleanly.
-    drop(g2);
-    let Err(Unplaced::Held(_t3)) = place(None) else {
-        panic!("arrival queues behind t1_again and wakes it");
-    };
-    assert_eq!(engine.turn(t1_again).await, Turn::Now);
-    drop(place(Some(t1_again)).expect("t1_again places once g2 ends"));
+    // release_left's post-unbook refresh already saw g2 end and woke t1_again immediately.
+    let mut turn_again = pin!(engine.turn(t1_again));
+    assert_eq!(
+        turn_again.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "release_left's guarded refresh must wake t1_again without an extra arrival"
+    );
+    drop(place(Some(t1_again)).expect("t1_again places once g2 ended inside release_left"));
     engine.give_up(t2, ReleaseReason::ClientGone);
 }

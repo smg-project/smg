@@ -617,7 +617,7 @@ impl Since {
     /// the other's write.
     ///
     /// On a live `sent.in_flight` member, newly published overload marks are
-    /// revalidated against current live load in [`Self::stabilize`]: `+free`
+    /// revalidated against current live load in [`Self::stabilize_with`]: `+free`
     /// deltas from clearing CAS transitions are held until the follow-up
     /// re-cross finishes so concurrent increments cannot observe transient free
     /// capacity, newly set CAS marks are also revalidated, and the net bitmask
@@ -722,7 +722,7 @@ impl Since {
             load_limits.close(self.pool);
         }
         // Full Dekker fence behind `over.fetch_or(SeqCst)` so any subsequent
-        // `Acquire` read of `worker.load()` in `Self::stabilize` is totally
+        // `Acquire` read of `worker.load()` in `Self::stabilize_with` is totally
         // ordered against a racing `try_decrement_load(SeqCst)` + `over.load(SeqCst)`.
         fence(SeqCst);
         newly_set
@@ -802,7 +802,9 @@ impl Since {
                 recrossed = self.crossed_with_pending(Some(pending));
                 net_cleared &= !recrossed;
             }
-            if step.cleared & NOT_READY != 0 && !self.routable() {
+            if (step.cleared & NOT_READY != 0 && !self.routable())
+                || (step.added & NOT_READY != 0 && self.routable())
+            {
                 check_readiness = true;
                 continue;
             }

@@ -1276,13 +1276,6 @@ pub(super) fn single_charged<'a>(
         ticket: late.and_then(Made::ticket).map(|ticket| ticket.id),
         word: (word.cached() != 0).then_some(word),
     };
-    let untrue_if_shed = |decision: &Decision| {
-        if matches!(decision, Decision::Shed(_)) && word.cached() != 0 {
-            if let Some(admitted) = own.document.spec.engine().admitted() {
-                admitted.untrued(word, || own.clock.micros(now));
-            }
-        }
-    };
     if load_limits.sized() {
         let load_limits = Some(load_limits);
         let decision = single_sized(
@@ -1298,7 +1291,6 @@ pub(super) fn single_charged<'a>(
             now,
             said,
         );
-        untrue_if_shed(&decision);
         charged(own, &decision, Key::Seed(decision.trace().seed), word);
         untrue_guard.word = None;
         return decision;
@@ -1315,7 +1307,6 @@ pub(super) fn single_charged<'a>(
     ) {
         Step::Go => None,
         Step::Answer(decision) => {
-            untrue_if_shed(&decision);
             untrue_guard.word = None;
             return decision;
         }

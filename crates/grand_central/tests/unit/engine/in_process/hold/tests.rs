@@ -2207,3 +2207,99 @@ async fn draining_worker_below_limit_closes_open_for_returning_turn_and_recovers
         .expect("w1 accepts turn after returning to Ready");
     assert_eq!(placed.worker.url(), w1.url());
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn uses_told_defers_readiness_observer_wakes_until_kept_unlocks() {
+    use std::{sync::mpsc, time::Duration};
+
+    let engine = hosted(&churn_spec(4));
+    let w0 = ready_worker("http://uses-told-w0:8000", MODEL);
+    let start = Instant::now();
+    engine.admitted_loads(&running_snapshot(&[(&w0, 4)], start), start);
+
+    let list = PublishedList::new(Arc::from([Arc::clone(&w0)]));
+    let req = request(-100, 0, None, WorkerLists::Single(list.lent()));
+    let Err(Unplaced::Held(ticket)) = engine.place(&req) else {
+        panic!("must hold when worker is at limit 4");
+    };
+
+    w0.set_status(WorkerStatus::Draining);
+    let t1 = start + Duration::from_millis(50);
+    engine.admitted_loads(&running_snapshot(&[(&w0, 3)], t1), t1);
+
+    let admitted = engine
+        .standing_spec()
+        .engine()
+        .admitted()
+        .expect("admitted");
+    let w0_cb = Arc::clone(&w0);
+    let handle = tokio::runtime::Handle::current();
+    let (tx, rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let _entered = handle.enter();
+        let mut flipped = false;
+        admitted.uses_told(|_, _| {
+            if !flipped {
+                flipped = true;
+                w0_cb.set_status(WorkerStatus::Ready);
+            }
+        });
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_millis(300))
+        .expect("uses_told must defer readiness wakes so callback cannot deadlock on kept");
+    worker.join().expect("scrape thread joins cleanly");
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn readiness_recovery_after_not_ready_restate_reports_real_usage_before_next_restate() {
+    use std::time::Duration;
+
+    let engine = hosted(&churn_spec(4));
+    let w0 = ready_worker("http://usage-recover-w0:8000", MODEL);
+    let start = Instant::now();
+    engine.admitted_loads(&running_snapshot(&[(&w0, 4)], start), start);
+
+    let list = PublishedList::new(Arc::from([Arc::clone(&w0)]));
+    let req = request(-100, 0, None, WorkerLists::Single(list.lent()));
+    let Err(Unplaced::Held(ticket)) = engine.place(&req) else {
+        panic!("must hold when worker is at limit 4");
+    };
+
+    // Restate while Draining with load 3/4, then recover to Ready via observer with no restate.
+    w0.set_status(WorkerStatus::Draining);
+    let t1 = start + Duration::from_millis(50);
+    engine.admitted_loads(&running_snapshot(&[(&w0, 3)], t1), t1);
+
+    let admitted = engine
+        .standing_spec()
+        .engine()
+        .admitted()
+        .expect("admitted");
+    let scrape = || {
+        let mut seen = Vec::new();
+        admitted.uses(|u| seen.push((u.workers, u.used, u.ceiling)));
+        seen
+    };
+    assert_eq!(scrape(), vec![(0, 0.0, 0.0)]);
+
+    w0.set_status(WorkerStatus::Ready);
+    assert_eq!(
+        scrape(),
+        vec![(1, 3.0, 4.0)],
+        "readiness recovery must report retained 3/4 usage before the next restate"
+    );
+
+    let mut page = String::new();
+    engine.render_series(&mut page);
+    let ratio_line = page
+        .lines()
+        .find(|line| line.starts_with("smg_policy_admission_load_limit_use_ratio{"))
+        .expect("usage metric line");
+    assert!(
+        ratio_line.ends_with(" 0.75"),
+        "recovered 3/4 worker must render 0.75 utilization, not 1.0: {ratio_line}"
+    );
+    engine.give_up(ticket, ReleaseReason::ClientGone);
+}

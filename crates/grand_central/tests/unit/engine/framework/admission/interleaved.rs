@@ -334,3 +334,45 @@ fn not_ready_clearing_cas_still_recrosses_concurrent_overload() {
     assert_eq!(room.load_limits.pools[0].free[0].load(SeqCst), 0);
     assert_eq!(room.load_limits.pools[0].open[0].load(SeqCst), 0);
 }
+
+#[test]
+fn draining_cas_racing_ready_observer_revalidates_added_not_ready() {
+    use smg_worker::{test_support::ready_worker, worker::WorkerStatus};
+
+    use crate::engine::framework::admission::NOT_READY;
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+    let mut r = room(vec![rule], 0);
+    let w0 = ready_worker("http://drain-race-ready:8000", super::MODEL);
+    r.ids.push(super::worker_id(&*w0));
+    r.workers = Arc::from([Arc::clone(&w0)]);
+    let start = Instant::now();
+    r.staffed(&r.loads(&[(0, 0)], start), start);
+    let room: &'static Room = Box::leak(Box::new(r));
+    assert_eq!(room.load_limits.pools[0].free[0].load(SeqCst), 1);
+    assert_eq!(room.load_limits.pools[0].open[0].load(SeqCst), 1);
+
+    // Pause the Draining observer right before its CAS adds NOT_READY, flip w0 back to Ready on
+    // another thread so the concurrent Ready observer runs immediately, sees NOT_READY still clear
+    // and returns early, then let the stale Draining CAS commit.
+    let w0_cb = Arc::clone(&w0);
+    super::at_the_rejudge(move || {
+        std::thread::spawn(move || w0_cb.set_status(WorkerStatus::Ready))
+            .join()
+            .expect("ready thread");
+    });
+    w0.set_status(WorkerStatus::Draining);
+
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("member");
+    assert_eq!(
+        member.load.over.load(SeqCst) & NOT_READY,
+        0,
+        "added NOT_READY must be revalidated against live Ready state after CAS"
+    );
+    assert_eq!(room.load_limits.pools[0].free[0].load(SeqCst), 1);
+    assert_eq!(room.load_limits.pools[0].open[0].load(SeqCst), 1);
+}

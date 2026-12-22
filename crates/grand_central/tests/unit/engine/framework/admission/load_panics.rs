@@ -912,6 +912,8 @@ fn a_partial_healthy_scrape_across_shared_admissions_does_not_reset_the_warning(
 
 #[test]
 fn a_panicking_readiness_read_marks_not_ready_and_warns_once_with_redacted_url() {
+    use smg_worker::worker::WorkerStatus;
+
     let raw_url = "http://user:secret@10.0.0.2:8000/v1?token=topsecret";
     let w0 = ready_worker(raw_url, MODEL);
     let redacted = w0.redacted_url().to_owned();
@@ -925,18 +927,31 @@ fn a_panicking_readiness_read_marks_not_ready_and_warns_once_with_redacted_url()
         &[(0, 0)],
     );
 
+    let panics = Arc::new(AtomicUsize::new(0));
+    let arm_panic = |counter: &Arc<AtomicUsize>| {
+        let counter = Arc::clone(counter);
+        on_readiness_check(move |_| {
+            counter.fetch_add(1, SeqCst);
+            panic_any("simulated readiness panic");
+        })
+    };
+    fn count_warns(output: &str) -> Vec<&str> {
+        output
+            .lines()
+            .filter(|l| l.contains("readiness read panicked"))
+            .collect()
+    }
+
     assert!(room.pick(1, 0, Part::default()));
-    let _hook = on_readiness_check(|_| panic_any("simulated readiness panic"));
+    let hook = arm_panic(&panics);
 
     let output = logged(|| {
         room.admitted.unbook(Key::Seed(1), FIRST);
     });
+    assert!(panics.load(SeqCst) >= 1);
     assert_eq!(room.load_limits.pools[0].free[0].load(SeqCst), 0);
     assert_eq!(room.load_limits.pools[0].open[0].load(SeqCst), 0);
-    let warns: Vec<_> = output
-        .lines()
-        .filter(|l| l.contains("readiness read panicked"))
-        .collect();
+    let warns = count_warns(&output);
     assert_eq!(
         warns.len(),
         1,
@@ -951,5 +966,40 @@ fn a_panicking_readiness_read_marks_not_ready_and_warns_once_with_redacted_url()
         !warns[0].contains("secret") && !warns[0].contains("topsecret"),
         "warning must not leak credentials: {}",
         warns[0]
+    );
+
+    // A second panicking read via the readiness observer in the same episode stays silent.
+    let before_second = panics.load(SeqCst);
+    let second = logged(|| {
+        w0.set_status(WorkerStatus::Draining);
+    });
+    assert!(
+        panics.load(SeqCst) > before_second,
+        "observer must execute a second panicking readiness read"
+    );
+    assert_eq!(
+        count_warns(&second).len(),
+        0,
+        "once-per-episode latch must suppress repeat warnings: {second}"
+    );
+
+    // Clear the hook, let a readiness read succeed so the latch resets, then panic again.
+    drop(hook);
+    w0.set_status(WorkerStatus::Ready);
+    assert_eq!(room.load_limits.pools[0].free[0].load(SeqCst), 1);
+    assert_eq!(room.load_limits.pools[0].open[0].load(SeqCst), 1);
+
+    let _hook = arm_panic(&panics);
+    let before_third = panics.load(SeqCst);
+    let third = logged(|| {
+        w0.set_status(WorkerStatus::Draining);
+    });
+    assert!(panics.load(SeqCst) > before_third);
+    assert_eq!(room.load_limits.pools[0].free[0].load(SeqCst), 0);
+    assert_eq!(room.load_limits.pools[0].open[0].load(SeqCst), 0);
+    assert_eq!(
+        count_warns(&third).len(),
+        1,
+        "recovery must reset the latch so a new panic episode warns once: {third}"
     );
 }

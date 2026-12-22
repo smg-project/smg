@@ -1591,7 +1591,6 @@ struct Held {
     valid_through: u64,
     /// Per-worker usage-scrape panic state (`USAGE_WARNED`, `USAGE_FAILED`, `USAGE_READ`).
     usage_panic_state: AtomicU8,
-    last_ready: bool,
     of: Vec<Member>,
 }
 
@@ -1611,7 +1610,6 @@ impl Held {
             cells: SignalCells::default(),
             valid_through: u64::MAX,
             usage_panic_state: AtomicU8::new(0),
-            last_ready: false,
             of: Vec::new(),
         }
     }
@@ -1668,7 +1666,6 @@ impl Held {
         let (ranks, report) = ((first, self.ranks), self.report);
         let cells = self.cells.row(0).unwrap_or_default();
         let mut reopened_for_waiters = false;
-        let mut last_ready = self.last_ready;
         for member in &mut self.of {
             let (since, pool) = (&*member.since, member.pool);
             let load_limits = &*member.load_limits;
@@ -1686,7 +1683,6 @@ impl Held {
             let turn = worker::Turn::begin(&load.restating);
             let was = load.over.load(SeqCst);
             let ready = object_stated(&**worker).0.routable_ignoring_overload();
-            last_ready = ready;
             let at = report
                 .filter(|(r, _)| r.source != SignalSource::None)
                 .map_or(0, |(_, a)| a);
@@ -1723,7 +1719,9 @@ impl Held {
                     continue;
                 }
                 if at < prev_parts.len() {
-                    prev_parts[at] = part.map(|(u, c, _)| (u, c));
+                    prev_parts[at] = (was & NOT_READY == 0)
+                        .then(|| part.map(|(u, c, _)| (u, c)))
+                        .flatten();
                 }
                 *part = rule.part(
                     id,
@@ -1828,9 +1826,6 @@ impl Held {
                     }
                 }
             }
-            if !ready {
-                member.parts.fill(None);
-            }
             let mut pending = worker::PendingFree::new(load_limits, pool);
             let mut cleared = since.restated(was, is, Some(&mut pending));
             drop(turn);
@@ -1860,17 +1855,14 @@ impl Held {
                 }
             }
         }
-        self.last_ready = last_ready;
         reopened_for_waiters
     }
 
     fn readiness_changed(&self) -> bool {
         let ready = object_stated(&*self.worker).0.routable_ignoring_overload();
-        self.last_ready != ready
-            || self
-                .of
-                .iter()
-                .any(|member| (member.since.load.over.load(Relaxed) & NOT_READY == 0) != ready)
+        self.of
+            .iter()
+            .any(|member| (member.since.load.over.load(Relaxed) & NOT_READY == 0) != ready)
     }
 
     fn holds(&self, worker: &Arc<dyn Worker>) -> bool {
@@ -3595,6 +3587,7 @@ impl Admitted {
     }
 
     pub(crate) fn uses_told(&self, mut each: impl FnMut(AdmissionLoadLimitUse<'_>, bool)) {
+        let _defer = defer_in_flight_observers();
         let kept = self.kept.lock();
         // A pass that unwound out of the host's `each` skipped the reset at the end: drop its
         // per-pass bits (`> USAGE_WARNED`, since `USAGE_WARNED` is bit 0) before starting.
