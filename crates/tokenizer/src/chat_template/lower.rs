@@ -76,11 +76,13 @@ impl<'a> TemplateFacts<'a> {
                 Stmt::EmitRaw(_) | Stmt::Continue(_) | Stmt::Break(_) => {}
                 Stmt::Set(set) => {
                     if let Expr::Var(target) = &set.target {
-                        let valid_slice_rhs = top_level && is_messages_or_const_slice(&set.expr);
+                        let valid_slice_rhs = top_level
+                            && is_messages_or_const_slice(&set.expr)
+                            && !self.slice_assigned_vars.contains(target.id);
                         self.record_binding(target.id, valid_slice_rhs);
                         if valid_slice_rhs {
-                            self.slice_assigned_vars.insert(target.id);
                             if let Expr::Slice(slice) = &set.expr {
+                                self.slice_assigned_vars.insert(target.id);
                                 let span = slice.span();
                                 self.slice_candidates.push((
                                     target.id,
@@ -124,8 +126,14 @@ impl<'a> TemplateFacts<'a> {
                 }
                 Stmt::IfCond(if_cond) => {
                     self.visit_expr(&if_cond.expr, in_loop, false);
+                    let saved = top_level.then(|| self.slice_assigned_vars.clone());
                     self.visit_stmts(&if_cond.true_body, top_level, in_loop);
+                    let after_true =
+                        saved.map(|b| std::mem::replace(&mut self.slice_assigned_vars, b));
                     self.visit_stmts(&if_cond.false_body, top_level, in_loop);
+                    if let Some(after_true) = after_true {
+                        self.slice_assigned_vars.extend(after_true);
+                    }
                 }
                 Stmt::Macro(node) => {
                     let Macro {
