@@ -785,7 +785,8 @@ Under limits that name no `request.` metric every waiting request fits alike.
 So `first-fit` and `best-fit` then go as `fifo` goes.
 
 Under any order but `fifo` a later request may pass an earlier one.
-A request that has waited half of its queue's `timeout_ms` is passed no more, and no key sets that.
+Past half of its queue's `timeout_ms`, no request passes under `first-fit`, `best-fit` or `tenant-fair`.
+Under `smallest-first`, up to 3 smaller requests may interleave after each aged or half-timeout head turn.
 
 **Eviction.**
 A queue that writes `can_preempt: true` may evict: its request that would wait takes the place of a request of a lower queue.

@@ -213,7 +213,7 @@ admissions:                        # at most 16
                                    # a whole number, 1 to 100; not above that of the queue over it
           starvation_threshold_ms: # the age at which the queue's first request goes ahead of higher priorities; unset = it never does
           order: fifo              # fifo | first-fit | best-fit | smallest-first | tenant-fair: which waiting request goes next;
-                                   # a request that waited half of timeout_ms is passed no more;
+                                   # past half of timeout_ms a request is passed no more (smallest-first interleaves 1 aged per 3 smaller);
                                    # first-fit and best-fit go as fifo where no load limit names a request. metric
           can_preempt: false       # true: its request that would wait may evict a request of a lower queue;
                                    # true is refused where no queue under it writes preemptible: before_first_byte or always

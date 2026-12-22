@@ -284,8 +284,9 @@ Where none of those 32 fits, the queue's earliest request goes if it fits, as un
 Under `tenant-fair` the queue's tenants take turns.
 The next tenant whose earliest request fits goes, and requests of no tenant take turns as one.
 
-Under every order, no request passes one that has waited half of the queue's `timeout_ms`, rounded up to a whole millisecond.
-No request of a lower queue passes this way, and `starvation_threshold_ms` keeps its own job of promoting ahead of higher bands.
+Under `first-fit`, `best-fit` and `tenant-fair`, no request passes one that has waited half of the queue's `timeout_ms`, rounded up to a whole millisecond.
+Under `smallest-first`, once the queue's earliest request reaches `starvation_threshold_ms` or half of `timeout_ms`, it goes first and up to 3 smaller requests may interleave before the next arrival-order turn.
+No request of a lower queue passes this way, and `starvation_threshold_ms` still promotes ahead of higher bands.
 A request that arrives takes its place behind the waiting requests in its queue, and the order may then choose it.
 [Admissions](policy-spec.md#admissions) has a queue's fields and rules.
 

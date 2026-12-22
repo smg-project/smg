@@ -1433,6 +1433,7 @@ impl File {
         let mut reach = [0_u64; REACH];
         let held = bs.read_smaller(band.0, head_size, &mut reach);
         let mut too_large: Option<(Part, u8)> = None;
+        let mut refused: Option<u8> = None;
         for &id in reach.iter().take(held) {
             let Some(ticket) = tickets.get_mut(&id) else {
                 continue;
@@ -1449,9 +1450,14 @@ impl File {
                     too_large = stated;
                     continue;
                 }
+            } else if refused == Some(ticket.pools) {
+                continue;
             }
             let book_band = aged_only.is_none().then_some(band.0);
             if !room.book(ticket.part, ticket.pools, book_band) {
+                if aged_only.is_some() {
+                    refused = Some(ticket.pools);
+                }
                 continue;
             }
             let booking = if aged_only.is_some() {
@@ -1465,7 +1471,7 @@ impl File {
             order.leave(&(band, id), ticket);
             *waiting = waiting.saturating_sub(1);
             if let Some(bs) = order.by_size_mut() {
-                bs.set_interleave(band.0, bs.interleave_left(band.0).saturating_sub(1));
+                bs.spend_interleave(band.0);
             }
             return true;
         }
@@ -1478,7 +1484,7 @@ impl File {
         &mut self,
         asked: &Asked<'_>,
         room: &dyn Room,
-        (lent, cap): (u64, u16),
+        (lent, cap, band): (u64, u16, i32),
         now: Instant,
         own: Option<&BandTerms>,
     ) -> (OfEntry, bool, Option<(Reverse<i32>, u64)>) {
@@ -1490,11 +1496,9 @@ impl File {
         if let Some(order) = held.orders.get_mut(asked.model) {
             if lent == self.under {
                 let before = held.waiting;
-                let arrival =
-                    own.map_or_else(|| room.entries().queue_of(asked.band), |own| own.bands.1);
                 let files = (&mut self.tickets, &mut self.turned);
                 let waiting = (&mut *order, &mut held.waiting);
-                Self::starved_for::<false>(files, waiting, (room, now), Some(arrival));
+                Self::starved_for::<false>(files, waiting, (room, now), Some(band));
                 if held.waiting != before && !order.is_empty() {
                     self.turned.defer_order(order, &self.tickets);
                 }
@@ -1735,7 +1739,7 @@ impl File {
             if only.is_some_and(|of| of != band) {
                 return;
             }
-            let by = entries.order_of(band).0;
+            let (by, until) = entries.order_of(band);
             let every = BandTerms::every_turn(by);
             if every && passed != Some(band) && held_back != Some(id) && !put_back(id) {
                 if order.len() > 1 {
@@ -1747,6 +1751,21 @@ impl File {
                     }
                     // The pass may have given the first ticket its turn.
                     continue;
+                }
+                if by == QueueOrder::SmallestFirst
+                    && order
+                        .by_size()
+                        .is_some_and(|bs| bs.interleave_left(band) > 0)
+                {
+                    let asks = (band, now, Duration::from_millis(until.into()));
+                    if tickets
+                        .get(&id)
+                        .is_some_and(|t| !Self::sf_head_aged(t, entries, asks))
+                    {
+                        if let Some(bs) = order.by_size_mut() {
+                            bs.set_interleave(band, 0);
+                        }
+                    }
                 }
                 passed = Some(band);
             }
@@ -1812,6 +1831,22 @@ impl File {
         }
     }
 
+    fn sf_head_aged(ticket: &Ticket, entries: &BandEntries, (band, now, until): Asks) -> bool {
+        if now.saturating_duration_since(ticket.ordered) >= until {
+            return true;
+        }
+        entries.ages()
+            && entries.of_band(band).is_some_and(|e| {
+                e.starvation_threshold_ms != 0
+                    && Starved::of((
+                        band,
+                        now,
+                        Duration::from_millis(e.starvation_threshold_ms.into()),
+                    ))
+                    .at(ticket.issued)
+            })
+    }
+
     #[inline(never)]
     fn pass_by_size(
         tickets: &mut FxHashMap<u64, Ticket>,
@@ -1820,11 +1855,11 @@ impl File {
         room: &dyn Room,
         asks: Asks,
     ) -> bool {
-        let (band, now, until) = asks;
+        let (band, now, _) = asks;
         let head = waiting.0.first().copied().and_then(|(hb, id)| {
             let t = tickets.get(&id)?;
-            let waited = hb == Reverse(band) && now.saturating_duration_since(t.ordered) >= until;
-            waited.then_some((hb, id, t.part))
+            let aged = hb == Reverse(band) && Self::sf_head_aged(t, room.entries(), asks);
+            aged.then_some((hb, id, t.part))
         });
         if let Some((hb, id, part)) = head {
             let sized = waiting.0.by_size().is_some_and(|bs| bs.holds(hb, part, id));
@@ -1840,11 +1875,7 @@ impl File {
             {}
             return false;
         }
-        let no_age = room
-            .entries()
-            .of_band(band)
-            .is_some_and(|e| e.starvation_threshold_ms == 0);
-        if let Some(bs) = waiting.0.by_size_mut().filter(|_| no_age) {
+        if let Some(bs) = waiting.0.by_size_mut() {
             bs.set_interleave(band, 0);
         }
         Self::pass::<SmallestFirst>(tickets, turned, waiting, room, asks)
@@ -2630,7 +2661,7 @@ impl Tickets {
                             (Arc::clone(admission), Arc::clone(model))
                         });
                     (on_file, order_on_file) = (None, None);
-                    let lent = (rooms.number(), terms.queue_size);
+                    let lent = (rooms.number(), terms.queue_size, band);
                     let (of_entry, filled, heads) = file.starved_ahead(asked, room, lent, now, own);
                     (full, first) = (filled, heads);
                     of_entry

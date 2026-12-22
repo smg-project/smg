@@ -107,6 +107,12 @@ script:
         labels: { policy: large1 }
         is: 1
       within_ms: 2000
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 0
+      within_ms: 1000
   # Turns 2..4: three smaller requests interleave ahead of aged large2.
   - until:
       metric:

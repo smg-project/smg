@@ -1225,30 +1225,164 @@ fn interleave_never_lets_young_lower_band_jump_ahead_of_higher_band() {
 
 #[test]
 fn fits_behind_caps_interleaved_arrivals_behind_an_unfitting_aged_head() {
-    let spec = smallest_first();
-    let (tickets, now) = (Tickets::default(), Instant::now());
-    let e0 = filed(&tickets, &spec, &of_size(-100, 1, 4), now);
-    let e1 = filed(&tickets, &spec, &large(-100, 2), now);
+    let aged = aged_smallest_first();
+    aged.pool().largest.set(FITS);
+    for (label, spec) in [
+        ("half-timeout", smallest_first()),
+        ("starvation-threshold", aged),
+    ] {
+        let (tickets, now) = (Tickets::default(), Instant::now());
+        let e0 = filed(&tickets, &spec, &of_size(-100, 1, 4), now);
+        let e1 = filed(&tickets, &spec, &large(-100, 2), now);
 
-    spec.pool().free.set(1);
-    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
-    assert_eq!(stands(&tickets, e0), Some(Wait::Now));
-    assert_eq!(stands(&tickets, e1), None);
+        spec.pool().free.set(1);
+        wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
+        assert_eq!(stands(&tickets, e0), Some(Wait::Now), "{label}: e0");
+        assert_eq!(stands(&tickets, e1), None, "{label}: e1");
 
-    let mut arrivals = Vec::new();
-    for step in 1..=4_u32 {
-        spec.pool().free.set(1 + step);
-        let id = filed(
-            &tickets,
-            &spec,
-            &of_size(-100, u64::from(10 + step), 2),
-            now + AGE,
+        let mut arrivals = Vec::new();
+        for step in 1..=4_u32 {
+            spec.pool().free.set(1 + step);
+            let id = filed(
+                &tickets,
+                &spec,
+                &of_size(-100, u64::from(10 + step), 2),
+                now + AGE,
+            );
+            arrivals.push(stands(&tickets, id));
+        }
+        assert_eq!(
+            arrivals,
+            vec![Some(Wait::Now), Some(Wait::Now), Some(Wait::Now), None],
+            "{label}: at most 3 small arrivals pass before waiting on the unfitting aged head"
         );
-        arrivals.push(stands(&tickets, id));
     }
+}
+
+#[test]
+fn half_timeout_turn_resets_interleave_credits_for_young_successor() {
+    let make_spec = || {
+        let entry = BandTerms {
+            queue_timeout_ms: 1_000,
+            starvation_threshold_ms: 900,
+            ..entry((-100, -100), QueueOrder::SmallestFirst)
+        };
+        let pool = Pool {
+            entries: BandEntries::of([entry]),
+            largest: Cell::new(u32::MAX),
+            terms: Terms {
+                queue_size: 64,
+                ..TERMS
+            },
+            ..Pool::with_room(0)
+        };
+        Spec::default().with(ADMISSION, MODEL, pool)
+    };
+    let t0 = Instant::now();
+    let t300 = t0 + Duration::from_millis(300);
+    let t500 = t0 + Duration::from_millis(500);
+    let t800 = t0 + Duration::from_millis(800);
+
+    let spec = make_spec();
+    let tickets = Tickets::default();
+    let a = filed(&tickets, &spec, &of_size(-100, 1, 20_000), t0);
+    let b = filed(&tickets, &spec, &of_size(-100, 2, 20_000), t300);
+    let s = filed(&tickets, &spec, &of_size(-100, 3, 400), t300);
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), t500);
+    assert_eq!(stands(&tickets, a), Some(Wait::Now));
+    assert_eq!(stands(&tickets, b), None);
+    assert_eq!(stands(&tickets, s), None);
+    spec.pool().free.set(2);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), t800);
     assert_eq!(
-        arrivals,
-        vec![Some(Wait::Now), Some(Wait::Now), Some(Wait::Now), None],
-        "at most 3 small arrivals pass before waiting on the unfitting aged head"
+        stands(&tickets, b),
+        Some(Wait::Now),
+        "young successor reset credits at t500 so b goes ahead of s at t800"
     );
+    assert_eq!(stands(&tickets, s), None);
+
+    let spec = make_spec();
+    let tickets = Tickets::default();
+    let a = filed(&tickets, &spec, &of_size(-100, 11, 20_000), t0);
+    let b = filed(&tickets, &spec, &of_size(-100, 12, 20_000), t300);
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), t500);
+    assert_eq!(stands(&tickets, a), Some(Wait::Now));
+    assert_eq!(stands(&tickets, b), None);
+    let s = filed(&tickets, &spec, &of_size(-100, 13, 400), t800);
+    spec.pool().free.set(2);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), t800);
+    assert_eq!(
+        stands(&tickets, b),
+        Some(Wait::Now),
+        "singleton young successor also reset credits at t500"
+    );
+    assert_eq!(stands(&tickets, s), None);
+}
+
+#[test]
+fn drained_smallest_first_band_clears_interleave_credits_while_other_band_waits() {
+    let t0 = Instant::now();
+    let t1 = t0 + AGE;
+    let t2 = t1 + AGE;
+
+    let spec = ordering(&[
+        ((-100, -100), QueueOrder::SmallestFirst),
+        ((-10, -10), QueueOrder::SmallestFirst),
+    ]);
+    spec.pool().largest.set(u32::MAX);
+    let tickets = Tickets::default();
+    let a1 = filed(&tickets, &spec, &of_size(-100, 1, 20_000), t0);
+    let a2 = filed(&tickets, &spec, &of_size(-100, 2, 20_000), t0);
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), t1);
+    assert_eq!(stands(&tickets, a1), Some(Wait::Now));
+    assert_eq!(stands(&tickets, a2), None);
+    let h1 = filed(&tickets, &spec, &of_size(-10, 3, 20_000), t1);
+    tickets.give_up(a2, &spec, t1);
+    let b1 = filed(&tickets, &spec, &of_size(-100, 4, 20_000), t1);
+    let s1 = filed(&tickets, &spec, &of_size(-100, 5, 400), t1);
+    spec.pool().free.set(2);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), t2);
+    assert_eq!(stands(&tickets, h1), Some(Wait::Now));
+    spec.pool().free.set(3);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), t2);
+    assert_eq!(
+        stands(&tickets, b1),
+        Some(Wait::Now),
+        "cancelling last waiter in lower band cleared leftover credits"
+    );
+    assert_eq!(stands(&tickets, s1), None);
+
+    let spec = ordering(&[
+        ((-200, -200), QueueOrder::SmallestFirst),
+        ((-100, -100), QueueOrder::SmallestFirst),
+        ((-10, -10), QueueOrder::SmallestFirst),
+    ]);
+    spec.pool().largest.set(u32::MAX);
+    let tickets = Tickets::default();
+    let a1 = filed(&tickets, &spec, &of_size(-100, 11, 20_000), t0);
+    let a2 = filed(&tickets, &spec, &of_size(-100, 12, 20_000), t0);
+    let _low = filed(&tickets, &spec, &of_size(-200, 13, 20_000), t0);
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), t1);
+    assert_eq!(stands(&tickets, a1), Some(Wait::Now));
+    spec.pool().free.set(2);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), t1);
+    assert_eq!(stands(&tickets, a2), Some(Wait::Now));
+    let h1 = filed(&tickets, &spec, &of_size(-10, 14, 20_000), t1);
+    let b1 = filed(&tickets, &spec, &of_size(-100, 15, 20_000), t1);
+    let s1 = filed(&tickets, &spec, &of_size(-100, 16, 400), t1);
+    spec.pool().free.set(3);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), t2);
+    assert_eq!(stands(&tickets, h1), Some(Wait::Now));
+    spec.pool().free.set(4);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), t2);
+    assert_eq!(
+        stands(&tickets, b1),
+        Some(Wait::Now),
+        "draining a band by turn cleared leftover credits"
+    );
+    assert_eq!(stands(&tickets, s1), None);
 }
