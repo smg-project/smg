@@ -296,6 +296,14 @@ fn apply_stored<I: BlockIndex>(
         &mut worker_blocks.blocks,
     ) {
         Ok(()) => Some((parent_seq_hash, blocks.len())),
+        Err(ApplyError::WorkerNotTracked | ApplyError::ParentBlockNotFound)
+            if stored.require_parent && parent_seq_hash.is_some() =>
+        {
+            // The relay may know a parent the index declined. Its truncated
+            // child cannot start a chain of its own.
+            worker_blocks.note_declined(&blocks, 0, tier);
+            None
+        }
         Err(ApplyError::WorkerNotTracked | ApplyError::ParentBlockNotFound) => {
             // Cold start or parent evicted — retry without parent to start a new chain.
             worker_blocks.counters.parentless_stores += 1;

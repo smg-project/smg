@@ -104,6 +104,71 @@ fn replayed_masks(chunks: &[common::KvEventBatch]) -> Vec<(Vec<i64>, Option<u64>
     out
 }
 
+fn replayed_parents(chunks: Vec<common::KvEventBatch>) -> Vec<(Option<i64>, bool)> {
+    chunks
+        .into_iter()
+        .flat_map(|chunk| chunk.events)
+        .filter_map(|event| match event.data {
+            Some(kv_cache_event::Data::Stored(store)) => {
+                Some((store.parent_block_hash, store.require_parent))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_snapshot_keeps_the_parent_requirement_on_the_truncated_store_only() {
+    let mut state = LiveState::new();
+    let device = KvCacheTier::Device;
+    let mut child = stored(Some(1), &[2], device);
+    if let Some(kv_cache_event::Data::Stored(store)) = &mut child.data {
+        store.require_parent = true;
+    }
+    let events = vec![
+        stored(None, &[1], device),
+        child,
+        stored(Some(2), &[3], device),
+    ];
+    state.apply(&batch(1, Some(0), events));
+    let stores = replayed_parents(chunks_of(&state, 1));
+    assert_eq!(stores, [(None, false), (Some(1), true), (Some(2), false)]);
+}
+
+#[test]
+fn snapshot_preserves_per_copy_parent_requirements() {
+    let device = KvCacheTier::Device;
+    for (first, tokens, chunk_count) in [(true, 4, 1), (false, CHUNK_BYTES / 4, 2)] {
+        let mut state = LiveState::new();
+        let child = |required| {
+            let mut event = stored_wide(Some(1), &[2], tokens);
+            if let Some(kv_cache_event::Data::Stored(store)) = &mut event.data {
+                store.require_parent = required;
+            }
+            event
+        };
+        let events = vec![
+            stored(None, &[1], device),
+            child(first),
+            child(!first),
+            removed(&[1], device),
+        ];
+        state.apply(&batch(1, None, events));
+        let chunks = chunks_of(&state, 1);
+        assert_eq!(chunks.len(), chunk_count);
+        assert_eq!(
+            replayed_parents(chunks),
+            [(Some(1), first), (Some(1), !first)]
+        );
+
+        state.apply(&batch(2, None, vec![removed(&[2], device), child(first)]));
+        assert_eq!(
+            replayed_parents(chunks_of(&state, 2)),
+            [(Some(1), first); 2]
+        );
+    }
+}
+
 #[test]
 fn a_snapshot_replays_each_stores_group_mask() {
     let device = KvCacheTier::Device;
@@ -1487,6 +1552,7 @@ fn entry_len_matches_protobuf_encoded_len_for_every_field() {
                 token_pool: TOKEN_POOL_EMPTY,
                 flags,
                 copies: 1,
+                different_parent_mask: 0,
             },
             tokens,
         };

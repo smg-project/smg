@@ -130,6 +130,8 @@ pub enum WireEvent {
     },
     /// Skip an unsupported type without losing the batch's other events.
     Unknown,
+    /// A store containing a wide token, with its complete text prefix if usable.
+    WideToken(Option<WireStored>),
     /// Skip just this event when the named field is missing or unreadable.
     Malformed(&'static str),
 }
@@ -137,6 +139,7 @@ pub enum WireEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Loose {
     Nil,
+    Bool(bool),
     Unsigned(u64),
     Signed(i64),
     Text(Cow<'static, str>),
@@ -171,7 +174,7 @@ impl<'de> Deserialize<'de> for Loose {
             }
 
             fn visit_bool<E: de::Error>(self, value: bool) -> Result<Loose, E> {
-                Ok(Loose::Unsigned(u64::from(value)))
+                Ok(Loose::Bool(value))
             }
 
             fn visit_u64<E: de::Error>(self, value: u64) -> Result<Loose, E> {
@@ -235,6 +238,7 @@ impl Loose {
 
     fn unsigned32(self) -> Option<u32> {
         match self {
+            Loose::Bool(value) => Some(u32::from(value)),
             Loose::Unsigned(value) => u32::try_from(value).ok(),
             _ => None,
         }
@@ -242,6 +246,7 @@ impl Loose {
 
     fn unsigned64(self) -> Option<u64> {
         match self {
+            Loose::Bool(value) => Some(u64::from(value)),
             Loose::Unsigned(value) => Some(value),
             _ => None,
         }
@@ -249,6 +254,7 @@ impl Loose {
 
     fn signed(self) -> Option<i64> {
         match self {
+            Loose::Bool(value) => Some(i64::from(value)),
             Loose::Unsigned(value) => i64::try_from(value).ok(),
             Loose::Signed(value) => Some(value),
             _ => None,
@@ -257,6 +263,7 @@ impl Loose {
 
     fn block_hash(&self) -> Option<BlockHash> {
         match self {
+            Loose::Bool(value) => Some(BlockHash(i64::from(*value))),
             Loose::Unsigned(value) => Some(BlockHash(*value as i64)),
             Loose::Signed(value) => Some(BlockHash(*value)),
             Loose::Bytes(bytes) => Some(BlockHash(low64_big_endian(bytes) as i64)),
@@ -293,6 +300,7 @@ fn read_pair<'de, A: SeqAccess<'de>>(seq: &mut A) -> Result<Option<(Loose, Loose
 }
 
 enum Raw<'a> {
+    Bool(bool),
     U(u64),
     I(i64),
     S(&'a str),
@@ -330,7 +338,7 @@ impl<'de, F: DecodeField> Deserialize<'de> for Any<F> {
                 visit_f64(_v: f64) => F::Out::default(); visit_bytes(v: &[u8]) => F::atom(Raw::B(v));
                 visit_u64(v: u64) => F::atom(Raw::U(v)); visit_str(v: &str) => F::atom(Raw::S(v));
                 visit_i64(v: i64) => F::atom(if v >= 0 { Raw::U(v as u64) } else { Raw::I(v) });
-                visit_bool(v: bool) => F::atom(Raw::U(u64::from(v)));
+                visit_bool(v: bool) => F::atom(Raw::Bool(v));
             }
             fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
                 Any::deserialize(d)
@@ -358,20 +366,26 @@ macro_rules! decode_seq {
 }
 
 enum TokenElem {
-    Id(u32),
-    Bigram(u32, u32),
+    Id(u64),
+    Bigram(u64, u64),
 }
 
 impl DecodeField for TokenElem {
-    type Out = Option<Self>;
+    // Ordinary events accept bools as 0/1. A recovered prefix requires integer
+    // cells throughout the original span, including the discarded suffix.
+    type Out = Option<(Self, bool)>;
     fn atom(raw: Raw<'_>) -> Self::Out {
         match raw {
-            Raw::U(v) => u32::try_from(v).ok().map(Self::Id),
+            Raw::U(v) => Some((Self::Id(v), false)),
+            Raw::Bool(v) => Some((Self::Id(u64::from(v)), true)),
             _ => None,
         }
     }
     fn seq<'de, A: SeqAccess<'de>>(seq: &mut A) -> Result<Self::Out, A::Error> {
-        Ok(read_pair(seq)?.and_then(|(a, b)| Some(Self::Bigram(a.unsigned32()?, b.unsigned32()?))))
+        Ok(read_pair(seq)?.and_then(|(a, b)| {
+            let has_bool = matches!(a, Loose::Bool(_)) || matches!(b, Loose::Bool(_));
+            Some((Self::Bigram(a.unsigned64()?, b.unsigned64()?), has_bool))
+        }))
     }
 }
 
@@ -381,6 +395,7 @@ impl DecodeField for KeyElem {
     type Out = Option<ExtraKey>;
     fn atom(raw: Raw<'_>) -> Self::Out {
         Some(match raw {
+            Raw::Bool(v) => ExtraKey::Number(i64::from(v)),
             Raw::S(s) => ExtraKey::Text(s.to_owned()),
             Raw::U(v) => i64::try_from(v).map_or(ExtraKey::Opaque, ExtraKey::Number),
             Raw::I(v) => ExtraKey::Number(v),
@@ -390,6 +405,7 @@ impl DecodeField for KeyElem {
     fn seq<'de, A: SeqAccess<'de>>(seq: &mut A) -> Result<Self::Out, A::Error> {
         Ok(read_pair(seq)?.and_then(|(a, b)| {
             let offset = match b {
+                Loose::Bool(v) => i64::from(v),
                 Loose::Unsigned(o) => i64::try_from(o).unwrap_or(i64::MAX),
                 Loose::Signed(o) => o,
                 _ => return None,
@@ -411,25 +427,48 @@ decode_seq! {
         }
         Ok(Some(out))
     }
-    Tokens => WireTokens, |seq| {
+    Tokens => (WireTokens, usize), |seq| {
         let (hint, mut out) = (seq.size_hint(), WireTokens::Ids(Vec::new()));
-        let cap = prealloc::<u32>(hint);
+        let mut span = 0;
+        let mut saw_bool = false;
         while let Some(Any(elem)) = seq.next_element::<Any<TokenElem>>()? {
+            let Some((elem, has_bool)) = elem else {
+                return drain_seq(seq).map(|()| None);
+            };
+            saw_bool |= has_bool;
+            if span == 0 && matches!(elem, TokenElem::Bigram(..)) {
+                out = WireTokens::Bigrams(Vec::with_capacity(prealloc::<(u32, u32)>(hint)));
+            }
+            // A wide token breaks the hash chain. Validate the suffix and count
+            // its positions, but never append tokens after the first gap.
             match (elem, &mut out) {
-                (Some(TokenElem::Id(id)), WireTokens::Ids(v)) => {
-                    v.reserve(if v.is_empty() { cap } else { 0 });
-                    v.push(id);
+                (TokenElem::Id(id), WireTokens::Ids(v)) => {
+                    if let (true, Ok(id)) = (v.len() == span, u32::try_from(id)) {
+                        if span == 0 {
+                            v.reserve(prealloc::<u32>(hint));
+                        }
+                        v.push(id);
+                    }
                 }
-                (Some(TokenElem::Bigram(a, b)), WireTokens::Bigrams(v)) => v.push((a, b)),
-                (Some(TokenElem::Bigram(a, b)), WireTokens::Ids(v)) if v.is_empty() => {
-                    let mut p = Vec::with_capacity(prealloc::<(u32, u32)>(hint));
-                    p.push((a, b));
-                    out = WireTokens::Bigrams(p);
+                (TokenElem::Bigram(a, b), WireTokens::Bigrams(v)) => {
+                    if let (true, Ok(a), Ok(b)) = (v.len() == span, u32::try_from(a), u32::try_from(b)) {
+                        v.push((a, b));
+                    }
                 }
                 _ => return drain_seq(seq).map(|()| None),
             }
+            span += 1;
         }
-        Ok(Some(out))
+        if saw_bool {
+            let kept = match &out {
+                WireTokens::Ids(v) => v.len(),
+                WireTokens::Bigrams(v) => v.len(),
+            };
+            if kept < span {
+                return Ok(None);
+            }
+        }
+        Ok(Some((out, span)))
     }
     BlockKeys => Vec<ExtraKey>, |seq| {
         let mut out = Vec::with_capacity(prealloc::<ExtraKey>(seq.size_hint()));
@@ -476,7 +515,7 @@ struct Fields {
     event_type: Option<Cow<'static, str>>,
     block_hashes: Option<Vec<BlockHash>>,
     parent_block_hash: Option<Loose>,
-    token_ids: Option<WireTokens>,
+    token_ids: Option<(WireTokens, usize)>,
     block_size: Option<Loose>,
     lora_id: Option<Loose>,
     lora_name: Option<Loose>,
@@ -517,16 +556,42 @@ impl Fields {
         };
         match event_type.as_ref() {
             "BlockStored" => {
-                let Some(block_hashes) = self.block_hashes else {
+                let Some(mut block_hashes) = self.block_hashes else {
                     return WireEvent::Malformed("block_hashes");
                 };
-                let Some(token_ids) = self.token_ids else {
+                let Some((mut token_ids, span)) = self.token_ids else {
                     return WireEvent::Malformed("token_ids");
                 };
                 let Some(block_size) = self.block_size.and_then(Loose::signed) else {
                     return WireEvent::Malformed("block_size");
                 };
-                WireEvent::BlockStored(WireStored {
+                let mut extra_keys = self.extra_keys;
+                let prefix = match &token_ids {
+                    WireTokens::Ids(ids) => ids.len(),
+                    WireTokens::Bigrams(pairs) => pairs.len(),
+                };
+                if prefix < span {
+                    // Fewer hashes describe the tail, never pair them with the head.
+                    let Ok(width) = usize::try_from(block_size) else {
+                        return WireEvent::WideToken(None);
+                    };
+                    if width == 0
+                        || prefix < width
+                        || block_hashes.len().checked_mul(width) != Some(span)
+                    {
+                        return WireEvent::WideToken(None);
+                    }
+                    let keep = prefix / width;
+                    block_hashes.truncate(keep);
+                    if let Some(keys) = &mut extra_keys {
+                        keys.truncate(keep);
+                    }
+                    match &mut token_ids {
+                        WireTokens::Ids(ids) => ids.truncate(keep * width),
+                        WireTokens::Bigrams(pairs) => pairs.truncate(keep * width),
+                    }
+                }
+                let stored = WireStored {
                     block_hashes,
                     parent_block_hash: self.parent_block_hash.and_then(|hash| hash.block_hash()),
                     token_ids,
@@ -534,9 +599,14 @@ impl Fields {
                     lora_id: self.lora_id.and_then(Loose::signed),
                     lora_name: self.lora_name.and_then(Loose::text),
                     cache_salt: self.cache_salt.and_then(Loose::text),
-                    extra_keys: self.extra_keys,
+                    extra_keys,
                     tail: tail_from(self.tail),
-                })
+                };
+                if prefix < span {
+                    WireEvent::WideToken(Some(stored))
+                } else {
+                    WireEvent::BlockStored(stored)
+                }
             }
             "BlockRemoved" => match self.block_hashes {
                 Some(block_hashes) => WireEvent::BlockRemoved(WireRemoved {
@@ -700,6 +770,7 @@ pub enum DropReason {
     SelfReferencingHashes,
     /// An empty store hash list or, on a lane expecting tokens, a tokenless offload chunk key.
     Placeholder,
+    WideToken,
     Malformed,
 }
 
@@ -713,6 +784,7 @@ impl DropReason {
             Self::UnalignedBlocks => "unaligned_blocks",
             Self::SelfReferencingHashes => "self_referencing_hashes",
             Self::Placeholder => "placeholder",
+            Self::WideToken => "wide_token",
             Self::Malformed => "malformed",
         }
     }
@@ -733,7 +805,7 @@ pub struct Counts {
     pub tail_aligned_stores: u64,
     pub group_stores: u64,
     pub group_removals: u64,
-    pub dropped: [u64; 8],
+    pub dropped: [u64; 9],
 }
 
 impl Counts {
@@ -880,9 +952,11 @@ pub(crate) fn is_owned_clear(event: &WireEvent) -> bool {
 pub(crate) fn is_residency_agent_event(event: &WireEvent) -> bool {
     match event {
         WireEvent::AllBlocksCleared { ownership } => is_residency_agent(ownership.as_deref()),
-        WireEvent::BlockStored(stored) => is_residency_agent(stored.tail.ownership.as_deref()),
+        WireEvent::BlockStored(stored) | WireEvent::WideToken(Some(stored)) => {
+            is_residency_agent(stored.tail.ownership.as_deref())
+        }
         WireEvent::BlockRemoved(removed) => is_residency_agent(removed.tail.ownership.as_deref()),
-        WireEvent::Unknown | WireEvent::Malformed(_) => false,
+        WireEvent::Unknown | WireEvent::Malformed(_) | WireEvent::WideToken(None) => false,
     }
 }
 
@@ -969,7 +1043,7 @@ impl Normalizer {
         // main store in the same step and would otherwise look like a window-only signal.
         let rank = batch.dp_rank.unwrap_or(-1);
         for event in &batch.events {
-            if let WireEvent::BlockStored(stored) = event {
+            if let WireEvent::BlockStored(stored) | WireEvent::WideToken(Some(stored)) = event {
                 if let (Some(group), Some(kind)) = (
                     stored.tail.group_idx,
                     stored.tail.kv_cache_spec_kind.as_deref(),
@@ -1016,6 +1090,10 @@ impl Normalizer {
         let rank = dp_rank.unwrap_or(-1);
         let data = match event {
             WireEvent::Unknown => return Err(self.drop(DropReason::UnknownType, event_id)),
+            WireEvent::WideToken(None) => return Err(self.drop(DropReason::WideToken, event_id)),
+            WireEvent::WideToken(Some(prefix)) => {
+                self.normalize_stored(prefix, rank, event_id, true)?
+            }
             WireEvent::Malformed(field) => {
                 debug!(event_id, field, "KV event field unreadable");
                 return Err(self.drop(DropReason::Malformed, event_id));
@@ -1030,7 +1108,9 @@ impl Normalizer {
                 self.counts.forwarded_cleared += 1;
                 kv_cache_event::Data::Cleared(common::KvCacheCleared { ownership })
             }
-            WireEvent::BlockStored(stored) => self.normalize_stored(stored, rank, event_id)?,
+            WireEvent::BlockStored(stored) => {
+                self.normalize_stored(stored, rank, event_id, false)?
+            }
             WireEvent::BlockRemoved(removed) => self.normalize_removed(removed, rank, event_id)?,
         };
         Ok(common::KvCacheEvent {
@@ -1086,10 +1166,10 @@ impl Normalizer {
         &mut self,
         blocks: Vec<common::KvBlock>,
         parent: Option<BlockHash>,
-        tier: KvCacheTier,
-        locality: KvCacheLocality,
+        admitted: Admitted,
         tail: EventTail,
         namespace: Namespace,
+        require_parent: bool,
     ) -> kv_cache_event::Data {
         self.counts.forwarded_stored += 1;
         let EventTail {
@@ -1105,12 +1185,13 @@ impl Normalizer {
         kv_cache_event::Data::Stored(common::KvBlocksStored {
             blocks,
             parent_block_hash: parent.map(|hash| hash.0),
-            tier: Some(tier as i32),
+            require_parent,
+            tier: Some(admitted.tier as i32),
             medium: medium.map(Cow::into_owned),
             group_idx,
             kv_cache_spec_kind: kv_cache_spec_kind.map(Cow::into_owned),
             kv_cache_spec_sliding_window,
-            locality: Some(locality as i32),
+            locality: Some(admitted.locality as i32),
             ownership,
             session_id,
             lora_name: namespace.lora_name,
@@ -1122,8 +1203,7 @@ impl Normalizer {
     fn forward_group_stored(
         &mut self,
         stored: WireStored,
-        tier: KvCacheTier,
-        locality: KvCacheLocality,
+        admitted: Admitted,
         event_id: u64,
     ) -> Result<kv_cache_event::Data, DropReason> {
         if stored.block_hashes.is_empty() {
@@ -1139,7 +1219,7 @@ impl Normalizer {
                 return Err(self.drop(DropReason::SelfReferencingHashes, event_id));
             }
         }
-        let cache_level = cache_level_of(tier);
+        let cache_level = cache_level_of(admitted.tier);
         let block_size = i32::try_from(stored.block_size).unwrap_or(i32::MAX).max(0);
         let blocks = stored
             .block_hashes
@@ -1161,10 +1241,10 @@ impl Normalizer {
         Ok(self.forward_stored(
             blocks,
             stored.parent_block_hash,
-            tier,
-            locality,
+            admitted,
             stored.tail,
             namespace,
+            false,
         ))
     }
 
@@ -1173,14 +1253,12 @@ impl Normalizer {
         stored: WireStored,
         rank: i32,
         event_id: u64,
+        truncated: bool,
     ) -> Result<kv_cache_event::Data, DropReason> {
-        let Admitted {
-            tier,
-            locality,
-            lane,
-        } = self.admit(&stored.tail, rank, event_id, true)?;
+        let admitted = self.admit(&stored.tail, rank, event_id, true)?;
+        let Admitted { tier, lane, .. } = admitted;
         if lane == Lane::Group {
-            return self.forward_group_stored(stored, tier, locality, event_id);
+            return self.forward_group_stored(stored, admitted, event_id);
         }
         let window_only = lane == Lane::WindowOnly;
         let (mut token_ids, mut bigram_words): (Vec<u32>, Option<Vec<u32>>) = match stored.token_ids
@@ -1246,6 +1324,15 @@ impl Normalizer {
             .tiers
             .entry(tier as i32)
             .or_default();
+        // Drop a continuation if the relay has already lost its parent.
+        // The worker also checks its own index, which may have refused it.
+        if truncated
+            && stored
+                .parent_block_hash
+                .is_some_and(|parent| !blocks_state.copies.contains_key(&parent.0))
+        {
+            return Err(self.drop(DropReason::WideToken, event_id));
+        }
         // A chain stays in one namespace, so a child fills what it omits from its parent:
         // vLLM names the salt on block 0 only, while SGLang repeats it.
         if (namespace.lora_name.is_none() || namespace.cache_salt.is_none())
@@ -1342,10 +1429,10 @@ impl Normalizer {
         Ok(self.forward_stored(
             blocks,
             stored.parent_block_hash,
-            tier,
-            locality,
+            admitted,
             stored.tail,
             namespace,
+            truncated,
         ))
     }
 

@@ -118,6 +118,101 @@ fn unknown_and_malformed_events_cost_themselves_not_the_batch() {
 }
 
 #[test]
+fn wide_tokens_keep_only_the_complete_prefix() {
+    let pad = (1_u64 << 61) + 57;
+    let mut event = store(&[10, 11, 12], None, &[]);
+    event["token_ids"] = json!([1, 2, 3, u32::MAX, 5, pad, pad, 8, 9, 10, 11, 12]);
+    event["extra_keys"] = json!([["tenant"], null, null]);
+    let (batches, normalizer) = normalize_all(vec![one(vec![
+        event,
+        json!(["BlockStored", [13], null, [pad, 2, 3, 4], 4, null]),
+        remove(&[10]),
+    ])]);
+    let events = &batches[0].events;
+    assert_eq!(events.len(), 2);
+    let prefix = stored(&events[0]);
+    assert_eq!(prefix.parent_block_hash, None);
+    assert_eq!(prefix.blocks.len(), 1);
+    assert_eq!(prefix.blocks[0].block_hash, 10);
+    assert_eq!(prefix.blocks[0].token_ids, [1, 2, 3, u32::MAX]);
+    assert_eq!(prefix.blocks[0].extra_keys.len(), 1);
+    assert_eq!(events[1].event_id, 3);
+    assert_eq!(removed(&events[1]).block_hashes, [10]);
+    let counts = normalizer.counts();
+    assert_eq!(counts.dropped(DropReason::WideToken), 1);
+    assert_eq!(counts.dropped.iter().sum::<u64>(), 1);
+}
+
+#[test]
+fn wide_tokens_require_a_live_parent_across_events() {
+    let mixed = |hash, parent| {
+        with(
+            store(&[hash, hash + 1], parent, &[]),
+            "token_ids",
+            json!([1, 2, 3, 4, 1_u64 << 61, 6, 7, 8]),
+        )
+    };
+    let (batches, normalizer) = normalize_all(vec![
+        one(vec![mixed(10, None)]),
+        // Block 11 was omitted. A worker would retry its child as a root.
+        one(vec![mixed(20, Some(11)), mixed(30, Some(10))]),
+        one(vec![remove(&[10]), mixed(40, Some(10))]),
+        one(vec![store(&[50], Some(11), &[5, 6, 7, 8])]),
+    ]);
+    assert_eq!(batches[1].events.len(), 1);
+    let child = &batches[1].events[0];
+    assert_eq!(stored(child).parent_block_hash, Some(10));
+    assert!(stored(child).require_parent);
+    assert_eq!(stored(child).blocks[0].block_hash, 30);
+    assert_eq!(batches[2].events.len(), 1);
+    assert_eq!(stored(&batches[3].events[0]).parent_block_hash, Some(11));
+    assert!(!stored(&batches[3].events[0]).require_parent);
+    assert_eq!(normalizer.counts().forwarded_stored, 3);
+}
+
+#[test]
+fn wide_tokens_reject_boolean_cells_even_after_a_pad() {
+    let pad = 1_u64 << 61;
+    let (batches, normalizer) = normalize_all(vec![one(vec![
+        json!(["BlockStored", [1, 2], null, [true, 2, pad, 4], 2]),
+        json!(["BlockStored", [3, 4], null, [1, 2, pad, false], 2]),
+        json!(["BlockStored", [5, 6], null, [[1, true], [2, pad]], 1]),
+    ])]);
+    assert!(batches[0].events.is_empty());
+    assert_eq!(normalizer.counts().dropped(DropReason::Malformed), 3);
+}
+
+#[test]
+fn wide_tokens_with_nonpositive_block_sizes_count_as_wide_drops() {
+    let batch = one(vec![
+        json!(["BlockStored", [1], null, [1, 1_u64 << 32], -1]),
+        json!(["BlockStored", [2], null, [1, 1_u64 << 32], 0]),
+    ]);
+    let (_, normalizer) = normalize_all(vec![batch]);
+    assert_eq!(normalizer.counts().dropped(DropReason::WideToken), 2);
+}
+
+#[test]
+fn wide_tokens_never_pair_a_tail_hash_with_prefix_tokens() {
+    let pad = 1_u64 << 32;
+    let legacy = |hashes: &[i64], ids: Value, width: usize| {
+        json!(["BlockStored", hashes, null, ids, width, null])
+    };
+    let (batches, normalizer) = normalize_all(vec![one(vec![
+        legacy(&[20], json!([1, 2, 3, 4, pad, 6, 7, 8]), 4),
+        legacy(&[21, 22], json!([1, 2, 3, 4, pad, -1, 7, 8]), 4),
+        legacy(&[23, 24], json!([[1, 2], [2, 3], [3, pad], [4, 5]]), 2),
+    ])]);
+    assert_eq!(normalizer.counts().dropped(DropReason::Malformed), 1);
+    let events = &batches[0].events;
+    assert_eq!(events.len(), 1);
+    let blocks = &stored(&events[0]).blocks;
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].block_hash, 23);
+    assert_eq!(blocks[0].token_ids, [1, 2]);
+}
+
+#[test]
 fn residency_agent_events_are_dropped() {
     let (batches, normalizer) = normalize_all(vec![one(vec![
         with(store(&[1], None, &[1, 2, 3, 4]), "ownership", json!("kvcr")),
@@ -295,7 +390,7 @@ fn non_main_groups_are_forwarded_on_their_own_lane_and_remembered() {
     let counts = normalizer.counts();
     assert_eq!((counts.group_stores, counts.group_removals), (3, 1));
     assert_eq!((counts.forwarded_stored, counts.forwarded_removed), (6, 3));
-    assert_eq!(counts.dropped, [0; 8], "{:?}", counts.dropped);
+    assert_eq!(counts.dropped, [0; 9], "{:?}", counts.dropped);
 }
 
 #[test]
@@ -491,7 +586,7 @@ fn stores_and_removals_are_forwarded_one_for_one() {
         counts.duplicate_stores, 1,
         "only the exact resend; a re-store after removal is new"
     );
-    assert_eq!(counts.dropped, [0; 8]);
+    assert_eq!(counts.dropped, [0; 9]);
 }
 
 #[test]
@@ -1009,7 +1104,7 @@ fn two_groups_with_identical_hashes_keep_their_lanes_apart() {
         ),
         (1, 0, 0)
     );
-    assert_eq!(counts.dropped, [0; 8], "{:?}", counts.dropped);
+    assert_eq!(counts.dropped, [0; 9], "{:?}", counts.dropped);
 }
 
 #[test]
@@ -1086,7 +1181,7 @@ fn a_window_only_rank_is_forwarded_until_a_main_group_appears() {
         (2, 1)
     );
     assert_eq!((counts.group_stores, counts.group_removals), (1, 3));
-    assert_eq!(counts.dropped, [0; 8], "{:?}", counts.dropped);
+    assert_eq!(counts.dropped, [0; 9], "{:?}", counts.dropped);
 }
 
 #[test]
@@ -1310,7 +1405,8 @@ fn malformed_and_mixed_field_types_preserve_sibling_events() {
     ));
     assert_eq!(removed(&batches[0].events[3]).block_hashes, vec![12]);
     let counts = normalizer.counts();
-    assert_eq!(counts.dropped(DropReason::Malformed), 21);
+    assert_eq!(counts.dropped(DropReason::Malformed), 20);
+    assert_eq!(counts.dropped(DropReason::WideToken), 1);
     assert_eq!(counts.dropped(DropReason::UnknownType), 1);
 
     for bad_seq in [json!([]), json!([5, [1]])] {
@@ -1420,7 +1516,7 @@ fn counts_dropped_fixed_array_and_self_ref_scratch_reuse() {
         tail_aligned_stores: 29,
         group_stores: 30,
         group_removals: 31,
-        dropped: [0; 8],
+        dropped: [0; 9],
     };
     let mut b = Counts {
         forwarded_stored: 3,
@@ -1435,7 +1531,7 @@ fn counts_dropped_fixed_array_and_self_ref_scratch_reuse() {
         tail_aligned_stores: 12,
         group_stores: 13,
         group_removals: 14,
-        dropped: [0; 8],
+        dropped: [0; 9],
     };
     let all = [
         DropReason::UnknownType,
@@ -1445,6 +1541,7 @@ fn counts_dropped_fixed_array_and_self_ref_scratch_reuse() {
         DropReason::UnalignedBlocks,
         DropReason::SelfReferencingHashes,
         DropReason::Placeholder,
+        DropReason::WideToken,
         DropReason::Malformed,
     ];
     for (idx, reason) in all.into_iter().enumerate() {

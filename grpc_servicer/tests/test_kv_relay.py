@@ -726,6 +726,90 @@ def test_unknown_keys_and_bigram_cells_decode_and_a_bad_event_costs_itself():
     assert counts.dropped == {"malformed": 1, "unknown_type": 1}
 
 
+def test_wide_tokens_keep_only_the_complete_prefix():
+    pad = 2**61 + 57
+    payload = _batch(
+        [
+            _store(
+                [10, 11, 12],
+                [1, 2, 3, 2**32 - 1, 5, pad, pad, 8, 9, 10, 11, 12],
+                extra_keys=[["tenant"], None, None],
+            ),
+            ["BlockStored", [13], None, [pad, 2, 3, 4], 4, None],
+            ["BlockRemoved", [10], "GPU"],
+        ]
+    )
+    batches, counts = _normalize([payload])
+    first, last = batches[0].events
+    assert not first.stored.HasField("parent_block_hash")
+    (block,) = first.stored.blocks
+    assert block.block_hash == 10
+    assert list(block.token_ids) == [1, 2, 3, 2**32 - 1]
+    assert len(block.extra_keys) == 1
+    assert last.event_id == 3 and list(last.removed.block_hashes) == [10]
+    assert counts.dropped == {"wide_token": 1}
+
+
+def test_wide_tokens_require_a_live_parent_across_events():
+    def mixed(key, parent):
+        return _store([key, key + 1], [1, 2, 3, 4, 2**61, 6, 7, 8], parent_block_hash=parent)
+
+    batches, counts = _normalize(
+        [
+            _batch([mixed(10, None)]),
+            _batch([mixed(20, 11), mixed(30, 10)]),
+            _batch([["BlockRemoved", [10], "GPU"], mixed(40, 10)]),
+            _batch([_store([50], [5, 6, 7, 8], parent_block_hash=11)]),
+        ]
+    )
+    (child,) = batches[1].events
+    assert child.stored.parent_block_hash == 10
+    assert child.stored.require_parent
+    assert child.stored.blocks[0].block_hash == 30
+    assert len(batches[2].events) == 1
+    assert batches[3].events[0].stored.parent_block_hash == 11
+    assert not batches[3].events[0].stored.require_parent
+    assert counts.dropped == {"wide_token": 2}
+
+
+def test_wide_tokens_skip_continuations_with_older_proto(monkeypatch):
+    monkeypatch.setattr(kv_relay, "_SUPPORTS_REQUIRE_PARENT", False)
+    root = _store([10], [1, 2, 3, 4])
+    child = _store([11, 12], [5, 6, 7, 8, 2**61, 9, 10, 11], parent_block_hash=10)
+    batches, counts = _normalize([_batch([root, child])])
+    assert len(batches[0].events) == 1
+    assert counts.dropped == {"wide_token": 1}
+
+
+def test_wide_tokens_reject_boolean_cells_even_after_a_pad():
+    pad = 2**61
+    payload = _batch(
+        [
+            ["BlockStored", [1, 2], None, [True, 2, pad, 4], 2],
+            ["BlockStored", [3, 4], None, [1, 2, pad, False], 2],
+            ["BlockStored", [5, 6], None, [[1, True], [2, pad]], 1],
+        ]
+    )
+    batches, counts = _normalize([payload])
+    assert not batches[0].events
+    assert counts.dropped == {"malformed": 3}
+
+
+def test_wide_tokens_never_pair_a_tail_hash_with_prefix_tokens():
+    pad = 2**32
+    payload = _batch(
+        [
+            _store([20], [1, 2, 3, 4, pad, 6, 7, 8]),
+            _store([21, 22], [1, 2, 3, 4, pad, -1, 7, 8]),
+            ["BlockStored", [23, 24], None, [[1, 2], [2, 3], [3, pad], [4, 5]], 2, None],
+        ]
+    )
+    batches, _ = _normalize([payload])
+    (event,) = batches[0].events
+    (block,) = event.stored.blocks
+    assert block.block_hash == 23 and list(block.token_ids) == [1, 2]
+
+
 def test_a_parent_record_outlives_all_but_its_last_copy():
     """vLLM keeps up to two physical copies of a hash and removes them one at
     a time. The record a child inherits its namespace from, and the digest the

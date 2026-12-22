@@ -690,6 +690,34 @@ fn store_a_full_table(indexer: &KvIndex, worker: u32, wb: &mut WorkerIndexState<
     assert_eq!(wb.counters.cap_refused_stores, 0);
 }
 
+#[test]
+fn a_truncated_child_of_a_declined_parent_never_starts_a_new_chain() {
+    let indexer = KvIndex::chain();
+    let worker = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+    store_a_full_table(&indexer, worker, &mut wb);
+    apply_stored(&child(CHILDREN), worker, &indexer, &mut wb);
+    assert_eq!(wb.counters.cap_refused_blocks, 1);
+
+    // The relay still knows the refused parent. A host store also opens a
+    // copy count, which the worker must undo when it declines the child.
+    let tokens = [7, 7, 7, 7];
+    let hashes = compute_request_content_hashes(&tokens, 4);
+    let mut next = stored_event(child_hash(CHILDREN + 1), &tokens);
+    next.parent_block_hash = Some(child_hash(CHILDREN));
+    next.tier = Some(KvCacheTier::Host as i32);
+    next.require_parent = true;
+    apply_stored(&next, worker, &indexer, &mut wb);
+    assert!(!routable(&indexer, worker, &hashes));
+    assert!(wb.copies.is_empty());
+    assert_eq!(wb.counters.parentless_stores, 0);
+
+    next.require_parent = false;
+    apply_stored(&next, worker, &indexer, &mut wb);
+    assert!(routable(&indexer, worker, &hashes));
+    assert_eq!(wb.counters.parentless_stores, 1);
+}
+
 /// A store the index declines at a cap counts copies for the blocks the
 /// index took alone: the blocks it left out stand in no index and open no
 /// entry, under a parent the worker holds and on the retry from the root.

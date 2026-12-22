@@ -276,6 +276,9 @@ message KvBlocksStored {
   // engine's group i, from a publisher that reports a boundary once for
   // every group; group_idx then names the lowest group the store is about.
   optional uint64 group_mask = 13;
+  // When a parent is named, do not retry this store at the root if the
+  // index lacks it. Relays set this on prefixes cut at a wide image token.
+  bool require_parent = 14;
 }
 
 // One entry of an engine's per-block `extra_keys`: the inputs beyond token
