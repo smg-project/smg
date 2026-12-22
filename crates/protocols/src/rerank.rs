@@ -365,7 +365,7 @@ pub(crate) mod fast_json {
 
     #[cold]
     #[inline(never)]
-    fn unescape_json_str(start: &str) -> Option<(String, &str)> {
+    pub(crate) fn unescape_json_str(start: &str) -> Option<(String, &str)> {
         fn hex4(b: &[u8]) -> Option<u16> {
             b.iter().try_fold(0u16, |a, &c| {
                 Some((a << 4) | u16::try_from(char::from(c).to_digit(16)?).ok()?)

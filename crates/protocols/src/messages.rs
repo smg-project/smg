@@ -281,13 +281,9 @@ macro_rules! create_message_optional_fields {
                     return read.opt_bool().map(|v| self.stream = v);
                 }
                 if matches!(field, CreateMessageField::System) {
-                    let s0 = read.0;
-                    if let Some(s) = s0.strip_prefix('"').and_then(|b| read.read_str_body(b)) {
-                        if s.len() <= fast_json::MAX_RESUME_BYTES {
-                            self.system = Some(SystemContent::String(s.to_owned()));
-                            return Some(());
-                        }
-                        read.0 = s0;
+                    if let Some(s) = read.0.strip_prefix('"').and_then(|b| read.read_str_body(b)) {
+                        self.system = Some(SystemContent::String(s.to_owned()));
+                        return Some(());
                     }
                 }
                 match field {
@@ -413,7 +409,10 @@ create_message_optional_fields! {
 #[cfg(feature = "axum")]
 pub(crate) mod fast_json {
     use super::*;
-    use crate::decisions::fast_json::{mark as mark_bit, Cursor as DecCursor};
+    use crate::{
+        decisions::fast_json::{mark as mark_bit, Cursor as DecCursor},
+        rerank::fast_json::unescape_json_str,
+    };
 
     // `serde_json` caps nesting at 128 levels; subtract open containers around resumed values.
     pub(super) const ROOT_VALUE_DEPTH: usize = 127;
@@ -431,6 +430,14 @@ pub(crate) mod fast_json {
         Ok,
         TooDeep,
         TooBig,
+    }
+
+    struct InputVal(Value);
+
+    impl<'de> Deserialize<'de> for InputVal {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            de::DeserializeSeed::deserialize(InputValueSeed, d).map(Self)
+        }
     }
 
     #[inline(always)]
@@ -548,8 +555,9 @@ pub(crate) mod fast_json {
             if let Some(s) = self.read_str_body(self.0.strip_prefix('"')?) {
                 return Some(s.to_owned());
             }
-            let mut c = DecCursor(self.0);
-            c.str_owned().inspect(|_| self.0 = c.0)
+            let (v, rest) = unescape_json_str(self.0)?;
+            self.0 = rest;
+            Some(v)
         }
 
         fn str_field(&mut self, seen: &mut u8, bit: u8, dst: &mut Option<String>) -> Option<()> {
@@ -664,11 +672,19 @@ pub(crate) mod fast_json {
                         "id" => c.str_field(&mut s, 1, &mut id),
                         "name" => c.str_field(&mut s, 2, &mut name),
                         "input" => mark_bit(&mut s, 4).and_then(|()| {
-                            let mut d = DecCursor(c.0);
-                            d.value(BLOCK_ELEM_DEPTH - 2)
-                                .inspect(|_| c.0 = d.0)
-                                .or_else(|| c.cold())
-                                .map(|v| input = Some(v))
+                            let v = (!matches!(c.0.as_bytes().get(..3), Some(b"{\"$" | b"{\"\\")))
+                                .then(|| {
+                                    let mut d = DecCursor(c.0);
+                                    d.value(BLOCK_ELEM_DEPTH - 2).inspect(|_| c.0 = d.0)
+                                })
+                                .flatten()
+                                .or_else(|| {
+                                    c.2 = NO_DEFER;
+                                    c.resume(BLOCK_ELEM_DEPTH - 2, stream_one::<InputVal>)
+                                        .map(|v| v.0)
+                                })?;
+                            input = Some(v);
+                            Some(())
                         }),
                         "cache_control" => c.opt_cc(&mut s, 8, CC).map(|v| cc = v),
                         "type" => None,
@@ -741,13 +757,17 @@ pub(crate) mod fast_json {
 
         #[inline(never)]
         fn finish_blocks_msg(&mut self, role: Role, m: &mut Vec<InputMessage>) -> Option<()> {
-            let defer = m.len() <= 1;
+            let first_msg = m.is_empty();
             let blocks = self.read_seq(|cur| {
                 let start = cur.0;
                 cur.2 = 0;
                 cur.read_block_fast().or_else(|| {
                     (cur.2 == COLD).then_some(())?;
-                    (cur.2, cur.0) = (if defer { 0 } else { NO_DEFER }, start);
+                    if first_msg && start.len() > MAX_RESUME_BYTES && start.len() >= cur.1 {
+                        cur.2 = DEFERRED;
+                        return None;
+                    }
+                    (cur.2, cur.0) = (NO_DEFER, start);
                     cur.resume(BLOCK_ELEM_DEPTH, stream_one::<crate::kind_read::One<_>>)
                         .map(|o| o.0)
                 })
@@ -787,8 +807,9 @@ pub(crate) mod fast_json {
             let s = match self.read_str_body(body) {
                 Some(s) => s.to_owned(),
                 None => {
-                    self.0 = quoted;
-                    self.read_str_owned()?
+                    let (v, rest) = unescape_json_str(quoted)?;
+                    self.0 = rest;
+                    v
                 }
             };
             self.skip_ws();
@@ -818,13 +839,13 @@ pub(crate) mod fast_json {
                     self.2 = DEFERRED;
                 }
                 (scan == DepthScan::Ok).then_some(())?;
-            } else if obj && big && exceeds_depth(bytes, limit, false) != DepthScan::Ok {
+            } else if defer && obj && big && exceeds_depth(bytes, limit, false) != DepthScan::Ok {
                 return None;
             }
             let _guard = crate::kind_read::enter_direct::<CreateMessageRequest>();
             let (val, offset) = read(start)?;
             let slice = bytes.get(..offset)?;
-            (!(obj && !big && offset >= limit * 2)
+            (!(obj && (!big || !defer) && offset >= limit * 2)
                 || exceeds_depth(slice, limit, false) == DepthScan::Ok)
                 .then_some(())?;
             self.0 = start.get(offset..)?;
@@ -847,10 +868,7 @@ pub(crate) mod fast_json {
     fn exceeds_depth(slice: &[u8], limit: usize, bound: bool) -> DepthScan {
         let opens = |s: &[u8]| s.iter().map(|&b| u8::from((b | 0x20) == b'{')).sum::<u8>() as usize;
         let (chunks, rem) = slice.as_chunks::<224>();
-        if !bound
-            && slice.len() <= MAX_RESUME_BYTES
-            && chunks.iter().map(|c| opens(c)).sum::<usize>() + opens(rem) < limit
-        {
+        if !bound && chunks.iter().map(|c| opens(c)).sum::<usize>() + opens(rem) < limit {
             return DepthScan::Ok;
         }
         let end = if bound {

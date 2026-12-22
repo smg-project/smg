@@ -81,10 +81,28 @@ pub(crate) fn list<'de, T: ByKind + Deserialize<'de>, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<T>, D::Error> {
     if DIRECT.get() {
-        deserializer.deserialize_seq(List::<T, Outer>(PhantomData))
+        deserializer.deserialize_seq(List::<T, Outer>(None, PhantomData))
     } else {
         list_fallback(deserializer)
     }
+}
+
+#[cfg(feature = "axum")]
+pub(crate) fn list_from<'de, T: ByKind + Deserialize<'de>, D: Deserializer<'de>>(
+    d: D,
+    p: Vec<T>,
+) -> Result<Vec<T>, D::Error> {
+    d.deserialize_seq(List::<T, Outer>((!p.is_empty()).then_some(p), PhantomData))
+}
+
+#[cfg(feature = "axum")]
+pub(crate) fn one<'de, T: ByKind + Deserialize<'de>, D: Deserializer<'de>>(
+    d: D,
+) -> Result<T, D::Error> {
+    let (mut s, mut b) = (FirstSlot(None), None);
+    let (items, before, of) = (&mut s, &mut b, PhantomData);
+    Item::<T, Outer, _> { items, before, of }.deserialize(d)?;
+    s.0.ok_or_else(|| de::Error::missing_field(T::KEY))
 }
 
 #[inline]
@@ -92,7 +110,7 @@ pub(crate) fn list_nested<'de, T: ByKind + Deserialize<'de>, D: Deserializer<'de
     deserializer: D,
 ) -> Result<Vec<T>, D::Error> {
     if DIRECT.get() {
-        deserializer.deserialize_seq(List::<T, Nested>(PhantomData))
+        deserializer.deserialize_seq(List::<T, Nested>(None, PhantomData))
     } else {
         list_fallback(deserializer)
     }
@@ -382,7 +400,7 @@ impl<'de> Pass<'de> for Nested {
     }
 }
 
-struct List<T, P>(PhantomData<(T, P)>);
+struct List<T, P>(Option<Vec<T>>, PhantomData<P>);
 
 impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>> List<T, P> {
     #[inline(always)]
@@ -403,6 +421,12 @@ impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>> List<T, P> {
     }
 }
 
+#[cold]
+fn skip_prefix<'de, T, A: SeqAccess<'de>>(seq: &mut A, p: Vec<T>) -> Result<LazyVec<T>, A::Error> {
+    (0..p.len()).try_for_each(|_| seq.next_element::<de::IgnoredAny>().map(|_| ()))?;
+    Ok(LazyVec::Ready(p))
+}
+
 impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>> Visitor<'de> for List<T, P> {
     type Value = Vec<T>;
 
@@ -410,8 +434,11 @@ impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>> Visitor<'de> for List<T, P
         f.write_str("a sequence")
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
-        let mut items = LazyVec::new(cautious_capacity::<T>(seq.size_hint()));
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = match self.0 {
+            Some(p) => skip_prefix(&mut seq, p)?,
+            None => LazyVec::new(cautious_capacity::<T>(seq.size_hint())),
+        };
         Self::visit_seq_into(seq, &mut items)?;
         let mut items = items.into_vec();
         if P::FIT {

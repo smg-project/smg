@@ -135,7 +135,7 @@ impl Bed {
         }
         let client = self.client.clone();
         let prior_receipts = self.receipts(&client, &worker).await?;
-        let (total, prior_calls) = self.ops_counts(&client, &worker).await?;
+        let (total, aborts, prior_calls) = self.counters(&client, &worker).await?;
         let epd_prefill = worker.role() == Role::Prefill
             && (self.workers.iter().any(|w| w.role() == Role::Encode)
                 || self.later.iter().any(|p| p.spec.role() == Role::Encode));
@@ -166,6 +166,7 @@ impl Bed {
         // Commit before awaiting reap so cancelling beside an open request keeps the snapshot.
         let entry = self.worker_mut(name)?;
         entry.prior_received = total;
+        entry.prior_aborts = aborts;
         entry.prior_receipts = prior_receipts;
         entry.prior_calls = prior_calls;
         entry.alive = false;
