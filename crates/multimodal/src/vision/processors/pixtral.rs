@@ -124,8 +124,8 @@ pub struct PixtralProcessor {
     /// Precomputed AVX2 `bfloat16` interleaved-RGB plane formula where it
     /// reproduces `PixelNorm::table_f32` bit-for-bit.
     bf16_formula: Option<PatchFormula>,
-    /// Precomputed AVX2 `float32` interleaved-RGB plane formula where it
-    /// reproduces `PixelNorm::table_f32` bit-for-bit.
+    /// Precomputed `float32` planar formula (AVX2 `deinterleave16` at runtime; channel-outer
+    /// auto-vectorized scalar loop on static `+avx2` builds) where it reproduces `table_f32`.
     f32_planes: Option<F32PlanesFormula>,
     bf16_writer: Option<Arc<WireWriter>>,
     f32_writer: Option<Arc<WireWriter>>,
@@ -457,18 +457,18 @@ impl PixtralProcessor {
             let mut wire = buffer_pool::try_take(total)
                 .map_err(|e| TransformError::ReserveRefused(e.to_string()))?;
             if let (EncoderDtype::BFloat16, Some(formula)) = (dtype, &self.bf16_formula) {
-                self.write_wire_images_bf16_formula(
+                self.write_wire_images_planes(
                     first,
                     &images[1..],
-                    formula,
+                    PlanesFormula::Bf16(formula),
                     image_bytes,
                     &mut wire,
                 )?;
             } else if let (EncoderDtype::Float32, Some(formula)) = (dtype, self.f32_planes) {
-                self.write_wire_images_f32_formula(
+                self.write_wire_images_planes(
                     first,
                     &images[1..],
-                    formula,
+                    PlanesFormula::F32(formula),
                     image_bytes,
                     &mut wire,
                 )?;
@@ -578,41 +578,20 @@ impl PixtralProcessor {
     }
 
     #[inline(never)]
-    fn write_wire_images_bf16_formula(
+    fn write_wire_images_planes(
         &self,
         first: Cow<'_, [u8]>,
         rest: &[&DynamicImage],
-        formula: &PatchFormula,
-        image_bytes: usize,
-        wire: &mut [u8],
-    ) -> Result<(), TransformError> {
-        #[cfg(test)]
-        tests::record_road(|v| v.striped += 1);
-        let mut slots = wire.chunks_exact_mut(image_bytes.max(1));
-        if let Some(slot) = slots.next() {
-            formula.write_planes(slot, &first);
-        }
-        drop(first);
-        for (image, slot) in rest.iter().zip(slots) {
-            let resized = self.resized(image)?;
-            formula.write_planes(slot, &resized);
-        }
-        Ok(())
-    }
-
-    #[inline(never)]
-    fn write_wire_images_f32_formula(
-        &self,
-        first: Cow<'_, [u8]>,
-        rest: &[&DynamicImage],
-        formula: F32PlanesFormula,
+        formula: PlanesFormula<'_>,
         image_bytes: usize,
         wire: &mut [u8],
     ) -> Result<(), TransformError> {
         #[cfg(test)]
         tests::record_road(|v| {
             v.striped += 1;
-            v.f32_fused += 1;
+            if matches!(formula, PlanesFormula::F32(_)) {
+                v.f32_fused += 1;
+            }
         });
         let mut slots = wire.chunks_exact_mut(image_bytes.max(1));
         if let Some(slot) = slots.next() {
@@ -903,6 +882,25 @@ fn append_planes_direct(
     }
 }
 
+#[derive(Clone, Copy)]
+enum PlanesFormula<'a> {
+    Bf16(&'a PatchFormula),
+    F32(F32PlanesFormula),
+}
+
+impl PlanesFormula<'_> {
+    #[inline]
+    fn write_planes(self, dst: &mut [u8], rgb: &[u8]) {
+        match self {
+            Self::Bf16(formula) => formula.write_planes(dst, rgb),
+            Self::F32(formula) => formula.write_planes(dst, rgb),
+        }
+    }
+}
+
+/// Interleaved-RGB to planar `float32` formula validated against `PixelNorm::table_f32`.
+/// Preserves `(v - offset) / divisor` because reciprocal and affine forms mismatch `f32` bits
+/// on CLIP byte-unit norms; `float16` stays on the striped road to avoid three-plane store stall.
 #[cfg(target_arch = "x86_64")]
 #[derive(Debug, Clone, Copy)]
 struct F32PlanesFormula {
@@ -1062,17 +1060,34 @@ fn write_f32_planes_loop<const UNIT_SCALE: bool>(
         }
     }
     if !rgb_tail.is_empty() {
-        let mut outs = [
-            r_tail.as_chunks_mut::<4>().0.iter_mut(),
-            g_tail.as_chunks_mut::<4>().0.iter_mut(),
-            b_tail.as_chunks_mut::<4>().0.iter_mut(),
-        ];
-        for px in rgb_tail.as_chunks::<3>().0 {
-            for c in 0..3 {
-                if let Some(word) = outs[c].next() {
-                    let v = (f32::from(px[c]) * scale - offset[c]) / divisor[c];
-                    *word = v.to_le_bytes();
-                }
+        write_f32_planes_split(
+            [r_tail, g_tail, b_tail],
+            rgb_tail.as_chunks::<3>().0,
+            scale,
+            offset,
+            divisor,
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn write_f32_planes_split(
+    planes: [&mut [u8]; 3],
+    pixels: &[[u8; 3]],
+    scale: f32,
+    offset: [f32; 3],
+    divisor: [f32; 3],
+) {
+    for (c, plane) in planes.into_iter().enumerate() {
+        let (off, div) = (offset[c], divisor[c]);
+        if scale == 1.0 {
+            for (word, px) in plane.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
+                *word = ((f32::from(px[c]) - off) / div).to_le_bytes();
+            }
+        } else {
+            for (word, px) in plane.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
+                *word = ((f32::from(px[c]) * scale - off) / div).to_le_bytes();
             }
         }
     }
@@ -1094,19 +1109,13 @@ fn write_f32_planes_scalar(
     );
     let (r_dst, rest) = dst.split_at_mut(plane_bytes);
     let (g_dst, b_dst) = rest.split_at_mut(plane_bytes);
-    let mut outs = [
-        r_dst.as_chunks_mut::<4>().0.iter_mut(),
-        g_dst.as_chunks_mut::<4>().0.iter_mut(),
-        b_dst.as_chunks_mut::<4>().0.iter_mut(),
-    ];
-    for px in rgb.as_chunks::<3>().0 {
-        for c in 0..3 {
-            if let Some(word) = outs[c].next() {
-                let v = (f32::from(px[c]) * scale - offset[c]) / divisor[c];
-                *word = v.to_le_bytes();
-            }
-        }
-    }
+    write_f32_planes_split(
+        [r_dst, g_dst, b_dst],
+        rgb.as_chunks::<3>().0,
+        scale,
+        offset,
+        divisor,
+    );
 }
 
 #[inline]
