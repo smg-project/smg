@@ -388,7 +388,7 @@ fn freeing_grown_partial_table_reports_exact_arena_free_bytes() {
 
 #[test]
 fn hash_array_recycling_reuses_freed_arrays_at_fit_span_limit() {
-    for (stream_base, large_len, small_len) in [(20u32, 21usize, 1usize), (25, 26, 12)] {
+    for (stream_base, large_len, small_len) in [(20u32, 25usize, 8usize), (25, 26, 12)] {
         let index = ChainIndex::with_max_workers(8);
         let w = index.intern_worker("w0").unwrap();
         let mut map = ChainBlockMap::default();
@@ -438,6 +438,41 @@ fn hash_array_recycling_preserves_freed_arrays_past_fit_span() {
         index.apply_stored(w, &large_again, None, &mut map).unwrap();
         assert_eq!(index.stats().arena_bytes, after_small);
         assert_eq!(index.stats().arena_free_bytes, hash_pair_bytes(small_cap));
+        assert_eq!(
+            index
+                .find_matches(&query_hashes(&large_again), false)
+                .scores
+                .get(&w),
+            Some(&(large_len as u32))
+        );
+    }
+}
+
+#[test]
+fn class_zero_runs_preserve_freed_larger_hash_arrays() {
+    for (stream_base, large_len, large_cap, small_len) in
+        [(33u32, 10usize, 12usize, 1usize), (34, 21, 24, 6)]
+    {
+        let index = ChainIndex::with_max_workers(8);
+        let w = index.intern_worker("w0").unwrap();
+        let mut map = ChainBlockMap::default();
+
+        let large = chain_blocks(stream_base, large_len);
+        index.apply_stored(w, &large, None, &mut map).unwrap();
+        index.apply_cleared(w, &mut map);
+        let before = index.stats().arena_bytes;
+
+        let small = chain_blocks(stream_base + 1, small_len);
+        index.apply_stored(w, &small, None, &mut map).unwrap();
+        let after_small = index.stats().arena_bytes;
+        assert_eq!(after_small, before + hash_pair_bytes(8));
+        assert_eq!(index.stats().arena_free_bytes, hash_pair_bytes(large_cap));
+
+        index.apply_cleared(w, &mut map);
+        let large_again = chain_blocks(stream_base + 2, large_len);
+        index.apply_stored(w, &large_again, None, &mut map).unwrap();
+        assert_eq!(index.stats().arena_bytes, after_small);
+        assert_eq!(index.stats().arena_free_bytes, hash_pair_bytes(8));
         assert_eq!(
             index
                 .find_matches(&query_hashes(&large_again), false)

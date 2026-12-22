@@ -1763,7 +1763,8 @@ fn alloc_pair_respects_the_exact_cap_words_boundary() {
 #[test]
 fn alloc_pair_recycles_within_array_fit_span_and_not_beyond() {
     let arena = WordArena::new();
-    let span_cap = class_capacity(ARRAY_FIT_SPAN);
+    let wanted_cap = class_capacity(1);
+    let span_cap = class_capacity(1 + ARRAY_FIT_SPAN);
     let (freed_block, freed_engine) = arena
         .alloc_pair(
             (0..span_cap).map(|i| i as u64 + 1),
@@ -1775,9 +1776,9 @@ fn alloc_pair_recycles_within_array_fit_span_and_not_beyond() {
     assert_eq!(arena.free_words(), 2 * span_cap + 1);
     let (recycled_block, recycled_engine) = arena
         .alloc_pair(
-            (0..4usize).map(|i| i as u64 + 201),
-            (0..4usize).map(|i| i as u64 + 301),
-            8,
+            (0..wanted_cap).map(|i| i as u64 + 201),
+            (0..wanted_cap).map(|i| i as u64 + 301),
+            wanted_cap,
         )
         .expect("recycled from wanted + ARRAY_FIT_SPAN");
     assert_eq!(
@@ -1796,21 +1797,240 @@ fn alloc_pair_recycles_within_array_fit_span_and_not_beyond() {
         )
         .expect("oversized pair");
     arena.pair_release(big_block, big_engine);
-    let wanted_cap = class_capacity(2);
+    let next_wanted_cap = class_capacity(2);
+    let used_before = arena.used();
     let (fresh_block, fresh_engine) = arena
         .alloc_pair(
-            (0..wanted_cap).map(|i| i as u64 + 1),
-            (0..wanted_cap).map(|i| i as u64 + 101),
-            wanted_cap,
+            (0..next_wanted_cap).map(|i| i as u64 + 1),
+            (0..next_wanted_cap).map(|i| i as u64 + 101),
+            next_wanted_cap,
         )
         .expect("fresh pair");
     assert_ne!(
         fresh_block, big_block,
         "pair past ARRAY_FIT_SPAN not reused"
     );
-    assert_eq!(arena.array_capacity(fresh_block), wanted_cap);
-    assert_eq!(fresh_engine, fresh_block + wanted_cap as u32);
+    assert_eq!(arena.array_capacity(fresh_block), next_wanted_cap);
+    assert_eq!(fresh_engine, fresh_block + next_wanted_cap as u32);
+    assert_eq!(arena.used() - used_before, (2 * next_wanted_cap + 1) as u64);
     assert_eq!(arena.free_words(), 2 * too_big_cap + 1);
+}
+
+#[test]
+fn class_zero_reuses_only_class_zero_until_arena_exhaustion() {
+    let arena = WordArena::new();
+    let cap0 = class_capacity(0);
+    let cap1 = class_capacity(1);
+    let (twelve_block, twelve_engine) = arena
+        .alloc_pair(
+            (0..cap1).map(|i| i as u64 + 1),
+            (0..cap1).map(|i| i as u64 + 101),
+            cap1,
+        )
+        .expect("class-1 pair");
+    arena.pair_release(twelve_block, twelve_engine);
+    assert_eq!(arena.free_words(), 2 * cap1 + 1);
+
+    let used_before = arena.used();
+    let (eight_block, eight_engine) = arena
+        .alloc_pair(
+            (0..cap0).map(|i| i as u64 + 201),
+            (0..cap0).map(|i| i as u64 + 301),
+            cap0,
+        )
+        .expect("fresh class-0 pair");
+    assert_ne!(eight_block, twelve_block, "class-0 skips freed class-1");
+    assert_eq!(arena.array_capacity(eight_block), cap0);
+    assert_eq!(eight_engine, eight_block + cap0 as u32);
+    assert_eq!(arena.used() - used_before, (2 * cap0 + 1) as u64);
+    assert_eq!(arena.free_words(), 2 * cap1 + 1);
+
+    arena.pair_release(eight_block, eight_engine);
+    let used_after_free = arena.used();
+    let (reused_block, reused_engine) = arena
+        .alloc_pair(
+            (0..4usize).map(|i| i as u64 + 401),
+            (0..4usize).map(|i| i as u64 + 501),
+            8,
+        )
+        .expect("reused class-0 pair");
+    assert_eq!((reused_block, reused_engine), (eight_block, eight_engine));
+    assert_eq!(arena.array_capacity(reused_block), cap0);
+    assert_eq!(arena.used(), used_after_free);
+    assert_eq!(arena.free_words(), 2 * cap1 + 1);
+
+    let (reused_twelve_block, reused_twelve_engine) = arena
+        .alloc_pair(
+            (0..cap1).map(|i| i as u64 + 601),
+            (0..cap1).map(|i| i as u64 + 701),
+            cap1,
+        )
+        .expect("reused class-1 pair");
+    assert_eq!(
+        (reused_twelve_block, reused_twelve_engine),
+        (twelve_block, twelve_engine)
+    );
+    assert_eq!(arena.free_words(), 0);
+
+    let span_cap = class_capacity(ARRAY_FIT_SPAN);
+    let past_cap = class_capacity(ARRAY_FIT_SPAN + 1);
+    let (span_block, span_engine) = arena
+        .alloc_pair(
+            (0..span_cap).map(|i| i as u64 + 1),
+            (0..span_cap).map(|i| i as u64 + 101),
+            span_cap,
+        )
+        .expect("span pair");
+    let (past_block, past_engine) = arena
+        .alloc_pair(
+            (0..past_cap).map(|i| i as u64 + 1),
+            (0..past_cap).map(|i| i as u64 + 101),
+            past_cap,
+        )
+        .expect("past-span pair");
+    arena.pair_release(reused_block, reused_engine);
+    arena.pair_release(reused_twelve_block, reused_twelve_engine);
+    arena.pair_release(span_block, span_engine);
+    arena.pair_release(past_block, past_engine);
+    arena
+        .next
+        .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
+
+    let (hit0_block, hit0_engine) = arena
+        .alloc_pair([10u64; 4].into_iter(), [20u64; 4].into_iter(), 8)
+        .expect("exhausted arena still takes free class 0 first");
+    assert_eq!((hit0_block, hit0_engine), (eight_block, eight_engine));
+    assert_eq!(arena.array_capacity(hit0_block), cap0);
+
+    let (fb1_block, fb1_engine) = arena
+        .alloc_pair([11u64; 4].into_iter(), [21u64; 4].into_iter(), 8)
+        .expect("exhausted arena falls back to class 1");
+    assert_eq!((fb1_block, fb1_engine), (twelve_block, twelve_engine));
+    assert_eq!(arena.array_capacity(fb1_block), cap1);
+
+    let (fb4_block, fb4_engine) = arena
+        .alloc_pair([12u64; 4].into_iter(), [22u64; 4].into_iter(), 8)
+        .expect("exhausted arena falls back up to ARRAY_FIT_SPAN");
+    assert_eq!((fb4_block, fb4_engine), (span_block, span_engine));
+    assert_eq!(arena.array_capacity(fb4_block), span_cap);
+    assert_eq!(
+        arena.word(fb4_block + 3).load(Ordering::Relaxed),
+        12,
+        "fallback content written"
+    );
+    assert_eq!(
+        arena.word(fb4_engine + 3).load(Ordering::Relaxed),
+        22,
+        "fallback engine written"
+    );
+
+    assert!(
+        arena
+            .alloc_pair([13u64; 4].into_iter(), [23u64; 4].into_iter(), 8)
+            .is_none(),
+        "exhausted fallback stops at ARRAY_FIT_SPAN"
+    );
+    assert_eq!(arena.free_words(), 2 * past_cap + 1);
+    arena.pair_release(fb4_block, fb4_engine);
+    assert_eq!(arena.free_words(), (2 * past_cap + 1) + (2 * span_cap + 1));
+}
+
+#[test]
+fn alloc_array_class_zero_exact_reuse_fallback_and_larger_span() {
+    let arena = WordArena::new();
+    let cap0 = class_capacity(0);
+    let cap1 = class_capacity(1);
+    let span_cap = class_capacity(1 + ARRAY_FIT_SPAN);
+    let past_cap = class_capacity(1 + ARRAY_FIT_SPAN + 1);
+
+    let arr1 = arena
+        .alloc_array((0..cap1).map(|i| i as u64 + 1), cap1)
+        .expect("class-1 array");
+    arena.array_release(arr1);
+    let used_before = arena.used();
+    let arr0 = arena
+        .alloc_array((0..cap0).map(|i| i as u64 + 51), cap0)
+        .expect("fresh class-0 array");
+    assert_ne!(arr0, arr1, "class-0 array skips freed class-1");
+    assert_eq!(arena.array_capacity(arr0), cap0);
+    assert_eq!(arena.used() - used_before, (cap0 + 1) as u64);
+    assert_eq!(arena.free_words(), cap1 + 1);
+
+    arena.array_release(arr0);
+    let reused0 = arena
+        .alloc_array([99u64; 4].into_iter(), 8)
+        .expect("reused class-0 array");
+    assert_eq!(reused0, arr0);
+    assert_eq!(arena.free_words(), cap1 + 1);
+
+    let arr_span = arena
+        .alloc_array((0..span_cap).map(|i| i as u64 + 1), span_cap)
+        .expect("class 1+ARRAY_FIT_SPAN array");
+    let arr_past = arena
+        .alloc_array((0..past_cap).map(|i| i as u64 + 1), past_cap)
+        .expect("past-span array");
+    arena.array_release(arr_span);
+    arena.array_release(arr_past);
+    assert_eq!(
+        arena
+            .alloc_array((0..cap1).map(|i| i as u64 + 1), cap1)
+            .expect("takes freed class 1"),
+        arr1
+    );
+    let reused_span = arena
+        .alloc_array((0..cap1).map(|i| i as u64 + 1), cap1)
+        .expect("larger class recycles up to wanted + ARRAY_FIT_SPAN");
+    assert_eq!(reused_span, arr_span);
+    assert_eq!(arena.array_capacity(reused_span), span_cap);
+    let fresh_class1 = arena
+        .alloc_array((0..cap1).map(|i| i as u64 + 1), cap1)
+        .expect("past ARRAY_FIT_SPAN bumps fresh");
+    assert_ne!(fresh_class1, arr_past);
+    assert_eq!(arena.array_capacity(fresh_class1), cap1);
+
+    let exhausted = WordArena::new();
+    let ex_arr0 = exhausted
+        .alloc_array([1u64; 4].into_iter(), cap0)
+        .expect("exhausted class-0 array");
+    let ex_arr1 = exhausted
+        .alloc_array((0..cap1).map(|i| i as u64 + 1), cap1)
+        .expect("exhausted class-1 array");
+    let fb_cap = class_capacity(ARRAY_FIT_SPAN);
+    let fb_arr = exhausted
+        .alloc_array((0..fb_cap).map(|i| i as u64 + 1), fb_cap)
+        .expect("class ARRAY_FIT_SPAN array");
+    let ex_past_cap = class_capacity(ARRAY_FIT_SPAN + 1);
+    let ex_past = exhausted
+        .alloc_array((0..ex_past_cap).map(|i| i as u64 + 1), ex_past_cap)
+        .expect("class ARRAY_FIT_SPAN+1 array");
+    exhausted.array_release(ex_arr0);
+    exhausted.array_release(ex_arr1);
+    exhausted.array_release(fb_arr);
+    exhausted.array_release(ex_past);
+    exhausted
+        .next
+        .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
+    assert_eq!(
+        exhausted
+            .alloc_array([75u64; 4].into_iter(), 8)
+            .expect("exhausted array takes free class 0 first"),
+        ex_arr0
+    );
+    let got_fb1 = exhausted
+        .alloc_array([76u64; 4].into_iter(), 8)
+        .expect("exhausted array falls back to class 1");
+    assert_eq!(got_fb1, ex_arr1);
+    assert_eq!(exhausted.array_capacity(got_fb1), cap1);
+    let got_fb = exhausted
+        .alloc_array([77u64; 4].into_iter(), 8)
+        .expect("exhausted array falls back to ARRAY_FIT_SPAN");
+    assert_eq!(got_fb, fb_arr);
+    assert_eq!(exhausted.array_capacity(got_fb), fb_cap);
+    assert!(
+        exhausted.alloc_array([88u64; 4].into_iter(), 8).is_none(),
+        "exhausted array fallback stops at ARRAY_FIT_SPAN"
+    );
+    assert_eq!(exhausted.free_words(), ex_past_cap + 1);
 }
 
 #[test]

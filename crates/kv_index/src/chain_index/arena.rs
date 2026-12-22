@@ -172,14 +172,21 @@ impl WordArena {
     ) -> Option<u32> {
         let len = contents.len();
         let wanted = array_class(capacity.max(len).max(8));
-        let (class, recycled) = (wanted..ARRAY_CLASSES.min(wanted + ARRAY_FIT_SPAN + 1))
-            .find_map(|class| Self::freed(&self.free_arrays[class]).map(|start| (class, start)))
-            .unwrap_or((wanted, 0));
-        let capacity = class_capacity(class);
-        let start = if recycled == 0 {
-            self.bump(capacity + 1)?
+        let bump_words = class_capacity(wanted) + 1;
+        let (class, start) = if wanted == 0 {
+            // Keep 8-word runs out of larger free lists while the arena can still bump.
+            Self::freed(&self.free_arrays[0])
+                .or_else(|| self.bump(bump_words))
+                .map(|start| (0, start))
+                .or_else(|| {
+                    (1..=ARRAY_FIT_SPAN).find_map(|class| {
+                        Self::freed(&self.free_arrays[class]).map(|start| (class, start))
+                    })
+                })?
         } else {
-            recycled
+            (wanted..ARRAY_CLASSES.min(wanted + ARRAY_FIT_SPAN + 1))
+                .find_map(|class| Self::freed(&self.free_arrays[class]).map(|start| (class, start)))
+                .or_else(|| self.bump(bump_words).map(|start| (wanted, start)))?
         };
         let data = start + 1;
         for (slot, hash) in self.words(data, len).iter().zip(contents) {
