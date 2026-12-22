@@ -113,7 +113,7 @@ use crate::{
     stages::pickers::draw_alone_by,
     store::GatewayId,
     tracking::{
-        lease::{EventKind, LeaseId, Membership, Said, Side},
+        lease::{EventKind, LeaseId, Membership, Outcome, Said, Side, TransportClass},
         placement::Followed,
         rank_credit::RankSend,
     },
@@ -852,6 +852,16 @@ impl InProcess {
             return self.reads_in_flight.load(Ordering::Acquire);
         }
         reads_in_flight
+    }
+
+    #[inline(always)]
+    pub(crate) fn counts_ended(&self) -> bool {
+        self.in_force().counts_ended
+    }
+
+    #[inline(always)]
+    pub(crate) fn may_count_ended(&self, sent: u64) -> bool {
+        self.loads.may_count_ended(sent)
     }
 
     #[inline]
@@ -2704,6 +2714,16 @@ impl DecisionEngine for InProcess {
         {
             self.in_flight_released_at(&document, held.target.id, held.target.dp_rank);
         }
+    }
+
+    fn say_completed(&self, g: GatewayId, h: &HeldDecision<'_>, o: Outcome, t: (Instant, Instant)) {
+        if o.class == TransportClass::Ok {
+            let sent = self.clock.micros(t.0);
+            if self.loads.may_count_ended(sent) {
+                self.leased_completed(h, &o, (sent, t.1));
+            }
+        }
+        self.say(g, h, Said::Completed(o), t.1);
     }
 
     // Wake each order because time alone sends no load event. Offer room before removing listings

@@ -729,7 +729,7 @@ impl RankCredit {
     /// before taking any lane lock and re-checking under all lane locks. A reload changing
     /// `delay_micros` refreshes the cutoff for the same publication (shrinking it resets count).
     /// An older generation keeps `told_delay` and `told_gen`, advancing only newer publications.
-    #[cfg(feature = "controller")]
+    #[cfg(feature = "in-process")]
     pub(crate) fn count_behind(
         &self,
         publication: u64,
@@ -785,7 +785,7 @@ impl RankCredit {
 
     /// Counts a completed request when the newest report reflects its send and was told ahead of
     /// its end, after the instant the row stands behind (`told().sends[1]`).
-    #[cfg(feature = "controller")]
+    #[cfg(feature = "in-process")]
     pub(crate) fn completed(&self, sent_micros: u64, ended_micros: u64) {
         let _first = self.lanes[0].dispatches.lock();
         let told = self.told();

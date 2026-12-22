@@ -222,6 +222,27 @@ mod kept_send {
         Box::leak(Box::new(InProcess::new(validated(document))))
     }
 
+    fn least_cost_sent_spec() -> PolicySpec {
+        serde_json::from_value(json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": {
+                "p": {
+                    "filter": ["healthy"],
+                    "score": [{
+                        "least-cost": {
+                            "terms": { "sent.requests": 1 },
+                            "unreported": "missing-as-zero"
+                        }
+                    }],
+                    "pick": "best"
+                }
+            },
+            "bindings": [{ "match": { "model": "*" }, "profile": "p" }]
+        }))
+        .expect("least-cost sent.requests spec")
+    }
+
     fn power_of_two_spec() -> PolicySpec {
         let mut spec = PolicySpec::preset("power_of_two").expect("preset");
         spec.generation = 1;
@@ -559,7 +580,7 @@ mod kept_send {
                 .expect("woken ticket places"),
         );
 
-        let engine_obs = hosted(&power_of_two_spec());
+        let engine_obs = hosted(&least_cost_sent_spec());
         let obs = ready_worker("http://w-pre-obs:8000", MODEL);
         let obs_members = single_pool(vec![Arc::clone(&obs)]);
         let placed_obs = Placed::try_from(
@@ -570,6 +591,10 @@ mod kept_send {
         .expect("single");
         let g_obs = placed_obs.guard(None);
         assert!(g_obs.kept().is_none(), "BasicWorker keeps a bare guard");
+        assert!(RequestEnd::of(&g_obs).is_empty());
+        assert!(placed_obs
+            .end_of(|| panic!("non-least-load Kept::Send end_of must not invoke ask"))
+            .is_empty());
         engine_obs
             .apply(validated(&sent_in_flight_limit_spec(2, 1)))
             .expect("gen2 applies");
@@ -828,10 +853,8 @@ mod kept_send {
         let p = place();
         let g1 = p.guard_keeping_end(Some("k"));
         assert!(!p.keeps_side());
-        assert!(RequestEnd::of(&g1).is_empty());
-        assert!(p
-            .end_of(|| panic!("Kept::Send end_of must not invoke ask"))
-            .is_empty());
+        assert!(!RequestEnd::of(&g1).is_empty());
+        assert!(!p.end_of(|| RequestEnd::of(&g1)).is_empty());
         p.ended(500, || panic!("Kept::Send ended must not invoke answered"));
         let g2 = p.guard(None);
         assert_eq!(sends_for(engine, w.as_ref()), 1);

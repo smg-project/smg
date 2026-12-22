@@ -4,7 +4,7 @@ use super::*;
 
 #[cfg(feature = "in-process")]
 pub(crate) mod ended;
-#[cfg(feature = "controller")]
+#[cfg(feature = "in-process")]
 mod ended_requests;
 
 thread_local! {
@@ -31,17 +31,17 @@ pub(super) fn pause_before_lock_lanes() {
     }
 }
 
-#[cfg(feature = "controller")]
+#[cfg(feature = "in-process")]
 pub(super) fn on_next_oldest_pause(hook: impl FnOnce() + 'static) {
     BETWEEN_OLDEST.with(|slot| slot.set(Some(Box::new(hook))));
 }
 
-#[cfg(feature = "controller")]
+#[cfg(feature = "in-process")]
 pub(crate) fn on_next_insert_unlock_pause(hook: impl FnOnce() + 'static) {
     AFTER_INSERT_UNLOCK.with(|slot| slot.set(Some(Box::new(hook))));
 }
 
-#[cfg(feature = "controller")]
+#[cfg(feature = "in-process")]
 pub(super) fn on_next_lock_lanes_pause(hook: impl FnOnce() + 'static) {
     BEFORE_LOCK_LANES.with(|slot| slot.set(Some(Box::new(hook))));
 }

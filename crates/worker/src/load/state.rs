@@ -209,6 +209,13 @@ fn next_publication() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+static PUBLISHED_LOADS: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic counter incremented after each load snapshot publication.
+pub fn published_loads() -> u64 {
+    PUBLISHED_LOADS.load(Ordering::Acquire)
+}
+
 /// A worker's latest publication: its sample, or the publication number of an empty answer that
 /// withdrew its sample.
 #[derive(Clone, Copy, Debug)]
@@ -676,6 +683,7 @@ impl LoadSnapshot {
                 (Arc::<str>::from(url.as_str()), entry)
             })
             .collect();
+        PUBLISHED_LOADS.fetch_add(1, Ordering::Release);
         Arc::new(Self {
             entries,
             counts,
@@ -705,6 +713,7 @@ impl TestFeed {
             .collect();
         self.0
             .send_replace(LoadSnapshot::from_loads_for_test(loads));
+        PUBLISHED_LOADS.fetch_add(1, Ordering::Release);
     }
 
     /// Publish `loads`, and a starting record for each of `joined`: the snapshot of a monitor whose
@@ -755,6 +764,7 @@ impl TestFeed {
             entries,
             ..LoadSnapshot::default()
         }));
+        PUBLISHED_LOADS.fetch_add(1, Ordering::Release);
     }
 
     /// Publish `loads` while reconciling each worker's `local_at_sample` against its load timeline,
@@ -793,6 +803,7 @@ impl TestFeed {
             entries,
             ..LoadSnapshot::default()
         }));
+        PUBLISHED_LOADS.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -1152,7 +1163,7 @@ impl<G: Generation> LoadState<G> {
     /// Publishers serialize on the watch channel's internal lock; a snapshot no reader holds is
     /// edited in place, one a reader holds copies only the changed paths.
     fn rebuild(&self, mutate: impl FnOnce(&mut LoadSnapshot, &mut ChangedBuilder)) {
-        self.tx.send_if_modified(|snapshot| {
+        if self.tx.send_if_modified(|snapshot| {
             let mut builder = ChangedBuilder::Empty;
             let changed = if let Some(alone) = Arc::get_mut(snapshot) {
                 mutate(alone, &mut builder);
@@ -1177,7 +1188,9 @@ impl<G: Generation> LoadState<G> {
                 self.publishes.fetch_add(1, Ordering::Relaxed);
             }
             changed
-        });
+        }) {
+            PUBLISHED_LOADS.fetch_add(1, Ordering::Release);
+        }
     }
 }
 

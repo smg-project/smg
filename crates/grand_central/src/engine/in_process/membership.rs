@@ -215,6 +215,16 @@ impl Follow {
         held.filter_map(|held| Some((held.id, held.joined.as_ref()?)))
     }
 
+    pub(super) fn each_object(&self, mut f: impl FnMut(WorkerId, &Arc<dyn Worker>)) {
+        for h in self.workers.values() {
+            if self.under.get(&h.id) == Some(&1) {
+                if let Some(w) = h.object.upgrade() {
+                    f(h.id, &w);
+                }
+            }
+        }
+    }
+
     pub(super) fn joined_object(&self, object: &ObjectId) -> Option<(WorkerId, &Joined)> {
         let held = self.workers.get(object)?;
         (self.under.get(&held.id) == Some(&1))

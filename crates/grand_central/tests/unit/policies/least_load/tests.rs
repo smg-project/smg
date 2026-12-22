@@ -1,4 +1,4 @@
-#[cfg(feature = "controller")]
+#[cfg(feature = "in-process")]
 mod ended;
 
 use super::*;

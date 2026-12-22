@@ -11,7 +11,7 @@ use smg_worker::registry::Generation;
 use super::{
     ahead_guard::AheadGuard,
     decision_guard::{micros, DecisionGuard},
-    lease::{Outcome, Side},
+    lease::{Outcome, Side, TransportClass},
     rank_credit::{RankSend, SendSize},
 };
 use crate::{
@@ -142,7 +142,7 @@ pub(super) struct SendOwed {
     dp_rank: u16,
     size: SendSize,
     issued_micros: u64,
-    decided: Instant,
+    at: Result<Instant, u64>,
     owes: Owes,
     share: Share,
     /// Zero before the send, after its end, and where the counting document states no load limit:
@@ -183,8 +183,11 @@ impl SendOwed {
 
     #[inline]
     pub(super) fn sent_at(&self, now: Instant) -> RankSend {
-        let since = micros(now.saturating_duration_since(self.decided));
-        self.rank_send(self.issued_micros + u64::from(since))
+        let at = match self.at {
+            Ok(d) => self.issued_micros + u64::from(micros(now.saturating_duration_since(d))),
+            Err(at) => at,
+        };
+        self.rank_send(at)
     }
 
     #[inline]
@@ -198,6 +201,7 @@ impl SendOwed {
         }
         self.owes = Owes::End;
         let sent = self.sent_at(now);
+        self.at = Err(sent.at_micros);
         let door = self.door;
         let _ = door.sent(|ends| {
             self.ends = ends;
@@ -339,7 +343,7 @@ impl Encoders {
             dp_rank: rank.1,
             size: stated.size,
             issued_micros: stated.issued_micros,
-            decided,
+            at: Ok(decided),
             owes: Owes::Send,
             share: Share::default(),
             ends: 0,
@@ -444,6 +448,34 @@ impl Encoders {
         } else if let Some(Owed::Table(pin)) = named.send.as_mut() {
             pin.ended();
         }
+    }
+
+    fn ended_credit(
+        &mut self,
+        (side, w): (Side, &dyn Worker),
+        o: &Outcome,
+        at: impl FnOnce() -> Instant,
+    ) {
+        let Some(Owed::Counts(s)) = self.0.as_deref_mut().and_then(|n| n.send.as_mut()) else {
+            return;
+        };
+        let Err(sent) = std::mem::replace(&mut s.at, Err(0)) else {
+            return;
+        };
+        if side != Side::Encode
+            && o.class == TransportClass::Ok
+            && (o.served == WorkerId(0) || o.served == s.worker)
+            && s.door.may_count_ended(sent)
+        {
+            s.door
+                .record_ended(Some(w), ((s.worker, s.dp_rank), sent, at()));
+        }
+    }
+
+    pub(super) fn counts_ended(&self) -> bool {
+        self.0
+            .as_deref()
+            .is_some_and(|n| matches!(&n.send, Some(Owed::Counts(s)) if s.door.counts_ended()))
     }
 
     #[inline]
@@ -1157,6 +1189,8 @@ impl Placement<'_> {
     pub(super) fn reported(&mut self, side: Side, outcome: Outcome, at: Instant) {
         let Some(held) = self.held.guard() else {
             self.encoders.riders_end(side, Some(&outcome), || at);
+            self.encoders
+                .ended_credit((side, self.worker.as_ref()), &outcome, || at);
             return;
         };
         let outcome = Outcome {
@@ -1180,6 +1214,8 @@ impl Placement<'_> {
         let Some(held) = self.held.guard_mut() else {
             #[cfg(not(feature = "follower"))]
             self.encoders.riders_end(side, None, at);
+            self.encoders
+                .ended_credit((side, self.worker.as_ref()), &outcome, at);
             return;
         };
         let target = *held.target();

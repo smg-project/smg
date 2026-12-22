@@ -1,0 +1,50 @@
+shows: Under an in-process least-load profile a worker whose reported request just finished wins the next request ahead of the next engine load report.
+
+not_under:
+  - file: not-under-long-report-delay.yaml
+    why: With a 60-second report delay the completion does not discount `a`'s stale running=1 report (256 tokens), so `probe` goes to `b` (128 tokens).
+
+workers:
+  # 3 decode passes of 300 ms (~900 ms): stays in flight while `state_load`
+  # pushes `a`'s running=1 report behind dispatch, then completes before `probe`.
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "300", --decode-per-req-ms, "0"]
+  - name: b
+    wire: grpc
+
+script:
+  - until:
+      report_read: { worker: a, running: 0, waiting: 0 }
+  # `b` holds 128 waiting tokens: strictly above idle `a` (0) and strictly below
+  # `a` with one reported running request (0.25 * 1024 = 256).
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 1, num_waiting_uncached_tokens: 128 } }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 1 }
+  - send:
+      as: first
+      open: true
+      body: { model: mock-model, max_tokens: 4, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_worker_requests_active
+        labels: { worker: "${a}" }
+        is: 1
+  # Push `running=1` for `a` while `first` is active; `state_load` holds the
+  # reported running count at 1 past `first`'s end, simulating a stale report.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: a, running: 1 }
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        is: 1
+      within_ms: 5000
+  - send:
+      as: probe
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers: { of: probe, status: 200, worker: { a: 1 } }
+  - received: { a: 2, b: 0 }

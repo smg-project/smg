@@ -54,6 +54,7 @@ use crate::{
     tracking::lease::{Membership, Signal},
 };
 
+mod ended_credit;
 mod named_columns;
 
 const MODEL: &str = "model-a";

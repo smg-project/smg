@@ -264,7 +264,7 @@ fn a_send_feeds_the_count_alike_under_a_lease_and_under_none() {
 
 #[test]
 fn a_send_is_counted_once_where_it_is_said() {
-    for (engine, leased, attempt) in [
+    for (engine, _leased, attempt) in [
         (heard().0, true, 0),
         (stock(), false, 0),
         (heard().0, true, 1),
@@ -298,7 +298,10 @@ fn a_send_is_counted_once_where_it_is_said() {
 
         let (mut side, decode) = place().sides();
         assert!(decode.is_none(), "a single request has one side");
-        assert_eq!(side.side_end().is_empty(), !leased);
+        assert!(
+            !side.side_end().is_empty(),
+            "least-load hands an end handle"
+        );
         side.sent();
         side.sent();
         drop(side);
@@ -468,8 +471,8 @@ fn a_placement_answers_its_host_alike_under_a_lease_and_under_none() {
     assert_eq!(keys, [None, None, None, None, id(), id()]);
     assert!(!heard.1 && !heard_again.1 && !heard_keyed.1);
     assert!(
-        bare.1 && again.1 && keyed.1,
-        "the side of no lease hands an empty handle"
+        !bare.1 && !again.1 && !keyed.1,
+        "an unleased least-load side hands an end handle for completion credit"
     );
 }
 

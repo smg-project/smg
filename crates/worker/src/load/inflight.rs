@@ -420,6 +420,11 @@ impl WorkerLoadGuard {
         Arc::ptr_eq(&self.worker, worker)
     }
 
+    /// The worker whose in-flight load this guard holds.
+    pub fn worker(&self) -> &Arc<dyn Worker> {
+        &self.worker
+    }
+
     /// The routing key this guard's count stands under on its worker, as the guard holds it now
     /// ([`Self::under_key`] moves it).
     #[must_use]

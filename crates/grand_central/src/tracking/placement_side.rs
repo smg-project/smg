@@ -12,6 +12,7 @@ use smg_worker::registry::Generation;
 
 use super::{
     lease::{Outcome, ReleaseReason, Side, TransportClass},
+    placed::{UnleasedCredit, UnleasedEnd},
     placement::Placement,
 };
 use crate::engine::{
@@ -272,6 +273,9 @@ impl Placement<'static> {
         if !told && self.encoders.owes_tell() {
             return (true, true);
         }
+        if !told && self.encoders.counts_ended() {
+            return (leased, true);
+        }
         (leased, told)
     }
 
@@ -368,8 +372,8 @@ impl PlacementSide {
     #[must_use]
     pub fn side_end(&self) -> SideEnd {
         match &self.kept {
-            Kept::Own(_) => SideEnd(None),
-            Kept::Told(told) => SideEnd(Some(Arc::clone(told))),
+            Kept::Own(_) => SideEnd(None, None),
+            Kept::Told(told) => SideEnd(Some(Arc::clone(told)), None),
         }
     }
 
@@ -606,18 +610,21 @@ impl fmt::Debug for PlacementSide {
 /// A handle on one side's end ([`PlacementSide::side_end`]): whoever reads the side's answer
 /// reports through it how the side ended.
 #[derive(Clone, Default)]
-pub struct SideEnd(Option<Arc<Mutex<Told>>>);
+pub struct SideEnd(Option<Arc<Mutex<Told>>>, Option<Arc<UnleasedCredit>>);
 
 impl SideEnd {
     /// Whether the handle is empty: a report through it reaches nobody.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.0.is_none()
+        self.0.is_none() && self.1.is_none()
     }
 
     /// The side ended with `outcome`, as this handle's holder read it, timed at this call; an empty
     /// handle does nothing.
     pub fn reported(&self, outcome: Outcome) {
+        if let Some(c) = &self.1 {
+            return c.mark(1 + u8::from(outcome.class != TransportClass::Ok));
+        }
         let Some(told) = &self.0 else {
             return;
         };
@@ -631,6 +638,9 @@ impl SideEnd {
     /// [`Self::reported`], except that a good outcome does not replace a failure already reported,
     /// for a side whose answer several readers tell.
     pub fn reported_unless_failed(&self, outcome: Outcome) {
+        if let Some(c) = &self.1 {
+            return c.mark(1 + u8::from(outcome.class != TransportClass::Ok));
+        }
         let Some(told) = &self.0 else {
             return;
         };
@@ -709,7 +719,9 @@ impl RequestEnd {
     /// mark or is the route's refusal of a body the worker gave over the limit.
     #[inline]
     pub fn report(&self, status: u16, answered: impl FnOnce() -> bool) {
-        if !self.0.is_empty() {
+        if let Some(c) = &self.0 .1 {
+            c.mark(1 + u8::from(status >= 400));
+        } else if !self.0.is_empty() {
             reported(&self.0, status, answered());
         }
     }
@@ -720,7 +732,7 @@ impl RequestEnd {
     pub fn report_with(&self, read: impl FnOnce() -> Option<(u16, bool)>) {
         if !self.0.is_empty() {
             if let Some((status, answered)) = read() {
-                reported(&self.0, status, answered);
+                self.report(status, || answered);
             }
         }
     }
@@ -893,6 +905,9 @@ fn kept_side_end(guard: &WorkerLoadGuard) -> SideEnd {
     }
     if let Some(guarded) = guard.kept_ref::<GuardedSide>() {
         return guarded.side_end();
+    }
+    if let Some(unleased) = guard.kept_ref::<UnleasedEnd>() {
+        return SideEnd(None, unleased.credit.clone());
     }
     guard
         .kept_ref::<RequestEnd>()

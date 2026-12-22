@@ -1030,7 +1030,7 @@ fn leased(generation: u64, issued_micros: u64) -> Lease {
     }
 }
 
-#[cfg(feature = "controller")]
+#[cfg(feature = "in-process")]
 mod ended_plumbing;
 mod least_load;
 #[cfg(feature = "in-process")]

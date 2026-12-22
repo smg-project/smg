@@ -15,7 +15,7 @@ use crate::{
     document::AppliedSpec,
     policies::consistent_hashing::LentRing,
     store::GatewayId,
-    tracking::lease::{Lease, Said, Side},
+    tracking::lease::{Lease, Outcome, Said, Side},
 };
 
 /// Makes a host's request under the spec its decision runs under, so what the host reads of the
@@ -377,6 +377,11 @@ impl AlonePick {
 pub trait DecisionEngine {
     /// The host's event of a lease at `now`: a side's dispatch, a side's end, or a release.
     fn say(&self, gateway: GatewayId, held: &HeldDecision<'_>, said: Said, now: Instant);
+
+    #[doc(hidden)]
+    fn say_completed(&self, g: GatewayId, h: &HeldDecision<'_>, o: Outcome, t: (Instant, Instant)) {
+        self.say(g, h, Said::Completed(o), t.1);
+    }
 
     /// One pass of the engine's clock at `now`, about once a second: what lives past its end is
     /// ended.

@@ -139,7 +139,7 @@ impl DispatchCredit {
         self.counts_ended.get().is_some()
     }
 
-    #[cfg(feature = "controller")]
+    #[cfg(feature = "in-process")]
     pub(crate) fn reported(
         &self,
         rank: (WorkerId, u16),
@@ -153,7 +153,7 @@ impl DispatchCredit {
         }
     }
 
-    #[cfg(feature = "controller")]
+    #[cfg(feature = "in-process")]
     pub(crate) fn completed(
         &self,
         rank: (WorkerId, u16),

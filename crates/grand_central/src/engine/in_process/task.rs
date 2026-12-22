@@ -6,7 +6,7 @@ use std::{
     future::pending,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -14,7 +14,7 @@ use std::{
 
 use arc_swap::{ArcSwapOption, Guard};
 use parking_lot::Mutex;
-use smg_worker::load::state::{LoadReceiver, LoadSnapshot};
+use smg_worker::load::state::{published_loads, LoadReceiver, LoadSnapshot};
 use tokio::time::{self, MissedTickBehavior};
 
 use super::{
@@ -37,6 +37,8 @@ pub(super) struct Loads {
     feed: Mutex<(u64, Option<LoadReceiver>)>,
     newest: ArcSwapOption<LoadSnapshot>,
     has_loads: AtomicBool,
+    pub(super) latest_sample: AtomicU64,
+    seen_published: AtomicU64,
 }
 
 impl fmt::Debug for Loads {
@@ -81,11 +83,33 @@ impl Loads {
     /// Finish `tell` before exposing the snapshot through `newest`.
     fn keep(&self, feed: Option<&mut LoadReceiver>, tell: impl FnOnce(&Arc<LoadSnapshot>)) {
         if let Some(feed) = feed {
+            let published = published_loads();
             let newest = Arc::clone(&feed.borrow_and_update());
             tell(&newest);
+            self.seen_published.store(published, Ordering::Release);
             self.has_loads.store(true, Ordering::Release);
             self.newest.store(Some(newest));
         }
+    }
+
+    #[inline(always)]
+    pub(super) fn may_count_ended(&self, sent: u64) -> bool {
+        sent != 0
+            && (sent <= self.latest_sample.load(Ordering::Acquire)
+                || self.seen_published.load(Ordering::Acquire) != published_loads())
+    }
+
+    pub(super) fn latest_snapshot(&self) -> (Option<Arc<LoadSnapshot>>, bool) {
+        let (p, kept) = (published_loads(), self.newest.load_full());
+        if self.seen_published.load(Ordering::Acquire) != p {
+            if let Some(s) = self.feed.lock().1.as_ref().map(|r| Arc::clone(&r.borrow())) {
+                if kept.as_ref().is_none_or(|k| !Arc::ptr_eq(&s, k)) {
+                    return (Some(s), true);
+                }
+            }
+            self.seen_published.store(p, Ordering::Release);
+        }
+        (kept, false)
     }
 }
 
@@ -158,6 +182,10 @@ impl InProcess {
 
     pub(crate) fn reported(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
         let _restated = self.held(|| self.admitted_loads(loads, now));
+        let document = self.in_force();
+        if document.counts_ended {
+            let _told = self.held(|| self.tell_ended(&document, None, loads));
+        }
     }
 
     async fn run_with(&self, upkeep: impl Fn(Instant)) {
@@ -203,7 +231,7 @@ impl InProcess {
 
     fn uses_loads(&self) -> bool {
         let document = self.document.load();
-        document.reads_loads || document.spec.engine().keeps_loads()
+        document.reads_loads || document.counts_ended || document.spec.engine().keeps_loads()
     }
 
     /// Read the handover before following the registry, but deliver reports afterward; `apply`

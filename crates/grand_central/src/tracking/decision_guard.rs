@@ -706,7 +706,10 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
                 &mut self.owed
             }
         };
-        let Owed::Completion { lease, side, .. } = *owed else {
+        let Owed::Completion {
+            lease, side, sent, ..
+        } = *owed
+        else {
             return;
         };
         *owed = Owed::Nothing;
@@ -718,7 +721,16 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             },
             ..*outcome
         };
-        self.say(lease, side, Said::Completed(outcome), now);
+        match &self.arm {
+            Arm::Engine { door, gateway } => {
+                if let Some(held) = self.held() {
+                    debug_assert_eq!(held.lease.id, lease);
+                    door.say_completed(*gateway, &held, outcome, (sent, now));
+                }
+            }
+            #[cfg(feature = "follower")]
+            Arm::Link(_) => self.say(lease, side, Said::Completed(outcome), now),
+        }
         if side == Side::Prefill && matches!(self.decode, Owed::Later { .. }) {
             self.decode = Owed::Nothing;
         }

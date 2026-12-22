@@ -7,8 +7,8 @@ use std::{
     fmt,
     ops::{Deref, DerefMut},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+        Arc, OnceLock,
     },
     time::Instant,
 };
@@ -188,8 +188,6 @@ thread_local! {
     static KEPT_SLOT: Cell<Option<Box<Kept>>> = const { Cell::new(None) };
 }
 
-const _: () = assert!(!std::mem::needs_drop::<OwedSend>());
-
 #[cold]
 #[inline(never)]
 fn runtime_state_absent(worker: &dyn Worker) -> bool {
@@ -250,8 +248,9 @@ impl KeptSlot {
 }
 
 #[inline(never)]
-fn drop_kept(boxed: Box<Kept>) {
-    if matches!(*boxed, Kept::Send(_)) {
+fn drop_kept(mut boxed: Box<Kept>) {
+    if let Kept::Send(owed) = &mut *boxed {
+        drop(owed.end.take());
         let _ = KEPT_SLOT.try_with(|s| s.replace(Some(boxed)));
     }
 }
@@ -270,12 +269,41 @@ struct OwedSend {
     send: SendOwed,
     sent: AtomicBool,
     unobservable: bool,
+    end: OnceLock<Arc<UnleasedCredit>>,
 }
 
-struct UnleasedEnd {
+#[derive(Debug)]
+pub(super) struct UnleasedCredit(
+    &'static InProcess,
+    Arc<dyn Worker>,
+    ((WorkerId, u16), u64),
+    AtomicU8,
+);
+
+impl UnleasedCredit {
+    // Bits: 1=Ok, 2=Fail, 4=GuardDropped, 8=Fired.
+    pub(super) fn mark(&self, bit: u8) {
+        let mut fire = false;
+        let _ = self.3.try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+            let skip = c & 8 != 0 || (bit == 1 && c & 2 != 0) || (bit == 4 && c & 4 != 0);
+            (!skip).then(|| {
+                let n = c | bit;
+                fire = n & 7 == 5;
+                n | (u8::from(fire) * 8)
+            })
+        });
+        if fire && self.0.may_count_ended(self.2 .1) {
+            self.0
+                .record_ended(Some(&*self.1), (self.2 .0, self.2 .1, Instant::now()));
+        }
+    }
+}
+
+pub(super) struct UnleasedEnd {
     door: &'static InProcess,
     sent: RankSend,
     ends: u32,
+    pub(super) credit: Option<Arc<UnleasedCredit>>,
 }
 
 impl GuardKept for UnleasedEnd {
@@ -286,7 +314,12 @@ impl GuardKept for UnleasedEnd {
 
 impl Drop for UnleasedEnd {
     fn drop(&mut self) {
-        self.door.sent_ended(self.sent, self.ends);
+        if self.ends != 0 {
+            self.door.sent_ended(self.sent, self.ends);
+        }
+        if let Some(credit) = &self.credit {
+            credit.mark(4);
+        }
     }
 }
 
@@ -297,6 +330,7 @@ impl OwedSend {
             send,
             sent: AtomicBool::new(false),
             unobservable,
+            end: OnceLock::new(),
         }
     }
 
@@ -311,11 +345,23 @@ impl OwedSend {
 
     #[cold]
     #[inline(never)]
-    fn attach_end(&self, guard: WorkerLoadGuard, ends: u32) -> WorkerLoadGuard {
+    fn attach_end(&self, guard: WorkerLoadGuard, end: (u64, u32, bool)) -> WorkerLoadGuard {
+        let (sent, ends, counts) = end;
+        let credit = counts.then(|| {
+            let (door, w, t) = (
+                self.send.door(),
+                Arc::clone(guard.worker()),
+                self.send.target(),
+            );
+            let c = Arc::new(UnleasedCredit(door, w, (t, sent), AtomicU8::new(0)));
+            let _ = self.end.set(Arc::clone(&c));
+            c
+        });
         guard.keeping_with_release(Box::new(UnleasedEnd {
             door: self.send.door(),
             sent: self.send.end_record(),
             ends,
+            credit,
         }))
     }
 
@@ -371,10 +417,13 @@ impl OwedSend {
             ends = e;
             sent
         });
-        if ends != 0 {
-            return self.attach_end(guard, ends);
-        }
-        if reads_in_flight || self.unobservable {
+        let counts = self.send.door().counts_ended();
+        let guard = if ends != 0 || counts {
+            self.attach_end(guard, (sent.at_micros, ends, counts))
+        } else {
+            guard
+        };
+        if ends == 0 && (reads_in_flight || self.unobservable) {
             return self.attach_in_flight_drop(guard);
         }
         guard
@@ -1098,6 +1147,7 @@ impl Placed {
     pub fn end_of(&self, ask: impl FnOnce() -> RequestEnd) -> RequestEnd {
         match self.engine.as_deref() {
             Some(Kept::Engine(_)) => ask(),
+            Some(Kept::Send(owed)) if owed.send.door().counts_ended() => ask(),
             Some(Kept::Send(_)) => RequestEnd::default(),
             Some(Kept::Drop(..)) => RequestEnd::default(),
             #[cfg(feature = "follower")]
@@ -1124,6 +1174,10 @@ impl Placed {
     pub fn ended(&self, status: u16, answered: impl FnOnce() -> bool) {
         if let Some(Kept::Engine(engine)) = self.engine.as_deref() {
             engine.ended(status, answered);
+        } else if let Some(Kept::Send(owed)) = self.engine.as_deref() {
+            if let Some(c) = owed.end.get() {
+                c.mark(1 + u8::from(status >= 400));
+            }
         }
     }
 

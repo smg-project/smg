@@ -1,0 +1,13 @@
+# A 60-second report delay prevents least-load from counting a completion against
+# a report sampled within 60 seconds of its send, so `a` stays at running=1 (256)
+# behind `b` (128) until the next poll arrives.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy]
+    score: [least-load]
+    pick: best
+    sent_report_delay_ms: 60000
+bindings:
+  - match: { model: "*" }
+    profile: default

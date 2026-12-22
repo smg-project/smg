@@ -1,0 +1,11 @@
+# One binding takes every request under default least-load (mean 1,024 tokens,
+# 0.25 share per reported running request = 256 tokens) and picks the shortest wait.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy]
+    score: [least-load]
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: default
