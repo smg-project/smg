@@ -2336,6 +2336,11 @@ impl Subscriber {
                 None => continue,
             };
             let Some(sample) = self.current(Some(rank)) else {
+                if trailing_due {
+                    if let Some(clock) = self.clocks.get_mut(index) {
+                        clock.schedule_trailing_refresh(tokio::time::Instant::now());
+                    }
+                }
                 continue;
             };
             let (current, sampled_at) = (sample.record, sample.sampled_at);
@@ -2543,16 +2548,23 @@ impl Subscriber {
                 Waited::Tick(mut next_tick) => {
                     let now = tokio::time::Instant::now();
                     self.queue_due_records(now, false, None);
-                    if now >= next_tick && self.due.is_empty() {
+                    let tick_overdue = now >= next_tick;
+                    let tick_deferred = if tick_overdue && self.due.is_empty() {
                         next_tick = now + self.load_tick;
                         self.next_tick = Some(next_tick);
                         self.queue_due_records(now, true, None);
-                    }
+                        false
+                    } else {
+                        tick_overdue
+                    };
                     let next_wake = self.next_wake(next_tick);
                     if let Some(sleep) = self.tick_sleep.as_mut() {
                         sleep.as_mut().reset(next_wake);
                     }
                     self.prefer_live = !self.due.is_empty() || self.load_tick.is_zero();
+                    if tick_deferred {
+                        self.prefer_live = false;
+                    }
                     continue;
                 }
                 Waited::Live(received) => received,

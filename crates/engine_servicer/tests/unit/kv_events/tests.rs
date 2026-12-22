@@ -1509,6 +1509,320 @@ async fn overdue_trailing_refresh_runs_before_routine_tick_heartbeat_on_late_wak
 }
 
 #[tokio::test(start_paused = true)]
+async fn busy_rank_trailing_refreshes_cannot_starve_overdue_routine_load_tick() {
+    struct PerRankLoads {
+        running: [AtomicU64; 2],
+    }
+
+    impl LoadSource for PerRankLoads {
+        fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            let slot = usize::try_from(dp_rank?).ok()?;
+            let running = u32::try_from(self.running.get(slot)?.load(Ordering::Relaxed)).ok()?;
+            Some(common::EngineLoad {
+                running_requests: running,
+                waiting_requests: 0,
+                token_usage: 0.25,
+                max_total_num_tokens: Some(4_096),
+                ..Default::default()
+            })
+        }
+    }
+
+    let loads = Arc::new(PerRankLoads {
+        running: [AtomicU64::new(3), AtomicU64::new(1)],
+    });
+    let relay = KvEventRelay::new(RelayConfig {
+        sources: vec![
+            RankSource {
+                rank: 0,
+                endpoint: "tcp://127.0.0.1:1".to_string(),
+                replay_endpoint: None,
+                topic: None,
+            },
+            RankSource {
+                rank: 1,
+                endpoint: "tcp://127.0.0.1:2".to_string(),
+                replay_endpoint: None,
+                topic: None,
+            },
+        ],
+        topic: "kv".to_string(),
+        history_batches: 16,
+        history_bytes: 1 << 20,
+        replay_timeout: Duration::from_secs(1),
+        replay_idle: Duration::from_millis(50),
+        load_tick: Duration::from_millis(100),
+        heartbeat_interval: Duration::from_millis(200),
+        heartbeat_backoff: Duration::from_millis(600),
+    });
+    let (tx, rx) = broadcast::channel(64);
+    let t0 = tokio::time::Instant::now();
+    let (source, source_installed) = load_slot(Some(Arc::clone(&loads) as Arc<dyn LoadSource>));
+    let mut subscriber = Subscriber {
+        snapshot: SnapshotPhase::None,
+        replay: VecDeque::new(),
+        pending_live: None,
+        rx,
+        generation: 0,
+        sent: BTreeMap::new(),
+        ranks: vec![0, 1],
+        shared: Arc::clone(&relay.shared),
+        endpoint: "test".to_string(),
+        done: false,
+        source,
+        source_installed,
+        engine_closed: None,
+        engine_closed_checked: true,
+        records_before_first_batch: false,
+        load_tick: Duration::from_millis(100),
+        heartbeat_interval: Duration::from_millis(200),
+        heartbeat_backoff: Duration::from_millis(600),
+        clocks: vec![RankClock::new(), RankClock::new()],
+        subscribed_at: t0,
+        next_tick: Some(t0 + Duration::from_millis(100)),
+        tick_sleep: None,
+        due: VecDeque::new(),
+        prefer_live: false,
+        sample: 0,
+        last_telemetry_at: BTreeMap::new(),
+    };
+    let send = |rank: i32, seq: u64| {
+        let batch = common::KvEventBatch {
+            sequence_number: seq,
+            dp_rank: Some(rank),
+            ..Default::default()
+        };
+        let _ = tx.send(Live::Batch(Arc::new(LiveBatch::new(batch, 1))));
+    };
+
+    send(0, 1);
+    let r0_1 = next_batch(&mut subscriber).await;
+    assert_eq!((r0_1.dp_rank, r0_1.sequence_number), (Some(0), 1));
+    assert_eq!(record_of(&r0_1).running_requests, 3);
+
+    send(1, 1);
+    let r1_1 = next_batch(&mut subscriber).await;
+    assert_eq!((r1_1.dp_rank, r1_1.sequence_number), (Some(1), 1));
+    assert_eq!(record_of(&r1_1).running_requests, 1);
+
+    tokio::time::advance(Duration::from_millis(80)).await;
+    send(0, 2);
+    let r0_2 = next_batch(&mut subscriber).await;
+    assert_eq!((r0_2.dp_rank, r0_2.sequence_number), (Some(0), 2));
+    assert!(r0_2.load.is_some());
+
+    tokio::time::advance(Duration::from_millis(5)).await;
+    loads.running[0].store(4, Ordering::Relaxed);
+    loads.running[1].store(9, Ordering::Relaxed);
+    send(0, 3);
+    let r0_3 = next_batch(&mut subscriber).await;
+    assert_eq!((r0_3.dp_rank, r0_3.sequence_number), (Some(0), 3));
+    assert!(r0_3.load.is_none());
+    assert_eq!(
+        subscriber.clocks[0].trailing_refresh_at(),
+        Some(t0 + Duration::from_millis(105))
+    );
+
+    send(0, 4);
+    tokio::time::advance(Duration::from_millis(25)).await;
+    assert_eq!(tokio::time::Instant::now(), t0 + Duration::from_millis(110));
+
+    let first = next_batch(&mut subscriber).await;
+    assert!(load_only_marker(&first));
+    assert_eq!((first.dp_rank, first.sequence_number), (Some(0), 3));
+    assert_eq!(record_of(&first).running_requests, 4);
+    assert_eq!(record_of(&first).max_total_num_tokens, None);
+    assert_eq!(subscriber.next_tick, Some(t0 + Duration::from_millis(100)));
+    assert!(!subscriber.prefer_live);
+
+    let second = next_batch(&mut subscriber).await;
+    assert!(load_only_marker(&second));
+    assert_eq!((second.dp_rank, second.sequence_number), (Some(1), 1));
+    assert_eq!(record_of(&second).running_requests, 9);
+    assert_eq!(record_of(&second).max_total_num_tokens, Some(4_096));
+    assert_eq!(subscriber.next_tick, Some(t0 + Duration::from_millis(210)));
+    assert!(subscriber.prefer_live);
+
+    let r0_4 = next_batch(&mut subscriber).await;
+    assert!(!load_only_marker(&r0_4));
+    assert_eq!((r0_4.dp_rank, r0_4.sequence_number), (Some(0), 4));
+    assert!(r0_4.load.is_none());
+    assert_eq!(
+        subscriber.clocks[0].trailing_refresh_at(),
+        Some(t0 + Duration::from_millis(130))
+    );
+
+    let mut rank1_heartbeats = 0usize;
+    let mut seq0 = 4u64;
+    for _ in 0..12 {
+        seq0 += 1;
+        send(0, seq0);
+        tokio::time::advance(Duration::from_millis(25)).await;
+        let mut saw_live = false;
+        for _ in 0..3 {
+            let batch = next_batch(&mut subscriber).await;
+            if batch.dp_rank == Some(1) {
+                assert!(load_only_marker(&batch));
+                assert_eq!(batch.sequence_number, 1);
+                assert_eq!(record_of(&batch).running_requests, 9);
+                assert_eq!(record_of(&batch).max_total_num_tokens, Some(4_096));
+                rank1_heartbeats += 1;
+            } else if !load_only_marker(&batch) {
+                assert_eq!((batch.dp_rank, batch.sequence_number), (Some(0), seq0));
+                assert!(batch.load.is_none());
+                saw_live = true;
+                break;
+            }
+        }
+        assert!(saw_live);
+    }
+    assert!(rank1_heartbeats >= 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unavailable_load_sample_retries_trailing_refresh_without_spinning() {
+    struct ToggleRankLoads {
+        available: [AtomicBool; 2],
+        running: [AtomicU64; 2],
+        polls: [AtomicU64; 2],
+    }
+
+    impl LoadSource for ToggleRankLoads {
+        fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            let slot = usize::try_from(dp_rank?).ok()?;
+            self.polls.get(slot)?.fetch_add(1, Ordering::Relaxed);
+            if !self.available.get(slot)?.load(Ordering::Relaxed) {
+                return None;
+            }
+            let running = u32::try_from(self.running.get(slot)?.load(Ordering::Relaxed)).ok()?;
+            Some(common::EngineLoad {
+                running_requests: running,
+                waiting_requests: 0,
+                token_usage: 0.25,
+                max_total_num_tokens: Some(4_096),
+                ..Default::default()
+            })
+        }
+    }
+
+    let loads = Arc::new(ToggleRankLoads {
+        available: [AtomicBool::new(true), AtomicBool::new(true)],
+        running: [AtomicU64::new(3), AtomicU64::new(1)],
+        polls: [AtomicU64::new(0), AtomicU64::new(0)],
+    });
+    let relay = KvEventRelay::new(RelayConfig {
+        sources: vec![
+            RankSource {
+                rank: 0,
+                endpoint: "tcp://127.0.0.1:1".to_string(),
+                replay_endpoint: None,
+                topic: None,
+            },
+            RankSource {
+                rank: 1,
+                endpoint: "tcp://127.0.0.1:2".to_string(),
+                replay_endpoint: None,
+                topic: None,
+            },
+        ],
+        topic: "kv".to_string(),
+        history_batches: 16,
+        history_bytes: 1 << 20,
+        replay_timeout: Duration::from_secs(1),
+        replay_idle: Duration::from_millis(50),
+        load_tick: Duration::from_secs(1),
+        heartbeat_interval: Duration::from_secs(2),
+        heartbeat_backoff: Duration::from_secs(5),
+    });
+    let (tx, rx) = broadcast::channel(16);
+    let t0 = tokio::time::Instant::now();
+    let (source, source_installed) = load_slot(Some(Arc::clone(&loads) as Arc<dyn LoadSource>));
+    let mut subscriber = Subscriber {
+        snapshot: SnapshotPhase::None,
+        replay: VecDeque::new(),
+        pending_live: None,
+        rx,
+        generation: 0,
+        sent: BTreeMap::new(),
+        ranks: vec![0, 1],
+        shared: Arc::clone(&relay.shared),
+        endpoint: "test".to_string(),
+        done: false,
+        source,
+        source_installed,
+        engine_closed: None,
+        engine_closed_checked: true,
+        records_before_first_batch: false,
+        load_tick: Duration::from_secs(1),
+        heartbeat_interval: Duration::from_secs(2),
+        heartbeat_backoff: Duration::from_secs(5),
+        clocks: vec![RankClock::new(), RankClock::new()],
+        subscribed_at: t0,
+        next_tick: Some(t0 + Duration::from_secs(1)),
+        tick_sleep: None,
+        due: VecDeque::new(),
+        prefer_live: false,
+        sample: 0,
+        last_telemetry_at: BTreeMap::new(),
+    };
+    let send = |rank: i32, seq: u64| {
+        let batch = common::KvEventBatch {
+            sequence_number: seq,
+            dp_rank: Some(rank),
+            ..Default::default()
+        };
+        let _ = tx.send(Live::Batch(Arc::new(LiveBatch::new(batch, 1))));
+    };
+
+    send(0, 1);
+    let r0_1 = next_batch(&mut subscriber).await;
+    assert_eq!(record_of(&r0_1).running_requests, 3);
+
+    send(1, 1);
+    let r1_1 = next_batch(&mut subscriber).await;
+    assert_eq!(record_of(&r1_1).running_requests, 1);
+
+    tokio::time::advance(Duration::from_millis(5)).await;
+    loads.running[0].store(7, Ordering::Relaxed);
+    loads.available[0].store(false, Ordering::Relaxed);
+    send(0, 2);
+    let r0_2 = next_batch(&mut subscriber).await;
+    assert_eq!((r0_2.dp_rank, r0_2.sequence_number), (Some(0), 2));
+    assert!(r0_2.load.is_none());
+    assert_eq!(
+        subscriber.clocks[0].trailing_refresh_at(),
+        Some(t0 + Duration::from_millis(25))
+    );
+
+    tokio::time::advance(Duration::from_millis(20)).await;
+    let polls_before = loads.polls[0].load(Ordering::Relaxed);
+    assert!(timeout(Duration::from_millis(15), subscriber.next())
+        .await
+        .is_err());
+    assert_eq!(tokio::time::Instant::now(), t0 + Duration::from_millis(40));
+    assert_eq!(loads.polls[0].load(Ordering::Relaxed) - polls_before, 1);
+    assert_eq!(
+        subscriber.clocks[0].trailing_refresh_at(),
+        Some(t0 + Duration::from_millis(45))
+    );
+    assert_eq!(subscriber.next_tick, Some(t0 + Duration::from_secs(1)));
+
+    loads.available[0].store(true, Ordering::Relaxed);
+    let refresh = next_batch(&mut subscriber).await;
+    assert_eq!(tokio::time::Instant::now(), t0 + Duration::from_millis(45));
+    assert!(load_only_marker(&refresh));
+    assert_eq!((refresh.dp_rank, refresh.sequence_number), (Some(0), 2));
+    assert_eq!(record_of(&refresh).running_requests, 7);
+    assert_eq!(record_of(&refresh).max_total_num_tokens, None);
+    assert_eq!(subscriber.clocks[0].trailing_refresh_at(), None);
+
+    loads.available[1].store(false, Ordering::Relaxed);
+    tokio::time::advance(Duration::from_millis(955)).await;
+    subscriber.queue_due_records(tokio::time::Instant::now(), true, None);
+    assert_eq!(subscriber.clocks[1].trailing_refresh_at(), None);
+}
+
+#[tokio::test(start_paused = true)]
 async fn overdue_trailing_refresh_preempts_another_ranks_replay_and_snapshot() {
     let loads = StubLoads::new(3, 1);
     loads.set_token_usage(0.799);
@@ -1592,12 +1906,12 @@ async fn overdue_trailing_refresh_preempts_another_ranks_replay_and_snapshot() {
     assert_eq!((r0_2.dp_rank, r0_2.sequence_number), (Some(0), 2));
     assert!(r0_2.load.is_none());
 
-    tokio::time::advance(Duration::from_millis(10)).await;
+    tokio::time::advance(Duration::from_millis(11)).await;
     let r1_10 = next_batch(&mut replay_sub).await;
     assert_eq!((r1_10.dp_rank, r1_10.sequence_number), (Some(1), 10));
     assert!(!load_only_marker(&r1_10));
 
-    tokio::time::advance(Duration::from_millis(10)).await;
+    tokio::time::advance(Duration::from_millis(9)).await;
     let r0_refresh = next_batch(&mut replay_sub).await;
     assert!(load_only_marker(&r0_refresh));
     assert_eq!(
@@ -1610,6 +1924,7 @@ async fn overdue_trailing_refresh_preempts_another_ranks_replay_and_snapshot() {
     let r1_11 = next_batch(&mut replay_sub).await;
     let r1_12 = next_batch(&mut replay_sub).await;
     assert_eq!((r1_11.dp_rank, r1_11.sequence_number), (Some(1), 11));
+    assert!(r1_11.load.is_none());
     assert_eq!((r1_12.dp_rank, r1_12.sequence_number), (Some(1), 12));
 
     let mut state = LiveState::new();
@@ -1704,12 +2019,12 @@ async fn overdue_trailing_refresh_preempts_another_ranks_replay_and_snapshot() {
     assert_eq!((c1.dp_rank, c1.sequence_number), (Some(0), 100));
     assert!(c1.load.is_none());
 
-    tokio::time::advance(Duration::from_millis(10)).await;
+    tokio::time::advance(Duration::from_millis(11)).await;
     let c2 = next_batch(&mut snap_sub).await;
     assert_eq!((c2.dp_rank, c2.sequence_number), (Some(1), 49));
     assert!(!load_only_marker(&c2));
 
-    tokio::time::advance(Duration::from_millis(10)).await;
+    tokio::time::advance(Duration::from_millis(9)).await;
     let snap_refresh = next_batch(&mut snap_sub).await;
     assert!(load_only_marker(&snap_refresh));
     assert_eq!(
@@ -1721,6 +2036,7 @@ async fn overdue_trailing_refresh_preempts_another_ranks_replay_and_snapshot() {
 
     let c3 = next_batch(&mut snap_sub).await;
     assert_eq!((c3.dp_rank, c3.sequence_number), (Some(1), 50));
+    assert!(c3.load.is_none());
     let after_snap = next_batch(&mut snap_sub).await;
     assert_eq!(
         (after_snap.dp_rank, after_snap.sequence_number),
