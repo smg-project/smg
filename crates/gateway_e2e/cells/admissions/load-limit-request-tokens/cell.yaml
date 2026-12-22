@@ -9,13 +9,13 @@ workers:
   - name: b
 
 script:
-  # a holds 500 of 1000 with queue 0; b holds 0 of 1000 with queue 3.
+  # a holds 500 of 1000 with queue 0; b holds 100 of 1000 with queue 3.
   - state_load: { worker: a, load: { num_running_reqs: 5, num_waiting_reqs: 0 } }
-  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 3 } }
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 3 } }
   - until:
       report_read: { worker: a, running: 5, waiting: 0 }
   - until:
-      report_read: { worker: b, running: 0, waiting: 3 }
+      report_read: { worker: b, running: 1, waiting: 3 }
   # Prime the admission so both workers are counted before asserting per-request verdicts (#11676).
   - send:
       as: prime
@@ -29,11 +29,11 @@ script:
       metric:
         name: smg_policy_admission_load_limit_use_ratio
         labels: { admission: token_room }
-        is: 0.25
+        is: 0.3
   - send:
       as: short
       body: { model: mock-model, max_tokens: 10, messages: [{ role: user, content: hello }] }
-  - send: { as: long-prompt, prompt_tokens: 800 }
+  - send: { as: long-prompt, prompt_tokens: 700 }
   - send:
       as: long-answer
       body: { model: mock-model, max_tokens: 600, messages: [{ role: user, content: hello }] }

@@ -2,6 +2,7 @@
 
 use std::{
     any::Any,
+    cell::{Cell, RefCell},
     sync::{
         atomic::{
             fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8,
@@ -608,6 +609,8 @@ impl Since {
             self.moved_by(booked, sent);
         } else {
             self.load.sent.add(sent.0, sent.1);
+            #[cfg(test)]
+            super::tests::run_the_room_step();
             if self.load.room_lock.is_some() && self.load_limits.takes_ends {
                 self.refreshed_room();
             }
@@ -619,8 +622,8 @@ impl Since {
     fn refreshed_room(&self) {
         if self.load.over.load(SeqCst) & OVER_MASK != 0 {
             self.rejudged();
-        } else if self.publish_request_room() {
-            let _ = self.load_limits.resized(self.pool);
+        } else {
+            let _ = self.publish_request_room();
         }
     }
 
@@ -686,7 +689,7 @@ impl Since {
             }
         }
         if publish && self.load.room_lock.is_some() {
-            self.publish_request_room();
+            return self.publish_request_room();
         }
         false
     }
@@ -714,6 +717,7 @@ impl Since {
         let Some(lock) = self.load.room_lock.as_deref() else {
             return false;
         };
+        let _defer = defer_panics();
         let _guard = lock.lock();
         let (limits, entries) = (&*self.load_limits, &self.load_limits.hold.entries);
         loop {
@@ -725,10 +729,16 @@ impl Since {
                 }
                 continue;
             }
+            let over = self.load.over.load(SeqCst);
             let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
-            for ((rule, stated), row) in limits.readings(&self.load).zip(&mut rooms) {
+            for (at, ((rule, stated), row)) in
+                limits.readings(&self.load).zip(&mut rooms).enumerate()
+            {
                 let (held, cap) = stated.read();
-                let skip = rule.pool != self.pool || stated.room.is_none() || cap.is_infinite();
+                let skip = rule.pool != self.pool
+                    || stated.room.is_none()
+                    || cap.is_infinite()
+                    || over & uncounted_bit(at) != 0;
                 if skip || limits.counts_nothing(rule) {
                     continue;
                 }
@@ -742,7 +752,9 @@ impl Since {
                 }
             }
             if self.load.restating.load(SeqCst) == turn {
-                return self.store_rooms(&rooms);
+                return self.store_rooms(&rooms)
+                    && over & (NOT_READY | RETIRED) == 0
+                    && limits.resized(self.pool);
             }
         }
     }
@@ -844,6 +856,7 @@ impl Since {
     #[cold]
     #[inline(never)]
     fn stabilize(&self, notify_resized: bool) -> bool {
+        let _defer = self.load.room_lock.is_some().then(defer_panics);
         let mut pending = PendingFree::new(&self.load_limits, self.pool);
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
@@ -878,8 +891,9 @@ impl Since {
     fn rejudged_step(&self, notify_resized: bool, pending: &mut PendingFree<'_>) -> RecheckStep {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
-        let mut was = self.load.over.load(SeqCst);
         loop {
+            #[cfg(test)]
+            super::tests::run_the_room_step();
             let room_guard = self.load.room_lock.as_deref().map(|l| l.lock());
             let turn = self.load.restating.load(SeqCst);
             // A restate under way holds its sends in neither the tally nor what it states.
@@ -895,9 +909,9 @@ impl Since {
                     };
                 }
                 drop(room_guard);
-                was = self.load.over.load(SeqCst);
                 continue;
             }
+            let was = self.load.over.load(SeqCst);
             let mut next = was;
             let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
             let rules = load_limits.readings(&self.load);
@@ -937,17 +951,17 @@ impl Since {
             if self.load.restating.load(SeqCst) != turn {
                 // A restate began inside the reads: judge again.
                 drop(room_guard);
-                was = self.load.over.load(SeqCst);
                 continue;
             }
             if let Some(_guard) = room_guard {
-                self.store_rooms(&rooms);
+                if self.store_rooms(&rooms) && was & (NOT_READY | RETIRED) == 0 {
+                    let _ = load_limits.resized(self.pool);
+                }
             }
             if next == was {
                 if self.load.load_panicked.load(SeqCst) {
                     let now = self.load.over.load(SeqCst);
                     if now != was {
-                        was = now;
                         continue;
                     }
                 }
@@ -985,7 +999,7 @@ impl Since {
                         deferred: false,
                     };
                 }
-                Err(now) => was = now,
+                Err(_) => continue,
             }
         }
     }
@@ -1053,13 +1067,39 @@ impl Drop for Turn<'_> {
     }
 }
 
+thread_local! {
+    static DEFER_PANIC: Cell<usize> = const { Cell::new(0) };
+    static PANICS: RefCell<Vec<Box<dyn Any + Send>>> = const { RefCell::new(Vec::new()) };
+}
+
+struct DeferPanic;
+
+impl Drop for DeferPanic {
+    fn drop(&mut self) {
+        if DEFER_PANIC.with(|d| d.replace(d.get().saturating_sub(1)) == 1) {
+            while let Some(panic) = PANICS.with(|q| q.borrow_mut().pop()) {
+                release(panic);
+            }
+        }
+    }
+}
+
+fn defer_panics() -> DeferPanic {
+    DEFER_PANIC.with(|d| d.set(d.get().saturating_add(1)));
+    DeferPanic
+}
+
 /// Contains a panic from [`Worker::load`]: latches `panicked` (electing the single logger per
 /// failure episode), releases the payload, and warns once with the worker's masked address.
 #[cold]
 #[inline(never)]
 pub(super) fn unread(worker: &dyn Worker, panicked: &AtomicBool, panic: Box<dyn Any + Send>) {
     let first = !panicked.swap(true, SeqCst);
-    release(panic);
+    if DEFER_PANIC.with(Cell::get) != 0 {
+        PANICS.with(|q| q.borrow_mut().push(panic));
+    } else {
+        release(panic);
+    }
     if first {
         contained(|| {
             warn!(

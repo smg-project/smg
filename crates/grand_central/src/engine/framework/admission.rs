@@ -379,8 +379,7 @@ impl LoadLimitRule {
 
     #[inline(always)]
     fn room_for(&self, level: usize, stated: &Stated, asked: (u32, u32)) -> bool {
-        let asked = self.request_terms.load_of(asked.0, asked.1);
-        asked == 0.0 || asked < stated.room(level)
+        self.request_terms.load_of(asked.0, asked.1) < stated.room(level)
     }
 
     #[inline(always)]

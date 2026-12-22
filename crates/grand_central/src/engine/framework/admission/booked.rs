@@ -379,7 +379,8 @@ impl LoadLimits {
                 return true;
             }
             if !rule.reads_sends() {
-                return rule.room_for(level, stated, (part.tokens, part.output));
+                return self.counts_nothing(rule)
+                    || rule.room_for(level, stated, (part.tokens, part.output));
             }
             let (held, cap) = stated.read();
             let (held, added) = rule.live(load, turn, held, stated);
@@ -439,10 +440,13 @@ impl LoadLimits {
     fn room_on(&self, level: usize, at: usize, rule: &LoadLimitRule) -> Option<(f64, Measure)> {
         let members = self.pools.get(rule.pool)?.sizing.as_ref()?.lock();
         let mut whole = f64::INFINITY;
-        let mut best: Option<(f64, f64, f64)> = None;
+        let mut best: Option<(f64, f64, f64, f64)> = None;
         let mut keep = |s: f64, q: f64, m: f64| {
-            let r = s.min(q) / m;
-            best = Some(best.map_or((s, q, r), |(a, b, c)| (a.max(s), b.max(q), c.max(r))));
+            let t = s.min(q);
+            best = Some(best.map_or((s, q, t, m), |(a, b, most, at)| {
+                let (most, at) = if t > most { (t, m) } else { (most, at) };
+                (a.max(s), b.max(q), most, at)
+            }));
         };
         for member in members.values().filter_map(Weak::upgrade) {
             if !has_room(member.over.load(SeqCst) & self.queue_rules, level) {
@@ -478,7 +482,7 @@ impl LoadLimits {
             whole = whole.min(cap);
             keep(room, req, mark);
         }
-        let (room, request_room, ratio) = best?;
+        let (room, request_room, most, mark) = best?;
         let measure = Measure {
             room,
             request_room,
@@ -489,7 +493,7 @@ impl LoadLimits {
             request_terms: rule.request_terms,
             pool: 1 << rule.pool,
         };
-        Some((ratio, measure))
+        Some((most / mark, measure))
     }
 
     #[inline(never)]

@@ -889,3 +889,104 @@ fn a_partial_healthy_scrape_across_shared_admissions_does_not_reset_the_warning(
         "new episode warns once after a fully healthy scrape: {after_recovery_log}"
     );
 }
+
+#[test]
+fn unbooking_request_in_flight_load_panic_recovers_on_drop_without_deadlocking_room_lock() {
+    use std::sync::mpsc;
+
+    use crate::engine::{records::WorkerVerdict, view::Role};
+
+    struct RecoverOnDrop {
+        room: &'static Room,
+        at: Instant,
+        armed: Arc<AtomicBool>,
+    }
+    impl Drop for RecoverOnDrop {
+        fn drop(&mut self) {
+            self.armed.store(false, SeqCst);
+            self.room.admitted.swept(&self.room.clock, self.at);
+        }
+    }
+
+    let room: &'static Room = Box::leak(Box::new(room_holding(
+        COUNT_ONLY,
+        |_| {
+            let mut rule = load_limit(&[(CostTerm::InFlight, 100.0)], 1000.0, None);
+            rule.request_terms = super::super::RequestTerms {
+                prompt: 1.0,
+                output: 0.0,
+            };
+            vec![rule]
+        },
+        1,
+    )));
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    assert!(room.pick(1, 0, Part::default()));
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let drop_recover = Arc::new(AtomicBool::new(true));
+    let (done_tx, done_rx) = mpsc::channel();
+    let armed_bg = Arc::clone(&armed);
+    let drop_bg = Arc::clone(&drop_recover);
+    std::thread::spawn(move || {
+        let armed_cb = Arc::clone(&armed_bg);
+        let drop_cb = Arc::clone(&drop_bg);
+        let _hook = on_worker_load(move |_| {
+            if !armed_cb.load(SeqCst) {
+                return;
+            }
+            if drop_cb.swap(false, SeqCst) {
+                panic_any(RecoverOnDrop {
+                    room,
+                    at: start + Duration::from_secs(1),
+                    armed: Arc::clone(&armed_cb),
+                });
+            }
+            panic_any("second episode panic");
+        });
+        let first_log = logged(|| {
+            room.admitted.unbook(Key::Seed(1), FIRST);
+        });
+        let _ = done_tx.send(first_log);
+    });
+
+    let first_log = done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("unbooking with RecoverOnDrop payload must not deadlock on room_lock");
+    assert_eq!(
+        first_log
+            .lines()
+            .filter(|l| l.contains("a worker's load read panicked"))
+            .count(),
+        1
+    );
+    assert!(!room.overloaded(0), "sweep during payload drop recovered");
+    assert_eq!(
+        room.admitted
+            .verdicts(&room.load_limits, None)
+            .for_request(100, 0)
+            .overloaded(Role::Single, (room.ids[0], 0)),
+        Some(false),
+        "recovered request room must accept fitting request"
+    );
+    armed.store(true, SeqCst);
+    let armed_cb = Arc::clone(&armed);
+    let _hook = on_worker_load(move |_| {
+        if armed_cb.load(SeqCst) {
+            panic_any("second episode panic");
+        }
+    });
+    let second_log = logged(|| {
+        room.admitted
+            .swept(&room.clock, start + Duration::from_secs(2));
+    });
+    assert_eq!(
+        second_log
+            .lines()
+            .filter(|l| l.contains("a worker's load read panicked"))
+            .count(),
+        1,
+        "next failure episode still warns after recovery during payload drop: {second_log}"
+    );
+}

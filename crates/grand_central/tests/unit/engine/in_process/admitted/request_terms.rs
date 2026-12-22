@@ -825,3 +825,141 @@ async fn fractional_share_mixed_send_and_request_rule_admits_fitting_ticket_in_f
         drop((a, b, placed_fit));
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn best_fit_selects_tightest_rule_from_roomiest_member_mark_with_different_worker_caps() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    use crate::{
+        engine::{Ticket, Turn},
+        tracking::Placement,
+    };
+
+    let doc: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "signals": {
+            "tok_cap": { "unit": "tokens", "max_age_ms": 60_000 }
+        },
+        "profiles": {
+            "default": {
+                "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                "score": [{ "least-cost": { "terms": { "load.queued": 1 }, "unreported": "missing-as-zero" } }],
+                "pick": "best",
+                "sent_report_delay_ms": 60_000
+            }
+        },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "single": [
+                        { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
+                        { "limit": "signal.tok_cap", "metrics": [{ "name": "sent.tokens" }] }
+                    ]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{
+                        "priority": -1,
+                        "size": 8,
+                        "timeout_ms": 5000,
+                        "starvation_threshold_ms": 4000,
+                        "order": "best-fit"
+                    }]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "batch" }]
+    }))
+    .expect("valid policy spec");
+    let engine = hosted_with(&doc, &StageRegistry::builtin().holding_requests());
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let with_cap = |cap: f64, waiting: i32| {
+        let mut r = report_with(0, waiting);
+        r.loads[0].values = vec![NamedValue {
+            name: "tok_cap".into(),
+            unit: "tokens".into(),
+            value: cap,
+            age_ms: None,
+        }];
+        r
+    };
+    publish_reports(
+        engine,
+        &HashMap::from([
+            (list[0].url().to_owned(), with_cap(60.0, 0)),
+            (list[1].url().to_owned(), with_cap(1.0, 1)),
+        ]),
+    );
+
+    let place_tok = |tokens: &[u32], ticket: Option<Ticket>| {
+        engine
+            .place(&PlaceRequest {
+                priority: -100,
+                ticket,
+                prompt: Prompt {
+                    tokens: (!tokens.is_empty()).then_some(tokens),
+                    ..Prompt::NONE
+                },
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            })
+            .map(Placement::kept)
+    };
+    let mut cx = Context::from_waker(Waker::noop());
+
+    // Fill w0 to 60/60 tokens (1/2 reqs) and w1 to 1/1 tokens (1/2 reqs).
+    let mut p0 = place_tok(&vec![1_u32; 60], None).expect("w0 fills initial 60-token cap");
+    assert!(Arc::ptr_eq(&p0.worker, &list[0]));
+    p0.sent(Side::Single);
+    let mut p1 = place_tok(&[1_u32; 1], None).expect("w1 fills initial 1-token cap");
+    assert!(Arc::ptr_eq(&p1.worker, &list[1]));
+    p1.sent(Side::Single);
+
+    let Err(Unplaced::Held(t1)) = place_tok(&[1_u32; 2], None) else {
+        panic!("2-token prompt must wait while full");
+    };
+    let Err(Unplaced::Held(t2)) = place_tok(&[1_u32; 4], None) else {
+        panic!("4-token prompt must wait while full");
+    };
+    let Err(Unplaced::Held(t3)) = place_tok(&[1_u32; 8], None) else {
+        panic!("8-token prompt must wait while full");
+    };
+
+    let mut wait1 = pin!(engine.turn(t1));
+    let mut wait2 = pin!(engine.turn(t2));
+    let mut wait3 = pin!(engine.turn(t3));
+    assert!(wait1.as_mut().poll(&mut cx).is_pending());
+    assert!(wait2.as_mut().poll(&mut cx).is_pending());
+    assert!(wait3.as_mut().poll(&mut cx).is_pending());
+
+    // Raise caps to 100 (40/100 = 40% free) and 10 (9/10 = 90% free); both have 1/2 = 50% reqs free.
+    // Tokens rule (40%) is tighter than requests (50%), so best-fit must wake 8- and 4-token prompts.
+    publish_reports(
+        engine,
+        &HashMap::from([
+            (list[0].url().to_owned(), with_cap(100.0, 0)),
+            (list[1].url().to_owned(), with_cap(10.0, 1)),
+        ]),
+    );
+    assert_eq!(
+        wait3.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "tokens rule (40/100 = 40%) is tighter than requests (1/2 = 50%), so best-fit picks 8-token prompt first"
+    );
+    assert_eq!(
+        wait2.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "second turn goes to 4-token prompt over 2-token prompt"
+    );
+    assert!(
+        wait1.as_mut().poll(&mut cx).is_pending(),
+        "smallest 2-token prompt stays queued once both request slots are taken"
+    );
+    drop((p0, p1));
+}
