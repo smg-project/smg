@@ -229,7 +229,7 @@ pub struct Prompt<'a> {
     /// The caller must distinguish cache partitions. Use [`HashSeeds::PLAIN`] without one.
     pub seeds: HashSeeds,
     pub entry: Option<&'a dyn PromptEntry>,
-    pub media: &'a [MediaSpan<'a>],
+    pub media_spans: &'a [MediaSpan<'a>],
 }
 
 impl Prompt<'_> {
@@ -240,7 +240,7 @@ impl Prompt<'_> {
         text: None,
         seeds: HashSeeds::PLAIN,
         entry: None,
-        media: &[],
+        media_spans: &[],
     };
 }
 
@@ -251,7 +251,7 @@ impl fmt::Debug for Prompt<'_> {
             .field("text", &self.text.map(str::len))
             .field("seeds", &self.seeds)
             .field("entry", &self.entry.is_some())
-            .field("media", &self.media.len())
+            .field("media_spans", &self.media_spans.len())
             .finish()
     }
 }

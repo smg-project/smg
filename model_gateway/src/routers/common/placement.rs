@@ -143,6 +143,8 @@ tokio::task_local! {
     static MEDIA_SPANS: Option<MediaSpans>;
 }
 
+/// Every placement that hashes a multimodal prompt must run inside this scope: outside it,
+/// `active_media_spans` reads `None` and the prompt hashes without its media identity.
 pub(crate) fn scope_media_spans<F: Future>(
     spans: Option<MediaSpans>,
     fut: F,
@@ -780,7 +782,7 @@ fn with_single_request<const REALTIME: bool, R>(
         wire,
         stated,
     );
-    request.prompt.media = &media_spans;
+    request.prompt.media_spans = &media_spans;
     if REALTIME {
         request.demands.realtime = true;
     }
@@ -3266,7 +3268,7 @@ fn with_pair_request<'e, R>(
             request
         }
     };
-    request.prompt.media = &media_spans;
+    request.prompt.media_spans = &media_spans;
     request.ring = ring.lent();
     request.refusal_amount_kept = Some(&lacking);
     request.refusal_block_kept = Some(&block);

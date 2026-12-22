@@ -503,7 +503,7 @@ fn in_process_placement_matches_multimodal_kv_events_with_and_without_entry() {
         }
     }
 
-    assert!(Prompt::NONE.media.is_empty());
+    assert!(Prompt::NONE.media_spans.is_empty());
 
     let tokens: Vec<u32> = (1..=12).collect();
     let index = Arc::new(ChainIndex::new());
@@ -609,11 +609,11 @@ fn in_process_placement_matches_multimodal_kv_events_with_and_without_entry() {
         for (media, expected) in [(&media_a[..], w0.as_ref()), (&media_b[..], w1.as_ref())] {
             let mut request = PlaceRequest::of("m", WorkerLists::Single(lent));
             request.prompt.tokens = Some(&tokens);
-            request.prompt.media = media;
+            request.prompt.media_spans = media;
             if with_entry {
                 request.prompt.entry = Some(&entry);
             }
-            assert!(format!("{:?}", request.prompt).contains("media: 1"));
+            assert!(format!("{:?}", request.prompt).contains("media_spans: 1"));
             let picked = engine.place(&request).expect("placed");
             assert_eq!(picked.id(), worker_id(expected));
         }

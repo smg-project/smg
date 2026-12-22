@@ -889,19 +889,13 @@ fn stores_pictured_blocks(index: &KvIndex, url: &str, blocks: i64) {
 #[tokio::test]
 async fn an_encode_request_takes_the_binding_its_estimated_uncached_tokens_name() {
     let (stage, registry, said, index) = estimating_stage();
-    let decided = |tokens, pictured| decided_by(&stage, &registry, &said, (tokens, pictured));
+    let decided = &|tokens, pictured| decided_by(&stage, &registry, &said, (tokens, pictured));
     for pictured in [true, false] {
         let shape = format!("no block is held, an image: {pictured}");
         assert_eq!(decided(BOUND, pictured).await, ["cold"], "{shape}");
         assert_eq!(decided(BOUND - 1, pictured).await, ["warm"], "{shape}");
     }
-    stores_blocks(&index, ENCODER, 2);
-    stores_blocks(&index, DECODE, 2);
-    stores_blocks(&index, PREFILL, 1);
-    stores_pictured_blocks(&index, ENCODER, 2);
-    stores_pictured_blocks(&index, DECODE, 2);
-    stores_pictured_blocks(&index, PREFILL, 1);
-    for pictured in [true, false] {
+    let wait_warm = |pictured| async move {
         // The estimate lies past the prefill's block, once the list's
         // table of holders is read again.
         let mut last = Vec::new();
@@ -924,7 +918,20 @@ async fn an_encode_request_takes_the_binding_its_estimated_uncached_tokens_name(
         assert_eq!(longer, ["cold"], "two blocks past the prefill's, {shape}");
         let under = decided(BOUND + BLOCK - 1, pictured).await;
         assert_eq!(under, ["warm"], "under the bound, {shape}");
-    }
+    };
+    stores_blocks(&index, ENCODER, 2);
+    stores_blocks(&index, DECODE, 2);
+    stores_blocks(&index, PREFILL, 1);
+    wait_warm(false).await;
+    assert_eq!(
+        decided(BOUND, true).await,
+        ["cold"],
+        "pictured request must not match media-less blocks"
+    );
+    stores_pictured_blocks(&index, ENCODER, 2);
+    stores_pictured_blocks(&index, DECODE, 2);
+    stores_pictured_blocks(&index, PREFILL, 1);
+    wait_warm(true).await;
 }
 
 #[test]

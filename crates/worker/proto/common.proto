@@ -287,8 +287,11 @@ message KvBlocksStored {
   // `token_ids` (4 little-endian bytes each) via
   // `kv_index::salt::content_hash_with_seed` seeded by
   // `kv_index::salt::namespace_seed(lora_name, cache_salt)` (base
-  // `XXH3_SEED = 1337`). `content_hashes` is empty when the blocks carry no
-  // `token_ids` (a cache group's store); otherwise it matches `block_hashes`
+  // `XXH3_SEED = 1337`). Each `KvMultimodalKey` extra key of block `i` is
+  // folded into that seed in wire order via
+  // `kv_index::salt::fold_multimodal_key(seed, identifier, offset)` (as
+  // `convert_kv_block` does). `content_hashes` is empty when the blocks carry
+  // no `token_ids` (a cache group's store); otherwise it matches `block_hashes`
   // in length. `block_size` is tokens per block, 0 when unknown.
   repeated sfixed64 block_hashes = 14;
   repeated fixed64 content_hashes = 15;

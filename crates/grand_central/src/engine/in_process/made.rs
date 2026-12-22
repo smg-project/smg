@@ -362,7 +362,13 @@ impl<'r, 'a> Made<'r, 'a> {
         let call = self.of_call.filter(|_| self.leaves_hashes(spec))?;
         let (prompt, made) = (self.request.prompt, call.hashes.get()?);
         let whole = call.whole.get_or_init(|| {
-            made.whole_with_media(spec, prompt.tokens, prompt.text, prompt.media, prompt.seeds)
+            made.whole_with_media(
+                spec,
+                prompt.tokens,
+                prompt.text,
+                prompt.media_spans,
+                prompt.seeds,
+            )
         });
         whole.as_ref()
     }
@@ -464,7 +470,7 @@ impl<'r, 'a> Made<'r, 'a> {
                     size,
                     prompt.tokens,
                     prompt.text,
-                    prompt.media,
+                    prompt.media_spans,
                     prompt.seeds,
                 )
             }
