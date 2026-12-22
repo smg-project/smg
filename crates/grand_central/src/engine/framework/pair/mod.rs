@@ -5,12 +5,12 @@ use super::{
     carries_a_column, classed, counts_no_place, filter, keeps_its_first, live_sides,
     number_not_counted, places, reason_of, rows_not_written, run_pair_side, run_profile_joined,
     run_side, shed, target_missed, undecided, vetoed, written, AllVetoed, Buffers, Count, Engine,
-    Filter, Half, PairPools, Planned, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
+    Filter, Half, PairPools, Planned, RowTests, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
 };
 #[cfg(feature = "in-process")]
 use super::{
     fold_survivors, pair_classes::PartnerClasses, run_side_drawn_written, score_survivors,
-    single_emptied, DrawnPair, DrawnSide, Marks, PairDrawn, PairFallback, RefusedPlaces, RowTests,
+    single_emptied, DrawnPair, DrawnSide, Marks, PairDrawn, PairFallback, RefusedPlaces,
     WRITTEN_PAIR_FROM,
 };
 #[cfg(feature = "in-process")]
@@ -266,7 +266,18 @@ pub(super) fn take_decode_partner_rows() -> usize {
 enum SoftMode<'a> {
     None,
     One(&'a dyn Filter),
-    Staged { row_wise: bool },
+    Bits { all_mask: u64, row_wise: bool },
+    Words { count: usize, row_wise: bool },
+}
+
+impl SoftMode<'_> {
+    fn row_wise(self) -> bool {
+        match self {
+            Self::None => true,
+            Self::One(f) => f.row_wise(),
+            Self::Bits { row_wise, .. } | Self::Words { row_wise, .. } => row_wise,
+        }
+    }
 }
 
 fn soft_mode(profile: &super::Profile) -> SoftMode<'_> {
@@ -277,16 +288,21 @@ fn soft_mode(profile: &super::Profile) -> SoftMode<'_> {
     let Some(first) = other.next() else {
         return SoftMode::None;
     };
-    let mut staged = !first.row_wise();
+    let mut count = 1usize;
     let mut row_wise = first.row_wise();
     for next in other {
-        staged = true;
+        count += 1;
         row_wise &= next.row_wise();
     }
-    if staged {
-        SoftMode::Staged { row_wise }
-    } else {
+    if count == 1 {
         SoftMode::One(&**first)
+    } else if count <= u64::BITS as usize {
+        SoftMode::Bits {
+            all_mask: !0u64 << (u64::BITS as usize - count),
+            row_wise,
+        }
+    } else {
+        SoftMode::Words { count, row_wise }
     }
 }
 
@@ -327,99 +343,94 @@ fn can_steer_decodes(
     })
 }
 
-#[cold]
-#[inline(never)]
-fn run_soft_tiers(
-    profile: &super::Profile,
-    facts: &RequestFacts<'_>,
-    decodes: &[Candidate],
-    pass_cx: &Constraints<'_>,
-    buf: &mut Buffers,
-) {
+fn eval_soft_bits(
+    (profile, facts, cx): (&super::Profile, &RequestFacts<'_>, &Constraints<'_>),
+    d: &Candidate,
+    all_mask: u64,
+    row_wise: bool,
+    floor: u64,
+) -> Option<u64> {
+    let mut mask = 0u64;
+    let mut bit = 1u64 << 63;
+    let mut rem = all_mask;
     for soft in profile
         .filters
         .iter()
         .filter(|f| f.soft() && f.name() != NotTried.name())
     {
-        buf.retain_soft(soft, facts, decodes, pass_cx);
+        rem ^= bit;
+        if soft.keep(facts, d, cx) {
+            mask |= bit;
+        } else if row_wise && (mask | rem) < floor {
+            return None;
+        }
+        bit >>= 1;
     }
+    Some(mask)
 }
 
 #[cold]
 #[inline(never)]
-fn fill_retry_tiers(
-    pools: &PairPools<'_>,
-    firsts: bool,
-    (profile, facts, pass_cx): (&super::Profile, &RequestFacts<'_>, &Constraints<'_>),
-    buf: &mut Buffers,
-    retry: &mut super::RetryTiers,
-) {
-    let decodes = pools.decodes;
-    let map_rows = |rows: &[u32], out: &mut Vec<u32>, marks: &mut super::ClassBits, first| {
-        let open = rows.iter().map(|&i| decodes[i as usize].pair_class);
-        if first {
-            pools.first.partnered(&pools.table, open, out, marks);
+fn eval_soft_words(
+    (profile, facts, cx): (&super::Profile, &RequestFacts<'_>, &Constraints<'_>),
+    d: &Candidate,
+    out: &mut [u64],
+) -> bool {
+    out.fill(0);
+    let mut all = true;
+    for (idx, soft) in profile
+        .filters
+        .iter()
+        .filter(|f| f.soft() && f.name() != NotTried.name())
+        .enumerate()
+    {
+        if soft.keep(facts, d, cx) {
+            out[idx / 64] |= 1u64 << (63 - (idx % 64));
         } else {
-            pools.table.partnered(open, out, marks);
+            all = false;
         }
-    };
-    buf.counted.clear();
-    buf.counted.extend_from_slice(&buf.kept);
-
-    run_soft_tiers(profile, facts, decodes, pass_cx, buf);
-    let [soft, hard] = &mut retry.classes;
-    map_rows(&buf.kept, soft, &mut retry.soft, false);
-    map_rows(&buf.counted, hard, &mut retry.soft, false);
-
-    if firsts {
-        pools.first.listed(&pools.table, &mut retry.soft);
-        buf.kept.clear();
-        buf.kept.extend(
-            buf.counted
-                .iter()
-                .copied()
-                .filter(|&i| retry.soft.has(decodes[i as usize].pair_class)),
-        );
-        let [first_soft, first_hard] = &mut retry.firsts;
-        if buf.kept.is_empty() {
-            first_soft.clear();
-            first_hard.clear();
-        } else {
-            map_rows(&buf.kept, first_hard, &mut retry.soft, true);
-            run_soft_tiers(profile, facts, decodes, pass_cx, buf);
-            map_rows(&buf.kept, first_soft, &mut retry.soft, true);
-        }
-    } else {
-        retry.firsts[0].clear();
-        retry.firsts[1].clear();
     }
-    retry.active = true;
+    all
 }
 
-fn passes_soft(
-    mode: SoftMode<'_>,
-    profile: &super::Profile,
-    facts: &RequestFacts<'_>,
-    d: &Candidate,
-    cx: &Constraints<'_>,
-) -> bool {
-    match mode {
-        SoftMode::None => true,
-        SoftMode::One(s) => s.keep(facts, d, cx),
-        SoftMode::Staged { row_wise: true } => profile
-            .filters
-            .iter()
-            .filter(|f| f.soft() && f.name() != NotTried.name())
-            .all(|s| s.keep(facts, d, cx)),
-        SoftMode::Staged { row_wise: false } => false,
+fn note_u64(
+    mask: u64,
+    (best, seen): (&mut u64, bool),
+    first: Option<(&mut u64, bool)>,
+) -> (std::cmp::Ordering, std::cmp::Ordering) {
+    let rank = |b: &mut u64, s: bool| {
+        if !s || mask > *b {
+            *b = mask;
+            std::cmp::Ordering::Greater
+        } else if mask == *b {
+            std::cmp::Ordering::Equal
+        } else {
+            std::cmp::Ordering::Less
+        }
+    };
+    (
+        rank(best, seen),
+        first.map_or(std::cmp::Ordering::Less, |(b, s)| rank(b, s)),
+    )
+}
+
+fn rank_words(row: &[u64], best: &mut [u64], seen: bool) -> std::cmp::Ordering {
+    let ord = if seen {
+        row.cmp(best)
+    } else {
+        std::cmp::Ordering::Greater
+    };
+    if ord == std::cmp::Ordering::Greater {
+        best.copy_from_slice(row);
     }
+    ord
 }
 
 fn trim_tiers(open: usize, [soft, hard]: &mut [Vec<u32>; 2]) -> bool {
     if soft.len() == open {
         soft.clear();
         hard.clear();
-    } else if hard.len() == open {
+    } else if hard.len() == open || hard.len() == soft.len() {
         hard.clear();
     }
     !soft.is_empty() || !hard.is_empty()
@@ -435,25 +446,35 @@ fn scan_steered_decodes(
     mode: SoftMode<'_>,
     scratch: &mut Scratch,
 ) -> (u32, u32) {
+    use std::cmp::Ordering;
+
     let decodes = pools.decodes;
     let table = pools.table;
     let tabled = !table.is_empty();
     let width = if tabled { table.width() } else { 0 };
     scratch.classes.clear();
     scratch.retry.active = false;
-    let staged = matches!(mode, SoftMode::Staged { .. });
-    if staged {
-        scratch.decode.kept.clear();
-    }
+    let track_first = tabled && !pools.first.is_empty() && !matches!(mode, SoftMode::None);
     if tabled {
         scratch.marks.reset(width);
         scratch.retry.hard.reset(width);
         scratch.retry.soft.reset(width);
+        if track_first {
+            pools.first.listed(&table, &mut scratch.retry.first_listed);
+            scratch.retry.first_soft.reset(width);
+        }
     } else {
         scratch.retry.classes[0].clear();
         scratch.retry.classes[1].clear();
         scratch.retry.firsts[0].clear();
         scratch.retry.firsts[1].clear();
+    }
+    if let SoftMode::Words { count, .. } = mode {
+        let nwords = count.div_ceil(64);
+        for w in &mut scratch.retry.words {
+            w.clear();
+            w.resize(nwords, 0);
+        }
     }
     let mut soft_closed = width.saturating_sub(1);
     if tabled && !asked_whole && soft_closed == 0 {
@@ -473,9 +494,13 @@ fn scan_steered_decodes(
     let mut saw_tried = pools.decode_places.is_some();
     let mut any_hard = false;
     let mut any_untried = false;
-    // Detect tried membership before hard filters so an open breaker keeps steering active, while
-    // tracking untried hard/soft decode classes in bitsets so the loop exits once every class in
-    // `table` has an untried soft-passing decoder.
+    let mut any_first_untried = false;
+    let mut at_top = false;
+    let mut best_mask = 0u64;
+    let mut first_best_mask = 0u64;
+    let row_wise = mode.row_wise();
+    // Ordered `retain_soft` stages keep exactly the rows achieving the lexicographic-max pass
+    // bitmask, so tracking the best mask per scope builds all retry tiers in this one decode pass.
     for d in places::rows(decodes, tried_cx) {
         #[cfg(test)]
         DECODE_PARTNER_ROWS.with(|n| n.set(n.get() + 1));
@@ -488,7 +513,7 @@ fn scan_steered_decodes(
             if !in_table {
                 continue;
             }
-            if scratch.retry.soft.has(class) {
+            if at_top && scratch.retry.soft.has(class) {
                 if !saw_tried && is_tried(d) {
                     saw_tried = true;
                 }
@@ -518,27 +543,111 @@ fn scan_steered_decodes(
         if tried {
             continue;
         }
-        any_untried = true;
-        if staged {
-            scratch.decode.kept.push(d.position);
-        }
-        let soft_ok = passes_soft(mode, &profile, tried_facts, d, hard_cx);
         if tabled {
             scratch.retry.hard.insert(class);
-            if soft_ok && !scratch.retry.soft.has(class) {
-                scratch.retry.soft.insert(class);
-                soft_closed -= 1;
-                if soft_closed == 0 && !asked_whole {
-                    break;
+            if row_wise && at_top && scratch.retry.soft.has(class) {
+                continue;
+            }
+        } else if !matches!(mode, SoftMode::None) {
+            scratch.retry.classes[1].push(class);
+        }
+        let first_entry = track_first && scratch.retry.first_listed.has(class);
+        let (ord, first_ord, is_top) = match mode {
+            SoftMode::None => (
+                if any_untried {
+                    Ordering::Equal
+                } else {
+                    Ordering::Greater
+                },
+                Ordering::Less,
+                true,
+            ),
+            SoftMode::One(s) => {
+                let mask = u64::from(s.keep(tried_facts, d, hard_cx)) << 63;
+                let first = first_entry.then_some((&mut first_best_mask, any_first_untried));
+                let (o, fo) = note_u64(mask, (&mut best_mask, any_untried), first);
+                (o, fo, mask != 0)
+            }
+            SoftMode::Bits { all_mask, row_wise } => {
+                let floor = if !any_untried || (first_entry && !any_first_untried) {
+                    0
+                } else if first_entry {
+                    best_mask.min(first_best_mask)
+                } else {
+                    best_mask
+                };
+                match eval_soft_bits(
+                    (&profile, tried_facts, hard_cx),
+                    d,
+                    all_mask,
+                    row_wise,
+                    floor,
+                ) {
+                    Some(mask) => {
+                        let first =
+                            first_entry.then_some((&mut first_best_mask, any_first_untried));
+                        let (o, fo) = note_u64(mask, (&mut best_mask, any_untried), first);
+                        (o, fo, mask == all_mask)
+                    }
+                    None => (Ordering::Less, Ordering::Less, false),
                 }
             }
-        } else if !staged {
-            if soft_ok {
-                scratch.retry.classes[0].push(class);
+            SoftMode::Words { .. } => {
+                let [row_w, best_w, first_w] = &mut scratch.retry.words;
+                let is_top = eval_soft_words((&profile, tried_facts, hard_cx), d, row_w);
+                let ord = rank_words(row_w, best_w, any_untried);
+                let first_ord = if first_entry {
+                    rank_words(row_w, first_w, any_first_untried)
+                } else {
+                    Ordering::Less
+                };
+                (ord, first_ord, is_top)
             }
-            if !matches!(mode, SoftMode::None) {
-                scratch.retry.classes[1].push(class);
+        };
+        match ord {
+            Ordering::Greater => {
+                if tabled {
+                    scratch.retry.soft.reset(width);
+                    scratch.retry.soft.insert(class);
+                    if is_top {
+                        at_top = true;
+                        soft_closed = width.saturating_sub(1) - 1;
+                    }
+                } else {
+                    scratch.retry.classes[0].clear();
+                    scratch.retry.classes[0].push(class);
+                }
             }
+            Ordering::Equal => {
+                if tabled {
+                    if !scratch.retry.soft.has(class) {
+                        scratch.retry.soft.insert(class);
+                        if is_top {
+                            soft_closed -= 1;
+                        }
+                    }
+                } else {
+                    scratch.retry.classes[0].push(class);
+                }
+            }
+            Ordering::Less => {}
+        }
+        if first_entry {
+            match first_ord {
+                Ordering::Greater => {
+                    scratch.retry.first_soft.reset(width);
+                    scratch.retry.first_soft.insert(class);
+                }
+                Ordering::Equal => {
+                    scratch.retry.first_soft.insert(class);
+                }
+                Ordering::Less => {}
+            }
+            any_first_untried = true;
+        }
+        any_untried = true;
+        if tabled && soft_closed == 0 && !asked_whole {
+            break;
         }
     }
     if !any_hard {
@@ -558,46 +667,51 @@ fn scan_steered_decodes(
     };
     let firsts = firsts_key != 0;
     if saw_tried && any_untried && (!tabled || soft_closed != 0) {
-        if staged {
-            fill_retry_tiers(
-                pools,
-                firsts,
-                (&profile, tried_facts, hard_cx),
-                &mut scratch.decode,
-                &mut scratch.retry,
-            );
-        } else {
-            let need_hard = !matches!(mode, SoftMode::None);
-            let [soft, hard] = &mut scratch.retry.classes;
-            if tabled {
-                table.open(&scratch.retry.soft, soft);
-                if need_hard {
-                    table.open(&scratch.retry.hard, hard);
-                } else {
-                    hard.clear();
-                }
+        let nonzero = |mask: u64, slot: usize| match mode {
+            SoftMode::None => false,
+            SoftMode::One(_) | SoftMode::Bits { .. } => mask != 0,
+            SoftMode::Words { .. } => scratch.retry.words[slot].iter().any(|&w| w != 0),
+        };
+        let best_nonzero = nonzero(best_mask, 1);
+        let [soft, hard] = &mut scratch.retry.classes;
+        if tabled {
+            table.open(&scratch.retry.soft, soft);
+            if best_nonzero {
+                table.open(&scratch.retry.hard, hard);
             } else {
-                soft.sort_unstable();
-                soft.dedup();
+                hard.clear();
+            }
+        } else {
+            soft.sort_unstable();
+            soft.dedup();
+            if best_nonzero {
                 hard.sort_unstable();
                 hard.dedup();
-            }
-            let mut active = trim_tiers(scratch.classes.len(), &mut scratch.retry.classes);
-            let [first_soft, first_hard] = &mut scratch.retry.firsts;
-            if firsts {
-                pools.first.open(&table, &scratch.retry.soft, first_soft);
-                if need_hard {
-                    pools.first.open(&table, &scratch.retry.hard, first_hard);
-                } else {
-                    first_hard.clear();
-                }
-                active |= trim_tiers(scratch.firsts.len(), &mut scratch.retry.firsts);
             } else {
-                first_soft.clear();
+                hard.clear();
+            }
+        }
+        let mut active = trim_tiers(scratch.classes.len(), &mut scratch.retry.classes);
+        let first_nonzero = track_first && any_first_untried && nonzero(first_best_mask, 2);
+        let [first_soft, first_hard] = &mut scratch.retry.firsts;
+        if firsts && (!track_first || any_first_untried) {
+            let bits = if track_first {
+                &scratch.retry.first_soft
+            } else {
+                &scratch.retry.soft
+            };
+            pools.first.open(&table, bits, first_soft);
+            if first_nonzero {
+                pools.first.open(&table, &scratch.retry.hard, first_hard);
+            } else {
                 first_hard.clear();
             }
-            scratch.retry.active = active;
+            active |= trim_tiers(scratch.firsts.len(), &mut scratch.retry.firsts);
+        } else {
+            first_soft.clear();
+            first_hard.clear();
         }
+        scratch.retry.active = active;
     }
     (key, firsts_key)
 }
@@ -647,6 +761,105 @@ fn steer_open_decodes(
         }
     }
     (key, firsts_key)
+}
+
+#[cold]
+#[inline(never)]
+fn try_steer_decodes(
+    pools: &PairPools<'_>,
+    (decode_profile, decode_facts, decode_cx): (Planned<'_>, &RequestFacts<'_>, &Constraints<'_>),
+    prefill_target: Option<u32>,
+    asked_whole: bool,
+    vetoed: AllVetoed,
+    scratch: &mut Scratch,
+) -> Option<(u32, u32)> {
+    (prefill_target.or(decode_cx.target_worker).is_none()
+        && can_steer_decodes(pools, &decode_profile, decode_facts, decode_cx))
+    .then(|| {
+        steer_open_decodes(
+            pools,
+            (decode_profile, decode_facts, decode_cx),
+            asked_whole,
+            vetoed,
+            scratch,
+        )
+    })
+}
+
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a side's run, its retry tiers and the room of its decision"
+)]
+fn run_prefill_side(
+    profile: Planned<'_>,
+    index: u16,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    prefills: &[Candidate],
+    fold: Option<RowTests>,
+    cx: &Constraints<'_>,
+    scratch: &mut Scratch,
+    firsts: bool,
+    turns: bool,
+    room: &mut Decision,
+) {
+    let shown: &[u32] = if firsts {
+        &scratch.firsts
+    } else {
+        &scratch.classes
+    };
+    let set = Set::side(prefills, None, Some(shown)).folded(fold);
+    if scratch.retry.active {
+        run_pair_side_preferred(
+            profile,
+            index,
+            facts,
+            pool,
+            set,
+            cx,
+            &mut scratch.single,
+            &mut scratch.retry,
+            firsts,
+            turns,
+            room,
+        );
+    } else {
+        run_pair_side(
+            profile,
+            index,
+            facts,
+            pool,
+            set,
+            cx,
+            &mut scratch.single,
+            turns,
+            room,
+        );
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a side's run, its retry tiers and the room of its decision"
+)]
+fn run_pair_side_preferred(
+    profile: Planned<'_>,
+    index: u16,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    set: Set<'_>,
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+    retry: &mut super::RetryTiers,
+    firsts: bool,
+    turns: bool,
+    room: &mut Decision,
+) {
+    let held = super::PreferredTiers::enter(buf, retry, firsts);
+    run_pair_side(profile, index, facts, pool, set, cx, held.buf, turns, room);
 }
 
 impl Engine {
@@ -757,23 +970,22 @@ impl Engine {
             "the first partners do not stand within the pair table: {:?}",
             pools.first.within(&pools.table)
         );
-        let table = pools.table;
-        // A filter the engine does not hold itself is asked about every decode all the same, in the
-        // pass's order: what it keeps of its asks stands.
-        let asked_whole = self.row_tests[usize::from(decode_index)].is_none();
-        let steer = (!decode_facts.tried.is_empty() || !decode_cx.excluded.is_empty())
-            && cx.target_worker.or(decode_cx.target_worker).is_none()
-            && can_steer_decodes(&pools, &decode_profile, &decode_facts, decode_cx);
         // The prefill pool narrows to prefills with a partner the decode hard filters keep, before
         // the prefill picker truncates to its targets, so a pair that exists is found.
-        let (mut key, firsts_key) = if steer {
-            steer_open_decodes(
+        let steered = if !decode_facts.tried.is_empty() || !decode_cx.excluded.is_empty() {
+            try_steer_decodes(
                 &pools,
                 (decode_profile, &decode_facts, decode_cx),
-                asked_whole,
+                cx.target_worker,
+                self.row_tests[usize::from(decode_index)].is_none(),
                 vetoed,
                 scratch,
             )
+        } else {
+            None
+        };
+        let (mut key, firsts_key) = if let Some(steered) = steered {
+            steered
         } else {
             let mut open = places::rows(decodes, decode_cx)
                 .filter(|d| {
@@ -783,7 +995,11 @@ impl Engine {
                             .all(|f| f.keep(&decode_facts, d, decode_cx))
                 })
                 .map(|d| d.pair_class);
+            let table = pools.table;
             let mut key = table.partnered(open.by_ref(), &mut scratch.classes, &mut scratch.marks);
+            // A filter the engine does not hold itself is asked about every decode all the
+            // same, in the pass's order: what it keeps of its asks stands.
+            let asked_whole = self.row_tests[usize::from(decode_index)].is_none();
             if asked_whole {
                 open.for_each(drop);
             }
@@ -819,7 +1035,6 @@ impl Engine {
             (key, firsts_key)
         };
         scratch.single.no_lift();
-        scratch.decode.no_lift();
         // The lifted constraints are a second value beside the stated ones, which the pair's
         // default still reads: it judges the pool with no lift.
         let lifted_run = self.weighing_lift(prefill_index, vetoed, cx);
@@ -844,21 +1059,16 @@ impl Engine {
             undecided()
         };
         if !placed {
-            let shown: &[u32] = if firsts {
-                &scratch.firsts
-            } else {
-                &scratch.classes
-            };
-            run_pair_side(
+            run_prefill_side(
                 prefill_profile,
                 prefill_index,
                 &prefill_facts,
                 pool,
-                Set::side(prefills, None, Some(shown))
-                    .preferring(scratch.retry.tiers(firsts))
-                    .folded(prefill_fold()),
+                prefills,
+                prefill_fold(),
                 run_cx,
-                &mut scratch.single,
+                scratch,
+                firsts,
                 self.set_turns[usize::from(prefill_index)],
                 &mut prefill,
             );
@@ -912,16 +1122,16 @@ impl Engine {
                         scratch,
                     );
                 } else {
-                    run_pair_side(
+                    run_prefill_side(
                         prefill_profile,
                         prefill_index,
                         &prefill_facts,
                         pool,
-                        Set::side(prefills, None, Some(&scratch.classes))
-                            .preferring(scratch.retry.tiers(false))
-                            .folded(prefill_fold()),
+                        prefills,
+                        prefill_fold(),
                         run_cx,
-                        &mut scratch.single,
+                        scratch,
+                        false,
                         self.set_turns[usize::from(prefill_index)],
                         &mut prefill,
                     );

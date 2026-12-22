@@ -8569,3 +8569,94 @@ fn classic_pair_retry_preserves_strict_prefill_target_index() {
         "retry narrowing must not shift ConsistentHashing strict prefill target index 0"
     );
 }
+
+#[test]
+fn classic_pair_retry_does_not_empty_prefills_when_decode_room_flips_mid_pass() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let registry = WorkerRegistry::new();
+    let p1 = Arc::new(
+        BasicWorkerBuilder::new("grpc://p1:8000")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Prefill)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .label("pairing_protocol", "pair-a")
+            .health_config(no_health_check())
+            .build(),
+    );
+    let p2 = Arc::new(
+        BasicWorkerBuilder::new("grpc://p2:8000")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Prefill)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .label("pairing_protocol", "pair-b")
+            .health_config(no_health_check())
+            .build(),
+    );
+    let d1 = Arc::new(
+        BasicWorkerBuilder::new("grpc://d1:9000")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .label("pairing_protocol", "pair-a")
+            .label("max_running_requests", "1")
+            .health_config(no_health_check())
+            .build(),
+    );
+    let d2 = Arc::new(
+        BasicWorkerBuilder::new("grpc://d2:9000")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .label("pairing_protocol", "pair-b")
+            .label("max_running_requests", "1")
+            .health_config(no_health_check())
+            .build(),
+    );
+    for w in [&p1, &p2, &d1, &d2] {
+        registry.register(Arc::clone(w) as Arc<dyn Worker>).unwrap();
+    }
+
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let snapshot = registry.get_routing_snapshot(MODEL);
+    let pairs = snapshot.pd_pairs(PdWire::Grpc, PdPairingMode::Strict);
+    let d2_ref = Arc::clone(&d2);
+    let d2_checks = AtomicUsize::new(0);
+    // Simulate a concurrent request taking d2's last room between the retry existence check and
+    // retain pass (3rd check of d2 on the old multi-pass filter; never reached during retry
+    // narrowing in one pass).
+    let filter = |w: &dyn Worker| {
+        if w.base_url() == "grpc://d2:9000" && d2_checks.fetch_add(1, Ordering::Relaxed) == 2 {
+            let _ = d2_ref.try_admit_pd(1, 1);
+        }
+        true
+    };
+    let tried = ["grpc://d1:9000".to_string()];
+    let picked = select_pair(
+        &registry,
+        &policies,
+        MODEL,
+        &pairs,
+        None,
+        None,
+        PlacementInputs {
+            tried: &tried,
+            candidate_filter: Some(&filter),
+            ..PlacementInputs::default()
+        },
+        Stated::nothing,
+        None,
+    )
+    .expect("retry narrowing must not empty open prefills when decode room flips mid-pass");
+    assert_eq!(picked.prefill.worker().base_url(), "grpc://p2:8000");
+    assert_eq!(picked.decode.worker().base_url(), "grpc://d2:9000");
+    assert!(
+        d2_checks.load(Ordering::Relaxed) <= 3,
+        "retry narrowing must scan each prefill partner at most once (got {} checks)",
+        d2_checks.load(Ordering::Relaxed)
+    );
+}

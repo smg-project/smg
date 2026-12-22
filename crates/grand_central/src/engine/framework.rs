@@ -993,24 +993,43 @@ struct RetryTiers {
     firsts: [Vec<u32>; 2],
     hard: ClassBits,
     soft: ClassBits,
+    first_listed: ClassBits,
+    first_soft: ClassBits,
+    words: [Vec<u64>; 3],
 }
 
 impl RetryTiers {
-    #[inline(always)]
-    fn tiers(&self, firsts: bool) -> Option<&[Vec<u32>; 2]> {
-        if !self.active {
-            return None;
-        }
-        let pair = if firsts { &self.firsts } else { &self.classes };
-        (!pair[0].is_empty() || !pair[1].is_empty()).then_some(pair)
-    }
-
     fn slot(&mut self, firsts: bool) -> &mut [Vec<u32>; 2] {
         if firsts {
             &mut self.firsts
         } else {
             &mut self.classes
         }
+    }
+}
+
+struct PreferredTiers<'a> {
+    buf: &'a mut Buffers,
+    slot: &'a mut [Vec<u32>; 2],
+}
+
+impl<'a> PreferredTiers<'a> {
+    #[cold]
+    #[inline(never)]
+    fn enter(buf: &'a mut Buffers, retry: &'a mut RetryTiers, firsts: bool) -> Self {
+        let slot = retry.slot(firsts);
+        std::mem::swap(&mut buf.preferred, slot);
+        buf.prefer = !buf.preferred[0].is_empty() || !buf.preferred[1].is_empty();
+        Self { buf, slot }
+    }
+}
+
+impl Drop for PreferredTiers<'_> {
+    #[cold]
+    #[inline(never)]
+    fn drop(&mut self) {
+        self.buf.prefer = false;
+        std::mem::swap(&mut self.buf.preferred, self.slot);
     }
 }
 
@@ -1116,7 +1135,9 @@ struct Buffers {
     first_alone: bool,
     whole: WholeRows,
     turnless: bool,
+    prefer: bool,
     counted: Vec<u32>,
+    preferred: [Vec<u32>; 2],
     #[cfg(feature = "in-process")]
     left: Option<DrawLeft>,
     #[cfg(feature = "in-process")]
@@ -1691,10 +1712,17 @@ impl Buffers {
         self.kept.retain(|&row| keep(row));
     }
 
+    #[inline(always)]
+    fn prefer(&mut self, candidates: &[Candidate]) {
+        if self.prefer {
+            self.prefer_classes(candidates);
+        }
+    }
+
     #[cold]
     #[inline(never)]
-    fn prefer_classes(&mut self, candidates: &[Candidate], tiers: &[Vec<u32>; 2]) {
-        let [t0, t1] = tiers;
+    fn prefer_classes(&mut self, candidates: &[Candidate]) {
+        let [t0, t1] = &self.preferred;
         if t0.is_empty() && t1.is_empty() {
             return;
         }
@@ -2653,7 +2681,7 @@ fn filter(
                     );
                 }
             }
-            set.prefer(buf);
+            buf.prefer(candidates);
             return None;
         }
     };
@@ -2669,7 +2697,7 @@ fn filter(
             retain_soft_stage(buf, s, facts, candidates, cx, &mut intact);
         }
     }
-    set.prefer(buf);
+    buf.prefer(candidates);
     None
 }
 
@@ -2914,7 +2942,6 @@ struct Set<'a> {
     candidates: &'a [Candidate],
     class: Option<&'a [u32]>,
     partnered: Option<&'a [u32]>,
-    preferred: Option<&'a [Vec<u32>; 2]>,
     fold: Option<RowTests>,
     encode: bool,
     vetoed: AllVetoed,
@@ -2934,21 +2961,9 @@ impl<'a> Set<'a> {
             candidates,
             class,
             partnered,
-            preferred: None,
             fold: None,
             encode: false,
             vetoed: AllVetoed::Unasked,
-        }
-    }
-
-    const fn preferring(self, preferred: Option<&'a [Vec<u32>; 2]>) -> Self {
-        Self { preferred, ..self }
-    }
-
-    #[inline(always)]
-    fn prefer(&self, buf: &mut Buffers) {
-        if let Some(tiers) = self.preferred {
-            buf.prefer_classes(self.candidates, tiers);
         }
     }
 
@@ -3399,8 +3414,8 @@ fn fold_side(
     cx: &Constraints<'_>,
     buf: &mut Buffers,
 ) -> bool {
-    if let Some(tiers) = set.preferred {
-        return fold_side_preferred(facts, set, tiers, cx, buf);
+    if buf.prefer {
+        return fold_side_preferred(facts, set, cx, buf);
     }
     let (tests, classes) = match side_fold(facts, set, cx) {
         SideFold::Whole(tests, classes) => (tests, classes),
@@ -3418,7 +3433,6 @@ fn fold_side(
 fn fold_side_preferred(
     facts: &RequestFacts<'_>,
     set: Set<'_>,
-    tiers: &[Vec<u32>; 2],
     cx: &Constraints<'_>,
     buf: &mut Buffers,
 ) -> bool {
@@ -3434,7 +3448,7 @@ fn fold_side_preferred(
     }
     buf.reserve(candidates.len());
     buf.kept.clear();
-    let (kept, exclusions) = (&mut buf.kept, &mut buf.exclusions);
+    let (kept, exclusions, tiers) = (&mut buf.kept, &mut buf.exclusions, &buf.preferred);
     let tried =
         uses_tried_index(tests, facts, cx).then(|| exclusions.prepare(facts.tried, cx.excluded));
     let row_tests = tests.for_tried(tried);
@@ -5069,7 +5083,6 @@ fn run_drawn_written<const AGAIN: bool>(
         candidates: rows,
         class: None,
         partnered: None,
-        preferred: None,
         fold: None,
         encode: false,
         vetoed,
@@ -9542,7 +9555,6 @@ impl Engine {
                 candidates: rows,
                 class: None,
                 partnered: None,
-                preferred: None,
                 fold: None,
                 encode: false,
                 vetoed: drawn.shadow.vetoed,
@@ -9659,7 +9671,6 @@ impl Engine {
             candidates,
             class: None,
             partnered: None,
-            preferred: None,
             fold: None,
             encode: false,
             vetoed: *vetoed,
@@ -9848,7 +9859,6 @@ impl Engine {
             candidates,
             class: None,
             partnered: None,
-            preferred: None,
             fold: None,
             encode: false,
             vetoed,
@@ -10883,6 +10893,50 @@ impl Engine {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the profile run's inputs, as run_profile takes them"
+    )]
+    fn placed_prefill_preferred<const SHADOW: bool>(
+        &self,
+        (firsts, keeps): (bool, bool),
+        binding: &Binding,
+        (index, profile): (u16, &Profile),
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        (prefills, prefill_places): (&[Candidate], Option<&FxHashMap<WorkerId, u32>>),
+        cx: &Constraints<'_>,
+        counted_full: Option<&mut bool>,
+        scratch: &mut Scratch,
+    ) -> Decision {
+        struct Restore<'a>(&'a mut Scratch, bool);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.single.prefer = false;
+                std::mem::swap(&mut self.0.single.preferred, self.0.retry.slot(self.1));
+                self.0.retry.active = true;
+            }
+        }
+        scratch.retry.active = false;
+        std::mem::swap(&mut scratch.single.preferred, scratch.retry.slot(firsts));
+        scratch.single.prefer =
+            !scratch.single.preferred[0].is_empty() || !scratch.single.preferred[1].is_empty();
+        let guard = Restore(scratch, firsts);
+        self.placed_prefill::<SHADOW>(
+            (firsts, keeps),
+            binding,
+            (index, profile),
+            facts,
+            pool,
+            (prefills, prefill_places),
+            cx,
+            counted_full,
+            guard.0,
+        )
+    }
+
     #[inline(never)]
     #[expect(
         clippy::too_many_arguments,
@@ -10900,25 +10954,30 @@ impl Engine {
         counted_full: Option<&mut bool>,
         scratch: &mut Scratch,
     ) -> Decision {
+        if scratch.retry.active {
+            return self.placed_prefill_preferred::<SHADOW>(
+                (firsts, keeps),
+                binding,
+                (index, profile),
+                facts,
+                pool,
+                (prefills, prefill_places),
+                cx,
+                counted_full,
+                scratch,
+            );
+        }
         let shown = if firsts {
             &mut scratch.firsts
         } else {
             &mut scratch.classes
         };
         let classes = std::mem::take(shown);
-        let steered = scratch.retry.active;
-        let tiers = if steered {
-            std::mem::take(scratch.retry.slot(firsts))
-        } else {
-            [Vec::new(), Vec::new()]
-        };
         #[cfg(feature = "in-process")]
         if !SHADOW && self.takes_turns[usize::from(index)] {
             scratch.single.partners = pair::prefill_set_key(&classes, cx.places, prefills.len());
         }
-        let preferred =
-            (steered && (!tiers[0].is_empty() || !tiers[1].is_empty())).then_some(&tiers);
-        let set = Set::side(prefills, None, Some(&classes)).preferring(preferred);
+        let set = Set::side(prefills, None, Some(&classes));
         let decision = self.placed_side::<false, SHADOW>(
             binding,
             index,
@@ -10932,9 +10991,6 @@ impl Engine {
             counted_full,
             scratch,
         );
-        if steered {
-            *scratch.retry.slot(firsts) = tiers;
-        }
         if firsts {
             scratch.firsts = classes;
         } else {

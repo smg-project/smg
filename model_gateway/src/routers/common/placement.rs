@@ -3859,20 +3859,39 @@ fn pair_pass(
         && !strict_target(decode_policy.as_ref(), inputs.headers)
         && !strict_target(prefill_policy.as_ref(), inputs.headers)
     {
-        let has = |&i: &usize, tried: bool, room: bool| {
+        let mut saw_tried = false;
+        let mut best = 2u8;
+        let mut tiers = Vec::with_capacity(open.len());
+        for &i in &open {
             let rt = on_own_runtime.then(|| pairs.prefill[i].metadata().spec.runtime_type);
-            pairs.partners[i].iter().any(|d| {
-                partner_open(d, rt)
-                    && was_tried(d.as_ref(), inputs.tried) == tried
-                    && (!room || pd_admission::has_free_room(d.as_ref()))
-            })
-        };
-        if open.iter().any(|i| has(i, true, false)) {
-            if open.iter().any(|i| has(i, false, true)) {
-                open.retain(|i| has(i, false, true));
-            } else if open.iter().any(|i| has(i, false, false)) {
-                open.retain(|i| has(i, false, false));
+            let mut tier = 2u8;
+            for d in pairs.partners[i].iter() {
+                if !partner_open(d, rt) {
+                    continue;
+                }
+                if was_tried(d.as_ref(), inputs.tried) {
+                    saw_tried = true;
+                } else if tier > 0 {
+                    tier = if pd_admission::has_free_room(d.as_ref()) {
+                        0
+                    } else {
+                        1
+                    };
+                }
+                if saw_tried && tier == 0 {
+                    break;
+                }
             }
+            best = best.min(tier);
+            tiers.push(tier);
+        }
+        if saw_tried && best < 2 {
+            let mut k = 0;
+            open.retain(|_| {
+                let keep = tiers[k] == best;
+                k += 1;
+                keep
+            });
         }
     }
     let mut prefill = Narrowed::at(&pairs.prefill, open);

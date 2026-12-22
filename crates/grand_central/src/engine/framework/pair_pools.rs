@@ -184,6 +184,7 @@ impl<'a> PairTable<'a> {
         Ok(())
     }
 
+    #[inline]
     pub(super) fn open(&self, marks: &ClassBits, classes: &mut Vec<u32>) -> u32 {
         classes.clear();
         if self.is_empty() {
@@ -224,7 +225,11 @@ impl<'a> PairTable<'a> {
             }
         }
         if any {
-            return self.open(marks, classes);
+            return extend_key(
+                classes,
+                self.prefill_classes()
+                    .filter(|class| self.of(class).iter().any(|&listed| marks.has(listed))),
+            );
         }
         0
     }
@@ -297,43 +302,22 @@ impl<'a> FirstPartners<'a> {
         extend_key(classes, self.lists.prefill_classes().filter(open))
     }
 
-    pub(super) fn mark(
-        table: &PairTable<'_>,
-        open: impl Iterator<Item = u32>,
-        marks: &mut ClassBits,
-    ) {
+    pub(super) const fn is_empty(&self) -> bool {
+        self.lists.classes.is_empty()
+    }
+
+    pub(super) fn listed(&self, table: &PairTable<'_>, marks: &mut ClassBits) {
         let width = table.width();
         marks.reset(width);
-        for class in open {
+        for class in self
+            .lists
+            .prefill_classes()
+            .flat_map(|c| self.of(c).iter().copied())
+        {
             if class != 0 && (class as usize) < width {
                 marks.insert(class);
             }
         }
-    }
-
-    pub(super) fn listed(&self, table: &PairTable<'_>, marks: &mut ClassBits) {
-        Self::mark(
-            table,
-            self.lists
-                .prefill_classes()
-                .flat_map(|c| self.of(c).iter().copied()),
-            marks,
-        );
-    }
-
-    pub(super) fn partnered(
-        &self,
-        table: &PairTable<'_>,
-        open: impl Iterator<Item = u32>,
-        classes: &mut Vec<u32>,
-        marks: &mut ClassBits,
-    ) {
-        if table.is_empty() {
-            classes.clear();
-            return;
-        }
-        Self::mark(table, open, marks);
-        self.open(table, marks, classes);
     }
 
     /// Checks this subset's layout and that each first partner pairs with its prefill class in

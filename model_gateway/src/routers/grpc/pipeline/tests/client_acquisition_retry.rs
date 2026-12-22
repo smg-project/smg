@@ -1433,6 +1433,16 @@ async fn local_config_refusals_return_terminal_500_without_breaker_charge() {
             .runtime_type(RuntimeType::TokenSpeed)
             .model(ModelCard::new(MODEL))
             .engine_connector(Fronting::around(Arc::new(InvalidFrontedConnector)))
+            .circuit_breaker_config(cb.clone())
+            .health_config(no_hc.clone())
+            .build(),
+    );
+    let unsupported_runtime_generic: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Generic)
+            .model(ModelCard::new(MODEL))
             .circuit_breaker_config(cb)
             .health_config(no_hc)
             .build(),
@@ -1444,6 +1454,7 @@ async fn local_config_refusals_return_terminal_500_without_breaker_charge() {
         ("not_gateways_client", not_gateway_client),
         ("fronted_invalid_back_direct", invalid_fronted_direct),
         ("fronted_invalid_back_wrapped", invalid_fronted_wrapped),
+        ("unsupported_runtime_generic", unsupported_runtime_generic),
     ] {
         let registry = Arc::new(WorkerRegistry::new());
         registry.register(Arc::clone(&worker)).expect("register");

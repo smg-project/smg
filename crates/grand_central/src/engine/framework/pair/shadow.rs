@@ -9,7 +9,8 @@ use crate::{
         decision::{Decision, LiftedVeto, PairSide, Pick, ShedReason},
         framework::{
             held_to, keeps_its_first, live_sides, reason_of, run_side_lent, shed, vetoed,
-            with_lent, AllVetoed, Buffers, Engine, Filter, Half, PairPools, Scratch, Set,
+            with_lent, AllVetoed, Buffers, Engine, Filter, Half, PairPools, PreferredTiers,
+            Scratch, Set,
         },
         view::{Constraints, PoolFacts, RequestFacts, WorkerId},
     },
@@ -120,21 +121,35 @@ impl Engine {
                     Decision::Shed(shed) => shed.reason != ShedReason::PolicyDeclined,
                     Decision::Pick(_) | Decision::Queue(_) => false,
                 };
-                let own = |classes: &[u32], tiers: Option<&[Vec<u32>; 2]>, buf: &mut Buffers| {
-                    let set = Set::side(prefills, None, Some(classes)).preferring(tiers);
-                    run_side_lent(
-                        profile,
-                        index,
-                        &prefill_facts,
-                        pool,
-                        set,
-                        run_cx,
-                        buf,
-                        None,
-                        None,
-                        ahead,
-                        &lent,
-                    )
+                let own = |firsts: bool, scratch: &mut Scratch| {
+                    let classes: &[u32] = if firsts {
+                        &scratch.firsts
+                    } else {
+                        &scratch.classes
+                    };
+                    let set = Set::side(prefills, None, Some(classes));
+                    let call = |buf: &mut Buffers| {
+                        run_side_lent(
+                            profile,
+                            index,
+                            &prefill_facts,
+                            pool,
+                            set,
+                            run_cx,
+                            buf,
+                            None,
+                            None,
+                            ahead,
+                            &lent,
+                        )
+                    };
+                    if scratch.retry.active {
+                        let held =
+                            PreferredTiers::enter(&mut scratch.single, &mut scratch.retry, firsts);
+                        call(held.buf)
+                    } else {
+                        call(&mut scratch.single)
+                    }
                 };
                 let ruled = |firsts: bool, scratch: &mut Scratch| {
                     let stated = with_lent(&prefill_facts, lent());
@@ -153,11 +168,7 @@ impl Engine {
                 let mut run = if placed {
                     ruled(false, scratch)
                 } else {
-                    own(
-                        &scratch.classes,
-                        scratch.retry.tiers(false),
-                        &mut scratch.single,
-                    )
+                    own(false, scratch)
                 };
                 // Unless a prefill waits on its limit alone, a shed among first partners runs the
                 // side again over every open class, which stand in `firsts` behind the swap.
@@ -175,11 +186,7 @@ impl Engine {
                     run = if placed {
                         ruled(true, scratch)
                     } else {
-                        own(
-                            &scratch.firsts,
-                            scratch.retry.tiers(true),
-                            &mut scratch.single,
-                        )
+                        own(true, scratch)
                     };
                 }
                 if !waits && refused(&run) {

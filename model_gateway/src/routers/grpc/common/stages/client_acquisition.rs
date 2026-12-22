@@ -19,6 +19,7 @@ use crate::routers::{
     error,
     grpc::{
         backend_client::{get_backend_client, BackendClient, FRONTED_CONNECT_FAILED, NOT_A_BACK},
+        client::UNKNOWN_RUNTIME_TYPE,
         context::{ClientSelection, WorkerSelection},
         utils::mark_error_reason,
     },
@@ -124,9 +125,9 @@ fn classify_worker_error(e: &WorkerError, engine: &str, on_breaker: impl FnOnce(
     const ERR: &str = "Failed to get backend client";
     const DIAL: &str = "Failed to get backend client: backend connection failed";
     let is_dial = |r: &str| {
-        r.strip_prefix(GRPC_CONNECT_FAILED)
-            .is_some_and(|d| d != NO_ENGINE_CONNECTOR && d != NOT_A_BACK)
-            || r.starts_with(FRONTED_CONNECT_FAILED)
+        r.strip_prefix(GRPC_CONNECT_FAILED).is_some_and(|d| {
+            d != NO_ENGINE_CONNECTOR && d != NOT_A_BACK && !d.starts_with(UNKNOWN_RUNTIME_TYPE)
+        }) || r.starts_with(FRONTED_CONNECT_FAILED)
     };
     let (msg, label) = match e {
         WorkerError::ConnectionFailed { reason: r, .. }

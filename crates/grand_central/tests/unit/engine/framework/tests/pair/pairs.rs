@@ -2554,3 +2554,391 @@ fn a_pairs_retry_preserves_decode_early_exit_when_all_classes_open() {
     );
     assert!(decision.pick().is_some());
 }
+
+#[test]
+fn a_pairs_retry_evaluates_staged_soft_filters_in_a_single_decode_pass() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    use crate::{
+        policies::passthrough::Passthrough,
+        stages::filters::{HasCapacity, HasRoom, Healthy, NotOverloaded, NotTried},
+    };
+
+    #[derive(Debug)]
+    struct CountingSoft {
+        row_wise: bool,
+        bit: u32,
+        watched_class: u32,
+        watched_calls: Arc<AtomicUsize>,
+    }
+
+    impl Filter for CountingSoft {
+        fn name(&self) -> &'static str {
+            "counting-soft"
+        }
+
+        fn soft(&self) -> bool {
+            true
+        }
+
+        fn row_wise(&self) -> bool {
+            self.row_wise
+        }
+
+        fn refuses_by_reports(&self) -> bool {
+            false
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
+            if c.pair_class == self.watched_class {
+                self.watched_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            (c.in_flight & self.bit) != 0
+        }
+    }
+
+    let row = |pos: u32, id: u64, class: u32, room: bool, flags: u32| Candidate {
+        id: WorkerId(id),
+        position: pos,
+        pair_class: class,
+        has_capacity: true,
+        has_room: room,
+        in_flight: flags,
+        ..candidate(pos, 0)
+    };
+    let make_prefill = || Profile {
+        name: "prefill".into(),
+        filters: vec![
+            Box::new(Healthy),
+            Box::new(NotOverloaded),
+            Box::new(HasCapacity),
+            Box::new(NotTried),
+        ],
+        scorers: Vec::new(),
+        picker: Box::new(Passthrough),
+    };
+
+    // Topology with FirstPartners:
+    // P1: table {1, 2, 3}, first {1 (D0 tried), 2 (full)} + fallback 3 (free, passes s1)
+    // P2: table {4}, first {4 (free, fails s1)}
+    let t_ends = [3, 4];
+    let t_classes = [1, 2, 3, 4];
+    let f_ends = [2, 3];
+    let f_classes = [1, 2, 4];
+    let prefills = [row(0, 10, 1, true, 0), row(1, 11, 2, true, 0)];
+    let mut decodes = vec![
+        row(0, 200, 1, true, 1),
+        row(1, 201, 2, false, 0),
+        row(2, 202, 2, false, 0),
+    ];
+    for i in 0..10u32 {
+        decodes.push(row(3 + i, 300 + u64::from(i), 3, true, 1));
+    }
+    decodes.push(row(13, 400, 4, true, 0));
+
+    // Cases A & B: both row-wise and non-row-wise staged soft filters must inspect non-chosen
+    // class-3 fallback decodes at most once (zero rescans via fill_retry_tiers / run_soft_tiers)
+    // while still picking P2/D(13) over P1's unusable fallback.
+    for row_wise in [true, false] {
+        let watched_calls = Arc::new(AtomicUsize::new(0));
+        let decode_profile = Profile {
+            name: "decode".into(),
+            filters: vec![
+                Box::new(Healthy),
+                Box::new(NotOverloaded),
+                Box::new(HasRoom),
+                Box::new(CountingSoft {
+                    row_wise,
+                    bit: 1,
+                    watched_class: 3,
+                    watched_calls: Arc::clone(&watched_calls),
+                }),
+                Box::new(NotTried),
+            ],
+            scorers: Vec::new(),
+            picker: Box::new(Passthrough),
+        };
+        let engine = Engine::new(
+            vec![make_prefill(), decode_profile],
+            vec![Binding {
+                decode_profile: Some(1),
+                ..pair_binding()
+            }],
+            1,
+            Needs::default(),
+        );
+        let decision = engine.decide_pair(
+            &RequestFacts {
+                model: "m",
+                tried: &[WorkerId(200)],
+                ..RequestFacts::default()
+            },
+            &PoolFacts::default(),
+            PairPools {
+                prefills: &prefills,
+                decodes: &decodes,
+                table: PairTable::new(&t_ends, &t_classes),
+                first: FirstPartners::new(&f_ends, &f_classes),
+                ..PairPools::default()
+            },
+            &Constraints::default(),
+            &Constraints::default(),
+            &mut Scratch::new(),
+        );
+        let lead = decision
+            .pick()
+            .expect("pair")
+            .targets
+            .first()
+            .expect("lead");
+        assert_eq!(
+            (lead.position, lead.pair.expect("decode").decode_position),
+            (1, 13),
+            "row_wise={row_wise}: fallback class 3 must not promote P1 over P2's free first partner"
+        );
+        let calls = watched_calls.load(Ordering::Relaxed);
+        assert!(
+            calls <= 10,
+            "row_wise={row_wise}: staged soft filter rescanned 10 class-3 decodes ({calls} calls > 10)"
+        );
+        if row_wise {
+            assert_eq!(
+                calls, 1,
+                "row_wise=true: class 3 already hit all soft filters on its first decode"
+            );
+        }
+    }
+
+    // Case C: First-partner non-chosen class under non-row-wise staged filter must not be rescanned
+    // by a second run_soft_tiers pass for FirstPartners.
+    let fp_calls = Arc::new(AtomicUsize::new(0));
+    let decode_fp = Profile {
+        name: "decode".into(),
+        filters: vec![
+            Box::new(Healthy),
+            Box::new(NotOverloaded),
+            Box::new(HasRoom),
+            Box::new(CountingSoft {
+                row_wise: false,
+                bit: 1,
+                watched_class: 2,
+                watched_calls: Arc::clone(&fp_calls),
+            }),
+            Box::new(NotTried),
+        ],
+        scorers: Vec::new(),
+        picker: Box::new(Passthrough),
+    };
+    let engine_fp = Engine::new(
+        vec![make_prefill(), decode_fp],
+        vec![Binding {
+            decode_profile: Some(1),
+            ..pair_binding()
+        }],
+        1,
+        Needs::default(),
+    );
+    let decodes_fp = [
+        row(0, 200, 1, true, 1),
+        row(1, 201, 2, true, 0),
+        row(2, 202, 2, true, 0),
+        row(3, 400, 4, true, 1),
+    ];
+    let decision_fp = engine_fp.decide_pair(
+        &RequestFacts {
+            model: "m",
+            tried: &[WorkerId(200)],
+            ..RequestFacts::default()
+        },
+        &PoolFacts::default(),
+        PairPools {
+            prefills: &prefills,
+            decodes: &decodes_fp,
+            table: PairTable::new(&t_ends, &t_classes),
+            first: FirstPartners::new(&f_ends, &f_classes),
+            ..PairPools::default()
+        },
+        &Constraints::default(),
+        &Constraints::default(),
+        &mut Scratch::new(),
+    );
+    let lead_fp = decision_fp
+        .pick()
+        .expect("pair")
+        .targets
+        .first()
+        .expect("lead");
+    assert_eq!(
+        (
+            lead_fp.position,
+            lead_fp.pair.expect("decode").decode_position
+        ),
+        (1, 3),
+        "first-partner staged retry must pick P2 whose decode passes both HasRoom and s1"
+    );
+    assert_eq!(
+        fp_calls.load(Ordering::Relaxed),
+        2,
+        "non-chosen first-partner class-2 decodes must be evaluated once each, never rescanned"
+    );
+
+    // Case D: 3-stage ordered fallback under FirstPartners where fallback passes all 3 stages
+    // (0b111), while among first partners s1 empties (both 0) and s2 breaks the tie (0b101 > 0b100).
+    let noop = Arc::new(AtomicUsize::new(0));
+    let decode_three = Profile {
+        name: "decode".into(),
+        filters: vec![
+            Box::new(Healthy),
+            Box::new(NotOverloaded),
+            Box::new(HasRoom),
+            Box::new(CountingSoft {
+                row_wise: true,
+                bit: 1,
+                watched_class: 99,
+                watched_calls: Arc::clone(&noop),
+            }),
+            Box::new(CountingSoft {
+                row_wise: true,
+                bit: 2,
+                watched_class: 99,
+                watched_calls: Arc::clone(&noop),
+            }),
+            Box::new(NotTried),
+        ],
+        scorers: Vec::new(),
+        picker: Box::new(Passthrough),
+    };
+    let engine_three = Engine::new(
+        vec![make_prefill(), decode_three],
+        vec![Binding {
+            decode_profile: Some(1),
+            ..pair_binding()
+        }],
+        1,
+        Needs::default(),
+    );
+    let decodes_three = [
+        row(0, 200, 1, true, 3),
+        row(1, 201, 2, true, 0),
+        row(2, 202, 3, true, 3),
+        row(3, 203, 4, true, 2),
+    ];
+    let decision_three = engine_three.decide_pair(
+        &RequestFacts {
+            model: "m",
+            tried: &[WorkerId(200)],
+            ..RequestFacts::default()
+        },
+        &PoolFacts::default(),
+        PairPools {
+            prefills: &prefills,
+            decodes: &decodes_three,
+            table: PairTable::new(&t_ends, &t_classes),
+            first: FirstPartners::new(&f_ends, &f_classes),
+            ..PairPools::default()
+        },
+        &Constraints::default(),
+        &Constraints::default(),
+        &mut Scratch::new(),
+    );
+    let lead_three = decision_three
+        .pick()
+        .expect("pair")
+        .targets
+        .first()
+        .expect("lead");
+    assert_eq!(
+        (
+            lead_three.position,
+            lead_three.pair.expect("decode").decode_position
+        ),
+        (1, 3),
+        "first-partner 3-stage fallback must pick 0b101 (P2/D3) over 0b100 (P1/D1) despite 0b111 fallback"
+    );
+
+    // Case E: >64 soft filters (SoftMode::Words) still resolves lexicographic-max in one pass.
+    let word_calls = Arc::new(AtomicUsize::new(0));
+    let mut many_filters: Vec<Box<dyn Filter>> = vec![
+        Box::new(Healthy),
+        Box::new(NotOverloaded),
+        Box::new(HasRoom),
+    ];
+    for _ in 0..64 {
+        many_filters.push(Box::new(CountingSoft {
+            row_wise: true,
+            bit: 1,
+            watched_class: 99,
+            watched_calls: Arc::clone(&noop),
+        }));
+    }
+    many_filters.push(Box::new(CountingSoft {
+        row_wise: true,
+        bit: 2,
+        watched_class: 1,
+        watched_calls: Arc::clone(&word_calls),
+    }));
+    many_filters.push(Box::new(NotTried));
+    let engine_many = Engine::new(
+        vec![
+            make_prefill(),
+            Profile {
+                name: "decode".into(),
+                filters: many_filters,
+                scorers: Vec::new(),
+                picker: Box::new(Passthrough),
+            },
+        ],
+        vec![Binding {
+            decode_profile: Some(1),
+            ..pair_binding()
+        }],
+        1,
+        Needs::default(),
+    );
+    let ends_many = [1, 2];
+    let classes_many = [1, 2];
+    let decodes_many = [
+        row(0, 200, 1, true, 3),
+        row(1, 201, 1, true, 1),
+        row(2, 202, 2, true, 3),
+    ];
+    let decision_many = engine_many.decide_pair(
+        &RequestFacts {
+            model: "m",
+            tried: &[WorkerId(200)],
+            ..RequestFacts::default()
+        },
+        &PoolFacts::default(),
+        PairPools {
+            prefills: &prefills,
+            decodes: &decodes_many,
+            table: PairTable::new(&ends_many, &classes_many),
+            ..PairPools::default()
+        },
+        &Constraints::default(),
+        &Constraints::default(),
+        &mut Scratch::new(),
+    );
+    let lead_many = decision_many
+        .pick()
+        .expect("pair")
+        .targets
+        .first()
+        .expect("lead");
+    assert_eq!(
+        (
+            lead_many.position,
+            lead_many.pair.expect("decode").decode_position
+        ),
+        (1, 2),
+        "66-stage soft filter must prefer class 2 passing stage 66 in a single decode pass"
+    );
+    assert_eq!(
+        word_calls.load(Ordering::Relaxed),
+        1,
+        "non-chosen class-1 untried decode must be evaluated once under >64 soft filters"
+    );
+}
