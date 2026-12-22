@@ -543,7 +543,7 @@ pub struct LoadSnapshot {
     pub num_resident_tokens: Option<i64>,
 }
 
-pub(crate) fn next_incarnation(previous: u64) -> u64 {
+fn next_incarnation(previous: u64) -> u64 {
     use std::hash::{BuildHasher, RandomState};
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     loop {
@@ -560,7 +560,7 @@ struct EngineShared {
     publish_tx: mpsc::UnboundedSender<(Published, Instant)>,
     deliver_tx: mpsc::UnboundedSender<(Instant, mpsc::UnboundedSender<GenEvent>, GenEvent)>,
     kv_replay: Mutex<VecDeque<Arc<common::KvEventBatch>>>,
-    kv_incarnation: Arc<AtomicU64>,
+    kv_incarnation: AtomicU64,
     prefix_cache: bool,
     block_size: u32,
     kv_cache_groups: Vec<KvCacheGroup>,
@@ -949,21 +949,11 @@ impl Engine {
         Self::spawn_named(params, String::new(), false)
     }
 
-    pub fn spawn_named(params: EngineParams, name: String, register: bool) -> Engine {
-        let inc = Arc::new(AtomicU64::new(next_incarnation(0)));
-        Self::spawn_shared(params, name, register, inc)
-    }
-
     #[expect(
         clippy::disallowed_methods,
         reason = "engine actor self-terminates when its request channel closes"
     )]
-    pub(crate) fn spawn_shared(
-        params: EngineParams,
-        name: String,
-        register: bool,
-        kv_incarnation: Arc<AtomicU64>,
-    ) -> Engine {
+    pub fn spawn_named(params: EngineParams, name: String, register: bool) -> Engine {
         let (tx, rx) = mpsc::unbounded_channel();
         let (kv_tx, _) = broadcast::channel(params.kv_broadcast_capacity.max(1));
         let (publish_tx, publish_rx) = mpsc::unbounded_channel();
@@ -974,7 +964,7 @@ impl Engine {
             publish_tx,
             deliver_tx,
             kv_replay: Mutex::new(VecDeque::new()),
-            kv_incarnation,
+            kv_incarnation: AtomicU64::new(next_incarnation(0)),
             prefix_cache: params.prefix_cache,
             block_size: params.block_size,
             kv_cache_groups: params.kv_cache_groups.clone(),
@@ -1454,7 +1444,7 @@ impl Engine {
     /// between the two; the gateway dedups any overlap by `sequence_number`.
     pub fn subscribe_kv(&self, start_seq: u64) -> KvEventStream {
         let live_rx = self.shared.kv_tx.subscribe();
-        let mut replay: Vec<Arc<common::KvEventBatch>> = {
+        let replay: Vec<Arc<common::KvEventBatch>> = {
             let buf = self
                 .shared
                 .kv_replay
@@ -1463,10 +1453,6 @@ impl Engine {
             let first = buf.partition_point(|b| b.sequence_number <= start_seq);
             buf.range(first..).cloned().collect()
         };
-        let inc = self.kv_incarnation();
-        for batch in &mut replay {
-            Arc::make_mut(batch).publisher_incarnation = inc;
-        }
         let replay_stream = stream::iter(
             replay
                 .into_iter()

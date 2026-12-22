@@ -483,7 +483,6 @@ impl Rank {
         }
         let size = Self::reported(cfg);
         let engine = cfg.engine_for(worker);
-        let incarnation = Arc::new(AtomicU64::new(engine::next_incarnation(0)));
         (0..size)
             .map(|rank| {
                 let mut params = engine.clone();
@@ -494,7 +493,7 @@ impl Rank {
                     worker.to_string()
                 };
                 Rank {
-                    engine: Engine::spawn_shared(params, name, true, Arc::clone(&incarnation)),
+                    engine: Engine::spawn_named(params, name, true),
                     prefill_pending: Arc::new(AtomicU64::new(0)),
                     in_flight: Arc::new(AtomicUsize::new(0)),
                 }
@@ -1503,11 +1502,12 @@ impl MockScheduler {
                  and --grpc-kv-events true)",
             ));
         }
-        let inc = ranks[0].1.engine.kv_incarnation();
         let req = request.publisher_incarnation;
-        if req != 0 && req != inc {
-            let msg = format!("mock-worker: publisher incarnation {req} != {inc}; resubscribe");
-            return Err(Status::out_of_range(msg));
+        if req != 0 && !ranks.iter().any(|(_, r)| r.engine.kv_incarnation() == req) {
+            return Err(Status::out_of_range(format!(
+                "mock-worker: publisher incarnation {req} does not match any active rank; \
+                 resubscribe from zero"
+            )));
         }
         if ranks.len() > 1 && request.start_sequence_number != 0 {
             // One cursor names one rank's sequence; resuming every rank at it would silently skip
@@ -5038,7 +5038,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn multi_rank_worker_shares_and_rotates_one_kv_incarnation_across_dp_ranks() {
+    async fn multi_rank_worker_isolates_kv_incarnation_per_dp_rank() {
         let (service, _stop) = scheduler_with_ranks(2, 65_191);
         let subscribe = |incarnation: u64| {
             service.subscribe_kv_events(Request::new(common::SubscribeKvEventsRequest {
@@ -5083,37 +5083,68 @@ mod tests {
 
         let mut first = subscribe(0).await.expect("initial subscribe").into_inner();
         run_on("dp-inc-r1-a", 1, 100).await;
-        let r1_batch = next_kv(&mut first, 1).await;
-        let inc = r1_batch.publisher_incarnation;
-        assert_ne!(inc, 0);
+        let r1_before = next_kv(&mut first, 1).await;
+        let r1_inc = r1_before.publisher_incarnation;
+        assert_ne!(r1_inc, 0);
         drop(first);
 
-        let mut resumed = subscribe(inc)
+        let mut live = subscribe(r1_inc)
             .await
             .expect("reconnect with rank 1 incarnation should not return OUT_OF_RANGE")
             .into_inner();
+        let _replayed_r1 = next_kv(&mut live, 1).await;
         run_on("dp-inc-r0-a", 0, 200).await;
-        let r0_batch = next_kv(&mut resumed, 0).await;
-        assert_eq!(r0_batch.publisher_incarnation, inc);
-        drop(resumed);
+        let r0_before = next_kv(&mut live, 0).await;
+        let r0_inc = r0_before.publisher_incarnation;
+        assert_ne!(r0_inc, 0);
 
         service.ranks[1].engine.restart_publisher().await;
-        let rejected = subscribe(inc)
+        run_on("dp-inc-r0-b", 0, 300).await;
+        let r0_after = next_kv(&mut live, 0).await;
+        assert_eq!(
+            r0_after.publisher_incarnation, r0_inc,
+            "restarting rank 1 must leave rank 0's incarnation intact on an open stream"
+        );
+        assert_eq!(r0_after.sequence_number, r0_before.sequence_number + 1);
+        run_on("dp-inc-r1-b", 1, 400).await;
+        let r1_after = next_kv(&mut live, 1).await;
+        assert_ne!(r1_after.publisher_incarnation, 0);
+        assert_ne!(r1_after.publisher_incarnation, r1_inc);
+        assert_eq!(r1_after.sequence_number, 1);
+
+        let rejected = subscribe(r1_inc)
             .await
             .err()
-            .expect("stale incarnation must be rejected after restart");
+            .expect("stale rank 1 incarnation must be rejected after restart");
         assert_eq!(rejected.code(), Code::OutOfRange);
+        let still_valid = subscribe(r0_inc)
+            .await
+            .expect("unaffected rank 0 incarnation must still be accepted");
+        drop(still_valid);
 
-        let mut fresh = subscribe(0).await.expect("fresh subscribe").into_inner();
-        run_on("dp-inc-r0-b", 0, 300).await;
-        let r0_after = next_kv(&mut fresh, 0).await;
-        run_on("dp-inc-r1-b", 1, 400).await;
-        let r1_after = next_kv(&mut fresh, 1).await;
-        assert_ne!(r0_after.publisher_incarnation, 0);
-        assert_ne!(r0_after.publisher_incarnation, inc);
+        service.ranks[0].engine.restart_publisher().await;
+        run_on("dp-inc-r0-c", 0, 500).await;
+        let r0_restarted = next_kv(&mut live, 0).await;
+        assert_ne!(r0_restarted.publisher_incarnation, 0);
+        assert_ne!(r0_restarted.publisher_incarnation, r0_inc);
+        assert_eq!(r0_restarted.sequence_number, 1);
+
+        service.ranks[1].engine.restart_publisher().await;
+        run_on("dp-inc-r0-d", 0, 600).await;
+        let r0_after_r1_restart = next_kv(&mut live, 0).await;
         assert_eq!(
-            r1_after.publisher_incarnation,
-            r0_after.publisher_incarnation
+            r0_after_r1_restart.publisher_incarnation, r0_restarted.publisher_incarnation,
+            "sequential whole-worker restart must not rotate rank 0 again when rank 1 restarts"
         );
+        assert_eq!(r0_after_r1_restart.sequence_number, 2);
+        drop(live);
+
+        for stale in [r0_inc, r1_after.publisher_incarnation] {
+            let err = subscribe(stale)
+                .await
+                .err()
+                .expect("stale incarnation must be rejected after whole-worker restart");
+            assert_eq!(err.code(), Code::OutOfRange);
+        }
     }
 }
