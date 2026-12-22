@@ -4085,8 +4085,9 @@ async fn keyed_partial_wake_first_fit_rejects_verified_member_mid_restate() {
         id: u0_id,
         ..Target::default()
     };
-    let (wake_all, keyed) =
+    let (wake_all, keyed, faults) =
         admitted.restated_of_added_keyed(&target, &engine.clock, Instant::now());
+    assert_eq!(faults, 0);
     t2.join().expect("woken thread finished");
 
     assert!(
