@@ -492,20 +492,24 @@ const TAIL_KEYS: [&str; 8] = [
     "group_mask",
 ];
 
-fn tail_from(slots: [Option<Loose>; 8]) -> Option<EventTail> {
+fn tail_from(slots: [Option<Loose>; 8]) -> EventTail {
     let [medium, group_idx, kind, sliding, locality, ownership, session_id, group_mask] = slots;
-    let tail = EventTail {
+    let group_idx = match group_idx {
+        None | Some(Loose::Nil) => None,
+        // `kv_state::LiveState::lane_of` maps non-main groups to `group_idx + 1` in `u32`, so
+        // `u32::MAX` is never valid and marks any unreadable/out-of-range group for `admit`.
+        Some(raw) => Some(raw.unsigned32().unwrap_or(u32::MAX)),
+    };
+    EventTail {
         medium: medium.and_then(Loose::cow_text),
-        group_idx: group_idx.and_then(Loose::unsigned32),
+        group_idx,
         kv_cache_spec_kind: kind.and_then(Loose::cow_text),
         kv_cache_spec_sliding_window: sliding.and_then(Loose::unsigned32),
         locality: locality.and_then(Loose::cow_text),
         ownership: ownership.and_then(Loose::text),
         session_id: session_id.and_then(Loose::text),
         group_mask: group_mask.and_then(Loose::unsigned64),
-    };
-    // `kv_state::LiveState::lane_of` maps non-main groups to `group_idx + 1` in `u32`.
-    (tail.group_idx != Some(u32::MAX)).then_some(tail)
+    }
 }
 
 impl Fields {
@@ -524,9 +528,6 @@ impl Fields {
                 let Some(block_size) = self.block_size.and_then(Loose::signed) else {
                     return WireEvent::Malformed("block_size");
                 };
-                let Some(tail) = tail_from(self.tail) else {
-                    return WireEvent::Malformed("group_idx");
-                };
                 WireEvent::BlockStored(WireStored {
                     block_hashes,
                     parent_block_hash: self.parent_block_hash.and_then(|hash| hash.block_hash()),
@@ -536,14 +537,14 @@ impl Fields {
                     lora_name: self.lora_name.and_then(Loose::text),
                     cache_salt: self.cache_salt.and_then(Loose::text),
                     extra_keys: self.extra_keys,
-                    tail,
+                    tail: tail_from(self.tail),
                 })
             }
             "BlockRemoved" => match self.block_hashes {
-                Some(block_hashes) => match tail_from(self.tail) {
-                    Some(tail) => WireEvent::BlockRemoved(WireRemoved { block_hashes, tail }),
-                    None => WireEvent::Malformed("group_idx"),
-                },
+                Some(block_hashes) => WireEvent::BlockRemoved(WireRemoved {
+                    block_hashes,
+                    tail: tail_from(self.tail),
+                }),
                 None => WireEvent::Malformed("block_hashes"),
             },
             "AllBlocksCleared" => {
@@ -705,6 +706,17 @@ pub enum DropReason {
 }
 
 impl DropReason {
+    pub(crate) const ALL: [Self; 8] = [
+        Self::UnknownType,
+        Self::UnsupportedOwnership,
+        Self::NonLocalLocality,
+        Self::UnknownMedium,
+        Self::UnalignedBlocks,
+        Self::SelfReferencingHashes,
+        Self::Placeholder,
+        Self::Malformed,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::UnknownType => "unknown_type",
@@ -719,21 +731,12 @@ impl DropReason {
     }
 }
 
-struct DroppedByReason<'a>(&'a [u64; 8]);
+struct DroppedByReason<'a>(&'a [u64; DropReason::ALL.len()]);
 
 impl fmt::Debug for DroppedByReason<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut map = f.debug_map();
-        for reason in [
-            DropReason::UnknownType,
-            DropReason::UnsupportedOwnership,
-            DropReason::NonLocalLocality,
-            DropReason::UnknownMedium,
-            DropReason::UnalignedBlocks,
-            DropReason::SelfReferencingHashes,
-            DropReason::Placeholder,
-            DropReason::Malformed,
-        ] {
+        for reason in DropReason::ALL {
             let count = self.0[reason as usize];
             if count != 0 {
                 map.entry(&reason.as_str(), &count);
@@ -758,25 +761,40 @@ pub struct Counts {
     pub tail_aligned_stores: u64,
     pub group_stores: u64,
     pub group_removals: u64,
-    pub dropped: [u64; 8],
+    pub dropped: [u64; DropReason::ALL.len()],
 }
 
 impl fmt::Debug for Counts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            forwarded_stored,
+            forwarded_removed,
+            forwarded_cleared,
+            duplicate_stores,
+            bigram_stores,
+            hash_checked,
+            hash_mismatch,
+            hash_unverifiable,
+            window_only_stores,
+            tail_aligned_stores,
+            group_stores,
+            group_removals,
+            dropped,
+        } = self;
         f.debug_struct("Counts")
-            .field("forwarded_stored", &self.forwarded_stored)
-            .field("forwarded_removed", &self.forwarded_removed)
-            .field("forwarded_cleared", &self.forwarded_cleared)
-            .field("duplicate_stores", &self.duplicate_stores)
-            .field("bigram_stores", &self.bigram_stores)
-            .field("hash_checked", &self.hash_checked)
-            .field("hash_mismatch", &self.hash_mismatch)
-            .field("hash_unverifiable", &self.hash_unverifiable)
-            .field("window_only_stores", &self.window_only_stores)
-            .field("tail_aligned_stores", &self.tail_aligned_stores)
-            .field("group_stores", &self.group_stores)
-            .field("group_removals", &self.group_removals)
-            .field("dropped", &DroppedByReason(&self.dropped))
+            .field("forwarded_stored", forwarded_stored)
+            .field("forwarded_removed", forwarded_removed)
+            .field("forwarded_cleared", forwarded_cleared)
+            .field("duplicate_stores", duplicate_stores)
+            .field("bigram_stores", bigram_stores)
+            .field("hash_checked", hash_checked)
+            .field("hash_mismatch", hash_mismatch)
+            .field("hash_unverifiable", hash_unverifiable)
+            .field("window_only_stores", window_only_stores)
+            .field("tail_aligned_stores", tail_aligned_stores)
+            .field("group_stores", group_stores)
+            .field("group_removals", group_removals)
+            .field("dropped", &DroppedByReason(dropped))
             .finish()
     }
 }
