@@ -288,3 +288,49 @@ fn clearing_restate_racing_pick_does_not_expose_transient_free_or_open() {
     assert_eq!(room.load_limits.pools[0].open[0].load(SeqCst), 0);
     assert_ne!(member.load.over.load(SeqCst) & mark, 0);
 }
+
+#[test]
+fn not_ready_clearing_cas_still_recrosses_concurrent_overload() {
+    use smg_worker::{
+        test_support::{ready_worker, without_runtime_state},
+        worker::WorkerStatus,
+    };
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+    let mut r = room(vec![rule], 0);
+    let w0 = without_runtime_state(ready_worker("http://not-ready-recross:8000", super::MODEL));
+    r.ids.push(super::worker_id(&*w0));
+    r.workers = Arc::from([Arc::clone(&w0)]);
+    let start = Instant::now();
+    r.staffed(&r.loads(&[(0, 0)], start), start);
+    let room: &'static Room = Box::leak(Box::new(r));
+
+    assert!(room.pick(1, 0, Part::default()));
+    assert!(room.overloaded(0));
+
+    // Worker transitions to Draining with no runtime observer so NOT_READY is added on clear.
+    w0.set_status(WorkerStatus::Draining);
+    // Right before the clearing CAS writes NOT_READY with over_bit=0, pick 2 sees the old
+    // over_bit and skips its fetch_or.
+    super::at_the_rejudge(move || {
+        assert!(room.pick(2, 0, Part::default()));
+    });
+    room.admitted.unbook(Key::Seed(1), FIRST);
+
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("member");
+    assert_ne!(
+        member.load.over.load(SeqCst) & over_bit(0, 0),
+        0,
+        "clearing CAS that added NOT_READY must still re-cross concurrent overload"
+    );
+    assert!(
+        room.overloaded(0),
+        "worker at limit 1 must still read as overloaded when NOT_READY is stripped"
+    );
+    assert_eq!(room.load_limits.pools[0].free[0].load(SeqCst), 0);
+    assert_eq!(room.load_limits.pools[0].open[0].load(SeqCst), 0);
+}

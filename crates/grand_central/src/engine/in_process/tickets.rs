@@ -79,7 +79,7 @@ pub(crate) trait Room {
     /// No default: a default `false` would silently turn `first-fit` into `fifo`.
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool;
     /// Whether a returning booked turn still sees an open worker beyond the other turns out.
-    fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool;
+    fn turn_stands(&self, part: Part, pools: u8, band: Option<i32>) -> bool;
     fn measure(&self, band: i32) -> Measure;
     /// Whether an arrival of `band` passes now: a worker of each pool has room beyond the
     /// turns out. It takes no turn. Before the first host count it can spend the one pass.
@@ -141,8 +141,8 @@ impl<P: Deref<Target: Room>> Room for P {
         (**self).candidate(part, pools, band)
     }
 
-    fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
-        (**self).turn_stands(pools, band)
+    fn turn_stands(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+        (**self).turn_stands(part, pools, band)
     }
 
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
@@ -248,8 +248,8 @@ impl Room for Handed<'_> {
         self.left.get() && Room::candidate(self.room, part, pools, band)
     }
 
-    fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
-        Room::turn_stands(self.room, pools, band)
+    fn turn_stands(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+        Room::turn_stands(self.room, part, pools, band)
     }
 
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
@@ -2149,15 +2149,22 @@ impl File {
         held.oversized |= new_order && held.orders.capacity() > SPARE_ORDERS_CAP;
         file.tickets.insert(id, ticket);
         room.waits(true);
-        room.unbook_quiet(part, pools);
         let under = rooms.number();
+        let owned = rooms.room(&admission, &model, pools);
+        if let Some(owned) = owned
+            .as_ref()
+            .filter(|r| r.number() == room.number() && rooms.needs_unobservable_refresh(r))
+        {
+            release_left((locked, rooms), owned, (part, pools), (true, None));
+            if rooms.number() != locked.under {
+                return None;
+            }
+        } else {
+            room.unbook_quiet(part, pools);
+        }
         locked.wake(&admission, &model, room, room.entries().ages(), under, now);
         let seek_id = locked.deferred_for(&admission, &model, room, under, now)?;
-        Some(DeferredSeek(
-            seek_id,
-            under,
-            rooms.room(&admission, &model, pools)?,
-        ))
+        Some(DeferredSeek(seek_id, under, owned?))
     }
 
     fn hand_owed_of(room: &impl Room, mut wake: impl FnMut(&Handed<'_>, bool)) {
@@ -2415,12 +2422,47 @@ impl Tickets {
                             && !file.closed
                             && asked.holds
                             && !room.unstaffed()
-                            && !room.turn_stands(ticket.pools, check_band)
+                            && !room.turn_stands(ticket.part, ticket.pools, check_band)
                         {
                             let left = ticket.waiter.deadline.saturating_duration_since(now);
                             let max_wait_micros =
                                 u32::try_from(left.as_micros()).unwrap_or(u32::MAX);
                             if max_wait_micros != 0 {
+                                let terms = room.terms();
+                                let entries = room.entries();
+                                let (full, band_alone) = if put_back(id) {
+                                    (false, false)
+                                } else {
+                                    let held = locked.held.get(&*ticket.admission);
+                                    let adm = held
+                                        .is_some_and(|h| h.waiting >= u32::from(terms.queue_size));
+                                    let band = !entries.plain()
+                                        && matches!(
+                                            Held::of_entry(held, entries.of_band(ticket.band)),
+                                            OfEntry::Full
+                                        );
+                                    (adm || band, !adm && band)
+                                };
+                                if full {
+                                    let deferred = File::left(
+                                        (self, &mut locked),
+                                        (&ticket, emptied),
+                                        (TicketEnd::Client, now),
+                                        rooms,
+                                        now,
+                                    );
+                                    locked.spare_waiters.keep(ticket.waiter);
+                                    drop(locked);
+                                    self.seek_deferred(deferred, now);
+                                    return (
+                                        Admitted::Full {
+                                            retry_after_secs: terms.hint(asked.seed),
+                                            band_alone,
+                                            returned: true,
+                                        },
+                                        None,
+                                    );
+                                }
                                 let deferred = File::waits_again(
                                     &mut locked,
                                     (id, ticket),

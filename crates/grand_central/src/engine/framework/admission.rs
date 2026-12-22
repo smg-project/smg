@@ -22,7 +22,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{
     identity::basic::Worker,
     load::state::{LoadCursor, LoadSnapshot},
-    runtime::{LoadObserverGuard, WorkerLoadObserver},
+    runtime::{
+        LoadObserverGuard, ReadinessObserverGuard, WorkerLoadObserver, WorkerReadinessObserver,
+    },
 };
 
 use super::{
@@ -1004,6 +1006,7 @@ pub(super) struct Since {
     memberships: AtomicUsize,
     load: Arc<WorkerLoad>,
     object: Weak<dyn Worker>,
+    readiness_panicked: AtomicBool,
     unobservable: bool,
     /// Last unobservable count under `Admitted::kept`. Sized rechecks can skip a wake
     /// pass if load did not fall.
@@ -1043,7 +1046,7 @@ struct WorkerLoad {
     load_panicked: AtomicBool,
 }
 
-type DeferredObserverEvent = (Weak<Since>, Option<InFlightWake>, bool);
+type DeferredObserverEvent = (Weak<Since>, Option<InFlightWake>, Option<bool>);
 
 thread_local! {
     static OBSERVER_DEFER_DEPTH: Cell<u32> = const { Cell::new(0) };
@@ -1106,7 +1109,11 @@ fn observer_deferred() -> bool {
 
 #[cold]
 #[inline(never)]
-fn defer_in_flight_observer(since: Weak<Since>, wake: Option<InFlightWake>, incremented: bool) {
+fn defer_in_flight_observer(
+    since: Weak<Since>,
+    wake: Option<InFlightWake>,
+    incremented: Option<bool>,
+) {
     OBSERVER_HAS_DEFERRED.with(|has| has.set(true));
     DEFERRED_IN_FLIGHT_OBSERVERS.with(|queue| queue.borrow_mut().push((since, wake, incremented)));
 }
@@ -1133,8 +1140,16 @@ fn drain_deferred_in_flight_observers() {
     }
 }
 
-fn run_observer_event(since: &Weak<Since>, wake: Option<&InFlightWake>, incremented: bool) {
+fn run_observer_event(since: &Weak<Since>, wake: Option<&InFlightWake>, incremented: Option<bool>) {
     let Some(since) = since.upgrade() else {
+        return;
+    };
+    let Some(incremented) = incremented else {
+        if since.readiness_changed() {
+            if let Some(w) = wake {
+                (w.wake)();
+            }
+        }
         return;
     };
     if incremented {
@@ -1496,10 +1511,10 @@ struct InFlightMemberObserver {
 impl WorkerLoadObserver for InFlightMemberObserver {
     fn on_load_incremented(&self) {
         if observer_deferred() {
-            defer_in_flight_observer(self.since.clone(), self.wake.clone(), true);
+            defer_in_flight_observer(self.since.clone(), self.wake.clone(), Some(true));
             return;
         }
-        run_observer_event(&self.since, self.wake.as_ref(), true);
+        run_observer_event(&self.since, self.wake.as_ref(), Some(true));
     }
 
     fn on_load_decremented(&self) {
@@ -1511,10 +1526,20 @@ impl WorkerLoadObserver for InFlightMemberObserver {
             return;
         }
         if observer_deferred() {
-            defer_in_flight_observer(self.since.clone(), self.wake.clone(), false);
+            defer_in_flight_observer(self.since.clone(), self.wake.clone(), Some(false));
             return;
         }
-        run_observer_event(&self.since, self.wake.as_ref(), false);
+        run_observer_event(&self.since, self.wake.as_ref(), Some(false));
+    }
+}
+
+impl WorkerReadinessObserver for InFlightMemberObserver {
+    fn on_readiness_changed(&self) {
+        if observer_deferred() {
+            defer_in_flight_observer(self.since.clone(), self.wake.clone(), None);
+        } else {
+            run_observer_event(&self.since, self.wake.as_ref(), None);
+        }
     }
 }
 
@@ -1528,6 +1553,7 @@ struct Member {
     warned: u8,
     unobservable: bool,
     _observer: Option<LoadObserverGuard>,
+    _readiness_observer: Option<ReadinessObserverGuard>,
 }
 
 impl Drop for Member {
@@ -1565,6 +1591,7 @@ struct Held {
     valid_through: u64,
     /// Per-worker usage-scrape panic state (`USAGE_WARNED`, `USAGE_FAILED`, `USAGE_READ`).
     usage_panic_state: AtomicU8,
+    last_ready: bool,
     of: Vec<Member>,
 }
 
@@ -1584,6 +1611,7 @@ impl Held {
             cells: SignalCells::default(),
             valid_through: u64::MAX,
             usage_panic_state: AtomicU8::new(0),
+            last_ready: false,
             of: Vec::new(),
         }
     }
@@ -1637,10 +1665,10 @@ impl Held {
     /// [`LoadLimitRule::part`] and the controller exception in [`LoadLimits::counts_nothing`].
     fn restate(&mut self, (id, first): Key, now_micros: u64, wake_sized: bool) -> bool {
         let worker = &self.worker;
-        let ready = object_stated(&**worker).0.routable_ignoring_overload();
         let (ranks, report) = ((first, self.ranks), self.report);
         let cells = self.cells.row(0).unwrap_or_default();
         let mut reopened_for_waiters = false;
+        let mut last_ready = self.last_ready;
         for member in &mut self.of {
             let (since, pool) = (&*member.since, member.pool);
             let load_limits = &*member.load_limits;
@@ -1655,8 +1683,10 @@ impl Held {
             let window = needs_window
                 .then(|| running_window(&**worker, report.as_ref()))
                 .flatten();
-            let was = load.over.load(SeqCst);
             let turn = worker::Turn::begin(&load.restating);
+            let was = load.over.load(SeqCst);
+            let ready = object_stated(&**worker).0.routable_ignoring_overload();
+            last_ready = ready;
             let at = report
                 .filter(|(r, _)| r.source != SignalSource::None)
                 .map_or(0, |(_, a)| a);
@@ -1809,7 +1839,7 @@ impl Held {
             if recheck
                 || (is & !was & OVER_MASK != 0 && load_limits.takes_ends && since.has_sends())
             {
-                cleared |= since.stabilize(true, Some(&mut pending));
+                cleared |= since.stabilize_with(true, recheck, Some(&mut pending));
             }
             if pending.flush() {
                 load_limits.latched();
@@ -1830,14 +1860,17 @@ impl Held {
                 }
             }
         }
+        self.last_ready = last_ready;
         reopened_for_waiters
     }
 
     fn readiness_changed(&self) -> bool {
         let ready = object_stated(&*self.worker).0.routable_ignoring_overload();
-        self.of
-            .iter()
-            .any(|member| (member.since.load.over.load(Relaxed) & NOT_READY == 0) != ready)
+        self.last_ready != ready
+            || self
+                .of
+                .iter()
+                .any(|member| (member.since.load.over.load(Relaxed) & NOT_READY == 0) != ready)
     }
 
     fn holds(&self, worker: &Arc<dyn Worker>) -> bool {
@@ -1890,7 +1923,7 @@ impl Held {
             let reads_if = pool == 0 && load_limits.reads_in_flight();
             #[cfg(test)]
             tests::run_the_join_step(reads_if, &*self.worker);
-            let runtime = reads_if.then(|| self.worker.runtime_state()).flatten();
+            let runtime = self.worker.runtime_state();
             let unobservable = reads_if && runtime.is_none();
             let since = Arc::new(Since {
                 load_limits: Arc::clone(load_limits),
@@ -1899,16 +1932,26 @@ impl Held {
                 memberships: AtomicUsize::new(1),
                 load,
                 object: Arc::downgrade(&self.worker),
+                readiness_panicked: AtomicBool::new(false),
                 unobservable,
                 last_unobservable_in_flight: AtomicI64::new(0),
             });
-            let observer = runtime.map(|runtime| {
-                let obs: Arc<dyn WorkerLoadObserver> = Arc::new(InFlightMemberObserver {
-                    since: Arc::downgrade(&since),
-                    wake: wake.cloned(),
-                });
-                runtime.register_load_observer(obs)
-            });
+            let (observer, readiness_observer) = match runtime {
+                Some(runtime) => {
+                    let obs = Arc::new(InFlightMemberObserver {
+                        since: Arc::downgrade(&since),
+                        wake: wake.cloned(),
+                    });
+                    let load = reads_if.then(|| {
+                        runtime
+                            .register_load_observer(Arc::clone(&obs) as Arc<dyn WorkerLoadObserver>)
+                    });
+                    let ready = runtime
+                        .register_readiness_observer(obs as Arc<dyn WorkerReadinessObserver>);
+                    (load, Some(ready))
+                }
+                None => (None, None),
+            };
             if unobservable {
                 load_limits.unobservable_joined();
             }
@@ -1921,6 +1964,7 @@ impl Held {
                 warned: 0,
                 unobservable,
                 _observer: observer,
+                _readiness_observer: readiness_observer,
             });
             return true;
         }
@@ -1948,11 +1992,10 @@ impl Held {
         rule: &LoadLimitRule,
         held: &mut (f64, f64, u32),
     ) {
-        for member in self
-            .of
-            .iter()
-            .filter(|member| member.since.stands_in(limits, rule.pool))
-        {
+        for member in self.of.iter().filter(|member| {
+            member.since.stands_in(limits, rule.pool)
+                && member.since.load.over.load(Relaxed) & NOT_READY == 0
+        }) {
             if let Some(Some((used, cap, _))) = member.parts.get(at) {
                 if rule.unbound(*cap) {
                     held.2 += 1;
@@ -2725,6 +2768,7 @@ impl Admitted {
         (clock, now): (&DecisionClock, Instant),
         deferred: &mut DeferredDrops,
     ) -> bool {
+        let _defer = defer_in_flight_observers();
         let mut kept = self.kept.lock();
         let Kept {
             known,
@@ -2791,6 +2835,7 @@ impl Admitted {
     pub(crate) fn recheck_unobservable_in_flight(&self, load_limits: &LoadLimits) -> bool {
         #[cfg(test)]
         run_the_unobservable_recheck_step(self.kept.is_locked());
+        let _defer = defer_in_flight_observers();
         let kept = self.kept.lock();
         let stale_gen = load_limits.unobservable_stale_gen();
         let mut reopened = false;
@@ -2814,6 +2859,7 @@ impl Admitted {
     }
 
     pub(crate) fn reported(&self, loads: &Arc<LoadSnapshot>, clock: &DecisionClock, now: Instant) {
+        let _defer = defer_in_flight_observers();
         let mut kept = self.kept.lock();
         kept.latest = self.has_load_limits().then(|| Arc::clone(loads));
         let _ = self.restated(&mut kept, Update::Publication, None, clock, now);
@@ -2825,6 +2871,7 @@ impl Admitted {
     pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) -> DeferredDrops {
         let mut deferred = DeferredDrops::default();
         {
+            let _defer = defer_in_flight_observers();
             let mut kept = self.kept.lock();
             let _ = self.restated(&mut kept, Update::Sweep, Some(&mut deferred), clock, now);
             for known in &kept.known {
@@ -3204,9 +3251,10 @@ impl Admitted {
     ) -> bool {
         let now_micros = clock.micros(now);
         let decode = went.pair.map(|pair| (pair.decode_id, pair.decode_dp_rank));
+        let mut reopened_for_waiters = false;
+        let _defer = defer_in_flight_observers();
         let mut kept = self.kept.lock();
         let Kept { known, workers, .. } = &mut *kept;
-        let mut reopened_for_waiters = false;
         for (id, rank) in [Some((went.id, went.dp_rank)), decode]
             .into_iter()
             .flatten()
@@ -3222,6 +3270,7 @@ impl Admitted {
         }
         self.latched(known);
         drop(kept);
+        drop(_defer);
         reopened_for_waiters | self.takes_owed()
     }
 

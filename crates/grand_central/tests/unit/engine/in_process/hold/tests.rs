@@ -2164,3 +2164,46 @@ async fn a_delayed_poll_stamped_before_dispatch_does_not_clear_in_flight_send_cr
     engine.admitted_loads(&running_snapshot(&[(&w0, 3)], t_deliver), t_deliver);
     assert_eq!(engine.turn(fifth).await, Turn::Now);
 }
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn draining_worker_below_limit_closes_open_for_returning_turn_and_recovers_on_ready() {
+    use std::time::Duration;
+
+    let engine = hosted(&churn_spec(4));
+    let w0 = ready_worker("http://drain-open-w0:8000", MODEL);
+    let w1 = ready_worker("http://drain-open-w1:8000", MODEL);
+    let start = Instant::now();
+    engine.admitted_loads(&running_snapshot(&[(&w0, 4), (&w1, 4)], start), start);
+
+    let list = PublishedList::new(Arc::from([Arc::clone(&w0), Arc::clone(&w1)]));
+    let req = request(-100, 0, None, WorkerLists::Single(list.lent()));
+    let Err(Unplaced::Held(ticket)) = engine.place(&req) else {
+        panic!("must hold when both workers are at limit 4");
+    };
+
+    // Open w1 below its limit so the ticket gets a booked turn.
+    let t1 = start + Duration::from_millis(50);
+    engine.admitted_loads(&running_snapshot(&[(&w0, 4), (&w1, 3)], t1), t1);
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+
+    // w1 begins draining while below limit, with no overload clear and no restate before return.
+    w1.set_status(WorkerStatus::Draining);
+    let retry = request(-100, 0, Some(ticket), WorkerLists::Single(list.lent()));
+    let Err(Unplaced::Held(again)) = engine.place(&retry) else {
+        panic!("returning turn must not place onto full survivor w0 when w1 started draining");
+    };
+    assert_eq!(again.id, ticket.id);
+
+    // Returning w1 to Ready reopens capacity via the readiness observer without waiting for sweep.
+    w1.set_status(WorkerStatus::Ready);
+    assert_eq!(engine.turn(again).await, Turn::Now);
+    let placed = engine
+        .place(&request(
+            -100,
+            0,
+            Some(again),
+            WorkerLists::Single(list.lent()),
+        ))
+        .expect("w1 accepts turn after returning to Ready");
+    assert_eq!(placed.worker.url(), w1.url());
+}

@@ -36,9 +36,10 @@ impl Room for LoadLimits {
         }
     }
 
-    fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
-        let level = band.map_or(0, |band| self.entries().level_of(band));
-        Self::turn_stands(self, pools, level)
+    fn turn_stands(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+        let entries = self.entries();
+        let (level, sized) = band.map_or((0, false), |b| (entries.level_of(b), entries.sizes(b)));
+        Self::turn_stands(self, part, pools, level, sized)
     }
 
     fn arrives(&self, part: Part, _: u8, band: i32) -> bool {

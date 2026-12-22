@@ -76,6 +76,7 @@ impl Admitted {
         let at = clock.micros(now);
         let due = |through| through == 0 || at > through;
         if due(through) {
+            let _defer = super::defer_in_flight_observers();
             let mut kept = self.kept.lock();
             if due(self.valid_through.load(Relaxed)) {
                 return self.restated(&mut kept, Update::Refresh, None, clock, now);
@@ -307,15 +308,7 @@ impl LoadLimits {
         if !unreported {
             return delta;
         }
-        let of = |w| {
-            let strip = if w & UNREPORTED != 0 {
-                self.report_rules
-            } else {
-                0
-            };
-            has_room(w & self.queue_rules & !strip, level)
-        };
-        i32::from(of(is)) - i32::from(of(was))
+        i32::from(self.has_open(is, level)) - i32::from(self.has_open(was, level))
     }
 
     /// Apply the transition that actually won the exchange, even if another writer followed.
@@ -376,12 +369,11 @@ impl LoadLimits {
     }
 }
 
-/// Defers `+free` deltas produced by clearing CAS transitions in [`Since::stabilize`]
-/// until the follow-up re-cross finishes, and absorbs matching `-free` deltas from
-/// re-crosses or subsequent set transitions so `PoolRoom::free` never transiently
-/// exceeds its true count and a self-canceling re-cross does not spuriously dip
-/// `free` or close the latch, while guaranteeing every remaining delta is flushed on
-/// drop.
+/// Defers positive `free` and `open` deltas across [`Since::stabilize_with`] and
+/// [`Since::restated`] (including follow-up re-crosses and post-restate rechecks),
+/// cancelling negative deltas against buffered positives so published counts never
+/// transiently overshoot and self-canceling re-crosses do not spuriously close the
+/// latch. Any remaining deltas flush on [`Self::flush`] or drop.
 pub(super) struct PendingFree<'a> {
     load_limits: &'a LoadLimits,
     pool: usize,
@@ -402,11 +394,11 @@ impl<'a> PendingFree<'a> {
         }
     }
 
-    /// Applies a closing transition `(was, is)` (`is = was | added`), cancelling
-    /// any `-free` delta against a previously deferred `+free` at the same level
-    /// before touching `PoolRoom::free`. Returns whether any level's published
-    /// `free` count actually decreased and needs [`LoadLimits::close`].
-    fn apply_closing(&mut self, was: u64, is: u64) -> bool {
+    /// Applies any published transition `(was, is)` (setting and/or clearing bits):
+    /// buffers positive `free`/`open` deltas and cancels negative ones against buffered
+    /// positives before touching `PoolRoom`. Returns whether published `free` decreased
+    /// at any level and needs [`LoadLimits::close`].
+    fn moved(&mut self, was: u64, is: u64) -> bool {
         let mut decreased = false;
         let queue_rules = self.load_limits.queue_rules;
         if self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0
@@ -496,7 +488,21 @@ impl Drop for PendingFree<'_> {
 struct RecheckStep {
     cleared: u64,
     added: u64,
+    ready: bool,
     deferred: bool,
+}
+
+impl RecheckStep {
+    const NONE: Self = Self {
+        cleared: 0,
+        added: 0,
+        ready: false,
+        deferred: false,
+    };
+    const DEFERRED: Self = Self {
+        deferred: true,
+        ..Self::NONE
+    };
 }
 
 impl Since {
@@ -622,7 +628,7 @@ impl Since {
         if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
             let newly_set = self.crossed();
             if newly_set != 0 && (self.load.live_worker.is_some() || self.has_sends()) {
-                return self.stabilize(false, None);
+                return self.stabilize_with(false, false, None);
             }
         }
         false
@@ -635,14 +641,31 @@ impl Since {
             return false;
         };
         let check = || {
+            #[cfg(test)]
+            super::tests::load_panics::run_the_readiness_step(&*worker);
             super::object_stated(&*worker)
                 .0
                 .routable_ignoring_overload()
         };
-        catch_unwind(AssertUnwindSafe(check)).unwrap_or_else(|p| {
-            release(p);
-            false
-        })
+        match catch_unwind(AssertUnwindSafe(check)) {
+            Ok(ready) => {
+                self.readiness_panicked.store(false, Relaxed);
+                ready
+            }
+            Err(panic) => {
+                let first = !self.readiness_panicked.swap(true, SeqCst);
+                release(panic);
+                if first {
+                    contained(|| {
+                        warn!(
+                            worker = %worker.redacted_url(),
+                            "a worker's readiness read panicked: it reads as not ready"
+                        );
+                    });
+                }
+                false
+            }
+        }
     }
 
     pub(super) fn has_sends(&self) -> bool {
@@ -689,7 +712,7 @@ impl Since {
         }
         load_limits.moved_over(was, was | marks);
         let should_close = match pending {
-            Some(pending) => pending.apply_closing(was, was | marks),
+            Some(pending) => pending.moved(was, was | marks),
             None => {
                 load_limits.moved(self.pool, was, was | marks);
                 true
@@ -710,7 +733,13 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn rejudged(&self) -> bool {
-        self.stabilize(true, None)
+        self.stabilize_with(true, false, None)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn readiness_changed(&self) -> bool {
+        self.stabilize_with(false, true, None)
     }
 
     /// Rechecks an unobservable `sent.in_flight` member (no `WorkerRuntime`
@@ -721,11 +750,11 @@ impl Since {
     #[inline(never)]
     pub(super) fn recheck_unobservable(&self) -> bool {
         let prev = self.last_unobservable_in_flight.load(SeqCst);
-        let cleared = self.stabilize(false, None);
+        let cleared = self.stabilize_with(false, false, None);
         let after = self.load.in_flight();
         self.last_unobservable_in_flight.store(after, SeqCst);
         if after == i64::MAX {
-            return self.stabilize(false, None);
+            return self.stabilize_with(false, false, None);
         }
         if cleared {
             return true;
@@ -736,14 +765,16 @@ impl Since {
         false
     }
 
-    /// Reconciles overload marks on this member until both clearing CAS
-    /// transitions (re-crossed before publishing `+free`) and newly added CAS
-    /// marks (revalidated on live `sent.in_flight` members) stabilize.
+    /// Reconciles overload (and, when `check_readiness`, `NOT_READY`) marks until clearing CAS
+    /// steps and newly set marks stabilize. With `Some(outer)`, returns only whether overload
+    /// marks were net-cleared (excluding deferred room); the caller must flush `outer` and call
+    /// `latched()`/`owe()` when the flush restores room.
     #[cold]
     #[inline(never)]
-    pub(super) fn stabilize<'a>(
+    pub(super) fn stabilize_with<'a>(
         &'a self,
         notify_resized: bool,
+        mut check_readiness: bool,
         outer: Option<&mut PendingFree<'a>>,
     ) -> bool {
         let mut local = PendingFree::new(&self.load_limits, self.pool);
@@ -753,18 +784,27 @@ impl Since {
         let mut notify = notify_resized;
         let live = self.load.live_worker.is_some() || self.has_sends();
         loop {
-            let step = self.rejudged_step(notify, pending);
+            let step = self.rejudged_step(notify, check_readiness, pending);
             notify = false;
+            check_readiness = false;
             if step.deferred {
                 break;
             }
-            net_cleared = (net_cleared | step.cleared) & !step.added;
+            net_cleared = if step.ready {
+                (net_cleared | (step.cleared & OVER_MASK)) & !step.added
+            } else {
+                0
+            };
             let mut recrossed = 0u64;
             if step.cleared != 0
                 && (self.load.on.past(&self.load.near) || self.load.in_flight_past_near())
             {
                 recrossed = self.crossed_with_pending(Some(pending));
                 net_cleared &= !recrossed;
+            }
+            if step.cleared & NOT_READY != 0 && !self.routable() {
+                check_readiness = true;
+                continue;
             }
             if !live || (recrossed == 0 && step.added & OVER_MASK == 0) {
                 break;
@@ -782,23 +822,30 @@ impl Since {
         false
     }
 
-    fn rejudged_step(&self, notify_resized: bool, pending: &mut PendingFree<'_>) -> RecheckStep {
+    fn rejudged_step(
+        &self,
+        notify_resized: bool,
+        check_readiness: bool,
+        pending: &mut PendingFree<'_>,
+    ) -> RecheckStep {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
         let mut was = self.load.over.load(SeqCst);
         loop {
+            if was & RETIRED != 0 {
+                return RecheckStep::NONE;
+            }
             let turn = self.load.restating.load(SeqCst);
             // A restate under way holds its sends in neither the tally nor what it states.
             if turn & 1 != 0 {
                 if self.load.leave_to_restate(turn) {
-                    return RecheckStep {
-                        cleared: 0,
-                        added: 0,
-                        deferred: true,
-                    };
+                    return RecheckStep::DEFERRED;
                 }
                 was = self.load.over.load(SeqCst);
                 continue;
+            }
+            if check_readiness && turn == 0 {
+                return RecheckStep::DEFERRED;
             }
             let mut next = was;
             let rules = load_limits.readings(&self.load);
@@ -824,7 +871,13 @@ impl Since {
                     }
                 }
             }
-            if was & NOT_READY == 0 && (was & !next & OVER_MASK != 0) && !self.routable() {
+            if check_readiness {
+                if self.routable() {
+                    next &= !NOT_READY;
+                } else {
+                    next |= NOT_READY;
+                }
+            } else if was & NOT_READY == 0 && (was & !next & OVER_MASK != 0) && !self.routable() {
                 next |= NOT_READY;
             }
             if self.load.restating.load(SeqCst) != turn {
@@ -847,6 +900,7 @@ impl Since {
                 return RecheckStep {
                     cleared: 0,
                     added: 0,
+                    ready: was & NOT_READY == 0,
                     deferred: false,
                 };
             }
@@ -856,12 +910,8 @@ impl Since {
                 Ok(_) => {
                     load_limits.moved_over(was, next);
                     let added = next & !was;
-                    let cleared = if next & NOT_READY != 0 {
-                        0
-                    } else {
-                        was & !next
-                    };
-                    if pending.apply_closing(was, next) {
+                    let cleared = was & !next;
+                    if pending.moved(was, next) {
                         load_limits.close(self.pool);
                     }
                     // Full Dekker fence behind both set and clear CAS transitions so
@@ -871,6 +921,7 @@ impl Since {
                     return RecheckStep {
                         cleared,
                         added,
+                        ready: next & NOT_READY == 0,
                         deferred: false,
                     };
                 }
@@ -879,9 +930,9 @@ impl Since {
         }
     }
 
-    /// Keep marks set or cleared since this restate began, then check any mark
-    /// we cleared. Answers whether this restate cleared an overload or
-    /// not-ready mark.
+    /// Keep marks set or cleared since this restate began, then check any mark we cleared.
+    /// With `Some(outer)`, returns only whether marks cleared (excluding deferred room); the
+    /// caller must flush `outer` and call `latched()`/`owe()` when the flush restores room.
     pub(super) fn restated<'a>(
         &'a self,
         read: u64,
@@ -900,7 +951,7 @@ impl Since {
                     self.load_limits.moved_over(was, next);
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
                     if was != next {
-                        if pending.apply_closing(was, next) {
+                        if pending.moved(was, next) {
                             self.load_limits.close(self.pool);
                         }
                         if cleared
@@ -912,7 +963,7 @@ impl Since {
                             if newly_set != 0
                                 && (self.load.live_worker.is_some() || self.has_sends())
                             {
-                                let _ = self.stabilize(false, Some(pending));
+                                let _ = self.stabilize_with(false, false, Some(pending));
                             }
                         }
                     }
@@ -921,7 +972,7 @@ impl Since {
                         if self.load.restating.load(SeqCst) & 1 != 0 {
                             self.load.rejudge.store(true, SeqCst);
                         } else {
-                            cleared |= self.stabilize(true, Some(pending));
+                            cleared |= self.stabilize_with(true, false, Some(pending));
                         }
                     }
                     break cleared;

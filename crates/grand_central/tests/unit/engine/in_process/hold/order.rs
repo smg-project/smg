@@ -376,3 +376,98 @@ fn first_fit_does_not_admit_against_dispatched_sends_drained_mid_restate() {
     assert!(turned(small), "10-token ticket turns once restate finishes");
     drop(stays);
 }
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn returning_first_fit_and_best_fit_turns_revalidate_size_while_aged_skips_sizing() {
+    let ids = [7_u32; 100];
+    let make = |order: &str, starvation_ms: u32| {
+        let load_limits = json!({ "single": [{
+            "limit": 100,
+            "metrics": [{ "name": "sent.tokens" }],
+            "reopen_at_percent": 100,
+        }] });
+        let queues = json!([
+            {
+                "priority": -100,
+                "size": 4,
+                "timeout_ms": 600_000,
+                "starvation_threshold_ms": starvation_ms,
+                "order": order,
+            },
+        ]);
+        hosted(&queued(
+            holding(stock("round_robin"), 1, load_limits, 4),
+            queues,
+        ))
+    };
+
+    // Non-aged sized turns must revalidate their original size against remaining capacity.
+    for order in ["first-fit", "best-fit"] {
+        let engine = make(order, 599_999);
+        let members = PublishedList::new(pool(1));
+        let place = |priority: i32, tokens: usize, ticket: Option<Ticket>| {
+            let prompt = Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            };
+            let lists = WorkerLists::Single(members.lent());
+            engine.place(&PlaceRequest {
+                prompt,
+                ..request(priority, 0, ticket, lists)
+            })
+        };
+
+        let stays = place(-100, 40, None).expect("40 of 100");
+        let filler = place(-100, 60, None).expect("100 of 100");
+        let Err(Unplaced::Held(t50)) = place(-100, 50, None) else {
+            panic!("{order}: 50-token arrival must wait at 100/100");
+        };
+        drop(filler);
+        assert_eq!(engine.turn(t50).await, Turn::Now);
+
+        // Unheld priority 0 raises worker usage from 40 to 70 (still open under 100).
+        let mut extra = place(0, 30, None).expect("unheld 30 takes worker to 70/100");
+        extra.sent(Side::Single);
+        let Err(Unplaced::Held(t50_again)) = place(-100, 50, Some(t50)) else {
+            panic!("{order}: returning 50-token turn must not over-admit to 120/100");
+        };
+        assert_eq!(t50_again.id, t50.id);
+
+        // Dropping the 30-token work returns usage to 40/100 and wakes the 50-token turn.
+        drop(extra);
+        assert_eq!(engine.turn(t50_again).await, Turn::Now);
+        let placed = place(-100, 50, Some(t50_again)).expect("50 fits at 40/100");
+        drop((placed, stays));
+    }
+
+    // Aged (starved) sized turns skip sizing and pass at 70/100 while the worker is open.
+    for order in ["first-fit", "best-fit"] {
+        let engine = make(order, 500);
+        let members = PublishedList::new(pool(1));
+        let place = |priority: i32, tokens: usize, ticket: Option<Ticket>| {
+            let prompt = Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            };
+            let lists = WorkerLists::Single(members.lent());
+            engine.place(&PlaceRequest {
+                prompt,
+                ..request(priority, 0, ticket, lists)
+            })
+        };
+
+        let stays = place(-100, 40, None).expect("40 of 100");
+        let filler = place(-100, 60, None).expect("100 of 100");
+        let Err(Unplaced::Held(t_aged)) = place(-100, 50, None) else {
+            panic!("{order}: 50-token arrival must wait");
+        };
+        tokio::time::advance(Duration::from_millis(600)).await;
+        drop(filler);
+        let mut extra = place(0, 30, None).expect("70/100 while worker open");
+        extra.sent(Side::Single);
+        assert_eq!(engine.turn(t_aged).await, Turn::Now);
+        let aged_placed =
+            place(-100, 50, Some(t_aged)).expect("aged sized turn skips size constraint");
+        drop((aged_placed, extra, stays));
+    }
+}

@@ -35,6 +35,27 @@ type WorkerLoadStep = Rc<dyn Fn(&dyn Worker)>;
 
 thread_local! {
     static WORKER_LOAD_STEP: RefCell<Option<WorkerLoadStep>> = const { RefCell::new(None) };
+    static READINESS_STEP: RefCell<Option<WorkerLoadStep>> = const { RefCell::new(None) };
+}
+
+pub(crate) struct ReadinessHookGuard;
+
+impl Drop for ReadinessHookGuard {
+    fn drop(&mut self) {
+        READINESS_STEP.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+fn on_readiness_check(step: impl Fn(&dyn Worker) + 'static) -> ReadinessHookGuard {
+    READINESS_STEP.with(|slot| *slot.borrow_mut() = Some(Rc::new(step)));
+    ReadinessHookGuard
+}
+
+pub(in crate::engine::framework::admission) fn run_the_readiness_step(worker: &dyn Worker) {
+    let step = READINESS_STEP.with(|slot| slot.borrow().clone());
+    if let Some(step) = step {
+        step(worker);
+    }
 }
 
 pub(crate) struct WorkerLoadHookGuard;
@@ -886,5 +907,49 @@ fn a_partial_healthy_scrape_across_shared_admissions_does_not_reset_the_warning(
             .count(),
         1,
         "new episode warns once after a fully healthy scrape: {after_recovery_log}"
+    );
+}
+
+#[test]
+fn a_panicking_readiness_read_marks_not_ready_and_warns_once_with_redacted_url() {
+    let raw_url = "http://user:secret@10.0.0.2:8000/v1?token=topsecret";
+    let w0 = ready_worker(raw_url, MODEL);
+    let redacted = w0.redacted_url().to_owned();
+    assert!(!redacted.contains("secret") && !redacted.contains("topsecret"));
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+    let (room, _) = room_with(
+        COUNT_ONLY,
+        vec![rule],
+        Arc::from([Arc::clone(&w0)]),
+        &[(0, 0)],
+    );
+
+    assert!(room.pick(1, 0, Part::default()));
+    let _hook = on_readiness_check(|_| panic_any("simulated readiness panic"));
+
+    let output = logged(|| {
+        room.admitted.unbook(Key::Seed(1), FIRST);
+    });
+    assert_eq!(room.load_limits.pools[0].free[0].load(SeqCst), 0);
+    assert_eq!(room.load_limits.pools[0].open[0].load(SeqCst), 0);
+    let warns: Vec<_> = output
+        .lines()
+        .filter(|l| l.contains("readiness read panicked"))
+        .collect();
+    assert_eq!(
+        warns.len(),
+        1,
+        "panicking readiness check must emit a contained warning: {output}"
+    );
+    assert!(
+        warns[0].contains(&redacted),
+        "warning must name redacted address {redacted}: {}",
+        warns[0]
+    );
+    assert!(
+        !warns[0].contains("secret") && !warns[0].contains("topsecret"),
+        "warning must not leak credentials: {}",
+        warns[0]
     );
 }

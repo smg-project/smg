@@ -6273,8 +6273,9 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 assert!(room_wu.open());
             }
 
-            // 3c) `single_sized`: contained `Worker::load()` panic in `worker_verdicts` keeps
-            // granted turn with zero faults; non-load unwinds verify `UntrueOnUnwind`.
+            // 3c) `single_sized`: contained `Worker::load()` panic in `worker_verdicts` re-holds
+            // returning turn fail-closed with zero faults and preserves its cached estimate;
+            // non-load unwinds verify `UntrueOnUnwind`.
             {
                 const BODY_TOKENS: u32 = 4_096;
                 const BUDGET_SLACK: f64 = 1_000.0;
@@ -6393,11 +6394,28 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                         *lp_s.lock() = Some("case-3c");
                     });
                 });
-                let mut placed_s = place_sized(-100, Some(t_sized))
-                    .expect("contained load panic in worker_verdicts must not fail granted turn");
+                let Err(Unplaced::Held(t_sized_again)) = place_sized(-100, Some(t_sized)) else {
+                    panic!(
+                        "contained load panic in worker_verdicts must fail closed and re-hold returning turn"
+                    );
+                };
+                assert_eq!(t_sized_again.id, t_sized.id);
                 assert_eq!(fired_tag.lock().take(), Some("case-3c"));
                 assert_eq!(engine_sized.faults(), 0);
                 assert_eq!(stood(engine_sized).1, 0);
+                assert_budgets(whole, whole, "re-held t_sized keeps cached estimate");
+                let Err(Unplaced::Held(t_held_s)) = place_sized(-100, None) else {
+                    panic!("fresh arrival while load panics must be held as full");
+                };
+                assert_eq!(engine_sized.faults(), 0);
+                *load_panic.lock() = None;
+                engine_sized.sweep(Instant::now());
+                assert_eq!(
+                    pin!(engine_sized.turn(t_sized_again)).poll(&mut noop_cx),
+                    Poll::Ready(Turn::Now)
+                );
+                let mut placed_s = place_sized(-100, Some(t_sized_again))
+                    .expect("re-held turn places once healed");
                 placed_s.sent(Side::Single);
                 let mut ok_s = Outcome::reported(200, TransportClass::Ok);
                 ok_s.tokens_in = BODY_TOKENS;
@@ -6407,20 +6425,15 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 drop(placed_s);
                 assert_budgets(
                     2.0 * whole,
-                    0.0,
-                    "after completion of t_sized with contained load panic",
+                    whole,
+                    "after completion of t_sized once healed while t_held_s waits",
                 );
-                let Err(Unplaced::Held(t_held_s)) = place_sized(-100, None) else {
-                    panic!("fresh arrival while load panics must be held as full");
-                };
-                assert_eq!(engine_sized.faults(), 0);
-                *load_panic.lock() = None;
                 engine_sized.sweep(Instant::now());
                 assert_eq!(
                     pin!(engine_sized.turn(t_held_s)).poll(&mut noop_cx),
                     Poll::Ready(Turn::Now)
                 );
-                drop(place_sized(-100, Some(t_held_s)).expect("held arrival places once healed"));
+                drop(place_sized(-100, Some(t_held_s)).expect("held arrival places next"));
                 drop(_load_hook);
 
                 // Non-load unwind twice on one granted ticket verifies `UntrueOnUnwind`.
@@ -10014,4 +10027,73 @@ async fn sent_in_flight_synchronous_waker_reenters_on_give_up_close_sweep_and_ap
             ));
         }),
     );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn unobservable_returning_turn_rechecks_capacity_and_guards_unbook_refresh() {
+    use std::sync::atomic::AtomicUsize;
+
+    let raw = pool(1);
+    let custom = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[0]));
+    assert!(custom.runtime_state().is_none());
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&custom)]);
+    let members = PublishedList::new(list);
+    let spec = random_spec(
+        1,
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        4,
+    );
+    let engine = counting_hosted(&spec);
+    let place = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    drop(place(None).expect("staffs unobservable worker at 0/1"));
+    let g1 = Placed::from(Arc::clone(&custom)).guard(None);
+    let Err(Unplaced::Held(t1)) = place(None) else {
+        panic!("must hold behind classic guard");
+    };
+    let mut turn = pin!(engine.turn(t1));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(turn.as_mut().poll(&mut noop_cx).is_pending());
+
+    // Free slot and trigger unobservable recheck so t1 gets a booked turn.
+    drop(g1);
+    let Err(Unplaced::Held(t2)) = place(None) else {
+        panic!("second arrival queues behind t1 while waking t1");
+    };
+    assert_eq!(turn.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+
+    // Another classic guard reclaims the sole slot before t1 returns.
+    let g2 = Placed::from(Arc::clone(&custom)).guard(None);
+    assert_eq!(custom.load(), 1);
+    let rechecks = Arc::new(AtomicUsize::new(0));
+    let rechecks_cb = Arc::clone(&rechecks);
+    at_the_unobservable_recheck(move |_| {
+        rechecks_cb.fetch_add(1, Ordering::SeqCst);
+    });
+    let Err(Unplaced::Held(t1_again)) = place(Some(t1)) else {
+        panic!(
+            "returning turn in unobservable room must not over-admit when sole slot was reclaimed"
+        );
+    };
+    assert_eq!(t1_again.id, t1.id);
+    assert!(
+        rechecks.load(Ordering::SeqCst) >= 1,
+        "returning turn must refresh unobservable capacity"
+    );
+
+    // Dropping g2 and rechecking wakes t1_again cleanly.
+    drop(g2);
+    let Err(Unplaced::Held(_t3)) = place(None) else {
+        panic!("arrival queues behind t1_again and wakes it");
+    };
+    assert_eq!(engine.turn(t1_again).await, Turn::Now);
+    drop(place(Some(t1_again)).expect("t1_again places once g2 ends"));
+    engine.give_up(t2, ReleaseReason::ClientGone);
 }

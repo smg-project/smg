@@ -246,10 +246,12 @@ impl Room for Pool {
         self.fits(part, Some(band))
     }
 
-    fn turn_stands(&self, _: u8, band: Option<i32>) -> bool {
+    fn turn_stands(&self, part: Part, _: u8, band: Option<i32>) -> bool {
         let level = band.map_or(0, |band| self.entries.level_of(band));
         let ceiling = self.entries.ceiling_of(level, f64::from(self.free.get()));
-        !self.unbooking.get() && f64::from(self.booked.get()) <= ceiling
+        !self.unbooking.get()
+            && f64::from(self.booked.get()) <= ceiling
+            && (band.is_none_or(|b| !self.entries.sizes(b)) || part.tokens <= self.largest.get())
     }
 
     /// An arrival that passes puts its part on its worker at its pick; the room's one load limit
@@ -1396,9 +1398,13 @@ fn requeued_turn_preserves_order_under_tenant_fair_smallest_first_and_raised_ban
             spec.pool(),
             now + Duration::from_millis(2),
         );
-        let turned = if stands(&tickets, id_b) == Some(Wait::Now) {
+        let turned = if order == QueueOrder::SmallestFirst {
+            assert_eq!(stands(&tickets, id_b), Some(Wait::Now), "{order:?}");
+            assert_eq!(stands(&tickets, id_a), None, "{order:?}");
             id_b
         } else {
+            assert_eq!(stands(&tickets, id_a), Some(Wait::Now), "{order:?}");
+            assert_eq!(stands(&tickets, id_b), None, "{order:?}");
             id_a
         };
         spec.pool().free.set(0);
@@ -1420,9 +1426,15 @@ fn requeued_turn_preserves_order_under_tenant_fair_smallest_first_and_raised_ban
             spec.pool(),
             now + Duration::from_millis(4),
         );
-        assert!(
-            stands(&tickets, id_a) == Some(Wait::Now) || stands(&tickets, id_b) == Some(Wait::Now),
-            "{order:?}: requeued order must still wake cleanly"
+        assert_eq!(
+            stands(&tickets, id_b),
+            Some(Wait::Now),
+            "{order:?}: id_b must win after rejoin (smallest under smallest-first, next tenant under tenant-fair)"
+        );
+        assert_eq!(
+            stands(&tickets, id_a),
+            None,
+            "{order:?}: id_a must still wait while free == 1"
         );
     }
 }
@@ -1447,14 +1459,21 @@ fn returning_turn_past_deadline_or_on_unstaffed_or_closed_passes_without_reholdi
         }
     );
 
-    // Unstaffed pool or host that cannot hold skips requeue.
-    for (unstaffed, holds) in [(true, true), (false, false)] {
+    // Unstaffed pool, host that cannot hold, or closed file skips requeue.
+    for (unstaffed, holds, close) in [
+        (true, true, false),
+        (false, false, false),
+        (false, true, true),
+    ] {
         let (tickets, spec) = (Tickets::default(), Spec::of(0));
         let id = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
         spec.pool().free.set(1);
         wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
         spec.pool().free.set(0);
         spec.pool().unstaffed.set(unstaffed);
+        if close {
+            tickets.close(&spec, now);
+        }
         let again = Asked {
             ticket: Some(id),
             holds,
@@ -1466,5 +1485,157 @@ fn returning_turn_past_deadline_or_on_unstaffed_or_closed_passes_without_reholdi
                 booked: Some((PART, 1)),
             }
         );
+        if close {
+            assert!(tickets.waiting().is_empty(), "closed file must stay empty");
+        }
     }
+}
+
+#[test]
+fn requeuing_stale_turn_enforces_admission_and_band_caps_but_exempts_put_back() {
+    let now = Instant::now();
+
+    // Admission queue_size = 1: ticket B fills the slot vacated when ticket A turned.
+    let spec = Spec::default().with(
+        ADMISSION,
+        MODEL,
+        Pool {
+            terms: Terms {
+                queue_size: 1,
+                ..TERMS
+            },
+            ..Pool::with_room(0)
+        },
+    );
+    let tickets = Tickets::default();
+    let id_a = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    spec.pool().free.set(0);
+    let _id_b = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+    assert_eq!(spec.pool().booked.get(), 1);
+    let res = tickets.admit(
+        &Asked {
+            ticket: Some(id_a),
+            ..asked(-100, 1)
+        },
+        spec.pool(),
+        &spec,
+        now + Duration::from_millis(5),
+    );
+    assert!(
+        matches!(
+            res,
+            Admitted::Full {
+                band_alone: false,
+                returned: true,
+                ..
+            }
+        ),
+        "stale turn must be refused when admission queue_size is full: {res:?}"
+    );
+    assert_eq!(
+        spec.pool().booked.get(),
+        0,
+        "stale booking must be released"
+    );
+    assert_eq!(tickets.waiting(), vec![(Arc::from(ADMISSION), 1)]);
+
+    // Band queue_size = 1 under admission queue_size = 4.
+    let low = BandTerms {
+        bands: (-100, -100),
+        queue_size: 1,
+        queue_timeout_ms: 10_000,
+        ..Default::default()
+    };
+    let high = BandTerms {
+        bands: (-10, -10),
+        queue_size: 3,
+        queue_timeout_ms: 10_000,
+        ..Default::default()
+    };
+    let entries = BandEntries::of([low, high]).over([-100, -10]);
+    let spec = Spec::default().with(
+        ADMISSION,
+        MODEL,
+        Pool {
+            terms: Terms {
+                queue_size: 4,
+                ..TERMS
+            },
+            entries,
+            ..Pool::with_room(0)
+        },
+    );
+    let tickets = Tickets::default();
+    let id_a = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    spec.pool().free.set(0);
+    let _id_b = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+    let res = tickets.admit(
+        &Asked {
+            ticket: Some(id_a),
+            ..asked(-100, 1)
+        },
+        spec.pool(),
+        &spec,
+        now + Duration::from_millis(5),
+    );
+    assert!(
+        matches!(
+            res,
+            Admitted::Full {
+                band_alone: true,
+                returned: true,
+                ..
+            }
+        ),
+        "stale turn must be refused when band cap is full: {res:?}"
+    );
+    assert_eq!(
+        spec.pool().booked.get(),
+        0,
+        "stale booking must be released"
+    );
+    assert_eq!(tickets.waiting(), vec![(Arc::from(ADMISSION), 1)]);
+
+    // Put-back tickets remain exempt from both admission and band caps.
+    let spec = Spec::default().with(
+        ADMISSION,
+        MODEL,
+        Pool {
+            terms: Terms {
+                queue_size: 1,
+                ..TERMS
+            },
+            ..Pool::with_room(0)
+        },
+    );
+    let tickets = Tickets::default();
+    let back = Asked {
+        minted_under: PUT_BACK,
+        wait_left: Some(Duration::from_secs(5)),
+        ..asked(-100, 1)
+    };
+    let id_back = held(tickets.admit(&back, spec.pool(), &spec, now));
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    spec.pool().free.set(0);
+    let _id_fill = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+    let res = tickets.admit(
+        &Asked {
+            ticket: Some(id_back),
+            ..asked(-100, 1)
+        },
+        spec.pool(),
+        &spec,
+        now + Duration::from_millis(5),
+    );
+    assert!(
+        matches!(res, Admitted::Held { id, filed: false, .. } if id == id_back),
+        "put-back stale turn must stay exempt from queue caps: {res:?}"
+    );
+    assert_eq!(spec.pool().booked.get(), 0);
+    assert_eq!(tickets.waiting(), vec![(Arc::from(ADMISSION), 2)]);
 }

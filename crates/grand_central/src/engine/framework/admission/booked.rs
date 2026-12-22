@@ -25,7 +25,7 @@ use super::{
     member_among, reaches,
     worker::one,
     Admitted, Engine, Hold, LoadLimitRule, LoadLimits, Part, Senders, Since, WorkerLoad,
-    BEFORE_COUNT, REVISION, UNLISTED, WAITS,
+    BEFORE_COUNT, REVISION, UNLISTED, UNREPORTED, WAITS,
 };
 use crate::{
     engine::{
@@ -200,11 +200,18 @@ impl LoadLimits {
         stands
     }
 
+    #[inline(always)]
+    pub(super) fn has_open(&self, word: u64, level: usize) -> bool {
+        let strip = if word & UNREPORTED != 0 {
+            self.report_rules
+        } else {
+            0
+        };
+        has_room(word & self.queue_rules & !strip, level)
+    }
+
     #[inline(never)]
-    pub(crate) fn turn_stands(&self, pools: u8, level: usize) -> bool {
-        if self.needs_unobservable_recheck() {
-            return true;
-        }
+    pub(crate) fn turn_stands(&self, part: Part, pools: u8, level: usize, sized: bool) -> bool {
         let enforced = self.enforced_queue_pools();
         let on = pools & enforced & (FIRST | DECODES);
         self.pools.iter().enumerate().all(|(pool, room)| {
@@ -218,6 +225,7 @@ impl LoadLimits {
                 .saturating_sub(u32::from(on & bit != 0));
             !self.unbooking_closed()
                 && i64::from(room.open.get(level).map_or(0, |o| o.load(SeqCst))) > i64::from(others)
+                && (!sized || on & bit == 0 || self.taken_on_with(pool, (level, part), true, true))
         })
     }
 
@@ -344,26 +352,36 @@ pub(crate) trait Booked: Copy {
 impl LoadLimits {
     /// Checks `part` against `load` on a steady restate turn; where `rejudge`, asks an in-flight
     /// restate to recheck on exit and retries if it already finished.
+    #[inline(always)]
+    fn room_ok(&self, word: u64, level: usize, open: bool) -> bool {
+        if open {
+            self.has_open(word, level)
+        } else {
+            has_room(word & self.queue_rules, level)
+        }
+    }
+
     fn takes(
         &self,
         load: &WorkerLoad,
         pool: usize,
         (level, part): (usize, Part),
         rejudge: bool,
+        open: bool,
     ) -> bool {
         let turn = load.restating.load(SeqCst);
-        if !has_room(load.over.load(SeqCst) & self.queue_rules, level) {
+        if !self.room_ok(load.over.load(SeqCst), level, open) {
             return false;
         }
         if turn & 1 != 0 {
-            return rejudge && self.takes_after_restate(load, pool, (level, part), turn);
+            return rejudge && self.takes_after_restate(load, pool, (level, part), turn, open);
         }
         let takes = self.takes_rules(load, pool, (level, part), turn);
         let next = load.restating.load(SeqCst);
         if next == turn {
             return takes;
         }
-        rejudge && self.takes_after_restate(load, pool, (level, part), next)
+        rejudge && self.takes_after_restate(load, pool, (level, part), next, open)
     }
 
     #[inline(always)]
@@ -400,9 +418,10 @@ impl LoadLimits {
         pool: usize,
         (level, part): (usize, Part),
         mut turn: u32,
+        open: bool,
     ) -> bool {
         loop {
-            if !has_room(load.over.load(SeqCst) & self.queue_rules, level) {
+            if !self.room_ok(load.over.load(SeqCst), level, open) {
                 return false;
             }
             if turn & 1 != 0 {
@@ -494,12 +513,16 @@ impl LoadLimits {
     }
 
     pub(super) fn taken_on(&self, pool: usize, asked: (usize, Part), rejudge: bool) -> bool {
+        self.taken_on_with(pool, asked, rejudge, false)
+    }
+
+    fn taken_on_with(&self, pool: usize, asked: (usize, Part), rejudge: bool, open: bool) -> bool {
         let Some(sizing) = self.pools.get(pool).and_then(|room| room.sizing.as_deref()) else {
             return true;
         };
         let members = sizing.lock();
         let mut members = members.values().filter_map(Weak::upgrade);
-        members.any(|member| self.takes(&member, pool, asked, rejudge))
+        members.any(|member| self.takes(&member, pool, asked, rejudge, open))
     }
 }
 
