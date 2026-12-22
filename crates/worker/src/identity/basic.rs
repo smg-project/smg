@@ -72,7 +72,11 @@ pub use crate::{
     worker::{ProfileOptions, RuntimeType, WorkerType},
 };
 
-pub(crate) const GRPC_CONNECT_FAILED: &str = "Failed to connect to gRPC server: ";
+/// Reason prefix for a lazy gRPC dial failure in [`WorkerError::ConnectionFailed`].
+pub const GRPC_CONNECT_FAILED: &str = "Failed to connect to gRPC server: ";
+
+/// Reason for a ZMQ [`WorkerError::ConnectionFailed`] while the initial handshake is pending.
+pub const ZMQ_HANDSHAKE_PENDING: &str = "ZMQ backend handshake has not completed yet";
 
 async fn connect_zmq_backend(
     connector: Arc<dyn EngineConnector>,
@@ -2387,7 +2391,7 @@ impl Worker for BasicWorker {
                 self.spawn_zmq_connect_driver(&cell);
                 Err(WorkerError::ConnectionFailed {
                     url: self.metadata.spec.url.clone(),
-                    reason: "ZMQ backend handshake has not completed yet".to_string(),
+                    reason: ZMQ_HANDSHAKE_PENDING.to_string(),
                 })
             }
         }

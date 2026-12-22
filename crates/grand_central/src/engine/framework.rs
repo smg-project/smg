@@ -1028,6 +1028,57 @@ pub(crate) fn release_all(payloads: impl IntoIterator<Item = Box<dyn Any + Send>
     }
 }
 
+#[derive(Debug, Default)]
+struct RetryTiers {
+    active: bool,
+    classes: [Vec<u32>; 2],
+    firsts: [Vec<u32>; 2],
+    hard: SparseBits,
+    soft: SparseBits,
+    first_listed: ClassBits,
+    first_soft: SparseBits,
+    done: SparseBits,
+    words: [Vec<u64>; 3],
+    tried_rows: Vec<u32>,
+    class_counts: Vec<u32>,
+    touched_classes: Vec<u32>,
+}
+
+impl RetryTiers {
+    fn slot(&mut self, firsts: bool) -> &mut [Vec<u32>; 2] {
+        if firsts {
+            &mut self.firsts
+        } else {
+            &mut self.classes
+        }
+    }
+}
+
+struct PreferredTiers<'a> {
+    buf: &'a mut Buffers,
+    slot: &'a mut [Vec<u32>; 2],
+}
+
+impl<'a> PreferredTiers<'a> {
+    #[cold]
+    #[inline(never)]
+    fn enter(buf: &'a mut Buffers, retry: &'a mut RetryTiers, firsts: bool) -> Self {
+        let slot = retry.slot(firsts);
+        std::mem::swap(&mut buf.preferred, slot);
+        buf.prefer = !buf.preferred[0].is_empty() || !buf.preferred[1].is_empty();
+        Self { buf, slot }
+    }
+}
+
+impl Drop for PreferredTiers<'_> {
+    #[cold]
+    #[inline(never)]
+    fn drop(&mut self) {
+        self.buf.prefer = false;
+        std::mem::swap(&mut self.buf.preferred, self.slot);
+    }
+}
+
 /// Per-decision scratch the framework owns; kept by the host per thread so a decision allocates
 /// nothing after the first.
 #[derive(Debug, Default)]
@@ -1037,6 +1088,7 @@ pub struct Scratch {
     classes: Vec<u32>,
     marks: ClassBits,
     firsts: Vec<u32>,
+    retry: RetryTiers,
     among_first: bool,
     encode: Option<Box<encode::EncodeScratch>>,
     sessions_found: SessionsFound,
@@ -1129,7 +1181,9 @@ struct Buffers {
     first_alone: bool,
     whole: WholeRows,
     turnless: bool,
+    prefer: bool,
     counted: Vec<u32>,
+    preferred: [Vec<u32>; 2],
     #[cfg(feature = "in-process")]
     left: Option<DrawLeft>,
     #[cfg(feature = "in-process")]
@@ -1704,6 +1758,113 @@ impl Buffers {
         self.kept.retain(|&row| keep(row));
     }
 
+    #[cold]
+    #[inline(never)]
+    fn compact_tiers(&mut self, candidates: &[Candidate]) {
+        let mut best = 2u8;
+        let mut write = 0usize;
+        for read in 0..self.kept.len() {
+            let row = self.kept[read];
+            let tier = class_tier(&self.preferred, candidates[row as usize].pair_class, best);
+            if tier < best {
+                best = tier;
+                write = 0;
+            }
+            if tier == best && best < 2 {
+                self.kept[write] = row;
+                write += 1;
+            }
+        }
+        if best < 2 {
+            self.kept.truncate(write);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn retain_pred_tiered(&mut self, candidates: &[Candidate], mut keep: impl FnMut(u32) -> bool) {
+        let mut best = 2u8;
+        let mut write = 0usize;
+        for read in 0..self.kept.len() {
+            let row = self.kept[read];
+            let tier = class_tier(&self.preferred, candidates[row as usize].pair_class, best);
+            if write > 0 && tier > best {
+                continue;
+            }
+            if !keep(row) {
+                continue;
+            }
+            if write == 0 || tier < best {
+                best = tier;
+                write = 0;
+            }
+            self.kept[write] = row;
+            write += 1;
+        }
+        self.kept.truncate(write);
+        places::debug_assert_ascending(&self.kept);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn retain_soft_tiered(
+        &mut self,
+        soft: &dyn Filter,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        cx: &Constraints<'_>,
+    ) {
+        let not_tried_ids = (soft as &dyn Any)
+            .is::<NotTried>()
+            .then(|| {
+                (needs_index(facts.tried, cx.excluded)
+                    && self.kept.len() > NOT_TRIED_INDEX_MIN_KEPT)
+                    .then(|| self.exclusions.prepare(facts.tried, cx.excluded))
+            })
+            .flatten();
+        let mut best = 2u8;
+        let mut write = 0usize;
+        let mut fb_best = 2u8;
+        self.before_soft.clear();
+        for read in 0..self.kept.len() {
+            let row = self.kept[read];
+            let c = &candidates[row as usize];
+            let tier = class_tier(&self.preferred, c.pair_class, best);
+            if write == 0 {
+                if tier < fb_best {
+                    fb_best = tier;
+                    self.before_soft.clear();
+                    self.before_soft.push(row);
+                } else if tier == fb_best {
+                    self.before_soft.push(row);
+                }
+            }
+            if write > 0 && tier > best {
+                continue;
+            }
+            let pass = match not_tried_ids {
+                Some(ids) => !ids.contains(c.id),
+                None => soft.keep(facts, c, cx),
+            };
+            if !pass {
+                continue;
+            }
+            if write == 0 || tier < best {
+                best = tier;
+                write = 0;
+            }
+            self.kept[write] = row;
+            write += 1;
+        }
+        if write > 0 {
+            self.kept.truncate(write);
+        } else {
+            self.kept.clear();
+            self.kept.extend_from_slice(&self.before_soft);
+        }
+        places::debug_assert_ascending(&self.kept);
+    }
+
     #[inline(always)]
     fn retain_by<F: Filter + ?Sized>(
         &mut self,
@@ -2081,6 +2242,8 @@ impl ClassBits {
     fn reset(&mut self, width: usize) {
         self.words.clear();
         self.words.resize(width.div_ceil(64), 0);
+        #[cfg(test)]
+        RETRY_BITSET_WRITES.with(|n| n.set(n.get() + self.words.len()));
     }
 
     /// A number the set was not sized for is left out.
@@ -2114,6 +2277,47 @@ impl ClassBits {
             })
             .map(move |left| at * 64 + left.trailing_zeros())
         })
+    }
+}
+
+#[derive(Debug, Default)]
+struct SparseBits {
+    bits: ClassBits,
+    touched: Vec<usize>,
+}
+
+impl SparseBits {
+    fn prepare(&mut self, width: usize) {
+        self.clear_touched();
+        self.bits.words.resize(width.div_ceil(64), 0);
+    }
+
+    fn clear_touched(&mut self) {
+        for idx in self.touched.drain(..) {
+            self.bits.words[idx] = 0;
+            #[cfg(test)]
+            RETRY_BITSET_WRITES.with(|n| n.set(n.get() + 1));
+        }
+    }
+
+    fn insert(&mut self, class: u32) -> bool {
+        let idx = class as usize / 64;
+        let Some(word) = self.bits.words.get_mut(idx) else {
+            return false;
+        };
+        if *word == 0 {
+            self.touched.push(idx);
+        }
+        *word |= 1 << (class % 64);
+        true
+    }
+
+    fn has(&self, class: u32) -> bool {
+        self.bits.has(class)
+    }
+
+    fn as_bits(&self) -> &ClassBits {
+        &self.bits
     }
 }
 
@@ -2586,6 +2790,9 @@ fn filter(
     if buf.is_empty() {
         return Some(NO_STAGE);
     }
+    if buf.prefer {
+        return filter_preferred(profile, facts, cx, buf, set);
+    }
     if let Some(p) = partnered {
         intact = false;
         match only(p) {
@@ -2645,6 +2852,139 @@ fn filter(
         for s in soft {
             retain_soft_stage(buf, s, facts, candidates, cx, &mut intact);
         }
+    }
+    None
+}
+
+#[inline(always)]
+fn class_tier(preferred: &[Vec<u32>; 2], class: u32, best: u8) -> u8 {
+    #[cfg(test)]
+    PREFILL_TIER_READS.with(|n| n.set(n.get() + 1));
+    let [t0, t1] = preferred;
+    let has = |list: &[u32]| match only(list) {
+        Some(one) => class == one,
+        None => classed(list, class),
+    };
+    if !t0.is_empty() && has(t0) {
+        0
+    } else if best == 0 {
+        2
+    } else if !t1.is_empty() && has(t1) {
+        1
+    } else {
+        2
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn filter_preferred(
+    profile: Planned<'_>,
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+    set: Set<'_>,
+) -> Option<&'static str> {
+    let Set {
+        candidates,
+        partnered,
+        encode,
+        ..
+    } = set;
+    let (hard_len, soft_len) = match profile.filter_parts() {
+        FilterParts::InOrder(h, s) => (h.len(), s.len()),
+        FilterParts::Reordered(h, s) => (h.len(), s.len()),
+    };
+    if let Some(p) = partnered {
+        if !encode && hard_len == 0 && soft_len == 0 {
+            buf.retain_pred_tiered(candidates, |row| match only(p) {
+                Some(one) => candidates[row as usize].pair_class == one,
+                None => classed(p, candidates[row as usize].pair_class),
+            });
+            if buf.is_empty() {
+                return Some(PARTNERED);
+            }
+            return None;
+        }
+        match only(p) {
+            Some(one) => buf.retain(|i| candidates[i as usize].pair_class == one),
+            None => buf.retain(|i| classed(p, candidates[i as usize].pair_class)),
+        }
+        if buf.is_empty() {
+            return Some(PARTNERED);
+        }
+    } else if !encode && hard_len == 0 && soft_len == 0 {
+        buf.compact_tiers(candidates);
+        return None;
+    }
+    if encode {
+        buf.retain(|i| candidates[i as usize].ec_compatible);
+        if buf.is_empty() {
+            return Some(EC_COMPATIBLE);
+        }
+        if hard_len == 0 && soft_len == 0 {
+            buf.retain_pred_tiered(candidates, |row| {
+                vision_fits(facts, &candidates[row as usize])
+            });
+            if buf.is_empty() {
+                return Some(VISION);
+            }
+            return None;
+        }
+        buf.retain(|i| vision_fits(facts, &candidates[i as usize]));
+        if buf.is_empty() {
+            return Some(VISION);
+        }
+    }
+    let hard_at = |k: usize| match profile.filter_parts() {
+        FilterParts::InOrder(h, _) => &h[k],
+        FilterParts::Reordered(h, _) => &profile.filters[h[k] as usize],
+    };
+    let soft_at = |k: usize| match profile.filter_parts() {
+        FilterParts::InOrder(_, s) => &s[k],
+        FilterParts::Reordered(_, s) => &profile.filters[s[k] as usize],
+    };
+    if soft_len > 0 {
+        for k in 0..hard_len {
+            let f = &**hard_at(k);
+            buf.retain_by(f, facts, candidates, cx);
+            if buf.is_empty() {
+                return Some(vetoed::emptied(f.name(), profile, facts, cx, buf, set));
+            }
+        }
+        for k in 0..(soft_len - 1) {
+            buf.retain_soft(soft_at(k), facts, candidates, cx);
+        }
+        let last = soft_at(soft_len - 1);
+        if last.row_wise() {
+            buf.retain_soft_tiered(&**last, facts, candidates, cx);
+        } else {
+            buf.retain_soft(last, facts, candidates, cx);
+            buf.compact_tiers(candidates);
+        }
+        return None;
+    }
+    for k in 0..(hard_len - 1) {
+        let f = &**hard_at(k);
+        buf.retain_by(f, facts, candidates, cx);
+        if buf.is_empty() {
+            return Some(vetoed::emptied(f.name(), profile, facts, cx, buf, set));
+        }
+    }
+    let last = &**hard_at(hard_len - 1);
+    if last.row_wise() {
+        buf.retain_pred_tiered(candidates, |row| {
+            last.keep(facts, &candidates[row as usize], cx)
+        });
+        if buf.is_empty() {
+            return Some(vetoed::emptied(last.name(), profile, facts, cx, buf, set));
+        }
+    } else {
+        buf.retain_by(last, facts, candidates, cx);
+        if buf.is_empty() {
+            return Some(vetoed::emptied(last.name(), profile, facts, cx, buf, set));
+        }
+        buf.compact_tiers(candidates);
     }
     None
 }
@@ -3362,6 +3702,9 @@ fn fold_side(
     cx: &Constraints<'_>,
     buf: &mut Buffers,
 ) -> bool {
+    if buf.prefer {
+        return fold_side_preferred(facts, set, cx, buf);
+    }
     let (tests, classes) = match side_fold(facts, set, cx) {
         SideFold::Whole(tests, classes) => (tests, classes),
         SideFold::Held(tests, classes) => {
@@ -3371,6 +3714,99 @@ fn fold_side(
     };
     buf.reserve(set.candidates.len());
     buf.keep_side_folded(tests, facts, set.candidates, classes, cx)
+}
+
+#[cold]
+#[inline(never)]
+fn fold_side_preferred(
+    facts: &RequestFacts<'_>,
+    set: Set<'_>,
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+) -> bool {
+    let (held, tests, classes) = match side_fold(facts, set, cx) {
+        SideFold::Whole(tests, classes) => (false, tests, classes),
+        SideFold::Held(tests, classes) if !buf.turnless => (true, tests, classes),
+        SideFold::Held(..) | SideFold::Stages => return false,
+    };
+    let candidates = set.candidates;
+    let masked = tests.masked(cx);
+    if masked && cx.stalled.len() >= candidates.len() {
+        return false;
+    }
+    buf.reserve(candidates.len());
+    buf.kept.clear();
+    let (kept, exclusions, tiers) = (&mut buf.kept, &mut buf.exclusions, &buf.preferred);
+    let tried =
+        uses_tried_index(tests, facts, cx).then(|| exclusions.prepare(facts.tried, cx.excluded));
+    let row_tests = tests.for_tried(tried);
+    let mut pass = |rows: &mut dyn Iterator<Item = (u32, &Candidate)>| {
+        prefer_pass_over(
+            row_tests, facts, rows, cx, kept, masked, tried, classes, tiers,
+        )
+    };
+    if held {
+        pass(&mut places::held(candidates, cx))
+    } else {
+        pass(&mut (0u32..).zip(candidates))
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "folded side pass state alongside retry tier slices"
+)]
+fn prefer_pass_over(
+    row_tests: RowTests,
+    facts: &RequestFacts<'_>,
+    rows: &mut dyn Iterator<Item = (u32, &Candidate)>,
+    cx: &Constraints<'_>,
+    kept: &mut Vec<u32>,
+    masked: bool,
+    tried: Option<IdSets<'_>>,
+    classes: &[u32],
+    tiers: &[Vec<u32>; 2],
+) -> bool {
+    let [t0, t1] = tiers;
+    let mut stalled = AscendingMask::new(cx.stalled);
+    let mut refused = 0usize;
+    let mut best = 2u8;
+    for (i, c) in rows {
+        let class = c.pair_class;
+        #[cfg(test)]
+        PREFILL_TIER_READS.with(|n| n.set(n.get() + 1));
+        let tier = if !t0.is_empty() && classed(t0, class) {
+            0
+        } else if best == 0 {
+            continue;
+        } else if !t1.is_empty() && classed(t1, class) {
+            1
+        } else if best == 1 || !classed(classes, class) {
+            continue;
+        } else {
+            2
+        };
+        if !row_tests.keeps_with(facts, c, cx, tried) {
+            if kept.is_empty() {
+                refused += 1;
+                if refused == FOLD_LEAD {
+                    return false;
+                }
+            }
+            continue;
+        }
+        if masked && stalled.contains(i) {
+            continue;
+        }
+        if tier < best {
+            best = tier;
+            kept.clear();
+        }
+        kept.push(i);
+    }
+    !kept.is_empty()
 }
 
 #[inline(never)]
@@ -10745,6 +11181,50 @@ impl Engine {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the profile run's inputs, as run_profile takes them"
+    )]
+    fn placed_prefill_preferred<const SHADOW: bool>(
+        &self,
+        (firsts, keeps): (bool, bool),
+        binding: &Binding,
+        (index, profile): (u16, &Profile),
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        (prefills, prefill_places): (&[Candidate], Option<&FxHashMap<WorkerId, u32>>),
+        cx: &Constraints<'_>,
+        counted_full: Option<&mut bool>,
+        scratch: &mut Scratch,
+    ) -> Decision {
+        struct Restore<'a>(&'a mut Scratch, bool);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.single.prefer = false;
+                std::mem::swap(&mut self.0.single.preferred, self.0.retry.slot(self.1));
+                self.0.retry.active = true;
+            }
+        }
+        scratch.retry.active = false;
+        std::mem::swap(&mut scratch.single.preferred, scratch.retry.slot(firsts));
+        scratch.single.prefer =
+            !scratch.single.preferred[0].is_empty() || !scratch.single.preferred[1].is_empty();
+        let guard = Restore(scratch, firsts);
+        self.placed_prefill::<SHADOW>(
+            (firsts, keeps),
+            binding,
+            (index, profile),
+            facts,
+            pool,
+            (prefills, prefill_places),
+            cx,
+            counted_full,
+            guard.0,
+        )
+    }
+
     #[inline(never)]
     #[expect(
         clippy::too_many_arguments,
@@ -10762,6 +11242,19 @@ impl Engine {
         counted_full: Option<&mut bool>,
         scratch: &mut Scratch,
     ) -> Decision {
+        if scratch.retry.active {
+            return self.placed_prefill_preferred::<SHADOW>(
+                (firsts, keeps),
+                binding,
+                (index, profile),
+                facts,
+                pool,
+                (prefills, prefill_places),
+                cx,
+                counted_full,
+                scratch,
+            );
+        }
         let shown = if firsts {
             &mut scratch.firsts
         } else {
@@ -10798,11 +11291,23 @@ impl Engine {
 #[cfg(test)]
 thread_local! {
     static KEPT_WHERE_TESTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PREFILL_TIER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RETRY_BITSET_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 fn take_kept_where_tested() -> usize {
     KEPT_WHERE_TESTED.with(|count| count.replace(0))
+}
+
+#[cfg(test)]
+fn take_prefill_tier_reads() -> usize {
+    PREFILL_TIER_READS.with(|count| count.replace(0))
+}
+
+#[cfg(test)]
+fn take_retry_bitset_writes() -> usize {
+    RETRY_BITSET_WRITES.with(|count| count.replace(0))
 }
 
 #[cfg(test)]

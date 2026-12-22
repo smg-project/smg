@@ -58,7 +58,7 @@ use crate::{
         common::{
             attempt_ledger::AttemptLedger,
             pd_admission::PdAdmissionGuard,
-            placement::{CountAtSend, Placed, RequestEnd, SharedEnd},
+            placement::{CountAtSend, Placed, RequestEnd, SharedEnd, Stated},
             prefill_admission::{PrefillAhead, PrefillLoadGuard},
             snapshot::WorkerRegistry,
             sse::SseSender,
@@ -349,6 +349,7 @@ pub(crate) struct DispatchContext {
     pub constraint_decided_on: Option<WorkerDecoding>,
     pub tokenizer: Option<Arc<dyn Tokenizer>>,
     pub workers: Option<WorkerSelection>,
+    pub decode_stated: Option<Stated>,
     pub sticky_key: Option<String>,
     pub clients: Option<ClientSelection>,
     pub encode_outputs: Option<EncodeOutputs>,
@@ -1133,6 +1134,10 @@ impl RequestContext {
                 .map(str::to_owned);
         let (created, _) =
             super::common::stages::helpers::request_wall_clock(tenant_request_meta.as_ref());
+        let workers = self.state.workers.as_ref();
+        let decode_stated = workers
+            .and_then(WorkerSelection::decode)
+            .map(Placed::stated);
         Ok(Box::new(DispatchContext {
             root_request_id: if cache_trace::enabled() {
                 request_id.clone()
@@ -1156,6 +1161,7 @@ impl RequestContext {
             constraint_decided_on: self.state.constraint_decided_on,
             tokenizer: self.state.tokenizer,
             workers: self.state.workers,
+            decode_stated,
             sticky_key: self.state.sticky_key,
             clients: self.state.clients,
             encode_outputs: self.state.encode_outputs,

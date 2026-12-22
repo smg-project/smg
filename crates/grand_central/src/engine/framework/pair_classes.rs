@@ -13,6 +13,10 @@ pub struct PartnerClasses {
     first_listed: Box<[u32]>,
     table_ids: Box<[u32]>,
     first_ids: Box<[u32]>,
+    decode_width: usize,
+    first_listed_bits: Box<[u64]>,
+    decode_class_counts: Box<[u32]>,
+    nonempty_decode_classes: usize,
     one_pair: bool,
 }
 
@@ -119,6 +123,10 @@ impl PartnerClasses {
             first_listed: first_listed.into(),
             table_ids: Box::default(),
             first_ids: Box::default(),
+            decode_width: 0,
+            first_listed_bits: Box::default(),
+            decode_class_counts: Box::default(),
+            nonempty_decode_classes: 0,
             one_pair: false,
         }
         .with_its_word()
@@ -142,6 +150,10 @@ impl PartnerClasses {
             first_listed,
             table_ids: Box::default(),
             first_ids: Box::default(),
+            decode_width: 0,
+            first_listed_bits: Box::default(),
+            decode_class_counts: Box::default(),
+            nonempty_decode_classes: 0,
             one_pair: false,
         }
         .with_its_word()
@@ -177,7 +189,61 @@ impl PartnerClasses {
         let mut ids = FxHashMap::default();
         self.table_ids = slice_ids(&mut ids, &self.ends, &self.listed);
         self.first_ids = slice_ids(&mut ids, &self.first_ends, &self.first_listed);
+        let width = if self.ends.is_empty() {
+            0
+        } else {
+            self.table().width()
+        };
+        self.decode_width = width;
+        let mut first_bits = if !self.first_listed.is_empty() && width > 0 {
+            vec![0u64; width.div_ceil(64)]
+        } else {
+            Vec::new()
+        };
+        if !first_bits.is_empty() {
+            let first = self.first();
+            for class in 1..=self.first_ends.len() as u32 {
+                for &listed in first.of(class) {
+                    if listed != 0 && (listed as usize) < width {
+                        first_bits[listed as usize / 64] |= 1u64 << (listed % 64);
+                    }
+                }
+            }
+        }
+        self.first_listed_bits = first_bits.into_boxed_slice();
+        let mut counts = vec![0u32; width];
+        let mut nonempty = 0usize;
+        for &class in &self.decodes {
+            if class != 0 && (class as usize) < width {
+                if counts[class as usize] == 0 {
+                    nonempty += 1;
+                }
+                counts[class as usize] += 1;
+            }
+        }
+        self.decode_class_counts = counts.into_boxed_slice();
+        self.nonempty_decode_classes = nonempty;
         self
+    }
+
+    #[inline]
+    pub(crate) fn decode_width(&self) -> usize {
+        self.decode_width
+    }
+
+    #[inline]
+    pub(crate) fn first_listed_bits(&self) -> &[u64] {
+        &self.first_listed_bits
+    }
+
+    #[inline]
+    pub(crate) fn decode_class_counts(&self) -> &[u32] {
+        &self.decode_class_counts
+    }
+
+    #[inline]
+    pub(crate) fn nonempty_decode_classes(&self) -> usize {
+        self.nonempty_decode_classes
     }
 
     #[cfg(feature = "in-process")]

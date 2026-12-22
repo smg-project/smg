@@ -2,6 +2,7 @@
 
 use std::{
     borrow::Borrow,
+    collections::HashMap,
     fmt,
     future::Future,
     num::NonZeroU16,
@@ -142,6 +143,7 @@ pub(crate) struct PlacementInputs<'a> {
     /// A retry skips these engines while another available candidate is left; a pool with nothing
     /// else left is used whole.
     pub tried: &'a [String],
+    pub attempt: Option<std::num::NonZeroU8>,
     pub hold: Option<&'a RequestHold>,
     pub asked_again: bool,
     pub missed: Option<&'a OnceLock<ByHost>>,
@@ -2641,7 +2643,7 @@ pub(super) fn was_tried(worker: &dyn Worker, tried: &[String]) -> bool {
     tried.iter().any(|engine| engine == worker.base_url())
 }
 
-/// The list counts the engines the request tried, which a placement reads as its retry number (a
+/// The list holds the engines the request tried; placements fall back to its length (a
 /// pair's, half of it rounded up).
 pub(crate) fn note_tried(tried: &mut Vec<String>, engine: &str) {
     if !tried.iter().any(|noted| noted == engine) {
@@ -3101,7 +3103,8 @@ fn with_pair_request<'e, R>(
     request.refusal_amount_kept = Some(&lacking);
     request.refusal_block_kept = Some(&block);
     request.lifted_veto_kept = Some(&lifted);
-    request.attempt = u8::try_from(inputs.tried.len().div_ceil(2)).unwrap_or(u8::MAX);
+    let fallback = u8::try_from(inputs.tried.len().div_ceil(2)).unwrap_or(u8::MAX);
+    request.attempt = inputs.attempt.map_or(fallback, std::num::NonZeroU8::get);
     request.decode_again = true;
     // An ask made again at this attempt says so: the engine then judges
     // and charges the request at its first ask alone.
@@ -3909,6 +3912,188 @@ fn pair_pass(
             ));
         }
     }
+    if !inputs.tried.is_empty()
+        && !strict_target(decode_policy.as_ref(), inputs.headers)
+        && !strict_target(prefill_policy.as_ref(), inputs.headers)
+    {
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        struct PartnerKey {
+            partners: *const Arc<dyn Worker>,
+            len: usize,
+            runtime: Option<RuntimeType>,
+        }
+        struct TierSummary {
+            tier: u8,
+            open_count: usize,
+            open_hash: u64,
+            saw_tried: bool,
+        }
+        struct PartnerGroup {
+            key: PartnerKey,
+            sample_prefill: usize,
+            tier: u8,
+            open_count: usize,
+            open_hash: u64,
+            checked: bool,
+        }
+        let mix_index = |j: usize| {
+            let mut x = (j as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            x ^ (x >> 31)
+        };
+        let resolve_tier = |partners: &[Arc<dyn Worker>], rt: Option<RuntimeType>| {
+            let mut open_count = 0usize;
+            let mut open_hash = 0u64;
+            let mut saw_tried = false;
+            let mut any_room = false;
+            let mut any_room_untried = false;
+            let mut any_untried = false;
+            for (j, d) in partners.iter().enumerate() {
+                if !partner_open(d, rt) {
+                    continue;
+                }
+                open_count += 1;
+                open_hash ^= mix_index(j);
+                let tried = was_tried(d.as_ref(), inputs.tried);
+                let room = pd_admission::has_free_room(d.as_ref());
+                saw_tried |= tried;
+                any_room |= room;
+                any_untried |= !tried;
+                any_room_untried |= room && !tried;
+            }
+            if open_count == 0 {
+                return None;
+            }
+            let tier = if any_room_untried {
+                0
+            } else if !any_room && any_untried {
+                1
+            } else {
+                2
+            };
+            Some(TierSummary {
+                tier,
+                open_count,
+                open_hash,
+                saw_tried,
+            })
+        };
+
+        const LINEAR_GROUP_LIMIT: usize = 16;
+        let mut groups: Vec<PartnerGroup> = Vec::new();
+        let mut group_index: Option<HashMap<PartnerKey, usize>> = None;
+        let mut group_of: Vec<usize> = Vec::with_capacity(open.len());
+        let mut saw_tried = false;
+        for &i in &open {
+            let rt = on_own_runtime.then(|| pairs.prefill[i].metadata().spec.runtime_type);
+            let partners = &pairs.partners[i];
+            let key = PartnerKey {
+                partners: partners.as_ptr(),
+                len: partners.len(),
+                runtime: rt,
+            };
+            let existing = if let Some(map) = group_index.as_ref() {
+                map.get(&key).copied()
+            } else {
+                groups.iter().position(|g| g.key == key)
+            };
+            let idx = match existing {
+                Some(idx) => idx,
+                None => {
+                    let idx = groups.len();
+                    let (tier, open_count, open_hash) = match resolve_tier(partners, rt) {
+                        Some(summary) => {
+                            saw_tried |= summary.saw_tried;
+                            (summary.tier, summary.open_count, summary.open_hash)
+                        }
+                        None => (u8::MAX, 0, 0),
+                    };
+                    groups.push(PartnerGroup {
+                        key,
+                        sample_prefill: i,
+                        tier,
+                        open_count,
+                        open_hash,
+                        checked: false,
+                    });
+                    if let Some(map) = group_index.as_mut() {
+                        map.insert(key, idx);
+                    } else if groups.len() == LINEAR_GROUP_LIMIT {
+                        let mut map = HashMap::with_capacity(groups.len() * 2);
+                        for (k, g) in groups.iter().enumerate() {
+                            map.insert(g.key, k);
+                        }
+                        group_index = Some(map);
+                    }
+                    idx
+                }
+            };
+            group_of.push(idx);
+        }
+        let live_groups = groups.iter().filter(|g| g.tier != u8::MAX).count();
+        let mut best = groups.iter().map(|g| g.tier).min().unwrap_or(u8::MAX);
+        if live_groups == 0 || best == u8::MAX {
+            return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
+        }
+        let sole_fresh_winner = groups.iter().filter(|g| g.tier == best).count() == 1
+            && groups
+                .last()
+                .is_some_and(|g| g.tier == best && g.key.len == 1);
+        if saw_tried && live_groups > 1 && !sole_fresh_winner {
+            let max_passes = live_groups + 3;
+            for _ in 0..max_passes {
+                let mut partners_changed = false;
+                for group in &mut groups {
+                    if group.tier != best || group.checked {
+                        continue;
+                    }
+                    let partners = &pairs.partners[group.sample_prefill];
+                    if let Some(summary) = resolve_tier(partners, group.key.runtime) {
+                        if summary.open_count != group.open_count
+                            || summary.open_hash != group.open_hash
+                        {
+                            partners_changed = true;
+                        }
+                        group.tier = summary.tier;
+                        group.open_count = summary.open_count;
+                        group.open_hash = summary.open_hash;
+                        group.checked = true;
+                    } else {
+                        partners_changed = true;
+                        group.tier = u8::MAX;
+                        group.open_count = 0;
+                        group.open_hash = 0;
+                        group.checked = true;
+                    }
+                }
+                let new_best = groups.iter().map(|g| g.tier).min().unwrap_or(u8::MAX);
+                if new_best == u8::MAX {
+                    return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
+                }
+                if partners_changed {
+                    for group in &mut groups {
+                        if group.tier != u8::MAX {
+                            group.checked = false;
+                        }
+                    }
+                }
+                best = new_best;
+                if !partners_changed && !groups.iter().any(|g| g.tier == best && !g.checked) {
+                    break;
+                }
+            }
+        }
+        let mut write = 0;
+        for read in 0..open.len() {
+            let tier = groups[group_of[read]].tier;
+            if (saw_tried && tier == best) || (!saw_tried && tier != u8::MAX) {
+                open[write] = open[read];
+                write += 1;
+            }
+        }
+        open.truncate(write);
+    }
     let mut prefill = Narrowed::at(&pairs.prefill, open);
     if !inputs.tried.is_empty() && !strict_target(prefill_policy.as_ref(), inputs.headers) {
         prefill.narrow_to(|p| !was_tried(p, inputs.tried));
@@ -3958,8 +4143,9 @@ fn pair_pass(
             PlacementFailure::PrefillAtCapacity,
         ));
     }
+    let prefill_pos = prefill.position(prefill_idx);
     let decode_runtime = on_own_runtime.then(|| selected_prefill.metadata().spec.runtime_type);
-    let mut decode = Narrowed::of(&pairs.partners[prefill.position(prefill_idx)], |d| {
+    let mut decode = Narrowed::of(&pairs.partners[prefill_pos], |d| {
         partner_open(d, decode_runtime)
     });
     if decode.workers().is_empty() {

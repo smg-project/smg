@@ -281,7 +281,8 @@ pub(crate) fn place_request<'a>(
     request.prompt.entry = Some(inputs);
     request.headers = headers;
     request.request_id = inputs.rid;
-    request.attempt = u8::try_from(inputs.tried.len()).unwrap_or(u8::MAX);
+    let fallback = u8::try_from(inputs.tried.len()).unwrap_or(u8::MAX);
+    request.attempt = inputs.attempt.map_or(fallback, std::num::NonZeroU8::get);
     request.asked_again = inputs.asked_again;
     request.tried = tried;
     request.admits = inputs
@@ -375,6 +376,7 @@ mod tests {
             prefill_image_prefix: None,
             candidate_filter: Some(&filter),
             tried: &engines,
+            attempt: None,
             hold: None,
             asked_again: false,
             missed: None,

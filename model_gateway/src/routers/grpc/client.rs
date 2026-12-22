@@ -29,6 +29,8 @@ use crate::{
     },
 };
 
+pub(crate) const UNKNOWN_RUNTIME_TYPE: &str = "Unknown runtime type: ";
+
 /// Whether a backend reports itself healthy, with its message.
 #[derive(Debug, Clone)]
 pub struct HealthCheckResponse {
@@ -131,7 +133,7 @@ impl GrpcClient {
             "tokenspeed" => Ok(Self::TokenSpeed(
                 TokenSpeedSchedulerClient::connect_with(url, traces, dial).await?,
             )),
-            _ => Err(format!("Unknown runtime type: {runtime_type}").into()),
+            _ => Err(format!("{UNKNOWN_RUNTIME_TYPE}{runtime_type}").into()),
         }
     }
 

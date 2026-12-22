@@ -55,7 +55,7 @@ mod rate_limit;
 pub(crate) mod request_execution;
 mod worker_selection;
 
-pub(crate) use client_acquisition::acquire_clients;
+pub(crate) use client_acquisition::{acquire_clients, mark_failed_engine, note_failed_engines};
 pub(crate) use context_length::{
     context_length_exceeded, enforce_context_length, enforce_decisions_context_length,
     enforce_output_budget, selection_context_length, smallest_context_length, ContextRequirements,

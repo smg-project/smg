@@ -1,10 +1,10 @@
 use rustc_hash::FxHashMap;
 
-#[cfg(feature = "in-process")]
-use super::pair_classes::PartnerClasses;
 #[cfg(doc)]
 use super::Engine;
-use super::{column_fits, debug_assert_cells, debug_assert_indexed, ClassBits};
+use super::{
+    column_fits, debug_assert_cells, debug_assert_indexed, pair_classes::PartnerClasses, ClassBits,
+};
 use crate::{
     engine::{
         decision::PairSide,
@@ -33,7 +33,6 @@ pub struct PairPools<'a> {
     pub(crate) prefill_places: Option<&'a FxHashMap<WorkerId, u32>>,
     /// `None` when duplicate ids exist.
     pub(crate) decode_places: Option<&'a FxHashMap<WorkerId, u32>>,
-    #[cfg(feature = "in-process")]
     pub(crate) classes: Option<&'a PartnerClasses>,
 }
 
@@ -42,6 +41,20 @@ pub struct PairPools<'a> {
 pub struct PairTable<'a> {
     ends: &'a [u32],
     classes: &'a [u32],
+}
+
+#[inline]
+pub(super) fn dedup_key(classes: &mut Vec<u32>) -> u32 {
+    classes.sort_unstable();
+    let (mut last, mut hash) = (None, 0x811c_9dc5_u32);
+    classes.retain(|&class| {
+        let keep = last.replace(class) != Some(class);
+        if keep {
+            hash = (hash ^ class).wrapping_mul(0x0100_0193);
+        }
+        keep
+    });
+    last.map_or(0, |_| hash.max(1))
 }
 
 #[inline]
@@ -170,6 +183,19 @@ impl<'a> PairTable<'a> {
         Ok(())
     }
 
+    #[inline]
+    pub(super) fn open(&self, marks: &ClassBits, classes: &mut Vec<u32>) -> u32 {
+        classes.clear();
+        if self.is_empty() {
+            return 0;
+        }
+        extend_key(
+            classes,
+            self.prefill_classes()
+                .filter(|class| self.of(class).iter().any(|&listed| marks.has(listed))),
+        )
+    }
+
     pub(super) fn partnered(
         &self,
         open: impl Iterator<Item = u32>,
@@ -179,16 +205,7 @@ impl<'a> PairTable<'a> {
         classes.clear();
         if self.is_empty() {
             classes.extend(open);
-            classes.sort_unstable();
-            let (mut last, mut hash) = (None, 0x811c_9dc5_u32);
-            classes.retain(|&class| {
-                let keep = last.replace(class) != Some(class);
-                if keep {
-                    hash = (hash ^ class).wrapping_mul(0x0100_0193);
-                }
-                keep
-            });
-            return last.map_or(0, |_| hash.max(1));
+            return dedup_key(classes);
         }
         let width = self.width();
         marks.reset(width);
@@ -284,6 +301,25 @@ impl<'a> FirstPartners<'a> {
         extend_key(classes, self.lists.prefill_classes().filter(open))
     }
 
+    pub(super) const fn is_empty(&self) -> bool {
+        self.lists.classes.is_empty()
+    }
+
+    pub(super) fn listed(&self, width: usize, marks: &mut ClassBits) {
+        #[cfg(test)]
+        FIRST_LISTED_BUILDS.with(|n| n.set(n.get() + 1));
+        marks.reset(width);
+        for class in self
+            .lists
+            .prefill_classes()
+            .flat_map(|c| self.of(c).iter().copied())
+        {
+            if class != 0 && (class as usize) < width {
+                marks.insert(class);
+            }
+        }
+    }
+
     /// Checks this subset's layout and that each first partner pairs with its prefill class in
     /// `table`; `Err` names the first check that fails.
     pub fn within(&self, table: &PairTable<'_>) -> Result<(), FirstPartnersError> {
@@ -322,6 +358,17 @@ impl<'a> PairPools<'a> {
             prefills,
             decodes,
             ..Self::default()
+        }
+    }
+
+    #[inline]
+    pub(super) fn decode_width(&self) -> usize {
+        if self.table.is_empty() {
+            0
+        } else if let Some(classes) = self.classes {
+            classes.decode_width()
+        } else {
+            self.table.width()
         }
     }
 
@@ -390,4 +437,14 @@ impl<'a> PairPools<'a> {
             (pool, facts)
         })
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FIRST_LISTED_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_first_listed_builds() -> usize {
+    FIRST_LISTED_BUILDS.with(|count| count.replace(0))
 }

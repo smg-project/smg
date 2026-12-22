@@ -19,6 +19,7 @@ use openai_protocol::{
     worker::{ProfileOptions, WorkerLoadResponse},
 };
 use smg_grpc_client::{
+    channel::policy_refusal,
     common_proto, connect_channel_with_timeout,
     engine_labels::{ModelInfo, ServerInfo},
     sglang_encoder_proto as sglang_encoder, sglang_proto,
@@ -663,7 +664,7 @@ impl Fronted {
     /// that fails, or an ask the channel itself ends, is the error, also of
     /// the calls queued behind it ([`FailedConnects`]): nothing is kept, and
     /// the next call tries again.
-    async fn make(&self) -> Result<Option<Arc<BackendClient>>, String> {
+    async fn make(&self) -> Result<Option<Arc<BackendClient>>, BackError> {
         let Back::Made {
             base_url,
             runtime,
@@ -674,10 +675,15 @@ impl Fronted {
         else {
             return Ok(self.standing().flatten());
         };
+        let check_policy = || {
+            dial.policy_guard()
+                .map_or(Ok(()), |g| g.check().map_err(BackError::PolicyRefused))
+        };
         let failed_before = failed.count();
         let made = client.get_or_try_init(|| async {
+            check_policy()?;
             if let Some(reason) = failed.since(failed_before) {
-                return Err(reason);
+                return Err(BackError::Connect(reason));
             }
             let url = Endpoint::redacted_str(base_url);
             if !GrpcClient::has_wire(*runtime) {
@@ -686,10 +692,14 @@ impl Fronted {
             }
             let stock = match connect_stock_grpc(base_url, *runtime, dial).await {
                 Ok(stock) => stock,
-                Err(reason) => return Err(failed.record(reason)),
+                Err(reason) => {
+                    check_policy()?;
+                    return Err(BackError::Connect(failed.record(reason)));
+                }
             };
             match asked(stock.health_check()).await {
                 Asked::Speaks => {
+                    check_policy()?;
                     tracing::info!(worker_url = %url, %runtime, "Connected the gateway's client behind a host's connection");
                     Ok(Some(Arc::new(stock)))
                 }
@@ -697,14 +707,24 @@ impl Fronted {
                     tracing::warn!(worker_url = %url, %runtime, "The engine behind a host's connection does not speak the gateway's wire");
                     Ok(None)
                 }
-                Asked::Lost(reason) => Err(failed.record(reason)),
+                Asked::PolicyRefused(reason) => Err(BackError::PolicyRefused(reason)),
+                Asked::Lost(reason) => {
+                    check_policy()?;
+                    Err(BackError::Connect(failed.record(reason)))
+                }
             }
         });
         made.await.cloned()
     }
 }
 
-const NOT_A_BACK: &str = "the back of a fronted connection is not the gateway's backend client";
+enum BackError {
+    PolicyRefused(&'static str),
+    Connect(String),
+}
+
+pub(crate) const NOT_A_BACK: &str =
+    "the back of a fronted connection is not the gateway's backend client";
 
 /// The bound of the back's one health ask: the gateway's bound for asking
 /// an engine whether it speaks a wire. A request may carry no deadline, and
@@ -716,6 +736,7 @@ const ASK_BOUND: Duration = Duration::from_secs(CLASSIFY_PROBE_TIMEOUT_SECS);
 enum Asked {
     Speaks,
     NoWire,
+    PolicyRefused(&'static str),
     Lost(String),
 }
 
@@ -723,12 +744,16 @@ enum Asked {
 /// an ask still pending at the bound reads as an engine that speaks the wire.
 async fn asked<T>(ask: impl Future<Output = Result<T, tonic::Status>>) -> Asked {
     match tokio::time::timeout(ASK_BOUND, ask).await {
-        Ok(Err(status)) if status.is_no_answer() => {
-            let reason = status.client_message();
-            Asked::Lost(format!("the engine's health call got no answer: {reason}"))
-        }
-        Ok(Err(status)) if status.code() == tonic::Code::Unimplemented => Asked::NoWire,
-        Ok(_) | Err(_) => Asked::Speaks,
+        Ok(Err(status)) => match policy_refusal(&status) {
+            Some(reason) => Asked::PolicyRefused(reason),
+            None if status.is_no_answer() => {
+                let reason = status.client_message();
+                Asked::Lost(format!("the engine's health call got no answer: {reason}"))
+            }
+            None if status.code() == tonic::Code::Unimplemented => Asked::NoWire,
+            None => Asked::Speaks,
+        },
+        Ok(Ok(_)) | Err(_) => Asked::Speaks,
     }
 }
 
@@ -895,13 +920,19 @@ fn not_the_gateways(worker: &dyn Worker) -> WorkerError {
     }
 }
 
+pub(crate) const FRONTED_CONNECT_FAILED: &str =
+    "the gateway's client behind the host's connection: ";
+
 async fn made(worker: &dyn Worker, fronted: &Fronted) -> WorkerResult<Arc<BackendClient>> {
     match Box::pin(fronted.make()).await {
         Ok(Some(client)) => Ok(client),
         Ok(None) => Err(not_the_gateways(worker)),
-        Err(reason) => Err(WorkerError::ConnectionFailed {
+        Err(err) => Err(WorkerError::ConnectionFailed {
             url: worker.url().to_string(),
-            reason: format!("the gateway's client behind the host's connection: {reason}"),
+            reason: match err {
+                BackError::PolicyRefused(reason) => reason.to_string(),
+                BackError::Connect(reason) => format!("{FRONTED_CONNECT_FAILED}{reason}"),
+            },
         }),
     }
 }
@@ -1210,19 +1241,24 @@ fn mm_variant_mismatch(expected: &str, got: &MultimodalData) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         fs,
         path::{Path, PathBuf},
     };
 
     use smg_worker::{
+        connection::engine::NoConnector,
         identity::basic::ConnectionMode,
         test_support::{no_health_check, NoEngine},
     };
 
     use super::*;
     use crate::routers::grpc::test_engine::{mock_engine, mock_engine_asking};
+
+    pub(crate) fn without_connector(url: &str) -> builder::BasicWorkerBuilder<NoConnector> {
+        builder::BasicWorkerBuilder::<NoConnector>::new(url)
+    }
 
     #[tokio::test]
     async fn a_connected_workers_client_is_the_slots_own_allocation() {
@@ -1539,12 +1575,23 @@ mod tests {
     #[tokio::test]
     async fn the_backs_health_ask_tells_the_engines_answer_from_the_channels_own() {
         use smg_grpc_client::h2;
+        use smg_worker::{
+            connection::http_client::STALE_POOL_TLS_POLICY, worker::GrpcPolicyRefusal,
+        };
 
         let answer = |status| asked(std::future::ready(Err::<bool, _>(status)));
         assert_eq!(asked(std::future::ready(Ok(true))).await, Asked::Speaks);
         assert_eq!(asked(std::future::ready(Ok(false))).await, Asked::Speaks);
         let own = tonic::Status::unavailable("loading");
         assert_eq!(answer(own).await, Asked::Speaks);
+        let spoofed = tonic::Status::unavailable(STALE_POOL_TLS_POLICY);
+        assert_eq!(answer(spoofed).await, Asked::Speaks);
+        let mut policy = tonic::Status::unavailable(STALE_POOL_TLS_POLICY);
+        policy.set_source(Arc::new(GrpcPolicyRefusal(STALE_POOL_TLS_POLICY)));
+        assert_eq!(
+            answer(policy).await,
+            Asked::PolicyRefused(STALE_POOL_TLS_POLICY)
+        );
         let no_wire = tonic::Status::unimplemented("no such service");
         assert_eq!(answer(no_wire).await, Asked::NoWire);
 

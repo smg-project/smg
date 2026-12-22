@@ -136,7 +136,8 @@ async fn the_built_request_carries_the_salt() {
         serde_json::from_value(chat_with(serde_json::json!({"cache_salt": "tenant-a"})))
             .expect("chat request");
     let mut ctx = RequestContext::for_chat(Arc::new(request), None, MODEL.into(), components);
-    let Ok(mut build) = pipeline.run_ingress(&mut ctx).await else {
+    let Ok(IngressOutput { mut build, .. }) = pipeline.run_ingress(&mut ctx, None, None).await
+    else {
         panic!("ingress builds the plan");
     };
     let salts: Vec<Option<String>> = build

@@ -3,6 +3,7 @@
 use std::{
     borrow::Cow,
     future::Future,
+    num::NonZeroU8,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
@@ -483,8 +484,12 @@ impl WorkerSelectionStage {
 
     /// Not a `PipelineStage` impl: that trait boxes the future of every call, one allocation per
     /// request.
-    pub(crate) async fn execute(&self, ctx: &mut RequestContext) -> Result<(), Response> {
-        self.select(ctx).await.map_err(|refusal| {
+    pub(crate) async fn select_for(
+        &self,
+        ctx: &mut RequestContext,
+        at: &(&[String], Option<NonZeroU8>),
+    ) -> Result<(), Response> {
+        self.select(ctx, at).await.map_err(|refusal| {
             let request_id = helpers::middleware_request_id(ctx.input.tenant_request_meta.as_ref());
             self.report_refusal(
                 "WorkerSelectionStage::execute",
@@ -670,6 +675,7 @@ impl<'a> SelectionInputs<'a> {
     fn placement<'b>(
         &'b self,
         candidate_filter: Option<CandidateFilter<'b>>,
+        at: &(&'b [String], Option<NonZeroU8>),
     ) -> PlacementInputs<'b> {
         PlacementInputs {
             text: self.text,
@@ -680,7 +686,8 @@ impl<'a> SelectionInputs<'a> {
             cache_namespace: self.cache_namespace,
             prefill_image_prefix: None,
             candidate_filter,
-            tried: &[],
+            tried: at.0,
+            attempt: at.1,
             hold: None,
             asked_again: false,
             missed: None,
@@ -705,7 +712,11 @@ fn state_caller(
 }
 
 impl WorkerSelectionStage {
-    async fn select(&self, ctx: &mut RequestContext) -> Result<(), Response> {
+    async fn select(
+        &self,
+        ctx: &mut RequestContext,
+        at: &(&[String], Option<NonZeroU8>),
+    ) -> Result<(), Response> {
         if let Some(scope) = scope_of_meta(ctx.input.tenant_request_meta.as_ref()) {
             if self.mode != WorkerSelectionMode::Regular {
                 return Err(pool_unsupported_mode(format!(
@@ -718,7 +729,13 @@ impl WorkerSelectionStage {
                 )));
             }
         }
-        let mut accepted = self.acceptance_for_selection(ctx);
+        let retrying = at.1.is_some() || !at.0.is_empty();
+        if retrying {
+            selection_tag::clear();
+        }
+        let mut accepted = (!retrying)
+            .then(|| self.acceptance_for_selection(ctx))
+            .flatten();
         if let Some(refused) = accepted.and_then(|accepted| self.refuse_if_expired(ctx, accepted)) {
             return Err(refused);
         }
@@ -726,7 +743,7 @@ impl WorkerSelectionStage {
             ctx.state.preparation.as_ref(),
             "WorkerSelectionStage::execute",
         )?;
-        let inputs = SelectionInputs::gather(
+        let mut inputs = SelectionInputs::gather(
             self,
             &ctx.input,
             prep,
@@ -738,6 +755,9 @@ impl WorkerSelectionStage {
                 detail: ctx.state.media_refs_detail,
             },
         );
+        if retrying && self.mode != WorkerSelectionMode::Regular && inputs.rid_key.is_none() {
+            inputs.rid = None;
+        }
         ctx.state.sticky_key = self
             .policy_registry
             .sticky_key(inputs.headers, inputs.rid_key.as_deref())
@@ -790,7 +810,8 @@ impl WorkerSelectionStage {
                         inputs.rid,
                         inputs.cache_namespace,
                         inputs.wire,
-                        &[],
+                        at.0,
+                        at.1,
                         caller,
                         own,
                         None,
@@ -810,7 +831,7 @@ impl WorkerSelectionStage {
                                 &snapshot,
                                 RoutingPool::GrpcPipelineRegular,
                                 inputs.wire,
-                                &inputs.placement(None),
+                                &inputs.placement(None, at),
                                 caller().limited(inputs.context_requirements.output_tokens()),
                             );
                             let asked = self.admit_within_budget(ctx, accepted, ask.map(Ok));
@@ -838,11 +859,12 @@ impl WorkerSelectionStage {
                             inputs.rid,
                             inputs.cache_namespace,
                             inputs.wire,
-                            &[],
+                            at.0,
+                            at.1,
                             caller,
                             own,
                             answer.take(),
-                            Some(&hold),
+                            (!retrying).then_some(&hold),
                         );
                         let Some(turn) = placement::turn(hold, &self.policy_registry) else {
                             break selected;
@@ -861,7 +883,7 @@ impl WorkerSelectionStage {
                                 inputs.wire,
                                 &PlacementInputs {
                                     hold: Some(&hold),
-                                    ..inputs.placement(None)
+                                    ..inputs.placement(None, at)
                                 },
                                 caller().limited(inputs.context_requirements.output_tokens()),
                             );
@@ -915,10 +937,10 @@ impl WorkerSelectionStage {
                 let accepts_refs = |worker: &dyn Worker| inputs.media.accepts_refs(worker);
                 let mut hold = placement::RequestHold::default();
                 let (pair, guard) = loop {
-                    let lent = self.lends_a_pair_hold().then_some(&hold);
+                    let lent = (!retrying && self.lends_a_pair_hold()).then_some(&hold);
                     let placement = || PlacementInputs {
                         hold: lent,
-                        ..inputs.placement(inputs.media_refs.then_some(&accepts_refs))
+                        ..inputs.placement(inputs.media_refs.then_some(&accepts_refs), at)
                     };
                     let admitted = self
                         .admit_selection_within_budget(
@@ -952,6 +974,10 @@ impl WorkerSelectionStage {
                     ctx.state.encode_outputs.as_ref()
                 {
                     Ok(Cow::Borrowed(input.hashes()))
+                } else if let Some(refs) = ctx.state.assembled_media_refs.as_ref() {
+                    Ok(Cow::Owned(
+                        refs.items.iter().map(media_ref_routing_hash).collect(),
+                    ))
                 } else if let Some(plan) = ctx.state.multimodal_refs.as_ref() {
                     let refs = multimodal::assemble_media_refs(plan)
                         .map_err(multimodal::MmRefsError::into_response)?;
@@ -981,10 +1007,10 @@ impl WorkerSelectionStage {
                 let mut hold = placement::RequestHold::default();
                 let ((encode_assignments, prefill, decode, runtime_type), guard) = loop {
                     let request: &RequestContext = ctx;
-                    let lent = self.lends_a_pair_hold().then_some(&hold);
+                    let lent = (!retrying && self.lends_a_pair_hold()).then_some(&hold);
                     let placement = || PlacementInputs {
                         hold: lent,
-                        ..inputs.placement(inputs.media_refs.then_some(&accepts_refs))
+                        ..inputs.placement(inputs.media_refs.then_some(&accepts_refs), at)
                     };
                     let admitting = self.admit_selection_within_budget(
                         ctx,
@@ -1153,6 +1179,7 @@ impl WorkerSelectionStage {
                 && partition.met_by(worker)
         };
 
+        let attempt = NonZeroU8::new(u8::try_from(ctx.attempt).unwrap_or(u8::MAX));
         let workers = match self.mode {
             WorkerSelectionMode::Regular => {
                 let (policies, caller, charged) = (
@@ -1181,6 +1208,7 @@ impl WorkerSelectionStage {
                             prefill_image_prefix: None,
                             candidate_filter: None,
                             tried: &ctx.tried,
+                            attempt,
                             hold: None,
                             asked_again: false,
                             missed: None,
@@ -1213,6 +1241,7 @@ impl WorkerSelectionStage {
                     cache_namespace,
                     wire,
                     &ctx.tried,
+                    attempt,
                     restated,
                     own,
                     answer,
@@ -1272,11 +1301,13 @@ impl WorkerSelectionStage {
                     prefill_image_prefix: None,
                     candidate_filter: Some(&pinned),
                     tried: &ctx.tried,
+                    attempt,
                     hold: None,
                     asked_again: false,
                     missed: None,
                 };
                 let before = &ctx.workers;
+                let decode_stated = ctx.decode_stated;
                 let policies = &self.policy_registry;
                 let caller = ctx.caller.as_ref();
                 let restated = move || {
@@ -1284,6 +1315,7 @@ impl WorkerSelectionStage {
                         .as_ref()
                         .and_then(WorkerSelection::decode)
                         .map_or_else(placement::Stated::nothing, Placed::stated);
+                    let kept = decode_stated.unwrap_or(kept);
                     policies.callers().states(kept, caller)
                 };
                 let (pair, guard) = self
@@ -1476,6 +1508,7 @@ impl WorkerSelectionStage {
             prefill_image_prefix: None,
             candidate_filter: Some(&takes_the_request),
             tried: request.tried,
+            attempt: request.attempt,
             hold: None,
             asked_again: false,
             missed: None,
@@ -1806,6 +1839,7 @@ pub(crate) struct RequestAgain<'a> {
     pub prefill_prompt_tokens: u32,
     pub wire: WireConstraint,
     pub tried: &'a [String],
+    pub attempt: Option<NonZeroU8>,
     pub ledger: &'a AttemptLedger,
     pub claimed: bool,
 }
@@ -2843,6 +2877,7 @@ impl WorkerSelectionStage {
         cache_namespace: Option<CacheNamespace>,
         wire: Option<WireConstraint>,
         tried: &[String],
+        attempt: Option<NonZeroU8>,
         restated: impl FnOnce() -> placement::Stated,
         own: placement::OwnPlacer,
         answer: Option<placement::AskedSingle<'_>>,
@@ -2879,6 +2914,7 @@ impl WorkerSelectionStage {
             wire,
             candidate_filter,
             tried,
+            attempt,
             move || restated().limited(context.output_tokens()),
             own,
             answer,
@@ -2914,6 +2950,7 @@ impl WorkerSelectionStage {
             wire,
             candidate_filter,
             &[],
+            None,
             placement::Stated::nothing,
             placement::OwnPlacer(self.policy_registry.engine()),
             None,
@@ -2941,6 +2978,7 @@ impl WorkerSelectionStage {
         wire: Option<WireConstraint>,
         candidate_filter: Option<CandidateFilter<'_>>,
         tried: &[String],
+        attempt: Option<NonZeroU8>,
         stated: impl FnOnce() -> placement::Stated,
         own: placement::OwnPlacer,
         answer: Option<placement::AskedSingle<'_>>,
@@ -2975,6 +3013,7 @@ impl WorkerSelectionStage {
                 prefill_image_prefix: None,
                 candidate_filter,
                 tried,
+                attempt,
                 hold,
                 asked_again: false,
                 missed: None,
@@ -4221,6 +4260,7 @@ impl SelectionBench {
                 None,
                 wire,
                 &[],
+                None,
                 placement::Stated::nothing,
                 placement::OwnPlacer(self.stage.policy_registry.engine()),
                 None,
@@ -4345,6 +4385,12 @@ mod image_prefix;
 
 #[cfg(test)]
 mod tests {
+    impl WorkerSelectionStage {
+        pub(crate) async fn execute(&self, ctx: &mut RequestContext) -> Result<(), Response> {
+            self.select_for(ctx, &(&[], None)).await
+        }
+    }
+
     mod counted_at_send;
     mod decode_window;
     mod hints;
@@ -5350,6 +5396,7 @@ mod tests {
                 None,
                 None,
                 &[],
+                None,
                 placement::Stated::nothing,
                 placement::OwnPlacer(stage.policy_registry.engine()),
                 None,
@@ -7044,6 +7091,7 @@ mod tests {
                 prefill_prompt_tokens: 0,
                 wire,
                 tried: &[],
+                attempt: None,
                 ledger,
                 claimed: false,
             }
@@ -7563,6 +7611,7 @@ mod tests {
                     None,
                     None,
                     &[],
+                    None,
                     placement::Stated::nothing,
                     placement::OwnPlacer(stage.policy_registry.engine()),
                     None,
@@ -7665,6 +7714,7 @@ mod tests {
                 prefill_prompt_tokens: 0,
                 wire: grpc_wire(RuntimeType::Sglang),
                 tried: &[],
+                attempt: None,
                 ledger: &ledger,
                 claimed: false,
             };
@@ -7912,6 +7962,7 @@ mod tests {
             constraint_decided_on: None,
             tokenizer: None,
             workers: None,
+            decode_stated: None,
             sticky_key: None,
             clients: None,
             encode_outputs: None,
@@ -13900,6 +13951,7 @@ mod tests {
                         None,
                         None,
                         &[],
+                        None,
                         placement::Stated::nothing,
                         placement::OwnPlacer(stage.policy_registry.engine()),
                         None,
@@ -18255,7 +18307,7 @@ mod tests {
         for _ in 0..refusals {
             let mut ctx = prepared_ctx(Arc::clone(&registry), None);
             let refused = stage
-                .select(&mut ctx)
+                .select(&mut ctx, &(&[], None))
                 .await
                 .expect_err("no worker is available");
             let reported = stage.report_refusal_with(
@@ -18416,7 +18468,7 @@ mod tests {
         for _ in 0..5 * allowance {
             let mut ctx = prepared_ctx(Arc::clone(&registry), None);
             let refused = stage
-                .select(&mut ctx)
+                .select(&mut ctx, &(&[], None))
                 .await
                 .expect_err("no pair plan binds the model");
             stage.report_refusal_with(
@@ -18632,7 +18684,7 @@ mod tests {
         for _ in 0..refusals {
             let mut ctx = prepared_ctx(Arc::clone(&registry), None);
             let refused = stage
-                .select(&mut ctx)
+                .select(&mut ctx, &(&[], None))
                 .await
                 .expect_err("nobody serves the model");
             let reported = stage.report_refusal_with(
