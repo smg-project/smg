@@ -943,7 +943,7 @@ impl Node {
         let Some(mut entry) = self.tenant_last_access_time.get_mut(tenant) else {
             return false;
         };
-        *entry = ts;
+        *entry = (*entry).max(ts);
         drop(entry);
         if track_lfu {
             self.hit_count.fetch_add(1, Ordering::Relaxed);
@@ -956,6 +956,21 @@ impl Node {
         true
     }
 
+    #[cold]
+    #[inline(never)]
+    fn attach_if_missing(&self, tenant: &TenantKey, ts: u64) -> bool {
+        if self.tenant_last_access_time.contains_key(tenant) {
+            return false;
+        }
+        match self.tenant_last_access_time.entry(TenantKey::clone(tenant)) {
+            Entry::Occupied(_) => false,
+            Entry::Vacant(entry) => {
+                entry.insert(ts);
+                true
+            }
+        }
+    }
+
     /// Returns true when this call newly attached the tenant: the atomic winner under concurrency,
     /// so token accounting tied to it is exact.
     fn touch_tenant(&self, tenant: &TenantKey, ts: u64, track_lfu: bool) -> bool {
@@ -964,12 +979,20 @@ impl Node {
         }
 
         let newly_attached = if let Some(mut entry) = self.tenant_last_access_time.get_mut(tenant) {
-            *entry = ts;
+            *entry = (*entry).max(ts);
             false
         } else {
-            self.tenant_last_access_time
-                .insert(TenantKey::clone(tenant), ts)
-                .is_none()
+            match self.tenant_last_access_time.entry(TenantKey::clone(tenant)) {
+                Entry::Occupied(mut entry) => {
+                    let stamp = entry.get_mut();
+                    *stamp = (*stamp).max(ts);
+                    false
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(ts);
+                    true
+                }
+            }
         };
 
         if ts & 0xF == 0 {
@@ -1035,6 +1058,28 @@ pub struct TokenTree {
 #[inline]
 fn node_parent_is(node: &NodeRef, parent: &NodeRef) -> bool {
     node.parent_ptr.load(Ordering::Acquire) == Arc::as_ptr(parent) as usize
+}
+
+struct ReplayStep {
+    node: NodeRef,
+    stamped: Option<TenantKey>,
+    key: TokenPageKey,
+}
+
+#[cold]
+#[inline(never)]
+fn node_is_split_ancestor(candidate: &NodeRef, target: &NodeRef, stop: &NodeRef) -> bool {
+    let mut cur = target.parent.read().upgrade();
+    while let Some(node) = cur {
+        if Arc::ptr_eq(&node, candidate) {
+            return true;
+        }
+        if Arc::ptr_eq(&node, stop) {
+            return false;
+        }
+        cur = node.parent.read().upgrade();
+    }
+    false
 }
 
 impl std::fmt::Debug for TokenTree {
@@ -1282,13 +1327,38 @@ impl TokenTree {
         track_lfu: bool,
         page_size: usize,
     ) -> Option<ExtendGuard> {
-        Self::insert_from_inner(
+        Self::insert_from_inner::<false>(
             current,
             remaining,
             &tenant_id,
             ts,
             track_lfu,
             page_size,
+            &[],
+            |n| self.add_tenant_tokens_ref(&tenant_id, n),
+        )
+        .1
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn retry_insert_from_root(
+        &self,
+        tokens: &[TokenId],
+        tenant_id: TenantKey,
+        ts: u64,
+        track_lfu: bool,
+        page_size: usize,
+        replayed: &[ReplayStep],
+    ) -> Option<ExtendGuard> {
+        Self::insert_from_inner::<true>(
+            ExtendGuard::unlocked(Arc::clone(&self.root)),
+            tokens,
+            &tenant_id,
+            ts,
+            track_lfu,
+            page_size,
+            replayed,
             |n| self.add_tenant_tokens_ref(&tenant_id, n),
         )
         .1
@@ -1307,21 +1377,34 @@ impl TokenTree {
         page_size: usize,
         credit: impl FnMut(usize),
     ) -> (usize, Option<ExtendGuard>) {
-        Self::insert_from_inner(
-            current, remaining, &tenant_id, ts, track_lfu, page_size, credit,
+        Self::insert_from_inner::<false>(
+            current,
+            remaining,
+            &tenant_id,
+            ts,
+            track_lfu,
+            page_size,
+            &[],
+            credit,
         )
     }
 
-    fn insert_from_inner(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "const-specialized shared insert/retry descent loop"
+    )]
+    fn insert_from_inner<const REVALIDATE: bool>(
         mut current: ExtendGuard,
         mut remaining: &[TokenId],
         tenant_id: &TenantKey,
         ts: u64,
         track_lfu: bool,
         page_size: usize,
+        replayed: &[ReplayStep],
         mut credit: impl FnMut(usize),
     ) -> (usize, Option<ExtendGuard>) {
         let mut tokens_added = 0usize;
+        let mut replayed_idx = 0usize;
         // The node the sequence ends at: the one a `Done` step names, else the
         // last node a full match descended into.
         let mut ends_at: Option<ExtendGuard> = None;
@@ -1366,9 +1449,30 @@ impl TokenTree {
                         // Full match: continue. Count the tokens only on first attach (atomic in
                         // `touch_tenant`), or repeat traffic inflates `tenant_token_count`.
                         drop(child_tokens);
+                        let already_replayed = if REVALIDATE {
+                            if let Some(step) = replayed.get(replayed_idx) {
+                                if Arc::ptr_eq(&child, &step.node) {
+                                    replayed_idx += 1;
+                                    true
+                                } else if node_is_split_ancestor(&child, &step.node, &current) {
+                                    true
+                                } else {
+                                    replayed_idx = replayed.len();
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
                         let mut next = ExtendGuard::unlocked(child);
                         next.acquire();
-                        let newly_attached = next.touch_tenant(tenant_id, ts, track_lfu);
+                        let newly_attached = if already_replayed {
+                            next.attach_if_missing(tenant_id, ts)
+                        } else {
+                            next.touch_tenant(tenant_id, ts, track_lfu)
+                        };
                         InsertStep::Continue {
                             next,
                             advance: common_len,
@@ -1751,12 +1855,7 @@ impl TokenTree {
 
         let mut matched_tokens = 0usize;
         let mut remaining = tokens;
-        struct Step {
-            node: NodeRef,
-            stamped: Option<TenantKey>,
-            key: TokenPageKey,
-        }
-        let mut path: Vec<Step> = Vec::with_capacity(16);
+        let mut path: Vec<ReplayStep> = Vec::with_capacity(16);
         let mut current: Option<usize> = None;
         let mut last_full: Option<usize> = None;
         let mut partial: Option<(NodeRef, TenantKey)> = None;
@@ -1848,7 +1947,7 @@ impl TokenTree {
                     if tenant.is_some() {
                         last_full = Some(path.len());
                     }
-                    path.push(Step {
+                    path.push(ReplayStep {
                         node: next,
                         stamped: tenant,
                         key: page_key,
@@ -1895,33 +1994,40 @@ impl TokenTree {
         // an ancestor while a descendant still owns the tenant, and a cold attach acquires the
         // parent guard and re-verifies ownership before touching the child.
         let mut lost_edge = false;
+        let mut replayed_len = 0usize;
         let last_step = if let Some(last) = path.pop() {
             for (i, step) in path.iter().enumerate() {
                 let (node, matched) = (&step.node, &step.stamped);
+                let parent = i.checked_sub(1).map(|p| &path[p].node);
                 let owned = if matched.as_ref().is_some_and(|t| t == &tenant_id) {
                     if node.tenant_last_access_time.contains_key(&tenant_id) {
                         if track_lfu {
+                            if !node_parent_is(node, parent.unwrap_or(&self.root)) {
+                                lost_edge = true;
+                                replayed_len = i;
+                                break;
+                            }
                             node.hit_count.fetch_add(1, Ordering::Relaxed);
                         }
                         true
                     } else {
                         false
                     }
-                } else {
+                } else if node_parent_is(node, parent.unwrap_or(&self.root)) {
                     node.touch_existing_tenant(&tenant_id, ts, track_lfu)
+                } else {
+                    lost_edge = true;
+                    replayed_len = i;
+                    break;
                 };
-                if !owned {
-                    let parent = if i == 0 {
-                        None
-                    } else {
-                        Some(&path[i - 1].node)
-                    };
-                    if !self.replay_attach_step(
+                if !owned
+                    && !self.replay_attach_step(
                         parent, &step.node, step.key, &tenant_id, ts, track_lfu, None,
-                    ) {
-                        lost_edge = true;
-                        break;
-                    }
+                    )
+                {
+                    lost_edge = true;
+                    replayed_len = i;
+                    break;
                 }
             }
             Some(last)
@@ -1931,6 +2037,7 @@ impl TokenTree {
 
         if !lost_edge {
             if let Some(last) = last_step {
+                let parent = path.last().map(|s| &s.node);
                 let mut node = ExtendGuard::unlocked(last.node);
                 if need_terminal_guard {
                     node.acquire();
@@ -1938,21 +2045,32 @@ impl TokenTree {
                 let owned = if last.stamped.as_ref().is_some_and(|t| t == &tenant_id) {
                     if node.tenant_last_access_time.contains_key(&tenant_id) {
                         if track_lfu {
-                            node.hit_count.fetch_add(1, Ordering::Relaxed);
+                            if node_parent_is(&node.node, parent.unwrap_or(&self.root)) {
+                                node.hit_count.fetch_add(1, Ordering::Relaxed);
+                                true
+                            } else {
+                                lost_edge = true;
+                                replayed_len = path.len();
+                                false
+                            }
+                        } else {
+                            true
                         }
-                        true
                     } else {
                         false
                     }
-                } else {
+                } else if node_parent_is(&node.node, parent.unwrap_or(&self.root)) {
                     node.touch_existing_tenant(&tenant_id, ts, track_lfu)
+                } else {
+                    lost_edge = true;
+                    replayed_len = path.len();
+                    false
                 };
                 if owned {
                     held_leaf = Some(node);
-                } else {
+                } else if !lost_edge {
                     // Release child guard before locking parent's leaf guard and children shard.
                     node.unlock();
-                    let parent = path.last().map(|s| &s.node);
                     let keep = need_terminal_guard.then_some(&mut node.locked);
                     if self.replay_attach_step(
                         parent, &node.node, last.key, &tenant_id, ts, track_lfu, keep,
@@ -1960,6 +2078,7 @@ impl TokenTree {
                         held_leaf = Some(node);
                     } else {
                         lost_edge = true;
+                        replayed_len = path.len();
                     }
                 }
             }
@@ -1967,15 +2086,16 @@ impl TokenTree {
 
         if lost_edge {
             drop(held_leaf);
-            // A path node left the tree between match and replay; descend again from the root, and
-            // `insert_from` credits only newly attached edges, so nothing is counted twice.
-            let ends_at = self.insert_from_crediting(
-                ExtendGuard::unlocked(Arc::clone(&self.root)),
+            // A path node left the tree or lost parent ownership between match and replay; descend
+            // from the root, reattaching missing owners on already-replayed steps without repeating
+            // their eviction-policy updates.
+            let ends_at = self.retry_insert_from_root(
                 tokens,
                 tenant_id,
                 ts,
                 track_lfu,
                 page_size,
+                &path[..replayed_len],
             );
             before_record();
             if let Some(end) = ends_at {

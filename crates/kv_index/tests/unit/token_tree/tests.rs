@@ -9062,3 +9062,215 @@ fn replay_attach_step_rejects_unowned_parent_without_leaking_guards() {
     assert_eq!(c_node.leaf_state.load(Ordering::Acquire), 0);
     assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
 }
+
+#[test]
+fn match_and_insert_ownership_loss_retry_preserves_lru_refresh() {
+    struct ClearEvicting<'a>(&'a AtomicU32);
+    impl Drop for ClearEvicting<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_and(!LEAF_EVICTING, Ordering::Release);
+        }
+    }
+
+    let tree = TokenTree::with_config(1, EvictionPolicy::Lru);
+    tree.insert_tokens(&[1], "A");
+    tree.insert_tokens(&[1, 2], "A");
+    tree.insert_tokens(&[1, 2, 3], "B");
+    let nodes = path_nodes(&tree, &[1, 2, 3]);
+    assert_eq!(nodes.len(), 3);
+    let (n1, n2, n3) = (&nodes[0], &nodes[1], &nodes[2]);
+    let b_key = intern_tenant("B");
+    *n1.last_tenant.write() = Some(TenantKey::clone(&b_key));
+    *n2.last_tenant.write() = Some(TenantKey::clone(&b_key));
+    let n2_ts_before = *n2.tenant_last_access_time.get("A").expect("A owns [1,2]");
+    let hash = crate::hash_token_path(&[1, 2, 3]);
+    let mut refreshed_ts = 0u64;
+
+    thread::scope(|scope| {
+        n3.leaf_state.store(LEAF_EVICTING, Ordering::Release);
+        let n3_guard = ClearEvicting(&n3.leaf_state);
+        let inserter = scope.spawn(|| {
+            tree.match_and_insert_with_hash(&[1, 2, 3], Some(hash), |_| Some("A"));
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while *n2.tenant_last_access_time.get("A").expect("A owns [1,2]") == n2_ts_before
+            && Instant::now() < deadline
+        {
+            thread::yield_now();
+        }
+        assert!(
+            *n2.tenant_last_access_time.get("A").expect("A owns [1,2]") > n2_ts_before,
+            "replay never processed [1,2]"
+        );
+
+        tree.evict_tenant(&tenant("A"), 1);
+        assert!(
+            !n2.tenant_last_access_time.contains_key("A"),
+            "evict_tenant(A, 1) must strip [1,2] so replay_attach_step triggers retry"
+        );
+        tree.insert_tokens(&[9], "A");
+        tree.insert_tokens(&[1], "A");
+        refreshed_ts = *n1.tenant_last_access_time.get("A").expect("A owns [1]");
+
+        drop(n3_guard);
+        inserter.join().unwrap();
+    });
+
+    let n9 = path_nodes(&tree, &[9]).pop().expect("[9]");
+    let ts_n1 = *n1.tenant_last_access_time.get("A").expect("A owns [1]");
+    let ts_n9 = *n9.tenant_last_access_time.get("A").expect("A owns [9]");
+    assert_eq!(
+        ts_n1, refreshed_ts,
+        "ownership-loss retry must not overwrite newer LRU stamp on already-replayed [1]"
+    );
+    assert!(ts_n1 > ts_n9, "refreshed [1] must stay newer than [9]");
+    assert_eq!(tree.tenant_token_size(&tenant("A")), 4);
+    assert_eq!(reachable_tokens(&tree, "A"), 4);
+
+    tree.evict_tenant(&tenant("A"), 1);
+    assert!(
+        n1.tenant_last_access_time.contains_key("A"),
+        "next eviction to one token must keep [1] instead of older [9]"
+    );
+    assert_eq!(
+        tree.match_prefix_with_counts(&[9]).matched_token_count,
+        0,
+        "older [9] must be evicted before refreshed [1]"
+    );
+    assert_eq!(tree.tenant_token_size(&tenant("A")), 1);
+    assert_prefix_ownership_and_counts(&tree, &["A", "B"]);
+}
+
+#[test]
+fn match_and_insert_ownership_loss_retry_preserves_lfu_hits() {
+    struct ClearEvicting<'a>(&'a AtomicU32);
+    impl Drop for ClearEvicting<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_and(!LEAF_EVICTING, Ordering::Release);
+        }
+    }
+
+    let tree = TokenTree::with_config(1, EvictionPolicy::Lfu);
+    tree.insert_tokens(&[1], "A");
+    tree.insert_tokens(&[1, 2], "A");
+    tree.insert_tokens(&[1, 2, 3], "B");
+    let nodes = path_nodes(&tree, &[1, 2, 3]);
+    assert_eq!(hit_counts(&nodes), vec![3, 2, 1]);
+    let (n2, n3) = (&nodes[1], &nodes[2]);
+    let hash = crate::hash_token_path(&[1, 2, 3]);
+
+    thread::scope(|scope| {
+        n3.leaf_state.store(LEAF_EVICTING, Ordering::Release);
+        let n3_guard = ClearEvicting(&n3.leaf_state);
+        let inserter = scope.spawn(|| {
+            tree.match_and_insert_with_hash(&[1, 2, 3], Some(hash), |_| Some("A"));
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while n2.hit_count.load(Ordering::Acquire) < 4 && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert_eq!(
+            n2.hit_count.load(Ordering::Acquire),
+            4,
+            "replay never processed [1,2] under LFU"
+        );
+
+        tree.evict_tenant(&tenant("A"), 1);
+        assert!(!n2.tenant_last_access_time.contains_key("A"));
+        tree.insert_tokens(&[9], "A");
+        tree.insert_tokens(&[1], "A");
+
+        drop(n3_guard);
+        inserter.join().unwrap();
+    });
+
+    assert_eq!(
+        hit_counts(&path_nodes(&tree, &[1, 2, 3])),
+        vec![6, 4, 3],
+        "ownership-loss retry must not repeat LFU hits on already-replayed [1] and [1,2]"
+    );
+    assert_eq!(tree.tenant_token_size(&tenant("A")), 4);
+    assert_prefix_ownership_and_counts(&tree, &["A", "B"]);
+}
+
+#[test]
+fn match_and_insert_co_owner_split_during_select_retries_lfu_hits() {
+    // Sub-case 1: terminal co-owner node split during select.
+    {
+        let tree = TokenTree::with_config(1, EvictionPolicy::Lfu);
+        tree.insert_tokens(&[1, 2], "A");
+        tree.insert_tokens(&[1, 2], "B");
+        assert_eq!(path_nodes(&tree, &[1, 2]).len(), 1);
+
+        tree.match_and_insert_with(&[1, 2], |matched| {
+            tree.insert_tokens(&[1], "C");
+            Some(if matched.tenant.as_ref() == "A" {
+                "B"
+            } else {
+                "A"
+            })
+        });
+
+        assert_eq!(
+            hit_counts(&path_nodes(&tree, &[1, 2])),
+            vec![5, 4],
+            "reparented terminal co-owner must retry and add the fifth LFU hit to [1]"
+        );
+        assert_prefix_ownership_and_counts(&tree, &["A", "B", "C"]);
+    }
+
+    // Sub-case 2: non-terminal co-owner node split during select.
+    {
+        let tree = TokenTree::with_config(1, EvictionPolicy::Lfu);
+        tree.insert_tokens(&[1, 2], "A");
+        tree.insert_tokens(&[1, 2], "B");
+        tree.insert_tokens(&[1, 2, 3], "A");
+        tree.insert_tokens(&[1, 2, 3], "B");
+        let nodes = path_nodes(&tree, &[1, 2, 3]);
+        assert_eq!(nodes.len(), 2);
+        let a_key = intern_tenant("A");
+        for node in &nodes {
+            *node.last_tenant.write() = Some(TenantKey::clone(&a_key));
+        }
+
+        tree.match_and_insert_with(&[1, 2, 3], |_| {
+            tree.insert_tokens(&[1], "C");
+            Some("B")
+        });
+
+        assert_eq!(
+            hit_counts(&path_nodes(&tree, &[1, 2, 3])),
+            vec![7, 6, 4],
+            "reparented non-terminal co-owner must retry and increment split prefix [1]"
+        );
+        assert_prefix_ownership_and_counts(&tree, &["A", "B", "C"]);
+    }
+
+    // Sub-case 3: already-replayed ancestor [0] before a reparented co-owner suffix [1,2].
+    {
+        let tree = TokenTree::with_config(1, EvictionPolicy::Lfu);
+        tree.insert_tokens(&[0], "A");
+        tree.insert_tokens(&[0, 1, 2], "A");
+        tree.insert_tokens(&[0, 1, 2], "B");
+        let nodes = path_nodes(&tree, &[0, 1, 2]);
+        assert_eq!(nodes.len(), 2);
+        let a_key = intern_tenant("A");
+        for node in &nodes {
+            *node.last_tenant.write() = Some(TenantKey::clone(&a_key));
+        }
+
+        tree.match_and_insert_with(&[0, 1, 2], |_| {
+            tree.insert_tokens(&[0, 1], "C");
+            Some("B")
+        });
+
+        assert_eq!(
+            hit_counts(&path_nodes(&tree, &[0, 1, 2])),
+            vec![6, 5, 4],
+            "retry on reparented [1,2] must credit [1] without double-hitting already-replayed [0]"
+        );
+        assert_prefix_ownership_and_counts(&tree, &["A", "B", "C"]);
+    }
+}
