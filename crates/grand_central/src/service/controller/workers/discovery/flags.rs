@@ -53,7 +53,7 @@ pub(crate) struct DiscoveryFlags {
     service_discovery: bool,
 
     /// Label selector for Kubernetes service discovery (format: key=value)
-    #[arg(long, num_args = 0.., help_heading = "Service Discovery (Kubernetes)")]
+    #[arg(long, num_args = 1.., help_heading = "Service Discovery (Kubernetes)")]
     selector: Vec<String>,
 
     /// Port to use for discovered worker pods without a `smg.ai/worker-ports`
@@ -94,15 +94,15 @@ pub(crate) struct DiscoveryFlags {
     pairing_protocol_label: String,
 
     /// Label selector for encode server pods in EPD mode
-    #[arg(long, num_args = 0.., help_heading = "Service Discovery (Kubernetes)")]
+    #[arg(long, num_args = 1.., help_heading = "Service Discovery (Kubernetes)")]
     encode_selector: Vec<String>,
 
     /// Label selector for prefill server pods in PD mode
-    #[arg(long, num_args = 0.., help_heading = "Service Discovery (Kubernetes)")]
+    #[arg(long, num_args = 1.., help_heading = "Service Discovery (Kubernetes)")]
     prefill_selector: Vec<String>,
 
     /// Label selector for decode server pods in PD mode
-    #[arg(long, num_args = 0.., help_heading = "Service Discovery (Kubernetes)")]
+    #[arg(long, num_args = 1.., help_heading = "Service Discovery (Kubernetes)")]
     decode_selector: Vec<String>,
 
     /// Override each worker's model_id from pod metadata.
@@ -524,24 +524,29 @@ impl DiscoveryFlags {
             ));
         }
         if provider != Some(Provider::Kubernetes) {
-            for (flag, given) in [
-                ("--selector", !self.selector.is_empty()),
-                ("--encode-selector", !self.encode_selector.is_empty()),
-                ("--prefill-selector", !self.prefill_selector.is_empty()),
-                ("--decode-selector", !self.decode_selector.is_empty()),
+            const KUBERNETES: &str =
+                "applies only to --discovery-provider kubernetes or --service-discovery";
+            for (flag, given, role_selector) in [
+                ("--selector", !self.selector.is_empty(), false),
+                ("--encode-selector", !self.encode_selector.is_empty(), true),
+                (
+                    "--prefill-selector",
+                    !self.prefill_selector.is_empty(),
+                    true,
+                ),
+                ("--decode-selector", !self.decode_selector.is_empty(), true),
             ] {
                 if given {
-                    return Err(refuse(
-                        flag,
-                        "applies only to --discovery-provider kubernetes or --service-discovery",
-                    ));
+                    let reason = if role_selector {
+                        format!(
+                            "{KUBERNETES}; --pd-disaggregation or --epd-disaggregation selects the roles"
+                        )
+                    } else {
+                        KUBERNETES.to_owned()
+                    };
+                    return Err(refuse(flag, reason));
                 }
             }
-        } else if self.pd_disaggregation && !self.encode_selector.is_empty() {
-            return Err(refuse(
-                "--encode-selector",
-                "applies to --epd-disaggregation, not --pd-disaggregation",
-            ));
         }
         if provider.is_none() {
             for (flag, given) in [
@@ -604,6 +609,20 @@ impl DiscoveryFlags {
                 if given {
                     return Err(refuse(flag, "applies only to --discovery-provider consul"));
                 }
+            }
+        }
+        if provider == Some(Provider::Kubernetes) {
+            if self.pd_disaggregation && !self.encode_selector.is_empty() {
+                return Err(refuse(
+                    "--encode-selector",
+                    "applies to --epd-disaggregation, not --pd-disaggregation",
+                ));
+            }
+            if self.roles().is_some() && !self.selector.is_empty() {
+                return Err(refuse(
+                    "--selector",
+                    "applies only to regular discovery; put shared labels on each role selector",
+                ));
             }
         }
         Ok(())

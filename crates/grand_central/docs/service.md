@@ -307,9 +307,10 @@ The stock image holds neither command, so the provider cannot start there: run i
 ### How the settings are checked
 
 - A Slurm or Consul flag, `--discovery-file`, or a Kubernetes selector flag given with another provider or with none is refused at the start.
+  Refusals of `--encode-selector`, `--prefill-selector`, and `--decode-selector` outside Kubernetes point to `--pd-disaggregation` or `--epd-disaggregation`.
   The other Kubernetes flags are not, and do nothing under another provider.
 
-- Under Kubernetes, `--encode-selector` is refused beside `--pd-disaggregation`.
+- Under Kubernetes, `--encode-selector` is refused beside `--pd-disaggregation`, and `--selector` is refused beside `--pd-disaggregation`, `--epd-disaggregation`, or disaggregated role selectors.
 
 - A selector that is not `key=value` is refused under Kubernetes, and a malformed `--model-id-from` is refused under any start.
 
