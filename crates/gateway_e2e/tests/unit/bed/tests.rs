@@ -83,6 +83,10 @@ pub(crate) fn gateway_of(bed: &mut Bed) -> &mut String {
     &mut bed.gateways[0].url
 }
 
+pub(crate) fn with_role(bed: &mut Bed, name: &str, role: cell::Role) {
+    bed.worker_mut(name).unwrap().place.spec.role = Some(Some(role));
+}
+
 pub(crate) fn metrics_of(bed: &mut Bed) -> &mut String {
     &mut bed.gateways[0].metrics
 }

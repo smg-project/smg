@@ -20,6 +20,7 @@ use engine_zmq_client::{
         Client, EngineCoreClient, IdleAging, SglangClient, TokenSpeedClient, TrtllmClient,
     },
     protocol::{
+        cache_hits::CacheHits,
         handshake::{EngineCoreReadyResponse, REQUEST_KIND_ENCODE},
         kv_transfer::KvTransferStats,
         sglang::{request::SglangRequest, takes_dispatch_notices, SglangProtocol},
@@ -2285,6 +2286,26 @@ impl ZmqEngineClient {
             ZmqBackend::TokenSpeed(client) => client.take_kv_transfer(),
             ZmqBackend::Sglang(client) => client.take_kv_transfer(),
             ZmqBackend::Trtllm(client) => client.take_kv_transfer(),
+        }
+    }
+
+    /// [`Client::keep_cache_hits`].
+    pub fn keep_cache_hits(&self) {
+        match &self.backend {
+            ZmqBackend::Vllm(client) => client.keep_cache_hits(),
+            ZmqBackend::TokenSpeed(client) => client.keep_cache_hits(),
+            ZmqBackend::Sglang(client) => client.keep_cache_hits(),
+            ZmqBackend::Trtllm(client) => client.keep_cache_hits(),
+        }
+    }
+
+    /// [`Client::take_cache_hits`]; empty on a wire that carries none.
+    pub fn take_cache_hits(&self) -> Vec<(u32, CacheHits)> {
+        match &self.backend {
+            ZmqBackend::Vllm(client) => client.take_cache_hits(),
+            ZmqBackend::TokenSpeed(client) => client.take_cache_hits(),
+            ZmqBackend::Sglang(client) => client.take_cache_hits(),
+            ZmqBackend::Trtllm(client) => client.take_cache_hits(),
         }
     }
 
