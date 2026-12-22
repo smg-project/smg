@@ -11,6 +11,7 @@ use std::{
 
 use async_trait::async_trait;
 use dashmap::{mapref::entry::Entry, DashMap, DashSet};
+use rustc_hash::FxHashSet;
 use tokio::{
     runtime::Handle,
     sync::{mpsc, oneshot, Semaphore},
@@ -18,7 +19,7 @@ use tokio::{
 use tracing::{debug, error, field, warn};
 
 use self::slots::{Kept, Outcomes, Waiter, WaiterSlot};
-use super::WorkerJobAsker;
+use super::{WorkerJobAsker, WorkerRegistrationMode};
 use crate::{
     registry::{Reservation, WorkerId},
     worker::JobStatus,
@@ -46,6 +47,10 @@ pub trait QueueJob: Clone + Send + Sync + 'static {
     fn merge_removals(held: Self, newer: Self) -> Result<Self, (Self, Self)>;
     /// The asker shown in logs and used to identify a kept removal.
     fn asker(&self) -> Option<&WorkerJobAsker> {
+        None
+    }
+    /// Registration mode when the job is a registration, if distinguished by the job type.
+    fn registration_mode(&self) -> Option<&WorkerRegistrationMode> {
         None
     }
 }
@@ -159,7 +164,8 @@ pub struct JobRun<'a> {
 #[derive(Default)]
 struct ClaimRecord {
     reservation: Option<Reservation>,
-    published_workers: Vec<WorkerId>,
+    registration_mode: Option<WorkerRegistrationMode>,
+    published_workers: FxHashSet<WorkerId>,
     completed_at: Option<u64>,
 }
 
@@ -203,10 +209,30 @@ impl AttemptState {
         ClaimToken(self.next_claim_token.fetch_add(1, Ordering::Relaxed))
     }
 
-    fn claim(&self, url: &str) -> ClaimToken {
+    fn claim(&self, url: &str, registration_mode: Option<&WorkerRegistrationMode>) -> ClaimToken {
         let token = self.next_token();
+        if let Some(mode) = registration_mode {
+            self.claim_records
+                .entry(token)
+                .or_default()
+                .registration_mode = Some(mode.clone());
+        }
         self.claim_tokens.insert(url.to_string(), token.0);
         token
+    }
+
+    fn bind_registration_mode(
+        &self,
+        token: ClaimToken,
+        registration_mode: Option<&WorkerRegistrationMode>,
+    ) {
+        if let Some(mode) = registration_mode {
+            self.claim_records
+                .entry(token)
+                .or_default()
+                .registration_mode
+                .get_or_insert_with(|| mode.clone());
+        }
     }
 
     fn bind_reservation(&self, token: ClaimToken, reservation: &Reservation) {
@@ -214,12 +240,11 @@ impl AttemptState {
     }
 
     fn record_published_workers(&self, token: ClaimToken, ids: impl IntoIterator<Item = WorkerId>) {
-        let mut record = self.claim_records.entry(token).or_default();
-        for id in ids {
-            if !record.published_workers.contains(&id) {
-                record.published_workers.push(id);
-            }
-        }
+        self.claim_records
+            .entry(token)
+            .or_default()
+            .published_workers
+            .extend(ids);
     }
 
     fn finish_claim(&self, token: ClaimToken) {
@@ -697,6 +722,7 @@ impl<H: JobHost> JobQueue<H> {
             Some(&self.attempts),
             job.key(),
             job.job_type(),
+            job.registration_mode(),
         )
     }
 
@@ -760,6 +786,8 @@ impl<H: JobHost> JobQueue<H> {
                 .map_or_else(|| self.attempts.next_token(), |t| ClaimToken(*t)),
             _ => self.attempts.next_token(),
         };
+        self.attempts
+            .bind_registration_mode(token, job.registration_mode());
         self.submit_inner(
             job,
             Some(ClaimedSubmission {
@@ -776,7 +804,7 @@ impl<H: JobHost> JobQueue<H> {
 
     #[cfg(feature = "test-util")]
     fn claim(status_map: &DashMap<String, JobStatus>, url: &str, job_type: &'static str) -> bool {
-        Self::claim_entry(status_map, None, url, job_type).is_some()
+        Self::claim_entry(status_map, None, url, job_type, None).is_some()
     }
 
     fn claim_entry(
@@ -784,6 +812,7 @@ impl<H: JobHost> JobQueue<H> {
         attempts: Option<&AttemptState>,
         url: &str,
         job_type: &'static str,
+        registration_mode: Option<&WorkerRegistrationMode>,
     ) -> Option<ClaimToken> {
         match status_map.entry(url.to_string()) {
             Entry::Occupied(e)
@@ -792,7 +821,13 @@ impl<H: JobHost> JobQueue<H> {
             {
                 None
             }
-            entry => Some(Self::insert_claim(entry, attempts, url, job_type)),
+            entry => Some(Self::insert_claim(
+                entry,
+                attempts,
+                url,
+                job_type,
+                registration_mode,
+            )),
         }
     }
 
@@ -801,8 +836,9 @@ impl<H: JobHost> JobQueue<H> {
         attempts: Option<&AttemptState>,
         url: &str,
         job_type: &'static str,
+        registration_mode: Option<&WorkerRegistrationMode>,
     ) -> ClaimToken {
-        let token = attempts.map_or(ClaimToken(0), |a| a.claim(url));
+        let token = attempts.map_or(ClaimToken(0), |a| a.claim(url, registration_mode));
         entry.insert(JobStatus::pending(job_type, url));
         token
     }
@@ -815,6 +851,7 @@ impl<H: JobHost> JobQueue<H> {
             Some(&self.attempts),
             &worker_url,
             job.job_type(),
+            job.registration_mode(),
         ) else {
             return Ok(false);
         };
@@ -843,7 +880,13 @@ impl<H: JobHost> JobQueue<H> {
             {
                 return Ok(false);
             }
-            entry => Self::insert_claim(entry, Some(&self.attempts), &worker_url, job_type),
+            entry => Self::insert_claim(
+                entry,
+                Some(&self.attempts),
+                &worker_url,
+                job_type,
+                job.registration_mode(),
+            ),
         };
         self.submit_inner(
             job,
@@ -867,6 +910,7 @@ impl<H: JobHost> JobQueue<H> {
             Some(&self.attempts),
             &worker_url,
             job.job_type(),
+            job.registration_mode(),
         ) {
             return self
                 .submit_inner(
@@ -889,6 +933,7 @@ impl<H: JobHost> JobQueue<H> {
                 Some(&self.attempts),
                 &worker_url,
                 next.job_type(),
+                next.registration_mode(),
             )
         }) else {
             return Ok(false);
@@ -996,6 +1041,7 @@ impl<H: JobHost> JobQueue<H> {
                 Some(attempts),
                 worker_url,
                 next.job_type(),
+                next.registration_mode(),
             )
         }) {
             let job_type = job.job_type();
@@ -1034,7 +1080,7 @@ impl<H: JobHost> JobQueue<H> {
         url: &str,
         job_type: &'static str,
     ) -> bool {
-        Self::claim_unless_in_flight_entry(status_map, None, url, job_type).is_some()
+        Self::claim_unless_in_flight_entry(status_map, None, url, job_type, None).is_some()
     }
 
     fn claim_unless_in_flight_entry(
@@ -1042,12 +1088,19 @@ impl<H: JobHost> JobQueue<H> {
         attempts: Option<&AttemptState>,
         url: &str,
         job_type: &'static str,
+        registration_mode: Option<&WorkerRegistrationMode>,
     ) -> Option<ClaimToken> {
         match status_map.entry(url.to_string()) {
             Entry::Occupied(e) if matches!(e.get().status.as_str(), "pending" | "processing") => {
                 None
             }
-            entry => Some(Self::insert_claim(entry, attempts, url, job_type)),
+            entry => Some(Self::insert_claim(
+                entry,
+                attempts,
+                url,
+                job_type,
+                registration_mode,
+            )),
         }
     }
 
@@ -1190,6 +1243,7 @@ impl<H: JobHost> JobQueue<H> {
                 Some(&self.attempts),
                 &worker_url,
                 job_type,
+                job.registration_mode(),
             ),
         };
         if let Some(res) = reservation.as_ref() {
@@ -1282,15 +1336,40 @@ impl<H: JobHost> JobQueue<H> {
         self.host.upgrade()
     }
 
-    /// Returns the claim token of an in-flight registration (`pending` or `processing`) for `url`.
+    /// Returns the claim token of an in-flight `CreateOnly` registration (`pending` or `processing`)
+    /// for `url` (or any in-flight registration when the job type reports no mode).
     pub fn active_registration_claim(&self, url: &str) -> Option<ClaimToken> {
-        let status = self.status_map.get(url)?;
-        if status.job_type != H::Job::REGISTRATION_TYPE
-            || !matches!(status.status.as_str(), "pending" | "processing")
-        {
-            return None;
-        }
-        self.attempts.claim_tokens.get(url).map(|t| ClaimToken(*t))
+        let token = {
+            let status = self.status_map.get(url)?;
+            if status.job_type != H::Job::REGISTRATION_TYPE
+                || !matches!(status.status.as_str(), "pending" | "processing")
+            {
+                return None;
+            }
+            self.attempts
+                .claim_tokens
+                .get(url)
+                .map(|t| ClaimToken(*t))?
+        };
+        let is_create_only = self
+            .attempts
+            .claim_records
+            .get(&token)
+            .is_none_or(|record| {
+                record
+                    .registration_mode
+                    .as_ref()
+                    .is_none_or(|mode| matches!(mode, WorkerRegistrationMode::CreateOnly))
+            });
+        is_create_only.then_some(token)
+    }
+
+    /// Returns the registration mode recorded for `token`, if any.
+    pub fn claim_registration_mode(&self, token: ClaimToken) -> Option<WorkerRegistrationMode> {
+        self.attempts
+            .claim_records
+            .get(&token)
+            .and_then(|record| record.registration_mode.clone())
     }
 
     /// Returns the reservation bound to `token`, retained past completion until status TTL expiry.
@@ -1315,7 +1394,7 @@ impl<H: JobHost> JobQueue<H> {
         self.attempts
             .claim_records
             .get(&token)
-            .map(|record| record.published_workers.clone())
+            .map(|record| record.published_workers.iter().cloned().collect())
             .unwrap_or_default()
     }
 

@@ -5397,13 +5397,7 @@ async fn a_delete_after_dp_workflow_completes_before_job_completion_removes_its_
     let registered = Arc::new(Notify::new());
     let allow_complete = Arc::new(Notify::new());
 
-    let step_context = Arc::clone(&context);
-    let step_registered = Arc::clone(&registered);
-    let step_allow_complete = Arc::clone(&allow_complete);
-    let reg_step = FunctionStep::new(move |run: &mut WorkflowContext<WorkerWorkflowData>| {
-        let context = Arc::clone(&step_context);
-        let registered = Arc::clone(&step_registered);
-        let allow_complete = Arc::clone(&step_allow_complete);
+    let build_step = FunctionStep::new(move |run: &mut WorkflowContext<WorkerWorkflowData>| {
         let zero_drain = HealthCheckConfig {
             drain_settle_secs: 0,
             ..HealthCheckConfig::default()
@@ -5418,13 +5412,16 @@ async fn a_delete_after_dp_workflow_completes_before_job_completion_removes_its_
                     .status(WorkerStatus::Ready)
                     .build(),
             );
-            context
-                .worker_registry
-                .register(Arc::clone(&worker))
-                .expect("DP rank registers");
             ranks.push(worker);
         }
         run.data.actual_workers = Some(ranks);
+        Box::pin(async move { Ok(StepResult::Success) })
+    });
+    let step_registered = Arc::clone(&registered);
+    let step_allow_complete = Arc::clone(&allow_complete);
+    let gate_step = FunctionStep::new(move |_run: &mut WorkflowContext<WorkerWorkflowData>| {
+        let registered = Arc::clone(&step_registered);
+        let allow_complete = Arc::clone(&step_allow_complete);
         Box::pin(async move {
             registered.notify_one();
             allow_complete.notified().await;
@@ -5436,11 +5433,28 @@ async fn a_delete_after_dp_workflow_completes_before_job_completion_removes_its_
     engines
         .worker_registration
         .register_workflow(
-            WorkflowDefinition::new("worker_registration", "test completed DP delete").add_step(
-                StepDefinition::new("dp_step", "Register DP ranks", Arc::new(reg_step))
+            WorkflowDefinition::new("worker_registration", "test completed DP delete")
+                .add_step(
+                    StepDefinition::new("build_ranks", "Build DP ranks", Arc::new(build_step))
+                        .with_retry(single_attempt())
+                        .with_failure_action(FailureAction::FailWorkflow),
+                )
+                .add_step(
+                    StepDefinition::new(
+                        "register_workers",
+                        "Register DP ranks",
+                        Arc::new(crate::workflow::RegisterWorkersStep),
+                    )
                     .with_retry(single_attempt())
-                    .with_failure_action(FailureAction::FailWorkflow),
-            ),
+                    .with_failure_action(FailureAction::FailWorkflow)
+                    .depends_on(&["build_ranks"]),
+                )
+                .add_step(
+                    StepDefinition::new("gate_complete", "Gate completion", Arc::new(gate_step))
+                        .with_retry(single_attempt())
+                        .with_failure_action(FailureAction::FailWorkflow)
+                        .depends_on(&["register_workers"]),
+                ),
         )
         .unwrap();
     context.workflow_engines.set(engines).unwrap();
@@ -5916,7 +5930,8 @@ async fn a_delete_racing_zmq_rank_expansion_keeps_parent_pin_and_removes_all_chi
                         Arc::new(RemoveFromWorkerRegistryStep),
                     )
                     .with_retry(single_attempt())
-                    .with_failure_action(FailureAction::FailWorkflow),
+                    .with_failure_action(FailureAction::FailWorkflow)
+                    .depends_on(&[FIND_WORKERS_TO_REMOVE_STEP]),
                 ),
         )
         .unwrap();
@@ -5996,5 +6011,753 @@ async fn a_delete_racing_zmq_rank_expansion_keeps_parent_pin_and_removes_all_chi
     assert!(
         context.worker_registry.get_url_by_id(&parent_id).is_none(),
         "parent reservation must be released after all expanded ZMQ ranks are removed"
+    );
+}
+
+#[tokio::test]
+async fn cancelling_a_running_dp_post_removes_a_rank_rebuilt_by_a_concurrent_patch() {
+    use std::time::Instant;
+
+    use smg_worker::{
+        model_card::ModelCard,
+        worker::{HealthCheckConfig, WorkerStatus},
+        workflow::{find_workers_by_url, single_attempt},
+    };
+    use tokio::sync::Notify;
+    use wfaas::{
+        FailureAction, FunctionStep, StepDefinition, StepResult, WorkflowContext,
+        WorkflowDefinition,
+    };
+
+    use crate::{
+        routers::grpc::backend_client::BasicWorkerBuilder,
+        workflow::{data::WorkerWorkflowData, RegisterWorkersStep},
+    };
+
+    let context = create_test_app_context();
+    let url = "http://dp-cancel-rebuilt-rank:8000";
+    let registered = Arc::new(Notify::new());
+    let release_step = Arc::new(Notify::new());
+
+    let build_step = FunctionStep::new(move |run: &mut WorkflowContext<WorkerWorkflowData>| {
+        let zero_drain = HealthCheckConfig {
+            drain_settle_secs: 0,
+            ..HealthCheckConfig::default()
+        };
+        let ranks: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|rank| -> Arc<dyn Worker> {
+                Arc::new(
+                    BasicWorkerBuilder::new(&run.data.config.url)
+                        .model(ModelCard::new("m"))
+                        .dp_config(rank, 2)
+                        .health_config(zero_drain.clone())
+                        .status(WorkerStatus::Ready)
+                        .build(),
+                )
+            })
+            .collect();
+        run.data.actual_workers = Some(ranks);
+        Box::pin(async move { Ok(StepResult::Success) })
+    });
+    let step_registered = Arc::clone(&registered);
+    let step_release = Arc::clone(&release_step);
+    let hold_step = FunctionStep::new(move |_run: &mut WorkflowContext<WorkerWorkflowData>| {
+        let registered = Arc::clone(&step_registered);
+        let release = Arc::clone(&step_release);
+        Box::pin(async move {
+            registered.notify_one();
+            release.notified().await;
+            Ok(StepResult::Success)
+        })
+    });
+
+    let engines = WorkflowEngines::new(&context.router_config);
+    engines
+        .worker_registration
+        .register_workflow(
+            WorkflowDefinition::new("worker_registration", "test cancel rebuilt DP rank")
+                .add_step(
+                    StepDefinition::new("build_ranks", "Build DP ranks", Arc::new(build_step))
+                        .with_retry(single_attempt())
+                        .with_failure_action(FailureAction::FailWorkflow),
+                )
+                .add_step(
+                    StepDefinition::new(
+                        "register_workers",
+                        "Register DP ranks",
+                        Arc::new(RegisterWorkersStep),
+                    )
+                    .with_retry(single_attempt())
+                    .with_failure_action(FailureAction::FailWorkflow)
+                    .depends_on(&["build_ranks"]),
+                )
+                .add_step(
+                    StepDefinition::new("hold_after_register", "Hold", Arc::new(hold_step))
+                        .with_retry(single_attempt())
+                        .with_failure_action(FailureAction::FailWorkflow)
+                        .depends_on(&["register_workers"]),
+                ),
+        )
+        .unwrap();
+    context.workflow_engines.set(engines).unwrap();
+
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            max_concurrent_jobs: 4,
+            ..JobQueueConfig::default()
+        },
+        Arc::downgrade(&context),
+    );
+    context.worker_job_queue.set(Arc::clone(&queue)).unwrap();
+
+    let created = context
+        .worker_service
+        .create_worker(WorkerSpec::new(url))
+        .await
+        .expect("DP create admitted");
+    registered.notified().await;
+
+    let rank0_id = context
+        .worker_registry
+        .get_id_by_url(&format!("{url}@0"))
+        .expect("rank 0 registered");
+    let rank1_id = context
+        .worker_registry
+        .get_id_by_url(&format!("{url}@1"))
+        .expect("rank 1 registered");
+    let rank0_rev = context
+        .worker_registry
+        .get(&rank0_id)
+        .expect("rank 0 live")
+        .revision();
+    let rebuilt_rank0: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .model(ModelCard::new("m"))
+            .dp_config(0, 2)
+            .health_config(HealthCheckConfig {
+                drain_settle_secs: 0,
+                ..HealthCheckConfig::default()
+            })
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    assert!(
+        context
+            .worker_registry
+            .replace_claiming_local(&rank0_id, rebuilt_rank0, rank0_rev),
+        "concurrent PATCH rebuilds rank 0 under the same ID"
+    );
+
+    context
+        .worker_service
+        .delete_worker(created.worker_id.as_str())
+        .await
+        .expect("DELETE cancels running DP POST");
+    release_step.notify_one();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while (context.worker_registry.get(&rank1_id).is_some()
+        || queue
+            .get_status(url)
+            .is_some_and(|s| matches!(s.status.as_str(), "pending" | "processing"))
+        || QueueTest::kept_for(&queue, url))
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert!(
+        context.worker_registry.get(&rank0_id).is_none(),
+        "cancelling a running DP POST must remove a rank rebuilt under the same ID by a concurrent PATCH"
+    );
+    assert!(
+        find_workers_by_url(&context.worker_registry, url).is_empty(),
+        "all DP ranks published by the cancelled POST must be removed"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn deleting_a_failed_dp_post_in_flight_removes_a_rank_rebuilt_by_a_concurrent_patch() {
+    use smg_worker::{
+        model_card::ModelCard,
+        worker::{HealthCheckConfig, WorkerStatus},
+        workflow::{find_workers_by_url, single_attempt},
+    };
+    use tokio::sync::Notify;
+    use wfaas::{
+        FailureAction, FunctionStep, StepDefinition, StepId, StepResult, WorkflowContext,
+        WorkflowDefinition, WorkflowError,
+    };
+
+    use crate::{
+        routers::grpc::backend_client::BasicWorkerBuilder,
+        workflow::{data::WorkerWorkflowData, RegisterWorkersStep},
+    };
+
+    let context = create_test_app_context();
+    let url = "http://dp-failed-rebuilt-rank:8000";
+    let registered = Arc::new(Notify::new());
+    let allow_fail = Arc::new(Notify::new());
+
+    let build_step = FunctionStep::new(move |run: &mut WorkflowContext<WorkerWorkflowData>| {
+        let zero_drain = HealthCheckConfig {
+            drain_settle_secs: 0,
+            ..HealthCheckConfig::default()
+        };
+        let ranks: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|rank| -> Arc<dyn Worker> {
+                Arc::new(
+                    BasicWorkerBuilder::new(&run.data.config.url)
+                        .model(ModelCard::new("m"))
+                        .dp_config(rank, 2)
+                        .health_config(zero_drain.clone())
+                        .status(WorkerStatus::Ready)
+                        .build(),
+                )
+            })
+            .collect();
+        run.data.actual_workers = Some(ranks);
+        Box::pin(async move { Ok(StepResult::Success) })
+    });
+    let step_registered = Arc::clone(&registered);
+    let step_allow_fail = Arc::clone(&allow_fail);
+    let fail_step = FunctionStep::new(move |_run: &mut WorkflowContext<WorkerWorkflowData>| {
+        let registered = Arc::clone(&step_registered);
+        let allow_fail = Arc::clone(&step_allow_fail);
+        Box::pin(async move {
+            registered.notify_one();
+            allow_fail.notified().await;
+            Err(WorkflowError::StepFailed {
+                step_id: StepId::new("fail_after_register"),
+                message: "post-register failure".to_string(),
+            })
+        })
+    });
+
+    let engines = WorkflowEngines::new(&context.router_config);
+    engines
+        .worker_registration
+        .register_workflow(
+            WorkflowDefinition::new("worker_registration", "test failed DP rebuilt rank")
+                .add_step(
+                    StepDefinition::new("build_ranks", "Build DP ranks", Arc::new(build_step))
+                        .with_retry(single_attempt())
+                        .with_failure_action(FailureAction::FailWorkflow),
+                )
+                .add_step(
+                    StepDefinition::new(
+                        "register_workers",
+                        "Register DP ranks",
+                        Arc::new(RegisterWorkersStep),
+                    )
+                    .with_retry(single_attempt())
+                    .with_failure_action(FailureAction::FailWorkflow)
+                    .depends_on(&["build_ranks"]),
+                )
+                .add_step(
+                    StepDefinition::new("fail_after_register", "Fail", Arc::new(fail_step))
+                        .with_retry(single_attempt())
+                        .with_failure_action(FailureAction::FailWorkflow)
+                        .depends_on(&["register_workers"]),
+                ),
+        )
+        .unwrap();
+    context.workflow_engines.set(engines).unwrap();
+
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            max_concurrent_jobs: 4,
+            ..JobQueueConfig::default()
+        },
+        Arc::downgrade(&context),
+    );
+    context.worker_job_queue.set(Arc::clone(&queue)).unwrap();
+
+    let created = context
+        .worker_service
+        .create_worker(WorkerSpec::new(url))
+        .await
+        .expect("DP create admitted");
+    registered.notified().await;
+    tokio::time::advance(Duration::from_millis(1)).await;
+
+    let rank0_id = context
+        .worker_registry
+        .get_id_by_url(&format!("{url}@0"))
+        .expect("rank 0 registered");
+    let rank1_id = context
+        .worker_registry
+        .get_id_by_url(&format!("{url}@1"))
+        .expect("rank 1 registered");
+    let rank0_rev = context
+        .worker_registry
+        .get(&rank0_id)
+        .expect("rank 0 live")
+        .revision();
+    let rebuilt_rank0: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .model(ModelCard::new("m"))
+            .dp_config(0, 2)
+            .health_config(HealthCheckConfig {
+                drain_settle_secs: 0,
+                ..HealthCheckConfig::default()
+            })
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    assert!(
+        context
+            .worker_registry
+            .replace_claiming_local(&rank0_id, rebuilt_rank0, rank0_rev),
+        "concurrent PATCH rebuilds rank 0 under the same ID"
+    );
+
+    allow_fail.notify_one();
+    let reg_engine = &context.workflow_engines.get().unwrap().worker_registration;
+    loop {
+        let states = reg_engine.state_store().list_all().await.unwrap();
+        if states
+            .iter()
+            .any(|s| s.context.data.config.url == url && s.status == WorkflowStatus::Failed)
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        add_worker_in_flight(&queue, url),
+        "AddWorker must still be in flight while workflow is Failed"
+    );
+
+    context
+        .worker_service
+        .delete_worker(created.worker_id.as_str())
+        .await
+        .expect("DELETE during Failed in-flight window succeeds");
+
+    tokio::time::resume();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while (context.worker_registry.get(&rank1_id).is_some()
+        || queue
+            .get_status(url)
+            .is_some_and(|s| matches!(s.status.as_str(), "pending" | "processing"))
+        || QueueTest::kept_for(&queue, url))
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert!(
+        context.worker_registry.get(&rank0_id).is_none(),
+        "DELETE during a failed DP POST's in-flight window must remove a rank rebuilt by a concurrent PATCH"
+    );
+    assert!(
+        find_workers_by_url(&context.worker_registry, url).is_empty(),
+        "all DP ranks published by the failed POST must be removed"
+    );
+}
+
+#[tokio::test]
+async fn a_stale_delete_does_not_cancel_a_newer_post_holding_the_url_before_its_generation_bump() {
+    use std::time::Instant;
+
+    use smg_worker::{
+        model_card::ModelCard,
+        worker::{HealthCheckConfig, WorkerStatus},
+        workflow::{find_workers_by_url, single_attempt},
+    };
+    use wfaas::{
+        FailureAction, FunctionStep, StepDefinition, StepResult, WorkflowContext,
+        WorkflowDefinition,
+    };
+
+    use crate::{
+        admin::worker_service::tests::{arm_delete_worker_hold, DeleteWorkerHoldPoint},
+        routers::grpc::backend_client::BasicWorkerBuilder,
+        workflow::{data::WorkerWorkflowData, RegisterWorkersStep},
+    };
+
+    let context = create_test_app_context();
+    let url = "http://stale-delete-vs-post-b:8000";
+
+    let build_step = FunctionStep::new(move |run: &mut WorkflowContext<WorkerWorkflowData>| {
+        let zero_drain = HealthCheckConfig {
+            drain_settle_secs: 0,
+            ..HealthCheckConfig::default()
+        };
+        let ranks: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|rank| -> Arc<dyn Worker> {
+                Arc::new(
+                    BasicWorkerBuilder::new(&run.data.config.url)
+                        .model(ModelCard::new("m"))
+                        .dp_config(rank, 2)
+                        .health_config(zero_drain.clone())
+                        .status(WorkerStatus::Ready)
+                        .build(),
+                )
+            })
+            .collect();
+        run.data.actual_workers = Some(ranks);
+        Box::pin(async move { Ok(StepResult::Success) })
+    });
+
+    let engines = WorkflowEngines::new(&context.router_config);
+    engines
+        .worker_registration
+        .register_workflow(
+            WorkflowDefinition::new("worker_registration", "test stale delete vs post B")
+                .add_step(
+                    StepDefinition::new("build_ranks", "Build DP ranks", Arc::new(build_step))
+                        .with_retry(single_attempt())
+                        .with_failure_action(FailureAction::FailWorkflow),
+                )
+                .add_step(
+                    StepDefinition::new(
+                        "register_workers",
+                        "Register DP ranks",
+                        Arc::new(RegisterWorkersStep),
+                    )
+                    .with_retry(single_attempt())
+                    .with_failure_action(FailureAction::FailWorkflow)
+                    .depends_on(&["build_ranks"]),
+                ),
+        )
+        .unwrap();
+    context.workflow_engines.set(engines).unwrap();
+
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            max_concurrent_jobs: 4,
+            ..JobQueueConfig::default()
+        },
+        Arc::downgrade(&context),
+    );
+    context.worker_job_queue.set(Arc::clone(&queue)).unwrap();
+
+    let leftover = context.worker_registry.reserve_for_url(url);
+    let worker_id = leftover.id().clone();
+
+    let make_post = || Job::AddWorker {
+        config: Box::new(WorkerSpec::new(url)),
+        registration_mode: WorkerRegistrationMode::CreateOnly,
+        asker: WorkerJobAsker::Api,
+        expected_pool_tls_digest: None,
+    };
+    let post_a = make_post();
+    let claim_a = queue
+        .claim_token_if_idle(&post_a)
+        .expect("POST A claims idle URL");
+
+    let hold = arm_delete_worker_hold(url, DeleteWorkerHoldPoint::AfterInitialCapture);
+    let delete_ctx = Arc::clone(&context);
+    let delete_id = worker_id.as_str().to_string();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test awaits the spawned delete task before returning"
+    )]
+    let delete_task =
+        tokio::spawn(async move { delete_ctx.worker_service.delete_worker(&delete_id).await });
+    hold.reached.notified().await;
+
+    let res_a = context.worker_registry.reserve_for_url(url);
+    assert_eq!(res_a.id(), &worker_id);
+    queue
+        .submit_claimed_with_reservation(post_a, claim_a, res_a.clone())
+        .await
+        .expect("POST A submits");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while (find_workers_by_url(&context.worker_registry, url).len() < 2
+        || queue.get_status(url).is_some())
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(find_workers_by_url(&context.worker_registry, url).len(), 2);
+
+    // Remove POST A's DP ranks while retaining its base reservation (X, g2).
+    for rank in 0..2 {
+        let rank_id = context
+            .worker_registry
+            .get_id_by_url(&format!("{url}@{rank}"))
+            .expect("POST A rank exists");
+        context.worker_registry.remove(&rank_id);
+    }
+    assert_eq!(
+        context.worker_registry.get_reservation_by_url(url),
+        Some(res_a)
+    );
+
+    // POST B claims the URL before bumping generation 2.
+    let post_b = make_post();
+    let claim_b = queue
+        .claim_token_if_idle(&post_b)
+        .expect("POST B claims idle URL");
+    assert_ne!(claim_b, claim_a);
+
+    hold.release.notify_one();
+    delete_task
+        .await
+        .unwrap()
+        .expect("stale DELETE exits cleanly on supersession");
+
+    // POST B now bumps generation and submits; it must not have been marked for cancellation.
+    let res_b = context.worker_registry.reserve_for_url(url);
+    queue
+        .submit_claimed_with_reservation(post_b, claim_b, res_b)
+        .await
+        .expect("POST B submits");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while queue
+        .get_status(url)
+        .is_some_and(|s| matches!(s.status.as_str(), "pending" | "processing"))
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert!(
+        queue.get_status(url).is_none(),
+        "stale DELETE must not mark POST B for cancellation: {:?}",
+        queue.get_status(url)
+    );
+    assert_eq!(
+        find_workers_by_url(&context.worker_registry, url).len(),
+        2,
+        "POST B must register its DP ranks uncancelled"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delete_on_a_live_dp_group_with_a_queued_or_completed_upsert_still_removes_its_ranks() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use smg_worker::{
+        model_card::ModelCard,
+        worker::{HealthCheckConfig, WorkerStatus},
+        workflow::{find_workers_by_url, single_attempt},
+    };
+    use tokio::sync::Notify;
+    use wfaas::{
+        FailureAction, FunctionStep, StepDefinition, StepResult, WorkflowContext,
+        WorkflowDefinition,
+    };
+
+    use crate::{
+        routers::grpc::backend_client::BasicWorkerBuilder,
+        workflow::{data::WorkerWorkflowData, RegisterWorkersStep},
+    };
+
+    let context = create_test_app_context();
+    let url_completed = "http://dp-live-completed-upsert:8000";
+    let url_queued = "http://dp-live-queued-upsert:8000";
+
+    let upsert_ready = Arc::new(Notify::new());
+    let allow_upsert = Arc::new(Notify::new());
+    let gate_completed_url = Arc::new(AtomicBool::new(true));
+    let queued_upsert_runs = Arc::new(AtomicUsize::new(0));
+
+    let queued_runs_step = Arc::clone(&queued_upsert_runs);
+    let build_step = FunctionStep::new(move |run: &mut WorkflowContext<WorkerWorkflowData>| {
+        if run.data.config.url == url_queued
+            && matches!(run.data.registration_mode, WorkerRegistrationMode::Upsert)
+        {
+            queued_runs_step.fetch_add(1, Ordering::SeqCst);
+        }
+        let zero_drain = HealthCheckConfig {
+            drain_settle_secs: 0,
+            ..HealthCheckConfig::default()
+        };
+        let ranks: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|rank| -> Arc<dyn Worker> {
+                Arc::new(
+                    BasicWorkerBuilder::new(&run.data.config.url)
+                        .model(ModelCard::new("m"))
+                        .dp_config(rank, 2)
+                        .health_config(zero_drain.clone())
+                        .status(WorkerStatus::Ready)
+                        .build(),
+                )
+            })
+            .collect();
+        run.data.actual_workers = Some(ranks);
+        Box::pin(async move { Ok(StepResult::Success) })
+    });
+    let ready_step = Arc::clone(&upsert_ready);
+    let allow_step = Arc::clone(&allow_upsert);
+    let gate_flag = Arc::clone(&gate_completed_url);
+    let gate_step = FunctionStep::new(move |run: &mut WorkflowContext<WorkerWorkflowData>| {
+        let should_gate = run.data.config.url == url_completed && gate_flag.load(Ordering::SeqCst);
+        let ready = Arc::clone(&ready_step);
+        let allow = Arc::clone(&allow_step);
+        Box::pin(async move {
+            if should_gate {
+                ready.notify_one();
+                allow.notified().await;
+            }
+            Ok(StepResult::Success)
+        })
+    });
+
+    let engines = WorkflowEngines::new(&context.router_config);
+    engines
+        .worker_registration
+        .register_workflow(
+            WorkflowDefinition::new("worker_registration", "test live DP delete with upsert")
+                .add_step(
+                    StepDefinition::new("build_ranks", "Build DP ranks", Arc::new(build_step))
+                        .with_retry(single_attempt())
+                        .with_failure_action(FailureAction::FailWorkflow),
+                )
+                .add_step(
+                    StepDefinition::new(
+                        "register_workers",
+                        "Register DP ranks",
+                        Arc::new(RegisterWorkersStep),
+                    )
+                    .with_retry(single_attempt())
+                    .with_failure_action(FailureAction::FailWorkflow)
+                    .depends_on(&["build_ranks"]),
+                )
+                .add_step(
+                    StepDefinition::new("gate_upsert", "Gate upsert", Arc::new(gate_step))
+                        .with_retry(single_attempt())
+                        .with_failure_action(FailureAction::FailWorkflow)
+                        .depends_on(&["register_workers"]),
+                ),
+        )
+        .unwrap();
+    context.workflow_engines.set(engines).unwrap();
+
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            max_concurrent_jobs: 4,
+            ..JobQueueConfig::default()
+        },
+        Arc::downgrade(&context),
+    );
+    context.worker_job_queue.set(Arc::clone(&queue)).unwrap();
+
+    let seed_live_dp = |url: &str| {
+        let base_id = context.worker_registry.reserve_for_url(url).id().clone();
+        let zero_drain = HealthCheckConfig {
+            drain_settle_secs: 0,
+            ..HealthCheckConfig::default()
+        };
+        for rank in 0..2 {
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .model(ModelCard::new("m"))
+                    .dp_config(rank, 2)
+                    .health_config(zero_drain.clone())
+                    .status(WorkerStatus::Ready)
+                    .build(),
+            );
+            context
+                .worker_registry
+                .register(worker)
+                .expect("seed DP rank registers");
+        }
+        base_id
+    };
+
+    // Case 1: just-completed Upsert whose AddWorker job is still processing.
+    let base_id_completed = seed_live_dp(url_completed);
+    queue
+        .submit(Job::AddWorker {
+            config: Box::new(WorkerSpec::new(url_completed)),
+            registration_mode: WorkerRegistrationMode::Upsert,
+            asker: WorkerJobAsker::Startup,
+            expected_pool_tls_digest: None,
+        })
+        .await
+        .expect("Upsert submits");
+    upsert_ready.notified().await;
+    tokio::time::advance(Duration::from_millis(1)).await;
+    allow_upsert.notify_one();
+
+    let reg_engine = &context.workflow_engines.get().unwrap().worker_registration;
+    loop {
+        let states = reg_engine.state_store().list_all().await.unwrap();
+        if states.iter().any(|s| {
+            s.context.data.config.url == url_completed && s.status == WorkflowStatus::Completed
+        }) {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        add_worker_in_flight(&queue, url_completed),
+        "Upsert job must still be in flight after workflow completion"
+    );
+
+    context
+        .worker_service
+        .delete_worker(base_id_completed.as_str())
+        .await
+        .expect("DELETE during just-completed Upsert succeeds");
+
+    tokio::time::resume();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while (queue
+        .get_status(url_completed)
+        .is_some_and(|s| matches!(s.status.as_str(), "pending" | "processing"))
+        || QueueTest::kept_for(&queue, url_completed))
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        find_workers_by_url(&context.worker_registry, url_completed).is_empty(),
+        "DELETE on a live DP group with a just-completed Upsert must remove its ranks"
+    );
+
+    // Case 2: queued Upsert waiting for a dispatcher permit when DELETE arrives.
+    gate_completed_url.store(false, Ordering::SeqCst);
+    let base_id_queued = seed_live_dp(url_queued);
+    let held_permits = QueueTest::state(&queue)
+        .concurrency_limit
+        .acquire_many(4)
+        .await
+        .expect("acquire all permits to keep Upsert queued");
+    assert_eq!(
+        queue
+            .submit_unless_registering(Job::AddWorker {
+                config: Box::new(WorkerSpec::new(url_queued)),
+                registration_mode: WorkerRegistrationMode::Upsert,
+                asker: WorkerJobAsker::Startup,
+                expected_pool_tls_digest: None,
+            })
+            .await,
+        Ok(true)
+    );
+    assert_eq!(
+        queue.get_status(url_queued).map(|s| s.status),
+        Some("pending".to_string())
+    );
+
+    context
+        .worker_service
+        .delete_worker(base_id_queued.as_str())
+        .await
+        .expect("DELETE with queued Upsert succeeds");
+    drop(held_permits);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while (queue
+        .get_status(url_queued)
+        .is_some_and(|s| matches!(s.status.as_str(), "pending" | "processing"))
+        || QueueTest::kept_for(&queue, url_queued))
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        queued_upsert_runs.load(Ordering::SeqCst),
+        1,
+        "DELETE must not cancel a queued Upsert"
+    );
+    assert!(
+        find_workers_by_url(&context.worker_registry, url_queued).is_empty(),
+        "DELETE on a live DP group with a queued Upsert must remove its ranks"
     );
 }

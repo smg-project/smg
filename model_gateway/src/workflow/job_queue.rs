@@ -219,6 +219,15 @@ impl QueueJob for Job {
             | Job::RemoveTokenizer { .. } => None,
         }
     }
+
+    fn registration_mode(&self) -> Option<&WorkerRegistrationMode> {
+        match self {
+            Job::AddWorker {
+                registration_mode, ..
+            } => Some(registration_mode),
+            _ => None,
+        }
+    }
 }
 
 impl From<WorkerJob> for Job {
@@ -273,6 +282,9 @@ pub(crate) fn reservation_belongs_to_attempt(
     current_claim: Option<ClaimToken>,
     current_reservation: Option<&Reservation>,
 ) -> bool {
+    if current_claim.is_some() && current_claim != initial_claim {
+        return false;
+    }
     let Some(current) = current_reservation else {
         return initial_reservation.is_none();
     };
@@ -292,22 +304,6 @@ pub(crate) fn reservation_belongs_to_attempt(
         Some(bound) => bound == *current,
         None => current_claim == Some(claim),
     }
-}
-
-fn collect_published_ids(
-    queue: &JobQueue,
-    claim: Option<ClaimToken>,
-    completed_ids: impl IntoIterator<Item = WorkerId>,
-) -> Vec<WorkerId> {
-    let mut ids: Vec<WorkerId> = completed_ids.into_iter().collect();
-    if let Some(token) = claim {
-        for id in queue.published_workers_for_claim(token) {
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
-        }
-    }
-    ids
 }
 
 /// Attempts to cancel an in-flight `CreateOnly` registration for `worker_id` at `worker_url`.
@@ -350,13 +346,13 @@ pub(crate) async fn cancel_registration(
     if is_superseded(initial_active_claim, initial_active_res.as_ref()) {
         return Ok(CancelRegistrationOutcome::Superseded);
     }
-    let first_scan =
-        cancel_registration_states(&context, worker_url, initial_active_claim.or(initial_claim))
-            .await?;
+    let target_claim = initial_active_claim.or(initial_claim);
+    let first_scan = cancel_registration_states(&context, worker_url, target_claim).await?;
     if first_scan.cancelled > 0 {
-        return Ok(CancelRegistrationOutcome::Cancelled {
-            published_ids: Vec::new(),
-        });
+        let published_ids = target_claim
+            .map(|token| queue.published_workers_for_claim(token))
+            .unwrap_or_default();
+        return Ok(CancelRegistrationOutcome::Cancelled { published_ids });
     }
     if first_scan.upsert_running {
         return Ok(CancelRegistrationOutcome::NotInFlight);
@@ -388,7 +384,7 @@ pub(crate) async fn cancel_registration(
     if second_scan.cancelled > 0 {
         queue.clear_claim_cancel_mark(claim_token);
         return Ok(CancelRegistrationOutcome::Cancelled {
-            published_ids: Vec::new(),
+            published_ids: queue.published_workers_for_claim(claim_token),
         });
     }
     if second_scan.upsert_running {
@@ -406,19 +402,9 @@ pub(crate) async fn cancel_registration(
             current_claim,
             current_reservation.as_ref(),
         ) {
-            let published_ids = if first_scan.failed_seen || second_scan.failed_seen {
-                Vec::new()
-            } else {
-                collect_published_ids(
-                    queue,
-                    Some(claim_token),
-                    first_scan
-                        .completed_ids
-                        .into_iter()
-                        .chain(second_scan.completed_ids),
-                )
-            };
-            return Ok(CancelRegistrationOutcome::Cancelled { published_ids });
+            return Ok(CancelRegistrationOutcome::Cancelled {
+                published_ids: queue.published_workers_for_claim(claim_token),
+            });
         }
         queue.clear_claim_cancel_mark(claim_token);
         return Ok(CancelRegistrationOutcome::Superseded);
@@ -457,8 +443,6 @@ fn workflow_engines(context: &AppContext) -> Result<&WorkflowEngines, String> {
 struct RegistrationScan {
     cancelled: usize,
     upsert_running: bool,
-    failed_seen: bool,
-    completed_ids: Vec<WorkerId>,
 }
 
 async fn cancel_registration_states(
@@ -475,8 +459,6 @@ async fn cancel_registration_states(
     let mut scan = RegistrationScan {
         cancelled: 0,
         upsert_running: false,
-        failed_seen: false,
-        completed_ids: Vec::new(),
     };
     for state in states {
         if state.context.data.config.url != worker_url {
@@ -497,12 +479,7 @@ async fn cancel_registration_states(
             );
             continue;
         }
-        let matches_claim = match (target_claim, state.context.data.host_notes.claim_token) {
-            (Some(target), Some(state_claim)) => state_claim == target,
-            (Some(_), None) => false,
-            (None, _) => true,
-        };
-        if !matches_claim {
+        if state.context.data.host_notes.claim_token != target_claim {
             continue;
         }
         match state.status {
@@ -510,18 +487,8 @@ async fn cancel_registration_states(
                 match engine.cancel_workflow_if_active(state.instance_id).await {
                     Ok(true) => scan.cancelled += 1,
                     Ok(false) => match engine.get_status(state.instance_id).await {
-                        Ok(updated) if updated.status == WorkflowStatus::Completed => {
-                            scan.completed_ids.extend(
-                                registered_entries(&context.worker_registry, &updated)
-                                    .into_keys()
-                                    .map(WorkerId::from_string),
-                            );
-                        }
                         Ok(updated) if updated.status == WorkflowStatus::Cancelled => {
                             scan.cancelled += 1;
-                        }
-                        Ok(updated) if updated.status == WorkflowStatus::Failed => {
-                            scan.failed_seen = true;
                         }
                         Ok(_) | Err(WorkflowError::NotFound(_)) => {}
                         Err(e) => {
@@ -542,15 +509,7 @@ async fn cancel_registration_states(
             }
             // Cancelled by an earlier DELETE; its job has not ended yet.
             WorkflowStatus::Cancelled => scan.cancelled += 1,
-            WorkflowStatus::Completed => {
-                scan.completed_ids.extend(
-                    registered_entries(&context.worker_registry, &state)
-                        .into_keys()
-                        .map(WorkerId::from_string),
-                );
-            }
-            WorkflowStatus::Failed => scan.failed_seen = true,
-            WorkflowStatus::Paused => {}
+            WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::Paused => {}
         }
     }
     Ok(scan)
@@ -817,8 +776,10 @@ impl AppContext {
                 asker,
                 expected_pool_tls_digest,
             } => {
-                if reservation_run.is_some_and(ReservationRun::take_cancel_mark)
-                    || take_mark(run.cancelled_before_start, run.own_id)
+                let create_only = matches!(registration_mode, WorkerRegistrationMode::CreateOnly);
+                if create_only
+                    && (reservation_run.is_some_and(ReservationRun::take_cancel_mark)
+                        || take_mark(run.cancelled_before_start, run.own_id))
                 {
                     run.ended_by_delete.store(true, Ordering::Relaxed);
                     return Err("Registration cancelled before it started".to_string());
@@ -849,8 +810,9 @@ impl AppContext {
                     .map_err(|e| format!("Failed to start worker registration workflow: {e:?}"))?;
                 // A DELETE between the read above and the state's save found no state to cancel and
                 // left its mark: the workflow just started is cancelled here.
-                if reservation_run.is_some_and(ReservationRun::take_cancel_mark)
-                    || take_mark(run.cancelled_before_start, run.own_id)
+                if create_only
+                    && (reservation_run.is_some_and(ReservationRun::take_cancel_mark)
+                        || take_mark(run.cancelled_before_start, run.own_id))
                 {
                     // The `DELETE` is answered already: whatever the cancel
                     // and the wait below return, a `DELETE` ended this job.
@@ -872,7 +834,6 @@ impl AppContext {
 
                 let label = Job::workflow_label(&config.url);
                 let engine = &engines.worker_registration;
-                let create_only = matches!(registration_mode, WorkerRegistrationMode::CreateOnly);
                 // A POST's wait ends at the job's own deadline: the engine's timeout reclaims a
                 // state that has just ended, and the cancel below needs it.
                 let waited = if create_only {
@@ -934,15 +895,6 @@ impl AppContext {
                 // a live worker sends it. A startup or discovery registration
                 // is its own pass's to reconcile.
                 match outcome {
-                    Ok(message) if create_only => {
-                        if let Some(reservation_run) = reservation_run {
-                            let published = registered_entries(&context.worker_registry, &state)
-                                .into_keys()
-                                .map(WorkerId::from_string);
-                            reservation_run.record_published_workers(published);
-                        }
-                        Ok(message)
-                    }
                     Err(failure) if create_only => {
                         if state.status == WorkflowStatus::Cancelled {
                             run.ended_by_delete.store(true, Ordering::Relaxed);

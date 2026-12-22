@@ -1014,7 +1014,8 @@ impl WorkerService {
         if cancelled_published_ids.is_some() && !has_own_worker && entries.is_empty() {
             return Ok(DeleteWorkerResult { worker_id, url });
         }
-        if initial_reservation.is_some() {
+        let cancelled_with_pins = cancelled_published_ids.is_some() && !entries.is_empty();
+        if !cancelled_with_pins && initial_reservation.is_some() {
             let current_claim = job_queue.active_registration_claim(&url);
             let current = self.worker_registry.get_reservation_by_url(&url);
             if !reservation_belongs_to_attempt(

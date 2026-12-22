@@ -1664,9 +1664,18 @@ async fn claim_records_retain_reservation_and_published_workers_past_completion_
         "reservation stays correlated with the claim token past completion"
     );
     assert_eq!(
-        queue.published_workers_for_claim(unstarted),
-        vec![rank0, rank1],
+        queue
+            .published_workers_for_claim(unstarted)
+            .into_iter()
+            .collect::<FxHashSet<_>>(),
+        FxHashSet::from_iter([rank0.clone(), rank1.clone()]),
         "published rank IDs stay keyed to the claim that registered them"
+    );
+    queue.record_published_workers(unstarted, [rank0.clone(), rank1.clone()]);
+    assert_eq!(
+        queue.published_workers_for_claim(unstarted).len(),
+        2,
+        "hash-backed published_workers deduplicates repeated worker IDs"
     );
 
     // Pruning before TTL keeps the record; pruning past TTL removes it cleanly.
@@ -1676,4 +1685,70 @@ async fn claim_records_retain_reservation_and_published_workers_past_completion_
     queue.attempts.prune_expired_claims(now + 400, 300);
     assert_eq!(queue.reservation_for_claim(unstarted), None);
     assert!(queue.published_workers_for_claim(unstarted).is_empty());
+}
+
+#[tokio::test]
+async fn active_registration_claim_tracks_mode_and_ignores_upsert_and_replace() {
+    let script = ScriptQueue::<WorkerJob>::new(false);
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: 4,
+            max_concurrent_jobs: 1,
+        },
+        Arc::downgrade(&script.host),
+    );
+    let url_create = "http://mode-create:8000";
+    let url_upsert = "http://mode-upsert:8000";
+    let url_replace = "http://mode-replace:8000";
+    let make_add = |url: &str, mode: WorkerRegistrationMode| WorkerJob::Add {
+        spec: Box::new(WorkerSpec::new(url)),
+        mode,
+        asker: WorkerJobAsker::Api,
+        expected_pool_tls_digest: None,
+    };
+
+    let create_job = make_add(url_create, WorkerRegistrationMode::CreateOnly);
+    let create_token = queue
+        .claim_token_if_idle(&create_job)
+        .expect("CreateOnly claims idle URL");
+    assert_eq!(
+        queue.active_registration_claim(url_create),
+        Some(create_token)
+    );
+    assert_eq!(
+        queue.claim_registration_mode(create_token),
+        Some(WorkerRegistrationMode::CreateOnly)
+    );
+
+    let _permits = queue.concurrency_limit.acquire_many(1).await.unwrap();
+    let upsert_job = make_add(url_upsert, WorkerRegistrationMode::Upsert);
+    assert_eq!(queue.submit_unless_registering(upsert_job).await, Ok(true));
+    assert_eq!(
+        queue.active_registration_claim(url_upsert),
+        None,
+        "queued Upsert claim must not be reported as a cancellable CreateOnly claim"
+    );
+    let upsert_token = ClaimToken(*queue.attempts.claim_tokens.get(url_upsert).unwrap());
+    assert_eq!(
+        queue.claim_registration_mode(upsert_token),
+        Some(WorkerRegistrationMode::Upsert)
+    );
+
+    let replace_job = make_add(
+        url_replace,
+        WorkerRegistrationMode::ReplaceById {
+            worker_id: "w-1".to_string(),
+            expected_revision: 1,
+        },
+    );
+    queue
+        .submit(replace_job)
+        .await
+        .expect("ReplaceById submits");
+    assert_eq!(
+        queue.active_registration_claim(url_replace),
+        None,
+        "queued ReplaceById claim must not be reported as a cancellable CreateOnly claim"
+    );
+    drop(script);
 }
