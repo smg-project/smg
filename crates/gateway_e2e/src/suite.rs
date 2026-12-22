@@ -653,6 +653,7 @@ pub(crate) async fn check_invariants_and_trace(
             .iter()
             .map(|(name, page)| (name.as_str(), page.as_slice()))
             .collect(),
+        None if gateway_names.is_empty() => Vec::new(),
         None if seen.gateways.is_empty() => vec![(first_gateway, seen.metrics.as_slice())],
         None => seen
             .gateways

@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use parking_lot::RwLock;
 use rmcp::{
     model::{CallToolRequestParams, CallToolResult},
@@ -634,6 +634,7 @@ impl ToolExecutionResult {
 /// Main orchestrator for MCP operations.
 pub struct McpOrchestrator {
     static_servers: Arc<DashMap<String, ServerEntry>>,
+    configured_static_servers: DashSet<String>,
     /// The first server registered for a type keeps it; written where an entry goes into
     /// `static_servers`, emptied where that map is.
     builtin_servers: Arc<RwLock<Vec<(BuiltinToolType, String, String)>>>,
@@ -688,6 +689,7 @@ impl McpOrchestrator {
 
         let orchestrator = Self {
             static_servers: Arc::new(DashMap::new()),
+            configured_static_servers: config.servers.iter().map(|s| s.name.clone()).collect(),
             builtin_servers: Arc::new(RwLock::new(Vec::new())),
             tool_inventory,
             approval_manager,
@@ -740,6 +742,7 @@ impl McpOrchestrator {
 
         Self {
             static_servers: Arc::new(DashMap::new()),
+            configured_static_servers: config.servers.iter().map(|s| s.name.clone()).collect(),
             builtin_servers: Arc::new(RwLock::new(Vec::new())),
             tool_inventory: Arc::new(ToolInventory::new()),
             approval_manager,
@@ -760,6 +763,7 @@ impl McpOrchestrator {
     }
 
     pub async fn connect_static_server(&self, config: &McpServerConfig) -> McpResult<()> {
+        self.configured_static_servers.insert(config.name.clone());
         // Skip if already connected (handles duplicate registrations from workflow)
         if self.static_servers.contains_key(&config.name) {
             debug!(
@@ -2066,6 +2070,19 @@ impl McpOrchestrator {
     /// connect failed, or whose registration is still retrying, is not held.
     pub fn has_static_server(&self, server_key: &str) -> bool {
         self.static_servers.contains_key(server_key)
+    }
+
+    /// Records configured static server labels before their registration attempts connect.
+    pub fn note_configured_static_servers(&self, names: impl IntoIterator<Item = String>) {
+        for name in names {
+            self.configured_static_servers.insert(name);
+        }
+    }
+
+    /// True for any static server label configured on this orchestrator, connected or not.
+    pub fn has_configured_static_server(&self, server_key: &str) -> bool {
+        self.configured_static_servers.contains(server_key)
+            || self.static_servers.contains_key(server_key)
     }
 
     pub fn approval_manager(&self) -> Arc<ApprovalManager> {
