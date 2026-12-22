@@ -989,15 +989,16 @@ fn discovery_transport_cutover_retires_previous_transport_ranks_for_same_id_only
                 .build(),
         )
     };
-    let built_single = |url: &str, mode: ConnectionMode, id: &str| -> Arc<dyn Worker> {
-        Arc::new(
-            <BasicWorkerBuilder>::new(url)
-                .connection_mode(mode)
-                .label(DISCOVERY_PROVIDER_LABEL, "file")
-                .label(DISCOVERY_ID_LABEL, id)
-                .build(),
-        )
-    };
+    let built_single =
+        |url: &str, mode: ConnectionMode, provider: &str, id: &str| -> Arc<dyn Worker> {
+            Arc::new(
+                <BasicWorkerBuilder>::new(url)
+                    .connection_mode(mode)
+                    .label(DISCOVERY_PROVIDER_LABEL, provider)
+                    .label(DISCOVERY_ID_LABEL, id)
+                    .build(),
+            )
+        };
 
     let http_ranks = vec![
         built_rank("http://worker:8000", 0, "pod-1"),
@@ -1010,6 +1011,7 @@ fn discovery_transport_cutover_retires_previous_transport_ranks_for_same_id_only
     let grpc_single = vec![built_single(
         "grpc://worker:8000",
         ConnectionMode::Grpc,
+        "file",
         "pod-1",
     )];
     door.found_rows(&maker, Precondition::Any, &grpc_single, None)
@@ -1025,6 +1027,7 @@ fn discovery_transport_cutover_retires_previous_transport_ranks_for_same_id_only
     let other_id_http = vec![built_single(
         "http://other:8000",
         ConnectionMode::Http,
+        "file",
         "pod-old",
     )];
     let other_maker = Registrant::provider(DISCOVERY, "other:8000").expect("other maker");
@@ -1033,6 +1036,7 @@ fn discovery_transport_cutover_retires_previous_transport_ranks_for_same_id_only
     let other_id_grpc = vec![built_single(
         "grpc://other:8000",
         ConnectionMode::Grpc,
+        "file",
         "pod-new",
     )];
     door.found_rows(&other_maker, Precondition::Any, &other_id_grpc, None)
@@ -1043,6 +1047,7 @@ fn discovery_transport_cutover_retires_previous_transport_ranks_for_same_id_only
     let control_http = vec![built_single(
         "http://ctrl:8000",
         ConnectionMode::Http,
+        "file",
         "pod-ctrl",
     )];
     door.found_rows(&Registrant::Control, Precondition::Any, &control_http, None)
@@ -1051,10 +1056,31 @@ fn discovery_transport_cutover_retires_previous_transport_ranks_for_same_id_only
     let disc_grpc = vec![built_single(
         "grpc://ctrl:8000",
         ConnectionMode::Grpc,
+        "file",
         "pod-ctrl",
     )];
     door.found_rows(&ctrl_maker, Precondition::Any, &disc_grpc, None)
         .expect("discovery replacement does not retire control row");
     assert!(objects.read_row_under("http://ctrl:8000").is_some());
     assert!(objects.read_row_under("grpc://ctrl:8000").is_some());
+
+    let provider_maker = Registrant::provider(DISCOVERY, "prov:8000").expect("provider maker");
+    let file_http = vec![built_single(
+        "http://prov:8000",
+        ConnectionMode::Http,
+        "file",
+        "pod-shared",
+    )];
+    door.found_rows(&provider_maker, Precondition::Any, &file_http, None)
+        .expect("file provider HTTP row");
+    let k8s_grpc = vec![built_single(
+        "grpc://prov:8000",
+        ConnectionMode::Grpc,
+        "k8s",
+        "pod-shared",
+    )];
+    door.found_rows(&provider_maker, Precondition::Any, &k8s_grpc, None)
+        .expect("different discovery provider does not retire previous transport");
+    assert!(objects.read_row_under("http://prov:8000").is_some());
+    assert!(objects.read_row_under("grpc://prov:8000").is_some());
 }

@@ -222,6 +222,9 @@ The controller probes its workers while it leads.
   One with another role, wire or models is the URL's next life.
   Where the engine reports what the row states, nothing is written.
 
+- At an address with no scheme, a worker that now answers on another wire is registered under that wire's scheme.
+  The same write removes its rows under the old scheme.
+
 - That registration reads its engine twice, the second time strictly.
   Where a call of the strict read fails or the two reads differ, no row is written.
   The row stands as it was, and the worker's next return into service asks again.
