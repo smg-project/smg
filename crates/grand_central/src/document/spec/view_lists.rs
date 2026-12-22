@@ -1,3 +1,5 @@
+#[cfg(feature = "in-process")]
+use std::collections::HashMap;
 use std::{cmp::Ordering, collections::BTreeMap};
 
 use rustc_hash::FxHashMap;
@@ -130,6 +132,28 @@ impl ViewLists {
         let at = zone.and_then(|zone| self.zones.get(zone).copied());
         let outside = at.is_none() && zone.is_some() && !self.zones.is_empty();
         (at, outside)
+    }
+
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub(crate) fn matches_mask(&self, labels: &HashMap<String, String>, mask: u64) -> bool {
+        if mask == 0 {
+            return true;
+        }
+        let mut met = 0u64;
+        for want in &self.labels {
+            let bit = 1u64 << want.bit;
+            if mask & bit == 0 {
+                continue;
+            }
+            if labels
+                .get(want.key.as_ref())
+                .is_some_and(|held| want.value.as_deref().is_none_or(|v| v == held.as_str()))
+            {
+                met |= bit;
+            }
+        }
+        met == mask
     }
 
     fn met(&self, labels: &BTreeMap<String, String>) -> u64 {

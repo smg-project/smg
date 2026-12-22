@@ -99,7 +99,9 @@ use super::{
     prompt_hashes::{HashSeeds, PromptHashes},
     records::{DecisionClock, PoolRecords},
     sticky_sessions::{shards_for_this_host, SessionTable, SessionVerdict},
-    view::{session_of_key, Candidate, FixedFacts, ModelFingerprint, Phase, WireModes, WorkerId},
+    view::{
+        session_of_key, Candidate, FixedFacts, ModelFingerprint, Phase, Role, WireModes, WorkerId,
+    },
 };
 #[cfg(feature = "follower")]
 use crate::document::spec::Digest;
@@ -302,6 +304,7 @@ pub(crate) struct PoolMembers {
     encoders_load_limit: AtomicU8,
     unlabelled: AtomicU8,
     listed: AtomicU64,
+    role: Option<Role>,
 }
 
 const LABELLED_UNSAID: u8 = 0;
@@ -1316,6 +1319,7 @@ impl InProcess {
             encoders_load_limit: AtomicU8::new(admitted::UNASKED),
             unlabelled: AtomicU8::new(LABELLED_UNSAID),
             listed: AtomicU64::new(PoolMembers::LISTED_UNASKED),
+            role: None,
         }
     }
 }

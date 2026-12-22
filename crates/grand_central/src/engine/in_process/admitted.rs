@@ -184,14 +184,17 @@ impl PoolMembers {
         let role = match pool {
             1 => Role::Decode,
             LoadLimits::ENCODERS => Role::Encode,
-            _ if phase == Phase::Single => records.list_role().unwrap_or(Role::Single),
+            _ if phase == Phase::Single => self
+                .role
+                .or_else(|| records.list_role())
+                .unwrap_or(Role::Single),
             _ => phase.role(),
         };
         let slot = admission::slot_bit(phase, role);
         let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
         let (woke, faults) = admitted.staffed_into(
             &load_limits,
-            (pool, slot, own.object.lists.get().is_some()),
+            (pool, slot, Some(labels), own.object.lists.get().is_some()),
             list,
             loads,
             (&own.clock, now),
@@ -1011,15 +1014,22 @@ impl InProcess {
                     let (before, mut ok) = (owned.len(), true);
                     let mut take = |lent: super::lists::LentList<'_>| {
                         if lent.workers.is_empty() {
-                            return owned
-                                .push(((Arc::clone(lent.workers), Box::default(), None), bit));
+                            return owned.push((
+                                (Arc::clone(lent.workers), Box::default(), None),
+                                bit,
+                                labels,
+                            ));
                         }
                         ok &= self
                             .held(|| {
                                 let m = loaded.members_of(lent);
                                 let r = m.records(&doc.spec, &self.clock);
                                 let cut = (labels != 0).then(|| r.carrying(labels).into());
-                                owned.push(((Arc::clone(m.workers()), r.ids().into(), cut), bit));
+                                owned.push((
+                                    (Arc::clone(m.workers()), r.ids().into(), cut),
+                                    bit,
+                                    labels,
+                                ));
                             })
                             .is_some();
                     };

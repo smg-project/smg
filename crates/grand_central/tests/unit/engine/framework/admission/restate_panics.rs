@@ -230,7 +230,8 @@ async fn url_panic_in_read_still_restates_other_worker_and_publishes_latch() {
                     (
                         0,
                         super::super::slot_bit(Phase::Single, Role::Single),
-                        false
+                        Some(0),
+                        false,
                     ),
                     (&other_list, &other_ids, None),
                     Some(&join_snap),
@@ -784,6 +785,7 @@ fn panic_payload_drops_after_kept_unlocks_and_allows_reentrant_sweep() {
         (
             0,
             super::super::slot_bit(Phase::Single, Role::Single),
+            Some(0),
             false,
         ),
         (&other_only, &[ids[1]], None),
@@ -2352,6 +2354,7 @@ fn staffed_into_unwind_transfers_live_load_payload_to_caller_deferred_drops() {
                         (
                             0,
                             super::super::slot_bit(Phase::Single, Role::Single),
+                            Some(0),
                             false,
                         ),
                         (&self.workers, &self.ids, None),
@@ -2470,6 +2473,7 @@ fn staffed_into_unwind_transfers_live_load_payload_to_caller_deferred_drops() {
                         (
                             0,
                             super::super::slot_bit(Phase::Single, Role::Single),
+                            Some(0),
                             false,
                         ),
                         (&workers, &ids, None),

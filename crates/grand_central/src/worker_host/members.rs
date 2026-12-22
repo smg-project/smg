@@ -324,6 +324,7 @@ impl Members {
     /// `cut` with an empty cell a role. A role's cell carries the role's summary where the
     /// cut left no member of the role out: the summary is then of the list's own workers.
     fn with_cells(&self, cut: Arc<Cut>) -> ByRole {
+        const ROLES: [Role; 4] = [Role::Single, Role::Prefill, Role::Decode, Role::Encode];
         let cells = std::array::from_fn(|at| {
             let whole = |summary: &&Arc<PoolRoutingSummary>| summary.len() == cut.workers[at].len();
             let summary = self.summaries[at].as_ref().filter(whole).cloned();
@@ -332,7 +333,7 @@ impl Members {
             } else {
                 DecodeMembers::default()
             };
-            ListCell::with_members(summary, decode_members)
+            ListCell::with_members(summary, decode_members).with_role(ROLES[at])
         });
         ByRole { cut, cells }
     }

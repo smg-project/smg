@@ -702,7 +702,11 @@ fn with_single_request<const REALTIME: bool, R>(
     let own;
     let mut lent = snapshot.lent(pool);
     if lent.workers.is_empty() {
-        own = smg_grand_central::engine::ListCell::default();
+        let cell = smg_grand_central::engine::ListCell::default();
+        own = match lent.cell.role() {
+            Some(role) => cell.with_role(role),
+            None => cell,
+        };
         lent.cell = &own;
     }
     let mut tried = TriedIds::new();

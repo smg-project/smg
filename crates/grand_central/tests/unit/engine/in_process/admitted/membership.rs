@@ -27,6 +27,7 @@ use crate::{
     document::spec::{Admission, AppliedSpec, PolicySpec},
     engine::{
         decision_engine::DecisionEngine,
+        framework::admission::on_staff_step,
         in_process::{
             lists::{LentList, ListCell, ModelLists, PublishedList},
             membership::Members as RegistryMembers,
@@ -57,7 +58,7 @@ impl Generation for RoleLists {
                 .filter(|w| *w.worker_type() == kind)
                 .cloned()
                 .collect();
-            PublishedList::new(workers)
+            PublishedList::new(workers).with_role(Role::from(kind))
         };
         Self {
             single: pick(WorkerType::Regular),
@@ -2028,4 +2029,402 @@ async fn panicking_provider_refresh_protects_expired_pool_from_unlisted_turn() {
     assert_eq!(poll_once(fut1.as_mut()), Poll::Pending);
     assert_eq!(poll_once(fut2.as_mut()), Poll::Pending);
     assert_eq!(gauge_pair(engine, "single"), ("1".into(), "1".into()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn list_expiring_during_staffed_into_walk_does_not_mark_unstaffed() {
+    #[derive(Debug)]
+    struct DualGen {
+        http: PublishedList,
+        grpc: PublishedList,
+        all: Arc<[Arc<dyn Worker>]>,
+    }
+
+    impl Generation for DualGen {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            let pick = |mode: ConnectionMode| -> PublishedList {
+                let workers: Arc<[Arc<dyn Worker>]> = members
+                    .iter()
+                    .filter(|w| *w.connection_mode() == mode)
+                    .cloned()
+                    .collect();
+                PublishedList::new(workers)
+            };
+            Self {
+                http: pick(ConnectionMode::Http),
+                grpc: pick(ConnectionMode::Grpc),
+                all: members,
+            }
+        }
+
+        fn again(&self) -> Self {
+            Self::of(Arc::clone(&self.all))
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            &self.all
+        }
+    }
+
+    #[derive(Debug)]
+    struct DualLists(Arc<WorkerRegistry<DualGen>>);
+
+    impl ModelLists for DualLists {
+        fn role_lists_of(&self, model: &str, role: Role, hand: &mut dyn FnMut(LentList<'_>)) {
+            if role != Role::Single {
+                return;
+            }
+            let gen = self.0.generation(model);
+            let mut handed = false;
+            for list in [&gen.http, &gen.grpc] {
+                if !list.workers().is_empty() {
+                    hand(list.lent());
+                    handed = true;
+                }
+            }
+            if !handed {
+                let own = ListCell::default();
+                hand(LentList::of(gen.http.workers(), &own));
+            }
+        }
+    }
+
+    let make = |at: usize, mode: ConnectionMode, tier: &str| -> Arc<dyn Worker> {
+        let w = <BasicWorkerBuilder>::new(url(at))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(mode)
+            .model(ModelCard::new(MODEL))
+            .label("tier", tier)
+            .health_config(no_health_check())
+            .build();
+        w.set_status(WorkerStatus::Ready);
+        Arc::new(w)
+    };
+
+    let mut doc = single_enforce_spec(1);
+    doc.view.labels = vec!["tier=gold".to_owned()];
+    doc.bindings[0].labels = vec!["tier=gold".to_owned()];
+
+    let registry = Arc::new(WorkerRegistry::<DualGen>::new());
+    registry
+        .register(make(0, ConnectionMode::Http, "silver"))
+        .expect("register silver http");
+    registry
+        .register(make(1, ConnectionMode::Grpc, "gold"))
+        .expect("register gold g0");
+    let id_g1 = registry
+        .register(make(2, ConnectionMode::Grpc, "gold"))
+        .expect("register gold g1");
+
+    let engine = enforced(&doc);
+    engine.set_lists(Arc::new(DualLists(Arc::clone(&registry))));
+
+    let now = Instant::now();
+    let (_feed, ch) = monitor(&queued_report(&[(0, 0), (1, 1), (2, 1)]));
+    let snap = Arc::clone(&ch.borrow());
+    engine.admitted_loads(&snap, now);
+
+    // Pin gen1 so dead == 0 when the HTTP placement enters staffed_into.
+    let gen1 = Arc::new(Mutex::new(Some(registry.generation(MODEL))));
+    let Err(Unplaced::Held(t1)) = engine.place(&request(
+        -100,
+        0,
+        WorkerLists::Single(gen1.lock().as_ref().expect("gen1").grpc.lent()),
+    )) else {
+        panic!("first request must be held while gold gRPC workers are full");
+    };
+    let mut fut1 = Box::pin(engine.turn(t1));
+    assert_eq!(poll_once(fut1.as_mut()), Poll::Pending);
+
+    registry.remove(&id_g1);
+    let gen2 = registry.generation(MODEL);
+
+    let drop_gen1 = Arc::clone(&gen1);
+    let _hook = on_staff_step(move || {
+        drop(drop_gen1.lock().take());
+    });
+    // HTTP placement sees dead == 0, then gen1 drops before restated prunes.
+    let _ = engine.place(&request(-100, 0, WorkerLists::Single(gen2.http.lent())));
+    drop(_hook);
+
+    // Next wake must NOT turn the waiting ticket unbooked against the full gRPC survivor.
+    engine.admitted_loads(&snap, now + Duration::from_millis(10));
+    assert_eq!(
+        poll_once(fut1.as_mut()),
+        Poll::Pending,
+        "pool must stay staffed when old list expires during staffed_into walk"
+    );
+    drop(gen2);
+}
+
+#[test]
+fn silver_replacement_does_not_inherit_gold_only_membership_before_upkeep() {
+    let make = |tier: &str| -> Arc<dyn Worker> {
+        let w = <BasicWorkerBuilder>::new(url(0))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .models(vec![ModelCard::new(MODEL), ModelCard::new("model-b")])
+            .label("tier", tier)
+            .health_config(no_health_check())
+            .build();
+        w.set_status(WorkerStatus::Ready);
+        Arc::new(w)
+    };
+
+    let doc: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": { "labels": ["tier=gold"] },
+        "profiles": {
+            "rr": { "filter": ["healthy"], "pick": "round-robin" },
+        },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "single": [{ "limit": 4, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+                },
+            }
+        },
+        "bindings": [
+            { "match": { "model": MODEL }, "profile": "rr", "admission": "batch", "labels": ["tier=gold"] },
+            { "match": { "model": "model-b" }, "profile": "rr", "admission": "batch" },
+        ],
+    }))
+    .expect("valid spec");
+
+    let registry = Arc::new(WorkerRegistry::<RoleLists>::new());
+    registry.register(make("gold")).expect("register gold");
+
+    let engine = enforced(&doc);
+    engine.set_lists(Arc::new(HostLists(Arc::clone(&registry))));
+    let now = Instant::now();
+    let (_feed, ch) = monitor(&queued_report(&[(0, 0)]));
+    let snap = Arc::clone(&ch.borrow());
+    engine.admitted_loads(&snap, now);
+
+    let gen_a = registry.generation(MODEL);
+    drop(
+        engine
+            .place(&request(-100, 0, WorkerLists::Single(gen_a.single.lent())))
+            .expect("placed gold model-a"),
+    );
+    drop(gen_a);
+
+    let gen_b = registry.generation("model-b");
+    let req_b = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("model-b", WorkerLists::Single(gen_b.single.lent()))
+    };
+    drop(engine.place(&req_b).expect("placed unfiltered model-b"));
+    drop(gen_b);
+    assert_eq!(gauge_for(engine, MODEL, "single"), ("1".into(), "0".into()));
+
+    // Gold-for-gold in-place replacement still qualifies for gold-only model-a before upkeep.
+    registry.register_or_replace(make("gold"));
+    let logs = logged(|| {
+        let gen_b2 = registry.generation("model-b");
+        let req_b2 = PlaceRequest {
+            priority: -100,
+            ..PlaceRequest::of("model-b", WorkerLists::Single(gen_b2.single.lent()))
+        };
+        drop(engine.place(&req_b2).expect("placed model-b on gold2"));
+        drop(gen_b2);
+        assert_eq!(
+            gauge_for(engine, MODEL, "single"),
+            ("1".into(), "0".into()),
+            "gold replacement must preserve gold-only model-a count before upkeep"
+        );
+    });
+    assert!(
+        !logs.contains("counts no worker"),
+        "unexpected warning: {logs}"
+    );
+
+    // Replacing gold with silver serving both models must NOT restore gold-only model-a on model-b placement.
+    registry.register_or_replace(make("silver"));
+    let gen_b3 = registry.generation("model-b");
+    let req_b3 = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("model-b", WorkerLists::Single(gen_b3.single.lent()))
+    };
+    drop(engine.place(&req_b3).expect("placed model-b on silver"));
+    drop(gen_b3);
+
+    assert_eq!(
+        gauge_for(engine, MODEL, "single"),
+        ("0".into(), "1".into()),
+        "silver replacement must not inherit gold-only model-a membership before upkeep"
+    );
+    assert_eq!(
+        gauge_for(engine, "model-b", "single"),
+        ("1".into(), "0".into())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn full_gold_placement_over_expired_empty_filtered_cut_does_not_bypass_fifo() {
+    let mut doc = single_enforce_spec(1);
+    doc.view.labels = vec!["tier=gold".to_owned()];
+    doc.bindings[0].labels = vec!["tier=gold".to_owned()];
+
+    let registry = Arc::new(WorkerRegistry::<RoleLists>::new());
+    registry
+        .register(tiered_worker(0, MODEL, "silver"))
+        .expect("register silver");
+
+    let engine = enforced(&doc);
+    engine.set_lists(Arc::new(HostLists(Arc::clone(&registry))));
+    let now = Instant::now();
+    let (_feed, ch) = monitor(&queued_report(&[(0, 0), (1, 1)]));
+    let snap = Arc::clone(&ch.borrow());
+    engine.admitted_loads(&snap, now);
+
+    // Staff and confirm the empty filtered cut for the silver-only generation.
+    let gen1 = registry.generation(MODEL);
+    let _ = engine.place(&request(-100, 0, WorkerLists::Single(gen1.single.lent())));
+    engine.sweep(now + Duration::from_secs(1));
+    drop(gen1);
+
+    // Register a full gold worker so gen1 expires while gen2 introduces a saturated gold worker.
+    registry
+        .register(tiered_worker(1, MODEL, "gold"))
+        .expect("register full gold");
+
+    // Placement before upkeep must publish nonempty membership and hold the request in FIFO.
+    let gen2 = registry.generation(MODEL);
+    let placed = engine.place(&request(-100, 0, WorkerLists::Single(gen2.single.lent())));
+    let Err(Unplaced::Held(t)) = placed else {
+        panic!(
+            "placement installing full gold worker over expired empty cut must enter FIFO, got {placed:?}"
+        );
+    };
+    let mut fut = Box::pin(engine.turn(t));
+    assert_eq!(
+        poll_once(fut.as_mut()),
+        Poll::Pending,
+        "full gold worker must hold FIFO ticket instead of bypassing booking"
+    );
+    drop(gen2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn persistent_provider_failure_bounds_retained_expired_listings() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    #[derive(Debug)]
+    struct AlwaysPanicAfterHand {
+        registry: Arc<WorkerRegistry<RoleLists>>,
+        should_panic: AtomicBool,
+    }
+
+    impl ModelLists for AlwaysPanicAfterHand {
+        fn role_lists_of(&self, model: &str, role: Role, hand: &mut dyn FnMut(LentList<'_>)) {
+            if role != Role::Single {
+                return;
+            }
+            let gen = self.registry.generation(model);
+            hand(gen.single.lent());
+            assert!(
+                !self.should_panic.load(SeqCst),
+                "simulated persistent provider panic"
+            );
+        }
+    }
+
+    for confirm_first in [false, true] {
+        let registry = Arc::new(WorkerRegistry::<RoleLists>::new());
+        registry
+            .register(ready_worker(&url(0), MODEL))
+            .expect("register w0");
+
+        let engine = enforced(&single_enforce_spec(1));
+        let provider = Arc::new(AlwaysPanicAfterHand {
+            registry: Arc::clone(&registry),
+            should_panic: AtomicBool::new(!confirm_first),
+        });
+        engine.set_lists(Arc::clone(&provider) as Arc<dyn ModelLists>);
+
+        let now = Instant::now();
+        let (_feed, ch) = monitor(&queued_report(&[(0, 1)]));
+        let snap = Arc::clone(&ch.borrow());
+        engine.admitted_loads(&snap, now);
+
+        let gen0 = registry.generation(MODEL);
+        let Err(Unplaced::Held(t)) =
+            engine.place(&request(-100, 0, WorkerLists::Single(gen0.single.lent())))
+        else {
+            panic!("request must be held while w0 is full");
+        };
+        let mut fut = Box::pin(engine.turn(t));
+        assert_eq!(poll_once(fut.as_mut()), Poll::Pending);
+        if confirm_first {
+            engine.sweep(now + Duration::from_secs(1));
+            provider.should_panic.store(true, SeqCst);
+        }
+        drop(gen0);
+
+        for step in 1..=40usize {
+            let churn = registry
+                .register(ready_worker(&url(step + 10), MODEL))
+                .expect("register churn");
+            let gen = registry.generation(MODEL);
+            let _ = engine.place(&request(-100, 0, WorkerLists::Single(gen.single.lent())));
+            drop(gen);
+            registry.remove(&churn);
+            engine.sweep(now + Duration::from_secs((step + 2) as u64));
+        }
+
+        let doc = engine.in_force();
+        let admitted = doc.spec.engine().admitted().expect("admitted");
+        let (lists, indexed) = admitted.kept_listing_counts();
+        assert!(
+            lists <= 3,
+            "confirm_first={confirm_first}: retained listings must stay bounded under persistent provider failure, got {lists}"
+        );
+        assert!(
+            indexed <= 6,
+            "confirm_first={confirm_first}: reverse-index entries must stay bounded under persistent provider failure, got {indexed}"
+        );
+        assert_eq!(
+            poll_once(fut.as_mut()),
+            Poll::Pending,
+            "confirm_first={confirm_first}: surviving full worker must keep FIFO ticket held"
+        );
+    }
+}
+
+#[test]
+fn empty_single_phase_prefill_list_preserves_prefill_role_across_refresh() {
+    let registry = Arc::new(WorkerRegistry::<RoleLists>::new());
+    let engine = enforced(&single_enforce_spec(4));
+    engine.set_lists(Arc::new(HostLists(Arc::clone(&registry))));
+    let now = Instant::now();
+    let (_feed, ch) = monitor(&queued_report(&[(0, 0), (1, 0)]));
+    let snap = Arc::clone(&ch.borrow());
+    engine.admitted_loads(&snap, now);
+
+    // Staff an empty prefill list via WorkerLists::Single before any prefill workers join.
+    let gen0 = registry.generation(MODEL);
+    assert!(gen0.prefill.workers().is_empty());
+    let _ = engine.place(&request(-100, 0, WorkerLists::Single(gen0.prefill.lent())));
+    drop(gen0);
+
+    registry
+        .register(typed_worker(0, MODEL, WorkerType::Prefill))
+        .expect("register p0");
+    registry
+        .register(typed_worker(1, MODEL, WorkerType::Prefill))
+        .expect("register p1");
+
+    engine.upkeep(now + Duration::from_secs(1));
+    assert_eq!(
+        gauge_pair(engine, "single"),
+        ("2".into(), "0".into()),
+        "empty single-phase prefill list must preserve Role::Prefill across refresh"
+    );
 }

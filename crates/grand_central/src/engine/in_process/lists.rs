@@ -15,8 +15,9 @@ use super::{InProcess, PoolMembers};
 use crate::engine::view::{FixedFacts, Role};
 
 enum ListMeta {
-    Summary(Arc<PoolRoutingSummary>),
-    Members(Box<DecodeMembers>),
+    Role(Role),
+    Summary(Arc<PoolRoutingSummary>, Option<Role>),
+    Members(Box<DecodeMembers>, Option<Role>),
 }
 
 /// After [`InProcess::apply`], republish each list with a fresh cell carrying its summary
@@ -78,8 +79,10 @@ impl ListCell {
         decode_members: DecodeMembers,
     ) -> Self {
         let meta = match summary {
-            Some(summary) => Some(ListMeta::Summary(summary)),
-            None if decode_members.count() > 0 => Some(ListMeta::Members(Box::new(decode_members))),
+            Some(summary) => Some(ListMeta::Summary(summary, None)),
+            None if decode_members.count() > 0 => {
+                Some(ListMeta::Members(Box::new(decode_members), None))
+            }
             None => None,
         };
         Self(
@@ -90,12 +93,34 @@ impl ListCell {
         )
     }
 
+    /// Attaches the list's worker role for O(1) lookup, including on empty lists.
+    #[must_use]
+    pub fn with_role(mut self, role: Role) -> Self {
+        self.1 = Some(match self.1.take() {
+            None | Some(ListMeta::Role(_)) => ListMeta::Role(role),
+            Some(ListMeta::Summary(summary, _)) => ListMeta::Summary(summary, Some(role)),
+            Some(ListMeta::Members(members, _)) => ListMeta::Members(members, Some(role)),
+        });
+        self
+    }
+
+    /// The worker role attached to this cell, if any.
+    #[inline]
+    #[must_use]
+    pub fn role(&self) -> Option<Role> {
+        match &self.1 {
+            Some(ListMeta::Role(role)) => Some(*role),
+            Some(ListMeta::Summary(_, role) | ListMeta::Members(_, role)) => *role,
+            None => None,
+        }
+    }
+
     /// The pre-built routing summary attached to this cell, if any.
     #[inline]
     #[must_use]
     pub fn summary(&self) -> Option<&Arc<PoolRoutingSummary>> {
         match &self.1 {
-            Some(ListMeta::Summary(summary)) => Some(summary),
+            Some(ListMeta::Summary(summary, _)) => Some(summary),
             _ => None,
         }
     }
@@ -104,7 +129,7 @@ impl ListCell {
     #[inline]
     pub(super) fn standalone_members(&self) -> Option<DecodeMembers> {
         match &self.1 {
-            Some(ListMeta::Members(members)) => Some(**members),
+            Some(ListMeta::Members(members, _)) => Some(**members),
             _ => None,
         }
     }
@@ -397,6 +422,20 @@ impl PublishedList {
     #[must_use]
     pub fn workers(&self) -> &Arc<[Arc<dyn Worker>]> {
         &self.workers
+    }
+
+    /// Attaches the list's worker role for O(1) lookup, including on empty lists.
+    #[must_use]
+    pub fn with_role(mut self, role: Role) -> Self {
+        self.cell = self.cell.with_role(role);
+        self
+    }
+
+    /// The worker role attached to this list, if any.
+    #[inline]
+    #[must_use]
+    pub fn role(&self) -> Option<Role> {
+        self.cell.role()
     }
 
     /// The pre-built routing summary attached to this list, if any.

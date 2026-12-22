@@ -1304,11 +1304,28 @@ fn registry_lists_absent_model_does_not_fill_shared_empty_generation_cell() {
     let engine = InProcess::new(spec1);
 
     let snap = registry.get_routing_snapshot("absent-model");
+    assert_eq!(
+        snap.lent(RoutingPool::HttpRegular).cell.role(),
+        Some(Role::Single)
+    );
+    assert_eq!(
+        snap.lent(RoutingPool::HttpPrefill).cell.role(),
+        Some(Role::Prefill)
+    );
+    assert_eq!(
+        snap.lent(RoutingPool::HttpDecode).cell.role(),
+        Some(Role::Decode)
+    );
+    assert_eq!(
+        snap.lent(RoutingPool::GrpcEncode).cell.role(),
+        Some(Role::Encode)
+    );
     let shared_cell = snap.lent(RoutingPool::HttpRegular).cell;
     let mut handed = 0usize;
     lists.role_lists_of("absent-model", Role::Single, &mut |lent| {
         handed += 1;
         assert!(lent.workers.is_empty());
+        assert_eq!(lent.cell.role(), Some(Role::Single));
         assert!(
             !std::ptr::eq(lent.cell, shared_cell),
             "absent model must lend a call-owned ListCell, not empty_generation's shared cell"

@@ -652,6 +652,7 @@ type Held = Guard<Option<Arc<Reported>>>;
 pub struct PoolRecords {
     fixed: Box<[Candidate]>,
     regular: bool,
+    list_role: Option<Role>,
     ids: Box<[WorkerId]>,
     demand_facts: Option<Box<[DemandFacts]>>,
     least: LeastStated,
@@ -699,11 +700,21 @@ impl PoolRecords {
     ) -> Self {
         let lists = spec.lists();
         let mut demand_facts: Option<Box<[DemandFacts]>> = None;
+        let (mut uniform_role, mut mixed_roles) = (None, false);
         let mut fixed: Box<[Candidate]> = workers
             .iter()
             .zip(0u32..)
             .map(|(worker, position)| {
                 let spec = &worker.metadata().spec;
+                let role = stated_role(spec);
+                match uniform_role {
+                    None if !mixed_roles => uniform_role = Some(role),
+                    Some(prev) if prev != role => {
+                        uniform_role = None;
+                        mixed_roles = true;
+                    }
+                    _ => {}
+                }
                 let address = worker_id(worker.as_ref());
                 let listed = if lists.is_empty() {
                     None
@@ -733,7 +744,7 @@ impl PoolRecords {
                 Candidate {
                     position,
                     id: facts.id_or(address),
-                    role: stated_role(spec),
+                    role,
                     dp_rank: stated_rank(spec),
                     dp_size: u16::try_from(spec.dp_size.unwrap_or(1)).unwrap_or(u16::MAX),
                     wire_modes: WireModes::from(spec.connection_mode),
@@ -783,7 +794,8 @@ impl PoolRecords {
         Self {
             states: states.unwrap_or_default(),
             whole_key: RoundRobin::whole_key(&fixed),
-            regular: fixed.iter().all(|row| row.role == Role::Single),
+            regular: !mixed_roles && uniform_role.is_none_or(|role| role == Role::Single),
+            list_role: uniform_role,
             fixed,
             ids,
             demand_facts,
@@ -898,12 +910,9 @@ impl PoolRecords {
     }
 
     #[cfg(feature = "in-process")]
-    pub(crate) fn list_role(&self) -> Option<Role> {
-        let first = self.fixed.first()?.role;
-        self.fixed
-            .iter()
-            .all(|row| row.role == first)
-            .then_some(first)
+    #[inline]
+    pub(crate) const fn list_role(&self) -> Option<Role> {
+        self.list_role
     }
 
     /// Each worker's id, by its place in the list: the one its program stated ([`FixedFacts::id`]),

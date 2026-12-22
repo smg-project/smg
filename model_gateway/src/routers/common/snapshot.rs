@@ -261,8 +261,20 @@ impl ModelWorkerSnapshot {
                 let facts = stated_facts(&workers);
                 let summary = self.routing.pool_summary(pool).cloned();
                 PublishedList::stating_with_summary(workers, facts, summary)
+                    .with_role(pool_role(pool))
             })
             .lent()
+    }
+}
+
+const fn pool_role(pool: RoutingPool) -> Role {
+    match pool {
+        RoutingPool::HttpRegular | RoutingPool::GrpcPipelineRegular | RoutingPool::External => {
+            Role::Single
+        }
+        RoutingPool::HttpPrefill | RoutingPool::GrpcPrefill => Role::Prefill,
+        RoutingPool::HttpDecode | RoutingPool::GrpcDecode => Role::Decode,
+        RoutingPool::GrpcEncode => Role::Encode,
     }
 }
 
@@ -395,7 +407,7 @@ impl ModelLists for RegistryLists {
             handed = true;
         }
         if !handed {
-            let own = ListCell::default();
+            let own = ListCell::default().with_role(role);
             hand(LentList::of(snap.pool(pools[0]), &own));
         }
     }

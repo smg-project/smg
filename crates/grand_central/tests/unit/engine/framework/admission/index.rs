@@ -1118,3 +1118,66 @@ fn cost_of_moving_keys_in_one_join() {
         .expect("stdout");
     }
 }
+
+#[test]
+fn concurrent_list_drop_during_rebind_does_not_permanently_delete_listed_key() {
+    use parking_lot::Mutex;
+
+    let mut admitted = Admitted::new(3);
+    for (at, name) in ["a", "b", "c"].into_iter().enumerate() {
+        let rule = load_limit(&[(CostTerm::InFlight, 1.0)], 5.0, None);
+        admitted.admit(name, (i32::MIN, -1), vec![rule], COUNT_ONLY, [at]);
+    }
+    let lim_a = admitted.load_limits(0, "model-a").expect("model-a");
+    let lim_b = admitted.load_limits(1, "model-b").expect("model-b");
+    let lim_c = admitted.load_limits(2, "model-c").expect("model-c");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let url = "http://concurrent-drop-rebind:8000";
+
+    let w1 = ready_worker(url, "model-a");
+    let w2 = ready_worker(url, "model-b");
+    let w0 = ready_worker(url, "model-c");
+    let id = worker_id(&*w0);
+
+    let l1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w1)]);
+    let l2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w2)]);
+    let l0: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+
+    admitted.staffed(&lim_a, 0, (&l1, &[id], None), None, &clock, now);
+    admitted.staffed(&lim_b, 0, (&l2, &[id], None), None, &clock, now);
+    admitted.staffed(&lim_c, 0, (&l0, &[id], None), None, &clock, now);
+    drop(l0);
+
+    let held_l1 = Arc::new(Mutex::new(Some(l1)));
+    let drop_l1 = Arc::clone(&held_l1);
+    REBIND_STEP.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |worker| {
+            assert!(Arc::ptr_eq(worker, &w1), "expected sweep to pick w1 first");
+            drop(drop_l1.lock().take());
+        }));
+    });
+
+    admitted.swept(&clock, now + Duration::from_secs(1));
+    assert!(
+        admitted.kept.lock().workers.contains_key(&(id, 0)),
+        "concurrent drop of selected list during rebind must not delete still-listed key"
+    );
+
+    admitted.swept(&clock, now + Duration::from_secs(2));
+    assert!(
+        admitted.member_of(&lim_b, 0, (id, 0)).is_some(),
+        "surviving list l2 must restore w2 on the next sweep"
+    );
+    assert!(
+        admitted
+            .kept
+            .lock()
+            .workers
+            .get(&(id, 0))
+            .expect("key stands")
+            .holds(&w2),
+        "key must rebind to surviving registration w2"
+    );
+    drop(l2);
+}

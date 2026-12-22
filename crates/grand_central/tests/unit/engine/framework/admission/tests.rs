@@ -83,13 +83,30 @@ impl Admitted {
         };
         self.staffed_into(
             load_limits,
-            (pool, super::slot_bit(phase, role), false),
+            (
+                pool,
+                super::slot_bit(phase, role),
+                listed.2.is_none().then_some(0),
+                false,
+            ),
             listed,
             loads,
             (clock, now),
             &mut deferred,
         )
         .0
+    }
+
+    pub(crate) fn kept_listing_counts(&self) -> (usize, usize) {
+        let kept = self.kept.lock();
+        let lists: usize = kept
+            .known
+            .iter()
+            .flat_map(|k| k.lists.iter())
+            .map(Vec::len)
+            .sum();
+        let indexed: usize = kept.by_key.values().map(Vec::len).sum();
+        (lists, indexed)
     }
 
     pub(crate) fn untold_counts(&self) -> usize {
@@ -3675,11 +3692,34 @@ fn senders_updates_incrementally_on_join_and_skips_unchanged_sweep() {
 }
 
 type JoinStep = Box<dyn Fn(&dyn Worker)>;
+type StaffStep = Box<dyn Fn()>;
 
 thread_local! {
     static AT_THE_JOIN: RefCell<Option<JoinStep>> = const { RefCell::new(None) };
+    static AT_THE_STAFF: RefCell<Option<StaffStep>> = const { RefCell::new(None) };
     static SENDER_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static REBIND_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn run_the_staff_step() {
+    AT_THE_STAFF.with(|slot| {
+        if let Some(step) = slot.borrow().as_ref() {
+            step();
+        }
+    });
+}
+
+pub(crate) struct StaffHookGuard;
+
+impl Drop for StaffHookGuard {
+    fn drop(&mut self) {
+        AT_THE_STAFF.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+pub(crate) fn on_staff_step(step: impl Fn() + 'static) -> StaffHookGuard {
+    AT_THE_STAFF.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+    StaffHookGuard
 }
 
 pub(super) fn run_the_join_step(reads_if: bool, worker: &dyn Worker) {
@@ -4072,4 +4112,157 @@ fn bulk_rebind_with_pinned_old_generation_stays_linear() {
         assert!(admitted.member_of(&lim, 0, (*id, 0)).is_some());
     }
     drop((old_list, new_list));
+}
+
+#[test]
+fn rejoin_panic_does_not_drop_outgoing_worker_under_kept() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    use smg_worker::identity::basic::RequestCompletionSink;
+
+    #[derive(Debug)]
+    struct CheckLockOnDrop {
+        admitted: Arc<Admitted>,
+        dropped: Arc<AtomicBool>,
+        dropped_while_locked: Arc<AtomicBool>,
+    }
+    impl RequestCompletionSink for CheckLockOnDrop {
+        fn request_completed(&self, _worker: &dyn Worker) {}
+    }
+    impl Drop for CheckLockOnDrop {
+        fn drop(&mut self) {
+            self.dropped.store(true, SeqCst);
+            if self.admitted.kept.is_locked() {
+                self.dropped_while_locked.store(true, SeqCst);
+            }
+        }
+    }
+
+    let mut admitted = Admitted::new(2);
+    for (idx, name) in [(0, "rejoin-a"), (1, "rejoin-b")] {
+        admitted.admit(
+            name,
+            (i32::MIN, -1),
+            vec![load_limit(&[(CostTerm::InFlight, 1.0)], 5.0, None)],
+            COUNT_ONLY,
+            [idx],
+        );
+    }
+    let admitted = Arc::new(admitted);
+    let lim_a = admitted.load_limits(0, "model-a").expect("model-a");
+    let lim_b = admitted.load_limits(1, "model-b").expect("model-b");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let url = "http://rejoin-drop-lock:8000";
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    let dropped_while_locked = Arc::new(AtomicBool::new(false));
+    let w_old = <BasicWorkerBuilder>::new(url)
+        .models(vec![ModelCard::new("model-a"), ModelCard::new("model-b")])
+        .health_config(no_health_check())
+        .build();
+    w_old.set_status(WorkerStatus::Ready);
+    w_old.set_completion_sink(Some(Arc::new(CheckLockOnDrop {
+        admitted: Arc::clone(&admitted),
+        dropped: Arc::clone(&dropped),
+        dropped_while_locked: Arc::clone(&dropped_while_locked),
+    })));
+    let w_old: Arc<dyn Worker> = Arc::new(w_old);
+    let id = worker_id(&*w_old);
+
+    let list_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w_old)]);
+    let list_b: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w_old)]);
+    admitted.staffed(&lim_a, 0, (&list_a, &[id], None), None, &clock, now);
+    admitted.staffed(&lim_b, 0, (&list_b, &[id], None), None, &clock, now);
+    drop((list_a, list_b, w_old));
+
+    let w_new = <BasicWorkerBuilder>::new(url)
+        .models(vec![ModelCard::new("model-a"), ModelCard::new("model-b")])
+        .health_config(no_health_check())
+        .build();
+    w_new.set_status(WorkerStatus::Ready);
+    let w_new: Arc<dyn Worker> = Arc::new(w_new);
+    let new_b: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w_new)]);
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _hook = on_join_runtime_state(|_| {
+            panic!("simulated runtime_state panic during rejoin");
+        });
+        admitted.staffed(&lim_b, 0, (&new_b, &[id], None), None, &clock, now);
+    }));
+    assert!(result.is_err(), "rejoin runtime_state panic must unwind");
+    assert!(dropped.load(SeqCst), "outgoing worker must be dropped");
+    assert!(
+        !dropped_while_locked.load(SeqCst),
+        "outgoing worker must not drop while kept is locked during rejoin unwind"
+    );
+    drop(new_b);
+}
+
+#[test]
+fn delayed_rebind_shared_worker_across_many_models_stays_linear() {
+    let m = 128usize;
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "shared-many",
+        (i32::MIN, -1),
+        vec![load_limit(&[(CostTerm::InFlight, 1.0)], 5.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let models: Vec<String> = (0..m).map(|i| format!("shared-model-{i}")).collect();
+    let url = "http://shared-many-models:8000";
+    let make = || -> Arc<dyn Worker> {
+        let w = <BasicWorkerBuilder>::new(url)
+            .models(models.iter().map(ModelCard::new).collect::<Vec<_>>())
+            .health_config(no_health_check())
+            .build();
+        w.set_status(WorkerStatus::Ready);
+        Arc::new(w)
+    };
+    let w_old = make();
+    let w_new = make();
+    let id = worker_id(&*w_new);
+
+    let limits: Vec<Arc<LoadLimits>> = models
+        .iter()
+        .map(|name| admitted.load_limits(0, name).expect("load limits"))
+        .collect();
+    let live_new: Vec<Arc<[Arc<dyn Worker>]>> = limits
+        .iter()
+        .map(|lim| {
+            let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w_new)]);
+            admitted.staffed(lim, 0, (&list, &[id], None), None, &clock, now);
+            list
+        })
+        .collect();
+
+    // Delayed old list rebinds key to w_old across M live lists.
+    let old_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w_old)]);
+    let probes_to_old = rebind_probes(|| {
+        admitted.staffed(&limits[0], 0, (&old_list, &[id], None), None, &clock, now);
+    });
+    assert!(
+        probes_to_old <= 8 * m,
+        "delayed rebind to w_old across {m} models must stay linear, got {probes_to_old} probes"
+    );
+
+    // Rebinding back to w_new must reconstruct all M live memberships in linear probes.
+    let back_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w_new)]);
+    let probes_to_new = rebind_probes(|| {
+        admitted.staffed(&limits[0], 0, (&back_list, &[id], None), None, &clock, now);
+    });
+    assert!(
+        probes_to_new <= 8 * m,
+        "rebind back to w_new across {m} models must stay linear, got {probes_to_new} probes"
+    );
+    for (i, lim) in limits.iter().enumerate() {
+        assert!(
+            admitted.member_of(lim, 0, (id, 0)).is_some(),
+            "model {i} must count w_new after multi-model rebind"
+        );
+    }
+    drop((live_new, old_list, back_list));
 }

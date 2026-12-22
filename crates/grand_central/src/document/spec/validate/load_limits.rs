@@ -32,7 +32,7 @@ use super::{
 use crate::{
     document::spec::{
         AdmissionLoadLimit, AdmissionMode, AdmissionQueue, AdmissionRateLimit, AdmissionScheduler,
-        BindingSpec, PolicySpec, QueueOrder, QueuePreemptible, SpecError,
+        BindingSpec, PolicySpec, QueueOrder, QueuePreemptible, SpecError, ViewLists,
         MAX_ADMISSION_LOAD_LIMITS, MAX_ADMISSION_QUEUES,
     },
     engine::{
@@ -91,6 +91,7 @@ pub(super) fn admitted_of(
 ) -> Result<Option<Admitted>, SpecError> {
     let mut admitted = Admitted::new(spec.bindings.len());
     admitted.set_generation(spec.generation);
+    admitted.set_view_lists(ViewLists::of(&spec.view));
     let (mut any, mut reads) = (false, false);
     for (name, admission) in &spec.admissions {
         let bindings = spec.bindings.iter().enumerate();

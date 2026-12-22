@@ -163,7 +163,7 @@ impl crate::engine::ModelLists for ControllerLists {
                 return hand(lent);
             }
         }
-        let own = ListCell::default();
+        let own = ListCell::default().with_role(role);
         hand(LentList::of(EMPTY.get_or_init(|| Arc::from([])), &own));
     }
 }
