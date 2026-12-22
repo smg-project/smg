@@ -314,6 +314,26 @@ fn http_url_scan_keeps_bare_scheme_inside_unresolved_userinfo() {
             "https://ACME\\alice:one;http:two@host/mcp",
             "<redacted-url>",
         ),
+        (
+            "\"https://alice:o\",http:two@host/mcp\"",
+            "\"https://***@host/mcp\"",
+        ),
+        (
+            "(https://alice:o),http:two@host/mcp)",
+            "(https://***@host/mcp)",
+        ),
+        (
+            "'https://alice:o',http:two@host/mcp?api_key=secret'",
+            "'https://***@host/mcp'",
+        ),
+        (
+            "{https://alice:o},https:two@host/mcp}",
+            "{https://***@host/mcp}",
+        ),
+        (
+            "\"https://alice:80\",http:\"two@host/mcp\"",
+            "\"https://***@host/mcp\"",
+        ),
     ] {
         let shown = redact_http_urls_in_text(raw);
         assert_eq!(shown, expected, "{raw}");
@@ -325,6 +345,8 @@ fn http_url_scan_keeps_bare_scheme_inside_unresolved_userinfo() {
             "bob",
             "three",
             "ACME",
+            "api_key",
+            "secret",
         ] {
             assert!(!shown.contains(secret), "{raw} -> {shown}");
         }
@@ -682,6 +704,18 @@ fn in_query_closer_before_unwrapped_scheme_stays_redacted() {
             "\"https://host/mcp?q=a\",http:x&api_key=secret,\"prod west\"",
             "\"https://host/mcp west\"",
         ),
+        (
+            "'https://host/mcp?q=a',https://x&api_key=secret'",
+            "'https://host/mcp'",
+        ),
+        (
+            "{https://host/mcp?x=}:http:&api_key=secret}",
+            "{https://host/mcp}",
+        ),
+        (
+            "`https://host/mcp?x=`;http:&api_key=secret`",
+            "`https://host/mcp`",
+        ),
     ] {
         let shown = redact_http_urls_in_text(raw);
         assert_eq!(shown, expected, "{raw}");
@@ -878,6 +912,22 @@ fn adjacent_urls_with_mixed_quote_styles_preserve_both_hosts() {
         (
             "'https://host/mcp?q=a',\"https://two/path\",tag=';api_key=test'",
             "'https://host/mcp'",
+        ),
+        (
+            "\"https://one/mcp?v=1\",'https://two/mcp' channel=\"#ops\"",
+            "\"https://one/mcp\",'https://two/mcp' channel=\"#ops\"",
+        ),
+        (
+            "\"https://one/mcp?v=1\",'https://two/mcp'\tchannel=\"#ops\"",
+            "\"https://one/mcp\",'https://two/mcp'\tchannel=\"#ops\"",
+        ),
+        (
+            "\"https://one/mcp?v=1\",'https://two/mcp'\x07channel=\"#ops\"",
+            "\"https://one/mcp\",'https://two/mcp'\x07channel=\"#ops\"",
+        ),
+        (
+            "url=\"https://one/mcp?k=\",env=prod channel=\"#ops\"",
+            "url=\"https://one/mcp\",env=prod channel=\"#ops\"",
         ),
     ] {
         let shown = redact_http_urls_in_text(raw);

@@ -329,12 +329,18 @@ impl ScanCache {
 }
 
 fn next_quote_continues_query(rest: &str, close: u8) -> bool {
-    let bytes = rest.as_bytes();
-    bytes
-        .iter()
-        .position(|&b| b == close)
-        .and_then(|i| bytes.get(i + 1))
-        .is_some_and(|b| matches!(b, b'&' | b'#' | b';'))
+    for (i, ch) in rest.char_indices() {
+        if ch.is_whitespace() || ch.is_control() {
+            return false;
+        }
+        if ch == char::from(close) {
+            return rest
+                .as_bytes()
+                .get(i + 1)
+                .is_some_and(|b| matches!(b, b'&' | b'#' | b';'));
+        }
+    }
+    false
 }
 
 #[derive(Clone, Copy)]
@@ -424,6 +430,7 @@ fn is_closing_delim(
     let next_open = text.as_bytes()[text.len() - after_open.len() - 1];
     let is_scheme = (had_punct || after_open.len() != after_punct.len())
         && next_is_url
+        && (state.in_query || state.in_path || !cache.has_authority_at(text, at + 1))
         && (!state.in_query
             || if next_open == open {
                 cache.suffix_quotes_valid(text, at + 1, close)
@@ -441,10 +448,10 @@ fn is_closing_delim(
                     && cache.suffix_quotes_valid(text, at + 1, next_open)
             });
     let is_field = allow_bare_http
+        && !next_is_url
         && starts_with_named_field(rest)
         && if state.in_query {
-            !next_is_url
-                && quote_idx(close).is_some()
+            quote_idx(close).is_some()
                 && (text.as_bytes()[at - 1] != b'='
                     || (state.eq_close_allowed && !next_quote_continues_query(rest, close)))
                 && cache.suffix_quotes_valid(text, at + 1, close)

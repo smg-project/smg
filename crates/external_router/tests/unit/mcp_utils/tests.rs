@@ -2259,6 +2259,18 @@ fn adjacent_quoted_urls_keep_later_spaced_annotations() {
             "url=\"https://one:8443\",owner=\"ops@example.org\",backup=https://two/mcp?x=\"a\"&v=1",
             "url=\"https://one:8443\",owner=\"ops@example.org\",backup=https://two/mcp",
         ),
+        (
+            "\"https://one/mcp?v=1\",'https://two/mcp' channel=\"#ops\"",
+            "\"https://one/mcp\",'https://two/mcp' channel=\"#ops\"",
+        ),
+        (
+            "\"https://alice:o\",http:two@host/mcp\"",
+            "\"https://***@host/mcp\"",
+        ),
+        (
+            "{https://host/mcp?x=}:http:&api_key=secret}",
+            "{https://host/mcp}",
+        ),
     ] {
         assert_eq!(redact_label(raw), expected, "{raw}");
     }
