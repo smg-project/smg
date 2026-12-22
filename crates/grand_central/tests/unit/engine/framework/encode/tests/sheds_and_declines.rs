@@ -1829,8 +1829,8 @@ fn closed_decode_plugin_diagnosis_reuses_single_pass_eligibility() {
     assert!(placed.encoders().is_empty());
     assert_eq!(
         asked.load(Ordering::Relaxed),
-        2,
-        "fail-closed refusal must not rerun hard filters on overloaded encoders"
+        3,
+        "unproven prefix filter revalidates only matched overloaded encoder under lift (2 in read + 1 lifted)"
     );
 
     asked.store(0, Ordering::Relaxed);
@@ -2052,4 +2052,206 @@ fn unscoped_pair_decision_skips_closed_failure_guard() {
         Some("outer"),
         "scoped pair decision enters guard and restores outer CLOSED_FAILURE"
     );
+}
+
+#[test]
+fn overloaded_peers_of_open_dense_and_sparse_classes_skip_lifted_checks() {
+    #[derive(Debug)]
+    struct CountsLiftedOverload(Arc<AtomicU32>);
+
+    impl framework::Filter for CountsLiftedOverload {
+        fn name(&self) -> &'static str {
+            "counts-lifted-overload"
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, c: &Candidate, cx: &Constraints<'_>) -> bool {
+            if cx.overload_lifted {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            cx.overload_lifted || !c.health.overloaded
+        }
+    }
+
+    for reversed in [false, true] {
+        let lifted_asks = Arc::new(AtomicU32::new(0));
+        let trailing_asks = Arc::new(AtomicU32::new(0));
+        let mut spec = document();
+        spec.profiles.get_mut("encode").expect("encode").filter = vec!["healthy".into()];
+        let mut steering = spec.validate().expect("valid");
+        let enc = encode_profile(&steering).expect("encode profile") as usize;
+        let filters = &mut own(&mut steering.profiles[enc]).filters;
+        if reversed {
+            filters.insert(0, Box::new(CountsLiftedOverload(Arc::clone(&lifted_asks))));
+            filters.push(Box::new(CountsItsAsks(Arc::clone(&trailing_asks))));
+        } else {
+            filters.push(Box::new(CountsLiftedOverload(Arc::clone(&lifted_asks))));
+        }
+        refold(&mut steering);
+
+        for class in [1u32, u32::MAX] {
+            lifted_asks.store(0, Ordering::Relaxed);
+            trailing_asks.store(0, Ordering::Relaxed);
+            let mut bed = Bed::new();
+            bed.encoders = vec![
+                row(0, Role::Encode, 0, 0),
+                overloaded(row(1, Role::Encode, 0, 0)),
+                overloaded(row(2, Role::Encode, 0, 0)),
+                overloaded(row(3, Role::Encode, 0, 0)),
+            ];
+            bed.facts = vec![pushing(class); 4];
+            bed.prefills = vec![row(0, Role::Prefill, 1, 0)];
+            bed.prefill_classes = vec![class];
+            bed.decodes = vec![row(0, Role::Decode, 1, 0)];
+
+            let (facts, _) = bed.asked();
+            let open = Constraints::default();
+            let masked_encode = Constraints {
+                stalled: &[99],
+                ..Constraints::default()
+            };
+            let (decision, placed) = decide_under(
+                &bed,
+                &steering,
+                &facts,
+                bed.pools(),
+                [&open, &open, &masked_encode],
+            );
+            assert!(decision.pick().is_some());
+            assert_eq!(placed.encoders()[0].position, 0);
+            assert_eq!(
+                lifted_asks.load(Ordering::Relaxed),
+                0,
+                "overloaded peers of already-open class {class} (reversed={reversed}) must skip lifted re-checks"
+            );
+            if reversed {
+                assert_eq!(
+                    trailing_asks.load(Ordering::Relaxed),
+                    2,
+                    "class {class}: trailing filter runs only on open encoder 0 (read + run_profile)"
+                );
+            }
+
+            lifted_asks.store(0, Ordering::Relaxed);
+            let other = if class == 1 { 2 } else { u32::MAX - 1 };
+            bed.facts[3] = pushing(other);
+            let (decision, placed) = decide_under(
+                &bed,
+                &steering,
+                &facts,
+                bed.pools(),
+                [&open, &open, &masked_encode],
+            );
+            assert!(decision.pick().is_some());
+            assert_eq!(placed.encoders()[0].position, 0);
+            assert_eq!(
+                lifted_asks.load(Ordering::Relaxed),
+                1,
+                "overloaded encoder in non-open class {other} still evaluates its lifted check once"
+            );
+        }
+    }
+}
+
+#[test]
+fn prefix_filter_rejecting_under_lift_preserves_stalled_pair_on_ready_and_deferred_paths() {
+    #[derive(Debug)]
+    struct RejectsWhenLifted;
+
+    impl framework::Filter for RejectsWhenLifted {
+        fn name(&self) -> &'static str {
+            "rejects-when-lifted"
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, cx: &Constraints<'_>) -> bool {
+            !cx.overload_lifted
+        }
+    }
+
+    let make_bed = || {
+        let mut bed = Bed::new();
+        bed.encoders = vec![
+            row(0, Role::Encode, 0, 0),
+            overloaded(row(1, Role::Encode, 0, 0)),
+        ];
+        bed.facts = vec![pushing(1), pushing(2)];
+        let mut stalled_prefill = row(1, Role::Prefill, 1, 0);
+        stalled_prefill.health.stalled = true;
+        bed.prefills = vec![row(0, Role::Prefill, 1, 0), stalled_prefill];
+        bed.prefill_classes = vec![2, 1];
+        bed.decodes = vec![row(0, Role::Decode, 1, 0)];
+        bed
+    };
+
+    let mut ready_engine = engine();
+    let enc = encode_profile(&ready_engine).expect("encode profile") as usize;
+    own(&mut ready_engine.profiles[enc])
+        .filters
+        .insert(0, Box::new(RejectsWhenLifted));
+    refold(&mut ready_engine);
+
+    let bed = make_bed();
+    let (decision, placed) = bed.decide_with(&ready_engine);
+    let pick = decision
+        .pick()
+        .expect("ready path: prefix filter rejecting under lift must retain stalled P1");
+    assert_eq!(pick.targets.first().map(|t| t.position), Some(1));
+    assert_eq!(placed.encoders()[0].position, 0);
+    assert_eq!(pick.trace.lifted, LiftedVeto::Liveness);
+
+    let mut deferred_spec = document();
+    deferred_spec
+        .profiles
+        .get_mut("encode")
+        .expect("encode")
+        .filter = vec!["not-overloaded".into(), "healthy".into()];
+    let mut deferred_engine = deferred_spec.validate().expect("valid");
+    let enc = encode_profile(&deferred_engine).expect("encode profile") as usize;
+    own(&mut deferred_engine.profiles[enc])
+        .filters
+        .insert(0, Box::new(RejectsWhenLifted));
+    refold(&mut deferred_engine);
+
+    let (decision, placed) = bed.decide_with(&deferred_engine);
+    let pick = decision.pick().expect(
+        "deferred built-in tail: prefix filter rejecting under lift must retain stalled P1",
+    );
+    assert_eq!(pick.targets.first().map(|t| t.position), Some(1));
+    assert_eq!(placed.encoders()[0].position, 0);
+    assert_eq!(pick.trace.lifted, LiftedVeto::Liveness);
+
+    let trailing_asks = Arc::new(AtomicU32::new(0));
+    let mut custom_tail_spec = document();
+    custom_tail_spec
+        .profiles
+        .get_mut("encode")
+        .expect("encode")
+        .filter = vec!["not-overloaded".into()];
+    let mut custom_tail_engine = custom_tail_spec.validate().expect("valid");
+    let enc = encode_profile(&custom_tail_engine).expect("encode profile") as usize;
+    let filters = &mut own(&mut custom_tail_engine.profiles[enc]).filters;
+    filters.insert(0, Box::new(RejectsWhenLifted));
+    filters.push(Box::new(CountsItsAsks(Arc::clone(&trailing_asks))));
+    refold(&mut custom_tail_engine);
+
+    let (decision, placed) = bed.decide_with(&custom_tail_engine);
+    let pick = decision
+        .pick()
+        .expect("deferred custom tail: prefix filter rejecting under lift must retain stalled P1");
+    assert_eq!(pick.targets.first().map(|t| t.position), Some(1));
+    assert_eq!(placed.encoders()[0].position, 0);
+    assert_eq!(pick.trace.lifted, LiftedVeto::Liveness);
+    assert_eq!(
+        trailing_asks.load(Ordering::Relaxed),
+        2,
+        "deferred prefix rejection short-circuits before trailing custom filter (open encoder read + run_profile only)"
+    );
+
+    let mut all_over = make_bed();
+    all_over.encoders = vec![overloaded(row(0, Role::Encode, 0, 0))];
+    all_over.facts = vec![pushing(2)];
+    for eng in [&ready_engine, &deferred_engine] {
+        let (decision, placed) = all_over.decide_with(eng);
+        assert!(decision.pick().is_none());
+        assert!(placed.encoders().is_empty());
+    }
 }

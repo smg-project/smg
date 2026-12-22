@@ -1,7 +1,7 @@
 //! The encode side of a pair decision under the `epd` plan: a request with encode items gets its
 //! pair and each item's encoder over one view.
 
-use std::ops::Range;
+use std::{any::Any, ops::Range};
 
 use super::{
     carries_a_column, column_fits, debug_assert_cells, debug_assert_indexed,
@@ -25,7 +25,7 @@ use crate::{
     },
     load::signals::{SignalCell, SignalCells},
     policies::consistent_hashing::{Head, LentRing},
-    stages::filters::{HasCapacity, NotOverloaded},
+    stages::filters::{HasCapacity, Healthy, NotOverloaded},
     store::EncodeHandoff,
     Draw,
 };
@@ -502,6 +502,11 @@ fn reached<'a>(
         })
 }
 
+fn lift_invariant(filter: &dyn super::Filter) -> bool {
+    let any: &dyn Any = filter;
+    any.is::<Healthy>() || any.is::<NotOverloaded>() || any.is::<HasCapacity>()
+}
+
 #[cold]
 #[inline(never)]
 fn saturation(
@@ -774,19 +779,21 @@ impl Engine {
         };
         let record_over = vetoed == AllVetoed::Steer && !encode_cx.overload_lifted;
         let built_in = self.row_tests[usize::from(index)].is_some();
-        let classify = |row: &Candidate| {
+        let classify = |row: &Candidate, can_record_over: bool| {
             let mut hard = profile.hard_filters();
-            let total = hard.len();
+            let mut prefix_unproven = false;
+            let mut at = 0u32;
             while let Some(f) = hard.next() {
                 if !f.keep(&encode_facts, row, encode_cx) {
-                    if !record_over
+                    if !can_record_over
+                        || !record_over
                         || !row.health.overloaded
                         || !f.keep(&encode_facts, row, &lifted)
                     {
                         return EncoderOpen::Rejected;
                     }
                     let rem = hard.len();
-                    if rem == 0 {
+                    if rem == 0 && !prefix_unproven {
                         return EncoderOpen::OverloadedReady;
                     }
                     if built_in {
@@ -796,16 +803,24 @@ impl Engine {
                             EncoderOpen::Rejected
                         };
                     }
-                    return EncoderOpen::OverloadedDeferred((total - rem) as u32);
+                    return EncoderOpen::OverloadedDeferred(at);
                 }
+                if !built_in && !prefix_unproven {
+                    prefix_unproven = !lift_invariant(f);
+                }
+                at += 1;
             }
             EncoderOpen::Open
         };
-        let open_tail = |row: &Candidate, skip: u32| {
-            profile
-                .hard_filters()
-                .skip(skip as usize)
-                .all(|f| f.keep(&encode_facts, row, &lifted))
+        let open_tail = |row: &Candidate, reject: u32| {
+            let reject = reject as usize;
+            profile.hard_filters().enumerate().all(|(i, f)| {
+                if i < reject {
+                    lift_invariant(f) || f.keep(&encode_facts, row, &lifted)
+                } else {
+                    i == reject || f.keep(&encode_facts, row, &lifted)
+                }
+            })
         };
         if needs {
             let any_member = side.encoders.read(

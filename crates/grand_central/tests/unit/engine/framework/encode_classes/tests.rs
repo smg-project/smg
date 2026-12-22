@@ -450,9 +450,13 @@ fn read_tracks_reachable_overload_only_classes_in_one_pass_without_extra_reads()
         references: false,
     };
 
-    let classify = |row: &Candidate| {
+    let classify = |row: &Candidate, can_record: bool| {
         if row.health.overloaded {
-            EncoderOpen::OverloadedReady
+            if can_record {
+                EncoderOpen::OverloadedReady
+            } else {
+                EncoderOpen::Rejected
+            }
         } else {
             EncoderOpen::Open
         }
@@ -472,9 +476,9 @@ fn read_tracks_reachable_overload_only_classes_in_one_pass_without_extra_reads()
         &facts,
         Some(&[0]),
         |_, _, _| true,
-        |row| {
+        |row, can_record| {
             open_asks.set(open_asks.get() + 1);
-            classify(row)
+            classify(row, can_record)
         },
     );
     assert!(any);
@@ -510,9 +514,9 @@ fn read_tracks_reachable_overload_only_classes_in_one_pass_without_extra_reads()
         &facts,
         Some(&[1, 3]),
         |_, _, _| true,
-        |row| {
+        |row, can_record| {
             open_asks.set(open_asks.get() + 1);
-            classify(row)
+            classify(row, can_record)
         },
     );
     assert_eq!(open_asks.get(), 2);
@@ -526,17 +530,26 @@ fn read_tracks_reachable_overload_only_classes_in_one_pass_without_extra_reads()
     let encoders = [encoder(0, true), encoder(1, false), encoder(2, true)];
     let facts = [fact(1), fact(1), fact(1)];
     open_asks.set(0);
+    let lifted_asks = Cell::new(0u32);
     classes.read(
         &encoders,
         &facts,
         Some(&[0, 1, 2]),
         |_, _, _| true,
-        |row| {
+        |row, can_record| {
             open_asks.set(open_asks.get() + 1);
-            classify(row)
+            if row.health.overloaded && can_record {
+                lifted_asks.set(lifted_asks.get() + 1);
+            }
+            classify(row, can_record)
         },
     );
     assert_eq!(open_asks.get(), 3);
+    assert_eq!(
+        lifted_asks.get(),
+        1,
+        "only encoder 0 (seen before class 1 opened) can record overload; encoder 2 sees can_record=false"
+    );
     assert_eq!(classes.opened(), [1]);
     assert_eq!(classes.overloaded(), [0]);
     assert!(
@@ -551,17 +564,26 @@ fn read_tracks_reachable_overload_only_classes_in_one_pass_without_extra_reads()
     let big_encoders: Vec<_> = (0u32..130).map(|at| encoder(at, at > 0)).collect();
     let big_facts: Vec<_> = (0..130).map(|_| fact(1)).collect();
     open_asks.set(0);
+    lifted_asks.set(0);
     classes.read(
         &big_encoders,
         &big_facts,
         Some(&[0, 1]),
         |_, _, _| true,
-        |row| {
+        |row, can_record| {
             open_asks.set(open_asks.get() + 1);
-            classify(row)
+            if row.health.overloaded && can_record {
+                lifted_asks.set(lifted_asks.get() + 1);
+            }
+            classify(row, can_record)
         },
     );
     assert_eq!(open_asks.get(), 2);
+    assert_eq!(
+        lifted_asks.get(),
+        0,
+        "overloaded peer of already-open dense class receives can_record_over=false"
+    );
     assert_eq!(classes.opened(), [0]);
     assert!(classes.overloaded().is_empty());
     assert!(!classes.can_widen());
@@ -600,6 +622,8 @@ fn read_tracks_reachable_overload_only_classes_in_one_pass_without_extra_reads()
 
 #[test]
 fn sparse_overloaded_peers_sharing_open_class_avoid_duplicate_entries_and_scans() {
+    use std::cell::Cell;
+
     use crate::engine::view::{Candidate, Role, WorkerId};
 
     let encoder = |at: u32, overloaded: bool| {
@@ -612,9 +636,15 @@ fn sparse_overloaded_peers_sharing_open_class_avoid_duplicate_entries_and_scans(
         handoff: EncodeHandoff::Push,
         references: false,
     };
-    let classify = |row: &Candidate| {
+    let lifted_asks = Cell::new(0u32);
+    let classify = |row: &Candidate, can_record: bool| {
         if row.health.overloaded {
-            EncoderOpen::OverloadedReady
+            if can_record {
+                lifted_asks.set(lifted_asks.get() + 1);
+                EncoderOpen::OverloadedReady
+            } else {
+                EncoderOpen::Rejected
+            }
         } else {
             EncoderOpen::Open
         }
@@ -626,6 +656,11 @@ fn sparse_overloaded_peers_sharing_open_class_avoid_duplicate_entries_and_scans(
     let facts: Vec<_> = (0..=peers).map(|_| fact(u32::MAX)).collect();
     let any = classes.read(&encoders, &facts, None, |_, _, _| true, classify);
     assert!(any);
+    assert_eq!(
+        lifted_asks.get(),
+        0,
+        "sparse overloaded peers sharing an already-open class must receive can_record_over=false"
+    );
     assert!(!classes.can_widen());
     assert_eq!(classes.opened(), [0]);
     assert!(
