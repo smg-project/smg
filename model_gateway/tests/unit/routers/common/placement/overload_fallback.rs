@@ -2263,3 +2263,252 @@ fn classic_genuine_policy_declines_remain_declined_without_retry() {
         assert_eq!(declining.classic_made_or_asked(), 1, "{label}");
     }
 }
+
+fn liveness_fallbacks(rendered: &str) -> u64 {
+    let series = r#"smg_worker_liveness_fallback_total{stage="selection"} "#;
+    rendered
+        .lines()
+        .find_map(|line| line.strip_prefix(series))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0)
+}
+
+#[test]
+fn classic_pd_records_prefill_and_decode_selections_across_veto_fallbacks() {
+    struct PairCase {
+        label: &'static str,
+        prefill: Arc<dyn LoadBalancingPolicy>,
+        decode: Arc<dyn LoadBalancingPolicy>,
+    }
+    let cases = [
+        PairCase {
+            label: "cache_aware/least_load",
+            prefill: Arc::new(CacheAwarePolicy::new()),
+            decode: Arc::new(LeastLoadPolicy::new()),
+        },
+        PairCase {
+            label: "round_robin/round_robin",
+            prefill: Arc::new(RoundRobinPolicy::new()),
+            decode: Arc::new(RoundRobinPolicy::new()),
+        },
+    ];
+    let states = [
+        ("healthy", &[][..], &[][..], 0_u64, 0_u64),
+        (
+            "decode_overloaded",
+            &["grpc://d:1", "grpc://d:2"][..],
+            &[][..],
+            1,
+            0,
+        ),
+        (
+            "prefill_overloaded",
+            &["grpc://p:1", "grpc://p:2"][..],
+            &[][..],
+            1,
+            0,
+        ),
+        (
+            "both_overloaded",
+            &["grpc://p:1", "grpc://p:2", "grpc://d:1", "grpc://d:2"][..],
+            &[][..],
+            1,
+            0,
+        ),
+        (
+            "prefill_stalled",
+            &[][..],
+            &["grpc://p:1", "grpc://p:2"][..],
+            0,
+            1,
+        ),
+        (
+            "decode_stalled",
+            &[][..],
+            &["grpc://d:1", "grpc://d:2"][..],
+            0,
+            1,
+        ),
+    ];
+
+    for PairCase {
+        label,
+        prefill: prefill_policy,
+        decode: decode_policy,
+    } in &cases
+    {
+        let expected_pair = BTreeMap::from([
+            (
+                ("prefill".to_owned(), prefill_policy.name().to_owned()),
+                1_u64,
+            ),
+            (
+                ("decode".to_owned(), decode_policy.name().to_owned()),
+                1_u64,
+            ),
+        ]);
+        let expected_twice = BTreeMap::from([
+            (
+                ("prefill".to_owned(), prefill_policy.name().to_owned()),
+                2_u64,
+            ),
+            (
+                ("decode".to_owned(), decode_policy.name().to_owned()),
+                2_u64,
+            ),
+        ]);
+
+        for (state, overloaded, stalled, expected_over, expected_live) in states {
+            let registry = pd_registry(&[
+                ("grpc://p:1", WorkerType::Prefill, Some("NixlConnector")),
+                ("grpc://p:2", WorkerType::Prefill, Some("NixlConnector")),
+                ("grpc://d:1", WorkerType::Decode, Some("NixlConnector")),
+                ("grpc://d:2", WorkerType::Decode, Some("NixlConnector")),
+            ]);
+            for url in overloaded {
+                let worker = registry.get_by_url(url).expect("registered");
+                registry.set_worker_overloaded(&worker, true);
+            }
+            for url in stalled {
+                let worker = registry.get_by_url(url).expect("registered");
+                worker.set_stall(Some(StallReason::Wedged));
+            }
+            let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+            policies.set_prefill_policy(Arc::clone(prefill_policy));
+            policies.set_decode_policy(Arc::clone(decode_policy));
+            assert!(policies.engine().is_none(), "classic PD mode");
+
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            metrics::with_local_recorder(&recorder, || {
+                pair_from(&registry, &policies)
+                    .unwrap_or_else(|err| panic!("{label}/{state}: {err:?}"));
+            });
+            let first = handle.render();
+            assert_eq!(
+                selections_by_side(&first),
+                expected_pair,
+                "{label}/{state}: first request must count prefill=1 and decode=1:\n{first}"
+            );
+            assert_eq!(
+                overload_fallbacks(&first),
+                expected_over,
+                "{label}/{state}: overload fallback count"
+            );
+            assert_eq!(
+                liveness_fallbacks(&first),
+                expected_live,
+                "{label}/{state}: liveness fallback count"
+            );
+
+            metrics::with_local_recorder(&recorder, || {
+                pair_from(&registry, &policies)
+                    .unwrap_or_else(|err| panic!("{label}/{state} second: {err:?}"));
+            });
+            let second = handle.render();
+            assert_eq!(
+                selections_by_side(&second),
+                expected_twice,
+                "{label}/{state}: two requests must count prefill=2 and decode=2:\n{second}"
+            );
+        }
+    }
+}
+
+#[test]
+fn classic_pd_records_no_selection_when_overload_shed_or_prefill_capacity_refuses() {
+    let registry = pd_registry(&[
+        ("grpc://p:1", WorkerType::Prefill, Some("NixlConnector")),
+        ("grpc://d:1", WorkerType::Decode, Some("NixlConnector")),
+    ]);
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let prefill = registry.get_by_url("grpc://p:1").expect("registered");
+    let decode = registry.get_by_url("grpc://d:1").expect("registered");
+
+    registry.set_overload_shed(true);
+    registry.set_worker_overloaded(&decode, true);
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let err = metrics::with_local_recorder(&recorder, || pair_from(&registry, &policies))
+        .err()
+        .expect("shedding refuses an all-overloaded decode pool");
+    assert!(matches!(err.verdict, PlacementFailure::AllOverloaded(_)));
+    assert_eq!(selections_by_side(&handle.render()), BTreeMap::new());
+
+    registry.set_overload_shed(false);
+    registry.set_worker_overloaded(&prefill, true);
+    prefill.increment_load();
+    let admission = PrefillAdmission::new(1, 0, Duration::ZERO);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("a runtime");
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let admitted = metrics::with_local_recorder(&recorder, || {
+        let pairs = pairs_of(&registry, &policies);
+        let asked = admission.admit(
+            None,
+            |limit: &PrefillSelectionContext<'_>| match select_pair(
+                &registry,
+                &policies,
+                MODEL,
+                &pairs,
+                None,
+                Some(limit),
+                PlacementInputs::default(),
+                Stated::nothing,
+                None,
+            ) {
+                Ok(pair) => limit.select(Arc::clone(pair.prefill.worker()), ()),
+                Err(_) => PrefillAdmissionAttempt::Unavailable,
+            },
+        );
+        runtime.block_on(asked).is_ok()
+    });
+    assert!(!admitted, "full prefill must be refused by admission");
+    assert_eq!(selections_by_side(&handle.render()), BTreeMap::new());
+}
+
+#[test]
+fn classic_pd_matches_grand_central_selection_counts_under_decode_and_prefill_overload() {
+    for (state, overloaded) in [
+        ("healthy", &[][..]),
+        ("decode_overloaded", &["grpc://d:1", "grpc://d:2"][..]),
+        ("prefill_overloaded", &["grpc://p:1", "grpc://p:2"][..]),
+        (
+            "both_overloaded",
+            &["grpc://p:1", "grpc://p:2", "grpc://d:1", "grpc://d:2"][..],
+        ),
+    ] {
+        let run = |grand_central: bool| {
+            let registry = pd_registry(&[
+                ("grpc://p:1", WorkerType::Prefill, Some("NixlConnector")),
+                ("grpc://p:2", WorkerType::Prefill, Some("NixlConnector")),
+                ("grpc://d:1", WorkerType::Decode, Some("NixlConnector")),
+                ("grpc://d:2", WorkerType::Decode, Some("NixlConnector")),
+            ]);
+            for url in overloaded {
+                let worker = registry.get_by_url(url).expect("registered");
+                registry.set_worker_overloaded(&worker, true);
+            }
+            let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+            if grand_central {
+                let document =
+                    PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+                engine_on(&policies, AppliedSpec::validate(&document).expect("valid"));
+            }
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            metrics::with_local_recorder(&recorder, || {
+                pair_from(&registry, &policies).expect("pair placed");
+            });
+            selections_by_side(&handle.render())
+        };
+        let classic = run(false);
+        let engine = run(true);
+        assert_eq!(
+            classic, engine,
+            "{state}: classic and grand central must record identical selection counts"
+        );
+    }
+}

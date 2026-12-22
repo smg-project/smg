@@ -3947,6 +3947,20 @@ fn pair_pass(
     let nobody_open = |role: WorkerRole, verdict: PlacementFailure| {
         PairMiss::NobodyOpen(Box::new(PairFailure { role, verdict }))
     };
+    let record = |pair: &Pair| {
+        Metrics::record_worker_selection(
+            metrics_labels::WORKER_PREFILL,
+            pair.prefill.connection_mode().as_metric_label(),
+            model_id,
+            prefill_policy.name(),
+        );
+        Metrics::record_worker_selection(
+            metrics_labels::WORKER_DECODE,
+            pair.decode.connection_mode().as_metric_label(),
+            model_id,
+            decode_policy.name(),
+        );
+    };
 
     if let Some(failure) = unpairable(policies, model_id, pairs) {
         return Err(PairMiss::Final(failure));
@@ -3969,7 +3983,7 @@ fn pair_pass(
             inputs,
             &admitted,
         ) {
-            return pair.map_err(PairMiss::Final);
+            return pair.map_err(PairMiss::Final).inspect(record);
         }
         debug!(role = ?WorkerRole::Prefill, "No available PD pair");
         return Err(nobody_open(
@@ -4011,7 +4025,7 @@ fn pair_pass(
             inputs,
             &admitted,
         ) {
-            return pair.map_err(PairMiss::Final);
+            return pair.map_err(PairMiss::Final).inspect(record);
         }
         debug!(?role, "No available PD pair");
         return Err(nobody_open(
@@ -4070,7 +4084,7 @@ fn pair_pass(
                 inputs,
                 &admitted,
             ) {
-                return pair.map_err(PairMiss::Final);
+                return pair.map_err(PairMiss::Final).inspect(record);
             }
         }
         return Err(declined(WorkerRole::Prefill, prefill_policy.name()));
@@ -4123,31 +4137,19 @@ fn pair_pass(
         );
     }
     let runtime = selected_prefill.metadata().spec.runtime_type;
-    Metrics::record_worker_selection(
-        metrics_labels::WORKER_PREFILL,
-        selected_prefill.connection_mode().as_metric_label(),
-        model_id,
-        prefill_policy.name(),
-    );
-    if !lift_decode {
-        Metrics::record_worker_selection(
-            metrics_labels::WORKER_DECODE,
-            selected_decode.connection_mode().as_metric_label(),
-            model_id,
-            decode_policy.name(),
-        );
-    }
-
-    debug!(
-        prefill = %selected_prefill.redacted_url(),
-        decode = %selected_decode.redacted_url(),
-        "Selected PD pair"
-    );
-    Ok(Pair {
+    let pair = Pair {
         prefill: selected_prefill,
         decode: selected_decode,
         runtime,
-    })
+    };
+    record(&pair);
+
+    debug!(
+        prefill = %pair.prefill.redacted_url(),
+        decode = %pair.decode.redacted_url(),
+        "Selected PD pair"
+    );
+    Ok(pair)
 }
 
 /// Each candidate's gate is read once: a room taken between two reads of the same worker could
