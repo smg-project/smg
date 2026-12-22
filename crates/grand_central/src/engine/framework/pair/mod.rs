@@ -4,8 +4,8 @@ use super::{
     binding_labels::{debug_assert_held, debug_assert_sides_held},
     carries_a_column, classed, counts_no_place, filter, keeps_its_first, live_sides,
     number_not_counted, places, reason_of, rows_not_written, run_pair_side, run_profile_joined,
-    run_side, shed, target_missed, undecided, vetoed, written, AllVetoed, Count, Engine, Filter,
-    Half, PairPools, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
+    run_side, shed, target_missed, undecided, vetoed, written, ActiveFences, AllVetoed, Count,
+    Engine, Filter, Half, PairPools, RetiredRows, Scratch, Set, SetFence, ShedOver, UNWRITTEN_ROOM,
 };
 #[cfg(feature = "in-process")]
 use super::{
@@ -286,6 +286,24 @@ impl Engine {
         scratch: &mut Scratch,
         room: &mut Decision,
     ) {
+        self.decide_pair_with_fences(facts, pool, pools, cx, decode_cx, scratch, None, room);
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a pair's decision, carried fence snapshots, and the room its caller lends"
+    )]
+    pub(super) fn decide_pair_with_fences(
+        &self,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        pools: PairPools<'_>,
+        cx: &Constraints<'_>,
+        decode_cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+        carried: Option<[RetiredRows<'_>; 2]>,
+        room: &mut Decision,
+    ) {
         // A shed-over word an earlier decision left is cleared here ([`Scratch::shed_over`]).
         scratch.shed_over = None;
         #[cfg(feature = "in-process")]
@@ -355,11 +373,21 @@ impl Engine {
         );
         // The prefill pool narrows to prefills with a partner the decode hard filters keep, before
         // the prefill picker truncates to its targets, so a pair that exists is found.
-        let decode_retired = decode_profile.active_fences();
+        let loaded;
+        let [pr, dr] = match carried {
+            Some(both) => both,
+            None => {
+                loaded = ActiveFences::of_sides([Some(prefill_profile), Some(decode_profile)]);
+                [
+                    loaded[0].resolve(pools.prefill_places, prefills),
+                    loaded[1].resolve(pools.decode_places, decodes),
+                ]
+            }
+        };
         let mut open = places::rows(decodes, decode_cx)
             .filter(|d| {
                 d.pair_class != 0
-                    && !decode_retired.contains(d.id)
+                    && !dr.contains_row(d)
                     && decode_profile
                         .hard_filters()
                         .all(|f| f.keep(&decode_facts, d, decode_cx))
@@ -374,7 +402,7 @@ impl Engine {
             open.for_each(drop);
         }
         if scratch.classes.is_empty() {
-            let whole = Set::side(decodes, None, None).ruled(vetoed);
+            let whole = Set::side(decodes, None, None).ruled(vetoed).resolved(dr);
             let buf = &mut scratch.decode;
             let emptied = filter(decode_profile, &decode_facts, decode_cx, buf, whole);
             let lifted = !buf.is_empty() && buf.lifted == LiftedVeto::Overload;
@@ -391,7 +419,7 @@ impl Engine {
                 let mut kept = places::rows(decodes, decode_cx)
                     .filter(|d| {
                         d.pair_class != 0
-                            && !decode_retired.contains(d.id)
+                            && !dr.contains_row(d)
                             && hard().all(|f| f.keep(&all, d, &pass))
                     })
                     .map(|d| d.pair_class);
@@ -415,7 +443,11 @@ impl Engine {
             .first
             .open(&pools.table, &scratch.marks, &mut scratch.firsts);
         let mut firsts = firsts_key != 0;
-        let prefill_fold = || self.fold_at(usize::from(prefill_index));
+        let prefill_fold = || {
+            pr.is_empty()
+                .then(|| self.row_tests[usize::from(prefill_index)])
+                .flatten()
+        };
         let placed = self.places_side(entry, prefill_index, PairSide::Prefill, &prefill_facts);
         let mut prefill_full = false;
         let mut prefill = if placed {
@@ -426,6 +458,7 @@ impl Engine {
                 &prefill_facts,
                 pool,
                 (prefills, pools.prefill_places),
+                SetFence::Resolved(pr),
                 run_cx,
                 Some(&mut prefill_full),
                 scratch,
@@ -444,7 +477,9 @@ impl Engine {
                 prefill_index,
                 &prefill_facts,
                 pool,
-                Set::side(prefills, None, Some(shown)).folded(prefill_fold()),
+                Set::side(prefills, None, Some(shown))
+                    .resolved(pr)
+                    .folded(prefill_fold()),
                 run_cx,
                 &mut scratch.single,
                 self.set_turns[usize::from(prefill_index)],
@@ -462,7 +497,7 @@ impl Engine {
                         prefills,
                         run_cx,
                     );
-                    if takes.waits_among(&scratch.firsts) {
+                    if takes.waits_among_in(pr, &scratch.firsts) {
                         let limit = HasCapacity.name();
                         *room =
                             shed(reason_of(limit), limit, refused.trace).of_side(PairSide::Prefill);
@@ -492,6 +527,7 @@ impl Engine {
                         &prefill_facts,
                         pool,
                         (prefills, pools.prefill_places),
+                        SetFence::Resolved(pr),
                         run_cx,
                         Some(&mut prefill_full),
                         scratch,
@@ -502,7 +538,9 @@ impl Engine {
                         prefill_index,
                         &prefill_facts,
                         pool,
-                        Set::side(prefills, None, Some(&scratch.classes)).folded(prefill_fold()),
+                        Set::side(prefills, None, Some(&scratch.classes))
+                            .resolved(pr)
+                            .folded(prefill_fold()),
                         run_cx,
                         &mut scratch.single,
                         self.set_turns[usize::from(prefill_index)],
@@ -532,7 +570,7 @@ impl Engine {
                     decode_half(),
                 ];
                 let takes = Half::new(prefill_profile, first, &prefill_facts, prefills, run_cx);
-                if takes.waits_among(&scratch.classes) {
+                if takes.waits_among_in(pr, &scratch.classes) {
                     let limit = HasCapacity.name();
                     *room = shed(reason_of(limit), limit, prefill_shed.trace)
                         .of_side(PairSide::Prefill);
@@ -540,22 +578,30 @@ impl Engine {
                 }
                 let steers = vetoed == AllVetoed::Steer;
                 if let Some(step) =
-                    vetoed::paired::<false>(sides, &pools.table, steers, pool, scratch)
+                    vetoed::paired_in::<false>(sides, [pr, dr], &pools.table, steers, pool, scratch)
                 {
                     prefill = step;
                 } else {
                     let says = vetoed == AllVetoed::Shed;
                     let all = &scratch.firsts;
                     let pairs = |c: &Candidate| classed(all, c.pair_class);
-                    let r = prefill_profile.active_fences();
-                    let any_pairs = prefills.iter().any(|c| !r.contains(c.id) && pairs(c));
+                    let (mut any_live, mut any_pairs) = (false, false);
+                    for (at, c) in prefills.iter().enumerate() {
+                        if !pr.contains_at(at as u32, c.id) {
+                            any_live = true;
+                            if pairs(c) {
+                                any_pairs = true;
+                                break;
+                            }
+                        }
+                    }
                     let unlifted =
-                        |c: &Candidate| lifted_run.is_none() || sides[0].but_for_the_limit(&r, c);
+                        |c: &Candidate| lifted_run.is_none() || sides[0].but_for_the_limit(pr, c);
                     let (mut routable, mut pair_stands) = (0usize, false);
                     // Routable prefills' classes overwrite the classes with an open partner, which
                     // nothing below reads.
                     scratch.classes.clear();
-                    for c in takes.places().filter(|c| takes.but_for_the_limit(&r, c)) {
+                    for c in takes.places().filter(|c| takes.but_for_the_limit(pr, c)) {
                         routable += 1;
                         if c.pair_class != 0 {
                             scratch.classes.push(c.pair_class);
@@ -566,15 +612,15 @@ impl Engine {
                     scratch.classes.dedup();
                     let judged = || {
                         if pair_stands {
-                            (sides[1].count(sides[1].places()), ShedOver::Decodes)
+                            (sides[1].count_in(dr, sides[1].places()), ShedOver::Decodes)
                         } else {
                             let paired = sides[0].places().filter(|&c| pairs(c));
-                            (sides[0].count(paired), ShedOver::Prefills)
+                            (sides[0].count_in(pr, paired), ShedOver::Prefills)
                         }
                     };
                     let side = if pair_stands {
                         PairSide::Decode
-                    } else if prefills.is_empty() || any_pairs {
+                    } else if !any_live || any_pairs {
                         PairSide::Prefill
                     } else {
                         PairSide::Decode
@@ -591,12 +637,13 @@ impl Engine {
                     }
                     let named = if routable == 0 {
                         let buf = &mut scratch.single;
-                        Some(takes.emptied_limit_aside(buf).unwrap_or(NO_STAGE))
+                        Some(takes.emptied_limit_aside_in(pr, buf).unwrap_or(NO_STAGE))
                     } else if scratch.classes.is_empty() {
                         Some(PARTNERED)
                     } else {
                         pools.table.listed(&mut scratch.classes, &mut scratch.marks);
-                        let partners = Set::side(decodes, None, Some(&scratch.classes));
+                        let partners =
+                            Set::side(decodes, None, Some(&scratch.classes)).resolved(dr);
                         let buf = &mut scratch.decode;
                         filter(decode_profile, &decode_facts, decode_cx, buf, partners)
                             .filter(|&stage| stage != NO_STAGE)
@@ -606,9 +653,9 @@ impl Engine {
                     if reason == ShedReason::Saturated && keep_veto && named.is_some() {
                         let (read, over) = if routable == 0 {
                             let paired = takes.places().filter(|&c| pairs(c));
-                            (takes.count(paired), ShedOver::Prefills)
+                            (takes.count_in(pr, paired), ShedOver::Prefills)
                         } else {
-                            (sides[1].count(sides[1].places()), ShedOver::Decodes)
+                            (sides[1].count_in(dr, sides[1].places()), ShedOver::Decodes)
                         };
                         if let Count::WhollyOver(_) = read {
                             scratch.shed_over = Some(over);
@@ -655,7 +702,7 @@ impl Engine {
         #[cfg(not(feature = "in-process"))]
         let _ = key;
         let lift_placed = !defaulted && lifted_run.is_some() && {
-            let shown = Set::side(prefills, None, Some(&scratch.classes));
+            let shown = Set::side(prefills, None, Some(&scratch.classes)).resolved(pr);
             let buf = &mut scratch.single;
             vetoed::all_vetoed(prefill_profile, &prefill_facts, shown, cx, buf)
         };
@@ -672,7 +719,9 @@ impl Engine {
                 continue;
             };
             let classes = pools.partners(&class, firsts);
-            let partners = Set::side(decodes, Some(classes), None).ruled(vetoed);
+            let partners = Set::side(decodes, Some(classes), None)
+                .ruled(vetoed)
+                .resolved(dr);
             if defaulted {
                 #[cfg(feature = "in-process")]
                 let kept = (!decode_cx.excluded.is_empty())
@@ -727,7 +776,10 @@ impl Engine {
                 // the prefill side carries its own. The side's pick
                 // stands under the prefill's trace below, so it names
                 // no best row of its own.
-                let fold = self.fold_at(usize::from(decode_index));
+                let fold = dr
+                    .is_empty()
+                    .then(|| self.row_tests[usize::from(decode_index)])
+                    .flatten();
                 run_profile_joined(
                     decode_profile,
                     decode_index,
@@ -1134,12 +1186,13 @@ impl Engine {
         );
         let class = prefill.pair_class;
         let first = pools.first.of(class);
+        let retired = profile.active_fences();
+        let dr = retired.resolve(pools.decode_places, decodes);
         let firsts = !first.is_empty() && {
-            let retired = profile.active_fences();
             let hard = || profile.hard_filters();
             let open = |among: &[u32], facts: &RequestFacts<'_>, cx: &Constraints<'_>| {
                 let kept =
-                    |d: &Candidate| !retired.contains(d.id) && hard().all(|f| f.keep(facts, d, cx));
+                    |d: &Candidate| !dr.contains_row(d) && hard().all(|f| f.keep(facts, d, cx));
                 places::rows(decodes, decode_cx).any(|d| classed(among, d.pair_class) && kept(d))
             };
             let all = RequestFacts {
@@ -1156,7 +1209,9 @@ impl Engine {
         };
         scratch.among_first = firsts;
         let partners = pools.partners(&class, firsts);
-        let partners = Set::side(decodes, Some(partners), None).ruled(entry.vetoed);
+        let partners = Set::side(decodes, Some(partners), None)
+            .ruled(entry.vetoed)
+            .resolved(dr);
         let placed = self.places_side(entry, index, PairSide::Decode, &decode_facts);
         let mut decision = if placed {
             // The rule's run reads no `first_decode`: a session's first decision claimed its decode
@@ -1178,7 +1233,10 @@ impl Engine {
             undecided()
         };
         if !placed {
-            let fold = self.fold_at(usize::from(index));
+            let fold = dr
+                .is_empty()
+                .then(|| self.row_tests[usize::from(index)])
+                .flatten();
             run_side::<false, true>(
                 profile,
                 index,

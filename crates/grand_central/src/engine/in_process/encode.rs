@@ -577,6 +577,7 @@ impl EncodeLists<'_> {
                     prefill_classes: self.prefill_classes,
                     demands: records.demand_facts(),
                     limit: Some(&limit),
+                    places: records.places_by_id(),
                     ..EncodePool::default()
                 };
                 if let Some(demands) = counting {

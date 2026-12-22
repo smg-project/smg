@@ -698,6 +698,7 @@ fn a_whole_pass_over_an_encode_items_set_is_asked_a_stage_at_a_time() {
         fold: None,
         encode: true,
         vetoed: entry.vetoed,
+        fence: SetFence::Unloaded(None),
     };
     let whole = |set: Set<'_>| {
         let (shown, cx) = (PoolFacts::default(), Constraints::default());
@@ -755,6 +756,7 @@ fn a_whole_pass_over_an_encode_items_set_is_asked_a_stage_at_a_time() {
             fold: None,
             encode,
             vetoed: entry.vetoed,
+            fence: SetFence::Unloaded(None),
         };
         let (shown, cx) = (PoolFacts::default(), Constraints::default());
         run_whole(

@@ -1,5 +1,5 @@
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::VecDeque,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -10,16 +10,21 @@ use std::{
 
 use arc_swap::ArcSwapOption;
 use parking_lot::Mutex;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::engine::view::WorkerId;
+use crate::engine::view::{Candidate, WorkerId};
 
 /// Must outlast the gap between a request's capture of the pool and its decision, and stay shorter
 /// than a worker's re-registration, which may reuse the id.
 pub const RETIRED_WORKER_TTL: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
-struct FenceSnap(u64, Instant, Arc<FxHashMap<WorkerId, Instant>>);
+struct FenceSnap(
+    u64,
+    Instant,
+    Arc<FxHashMap<WorkerId, Instant>>,
+    Option<(WorkerId, Instant)>,
+);
 
 /// Shared lock-free retirement fence with O(1) lookup by `WorkerId`.
 #[derive(Debug, Default)]
@@ -68,7 +73,10 @@ impl RetiredFence {
             return;
         }
         let next = (w.gen & !3) | 1;
-        let snap = FenceSnap(next, newest, Arc::clone(&w.fenced));
+        let sole = (w.fenced.len() == 1)
+            .then(|| w.fenced.iter().next().map(|(&id, &at)| (id, at)))
+            .flatten();
+        let snap = FenceSnap(next, newest, Arc::clone(&w.fenced), sole);
         self.1.store(Some(Arc::new(snap)));
         self.0.store(next, Ordering::Release);
     }
@@ -109,13 +117,62 @@ pub(crate) struct LiveFence(Arc<FenceSnap>, Instant);
 impl LiveFence {
     #[inline(always)]
     pub(crate) fn contains(&self, id: WorkerId) -> bool {
+        #[cfg(test)]
+        tests::record_probe();
+        if let Some((one, at)) = self.0 .3 {
+            return id == one && self.1.saturating_duration_since(at) < RETIRED_WORKER_TTL;
+        }
         let at = self.0 .2.get(&id);
         at.is_some_and(|&at| self.1.saturating_duration_since(at) < RETIRED_WORKER_TTL)
     }
+
+    pub(crate) fn resolve_into(
+        &self,
+        places: &FxHashMap<WorkerId, u32>,
+        rows: &[Candidate],
+        hits: &mut [u32],
+        count: &mut usize,
+    ) -> bool {
+        let cap = hits.len();
+        let mut record = |id: WorkerId, at: Instant| -> bool {
+            if self.1.saturating_duration_since(at) >= RETIRED_WORKER_TTL {
+                return true;
+            }
+            let Some(&pos) = places.get(&id) else {
+                return true;
+            };
+            if !rows
+                .get(pos as usize)
+                .is_some_and(|r| r.id == id && r.position == pos)
+            {
+                return false;
+            }
+            if hits[..*count].contains(&pos) {
+                return true;
+            }
+            if *count == cap {
+                return false;
+            }
+            hits[*count] = pos;
+            *count += 1;
+            true
+        };
+        if let Some((id, at)) = self.0 .3 {
+            return record(id, at);
+        }
+        let map = &self.0 .2;
+        if map.len() > cap && map.len() >= rows.len() {
+            return false;
+        }
+        map.iter().all(|(&id, &at)| record(id, at))
+    }
 }
+
+type PublishedSnapshots = Vec<(usize, FxHashSet<WorkerId>)>;
 
 thread_local! {
     static AT: Cell<Option<Instant>> = const { Cell::new(None) };
+    static SNAPSHOT: RefCell<Option<PublishedSnapshots>> = const { RefCell::new(None) };
 }
 
 pub(crate) struct MembershipAt(Option<Instant>);
@@ -132,6 +189,35 @@ impl MembershipAt {
     }
     pub(crate) fn now() -> Instant {
         AT.get().unwrap_or_else(Instant::now)
+    }
+}
+
+pub(crate) struct SnapshotPublished(Option<PublishedSnapshots>);
+
+impl Drop for SnapshotPublished {
+    fn drop(&mut self) {
+        SNAPSHOT.with(|s| *s.borrow_mut() = self.0.take());
+    }
+}
+
+impl SnapshotPublished {
+    pub(crate) fn enter(published: PublishedSnapshots) -> Self {
+        Self(SNAPSHOT.with(|s| s.borrow_mut().replace(published)))
+    }
+    pub(crate) fn active_for(key: usize) -> bool {
+        SNAPSHOT.with(|s| {
+            s.borrow()
+                .as_ref()
+                .is_some_and(|v| v.iter().any(|(k, _)| *k == key))
+        })
+    }
+    pub(crate) fn retired(key: usize, id: WorkerId) -> bool {
+        SNAPSHOT.with(|s| {
+            s.borrow()
+                .as_ref()
+                .and_then(|v| v.iter().find(|(k, _)| *k == key))
+                .is_some_and(|(_, gone)| gone.contains(&id))
+        })
     }
 }
 

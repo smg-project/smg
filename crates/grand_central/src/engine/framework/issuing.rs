@@ -17,7 +17,10 @@ use crate::{
         sticky_sessions::SessionVerdict,
         view::WorkerId,
     },
-    stages::{lifecycle::Lifecycle, retired_workers::MembershipAt},
+    stages::{
+        lifecycle::Lifecycle,
+        retired_workers::{MembershipAt, RetiredFence, SnapshotPublished},
+    },
     tracking::lease::{
         EventKind, EventSet, Lease, Membership, Outcome, ReleaseReason, Side, Signal,
     },
@@ -849,11 +852,67 @@ impl Engine {
             admitted.membership(change);
         }
         let _at = MembershipAt::enter();
+        if let Membership::Snapshot(ids) = *change {
+            self.membership_snapshot(ids);
+            return;
+        }
         for profile in &self.profiles {
             for w in &profile.scorers {
                 w.scorer.on_membership(change);
             }
             profile.picker.on_membership(change);
+        }
+    }
+
+    fn membership_snapshot(&self, ids: &[WorkerId]) {
+        let mut fences: Vec<(std::sync::Arc<RetiredFence>, Vec<WorkerId>)> = Vec::new();
+        for plan in &self.plans {
+            for (_, f) in plan.fences() {
+                if !fences.iter().any(|(o, _)| std::sync::Arc::ptr_eq(o, f)) {
+                    fences.push((std::sync::Arc::clone(f), Vec::new()));
+                }
+            }
+        }
+        let change = Membership::Snapshot(ids);
+        if fences.is_empty() {
+            for profile in &self.profiles {
+                for w in &profile.scorers {
+                    w.scorer.on_membership(&change);
+                }
+                profile.picker.on_membership(&change);
+            }
+            return;
+        }
+        let now = MembershipAt::now();
+        let keep: rustc_hash::FxHashSet<WorkerId> = ids.iter().copied().collect();
+        for profile in &self.profiles {
+            for w in &profile.scorers {
+                if let Some(f) = w.scorer.retirement_fence() {
+                    if let Some((_, gone)) = fences
+                        .iter_mut()
+                        .find(|(o, _)| std::sync::Arc::ptr_eq(o, &f))
+                    {
+                        w.scorer.snapshot_gone(&keep, gone);
+                    }
+                }
+            }
+        }
+        let mut published = Vec::with_capacity(fences.len());
+        for (fence, gone) in &fences {
+            fence.edit(!gone.is_empty(), |w| {
+                w.expire(now);
+                gone.iter().for_each(|&id| w.retire(id, now));
+                ids.iter().for_each(|&id| w.admit(id));
+            });
+            let set: rustc_hash::FxHashSet<WorkerId> = gone.iter().copied().collect();
+            published.push((std::sync::Arc::as_ptr(fence) as usize, set));
+        }
+        let _snap = SnapshotPublished::enter(published);
+        for profile in &self.profiles {
+            for w in &profile.scorers {
+                w.scorer.on_membership(&change);
+            }
+            profile.picker.on_membership(&change);
         }
     }
 

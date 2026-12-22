@@ -404,6 +404,7 @@ fn retired_encoder_does_not_count_toward_class_membership_or_held_places() {
         signal_cells: None,
         demands: &[],
         limit: None,
+        places: None,
     };
     let items = EncodeItems {
         keys: &held_bed.keys,
@@ -505,4 +506,330 @@ fn retired_decoder_and_encoder_in_matching_class_shed_decode_partnered_not_ec_co
         "retired class-1 prefill must not fabricate an ec-compatible gap"
     );
     assert_eq!(prefill_shed.side, Some(PairSide::Decode));
+}
+
+#[test]
+fn epd_carries_preflight_fence_snapshot_into_pair_selection_across_readmission() {
+    use std::sync::atomic::AtomicBool;
+
+    use crate::{
+        document::Needs,
+        engine::{
+            decision::Decision,
+            framework::{Binding, Filter, Plan, Profile, WeightedScorer},
+        },
+        policies::consistent_hashing::ConsistentHash,
+        stages::{
+            filters::Healthy, pickers::Best, scorers::LeastRequests, Lifecycle as _, RetiredFence,
+        },
+        tracking::lease::Membership,
+    };
+
+    #[derive(Debug)]
+    struct AdmitOnce {
+        fence: Arc<RetiredFence>,
+        id: WorkerId,
+        fired: Arc<AtomicBool>,
+    }
+
+    impl Filter for AdmitOnce {
+        fn name(&self) -> &'static str {
+            "admit-once"
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            if !self.fired.swap(true, Ordering::AcqRel) {
+                self.fence.admit(self.id);
+            }
+            true
+        }
+    }
+
+    let fence = Arc::new(RetiredFence::default());
+    let fired = Arc::new(AtomicBool::new(false));
+    let prefill = row(0, Role::Prefill, 1, 0);
+    let mut non_vision = row(0, Role::Decode, 1, 0);
+    non_vision.vision = false;
+    let mut vision = row(1, Role::Decode, 1, 5);
+    vision.vision = true;
+
+    let encode_profile = Profile {
+        name: "encode".into(),
+        filters: vec![Box::new(Healthy)],
+        scorers: vec![WeightedScorer {
+            scorer: Box::new(ConsistentHash::new(None).with_fence(Arc::clone(&fence))),
+            weight: 1.0,
+        }],
+        picker: Box::new(Best),
+    };
+    let prefill_profile = Profile {
+        name: "prefill".into(),
+        filters: vec![Box::new(Healthy)],
+        scorers: vec![WeightedScorer {
+            scorer: Box::new(ConsistentHash::new(None).with_fence(Arc::clone(&fence))),
+            weight: 1.0,
+        }],
+        picker: Box::new(Best),
+    };
+    let decode_profile = Profile {
+        name: "decode".into(),
+        filters: vec![
+            Box::new(Healthy),
+            Box::new(AdmitOnce {
+                fence: Arc::clone(&fence),
+                id: prefill.id,
+                fired: Arc::clone(&fired),
+            }),
+        ],
+        scorers: vec![
+            WeightedScorer {
+                scorer: Box::new(LeastRequests),
+                weight: 10.0,
+            },
+            WeightedScorer {
+                scorer: Box::new(ConsistentHash::new(None).with_fence(Arc::clone(&fence))),
+                weight: 1.0,
+            },
+        ],
+        picker: Box::new(Best),
+    };
+    let engine = Engine::new(
+        vec![encode_profile, prefill_profile, decode_profile],
+        vec![Binding {
+            model: "*".into(),
+            plan: Plan::Epd { encode: 0 },
+            profile: 1,
+            decode_profile: Some(2),
+            shadow: None,
+            decode_shadow: None,
+            sessions: None,
+        }],
+        1,
+        Needs::default(),
+    );
+
+    engine.on_membership(&Membership::Removed(prefill.id));
+
+    let encoders = [row(0, Role::Encode, 0, 0)];
+    let enc_facts = [EncoderFacts {
+        references: true,
+        ..prepared(1)
+    }];
+    let prefill_classes = [1u32];
+    let prefills = [prefill];
+    let decodes = [non_vision, vision];
+    let keys = [Identity::plain(TEXTS[0])];
+    let facts = RequestFacts {
+        model: "m",
+        seed: 7,
+        media: MediaCounts {
+            images: 1,
+            ..MediaCounts::default()
+        },
+        ..RequestFacts::default()
+    };
+    let encode = EncodePool {
+        encoders: &encoders,
+        facts: &enc_facts,
+        prefill_classes: &prefill_classes,
+        affinity: &[],
+        signal_cells: None,
+        demands: &[],
+        limit: None,
+        places: None,
+    };
+    let items = EncodeItems {
+        keys: &keys,
+        one: None,
+        references: true,
+        decode_images: false,
+        ring: None,
+    };
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+    let mut placed = EncodePlaced::new();
+    let decision = engine.decide_encode_pair(
+        &facts,
+        &PoolFacts::default(),
+        PairPools::of(&prefills, &decodes),
+        encode,
+        items,
+        &cx,
+        &cx,
+        &cx,
+        &mut scratch,
+        &mut placed,
+    );
+    assert!(
+        fired.load(Ordering::Acquire),
+        "mid-decision readmission fired"
+    );
+    assert!(
+        matches!(decision, Decision::Shed(_)),
+        "EPD must carry preflight snapshot into pair selection and never pick non-vision decode: {decision:?}"
+    );
+}
+
+#[test]
+fn epd_compatibility_pass_avoids_per_candidate_fence_probes_with_places_index() {
+    use rustc_hash::FxHashMap;
+
+    use crate::{
+        stages::{retired_workers::tests::take_probes, Lifecycle as _},
+        tracking::lease::Membership,
+    };
+
+    let engine = PolicySpec::epd_presets(
+        "consistent_hashing",
+        "consistent_hashing",
+        "consistent_hashing",
+    )
+    .expect("epd presets")
+    .validate()
+    .expect("validates");
+    let n = 32u32;
+    let encoders: Vec<Candidate> = (0..n).map(|i| row(i, Role::Encode, 0, 0)).collect();
+    let enc_facts: Vec<EncoderFacts> = (0..n)
+        .map(|_| EncoderFacts {
+            references: true,
+            ..prepared(1)
+        })
+        .collect();
+    let prefills: Vec<Candidate> = (0..n).map(|i| row(i, Role::Prefill, 1, 0)).collect();
+    let prefill_classes: Vec<u32> = vec![1; n as usize];
+    let mut decodes: Vec<Candidate> = (0..n).map(|i| row(i, Role::Decode, 1, 0)).collect();
+    for d in decodes.iter_mut().step_by(2) {
+        d.vision = false;
+    }
+    let encode_places: FxHashMap<WorkerId, u32> =
+        encoders.iter().map(|r| (r.id, r.position)).collect();
+    let prefill_places: FxHashMap<WorkerId, u32> =
+        prefills.iter().map(|r| (r.id, r.position)).collect();
+    let decode_places: FxHashMap<WorkerId, u32> =
+        decodes.iter().map(|r| (r.id, r.position)).collect();
+
+    let keys = [Identity::plain(TEXTS[0])];
+    let facts = RequestFacts {
+        model: "m",
+        seed: 7,
+        media: MediaCounts {
+            images: 1,
+            ..MediaCounts::default()
+        },
+        ..RequestFacts::default()
+    };
+    let mut pools = PairPools::of(&prefills, &decodes);
+    pools.prefill_places = Some(&prefill_places);
+    pools.decode_places = Some(&decode_places);
+    let encode = EncodePool {
+        encoders: &encoders,
+        facts: &enc_facts,
+        prefill_classes: &prefill_classes,
+        affinity: &[],
+        signal_cells: None,
+        demands: &[],
+        limit: None,
+        places: Some(&encode_places),
+    };
+    let items = EncodeItems {
+        keys: &keys,
+        one: None,
+        references: true,
+        decode_images: false,
+        ring: None,
+    };
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+    let mut placed = EncodePlaced::new();
+
+    // Warm the rings before an unrelated worker is retired, matching steady-state traffic.
+    assert!(engine
+        .decide_encode_pair(
+            &facts,
+            &PoolFacts::default(),
+            pools,
+            encode,
+            items,
+            &cx,
+            &cx,
+            &cx,
+            &mut scratch,
+            &mut placed,
+        )
+        .pick()
+        .is_some());
+    engine.on_membership(&Membership::Removed(WorkerId(999_999)));
+
+    let _ = take_probes();
+    let decision = engine.decide_encode_pair(
+        &facts,
+        &PoolFacts::default(),
+        pools,
+        encode,
+        items,
+        &cx,
+        &cx,
+        &cx,
+        &mut scratch,
+        &mut placed,
+    );
+    let probes = take_probes();
+    assert!(decision.pick().is_some(), "disjoint EPD pick must succeed");
+    assert_eq!(
+        probes, 0,
+        "unrelated retirement must not cause O(P+D) fence probes in EPD compatibility pass"
+    );
+
+    // A single retired decoder in a stale indexed slice also resolves without per-candidate probes.
+    let engine_hit = PolicySpec::epd_presets(
+        "consistent_hashing",
+        "consistent_hashing",
+        "consistent_hashing",
+    )
+    .expect("epd presets")
+    .validate()
+    .expect("validates");
+    assert!(engine_hit
+        .decide_encode_pair(
+            &facts,
+            &PoolFacts::default(),
+            pools,
+            encode,
+            items,
+            &cx,
+            &cx,
+            &cx,
+            &mut scratch,
+            &mut placed,
+        )
+        .pick()
+        .is_some());
+    let retired_decode = decodes[1].id;
+    engine_hit.on_membership(&Membership::Removed(retired_decode));
+    let _ = take_probes();
+    let decision = engine_hit.decide_encode_pair(
+        &facts,
+        &PoolFacts::default(),
+        pools,
+        encode,
+        items,
+        &cx,
+        &cx,
+        &cx,
+        &mut scratch,
+        &mut placed,
+    );
+    let hit_probes = take_probes();
+    let pick = decision.pick().expect("remaining vision decoders pick");
+    assert_eq!(
+        hit_probes, 0,
+        "single in-pool decoder retirement must not probe fence per candidate on indexed EPD"
+    );
+    assert!(
+        pick.targets
+            .iter()
+            .filter_map(|t| Some(t.pair?.decode_id))
+            .all(|id| id != retired_decode),
+        "retired decoder must be excluded from pick"
+    );
 }

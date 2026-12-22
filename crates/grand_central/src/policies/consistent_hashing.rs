@@ -20,7 +20,7 @@ use crate::{
     },
     stages::{
         lifecycle::Lifecycle,
-        retired_workers::{MembershipAt, RetiredFence},
+        retired_workers::{MembershipAt, RetiredFence, SnapshotPublished},
     },
     tracking::lease::Membership,
     Draw,
@@ -386,27 +386,63 @@ impl Ring {
     /// is admitted again (one the ring does not hold joins from the next view).
     pub fn retain_only(&mut self, ids: &[WorkerId], now: Instant) {
         self.forget_shown();
-        let mut gone = Vec::new();
-        if !self.members.is_empty() {
+        let (keep, gone) = if self.members.is_empty() {
+            (FxHashSet::default(), Vec::new())
+        } else {
             let keep: FxHashSet<WorkerId> = ids.iter().copied().collect();
-            gone = self.prune(&keep);
-        }
+            let gone = self.gone_outside(&keep);
+            (keep, gone)
+        };
         self.fence.edit(!gone.is_empty(), |w| {
             w.expire(now);
             gone.iter().for_each(|&id| w.retire(id, now));
             ids.iter().for_each(|&id| w.admit(id));
         });
+        if !gone.is_empty() {
+            self.prune_gone(&keep, &gone);
+        }
     }
 
-    fn prune(&mut self, keep: &FxHashSet<WorkerId>) -> Vec<WorkerId> {
-        const LEFT: u32 = u32::MAX;
-        let gone: Vec<WorkerId> = self
-            .members
+    fn prune_after_publish(
+        &mut self,
+        ids: &[WorkerId],
+        now: Instant,
+        already_retired: impl Fn(WorkerId) -> bool,
+    ) {
+        self.forget_shown();
+        if self.members.is_empty() {
+            return;
+        }
+        let keep: FxHashSet<WorkerId> = ids.iter().copied().collect();
+        let gone = self.gone_outside(&keep);
+        if gone.is_empty() {
+            return;
+        }
+        let extra: Vec<WorkerId> = gone
+            .iter()
+            .copied()
+            .filter(|&id| !already_retired(id))
+            .collect();
+        if !extra.is_empty() {
+            self.fence.edit(true, |w| {
+                w.expire(now);
+                extra.iter().for_each(|&id| w.retire(id, now));
+            });
+        }
+        self.prune_gone(&keep, &gone);
+    }
+
+    fn gone_outside(&self, keep: &FxHashSet<WorkerId>) -> Vec<WorkerId> {
+        self.members
             .iter()
             .copied()
             .filter(|member| !keep.contains(member))
-            .collect();
-        match gone.as_slice() {
+            .collect()
+    }
+
+    fn prune_gone(&mut self, keep: &FxHashSet<WorkerId>, gone: &[WorkerId]) {
+        const LEFT: u32 = u32::MAX;
+        match gone {
             [] => {}
             &[one] => {
                 self.drop_member(one);
@@ -445,7 +481,6 @@ impl Ring {
                 self.rebuild_buckets();
             }
         }
-        gone
     }
 
     #[inline(always)]
@@ -870,7 +905,14 @@ impl Lifecycle for ConsistentHash {
             Membership::Replaced { old, new } => {
                 ring.replace(old, new, now);
             }
-            Membership::Snapshot(ids) => ring.retain_only(ids, now),
+            Membership::Snapshot(ids) => {
+                let key = Arc::as_ptr(&self.fence) as usize;
+                if SnapshotPublished::active_for(key) {
+                    ring.prune_after_publish(ids, now, |id| SnapshotPublished::retired(key, id));
+                } else {
+                    ring.retain_only(ids, now);
+                }
+            }
             Membership::Relabelled(_) | Membership::Resized(_) | Membership::Left { .. } => {}
         }
     }
@@ -1047,6 +1089,11 @@ impl Scorer for ConsistentHash {
 
     fn retirement_fence(&self) -> Option<Arc<RetiredFence>> {
         Some(Arc::clone(&self.fence))
+    }
+
+    fn snapshot_gone(&self, keep: &FxHashSet<WorkerId>, gone: &mut Vec<WorkerId>) {
+        let ring = self.ring.read();
+        gone.extend(ring.members.iter().copied().filter(|id| !keep.contains(id)));
     }
 
     fn needs(&self) -> Needs {

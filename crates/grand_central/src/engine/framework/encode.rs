@@ -3,11 +3,13 @@
 
 use std::ops::Range;
 
+use rustc_hash::FxHashMap;
+
 use super::{
     carries_a_column, column_fits, debug_assert_cells, debug_assert_indexed,
     encode_classes::{number, DecodeClasses, EncoderClasses, EncoderFacts},
     reason_of, run_profile, shed, undecided, written, AllVetoed, Buffers, Engine, Filter as _,
-    PairPools, PairSide, Plan, Planned, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
+    PairPools, PairSide, Plan, Planned, RetiredRows, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
 };
 use crate::{
     engine::{
@@ -50,6 +52,8 @@ pub struct EncodePool<'a> {
     pub demands: &'a [DemandFacts],
     /// `u32::MAX`: none stated; `None` limits none.
     pub(crate) limit: Option<&'a dyn Fn(usize) -> u32>,
+    /// `None` when duplicate ids exist.
+    pub(crate) places: Option<&'a FxHashMap<WorkerId, u32>>,
 }
 
 /// The encode items of a request and what it asks for them.
@@ -441,14 +445,14 @@ fn encode_gap(
     encode: &EncodePool<'_>,
     wanted: &Wanted<'_>,
     any_member: bool,
-    retired: &super::ActiveFences,
+    retired: RetiredRows<'_>,
 ) -> &'static str {
     if any_member {
         return ENCODERS;
     }
     let rows = || {
         let both = encode.encoders.iter().zip(encode.facts).enumerate();
-        both.filter(|(_, (r, _))| !retired.contains(r.id))
+        both.filter(|&(at, (r, _))| !retired.contains_at(at as u32, r.id))
     };
     let but_vision = |(at, (row, of)): (usize, (&Candidate, &EncoderFacts))| {
         of.class != 0 && wanted.references(at, *of) && wanted.on_wire(at, row)
@@ -497,13 +501,15 @@ fn saturation(
     cx: &Constraints<'_>,
     encode: &EncodePool<'_>,
     wanted: &Wanted<'_>,
-    retired: &super::ActiveFences,
+    retired: RetiredRows<'_>,
 ) -> Option<&'static str> {
     let hard = || profile.hard_filters();
     let taken = || {
         reached(encode, cx.places)
-            .filter(|(at, row, of)| {
-                of.class != 0 && !retired.contains(row.id) && wanted.takes(*at, row, **of)
+            .filter(|&(at, row, of)| {
+                of.class != 0
+                    && !retired.contains_at(at as u32, row.id)
+                    && wanted.takes(at, row, *of)
             })
             .map(|(_, row, _)| row)
     };
@@ -766,7 +772,12 @@ impl Engine {
             self.planned(sides[0]),
             self.planned(sides[1]),
         ]);
-        let takes = |at, row: &Candidate, of| !ef.contains(row.id) && wanted.takes(at, row, of);
+        let er = ef.resolve(encode.places, encode.encoders);
+        let pr = pf.resolve(pools.prefill_places, pools.prefills);
+        let dr = df.resolve(pools.decode_places, pools.decodes);
+        let takes = |at, row: &Candidate, of| {
+            !er.contains_at(at as u32, row.id) && wanted.takes(at, row, of)
+        };
         let open = |cx: &Constraints<'_>, row: &Candidate| {
             let hard = profile.hard_filters();
             hard.into_iter().all(|f| f.keep(&encode_facts, row, cx))
@@ -792,9 +803,9 @@ impl Engine {
                 key_cx = &unplaced;
             }
             if !side.encoders.any_open() && !held_off {
-                let veto = saturation(profile, &encode_facts, encode_cx, &encode, &wanted, &ef);
+                let veto = saturation(profile, &encode_facts, encode_cx, &encode, &wanted, er);
                 let Some(stage) = veto else {
-                    *room = gap(encode_gap(&encode, &wanted, any_member, &ef));
+                    *room = gap(encode_gap(&encode, &wanted, any_member, er));
                     return;
                 };
                 if vetoed != AllVetoed::Steer {
@@ -814,7 +825,7 @@ impl Engine {
                     |row| open(&lifted, row),
                 );
                 if !opened {
-                    *room = gap(encode_gap(&encode, &wanted, any_member, &ef));
+                    *room = gap(encode_gap(&encode, &wanted, any_member, er));
                     return;
                 }
                 steered = Constraints {
@@ -843,12 +854,19 @@ impl Engine {
             Some(true) => (&[], &[]),
             _ => (pools.decodes, pools.prefills),
         };
-        let live_d = |r: &Candidate| !df.contains(r.id);
-        let decode_classes =
-            side.decode_classes
-                .fill(decodes, pools.decodes.len(), &pools.table, live_d);
+        let decode_classes = match dr {
+            RetiredRows::None => {
+                side.decode_classes
+                    .fill(decodes, pools.decodes.len(), &pools.table, |_, _| true)
+            }
+            _ => side
+                .decode_classes
+                .fill(decodes, pools.decodes.len(), &pools.table, |at, r| {
+                    !dr.contains_at(at, r.id)
+                }),
+        };
         for (at, row) in prefills.iter().enumerate() {
-            if pf.contains(row.id) {
+            if !pr.is_empty() && pr.contains_at(at as u32, row.id) {
                 continue;
             }
             let listed = pools.table.of(&row.pair_class);
@@ -925,7 +943,16 @@ impl Engine {
         // Which sides this pass held to its places, for the side shadows an entry reads behind the
         // pass ([`Scratch::beside_encode_pair`]). No line below writes the scratch the pair leaves.
         side.pair_under = Some([!every_prefill, !every_decode]);
-        self.decide_pair_into(facts, pool, pools, cx, decode_cx, scratch, room);
+        self.decide_pair_with_fences(
+            facts,
+            pool,
+            pools,
+            cx,
+            decode_cx,
+            scratch,
+            Some([pr, dr]),
+            room,
+        );
         let Decision::Pick(pick) = room else {
             return;
         };
@@ -1072,7 +1099,7 @@ impl Engine {
                     index,
                     key_facts,
                     pool,
-                    Set::side(offered_rows, None, None),
+                    Set::side(offered_rows, None, None).resolved(RetiredRows::None),
                     encode_cx,
                     &mut side.run,
                     &mut of_key,

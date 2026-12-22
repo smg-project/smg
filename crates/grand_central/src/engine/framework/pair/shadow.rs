@@ -9,7 +9,7 @@ use crate::{
         decision::{Decision, LiftedVeto, PairSide, Pick, ShedReason},
         framework::{
             held_to, keeps_its_first, live_sides, reason_of, run_side_lent, shed, vetoed,
-            with_lent, AllVetoed, Buffers, Engine, Filter, Half, PairPools, Scratch, Set,
+            with_lent, AllVetoed, Buffers, Engine, Filter, Half, PairPools, Scratch, Set, SetFence,
         },
         view::{Constraints, PoolFacts, RequestFacts, WorkerId},
     },
@@ -121,7 +121,8 @@ impl Engine {
                     Decision::Pick(_) | Decision::Queue(_) => false,
                 };
                 let own = |classes: &[u32], buf: &mut Buffers| {
-                    let set = Set::side(prefills, None, Some(classes));
+                    let set =
+                        Set::side(prefills, None, Some(classes)).with_places(pools.prefill_places);
                     run_side_lent(
                         profile,
                         index,
@@ -145,6 +146,7 @@ impl Engine {
                         stated.as_ref().unwrap_or(&prefill_facts),
                         pool,
                         (prefills, pools.prefill_places),
+                        SetFence::Unloaded(pools.prefill_places),
                         run_cx,
                         None,
                         scratch,
@@ -235,7 +237,9 @@ impl Engine {
                     // lifts. Ask it over the partners the live pair read.
                     let firsts = scratch.among_first;
                     let classes = pools.partners(&class, firsts);
-                    let partners = Set::side(decodes, Some(classes), None).ruled(vetoed);
+                    let partners = Set::side(decodes, Some(classes), None)
+                        .ruled(vetoed)
+                        .with_places(pools.decode_places);
                     if placed {
                         let stated = with_lent(&decode_facts, lent());
                         #[cfg(feature = "in-process")]
@@ -367,7 +371,9 @@ impl Engine {
         let class = prefill.pair_class;
         let &(_, vetoed) = self.shadow_rules.get(at as usize)?;
         let classes = pools.partners(&class, scratch.among_first);
-        let partners = Set::side(decodes, Some(classes), None).ruled(vetoed);
+        let partners = Set::side(decodes, Some(classes), None)
+            .ruled(vetoed)
+            .with_places(pools.decode_places);
         let lent = || self.side_ring_profile(at, side).and_then(lends);
         if placed {
             // The rule's run reads no `first_decode`, as the live call's reads none: the key's pin

@@ -111,7 +111,7 @@ pub(crate) use request_match::{HeaderAsked, RequestMatch, Tenant};
 pub(crate) use request_sharing::{BesideAPair, CountedRings, HoldersNamed, OfOneModel, RingRead};
 #[cfg(feature = "in-process")]
 pub(crate) use series::{render_hosts, render_session_table_full, render_spec};
-use stage_plan::{ActiveFences, FilterParts, Planned, StagePlan};
+use stage_plan::{ActiveFences, FilterParts, Planned, RetiredRows, SetFence, StagePlan};
 use stage_run::{
     combine_stages, keep_folded_rows, retain_rows, retain_soft_stage, STAGE_BATCH,
     STAGE_BATCH_MAX_ROWS,
@@ -414,6 +414,9 @@ pub trait Scorer: Lifecycle + Debug {
     fn retirement_fence(&self) -> Option<Arc<crate::stages::RetiredFence>> {
         None
     }
+
+    #[doc(hidden)]
+    fn snapshot_gone(&self, _keep: &rustc_hash::FxHashSet<WorkerId>, _gone: &mut Vec<WorkerId>) {}
 }
 
 /// Two counts over the survivors a picker's narrowing reordered, not a list
@@ -1519,6 +1522,14 @@ impl Buffers {
     }
 
     #[inline(always)]
+    fn drop_sorted_row(&mut self, row: u32) {
+        debug_assert!(self.kept.windows(2).all(|w| w[0] < w[1]));
+        if let Ok(i) = self.kept.binary_search(&row) {
+            self.kept.remove(i);
+        }
+    }
+
+    #[inline(always)]
     fn keep_among(&mut self, rows: &[u32], mut keep: impl FnMut(u32) -> bool) {
         for &row in rows {
             if keep(row) {
@@ -2505,10 +2516,14 @@ fn filter(
         encode,
         ..
     } = set;
+    let mut slot = None;
+    let retired = profile.resolve_fence(set.fence, candidates, None, &mut slot);
+    let set = set.resolved(retired);
     buf.reserve(candidates.len());
     buf.reserve_exclusions(set.fold, facts.tried, cx.excluded);
     buf.keep_none();
     let mut intact = false;
+    let mut pruned = retired.is_empty();
     match class {
         Some(classes) if places::stated(cx) => {
             buf.open(candidates.len(), cx);
@@ -2542,6 +2557,15 @@ fn filter(
                 return None;
             }
         }
+        None if set.plain() && retired.seeds_omitted() => {
+            if candidates.is_empty() {
+                return Some(NO_STAGE);
+            }
+            if let Some(stage) = retired.seed_plain(candidates.len() as u32, buf) {
+                return Some(vetoed::emptied(stage, profile, facts, cx, buf, set));
+            }
+            pruned = true;
+        }
         None => {
             buf.keep_rows(0..candidates.len() as u32);
             intact = true;
@@ -2571,8 +2595,10 @@ fn filter(
             return Some(VISION);
         }
     }
-    if let Some(stage) = profile.prune(candidates, buf) {
-        return Some(vetoed::emptied(stage, profile, facts, cx, buf, set));
+    if !pruned {
+        if let Some(stage) = retired.prune(candidates, buf) {
+            return Some(vetoed::emptied(stage, profile, facts, cx, buf, set));
+        }
     }
     let (hard, soft) = match profile.filter_parts() {
         FilterParts::InOrder(hard, soft) => (hard, soft),
@@ -2860,6 +2886,7 @@ struct Set<'a> {
     fold: Option<RowTests>,
     encode: bool,
     vetoed: AllVetoed,
+    fence: SetFence<'a>,
 }
 
 impl<'a> Set<'a> {
@@ -2879,6 +2906,7 @@ impl<'a> Set<'a> {
             fold: None,
             encode: false,
             vetoed: AllVetoed::Unasked,
+            fence: SetFence::Unloaded(None),
         }
     }
 
@@ -2895,6 +2923,23 @@ impl<'a> Set<'a> {
 
     const fn folded(self, fold: Option<RowTests>) -> Self {
         Self { fold, ..self }
+    }
+
+    const fn with_places(self, places: Option<&'a FxHashMap<WorkerId, u32>>) -> Self {
+        Self {
+            fence: SetFence::Unloaded(places),
+            ..self
+        }
+    }
+
+    const fn resolved<'b>(self, retired: RetiredRows<'b>) -> Set<'b>
+    where
+        'a: 'b,
+    {
+        Set {
+            fence: SetFence::Resolved(retired),
+            ..self
+        }
     }
 }
 
@@ -3749,15 +3794,18 @@ fn whole_pass(
     index: u16,
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
-    mut set: Set<'_>,
+    set: Set<'_>,
     cx: &Constraints<'_>,
     buf: &mut Buffers,
     by_rank: bool,
 ) -> Decision {
     let at = usize::from(index);
-    let (profile, rows) = (|| engine.planned_at(index), engine.fold_at(at));
-    set.fold = rows;
     let candidates = set.candidates;
+    let mut slot = None;
+    let retired = engine.plans[at].resolve_fence(set.fence, candidates, pool.places, &mut slot);
+    let rows = retired.is_empty().then(|| engine.row_tests[at]).flatten();
+    let set = set.resolved(retired).folded(rows);
+    let profile = || engine.planned_at(index);
     let led = match rows {
         Some(tests) if set.plain() => leads(tests, facts, candidates, cx, buf),
         _ => None,
@@ -4905,6 +4953,7 @@ fn run_drawn_written<const AGAIN: bool>(
         fold: None,
         encode: false,
         vetoed,
+        fence: SetFence::Unloaded(pool.places),
     };
     let mut decision = run_whole_behind_draw(engine, index, after, pool, set, cx, buf);
     match &mut decision {
@@ -9378,6 +9427,7 @@ impl Engine {
                 fold: None,
                 encode: false,
                 vetoed: drawn.shadow.vetoed,
+                fence: SetFence::Unloaded(pool.places),
             };
             return run_drawn(
                 self,
@@ -9494,6 +9544,7 @@ impl Engine {
             fold: None,
             encode: false,
             vetoed: *vetoed,
+            fence: SetFence::Unloaded(pool.places),
         };
         let marks = self.marks[usize::from(index)];
         let placed = || {
@@ -9682,6 +9733,7 @@ impl Engine {
             fold: None,
             encode: false,
             vetoed,
+            fence: SetFence::Unloaded(pool.places),
         };
         let binding = &entry.binding;
         let keyed = !facts.session_key.is_none();
@@ -10052,7 +10104,11 @@ impl Engine {
         scratch: &mut Scratch,
     ) -> Decision {
         let candidates = set.candidates;
-        let set = set.folded(self.fold_at(usize::from(index)));
+        let at = usize::from(index);
+        let mut slot = None;
+        let retired = self.plans[at].resolve_fence(set.fence, candidates, places, &mut slot);
+        let fold = retired.is_empty().then(|| self.row_tests[at]).flatten();
+        let set = set.resolved(retired).folded(fold);
         let buf = &mut scratch.single;
         let mut all_vetoed = false;
         let planned = self.planned_at(index);
@@ -10265,7 +10321,12 @@ impl Engine {
         debug_assert!(!WHOLE || set.plain(), "a side's set is not the whole pool");
         let buf = &mut scratch.single;
         let candidates = set.candidates;
-        let fold = self.fold_at(usize::from(index));
+        let at = usize::from(index);
+        let mut slot = None;
+        let fallback = WHOLE.then_some(pool.places).flatten();
+        let retired = self.plans[at].resolve_fence(set.fence, candidates, fallback, &mut slot);
+        let fold = retired.is_empty().then(|| self.row_tests[at]).flatten();
+        let set = set.resolved(retired);
         let folded = if WHOLE {
             fold.and_then(|tests| leads(tests, facts, candidates, cx, buf))
                 .is_some_and(|tests| {
@@ -10726,6 +10787,7 @@ impl Engine {
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
         (prefills, prefill_places): (&[Candidate], Option<&FxHashMap<WorkerId, u32>>),
+        fence: SetFence<'_>,
         cx: &Constraints<'_>,
         counted_full: Option<&mut bool>,
         scratch: &mut Scratch,
@@ -10740,7 +10802,10 @@ impl Engine {
         if !SHADOW && self.takes_turns[usize::from(index)] {
             scratch.single.partners = pair::prefill_set_key(&classes, cx.places, prefills.len());
         }
-        let set = Set::side(prefills, None, Some(&classes));
+        let set = Set {
+            fence,
+            ..Set::side(prefills, None, Some(&classes))
+        };
         let decision = self.placed_side::<false, SHADOW>(
             binding,
             index,

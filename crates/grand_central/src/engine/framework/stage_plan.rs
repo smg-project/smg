@@ -1,35 +1,199 @@
 use std::{ops::Deref, slice::Iter};
 
-use super::{Arc, Buffers, Candidate, Engine, Filter, Profile, RowTests, WorkerId};
+use rustc_hash::FxHashMap;
+
+use super::{Arc, Buffers, Candidate, Engine, Filter, Profile, WorkerId};
 use crate::stages::retired_workers::{LiveFence, RetiredFence};
 
 type Fences = Box<[(&'static str, Arc<RetiredFence>)]>;
 
-pub(super) struct ActiveFences(pub(super) Option<LiveFence>, Vec<LiveFence>);
+const INDEX_CAP: usize = 8;
+
+#[derive(Clone, Default)]
+pub(super) struct ActiveFences(
+    pub(super) Option<(&'static str, LiveFence)>,
+    Vec<(&'static str, LiveFence)>,
+);
 
 impl ActiveFences {
     pub(super) fn of_sides<const N: usize>(plans: [Option<Planned<'_>>; N]) -> [Self; N] {
         if plans.iter().flatten().all(|p| !p.1.has_retired()) {
-            return std::array::from_fn(|_| Self(None, Vec::new()));
+            return std::array::from_fn(|_| Self::default());
         }
-        let mut seen: Vec<(&Arc<RetiredFence>, Option<LiveFence>)> = Vec::new();
+        let mut first: Option<(&Arc<RetiredFence>, Option<LiveFence>)> = None;
+        let mut rest: Vec<(&Arc<RetiredFence>, Option<LiveFence>)> = Vec::new();
         plans.map(|plan| {
-            let mut it = plan.iter().flat_map(|p| &p.1 .4).filter_map(|(_, f)| {
-                if let Some((_, l)) = seen.iter().find(|(o, _)| Arc::ptr_eq(o, f)) {
-                    return l.clone();
+            let (mut one, mut more) = (None, Vec::new());
+            for &(stage, ref f) in plan.iter().flat_map(|p| &p.1 .4) {
+                let live = match &first {
+                    Some((o, l)) if Arc::ptr_eq(o, f) => l.clone(),
+                    _ => match rest.iter().find(|(o, _)| Arc::ptr_eq(o, f)) {
+                        Some((_, l)) => l.clone(),
+                        None => {
+                            let l = f.live();
+                            if first.is_none() {
+                                first = Some((f, l.clone()));
+                            } else {
+                                rest.push((f, l.clone()));
+                            }
+                            l
+                        }
+                    },
+                };
+                if let Some(l) = live {
+                    if one.is_none() {
+                        one = Some((stage, l));
+                    } else {
+                        more.push((stage, l));
+                    }
                 }
-                let l = f.live();
-                seen.push((f, l.clone()));
-                l
-            });
-            Self(it.next(), it.collect())
+            }
+            Self(one, more)
         })
     }
+
     #[inline(always)]
     pub(super) fn contains(&self, id: WorkerId) -> bool {
-        let Some(l) = &self.0 else { return false };
-        l.contains(id) || self.1.iter().any(|l| l.contains(id))
+        let Some((_, l)) = &self.0 else { return false };
+        l.contains(id) || self.1.iter().any(|(_, l)| l.contains(id))
     }
+
+    pub(super) fn resolve<'a>(
+        &'a self,
+        places: Option<&FxHashMap<WorkerId, u32>>,
+        rows: &[Candidate],
+    ) -> RetiredRows<'a> {
+        let Some((stage, first)) = &self.0 else {
+            return RetiredRows::None;
+        };
+        if rows.is_empty() {
+            return RetiredRows::None;
+        }
+        let Some(map) = places.filter(|m| m.len() == rows.len()) else {
+            return RetiredRows::Scan(self);
+        };
+        if self.1.iter().any(|(s, _)| s != stage) {
+            return RetiredRows::Scan(self);
+        }
+        let mut hits = [0u32; INDEX_CAP];
+        let mut count = 0usize;
+        let all = std::iter::once(first).chain(self.1.iter().map(|(_, l)| l));
+        for live in all {
+            if !live.resolve_into(map, rows, &mut hits, &mut count) {
+                return RetiredRows::Scan(self);
+            }
+        }
+        match count {
+            0 => RetiredRows::None,
+            1 => RetiredRows::One(stage, hits[0]),
+            n => {
+                hits[..n].sort_unstable();
+                RetiredRows::Few(stage, hits, n as u8)
+            }
+        }
+    }
+
+    fn prune_scan(&self, rows: &[Candidate], buf: &mut Buffers) -> Option<&'static str> {
+        let (stage, first) = self.0.as_ref()?;
+        buf.retain(|row| !first.contains(rows[row as usize].id));
+        if buf.is_empty() {
+            return Some(stage);
+        }
+        for (stage, live) in &self.1 {
+            buf.retain(|row| !live.contains(rows[row as usize].id));
+            if buf.is_empty() {
+                return Some(stage);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum RetiredRows<'a> {
+    None,
+    One(&'static str, u32),
+    Few(&'static str, [u32; INDEX_CAP], u8),
+    Scan(&'a ActiveFences),
+}
+
+impl RetiredRows<'_> {
+    #[inline(always)]
+    pub(super) const fn is_empty(self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    #[inline(always)]
+    pub(super) const fn seeds_omitted(self) -> bool {
+        matches!(self, Self::One(..) | Self::Few(..))
+    }
+
+    #[inline(always)]
+    pub(super) fn contains_row(self, row: &Candidate) -> bool {
+        match self {
+            Self::None => false,
+            Self::One(_, pos) => row.position == pos,
+            Self::Few(_, pos, len) => pos[..usize::from(len)].contains(&row.position),
+            Self::Scan(fences) => fences.contains(row.id),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn contains_at(self, at: u32, id: WorkerId) -> bool {
+        match self {
+            Self::None => false,
+            Self::One(_, pos) => at == pos,
+            Self::Few(_, pos, len) => pos[..usize::from(len)].contains(&at),
+            Self::Scan(fences) => fences.contains(id),
+        }
+    }
+
+    pub(super) fn seed_plain(self, len: u32, buf: &mut Buffers) -> Option<&'static str> {
+        match self {
+            Self::One(stage, pos) => {
+                buf.keep_rows((0..pos).chain(pos + 1..len));
+                buf.is_empty().then_some(stage)
+            }
+            Self::Few(stage, hits, count) => {
+                let mut from = 0u32;
+                for &hit in &hits[..usize::from(count)] {
+                    buf.keep_rows(from..hit);
+                    from = hit + 1;
+                }
+                buf.keep_rows(from..len);
+                buf.is_empty().then_some(stage)
+            }
+            Self::None | Self::Scan(_) => None,
+        }
+    }
+
+    pub(super) fn prune(self, rows: &[Candidate], buf: &mut Buffers) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::One(stage, pos) => {
+                buf.drop_sorted_row(pos);
+                buf.is_empty().then_some(stage)
+            }
+            Self::Few(stage, hits, count) => {
+                let slice = &hits[..usize::from(count)];
+                let mut at = 0usize;
+                buf.retain(|row| {
+                    while at < slice.len() && slice[at] < row {
+                        at += 1;
+                    }
+                    at >= slice.len() || slice[at] != row
+                });
+                buf.is_empty().then_some(stage)
+            }
+            Self::Scan(fences) => fences.prune_scan(rows, buf),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum SetFence<'a> {
+    Unloaded(Option<&'a FxHashMap<WorkerId, u32>>),
+    Resolved(RetiredRows<'a>),
 }
 
 /// Per-profile stage metadata: `(hard_count, filter_count, interleaved_indices, non_unit_shares, fences)`.
@@ -91,13 +255,44 @@ impl StagePlan {
     pub(super) fn share_fences(&mut self, other: &Self) {
         self.4.clone_from(&other.4);
     }
+    pub(super) fn fences(&self) -> &[(&'static str, Arc<RetiredFence>)] {
+        &self.4
+    }
     #[inline(always)]
     pub(super) fn has_retired(&self) -> bool {
         self.4.iter().any(|(_, f)| f.is_active())
     }
     pub(super) fn active_fences(&self) -> ActiveFences {
-        let mut it = self.4.iter().filter_map(|(_, f)| f.live());
-        ActiveFences(it.next(), it.collect())
+        let (mut one, mut more) = (None, Vec::new());
+        for &(stage, ref f) in &self.4 {
+            if let Some(l) = f.live() {
+                if one.is_none() {
+                    one = Some((stage, l));
+                } else {
+                    more.push((stage, l));
+                }
+            }
+        }
+        ActiveFences(one, more)
+    }
+    #[inline(always)]
+    pub(super) fn resolve_fence<'a>(
+        &self,
+        fence: SetFence<'a>,
+        rows: &[Candidate],
+        fallback: Option<&FxHashMap<WorkerId, u32>>,
+        slot: &'a mut Option<ActiveFences>,
+    ) -> RetiredRows<'a> {
+        match fence {
+            SetFence::Resolved(r) => r,
+            SetFence::Unloaded(places) => {
+                if !self.has_retired() {
+                    return RetiredRows::None;
+                }
+                let f = slot.insert(self.active_fences());
+                f.resolve(places.or(fallback), rows)
+            }
+        }
     }
 }
 
@@ -133,12 +328,15 @@ impl<'a> Planned<'a> {
     pub(super) fn active_fences(self) -> ActiveFences {
         self.1.active_fences()
     }
-    pub(super) fn prune(self, rows: &[Candidate], buf: &mut Buffers) -> Option<&'static str> {
-        self.1 .4.iter().find_map(|&(stage, ref f)| {
-            let live = f.live()?;
-            buf.retain(|row| !live.contains(rows[row as usize].id));
-            buf.is_empty().then_some(stage)
-        })
+    #[inline(always)]
+    pub(super) fn resolve_fence<'r>(
+        self,
+        fence: SetFence<'r>,
+        rows: &[Candidate],
+        fallback: Option<&FxHashMap<WorkerId, u32>>,
+        slot: &'r mut Option<ActiveFences>,
+    ) -> RetiredRows<'r> {
+        self.1.resolve_fence(fence, rows, fallback, slot)
     }
     #[inline(always)]
     pub(super) fn filter_parts(self) -> FilterParts<'a> {
@@ -196,11 +394,6 @@ impl Engine {
             .get(at)
             .unwrap_or_else(|| plan_at(&self.plans, at));
         Planned::new(&self.profiles[at], plan)
-    }
-    #[inline(always)]
-    pub(super) fn fold_at(&self, at: usize) -> Option<RowTests> {
-        let rows = self.row_tests[at]?;
-        (!self.plans[at].has_retired()).then_some(rows)
     }
     #[cfg(feature = "in-process")]
     #[inline(always)]

@@ -233,6 +233,7 @@ impl Bed {
             signal_cells: encoders.as_ref(),
             demands: &self.stated,
             limit: (!self.limits.is_empty()).then_some(limit),
+            places: None,
         };
         let items = EncodeItems {
             keys: &self.keys,

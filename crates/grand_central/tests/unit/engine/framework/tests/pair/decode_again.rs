@@ -2648,6 +2648,11 @@ fn pair_recovery_excludes_retired_prefill_and_decoder() {
     };
     assert_eq!(shed.reason, ShedReason::NoEndpoints);
     assert_eq!(shed.emptied_by, "consistent-hash");
+    assert_eq!(
+        shed.side,
+        Some(PairSide::Prefill),
+        "retiring the sole prefill must attribute the refusal to Prefill, not Decode"
+    );
 
     let engine = document.validate().expect("pair engine validates");
     let mut over_prefills = ready_classed(Role::Prefill, 100, &[1]);
@@ -2788,4 +2793,124 @@ fn pair_retired_preferred_decoder_falls_back_to_healthy_and_overloaded_partners(
             .map(|p| p.decode_id),
         Some(fallback_live)
     );
+}
+
+#[test]
+fn pair_recovery_keeps_fence_snapshots_through_refusal_classification_and_counting() {
+    use std::{
+        sync::{
+            atomic::{AtomicU32, Ordering},
+            Arc,
+        },
+        time::Instant,
+    };
+
+    use crate::{
+        policies::consistent_hashing::ConsistentHash,
+        stages::{
+            filters::{Healthy, NotOverloaded},
+            pickers::Best,
+            RetiredFence,
+        },
+    };
+
+    #[derive(Debug)]
+    struct SwapInRecovery {
+        fence: Arc<RetiredFence>,
+        retire: WorkerId,
+        admit: WorkerId,
+        calls: Arc<AtomicU32>,
+    }
+
+    impl Filter for SwapInRecovery {
+        fn name(&self) -> &'static str {
+            "swap-in-recovery"
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            if self.calls.fetch_add(1, Ordering::AcqRel) == 1 {
+                self.fence.edit(true, |w| {
+                    w.retire(self.retire, Instant::now());
+                    w.admit(self.admit);
+                });
+            }
+            true
+        }
+    }
+
+    let mut prefills = ready_classed(Role::Prefill, 100, &[1, 2]);
+    prefills[0].health.overloaded = true;
+    prefills[1].health.overloaded = true;
+    let decodes = ready_classed(Role::Decode, 200, &[1, 2]);
+
+    let fence = Arc::new(RetiredFence::default());
+    fence.retire(decodes[1].id, Instant::now());
+    let calls = Arc::new(AtomicU32::new(0));
+
+    let prefill_profile = Profile {
+        name: "prefill".into(),
+        filters: vec![Box::new(Healthy), Box::new(NotOverloaded)],
+        scorers: vec![WeightedScorer {
+            scorer: Box::new(ConsistentHash::new(None).with_fence(Arc::clone(&fence))),
+            weight: 1.0,
+        }],
+        picker: Box::new(Best),
+    };
+    let decode_profile = Profile {
+        name: "decode".into(),
+        filters: vec![
+            Box::new(Healthy),
+            Box::new(NotOverloaded),
+            Box::new(SwapInRecovery {
+                fence: Arc::clone(&fence),
+                retire: prefills[0].id,
+                admit: decodes[1].id,
+                calls: Arc::clone(&calls),
+            }),
+        ],
+        scorers: vec![WeightedScorer {
+            scorer: Box::new(ConsistentHash::new(None).with_fence(Arc::clone(&fence))),
+            weight: 1.0,
+        }],
+        picker: Box::new(Best),
+    };
+    let mut engine = Engine::new(
+        vec![prefill_profile, decode_profile],
+        vec![Binding {
+            model: "*".into(),
+            plan: Plan::PdPair,
+            profile: 0,
+            decode_profile: Some(1),
+            shadow: None,
+            decode_shadow: None,
+            sessions: None,
+        }],
+        1,
+        Needs::default(),
+    );
+    engine.shed_when_all_vetoed(0);
+
+    let mut scratch = Scratch::new();
+    let decision = engine.decide_pair(
+        &request(7),
+        &PoolFacts::default(),
+        PairPools::of(&prefills, &decodes),
+        &Constraints::default(),
+        &Constraints::default(),
+        &mut scratch,
+    );
+    assert!(
+        calls.load(Ordering::Acquire) >= 2,
+        "mid-recovery swap fired"
+    );
+    let Decision::Shed(shed) = decision else {
+        panic!("AllVetoed::Shed over overloaded pair must shed, got {decision:?}");
+    };
+    assert_eq!(
+        shed.reason,
+        ShedReason::Saturated,
+        "preserving recovery snapshots must report Saturated instead of NoEndpoints (emptied_by={})",
+        shed.emptied_by
+    );
+    assert_eq!(shed.emptied_by, "not-overloaded");
 }

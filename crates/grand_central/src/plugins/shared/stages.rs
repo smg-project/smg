@@ -382,6 +382,12 @@ impl<B: BoundPlugin> Scorer for PluginScorer<B> {
     fn retirement_fence(&self) -> Option<Arc<crate::stages::RetiredFence>> {
         self.fallback.as_ref()?.retirement_fence()
     }
+
+    fn snapshot_gone(&self, keep: &rustc_hash::FxHashSet<WorkerId>, gone: &mut Vec<WorkerId>) {
+        if let Some(fallback) = &self.fallback {
+            fallback.snapshot_gone(keep, gone);
+        }
+    }
 }
 
 /// The plugin's `pick` stage: the plugin names one surviving position, the host ranks the

@@ -526,7 +526,7 @@ fn an_encode_class_equal_to_the_count_of_the_encoders_stands_in_the_bits() {
 
 fn index_of(decodes: &[Candidate], table: PairTable<'_>) -> DecodeClasses {
     let mut classes = DecodeClasses::default();
-    classes.fill(decodes, decodes.len(), &table, |_| true);
+    classes.fill(decodes, decodes.len(), &table, |_, _| true);
     classes
 }
 

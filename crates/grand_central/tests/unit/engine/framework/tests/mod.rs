@@ -523,6 +523,7 @@ fn whole_pass(engine: &Engine, facts: &RequestFacts<'_>, pool: &[Candidate]) -> 
             fold: None,
             encode: false,
             vetoed: entry.vetoed,
+            fence: SetFence::Unloaded(None),
         },
         &Constraints::default(),
         &mut Buffers::default(),

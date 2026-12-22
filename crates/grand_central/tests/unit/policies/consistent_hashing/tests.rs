@@ -2316,7 +2316,18 @@ fn snapshot_batches_retire_and_admit_without_all_fenced_window_or_redundant_publ
     let init = decide_pool(&engine, &keyed(7), &rows, view::Engines::default(), 1);
     assert_eq!(target_ids(&init), [wb]);
 
+    use std::sync::{atomic::AtomicUsize, Barrier};
+
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     let done = AtomicBool::new(false);
+    let reads = AtomicUsize::new(0);
+    let barrier = Barrier::new(2);
     std::thread::scope(|s| {
         s.spawn(|| {
             let mut scratch = Scratch::new();
@@ -2327,7 +2338,8 @@ fn snapshot_batches_retire_and_admit_without_all_fenced_window_or_redundant_publ
             };
             let req = keyed(7);
             let cx = Constraints::default();
-            while !done.load(Ordering::Relaxed) {
+            barrier.wait();
+            loop {
                 if let Some(live) = fence.live() {
                     assert!(
                         !(live.contains(wa) && live.contains(wb)),
@@ -2339,16 +2351,25 @@ fn snapshot_batches_retire_and_admit_without_all_fenced_window_or_redundant_publ
                     decision.pick().is_some(),
                     "stale [A, B] view must never shed across Snapshot([A]) / Snapshot([B]): {decision:?}"
                 );
+                reads.fetch_add(1, Ordering::Relaxed);
+                if done.load(Ordering::Acquire) {
+                    break;
+                }
             }
         });
+        let _stop = Stop(&done);
+        barrier.wait();
         for round in 0..200 {
             let live_id = if round % 2 == 0 { wa } else { wb };
             engine.on_membership(&Membership::Snapshot(&[live_id]));
             let picked = decide_pool(&engine, &keyed(7), &rows, view::Engines::default(), 1);
             assert_eq!(target_ids(&picked), [live_id]);
         }
-        done.store(true, Ordering::Relaxed);
     });
+    assert!(
+        reads.load(Ordering::Acquire) > 0,
+        "concurrent reader must observe at least one iteration"
+    );
 }
 
 #[test]
@@ -2370,4 +2391,255 @@ fn ring_learn_uses_time_aware_snapshot_without_cloning_or_republishing_on_partia
         before,
         "Ring::learn must not clone or republish the retirement map on partial expiry"
     );
+}
+
+#[test]
+fn plain_full_pass_uses_places_index_for_single_removal_and_keeps_folding_on_miss() {
+    use crate::stages::retired_workers::tests::take_probes;
+
+    let engine = PolicySpec::preset("consistent_hashing")
+        .expect("consistent_hashing preset")
+        .validate()
+        .expect("validates");
+    let rows = addressed(64);
+    let places: FxHashMap<WorkerId, u32> = rows.iter().map(|r| (r.id, r.position)).collect();
+    let pool = PoolFacts {
+        pool_size: rows.len() as u32,
+        generation: 1,
+        places: Some(&places),
+        ..PoolFacts::default()
+    };
+    let mut scratch = Scratch::new();
+    let req = RequestFacts {
+        model: "m",
+        seed: 7,
+        ..RequestFacts::default()
+    };
+    let cx = Constraints::default();
+
+    // Disjoint pool (single unrelated removal): index miss skips per-candidate probes and keeps folding.
+    engine.on_membership(&Membership::Removed(WorkerId(999_999)));
+    let _ = take_probes();
+    let decision = engine.decide(&req, &pool, &rows, &cx, &mut scratch);
+    let pick = decision.pick().expect("disjoint pool picks normally");
+    assert_eq!(
+        take_probes(),
+        0,
+        "disjoint indexed pool must not probe retirement fence per candidate"
+    );
+    assert!(rows
+        .iter()
+        .any(|r| r.id == pick.targets.first().expect("target").id));
+
+    // Same pool (single removal present in stale slice): index hit omits the row with zero map probes.
+    let engine_hit = PolicySpec::preset("consistent_hashing")
+        .expect("consistent_hashing preset")
+        .validate()
+        .expect("validates");
+    let retired_id = rows[0].id;
+    engine_hit.on_membership(&Membership::Removed(retired_id));
+    let _ = take_probes();
+    let decision = engine_hit.decide(&req, &pool, &rows, &cx, &mut scratch);
+    let pick = decision.pick().expect("remaining 63 workers still pick");
+    assert_eq!(
+        take_probes(),
+        0,
+        "single-removal indexed pool must omit the retired row without per-candidate fence probes"
+    );
+    assert!(
+        pick.targets.iter().all(|t| t.id != retired_id),
+        "retired worker must be omitted from targets"
+    );
+
+    // Sole retired worker on indexed plain pass still sheds with consistent-hash.
+    let sole = &rows[..1];
+    let sole_places: FxHashMap<WorkerId, u32> = [(sole[0].id, 0)].into_iter().collect();
+    let sole_pool = PoolFacts {
+        pool_size: 1,
+        generation: 1,
+        places: Some(&sole_places),
+        ..PoolFacts::default()
+    };
+    let Decision::Shed(shed) = engine_hit.decide(&req, &sole_pool, sole, &cx, &mut scratch) else {
+        panic!("sole retired worker on indexed plain pass must shed");
+    };
+    assert_eq!(shed.emptied_by, "consistent-hash");
+
+    // Unindexed caller keeps the defensive scan.
+    let unindexed = PoolFacts {
+        pool_size: 1,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let Decision::Shed(shed) = engine_hit.decide(&req, &unindexed, sole, &cx, &mut scratch) else {
+        panic!("unindexed sole retired worker must still shed");
+    };
+    assert_eq!(shed.emptied_by, "consistent-hash");
+}
+
+#[test]
+fn pair_snapshot_publishes_union_of_retirements_and_admissions_once_per_shared_fence() {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Barrier,
+    };
+
+    use crate::{
+        engine::{
+            framework::PairPools,
+            view::{Candidate, Role},
+        },
+        stages::retired_workers::tests::snap_gen,
+    };
+
+    let engine = PolicySpec::pair_presets("consistent_hashing", "consistent_hashing")
+        .expect("pair presets")
+        .validate()
+        .expect("pair validates");
+    let fence = engine
+        .profiles()
+        .iter()
+        .flat_map(|p| p.scorers.iter())
+        .find_map(|w| w.scorer.retirement_fence())
+        .expect("shared pair fence");
+
+    let mut p = Candidate::ready(0, WorkerId(101), Role::Prefill);
+    p.pair_class = 1;
+    p.key = 101;
+    let mut d = Candidate::ready(0, WorkerId(201), Role::Decode);
+    d.pair_class = 1;
+    d.key = 201;
+    let mut p_seed = Candidate::ready(1, WorkerId(102), Role::Prefill);
+    p_seed.pair_class = 1;
+    p_seed.key = 102;
+    let mut d_seed = Candidate::ready(1, WorkerId(202), Role::Decode);
+    d_seed.pair_class = 1;
+    d_seed.key = 202;
+
+    // Fence D and learn P into the prefill ring via a keyed decision.
+    engine.on_membership(&Membership::Removed(d.id));
+    let mut scratch = Scratch::new();
+    let req = keyed(7);
+    let picked = engine.decide_pair(
+        &req,
+        &PoolFacts::default(),
+        PairPools::of(std::slice::from_ref(&p), &[d, d_seed]),
+        &Constraints::default(),
+        &Constraints::default(),
+        &mut scratch,
+    );
+    assert!(
+        picked.pick().is_some(),
+        "seed pair pick learns P into prefill ring"
+    );
+
+    // Snapshot([D]) must retire P and admit D in ONE single atomic publish across both rings.
+    let (gen_before, _) = snap_gen(&fence);
+    engine.on_membership(&Membership::Snapshot(&[d.id]));
+    let (gen_after, _) = snap_gen(&fence);
+    assert_eq!(
+        gen_after.wrapping_sub(gen_before),
+        1,
+        "Snapshot([D]) with P in prefill ring must publish union of retirements and admissions once"
+    );
+    let live = fence.live().expect("P must now be fenced");
+    assert!(live.contains(p.id) && !live.contains(d.id));
+
+    // Seed D into the decode ring before alternating Snapshot([P]) / Snapshot([D]).
+    let mut p_seed0 = p_seed;
+    p_seed0.position = 0;
+    let seeded_d = engine.decide_pair(
+        &req,
+        &PoolFacts::default(),
+        PairPools::of(&[p_seed0], std::slice::from_ref(&d)),
+        &Constraints::default(),
+        &Constraints::default(),
+        &mut scratch,
+    );
+    assert!(
+        seeded_d.pick().is_some(),
+        "seed pair pick learns D into decode ring"
+    );
+
+    // Concurrent keyless pair reader over stale [P], [D] must never observe both unfenced or pick (P, D).
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let prefills = [p];
+    let decodes = [d];
+    let mut d_seed0 = d_seed;
+    d_seed0.position = 0;
+    let done = AtomicBool::new(false);
+    let reads = AtomicUsize::new(0);
+    let barrier = Barrier::new(2);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut scratch = Scratch::new();
+            let keyless = RequestFacts {
+                model: "m",
+                seed: 7,
+                ..RequestFacts::default()
+            };
+            let pool = PoolFacts::default();
+            let cx = Constraints::default();
+            barrier.wait();
+            loop {
+                let both_live = match fence.live() {
+                    None => true,
+                    Some(l) => !l.contains(p.id) && !l.contains(d.id),
+                };
+                assert!(
+                    !both_live,
+                    "concurrent reader observed both P and D unfenced during Snapshot"
+                );
+                let decision = engine.decide_pair(
+                    &keyless,
+                    &pool,
+                    PairPools::of(&prefills, &decodes),
+                    &cx,
+                    &cx,
+                    &mut scratch,
+                );
+                assert!(
+                    decision.pick().is_none(),
+                    "stale [P]/[D] pair must never pick across Snapshot([D])/Snapshot([P]): {decision:?}"
+                );
+                reads.fetch_add(1, Ordering::Relaxed);
+                if done.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        });
+        let _stop = Stop(&done);
+        barrier.wait();
+        for round in 0..200 {
+            let seed_req = keyed(7);
+            if round % 2 == 0 {
+                engine.on_membership(&Membership::Snapshot(&[p.id, d_seed0.id]));
+                let _ = engine.decide_pair(
+                    &seed_req,
+                    &PoolFacts::default(),
+                    PairPools::of(&prefills, std::slice::from_ref(&d_seed0)),
+                    &Constraints::default(),
+                    &Constraints::default(),
+                    &mut scratch,
+                );
+            } else {
+                engine.on_membership(&Membership::Snapshot(&[d.id, p_seed0.id]));
+                let _ = engine.decide_pair(
+                    &seed_req,
+                    &PoolFacts::default(),
+                    PairPools::of(std::slice::from_ref(&p_seed0), &decodes),
+                    &Constraints::default(),
+                    &Constraints::default(),
+                    &mut scratch,
+                );
+            }
+        }
+    });
+    assert!(reads.load(Ordering::Acquire) > 0);
 }
