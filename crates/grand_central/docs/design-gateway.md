@@ -813,8 +813,9 @@ A followed HTTP worker is dialed with a client of the gateway's settings, as a w
 For its followed workers the gateway makes a second client cache, of those settings and with no client certificate, and hands it to the holder of worker objects (`Objects::with_http_clients`): each object that dials over HTTP takes its client there.
 One thing of that client is not built: the gateway presents no client certificate to a followed worker and gives it no key, since it did not write the list.
 Under `--upstream-http2` a followed worker on a clear-text URL is dialed over HTTP/2 where its record states that it answered HTTP/2.
-The controller's own registration probes for the version where the worker's address states `http://`, and the list tells it (`WorkerRow.http_version`).
-The gateway probes none, and a record that states no HTTP/2 is dialed over HTTP/1.1: a control call's, and one found by an address with no scheme.
+The controller's own registration probes for the version on every clear-text address, and the list tells it (`WorkerRow.http_version`).
+The gateway probes none and dials as the record states.
+A control call's record states no HTTP/2, since `WorkerSpec` carries no version, so it is dialed over HTTP/1.1.
 
 The crate holds the gateway's call for a single request (`InProcess::place_asked`, then `Asked::place`).
 It stands in two halves around the wait, because a `PlaceRequest` is not `Send`: the gateway states its request once for each half.
