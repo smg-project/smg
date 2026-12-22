@@ -47,7 +47,7 @@ use super::{
 use crate::{
     document::{
         spec::{AppliedSpec, DecodePick},
-        KeySource,
+        SessionSource,
     },
     engine::{
         decision::{
@@ -85,19 +85,12 @@ impl<'a> Made<'_, 'a> {
         } else {
             let whole = keys.session.filter(|_| spec.hands_keys_whole());
             let own = whole.and_then(|derived| match derived.source {
-                KeySource::Header(name) => derived.key.plain.map(|text| (name, text)),
-                KeySource::Rid => None,
+                SessionSource::Header(Some(at)) => derived.key.plain.map(|text| (at, text)),
+                SessionSource::Header(None) | SessionSource::Rid => None,
             });
-            let made = match own {
-                None => self
-                    .headers
-                    .get_or_init(|| shown(spec, request.headers, |_| None)),
-                Some((from, text)) => self.headers.get_or_init(move || {
-                    shown(spec, request.headers, move |name| {
-                        super::short_eq::outlined(from, name).then_some(text)
-                    })
-                }),
-            };
+            let made = self
+                .headers
+                .get_or_init(|| shown(spec, request.headers, own));
             made.as_slice()
         };
         let mut facts = RequestFacts {
@@ -219,7 +212,7 @@ impl RequestMaker for Made<'_, '_> {
         let Some(sources) = spec.key_sources_by_lookup(request.model, request.phase()) else {
             return false;
         };
-        let session = sources.session(&ByKeptName::of(request), request.request_id);
+        let session = sources.session_found(&ByKeptName::of(request), request.request_id);
         self.said.set(session);
         self.said_under.set(Some(spec.generation()));
         session.is_some()

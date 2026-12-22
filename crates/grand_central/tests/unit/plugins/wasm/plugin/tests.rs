@@ -512,3 +512,61 @@ fn one_unread_sample_a_ring_length_never_reads_slow() {
     }
     assert!(!tripped, "one slow sample in every window of the ring");
 }
+
+#[test]
+fn wasm_plugin_name_bounds_refuse_before_compile_without_leaking_failed_loads() {
+    use std::sync::Arc;
+
+    use super::{LoadError, Plugin, PluginSpec, Runtime};
+    use crate::{
+        names::{intern_plugin, tests::with_plugin_cap, MAX_PLUGIN_NAME_BYTES},
+        plugins::shared::OpenDecisions,
+    };
+
+    let runtime = Arc::new(Runtime::new(&OpenDecisions::new()).expect("wasm runtime"));
+    let ((), held) = with_plugin_cap(2, || {
+        let oversized = "w".repeat(MAX_PLUGIN_NAME_BYTES + 1);
+        let err = Plugin::load(
+            &runtime,
+            PluginSpec::new(oversized.clone(), b"not-wasm".to_vec()),
+        )
+        .expect_err("oversized name refused");
+        assert!(
+            matches!(&err, LoadError::Name { name, reason } if *name == oversized && reason.contains("256")),
+            "expected LoadError::Name before compile, got: {err}"
+        );
+
+        for i in 0..4 {
+            let err = Plugin::load(
+                &runtime,
+                PluginSpec::new(format!("bad-wasm-{i}"), b"not-wasm".to_vec()),
+            )
+            .expect_err("invalid wasm refused");
+            assert!(matches!(err, LoadError::Compile { .. }), "{err}");
+        }
+
+        assert!(intern_plugin("wasm-0", true).is_ok());
+        assert!(intern_plugin("wasm-1", true).is_ok());
+
+        let err = Plugin::load(
+            &runtime,
+            PluginSpec::new("wasm-overflow", b"not-wasm".to_vec()),
+        )
+        .expect_err("over-cap name refused");
+        assert!(
+            matches!(&err, LoadError::Name { name, reason } if name == "wasm-overflow" && reason.contains("2 distinct plugin names")),
+            "expected cap refusal before compile, got: {err}"
+        );
+
+        let err = Plugin::load(&runtime, PluginSpec::new("wasm-0", b"not-wasm".to_vec()))
+            .expect_err("admitted name reaches compile check");
+        assert!(
+            matches!(err, LoadError::Compile { .. }),
+            "returning admitted name must pass cap check: {err}"
+        );
+    });
+    assert_eq!(
+        held, 2,
+        "failed compiles and refused names must consume no slots"
+    );
+}

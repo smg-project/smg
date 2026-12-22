@@ -1338,8 +1338,11 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
   Overflow or longer names collapse to `other`, shared with a profile named `other`.
   Built-in presets, `encode`, `prefill` and `decode` take no custom slot.
 
+- Up to 1,024 distinct plugin names per process (at most 256 bytes each) are kept for the life of the process.
+  Reloading an already-kept plugin name reuses its entry; loading a new distinct plugin name beyond either limit is refused.
+
 - A profile named `<preset>:<model id>`, the id not empty, that places that model's single requests is labelled by its preset's name.
-  The name of a header that a key source reads is kept for the life of the process.
+  Routing-key header names stay owned by their key sources and are released when no spec or caller holds them.
 
 - `Members::standing` and `Members::facts_of` can run under the lock a change of membership is told under: `InProcess::apply` calls them so.
   Neither may call `forget`, `joined` or `apply`.

@@ -13,7 +13,7 @@ pub use stages::{PluginFilter, PluginPicker, PluginScorer};
 #[cfg(feature = "controller")]
 pub(crate) use stages::{Shown, Stage};
 
-pub(crate) use crate::names::intern;
+pub(crate) use crate::names::intern_plugin;
 use crate::{
     document::spec::{Needs, MAX_BLOCK_HASHES},
     engine::view::RequestFacts,

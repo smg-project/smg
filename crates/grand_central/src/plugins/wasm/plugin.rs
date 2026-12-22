@@ -45,7 +45,7 @@ use crate::plugins::shared::OpenDecisions;
 use crate::{
     document::spec::Needs,
     engine::{decision_slot::DecisionSlot, view::WorkerId},
-    plugins::shared::{breaker::Breaker, intern, Budget, Counters, Part},
+    plugins::shared::{breaker::Breaker, intern_plugin, Budget, Counters, Part},
     tracking::lease::Membership,
     Draw,
 };
@@ -101,6 +101,8 @@ pub enum LoadError {
     Memory { name: String },
     #[error("plugin {name}: fuel_per_micro must be at least 1")]
     Fuel { name: String },
+    #[error("plugin {name}: {reason}")]
+    Name { name: String, reason: String },
     #[error("the plugins ask {asked} MiB of memory per decider; the budget is {budget} MiB")]
     MemoryBudget { asked: u64, budget: u64 },
     #[error("plugin {name}: init failed: {reason}")]
@@ -403,6 +405,9 @@ impl Plugin {
         if spec.fuel_per_micro == 0 {
             return Err(LoadError::Fuel { name });
         }
+        if let Err(reason) = intern_plugin(&spec.name, false) {
+            return Err(LoadError::Name { name, reason });
+        }
         let component =
             Component::new(&runtime.engine, &spec.component).map_err(|e| LoadError::Compile {
                 name: name.clone(),
@@ -462,9 +467,11 @@ impl Plugin {
             World::Packed => Pre::Packed(packed::PolicyPackedPre::new(pre).map_err(link)?),
         };
         let frame = spec.frame();
+        let interned =
+            intern_plugin(&spec.name, true).map_err(|reason| LoadError::Name { name, reason })?;
         let plugin = Arc::new(Self {
             runtime: Arc::clone(runtime),
-            name: intern(&spec.name),
+            name: interned,
             abi,
             world,
             pre,

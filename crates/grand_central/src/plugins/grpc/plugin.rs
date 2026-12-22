@@ -34,7 +34,7 @@ use crate::{
     },
     plugins::shared::{
         config::{EventSet, Exposure, Failure, FrameBudget},
-        intern, BoundPlugin, Budget, Counters, Fallback, HalfOpen, Loaded, Shown, Stage,
+        intern_plugin, BoundPlugin, Budget, Counters, Fallback, HalfOpen, Loaded, Shown, Stage,
     },
     service::proto,
     stages::registry::StageKind,
@@ -226,6 +226,7 @@ fn check(spec: &GrpcPluginSpec) -> Result<(), LoadError> {
     if spec.name.is_empty() {
         return refuse("the name is empty");
     }
+    intern_plugin(&spec.name, false).map_err(LoadError::Spec)?;
     if spec.max_candidates == 0 {
         return refuse("max_candidates is zero");
     }
@@ -255,7 +256,7 @@ impl Plugin {
     pub fn load(runtime: &Arc<Runtime>, spec: GrpcPluginSpec) -> Result<Arc<Self>, LoadError> {
         check(&spec)?;
         let frame = spec.frame();
-        let name = intern(&spec.name);
+        let name = intern_plugin(&spec.name, true).map_err(LoadError::Spec)?;
         let peer = Arc::new(Peer {
             name: spec.name,
             transport: spec.transport,

@@ -1,10 +1,11 @@
 //! Names kept for the life of the process.
 
 #[cfg(feature = "in-process")]
-use std::{collections::HashMap, num::NonZeroU16, sync::PoisonError};
+use std::{collections::HashMap, num::NonZeroU16};
+#[cfg(any(feature = "in-process", feature = "wasm", feature = "controller"))]
 use std::{
     collections::HashSet,
-    sync::{Mutex, OnceLock},
+    sync::{Mutex, OnceLock, PoisonError},
 };
 
 /// The names of the presets, each a whole profile.
@@ -25,20 +26,52 @@ pub const PRESETS: [&str; 10] = [
 /// a controller's shed under a stage `service::client::wire::emptied_by` does not keep.
 pub(crate) const CONTROLLER: &str = "controller";
 
-/// A trace, a shed and a metric's label carry `&'static str` names, so a name read from a document
-/// is leaked here once per distinct name.
-pub(crate) fn intern(name: &str) -> &'static str {
-    static NAMES: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
-    let names = NAMES.get_or_init(|| Mutex::new(HashSet::new()));
-    let mut guard = names
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(known) = guard.get(name) {
-        return known;
+#[cfg(any(feature = "wasm", feature = "controller"))]
+pub(crate) const MAX_INTERNED_PLUGINS: usize = 1024;
+#[cfg(any(feature = "wasm", feature = "controller"))]
+pub(crate) const MAX_PLUGIN_NAME_BYTES: usize = 256;
+
+/// Plugin names up to 256 bytes are interned up to [`MAX_INTERNED_PLUGINS`]; returning names reuse
+/// their slot, and overflow or oversized names are refused. With `insert == false`, validates only.
+#[cfg(any(feature = "wasm", feature = "controller"))]
+pub(crate) fn intern_plugin(name: &str, insert: bool) -> Result<&'static str, String> {
+    #[cfg(test)]
+    if let Some(out) = tests::test_plugin_name(name, insert) {
+        return out;
     }
-    let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
-    guard.insert(leaked);
-    leaked
+    static PLUGIN_NAMES: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let names = PLUGIN_NAMES.get_or_init(Mutex::default);
+    let mut guard = names.lock().unwrap_or_else(PoisonError::into_inner);
+    intern_plugin_among(&mut guard, name, MAX_INTERNED_PLUGINS, insert)
+}
+
+#[cfg(any(feature = "wasm", feature = "controller"))]
+fn intern_plugin_among(
+    names: &mut HashSet<&'static str>,
+    name: &str,
+    cap: usize,
+    insert: bool,
+) -> Result<&'static str, String> {
+    if let Some(&known) = names.get(name) {
+        return Ok(known);
+    }
+    let len = name.len();
+    if len > MAX_PLUGIN_NAME_BYTES {
+        return Err(format!(
+            "plugin name is {len} bytes, over the {MAX_PLUGIN_NAME_BYTES}-byte limit"
+        ));
+    }
+    if names.len() >= cap {
+        return Err(format!(
+            "the process already holds {cap} distinct plugin names"
+        ));
+    }
+    if !insert {
+        return Ok("");
+    }
+    let leaked = Box::leak(name.to_owned().into_boxed_str());
+    names.insert(leaked);
+    Ok(leaked)
 }
 
 #[cfg(feature = "in-process")]

@@ -10,7 +10,7 @@ use super::{
     walk, worker_picked,
 };
 use crate::{
-    document::{spec::AppliedSpec, DerivedKey},
+    document::{spec::AppliedSpec, SessionKey},
     engine::{
         decision::{Decision, LiftedVeto, ShedReason, Target, ADMITS},
         decision_engine::{AlonePick, DecisionRefused, RequestMaker},
@@ -301,7 +301,7 @@ fn drawn_profile_with_headers<'a>(
     if spec.view_headers().next().is_none() {
         return framework.drawn_profile_of(facts);
     }
-    let headers = kept_headers.insert(shown(spec, request.headers, |_| None));
+    let headers = kept_headers.insert(shown(spec, request.headers, None));
     let with_headers = RequestFacts {
         headers: headers.as_slice(),
         ..*facts
@@ -337,7 +337,7 @@ fn profile_with_headers<'r, 'a>(
 where
     'a: 'r,
 {
-    let shown_headers = kept_headers.insert(shown(spec, request.headers, |_| None));
+    let shown_headers = kept_headers.insert(shown(spec, request.headers, None));
     facts.headers = shown_headers.as_slice();
     spec.engine().drawn_profile_of(facts).0
 }
@@ -696,7 +696,7 @@ fn sent_to_list<'a>(
 }
 
 /// The inner `None`: no source holds a key; the outer `None`: the word was not asked.
-type KeyAhead<'a> = Option<Option<(DerivedKey<'a>, &'a str)>>;
+type KeyAhead<'a> = Option<Option<(SessionKey<'a>, &'a str)>>;
 
 enum KeyAnswer {
     Ahead(Ahead),
@@ -731,7 +731,8 @@ pub(super) fn key_ahead<'a>(
                 None => spec.key_sources_for(request.model, Phase::Single),
             };
             let headers = ByKeptName::of(request);
-            let session = sources.and_then(|sources| sources.session(&headers, request.request_id));
+            let session =
+                sources.and_then(|sources| sources.session_found(&headers, request.request_id));
             said = Some(session);
             session.is_some()
         };

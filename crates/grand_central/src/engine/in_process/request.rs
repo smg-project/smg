@@ -136,13 +136,13 @@ impl<'a> SourceRead<'a> for &'a dyn HeaderRead {
 pub(super) fn shown<'a>(
     spec: &AppliedSpec,
     read: &'a dyn HeaderRead,
-    own: impl Fn(&str) -> Option<&'a str>,
+    own: Option<(u8, &'a str)>,
 ) -> ShownHeaders<'a> {
     let mut bad = [0u64; 4];
     let stated = |((name, kept), at): ((&str, &KeptName), u8)| {
-        let value = match own(name) {
-            Some(text) => text,
-            None => std::str::from_utf8(kept.read(name, &read)?)
+        let value = match own {
+            Some((from, text)) if from == at => text,
+            _ => std::str::from_utf8(kept.read(name, &read)?)
                 .ok()
                 .or_else(|| {
                     bad[usize::from(at >> 6)] |= 1 << (at & 63);
