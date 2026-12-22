@@ -2208,6 +2208,287 @@ mod tests {
     }
 
     #[test]
+    fn pixtral_f32_fused_planes_matches_reference_at_every_byte_lane_and_tail() {
+        let ref_planes = |rgb: &[u8], norm: &PixelNorm| -> Vec<u8> {
+            let pixels = rgb.len() / 3;
+            let mut out = vec![0u8; pixels * 3 * 4];
+            for c in 0..3 {
+                let plane = &mut out[c * pixels * 4..(c + 1) * pixels * 4];
+                for (i, px) in rgb.as_chunks::<3>().0.iter().enumerate() {
+                    let v = (f32::from(px[c]) * norm.scale - norm.offset[c]) / norm.divisor[c];
+                    plane[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            out
+        };
+
+        let clip_cfg = checkpoint_config();
+        let mut scaled_cfg = checkpoint_config();
+        scaled_cfg.rescale_factor = Some(0.5 / 255.0);
+        let clip_norm = pixel_norm(&clip_cfg, DEFAULT_IMAGE_MEAN, DEFAULT_IMAGE_STD, 1);
+        let scaled_norm = PixelNorm {
+            scale: 0.5 / 255.0,
+            offset: DEFAULT_IMAGE_MEAN.map(|v| v as f32),
+            divisor: DEFAULT_IMAGE_STD.map(|v| v as f32),
+            channel_block: 1,
+        };
+        let _ = scaled_cfg;
+
+        #[cfg(target_arch = "x86_64")]
+        let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let has_avx2 = false;
+
+        for (label, norm) in [
+            ("clip_unit_scale", clip_norm),
+            ("non_unit_scale", scaled_norm),
+        ] {
+            let table = norm.table_f32();
+            let formula = F32PlanesFormula::reproducing(&norm, &table);
+            assert_eq!(
+                formula.is_some(),
+                has_avx2,
+                "{label}: reproducing verdict must match AVX2 availability"
+            );
+
+            // Every lane position 0..16 with distinct per-channel values across all 256 bytes.
+            for shift in 0..16usize {
+                let pixels = 256 + shift;
+                let mut rgb = Vec::with_capacity(pixels * 3);
+                for i in 0..pixels {
+                    let v = ((i + 256 - shift) & 0xff) as u8;
+                    rgb.extend_from_slice(&[v, v ^ 0x55, 255u8.wrapping_sub(v)]);
+                }
+                let expected = ref_planes(&rgb, &norm);
+                if let Some(f) = formula {
+                    let mut got = vec![0xA5u8; expected.len()];
+                    f.write_planes(&mut got, &rgb);
+                    assert_eq!(got, expected, "{label}: lane shift {shift}");
+                }
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let mut scalar = vec![0xA5u8; expected.len()];
+                    write_f32_planes_scalar(
+                        &mut scalar,
+                        &rgb,
+                        norm.scale,
+                        norm.offset,
+                        norm.divisor,
+                    );
+                    assert_eq!(scalar, expected, "{label}: scalar lane shift {shift}");
+                }
+            }
+
+            // Every tail remainder 0..16 around 0, 16, 32, and 48 pixels.
+            for pixels in (0..=33usize).chain([47, 48, 49]) {
+                let mut rgb = Vec::with_capacity(pixels * 3);
+                for i in 0..pixels {
+                    let v = ((i * 29 + 7) & 0xff) as u8;
+                    rgb.extend_from_slice(&[v, v.wrapping_mul(3).wrapping_add(11), 255 - v]);
+                }
+                let expected = ref_planes(&rgb, &norm);
+                if let Some(f) = formula {
+                    let mut got = vec![0xA5u8; expected.len()];
+                    f.write_planes(&mut got, &rgb);
+                    assert_eq!(got, expected, "{label}: pixels={pixels}");
+                }
+            }
+
+            // One-field-at-a-time guard rejections on `F32PlanesFormula::reproducing`.
+            if has_avx2 {
+                let mut bad_table = table;
+                bad_table[1][127] = f32::from_bits(bad_table[1][127].to_bits() ^ 1);
+                assert!(F32PlanesFormula::reproducing(&norm, &bad_table).is_none());
+
+                let mut bad_scale = norm;
+                bad_scale.scale = f32::NAN;
+                assert!(F32PlanesFormula::reproducing(&bad_scale, &table).is_none());
+
+                for ch in 0..3 {
+                    let mut bad_off = norm;
+                    bad_off.offset[ch] = f32::INFINITY;
+                    assert!(F32PlanesFormula::reproducing(&bad_off, &table).is_none());
+
+                    let mut bad_div_zero = norm;
+                    bad_div_zero.divisor[ch] = 0.0;
+                    assert!(F32PlanesFormula::reproducing(&bad_div_zero, &table).is_none());
+
+                    let mut bad_div_nan = norm;
+                    bad_div_nan.divisor[ch] = f32::NAN;
+                    assert!(F32PlanesFormula::reproducing(&bad_div_nan, &table).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pixtral_f32_fused_road_selection_and_fallbacks() {
+        let mut unit_cfg = checkpoint_config();
+        unit_cfg.patch_size = Some(PatchSize {
+            height: Some(1),
+            width: Some(1),
+        });
+        let unit_proc = PixtralProcessor::from_preprocessor_config(&unit_cfg);
+        let default_proc = PixtralProcessor::from_preprocessor_config(&checkpoint_config());
+
+        #[cfg(target_arch = "x86_64")]
+        let want_fused = usize::from(std::arch::is_x86_feature_detected!("avx2"));
+        #[cfg(not(target_arch = "x86_64"))]
+        let want_fused = 0usize;
+
+        let big = lcg_rgb_image(336, 336, 17);
+        let before = wire_road_counts();
+        let got = default_proc
+            .preprocess_wire(&[&big], EncoderDtype::Float32)
+            .expect("f32 one-pass")
+            .expect("f32 ok")
+            .encoder_input
+            .write_as(EncoderDtype::Float32);
+        let after = wire_road_counts();
+        assert_eq!(after.f32_fused - before.f32_fused, want_fused);
+        assert_eq!(
+            got,
+            default_proc
+                .preprocess(&[&big])
+                .expect("two-pass")
+                .encoder_input
+                .write_as(EncoderDtype::Float32)
+        );
+
+        // Threshold boundary: plane == WIRE_STRIP_PIXELS stays on append; +1 enters pooled fused road.
+        let at_strip = lcg_rgb_image(128, 64, 21);
+        let before = wire_road_counts();
+        let _ = unit_proc
+            .preprocess_wire(&[&at_strip], EncoderDtype::Float32)
+            .expect("f32 at strip")
+            .expect("ok");
+        assert_eq!(wire_road_counts().f32_fused - before.f32_fused, 0);
+
+        let over_strip = lcg_rgb_image(129, 64, 23);
+        let before = wire_road_counts();
+        let got_over = unit_proc
+            .preprocess_wire(&[&over_strip], EncoderDtype::Float32)
+            .expect("f32 over strip")
+            .expect("ok")
+            .encoder_input
+            .write_as(EncoderDtype::Float32);
+        assert_eq!(wire_road_counts().f32_fused - before.f32_fused, want_fused);
+        assert_eq!(
+            got_over,
+            unit_proc
+                .preprocess(&[&over_strip])
+                .expect("two-pass over strip")
+                .encoder_input
+                .write_as(EncoderDtype::Float32)
+        );
+
+        // Multi-image same-size batch exercises the trailing-images loop with odd width tail.
+        let b1 = lcg_rgb_image(161, 145, 31);
+        let b2 = lcg_rgb_image(161, 145, 37);
+        let before = wire_road_counts();
+        let got_batch = unit_proc
+            .preprocess_wire(&[&b1, &b2], EncoderDtype::Float32)
+            .expect("batch f32")
+            .expect("ok")
+            .encoder_input
+            .write_as(EncoderDtype::Float32);
+        assert_eq!(wire_road_counts().f32_fused - before.f32_fused, want_fused);
+        assert_eq!(
+            got_batch,
+            unit_proc
+                .preprocess(&[&b1, &b2])
+                .expect("two-pass batch")
+                .encoder_input
+                .write_as(EncoderDtype::Float32)
+        );
+
+        // Non-Float32 wires, small append Float32 images, and MistralCommon must not enter f32_fused.
+        let small = lcg_rgb_image(48, 48, 41);
+        let tiny = lcg_rgb_image(15, 1, 43);
+        let before = wire_road_counts();
+        for dtype in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+            EncoderDtype::Uint8,
+        ] {
+            let _ = default_proc.preprocess_wire(&[&big], dtype);
+        }
+        let _ = unit_proc.preprocess_wire(&[&small], EncoderDtype::Float32);
+        let _ = unit_proc.preprocess_wire(&[&tiny], EncoderDtype::Float32);
+        let mut mistral_cfg = checkpoint_config();
+        mistral_cfg.image_processor_type = Some(MISTRAL_COMMON_IMAGE_PROCESSOR_TYPE.to_string());
+        let mistral_proc = PixtralProcessor::from_preprocessor_config(&mistral_cfg);
+        assert!(mistral_proc
+            .preprocess_wire(&[&big], EncoderDtype::Float32)
+            .is_none());
+        assert_eq!(wire_road_counts().f32_fused - before.f32_fused, 0);
+
+        // Zero divisor declines `F32PlanesFormula` and falls back to `write_wire_images_striped`.
+        let mut zero_std_cfg = checkpoint_config();
+        zero_std_cfg.image_std = Some(vec![0.0, 0.26130258, 0.27577711]);
+        let zero_std_proc = PixtralProcessor::from_preprocessor_config(&zero_std_cfg);
+        assert!(zero_std_proc.f32_planes.is_none());
+        let before = wire_road_counts();
+        let fallback_got = zero_std_proc
+            .preprocess_wire(&[&big], EncoderDtype::Float32)
+            .expect("fallback f32")
+            .expect("ok")
+            .encoder_input
+            .write_as(EncoderDtype::Float32);
+        let after = wire_road_counts();
+        assert_eq!(after.f32_fused - before.f32_fused, 0);
+        assert_eq!(after.striped - before.striped, 1);
+        assert_eq!(
+            fallback_got,
+            zero_std_proc
+                .preprocess(&[&big])
+                .expect("two-pass zero-std")
+                .encoder_input
+                .write_as(EncoderDtype::Float32)
+        );
+    }
+
+    #[test]
+    fn pixtral_f32_fused_overwrites_dirty_pool_buffer_completely() {
+        static DIRTY_F32_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        let mut unit_cfg = checkpoint_config();
+        unit_cfg.patch_size = Some(PatchSize {
+            height: Some(1),
+            width: Some(1),
+        });
+        let unit_proc = PixtralProcessor::from_preprocessor_config(&unit_cfg);
+        let img = lcg_rgb_image(161, 145, 73);
+        let expected = unit_proc
+            .preprocess(&[&img])
+            .expect("two-pass reference")
+            .encoder_input
+            .write_as(EncoderDtype::Float32);
+
+        #[cfg(target_arch = "x86_64")]
+        let want_fused = usize::from(std::arch::is_x86_feature_detected!("avx2"));
+        #[cfg(not(target_arch = "x86_64"))]
+        let want_fused = 0usize;
+
+        buffer_pool::with_pool(&DIRTY_F32_POOL, || {
+            let _ = DIRTY_F32_POOL.trim_if_quiet() + DIRTY_F32_POOL.trim_if_quiet();
+            for shift in 18..=22 {
+                buffer_pool::recycle(vec![0xA5u8; 1usize << shift]);
+            }
+            let before = wire_road_counts();
+            let out = unit_proc
+                .preprocess_wire(&[&img], EncoderDtype::Float32)
+                .expect("dirty-pool f32")
+                .expect("ok");
+            assert_eq!(wire_road_counts().f32_fused - before.f32_fused, want_fused);
+            let got = out.encoder_input.write_as(EncoderDtype::Float32);
+            assert_eq!(got, expected);
+            drop(out);
+            let _ = DIRTY_F32_POOL.trim_if_quiet() + DIRTY_F32_POOL.trim_if_quiet();
+            assert_eq!(DIRTY_F32_POOL.held(), 0);
+        });
+    }
+
+    #[test]
     fn pixtral_wire_refuses_unrepresentable_layout_before_resize() {
         let cfg = PreProcessorConfig {
             patch_size: Some(PatchSize {
