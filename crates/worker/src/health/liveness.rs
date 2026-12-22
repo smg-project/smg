@@ -554,13 +554,13 @@ fn ms_since(epoch: Instant, at: Instant) -> u64 {
     }
 }
 
-/// Monotonic millisecond timestamp on the liveness clock.
+/// Monotonic millisecond timestamp on Tokio's clock (virtual when paused, system clock otherwise).
 pub fn now_ms() -> u64 {
     ms_at(tokio::time::Instant::now().into_std())
 }
 
-/// `at` in milliseconds on the clock [`now_ms`] reads, for a stamp read once and shared by several
-/// notes.
+/// `at` in milliseconds on Tokio's clock (virtual when paused, system clock otherwise), for a stamp
+/// shared across notes; callers must stamp `at` via [`tokio::time::Instant`].
 pub fn ms_at(at: Instant) -> u64 {
     ms_since(*EPOCH.get_or_init(|| epoch_for(at, Instant::now())), at)
 }

@@ -1793,6 +1793,7 @@ async fn a_deferred_drop_panic_in_join_or_sweep_still_delivers_ticket_wakes() {
 
     let load_limits =
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    let now = || tokio::time::Instant::now().into_std();
 
     // Join path: a new list rebinds a panicking worker while a fresher report clears an overload mark -> reopened=true.
     {
@@ -1816,7 +1817,7 @@ async fn a_deferred_drop_panic_in_join_or_sweep_still_delivers_ticket_wakes() {
                 one_rank_load_reqs_only(queued, 0.0, 0.0),
             )])
         };
-        engine.admitted_loads(&snap(6), Instant::now());
+        engine.admitted_loads(&snap(6), now());
 
         let list1 = PublishedList::new(Arc::from([Arc::clone(&spare), Arc::clone(&outgoing)]));
         let req1 = request(-100, 0, None, WorkerLists::Single(list1.lent()));
@@ -1832,6 +1833,7 @@ async fn a_deferred_drop_panic_in_join_or_sweep_still_delivers_ticket_wakes() {
         armed.store(true, SeqCst);
 
         // Pass a fresher snapshot (queued=0) with the joining request so `restated` clears spare's overload mark.
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
         let replacement = ready_worker("http://wake-join-drop:8000", MODEL);
         let list2 = PublishedList::new(Arc::from([Arc::clone(&spare), replacement]));
         let mut req2 = stated();
@@ -1839,10 +1841,7 @@ async fn a_deferred_drop_panic_in_join_or_sweep_still_delivers_ticket_wakes() {
         let mut ask2 = Asks::of(req2, Some(&list2));
         ask2.loads = Some(snap(0));
         assert!(
-            matches!(
-                engine.decide_at(&ask2, Instant::now),
-                Err(DecisionRefused::Faulted)
-            ),
+            matches!(engine.decide_at(&ask2, now), Err(DecisionRefused::Faulted)),
             "deferred drop panic still reaches the engine's catch"
         );
         armed.store(false, SeqCst);
@@ -1881,7 +1880,7 @@ async fn a_deferred_drop_panic_in_join_or_sweep_still_delivers_ticket_wakes() {
         drop(outgoing);
         armed.store(true, SeqCst);
 
-        engine.upkeep(Instant::now() + std::time::Duration::from_secs(1));
+        engine.upkeep(now() + std::time::Duration::from_secs(1));
         armed.store(false, SeqCst);
         assert!(fired.load(SeqCst));
         assert_eq!(engine.upkeep_faults(), 1);
