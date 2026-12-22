@@ -698,7 +698,7 @@ fn a_sized_single_with_late_aged_turn_credits_its_placement_map_head() {
     let held_tokens = overlap.share().held_of(PROMPT);
     assert!(admitted.sent_booked(
         (doc.spec.generation(), Key::Seed(pick.trace.seed)),
-        (FIRST, false),
+        FIRST,
         (target.id, target.dp_rank),
         (part, Some(held_tokens)),
     ));
