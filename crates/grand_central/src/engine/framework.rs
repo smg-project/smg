@@ -3989,12 +3989,9 @@ fn drawn_spill_load(
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
     kept: &[u32],
-    _: bool,
 ) -> (f32, u16) {
-    (
-        mean_in_flight(facts, candidates, kept),
-        u16::try_from(kept.len()).unwrap_or(0),
-    )
+    let count = u16::try_from(kept.len()).unwrap_or(0);
+    (mean_in_flight(facts, candidates, kept), count)
 }
 
 fn join_named(
@@ -4004,7 +4001,7 @@ fn join_named(
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
 ) -> (f32, u16) {
-    let loads = drawn_spill_load(facts, candidates, kept, !named.holders.is_empty());
+    let loads = drawn_spill_load(facts, candidates, kept);
     let holders = named.holders.iter().map(|holder| holder.row);
     for row in holders.chain(named.warming.iter().copied()) {
         if !kept.contains(&row) && candidates.get(row as usize).is_some_and(&mut *keep) {
@@ -4021,7 +4018,7 @@ fn join_or_none(
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
 ) -> Option<(f32, u16)> {
-    let loads = drawn_spill_load(facts, candidates, kept, !named.holders.is_empty());
+    let loads = drawn_spill_load(facts, candidates, kept);
     let drawn = kept.len();
     for holder in named.holders {
         let row = holder.row;

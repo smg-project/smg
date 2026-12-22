@@ -225,6 +225,7 @@ pub fn load_row() -> &'static [&'static str] {
             source,
             max_running,
             queue_complete,
+            kv_unmeasured,
         }
     )
 }

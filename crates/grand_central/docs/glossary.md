@@ -139,7 +139,7 @@ Every word here is one the crate's own pages use.
 | index | A model's prefix index, set under `index` by a model pattern: its `kind` is `tree`, the default, or `hash`. The design says tree index and hash index. | Under `source: index`, the index of cache events alone. |
 | column | In the cache stages, an entry for every worker a decision may choose: what that worker holds of the request's prefix. Rows cover only the holders, or a sample. | |
 | spill rule | The limits `spill.abs` and `spill.rel` of `prefix-affinity`: the stage favors the deepest holders that are within them. The pages also say spill gate. | |
-| KV pressure gate | A profile's limits on the spread and the peak of reported active KV occupancy, set by `kv-pressure`; `prefix-affinity` and `warmup-slice` read the gate. | |
+| KV pressure gate | A profile's per-worker limits on active KV occupancy above the coldest reporting worker and on a worker's own occupancy, set by `kv-pressure`; `prefix-affinity` and `warmup-slice` read the gate. | |
 | warming worker | A young worker, or one with a thin cache, to which `warmup-slice` gives a share of the misses. | |
 | hash ring | A ring on which each key has an owner, then the ring's next members; `consistent-hash` favors the owner, then its successors. | |
 | `bounded_load` | The block of `consistent-hash` that sets a load bound, by `factor` and `abs_margin`; a key's owner over the bound can be passed over. | |

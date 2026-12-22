@@ -55,6 +55,7 @@ pub(crate) fn sampled_row(
     let mut uncached: i64 = 0;
     let mut kv_usage = 0.0f64;
     let mut active_kv = 0.0f64;
+    let mut kv_ranks = 0usize;
     let mut live_rate = 0.0f64;
     // A rank out of the current ones counts as one the report left out.
     let counted = report.current_ranks().count();
@@ -98,8 +99,11 @@ pub(crate) fn sampled_row(
         if complete {
             window.push(rank.max_running_requests);
         }
-        kv_usage += rank.token_usage;
-        active_kv += rank.active_token_usage.unwrap_or(rank.token_usage);
+        if !rank.is_placeholder {
+            kv_usage += rank.token_usage;
+            active_kv += rank.active_token_usage.unwrap_or(rank.token_usage);
+            kv_ranks += 1;
+        }
         match role {
             Role::Prefill => {
                 prefill_rate = prefill_rate
@@ -127,7 +131,7 @@ pub(crate) fn sampled_row(
     } else {
         0
     };
-    let ranks = counted.max(1) as f64;
+    let ranks = kv_ranks.max(1) as f64;
     let row = LoadRow {
         running: narrow(running),
         queued: narrow(queued),
@@ -135,6 +139,7 @@ pub(crate) fn sampled_row(
         waiting_uncached_tokens: narrow(uncached),
         kv_usage_permille: permille(kv_usage / ranks),
         active_kv_permille: permille(active_kv / ranks),
+        kv_unmeasured: kv_ranks == 0,
         live_rate: if live_rate.is_finite() && live_rate > 0.0 {
             // Zero says no rate: cut to it, a rate under one token a second
             // would drain its row at the mean rate of the row's peers.

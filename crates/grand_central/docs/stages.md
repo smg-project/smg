@@ -232,7 +232,7 @@ Excess active KV already allocated for pre-enqueue transfers is absorbed before 
 
 - Where that share is over `threshold`, every worker the match names is a holder, though the match is under one block.
 
-The cache-aware scorer sequence (`warmup-slice`, `prefix-affinity`, `kv-pressure`, `least-load`) also applies complete backend reports to the spill gate.
+The cache-aware scorer sequence (`warmup-slice`, `prefix-affinity`, `kv-pressure`, `least-load`) also applies complete backend reports to the spill gate and `warmup-slice`'s load comparison.
 Effective concurrency is the larger of gateway-local in-flight requests and reported running plus queued requests.
 A holder also spills when its waiting uncached tokens exceed the lightest reporting peer's backlog by more than both its prefix token price and 1,024 tokens.
 Missing or partial reports fall back to local in-flight counts.

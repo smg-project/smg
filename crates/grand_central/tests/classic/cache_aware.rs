@@ -1256,7 +1256,7 @@ fn a_request_placed_nowhere_fails_its_row() {
 }
 
 #[test]
-fn fresh_backend_queue_spills_a_prefix_hit_without_local_requests() {
+fn fresh_backend_queue_spills_a_prefix_hit_past_the_lightest_peers_backlog() {
     let idle = Report {
         dp_rank_count: None,
         running: 0,
@@ -1300,12 +1300,12 @@ fn fresh_backend_queue_spills_a_prefix_hit_without_local_requests() {
             0,
         ),
         (
-            "existing local-count decision",
+            "a local request no longer holds a queued holder",
             [Some(long_queue), Some(idle)],
             1,
         ),
         (
-            "queue-free peer still running",
+            "a running peer without a queue takes the spill",
             [Some(long_queue), Some(queue_free_but_running)],
             1,
         ),
@@ -1326,7 +1326,9 @@ fn fresh_backend_queue_spills_a_prefix_hit_without_local_requests() {
                 .into_iter()
                 .enumerate()
                 .map(|(worker, report)| WorkerState {
-                    in_flight: u32::from(worker == 0 && case == "existing local-count decision"),
+                    in_flight: u32::from(
+                        worker == 0 && case == "a local request no longer holds a queued holder",
+                    ),
                     state: State::Free,
                     report,
                 })

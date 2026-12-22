@@ -686,6 +686,97 @@ fn a_partially_measured_queue_is_not_a_baseline() {
     assert_eq!(queue(&report), None);
 }
 
+#[test]
+fn placeholder_kv_rank_is_excluded_from_spread_while_measured_zero_applies() {
+    use crate::{
+        document::spec::{KvPressureParams, PrefixAffinityParams},
+        engine::{
+            view::{AffinityFacts, Candidate, RequestFacts, WorkerId},
+            Scorer,
+        },
+        policies::cache_aware::{Gates, PrefixAffinity},
+    };
+
+    let now = Instant::now();
+    let measured_040 = load_row(
+        &report(vec![rank(1, 0, 0.40, 100.0, None)]),
+        Role::Single,
+        now,
+        now,
+        SignalSource::Events,
+    );
+    let mut placeholder_rank = rank(0, 0, 0.0, 0.0, None);
+    placeholder_rank.is_placeholder = true;
+    let placeholder = load_row(
+        &report(vec![placeholder_rank.clone()]),
+        Role::Single,
+        now,
+        now,
+        SignalSource::Events,
+    );
+    let measured_zero = load_row(
+        &report(vec![rank(0, 0, 0.0, 0.0, None)]),
+        Role::Single,
+        now,
+        now,
+        SignalSource::Events,
+    );
+    let mixed = load_row(
+        &report(vec![
+            rank(1, 0, 0.40, 100.0, None),
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                ..placeholder_rank
+            },
+        ]),
+        Role::Single,
+        now,
+        now,
+        SignalSource::Events,
+    );
+
+    let kv = KvPressureParams {
+        spread: Some(0.25),
+        ..KvPressureParams::default()
+    };
+    let params = PrefixAffinityParams::default();
+    let stage = PrefixAffinity::new(&params, Gates::of(Some(&params), Some(&kv), Some(16)));
+    let hashes = [0u64; 16];
+    let column = [
+        AffinityFacts {
+            overlap_blocks: 8,
+            ..AffinityFacts::default()
+        },
+        AffinityFacts::default(),
+    ];
+    let facts = RequestFacts {
+        block_hashes: &hashes,
+        prompt_tokens: 256,
+        affinity: &column,
+        ..RequestFacts::default()
+    };
+    let score_pair = |peer: LoadRow| {
+        let rows = [
+            Candidate {
+                id: WorkerId(0),
+                load: Some(measured_040),
+                ..Candidate::default()
+            },
+            Candidate {
+                id: WorkerId(1),
+                load: Some(peer),
+                ..Candidate::default()
+            },
+        ];
+        let mut out = [0.0; 2];
+        stage.score(&facts, &rows, &[0, 1], &mut out);
+        out
+    };
+    assert_eq!(score_pair(placeholder), [1.0, 0.5]);
+    assert_eq!(score_pair(measured_zero), [0.0, 0.5]);
+    assert_eq!(mixed.active_kv_permille, 400);
+}
+
 #[tokio::test]
 async fn pushed_grpc_complete_rank_set_satisfies_queue_complete_and_backlog_spill() {
     use smg_worker::{

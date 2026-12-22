@@ -1091,3 +1091,81 @@ fn drawn_tree_and_decayed_passes_apply_per_worker_kv_and_multi_gw_spill() {
     ];
     assert_eq!(scores(&decayed_stage, &req, &decay_pool), [0.0, 1.0, 0.5]);
 }
+
+#[test]
+fn missing_report_uses_unified_effective_concurrency_mean() {
+    let stage = affinity(None).with_backend_queue(true);
+    let req = facts(16);
+    let missing_third = [
+        loaded(0, 12, 8, 12, 0, 0),
+        loaded(1, 0, 0, 12, 0, 0),
+        candidate(2, 0, 0),
+    ];
+    let reported_zero_third = [
+        loaded(0, 12, 8, 12, 0, 0),
+        loaded(1, 0, 0, 12, 0, 0),
+        loaded(2, 0, 0, 0, 0, 0),
+    ];
+    assert_eq!(scores(&stage, &req, &reported_zero_third), [1.0, 0.5, 0.5]);
+    assert_eq!(scores(&stage, &req, &missing_third), [1.0, 0.5, 0.5]);
+
+    let mut incomplete_third = missing_third;
+    incomplete_third[2].0.load = Some(LoadRow {
+        running: 0,
+        queue_complete: false,
+        ..LoadRow::default()
+    });
+    assert_eq!(scores(&stage, &req, &incomplete_third), [1.0, 0.5, 0.5]);
+}
+
+#[test]
+fn kv_or_concurrency_blocked_peers_do_not_set_backlog_spill_floor() {
+    let req = facts(16);
+    let with_kv = |mut held: Held, kv: u16| -> Held {
+        if let Some(load) = held.0.load.as_mut() {
+            load.active_kv_permille = kv;
+            load.kv_usage_permille = kv;
+        }
+        held
+    };
+
+    let ceiling = KvPressureParams {
+        ceiling: Some(0.82),
+        ..KvPressureParams::default()
+    };
+    let params = PrefixAffinityParams::default();
+    let ceiling_stage =
+        PrefixAffinity::new(&params, Gates::of(Some(&params), Some(&ceiling), Some(16)))
+            .with_backend_queue(true);
+    let ceiling_pool = [
+        with_kv(loaded(0, 0, 8, 2, 1, 2_048), 300),
+        with_kv(loaded(1, 0, 0, 2, 0, 0), 900),
+        with_kv(loaded(2, 0, 0, 2, 1, 8_192), 300),
+    ];
+    assert_eq!(scores(&ceiling_stage, &req, &ceiling_pool), [1.0, 0.0, 0.5]);
+
+    let spread = KvPressureParams {
+        spread: Some(0.25),
+        ..KvPressureParams::default()
+    };
+    let spread_stage =
+        PrefixAffinity::new(&params, Gates::of(Some(&params), Some(&spread), Some(16)))
+            .with_backend_queue(true);
+    let spread_pool = [
+        with_kv(loaded(0, 0, 8, 2, 2, 2_000), 400),
+        with_kv(loaded(1, 0, 0, 4, 0, 0), 650),
+        with_kv(loaded(2, 0, 0, 2, 2, 2_000), 350),
+    ];
+    assert_eq!(scores(&spread_stage, &req, &spread_pool), [1.0, 0.0, 0.5]);
+
+    let concurrency_stage = affinity(None).with_backend_queue(true);
+    let concurrency_pool = [
+        loaded(0, 0, 8, 2, 2, 2_048),
+        loaded(1, 0, 0, 20, 0, 0),
+        loaded(2, 0, 0, 2, 2, 2_048),
+    ];
+    assert_eq!(
+        scores(&concurrency_stage, &req, &concurrency_pool),
+        [1.0, 0.0, 0.5]
+    );
+}
