@@ -27,6 +27,14 @@ fn eval_result_eq(
             assert_eq!(a.kind(), b.kind(), "kind mismatch: {ctx}");
             assert_eq!(a.is_safe(), b.is_safe(), "is_safe mismatch: {ctx}");
             if matches!(a.kind(), ValueKind::Iterable | ValueKind::Seq) {
+                if a.kind() == ValueKind::Seq {
+                    assert_eq!(a, b, "seq equality mismatch: {ctx}");
+                    assert_eq!(
+                        a.get_item(&Value::from(1)).unwrap(),
+                        b.get_item(&Value::from(1)).unwrap(),
+                        "index 1 mismatch: {ctx}"
+                    );
+                }
                 assert_eq!(a.len(), b.len(), "len mismatch: {ctx}");
                 assert_eq!(
                     a.get_item(&Value::from(0)).unwrap(),
@@ -195,7 +203,7 @@ fn owned_maps_answer_direct_methods_without_unknown_method_callback() {
     env.add_template(
         "map_items",
         "{% set it = m.items() %}{{ it | length }}|{{ it[0] is undefined }}|\
-         {% for p in it %}{{ loop.length }}:{{ p[0] }}={{ p[1] }};{% endfor %}|\
+         {% for p in it %}{{ loop.length }}:{{ p | length }}:{{ p[0] }}={{ p[1] }}:{{ p | tojson }};{% endfor %}|\
          {% for k, v in it %}{{ k }}={{ v }};{% endfor %}",
     )
     .unwrap();
@@ -251,7 +259,7 @@ fn owned_maps_answer_direct_methods_without_unknown_method_callback() {
         .add_template(
             "map_items",
             "{% set it = m.items() %}{{ it | length }}|{{ it[0] is undefined }}|\
-             {% for p in it %}{{ loop.length }}:{{ p[0] }}={{ p[1] }};{% endfor %}|\
+             {% for p in it %}{{ loop.length }}:{{ p | length }}:{{ p[0] }}={{ p[1] }}:{{ p | tojson }};{% endfor %}|\
              {% for k, v in it %}{{ k }}={{ v }};{% endfor %}",
         )
         .unwrap();
@@ -262,11 +270,12 @@ fn owned_maps_answer_direct_methods_without_unknown_method_callback() {
         .unwrap();
     assert_eq!(
         items_out, py_items_out,
-        "OwnedMap3 items repeatability, len, loop.length, and pair indexing vs pycompat"
+        "OwnedMap3 items repeatability, len, loop.length, tojson, and pair indexing vs pycompat"
     );
     assert!(
-        items_out
-            .ends_with("|3:role=user;3:content=hi;3:extra=None;|role=user;content=hi;extra=None;"),
+        items_out.ends_with(
+            "|3:2:role=user:[\"role\",\"user\"];3:2:content=hi:[\"content\",\"hi\"];3:2:extra=None:[\"extra\",null];|role=user;content=hi;extra=None;"
+        ),
         "OwnedMap3 items body: {items_out}"
     );
 

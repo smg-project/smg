@@ -5471,10 +5471,7 @@ impl Object for OwnedMap {
                     let () = minijinja::value::from_args(args)?;
                 }
                 Ok(Value::make_object_iterable(Arc::clone(self), |m| {
-                    Box::new(
-                        m.0.iter()
-                            .map(|(k, v)| Value::from(vec![k.clone(), v.clone()])),
-                    )
+                    Box::new(m.0.iter().map(|(k, v)| Value::from([k.clone(), v.clone()])))
                 }))
             }
             _ => Err(MinijinjaError::from(ErrorKind::UnknownMethod)),
