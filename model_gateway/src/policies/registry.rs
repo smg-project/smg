@@ -9,7 +9,6 @@ use std::{
 
 use dashmap::DashMap;
 use http::{header::HeaderName, HeaderMap};
-#[cfg(test)]
 use openai_protocol::UNKNOWN_MODEL_ID;
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxBuildHasher;
