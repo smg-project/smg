@@ -22,6 +22,7 @@ use smg_worker::{
     identity::basic::Worker,
     load::{inflight::WorkerLoadGuard, state::LoadReceiver},
     registry::{Generation, WorkerRegistry},
+    runtime::PoolRoutingSummary,
     worker::WorkerType,
 };
 
@@ -164,7 +165,17 @@ impl Plan {
 #[derive(Debug)]
 pub struct Lists {
     members: Arc<[Arc<dyn Worker>]>,
+    summaries: [Option<Arc<PoolRoutingSummary>>; 4],
     cut: OnceLock<Cut>,
+}
+
+const fn role_slot(kind: WorkerType) -> usize {
+    match kind {
+        WorkerType::Regular => 0,
+        WorkerType::Prefill => 1,
+        WorkerType::Decode => 2,
+        WorkerType::Encode => 3,
+    }
 }
 
 #[derive(Debug)]
@@ -180,10 +191,12 @@ struct Cut {
 }
 
 impl Generation for Lists {
-    /// Under the registry guard, read no worker and take no lock. Build lists in `Lists::cut`.
+    /// Under the registry guard, attach role summaries without blocking; build lists in `Lists::cut`.
     fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+        let summaries = PoolRoutingSummary::by_worker_type(&members, role_slot);
         Self {
             members,
+            summaries,
             cut: OnceLock::new(),
         }
     }
@@ -213,15 +226,20 @@ impl Lists {
                 prefills.iter().map(|_| member),
             );
             let classed = (0..prefills.len()).map(|place| ends.prefill_class(place));
+            let summary_of = |kind: WorkerType| self.summaries[role_slot(kind)].clone();
+            let with_facts = |kind: WorkerType, workers: Arc<[Arc<dyn Worker>]>| {
+                let facts = workers.iter().map(facts_of).collect();
+                PublishedList::stating_with_summary(workers, facts, summary_of(kind))
+            };
             Cut {
                 classes: PartnerClasses::number(decodes.len(), partners),
                 encoder_facts: ends.encoder_facts(encoders.iter().map(|_| &offer)),
                 prefill_classes: classed.collect(),
                 ring: Ring::of(self.members.iter().map(|worker| worker.url())),
-                single: PublishedList::with_facts(of(WorkerType::Regular), facts_of),
-                prefill: PublishedList::with_facts(prefills, facts_of),
-                decode: PublishedList::with_facts(decodes, facts_of),
-                encode: PublishedList::new(encoders),
+                single: with_facts(WorkerType::Regular, of(WorkerType::Regular)),
+                prefill: with_facts(WorkerType::Prefill, prefills),
+                decode: with_facts(WorkerType::Decode, decodes),
+                encode: PublishedList::with_summary(encoders, summary_of(WorkerType::Encode)),
             }
         })
     }
@@ -231,7 +249,7 @@ impl Lists {
         &self.cut().ring
     }
 
-    fn lent(&self) -> LentList<'_> {
+    pub(crate) fn lent(&self) -> LentList<'_> {
         self.cut().single.lent()
     }
 
@@ -245,7 +263,7 @@ impl Lists {
         )
     }
 
-    fn encode(&self) -> EncodeLists<'_> {
+    pub(crate) fn encode(&self) -> EncodeLists<'_> {
         let cut = self.cut();
         EncodeLists::of(
             self.pair(),
