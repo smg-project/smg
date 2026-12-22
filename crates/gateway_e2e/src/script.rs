@@ -436,6 +436,12 @@ async fn run_steps<'a>(
             }
             Step::StateLoad(state) => state_load::run(state, bed, client).await.with_context(at)?,
             Step::Health(health) => health::run(health, bed, client).await.with_context(at)?,
+            Step::Reports(reports) => {
+                let worker = bed.worker(&reports.worker)?;
+                bed.set_reports_muted(client, worker, reports.muted)
+                    .await
+                    .with_context(at)?;
+            }
             Step::Spec(spec) => {
                 if let Some(edit) = spec_change::run(spec, index, started, bed, client, open)
                     .await

@@ -247,6 +247,7 @@ impl<'a> Tracker<'a> {
             },
             Step::StateLoad(state) => self.require_running(&state.worker)?,
             Step::Health(health) => self.require_running(&health.worker)?,
+            Step::Reports(reports) => self.require_running(&reports.worker)?,
             // Under a controller the gateways hear of a worker from the controller alone.
             Step::Join(_) | Step::Leave(_) | Step::Replace(_) | Step::Restart(_) => {
                 let gw = matches!(step, Step::Restart(n) | Step::Replace(n) if self.is_gateway(n));

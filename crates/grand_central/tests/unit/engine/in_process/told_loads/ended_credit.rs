@@ -1146,3 +1146,236 @@ async fn manual_membership_without_registry_still_credits_completions() {
     );
     task.abort();
 }
+
+#[tokio::test]
+async fn direct_decision_guard_completed_credits_unseen_snapshot_in_o1() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use smg_worker::registry::{event::WorkerEvent, WorkerId as ObjectId};
+    use tokio::sync::broadcast::Receiver;
+
+    use crate::{
+        engine::{
+            in_process::{membership::Members, task::tests::asks},
+            view::FixedFacts,
+        },
+        store::GatewayId,
+        tracking::DecisionGuard,
+    };
+
+    struct CountingMembers {
+        inner: Arc<WorkerRegistry>,
+        standing_calls: AtomicUsize,
+        facts_of_calls: AtomicUsize,
+    }
+
+    impl Members for CountingMembers {
+        fn events(&self) -> Receiver<WorkerEvent> {
+            self.inner.subscribe_events()
+        }
+
+        fn standing(&self) -> Vec<(ObjectId, Arc<dyn Worker>)> {
+            self.standing_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.get_all_with_ids()
+        }
+
+        fn facts_of(&self, _worker: &Arc<dyn Worker>) -> FixedFacts {
+            self.facts_of_calls.fetch_add(1, Ordering::Relaxed);
+            FixedFacts::default()
+        }
+    }
+
+    for use_registry in [true, false] {
+        let tag = if use_registry { "registry" } else { "manual" };
+        let a = ready_worker(&format!("http://ended-direct-{tag}-a:8000"), MODEL);
+        let b = ready_worker(&format!("http://ended-direct-{tag}-b:8000"), MODEL);
+        let workers = vec![Arc::clone(&a), Arc::clone(&b)];
+        let list = PublishedList::new(Arc::from(workers.clone()));
+        let registry = Arc::new(WorkerRegistry::new());
+        for w in &workers {
+            registry.register(Arc::clone(w)).expect("registered");
+        }
+        let counting = Arc::new(CountingMembers {
+            inner: Arc::clone(&registry),
+            standing_calls: AtomicUsize::new(0),
+            facts_of_calls: AtomicUsize::new(0),
+        });
+
+        let mut rx = None;
+        let feed = TestFeed::attached_to(|loads| rx = loads);
+        let engine: &'static InProcess =
+            Box::leak(Box::new(InProcess::new(least_load_doc(1, None, 1))));
+        if use_registry {
+            engine.set_registry(Arc::clone(&counting) as Arc<dyn Members>);
+        } else {
+            engine.joined(a.url());
+            engine.joined(b.url());
+        }
+        engine.set_loads(rx.expect("feed rx"));
+        let t0 = Instant::now();
+        feed.publish(&HashMap::from([
+            (a.url().to_owned(), rank_load(0, 0, 0, t0)),
+            (b.url().to_owned(), rank_load(0, 1, 128, t0)),
+        ]));
+        let task = run_static(engine).await;
+
+        counting.standing_calls.store(0, Ordering::Relaxed);
+        counting.facts_of_calls.store(0, Ordering::Relaxed);
+
+        let maker = asks(7, &list, None);
+        let d_at = Instant::now();
+        let mut guard = DecisionGuard::decide_under(engine, GatewayId::LOCAL, &maker, d_at)
+            .expect("direct guard decision");
+        let picked = guard.take(0).expect("picked target");
+        assert_eq!(picked.id, worker_id(a.as_ref()), "{tag}: must pick a");
+        guard.dispatched(d_at);
+
+        let t1 = wait_next_micro(engine, engine.clock.micros(d_at));
+        feed.publish(&HashMap::from([
+            (a.url().to_owned(), rank_load(1, 0, 0, t1)),
+            (b.url().to_owned(), rank_load(0, 1, 128, t1)),
+        ]));
+        let t2 = wait_next_micro(engine, engine.clock.micros(t1));
+        // Complete via DecisionGuard::completed BEFORE upkeep processes the new publication.
+        guard.completed(
+            &Outcome {
+                served: picked.id,
+                ..Outcome::reported(200, TransportClass::Ok)
+            },
+            t2,
+        );
+        drop(guard);
+
+        assert_eq!(
+            counting.standing_calls.load(Ordering::Relaxed),
+            0,
+            "{tag}: direct DecisionGuard::completed must not scan the registry"
+        );
+        assert_eq!(
+            counting.facts_of_calls.load(Ordering::Relaxed),
+            0,
+            "{tag}: direct DecisionGuard::completed must not call Members::facts_of"
+        );
+
+        settle().await;
+        let req = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+        assert_eq!(
+            engine
+                .place(&req)
+                .expect("after direct guard completion")
+                .worker
+                .url(),
+            a.url(),
+            "{tag}: direct DecisionGuard::completed must credit a against the unseen snapshot"
+        );
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn partially_indexed_reload_retains_delta_reports_for_unindexed_worker() {
+    use smg_worker::test_support::WorkerMonitor;
+
+    use super::{IncrementalSink, WaitingSample};
+    use crate::{engine::in_process::membership::Members, load::SignalCells};
+
+    let a = ready_worker("http://ended-partidx-a:8000", MODEL);
+    let b = ready_worker("http://ended-partidx-b:8000", MODEL);
+    let list_a = PublishedList::new(Arc::from(vec![Arc::clone(&a)]));
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.register(Arc::clone(&a)).expect("registered a");
+
+    let mut rr = PolicySpec::preset("round_robin").expect("round_robin preset");
+    rr.generation = 1;
+    let rr_spec = AppliedSpec::validate(&rr).expect("valid round_robin spec");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(rr_spec)));
+    engine.set_registry(Arc::clone(&registry) as Arc<dyn Members>);
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        Arc::clone(&registry),
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+    let mut members = None;
+    engine.follow_registry(&mut members);
+    let mut cells = SignalCells::default();
+
+    // Reload to least_load without running read_whole yet, then register b so only b is indexed.
+    engine
+        .apply(least_load_doc(2, None, 0))
+        .expect("reload to least_load");
+    registry.register(Arc::clone(&b)).expect("registered b");
+    engine.follow_so_far(&mut members);
+
+    let margin = std::time::Duration::from_millis(50);
+    let t0 = wait_next_micro(engine, engine.clock.micros(Instant::now())) + margin;
+    monitor.apply_pushed_load(&a, 0, &WaitingSample(0), t0);
+    monitor.apply_pushed_load(&b, 0, &WaitingSample(128), t0);
+    monitor.flush_pushed_for_test();
+    let snap0 = monitor.load_snapshot();
+    // Generation change triggers one full credit refresh, leaving a unindexed in by_address.
+    engine.tell_loads(&mut members, &mut cells, &snap0);
+
+    let req_a = || PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()));
+    let mut first = engine.place(&req_a()).expect("first on a");
+    first.sent(Side::Single);
+
+    // Push an a-only delta while a is still unindexed.
+    let t1 = wait_next_micro(engine, engine.clock.micros(Instant::now())) + margin;
+    monitor.apply_pushed_load(&a, 0, &WaitingSample(1), t1);
+    monitor.flush_pushed_for_test();
+    let snap1 = monitor.load_snapshot();
+    let changed1: Vec<_> = snap1
+        .changed_since(members.as_ref().expect("follow").told_cursor)
+        .expect("a-only delta")
+        .collect();
+    assert_eq!(changed1, [a.url()]);
+    engine.tell_loads(&mut members, &mut cells, &snap1);
+
+    let (pub_a1, pub_a1_at, _) = snap1.scored_coverage_for(a.as_ref()).expect("a1 coverage");
+    let _ = wait_next_micro(engine, engine.clock.micros(pub_a1_at));
+    first.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+
+    let (credit_map, delay) = engine
+        .standing_spec()
+        .engine()
+        .counting_ended()
+        .next()
+        .expect("least_load counts ended");
+    let rank_a = (worker_id(a.as_ref()), 0);
+    let done_a1 = credit_map
+        .credits()
+        .tally
+        .load()
+        .get(&rank_a)
+        .map_or(0, |row| row.release_counting(0, pub_a1, delay));
+    assert_eq!(
+        done_a1, 1,
+        "a-only delta after reload must not be skipped while a is not yet in by_address"
+    );
+
+    // Once read_whole runs, every held worker is indexed and subsequent deltas use the index.
+    engine.follow_registry(&mut members);
+    assert!(
+        !members.as_ref().expect("follow").needs_index(),
+        "index must be complete after read_whole"
+    );
+    let mut second = engine.place(&req_a()).expect("second on a");
+    second.sent(Side::Single);
+    let t2 = wait_next_micro(engine, engine.clock.micros(Instant::now())) + margin;
+    monitor.apply_pushed_load(&a, 0, &WaitingSample(2), t2);
+    monitor.flush_pushed_for_test();
+    let snap2 = monitor.load_snapshot();
+    engine.tell_loads(&mut members, &mut cells, &snap2);
+    let (pub_a2, pub_a2_at, _) = snap2.scored_coverage_for(a.as_ref()).expect("a2 coverage");
+    let _ = wait_next_micro(engine, engine.clock.micros(pub_a2_at));
+    second.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    let done_a2 = credit_map
+        .credits()
+        .tally
+        .load()
+        .get(&rank_a)
+        .map_or(0, |row| row.release_counting(0, pub_a2, delay));
+    assert_eq!(done_a2, 1, "indexed a-only delta must credit completion");
+}

@@ -1880,10 +1880,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             "step 3 of the script: `kill` at a lease point",
         ),
         (
-            step("reports: { worker: idle, muted: true }"),
-            "step 3 of the script: `reports`",
-        ),
-        (
             step("load: { as: steady, rate: 30, via: g1, prompt_tokens: 8 }"),
             "step 3 of the script: `load`",
         ),
@@ -1994,7 +1990,7 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
     for (text, key) in cases {
         check(text, key);
     }
-    for word in ["reports", "load", "load_rate", "end_load", "together"] {
+    for word in ["load", "load_rate", "end_load", "together"] {
         check(step(&format!("{word}: null")), &format!("`{word}`"));
     }
     for word in ["overloaded", "leader", "answered", "ended"] {

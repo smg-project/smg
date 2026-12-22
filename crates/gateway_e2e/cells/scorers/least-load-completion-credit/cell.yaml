@@ -5,14 +5,15 @@ not_under:
     why: With a 60-second report delay the completion does not discount `a`'s stale running=1 report (256 tokens), so `probe` goes to `b` (128 tokens).
 
 workers:
-  # HTTP realistic worker (~400 ms across 4 tokens): HTTP polling (100 ms) reads
-  # `a`'s real running=1 report while `first` is in flight, then `probe` runs
-  # immediately upon `first`'s synchronous 200 response ahead of the next poll.
+  # Realistic gRPC worker (~600 ms across 4 tokens): once `first` triggers a
+  # post-dispatch running=1 report, `reports: { worker: a, muted: true }` mutes
+  # pushes and fails fallback polls with 503, holding `a`'s busy running=1
+  # publication unchanged (KeptForScoring, 30 s) through `first`'s end and `probe`.
   - name: a
-    wire: http
-    args: [--engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+    wire: grpc
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "150", --decode-per-req-ms, "0"]
   - name: b
-    wire: http
+    wire: grpc
 
 script:
   - until:
@@ -24,12 +25,21 @@ script:
       report_read: { worker: b, running: 0, waiting: 1 }
   - send:
       as: first
+      open: true
       body: { model: mock-model, max_tokens: 4, messages: [{ role: user, content: hello }] }
+  - until:
+      report_read: { worker: a, running: 1, waiting: 0 }
+  - reports: { worker: a, muted: true }
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        is: 1
   - send:
       as: probe
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - reports: { worker: a, muted: false }
 
 expect:
-  - answers: { of: first, status: 200, worker: { a: 1 } }
   - answers: { of: probe, status: 200, worker: { a: 1 } }
   - received: { a: 2, b: 0 }

@@ -652,3 +652,39 @@ fn newest_if_sees_first_publication_once_newest_does() {
         done.store(true, Ordering::Release);
     });
 }
+
+#[test]
+fn keep_publishes_newest_before_seen_published() {
+    let (feed, mut channel) = monitor(&reports(2, 0));
+    let slots: Vec<super::Loads> = (0..50_000)
+        .map(|_| {
+            let loads = super::Loads::default();
+            loads.hand_over(channel.clone());
+            loads.keep(Some(&mut channel), |_| {});
+            loads
+        })
+        .collect();
+    // Advance feed and global publication counter to a newer snapshot where worker 1 has 0 waiting.
+    feed.publish(&reports(2, 1));
+    let current = AtomicUsize::new(0);
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Acquire) {
+                let loads = &slots[current.load(Ordering::Acquire)];
+                let waiting = loads
+                    .with_latest(|s| Some(s.report(&url(1))?.0.total_waiting_uncached_tokens()));
+                assert_eq!(
+                    waiting,
+                    Some(0),
+                    "with_latest observed an older newest snapshot after seen_published advanced"
+                );
+            }
+        });
+        for (i, loads) in slots.iter().enumerate() {
+            current.store(i, Ordering::Release);
+            loads.keep(Some(&mut channel), |_| {});
+        }
+        done.store(true, Ordering::Release);
+    });
+}

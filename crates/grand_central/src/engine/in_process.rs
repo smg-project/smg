@@ -776,7 +776,9 @@ impl InProcess {
     /// At a reused address call this before [`Self::joined`] or the serving worker will appear
     /// gone.
     pub fn forget(&self, address: &str) {
-        self.left(WorkerId::from_address(address));
+        let id = WorkerId::from_address(address);
+        self.members.remove_object(id);
+        self.left(id);
     }
 
     /// Call at registration alongside classic policies, subject to the registry and ordering rules
@@ -1766,6 +1768,7 @@ impl InProcess {
         let maker = &Handed(maker);
         let mut whole = None;
         let document = self.in_force();
+        let counts_ended = document.counts_ended;
         let alone =
             self.under(&document)
                 .decide_into(maker, None, || maker.plain(), clock, &mut whole);
@@ -1780,11 +1783,41 @@ impl InProcess {
                     self.count_shed(shed.reason, shed.emptied_by);
                 }
                 match whole {
-                    Some((decided, later)) => Ok(Decided::Whole(decided, later)),
+                    Some((decided, later)) => {
+                        if counts_ended && decided.lease.is_some() {
+                            self.remember_picked(maker, &decided);
+                        }
+                        Ok(Decided::Whole(decided, later))
+                    }
                     None => Err(DecisionRefused::Faulted),
                 }
             }
         }
+    }
+
+    fn remember_picked(&self, maker: &impl LendsLists, decided: &DecideOutcome) {
+        let Some(pick) = decided.decision.pick() else {
+            return;
+        };
+        self.word_caught(|| match maker.workers() {
+            WorkerLists::Single(lent) => {
+                for target in pick.targets.as_slice() {
+                    if let Some(w) = lent.workers.get(target.position as usize) {
+                        self.members.remember(target.id, w);
+                    }
+                }
+            }
+            WorkerLists::Pair(lists) | WorkerLists::Encode(EncodeLists { pair: lists, .. }) => {
+                for target in pick.targets.as_slice() {
+                    if let Some(pair) = target.pair {
+                        if let Some(w) = lists.decode.workers.get(pair.decode_position as usize) {
+                            self.members.remember(pair.decode_id, w);
+                        }
+                    }
+                }
+            }
+            WorkerLists::None => {}
+        });
     }
 }
 
@@ -2672,7 +2705,7 @@ impl InProcess {
         #[cfg(test)]
         let maker = &Handed(maker);
         let own = self.under(document);
-        self.caught(|| {
+        let answer = self.caught(|| {
             let mut request = own.made(maker, false, false);
             Ok(match maker.workers() {
                 WorkerLists::Pair(lists) | WorkerLists::Encode(EncodeLists { pair: lists, .. }) => {
@@ -2708,7 +2741,11 @@ impl InProcess {
                 }
                 _ => single::issued(own, single::over_none(own, &request), &request, now),
             })
-        })
+        })?;
+        if !DEFER && document.counts_ended && answer.lease.is_some() {
+            self.remember_picked(maker, &answer);
+        }
+        Ok(answer)
     }
 }
 

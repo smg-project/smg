@@ -182,6 +182,26 @@ impl Bed {
         http::post_json(client, &url, &body).await.map(drop)
     }
 
+    pub async fn set_reports_muted(
+        &self,
+        client: &Client,
+        worker: &Worker,
+        muted: bool,
+    ) -> Result<()> {
+        let status = if muted { 503 } else { 0 };
+        let mute = format!(
+            "{}/admin/fault/{}/load-mute?on={muted}",
+            worker.admin, worker.listener
+        );
+        let fail = format!(
+            "{}/admin/fault/{}/load-fail?status={status}",
+            worker.admin, worker.listener
+        );
+        http::post_empty(client, &mute).await?;
+        http::post_empty(client, &fail).await?;
+        Ok(())
+    }
+
     /// How many generation requests a worker says it received, whoever sent
     /// them, across any restarts or kills in this bed.
     pub async fn received(&self, client: &Client, worker: &Worker) -> Result<u64> {

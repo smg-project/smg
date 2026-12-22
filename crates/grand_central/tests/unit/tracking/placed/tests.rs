@@ -1174,6 +1174,44 @@ mod kept_send {
         }
 
         // 2. Sequential 200 on clone 1 then 503 on clone 2 after guard drop must suppress credit.
+        // Publish a covering report AFTER dispatch so premature credit on clone 1 would show up.
+        let publish_covering = || {
+            thread::sleep(Duration::from_millis(2));
+            let at = Instant::now();
+            let snap = LoadSnapshot::from_loads_with_sources_for_test(
+                vec![(
+                    w.url().to_owned(),
+                    WorkerLoadResponse {
+                        dp_rank_count: 1,
+                        sampled_at: Some(at),
+                        loads: vec![SchedulerLoadSnapshot {
+                            dp_rank: 0,
+                            num_running_reqs: 10,
+                            sampled_at: Some(at),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                )],
+                |_| Some(Arc::clone(&w)),
+            );
+            let pub_id = snap
+                .scored_coverage_for(w.as_ref())
+                .expect("scored coverage")
+                .0;
+            engine.reported(&snap, at);
+            thread::sleep(Duration::from_millis(2));
+            pub_id
+        };
+        let done_for = |pid: u64| {
+            credit_map
+                .credits()
+                .tally
+                .load()
+                .get(&rank)
+                .map_or(0, |row| row.release_counting(0, pid, delay))
+        };
+
         let p_multi = Placed::try_from(engine.place(&req(MODEL, &members, None)).expect("places"))
             .expect("single");
         let g_multi = p_multi.guard_keeping_end(None);
@@ -1182,23 +1220,46 @@ mod kept_send {
             !debug_str.contains("InProcess"),
             "Placed Debug must not dump InProcess: {debug_str}"
         );
+        let pub_multi = publish_covering();
         let e1 = RequestEnd::of(&g_multi);
         let e2 = e1.clone();
-        let before = done_now();
         drop((p_multi, g_multi));
         e1.report(200, || true);
         drop(e1);
         assert_eq!(
-            done_now() - before,
+            done_for(pub_multi),
             0,
             "credit must wait until outstanding RequestEnd clones drop"
         );
         e2.report(503, || false);
         drop(e2);
         assert_eq!(
-            done_now() - before,
+            done_for(pub_multi),
             0,
             "failure reported by another RequestEnd clone must suppress credit"
+        );
+
+        // Success-only control: same dispatch -> covering report -> cloned handles must credit once
+        // only when the last clone drops.
+        let p_ok = Placed::try_from(engine.place(&req(MODEL, &members, None)).expect("places"))
+            .expect("single");
+        let g_ok = p_ok.guard_keeping_end(None);
+        let pub_ok = publish_covering();
+        let ok1 = RequestEnd::of(&g_ok);
+        let ok2 = ok1.clone();
+        drop((p_ok, g_ok));
+        ok1.report(200, || true);
+        drop(ok1);
+        assert_eq!(
+            done_for(pub_ok),
+            0,
+            "success-only control must still wait until the last RequestEnd clone drops"
+        );
+        drop(ok2);
+        assert_eq!(
+            done_for(pub_ok),
+            1,
+            "success-only control must credit exactly once on final clone drop"
         );
 
         // 3. Slow downstream client: guard dropped AFTER a newer report must use the report-time
@@ -1270,6 +1331,200 @@ mod kept_send {
         assert_eq!(
             done_later, 0,
             "slow downstream guard drop must use upstream EOF timestamp and not discount newer report"
+        );
+    }
+
+    #[test]
+    fn concurrent_guard_keeping_end_and_end_of_share_single_credit() {
+        use std::{
+            sync::atomic::{AtomicUsize, Ordering},
+            thread,
+            time::{Duration, Instant},
+        };
+
+        use smg_worker::{
+            load::state::LoadSnapshot,
+            test_support::WorkerRegistry,
+            worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
+        };
+
+        use crate::engine::records::worker_id;
+
+        let engine = hosted(&power_of_two_spec());
+        let w = ready_worker("http://placed-race-credit:8000", MODEL);
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register(Arc::clone(&w)).expect("registered");
+        engine.set_registry(registry);
+        let members = single_pool(vec![Arc::clone(&w)]);
+        let rank = (worker_id(w.as_ref()), 0);
+        let (credit_map, delay) = engine
+            .standing_spec()
+            .engine()
+            .counting_ended()
+            .next()
+            .expect("power_of_two counts ended");
+        let publish_covering = || {
+            thread::sleep(Duration::from_millis(1));
+            let at = Instant::now();
+            let snap = LoadSnapshot::from_loads_with_sources_for_test(
+                vec![(
+                    w.url().to_owned(),
+                    WorkerLoadResponse {
+                        dp_rank_count: 1,
+                        sampled_at: Some(at),
+                        loads: vec![SchedulerLoadSnapshot {
+                            dp_rank: 0,
+                            num_running_reqs: 10,
+                            sampled_at: Some(at),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                )],
+                |_| Some(Arc::clone(&w)),
+            );
+            let pub_id = snap
+                .scored_coverage_for(w.as_ref())
+                .expect("scored coverage")
+                .0;
+            engine.reported(&snap, at);
+            thread::sleep(Duration::from_millis(1));
+            pub_id
+        };
+        let done_for = |pub_id: u64| {
+            credit_map
+                .credits()
+                .tally
+                .load()
+                .get(&rank)
+                .map_or(0, |row| row.release_counting(0, pub_id, delay))
+        };
+
+        for (other_ok, label) in [(true, "ok-vs-ok"), (false, "ok-vs-fail")] {
+            for round in 0..300usize {
+                let placed = Arc::new(
+                    Placed::try_from(engine.place(&req(MODEL, &members, None)).expect("places"))
+                        .expect("single"),
+                );
+                let go = Arc::new(AtomicUsize::new(0));
+                let p2 = Arc::clone(&placed);
+                let g2 = Arc::clone(&go);
+                let t = thread::spawn(move || {
+                    g2.fetch_add(1, Ordering::AcqRel);
+                    while g2.load(Ordering::Acquire) < 2 {
+                        std::hint::spin_loop();
+                    }
+                    let extra = p2.guard(None);
+                    let end = p2.end_of(|| RequestEnd::of(&extra));
+                    (extra, end)
+                });
+                go.fetch_add(1, Ordering::AcqRel);
+                while go.load(Ordering::Acquire) < 2 {
+                    std::hint::spin_loop();
+                }
+                let primary = placed.guard_keeping_end(None);
+                let (extra, end) = t.join().expect("racer joined");
+                assert!(
+                    !end.is_empty(),
+                    "{label} round {round}: concurrent end_of must return an active handle"
+                );
+                let pub_id = publish_covering();
+                let before = done_for(pub_id);
+                end.report(if other_ok { 200 } else { 503 }, || other_ok);
+                placed.ended(200, || true);
+                drop((end, primary, extra, placed));
+                let delta = done_for(pub_id) - before;
+                let expected = u32::from(other_ok);
+                assert_eq!(
+                    delta, expected,
+                    "{label} round {round}: concurrent guard_keeping_end and end_of must share one credit"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dropping_unreported_lazy_end_handle_keeps_credit_reacquirable() {
+        use std::{
+            thread,
+            time::{Duration, Instant},
+        };
+
+        use smg_worker::{
+            load::state::LoadSnapshot,
+            test_support::WorkerRegistry,
+            worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
+        };
+
+        use crate::engine::records::worker_id;
+
+        let engine = hosted(&power_of_two_spec());
+        let w = ready_worker("http://placed-lazy-reacquire:8000", MODEL);
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register(Arc::clone(&w)).expect("registered");
+        engine.set_registry(registry);
+        let members = single_pool(vec![Arc::clone(&w)]);
+        let rank = (worker_id(w.as_ref()), 0);
+        let (credit_map, delay) = engine
+            .standing_spec()
+            .engine()
+            .counting_ended()
+            .next()
+            .expect("power_of_two counts ended");
+
+        let placed = Placed::try_from(engine.place(&req(MODEL, &members, None)).expect("places"))
+            .expect("single");
+        let guard = placed.guard(None);
+        let first = placed.end_of(|| RequestEnd::of(&guard));
+        assert!(!first.is_empty(), "first lazy end_of must be non-empty");
+        drop(first);
+
+        let second = placed.end_of(|| RequestEnd::of(&guard));
+        assert!(
+            !second.is_empty(),
+            "dropping an unreported lazy end handle must leave subsequent end_of active"
+        );
+        // Placed::ended behind a bare guard(None) must remain a no-op and not suppress credit.
+        placed.ended(503, || false);
+
+        thread::sleep(Duration::from_millis(2));
+        let at = Instant::now();
+        let snap = LoadSnapshot::from_loads_with_sources_for_test(
+            vec![(
+                w.url().to_owned(),
+                WorkerLoadResponse {
+                    dp_rank_count: 1,
+                    sampled_at: Some(at),
+                    loads: vec![SchedulerLoadSnapshot {
+                        dp_rank: 0,
+                        num_running_reqs: 10,
+                        sampled_at: Some(at),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            )],
+            |_| Some(Arc::clone(&w)),
+        );
+        let pub_id = snap
+            .scored_coverage_for(w.as_ref())
+            .expect("scored coverage")
+            .0;
+        engine.reported(&snap, at);
+        thread::sleep(Duration::from_millis(2));
+
+        second.report(200, || true);
+        drop((second, guard, placed));
+
+        let done = credit_map
+            .credits()
+            .tally
+            .load()
+            .get(&rank)
+            .map_or(0, |row| row.release_counting(0, pub_id, delay));
+        assert_eq!(
+            done, 1,
+            "reacquired lazy end handle must credit completion once on drop"
         );
     }
 }

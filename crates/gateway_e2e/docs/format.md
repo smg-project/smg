@@ -180,6 +180,9 @@ An open request that fails while the step waits fails the step.
 The step fails too where the gateway has neither taken nor refused the file within ten seconds.
 `spec` under `controller` or with more than one gateway is not supported yet.
 
+**`reports`** mutes or resumes a realistic mock worker's load pushes and load-poll answers: `reports: { worker: a, muted: true }`.
+`reports` under `controller` is not supported yet.
+
 **`mark`** names a point of the script, recorded when the step runs: `mark: start`.
 A mark's name is small letters, digits and dashes, and no two marks share a name.
 A header's `less_seconds_since` reads elapsed time from a mark that stands before its send.
@@ -188,7 +191,6 @@ A header's `less_seconds_since` reads elapsed time from a mark that stands befor
 
 | Step | What it is |
 |---|---|
-| `reports` | `{ worker, muted }`: whether the worker sends load reports. |
 | `load` | `{ as, rate }` and a send's `via`, `path`, `headers`, `prompt_tokens` and `body`: requests at `rate` a second, in the background. |
 | `load_rate` | `{ of, rate }`: a load's new rate. |
 | `end_load` | A load, by name: it stops, and its requests are answered. |

@@ -68,21 +68,27 @@ fn the_gateways_share_of_a_workers_count_leaves_out_the_scripts_own_requests() {
 }
 
 fn taking_one() -> (String, mpsc::Receiver<String>) {
+    taking_n(1)
+}
+
+fn taking_n(count: usize) -> (String, mpsc::Receiver<String>) {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     let (send, taken) = mpsc::channel();
     std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut request = Vec::new();
-        let mut part = [0_u8; 4096];
-        while !whole(&request) {
-            let read = stream.read(&mut part).unwrap();
-            request.extend_from_slice(&part[..read]);
+        for _ in 0..count {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut part = [0_u8; 4096];
+            while !whole(&request) {
+                let read = stream.read(&mut part).unwrap();
+                request.extend_from_slice(&part[..read]);
+            }
+            let ok = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+            stream.write_all(ok.as_bytes()).unwrap();
+            send.send(String::from_utf8(request).unwrap()).unwrap();
         }
-        let ok = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
-        stream.write_all(ok.as_bytes()).unwrap();
-        send.send(String::from_utf8(request).unwrap()).unwrap();
     });
     (address, taken)
 }
@@ -190,6 +196,40 @@ async fn a_health_step_fails_where_the_workers_admin_api_refuses_its_word() {
     let refused = run_some(&cell, 0..1, &mut bed).await.unwrap_err();
     let named = format!("step 1 of the script: POST {refusing}/admin/serving/7002: HTTP 400");
     assert!(format!("{refused:#}").starts_with(&named), "{refused:#}");
+}
+
+#[tokio::test]
+async fn a_reports_step_posts_load_mute_and_load_fail_to_the_workers_admin_api() {
+    for (muted, status) in [(true, 503), (false, 0)] {
+        let text = format!(
+            "shows: A cell.\nworkers: [{{ name: idle, wire: grpc }}, {{ name: busy, wire: grpc }}]\n\
+             script: [{{ reports: {{ worker: busy, muted: {muted} }} }}, {{ send: {{ as: s }} }}]\n\
+             expect: [{{ answers: {{ of: s, status: 200 }} }}]"
+        );
+        let cell = crate::cell::parse(&text).unwrap();
+        let mut bed = bed_of(&[
+            ("idle", "grpc://127.0.0.1:7001"),
+            ("busy", "grpc://127.0.0.1:7002"),
+        ]);
+        let (admin, taken) = taking_n(2);
+        with_admin(&mut bed, "busy", &admin, "grpc:7002");
+        on_port(&mut bed, "busy", 7002, &cell.workers[1]);
+        run_some(&cell, 0..1, &mut bed).await.unwrap();
+        let first = taken.recv().unwrap();
+        let second = taken.recv().unwrap();
+        assert!(
+            first.starts_with(&format!(
+                "POST /admin/fault/grpc:7002/load-mute?on={muted} HTTP/1.1\r\n"
+            )),
+            "{first}"
+        );
+        assert!(
+            second.starts_with(&format!(
+                "POST /admin/fault/grpc:7002/load-fail?status={status} HTTP/1.1\r\n"
+            )),
+            "{second}"
+        );
+    }
 }
 
 /// A metrics page of the held gauge and the count of requests ever held:

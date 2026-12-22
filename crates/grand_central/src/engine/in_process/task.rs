@@ -86,9 +86,9 @@ impl Loads {
             let published = published_loads();
             let newest = Arc::clone(&feed.borrow_and_update());
             tell(&newest);
-            self.seen_published.store(published, Ordering::Release);
             self.has_loads.store(true, Ordering::Release);
             self.newest.store(Some(newest));
+            self.seen_published.store(published, Ordering::Release);
         }
     }
 

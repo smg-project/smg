@@ -199,7 +199,12 @@ impl InProcess {
             return;
         }
         self.word_caught(|| {
-            let row = w.and_then(|w| {
+            let owned = w
+                .is_none()
+                .then(|| self.members.object_of(rank.0))
+                .flatten();
+            let worker = w.or(owned.as_deref());
+            let row = worker.and_then(|w| {
                 self.loads.with_latest(|snap| {
                     let (p, t, c) = snap.scored_coverage_for(w)?;
                     let sp = &w.metadata().spec;

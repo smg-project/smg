@@ -9,6 +9,7 @@ use std::{
     },
 };
 
+use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{
     identity::basic::Worker,
@@ -63,11 +64,47 @@ impl<G: Generation> Members for WorkerRegistry<G> {
 }
 
 #[derive(Default)]
-pub(super) struct Handed(OnceLock<Arc<dyn Members>>, AtomicBool);
+pub(super) struct Handed(
+    OnceLock<Arc<dyn Members>>,
+    AtomicBool,
+    RwLock<FxHashMap<WorkerId, Option<Weak<dyn Worker>>>>,
+);
 
 impl Handed {
     pub(super) fn get(&self) -> Option<&Arc<dyn Members>> {
         self.0.get()
+    }
+
+    pub(super) fn object_of(&self, id: WorkerId) -> Option<Arc<dyn Worker>> {
+        self.2.read().get(&id).and_then(|w| w.as_ref()?.upgrade())
+    }
+
+    pub(super) fn set_object(&self, id: WorkerId, worker: Weak<dyn Worker>) {
+        self.2.write().insert(id, Some(worker));
+    }
+
+    pub(super) fn set_ambiguous(&self, id: WorkerId) {
+        self.2.write().insert(id, None);
+    }
+
+    pub(super) fn remember(&self, id: WorkerId, worker: &Arc<dyn Worker>) {
+        if let Some(slot) = self.2.read().get(&id) {
+            if slot
+                .as_ref()
+                .is_none_or(|old| ptr::addr_eq(old.as_ptr(), Arc::as_ptr(worker)))
+            {
+                return;
+            }
+        }
+        let mut map = self.2.write();
+        if map.get(&id).is_some_and(Option::is_none) {
+            return;
+        }
+        map.insert(id, Some(Arc::downgrade(worker)));
+    }
+
+    pub(super) fn remove_object(&self, id: WorkerId) {
+        self.2.write().remove(&id);
     }
 
     pub(super) fn standing_ids(&self) -> Option<Vec<WorkerId>> {
@@ -195,6 +232,7 @@ pub(super) struct Follow {
     listing: Vec<(Box<str>, Weak<dyn Worker>)>,
     lost: Vec<Lost>,
     by_address: FxHashMap<Box<str>, Vec<ObjectId>>,
+    indexed: usize,
     pub(super) untold: FxHashSet<ObjectId>,
     pub(super) told_cursor: LoadCursor,
     pub(super) told_gen: u64,
@@ -227,7 +265,7 @@ impl Follow {
     }
 
     pub(super) fn needs_index(&self) -> bool {
-        self.by_address.is_empty() && !self.workers.is_empty()
+        self.indexed < self.workers.len()
     }
 
     pub(super) fn joined_object(
@@ -338,6 +376,11 @@ impl Follow {
             self.stated, stated,
             "the count of each model is the held workers that stated it"
         );
+        let indexed = self.workers.values().filter(|h| h.joined.is_some()).count();
+        debug_assert_eq!(
+            self.indexed, indexed,
+            "the indexed count matches held workers with a Joined entry"
+        );
     }
 
     fn waiting(&self) -> usize {
@@ -391,6 +434,7 @@ impl InProcess {
                     listing: Vec::new(),
                     lost: Vec::new(),
                     by_address: FxHashMap::default(),
+                    indexed: 0,
                     untold: FxHashSet::default(),
                     told_cursor: LoadCursor::default(),
                     told_gen: 0,
@@ -615,9 +659,13 @@ impl InProcess {
         }
         let previous = follow.workers.insert(object.clone(), record);
         if let Some(was) = &previous {
+            if was.joined.is_some() {
+                follow.indexed -= 1;
+            }
             follow.unindex_address(&object, was.joined.as_ref());
         }
         if let Some(addr) = new_addr {
+            follow.indexed += 1;
             follow
                 .by_address
                 .entry(addr)
@@ -634,6 +682,9 @@ impl InProcess {
                 follow.states(was.first.as_deref(), false);
             }
             if was.id == id && (replaced || was.is(worker)) {
+                if follow.under.get(&id) == Some(&1) {
+                    self.members.set_object(id, Arc::downgrade(worker));
+                }
                 return;
             }
             self.unnamed(follow, was.id, was.models);
@@ -641,8 +692,10 @@ impl InProcess {
         let held = follow.under.entry(id).or_insert(0);
         *held += 1;
         if *held > 1 {
+            self.members.set_ambiguous(id);
             self.left(id);
         } else {
+            self.members.set_object(id, Arc::downgrade(worker));
             self.affinity.forget(id);
         }
         self.came(id);
@@ -654,6 +707,9 @@ impl InProcess {
             return;
         }
         if let Some(was) = follow.workers.remove(object) {
+            if was.joined.is_some() {
+                follow.indexed -= 1;
+            }
             follow.unindex_address(object, was.joined.as_ref());
             follow.untold.remove(object);
             follow.states(was.first.as_deref(), false);
@@ -666,6 +722,9 @@ impl InProcess {
             Some(held) if *held > 1 => {
                 *held -= 1;
                 if *held == 1 {
+                    if let Some(alone) = follow.workers.values().find(|h| h.id == was) {
+                        self.members.set_object(was, alone.object.clone());
+                    }
                     follow.tell_all = true;
                     follow.untold.clear();
                 }
@@ -673,6 +732,7 @@ impl InProcess {
             }
             _ => {
                 follow.under.remove(&was);
+                self.members.remove_object(was);
                 self.left(was);
             }
         }

@@ -144,10 +144,10 @@ impl TryFrom<StepFile> for Step {
                 kind(resume, Step::Resume),
                 kind(kill, Step::Kill),
                 kind(health, Step::Health),
+                kind(reports, Step::Reports),
                 kind(spec, Step::Spec),
             ],
             [
-                ("reports", kind(reports, Step::Reports)),
                 ("load", kind(load, Step::Load)),
                 ("load_rate", kind(load_rate, Step::LoadRate)),
                 ("end_load", kind(end_load, Step::EndLoad)),

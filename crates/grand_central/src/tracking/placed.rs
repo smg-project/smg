@@ -1,13 +1,15 @@
 //! A placement's answer as the request's load guard takes it; where the engine placed the request,
 //! the guard keeps the engine's side of the placement to the request's end.
 
+#[cfg(feature = "follower")]
+use std::sync::atomic::AtomicBool;
 use std::{
     any::Any,
     cell::Cell,
     fmt,
     ops::{Deref, DerefMut},
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
+        atomic::{AtomicU64, AtomicU8, Ordering},
         Arc, Weak,
     },
     time::Instant,
@@ -268,14 +270,15 @@ impl Drop for KeptSlot {
 enum EndHandle {
     #[default]
     None,
+    Lazy(Arc<UnleasedCredit>),
     Kept(Arc<UnleasedCredit>),
-    Weak(Weak<UnleasedCredit>),
+    Taken(Weak<UnleasedCredit>),
 }
 
 #[derive(Debug)]
 struct OwedSend {
     send: SendOwed,
-    sent: AtomicBool,
+    sent: AtomicU8,
     sent_at: AtomicU64,
     unobservable: bool,
     end: Mutex<EndHandle>,
@@ -346,19 +349,33 @@ impl Drop for UnleasedEnd {
 }
 
 impl OwedSend {
+    const UNSENT: u8 = 0;
+    const SENDING: u8 = 1;
+    const SENT: u8 = 2;
+
     #[inline]
     fn of(send: SendOwed, unobservable: bool) -> Self {
         Self {
             send,
-            sent: AtomicBool::new(false),
+            sent: AtomicU8::new(Self::UNSENT),
             sent_at: AtomicU64::new(0),
             unobservable,
             end: Mutex::new(EndHandle::None),
         }
     }
 
+    fn wait_sent(&self) -> Option<u64> {
+        loop {
+            match self.sent.load(Ordering::Acquire) {
+                Self::UNSENT => return None,
+                Self::SENT => return Some(self.sent_at.load(Ordering::Relaxed)),
+                _ => std::hint::spin_loop(),
+            }
+        }
+    }
+
     fn into_slot(self, worker: Arc<dyn Worker>) -> SideSlot {
-        if self.sent.load(Ordering::Acquire) {
+        if self.sent.load(Ordering::Acquire) != Self::UNSENT {
             return SideSlot::Sent(Some((self.send.door(), self.send.target(), None)));
         }
         let mut placement = Placement::alone(worker, "");
@@ -377,14 +394,30 @@ impl OwedSend {
         })
     }
 
+    fn credit_for_guard(&self, worker: &Arc<dyn Worker>, sent: u64) -> Option<Arc<UnleasedCredit>> {
+        let mut slot = self.end.lock();
+        match &*slot {
+            EndHandle::None => {
+                let c = self.new_credit(worker, sent);
+                *slot = EndHandle::Kept(Arc::clone(&c));
+                Some(c)
+            }
+            EndHandle::Lazy(c) => {
+                let c = Arc::clone(c);
+                *slot = EndHandle::Kept(Arc::clone(&c));
+                Some(c)
+            }
+            EndHandle::Kept(c) => Some(Arc::clone(c)),
+            EndHandle::Taken(w) => w.upgrade(),
+        }
+    }
+
     #[inline(never)]
     fn attach_end(&self, guard: WorkerLoadGuard, end: (u64, u32, bool)) -> WorkerLoadGuard {
         let (sent, ends, counts) = end;
-        let credit = counts.then(|| {
-            let c = self.new_credit(guard.worker(), sent);
-            *self.end.lock() = EndHandle::Kept(Arc::clone(&c));
-            c
-        });
+        let credit = counts
+            .then(|| self.credit_for_guard(guard.worker(), sent))
+            .flatten();
         guard.keeping_with_release(Box::new(UnleasedEnd {
             door: self.send.door(),
             sent: self.send.end_record(),
@@ -394,18 +427,18 @@ impl OwedSend {
     }
 
     fn credit_end(&self, worker: &Arc<dyn Worker>) -> RequestEnd {
-        if !self.sent.load(Ordering::Acquire) {
+        let Some(sent_at) = self.wait_sent() else {
             return RequestEnd::default();
-        }
+        };
         let mut slot = self.end.lock();
         match &*slot {
-            EndHandle::Kept(c) => RequestEnd::from_unleased(Arc::clone(c)),
-            EndHandle::Weak(w) => w
+            EndHandle::Lazy(c) | EndHandle::Kept(c) => RequestEnd::from_unleased(Arc::clone(c)),
+            EndHandle::Taken(w) => w
                 .upgrade()
                 .map_or_else(RequestEnd::default, RequestEnd::from_unleased),
             EndHandle::None => {
-                let c = self.new_credit(worker, self.sent_at.load(Ordering::Acquire));
-                *slot = EndHandle::Weak(Arc::downgrade(&c));
+                let c = self.new_credit(worker, sent_at);
+                *slot = EndHandle::Lazy(Arc::clone(&c));
                 RequestEnd::from_unleased(c)
             }
         }
@@ -413,12 +446,14 @@ impl OwedSend {
 
     fn take_kept(&self) -> Option<Arc<UnleasedCredit>> {
         let mut slot = self.end.lock();
-        let prev = std::mem::replace(&mut *slot, EndHandle::Weak(Weak::new()));
-        if let EndHandle::Kept(c) = prev {
-            return Some(c);
+        let taken = match &*slot {
+            EndHandle::Kept(c) => Arc::downgrade(c),
+            _ => return None,
+        };
+        match std::mem::replace(&mut *slot, EndHandle::Taken(taken)) {
+            EndHandle::Kept(c) => Some(c),
+            _ => None,
         }
-        *slot = prev;
-        None
     }
 
     #[cold]
@@ -446,7 +481,7 @@ impl OwedSend {
     #[cold]
     #[inline(never)]
     fn ahead(&self, worker: Arc<dyn Worker>, key: Option<&str>) -> WorkerLoadGuard {
-        if self.sent.load(Ordering::Acquire) {
+        if self.sent.load(Ordering::Acquire) != Self::UNSENT {
             return WorkerLoadGuard::with_key(worker, key);
         }
         let door = self.send.door();
@@ -459,11 +494,21 @@ impl OwedSend {
 
     #[inline]
     fn send(&self, guard: WorkerLoadGuard, keeping_end: bool) -> WorkerLoadGuard {
-        if self.sent.swap(true, Ordering::AcqRel) {
+        if self
+            .sent
+            .compare_exchange(
+                Self::UNSENT,
+                Self::SENDING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            let _ = self.wait_sent();
             return self.extra_guard(guard);
         }
         let sent = self.send.sent_at(Instant::now());
-        self.sent_at.store(sent.at_micros, Ordering::Release);
+        self.sent_at.store(sent.at_micros, Ordering::Relaxed);
         let mut ends = 0;
         let (reads_in_flight, counts_ended) = self.send.door().sent(|e| {
             ends = e;
@@ -475,6 +520,7 @@ impl OwedSend {
         } else {
             guard
         };
+        self.sent.store(Self::SENT, Ordering::Release);
         if ends == 0 && (reads_in_flight || self.unobservable) {
             return self.attach_in_flight_drop(guard);
         }
@@ -1270,7 +1316,7 @@ impl Placed {
         debug_assert!(
             match self.engine.as_deref() {
                 Some(Kept::Engine(engine)) => !engine.side.lock().is_unsent(),
-                Some(Kept::Send(owed)) => owed.sent.load(Ordering::Relaxed),
+                Some(Kept::Send(owed)) => owed.sent.load(Ordering::Relaxed) != OwedSend::UNSENT,
                 _ => true,
             },
             "a worker is handed on behind its guard"
@@ -1672,7 +1718,7 @@ impl Placed {
     pub fn keeps_side(&self) -> bool {
         match self.engine.as_deref() {
             Some(Kept::Engine(engine)) => engine.side.lock().is_unsent(),
-            Some(Kept::Send(owed)) => !owed.sent.load(Ordering::Relaxed),
+            Some(Kept::Send(owed)) => owed.sent.load(Ordering::Relaxed) == OwedSend::UNSENT,
             _ => false,
         }
     }

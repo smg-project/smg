@@ -130,6 +130,7 @@ fn unsupported_under_controller(script: &[Step]) -> Option<(usize, &'static str)
                 "`until.report_read`"
             }
             Step::Health(_) => "`health`",
+            Step::Reports(_) => "`reports`",
             Step::Spec(_) => "`spec`",
             _ => return None,
         };
@@ -653,6 +654,7 @@ impl Cell {
                 },
                 Step::StateLoad(state) => state.check(&known).with_context(at)?,
                 Step::Health(health) => known(&health.worker).with_context(at)?,
+                Step::Reports(reports) => known(&reports.worker).with_context(at)?,
                 Step::Spec(spec) => {
                     if gateways.len() > 1 {
                         return Err(not_supported_yet("`spec` with more than one gateway"))

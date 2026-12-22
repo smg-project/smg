@@ -1854,6 +1854,49 @@ mod in_process {
                 (classic_allocs + OWED_SEND, classic_allocs + OWED_SEND),
                 "{preset}: thread-local slot stays warm after concurrent burst"
             );
+            let keeping_end_serve = || {
+                let placement = engine.place(&request).expect("a worker of the list");
+                let placed = smg_grand_central::tracking::Placed::try_from(placement)
+                    .expect("single placement");
+                let guard = placed.guard_keeping_end(None);
+                placed.ended(200, || true);
+                drop((guard, placed));
+            };
+            keeping_end_serve();
+            for _ in 0..64 {
+                let freed = frees();
+                let ((), allocations) = allocations_during(keeping_end_serve);
+                assert_eq!(
+                    (allocations, frees() - freed),
+                    (
+                        classic_allocs + OWED_SEND + 2,
+                        classic_allocs + OWED_SEND + 2
+                    ),
+                    "{preset}: guard_keeping_end + ended adds UnleasedCredit Arc and UnleasedEnd Box"
+                );
+            }
+            let lazy_end_serve = || {
+                let placement = engine.place(&request).expect("a worker of the list");
+                let placed = smg_grand_central::tracking::Placed::try_from(placement)
+                    .expect("single placement");
+                let guard = placed.guard(None);
+                let end = placed.end_of(|| smg_grand_central::tracking::RequestEnd::of(&guard));
+                end.report(200, || true);
+                drop((end, guard, placed));
+            };
+            lazy_end_serve();
+            for _ in 0..64 {
+                let freed = frees();
+                let ((), allocations) = allocations_during(lazy_end_serve);
+                assert_eq!(
+                    (allocations, frees() - freed),
+                    (
+                        classic_allocs + OWED_SEND + 1,
+                        classic_allocs + OWED_SEND + 1
+                    ),
+                    "{preset}: guard + end_of adds UnleasedCredit Arc alone"
+                );
+            }
         }
     }
 
