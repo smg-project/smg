@@ -3329,13 +3329,15 @@ fn load_limits_indexes_models_past_inline_scan_threshold() {
     let now = Instant::now();
     let mut created = Vec::new();
     for adm in 0..2 {
-        for m in 0..6 {
+        for m in 0..=super::SMALL_ROOMS {
             let model = format!("indexed-model-{adm}-{m}");
             let lim = admitted.load_limits(adm, &model).expect("load limits");
             created.push((adm, model, lim));
         }
+        let rooms = admitted.admissions[adm].rooms.load();
+        assert!(matches!(&**rooms, super::KnownRooms::Map(_)));
     }
-    assert_eq!(created.len(), 12);
+    assert_eq!(created.len(), 2 * (super::SMALL_ROOMS + 1));
 
     let mut lists = Vec::new();
     for (i, (adm, model, lim)) in created.iter().enumerate() {
@@ -3355,11 +3357,15 @@ fn load_limits_indexes_models_past_inline_scan_threshold() {
     }
     {
         let kept = admitted.kept.lock();
-        assert_eq!(kept.known_by_number.len(), 12);
+        assert_eq!(kept.known_by_number.len(), created.len());
         for (adm, model, lim) in &created {
             let idx = kept.known_by_number[&lim.number()];
             assert!(Arc::ptr_eq(&kept.known[idx].load_limits, lim));
-            assert_eq!(kept.known_by_model[*adm][model.as_str()], idx);
+            let published = admitted.admissions[*adm].rooms.load();
+            assert!(Arc::ptr_eq(
+                published.get(model.as_str()).expect("published room"),
+                lim
+            ));
         }
     }
     drop(lists);
@@ -4519,4 +4525,218 @@ fn request_room_rejects_uncapped_request_while_invalidated_during_restate_window
         Some(false),
         "after restate publishes fresh room 300, uncapped request fits again"
     );
+}
+
+fn enforcing_spec(limit: u32) -> crate::document::AppliedSpec {
+    use serde_json::json;
+
+    use crate::{
+        document::{
+            spec::{Admission, PolicySpec},
+            AppliedSpec,
+        },
+        stages::registry::StageRegistry,
+    };
+
+    let mut document = PolicySpec::preset("round_robin").expect("preset");
+    let admission: Admission = serde_json::from_value(json!({
+        "load_limits": { "single": [{ "limit": limit, "metrics": [{ "name": "sent.requests" }] }] },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+        },
+    }))
+    .expect("admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin().holding_requests();
+    AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates")
+}
+
+#[test]
+fn load_limits_and_room_serve_existing_rooms_without_locking_kept() {
+    use std::sync::mpsc;
+
+    use crate::engine::view::Phase;
+
+    let spec = Arc::new(enforcing_spec(4));
+    let admitted = spec.engine().admitted().expect("admission on");
+    assert!(matches!(
+        &**admitted.admissions[0].rooms.load(),
+        super::KnownRooms::Empty
+    ));
+    let mut created: Vec<(String, Arc<LoadLimits>)> = Vec::new();
+    for target_len in [1usize, 4, 12] {
+        while created.len() < target_len {
+            let model = format!("room-model-{}", created.len());
+            let lim = admitted.load_limits(0, &model).expect("room created");
+            created.push((model, lim));
+        }
+        let rooms = admitted.admissions[0].rooms.load();
+        match target_len {
+            1 => assert!(matches!(&**rooms, super::KnownRooms::Single(..))),
+            4 => assert!(matches!(&**rooms, super::KnownRooms::Small(..))),
+            _ => assert!(matches!(&**rooms, super::KnownRooms::Map(_))),
+        }
+        drop(rooms);
+        let models: Vec<String> = created.iter().map(|(m, _)| m.clone()).collect();
+        let (tx, rx) = mpsc::channel();
+        let spec_t = Arc::clone(&spec);
+        let kept = admitted.kept.lock();
+        let handle = thread::spawn(move || {
+            let adm = spec_t.engine().admitted().expect("admission on");
+            let found: Vec<_> = models
+                .iter()
+                .map(|m| {
+                    let direct = adm.load_limits(0, m).expect("existing load_limits");
+                    let via_room = adm
+                        .room(spec_t.engine(), "batch", m, Phase::Single)
+                        .expect("existing room");
+                    (direct, via_room)
+                })
+                .collect();
+            let _ = tx.send(found);
+        });
+        let outcome = rx.recv_timeout(Duration::from_secs(2));
+        drop(kept);
+        handle.join().expect("lookup thread joins");
+        let found = outcome.expect("existing room lookup must not block on Admitted::kept");
+        assert_eq!(found.len(), created.len());
+        for ((_, expected), (direct, via_room)) in created.iter().zip(&found) {
+            assert!(Arc::ptr_eq(expected, direct));
+            assert!(Arc::ptr_eq(expected, via_room));
+        }
+    }
+}
+
+#[test]
+fn ticket_give_up_under_tickets_file_does_not_block_on_admitted_kept() {
+    use std::sync::mpsc;
+
+    use crate::{
+        engine::{
+            in_process::{lists::PublishedList, InProcess, WorkerLists},
+            PlaceRequest, Unplaced,
+        },
+        tracking::lease::ReleaseReason,
+    };
+
+    let spec = enforcing_spec(1);
+    let admitted = Arc::clone(spec.engine().admitted().expect("admission on"));
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([ready_worker("http://giveup-w0:8000", MODEL)]);
+    let list = PublishedList::new(workers);
+    let mut req = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+    req.priority = -100;
+    let first = engine.place(&req).expect("first request fills limit");
+    let ticket = match engine.place(&req) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("expected held ticket, got {other:?}"),
+    };
+
+    let room = Arc::clone(
+        admitted.admissions[0]
+            .rooms
+            .load()
+            .get(MODEL)
+            .expect("existing room"),
+    );
+    assert!(room.has_waiters());
+
+    let (tx, rx) = mpsc::channel();
+    let kept = admitted.kept.lock();
+    let handle = thread::spawn(move || {
+        engine.give_up(ticket, ReleaseReason::Abandoned);
+        let _ = tx.send(());
+    });
+    let outcome = rx.recv_timeout(Duration::from_secs(2));
+    drop(kept);
+    handle.join().expect("give_up thread joins");
+    outcome.expect("ticket give_up under Tickets::file must not block on Admitted::kept");
+    assert!(!room.has_waiters());
+    drop(first);
+    let mut client_ends = 0;
+    admitted.tickets(|row| {
+        if let Some((_, ends)) = row.ended.iter().flatten().find(|(b, _)| *b == Some(-100)) {
+            client_ends += ends[TicketEnd::Client as usize];
+        }
+    });
+    assert_eq!(client_ends, 1);
+}
+
+#[test]
+fn concurrent_first_creation_returns_same_room_across_lookup_tiers() {
+    use std::sync::{atomic::AtomicBool, Barrier};
+
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "race",
+        (i32::MIN, -1),
+        vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    let admitted = Arc::new(admitted);
+    let mut expected: Vec<(String, Arc<LoadLimits>)> = Vec::new();
+    const THREADS: usize = 8;
+    for idx in 0..12usize {
+        let model = format!("race-model-{idx}");
+        let barrier = Arc::new(Barrier::new(THREADS + 1));
+        let stop_reader = Arc::new(AtomicBool::new(false));
+        let prior: Vec<(String, Arc<LoadLimits>)> = expected.clone();
+        let reader_adm = Arc::clone(&admitted);
+        let reader_stop = Arc::clone(&stop_reader);
+        let reader_bar = Arc::clone(&barrier);
+        let reader = thread::spawn(move || {
+            reader_bar.wait();
+            while !reader_stop.load(Relaxed) {
+                for (name, lim) in &prior {
+                    let got = reader_adm.load_limits(0, name).expect("published room");
+                    assert!(Arc::ptr_eq(lim, &got));
+                }
+                thread::yield_now();
+            }
+        });
+        let creators: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let adm = Arc::clone(&admitted);
+                let bar = Arc::clone(&barrier);
+                let name = model.clone();
+                thread::spawn(move || {
+                    bar.wait();
+                    adm.load_limits(0, &name).expect("created room")
+                })
+            })
+            .collect();
+        let results: Vec<_> = creators
+            .into_iter()
+            .map(|h| h.join().expect("creator joins"))
+            .collect();
+        stop_reader.store(true, Relaxed);
+        reader.join().expect("reader joins");
+        let first = &results[0];
+        for other in &results[1..] {
+            assert!(Arc::ptr_eq(first, other));
+        }
+        expected.push((model, Arc::clone(first)));
+    }
+    let snap_before = admitted.admissions[0].rooms.load_full();
+    assert!(matches!(&*snap_before, super::KnownRooms::Map(_)));
+    for (name, lim) in &expected {
+        let again = admitted.load_limits(0, name).expect("cached room");
+        assert!(Arc::ptr_eq(lim, &again));
+    }
+    assert!(Arc::ptr_eq(
+        &snap_before,
+        &admitted.admissions[0].rooms.load_full()
+    ));
+    let kept = admitted.kept.lock();
+    assert_eq!(kept.known.len(), 12);
+    assert_eq!(kept.known_by_number.len(), 12);
+    for (name, lim) in &expected {
+        let idx = kept.known_by_number[&lim.number()];
+        assert!(Arc::ptr_eq(&kept.known[idx].load_limits, lim));
+        assert_eq!(&*kept.known[idx].model, name.as_str());
+    }
 }
