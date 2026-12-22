@@ -600,24 +600,98 @@ fn fleet_wire() -> WireConstraint {
 }
 
 #[tokio::test]
-async fn a_request_the_stage_does_not_ask_waits_for_nobody() {
+async fn a_gateway_under_a_controller_asks_it_for_a_named_encode_request() {
     let served = served().await;
-    let told = fleet(8990);
+    let told = [
+        fit(8990, WorkerType::Encode),
+        fit(8991, WorkerType::Encode),
+        fit(8992, WorkerType::Prefill),
+        fit(8993, WorkerType::Prefill),
+        fit(8994, WorkerType::Decode),
+        fit(8995, WorkerType::Decode),
+    ];
     for worker in &told {
         served.tell(worker.as_ref());
     }
+    let generation = served
+        .holder
+        .registry()
+        .model_generation(MODEL)
+        .expect("the controller holds the model's members");
+    let order = |role: Role| -> Vec<String> {
+        served
+            .holder
+            .lent(&generation, role)
+            .workers
+            .iter()
+            .map(|worker| worker.url().to_owned())
+            .collect()
+    };
+    let prefills = order(Role::Prefill);
+    let decodes = order(Role::Decode);
+    assert_eq!((prefills.len(), decodes.len()), (2, 2));
+
     let (app, stage) = encode_gateway(Some(served.address)).await;
-    following(&app, 3).await;
+    following(&app, 6).await;
     let asked = the_controller_places(&stage).await;
     assert!(asked.polls > 1, "an ask waits for its answer");
-    let [_, prefill, decode] = told.map(|worker| worker.url().to_owned());
-    let pair = (prefill, decode);
 
-    let mut naming = HeaderMap::new();
-    naming.insert("x-smg-target-worker", HeaderValue::from_static("0"));
-    let selected = select_one(&stage, one_image(None), Some(&naming)).await;
-    let selected = selected.map(|one| (one.placed, one.pair == pair, one.polls));
-    assert_eq!(selected, Ok(((0, 1), true, 1)), "names its worker");
+    let image: &[Vec<u8>] = &[vec![7]];
+    for (index, number) in [(0usize, "0"), (1usize, "1")] {
+        let mut naming = HeaderMap::new();
+        naming.insert("x-smg-target-worker", HeaderValue::from_static(number));
+        let (selected, _let_go) =
+            the_controller_places_of(&stage, image, one_image(None), Some(&naming)).await;
+        assert_eq!(
+            selected.placed,
+            (1, 0),
+            "number {number}: controller placed"
+        );
+        assert_eq!(
+            selected.pair,
+            (prefills[index].clone(), decodes[index].clone()),
+            "number {number}: pair matches controller list order"
+        );
+        assert!(
+            !selected.encoder.is_empty(),
+            "number {number}: encoder named"
+        );
+        assert!(
+            selected.tells_end,
+            "number {number}: controller lease active"
+        );
+        assert!(selected.polls > 1, "number {number}: waited for controller");
+    }
+
+    for number in ["2", "one"] {
+        let mut naming = HeaderMap::new();
+        naming.insert("x-smg-target-worker", HeaderValue::from_static(number));
+        let refused = select_one(&stage, one_image(None), Some(&naming))
+            .await
+            .err();
+        assert_eq!(
+            refused,
+            Some(StatusCode::SERVICE_UNAVAILABLE),
+            "number {number}: out-of-range target sheds"
+        );
+    }
+
+    let first_prefill = served
+        .holder
+        .registry()
+        .get_by_url(&prefills[0])
+        .expect("controller holds first prefill");
+    first_prefill.set_overloaded(true);
+    let mut target_zero = HeaderMap::new();
+    target_zero.insert("x-smg-target-worker", HeaderValue::from_static("0"));
+    let (selected, _let_go) =
+        the_controller_places_of(&stage, image, one_image(None), Some(&target_zero)).await;
+    assert_eq!(
+        selected.placed,
+        (1, 0),
+        "overloaded prefill skipped by controller"
+    );
+    assert_eq!(selected.pair, (prefills[1].clone(), decodes[0].clone()));
     assert!(stands(&app), "the session stood throughout");
 
     served.stopped().await;

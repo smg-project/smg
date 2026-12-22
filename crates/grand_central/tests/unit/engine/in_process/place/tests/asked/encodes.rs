@@ -406,8 +406,8 @@ async fn a_column_of_another_length_is_declined_as_the_hosts_engine_declines_it(
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_encode_request_that_names_its_worker_is_the_hosts_to_decide() {
-    let mut peer = Peer::new(1);
+async fn an_encode_request_that_names_its_worker_is_asked_with_its_number() {
+    let mut peer = Peer::new(6);
     peer.read_hello().await;
     let ring = "consistent_hashing";
     let document = PolicySpec::epd_presets("round_robin", ring, ring).expect("the presets");
@@ -415,38 +415,79 @@ async fn an_encode_request_that_names_its_worker_is_the_hosts_to_decide() {
     let host = &pair.host;
     let lists = pair.lists(&Open);
     let three = EncodeLists::of(lists, pair.encoders.lent(), &[HANDS; 2], &[1, 1]);
-    let headers = [(target::TARGET, "1")];
-    let keys = [Identity::NONE];
+    let mixed = [
+        Identity::plain("img-0"),
+        Identity::NONE,
+        Identity::hashed(7),
+    ];
     let items = EncodeItems {
-        keys: &keys,
+        keys: &mixed,
         ..EncodeItems::default()
     };
-    let naming = |encode| PlaceRequest {
-        headers: &headers,
+    let request = |id, headers, encode| PlaceRequest {
+        request_id: Some(id),
+        headers,
         encode,
         ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
     };
-    let with_items = PlaceRequest {
-        request_id: Some(ID),
-        ..naming(Some(items))
-    };
-    let asked = host.ask(&with_items).await;
-    let unsent = poll(pin!(peer.requests.next())).is_pending();
-    assert!(
-        unsent,
-        "an encode request that names its worker is not asked"
-    );
-    let placed =
-        |placed: Placement<'_>| (placed.profile.to_owned(), placed.worker.url().to_owned());
-    let own = host.engine.place(&with_items).map(placed);
-    assert_eq!(asked.place(&with_items).map(placed), own);
-    assert!(silent(&mut peer));
 
-    let no_item = PlaceRequest {
-        request_id: Some(ID),
-        ..naming(None)
-    };
-    let sent = host.frame(&mut peer, &no_item);
+    let target_one = [(target::TARGET, "1")];
+    let with_items = request("\u{1}", &target_one, Some(items));
+    let told = pairs_of(&[pair.rows(1)]);
+    let beside = Some(placed_on(
+        &[pair.encoder(0).0, pair.encoder(1).0, pair.encoder(0).0],
+        false,
+    ));
+    let (sent, asked) = host
+        .asked_beside(&mut peer, &with_items, told, beside)
+        .await;
+    assert_eq!(sent.named_worker, Some(1));
+    let encoded = sent.encode.expect("an encode request's items");
+    let forms: Vec<bool> = encoded.keys.iter().map(|key| key.form.is_some()).collect();
+    assert_eq!(forms, [true, false, true], "mixed keyed and unkeyed items");
+    let placement = asked.place(&with_items).expect("a controller placement");
+    assert_eq!(placement.profile, "controller");
+    let (worker, decode) = pair.workers(1);
+    assert!(Arc::ptr_eq(&placement.worker, worker));
+    assert!(Arc::ptr_eq(
+        placement.decode.as_ref().expect("a pair's decode"),
+        decode
+    ));
+    let encoders = placement.encoders.workers();
+    assert_eq!(encoders.len(), 3);
+    assert!(Arc::ptr_eq(&encoders[0], pair.encoder(0).1));
+    assert!(Arc::ptr_eq(&encoders[1], pair.encoder(1).1));
+    assert!(Arc::ptr_eq(&encoders[2], pair.encoder(0).1));
+    assert!(matches!(
+        report(&mut peer).await,
+        Frame::Dispatched(said) if said.side == i32::from(proto::Side::Encode)
+    ));
+    drop(placement);
+    assert_eq!(report(&mut peer).await, released_whole(Reason::Abandoned));
+
+    let bad_target = [(target::TARGET, "one")];
+    let bad = request("\u{2}", &bad_target, Some(items));
+    let shed = Answer::Decision(proto::Decision {
+        outcome: Some(Told::Shed(proto::Shed {
+            reason: proto::ShedReason::NoEndpoints.into(),
+            emptied_by: TARGET_WORKER.to_owned(),
+            retry_after_secs: 1,
+            ..proto::Shed::default()
+        })),
+        ..proto::Decision::default()
+    });
+    let (sent, asked) = host.asked_beside(&mut peer, &bad, shed, None).await;
+    assert_eq!(
+        (sent.named_worker, sent.encode.is_some()),
+        (Some(u32::MAX), true)
+    );
+    assert_eq!(asked.place(&bad).err(), Some(target::MISSED));
+
+    let empty_target = [(target::TARGET, "")];
+    let sent = host.frame(&mut peer, &request("\u{3}", &empty_target, Some(items)));
+    assert_eq!((sent.named_worker, sent.encode.is_some()), (None, true));
+
+    let sent = host.frame(&mut peer, &request("\u{4}", &target_one, None));
     assert_eq!((sent.named_worker, sent.encode.is_none()), (Some(1), true));
 }
 

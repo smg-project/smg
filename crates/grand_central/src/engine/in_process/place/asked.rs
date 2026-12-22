@@ -34,7 +34,7 @@ use crate::{
             pair::PairLists,
             series::ByHost,
             tickets::{self, Again},
-            InProcess, Loaded, WorkerLists,
+            InProcess, WorkerLists,
         },
         records::worker_id,
         view::{fingerprint, WorkerId},
@@ -402,27 +402,10 @@ fn frame<G: Generation>(
     } else {
         Some(DecisionUnavailable::Ended)
     };
-    let names = |own: Loaded<'static, '_>| {
-        if !own.document.spec.names_target() {
-            return Ok(None);
-        }
-        target::stated(own, request).map_err(|_| None::<DecisionUnavailable>)
-    };
-    let items = request.encode.filter(|_| decode_of.is_none());
     if let Some(cause) = refused {
-        // Even a blocked encode ask with items must check for a worker named by a side.
-        // That local rule takes precedence over the link failure.
-        let by_rule = items.is_some() && {
-            let document = engine.in_force();
-            let crossing = match profile {
-                Names::Stated(name) if crosses(link, name) => Some(name),
-                _ => None,
-            };
-            let taken = names(engine.under(&document))?;
-            taken.is_some_and(|(_, taken)| side_named(engine, &document, request, taken, crossing))
-        };
-        return Err((!by_rule).then_some(cause));
+        return Err(Some(cause));
     }
+    let items = request.encode.filter(|_| decode_of.is_none());
     let read_by = match request.demands.runtime {
         0 => HeldRows::AsStated,
         held => {
@@ -452,13 +435,11 @@ fn frame<G: Generation>(
     // The link rechecks the name under its send lock; a downgrade below protocol 3 strips the name
     // but leaves the computed positions.
     let names_profile = crosses(link, name);
-    let named = names(own)?;
-    if let (Some((_, taken)), Some(_)) = (named, items) {
-        let crossing = names_profile.then_some(name);
-        if side_named(engine, &document, request, taken, crossing) {
-            return Err(None);
-        }
-    }
+    let named = if spec.names_target() {
+        target::stated(own, request).map_err(|_| None::<DecisionUnavailable>)?
+    } else {
+        None
+    };
     let rows = tried_rows(objects, lists.into_iter().flatten(), request.tried);
     let made = Made {
         budget_micros,
@@ -533,23 +514,6 @@ fn frame<G: Generation>(
 
 fn crosses(link: &Link, name: &[u8]) -> bool {
     !name.is_empty() && reads_names(link.welcome().protocol)
-}
-
-#[cold]
-#[inline(never)]
-fn side_named(
-    engine: &'static InProcess,
-    document: &InForce,
-    request: &PlaceRequest<'_>,
-    taken: Option<u32>,
-    name: Option<&[u8]>,
-) -> bool {
-    let deciding = match name.map(|name| engine.named_under(document, request, name)) {
-        None | Some(Ok((None | Some((None, _)), _))) => document,
-        Some(Ok((Some((Some(held), _)), _))) => held,
-        Some(Err(_)) => return false,
-    };
-    target::a_side_reads(engine.under(deciding), request, taken)
 }
 
 #[cold]

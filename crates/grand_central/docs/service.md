@@ -705,7 +705,7 @@ It builds the protocol and the clients, and no part of the controller.
   A decode the gateway's own engine placed asks the service nothing.
 
 - An encode request that names a LoRA adapter, or asks for selected-token scores, is held to the one runtime that serves it, and is asked under that hold.
-  One with an item that names its worker is not asked.
+  One with an item that names its worker is asked too.
   A retry selects its pair alone and is asked too.
 
 - With no session, no answer in time or no target it can send to, the gateway's own engine decides over the followed list, under the policy spec the service pushes.
@@ -1944,8 +1944,7 @@ let placement = asked.place(&request)?;
 - Each call sends the controller one request with its hard demands.
   The gateway checks the answer against its local rules.
 
-- The call asks for a single request, for a pair and for an encode request.
-  The host's engine decides an encode request that names its worker.
+- The call asks for a single request, for a pair and for an encode request, including one that names its worker.
 
 - A request with items beside facts or classes of another length than their list is not asked.
   The host's engine declines it.
