@@ -34,6 +34,13 @@ use crate::{
 
 /// Scored `(publication, published_at, complete_ranks)` for O(1) completion-credit checks.
 pub type ScoredCoverage = (u64, Instant, Option<(usize, Instant)>);
+/// Live worker report with sample anchor, local baseline, and optional per-rank freshness instants.
+pub type FreshLoadReport<'a> = (
+    &'a WorkerLoadResponse,
+    Instant,
+    Option<usize>,
+    Option<&'a [Option<Instant>]>,
+);
 /// The watch guard must not be held across a scan.
 pub type LoadReceiver = watch::Receiver<Arc<LoadSnapshot>>;
 
@@ -51,9 +58,14 @@ impl LoadOutcome {
         Self::Report(Reading::new(load, sampled_at, SampleState::Live))
     }
 
-    pub(super) fn with_revision(mut self, revision: u64) -> Self {
+    pub(super) fn with_push(
+        mut self,
+        revision: u64,
+        rank_fresh_at: Option<Arc<[Option<Instant>]>>,
+    ) -> Self {
         if let Self::Report(sample) = &mut self {
             sample.revision = revision;
+            sample.rank_fresh_at = rank_fresh_at;
         }
         self
     }
@@ -89,6 +101,7 @@ enum SampleState {
 pub(super) struct Reading {
     load: Arc<WorkerLoadResponse>,
     sampled_at: Instant,
+    rank_fresh_at: Option<Arc<[Option<Instant>]>>,
     revision: u64,
     /// `None` when unknown or built from synthetic test fixtures without live workers.
     local_at_sample: Option<usize>,
@@ -115,6 +128,7 @@ impl Reading {
         Self {
             load,
             sampled_at,
+            rank_fresh_at: None,
             revision: 0,
             local_at_sample: None,
             state,
@@ -145,8 +159,13 @@ impl Reading {
         if !self.scored() {
             return None;
         }
-        let recent = failed_at
-            .is_some_and(|now| now.saturating_duration_since(self.sampled_at) < KEPT_REPORT_LIFE);
+        let fresh_at = self
+            .rank_fresh_at
+            .as_deref()
+            .and_then(|r| r.iter().flatten().copied().max())
+            .map_or(self.sampled_at, |t| t.max(self.sampled_at));
+        let recent =
+            failed_at.is_some_and(|now| now.saturating_duration_since(fresh_at) < KEPT_REPORT_LIFE);
         let next = if recent && self.busy {
             SampleState::KeptForScoring
         } else {
@@ -442,23 +461,35 @@ impl LoadSnapshot {
         Some((sample.load.as_ref(), sample.sampled_at))
     }
 
-    /// Monotonic revision of the worker's live report (`0` when unrevised).
-    pub fn report_revision(&self, url: &str) -> u64 {
-        self.entries
-            .get(url)
-            .and_then(LoadEntry::live)
-            .map_or(0, |s| s.revision)
+    /// Live report of `url` with its sample instant and monotonic revision (`0` when unrevised).
+    pub fn report_with_revision(&self, url: &str) -> Option<(&WorkerLoadResponse, Instant, u64)> {
+        let s = self.entries.get(url)?.live()?;
+        Some((&s.load, s.sampled_at, s.revision))
     }
 
-    /// Monotonic revision of `worker`'s current publication (`0` when absent or unrevised).
-    pub fn report_revision_for(&self, worker: &Arc<dyn Worker>) -> u64 {
-        let entry = self
+    /// Like [`Self::update_for`], returning the monotonic revision in the same URL lookup.
+    pub fn update_with_revision_for(&self, w: &Arc<dyn Worker>) -> Option<(LoadUpdate<'_>, u64)> {
+        let e = self
             .entries
-            .get(worker.url())
-            .filter(|e| e.matches_worker(worker.as_ref()));
-        entry
-            .and_then(|e| e.sample.as_ref())
-            .map_or(0, |s| s.revision)
+            .get(w.url())
+            .filter(|e| e.matches_worker(&**w))?;
+        Some((e.update(), e.sample.as_ref().map_or(0, |s| s.revision)))
+    }
+
+    /// Like [`Self::report_for_worker`], with per-rank receipt freshness when newer than `sampled_at`.
+    #[inline]
+    pub fn report_fresh_for_worker(&self, w: &Arc<dyn Worker>) -> Option<FreshLoadReport<'_>> {
+        let e = self
+            .entries
+            .get(w.url())
+            .filter(|e| e.matches_worker(&**w))?;
+        let s = e.live()?;
+        Some((
+            &s.load,
+            s.sampled_at,
+            s.local_at_sample,
+            s.rank_fresh_at.as_deref(),
+        ))
     }
 
     /// The live or retained report of `worker`, only if `worker` produced it; a failed poll retains
@@ -2725,5 +2756,42 @@ mod tests {
         let synthetic = LoadSnapshot::from_loads_for_test(vec![]);
         assert!(synthetic.changed().is_none());
         assert!(synthetic.changed_since(c1).is_none());
+    }
+
+    #[test]
+    fn retained_state_uses_receipt_freshness_when_burst_anchor_exceeds_kept_life() {
+        let now = Instant::now();
+        let old_anchor = now
+            .checked_sub(KEPT_REPORT_LIFE + std::time::Duration::from_secs(5))
+            .expect("monotonic clock past KEPT_REPORT_LIFE + 5s");
+        let load = Arc::new(WorkerLoadResponse {
+            dp_rank_count: 1,
+            sampled_at: Some(old_anchor),
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 2,
+                sampled_at: Some(old_anchor),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let LoadOutcome::Report(buffered) =
+            LoadOutcome::report(Arc::clone(&load)).with_push(1, Some(Arc::from([Some(now)])))
+        else {
+            panic!("expected report outcome");
+        };
+        assert_eq!(
+            buffered.retained_state(Some(now)),
+            Some(SampleState::KeptForScoring),
+            "freshly received busy burst report must stay KeptForScoring despite old burst anchor"
+        );
+        let LoadOutcome::Report(genuinely_old) = LoadOutcome::report(load) else {
+            panic!("expected report outcome");
+        };
+        assert_eq!(
+            genuinely_old.retained_state(Some(now)),
+            Some(SampleState::AdmissionOnly),
+            "genuinely stale report without newer receipt freshness must still demote"
+        );
     }
 }

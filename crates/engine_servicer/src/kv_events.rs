@@ -1923,6 +1923,7 @@ impl Subscriber {
             }
         }
         add_queue_age(&mut batch, measured_at);
+        self.yield_before_next = batch.load.is_some();
         batch
     }
 
@@ -1997,11 +1998,6 @@ impl Subscriber {
         }
     }
 
-    fn emit(&mut self, batch: common::KvEventBatch) -> common::KvEventBatch {
-        self.yield_before_next = batch.load.is_some();
-        batch
-    }
-
     async fn next(&mut self) -> Option<Item> {
         if self.done {
             return None;
@@ -2013,7 +2009,8 @@ impl Subscriber {
         loop {
             if let Some((mut batch, measured_at)) = self.due.pop_front() {
                 add_queue_age(&mut batch, measured_at);
-                return Some(Ok(self.emit(batch)));
+                self.yield_before_next = batch.load.is_some();
+                return Some(Ok(batch));
             }
             match &mut self.snapshot {
                 SnapshotPhase::Building(build) => {
@@ -2055,8 +2052,7 @@ impl Subscriber {
                 SnapshotPhase::Serving { chunks, next, .. } => {
                     if let Some(chunk) = chunks.chunk(*next) {
                         *next += 1;
-                        let batch = self.stamped(chunk);
-                        return Some(Ok(self.emit(batch)));
+                        return Some(Ok(self.stamped(chunk)));
                     }
                     self.snapshot = SnapshotPhase::None;
                 }
@@ -2067,8 +2063,7 @@ impl Subscriber {
                     continue;
                 };
                 self.sent.insert(batch.dp_rank, batch.sequence_number);
-                let batch = self.stamped(batch);
-                return Some(Ok(self.emit(batch)));
+                return Some(Ok(self.stamped(batch)));
             }
             let waited = if self.source.is_some() {
                 let next_tick = self.next_tick;
@@ -2108,8 +2103,7 @@ impl Subscriber {
                         continue;
                     };
                     self.sent.insert(live.rank, live.sequence);
-                    let batch = self.stamped(batch);
-                    return Some(Ok(self.emit(batch)));
+                    return Some(Ok(self.stamped(batch)));
                 }
                 Ok(Live::Restart { generation }) if generation <= self.generation => continue,
                 Ok(Live::Restart { generation }) => return Some(self.restarted(generation)),

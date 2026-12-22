@@ -1599,10 +1599,7 @@ impl Held {
         columns: &[SignalColumn],
     ) -> bool {
         let snapshots = [given, published].into_iter().flatten();
-        let updates = snapshots.filter_map(|loads| {
-            let update = loads.update_for(&self.worker)?;
-            Some((update, loads.report_revision_for(&self.worker)))
-        });
+        let updates = snapshots.filter_map(|loads| loads.update_with_revision_for(&self.worker));
         let newest = updates.max_by_key(|(update, _)| update.publication());
         let Some((update, revision)) = newest.filter(|(u, _)| u.publication() > self.publication)
         else {

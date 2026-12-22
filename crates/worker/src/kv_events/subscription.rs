@@ -57,16 +57,19 @@ pub trait PushedLoadSink: Send + Sync {
         received_at: Instant,
     );
 
-    /// Take a record received at `received_at` whose sample cannot be newer than `sent_by`.
+    /// Take a record received at `received_at` with conservative `sent_by` anchor for `sampled_at`
+    /// dispatch accounting only (not an upper bound on sample time, and never for poll ordering or
+    /// freshness). The default forwards `received_at` unchanged for SemVer safety; monitor sinks
+    /// should override this to call [`WorkerMonitor::apply_pushed_load_sent_by`].
     fn push_load_sent_by(
         self: Arc<Self>,
         worker: &Arc<dyn Worker>,
         dp_rank: i32,
         record: &EngineLoad,
         received_at: Instant,
-        sent_by: Instant,
+        _sent_by: Instant,
     ) {
-        self.push_load(worker, dp_rank, record, received_at.min(sent_by));
+        self.push_load(worker, dp_rank, record, received_at);
     }
 
     /// A sink that forwards records to a monitor must forward this too, to clear prior width
@@ -310,13 +313,11 @@ async fn subscribe_with_deadline(
     }
 }
 
-/// Caps how far an un-drained burst anchor can trail `now`, keeping `sampled_at` inside
-/// `LoadTimeline` (512 entries) and well below `SPILL_REPORT_MAX_AGE` (6 s) during long snapshots.
-const MAX_RECEIPT_LAG: Duration = Duration::from_millis(500);
-
-/// Bounds a gRPC batch's sample anchor against reader stalls and buffered bursts. Only
-/// `Poll::Pending` proves the client receive buffer was drained; immediately ready batches stay
-/// anchored to when the current burst began (capped at [`MAX_RECEIPT_LAG`]).
+/// Bounds a gRPC batch's `sampled_at` anchor against reader stalls and buffered bursts. Only
+/// `Poll::Pending` proves the receive buffer drained; ready batches keep the burst start (real
+/// `received_at` handles freshness separately). If a batch's prefix was buffered at the 256 KiB
+/// stream window edge before `next_batch` starts, the first poll consumes it and returns `Pending`,
+/// so `sent_by` anchors on the tail's wake rather than the prefix's arrival.
 #[derive(Clone, Copy, Debug)]
 struct ReceiptClock {
     track: bool,
@@ -334,8 +335,6 @@ impl ReceiptClock {
         }
         if waited {
             self.since = woken.map_or(now, |at| at.min(now)).max(self.since);
-        } else if let Some(floor) = now.checked_sub(MAX_RECEIPT_LAG) {
-            self.since = self.since.max(floor);
         }
         self.since
     }
@@ -382,37 +381,36 @@ impl<S: Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin> TrackedStrea
     async fn next_batch(
         &mut self,
     ) -> Option<(Result<KvEventBatch, tonic::Status>, Instant, Instant)> {
-        use std::{future::poll_fn, pin::Pin};
-
-        if !self.clock.track {
-            let item = poll_fn(|cx| Pin::new(&mut self.stream).poll_next(cx)).await?;
-            let now = Instant::now();
-            return Some((item, now, now));
-        }
         let mut waited = false;
-        poll_fn(|cx| {
-            {
-                let mut state = self.tracker.0.lock();
-                if !state.0.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
-                    state.0 = Some(cx.waker().clone());
-                }
-                if !waited {
-                    state.1 = None;
-                }
+        std::future::poll_fn(|cx| {
+            if !self.clock.track {
+                return std::pin::Pin::new(&mut self.stream)
+                    .poll_next(cx)
+                    .map(|item| {
+                        let now = Instant::now();
+                        item.map(|batch| (batch, now, now))
+                    });
             }
+            let mut state = self.tracker.0.lock();
+            if !state.0.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+                state.0 = Some(cx.waker().clone());
+            }
+            if !waited {
+                state.1 = None;
+            }
+            drop(state);
             let mut tracked = Context::from_waker(&self.waker);
-            match Pin::new(&mut self.stream).poll_next(&mut tracked) {
+            match std::pin::Pin::new(&mut self.stream).poll_next(&mut tracked) {
                 Poll::Pending => {
                     waited = true;
                     Poll::Pending
                 }
                 Poll::Ready(item) => {
                     let now = Instant::now();
-                    let woken = {
-                        let mut state = self.tracker.0.lock();
-                        state.0 = None;
-                        state.1.take().filter(|_| waited)
-                    };
+                    let mut state = self.tracker.0.lock();
+                    state.0 = None;
+                    let woken = state.1.take().filter(|_| waited);
+                    drop(state);
                     let sent_by = self.clock.receipt(waited, woken, now);
                     Poll::Ready(item.map(|batch| (batch, now, sent_by)))
                 }
@@ -3612,15 +3610,16 @@ mod tests {
         // Reader stalls 200ms while a burst of already-buffered frames accumulates (waited=false).
         assert_eq!(grpc.receipt(false, None, at(300)), at(100));
         assert_eq!(grpc.receipt(false, None, at(301)), at(100));
-        // Sustained burst past MAX_RECEIPT_LAG (500ms) caps lag without losing monotonicity.
-        assert_eq!(grpc.receipt(false, None, at(700)), at(200));
+        // Sustained burst keeps the uncapped burst anchor so dispatch credit is never released early.
+        assert_eq!(grpc.receipt(false, None, at(700)), at(100));
+        assert_eq!(grpc.receipt(false, None, at(7_000)), at(100));
         // Draining to Poll::Pending resets; run-queue delay after wake stays bounded at woken_at.
-        assert_eq!(grpc.receipt(true, Some(at(800)), at(1_000)), at(800));
+        assert_eq!(grpc.receipt(true, Some(at(7_100)), at(7_300)), at(7_100));
         // A second frame already queued behind the wake-delayed frame inherits woken_at, not ready_at.
-        assert_eq!(grpc.receipt(false, None, at(1_001)), at(800));
+        assert_eq!(grpc.receipt(false, None, at(7_301)), at(7_100));
         // Next unbuffered frame recovers cleanly and stays monotonic even if a wake clock lags.
-        assert_eq!(grpc.receipt(true, Some(at(750)), at(1_100)), at(800));
-        assert_eq!(grpc.receipt(true, Some(at(1_150)), at(1_150)), at(1_150));
+        assert_eq!(grpc.receipt(true, Some(at(7_050)), at(7_400)), at(7_100));
+        assert_eq!(grpc.receipt(true, Some(at(7_450)), at(7_450)), at(7_450));
 
         // Direct ZMQ streams compute age_ms lazily on poll and must never be backdated again.
         let mut zmq = ReceiptClock::new(false, at(0));
@@ -4009,7 +4008,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn continuously_ready_stream_caps_burst_anchor_lag() {
+    async fn long_stall_preserves_uncapped_dispatch_credit_for_intervening_dispatch() {
         use tokio::sync::mpsc;
 
         struct LongBurstSink {
@@ -4055,11 +4054,6 @@ mod tests {
             }
         }
 
-        let origin = Instant::now();
-        let at = |ms: u64| origin + Duration::from_millis(ms);
-        let mut clock = ReceiptClock::new(true, at(0));
-        assert_eq!(clock.receipt(false, None, at(7_000)), at(6_500));
-
         let worker: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("grpc://long-burst:9000")
                 .connection_mode(ConnectionMode::Grpc)
@@ -4068,6 +4062,9 @@ mod tests {
         );
         let registry = Arc::new(WorkerRegistry::new());
         registry.register(Arc::clone(&worker)).expect("register");
+        worker.enable_load_timeline();
+        tokio::time::sleep(Duration::from_millis(35)).await;
+
         let monitor = Arc::new(WorkerMonitor::new(
             Arc::clone(&registry),
             Arc::new(LoadReaders::Blind),
@@ -4090,14 +4087,23 @@ mod tests {
             }),
             ..Default::default()
         };
+        let produced_at = Arc::new(Mutex::new(None::<Instant>));
+        let dispatched_at = Arc::new(Mutex::new(None::<Instant>));
         let sink = Arc::new(LongBurstSink {
             inner: Arc::clone(&monitor),
             on_first: Mutex::new(Some(Box::new({
                 let tx = tx.clone();
+                let worker = Arc::clone(&worker);
+                let produced_at = Arc::clone(&produced_at);
+                let dispatched_at = Arc::clone(&dispatched_at);
                 move || {
+                    *produced_at.lock().expect("produced lock") = Some(Instant::now());
                     tx.send(Ok(batch(2, 2))).expect("send sample 2");
                     drop(tx);
-                    std::thread::sleep(Duration::from_millis(620));
+                    std::thread::sleep(Duration::from_millis(50));
+                    *dispatched_at.lock().expect("dispatched lock") = Some(Instant::now());
+                    worker.increment_load();
+                    std::thread::sleep(Duration::from_millis(570));
                 }
             }))),
         });
@@ -4130,16 +4136,149 @@ mod tests {
         .await
         .expect("drain finishes");
 
-        let done = Instant::now();
         monitor.flush_pushed_for_test();
-        let (_, sampled_at, _) = monitor
+        let (_, sampled_at, local_at_sample) = monitor
             .load_snapshot()
             .report_for_worker(&worker)
             .expect("published");
-        let age = done.saturating_duration_since(sampled_at);
+        let produced = produced_at
+            .lock()
+            .expect("produced lock")
+            .expect("recorded");
+        let dispatched = dispatched_at
+            .lock()
+            .expect("dispatched lock")
+            .expect("recorded");
         assert!(
-            age < Duration::from_millis(600),
-            "burst anchor lag must stay capped near MAX_RECEIPT_LAG+margin, got {age:?}"
+            sampled_at <= produced,
+            "long stall must not advance sampled_at past buffered report: \
+             sampled_at={sampled_at:?}, produced={produced:?}"
+        );
+        assert!(
+            sampled_at < dispatched,
+            "long stall must not cover intervening dispatch at +50ms: \
+             sampled_at={sampled_at:?}, dispatched={dispatched:?}"
+        );
+        assert_eq!(
+            local_at_sample,
+            Some(0),
+            "intervening dispatch during 620ms stall must keep its dispatch credit"
+        );
+    }
+
+    #[test]
+    fn pushed_load_sink_default_preserves_received_at_without_merging_sent_by() {
+        struct LegacySink {
+            seen: Mutex<Option<Instant>>,
+        }
+
+        impl PushedLoadSink for LegacySink {
+            fn push_load(
+                self: Arc<Self>,
+                _worker: &Arc<dyn Worker>,
+                _dp_rank: i32,
+                _record: &EngineLoad,
+                received_at: Instant,
+            ) {
+                *self.seen.lock().expect("seen lock") = Some(received_at);
+            }
+
+            fn stream_connected(&self, _worker: &Arc<dyn Worker>) {}
+        }
+
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://legacy-sink:9000")
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .build(),
+        );
+        let sink = Arc::new(LegacySink {
+            seen: Mutex::new(None),
+        });
+        let sent_by = Instant::now();
+        let received_at = sent_by + Duration::from_millis(400);
+        let record = EngineLoad::default();
+        Arc::clone(&sink).push_load_sent_by(&worker, 0, &record, received_at, sent_by);
+        assert_eq!(
+            *sink.seen.lock().expect("seen lock"),
+            Some(received_at),
+            "default push_load_sent_by must forward real received_at rather than burst anchor sent_by"
+        );
+    }
+
+    #[test]
+    fn half_buffered_fragmented_batch_uses_tail_wake_anchor() {
+        use std::{
+            future::Future as _,
+            pin::Pin,
+            sync::atomic::{AtomicU8, Ordering},
+        };
+
+        // Pins the documented TrackedStream boundary: a prefix buffered before `next_batch`
+        // starts is consumed on poll 1 (`Pending`), so `sent_by` anchors on the tail's wake.
+        struct HalfBufferedStream {
+            stage: Arc<AtomicU8>,
+            saved_waker: Arc<Mutex<Option<Waker>>>,
+        }
+
+        impl Stream for HalfBufferedStream {
+            type Item = Result<KvEventBatch, Status>;
+
+            fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                match self.stage.load(Ordering::Acquire) {
+                    // Stage 0: buffered prefix consumed during first poll; waiting on tail DATA.
+                    0 => {
+                        *self.saved_waker.lock().expect("waker lock") = Some(cx.waker().clone());
+                        Poll::Pending
+                    }
+                    _ => Poll::Ready(Some(Ok(KvEventBatch {
+                        sequence_number: 2,
+                        dp_rank: Some(0),
+                        load: Some(EngineLoad {
+                            running_requests: 1,
+                            age_ms: 0,
+                            load_only: true,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }))),
+                }
+            }
+        }
+
+        let opened_at = Instant::now();
+        std::thread::sleep(Duration::from_millis(40));
+        let stage = Arc::new(AtomicU8::new(0));
+        let saved_waker = Arc::new(Mutex::new(None::<Waker>));
+        let mut tracked = TrackedStream::new(
+            HalfBufferedStream {
+                stage: Arc::clone(&stage),
+                saved_waker: Arc::clone(&saved_waker),
+            },
+            true,
+            opened_at,
+        );
+        let mut fut = std::pin::pin!(tracked.next_batch());
+        let mut cx = Context::from_waker(Waker::noop());
+
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        let waker = saved_waker
+            .lock()
+            .expect("waker lock")
+            .take()
+            .expect("first poll registered waker");
+        stage.store(1, Ordering::Release);
+        let before_tail = Instant::now();
+        waker.wake();
+        let after_tail = Instant::now();
+
+        let Poll::Ready(Some((Ok(_), _received_at, sent_by))) = fut.as_mut().poll(&mut cx) else {
+            panic!("half-buffered batch should finish once tail arrives");
+        };
+        assert!(
+            (before_tail..=after_tail).contains(&sent_by) && sent_by > opened_at,
+            "half-buffered batch without RecvBody frame timestamps anchors on tail wake: \
+             sent_by={sent_by:?}, tail=[{before_tail:?}, {after_tail:?}], opened_at={opened_at:?}"
         );
     }
 }

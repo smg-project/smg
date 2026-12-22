@@ -95,8 +95,7 @@ impl InProcess {
         newest: &LoadSnapshot,
         cells: &'c mut SignalCells,
     ) -> Option<Signal<'c>> {
-        let (report, sampled_at) = newest.report(&worker.address)?;
-        let revision = newest.report_revision(&worker.address);
+        let (report, sampled_at, revision) = newest.report_with_revision(&worker.address)?;
         if !report_samples(report, sampled_at, revision, &mut worker.told.borrow_mut()) {
             return None;
         }

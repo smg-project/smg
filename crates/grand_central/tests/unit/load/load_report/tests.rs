@@ -819,8 +819,9 @@ async fn equal_age_buffered_burst_reports_carry_distinct_revisions() {
     );
     monitor.flush_pushed_for_test();
     let snap1 = monitor.load_snapshot();
-    let (r1, at1) = snap1.report(worker.url()).expect("first report");
-    let rev1 = snap1.report_revision(worker.url());
+    let (r1, at1, rev1) = snap1
+        .report_with_revision(worker.url())
+        .expect("first report");
 
     let mut previous = Vec::new();
     assert!(report_samples(r1, at1, rev1, &mut previous));
@@ -841,8 +842,9 @@ async fn equal_age_buffered_burst_reports_carry_distinct_revisions() {
     );
     monitor.flush_pushed_for_test();
     let snap2 = monitor.load_snapshot();
-    let (r2, at2) = snap2.report(worker.url()).expect("second report");
-    let rev2 = snap2.report_revision(worker.url());
+    let (r2, at2, rev2) = snap2
+        .report_with_revision(worker.url())
+        .expect("second report");
 
     assert_eq!(at1, at2, "conservative sampled_at stays anchored");
     assert_ne!(rev1, rev2, "distinct burst push carries a new revision");

@@ -625,11 +625,12 @@ struct MergedPoll {
     replayed_push: bool,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct PollMerge {
     carries_capacity: bool,
     replayed_push: bool,
     revision: u64,
+    freshness: Option<Arc<[Option<Instant>]>>,
 }
 
 struct PolledWidth {
@@ -879,7 +880,23 @@ impl PushedFile {
             row.verdict_excluded = sample.is_excluded();
         }
         self.stamp(&mut load, timestamp);
-        Some(LoadOutcome::report(Arc::new(load)).with_revision(self.revision))
+        let freshness = self.freshness_for(&load);
+        Some(LoadOutcome::report(Arc::new(load)).with_push(self.revision, freshness))
+    }
+
+    fn freshness_for(&self, load: &WorkerLoadResponse) -> Option<Arc<[Option<Instant>]>> {
+        self.samples
+            .iter()
+            .any(|s| s.fresh.is_some())
+            .then_some(())?;
+        let loads = &self.report.loads;
+        let find = |dp| loads.binary_search_by_key(&dp, |r| r.dp_rank).ok();
+        let ranks: Arc<[_]> = load
+            .loads
+            .iter()
+            .map(|r| find(r.dp_rank).and_then(|i| self.samples[i].fresh))
+            .collect();
+        ranks.iter().any(Option::is_some).then_some(ranks)
     }
 
     fn stamp(&mut self, load: &mut WorkerLoadResponse, timestamp: &mut Option<String>) {
@@ -992,6 +1009,7 @@ impl RankVerification {
 struct RankSample {
     version: Option<(u64, u64)>,
     received: Option<Instant>,
+    fresh: Option<Instant>,
     asked: Option<Instant>,
     unpublished: bool,
     used: Option<Instant>,
@@ -1042,6 +1060,7 @@ impl RankSample {
         Self {
             version,
             received: None,
+            fresh: None,
             asked: Some(asked),
             unpublished: false,
             used: Some(at),
@@ -1055,11 +1074,12 @@ impl RankSample {
     fn date(
         &mut self,
         entry: &mut SchedulerLoadSnapshot,
-        (at, received): (Instant, Instant),
+        (at, received, fresh): (Instant, Instant, Instant),
         version: Option<(u64, u64)>,
     ) {
         self.version = version;
         self.received = Some(received);
+        self.fresh = (fresh > at).then_some(fresh);
         self.asked = None;
         self.unpublished = true;
         self.excluded = None;
@@ -1268,8 +1288,7 @@ impl<G: Generation> WorkerMonitor<G> {
         self.apply_pushed_load_sent_by(worker, dp_rank, record, received_at, received_at);
     }
 
-    /// Like [`Self::apply_pushed_load`], keeping `received_at` for poll ordering and receipt
-    /// freshness while bounding `sampled_at` by `received_at.min(sent_by)`.
+    /// Like [`Self::apply_pushed_load`], using `sent_by` only to bound `sampled_at`.
     pub fn apply_pushed_load_sent_by<R: LoadRecord>(
         self: &Arc<Self>,
         worker: &Arc<dyn Worker>,
@@ -1293,12 +1312,14 @@ impl<G: Generation> WorkerMonitor<G> {
         } else {
             PUSHED_ONE_WAY_MARGIN
         };
-        let sample_at = received_at.min(sent_by);
-        let sampled_at = record
-            .age()
-            .checked_add(margin)
-            .and_then(|age| sample_at.checked_sub(age))
-            .unwrap_or(sample_at);
+        let sub = |base: Instant| {
+            record
+                .age()
+                .checked_add(margin)
+                .and_then(|age| base.checked_sub(age))
+                .unwrap_or(base)
+        };
+        let (sampled_at, fresh_at) = (sub(received_at.min(sent_by)), sub(received_at));
         let url = worker.url();
         let runtime = worker.runtime_state();
         if let Some(state) = &runtime {
@@ -1391,7 +1412,8 @@ impl<G: Generation> WorkerMonitor<G> {
             }
         };
         if let Some(stated) = file.samples.get_mut(at) {
-            stated.date(&mut report.loads[at], (sampled_at, received_at), version);
+            let stamps = (sampled_at, received_at, fresh_at);
+            stated.date(&mut report.loads[at], stamps, version);
             if let Some(width) = advertised {
                 report.loads[at].is_placeholder = width == 0;
             }
@@ -1950,8 +1972,8 @@ impl<G: Generation> WorkerMonitor<G> {
                     continue;
                 }
                 let load = Arc::new(load);
-                let mut report =
-                    LoadOutcome::report(Arc::clone(&load)).with_revision(merge.revision);
+                let mut report = LoadOutcome::report(Arc::clone(&load))
+                    .with_push(merge.revision, merge.freshness);
                 if failures.contains_key(&Arc::as_ptr(&worker).addr()) {
                     report = report.retired();
                 } else if merge.replayed_push {
@@ -2099,15 +2121,20 @@ impl<G: Generation> WorkerMonitor<G> {
                     }
                 }
             }
-            let revision = if merged.pushed > 0 {
-                file.as_deref().map_or(0, |f| f.revision)
-            } else {
-                0
-            };
+            let (revision, freshness) =
+                file.as_deref()
+                    .filter(|_| merged.pushed > 0)
+                    .map_or((0, None), |f| {
+                        (
+                            f.revision,
+                            response.as_ref().and_then(|l| f.freshness_for(l)),
+                        )
+                    });
             capacity.push(PollMerge {
                 carries_capacity,
                 replayed_push: merged.replayed_push,
                 revision,
+                freshness,
             });
             let Some(load) = response.as_ref().filter(|load| !load.loads.is_empty()) else {
                 if let Some(classic) = &self.classic {
