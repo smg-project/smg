@@ -220,6 +220,9 @@ impl Budget {
     }
 }
 
+const DIRTY: u64 = (cfg!(feature = "controller") as u64) << 63;
+const TIME: u64 = !DIRTY;
+
 #[derive(Clone, Copy, Debug)]
 struct Counter<const N: usize> {
     spent: [f64; N],
@@ -239,7 +242,9 @@ impl<const N: usize> Counter<N> {
     /// A `now` at or behind the last refill leaves the stamp: moving it back would pay the same
     /// stretch out twice at the next refill.
     fn refill(&mut self, budget: &Budget, now: u64) {
-        let since = now.saturating_sub(self.refilled_at);
+        #[cfg(feature = "controller")]
+        let now = now.min(TIME);
+        let since = now.saturating_sub(self.refilled_at & TIME);
         if since == 0 {
             return;
         }
@@ -247,7 +252,7 @@ impl<const N: usize> Counter<N> {
         for (spent, amount) in self.spent.iter_mut().zip(&budget.0) {
             *spent = (*spent - since * amount.a_micro.get()).max(0.0);
         }
-        self.refilled_at = now;
+        self.refilled_at = (self.refilled_at & DIRTY) | now;
     }
 
     fn charge(&mut self, budget: &Budget, tokens: impl Size, now: u64) -> bool {

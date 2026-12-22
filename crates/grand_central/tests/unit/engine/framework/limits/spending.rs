@@ -1,5 +1,5 @@
 use super::{
-    super::spending::{sample, Replacement},
+    super::spending::{sample, sample_delta, Replacement},
     *,
 };
 
@@ -44,7 +44,8 @@ fn a_copy_pays_the_age_once_and_keeps_only_the_receivers_totals() {
 
     let standby = make();
     assert_eq!(standby.passes(3, 0), 3);
-    let replacement = Replacement::prepare(&standby, &[], &spent, 0, SECOND, 10).expect("one row");
+    let replacement =
+        Replacement::prepare(&standby, &[], &spent, 0, SECOND, 10, false).expect("one row");
     assert!(replacement.install(&standby, 10));
     assert_eq!(standby.tally(), ([3, 0, 0, 0, 0], 1));
     assert_eq!(standby.passes(20, 10 + 2 * SECOND), 16);
@@ -119,7 +120,7 @@ fn a_tenants_copy_keeps_debt_and_blocks_unsafe_refunds_even_after_a_second_take(
     let key = (3_u64 << 32) + 1;
     let limit = make();
     let replacement =
-        Replacement::prepare(&limit, &[key], &[90.5], 1 << 3, 0, SECOND).expect("a debt");
+        Replacement::prepare(&limit, &[key], &[90.5], 1 << 3, 0, SECOND, false).expect("a debt");
     assert!(replacement.install(&limit, SECOND));
     limit.true_up(key, -60.0, SECOND, true);
     let (keys, spent, blocked, _) = sample(&limit, 2 * SECOND).expect("one tenant");
@@ -129,13 +130,15 @@ fn a_tenants_copy_keeps_debt_and_blocks_unsafe_refunds_even_after_a_second_take(
     assert_eq!(limit.counted("past-bound"), 0);
 
     let next = make();
-    assert!(Replacement::prepare(&next, &keys, &spent, 1 << 3, 0, 0)
-        .expect("one tenant")
-        .install(&next, 0));
+    assert!(
+        Replacement::prepare(&next, &keys, &spent, 1 << 3, 0, 0, false)
+            .expect("one tenant")
+            .install(&next, 0)
+    );
     assert_eq!(next.charge(key, 1, 0, |_| ()), Answer::WouldRefuse);
     assert_eq!(next.charge(tenant(1), 1, 0, |_| ()), Answer::Passed);
     assert_eq!(next.held(), 2);
-    assert!(Replacement::prepare(&next, &[], &[], 0, 0, 0)
+    assert!(Replacement::prepare(&next, &[], &[], 0, 0, 0, false)
         .expect("an empty copy")
         .install(&next, 0));
     assert_eq!(next.held(), 0);
@@ -163,7 +166,7 @@ fn a_copy_keeps_the_configured_amounts_in_order_and_drops_a_refilled_tenant() {
         .with_kinds([Some(60), None, Some(60), Some(60)], 1.0);
     assert_eq!(limit.amount_mask(), 0b11_0101);
     let row = [1.0, 2.0, 3.0, 4.0];
-    assert!(Replacement::prepare(&limit, &[7], &row, 0, 0, 0)
+    assert!(Replacement::prepare(&limit, &[7], &row, 0, 0, 0, false)
         .expect("a sparse row")
         .install(&limit, 0));
     for (at, expected) in [(0, row.as_slice()), (MINUTE, &[][..])] {
@@ -182,7 +185,8 @@ fn an_upkeep_pass_under_the_document_before_pays_an_installed_copy_nothing() {
     let requests = Limit::new(RateLimitBy::Tenant, Some(60), None, 1.0);
     let tokens = Limit::new(RateLimitBy::Tenant, None, Some(60), 1.0);
     tokens.succeed(&requests);
-    let ready = Replacement::prepare(&tokens, &[7], &[60.0], 0, 0, SECOND).expect("one tenant");
+    let ready =
+        Replacement::prepare(&tokens, &[7], &[60.0], 0, 0, SECOND, false).expect("one tenant");
     assert!(ready.install(&tokens, 3 * SECOND));
     requests.sweep(2 * SECOND);
     assert_eq!(tokens.held(), 1);
@@ -200,7 +204,7 @@ fn a_sweep_overlapping_an_install_cannot_return_places_from_the_new_table() {
         panic!("the tenant table");
     };
     let keys = [2, (1 << 32) + 1];
-    let ready = Replacement::prepare(&limit, &keys, &[1.0, 1.0], 0, 0, MINUTE)
+    let ready = Replacement::prepare(&limit, &keys, &[1.0, 1.0], 0, 0, MINUTE, false)
         .expect("two tenants in different shards");
     thread::scope(|scope| {
         let second = tenants.hold_shard(1);
@@ -231,7 +235,7 @@ fn spin_until(worker: &thread::ScopedJoinHandle<'_, ()>, done: impl Fn() -> bool
 fn a_tenant_refilled_before_installation_gives_its_place_back() {
     let limit = Limit::new(RateLimitBy::Tenant, Some(60), None, 1.0);
     for age in [SECOND, SECOND / 2, 0] {
-        let ready = Replacement::prepare(&limit, &[7, 8], &[0.75, 1.5], 0, age, SECOND)
+        let ready = Replacement::prepare(&limit, &[7, 8], &[0.75, 1.5], 0, age, SECOND, false)
             .expect("two tenants");
         let installed = 2 * SECOND - age;
         assert!(ready.install(&limit, installed));
@@ -241,7 +245,7 @@ fn a_tenant_refilled_before_installation_gives_its_place_back() {
             Some((vec![8], vec![0.5], 0, installed))
         );
     }
-    assert!(Replacement::prepare(&limit, &[7, 7], &[0.5, 0.5], 0, SECOND, 50).is_none());
+    assert!(Replacement::prepare(&limit, &[7, 7], &[0.5, 0.5], 0, SECOND, 50, false).is_none());
 }
 
 #[test]
@@ -258,7 +262,7 @@ fn a_bad_replacement_leaves_the_last_spending_in_place() {
         (vec![7], vec![-1.0], 0),
         (vec![], vec![], 1 << SHARDS),
     ] {
-        assert!(Replacement::prepare(&limit, &keys, &spent, refunds, 0, 0).is_none());
+        assert!(Replacement::prepare(&limit, &keys, &spent, refunds, 0, 0, false).is_none());
     }
     assert_eq!(limit.charge(7, 0, 0, |_| ()), Answer::WouldRefuse);
 }
@@ -332,17 +336,23 @@ fn sampling_and_unpacking_a_named_tenant_use_its_own_refill_rate() {
     assert_eq!(spent, [9.0]);
 
     let standby = fast();
-    assert!(
-        Replacement::prepare(&standby, &[7, 8], &[10.0, 10.0], 0, SECOND / 2, SECOND)
-            .expect("half a second old")
-            .install(&standby, SECOND)
-    );
+    assert!(Replacement::prepare(
+        &standby,
+        &[7, 8],
+        &[10.0, 10.0],
+        0,
+        SECOND / 2,
+        SECOND,
+        false
+    )
+    .expect("half a second old")
+    .install(&standby, SECOND));
     assert_eq!(
         sample(&standby, SECOND),
         Some((vec![7, 8], vec![5.0, 9.5], 0, SECOND))
     );
     assert!(
-        Replacement::prepare(&standby, &[7, 8], &[10.0, 10.0], 0, SECOND, SECOND)
+        Replacement::prepare(&standby, &[7, 8], &[10.0, 10.0], 0, SECOND, SECOND, false)
             .expect("one second old")
             .install(&standby, SECOND)
     );
@@ -366,7 +376,7 @@ fn sampling_and_unpacking_a_named_tenant_use_its_own_refill_rate() {
     );
     let standby = slow();
     assert!(
-        Replacement::prepare(&standby, &[7], &[10.0], 0, SECOND, SECOND)
+        Replacement::prepare(&standby, &[7], &[10.0], 0, SECOND, SECOND, false)
             .expect("slow tenant")
             .install(&standby, SECOND)
     );
@@ -380,13 +390,82 @@ fn sampling_and_unpacking_a_named_tenant_use_its_own_refill_rate() {
         .with_kinds([Some(60), None, None, None], 1.0)
         .naming([(7, [Some(60), None, Some(600), None, None, None])], 1.0);
     assert!(
-        Replacement::prepare(&mixed, &[7], &[10.0, 10.0], 0, SECOND / 2, SECOND)
+        Replacement::prepare(&mixed, &[7], &[10.0, 10.0], 0, SECOND / 2, SECOND, false)
             .expect("mixed amounts")
             .install(&mixed, SECOND)
     );
     assert_eq!(
         sample(&mixed, SECOND),
         Some((vec![7], vec![9.5, 5.0], 0, SECOND))
+    );
+}
+
+#[test]
+fn delta_sampling_tracks_changes_sweeps_and_applies_atomically() {
+    let make = || Limit::new(RateLimitBy::Tenant, Some(60), Some(600), 1.0);
+    let leader = make();
+    assert_eq!(leader.charge(7, 100, 0, |_| ()), Answer::Passed);
+    assert_eq!(leader.charge(8, 200, 0, |_| ()), Answer::Passed);
+
+    let ((keys, spent, mask, _), is_delta) = sample_delta(&leader, 0, Some(None))
+        .expect("baseline sample")
+        .expect("non-empty baseline");
+    assert!(!is_delta);
+    assert_eq!(keys, [7, 8]);
+    assert_eq!(mask, 0);
+
+    let standby = make();
+    assert!(
+        Replacement::prepare(&standby, &keys, &spent, mask, 0, 0, false)
+            .expect("full baseline")
+            .install(&standby, 0)
+    );
+    assert_eq!(
+        sample_delta(&leader, SECOND, Some(Some(mask))),
+        Some(None),
+        "no dirty tenants produces no work"
+    );
+
+    assert_eq!(leader.charge(9, 300, SECOND, |_| ()), Answer::Passed);
+    let ((d_keys, d_spent, d_mask, _), is_delta) = sample_delta(&leader, SECOND, Some(Some(mask)))
+        .expect("delta sample")
+        .expect("one changed tenant");
+    assert!(is_delta);
+    assert_eq!(d_keys, [9]);
+    assert_eq!(d_spent, [1.0, 300.0]);
+    assert!(
+        Replacement::prepare(&standby, &d_keys, &d_spent, d_mask, 0, SECOND, true)
+            .expect("one-row delta")
+            .install(&standby, SECOND)
+    );
+    assert_eq!(standby.held(), 3);
+    assert_eq!(sample(&standby, SECOND), sample(&leader, SECOND));
+
+    leader.sweep(MINUTE + SECOND);
+    let ((s_keys, s_spent, s_mask, _), is_delta) =
+        sample_delta(&leader, MINUTE + SECOND, Some(Some(d_mask)))
+            .expect("sweep sample")
+            .expect("swept keys");
+    assert!(is_delta);
+    assert_eq!(s_keys, [7, 8, 9]);
+    assert!(s_spent.iter().all(|&v| v == 0.0));
+    assert!(Replacement::prepare(
+        &standby,
+        &s_keys,
+        &s_spent,
+        s_mask,
+        0,
+        MINUTE + SECOND,
+        true
+    )
+    .expect("deletion delta")
+    .install(&standby, MINUTE + SECOND));
+    assert_eq!(standby.held(), 0);
+
+    let admission = Limit::new(RateLimitBy::Admission, Some(60), None, 1.0);
+    assert!(Replacement::prepare(&admission, &[], &[1.0], 0, 0, 0, true).is_none());
+    assert!(
+        Replacement::prepare(&standby, &[7, 7], &[1.0, 1.0, 1.0, 1.0], 0, 0, 0, true).is_none()
     );
 }
 

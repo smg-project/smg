@@ -17,7 +17,7 @@ use tokio::{
 };
 use tokio_stream::{once, wrappers::WatchStream, Stream, StreamExt as _};
 use tonic::{
-    metadata::MetadataMap,
+    metadata::{AsciiMetadataValue, MetadataMap},
     transport::{Channel, ClientTlsConfig, Endpoint, Error as DialError},
     Code, Request, Status,
 };
@@ -32,7 +32,7 @@ use super::{
     },
     election::{identity, ElectionObservation, Leader},
     rate_limits::{Incoming, Progress},
-    stream_now, BEAT, RATE_LIMIT_COPIES, RATE_LIMIT_THROUGH,
+    stream_now, BEAT, RATE_LIMIT_COPIES, RATE_LIMIT_DELTAS, RATE_LIMIT_THROUGH,
 };
 use crate::{
     document::spec::AppliedSpec,
@@ -126,9 +126,15 @@ impl Follower {
     pub(crate) fn expect_copies(&self, enabled: bool) {
         let mut progress = self.spending.lock();
         if enabled {
-            progress.get_or_insert_with(Progress::default);
+            progress.get_or_insert_with(Progress::default).deltas = false;
         } else {
             *progress = None;
+        }
+    }
+
+    pub(crate) fn expect_deltas(&self, enabled: bool) {
+        if let Some(progress) = self.spending.lock().as_mut() {
+            progress.deltas = enabled;
         }
     }
 
@@ -1171,6 +1177,9 @@ impl Standby {
         };
         let (acknowledge, frames) = replica_frames(hello);
         let mut request = self.request(frames);
+        request
+            .metadata_mut()
+            .insert(RATE_LIMIT_DELTAS, AsciiMetadataValue::from_static("1"));
         self.follower.report_spending(place, request.metadata_mut());
         let opened = client.replicate(request);
         let mut batches = match timeout(self.quiet, opened).await {
@@ -1180,6 +1189,12 @@ impl Standby {
                         .metadata()
                         .get(RATE_LIMIT_COPIES)
                         .is_some_and(|value| value == "1"),
+                );
+                self.follower.expect_deltas(
+                    opened
+                        .metadata()
+                        .get(RATE_LIMIT_DELTAS)
+                        .is_some_and(|v| v == "1"),
                 );
                 opened.into_inner()
             }

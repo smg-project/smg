@@ -50,7 +50,7 @@ use crate::{
         proto::{self, replica_frame::Frame, replication_event::Event as Sent},
         replication::{Entry, Event as Written, Log, NotLeading},
     },
-    store::{Journal, MemoryStore, Position, StoreCheckpoint},
+    store::{Journal, MemoryStore, Position, StoreCheckpoint, StoreSnapshot},
     worker_host::{Members, Objects},
 };
 
@@ -67,6 +67,7 @@ const UNSAMPLED: Duration = BEAT.saturating_mul(standby::QUIET_BEATS - 1);
 const MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
 const RATE_LIMIT_COPIES: &str = "x-smg-rate-limit-copies";
+const RATE_LIMIT_DELTAS: &str = "x-smg-rate-limit-deltas";
 
 /// Big-endian u64s giving the generation then each installed prefix in policy order.
 const RATE_LIMIT_THROUGH: &str = "x-smg-rate-limit-through-bin";
@@ -246,7 +247,9 @@ impl Replication {
                 ));
             }
         };
-        let feed = self.joins(
+        let deltas =
+            hello.rate_limit_copies && headers.get(RATE_LIMIT_DELTAS).is_some_and(|v| v == "1");
+        let mut feed = self.joins(
             floors,
             term,
             standby,
@@ -254,6 +257,7 @@ impl Replication {
             headers.get_bin(RATE_LIMIT_THROUGH),
             stream_now,
         )?;
+        feed.deltas = deltas.then_some((0, Vec::new()));
         // Seen ahead of the stream's first look: a write that look misses wakes the stream.
         let woken = Box::pin(self.wakes.seen().next());
         let mut response = Response::new(Batches {
@@ -269,6 +273,11 @@ impl Replication {
             response
                 .metadata_mut()
                 .insert(RATE_LIMIT_COPIES, AsciiMetadataValue::from_static("1"));
+            if deltas {
+                response
+                    .metadata_mut()
+                    .insert(RATE_LIMIT_DELTAS, AsciiMetadataValue::from_static("1"));
+            }
         }
         Ok(response)
     }
@@ -370,7 +379,10 @@ impl Replication {
                     .documents
                     .as_ref()
                     .and_then(|door| door.standing_sent());
-                let Some(pages) = Pages::new(document, published.as_ref().cloned(), number) else {
+                let full = published
+                    .as_ref()
+                    .and_then(|s| s.full_for(&self.store.snapshot()));
+                let Some(pages) = Pages::new(document, full, number) else {
                     return Err(failed.unwrap_or_else(|| {
                         Status::unavailable("no sample counts the policy the cut runs")
                     }));
@@ -815,6 +827,8 @@ enum Restore {
     Parts(Parts),
 }
 
+type Installed = (u64, Vec<u64>);
+
 struct Feed {
     term: u64,
     take: Take,
@@ -828,6 +842,7 @@ struct Feed {
     room: Option<watch::Receiver<()>>,
     entries: Vec<Entry>,
     rate_limit_copies: bool,
+    deltas: Option<Installed>,
     copying: Option<Reservation>,
     source: Replication,
     standby: String,
@@ -882,6 +897,7 @@ impl Feed {
             room: None,
             entries: Vec::with_capacity(Log::BATCH),
             rate_limit_copies: false,
+            deltas: None,
             copying: None,
             source: source.clone(),
             standby: standby.to_owned(),
@@ -1081,6 +1097,9 @@ impl Feed {
 
     fn resync(&mut self, why: Why, now: Instant) -> Step {
         self.copying = None;
+        if let Some(d) = &mut self.deltas {
+            *d = (0, Vec::new());
+        }
         self.restoring_spec = None;
         self.spec_sent = None;
         self.restore = Restore::Cut(why);
@@ -1337,7 +1356,10 @@ impl Feed {
         // The take's holder is stamped on the batch after it is made.
         let holder = string::encoded_len(8, &self.take.holder);
         let bound = MESSAGE_BYTES.saturating_sub(holder);
-        let copies = samples.as_deref().map(|set| (set, clock()));
+        let world = self.source.store.snapshot();
+        let copies = samples
+            .as_deref()
+            .map(|set| (set, clock(), world.as_ref(), self.deltas.as_ref()));
         let Some((events, last)) = fitting(first, head, &self.entries, bound, documents, copies)
         else {
             return self.resync(Why::Superseded, now);
@@ -1364,7 +1386,7 @@ impl Feed {
                 };
                 self.copying = Some(room);
             }
-            for (event, seq) in events.iter().zip(first.seq..) {
+            for (i, (event, seq)) in events.iter().zip(first.seq..).enumerate() {
                 match &event.event {
                     Some(Sent::Generation(told)) => {
                         let held = self.lands_at_its_place(told, seq, &set);
@@ -1372,6 +1394,18 @@ impl Feed {
                     }
                     Some(Sent::RateLimits(copy)) if copy.replacement_seq != 0 => {
                         self.owe(seq, [(seq, copy.replacement_seq)]);
+                    }
+                    Some(Sent::RateLimits(copy)) => {
+                        if let (Some((cur, seqs)), Written::RateLimits { limit, .. }) =
+                            (&mut self.deltas, &self.entries[i].event)
+                        {
+                            if *cur != copy.generation {
+                                *cur = copy.generation;
+                                seqs.clear();
+                            }
+                            seqs.resize(seqs.len().max(*limit + 1), 0);
+                            seqs[*limit] = copy.source_seq;
+                        }
                     }
                     _ => {}
                 }
@@ -1413,7 +1447,7 @@ fn fitting(
     entries: &[Entry],
     bound: usize,
     documents: Option<&Generations>,
-    copies: Option<(&Samples, Instant)>,
+    copies: Option<(&Samples, Instant, &StoreSnapshot, Option<&Installed>)>,
 ) -> Option<(Vec<proto::ReplicationEvent>, Position)> {
     let mut bytes = proto::ReplicationBatch {
         first_seq: first.seq,
@@ -1432,10 +1466,13 @@ fn fitting(
         if let (Written::Generation { generation }, Some(documents)) = (&entry.event, documents) {
             event.event = Some(Sent::Generation(documents.sent(*generation)));
         }
-        if let (Written::RateLimits { generation, limit }, Some((set, now))) =
+        if let (Written::RateLimits { generation, limit }, Some((set, now, world, installed))) =
             (&entry.event, copies)
         {
-            let copy = set.event(*generation, *limit, entry.at, now)?;
+            let base = installed
+                .and_then(|(g, s)| (g == generation).then(|| s.get(*limit).copied())?)
+                .unwrap_or(0);
+            let copy = set.event(*generation, *limit, entry.at, now, base, world)?;
             event.event = Some(Sent::RateLimits(copy));
         }
         let len = event.encoded_len();

@@ -55,6 +55,7 @@ fn prepare(
         copy.refund_mask,
         copy.age_micros,
         world.micros(received),
+        copy.base_seq != 0,
     )
 }
 
@@ -66,16 +67,27 @@ fn install(ready: Replacement, limit: &Limit, world: &StoreSnapshot) -> bool {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Received {
     Missing,
-    Installed,
-    Pointer { covered: u64, replacement: u64 },
+    Installed(u64),
+    Pointer {
+        covered: u64,
+        replacement: u64,
+        installed: u64,
+    },
 }
 
 impl Received {
     fn through(self, applied: u64) -> u64 {
         match self {
             Self::Missing => 0,
-            Self::Installed => applied,
+            Self::Installed(_) => applied,
             Self::Pointer { covered, .. } => covered,
+        }
+    }
+
+    fn installed_seq(self) -> u64 {
+        match self {
+            Self::Missing => 0,
+            Self::Installed(seq) | Self::Pointer { installed: seq, .. } => seq,
         }
     }
 }
@@ -85,6 +97,7 @@ pub(crate) struct Progress {
     drained_term: u64,
     term: u64,
     generation: u64,
+    pub(in super::super) deltas: bool,
     copies: Vec<Received>,
 }
 
@@ -118,7 +131,9 @@ impl Progress {
 
     pub(crate) fn complete(&self, term: u64, spec: &AppliedSpec) -> bool {
         if (self.term, self.generation) == (term, spec.generation()) {
-            self.copies.iter().all(|copy| *copy == Received::Installed)
+            self.copies
+                .iter()
+                .all(|copy| matches!(copy, Received::Installed(_)))
         } else {
             limits(spec).next().is_none()
         }
@@ -136,7 +151,7 @@ impl Progress {
     pub(crate) fn restored(&mut self, at: Position, spec: &AppliedSpec, installed: usize) -> bool {
         self.term = at.term;
         self.generation = spec.generation();
-        self.copies = vec![Received::Installed; installed];
+        self.copies = vec![Received::Installed(0); installed];
         true
     }
 
@@ -159,10 +174,17 @@ impl Progress {
             .ok_or(LIVE)?;
         let next = copy.replacement_seq;
         let replacement = if next == 0 {
+            let prior = self.copies.get(index).map_or(0, |h| h.installed_seq());
+            if copy.base_seq != 0
+                && (!self.deltas || copy.base_seq >= at.seq || !same || prior != copy.base_seq)
+            {
+                return Err(LIVE);
+            }
             Some(prepare(copy, limit, world, received).ok_or(LIVE)?)
         } else {
             if next <= at.seq
                 || next > head
+                || copy.base_seq != 0
                 || !copy.tenant_fingerprints.is_empty()
                 || !copy.spent.is_empty()
                 || !limit.valid_refund_mask(copy.refund_mask)
@@ -193,11 +215,12 @@ impl Progress {
             after.copies = vec![Received::Missing; limits(spec).count()];
         }
         after.copies[index] = if next == 0 {
-            Received::Installed
+            Received::Installed(at.seq)
         } else {
             Received::Pointer {
                 covered: after.copies[index].through(at.seq - 1),
                 replacement: next,
+                installed: after.copies[index].installed_seq(),
             }
         };
         Ok(Checked {
@@ -277,6 +300,7 @@ impl Incoming {
             || copy.source_seq == 0
             || copy.source_seq > cut.seq
             || copy.replacement_seq != 0
+            || copy.base_seq != 0
             || copy.amount_mask == 0
             || copy.amount_mask > 63
             || (part.last && !copy.last_page)

@@ -10,9 +10,10 @@ use super::{
     grouping, limits, PAGE_ROWS,
 };
 use crate::{
-    engine::framework::limits::{spending, TENANTS},
+    document::spec::RateLimitBy,
+    engine::framework::limits::{spending, Limit, TENANTS},
     service::proto::{GenerationEvent, RateLimitCopy, ReplicationSnapshot},
-    store::Position,
+    store::{Position, StoreSnapshot},
 };
 
 #[derive(Debug, Clone)]
@@ -48,7 +49,7 @@ impl Sample {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Samples {
     term: u64,
     generation: u64,
@@ -73,7 +74,11 @@ impl Replication {
         force: bool,
         time: impl Fn() -> Instant,
     ) -> Result<Arc<Samples>, Status> {
-        let scan = || self.scan(term, now, force, &time);
+        let scan = || {
+            self.scan(term, now, force, &time).inspect_err(|_| {
+                limits(self.store.snapshot().spec()).for_each(|(_, _, l)| spending::reset_dirty(l));
+            })
+        };
         match scan() {
             Err(race) if race.code() == Code::Unavailable => {
                 self.leads_at(term, time())?;
@@ -109,8 +114,21 @@ impl Replication {
         let mut samples = Vec::new();
         let mut changed = Vec::new();
         for (index, (admission, place, limit)) in limits(spec).enumerate() {
-            let (keys, spent, refund_mask, projected) = spending::sample(limit, micros)
-                .ok_or_else(|| Status::unavailable("the tenant table changed during the sample"))?;
+            let prev = before.and_then(|set| set.samples.get(index));
+            let Some(((keys, spent, refund_mask, projected), delta)) =
+                spending::sample_delta(limit, micros, Some(prev.map(|l| l.header.refund_mask)))
+                    .ok_or_else(|| {
+                        Status::unavailable("the tenant table changed during the sample")
+                    })?
+            else {
+                samples.extend(prev.cloned());
+                continue;
+            };
+            let base_seq = if delta {
+                prev.map_or(0, |l| l.header.source_seq)
+            } else {
+                0
+            };
             // A charge during the scan can date the sample past `now`: the
             // copy's age counts from there, so no interval is paid twice.
             let sampled = now + Duration::from_micros(projected - micros);
@@ -118,7 +136,8 @@ impl Replication {
                 .and_then(|set| set.samples.get(index))
                 .filter(|last| {
                     let elapsed = projected.saturating_sub(clock.micros(last.at));
-                    last.keys.as_ref() == keys.as_slice()
+                    limit.by() == RateLimitBy::Admission
+                        && last.keys.as_ref() == keys.as_slice()
                         && last.header.refund_mask == refund_mask
                         && limit.refilled_to(&keys, &last.spent, elapsed, &spent)
                 })
@@ -136,6 +155,7 @@ impl Replication {
                 by: grouping(limit),
                 amount_mask: limit.amount_mask(),
                 refund_mask,
+                base_seq,
                 ..RateLimitCopy::default()
             };
             samples.push(Sample {
@@ -196,9 +216,33 @@ impl Replication {
     }
 }
 
+fn full_sample(sample: &Sample, limit: &Limit, world: &StoreSnapshot) -> Option<Sample> {
+    let at = world.micros(sample.at);
+    let (keys, spent, refund_mask, projected) = spending::sample(limit, at)?;
+    let mut full = sample.clone();
+    full.at += Duration::from_micros(projected.saturating_sub(at));
+    (full.header.refund_mask, full.header.base_seq) = (refund_mask, 0);
+    (full.keys, full.spent) = (keys.into(), spent.into());
+    Some(full)
+}
+
 impl Samples {
     pub(crate) fn current(&self, generation: u64) -> bool {
         self.generation == generation
+    }
+
+    pub(crate) fn full_for(self: &Arc<Self>, world: &StoreSnapshot) -> Option<Arc<Self>> {
+        if self.samples.iter().all(|s| s.header.base_seq == 0) {
+            return Some(Arc::clone(self));
+        }
+        let spec = world.spec();
+        let mut full = (spec.generation() == self.generation).then(|| (**self).clone())?;
+        for (s, (_, _, l)) in full.samples.iter_mut().zip(limits(spec)) {
+            if s.header.base_seq != 0 {
+                *s = full_sample(s, l, world)?;
+            }
+        }
+        Some(Arc::new(full))
     }
 
     pub(crate) fn positions(&self) -> impl Iterator<Item = u64> + Clone + '_ {
@@ -247,6 +291,8 @@ impl Samples {
         limit: usize,
         at: Position,
         now: Instant,
+        base_seq: u64,
+        world: &StoreSnapshot,
     ) -> Option<RateLimitCopy> {
         let sample = self.samples.get(limit)?;
         let seq = sample.header.source_seq;
@@ -258,8 +304,15 @@ impl Samples {
                 source_seq: at.seq,
                 last_page: true,
                 replacement_seq: seq,
+                base_seq: 0,
                 ..sample.header.clone()
             });
+        }
+        if sample.header.base_seq != 0 && sample.header.base_seq != base_seq {
+            let spec = world.spec();
+            let (_, _, l) =
+                (spec.generation() == generation).then(|| limits(spec).nth(limit))??;
+            return Some(full_sample(sample, l, world)?.rows(now, 0, TENANTS));
         }
         Some(sample.rows(now, 0, TENANTS))
     }

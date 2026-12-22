@@ -2404,6 +2404,10 @@ message RateLimitCopy {
   // limit. Spending is finite, nonnegative and includes debt above the burst.
   repeated fixed64 tenant_fingerprints = 13 [packed = true];
   repeated double spent = 14 [packed = true];
+  // Zero for a whole-table copy; nonzero only on a live BY_TENANT delta
+  // patching that prior source_seq (base_seq < source_seq, all-zero row
+  // deletes the tenant, unlisted tenants keep their refilled spending).
+  uint64 base_seq = 15;
 }
 
 // The start of the term its batch is written under.
