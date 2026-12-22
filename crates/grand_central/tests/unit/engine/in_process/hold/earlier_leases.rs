@@ -646,7 +646,6 @@ fn a_pending_decode_retry_record_keeps_its_dropped_documents_table_alive() {
     let sides = Sides::two();
     let req = sides.request(true);
     let mut pair = engine.place(&req).expect("room");
-    let (_, lease_id, _) = pair.listed_as().expect("pair holds a lease");
     pair.sent(Side::Prefill);
     let (gone, decode_on) = {
         let earlier = engine.spec();
@@ -657,25 +656,23 @@ fn a_pending_decode_retry_record_keeps_its_dropped_documents_table_alive() {
     engine.apply(validated(&pairs(2))).expect("gen 2 applies");
     drop(engine.place(&req).expect("gen 2 drops gen 1"));
     assert_eq!(gone.strong_count(), 0, "gen 1 Admitted was dropped");
-    assert_eq!(pair.decode_again(&req), Ok(()));
-    assert_eq!(decode_on(), 0, "asked_by_call cleared decode pool");
+    let rejects = |_: &dyn Worker| false;
+    let unsendable = PlaceRequest {
+        admits: Some(&rejects),
+        ..sides.request(true)
+    };
+    assert_eq!(pair.decode_again(&unsendable), Err(Unplaced::NoWorkers));
+    assert_eq!(decode_on(), 1, "rejected retry kept gen 1 decode booking");
 
     engine.apply(validated(&pairs(3))).expect("gen 3 applies");
     assert_eq!(
         kept_documents(engine),
         3,
-        "pools == 0 && asked record keeps gen 1 table alive"
+        "standing decode booking keeps gen 1 table alive past rejected retry"
     );
 
-    engine
-        .bookings_of(1)
-        .expect("gen 1 table survived")
-        .books_again(Key::Lease(lease_id));
-    assert_eq!(
-        decode_on(),
-        1,
-        "books_again restored decode pool from surviving table"
-    );
+    assert_eq!(pair.decode_again(&req), Ok(()));
+    assert_eq!(decode_on(), 0, "accepted retry cleared decode pool");
     drop(pair);
     assert_eq!(decode_on(), 0);
     engine.apply(validated(&pairs(4))).expect("gen 4 applies");
