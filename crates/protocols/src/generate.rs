@@ -902,6 +902,404 @@ impl<'de> Deserialize<'de> for GenerateRequest {
     }
 }
 
+#[cfg(feature = "axum")]
+pub(crate) mod fast_json {
+    use std::borrow::Cow;
+
+    use super::*;
+
+    #[inline(never)]
+    fn write_hot_sp(slot: &mut Option<SamplingParams>, vals: (Option<f32>, Option<u32>)) {
+        let mut sp = SamplingParams::default();
+        (sp.temperature, sp.max_new_tokens) = vals;
+        write_fresh_field(slot, Some(sp));
+    }
+
+    struct Cursor<'a>(&'a str);
+
+    impl<'a> Cursor<'a> {
+        #[inline(always)]
+        fn skip_ws(&mut self) {
+            if self.0.as_bytes().first().is_some_and(|&b| b <= b' ') {
+                self.skip_ws_slow();
+            }
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn skip_ws_slow(&mut self) {
+            while let Some(b' ' | b'\t' | b'\n' | b'\r') = self.0.as_bytes().first() {
+                self.0 = &self.0[1..];
+            }
+        }
+
+        #[inline(always)]
+        fn sep(&mut self, byte: u8) -> Option<()> {
+            self.skip_ws();
+            self.0 = self.0.strip_prefix(byte as char)?;
+            self.skip_ws();
+            Some(())
+        }
+
+        #[inline(always)]
+        fn next_or_end(&mut self, close: u8) -> Option<bool> {
+            self.skip_ws();
+            if let Some(rest) = self.0.strip_prefix(',') {
+                self.0 = rest;
+                self.skip_ws();
+                return Some(true);
+            }
+            self.0 = self.0.strip_prefix(close as char)?;
+            Some(false)
+        }
+
+        #[inline(always)]
+        fn read_str(&mut self, rest: &'a str) -> Result<&'a str, bool> {
+            let (bytes, mut off) = (rest.as_bytes(), 0usize);
+            #[cfg(target_endian = "little")]
+            for &c in bytes.as_chunks::<8>().0 {
+                let w = u64::from_le_bytes(c);
+                let z = |v: u64| v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080;
+                let ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080;
+                let m = ctrl | z(w ^ 0x2222_2222_2222_2222) | z(w ^ 0x5C5C_5C5C_5C5C_5C5C);
+                if m != 0 {
+                    off += (m.trailing_zeros() >> 3) as usize;
+                    break;
+                }
+                off += 8;
+            }
+            for &b in &bytes[off..] {
+                if b == b'"' {
+                    self.0 = &rest[off + 1..];
+                    return Ok(&rest[..off]);
+                } else if b == b'\\' || b < 0x20 {
+                    return Err(b == b'\\');
+                }
+                off += 1;
+            }
+            Err(false)
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn read_escaped_str(&mut self) -> Option<String> {
+            let (mut s, mut out) = (self.0.strip_prefix('"')?, String::with_capacity(16));
+            loop {
+                let i = s.find(|c| c == '"' || c == '\\' || c < ' ')?;
+                out.push_str(&s[..i]);
+                if s.as_bytes()[i] == b'"' {
+                    self.0 = &s[i + 1..];
+                    return Some(out);
+                }
+                let &esc = (s.as_bytes()[i] == b'\\').then(|| s.as_bytes().get(i + 1))??;
+                s = s.get(i + 2..)?;
+                out.push(match b"\"\\/bfnrt".iter().position(|&c| c == esc) {
+                    Some(p) => b"\"\\/\x08\x0c\n\r\t"[p] as char,
+                    None if esc == b'u' => {
+                        let (mut cp, rest) = (hex4(s)?, &s[4..]);
+                        s = rest;
+                        if (0xD800..=0xDBFF).contains(&cp) {
+                            let lo = hex4(s.strip_prefix("\\u")?)?;
+                            s = (0xDC00..=0xDFFF).contains(&lo).then(|| &s[6..])?;
+                            cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                        }
+                        char::from_u32(cp)?
+                    }
+                    None => return None,
+                });
+            }
+        }
+
+        #[inline(always)]
+        fn read_cow_str(&mut self) -> Option<Cow<'a, str>> {
+            match self.read_str(self.0.strip_prefix('"')?) {
+                Ok(s) => Some(Cow::Borrowed(s)),
+                Err(true) => Some(Cow::Owned(self.read_escaped_str()?)),
+                Err(false) => None,
+            }
+        }
+
+        #[inline(always)]
+        fn strip_key(&mut self, prefix: &str, name: &'a str) -> Option<Cow<'a, str>> {
+            self.0 = self.0.strip_prefix(prefix)?;
+            self.skip_ws();
+            Some(Cow::Borrowed(name))
+        }
+
+        #[inline(always)]
+        fn read_key(&mut self) -> Option<Cow<'a, str>> {
+            let k = self.read_cow_str()?;
+            self.sep(b':')?;
+            Some(k)
+        }
+
+        #[inline(never)]
+        fn res<R: Deserialize<'a>>(&mut self) -> Option<R> {
+            let _g = crate::kind_read::enter_direct::<GenerateRequest>();
+            let mut stream = serde_json::Deserializer::from_str(self.0).into_iter::<R>();
+            let val = stream.next()?.ok()?;
+            self.0 = self.0.get(stream.byte_offset()..)?;
+            Some(val)
+        }
+
+        #[inline(always)]
+        fn read_opt_num(&mut self, allow_frac: bool) -> Option<Option<(u64, usize)>> {
+            let (b, &b0) = (self.0.as_bytes(), self.0.as_bytes().first()?);
+            if !b0.is_ascii_digit() {
+                self.0 = self.0.strip_prefix("null")?;
+                return Some(None);
+            }
+            let (mut val, mut i, mut frac) = (u64::from(b0 - b'0'), 1usize, 0usize);
+            while b0 != b'0' && b.get(i).is_some_and(u8::is_ascii_digit) {
+                (!allow_frac || i < 9).then_some(())?;
+                val = val.checked_mul(10)?.checked_add(u64::from(b[i] - b'0'))?;
+                (allow_frac || val <= u64::from(u32::MAX)).then_some(())?;
+                i += 1;
+            }
+            if allow_frac && b.get(i) == Some(&b'.') {
+                i += 1;
+                while b.get(i).is_some_and(u8::is_ascii_digit) {
+                    (frac < 4 && i <= 10).then(|| frac += 1)?;
+                    val = val * 10 + u64::from(b[i] - b'0');
+                    i += 1;
+                }
+                (frac > 0).then_some(())?;
+            }
+            (!matches!(b.get(i), Some(b'0'..=b'9' | b'.' | b'e' | b'E'))).then_some(())?;
+            self.0 = &self.0[i..];
+            Some(Some((val, frac)))
+        }
+
+        #[inline(always)]
+        fn read_opt_f32(&mut self) -> Option<Option<f32>> {
+            self.read_opt_num(true)
+                .map(|n| n.map(|(v, f)| ((v as f64) / [1.0, 1e1, 1e2, 1e3, 1e4][f]) as f32))
+                .or_else(|| self.res())
+        }
+
+        #[inline(always)]
+        fn read_opt_bool(&mut self) -> Option<Option<bool>> {
+            let (n, val) = match self.0.as_bytes() {
+                [b't', b'r', b'u', b'e', ..] => (4, Some(true)),
+                [b'f', b'a', b'l', b's', b'e', ..] => (5, Some(false)),
+                [b'n', b'u', b'l', b'l', ..] => (4, None),
+                _ => return None,
+            };
+            self.0 = &self.0[n..];
+            Some(val)
+        }
+
+        #[inline(always)]
+        fn try_hot_sampling_params(&mut self, slot: &mut Option<SamplingParams>) -> Option<()> {
+            if self.0.strip_prefix("null").map(|r| self.0 = r).is_some() {
+                return Some(());
+            }
+            if self.0.starts_with('[') {
+                write_fresh_field(slot, self.res()?);
+                return (!slot.as_ref().is_some_and(|x| x.custom_params.is_some())).then_some(());
+            }
+            self.sep(b'{')?;
+            let (mut seen, mut temp, mut max_tok) = (0u32, None, None);
+            if self.0.strip_prefix('}').map(|r| self.0 = r).is_none() {
+                use SamplingField as S;
+                loop {
+                    let key = self
+                        .strip_key(r#""max_new_tokens":"#, "max_new_tokens")
+                        .or_else(|| self.strip_key(r#""temperature":"#, "temperature"))
+                        .or_else(|| self.read_key())?;
+                    match &*key {
+                        "max_new_tokens" if seen & S::MaxNewTokens.bit() == 0 => {
+                            seen |= S::MaxNewTokens.bit();
+                            max_tok = self.read_opt_num(false)?.map(|(v, _)| v as u32);
+                        }
+                        "temperature" if seen & S::Temperature.bit() == 0 => {
+                            seen |= S::Temperature.bit();
+                            temp = self.read_opt_f32()?;
+                        }
+                        "max_new_tokens" | "temperature" => return None,
+                        _ => {
+                            write_hot_sp(slot, (temp, max_tok));
+                            return self.sp(key, slot.as_mut()?, seen);
+                        }
+                    }
+                    if !self.next_or_end(b'}')? {
+                        break;
+                    }
+                }
+            }
+            write_hot_sp(slot, (temp, max_tok));
+            Some(())
+        }
+
+        #[inline(never)]
+        fn sp(&mut self, mut k: Cow<'a, str>, p: &mut SamplingParams, mut m: u32) -> Option<()> {
+            macro_rules! sp_fields {
+                (f: [$($f:ident => $ff:ident),*], u: [$($u:ident => $fu:ident),*], b: [$($b:ident => $fb:ident),*], s: [$($s:ident => $fs:ident),*]) => {
+                    loop {
+                        if let Some(field) = SamplingField::from_str(&k) {
+                            (m & field.bit() == 0).then(|| m |= field.bit())?;
+                            match field {
+                                $(SamplingField::$f => p.$ff = self.read_opt_f32()?,)*
+                                $(SamplingField::$u => p.$fu = self.read_opt_num(false)?.map(|(v, _)| v as u32),)*
+                                $(SamplingField::$b => p.$fb = self.read_opt_bool()?,)*
+                                $(SamplingField::$s => write_fresh_field(&mut p.$fs, self.res()?),)*
+                                SamplingField::CustomParams => write_fresh_field(&mut p.custom_params, match self.res::<Val<126>>()?.0 { Value::Null => None, Value::Object(m) => Some(m), _ => return None }),
+                            }
+                        } else {
+                            let _: de::IgnoredAny = self.res()?;
+                        }
+                        if !self.next_or_end(b'}')? { return Some(()); }
+                        k = self.read_key()?;
+                    }
+                };
+            }
+            sp_fields! {
+                f: [Temperature => temperature, TopP => top_p, FrequencyPenalty => frequency_penalty, PresencePenalty => presence_penalty, RepetitionPenalty => repetition_penalty, MinP => min_p],
+                u: [MaxNewTokens => max_new_tokens, MinNewTokens => min_new_tokens, N => n],
+                b: [IgnoreEos => ignore_eos, SkipSpecialTokens => skip_special_tokens, NoStopTrim => no_stop_trim],
+                s: [TopK => top_k, Stop => stop, JsonSchema => json_schema, Regex => regex, Ebnf => ebnf, StopTokenIds => stop_token_ids, SamplingSeed => sampling_seed]
+            }
+        }
+
+        #[inline(never)]
+        fn opt(&mut self, k: Cow<'a, str>, r: &mut GenerateRequest, m: &mut u64) -> Option<()> {
+            use GenerateRequestField as F;
+            let Some(field) = F::from_str(&k) else {
+                r.other.insert(k.into_owned(), self.res::<Val<127>>()?.0);
+                return Some(());
+            };
+            (*m & field.bit() == 0).then(|| *m |= field.bit())?;
+            macro_rules! opt_fields {
+                (nf: [$($nf:ident => $fnf:ident),*], b: [$($b:ident => $fb:ident),*], ob: [$($ob:ident => $fob:ident),*], v: [$($v:ident => $fv:ident),*], s: [$($s:ident => $fs:ident),*]) => {
+                    match field {
+                        $(F::$nf => r.$fnf = self.read_opt_bool()?.unwrap_or(false),)*
+                        $(F::$b => r.$fb = self.read_opt_bool()??,)*
+                        $(F::$ob => r.$fob = self.read_opt_bool()?,)*
+                        $(F::$v => write_fresh_field(&mut r.$fv, match self.res::<Val<127>>()?.0 { Value::Null => None, v => Some(v) }),)*
+                        F::SessionParams => write_fresh_field(&mut r.session_params, match self.res::<Val<127>>()?.0 { Value::Null => None, Value::Object(m) => Some(m.into_iter().collect()), _ => return None }),
+                        $(F::$s => write_fresh_field(&mut r.$fs, self.res()?),)*
+                        F::Model | F::Text | F::SamplingParams => return None,
+                    }
+                };
+            }
+            opt_fields! {
+                nf: [ReturnPromptTokenIds => return_prompt_token_ids, Stream => stream],
+                b: [ReturnTextInLogprobs => return_text_in_logprobs, LogMetrics => log_metrics, ReturnHiddenStates => return_hidden_states, Background => background, NoLogs => no_logs, ReturnBytes => return_bytes, ReturnEntropy => return_entropy],
+                ob: [ReturnLogprob => return_logprob],
+                v: [InputEmbeds => input_embeds, ImageData => image_data, VideoData => video_data, AudioData => audio_data],
+                s: [InputIds => input_ids, LogprobStartLen => logprob_start_len, TopLogprobsNum => top_logprobs_num, TokenIdsLogprob => token_ids_logprob, Modalities => modalities, LoraPath => lora_path, LoraId => lora_id, CustomLogitProcessor => custom_logit_processor, BootstrapHost => bootstrap_host, BootstrapPort => bootstrap_port, BootstrapRoom => bootstrap_room, BootstrapPairKey => bootstrap_pair_key, DataParallelRank => data_parallel_rank, ConversationId => conversation_id, Priority => priority, ExtraKey => extra_key, CustomLabels => custom_labels, Rid => rid]
+            }
+            Some(())
+        }
+    }
+
+    fn hex4(s: &str) -> Option<u32> {
+        let h = s.get(..4).filter(|x| !x.starts_with('+'))?;
+        u32::from_str_radix(h, 16).ok()
+    }
+
+    macro_rules! seed_vis {
+        ($t:ty => $v:ty, $m:ident { $($f:ident($($a:ident: $at:ty)?) => $e:expr;)* } $($extra:tt)*) => {
+            impl<'de> de::DeserializeSeed<'de> for $t {
+                type Value = $v;
+                #[inline(always)]
+                fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<$v, D::Error> { d.$m(self) }
+            }
+            impl<'de> de::Visitor<'de> for $t {
+                type Value = $v;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("json") }
+                $(#[inline(always)] fn $f<E: de::Error>(self, $($a: $at)?) -> Result<$v, E> { Ok($e) })*
+                $($extra)*
+            }
+        };
+    }
+
+    struct Val<const MAX: u8>(Value);
+    impl<'de, const MAX: u8> Deserialize<'de> for Val<MAX> {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            de::DeserializeSeed::deserialize(Depth(MAX), d).map(Self)
+        }
+    }
+
+    struct Key;
+    seed_vis!(Key => String, deserialize_string {
+        visit_str(v: &str) => v.to_owned(); visit_string(v: String) => v;
+    });
+
+    struct Depth(u8);
+    seed_vis!(Depth => Value, deserialize_any {
+        visit_unit() => Value::Null; visit_bool(v: bool) => Value::Bool(v);
+        visit_i64(v: i64) => Value::Number(v.into()); visit_u64(v: u64) => Value::Number(v.into());
+        visit_f64(v: f64) => serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number);
+        visit_str(v: &str) => Value::String(v.into()); visit_string(v: String) => Value::String(v);
+    }
+        #[inline(always)]
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+            let (d, mut out) = (self.0.checked_sub(2).ok_or_else(|| de::Error::custom("d"))? + 1, Vec::new());
+            while let Some(v) = seq.next_element_seed(Self(d))? { out.push(v); }
+            Ok(Value::Array(out))
+        }
+        #[inline(always)]
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+            let (d, mut out) = (self.0.checked_sub(2).ok_or_else(|| de::Error::custom("d"))? + 1, Map::new());
+            while let Some(k) = map.next_key_seed(Key)? {
+                if k.starts_with("$serde_json::private::") { return Err(de::Error::custom("s")); }
+                out.insert(k, map.next_value_seed(Self(d))?);
+            }
+            Ok(Value::Object(out))
+        }
+    );
+
+    #[inline(always)]
+    pub(crate) fn has_object_bounds(s: &str) -> bool {
+        let b = s.as_bytes();
+        let ok = |x: &&u8| !matches!(x, b' ' | b'\t' | b'\n' | b'\r');
+        b.iter().find(ok) == Some(&b'{') && b.iter().rev().find(ok) == Some(&b'}')
+    }
+
+    #[inline(never)]
+    pub(crate) fn try_deserialize(s: &str, r: &mut GenerateRequest) -> Option<()> {
+        use GenerateRequestField as F;
+        let (mut cur, mut seen, mut m, mut t) = (Cursor(s), 0u64, None, None);
+        cur.sep(b'{')?;
+        if cur.0.strip_prefix('}').map(|x| cur.0 = x).is_none() {
+            loop {
+                let key = cur
+                    .strip_key(r#""model":"#, "model")
+                    .or_else(|| cur.strip_key(r#""text":"#, "text"))
+                    .or_else(|| cur.strip_key(r#""sampling_params":"#, "sampling_params"))
+                    .or_else(|| cur.read_key())?;
+                match &*key {
+                    "model" if seen & F::Model.bit() == 0 => {
+                        seen |= F::Model.bit();
+                        m = Some(cur.read_cow_str()?);
+                    }
+                    "text" if seen & F::Text.bit() == 0 => {
+                        seen |= F::Text.bit();
+                        if cur.0.strip_prefix("null").map(|x| cur.0 = x).is_none() {
+                            t = Some(cur.read_cow_str()?);
+                        }
+                    }
+                    "sampling_params" if seen & F::SamplingParams.bit() == 0 => {
+                        seen |= F::SamplingParams.bit();
+                        cur.try_hot_sampling_params(&mut r.sampling_params)?;
+                    }
+                    "model" | "text" | "sampling_params" => return None,
+                    _ => cur.opt(key, r, &mut seen)?,
+                }
+                if !cur.next_or_end(b'}')? {
+                    break;
+                }
+            }
+        }
+        cur.skip_ws();
+        cur.0.is_empty().then_some(())?;
+        r.model = m.map_or_else(crate::common::default_unknown_model, Cow::into_owned);
+        let _ = t.map(|v| write_fresh_field(&mut r.text, Some(v.into_owned())));
+        Some(())
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn nested_sampling_params_error(nested: ValidationErrors) -> ValidationErrors {
