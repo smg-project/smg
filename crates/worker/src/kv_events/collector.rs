@@ -455,16 +455,18 @@ fn roster_covers(handles: &Slots<Slot>, url: &str) -> bool {
             .is_some_and(|r| r.load().contains_url(url))
 }
 
-fn push_forget(list: &mut Vec<Weak<dyn Worker>>, w: Weak<dyn Worker>) {
-    if !list
-        .iter()
-        .any(|p| std::ptr::addr_eq(p.as_ptr(), w.as_ptr()))
+fn push_forget(list: &mut Vec<(Weak<dyn Worker>, bool)>, w: Weak<dyn Worker>, retire_stall: bool) {
+    if let Some((_, existing)) = list
+        .iter_mut()
+        .find(|(p, _)| std::ptr::addr_eq(p.as_ptr(), w.as_ptr()))
     {
-        list.push(w);
+        *existing |= retire_stall;
+        return;
     }
+    list.push((w, retire_stall));
 }
 
-fn take_leaving(handles: &mut Slots<Slot>, url: &str, id: u64) -> Vec<Weak<dyn Worker>> {
+fn take_leaving(handles: &mut Slots<Slot>, url: &str, id: u64) -> Vec<(Weak<dyn Worker>, bool)> {
     let mut forgets = Vec::new();
     if let Some(list) = handles.leaving.get_mut(url) {
         if let Some(pos) = list.iter().position(|e| e.id == id) {
@@ -542,7 +544,7 @@ fn queue_forget(handles: &mut Slots<Slot>, w: &Arc<dyn Worker>) -> Vec<watch::Re
     }
     if let Some(list) = handles.leaving.get_mut(url) {
         for entry in list.iter_mut().filter(|e| e.done.has_changed().is_ok()) {
-            push_forget(&mut entry.forget_loads, Arc::downgrade(w));
+            push_forget(&mut entry.forget_loads, Arc::downgrade(w), true);
             pending.push(entry.done.clone());
         }
     }
@@ -839,7 +841,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 retire_on_drop.finish();
                 return;
             }
-            if let Some(mut done) = Self::claim_leaving(&mut handles, &url) {
+            if let Some(mut done) = Self::claim_leaving(&mut handles, worker) {
                 retire_on_drop.sync(worker);
                 drop(handles);
                 let _ = done.changed().await;
@@ -1038,7 +1040,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 if let Some(list) = handles.leaving.get_mut(*url) {
                     list.retain(|e| e.done.has_changed().is_ok());
                     for entry in list.iter_mut() {
-                        push_forget(&mut entry.forget_loads, w.clone());
+                        push_forget(&mut entry.forget_loads, w.clone(), true);
                         queued = true;
                     }
                     if list.is_empty() {
@@ -1046,7 +1048,14 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     }
                 }
                 if !queued {
-                    Self::forget_loads_if_unfiled(handles, start.registry, start.gens, url, &w);
+                    Self::forget_loads_if_unfiled(
+                        handles,
+                        start.registry,
+                        start.gens,
+                        url,
+                        &w,
+                        true,
+                    );
                 }
             }
         }
@@ -1152,7 +1161,11 @@ impl<H: KvEventHost> KvEventCollector<H> {
         }
     }
 
-    fn claim_leaving(handles: &mut Slots<Slot>, url: &str) -> Option<watch::Receiver<()>> {
+    fn claim_leaving(
+        handles: &mut Slots<Slot>,
+        worker: &Arc<dyn Worker>,
+    ) -> Option<watch::Receiver<()>> {
+        let url = worker.url();
         let list = handles.leaving.get_mut(url)?;
         list.retain(|e| e.done.has_changed().is_ok());
         if list.is_empty() {
@@ -1160,7 +1173,12 @@ impl<H: KvEventHost> KvEventCollector<H> {
             return None;
         }
         for entry in list.iter_mut() {
-            entry.forget_loads.clear();
+            if !entry.forget_loads.is_empty() {
+                for (_, retire_stall) in &mut entry.forget_loads {
+                    *retire_stall = false;
+                }
+                push_forget(&mut entry.forget_loads, Arc::downgrade(worker), false);
+            }
         }
         Some(list[0].done.clone())
     }
@@ -1174,23 +1192,19 @@ impl<H: KvEventHost> KvEventCollector<H> {
     ) {
         for (w, gate) in prev.gates() {
             let url = w.url();
-            if skip_url == Some(url) {
+            if skip_url == Some(url) || cur.contains_gate(gate) {
                 continue;
             }
-            if !cur.contains_url(url) {
-                if let Some(drained) = gate.close() {
-                    Self::leave_one(
-                        handles,
-                        start,
-                        url,
-                        None,
-                        Some(Arc::clone(w)),
-                        None,
-                        Some(drained),
-                    );
-                }
-            } else if !cur.contains_gate(gate) {
-                let _ = gate.close();
+            if let Some(drained) = gate.close() {
+                Self::leave_one(
+                    handles,
+                    start,
+                    url,
+                    None,
+                    Some(Arc::clone(w)),
+                    None,
+                    Some(drained),
+                );
             }
         }
     }
@@ -1222,7 +1236,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             .push(Leaving {
                 id,
                 done: done_rx.clone(),
-                forget_loads: forget.into_iter().collect(),
+                forget_loads: forget.into_iter().map(|w| (w, true)).collect(),
             });
         let (slots, host) = (Arc::downgrade(start.slots), Arc::clone(start.host));
         let (freed, avail) = (start.freed_places.clone(), Arc::clone(start.avail_lock));
@@ -1247,8 +1261,15 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 if let Some((_, _, gauge, runtime)) = &ev {
                     Self::clear_flags(&guard, &avail, &target, gauge.as_ref(), runtime.as_ref());
                 }
-                for w in &forgets {
-                    Self::forget_loads_if_unfiled(&guard, &registry, &gens, &target, w);
+                for (w, retire_stall) in &forgets {
+                    Self::forget_loads_if_unfiled(
+                        &guard,
+                        &registry,
+                        &gens,
+                        &target,
+                        w,
+                        *retire_stall,
+                    );
                 }
             }
         });
@@ -1866,14 +1887,17 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     }
                     let w = p.worker.upgrade()?;
                     (Self::still_held(start, &w) && handles.key_of(w.url()).is_none())
-                        .then_some((w, p.model_id))
+                        .then_some((w, p.model_id, p.alive))
                 })
                 .collect();
             let has_sibling = handles
                 .wants(key, &|w| Self::still_held(start, w))
                 .is_some();
             if has_sibling || live.len() > 1 {
-                for (w, model_id) in live {
+                for (w, model_id, alive) in live {
+                    if !alive.swap(false, Ordering::AcqRel) {
+                        continue;
+                    }
                     handles.join(key, &w, model_id, SubscriptionKind::Loads);
                     start.gens.lock().advance(&w);
                     Self::cancel_forget(handles, w.url());
@@ -1898,7 +1922,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         }
         for (url, w) in held.forget_loads {
             unindex_forget(handles, &url, key);
-            Self::forget_loads_if_unfiled(handles, start.registry, start.gens, &url, &w);
+            Self::forget_loads_if_unfiled(handles, start.registry, start.gens, &url, &w, true);
         }
     }
 
@@ -2081,6 +2105,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         gens: &parking_lot::Mutex<WorkerGenerations>,
         url: &str,
         worker: &Weak<dyn Worker>,
+        retire_stall: bool,
     ) {
         let Some(w) = worker.upgrade() else {
             return;
@@ -2093,7 +2118,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         let held = |r: &Weak<dyn WorkerLookup>| r.upgrade().and_then(|r| r.get_by_url(url));
         if registry.get().is_none_or(|r| held(r).is_some_and(same)) {
             let _ = w.runtime_state().inspect(|s| s.forget_load_records());
-            if !gens.lock().defer_stall_retire(&w) {
+            if retire_stall && !gens.lock().defer_stall_retire(&w) {
                 liveness::retire_engine_stall(&w, "load stream disabled");
             }
         }
@@ -2252,10 +2277,15 @@ impl<H: KvEventHost> KvEventCollector<H> {
             self.stopped.store(true, Ordering::Relaxed);
             self.worker_generations.lock().prune_dead();
             let mut active = Vec::new();
+            handles.leaving.retain(|_, list| {
+                list.retain(|e| e.done.has_changed().is_ok());
+                !list.is_empty()
+            });
             let mut leaving: Vec<_> = handles
                 .leaving
-                .drain()
-                .flat_map(|(_, list)| list.into_iter().map(|e| e.done))
+                .values()
+                .flatten()
+                .map(|e| e.done.clone())
                 .collect();
             for (key, slot) in handles.drain() {
                 match slot {
