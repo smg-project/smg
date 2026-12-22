@@ -2814,7 +2814,6 @@ fn mid_loop_readiness_panic_completes_rejudge_and_keeps_earlier_sized_wake() {
         assert_restating_even(&admitted, &limits0, 0, &ids);
         assert_restating_even(&admitted, &limits1, 0, &ids);
 
-        // Clearing the panic during member 1's turn lets post-turn stabilize_with restore Ready.
         mask.store(0, SeqCst);
         w0.set_status(WorkerStatus::Ready);
         let (_, recover_faults) = admitted.swept(&clock, t0 + Duration::from_secs(1));
@@ -2822,6 +2821,7 @@ fn mid_loop_readiness_panic_completes_rejudge_and_keeps_earlier_sized_wake() {
         assert_eq!(member1.load.over.load(SeqCst) & NOT_READY, 0);
         assert_eq!(limits1.pools[0].free[0].load(SeqCst), 1);
 
+        // Clearing the panic during member 1's turn lets post-turn stabilize_with restore Ready.
         let member1_hook = Arc::clone(&member1);
         let mask_hook = Arc::clone(&mask);
         let w0_hook = Arc::clone(&w0);
@@ -2880,4 +2880,226 @@ fn mid_loop_readiness_panic_completes_rejudge_and_keeps_earlier_sized_wake() {
         faults, 1,
         "readiness and metadata both panicking must count one fault per pass"
     );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn mid_loop_readiness_panic_recovers_capacity_on_unrelated_publication() {
+    for panic_bit in [PANIC_ROUTING_STATE, PANIC_STATUS] {
+        let registry = Arc::new(WorkerRegistry::new());
+        let mask0 = Arc::new(AtomicU8::new(0));
+        let w0 = panicking_reads(
+            without_runtime_state(ready_worker(&url_of(0), MODEL)),
+            Arc::clone(&mask0),
+        );
+        let w1 = ready_worker(&url_of(1), MODEL);
+        assert!(registry.register(Arc::clone(&w0)).is_some());
+        assert!(registry.register(Arc::clone(&w1)).is_some());
+
+        let monitor = Arc::new(WorkerMonitor::with_sink(
+            registry,
+            Arc::new(IncrementalSink),
+            60,
+            false,
+            false,
+        ));
+        let clock = DecisionClock::new();
+        let t0 = Instant::now();
+        monitor.apply_pushed_load(&w0, 0, &QueuedSample(0), t0);
+        monitor.apply_pushed_load(&w1, 0, &QueuedSample(0), t0);
+        monitor.flush_pushed_for_test();
+        let initial = monitor.load_snapshot();
+
+        let mut admitted = Admitted::new(2);
+        let rule0 = expiring_queued_and_sent(&mut admitted, 100.0);
+        let tally1 = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let rule1 = load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&tally1));
+        admitted.admit(
+            "first",
+            (i32::MIN, -1),
+            vec![rule0],
+            sizing(COUNT_ONLY),
+            [0],
+        );
+        admitted.admit(
+            "second",
+            (i32::MIN, -1),
+            vec![rule1],
+            sizing(COUNT_ONLY),
+            [1],
+        );
+        let limits0 = admitted.load_limits(0, MODEL).expect("first");
+        let limits1 = admitted.load_limits(1, MODEL).expect("second");
+
+        let list0: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0), Arc::clone(&w1)]);
+        let ids0 = [worker_id(&*w0), worker_id(&*w1)];
+        let list1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+        let ids1 = [ids0[0]];
+        admitted.staffed(
+            &limits0,
+            0,
+            (&list0, &ids0, None),
+            Some(&initial),
+            &clock,
+            t0,
+        );
+        admitted.staffed(
+            &limits1,
+            0,
+            (&list1, &ids1, None),
+            Some(&initial),
+            &clock,
+            t0,
+        );
+        assert_eq!(admitted.reported(&initial, &clock, t0), 0);
+        assert!(limits1.open());
+        assert_eq!(limits1.pools[0].free[0].load(SeqCst), 1);
+        assert_eq!(limits1.pools[0].open[0].load(SeqCst), 1);
+        let member1 = admitted
+            .member_of(&limits1, 0, (ids0[0], 0))
+            .expect("second member");
+
+        let arm_member1_panic = |after_other: bool| {
+            let mask_hook = Arc::clone(&mask0);
+            let w0_hook = Arc::clone(&w0);
+            let arm = move || {
+                if panic_bit == PANIC_STATUS {
+                    w0_hook.set_status(WorkerStatus::NotReady);
+                }
+                mask_hook.store(panic_bit, SeqCst);
+            };
+            if after_other {
+                look::at_the_look(move || look::at_the_look(arm));
+            } else {
+                look::at_the_look(arm);
+            }
+        };
+
+        // Part A: `restated_of` mid-loop panic preserves member 0's wake and registers retry.
+        limits0.waits(true);
+        assert!(!admitted.takes_owed());
+        arm_member1_panic(false);
+        let target = Target {
+            id: ids0[0],
+            ..Target::default()
+        };
+        let t1 = t0 + Duration::from_millis(50);
+        let (reopened, faults) = admitted.restated_of(&target, &clock, t1);
+        assert!(
+            reopened,
+            "bit={panic_bit}: restated_of must keep member 0's sized wake"
+        );
+        assert_eq!(faults, 1);
+        assert_ne!(member1.load.over.load(SeqCst) & NOT_READY, 0);
+        assert!(!limits1.open());
+        assert_eq!(limits1.pools[0].free[0].load(SeqCst), 0);
+        assert_eq!(limits1.pools[0].open[0].load(SeqCst), 0);
+
+        mask0.store(0, SeqCst);
+        w0.set_status(WorkerStatus::Ready);
+        let t2 = t1 + Duration::from_millis(50);
+        monitor.apply_pushed_load(&w1, 0, &QueuedSample(1), t2);
+        monitor.flush_pushed_for_test();
+        assert_eq!(admitted.reported(&monitor.load_snapshot(), &clock, t2), 0);
+        assert_eq!(
+            member1.load.over.load(SeqCst) & NOT_READY,
+            0,
+            "bit={panic_bit}: unrelated publication must retry w0 after restated_of mid-loop panic"
+        );
+        assert!(limits1.open());
+        assert_eq!(limits1.pools[0].free[0].load(SeqCst), 1);
+        assert_eq!(limits1.pools[0].open[0].load(SeqCst), 1);
+
+        mask0.store(PANIC_ROUTING_STATE, SeqCst);
+        let t2b = t2 + Duration::from_millis(50);
+        monitor.apply_pushed_load(&w1, 0, &QueuedSample(2), t2b);
+        monitor.flush_pushed_for_test();
+        assert_eq!(
+            admitted.reported(&monitor.load_snapshot(), &clock, t2b),
+            0,
+            "bit={panic_bit}: clean recovery must clear w0 from retry"
+        );
+        mask0.store(0, SeqCst);
+
+        // Part B: incremental publication (`step_update`) mid-loop panic registers and keeps retry.
+        let t3 = t2b + Duration::from_millis(50);
+        monitor.apply_pushed_load(&w0, 0, &QueuedSample(3), t3);
+        monitor.flush_pushed_for_test();
+        let p_w0 = monitor.load_snapshot();
+        arm_member1_panic(false);
+        assert_eq!(admitted.reported(&p_w0, &clock, t3), 1);
+        assert_ne!(member1.load.over.load(SeqCst) & NOT_READY, 0);
+        assert!(!limits1.open());
+        assert_eq!(limits1.pools[0].free[0].load(SeqCst), 0);
+        assert_eq!(limits1.pools[0].open[0].load(SeqCst), 0);
+
+        mask0.store(0, SeqCst);
+        w0.set_status(WorkerStatus::Ready);
+        let t3b = t3 + Duration::from_millis(50);
+        monitor.apply_pushed_load(&w1, 0, &QueuedSample(4), t3b);
+        monitor.flush_pushed_for_test();
+        let p_retry_fail = monitor.load_snapshot();
+        arm_member1_panic(true);
+        assert_eq!(admitted.reported(&p_retry_fail, &clock, t3b), 1);
+        assert_ne!(member1.load.over.load(SeqCst) & NOT_READY, 0);
+        assert_eq!(limits1.pools[0].free[0].load(SeqCst), 0);
+
+        mask0.store(0, SeqCst);
+        w0.set_status(WorkerStatus::Ready);
+        let t4 = t3b + Duration::from_millis(50);
+        monitor.apply_pushed_load(&w1, 0, &QueuedSample(5), t4);
+        monitor.flush_pushed_for_test();
+        assert_eq!(admitted.reported(&monitor.load_snapshot(), &clock, t4), 0);
+        assert_eq!(
+            member1.load.over.load(SeqCst) & NOT_READY,
+            0,
+            "bit={panic_bit}: unrelated publication must retry w0 after step_update mid-loop panic"
+        );
+        assert!(limits1.open());
+        assert_eq!(limits1.pools[0].free[0].load(SeqCst), 1);
+        assert_eq!(limits1.pools[0].open[0].load(SeqCst), 1);
+
+        mask0.store(PANIC_ROUTING_STATE, SeqCst);
+        let t4b = t4 + Duration::from_millis(50);
+        monitor.apply_pushed_load(&w1, 0, &QueuedSample(6), t4b);
+        monitor.flush_pushed_for_test();
+        assert_eq!(admitted.reported(&monitor.load_snapshot(), &clock, t4b), 0);
+        mask0.store(0, SeqCst);
+
+        // Part C: `restate_expired` mid-loop panic also registers retry.
+        let t_exp = t3 + MAX_AGE + Duration::from_secs(1);
+        monitor.apply_pushed_load(&w1, 0, &QueuedSample(7), t_exp);
+        monitor.flush_pushed_for_test();
+        let post_exp = monitor.load_snapshot();
+        arm_member1_panic(true);
+        assert_eq!(admitted.reported(&post_exp, &clock, t_exp), 1);
+        assert_ne!(member1.load.over.load(SeqCst) & NOT_READY, 0);
+        assert!(!limits1.open());
+        assert_eq!(limits1.pools[0].free[0].load(SeqCst), 0);
+        assert_eq!(limits1.pools[0].open[0].load(SeqCst), 0);
+
+        mask0.store(0, SeqCst);
+        w0.set_status(WorkerStatus::Ready);
+        let t5 = t_exp + Duration::from_millis(50);
+        monitor.apply_pushed_load(&w1, 0, &QueuedSample(8), t5);
+        monitor.flush_pushed_for_test();
+        assert_eq!(admitted.reported(&monitor.load_snapshot(), &clock, t5), 0);
+        assert_eq!(
+            member1.load.over.load(SeqCst) & NOT_READY,
+            0,
+            "bit={panic_bit}: unrelated publication must retry w0 after restate_expired mid-loop panic"
+        );
+        assert!(limits1.open());
+        assert_eq!(limits1.pools[0].free[0].load(SeqCst), 1);
+        assert_eq!(limits1.pools[0].open[0].load(SeqCst), 1);
+
+        mask0.store(PANIC_ROUTING_STATE, SeqCst);
+        let t5b = t5 + Duration::from_millis(50);
+        monitor.apply_pushed_load(&w1, 0, &QueuedSample(9), t5b);
+        monitor.flush_pushed_for_test();
+        assert_eq!(admitted.reported(&monitor.load_snapshot(), &clock, t5b), 0);
+        mask0.store(0, SeqCst);
+
+        assert_restating_even(&admitted, &limits0, 0, &ids0);
+        assert_restating_even(&admitted, &limits1, 0, &ids1);
+    }
 }

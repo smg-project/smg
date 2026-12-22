@@ -1732,6 +1732,12 @@ fn object(worker: &Arc<dyn Worker>) -> *const () {
     Arc::as_ptr(worker).cast()
 }
 
+#[derive(Clone, Copy, Default)]
+struct RestateOutcome {
+    reopened_for_waiters: bool,
+    needs_retry: bool,
+}
+
 #[derive(Debug)]
 struct Held {
     worker: Arc<dyn Worker>,
@@ -1841,16 +1847,17 @@ impl Held {
                 || (check_ready && self.readiness_changed(payloads)?);
             self.refresh_until(key, now, columns, (changed, !read_ok), payloads)
         })();
-        let Some((until, woke)) = step else {
+        let Some((until, outcome)) = step else {
             retry.insert(key);
             return (park_due(self, now), false, false);
         };
-        if was_pending && read_ok {
+        let clean = read_ok && !outcome.needs_retry;
+        if was_pending && clean {
             cleared.push(key);
-        } else if !read_ok {
+        } else if !clean {
             retry.insert(key);
         }
-        (until, woke, true)
+        (until, outcome.reopened_for_waiters, true)
     }
 
     /// Read the old marks before removing sends from the tally. Then read and publish the
@@ -1864,7 +1871,7 @@ impl Held {
         now_micros: u64,
         (wake_sized, mut url_faulted): (bool, bool),
         payloads: &mut DeferredPayloads,
-    ) -> Option<bool> {
+    ) -> Option<RestateOutcome> {
         let worker = &self.worker;
         let ready = worker_ready(&**worker, payloads)?;
         let (ranks, report) = ((first, self.ranks), self.report);
@@ -1889,6 +1896,7 @@ impl Held {
         };
         let cells = self.cells.row(0).unwrap_or_default();
         let mut reopened_for_waiters = false;
+        let mut needs_retry = false;
         for member in &mut self.of {
             let (since, pool) = (&*member.since, member.pool);
             let load_limits = &*member.load_limits;
@@ -1897,7 +1905,13 @@ impl Held {
             let sized_pool = load_limits.sized_pool(pool);
             let turn = worker::Turn::begin(&load.restating);
             let was = load.over.load(SeqCst);
-            let ready = worker_ready(&**worker, payloads).unwrap_or(false);
+            let ready = match worker_ready(&**worker, payloads) {
+                Some(ready) => ready,
+                None => {
+                    needs_retry = true;
+                    false
+                }
+            };
             let at = report
                 .filter(|(r, _)| r.source != SignalSource::None)
                 .map_or(0, |(_, a)| a);
@@ -2082,7 +2096,10 @@ impl Held {
                 }
             }
         }
-        Some(reopened_for_waiters)
+        Some(RestateOutcome {
+            reopened_for_waiters,
+            needs_retry,
+        })
     }
 
     #[cold]
@@ -3501,19 +3518,22 @@ impl Admitted {
             }
             expiries.pop_first();
             if let Some(held) = workers.get_mut(&key) {
-                let Some((until, woke)) =
+                let Some((until, outcome)) =
                     held.refresh_until(key, now_micros, &self.columns, (false, false), payloads)
                 else {
                     park_due(held, now_micros);
                     retry.insert(key);
                     continue;
                 };
+                if outcome.needs_retry {
+                    retry.insert(key);
+                }
                 if until == 0 {
                     reinsert_zero.push(key);
                 } else if until != u64::MAX {
                     expiries.insert((until, key));
                 }
-                reopened |= woke;
+                reopened |= outcome.reopened_for_waiters;
             }
         }
         for key in reinsert_zero {
@@ -3586,7 +3606,12 @@ impl Admitted {
                 let covers = |held: &&mut Held| rank - first < held.ranks;
                 if let Some(held) = workers.get_mut(&key).filter(covers) {
                     match held.restate(key, now_micros, (wake_sized, false), defer.sink()) {
-                        Some(reopened) => reopened_for_waiters |= reopened,
+                        Some(outcome) => {
+                            reopened_for_waiters |= outcome.reopened_for_waiters;
+                            if outcome.needs_retry {
+                                retry.insert(key);
+                            }
+                        }
                         None => {
                             retry.insert(key);
                         }

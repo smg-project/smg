@@ -20,8 +20,9 @@ use tracing::warn;
 use super::{
     defer_contained, defer_or_release, fits, has_room, member_among, over_bit, reaches,
     uncounted_bit, under, Admitted, BandEntries, DeferredPayloads, Held, Key, LoadDefer,
-    LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, Update, NOT_READY,
-    OVER_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED, USAGE_WARNED,
+    LoadLimitRule, LoadLimits, OwnLimit, Part, RestateOutcome, Senders, Since, Stated, Tally,
+    Update, NOT_READY, OVER_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED,
+    USAGE_WARNED,
 };
 use crate::{
     engine::{
@@ -107,11 +108,11 @@ impl Held {
         columns: &[SignalColumn],
         (changed, url_faulted): (bool, bool),
         payloads: &mut DeferredPayloads,
-    ) -> Option<(u64, bool)> {
+    ) -> Option<(u64, RestateOutcome)> {
         if !changed && self.valid_through != 0 && now <= self.valid_through {
-            return Some((self.valid_through, false));
+            return Some((self.valid_through, RestateOutcome::default()));
         }
-        let reopened = self.restate(key, now, (true, url_faulted), payloads)?;
+        let outcome = self.restate(key, now, (true, url_faulted), payloads)?;
         let signals = ReportSignals::new(self.cells.row(0).unwrap_or_default());
         let ends = columns.iter().filter_map(|column| {
             let cell = column.told(signals)?;
@@ -121,7 +122,7 @@ impl Held {
             )
         });
         self.valid_through = ends.filter(|&end| end >= now).min().unwrap_or(u64::MAX);
-        Some((self.valid_through, reopened))
+        Some((self.valid_through, outcome))
     }
 }
 
