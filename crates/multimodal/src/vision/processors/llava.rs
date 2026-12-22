@@ -3378,11 +3378,27 @@ mod tests {
                 processor.write_direct_wire(&[&img], batch, EncoderDtype::BFloat16, |_, _, _| {}),
                 Err(TransformError::ShapeError(_))
             ));
+            let band_cap = if cfg!(target_arch = "x86_64") {
+                buffer_pool::SMALLEST
+            } else {
+                0
+            };
+            let wire_cap = buffer_pool::allocation_capacity(wire_len);
+            let want_held = held_before + band_cap;
             assert_eq!(
                 MID_ERR_POOL.held(),
-                held_before,
-                "mid-request Err must recycle warm wire back into pool"
+                want_held,
+                "mid-request Err must return warm wire ({wire_cap} B) and kept resize band ({band_cap} B): held={} expected={want_held} (held_before={held_before})",
+                MID_ERR_POOL.held()
             );
+            let recycled_wire = buffer_pool::try_take(wire_len).unwrap();
+            assert_eq!(
+                MID_ERR_POOL.held(),
+                want_held - wire_cap,
+                "warm wire class ({wire_cap} B) was not returned to pool on mid-request Err (held={})",
+                MID_ERR_POOL.held()
+            );
+            buffer_pool::recycle(recycled_wire);
 
             // 20 * 5 * 3 * 336 * 336 * 4 = 135,475,200 B > buffer_pool::LARGEST (128 MiB).
             let over_images = vec![&img; 20];
