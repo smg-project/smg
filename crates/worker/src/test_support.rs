@@ -672,6 +672,7 @@ impl EngineConnector for ScriptedConnector {
 struct UnobservableWorker {
     inner: Arc<dyn Worker>,
     url_reads: Option<Arc<AtomicUsize>>,
+    metadata_reads: Option<Arc<AtomicUsize>>,
     hide_runtime: bool,
     reads: Option<Arc<AtomicUsize>>,
     overload_reads: Option<Arc<AtomicUsize>>,
@@ -681,6 +682,7 @@ pub fn without_runtime_state(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
     Arc::new(UnobservableWorker {
         inner: worker,
         url_reads: None,
+        metadata_reads: None,
         hide_runtime: true,
         reads: None,
         overload_reads: None,
@@ -691,6 +693,22 @@ pub fn counting_url_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> A
     Arc::new(UnobservableWorker {
         inner: worker,
         url_reads: Some(reads),
+        metadata_reads: None,
+        hide_runtime: false,
+        reads: None,
+        overload_reads: None,
+    })
+}
+
+pub fn counting_url_and_metadata_reads(
+    worker: Arc<dyn Worker>,
+    url_reads: Arc<AtomicUsize>,
+    metadata_reads: Arc<AtomicUsize>,
+) -> Arc<dyn Worker> {
+    Arc::new(UnobservableWorker {
+        inner: worker,
+        url_reads: Some(url_reads),
+        metadata_reads: Some(metadata_reads),
         hide_runtime: false,
         reads: None,
         overload_reads: None,
@@ -701,6 +719,7 @@ pub fn count_worker_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> A
     Arc::new(UnobservableWorker {
         inner: worker,
         url_reads: None,
+        metadata_reads: None,
         hide_runtime: false,
         reads: Some(reads),
         overload_reads: None,
@@ -714,6 +733,7 @@ pub fn counting_overload_reads(
     Arc::new(UnobservableWorker {
         inner: worker,
         url_reads: None,
+        metadata_reads: None,
         hide_runtime: true,
         reads: None,
         overload_reads: Some(reads),
@@ -815,6 +835,9 @@ impl Worker for UnobservableWorker {
     }
 
     fn metadata(&self) -> &WorkerMetadata {
+        if let Some(reads) = &self.metadata_reads {
+            reads.fetch_add(1, Ordering::Relaxed);
+        }
         self.inner.metadata()
     }
 

@@ -2227,8 +2227,10 @@ impl WorkerManager {
     {
         let workers = match worker_url {
             Some(url) => {
-                let url = url.trim();
-                let Some(worker) = worker_registry.get_by_url(url).filter(|w| w.url() == url)
+                let exact = |key: &str| worker_registry.get_by_url(key).filter(|w| w.url() == key);
+                let trimmed = url.trim();
+                let Some(worker) =
+                    exact(url).or_else(|| (trimmed != url).then_some(trimmed).and_then(exact))
                 else {
                     return ProfileResult {
                         successful: vec![],
@@ -2236,7 +2238,7 @@ impl WorkerManager {
                         total_workers: 0,
                         message: format!(
                             "No worker matching url '{}'",
-                            Self::redact_unmatched_profile_url(worker_registry, url)
+                            Self::redact_unmatched_profile_url(worker_registry, trimmed)
                         ),
                     };
                 };

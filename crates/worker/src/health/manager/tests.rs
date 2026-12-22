@@ -241,8 +241,8 @@ use crate::{
     jobs::WorkerRegistrationMode,
     model_card::ModelCard,
     test_support::{
-        BasicWorkerBuilder, CountingConnector, NoEngine, RefusedAddress, ScriptedAnswers,
-        WorkerRegistry,
+        counting_url_and_metadata_reads, BasicWorkerBuilder, CountingConnector, NoEngine,
+        RefusedAddress, ScriptedAnswers, WorkerRegistry,
     },
     worker::{HealthCheckConfig, WorkerSpec, WorkerStatus},
 };
@@ -6103,116 +6103,21 @@ async fn unmatched_profile_urls_mask_userinfo_without_breaking_dp_ranks() {
     }
 }
 
-#[derive(Debug)]
-struct BystanderWorker {
-    inner: BasicWorker,
-    url_reads: Arc<AtomicUsize>,
-    metadata_reads: Arc<AtomicUsize>,
-}
-
-#[async_trait]
-impl Worker for BystanderWorker {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self.inner.as_any()
-    }
-    fn url(&self) -> &str {
-        self.url_reads.fetch_add(1, Ordering::SeqCst);
-        self.inner.url()
-    }
-    fn api_key(&self) -> Option<&String> {
-        self.inner.api_key()
-    }
-    fn worker_type(&self) -> &WorkerType {
-        self.inner.worker_type()
-    }
-    fn connection_mode(&self) -> &ConnectionMode {
-        self.inner.connection_mode()
-    }
-    fn status(&self) -> WorkerStatus {
-        self.inner.status()
-    }
-    fn revision(&self) -> u64 {
-        self.inner.revision()
-    }
-    fn set_status(&self, status: WorkerStatus) {
-        self.inner.set_status(status);
-    }
-    fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
-        self.inner.runtime_state()
-    }
-    fn inherit_shared_state_from(&self, other: &dyn Worker) -> bool {
-        self.inner.inherit_shared_state_from(other)
-    }
-    fn load(&self) -> usize {
-        self.inner.load()
-    }
-    fn increment_load(&self) {
-        self.inner.increment_load();
-    }
-    fn decrement_load(&self) {
-        self.inner.decrement_load();
-    }
-    fn routing_key_load(&self) -> usize {
-        self.inner.routing_key_load()
-    }
-    fn routing_key_inflight(&self, routing_key: &str) -> usize {
-        self.inner.routing_key_inflight(routing_key)
-    }
-    fn increment_routing_key_load(&self, routing_key: &str) {
-        self.inner.increment_routing_key_load(routing_key);
-    }
-    fn decrement_routing_key_load(&self, routing_key: &str) {
-        self.inner.decrement_routing_key_load(routing_key);
-    }
-    fn processed_requests(&self) -> usize {
-        self.inner.processed_requests()
-    }
-    fn increment_processed(&self) {
-        self.inner.increment_processed();
-    }
-    fn metadata(&self) -> &WorkerMetadata {
-        self.metadata_reads.fetch_add(1, Ordering::SeqCst);
-        self.inner.metadata()
-    }
-    fn circuit_breaker_state(&self) -> CircuitState {
-        self.inner.circuit_breaker_state()
-    }
-    fn circuit_breaker_can_execute(&self) -> bool {
-        self.inner.circuit_breaker_can_execute()
-    }
-    fn record_circuit_breaker_outcome(&self, success: bool) {
-        self.inner.record_circuit_breaker_outcome(success);
-    }
-    fn resilience(&self) -> &ResolvedResilience {
-        self.inner.resilience()
-    }
-    fn http_client(&self) -> Arc<reqwest::Client> {
-        self.inner.http_client()
-    }
-    fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
-        self.inner.http_client_handle_if_initialized()
-    }
-    async fn check_health_async(&self) -> WorkerResult<()> {
-        Ok(())
-    }
-    async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
-        self.inner.engine_connection().await
-    }
-}
-
 #[tokio::test]
 async fn filtered_profile_does_not_scan_unrelated_workers() {
     let url_a = spawn_admin_stub(StatusCode::OK).await;
     let url_reads = Arc::new(AtomicUsize::new(0));
     let metadata_reads = Arc::new(AtomicUsize::new(0));
-    let bystander = Arc::new(BystanderWorker {
-        inner: BasicWorkerBuilder::new("http://bystander:8000")
-            .connection_mode(ConnectionMode::Http)
-            .dp_config(1, 2)
-            .build(),
-        url_reads: Arc::clone(&url_reads),
-        metadata_reads: Arc::clone(&metadata_reads),
-    });
+    let bystander = counting_url_and_metadata_reads(
+        Arc::new(
+            BasicWorkerBuilder::new("http://bystander:8000")
+                .connection_mode(ConnectionMode::Http)
+                .dp_config(1, 2)
+                .build(),
+        ),
+        Arc::clone(&url_reads),
+        Arc::clone(&metadata_reads),
+    );
 
     let registry = WorkerRegistry::new();
     registry.register(make_worker(&url_a, 1, 1)).unwrap();
@@ -6393,6 +6298,108 @@ async fn profile_url_filter_trims_whitespace_and_keeps_exact_match() {
             assert_eq!(result.message, expected, "{label} for {input}");
         }
     }
+}
+
+#[tokio::test]
+async fn profile_url_filter_targets_trailing_whitespace_ipc_url() {
+    let registry = WorkerRegistry::new();
+    let engine_trailing = ProfiledEngine::default();
+    let engine_plain = ProfiledEngine::default();
+    let trailing_url = "ipc:///tmp/engine ";
+    let plain_url = "ipc:///tmp/engine";
+
+    let trailing_id = registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new(trailing_url)
+                .connection_mode(ConnectionMode::Zmq)
+                .engine_connection(engine_trailing.clone())
+                .build(),
+        ))
+        .unwrap();
+    let plain_id = registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new(plain_url)
+                .connection_mode(ConnectionMode::Zmq)
+                .engine_connection(engine_plain.clone())
+                .build(),
+        ))
+        .unwrap();
+
+    let options = ProfileOptions::default();
+    for (label, result) in [
+        (
+            "start_profile exact trailing-whitespace ipc",
+            WorkerManager::start_profile_all(&registry, &options, Some(trailing_url)).await,
+        ),
+        (
+            "stop_profile exact trailing-whitespace ipc",
+            WorkerManager::stop_profile_all(&registry, Some(trailing_url)).await,
+        ),
+    ] {
+        assert_eq!(result.total_workers, 1, "{label}: {}", result.message);
+        assert_eq!(result.successful, vec![trailing_url], "{label}");
+        assert!(result.failed.is_empty(), "{label}");
+    }
+    assert_eq!((engine_trailing.starts(), engine_trailing.stops()), (1, 1));
+    assert_eq!((engine_plain.starts(), engine_plain.stops()), (0, 0));
+
+    assert!(registry.remove(&trailing_id).is_some());
+    let fallback_start =
+        WorkerManager::start_profile_all(&registry, &options, Some(trailing_url)).await;
+    assert_eq!(fallback_start.total_workers, 1);
+    assert_eq!(fallback_start.successful, vec![plain_url]);
+    assert_eq!(engine_plain.starts(), 1);
+
+    assert!(registry.remove(&plain_id).is_some());
+    let miss = WorkerManager::stop_profile_all(&registry, Some(trailing_url)).await;
+    assert_eq!(miss.total_workers, 0);
+    assert_eq!(miss.message, "No worker matching url 'ipc:///tmp/engine'");
+}
+
+#[tokio::test]
+async fn removing_last_dp_rank_retires_base_before_after_worker_leave() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let base = "http://departing:8000";
+    let rank0_id = registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new(base)
+                .connection_mode(ConnectionMode::Http)
+                .dp_config(0, 2)
+                .build(),
+        ))
+        .unwrap();
+
+    let (reached_rx, resume_tx) = registry.arm_after_worker_leave_pause();
+    let registry_for_remove = Arc::clone(&registry);
+    let remove_task = tokio::task::spawn_blocking(move || registry_for_remove.remove(&rank0_id));
+
+    tokio::task::spawn_blocking(move || {
+        reached_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("remove_inner pauses at after_worker_leave");
+    })
+    .await
+    .unwrap();
+
+    let options = ProfileOptions::default();
+    let has_base = registry.has_ranked_dp_base(base);
+    let start_miss =
+        WorkerManager::start_profile_all(&registry, &options, Some("http://departing:8000@0"))
+            .await;
+    let stop_miss =
+        WorkerManager::stop_profile_all(&registry, Some("http://departing:8000@0")).await;
+
+    resume_tx.send(()).expect("resume removal");
+    assert!(remove_task.await.unwrap().is_some());
+
+    assert!(
+        !has_base,
+        "last DP base stayed indexed at after_worker_leave"
+    );
+    assert_eq!(start_miss.total_workers, 0);
+    assert_eq!(start_miss.message, "No worker matching url 'http://***'");
+    assert_eq!(stop_miss.total_workers, 0);
+    assert_eq!(stop_miss.message, "No worker matching url 'http://***'");
 }
 
 #[derive(Clone, Debug, Default)]

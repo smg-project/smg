@@ -639,27 +639,23 @@ impl<G: Generation> WorkerRegistry<G> {
         self.ranked_dp_bases.contains_key(base)
     }
 
-    fn update_ranked_dp_base(&self, old: Option<&dyn Worker>, new: Option<&dyn Worker>) {
-        fn base_of(worker: &dyn Worker) -> Option<&str> {
-            let spec = &worker.metadata().spec;
-            spec.url_is_ranked().then(|| spec.dp_base_url.as_deref())?
+    fn ranked_dp_base(worker: &dyn Worker) -> Option<&str> {
+        let spec = &worker.metadata().spec;
+        spec.url_is_ranked().then(|| spec.dp_base_url.as_deref())?
+    }
+
+    fn increment_ranked_dp_base(&self, base: &str) {
+        match self.ranked_dp_bases.get_mut(base) {
+            Some(mut count) => *count += 1,
+            None => *self.ranked_dp_bases.entry(base.to_string()).or_insert(0) += 1,
         }
-        let (old_base, new_base) = (old.and_then(base_of), new.and_then(base_of));
-        if old_base == new_base {
-            return;
-        }
-        if let Some(base) = new_base {
-            match self.ranked_dp_bases.get_mut(base) {
-                Some(mut count) => *count += 1,
-                None => *self.ranked_dp_bases.entry(base.to_string()).or_insert(0) += 1,
-            }
-        }
-        if let Some(base) = old_base {
-            self.ranked_dp_bases.remove_if_mut(base, |_, count| {
-                *count = count.saturating_sub(1);
-                *count == 0
-            });
-        }
+    }
+
+    fn decrement_ranked_dp_base(&self, base: &str) {
+        self.ranked_dp_bases.remove_if_mut(base, |_, count| {
+            *count = count.saturating_sub(1);
+            *count == 0
+        });
     }
 
     /// Look up a live worker's id by its URL; a URL without a scheme also matches its `http://` or
@@ -1759,7 +1755,6 @@ impl<G: Generation> WorkerRegistry<G> {
         Metrics::worker_replaced(old_worker.url(), Arc::downgrade(&old_worker));
         self.pool_sizes
             .replaced(old_worker.as_ref(), new_worker.as_ref());
-        self.update_ranked_dp_base(Some(old_worker.as_ref()), Some(new_worker.as_ref()));
 
         new_worker.publish_series();
 
@@ -2355,7 +2350,6 @@ impl<G: Generation> WorkerRegistry<G> {
                 Metrics::clear_pd_admission_window(worker.as_ref(), false);
             }
             self.pool_sizes.left(worker.as_ref());
-            self.update_ranked_dp_base(Some(worker.as_ref()), None);
             if !keep_reservation {
                 self.url_to_id
                     .remove_if(worker.url(), |_, id| id == worker_id);
@@ -2600,7 +2594,9 @@ impl<G: Generation> WorkerRegistry<G> {
         worker.publish_series();
         worker.republish_state();
         self.pool_sizes.entered(worker.as_ref());
-        self.update_ranked_dp_base(left.as_deref(), Some(worker.as_ref()));
+        if let Some(base) = Self::ranked_dp_base(worker.as_ref()) {
+            self.increment_ranked_dp_base(base);
+        }
 
         Metrics::init_worker_requests(worker.url(), worker.model_id());
 
@@ -3749,10 +3745,23 @@ mod overload_edge {
             parking_lot::MutexGuard<'_, FleetUpdate>,
         ) {
             let update = self.global_routing_update.lock();
+            let current = self.workers.get(worker_id).map(|e| Arc::clone(e.value()));
+            let old_base = current.as_deref().and_then(Self::ranked_dp_base);
+            let new_base = entering.as_deref().and_then(Self::ranked_dp_base);
+            if old_base != new_base {
+                if let Some(base) = old_base {
+                    self.decrement_ranked_dp_base(base);
+                }
+            }
             let left = match &entering {
                 Some(worker) => self.workers.insert(worker_id.clone(), Arc::clone(worker)),
                 None => self.workers.remove(worker_id).map(|(_, worker)| worker),
             };
+            if old_base != new_base {
+                if let Some(base) = new_base {
+                    self.increment_ranked_dp_base(base);
+                }
+            }
             (left, update)
         }
     }
