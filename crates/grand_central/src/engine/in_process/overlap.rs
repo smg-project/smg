@@ -172,7 +172,6 @@ pub fn deepest_within_groups(
     keep_within_groups(Some(groups), block_hashes, block_size, cap, below, kept);
 }
 
-#[cfg(feature = "controller")]
 #[derive(Default)]
 struct Cut {
     depth: u32,
@@ -181,7 +180,6 @@ struct Cut {
     words: [u64; 16],
 }
 
-#[cfg(feature = "controller")]
 impl Cut {
     #[inline]
     fn add(&mut self, worker: u32) {
@@ -194,6 +192,7 @@ impl Cut {
         self.words[i] |= bit;
     }
 
+    #[cfg(feature = "controller")]
     #[inline]
     fn record(&mut self, bounded: bool, kept: &mut Vec<(u32, u32)>, cap: usize, w: u32, d: u32) {
         if !bounded {
@@ -243,21 +242,29 @@ impl Cut {
     }
 }
 
+#[cfg(all(test, feature = "controller"))]
+thread_local! {
+    static SHARDED_SCAN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+#[cfg(all(test, feature = "controller"))]
+pub(crate) fn on_sharded_scan(hook: impl FnOnce() + 'static) {
+    SHARDED_SCAN_HOOK.with(|held| *held.borrow_mut() = Some(Box::new(hook)));
+}
+
 #[cfg(feature = "controller")]
 fn load_gens(
     gens: &mut [u64; 64],
-    busy: &mut bool,
     mut mask: u64,
     gen_of: &mut impl FnMut(usize) -> (u64, bool),
 ) -> bool {
     use std::sync::atomic::fence;
     fence(Ordering::Acquire);
-    let mut retry = mem::replace(busy, false);
+    let mut retry = false;
     while mask != 0 {
         let s = mask.trailing_zeros() as usize;
         mask &= mask - 1;
         let (g, active) = gen_of(s);
-        *busy |= active;
         retry |= mem::replace(&mut gens[s], g) != g || active;
     }
     retry
@@ -291,14 +298,18 @@ pub(crate) fn deepest_sharded_within_groups(
         return;
     }
     let multi = !within_mask.is_power_of_two();
-    let (mut gens, mut busy) = ([0u64; 64], false);
+    let mut gens = [0u64; 64];
     if multi {
-        load_gens(&mut gens, &mut busy, within_mask, &mut shard_gen);
+        load_gens(&mut gens, within_mask, &mut shard_gen);
     }
     let (mut cut, mut can_prune, mut attempt) = (Cut::default(), within.len() <= 16, 0usize);
     let mut use_top;
     loop {
         use_top = can_prune && groups.is_empty();
+        #[cfg(test)]
+        if let Some(hook) = SHARDED_SCAN_HOOK.with(|held| held.borrow_mut().take()) {
+            hook();
+        }
         kept.clear();
         (cut.depth, cut.count, cut.mask) = (0, 0, 0);
         let mut mask = within_mask;
@@ -321,7 +332,7 @@ pub(crate) fn deepest_sharded_within_groups(
             if use_top {
                 can_prune = false;
                 if multi {
-                    load_gens(&mut gens, &mut busy, within_mask, &mut shard_gen);
+                    load_gens(&mut gens, within_mask, &mut shard_gen);
                 }
                 continue;
             }
@@ -329,8 +340,7 @@ pub(crate) fn deepest_sharded_within_groups(
             keep_within_groups(g, hashes, block_size, usize::MAX, &mut |_| 0, kept);
         }
         attempt += 1;
-        if !multi || attempt >= 16 || !load_gens(&mut gens, &mut busy, within_mask, &mut shard_gen)
-        {
+        if !multi || attempt >= 16 || !load_gens(&mut gens, within_mask, &mut shard_gen) {
             break;
         }
     }
@@ -402,10 +412,6 @@ fn keep_within_groups(
 }
 
 fn keep_deepest(kept: &mut Vec<(u32, u32)>, cap: usize, below: &mut dyn FnMut(u32) -> u32) {
-    if cap == 0 {
-        kept.clear();
-        return;
-    }
     if kept.len() <= cap {
         return;
     }
@@ -428,6 +434,13 @@ fn keep_deepest(kept: &mut Vec<(u32, u32)>, cap: usize, below: &mut dyn FnMut(u3
         (from, until)
     };
     let room = cap.saturating_sub(from);
+    if room > 0 && kept[from..until].iter().all(|&(w, _)| w < 1024) {
+        let (mut cut, depth) = (Cut::default(), kept[from].1);
+        cut.depth = depth;
+        kept[from..until].iter().for_each(|&(w, _)| cut.add(w));
+        kept.truncate(from);
+        return cut.finish(kept, cap, below);
+    }
     for taken in 0..room {
         let left = u32::try_from(until - from - taken).unwrap_or(u32::MAX);
         let drawn = below(left).min(left - 1) as usize;

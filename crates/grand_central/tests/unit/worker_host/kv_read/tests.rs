@@ -1486,7 +1486,10 @@ fn first_store_publishes_holds_only_after_worker_credit() {
 
 #[test]
 fn deepest_sharded_validates_partial_full_and_appearing_groups() {
-    use std::sync::atomic::{fence, AtomicU64};
+    use std::sync::{
+        atomic::{fence, AtomicU64},
+        mpsc,
+    };
 
     // Thread 3: second partial hit must validate generations instead of returning a torn depth.
     let index = ShardedChainIndex::new(2, 128);
@@ -1617,8 +1620,9 @@ fn deepest_sharded_validates_partial_full_and_appearing_groups() {
     );
     assert_eq!(kept, [(0, 1)], "newly created state group caps depth at 1");
 
-    // Thread 5b: view created concurrently during a pruned scan triggers an unpruned rerun.
+    // Thread 5b: view created concurrently between pruning decision and group recheck reruns unpruned.
     const ACTIVE_MASK: u64 = (1 << 20) - 1;
+    const ROUNDS: usize = 40;
     for within in [&[1u64, 0][..], &both[..]] {
         let index = ShardedChainIndex::new(2, 128);
         let w0 = index.intern_worker_in(0, "w0").expect("w0");
@@ -1629,10 +1633,14 @@ fn deepest_sharded_validates_partial_full_and_appearing_groups() {
             .expect("anchor");
         let groups = GroupViews::new();
         let gens = [AtomicU64::new(0), AtomicU64::new(0)];
+        let reads = AtomicUsize::new(0);
+        let (gate_tx, gate_rx) = mpsc::sync_channel::<mpsc::SyncSender<()>>(0);
+        let (index_r, groups_r, gens_r, reads_r) = (&index, &groups, &gens, &reads);
         run_coordinated_rounds(
-            400,
+            ROUNDS,
             &mut m0,
             |m0, _| {
+                let done_tx = gate_rx.recv().expect("reader past pruning decision");
                 let view = groups.get_or_create(0);
                 view.learn(1, Some(GroupKind::State), 4);
                 view.main_stored(
@@ -1649,36 +1657,44 @@ fn deepest_sharded_validates_partial_full_and_appearing_groups() {
                     .apply_stored(w0, &[blk(11), blk(22)], None, m0)
                     .expect("store");
                 gens[0].fetch_add(ACTIVE_MASK, Ordering::Release);
+                done_tx.send(()).expect("release reader");
             },
             |m0, _| {
                 index.apply_cleared(w0, m0);
                 groups.remove(0);
             },
-            |round_done| {
+            move |_| {
                 let mut local_kept = Vec::new();
-                while !round_done.load(Ordering::Acquire) {
-                    overlap::deepest_sharded_within_groups(
-                        &index,
-                        2,
-                        &groups,
-                        |s| {
-                            let raw = gens[s].load(Ordering::Acquire);
-                            (raw >> 20, raw & ACTIVE_MASK != 0)
-                        },
-                        &[11, 22],
-                        4,
-                        within,
-                        2,
-                        &mut |_| 0,
-                        &mut local_kept,
-                    );
-                    assert!(
-                        local_kept.is_empty() || local_kept == [(0, 1)],
-                        "uncapped depth leaked when group view appeared: {local_kept:?}"
-                    );
-                }
+                let tx = gate_tx.clone();
+                let (done_tx, done_rx) = mpsc::sync_channel::<()>(0);
+                overlap::on_sharded_scan(move || {
+                    tx.send(done_tx).expect("signal writer");
+                    done_rx.recv().expect("writer inserted group view");
+                });
+                overlap::deepest_sharded_within_groups(
+                    index_r,
+                    2,
+                    groups_r,
+                    |s| {
+                        let raw = gens_r[s].load(Ordering::Acquire);
+                        (raw >> 20, raw & ACTIVE_MASK != 0)
+                    },
+                    &[11, 22],
+                    4,
+                    within,
+                    2,
+                    &mut |_| 0,
+                    &mut local_kept,
+                );
+                assert_eq!(
+                    local_kept,
+                    [(0, 1)],
+                    "uncapped depth leaked when group view appeared"
+                );
+                reads_r.fetch_add(1, Ordering::Relaxed);
             },
         );
+        assert_eq!(reads.load(Ordering::Relaxed), ROUNDS);
     }
 }
 
@@ -1729,32 +1745,6 @@ fn deepest_sharded_retries_busy_active_writers_with_equal_generations() {
         calls, 8,
         "initial busy + post-pass1 busy + post-pass2 settled + post-pass3 clean"
     );
-
-    // Pre-pass busy must retry even when post-pass reports the same generation as idle.
-    index.apply_removed(w0, &[SequenceHash(22)], &mut m0);
-    let mut pre_busy_calls = 0usize;
-    overlap::deepest_sharded_within_groups(
-        &index,
-        2,
-        &groups,
-        |shard| {
-            pre_busy_calls += 1;
-            if pre_busy_calls == 3 && shard == 0 {
-                index
-                    .apply_stored(w0, &[blk(22)], Some(SequenceHash(11)), &mut m0)
-                    .expect("store before pass 2");
-            }
-            (0, pre_busy_calls <= 2 && shard == 0)
-        },
-        &[11, 22],
-        4,
-        &both,
-        1,
-        &mut |_| 0,
-        &mut kept,
-    );
-    assert_eq!(kept, [(0, 2)]);
-    assert_eq!(pre_busy_calls, 6);
 
     // Post-pass busy with an equal generation must retry until the writer finishes.
     index.apply_removed(w0, &[SequenceHash(22)], &mut m0);
@@ -1817,26 +1807,47 @@ fn deepest_sharded_retries_busy_active_writers_with_equal_generations() {
     assert_eq!(kept, [(0, 2)]);
 }
 
-#[test]
-fn single_shard_discarded_pass_never_advances_rng_when_group_view_appears() {
+fn tied_three_index() -> ShardedChainIndex {
     let index = ShardedChainIndex::new(2, 128);
-    let w0 = index.intern_worker_in(0, "w0").expect("w0");
-    let w1 = index.intern_worker_in(0, "w1").expect("w1");
-    let w2 = index.intern_worker_in(1, "w2").expect("w2");
-    let (mut m0, mut m1, mut m2) = (
-        ChainBlockMap::new(),
-        ChainBlockMap::new(),
-        ChainBlockMap::new(),
-    );
-    for (w, m) in [(w0, &mut m0), (w1, &mut m1), (w2, &mut m2)] {
+    for (s, name) in [(0, "w0"), (0, "w1"), (1, "w128")] {
+        let w = index.intern_worker_in(s, name).expect(name);
         index
-            .apply_stored(w, &[blk(11), blk(22)], None, m)
+            .apply_stored(w, &[blk(11), blk(22)], None, &mut ChainBlockMap::new())
             .expect("store");
     }
+    index
+}
 
-    // Single-shard tied lookup with empty or unrelated group views draws exactly once.
+#[test]
+fn single_shard_discarded_pass_never_advances_rng_when_group_view_appears() {
+    let index = tied_three_index();
     let single = [0b11u64, 0];
     let groups = GroupViews::new();
+    let draw_cap1 = |within: &[u64],
+                     first: u32,
+                     gen_fn: &mut dyn FnMut(usize) -> (u64, bool)|
+     -> (Vec<(u32, u32)>, usize) {
+        let (mut draws, mut seq, mut kept) = (0usize, [first, 1 - first].into_iter(), Vec::new());
+        overlap::deepest_sharded_within_groups(
+            &index,
+            2,
+            &groups,
+            gen_fn,
+            &[11, 22],
+            4,
+            within,
+            1,
+            &mut |n| {
+                assert_eq!(n, 2);
+                draws += 1;
+                seq.next().expect("draw")
+            },
+            &mut kept,
+        );
+        (kept, draws)
+    };
+
+    // Single-shard tied lookup with empty or unrelated group views draws exactly once.
     for with_group in [false, true] {
         if with_group {
             let _ = groups.get_or_create(9);
@@ -1845,31 +1856,11 @@ fn single_shard_discarded_pass_never_advances_rng_when_group_view_appears() {
         }
         for (first, expected) in [(0u32, (0, 2)), (1u32, (1, 2))] {
             let mut gen_calls = 0usize;
-            let mut draws = 0usize;
-            let mut seq = [first, 1 - first].into_iter();
-            let mut kept = Vec::new();
-            overlap::deepest_sharded_within_groups(
-                &index,
-                2,
-                &groups,
-                |_| {
-                    gen_calls += 1;
-                    (0, false)
-                },
-                &[11, 22],
-                4,
-                &single,
-                1,
-                &mut |n| {
-                    assert_eq!(n, 2);
-                    draws += 1;
-                    seq.next().expect("draw")
-                },
-                &mut kept,
-            );
-            assert_eq!(gen_calls, 0);
-            assert_eq!(draws, 1);
-            assert_eq!(kept, [expected]);
+            let (kept, draws) = draw_cap1(&single, first, &mut |_| {
+                gen_calls += 1;
+                (0, false)
+            });
+            assert_eq!((gen_calls, draws, kept), (0, 1, vec![expected]));
         }
     }
     groups.remove(9);
@@ -1885,33 +1876,13 @@ fn single_shard_discarded_pass_never_advances_rng_when_group_view_appears() {
         |(), _| {
             groups.remove(9);
         },
-        |round_done| {
-            let mut kept = Vec::new();
-            loop {
-                let mut draws = 0usize;
-                let mut seq = [0u32, 1].into_iter();
-                overlap::deepest_sharded_within_groups(
-                    &index,
-                    2,
-                    &groups,
-                    |_| (0, false),
-                    &[11, 22],
-                    4,
-                    &single,
-                    1,
-                    &mut |n| {
-                        assert_eq!(n, 2);
-                        draws += 1;
-                        seq.next().expect("draw")
-                    },
-                    &mut kept,
-                );
-                assert_eq!(draws, 1, "discarded single-shard pass must not consume RNG");
-                assert_eq!(kept, [(0, 2)]);
-                reads.fetch_add(1, Ordering::Relaxed);
-                if round_done.load(Ordering::Acquire) {
-                    break;
-                }
+        |round_done| loop {
+            let (kept, draws) = draw_cap1(&single, 0, &mut |_| (0, false));
+            assert_eq!(draws, 1, "discarded single-shard pass must not consume RNG");
+            assert_eq!(kept, [(0, 2)]);
+            reads.fetch_add(1, Ordering::Relaxed);
+            if round_done.load(Ordering::Acquire) {
+                break;
             }
         },
     );
@@ -1920,31 +1891,85 @@ fn single_shard_discarded_pass_never_advances_rng_when_group_view_appears() {
     // Deterministic multi-shard equivalent: unrelated group view appears during pass 1.
     let both = [1u64, 0, 1u64, 0];
     let mut g_calls = 0usize;
-    let mut draws = 0usize;
-    let mut seq = [0u32, 1].into_iter();
-    let mut kept = Vec::new();
-    overlap::deepest_sharded_within_groups(
-        &index,
-        2,
-        &groups,
-        |shard| {
-            g_calls += 1;
-            if g_calls == 3 && shard == 0 {
-                let _ = groups.get_or_create(9);
-            }
-            (u64::from(g_calls >= 3 && shard == 0), false)
-        },
-        &[11, 22],
-        4,
-        &both,
-        1,
-        &mut |n| {
-            assert_eq!(n, 2);
-            draws += 1;
-            seq.next().expect("draw")
-        },
-        &mut kept,
+    let (kept, draws) = draw_cap1(&both, 0, &mut |shard| {
+        g_calls += 1;
+        if g_calls == 3 && shard == 0 {
+            let _ = groups.get_or_create(9);
+        }
+        (u64::from(g_calls >= 3 && shard == 0), false)
+    });
+    assert_eq!((draws, kept), (1, vec![(0, 2)]));
+}
+
+#[test]
+fn transient_group_view_preserves_seeded_cap2_winners() {
+    const HOLDERS_STREAM: u64 = 0x3c6e_f372_fe94_f82b;
+    let index = tied_three_index();
+    let groups = Arc::new(GroupViews::new());
+    let run = |hashes: &[u64],
+               within: &[u64],
+               cap: usize,
+               gen_fn: &mut dyn FnMut(usize) -> (u64, bool)| {
+        let mut draw = crate::Draw::new(3 ^ HOLDERS_STREAM);
+        let (mut draws, mut kept) = (Vec::new(), Vec::new());
+        overlap::deepest_sharded_within_groups(
+            &index,
+            2,
+            &groups,
+            gen_fn,
+            hashes,
+            4,
+            within,
+            cap,
+            &mut |n| {
+                let pick = ((u128::from(draw.next_u64()) * u128::from(n)) >> 64) as u32;
+                draws.push((n, pick));
+                pick
+            },
+            &mut kept,
+        );
+        (kept, draws)
+    };
+    let three = [0b11u64, 0, 1u64, 0];
+    let (baseline, base_draws) = run(&[11, 22], &three, 2, &mut |_| (0, false));
+    assert_eq!(base_draws, [(3, 2), (2, 0)]);
+    assert_eq!(baseline, [(128, 2), (0, 2)]);
+
+    let g_hook = Arc::clone(&groups);
+    overlap::on_sharded_scan(move || {
+        let _ = g_hook.get_or_create(9);
+    });
+    let mut g_calls = 0usize;
+    let (raced, raced_draws) = run(&[11, 22], &three, 2, &mut |_| {
+        g_calls += 1;
+        if g_calls == 3 {
+            assert!(!groups.is_empty(), "transient view must trigger restart");
+            groups.remove(9);
+        }
+        (0, false)
+    });
+    assert_eq!(g_calls, 6);
+    assert_eq!((raced, raced_draws), (baseline.clone(), base_draws.clone()));
+
+    let _ = groups.get_or_create(9);
+    assert_eq!(
+        run(&[11, 22], &three, 2, &mut |_| (0, false)),
+        (baseline, base_draws)
     );
-    assert_eq!(draws, 1);
-    assert_eq!(kept, [(0, 2)]);
+
+    let w129 = index.intern_worker_in(1, "w129").expect("w129");
+    index
+        .apply_stored(
+            w129,
+            &[blk(11), blk(22), blk(33)],
+            None,
+            &mut ChainBlockMap::new(),
+        )
+        .expect("deeper");
+    let four = [0b11u64, 0, 0b11u64, 0];
+    let mixed_unpruned = run(&[11, 22, 33], &four, 3, &mut |_| (0, false)).0;
+    groups.remove(9);
+    let mixed_pruned = run(&[11, 22, 33], &four, 3, &mut |_| (0, false)).0;
+    assert_eq!(mixed_pruned, [(129, 3), (128, 2), (0, 2)]);
+    assert_eq!(mixed_unpruned, mixed_pruned);
 }
