@@ -63,6 +63,7 @@ pub struct Engine {
     region: Region,
     scratch: Events<'static>,
     json_answer: bool,
+    past_the_end: bool,
     quoted: Quoted,
     /// The stay in a state whose JSON call the request's variant hands on
     /// ([`Format::handed_calls`]), made at its first text under `json_answer` alone.
@@ -399,6 +400,7 @@ impl Engine {
             region: Region::default(),
             scratch: Events::new(),
             json_answer: false,
+            past_the_end: false,
             quoted: Quoted::default(),
             handed: None,
         };
@@ -421,6 +423,13 @@ impl Engine {
                 call.track_value();
             }
         }
+        self
+    }
+
+    /// Emits framing-state text as content instead of dropping it when `ignore_eos` runs past end-of-turn.
+    #[must_use]
+    pub fn past_the_end(mut self) -> Self {
+        self.past_the_end = true;
         self
     }
 
@@ -754,10 +763,14 @@ impl Engine {
         }
         if self.format.is_framing(self.state) {
             self.end_stay(out);
-            out.push(Event::Dropped {
-                text: self.tokens.text(text),
-                why: DropReason::Wrapper,
-            });
+            if self.past_the_end {
+                out.push_content(self.tokens.text(text));
+            } else {
+                out.push(Event::Dropped {
+                    text: self.tokens.text(text),
+                    why: DropReason::Wrapper,
+                });
+            }
             return;
         }
         match self.emits() {

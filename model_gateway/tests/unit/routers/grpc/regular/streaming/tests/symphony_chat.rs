@@ -3264,3 +3264,47 @@ async fn a_forced_call_on_workers_that_do_not_say_reads_the_call_for_every_tool_
         }
     }
 }
+
+#[tokio::test]
+async fn symphony_streams_post_eot_text_under_ignore_eos_on_framing_tables() {
+    let mut spec = assigned(
+        chat_spec(true),
+        (*Table::MuseSpark.shared()).clone(),
+        "<|start|>assistant",
+    );
+    spec.ignore_eos = true;
+    spec.symphony.past_the_end = true;
+
+    let responses = vec![
+        chunk(0, " to=self<|message|>Plan.<|eom|>"),
+        chunk(0, "<|start|>assistant to=user<|message|>Sunny.<|eot|>"),
+        chunk(0, "<|start|>user<|message|>More"),
+        chunk(0, " tokens after eot"),
+        complete(0, "length"),
+    ];
+    let (result, events) = stream_events(responses, spec).await;
+    assert!(result.is_ok(), "{result:?}");
+
+    assert_eq!(chat_text(&events, 0, "reasoning_content"), "Plan.");
+    let content = chat_text(&events, 0, "content");
+    assert!(content.contains("Sunny."), "{content:?}");
+    assert!(
+        content.contains("<|start|>user<|message|>More tokens after eot"),
+        "{content:?}"
+    );
+    let content_chunks: Vec<&str> = events
+        .iter()
+        .filter_map(|event| event["choices"][0]["delta"]["content"].as_str())
+        .collect();
+    assert!(
+        content_chunks
+            .iter()
+            .any(|piece| piece.contains("tokens after eot")),
+        "{content_chunks:?}"
+    );
+    let finish = events
+        .iter()
+        .find_map(|event| event["choices"][0]["finish_reason"].as_str())
+        .expect("a finish chunk");
+    assert_eq!(finish, "length");
+}

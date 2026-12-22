@@ -1012,6 +1012,60 @@ fn a_request_that_ignores_the_end_assigns_a_reader_that_knows_it() {
 }
 
 #[test]
+fn a_framing_table_streams_post_eot_text_when_past_the_end() {
+    let prompt = "<|start|>assistant";
+    let pieces = [
+        " to=user<|message|>Sunny.<|eot|>",
+        "<|start|>user<|message|>Continued under ignore_eos",
+    ];
+    let run = |past_the_end: bool| -> String {
+        let assignment = Assignment {
+            format: Table::MuseSpark.shared(),
+            prompt: prompt.to_string(),
+            forbids_calls: Forbids::Nothing,
+            past_the_end,
+            forcing: None,
+            opener: None,
+            forced_ids: None,
+            json_answer: false,
+            span: Span::none(),
+            marked: None,
+        };
+        let mut all: Vec<Event<'static>> = Vec::new();
+        let mut events = Events::new();
+        let mut reader = Reader::new(&assignment, tools().into(), &mut events).expect("reader");
+        all.extend(events.into_owned().drain());
+        for piece in pieces {
+            let mut delta = Delta::default();
+            let mut events = Events::new();
+            reader
+                .tail(piece.to_string(), &mut delta, &mut events)
+                .expect("read");
+            all.extend(events.into_owned().drain());
+        }
+        let mut events = Events::new();
+        reader
+            .end(EngineFinish::Length, who(), &mut events)
+            .expect("end");
+        all.extend(events.into_owned().drain());
+        all.iter()
+            .filter_map(|event| match event {
+                Event::Content(text) => Some(text.text.as_ref()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    assert_eq!(run(false), "Sunny.");
+    let kept = run(true);
+    assert!(kept.contains("Sunny."), "{kept:?}");
+    assert!(
+        kept.contains("<|start|>user<|message|>Continued under ignore_eos"),
+        "{kept:?}"
+    );
+}
+
+#[test]
 fn a_known_model_is_assigned_its_table_and_the_prompts_replay() {
     let assignment = assign(&ModelNames::default(), &request(json!({})), None, PROMPT);
     assert_eq!(assignment.format.name(), "qwen3");

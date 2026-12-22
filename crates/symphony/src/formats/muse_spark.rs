@@ -787,4 +787,40 @@ mod tests {
             "<|start|>assistant to=self<|message|>x"
         );
     }
+
+    #[test]
+    fn past_the_end_emits_framing_text_after_eom_and_eot() {
+        let pieces = [
+            " to=self<|message|>Plan.<|eom|>",
+            "<|start|>assistant to=user<|message|>Sunny.<|eot|>",
+            "<|start|>user<|message|>Follow-up",
+            "<|eot|> trailing",
+        ];
+        let dropped = drive_to(
+            &mut Engine::new(muse_spark(), declared()),
+            PROMPT,
+            &pieces,
+            EngineFinish::Length,
+        );
+        assert_eq!(reasoning(&dropped), "Plan.");
+        assert_eq!(content(&dropped), "Sunny.");
+
+        let kept = drive_to(
+            &mut Engine::new(muse_spark(), declared()).past_the_end(),
+            PROMPT,
+            &pieces,
+            EngineFinish::Length,
+        );
+        assert_eq!(reasoning(&kept), "Plan.");
+        let kept_content = content(&kept);
+        assert!(kept_content.contains("Sunny."), "{kept_content:?}");
+        assert!(
+            kept_content.contains("<|start|>user<|message|>Follow-up"),
+            "{kept_content:?}"
+        );
+        assert!(
+            kept_content.contains("<|eot|> trailing"),
+            "{kept_content:?}"
+        );
+    }
 }
