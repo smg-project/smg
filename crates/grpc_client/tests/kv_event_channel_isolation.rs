@@ -5,12 +5,13 @@
 
 use std::{
     collections::HashMap,
+    convert::Infallible,
     future::Future,
     io,
     net::{IpAddr, Ipv4Addr},
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, PoisonError,
     },
     task::{Context, Poll},
@@ -31,6 +32,7 @@ use smg_grpc_client::{
     common_proto as common, connect_channel_with_tls, sglang_proto, tokenspeed_proto, trtllm_proto,
     vllm_proto, Channel, GrpcTlsConfig, NoopTraceInjector, SglangSchedulerClient,
     TokenSpeedSchedulerClient, TrtllmServiceClient, VllmEngineClient, DEFAULT_CONNECT_TIMEOUT,
+    INSTANCE_ID_METADATA_KEY,
 };
 use smg_worker::worker::{EngineDial, GrpcSendPolicy};
 use tokio::{
@@ -41,6 +43,12 @@ use tokio::{
 use tokio_rustls::{server::TlsStream, TlsAcceptor};
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 use tonic::{
+    body::Body,
+    codegen::{
+        http::{Request as HttpRequest, Response as HttpResponse},
+        Service,
+    },
+    server::NamedService,
     transport::{server::Connected, Server},
     Code, Request, Response, Status,
 };
@@ -154,6 +162,7 @@ struct CallRecord {
     call: &'static str,
     conn_id: usize,
     auth: Option<String>,
+    start_seq: Option<u64>,
 }
 
 #[derive(Default)]
@@ -164,10 +173,54 @@ struct ServerState {
     kv_senders: Mutex<Vec<mpsc::Sender<Result<common::KvEventBatch, Status>>>>,
     hold_kv_stream: AtomicBool,
     reject_get_loads: AtomicBool,
+    instance_id: Mutex<Option<String>>,
+}
+
+#[derive(Clone)]
+struct MockHealth {
+    state: Arc<ServerState>,
+}
+
+impl NamedService for MockHealth {
+    const NAME: &'static str = "grpc.health.v1.Health";
+}
+
+impl Service<HttpRequest<Body>> for MockHealth {
+    type Response = HttpResponse<Body>;
+    type Error = Infallible;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _: HttpRequest<Body>) -> Self::Future {
+        let id = self
+            .state
+            .instance_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        Box::pin(async move {
+            let mut builder = HttpResponse::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .header("grpc-status", "0");
+            if let Some(id) = id {
+                builder = builder.header(INSTANCE_ID_METADATA_KEY, id);
+            }
+            Ok(builder.body(Body::empty()).expect("health response"))
+        })
+    }
 }
 
 impl ServerState {
-    fn record<T>(&self, call: &'static str, req: &Request<T>) -> usize {
+    fn record_with_seq<T>(
+        &self,
+        call: &'static str,
+        req: &Request<T>,
+        start_seq: Option<u64>,
+    ) -> usize {
         let conn_id = req.extensions().get::<ConnId>().expect("ConnId").0;
         let auth = req
             .metadata()
@@ -181,8 +234,13 @@ impl ServerState {
                 call,
                 conn_id,
                 auth,
+                start_seq,
             });
         conn_id
+    }
+
+    fn record<T>(&self, call: &'static str, req: &Request<T>) -> usize {
+        self.record_with_seq(call, req, None)
     }
 
     fn cut_connection(&self, conn_id: usize) {
@@ -230,7 +288,8 @@ impl TrackingEngine {
         call: &'static str,
         req: Request<common::SubscribeKvEventsRequest>,
     ) -> Result<Response<KvStream>, Status> {
-        self.state.record(call, &req);
+        let start_seq = req.get_ref().start_sequence_number;
+        self.state.record_with_seq(call, &req, Some(start_seq));
         let asked = req.into_inner();
         let (tx, rx) = mpsc::channel(16);
         let batch = common::KvEventBatch {
@@ -371,7 +430,7 @@ impl vllm_proto::vllm_engine_server::VllmEngine for TrackingEngine {
     ) -> Result<Response<vllm_proto::GetLoadsResponse>, Status> {
         self.state.record("vllm GetLoads", &req);
         if self.state.reject_get_loads.load(Ordering::Acquire) {
-            return Err(Status::unavailable("primary get_loads rejected"));
+            return Err(Status::deadline_exceeded("primary get_loads rejected"));
         }
         Ok(Response::new(vllm_proto::GetLoadsResponse {
             dp_rank_count: 1,
@@ -691,10 +750,20 @@ struct RunningServer {
 
 impl RunningServer {
     async fn start() -> Self {
+        Self::start_with_instance(Some("single-instance".to_owned())).await
+    }
+
+    async fn start_with_instance(instance_id: Option<String>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
-        let state = Arc::new(ServerState::default());
+        let state = Arc::new(ServerState {
+            instance_id: Mutex::new(instance_id),
+            ..Default::default()
+        });
         let engine = TrackingEngine {
+            state: Arc::clone(&state),
+        };
+        let health = MockHealth {
             state: Arc::clone(&state),
         };
         let (conn_tx, conn_rx) = mpsc::channel::<io::Result<CuttableIo<TcpStream>>>(32);
@@ -723,6 +792,7 @@ impl RunningServer {
             }
         });
         let router = Server::builder()
+            .add_service(health)
             .add_service(vllm_proto::vllm_engine_server::VllmEngineServer::new(
                 engine.clone(),
             ))
@@ -923,8 +993,14 @@ async fn grpcs_tls_isolates_kv_events_onto_a_dedicated_tls_sibling() {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
-    let state = Arc::new(ServerState::default());
+    let state = Arc::new(ServerState {
+        instance_id: Mutex::new(Some("tls-instance".to_owned())),
+        ..Default::default()
+    });
     let engine = TrackingEngine {
+        state: Arc::clone(&state),
+    };
+    let health = MockHealth {
         state: Arc::clone(&state),
     };
     let (conn_tx, conn_rx) = mpsc::channel::<io::Result<CuttableIo<TlsStream<TcpStream>>>>(16);
@@ -948,6 +1024,7 @@ async fn grpcs_tls_isolates_kv_events_onto_a_dedicated_tls_sibling() {
     #[expect(clippy::disallowed_methods, reason = "test TLS gRPC server")]
     tokio::spawn(
         Server::builder()
+            .add_service(health)
             .add_service(vllm_proto::vllm_engine_server::VllmEngineServer::new(
                 engine,
             ))
@@ -1245,8 +1322,47 @@ async fn isolated_kv_fault_leaves_liveness_clean_whole_engine_drop_arms_unreacha
     );
     assert_eq!(worker.stall_reason(), None);
 
-    // 2. Cut ONLY primary socket while sibling stays alive and keeps sending heartbeats, and
-    // primary GetLoads is temporarily refused.
+    // 2. Cut ONLY primary socket while sibling stays alive and keeps sending heartbeats throughout
+    // the cut, and primary GetLoads returns a non-connection error (DeadlineExceeded) so only the
+    // primary transport hook + real liveness sweep can arm transport_failure_pending and Unreachable.
+    let kv_tx = server
+        .state
+        .kv_senders
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .last()
+        .cloned()
+        .expect("live sibling sender");
+    let (stop_hb_tx, mut stop_hb_rx) = oneshot::channel::<()>();
+    let hb_tx = kv_tx.clone();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test continuous sibling heartbeat"
+    )]
+    let hb_task = tokio::spawn(async move {
+        let mut seq = 100u64;
+        loop {
+            tokio::select! {
+                _ = &mut stop_hb_rx => break,
+                () = tokio::time::sleep(Duration::from_millis(150)) => {
+                    let _ = hb_tx
+                        .send(Ok(common::KvEventBatch {
+                            sequence_number: seq,
+                            load: Some(common::EngineLoad {
+                                running_requests: 1,
+                                waiting_requests: 0,
+                                load_only: true,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }))
+                        .await;
+                    seq += 1;
+                }
+            }
+        }
+    });
+
     server.state.reject_get_loads.store(true, Ordering::Release);
     server.state.cut_connection(primary_conn);
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -1259,7 +1375,8 @@ async fn isolated_kv_fault_leaves_liveness_clean_whole_engine_drop_arms_unreacha
     worker.record_circuit_breaker_outcome(false);
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
 
-    // Wait for real liveness sweep loop to arm Unreachable after the 2 s stall budget.
+    // Wait for real liveness sweep loop to arm Unreachable after the 2 s stall budget while
+    // sibling heartbeats continue uninterrupted.
     tokio::time::timeout(Duration::from_secs(5), async {
         while worker.stall_reason() != Some(StallReason::Unreachable) {
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1268,15 +1385,7 @@ async fn isolated_kv_fault_leaves_liveness_clean_whole_engine_drop_arms_unreacha
     .await
     .expect("real liveness sweep must arm Unreachable on primary failure");
 
-    // Push fresh KV batches + load heartbeats on the surviving sibling stream.
-    let kv_tx = server
-        .state
-        .kv_senders
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .last()
-        .cloned()
-        .expect("live sibling sender");
+    // Push additional event-bearing batches on the surviving sibling stream.
     for seq in 10..13 {
         kv_tx
             .send(Ok(common::KvEventBatch {
@@ -1318,36 +1427,23 @@ async fn isolated_kv_fault_leaves_liveness_clean_whole_engine_drop_arms_unreacha
     );
 
     // Primary recovers while sibling continues pushing fresh load heartbeats and health checks are
-    // disabled: WorkerMonitor must not suppress fallback GetLoads while Unreachable/pending, so
-    // primary recovers automatically within bounded ticks.
+    // disabled: recovery probe must lift Unreachable automatically within bounded ticks.
     server
         .state
         .reject_get_loads
         .store(false, Ordering::Release);
     tokio::time::timeout(Duration::from_secs(5), async {
-        let mut seq = 20u64;
         while worker.stall_reason().is_some()
             || runtime.transport_failure_pending()
             || worker.circuit_breaker_state() != CircuitState::Closed
         {
-            let _ = kv_tx
-                .send(Ok(common::KvEventBatch {
-                    sequence_number: seq,
-                    load: Some(common::EngineLoad {
-                        running_requests: 1,
-                        waiting_requests: 0,
-                        load_only: true,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }))
-                .await;
-            seq += 1;
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
-    .expect("fallback primary GetLoads must recover Unreachable even while sibling pushes loads");
+    .expect("primary recovery must clear Unreachable even while sibling pushes loads");
+    let _ = stop_hb_tx.send(());
+    let _ = hb_task.await;
 
     // 3. Whole-engine shutdown (listener stops + all sockets cut) triggers 2 s Unreachable.
     server.stop_accepting();
@@ -1362,4 +1458,327 @@ async fn isolated_kv_fault_leaves_liveness_clean_whole_engine_drop_arms_unreacha
 
     collector.stop().await;
     monitor.stop().await;
+}
+
+#[tokio::test]
+async fn vip_routing_to_distinct_server_instances_falls_back_to_shared_primary_channel() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind vip");
+    let vip_addr = listener.local_addr().expect("vip addr");
+
+    let state_a = Arc::new(ServerState {
+        instance_id: Mutex::new(Some("pod-a".to_owned())),
+        ..Default::default()
+    });
+    let state_b = Arc::new(ServerState {
+        instance_id: Mutex::new(Some("pod-b".to_owned())),
+        ..Default::default()
+    });
+    let (tx_a, rx_a) = mpsc::channel::<io::Result<CuttableIo<TcpStream>>>(16);
+    let (tx_b, rx_b) = mpsc::channel::<io::Result<CuttableIo<TcpStream>>>(16);
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+
+    let accept_a = Arc::clone(&state_a);
+    let accept_b = Arc::clone(&state_b);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test VIP round-robin accept loop"
+    )]
+    tokio::spawn(async move {
+        let mut idx = 0usize;
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break };
+                    idx += 1;
+                    let (io, cut_tx) = CuttableIo::new(stream, idx);
+                    if idx % 2 == 1 {
+                        accept_a.cutters.lock().unwrap_or_else(PoisonError::into_inner).insert(idx, cut_tx);
+                        if tx_a.send(Ok(io)).await.is_err() {
+                            break;
+                        }
+                    } else {
+                        accept_b.cutters.lock().unwrap_or_else(PoisonError::into_inner).insert(idx, cut_tx);
+                        if tx_b.send(Ok(io)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    for (st, rx) in [(Arc::clone(&state_a), rx_a), (Arc::clone(&state_b), rx_b)] {
+        let health = MockHealth {
+            state: Arc::clone(&st),
+        };
+        let engine = TrackingEngine { state: st };
+        #[expect(clippy::disallowed_methods, reason = "test replica server")]
+        tokio::spawn(
+            Server::builder()
+                .add_service(health)
+                .add_service(vllm_proto::vllm_engine_server::VllmEngineServer::new(
+                    engine,
+                ))
+                .serve_with_incoming(ReceiverStream::new(rx)),
+        );
+    }
+
+    let vip_url = format!("grpc://{vip_addr}");
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(|_| {})));
+    let client = VllmEngineClient::connect_with(&vip_url, Arc::new(NoopTraceInjector), &dial)
+        .await
+        .expect("vip connect");
+    client.health_check().await.expect("primary health");
+    let isolated = client
+        .prepare_kv_events_channel()
+        .await
+        .expect("prepare vip");
+    assert!(
+        !isolated,
+        "VIP routing sibling to a distinct replica must fall back to the shared primary channel"
+    );
+    let mut kv = client.subscribe_kv_events(0).await.expect("vip kv");
+    assert_eq!(kv.message().await.unwrap().unwrap().sequence_number, 1);
+
+    let calls_a = state_a.calls();
+    let calls_b = state_b.calls();
+    assert!(
+        !calls_b.iter().any(|c| c.call == "vllm SubscribeKvEvents"),
+        "replica B must never receive SubscribeKvEvents when primary is on replica A: {calls_b:?}"
+    );
+    let primary = calls_a
+        .iter()
+        .find(|c| c.call == "vllm HealthCheck")
+        .expect("replica A health");
+    let kv_a = calls_a
+        .iter()
+        .find(|c| c.call == "vllm SubscribeKvEvents")
+        .expect("replica A kv");
+    assert_eq!(
+        primary.conn_id, kv_a.conn_id,
+        "VIP fallback must run SubscribeKvEvents on primary's connection to replica A"
+    );
+    let _ = stop_tx.send(());
+
+    // A server that provides no smg-instance-id must also fall back to the shared primary channel.
+    let unid = RunningServer::start_with_instance(None).await;
+    let client_unid = VllmEngineClient::connect_with(&unid.url, Arc::new(NoopTraceInjector), &dial)
+        .await
+        .expect("unid connect");
+    client_unid.health_check().await.expect("unid health");
+    assert!(
+        !client_unid
+            .prepare_kv_events_channel()
+            .await
+            .expect("prepare unid"),
+        "server without smg-instance-id must not claim sibling isolation"
+    );
+    let mut kv_u = client_unid.subscribe_kv_events(0).await.expect("unid kv");
+    assert_eq!(kv_u.message().await.unwrap().unwrap().sequence_number, 1);
+    let ucalls = unid.state.calls();
+    let up = ucalls
+        .iter()
+        .find(|c| c.call == "vllm HealthCheck")
+        .expect("unid health");
+    let uk = ucalls
+        .iter()
+        .find(|c| c.call == "vllm SubscribeKvEvents")
+        .expect("unid kv");
+    assert_eq!(
+        up.conn_id, uk.conn_id,
+        "unidentified server must retain the shared primary channel"
+    );
+}
+
+#[tokio::test]
+async fn hookless_channel_claims_no_liveness_isolation() {
+    let server = RunningServer::start().await;
+    let client = VllmEngineClient::connect(&server.url)
+        .await
+        .expect("hookless connect");
+    client.health_check().await.expect("hookless health");
+    let isolated = client
+        .prepare_kv_events_channel()
+        .await
+        .expect("prepare hookless");
+    assert!(
+        !isolated,
+        "hook-less channel must not claim liveness isolation (isolated == false)"
+    );
+    let mut kv = client.subscribe_kv_events(0).await.expect("hookless kv");
+    assert_eq!(kv.message().await.unwrap().unwrap().sequence_number, 1);
+    let calls = server.state.calls();
+    let primary = calls
+        .iter()
+        .find(|c| c.call == "vllm HealthCheck")
+        .expect("primary");
+    let sib = calls
+        .iter()
+        .find(|c| c.call == "vllm SubscribeKvEvents")
+        .expect("sibling");
+    assert_ne!(
+        primary.conn_id, sib.conn_id,
+        "hook-less channel still keeps sibling HOL isolation when identity matches"
+    );
+}
+
+#[cfg(feature = "engine-port")]
+#[tokio::test]
+async fn primary_instance_change_resyncs_kv_collector_from_zero() {
+    use smg_grpc_client::engine_port::GrpcConnector;
+    use smg_worker::{
+        connection::engine::NoConnector,
+        identity::{basic::Worker, builder::BasicWorkerBuilder},
+        kv_events::{
+            port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason},
+            KvEventCollector, KvEventFeed, KvEventHost, SubscriptionKind,
+        },
+        registry::{RoutingSnapshot, WorkerRegistry},
+        worker::{ConnectionMode, HealthCheckConfig, RuntimeType, WorkerType},
+    };
+
+    struct CursorSink {
+        applied: AtomicU64,
+        resyncs: AtomicUsize,
+    }
+
+    impl KvEventSink for CursorSink {
+        type Batch = common::KvEventBatch;
+        type Id = usize;
+
+        fn admit(&self, _: usize, _: u16, facts: BatchFacts, _: &Self::Batch) -> BatchOutcome {
+            self.applied.store(facts.sequence, Ordering::Release);
+            BatchOutcome::Applied
+        }
+        fn reconnected(&self, _: usize) {}
+        fn resync(&self, _: usize, _: Option<u16>, _: ResyncReason) {
+            self.applied.store(0, Ordering::Release);
+            self.resyncs.fetch_add(1, Ordering::AcqRel);
+        }
+        fn cursor(&self, _: usize, _: u16) -> Option<KvCursor> {
+            let applied = self.applied.load(Ordering::Acquire);
+            (applied > 0).then_some(KvCursor {
+                applied,
+                replay_pending: false,
+                degraded: false,
+            })
+        }
+        fn removed(&self, _: usize) {}
+        fn block_size(&self, _: &str) -> Option<u32> {
+            None
+        }
+        fn set_block_size(&self, _: &str, _: u32) {}
+    }
+
+    struct Host(Arc<CursorSink>);
+
+    impl KvEventHost for Host {
+        type Sink = CursorSink;
+        type Ticket = ();
+        fn enroll(&self, _: &Arc<dyn Worker>, _: &str) {}
+        fn open(&self, (): (), _: &Arc<dyn Worker>, _: &str) -> Option<KvEventFeed<Self::Sink>> {
+            Some((Arc::clone(&self.0), 1))
+        }
+    }
+
+    let server = RunningServer::start_with_instance(Some("inst-a".to_owned())).await;
+    server.state.hold_kv_stream.store(true, Ordering::Release);
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::<NoConnector>::new(&server.url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .engine_connector(Arc::new(GrpcConnector))
+            .build(),
+    );
+    let registry = Arc::new(WorkerRegistry::<RoutingSnapshot>::new());
+    registry.register(Arc::clone(&worker)).expect("register");
+    let sink = Arc::new(CursorSink {
+        applied: AtomicU64::new(0),
+        resyncs: AtomicUsize::new(0),
+    });
+    let collector = KvEventCollector::new(Arc::new(Host(Arc::clone(&sink))));
+    collector.set_worker_registry(&registry);
+    collector
+        .on_worker_added(&worker, SubscriptionKind::Events)
+        .await;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while sink.applied.load(Ordering::Acquire) < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("initial batch from inst-a");
+
+    // Advance cursor on inst-a to seq 5.
+    let tx_a = server
+        .state
+        .kv_senders
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .last()
+        .cloned()
+        .expect("tx a");
+    for seq in 2..=5 {
+        tx_a.send(Ok(common::KvEventBatch {
+            sequence_number: seq,
+            ..Default::default()
+        }))
+        .await
+        .expect("send inst-a");
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while sink.applied.load(Ordering::Acquire) < 5 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("cursor reached 5 on inst-a");
+
+    // Backend swaps to inst-b and cuts existing sockets.
+    *server
+        .state
+        .instance_id
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some("inst-b".to_owned());
+    server.state.cut_all();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while sink.resyncs.load(Ordering::Acquire) < 1 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("instance change must trigger collector resync before consuming new publisher");
+
+    // Wait for inst-b's subscription to be recorded and verify start_sequence_number == 0.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let subs: Vec<u64> = server
+                .state
+                .calls()
+                .into_iter()
+                .filter(|c| c.call == "vllm SubscribeKvEvents")
+                .filter_map(|c| c.start_seq)
+                .collect();
+            if subs.len() >= 2 {
+                assert_eq!(
+                    subs[1], 0,
+                    "resubscription after backend instance change must start from cursor 0 (got {subs:?})"
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("inst-b subscription from cursor 0");
+
+    collector.stop().await;
 }

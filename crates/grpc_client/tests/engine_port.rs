@@ -1,14 +1,19 @@
 use std::{
     any::Any,
     collections::VecDeque,
+    convert::Infallible,
+    future::Future,
     net::SocketAddr,
+    pin::Pin,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
+    task::{Context, Poll},
     time::Duration,
 };
 
 use smg_grpc_client::{
     common_proto as common, engine_load::LOAD_SECTIONS, engine_port, mlx_proto, sglang_proto,
     tokenspeed_proto, trtllm_proto, vllm_proto, MlxEngineClient, SglangSchedulerClient,
+    INSTANCE_ID_METADATA_KEY,
 };
 use smg_worker::{
     connection::engine::{EngineConnection, EngineConnector, NoConnector, ZmqLink},
@@ -19,14 +24,25 @@ use smg_worker::{
     identity::{basic::Worker, builder::BasicWorkerBuilder},
     labels::SUPPORTS_VISION_LABEL,
     runtime::StallReason,
-    worker::{ConnectionMode, HealthCheckConfig, ProfileOptions, RuntimeType, WorkerType},
+    worker::{
+        ConnectionMode, EngineDial, HealthCheckConfig, ProfileOptions, RuntimeType, WorkerType,
+    },
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_stream::{
     wrappers::{ReceiverStream, TcpListenerStream},
     StreamExt,
 };
-use tonic::{transport::Server, Code, Request, Response, Status};
+use tonic::{
+    body::Body,
+    codegen::{
+        http::{Request as HttpRequest, Response as HttpResponse},
+        Service,
+    },
+    server::NamedService,
+    transport::Server,
+    Code, Request, Response, Status,
+};
 
 const READY: &str = "OK";
 const NO_STREAM: &str = "SubscribeKvEvents RPC not supported for MLX backend";
@@ -134,6 +150,37 @@ impl Engine {
     }
 }
 
+#[derive(Clone)]
+struct MockHealth;
+
+impl NamedService for MockHealth {
+    const NAME: &'static str = "grpc.health.v1.Health";
+}
+
+impl Service<HttpRequest<Body>> for MockHealth {
+    type Response = HttpResponse<Body>;
+    type Error = Infallible;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _: HttpRequest<Body>) -> Self::Future {
+        Box::pin(async {
+            #[expect(clippy::expect_used, reason = "static test response headers")]
+            let res = HttpResponse::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .header("grpc-status", "0")
+                .header(INSTANCE_ID_METADATA_KEY, "engine-port-test")
+                .body(Body::empty())
+                .expect("health response");
+            Ok(res)
+        })
+    }
+}
+
 #[expect(
     clippy::expect_used,
     reason = "a host that gives the engines no port stops the case"
@@ -145,6 +192,7 @@ async fn engines(health: &'static str) -> (String, Arc<Seen>) {
     };
     let seen = Arc::clone(&engine.seen);
     let router = Server::builder()
+        .add_service(MockHealth)
         .add_service(
             sglang_proto::sglang_scheduler_server::SglangSchedulerServer::new(engine.clone()),
         )
@@ -387,12 +435,24 @@ async fn the_label_reads_answer_what_the_engine_reports() {
 #[tokio::test]
 async fn an_event_subscription_asks_for_the_load_records_first() {
     let (url, seen) = engines(READY).await;
+    let hooked_dial = EngineDial::default().with_transport_hook(Some(Arc::new(|_| {})));
     for (runtime, _, _, _, streams) in FAMILIES {
         let port = connect(&url, runtime).await;
-        assert_eq!(
-            port.prepare_kv_events_channel()
+        assert!(
+            !port
+                .prepare_kv_events_channel()
                 .await
-                .expect("prepare_kv_events_channel"),
+                .expect("hookless prepare_kv_events_channel"),
+            "{runtime}: hookless connection must not claim liveness isolation"
+        );
+        let hooked = engine_port::connect_with(&url, runtime, &hooked_dial)
+            .await
+            .expect("hooked connection");
+        assert_eq!(
+            hooked
+                .prepare_kv_events_channel()
+                .await
+                .expect("hooked prepare_kv_events_channel"),
             streams,
             "{runtime}"
         );

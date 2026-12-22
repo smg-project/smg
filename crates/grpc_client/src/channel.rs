@@ -1,5 +1,5 @@
-//! The engine clients' HTTP/2 channel: a primary connection per engine plus a
-//! lazily dialed KV-event sibling, every call run over h2 from its calling task.
+//! The engine clients' HTTP/2 channel: one connection per engine, every call
+//! run over h2 from the task that makes it.
 //!
 //! Each gRPC client of this crate (`vllm_engine`, `sglang_scheduler`,
 //! `tokenspeed_scheduler`, `trtllm_service`, `mlx_engine`, and the EPD
@@ -35,11 +35,12 @@ use std::io::{Error as IoError, ErrorKind, Result as IoResult};
 use std::{
     fmt,
     future::{poll_fn, Future},
+    mem,
     net::SocketAddr,
     pin::{pin, Pin},
     sync::{
         atomic::{fence, AtomicU64, Ordering},
-        Arc, Mutex, OnceLock, PoisonError, Weak,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
     },
     task::{ready, Context, Poll, Waker},
     time::Duration,
@@ -47,6 +48,7 @@ use std::{
 
 use h2::{client, Reason, RecvStream, SendStream};
 use http_body::Frame;
+use http_body_util::{BodyExt as _, Full};
 use rustls::{
     crypto::{ring, CryptoProvider},
     pki_types::{pem::PemObject, CertificateDer, DnsName, PrivateKeyDer, ServerName},
@@ -63,7 +65,7 @@ use tokio_rustls::TlsConnector;
 use tonic::{
     codegen::{
         http::{
-            header::{HeaderName, HeaderValue, AUTHORIZATION, USER_AGENT},
+            header::{HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_AGENT},
             uri::{Authority, Uri},
             HeaderMap, Request, Response, Version,
         },
@@ -78,6 +80,10 @@ use self::connection::{Connection, DialFailure, End, KeepAliveTimeout, TlsDial, 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 static GRPC_STATUS: HeaderName = HeaderName::from_static("grpc-status");
+type PeerState = (Option<SocketAddr>, Option<HeaderValue>, bool, u8);
+
+/// Response metadata header carrying a server's per-instance identifier for sibling affinity.
+pub const INSTANCE_ID_METADATA_KEY: &str = "smg-instance-id";
 
 /// Without its own bound, a dial to a black-holing peer sits in `SYN_SENT` until the kernel gives
 /// up, about 127s with default `tcp_syn_retries`.
@@ -455,6 +461,7 @@ type CustomDial = Arc<
         + Sync,
 >;
 
+#[derive(Default)]
 pub(crate) struct Shared {
     /// The `http://` or `https://` origin: the scheme and authority of every call's URI.
     origin: Uri,
@@ -480,6 +487,7 @@ pub(crate) struct Shared {
     notify_lock: Mutex<()>,
     sibling: OnceLock<Arc<Shared>>,
     primary: Option<Weak<Shared>>,
+    peer_state: Mutex<PeerState>,
     #[cfg(feature = "test-util")]
     custom_dial: Option<CustomDial>,
 }
@@ -513,9 +521,8 @@ impl Channel {
             dials: AtomicU64::new(0),
             transport_hook: None,
             notify_lock: Mutex::new(()),
-            sibling: OnceLock::new(),
-            primary: None,
             custom_dial: Some(custom_dial),
+            ..Default::default()
         });
         Self {
             shared,
@@ -591,22 +598,71 @@ impl Channel {
         peer_of(&self.shared.origin)
     }
 
-    pub(crate) fn sibling(&self) -> Self {
-        Self {
-            shared: self.shared.sibling(),
-            policy: self.policy.clone(),
+    async fn probe_id(&self) -> Result<Option<HeaderValue>, tonic::Status> {
+        let b =
+            tonic::body::Body::new(Full::new(Bytes::from_static(&[0; 5])).map_err(|e| match e {}));
+        let req = Request::post("/grpc.health.v1.Health/Check")
+            .header(CONTENT_TYPE, "application/grpc")
+            .body(b)
+            .map_err(|e| tonic::Status::from_error(e.into()))?;
+        let r = tokio::time::timeout(self.shared.connect_timeout, self.clone().call(req))
+            .await
+            .map_err(|_| tonic::Status::deadline_exceeded("identity probe timed out"))?
+            .map_err(tonic::Status::from_error)?;
+        let h = r.headers().get(INSTANCE_ID_METADATA_KEY);
+        Ok(h.filter(|v| !v.is_empty()).cloned())
+    }
+
+    pub(crate) async fn kv_channel(&self, start_seq: Option<u64>) -> Result<Self, tonic::Status> {
+        if let Some(r) = self.policy.as_ref().and_then(|p| p.check().err()) {
+            let mut s = tonic::Status::unavailable(r);
+            s.set_source(Arc::new(GrpcPolicyRefusal(r)));
+            return Err(s);
         }
+        let s = &self.shared;
+        #[cfg(feature = "test-util")]
+        if s.custom_dial.is_some() {
+            return Ok(self.clone());
+        }
+        let p = s.ready().await.map_err(tonic::Status::from_error)?;
+        let sib = s.sibling();
+        let (mut shared, mut same) = (Arc::clone(s), true);
+        let alive = sib
+            .live()
+            .is_some_and(|c| !c.end.closed.load(Ordering::Acquire));
+        let mode = s.peer().3;
+        if mode == 1 && alive {
+            shared = sib;
+        } else if mode != 2 {
+            s.peer().3 = 0;
+            let peer = p.end.peer_addr.get().copied();
+            if let Some(id_p) = self.probe_id().await? {
+                s.note_peer(peer, Some(id_p.clone()));
+                let mut sc = self.clone();
+                sc.shared = Arc::clone(&sib);
+                let id_s = sc.probe_id().await?;
+                same = s.live().is_some_and(|c| Arc::ptr_eq(&c.end, &p.end));
+                let pin = sib.live().and_then(|c| c.end.peer_addr.get().copied()) == peer;
+                if same && pin && id_s == Some(id_p) {
+                    s.peer().3 = 1;
+                    shared = Arc::clone(&sib);
+                }
+            }
+            if !Arc::ptr_eq(&shared, &sib) {
+                s.peer().3 = if same { 2 } else { 0 };
+                sib.abort_stale_live(None);
+            }
+        }
+        if start_seq.is_some_and(|n| mem::replace(&mut s.peer().2, false) && n > 0) {
+            return Err(tonic::Status::out_of_range("KV peer changed"));
+        }
+        let policy = self.policy.clone();
+        Ok(Self { shared, policy })
     }
 
     pub(crate) async fn prepare_sibling(&self) -> Result<bool, tonic::Status> {
-        if let Some(reason) = self.policy.as_ref().and_then(|p| p.check().err()) {
-            let mut status = tonic::Status::unavailable(reason);
-            status.set_source(Arc::new(GrpcPolicyRefusal(reason)));
-            return Err(status);
-        }
-        let shared = self.shared.sibling();
-        shared.ready().await.map_err(tonic::Status::from_error)?;
-        Ok(!Arc::ptr_eq(&self.shared, &shared))
+        let ch = self.kv_channel(None).await?;
+        Ok(self.shared.transport_hook.is_some() && !Arc::ptr_eq(&self.shared, &ch.shared))
     }
 }
 
@@ -709,50 +765,57 @@ impl Shared {
             dials: AtomicU64::new(0),
             transport_hook,
             notify_lock: Mutex::new(()),
-            sibling: OnceLock::new(),
-            primary: None,
             #[cfg(feature = "test-util")]
             custom_dial: None,
+            ..Default::default()
         }))
     }
 
     fn sibling(self: &Arc<Self>) -> Arc<Self> {
-        #[cfg(feature = "test-util")]
-        if self.custom_dial.is_some() {
-            return Arc::clone(self);
-        }
         Arc::clone(self.sibling.get_or_init(|| {
             Arc::new(Self {
                 origin: self.origin.clone(),
                 authorization: self.authorization.clone(),
                 connect_timeout: self.connect_timeout,
                 tls: self.tls.clone(),
-                live: Mutex::new(None),
-                dial: tokio::sync::Mutex::new(None),
-                dials: AtomicU64::new(0),
-                transport_hook: None,
-                notify_lock: Mutex::new(()),
-                sibling: OnceLock::new(),
                 primary: Some(Arc::downgrade(self)),
-                #[cfg(feature = "test-util")]
-                custom_dial: None,
+                ..Default::default()
             })
         }))
     }
 
+    fn peer(&self) -> MutexGuard<'_, PeerState> {
+        self.peer_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn note_peer(&self, peer: Option<SocketAddr>, id: Option<HeaderValue>) {
+        let mut g = self.peer();
+        let moved = (g.0.is_some() && peer.is_some() && g.0 != peer)
+            || (g.1.is_some() && id.is_some() && g.1 != id);
+        *g = if moved {
+            (peer, id, true, g.3)
+        } else {
+            (g.0.or(peer), g.1.take().or(id), g.2, g.3)
+        };
+    }
+
     fn primary_live_peer(&self) -> Option<SocketAddr> {
-        let c = self.primary.as_ref()?.upgrade()?.live()?;
-        (!c.end.closed.load(Ordering::Acquire)).then_some(())?;
+        let p = self.primary.as_ref()?.upgrade()?;
+        let c = p.live()?;
+        (!c.end.closed.load(Ordering::Acquire) && p.peer().3 == 0).then_some(())?;
         c.end.peer_addr.get().copied()
     }
 
-    fn abort_stale_live(&self, peer: SocketAddr) {
+    fn abort_stale_live(&self, peer: Option<SocketAddr>) {
+        debug_assert!(self.transport_hook.is_none(), "hooked channel aborted");
         let mut g = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-        if g.as_ref().and_then(|c| c.end.peer_addr.get()) != Some(&peer) {
-            if let Some(c) = g.take() {
-                drop(g);
-                c.end.abort_driver();
-            }
+        let keep =
+            peer.is_some() && g.as_ref().and_then(|c| c.end.peer_addr.get().copied()) == peer;
+        if let Some(c) = (!keep).then(|| g.take()).flatten() {
+            drop(g);
+            c.end.abort_driver();
         }
     }
 
@@ -832,7 +895,10 @@ impl Shared {
     /// Dials the origin and publishes the connection to the clones.
     async fn dial(self: &Arc<Self>) -> Result<Connection, BoxError> {
         let owner = self.transport_hook.is_some().then(|| Arc::downgrade(self));
-        let (o, tls, pin) = (&self.origin, self.tls.as_ref(), self.primary_live_peer());
+        let (o, tls, is_sib) = (&self.origin, self.tls.as_ref(), self.primary.is_some());
+        let pin = is_sib
+            .then(|| self.primary_live_peer().ok_or("primary down"))
+            .transpose()?;
         #[cfg(feature = "test-util")]
         let dialled = if let Some(custom_dial) = &self.custom_dial {
             custom_dial(self.connect_timeout, owner).await
@@ -848,17 +914,20 @@ impl Shared {
             .unwrap_or_else(PoisonError::into_inner)
             .replace(connection.clone());
         fence(Ordering::SeqCst);
-        if let Some(cur) = self.primary_live_peer() {
-            if connection.end.peer_addr.get().is_some_and(|&a| a != cur) {
-                self.abort_stale_live(cur);
-                return Err(std::io::Error::other("primary peer changed").into());
-            }
+        let peer = connection.end.peer_addr.get().copied();
+        if is_sib && self.primary_live_peer() != peer {
+            self.abort_stale_live(None);
+            return Err("primary peer changed".into());
         }
         if connection.end.closed.load(Ordering::Acquire) {
             self.notify(Some(&connection.end), TransportState::Failed);
         }
-        if let (Some(sib), Some(&peer)) = (self.sibling.get(), connection.end.peer_addr.get()) {
-            sib.abort_stale_live(peer);
+        if !is_sib {
+            self.peer().3 = 0;
+            self.note_peer(peer, None);
+            if let (Some(sib), Some(peer)) = (self.sibling.get(), peer) {
+                sib.abort_stale_live(Some(peer));
+            }
         }
         if previous.is_some() {
             let role = self.primary.as_ref().map_or("primary", |_| "kv events");

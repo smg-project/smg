@@ -236,3 +236,58 @@ fn the_start_hands_the_connect_the_configurations_inputs_once_bound() {
         .stop(&state.0, Duration::from_secs(5))
         .expect("the server stops");
 }
+
+#[tokio::test]
+async fn health_reporter_emits_stable_per_instance_id_metadata() {
+    use smg_grpc_client::INSTANCE_ID_METADATA_KEY;
+    use tonic::Request;
+    use tonic_health::pb::{health_server::Health, HealthCheckRequest};
+
+    let a = HealthReporter::new(&[""], Arc::new(|| true));
+    let b = HealthReporter::new(&[""], Arc::new(|| true));
+    let id_a1 = a
+        .check(Request::new(HealthCheckRequest {
+            service: String::new(),
+        }))
+        .await
+        .expect("health check a1")
+        .metadata()
+        .get(INSTANCE_ID_METADATA_KEY)
+        .expect("instance id header")
+        .to_str()
+        .expect("ascii")
+        .to_owned();
+    let id_a2 = a
+        .check(Request::new(HealthCheckRequest {
+            service: String::new(),
+        }))
+        .await
+        .expect("health check a2")
+        .metadata()
+        .get(INSTANCE_ID_METADATA_KEY)
+        .expect("instance id header")
+        .to_str()
+        .expect("ascii")
+        .to_owned();
+    let id_b = b
+        .check(Request::new(HealthCheckRequest {
+            service: String::new(),
+        }))
+        .await
+        .expect("health check b")
+        .metadata()
+        .get(INSTANCE_ID_METADATA_KEY)
+        .expect("instance id header")
+        .to_str()
+        .expect("ascii")
+        .to_owned();
+    assert!(!id_a1.is_empty());
+    assert_eq!(
+        id_a1, id_a2,
+        "same HealthReporter instance must emit stable id"
+    );
+    assert_ne!(
+        id_a1, id_b,
+        "distinct HealthReporter instances must emit distinct ids"
+    );
+}

@@ -188,6 +188,29 @@ fn jittered_delay_ms(step_ms: u64, draw: u64) -> u64 {
     floor + offset
 }
 
+type PrimaryProbe<'a> = (&'a Arc<dyn EngineConnection>, &'a Arc<AtomicU64>);
+
+fn maybe_probe_primary((c, g): PrimaryProbe<'_>, r: &Arc<ArcSwap<EngineRoster>>) {
+    let (now, prev) = (liveness::now_ms().max(1), g.load(Ordering::Acquire));
+    if prev == u64::MAX
+        || (prev != 0 && now.saturating_sub(prev) < 1_000)
+        || !r.load().all().iter().any(liveness::needs_primary_recovery)
+        || g.compare_exchange(prev, u64::MAX, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let (c, r, g) = (Arc::clone(c), Arc::clone(r), Arc::clone(g));
+    #[expect(clippy::disallowed_methods, reason = "bounded by SUBSCRIBE_DEADLINE")]
+    tokio::spawn(async move {
+        let res = tokio::time::timeout(SUBSCRIBE_DEADLINE, c.get_loads()).await;
+        if res.is_ok_and(|x| x.is_ok()) {
+            r.load().all().iter().for_each(liveness::on_contact);
+        }
+        g.store(liveness::now_ms().max(1), Ordering::Release);
+    });
+}
+
 /// Reconnect backoff: step doubles to [`MAX_RECONNECT_DELAY_MS`], wait drawn
 /// evenly in `[step / 2, step]`; resets on a delivered batch or explicit reset.
 pub(super) struct Backoff {
@@ -652,15 +675,15 @@ impl Rounds {
         } {
             Ok(isolated) => isolated,
             Err(e) => {
-                warn!(
-                    worker_url = %Endpoint::redacted_str(worker_url),
-                    error = %e,
-                    delay_ms = backoff.delay_ms(),
-                    "Failed to prepare KV event channel, retrying"
-                );
+                warn!(worker_url = %Endpoint::redacted_str(worker_url), error = %e, "Failed to prepare KV event channel, retrying");
                 return Round::Backoff;
             }
         };
+        let gate = Arc::new(AtomicU64::new(0));
+        let recovery = isolated.then_some((&backend_client, &gate));
+        if let Some(p) = recovery {
+            maybe_probe_primary(p, &sub.roster);
+        }
         let subscribed = subscribe_with_deadline(
             backend_client.as_ref(),
             start_seq,
@@ -731,7 +754,7 @@ impl Rounds {
 
         let mut snapshot = None;
         let (result, applied) =
-            match Self::drain_stream(sub, stream, &mut snapshot, shutdown_rx, isolated).await {
+            match Self::drain_stream(sub, stream, &mut snapshot, shutdown_rx, recovery).await {
                 Drained::Ended { result, applied } => (result, applied),
                 Drained::Shutdown => return Round::Shutdown,
             };
@@ -840,7 +863,7 @@ impl Rounds {
         sub: &WorkerSubscription<'_, S>,
         batch: &KvEventBatch,
         load: &EngineLoad,
-        contact: fn(&Arc<dyn Worker>),
+        contact: &impl Fn(&Arc<dyn Worker>),
     ) {
         let dp_rank = batch.dp_rank.unwrap_or(0);
         let roster = sub.roster.load();
@@ -863,22 +886,24 @@ impl Rounds {
         stream: impl futures::Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin,
         snapshot: &mut Option<SnapshotProgress>,
         shutdown_rx: &mut oneshot::Receiver<()>,
-        isolated: bool,
+        recovery: Option<PrimaryProbe<'_>>,
     ) -> Drained {
         let mut applied = false;
         let runtime = sub.worker.runtime_state();
-        let contact = if isolated {
-            liveness::on_sibling_contact
-        } else {
-            liveness::on_contact
+        let contact = |w: &Arc<dyn Worker>| match recovery {
+            Some(p) => {
+                liveness::on_sibling_contact(w);
+                maybe_probe_primary(p, &sub.roster);
+            }
+            None => liveness::on_contact(w),
         };
-        let on_load = |b: &KvEventBatch, l: &EngineLoad| Self::forward_record(sub, b, l, contact);
+        let on_load = |b: &KvEventBatch, l: &EngineLoad| Self::forward_record(sub, b, l, &contact);
         let result = match sub.role {
             Role::Index { sink, id } => {
                 let on_batch = |rank: u16| {
                     applied = true;
                     let roster = sub.roster.load();
-                    if !roster.for_rank(i32::from(rank), contact) {
+                    if !roster.for_rank(i32::from(rank), &contact) {
                         contact(sub.worker);
                     }
                 };
@@ -1486,7 +1511,7 @@ mod tests {
             }
             let drained = tokio::time::timeout(
                 Duration::from_secs(5),
-                Rounds::drain_stream(&sub, stream, &mut snapshot, &mut shutdown_rx, false),
+                Rounds::drain_stream(&sub, stream, &mut snapshot, &mut shutdown_rx, None),
             )
             .await
             .unwrap_or_else(|_| panic!("case {which}: the drain ends"));
@@ -1587,7 +1612,7 @@ mod tests {
         };
         let drained = tokio::time::timeout(
             Duration::from_secs(5),
-            Rounds::drain_stream(&sub, stream, &mut snapshot, &mut shutdown_rx, false),
+            Rounds::drain_stream(&sub, stream, &mut snapshot, &mut shutdown_rx, None),
         )
         .await
         .expect("the drain ends");
@@ -1678,7 +1703,7 @@ mod tests {
             let mut snapshot = None;
             let drained = tokio::time::timeout(
                 Duration::from_secs(5),
-                Rounds::drain_stream(&sub, stream, &mut snapshot, &mut shutdown_rx, false),
+                Rounds::drain_stream(&sub, stream, &mut snapshot, &mut shutdown_rx, None),
             )
             .await
             .expect("the finite stream ends");
@@ -3486,7 +3511,7 @@ mod tests {
                 load: Some(load.clone()),
                 ..Default::default()
             };
-            Rounds::forward_record(&sub, &batch, &load, liveness::on_contact);
+            Rounds::forward_record(&sub, &batch, &load, &liveness::on_contact);
         }
 
         monitor.flush_pushed_for_test();
@@ -3557,14 +3582,14 @@ mod tests {
             load: Some(load.clone()),
             ..Default::default()
         };
-        Rounds::forward_record(&mixed_sub, &batch, &load, liveness::on_contact);
+        Rounds::forward_record(&mixed_sub, &batch, &load, &liveness::on_contact);
         let negative = KvEventBatch {
             sequence_number: 3,
             dp_rank: Some(-1),
             load: Some(load.clone()),
             ..Default::default()
         };
-        Rounds::forward_record(&mixed_sub, &negative, &load, liveness::on_contact);
+        Rounds::forward_record(&mixed_sub, &negative, &load, &liveness::on_contact);
         let pushed = shared.0.lock().expect("timestamp lock");
         assert_eq!(pushed.len(), 2);
         assert_eq!(pushed[0].0, workers[1].url());
@@ -3619,7 +3644,7 @@ mod tests {
             let mut snapshot = None;
             let drained = tokio::time::timeout(
                 Duration::from_secs(5),
-                Rounds::drain_stream(&sub, stream, &mut snapshot, &mut shutdown_rx, false),
+                Rounds::drain_stream(&sub, stream, &mut snapshot, &mut shutdown_rx, None),
             )
             .await
             .expect("the finite stream ends");
@@ -3953,6 +3978,156 @@ mod tests {
                 0xbeeb_8da1_658e_ec67,
                 0xf893_a2ee_fb32_555e,
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn isolated_healthy_sibling_triggers_primary_recovery_without_monitor_or_health_probe() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::{
+            connection::engine::{AdminAnswer, HealthAnswer},
+            health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
+            worker::{ProfileOptions, WorkerLoadResponse},
+        };
+
+        #[derive(Debug)]
+        struct RecoverableEngine {
+            loads_calls: Arc<AtomicUsize>,
+            script: Mutex<Option<Script>>,
+        }
+
+        #[async_trait::async_trait]
+        impl EngineConnection for RecoverableEngine {
+            fn carries_admin_calls(&self) -> bool {
+                false
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            async fn health_answer(&self) -> Result<HealthAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn get_loads(&self) -> Result<WorkerLoadResponse, Status> {
+                self.loads_calls.fetch_add(1, Ordering::AcqRel);
+                Ok(WorkerLoadResponse::default())
+            }
+            async fn flush_cache(&self, _: f32) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn start_profile(&self, _: &ProfileOptions) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn stop_profile(&self) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn model_labels(
+                &self,
+            ) -> Result<std::collections::HashMap<String, String>, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn server_labels(
+                &self,
+            ) -> Result<std::collections::HashMap<String, String>, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn prepare_kv_events_channel(&self) -> Result<bool, Status> {
+                Ok(true)
+            }
+            async fn subscribe_kv_events(
+                &self,
+                start_seq: u64,
+            ) -> Result<tonic::Streaming<KvEventBatch>, Status> {
+                let script = self.script.lock().unwrap().take().expect("script");
+                ScriptedEngine::new(script)
+                    .subscribe_kv_events(start_seq)
+                    .await
+            }
+            async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
+                let script = self.script.lock().unwrap().take().expect("script");
+                ScriptedEngine::new(script).subscribe_load_records().await
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl EngineConnector for RecoverableEngine {
+            async fn connect_grpc(
+                &self,
+                _: &str,
+                _: RuntimeType,
+            ) -> Result<Arc<dyn EngineConnection>, String> {
+                Ok(Arc::new(Self {
+                    loads_calls: Arc::clone(&self.loads_calls),
+                    script: Mutex::new(self.script.lock().unwrap().take()),
+                }))
+            }
+            async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+                Err("unused".into())
+            }
+            async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let loads_calls = Arc::new(AtomicUsize::new(0));
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://iso-fast-recover.invalid:50051")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    success_threshold: 1,
+                    timeout_duration: Duration::from_secs(60),
+                    window_duration: Duration::from_secs(60),
+                })
+                .engine_connector(Arc::new(RecoverableEngine {
+                    loads_calls: Arc::clone(&loads_calls),
+                    script: Mutex::new(Some(Script::Stream(vec![Ok(stored_batch(&[(1, 16)]))]))),
+                }))
+                .build(),
+        );
+        let rt = worker.runtime_state().unwrap();
+        rt.note_transport_failure();
+        worker.set_stall(Some(StallReason::Unreachable));
+        worker.record_circuit_breaker_outcome(false);
+        assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+
+        let sink = Said::default();
+        let avail = parking_lot::Mutex::new(());
+        let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
+        let sub = WorkerSubscription {
+            worker: &worker,
+            worker_url: worker.url(),
+            roster: EngineRoster::single_cell(&worker),
+            role: Role::Index {
+                sink: &sink,
+                id: 99,
+            },
+            model_id: "m",
+            load_sink: None,
+            wake: None,
+            avail: &avail,
+        };
+        let mut backoff = Backoff::new();
+        let _ = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while worker.stall_reason().is_some()
+                || rt.transport_failure_pending()
+                || worker.circuit_breaker_state() != CircuitState::Closed
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect(
+            "isolated healthy sibling must trigger immediate primary recovery even without monitor/health probe",
+        );
+        assert!(
+            loads_calls.load(Ordering::Acquire) >= 1,
+            "primary recovery probe must call get_loads on primary"
         );
     }
 }

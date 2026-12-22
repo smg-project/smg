@@ -102,6 +102,7 @@ pub(super) struct End {
 }
 
 impl End {
+    /// Aborts a hook-less sibling driver immediately (hooks would not receive `Failed`).
     pub(super) fn abort_driver(&self) {
         self.closed.store(true, Ordering::Release);
         if let Some(driver) = self.driver.get() {
@@ -253,12 +254,16 @@ pub(super) async fn connect(
     let port = super::port_of(origin);
     let peer = super::peer_of(origin);
     let deadline = crate::RequestDeadline::after(connect_timeout).at();
-    let socket = timeout_at(deadline, connect_tcp((host, port), connect_timeout, pin))
+    let socket = timeout_at(deadline, connect_tcp(host, port, connect_timeout, pin))
         .await
         .map_err(|_| DialFailure::timed_out(&peer, connect_timeout))??;
-    let peer_addr = socket.peer_addr().ok();
-    let conn = if let Some(TlsDial(connector, server_name)) = tls {
-        Box::pin(async {
+    let addr = socket.peer_addr().ok();
+    let set = |c: Connection| {
+        addr.and_then(|a| c.end.peer_addr.set(a).ok());
+        c
+    };
+    if let Some(TlsDial(connector, server_name)) = tls {
+        return Box::pin(async {
             let stream = timeout_at(deadline, connector.connect(server_name.clone(), socket))
                 .await
                 .map_err(|_| DialFailure::timed_out(&peer, connect_timeout))?
@@ -267,20 +272,18 @@ pub(super) async fn connect(
                 let err = io::Error::new(io::ErrorKind::InvalidData, "TLS agreed on no ALPN h2");
                 return Err(DialFailure::at(&peer, &err).into());
             }
-            connect_io(stream, peer, Some(deadline), owner).await
+            connect_io(stream, peer, Some(deadline), owner)
+                .await
+                .map(set)
         })
-        .await?
-    } else {
-        connect_io(socket, peer, None, owner).await?
-    };
-    if let Some(addr) = peer_addr {
-        let _ = conn.end.peer_addr.set(addr);
+        .await;
     }
-    Ok(conn)
+    connect_io(socket, peer, None, owner).await.map(set)
 }
 
 async fn connect_tcp(
-    (host, port): (&str, u16),
+    host: &str,
+    port: u16,
     within: Duration,
     pin: Option<std::net::SocketAddr>,
 ) -> io::Result<TcpStream> {

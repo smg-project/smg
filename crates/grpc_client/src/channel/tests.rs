@@ -483,6 +483,7 @@ async fn serve_grpc_ok(io: TcpStream, on_request: impl Fn(&http::Request<h2::Rec
         let response = http::Response::builder()
             .status(200)
             .header("content-type", "application/grpc")
+            .header(super::INSTANCE_ID_METADATA_KEY, "ok-peer")
             .body(())
             .expect("response");
         let mut send = respond
@@ -3096,7 +3097,10 @@ async fn sibling_peer_affinity_follows_primary_across_dns_cutover() {
 
     // Flip DNS to B while primary is still live on A: sibling must pin to A.
     dns.set(vec![addr_b]);
-    let mut sibling = primary.sibling();
+    let mut sibling = Channel {
+        shared: primary.shared.sibling(),
+        policy: primary.policy.clone(),
+    };
     let resp = call(&mut sibling, request("/s/Hold", tonic::body::Body::empty()))
         .await
         .expect("sibling opens stream on A");
@@ -3166,10 +3170,68 @@ async fn sibling_redial_logs_kv_events_label_distinct_from_primary() {
     let _ = call(&mut primary, request("/s/Ping", tonic::body::Body::empty())).await;
     logged(&logs, "(primary) after its connection ended").await;
 
-    let mut sibling = primary.sibling();
-    let _ = call(&mut sibling, request("/s/Ping", tonic::body::Body::empty())).await;
-    let _ = call(&mut sibling, request("/s/Ping", tonic::body::Body::empty())).await;
-    logged(&logs, "(kv events) after its connection ended").await;
+    // Keep primary alive on a healthy peer, while closing the first sibling socket so sibling redials.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test server for sibling redial log"
+    )]
+    tokio::spawn(async move {
+        let mut idx = 0usize;
+        while let Ok((io, _)) = listener.accept().await {
+            idx += 1;
+            let close_after_first = idx == 2;
+            #[expect(clippy::disallowed_methods, reason = "test h2 connection")]
+            tokio::spawn(async move {
+                let Ok(mut h2) = h2::server::handshake(io).await else {
+                    return;
+                };
+                while let Some(Ok((_req, mut respond))) = h2.accept().await {
+                    let reply = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .header("grpc-status", "0")
+                        .body(())
+                        .expect("response");
+                    let _ = respond.send_response(reply, true);
+                    if close_after_first {
+                        h2.graceful_shutdown();
+                        let _ = poll_fn(|cx| h2.poll_closed(cx)).await;
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    let mut primary =
+        Channel::unconnected(&format!("grpc://{addr}"), DEFAULT_CONNECT_TIMEOUT).expect("channel");
+    call(&mut primary, request("/s/Ping", tonic::body::Body::empty()))
+        .await
+        .expect("primary live");
+    let mut sibling = Channel {
+        shared: primary.shared.sibling(),
+        policy: primary.policy.clone(),
+    };
+    call(&mut sibling, request("/s/Ping", tonic::body::Body::empty()))
+        .await
+        .expect("sibling first call");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let _ = call(&mut sibling, request("/s/Ping", tonic::body::Body::empty())).await;
+            if logs
+                .lock()
+                .expect("logs")
+                .iter()
+                .any(|l| l.contains("(kv events) after its connection ended"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("sibling redial must log (kv events) label");
 }
 
 #[cfg(target_os = "linux")]
@@ -3196,20 +3258,25 @@ async fn sibling_prepare_completes_across_blackholed_first_address() {
     let _dns = HostOverride::bind("blackhole-sibling.test", vec![black_addr, healthy_addr]);
 
     // 1.2 s connect_timeout across 2 addresses -> 600 ms per address (> 300 ms RPC deadline).
-    let channel = Channel::unconnected(
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(|_| {})));
+    let channel = Channel::unconnected_with(
         "grpc://blackhole-sibling.test:80",
         Duration::from_millis(1_200),
+        &dial,
     )
     .expect("channel");
     assert!(
         channel.prepare_sibling().await.expect(
             "prepare_sibling must fail over past blackholed first address to healthy second"
         ),
-        "real TCP channel must report isolated sibling"
+        "real TCP channel with primary transport hook must report isolated sibling"
     );
 
     // Once prepared, an RPC under a tight 300 ms deadline succeeds immediately on the sibling.
-    let mut sibling = channel.sibling();
+    let mut sibling = channel
+        .kv_channel(None)
+        .await
+        .expect("prepared sibling channel");
     tokio::time::timeout(
         Duration::from_millis(300),
         call(&mut sibling, request("/s/Ping", tonic::body::Body::empty())),
@@ -3217,4 +3284,69 @@ async fn sibling_prepare_completes_across_blackholed_first_address() {
     .await
     .expect("RPC after prepare_sibling must finish within tight deadline")
     .expect("RPC ok");
+}
+
+#[tokio::test]
+async fn sibling_refuses_unpinned_dial_when_primary_is_closed() {
+    use super::connection::test_hosts::HostOverride;
+
+    let peer_a = OkPeer::start("127.0.0.1:0").await;
+    let addr_a: std::net::SocketAddr = peer_a
+        .url
+        .strip_prefix("http://")
+        .expect("scheme")
+        .parse()
+        .expect("addr a");
+    let peer_b = OkPeer::start("127.0.0.1:0").await;
+    let addr_b: std::net::SocketAddr = peer_b
+        .url
+        .strip_prefix("http://")
+        .expect("scheme")
+        .parse()
+        .expect("addr b");
+    let dns = HostOverride::bind("closed-primary-sibling.test", vec![addr_a]);
+
+    let mut primary = Channel::unconnected(
+        "grpc://closed-primary-sibling.test:80",
+        DEFAULT_CONNECT_TIMEOUT,
+    )
+    .expect("primary");
+    call(&mut primary, request("/s/Ping", tonic::body::Body::empty()))
+        .await
+        .expect("primary connects to A");
+
+    // Simulate primary connection closing while DNS moves to peer B.
+    primary
+        .shared
+        .live()
+        .expect("live primary")
+        .end
+        .closed
+        .store(true, Ordering::Release);
+    dns.set(vec![addr_b]);
+
+    let mut sibling = Channel {
+        shared: primary.shared.sibling(),
+        policy: primary.policy.clone(),
+    };
+    let res = call(&mut sibling, request("/s/Ping", tonic::body::Body::empty())).await;
+    assert!(
+        res.is_err(),
+        "sibling must refuse to dial unpinned to peer B while primary is closed: {res:?}"
+    );
+    assert_eq!(
+        peer_b.requests.load(Ordering::Acquire),
+        0,
+        "peer B must receive zero calls from an unpinned sibling dial while primary is closed"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "hooked channel aborted")]
+fn abort_stale_live_panics_on_hooked_primary_in_debug() {
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(|_| {})));
+    let primary = Channel::unconnected_with("grpc://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT, &dial)
+        .expect("channel");
+    primary.shared.abort_stale_live(None);
 }

@@ -175,7 +175,7 @@ pub trait EngineConnection: Any + Send + Sync {
             .filter(|id| !id.is_empty()))
     }
 
-    /// Pre-dial any isolated KV-event sibling connection; returns `true` when KV streams are isolated.
+    /// Pre-dial any KV-event sibling; `true` iff isolated on a verified sibling with primary hook.
     async fn prepare_kv_events_channel(&self) -> Result<bool, tonic::Status> {
         Ok(false)
     }

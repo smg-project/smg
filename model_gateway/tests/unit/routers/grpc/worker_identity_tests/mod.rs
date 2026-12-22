@@ -665,10 +665,11 @@ async fn grpc_backend_client_prepares_kv_events_channel_for_kv_families_only() {
     use std::sync::atomic::AtomicUsize;
 
     use smg_grpc_client::{
-        connect_channel, h2, MlxEngineClient, NoopTraceInjector, SglangSchedulerClient,
-        TokenSpeedSchedulerClient, TrtllmServiceClient, VllmEngineClient,
+        connect_channel, connect_channel_with, h2, MlxEngineClient, NoopTraceInjector,
+        SglangSchedulerClient, TokenSpeedSchedulerClient, TrtllmServiceClient, VllmEngineClient,
+        DEFAULT_CONNECT_TIMEOUT, INSTANCE_ID_METADATA_KEY,
     };
-    use smg_worker::connection::engine::EngineConnection;
+    use smg_worker::{connection::engine::EngineConnection, worker::EngineDial};
 
     use crate::routers::grpc::client::GrpcClient;
 
@@ -683,67 +684,106 @@ async fn grpc_backend_client_prepares_kv_events_channel_for_kv_families_only() {
             #[expect(clippy::disallowed_methods, reason = "test h2 handshake")]
             tokio::spawn(async move {
                 if let Ok(mut h2) = h2::server::handshake(io).await {
-                    while h2.accept().await.is_some() {}
+                    while let Some(Ok((_req, mut respond))) = h2.accept().await {
+                        let reply = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .header("grpc-status", "0")
+                            .header(INSTANCE_ID_METADATA_KEY, "mock-engine-1")
+                            .body(())
+                            .unwrap();
+                        let _ = respond.send_response(reply, true);
+                    }
                 }
             });
         }
     });
 
     let url = format!("grpc://{addr}");
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(|_| {})));
     let traces: smg_grpc_client::BoxedTraceInjector = Arc::new(NoopTraceInjector);
     let cases = [
         (
             "sglang",
             BackendClient::Grpc(GrpcClient::Sglang(SglangSchedulerClient::from_channel(
-                connect_channel(&url).await.unwrap(),
+                connect_channel_with(&url, DEFAULT_CONNECT_TIMEOUT, &dial)
+                    .await
+                    .unwrap(),
                 Arc::clone(&traces),
             ))),
+            true,
             true,
         ),
         (
             "vllm",
             BackendClient::Grpc(GrpcClient::Vllm(VllmEngineClient::from_channel(
-                connect_channel(&url).await.unwrap(),
+                connect_channel_with(&url, DEFAULT_CONNECT_TIMEOUT, &dial)
+                    .await
+                    .unwrap(),
                 Arc::clone(&traces),
             ))),
+            true,
             true,
         ),
         (
             "trtllm",
             BackendClient::Grpc(GrpcClient::Trtllm(TrtllmServiceClient::from_channel(
-                connect_channel(&url).await.unwrap(),
+                connect_channel_with(&url, DEFAULT_CONNECT_TIMEOUT, &dial)
+                    .await
+                    .unwrap(),
                 Arc::clone(&traces),
             ))),
+            true,
             true,
         ),
         (
             "tokenspeed",
             BackendClient::Grpc(GrpcClient::TokenSpeed(
                 TokenSpeedSchedulerClient::from_channel(
-                    connect_channel(&url).await.unwrap(),
+                    connect_channel_with(&url, DEFAULT_CONNECT_TIMEOUT, &dial)
+                        .await
+                        .unwrap(),
                     Arc::clone(&traces),
                 ),
             )),
+            true,
+            true,
+        ),
+        (
+            "vllm-hookless",
+            BackendClient::Grpc(GrpcClient::Vllm(VllmEngineClient::from_channel(
+                connect_channel(&url).await.unwrap(),
+                Arc::clone(&traces),
+            ))),
+            false,
             true,
         ),
         (
             "mlx",
             BackendClient::Grpc(GrpcClient::Mlx(MlxEngineClient::from_channel(
-                connect_channel(&url).await.unwrap(),
+                connect_channel_with(&url, DEFAULT_CONNECT_TIMEOUT, &dial)
+                    .await
+                    .unwrap(),
                 Arc::clone(&traces),
             ))),
+            false,
             false,
         ),
     ];
 
-    for (name, client, expected_isolated) in cases {
+    for (name, client, expected_isolated, expects_sibling_dial) in cases {
         let before = accepted.load(Ordering::Acquire);
         let isolated = client
             .prepare_kv_events_channel()
             .await
             .expect("prepare_kv_events_channel");
         assert_eq!(isolated, expected_isolated, "{name}");
-        if !expected_isolated {
+        if expects_sibling_dial {
+            assert!(
+                accepted.load(Ordering::Acquire) > before,
+                "{name}: must dial sibling socket for HOL isolation"
+            );
+        } else {
             assert_eq!(
                 accepted.load(Ordering::Acquire),
                 before,

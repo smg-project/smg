@@ -132,7 +132,7 @@ use crate::{
         event::WorkerEvent, worker_model_ids, Generation, MonitorEvent, WorkerGroupSummary,
         WorkerRegistry,
     },
-    runtime::{StallReason, WorkerRuntime},
+    runtime::WorkerRuntime,
     value_bounds,
     worker::{
         LoadRecord, LoadReportSource, LoadTelemetry, RuntimeType, SchedulerLoadSnapshot,
@@ -1571,14 +1571,6 @@ impl<G: Generation> WorkerMonitor<G> {
         interval: Duration,
     ) -> PollMode {
         let mode = self.sink.poll_mode(worker, now, interval);
-        if mode == PollMode::Suppressed
-            && (worker.stall_reason() == Some(StallReason::Unreachable)
-                || worker
-                    .runtime_state()
-                    .is_some_and(|state| state.transport_failure_pending()))
-        {
-            return PollMode::Fallback;
-        }
         if mode == PollMode::Poll || self.classic.is_none() {
             return mode;
         }
@@ -1945,11 +1937,16 @@ impl<G: Generation> WorkerMonitor<G> {
         }
         engines.retain_mut(|answer| {
             answer.engine.retain(|(worker, response)| {
+                let key = Arc::as_ptr(worker).addr();
+                if answer.recovery_only.contains(&key)
+                    && response.as_ref().is_none_or(|load| load.loads.is_empty())
+                {
+                    return false;
+                }
                 if !self.load_state.is_current_incarnation(worker) {
                     // Failures still name the workers asked.
                     return response.is_none();
                 }
-                let key = Arc::as_ptr(worker).addr();
                 let last = order.last.entry(key).or_default();
                 if answer.completed <= last.answered
                     || (response.is_none() && answer.completed <= last.failed)
@@ -3495,6 +3492,7 @@ struct PollAnswer {
     received: Instant,
     version: Option<(u64, u64)>,
     engine: EngineAnswer,
+    recovery_only: Vec<usize>,
     completed: u64,
 }
 
@@ -3507,6 +3505,7 @@ impl PollAnswer {
             received: tokio::time::Instant::now().into_std(),
             version,
             engine,
+            recovery_only: Vec::new(),
             completed: NEXT_POLL_COMPLETION.fetch_add(1, Ordering::Relaxed),
         }
     }
@@ -3668,12 +3667,17 @@ impl OpenFetches {
         let version = monitor.classic.as_ref().and_then(|sink| sink.version());
         for engine in polled_engines(workers) {
             let mut members = self.claims.claim(engine);
+            let mut recovery_only = Vec::new();
             members.retain(|worker| {
                 let mode = monitor.poll_mode_for(worker, now, interval);
                 monitor
                     .poll_counts
                     .decided(worker.url(), mode, on_connection);
                 if mode == PollMode::Suppressed {
+                    if liveness::needs_primary_recovery(worker) {
+                        recovery_only.push(Arc::as_ptr(worker).addr());
+                        return true;
+                    }
                     self.claims.release([Arc::as_ptr(worker).addr()]);
                 }
                 mode != PollMode::Suppressed
@@ -3693,7 +3697,9 @@ impl OpenFetches {
                     &counts,
                 )
                 .await;
-                PollAnswer::new(now, version, answer)
+                let mut p = PollAnswer::new(now, version, answer);
+                p.recovery_only = recovery_only;
+                p
             }));
         }
     }
@@ -10795,6 +10801,7 @@ mod native_loads_tests {
                 received: t0 + Duration::from_secs(3),
                 version: None,
                 engine: vec![(Arc::clone(&w), Some(poll))],
+                recovery_only: Vec::new(),
                 completed: NEXT_POLL_COMPLETION.fetch_add(1, Ordering::Relaxed),
             }],
         ));

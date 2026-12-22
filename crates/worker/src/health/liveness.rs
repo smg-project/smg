@@ -12,8 +12,8 @@
 //! (the second reached by two rules):
 //!
 //! - **unreachable**: a failure (primary channel, load poll, unisolated KV) while
-//!   nothing has been heard from the worker for the stall threshold. Any
-//!   successful contact clears it. Health probes count as contact when they
+//!   nothing has been heard for the stall threshold; primary contact clears it
+//!   (isolated KV only refreshes sibling). Health probes count as contact when they
 //!   pass; a failed probe is left to the health state machine, because probe
 //!   timeouts on a slow but streaming worker are not unreachability.
 //! - **wedged**: the worker still answers polls but has produced no token or
@@ -124,7 +124,7 @@
 //!   reported yet: a one-way cut leaves the connection open until the
 //!   keepalive verdict, tens of seconds later, and a failed poll deadline
 //!   is deliberately not a transport failure. The veto is `unreachable`,
-//!   cleared by the first contact like any other. Workers that never pushed
+//!   cleared by primary contact (isolated KV only refreshes sibling). Workers that never pushed
 //!   a record (HTTP workers, older servicers, a stream still connecting)
 //!   are not judged by their silence: a poll every ten seconds and a probe
 //!   every minute is all that is expected of them. Nor is a worker whose
@@ -600,6 +600,12 @@ fn signal_if_demoted(worker: &Arc<dyn Worker>) {
     }
 }
 
+pub(crate) fn needs_primary_recovery(w: &Arc<dyn Worker>) -> bool {
+    w.stall_reason() == Some(StallReason::Unreachable)
+        || w.runtime_state()
+            .is_some_and(|s| s.transport_failure_pending())
+}
+
 fn clear_unreachable_on_contact(worker: &Arc<dyn Worker>, state: Option<&WorkerRuntime>) {
     if !state.map_or_else(
         || worker.stall_reason() == Some(StallReason::Unreachable),
@@ -615,7 +621,8 @@ fn clear_unreachable_on_contact(worker: &Arc<dyn Worker>, state: Option<&WorkerR
     {
         return;
     }
-    set(worker, state, None, "contact");
+    let next = state.and_then(|s| s.engine_stalled().then_some(StallReason::Wedged));
+    set(worker, state, next, "contact");
     drop(liveness);
     signal_if_demoted(worker);
 }
@@ -691,7 +698,8 @@ pub(crate) fn on_probe_passed_if_seq(worker: &Arc<dyn Worker>, expected: Option<
         {
             return;
         }
-        set(worker, state, None, "probe");
+        let next = state.and_then(|s| s.engine_stalled().then_some(StallReason::Wedged));
+        set(worker, state, next, "probe");
     }
 }
 
@@ -774,6 +782,7 @@ fn sweep_trial(worker: &Arc<dyn Worker>, b: (Duration, Duration, Duration), tria
             if let Some(s) = state.filter(|s| {
                 worker.metadata().health_config.disable_health_check
                     && !records_stopped
+                    && !s.engine_stalled()
                     && s.try_release_unreachable_trial(trial)
             }) {
                 finish_stall(worker, Some(s), (Some(u), None), TRIAL_CAUSE, true);
@@ -995,7 +1004,8 @@ fn on_load_report_on(
     let previous = state.map_or(0, |state| state.swap_waiting_reqs(waiting));
     // The cold-shape grace arms no veto and lifts none: a worker vetoed before the longer prompt
     // reached it is judged as before until it produces.
-    let standing = stall_reason_of(worker, state).is_some();
+    let standing = stall_reason_of(worker, state) == Some(StallReason::Wedged)
+        || state.is_some_and(WorkerRuntime::engine_stalled);
     let grace = if standing {
         Duration::ZERO
     } else {
@@ -1016,9 +1026,7 @@ fn on_load_report_on(
         ),
         Silence::Poll => (false, state.is_some_and(WorkerRuntime::engine_stalled)),
     };
-    if let Some(state) =
-        state.filter(|_| pushed && stall_reason_of(worker, state) != Some(StallReason::Unreachable))
-    {
+    if let Some(state) = state.filter(|_| pushed) {
         state.note_engine_stall(engine_stalled);
     }
     match stall_reason_of(worker, state) {
@@ -1151,6 +1159,9 @@ fn finish_stall(
                 "Worker vetoed by liveness"
             );
             if let Some(previous) = previous.filter(|previous| *previous != reason) {
+                if previous == StallReason::Unreachable && cause != TRIAL_CAUSE {
+                    worker.reset_circuit_breaker();
+                }
                 Metrics::set_worker_stalled(worker.url(), previous.as_str(), false);
             }
             // The channel the engine's silence came on is gone with the
@@ -5326,5 +5337,63 @@ mod tests {
             );
             assert!(!rt.transport_failure_pending());
         }
+    }
+
+    #[test]
+    fn primary_recovery_transitions_to_wedged_when_sibling_reported_engine_stall_during_unreachable(
+    ) {
+        let wedge = Duration::from_secs(3);
+        let w = worker();
+        let rt = w.runtime_state().unwrap();
+        rt.note_transport_failure();
+        set(&w, Some(&rt), Some(StallReason::Unreachable), "primary cut");
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+        assert!(!rt.engine_stalled());
+
+        // Sibling reports an engine silence past the wedge bound while Unreachable stands.
+        on_load_report_with(&w, 0, Some(Duration::from_secs(4)), true, None, wedge);
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+        assert!(
+            rt.engine_stalled(),
+            "sibling engine-silence verdict must be preserved while Unreachable stands"
+        );
+
+        // Primary contact recovery must transition Unreachable -> Wedged (not readmit to None).
+        on_contact(&w);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Wedged),
+            "primary recovery must transition to Wedged while sibling stall verdict stands"
+        );
+        assert!(rt.engine_stalled());
+
+        // Engine resumes output on sibling -> clears Wedged and engine_stalled.
+        on_load_report_with(&w, 0, Some(Duration::ZERO), true, None, wedge);
+        assert_eq!(w.stall_reason(), None);
+        assert!(!rt.engine_stalled());
+
+        // Same check for probe recovery, and for sibling clearing stall before recovery.
+        rt.note_transport_failure();
+        set(&w, Some(&rt), Some(StallReason::Unreachable), "primary cut");
+        on_load_report_with(&w, 0, Some(Duration::from_secs(4)), true, None, wedge);
+        assert!(rt.engine_stalled());
+        on_probe_passed(&w);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Wedged),
+            "health probe recovery must also transition to Wedged while sibling stall stands"
+        );
+
+        rt.note_transport_failure();
+        set(&w, Some(&rt), Some(StallReason::Unreachable), "primary cut");
+        on_load_report_with(&w, 0, Some(Duration::from_secs(4)), true, None, wedge);
+        on_load_report_with(&w, 0, Some(Duration::ZERO), true, None, wedge);
+        assert!(!rt.engine_stalled());
+        on_contact(&w);
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "once sibling reports engine output resumed during Unreachable, primary recovery readmits"
+        );
     }
 }

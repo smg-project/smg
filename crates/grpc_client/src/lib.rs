@@ -31,7 +31,7 @@ pub use channel::{
     connect_channel, connect_channel_with, connect_channel_with_timeout, connect_channel_with_tls,
     dial_failure_without_peer, is_keep_alive_timeout, is_transport_failure,
     keep_alive_timeout_status, normalize_grpc_endpoint, Channel, GrpcTlsConfig,
-    DEFAULT_CONNECT_TIMEOUT,
+    DEFAULT_CONNECT_TIMEOUT, INSTANCE_ID_METADATA_KEY,
 };
 pub use constraint_failure::{
     constraint_failed_status, constraint_refused_status, is_constraint_failure,
@@ -175,7 +175,7 @@ pub const KV_EVENT_MAX_DECODING_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 
 macro_rules! impl_subscribe_kv_events {
     () => {
-        /// Pre-dial the KV-event sibling channel; returns `true` when KV streams are isolated.
+        /// Pre-dial the KV-event sibling; `true` only when isolated on a verified sibling with primary hook.
         pub async fn prepare_kv_events_channel(&self) -> Result<bool, tonic::Status> {
             self.channel.prepare_sibling().await
         }
@@ -230,8 +230,12 @@ macro_rules! impl_subscribe_kv_events {
             &self,
             request: $crate::common_proto::SubscribeKvEventsRequest,
         ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
+            let ch = self
+                .channel
+                .kv_channel(Some(request.start_sequence_number))
+                .await?;
             let request = tonic::Request::new(request);
-            let mut client = Self::proto_client(self.channel.sibling())
+            let mut client = Self::proto_client(ch)
                 .max_decoding_message_size($crate::KV_EVENT_MAX_DECODING_MESSAGE_SIZE);
             let response = client.subscribe_kv_events(request).await?;
             Ok(response.into_inner())

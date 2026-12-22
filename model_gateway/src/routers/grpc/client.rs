@@ -262,7 +262,7 @@ impl GrpcClient {
         }
     }
 
-    /// Pre-dial the KV-event sibling channel; returns `true` when KV streams are isolated.
+    /// Pre-dial the KV-event sibling; `true` only when isolated on a verified sibling with primary hook.
     pub async fn prepare_kv_events_channel(&self) -> Result<bool, tonic::Status> {
         match self {
             Self::Sglang(client) => client.prepare_kv_events_channel().await,

@@ -6093,26 +6093,113 @@ async fn poll_mode_for_unsuppresses_fallback_poll_when_primary_failed_or_unreach
     rt.note_transport_failure();
     assert_eq!(
         monitor.poll_mode_for(&worker, t0 + Duration::from_secs(1), interval),
-        PollMode::Fallback,
-        "transport_failure_pending must unsuppress fallback primary poll"
+        PollMode::Suppressed,
+        "poll_mode_for keeps fresh pushed load suppressed so failed recovery probes do not retire it"
+    );
+    assert!(
+        liveness::needs_primary_recovery(&worker),
+        "transport_failure_pending must request a primary recovery-only probe"
     );
 
     rt.note_contact();
-    assert_eq!(
-        monitor.poll_mode_for(&worker, t0 + Duration::from_secs(1), interval),
-        PollMode::Suppressed
-    );
+    assert!(!liveness::needs_primary_recovery(&worker));
 
     worker.set_stall(Some(StallReason::Unreachable));
     assert_eq!(
         monitor.poll_mode_for(&worker, t0 + Duration::from_secs(1), interval),
-        PollMode::Fallback,
-        "StallReason::Unreachable must unsuppress fallback primary poll"
+        PollMode::Suppressed
+    );
+    assert!(
+        liveness::needs_primary_recovery(&worker),
+        "StallReason::Unreachable must request a primary recovery-only probe"
     );
 
     worker.set_stall(None);
+    assert!(!liveness::needs_primary_recovery(&worker));
+}
+
+#[tokio::test]
+async fn failed_primary_recovery_probe_preserves_fresh_pushed_load_and_overload_veto() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        10,
+        false,
+        false,
+    ));
+    let polls = Arc::new(AtomicUsize::new(0));
+    let worker = Arc::new(
+        BasicWorkerBuilder::new("grpc://recovery-probe-overload.invalid:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .model(ModelCard::new("m"))
+            .health_config(crate::test_support::no_health_check())
+            .overload_defaults(OverloadThresholds {
+                waiting_requests: Some(8),
+                token_usage: Some(0.8),
+            })
+            .engine_connection(CountingLoadsConnection::failing(
+                Arc::clone(&polls),
+                tonic::Code::Unavailable,
+            ))
+            .build(),
+    ) as Arc<dyn Worker>;
+    worker.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&worker)).expect("register");
+
+    let t0 = Instant::now();
+    let overloaded = pushed(1).with_requests(1, 10);
+    monitor.apply_pushed_load(&worker, 0, &overloaded, t0);
+    monitor.flush_pushed_for_test();
+    assert!(worker.is_overloaded(), "fresh sibling push arms overload");
     assert_eq!(
-        monitor.poll_mode_for(&worker, t0 + Duration::from_secs(1), interval),
-        PollMode::Suppressed
+        monitor
+            .load_snapshot()
+            .sample_for(&worker)
+            .map(|s| s.load.total_waiting_reqs()),
+        Some(10),
+        "flushed sibling push must appear in load snapshot before recovery probe"
+    );
+
+    // Primary transport fails inside the 2 s grace window (not yet Unreachable).
+    let rt = worker.runtime_state().expect("runtime");
+    rt.note_contact();
+    rt.note_transport_failure();
+    assert_eq!(worker.stall_reason(), None);
+
+    let group = WorkerGroupKey {
+        model_id: "m".to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Grpc,
+    };
+    poll_group_once(
+        &monitor,
+        &group,
+        Duration::from_secs(10),
+        t0 + Duration::from_secs(1),
+    )
+    .await;
+
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        1,
+        "recovery probe must attempt primary GetLoads while transport_failure_pending"
+    );
+    assert!(
+        rt.transport_failure_pending(),
+        "failed recovery probe must keep transport_failure_pending set"
+    );
+    assert!(
+        worker.is_overloaded(),
+        "failed recovery-only probe must not clear fresh sibling overload veto"
+    );
+    let snap = monitor.load_snapshot();
+    assert_eq!(
+        snap.sample_for(&worker)
+            .map(|s| s.load.total_waiting_reqs()),
+        Some(10),
+        "failed recovery-only probe must not retire fresh pushed load"
     );
 }
