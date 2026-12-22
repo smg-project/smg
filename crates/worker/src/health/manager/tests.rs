@@ -7529,6 +7529,34 @@ async fn a_grpc_dp_engine_reuses_transport_connect_failure_across_distinct_api_k
     );
     assert_eq!(started.successful.len(), 3);
     assert!(started.failed.is_empty(), "{:?}", started.failed);
+
+    let anon_reject = Arc::new(ClassifiedConnectConnector {
+        fail_transport: false,
+        connects: AtomicUsize::new(0),
+        fresh_engine: ProfiledEngine::default(),
+    });
+    let anon_reg = WorkerRegistry::new();
+    for (rank, key) in [(0, None), (1, None), (2, Some("fresh-key"))] {
+        let mut builder = BasicWorkerBuilder::new("grpc://anon-keyed-prof:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(rank, 3)
+            .engine_connector(Arc::clone(&anon_reject) as Arc<dyn EngineConnector>);
+        if let Some(key) = key {
+            builder = builder.api_key(key);
+        }
+        anon_reg.register(Arc::new(builder.build())).unwrap();
+    }
+    let anon_started = WorkerManager::start_profile_all(&anon_reg, &options, None).await;
+    assert_eq!(
+        (
+            anon_reject.connects.load(Ordering::SeqCst),
+            anon_reject.fresh_engine.starts(),
+        ),
+        (2, 1),
+        "anonymous connect rejection must cache across anonymous ranks without blocking keyed rank"
+    );
+    assert_eq!(anon_started.successful.len(), 3);
+    assert!(anon_started.failed.is_empty(), "{:?}", anon_started.failed);
 }
 
 #[tokio::test]
