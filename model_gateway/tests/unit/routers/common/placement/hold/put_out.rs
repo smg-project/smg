@@ -1585,3 +1585,354 @@ async fn a_stream_preempted_before_first_byte_records_unavailable_overload_shed_
     assert_eq!(durations.len(), 1, "{durations:?}\n{page}");
     assert!(durations[0].ends_with(" 1"), "{durations:?}");
 }
+
+#[test]
+fn a_stream_relay_reset_racing_preemption_records_only_the_winning_router_error() {
+    use std::rc::Rc;
+
+    use metrics_exporter_prometheus::PrometheusBuilder;
+    use smg_worker::test_support::RefusedAddress;
+
+    use crate::{
+        observability::metrics::{metrics_labels, Metrics},
+        routers::http::{
+            stream_failure::RelaySource,
+            stream_relay::{relay_streaming_body, ChunkMode, Relay},
+        },
+        server::http_client_builder,
+    };
+
+    type UpstreamTx = mpsc::Sender<Result<Bytes, reqwest::Error>>;
+    type LateRelay = Pin<Box<dyn Future<Output = ()>>>;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current_thread runtime");
+
+    let refused_err = || async {
+        let refused = RefusedAddress::reserve();
+        http_client_builder()
+            .no_proxy()
+            .build()
+            .expect("http client")
+            .get(format!("http://{}/v1/chat/completions", refused.addr()))
+            .send()
+            .await
+            .expect_err("refused loopback connection")
+    };
+
+    let start_stream = |registry: &Arc<WorkerRegistry>,
+                        policies: &PolicyRegistry,
+                        upstream: Rc<RefCell<Option<UpstreamTx>>>| {
+        let registry = Arc::clone(registry);
+        let policies = policies.clone();
+        async move {
+            Metrics::record_router_request(
+                metrics_labels::ROUTER_HTTP,
+                metrics_labels::BACKEND_REGULAR,
+                metrics_labels::CONNECTION_HTTP,
+                "m",
+                metrics_labels::ENDPOINT_CHAT,
+                "true",
+            );
+            let hold = RequestHold::default();
+            let placed =
+                ask_as(&registry, &policies, ("", UNDER), &hold).expect("the load limit has room");
+            let guard = placed.guard_keeping_end(None);
+            let end = RequestEnd::of(&guard);
+            let source = RelaySource::new("m", "/v1/chat/completions", Arc::clone(placed.worker()));
+            let (tx, rx) = mpsc::channel::<Result<Bytes, reqwest::Error>>(4);
+            *upstream.borrow_mut() = Some(tx);
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static("text/event-stream"),
+            );
+            let response = relay_streaming_body(
+                ReceiverStream::new(rx),
+                Relay {
+                    status: StatusCode::OK,
+                    upstream_sse: true,
+                    source,
+                    guard,
+                    end,
+                    headers,
+                    mode: ChunkMode::Plain,
+                    usage: None,
+                },
+            );
+            Metrics::record_router_duration(
+                metrics_labels::ROUTER_HTTP,
+                metrics_labels::BACKEND_REGULAR,
+                metrics_labels::CONNECTION_HTTP,
+                "m",
+                metrics_labels::ENDPOINT_CHAT,
+                Duration::from_millis(10),
+            );
+            response
+        }
+    };
+
+    // Case 1: eviction fires after 200 head and the spawned relay processes an upstream
+    // connection reset before PendingFirstFrame polls again. Preemption wins: only
+    // unavailable/overload_shed is recorded, while worker failure accounting stays separate.
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    ::metrics::with_local_recorder(&recorder, || {
+        runtime.block_on(async {
+            let (registry, policies) = with_the_right();
+            let upstream = Rc::new(RefCell::new(None));
+            let mut victim = pin!(watched(
+                &policies,
+                start_stream(&registry, &policies, Rc::clone(&upstream)),
+            ));
+            let (parked, wake) = poll_noting(victim.as_mut());
+            assert!(parked.is_pending());
+            let turning = arrival(&registry, &policies);
+            until("the put-out's own wake", || wake.woken()).await;
+
+            let tx = upstream.borrow_mut().take().expect("relay started");
+            tx.send(Err(refused_err().await))
+                .await
+                .expect("send upstream reset");
+            until(
+                "spawned relay accounts upstream reset before watch polls again",
+                || {
+                    handle.render().lines().any(|line| {
+                        line.starts_with("smg_worker_errors_total{") && line.ends_with(" 1")
+                    })
+                },
+            )
+            .await;
+
+            let (answer, _) = poll_noting(victim.as_mut());
+            let Poll::Ready(refusal) = answer else {
+                panic!("preemption must win when PendingFirstFrame polls after eviction");
+            };
+            assert_put_out(&refusal);
+            placed_at_its_turn(turning, &registry, &policies).await;
+        });
+    });
+    let page = handle.render();
+    let rows: Vec<&str> = page
+        .lines()
+        .filter(|line| line.starts_with("smg_router_request_errors_total{"))
+        .collect();
+    assert_eq!(
+        rows.len(),
+        1,
+        "preempted stream with concurrent relay reset must record only 1 router error:\n{page}"
+    );
+    assert!(rows[0].contains(r#"error_type="unavailable""#), "{rows:?}");
+    assert!(rows[0].contains(r#"reason="overload_shed""#), "{rows:?}");
+    assert!(rows[0].ends_with(" 1"), "{rows:?}");
+    assert!(
+        !page.contains("smg_router_request_duration_seconds"),
+        "preempted stream must not emit deferred duration:\n{page}"
+    );
+    let worker_rows: Vec<&str> = page
+        .lines()
+        .filter(|line| line.starts_with("smg_worker_errors_total{"))
+        .collect();
+    assert_eq!(worker_rows.len(), 1, "{worker_rows:?}\n{page}");
+    assert!(worker_rows[0].ends_with(" 1"), "{worker_rows:?}");
+
+    // Case 2: no eviction; upstream resets before the first byte so PendingFirstFrame commits
+    // the relay's SSE error event and publishes the deferred backend error once.
+    let err_recorder = PrometheusBuilder::new().build_recorder();
+    let err_handle = err_recorder.handle();
+    ::metrics::with_local_recorder(&err_recorder, || {
+        runtime.block_on(async {
+            let (registry, policies) = with_the_right();
+            let upstream = Rc::new(RefCell::new(None));
+            let mut delivered = pin!(watched(
+                &policies,
+                start_stream(&registry, &policies, Rc::clone(&upstream)),
+            ));
+            let (parked, wake) = poll_noting(delivered.as_mut());
+            assert!(parked.is_pending());
+
+            let tx = upstream.borrow_mut().take().expect("relay started");
+            tx.send(Err(refused_err().await))
+                .await
+                .expect("send upstream reset");
+            until("relay queues SSE error event", || wake.woken()).await;
+
+            let (answer, _) = poll_noting(delivered.as_mut());
+            let Poll::Ready(ok) = answer else {
+                panic!("relay error event must commit PendingFirstFrame without preemption");
+            };
+            assert_eq!(ok.status(), StatusCode::OK);
+            let body = ok
+                .into_body()
+                .collect()
+                .await
+                .expect("collect SSE error event")
+                .to_bytes();
+            assert!(
+                body.starts_with(b"data: {\"error\":"),
+                "unexpected body: {}",
+                String::from_utf8_lossy(&body)
+            );
+        });
+    });
+    let page = err_handle.render();
+    let rows: Vec<&str> = page
+        .lines()
+        .filter(|line| line.starts_with("smg_router_request_errors_total{"))
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}\n{page}");
+    assert!(
+        rows[0].contains(r#"error_type="backend_error""#),
+        "{rows:?}"
+    );
+    assert!(
+        rows[0].contains(r#"reason="transport_disconnect""#),
+        "{rows:?}"
+    );
+    assert!(rows[0].ends_with(" 1"), "{rows:?}");
+
+    // Case 3: first byte commits normally, then a mid-stream reset still records backend_error.
+    let mid_recorder = PrometheusBuilder::new().build_recorder();
+    let mid_handle = mid_recorder.handle();
+    ::metrics::with_local_recorder(&mid_recorder, || {
+        runtime.block_on(async {
+            let (registry, policies) = with_the_right();
+            let upstream = Rc::new(RefCell::new(None));
+            let mut delivered = pin!(watched(
+                &policies,
+                start_stream(&registry, &policies, Rc::clone(&upstream)),
+            ));
+            let (parked, wake) = poll_noting(delivered.as_mut());
+            assert!(parked.is_pending());
+
+            let tx = upstream.borrow_mut().take().expect("relay started");
+            tx.send(Ok(Bytes::from_static(b"data: ok\n\n")))
+                .await
+                .expect("send first SSE chunk");
+            until("first SSE frame wakes watch", || wake.woken()).await;
+
+            let (answer, _) = poll_noting(delivered.as_mut());
+            let Poll::Ready(ok) = answer else {
+                panic!("first frame must commit PendingFirstFrame");
+            };
+            assert_eq!(ok.status(), StatusCode::OK);
+            assert!(
+                !mid_handle
+                    .render()
+                    .contains("smg_router_request_errors_total{"),
+                "committed stream has no error before mid-stream reset"
+            );
+
+            tx.send(Err(refused_err().await))
+                .await
+                .expect("send mid-stream reset");
+            drop(tx);
+            let body = ok
+                .into_body()
+                .collect()
+                .await
+                .expect("collect mid-stream error body")
+                .to_bytes();
+            assert!(
+                body.starts_with(b"data: ok\n\n"),
+                "unexpected body: {}",
+                String::from_utf8_lossy(&body)
+            );
+            until("mid-stream worker error recorded", || {
+                mid_handle.render().lines().any(|line| {
+                    line.starts_with("smg_worker_errors_total{") && line.ends_with(" 1")
+                })
+            })
+            .await;
+        });
+    });
+    let page = mid_handle.render();
+    let rows: Vec<&str> = page
+        .lines()
+        .filter(|line| line.starts_with("smg_router_request_errors_total{"))
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}\n{page}");
+    assert!(
+        rows[0].contains(r#"error_type="backend_error""#),
+        "{rows:?}"
+    );
+    assert!(
+        rows[0].contains(r#"reason="transport_disconnect""#),
+        "{rows:?}"
+    );
+    assert!(rows[0].ends_with(" 1"), "{rows:?}");
+
+    // Case 4: preemption finalizes first, and a late scoped relay error after preemption
+    // still suppresses the duplicate router error while keeping worker accounting separate.
+    let late_recorder = PrometheusBuilder::new().build_recorder();
+    let late_handle = late_recorder.handle();
+    ::metrics::with_local_recorder(&late_recorder, || {
+        runtime.block_on(async {
+            use crate::routers::http::stream_failure::UpstreamCut;
+
+            let (registry, policies) = with_the_right();
+            let late_relay: Rc<RefCell<Option<LateRelay>>> = Rc::new(RefCell::new(None));
+            let worker = RefCell::new(None);
+            let err = refused_err().await;
+            let work = {
+                let registry = Arc::clone(&registry);
+                let policies = policies.clone();
+                let late_relay = Rc::clone(&late_relay);
+                let worker = &worker;
+                async move {
+                    Metrics::record_router_request(
+                        metrics_labels::ROUTER_HTTP,
+                        metrics_labels::BACKEND_REGULAR,
+                        metrics_labels::CONNECTION_HTTP,
+                        "m",
+                        metrics_labels::ENDPOINT_CHAT,
+                        "true",
+                    );
+                    let hold = RequestHold::default();
+                    let placed = ask_as(&registry, &policies, ("", UNDER), &hold)
+                        .expect("the load limit has room");
+                    let source =
+                        RelaySource::new("m", "/v1/chat/completions", Arc::clone(placed.worker()));
+                    let cut = UpstreamCut::of(&err);
+                    *late_relay.borrow_mut() = Some(Box::pin(scope_relay_outcome(async move {
+                        source.account(&cut, 0);
+                    })));
+                    let (frames, response) = stream_over(placed);
+                    *worker.borrow_mut() = Some(frames);
+                    response
+                }
+            };
+            let mut victim = pin!(watched(&policies, work));
+            let (parked, wake) = poll_noting(victim.as_mut());
+            assert!(parked.is_pending());
+            let turning = arrival(&registry, &policies);
+            until("the put-out's own wake", || wake.woken()).await;
+            let (answer, _) = poll_noting(victim.as_mut());
+            let Poll::Ready(refusal) = answer else {
+                panic!("preemption must resolve victim");
+            };
+            assert_put_out(&refusal);
+            placed_at_its_turn(turning, &registry, &policies).await;
+
+            let late = late_relay.borrow_mut().take().expect("late relay captured");
+            late.await;
+        });
+    });
+    let page = late_handle.render();
+    let rows: Vec<&str> = page
+        .lines()
+        .filter(|line| line.starts_with("smg_router_request_errors_total{"))
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}\n{page}");
+    assert!(rows[0].contains(r#"error_type="unavailable""#), "{rows:?}");
+    assert!(rows[0].contains(r#"reason="overload_shed""#), "{rows:?}");
+    assert!(rows[0].ends_with(" 1"), "{rows:?}");
+    let worker_rows: Vec<&str> = page
+        .lines()
+        .filter(|line| line.starts_with("smg_worker_errors_total{"))
+        .collect();
+    assert_eq!(worker_rows.len(), 1, "{worker_rows:?}\n{page}");
+    assert!(worker_rows[0].ends_with(" 1"), "{worker_rows:?}");
+}

@@ -1775,6 +1775,13 @@ fn refusal_answer(refusal: EngineRefusal, details: Option<&RefusalDetails>) -> O
     }
 }
 
+enum RelayOutcome {
+    Pending,
+    Deferred(&'static str, &'static str),
+    Committed,
+    Preempted,
+}
+
 enum DeferredOutcome {
     Duration(Duration),
     Error(&'static str, &'static str),
@@ -1787,11 +1794,13 @@ struct WatchedRoute {
     model: Arc<str>,
     endpoint: &'static str,
     deferred: Option<DeferredOutcome>,
+    relay: Option<Arc<parking_lot::Mutex<RelayOutcome>>>,
 }
 
 tokio::task_local! {
     static PUT_OUT: (std::cell::Cell<bool>, std::cell::Cell<Option<Preemptible>>);
     static WATCHED_ROUTE: std::cell::Cell<Option<WatchedRoute>>;
+    static RELAY_OUTCOME: Arc<parking_lot::Mutex<RelayOutcome>>;
 }
 
 /// Notes the labels of the request this task routes, so the preemption watch can count a put-out
@@ -1811,6 +1820,7 @@ pub(crate) fn note_router_request(
             model: intern_model_label(model_id),
             endpoint,
             deferred: None,
+            relay: None,
         }));
     });
 }
@@ -1824,7 +1834,19 @@ pub(crate) fn defer_router_duration(duration: Duration) -> bool {
 /// Holds a terminal error until the watch picks the answer. `true`: held, caller must not record
 /// it; `false`: no watched route, caller records it.
 pub(crate) fn defer_router_error(error_type: &'static str, reason: &'static str) -> bool {
-    defer_outcome(DeferredOutcome::Error(error_type, reason))
+    if defer_outcome(DeferredOutcome::Error(error_type, reason)) {
+        return true;
+    }
+    RELAY_OUTCOME
+        .try_with(|slot| match &mut *slot.lock() {
+            RelayOutcome::Committed => false,
+            RelayOutcome::Preempted => true,
+            state @ (RelayOutcome::Pending | RelayOutcome::Deferred(..)) => {
+                *state = RelayOutcome::Deferred(error_type, reason);
+                true
+            }
+        })
+        .unwrap_or(false)
 }
 
 fn defer_outcome(outcome: DeferredOutcome) -> bool {
@@ -1841,7 +1863,7 @@ fn defer_outcome(outcome: DeferredOutcome) -> bool {
 }
 
 impl WatchedRoute {
-    fn emit(self, outcome: DeferredOutcome) {
+    fn emit(&self, outcome: DeferredOutcome) {
         match outcome {
             DeferredOutcome::Duration(d) => Metrics::record_router_duration(
                 self.router_type,
@@ -1866,18 +1888,45 @@ impl WatchedRoute {
 
 fn emit_deferred_outcome() {
     if let Ok(Some(mut route)) = WATCHED_ROUTE.try_with(std::cell::Cell::take) {
+        let relay = route
+            .relay
+            .take()
+            .map(|slot| std::mem::replace(&mut *slot.lock(), RelayOutcome::Committed));
         if let Some(outcome) = route.deferred.take() {
             route.emit(outcome);
+        }
+        if let Some(RelayOutcome::Deferred(kind, reason)) = relay {
+            route.emit(DeferredOutcome::Error(kind, reason));
         }
     }
 }
 
 fn record_preempted_error(answer: &Response) {
     if let Ok(Some(route)) = WATCHED_ROUTE.try_with(std::cell::Cell::take) {
+        if let Some(slot) = &route.relay {
+            *slot.lock() = RelayOutcome::Preempted;
+        }
         route.emit(DeferredOutcome::Error(
             error_type_for_response(answer),
             error_reason_for_response(answer),
         ));
+    }
+}
+
+pub(crate) fn scope_relay_outcome<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    let slot = WATCHED_ROUTE
+        .try_with(|route| {
+            let mut r = route.take()?;
+            let init = || Arc::new(parking_lot::Mutex::new(RelayOutcome::Pending));
+            let slot = Arc::clone(r.relay.get_or_insert_with(init));
+            route.set(Some(r));
+            Some(slot)
+        })
+        .ok()
+        .flatten();
+    match slot {
+        Some(slot) => futures_util::future::Either::Right(RELAY_OUTCOME.scope(slot, future)),
+        None => futures_util::future::Either::Left(future),
     }
 }
 
@@ -1991,12 +2040,8 @@ impl HttpBody for PrependedBody {
 }
 
 fn prepend_frame(response: Response, first: Result<Frame<Bytes>, axum::Error>) -> Response {
-    response.map(|inner| {
-        Body::new(PrependedBody {
-            first: Some(first),
-            inner,
-        })
-    })
+    let first = Some(first);
+    response.map(|inner| Body::new(PrependedBody { first, inner }))
 }
 
 struct PendingKeepAlive {
@@ -2053,7 +2098,6 @@ impl PendingFirstFrame {
             emit_deferred_outcome();
             return wrap(response);
         }
-        drop(wrap);
         let refusal =
             poll_preemptible(&wait, cx).unwrap_or_else(|| preempted(Some(NonZeroU16::MIN)));
         Self::preempted(response, wait, refusal)
@@ -2069,48 +2113,33 @@ impl PendingFirstFrame {
             .pending
             .take()
             .expect("PendingFirstFrame polled after completion");
+        let mut keep_alive = self.keep_alive.take();
         if let Some(refusal) = poll_preemptible(&wait, cx) {
-            self.keep_alive = None;
             return Poll::Ready(Self::preempted(response, wait, refusal));
         }
         if response.body().is_end_stream() {
-            self.keep_alive = None;
             return Poll::Ready(Self::commit(response, wait, |r| r, cx));
         }
         loop {
             match Pin::new(response.body_mut()).poll_frame(cx) {
                 Poll::Ready(Some(Ok(frame))) if frame.data_ref().is_some_and(Bytes::is_empty) => {}
                 Poll::Ready(first) => {
-                    self.keep_alive = None;
-                    return Poll::Ready(Self::commit(
-                        response,
-                        wait,
-                        |response| match first {
-                            Some(first) => prepend_frame(response, first),
-                            None => response.map(|_| Body::empty()),
-                        },
-                        cx,
-                    ));
+                    let wrap = |r: Response| match first {
+                        Some(first) => prepend_frame(r, first),
+                        None => r.map(|_| Body::empty()),
+                    };
+                    return Poll::Ready(Self::commit(response, wait, wrap, cx));
                 }
                 Poll::Pending => {
                     if let Some(refusal) = poll_preemptible(&wait, cx) {
-                        self.keep_alive = None;
                         return Poll::Ready(Self::preempted(response, wait, refusal));
                     }
-                    if let Some(frame) = self
-                        .keep_alive
-                        .as_mut()
-                        .and_then(|keep_alive| keep_alive.poll_expired(cx))
-                    {
-                        self.keep_alive = None;
-                        return Poll::Ready(Self::commit(
-                            response,
-                            wait,
-                            |response| prepend_frame(response, Ok(Frame::data(frame))),
-                            cx,
-                        ));
+                    if let Some(frame) = keep_alive.as_mut().and_then(|ka| ka.poll_expired(cx)) {
+                        let wrap = |r| prepend_frame(r, Ok(Frame::data(frame)));
+                        return Poll::Ready(Self::commit(response, wait, wrap, cx));
                     }
                     self.pending = Some((response, wait));
+                    self.keep_alive = keep_alive;
                     return Poll::Pending;
                 }
             }
@@ -2149,63 +2178,56 @@ fn watch<W: Future<Output: Watched>>(work: W) -> impl Future<Output = W::Output>
         type Output = W::Output;
 
         fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-            match self.as_mut().project() {
-                WatchProj::Work { work } => {
-                    let polled = work.poll(cx);
-                    let wait = PUT_OUT.try_with(|(_, kept)| kept.take()).ok().flatten();
-                    let put_out = match &wait {
-                        Some(wait) => std::pin::pin!(wait.preempted()).poll(cx),
-                        None => Poll::Pending,
+            let work = match self.as_mut().project() {
+                WatchProj::Work { work } => work,
+                WatchProj::FirstFrame { pending } => {
+                    let answer = std::task::ready!(pending.poll(cx));
+                    self.set(Watch::Done);
+                    return Poll::Ready(Watched::from_answer(answer));
+                }
+                #[expect(clippy::unreachable, reason = "Future::poll is not called after Ready")]
+                WatchProj::Done => unreachable!("Watch polled after completion"),
+            };
+            let polled = work.poll(cx);
+            let wait = PUT_OUT.try_with(|(_, kept)| kept.take()).ok().flatten();
+            let put_out = match &wait {
+                Some(wait) => std::pin::pin!(wait.preempted()).poll(cx),
+                None => Poll::Pending,
+            };
+            match (put_out, polled) {
+                (Poll::Ready(put_out), polled) => {
+                    self.set(Watch::Done);
+                    drop((polled, wait));
+                    let answer = preemption_answer(put_out);
+                    record_preempted_error(&answer);
+                    Poll::Ready(Watched::from_answer(answer))
+                }
+                (Poll::Pending, Poll::Ready(ended)) => {
+                    self.set(Watch::Done);
+                    let (answer, wait) = match (wait, ended.into_answer()) {
+                        (Some(wait), Ok(answer)) => (answer, wait),
+                        (_, res) => {
+                            emit_deferred_outcome();
+                            return Poll::Ready(res.map_or_else(|e| e, Watched::from_answer));
+                        }
                     };
-                    match (put_out, polled) {
-                        (Poll::Ready(put_out), polled) => {
-                            self.set(Watch::Done);
-                            drop((polled, wait));
-                            let answer = preemption_answer(put_out);
-                            record_preempted_error(&answer);
-                            Poll::Ready(Watched::from_answer(answer))
-                        }
-                        (Poll::Pending, Poll::Ready(ended)) => {
-                            self.set(Watch::Done);
-                            let Some(wait) = wait else {
-                                emit_deferred_outcome();
-                                return Poll::Ready(ended);
-                            };
-                            let answer = match ended.into_answer() {
-                                Ok(answer) => answer,
-                                Err(other) => {
-                                    emit_deferred_outcome();
-                                    return Poll::Ready(other);
-                                }
-                            };
-                            let mut pending = PendingFirstFrame::new(answer, wait);
-                            match pending.poll(cx) {
-                                Poll::Ready(answer) => Poll::Ready(Watched::from_answer(answer)),
-                                Poll::Pending => {
-                                    self.set(Watch::FirstFrame {
-                                        pending: Box::new(pending),
-                                    });
-                                    Poll::Pending
-                                }
-                            }
-                        }
-                        (Poll::Pending, Poll::Pending) => {
-                            PUT_OUT
-                                .try_with(|(_, kept)| kept.set(wait))
-                                .unwrap_or_default();
+                    let mut pending = PendingFirstFrame::new(answer, wait);
+                    match pending.poll(cx) {
+                        Poll::Ready(answer) => Poll::Ready(Watched::from_answer(answer)),
+                        Poll::Pending => {
+                            self.set(Watch::FirstFrame {
+                                pending: Box::new(pending),
+                            });
                             Poll::Pending
                         }
                     }
                 }
-                WatchProj::FirstFrame { pending } => match pending.poll(cx) {
-                    Poll::Ready(answer) => {
-                        self.set(Watch::Done);
-                        Poll::Ready(Watched::from_answer(answer))
-                    }
-                    Poll::Pending => Poll::Pending,
-                },
-                #[expect(clippy::unreachable, reason = "Future::poll is not called after Ready")]
-                WatchProj::Done => unreachable!("Watch polled after completion"),
+                (Poll::Pending, Poll::Pending) => {
+                    PUT_OUT
+                        .try_with(|(_, kept)| kept.set(wait))
+                        .unwrap_or_default();
+                    Poll::Pending
+                }
             }
         }
     }
