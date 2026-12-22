@@ -113,80 +113,74 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
 }
 
 #[test]
-fn generated_slice_templates_10k_match_unlowered() {
+fn all_2016_slice_template_combinations_match_unlowered() {
     let msgs = vec![
         json!({"role": "system", "content": "s"}),
         json!({"role": "user", "content": "u1"}),
         json!({"role": "tool", "content": "t1"}),
         json!({"role": "assistant", "content": "a1"}),
     ];
-    let mut st = 0x91A2_B3C4_D5E6_F708u64;
-    let mut next = || {
-        st ^= st << 13;
-        st ^= st >> 7;
-        st ^= st << 17;
-        st
-    };
+    let prefixes = [
+        "",
+        "{%- set messages = 'abcdef' -%}",
+        "{%- set messages = [1, 2, 3, 4] -%}",
+        "{%- set v = messages -%}",
+        "{%- macro sh(messages) -%}{{ messages }}{%- endmacro -%}",
+        "{%- with messages = 'ab' -%}{%- endwith -%}",
+    ];
+    let bounds = ["1:", "0:3", "1:4", ":2", "-2:", ":-1", "1::2", "undef_x:"];
+    let loops = [
+        "{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}",
+        "{%- for m in v -%}{{ m }}{%- endfor -%}",
+        "{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}|{%- for m in v -%}{{ m }}{%- endfor -%}",
+    ];
+    let tails = [
+        "",
+        "|{{ v is sequence }}",
+        "|{{ v is iterable }}",
+        "|{{ v is string }}",
+        "|{{ v }}",
+        "|{{ v == [] }}",
+        "|{{ v | length }}",
+        "|{{ v[-1] }}",
+        "|{{ v | tojson }}",
+        "|{{ debug() }}",
+        "{%- set dbg = debug -%}|{{ dbg() }}",
+        "|{{ '__smg_cat' is filter }}",
+        "|{{ 'hi' | __smg_cat }}",
+        "|{{ ['x'] | map('__smg_cat') | join }}",
+    ];
 
-    let mut rewritten = 0usize;
+    let (mut total, mut rewritten) = (0usize, 0usize);
     let mut buf = String::with_capacity(512);
-    for i in 0..10_000usize {
-        buf.clear();
-        match next() % 6 {
-            0 => {}
-            1 => buf.push_str("{%- set messages = 'abcdef' -%}"),
-            2 => buf.push_str("{%- set messages = [1, 2, 3, 4] -%}"),
-            3 => buf.push_str("{%- set v = messages -%}"),
-            4 => buf.push_str("{%- macro sh(messages) -%}{{ messages }}{%- endmacro -%}"),
-            _ => buf.push_str("{%- with messages = 'ab' -%}{%- endwith -%}"),
+    for prefix in prefixes {
+        for bound in bounds {
+            for loop_body in loops {
+                for tail in tails {
+                    buf.clear();
+                    buf.push_str(prefix);
+                    buf.push_str("{%- set v = messages[");
+                    buf.push_str(bound);
+                    buf.push_str("] -%}");
+                    buf.push_str(loop_body);
+                    buf.push_str(tail);
+                    assert_parses(&format!("slice_grid#{total}"), &buf);
+                    if matches!(materialize_indexed_slices(&buf), Cow::Owned(_)) {
+                        rewritten += 1;
+                    }
+                    assert_eq!(
+                        render_with(&buf, &msgs, true),
+                        render_with(&buf, &msgs, false),
+                        "slice_grid#{total}: {buf}"
+                    );
+                    total += 1;
+                }
+            }
         }
-        let bound = match next() % 8 {
-            0 => "1:",
-            1 => "0:3",
-            2 => "1:4",
-            3 => ":2",
-            4 => "-2:",
-            5 => ":-1",
-            6 => "1::2",
-            _ => "undef_x:",
-        };
-        buf.push_str("{%- set v = messages[");
-        buf.push_str(bound);
-        buf.push_str("] -%}");
-        match next() % 3 {
-            0 => buf.push_str("{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}"),
-            1 => buf.push_str("{%- for m in v -%}{{ m }}{%- endfor -%}"),
-            _ => buf.push_str(
-                "{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}|{%- for m in v -%}{{ m }}{%- endfor -%}",
-            ),
-        }
-        match next() % 14 {
-            0 => {}
-            1 => buf.push_str("|{{ v is sequence }}"),
-            2 => buf.push_str("|{{ v is iterable }}"),
-            3 => buf.push_str("|{{ v is string }}"),
-            4 => buf.push_str("|{{ v }}"),
-            5 => buf.push_str("|{{ v == [] }}"),
-            6 => buf.push_str("|{{ v | length }}"),
-            7 => buf.push_str("|{{ v[-1] }}"),
-            8 => buf.push_str("|{{ v | tojson }}"),
-            9 => buf.push_str("|{{ debug() }}"),
-            10 => buf.push_str("{%- set dbg = debug -%}|{{ dbg() }}"),
-            11 => buf.push_str("|{{ '__smg_cat' is filter }}"),
-            12 => buf.push_str("|{{ 'hi' | __smg_cat }}"),
-            _ => buf.push_str("|{{ ['x'] | map('__smg_cat') | join }}"),
-        }
-        assert_parses(&format!("slice_gen#{i}"), &buf);
-        if matches!(materialize_indexed_slices(&buf), Cow::Owned(_)) {
-            rewritten += 1;
-        }
-        assert_eq!(
-            render_with(&buf, &msgs, true),
-            render_with(&buf, &msgs, false),
-            "slice_gen#{i}: {buf}"
-        );
     }
-    assert!(rewritten > 300, "expected slice rewrites, got {rewritten}");
+    assert_eq!(total, 2_016);
+    // 2 valid prefixes * 4 valid bounds * 2 indexed loops * 6 allowed tails = 96.
+    assert_eq!(rewritten, 96);
 }
 
 #[test]
