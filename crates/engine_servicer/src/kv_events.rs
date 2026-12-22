@@ -601,6 +601,12 @@ mod load_source {
             })
         }
 
+        /// Turns `true` once the engine is gone for good: `subscribe` then refuses and open streams
+        /// end with `UNAVAILABLE`. Each stream asks once, so a `None` leaves it no death signal.
+        fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
+            None
+        }
+
         /// Called only for a batch read live off a publisher socket, never for a replayed batch, a
         /// snapshot chunk or a `load_only` batch.
         fn note_engine_progress(&self) {}
@@ -698,9 +704,9 @@ fn ceil_millis(duration: Duration) -> u32 {
 
 /// The relay's load source over a servicer state, held weakly (the relay
 /// outlives the state's last strong holder by nothing it should keep): the
-/// state's [`RankLoads::rank_load`] with the engine link's output silence,
-/// step reporting and prefill backlog on the record, the same way on every
-/// wire.
+/// state's [`RankLoads::rank_load_with_status`] with the engine link's output
+/// silence, step reporting and prefill backlog on the record, the same way on
+/// every wire.
 pub(crate) struct LoadFromState<S>(pub(crate) Weak<S>);
 
 impl<S: RankLoads> LoadSource for LoadFromState<S> {
@@ -728,6 +734,10 @@ impl<S: RankLoads> LoadSource for LoadFromState<S> {
             sampled_at: reported.map(|sample| sample.received_at),
             measured_at: reported.map(|sample| sample.measured_at),
         })
+    }
+
+    fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
+        self.0.upgrade()?.engine_link().closed()
     }
 
     fn note_engine_progress(&self) {
@@ -1007,11 +1017,10 @@ impl RankLive {
     }
 
     fn send_batch(&self, batch: common::KvEventBatch) -> Vec<Arc<SubWake>> {
-        let n = self.tx.as_ref().map_or(0, |tx| tx.receiver_count());
-        if n > 0 {
-            return self.send(Live::Batch(Arc::new(LiveBatch::new(batch, n))));
+        match self.tx.as_ref().map(broadcast::Sender::receiver_count) {
+            Some(n) if n > 0 => self.send(Live::Batch(Arc::new(LiveBatch::new(batch, n)))),
+            _ => Vec::new(),
         }
-        Vec::new()
     }
 }
 
@@ -1303,18 +1312,16 @@ impl RelayCore {
     }
 
     fn close_live(&self) {
-        let mut wakes = Vec::new();
-        for rank in &self.ranks {
-            let (tx, rw) = rank.0.lock().live.release();
+        for r in &self.ranks {
+            let (tx, wakes) = r.0.lock().live.release();
             drop(tx);
-            wakes.extend(rw);
+            SubWake::wake_all(wakes);
         }
-        SubWake::wake_all(wakes);
     }
 
     fn deregister_waker(&self, sub_id: u64) {
-        for rank in &self.ranks {
-            rank.0.lock().live.wakers.retain(|(id, _)| *id != sub_id);
+        for r in &self.ranks {
+            r.0.lock().live.wakers.retain(|(id, _)| *id != sub_id);
         }
     }
 
@@ -1505,6 +1512,24 @@ fn relay_down(endpoint: &str, error: &str) -> Status {
     ))
 }
 
+pub(crate) fn engine_not_alive() -> Status {
+    Status::unavailable("engine is not alive")
+}
+
+pub(crate) fn is_engine_dead(closed: Option<&watch::Receiver<bool>>) -> bool {
+    closed.is_some_and(|rx| *rx.borrow())
+}
+
+pub(crate) async fn engine_dead(closed: &mut Option<watch::Receiver<bool>>) {
+    if let Some(rx) = closed.as_mut() {
+        if rx.wait_for(|&dead| dead).await.is_ok() {
+            return;
+        }
+        *closed = None;
+    }
+    std::future::pending::<()>().await;
+}
+
 /// The receiver count is exact because the send reads it under the lock in which subscribe adds a
 /// receiver; a receiver that lags or drops leaves its claim unmade.
 struct LiveBatch {
@@ -1631,7 +1656,8 @@ impl KvEventRelay {
         Self::new_with_capacity(config, live_channel_capacity())
     }
 
-    /// Create a relay with a custom live broadcast channel capacity; panics if `capacity` is `0`.
+    /// Create a relay with a relay-wide live slot budget, split across ranks and rounded down
+    /// to a power of two (minimum 2 slots per rank); panics if `capacity` is `0`.
     #[cfg(feature = "test-util")]
     pub fn with_live_channel_capacity(config: RelayConfig, capacity: usize) -> Arc<Self> {
         Self::new_with_capacity(config, capacity)
@@ -1793,6 +1819,12 @@ impl KvEventRelay {
         &self,
         request: common::SubscribeKvEventsRequest,
     ) -> Result<BoxStream<common::KvEventBatch>, Status> {
+        let source_installed = self.load_source.subscribe();
+        let initial_source = self.load_source.get();
+        let engine_closed = initial_source.and_then(|source| source.engine_closed());
+        if is_engine_dead(engine_closed.as_ref()) {
+            return Err(engine_not_alive());
+        }
         self.start();
         let cursor = request.start_sequence_number;
         let records_before_first_batch = request.load_records_before_first_batch;
@@ -1996,8 +2028,10 @@ impl KvEventRelay {
             shared: Arc::clone(&self.shared),
             endpoint: label.to_string(),
             done: false,
-            source_installed: self.load_source.subscribe(),
             source: Arc::clone(&self.load_source),
+            source_installed,
+            engine_closed,
+            engine_closed_checked: initial_source.is_some(),
             records_before_first_batch,
             load_tick: self.config.load_tick,
             heartbeat_interval: self.config.heartbeat_interval,
@@ -2011,6 +2045,7 @@ impl KvEventRelay {
             subscribed_at: tokio::time::Instant::now(),
             next_tick: None,
             due: VecDeque::new(),
+            prefer_live: false,
             sample: 0,
             last_telemetry_at: BTreeMap::new(),
         };
@@ -2235,7 +2270,7 @@ pub(crate) fn unix_seconds() -> f64 {
 type Item = Result<common::KvEventBatch, Status>;
 
 type LiveRx = broadcast::Receiver<Live>;
-type RankRefill = (VecDeque<EncodedBatch>, Option<u64>);
+type RankSlot = (LiveRx, VecDeque<EncodedBatch>, Option<u64>);
 
 enum LiveEvent {
     Live(Live),
@@ -2247,8 +2282,7 @@ enum LiveEvent {
 /// Subscriber handles across every rank's live channel. Must never be dropped while holding any
 /// rank lock or [`AllRanks`], because `Drop` acquires every rank lock to deregister its waker.
 struct LiveReceivers {
-    rxs: Vec<LiveRx>,
-    refills: Vec<RankRefill>,
+    slots: Vec<RankSlot>,
     wake: Arc<SubWake>,
     next_rank: usize,
     sub_id: u64,
@@ -2257,7 +2291,7 @@ struct LiveReceivers {
 
 impl Drop for LiveReceivers {
     fn drop(&mut self) {
-        self.rxs.clear();
+        self.slots.clear();
         self.shared.deregister_waker(self.sub_id);
     }
 }
@@ -2265,15 +2299,15 @@ impl Drop for LiveReceivers {
 impl LiveReceivers {
     fn subscribe(shared: &Arc<RelayCore>, all: &mut AllRanks<'_>) -> Self {
         let rxs: Option<Vec<_>> = all.ranks.iter().map(|r| r.live.subscribe()).collect();
-        let rxs = rxs.unwrap_or_default();
+        let mk = |rx| (rx, VecDeque::new(), None);
+        let slots = rxs.unwrap_or_default().into_iter().map(mk).collect();
         all.global.next_sub_id = all.global.next_sub_id.wrapping_add(1);
         let (sub_id, wake) = (all.global.next_sub_id, Arc::new(SubWake::default()));
         for r in &mut all.ranks {
             r.live.wakers.push((sub_id, Arc::clone(&wake)));
         }
         Self {
-            refills: vec![RankRefill::default(); rxs.len()],
-            rxs,
+            slots,
             wake,
             next_rank: 0,
             sub_id,
@@ -2281,18 +2315,23 @@ impl LiveReceivers {
         }
     }
 
-    fn poll_all(rxs: &mut [LiveRx], rf: &mut [RankRefill], next: &mut usize) -> Option<LiveEvent> {
+    fn poll_all(slots: &mut [RankSlot], next: &mut usize, cap: usize) -> Option<LiveEvent> {
         use broadcast::error::TryRecvError as E;
-        let n = rxs.len();
+        let n = slots.len();
+        if let Some((idx, s)) = slots.iter_mut().enumerate().find(|(_, s)| s.0.len() > cap) {
+            if let Err(E::Lagged(k)) = s.0.try_recv() {
+                return Some(LiveEvent::Lagged(idx, k));
+            }
+        }
         let mut all_closed = true;
         for offset in 0..n {
             let idx = (*next + offset) % n;
-            let ev = if let Some(encoded) = rf[idx].0.pop_front() {
+            let ev = if let Some(encoded) = slots[idx].1.pop_front() {
                 LiveEvent::Refill(encoded)
             } else {
-                match rxs[idx].try_recv() {
+                match slots[idx].0.try_recv() {
                     Ok(live) => LiveEvent::Live(live),
-                    Err(E::Lagged(s)) => LiveEvent::Lagged(idx, s),
+                    Err(E::Lagged(s)) => return Some(LiveEvent::Lagged(idx, s)),
                     Err(E::Empty) => {
                         all_closed = false;
                         continue;
@@ -2308,42 +2347,37 @@ impl LiveReceivers {
 
     /// Polls in `enable -> clear -> re-poll -> await` order so a suppressed `wake()` is caught.
     async fn recv(&mut self) -> LiveEvent {
-        let (r, f, n) = (&mut self.rxs, &mut self.refills, &mut self.next_rank);
+        let (s, n) = (&mut self.slots, &mut self.next_rank);
         loop {
-            if let Some(ev) = Self::poll_all(r, f, n) {
+            if let Some(ev) = Self::poll_all(s, n, self.shared.live_cap) {
                 return ev;
             }
             let notified = self.wake.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             self.wake.notified.store(false, Ordering::SeqCst);
-            if let Some(ev) = Self::poll_all(r, f, n) {
+            if let Some(ev) = Self::poll_all(s, n, self.shared.live_cap) {
                 return ev;
             }
             notified.await;
         }
     }
 
-    fn lag(&self, idx: usize, reported: usize, skipped: u64) -> u64 {
-        if idx == reported {
-            return skipped;
-        }
-        self.rxs[idx].len().saturating_sub(self.shared.live_cap) as u64
-    }
-
-    fn refill_mut(&mut self, rank: usize) -> &mut RankRefill {
-        &mut self.refills[rank]
+    fn lagged(&mut self, i: usize, rank: usize, skipped: u64) -> Option<(u64, &mut RankSlot)> {
+        let lag = self.slots[i].0.len().saturating_sub(self.shared.live_cap) as u64;
+        let n = if i == rank { skipped } else { lag };
+        (n > 0).then(|| (n, &mut self.slots[i]))
     }
 
     fn resubscribe_rank(&mut self, rank: usize, r: &RankRecord, unread: bool) -> Option<LiveRx> {
         let Some(fresh) = r.live.subscribe() else {
             // Closed: keep the receiver so `sent` passes leftovers; clear an unread lag once.
             if unread {
-                let _ = self.rxs[rank].try_recv();
+                let _ = self.slots[rank].0.try_recv();
             }
             return None;
         };
-        Some(std::mem::replace(&mut self.rxs[rank], fresh))
+        Some(std::mem::replace(&mut self.slots[rank].0, fresh))
     }
 }
 
@@ -2361,6 +2395,8 @@ struct Subscriber {
     done: bool,
     source: Arc<LoadSourceSlot>,
     source_installed: watch::Receiver<()>,
+    engine_closed: Option<watch::Receiver<bool>>,
+    engine_closed_checked: bool,
     records_before_first_batch: bool,
     load_tick: Duration,
     heartbeat_interval: Duration,
@@ -2372,6 +2408,9 @@ struct Subscriber {
     /// keep the other ranks' records waiting.
     next_tick: Option<tokio::time::Instant>,
     due: VecDeque<(common::KvEventBatch, Option<tokio::time::Instant>)>,
+    /// Alternates biased `select!` order after each due-heartbeat round so slow subscribers still
+    /// observe queued live KV events/failures while overdue heartbeats cannot be starved.
+    prefer_live: bool,
     sample: u64,
     last_telemetry_at: BTreeMap<Option<i32>, tokio::time::Instant>,
 }
@@ -2379,6 +2418,7 @@ struct Subscriber {
 enum Waited {
     Live(LiveEvent),
     Tick,
+    EngineDead,
 }
 
 enum RefillRefused {
@@ -2487,11 +2527,39 @@ impl Subscriber {
         }
     }
 
+    fn refresh_engine_closed(&mut self) {
+        if !self.engine_closed_checked {
+            if let Some(source) = self.source.get() {
+                self.engine_closed = source.engine_closed();
+                self.engine_closed_checked = true;
+            }
+        }
+    }
+
+    fn fail_engine_dead(&mut self) -> Item {
+        self.due.clear();
+        self.done = true;
+        Err(engine_not_alive())
+    }
+
+    fn emit(&mut self, batch: common::KvEventBatch) -> Item {
+        let batch = self.stamped(batch);
+        self.refresh_engine_closed();
+        if is_engine_dead(self.engine_closed.as_ref()) {
+            return self.fail_engine_dead();
+        }
+        Ok(batch)
+    }
+
     async fn next(&mut self) -> Option<Item> {
         if self.done {
             return None;
         }
         loop {
+            self.refresh_engine_closed();
+            if is_engine_dead(self.engine_closed.as_ref()) {
+                return Some(self.fail_engine_dead());
+            }
             if let Some((mut batch, measured_at)) = self.due.pop_front() {
                 add_queue_age(&mut batch, measured_at);
                 return Some(Ok(batch));
@@ -2500,9 +2568,18 @@ impl Subscriber {
                 SnapshotPhase::Building(build) => {
                     let build = Arc::clone(build);
                     let mut built = build.built.clone();
-                    let outcome = match built.wait_for(Option::is_some).await {
-                        Ok(outcome) => outcome.clone(),
-                        Err(_) => None,
+                    let outcome = tokio::select! {
+                        biased;
+                        () = engine_dead(&mut self.engine_closed) => {
+                            return Some(self.fail_engine_dead());
+                        }
+                        Ok(()) = self.source_installed.changed(), if !self.engine_closed_checked => {
+                            continue;
+                        }
+                        waited = built.wait_for(Option::is_some) => match waited {
+                            Ok(outcome) => outcome.clone(),
+                            Err(_) => None,
+                        }
                     };
                     let chunks = match outcome {
                         Some(Ok(chunks)) => chunks,
@@ -2536,7 +2613,7 @@ impl Subscriber {
                 SnapshotPhase::Serving { chunks, next, .. } => {
                     if let Some(chunk) = chunks.chunk(*next) {
                         *next += 1;
-                        return Some(Ok(self.stamped(chunk)));
+                        return Some(self.emit(chunk));
                     }
                     self.snapshot = SnapshotPhase::None;
                 }
@@ -2547,14 +2624,30 @@ impl Subscriber {
                     continue;
                 };
                 self.sent.insert(batch.dp_rank, batch.sequence_number);
-                return Some(Ok(self.stamped(batch)));
+                self.prefer_live = false;
+                return Some(self.emit(batch));
             }
             let waited = if let Some(installed_at) = self.source.installed_at() {
+                self.refresh_engine_closed();
+                if is_engine_dead(self.engine_closed.as_ref()) {
+                    return Some(self.fail_engine_dead());
+                }
                 let first = self.subscribed_at.max(installed_at) + self.load_tick;
                 let next_tick = *self.next_tick.get_or_insert(first);
-                tokio::select! {
-                    received = self.rx.recv() => Waited::Live(received),
-                    () = tokio::time::sleep_until(next_tick) => Waited::Tick,
+                if self.prefer_live {
+                    tokio::select! {
+                        biased;
+                        () = engine_dead(&mut self.engine_closed) => Waited::EngineDead,
+                        received = self.rx.recv() => Waited::Live(received),
+                        () = tokio::time::sleep_until(next_tick) => Waited::Tick,
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        () = engine_dead(&mut self.engine_closed) => Waited::EngineDead,
+                        () = tokio::time::sleep_until(next_tick) => Waited::Tick,
+                        received = self.rx.recv() => Waited::Live(received),
+                    }
                 }
             } else {
                 tokio::select! {
@@ -2563,11 +2656,13 @@ impl Subscriber {
                 }
             };
             let received = match waited {
+                Waited::EngineDead => return Some(self.fail_engine_dead()),
                 Waited::Tick => {
                     // The next tick a whole period from this one, whatever
                     // batches arrive meanwhile.
                     self.next_tick = Some(tokio::time::Instant::now() + self.load_tick);
                     self.queue_due_records();
+                    self.prefer_live = !self.due.is_empty() || self.load_tick.is_zero();
                     continue;
                 }
                 Waited::Live(LiveEvent::Refill(encoded)) => {
@@ -2597,7 +2692,8 @@ impl Subscriber {
                         continue;
                     };
                     self.sent.insert(live.rank, live.sequence);
-                    return Some(Ok(self.stamped(batch)));
+                    self.prefer_live = false;
+                    return Some(self.emit(batch));
                 }
                 Ok(Live::Restart { generation }) if generation <= self.generation => continue,
                 Ok(Live::Restart { generation }) => {
@@ -2626,14 +2722,12 @@ impl Subscriber {
                         }
                         let (mut refilled, mut total_skipped) = (0usize, 0u64);
                         for (idx, &dp_rank) in self.ranks.iter().enumerate() {
-                            let n = self.rx.lag(idx, rank, skipped);
-                            if n == 0 {
+                            let Some((n, (_, q, end))) = self.rx.lagged(idx, rank, skipped) else {
                                 continue;
-                            }
+                            };
                             shared.counts.subscribers_lagged += u64::from(idx != rank);
                             total_skipped = total_skipped.saturating_add(n);
                             let record = self.shared.rank(idx);
-                            let (q, end) = self.rx.refill_mut(idx);
                             let sent = self.sent.get(&Some(dp_rank)).copied();
                             let owed = match end.filter(|_| !q.is_empty()).or(sent) {
                                 Some(last) => record.history.after(last),
@@ -2642,7 +2736,9 @@ impl Subscriber {
                                 }
                                 None => Err(Window::Empty),
                             }
-                            .map_err(|_| RefillRefused::Behind(dp_rank, n))?;
+                            .ok()
+                            .filter(|owed| record.history.fits_refill(q, owed))
+                            .ok_or(RefillRefused::Behind(dp_rank, n))?;
                             refilled = refilled.saturating_add(owed.len());
                             q.extend(owed);
                             *end = record.history.newest();

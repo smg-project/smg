@@ -5328,6 +5328,423 @@ async fn due_records_include_construction_delay_after_measurement_in_age_ms() {
     );
 }
 
+struct ClosableLoads {
+    alive: AtomicBool,
+    closed_tx: watch::Sender<bool>,
+}
+
+impl LoadSource for ClosableLoads {
+    fn load(&self, _dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+        self.alive
+            .load(Ordering::Acquire)
+            .then(|| common::EngineLoad {
+                running_requests: 4,
+                waiting_requests: 1,
+                token_usage: 0.5,
+                ..common::EngineLoad::default()
+            })
+    }
+
+    fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
+        Some(self.closed_tx.subscribe())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_engine_disconnect_terminates_open_kv_event_stream_without_heartbeats() {
+    use tonic::Code;
+
+    let (closed_tx, _) = watch::channel(false);
+    let source = Arc::new(ClosableLoads {
+        alive: AtomicBool::new(true),
+        closed_tx,
+    });
+    let make_relay = |history_batches| {
+        let relay = KvEventRelay::new(RelayConfig {
+            sources: vec![RankSource {
+                rank: 0,
+                endpoint: "tcp://127.0.0.1:0".to_string(),
+                replay_endpoint: None,
+                topic: None,
+            }],
+            topic: "kv".to_string(),
+            history_batches,
+            history_bytes: 64 << 20,
+            replay_timeout: Duration::from_secs(2),
+            replay_idle: Duration::from_millis(250),
+            load_tick: Duration::from_millis(20),
+            heartbeat_interval: Duration::from_millis(80),
+            heartbeat_backoff: Duration::from_millis(200),
+        });
+        relay.set_load_source(Arc::clone(&source) as Arc<dyn LoadSource>);
+        relay
+    };
+    let relay = make_relay(100);
+
+    let mut with_pre_batch = relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+            content_hashes_only: false,
+        })
+        .expect("stream with pre-batch loads");
+    let mut without_pre_batch = relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: false,
+            loads_only: false,
+            content_hashes_only: false,
+        })
+        .expect("stream without pre-batch loads");
+
+    let initial = read(&mut with_pre_batch).await;
+    assert_eq!(record_of(&initial).running_requests, 4);
+    let beat = read(&mut with_pre_batch).await;
+    assert!(record_of(&beat).load_only);
+
+    let building_relay = make_relay(2);
+    building_relay.preload(ranked_batches(1, 4, 1));
+    let (_done, _build) = {
+        let mut shared = building_relay.shared.global();
+        let unknown_before = building_relay.shared.rank(0).unknown_before();
+        let (done, built) = watch::channel(None);
+        let build = Arc::new(SnapshotBuild {
+            cuts: BTreeMap::from([(
+                Some(0),
+                RankCut {
+                    through: 4,
+                    unknown_before,
+                },
+            )]),
+            generation: shared.generation,
+            timestamp: 0.0,
+            built,
+        });
+        shared.snapshot_build = Arc::downgrade(&build);
+        (done, build)
+    };
+    let mut building = building_relay
+        .subscribe(common::SubscribeKvEventsRequest::default())
+        .expect("stream waiting on snapshot build");
+
+    {
+        let with_next = with_pre_batch.next();
+        let without_next = without_pre_batch.next();
+        let building_next = building.next();
+        tokio::pin!(with_next, without_next, building_next);
+        assert!(
+            futures::poll!(with_next.as_mut()).is_pending(),
+            "with_pre_batch must enter its wait before disconnect"
+        );
+        assert!(
+            futures::poll!(without_next.as_mut()).is_pending(),
+            "without_pre_batch must enter its wait before disconnect"
+        );
+        assert!(
+            futures::poll!(building_next.as_mut()).is_pending(),
+            "building stream must enter its snapshot wait before disconnect"
+        );
+
+        let dead_at = tokio::time::Instant::now();
+        source.alive.store(false, Ordering::Release);
+        source.closed_tx.send_replace(true);
+
+        for (label, next) in [
+            ("with_pre_batch", with_next),
+            ("without_pre_batch", without_next),
+            ("building", building_next),
+        ] {
+            let err = timeout(Duration::from_secs(2), next)
+                .await
+                .unwrap_or_else(|_| panic!("{label} stream hung after disconnect"))
+                .expect("error item")
+                .expect_err("stream must end with Unavailable");
+            assert_eq!(err.code(), Code::Unavailable, "{label}");
+            assert_eq!(err.message(), "engine is not alive", "{label}");
+            assert_eq!(dead_at.elapsed(), Duration::ZERO, "{label}");
+        }
+    }
+
+    for (label, stream) in [
+        ("with_pre_batch", &mut with_pre_batch),
+        ("without_pre_batch", &mut without_pre_batch),
+        ("building", &mut building),
+    ] {
+        assert!(stream.next().await.is_none(), "{label} ends after error");
+    }
+
+    let fresh = match relay.subscribe(common::SubscribeKvEventsRequest::default()) {
+        Ok(_) => panic!("subscribe on dead engine must fail"),
+        Err(status) => status,
+    };
+    assert_eq!(fresh.code(), Code::Unavailable);
+    assert_eq!(fresh.message(), "engine is not alive");
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_load_source_disconnect_terminates_pending_snapshot_kv_event_stream() {
+    use tonic::Code;
+
+    let make_building_relay = || {
+        let relay = KvEventRelay::new(RelayConfig {
+            sources: vec![RankSource {
+                rank: 0,
+                endpoint: "tcp://127.0.0.1:0".to_string(),
+                replay_endpoint: None,
+                topic: None,
+            }],
+            topic: "kv".to_string(),
+            history_batches: 2,
+            history_bytes: 64 << 20,
+            replay_timeout: Duration::from_secs(2),
+            replay_idle: Duration::from_millis(250),
+            load_tick: Duration::from_millis(20),
+            heartbeat_interval: Duration::from_millis(80),
+            heartbeat_backoff: Duration::from_millis(200),
+        });
+        relay.preload(ranked_batches(1, 4, 1));
+        let hold = {
+            let mut shared = relay.shared.global();
+            let unknown_before = relay.shared.rank(0).unknown_before();
+            let (done, built) = watch::channel(None);
+            let build = Arc::new(SnapshotBuild {
+                cuts: BTreeMap::from([(
+                    Some(0),
+                    RankCut {
+                        through: 4,
+                        unknown_before,
+                    },
+                )]),
+                generation: shared.generation,
+                timestamp: 0.0,
+                built,
+            });
+            shared.snapshot_build = Arc::downgrade(&build);
+            (done, build)
+        };
+        (relay, hold)
+    };
+
+    for poll_after_install in [false, true] {
+        let (closed_tx, _) = watch::channel(false);
+        let source = Arc::new(ClosableLoads {
+            alive: AtomicBool::new(true),
+            closed_tx,
+        });
+        let (relay, _hold) = make_building_relay();
+        let mut stream = relay
+            .subscribe(common::SubscribeKvEventsRequest::default())
+            .expect("stream waiting on snapshot build before load source is installed");
+
+        {
+            let next = stream.next();
+            tokio::pin!(next);
+            assert!(
+                futures::poll!(next.as_mut()).is_pending(),
+                "stream must park in its snapshot wait before set_load_source"
+            );
+
+            relay.set_load_source(Arc::clone(&source) as Arc<dyn LoadSource>);
+            if poll_after_install {
+                assert!(
+                    futures::poll!(next.as_mut()).is_pending(),
+                    "alive late load source must keep stream parked on snapshot wait"
+                );
+            }
+
+            let dead_at = tokio::time::Instant::now();
+            source.alive.store(false, Ordering::Release);
+            source.closed_tx.send_replace(true);
+
+            let err = timeout(Duration::from_secs(2), next)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "snapshot stream hung after late load source disconnect \
+                         (poll_after_install={poll_after_install})"
+                    )
+                })
+                .expect("error item")
+                .expect_err("stream must end with Unavailable");
+            assert_eq!(err.code(), Code::Unavailable);
+            assert_eq!(err.message(), "engine is not alive");
+            assert_eq!(dead_at.elapsed(), Duration::ZERO);
+        }
+
+        assert!(stream.next().await.is_none(), "stream ends after error");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn overdue_load_tick_runs_ahead_of_continuously_nonempty_live_receiver() {
+    let relay = KvEventRelay::new(RelayConfig {
+        sources: [0, 1]
+            .into_iter()
+            .map(|rank| RankSource {
+                rank,
+                endpoint: "tcp://127.0.0.1:0".to_string(),
+                replay_endpoint: None,
+                topic: None,
+            })
+            .collect(),
+        topic: "kv".to_string(),
+        history_batches: 100,
+        history_bytes: 64 << 20,
+        replay_timeout: Duration::from_secs(2),
+        replay_idle: Duration::from_millis(250),
+        load_tick: Duration::from_millis(20),
+        heartbeat_interval: Duration::from_millis(80),
+        heartbeat_backoff: Duration::from_millis(200),
+    });
+    relay.set_load_source(Arc::new(RankedLoads));
+
+    let mut stream = relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+            content_hashes_only: false,
+        })
+        .expect("two-rank stream");
+
+    let initial_0 = read(&mut stream).await;
+    let initial_1 = read(&mut stream).await;
+    assert_eq!((initial_0.dp_rank, initial_1.dp_rank), (Some(0), Some(1)));
+
+    tokio::time::advance(Duration::from_millis(100)).await;
+
+    let rank0_batch = |seq| common::KvEventBatch {
+        sequence_number: seq,
+        timestamp: 1.0,
+        events: Vec::new(),
+        dp_rank: Some(0),
+        snapshot: None,
+        load: None,
+    };
+    let mut next_seq = 1_u64;
+    for _ in 0..4 {
+        emit_batch(&relay, &rank0_batch(next_seq));
+        next_seq += 1;
+    }
+
+    let mut saw_quiet_rank_heartbeat = false;
+    let mut saw_live_rank0 = false;
+    for _ in 0..6 {
+        let batch = read(&mut stream).await;
+        emit_batch(&relay, &rank0_batch(next_seq));
+        next_seq += 1;
+        if batch.dp_rank == Some(1) {
+            assert!(load_only_marker(&batch), "{batch:?}");
+            assert_eq!(record_of(&batch).running_requests, 2);
+            saw_quiet_rank_heartbeat = true;
+        } else if batch.dp_rank == Some(0) && !load_only_marker(&batch) {
+            saw_live_rank0 = true;
+        }
+    }
+
+    assert!(
+        saw_quiet_rank_heartbeat,
+        "overdue load tick must deliver quiet rank 1's heartbeat despite continuously nonempty rx"
+    );
+    assert!(
+        saw_live_rank0,
+        "live rank 0 batches must keep flowing once the overdue tick re-arms"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_subscriber_sees_live_events_and_failure_between_overdue_heartbeat_rounds() {
+    let relay = KvEventRelay::new(RelayConfig {
+        sources: [0, 1]
+            .into_iter()
+            .map(|rank| RankSource {
+                rank,
+                endpoint: "tcp://127.0.0.1:0".to_string(),
+                replay_endpoint: None,
+                topic: None,
+            })
+            .collect(),
+        topic: "kv".to_string(),
+        history_batches: 100,
+        history_bytes: 64 << 20,
+        replay_timeout: Duration::from_secs(2),
+        replay_idle: Duration::from_millis(250),
+        load_tick: Duration::from_millis(20),
+        heartbeat_interval: Duration::from_millis(80),
+        heartbeat_backoff: Duration::from_millis(200),
+    });
+    relay.set_load_source(Arc::new(RankedLoads));
+
+    let mut stream = relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+            content_hashes_only: false,
+        })
+        .expect("two-rank stream");
+
+    let initial_0 = read(&mut stream).await;
+    let initial_1 = read(&mut stream).await;
+    assert_eq!((initial_0.dp_rank, initial_1.dp_rank), (Some(0), Some(1)));
+
+    let rank0_batch = |seq| common::KvEventBatch {
+        sequence_number: seq,
+        timestamp: 1.0,
+        events: Vec::new(),
+        dp_rank: Some(0),
+        snapshot: None,
+        load: None,
+    };
+    emit_batch(&relay, &rank0_batch(1));
+    emit_batch(&relay, &rank0_batch(2));
+    let wakes = relay
+        .shared
+        .rank(0)
+        .live
+        .send(Live::Failed("publisher lost".to_string()));
+    SubWake::wake_all(wakes);
+
+    let mut live_seqs = Vec::new();
+    let mut quiet_rank_heartbeats = 0_usize;
+    let mut failure = None;
+    for _ in 0..10 {
+        tokio::time::advance(Duration::from_millis(250)).await;
+        let next = timeout(Duration::from_secs(1), stream.next())
+            .await
+            .expect("slow subscriber read timed out");
+        match next {
+            Some(Ok(batch)) => {
+                if batch.dp_rank == Some(1) && load_only_marker(&batch) {
+                    assert_eq!(record_of(&batch).running_requests, 2);
+                    quiet_rank_heartbeats += 1;
+                } else if batch.dp_rank == Some(0) && !load_only_marker(&batch) {
+                    live_seqs.push(batch.sequence_number);
+                }
+            }
+            Some(Err(status)) => {
+                failure = Some(status);
+                break;
+            }
+            None => panic!("stream ended without publisher failure"),
+        }
+    }
+
+    assert_eq!(
+        live_seqs,
+        [1, 2],
+        "slow subscriber must receive queued live KV batches between overdue heartbeat rounds"
+    );
+    assert!(
+        quiet_rank_heartbeats >= 2,
+        "overdue heartbeats for quiet rank 1 must still arrive between live turns"
+    );
+    let err = failure.expect("slow subscriber must observe queued publisher failure");
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert!(err.message().contains("publisher lost"), "{err}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn replay_deadline_expires_on_paused_clock() {
     let (logs, _subscribed) = testing::thread_logs(tracing::Level::WARN);
@@ -7767,37 +8184,36 @@ fn per_rank_live_capacity_rounds_down_to_power_of_two_within_budget() {
 fn try_poll_all_round_robin_advances_and_wraps_next_rank() {
     let (tx0, rx0) = broadcast::channel(2);
     let (tx1, rx1) = broadcast::channel(2);
-    let mut rxs = [rx0, rx1];
-    let mut refills = [(VecDeque::new(), None), (VecDeque::new(), None)];
+    let mut slots = [(rx0, VecDeque::new(), None), (rx1, VecDeque::new(), None)];
     let mut next_rank = 0;
 
     let _ = tx0.send(Live::Restart { generation: 1 });
     let _ = tx1.send(Live::Restart { generation: 2 });
 
     assert!(matches!(
-        LiveReceivers::poll_all(&mut rxs, &mut refills, &mut next_rank),
+        LiveReceivers::poll_all(&mut slots, &mut next_rank, 2),
         Some(LiveEvent::Live(Live::Restart { generation: 1 }))
     ));
     assert_eq!(next_rank, 1);
     assert!(matches!(
-        LiveReceivers::poll_all(&mut rxs, &mut refills, &mut next_rank),
+        LiveReceivers::poll_all(&mut slots, &mut next_rank, 2),
         Some(LiveEvent::Live(Live::Restart { generation: 2 }))
     ));
     assert_eq!(next_rank, 0);
 
-    refills[0]
-        .0
+    slots[0]
+        .1
         .push_back(EncodedBatch::new(&synthetic_batch_for_rank(0, 0, 1)));
-    refills[1]
-        .0
+    slots[1]
+        .1
         .push_back(EncodedBatch::new(&synthetic_batch_for_rank(1, 0, 1)));
     assert!(matches!(
-        LiveReceivers::poll_all(&mut rxs, &mut refills, &mut next_rank),
+        LiveReceivers::poll_all(&mut slots, &mut next_rank, 2),
         Some(LiveEvent::Refill(_))
     ));
     assert_eq!(next_rank, 1);
     assert!(matches!(
-        LiveReceivers::poll_all(&mut rxs, &mut refills, &mut next_rank),
+        LiveReceivers::poll_all(&mut slots, &mut next_rank, 2),
         Some(LiveEvent::Refill(_))
     ));
     assert_eq!(next_rank, 0);
@@ -7807,10 +8223,19 @@ fn try_poll_all_round_robin_advances_and_wraps_next_rank() {
     }
     next_rank = 1;
     assert!(matches!(
-        LiveReceivers::poll_all(&mut rxs, &mut refills, &mut next_rank),
+        LiveReceivers::poll_all(&mut slots, &mut next_rank, 2),
         Some(LiveEvent::Lagged(1, 1))
     ));
-    assert_eq!(next_rank, 0);
+    assert_eq!(next_rank, 1);
+
+    for g in 6..=8 {
+        let _ = tx1.send(Live::Restart { generation: g });
+    }
+    assert!(matches!(
+        LiveReceivers::poll_all(&mut slots, &mut next_rank, usize::MAX),
+        Some(LiveEvent::Lagged(1, 3))
+    ));
+    assert_eq!(next_rank, 1);
 }
 
 #[tokio::test]
@@ -8011,19 +8436,19 @@ async fn refilling_lagged_rank_interleaves_with_healthy_rank_live_reads() {
     for seq in 0..=4 {
         emit_batch(&lab.relay, &synthetic_batch_for_rank(0, seq, 1));
     }
-    for seq in 0..=2 {
+    for seq in 0..=1 {
         emit_batch(&lab.relay, &synthetic_batch_for_rank(1, seq, 1));
     }
 
     let mut seen: BTreeMap<i32, Vec<u64>> = BTreeMap::new();
-    for next_seq in 3..=5 {
+    for next_seq in 2..=5 {
         let batch = read(&mut stream).await;
         seen.entry(batch.dp_rank.expect("dp_rank"))
             .or_default()
             .push(batch.sequence_number);
         emit_batch(&lab.relay, &synthetic_batch_for_rank(1, next_seq, 1));
     }
-    for _ in 0..8 {
+    for _ in 0..7 {
         let batch = read(&mut stream).await;
         seen.entry(batch.dp_rank.expect("dp_rank"))
             .or_default()
@@ -8035,7 +8460,7 @@ async fn refilling_lagged_rank_interleaves_with_healthy_rank_live_reads() {
     assert_eq!(lab.relay.counts().subscribers_lagged, 1);
 
     LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(4));
-    let chained = start_rank_lab(2, 3).await;
+    let chained = start_rank_lab(2, 5).await;
     LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(LIVE_CHANNEL));
     let mut s2 = chained.subscribe(0).expect("chained sub");
     for seq in 0..=2 {
@@ -8059,7 +8484,7 @@ async fn refilling_lagged_rank_interleaves_with_healthy_rank_live_reads() {
     for seq in 1..=3 {
         emit_batch(&chained.relay, &synthetic_batch_for_rank(1, seq, 1));
     }
-    assert_eq!(chained.relay.shared.rank(0).history.oldest(), Some(3));
+    assert_eq!(chained.relay.shared.rank(0).history.oldest(), Some(1));
     for _ in 0..8 {
         let batch = read(&mut s2).await;
         seen2
@@ -8118,23 +8543,23 @@ fn closed_channel_resubscribe_clears_only_unread_lag() {
     }
 
     assert!(matches!(
-        rx.rxs[0].try_recv(),
+        rx.slots[0].0.try_recv(),
         Err(broadcast::error::TryRecvError::Lagged(2))
     ));
-    assert_eq!(rx.rxs[0].len(), 2);
-    assert_eq!(rx.rxs[1].len(), 4);
+    assert_eq!(rx.slots[0].0.len(), 2);
+    assert_eq!(rx.slots[1].0.len(), 4);
 
     assert!(rx.resubscribe_rank(0, &core.rank(0), false).is_none());
-    assert_eq!(rx.rxs[0].len(), 2);
+    assert_eq!(rx.slots[0].0.len(), 2);
     assert!(matches!(
-        rx.rxs[0].try_recv(),
+        rx.slots[0].0.try_recv(),
         Ok(Live::Batch(ref b)) if b.sequence == 2
     ));
 
     assert!(rx.resubscribe_rank(1, &core.rank(1), true).is_none());
-    assert_eq!(rx.rxs[1].len(), 2);
+    assert_eq!(rx.slots[1].0.len(), 2);
     assert!(matches!(
-        rx.rxs[1].try_recv(),
+        rx.slots[1].0.try_recv(),
         Ok(Live::Batch(ref b)) if b.sequence == 2
     ));
 }
@@ -8144,4 +8569,201 @@ fn closed_channel_resubscribe_clears_only_unread_lag() {
 fn new_with_capacity_rejects_zero() {
     let cfg = RelayConfig::for_publisher("ipc:///tmp/unused", None, "kv", 1);
     let _ = KvEventRelay::new_with_capacity(cfg, 0);
+}
+
+#[tokio::test]
+async fn healthy_rank_poll_captures_other_ranks_lag_before_yielding() {
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(4));
+    let lab = start_rank_lab(2, 3).await;
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(LIVE_CHANNEL));
+
+    let mut stream = lab.subscribe(0).expect("sub");
+    for seq in 0..=2 {
+        emit_batch(&lab.relay, &synthetic_batch_for_rank(1, seq, 1));
+    }
+    emit_batch(&lab.relay, &synthetic_batch_for_rank(0, 0, 1));
+
+    let first = read(&mut stream).await;
+    assert_eq!((first.dp_rank, first.sequence_number), (Some(0), 0));
+    assert_eq!(lab.relay.counts().subscribers_lagged, 1);
+
+    emit_batch(&lab.relay, &synthetic_batch_for_rank(1, 3, 1));
+    assert_eq!(lab.relay.shared.rank(1).history.oldest(), Some(1));
+
+    let mut rank1 = Vec::new();
+    for _ in 0..4 {
+        let batch = read(&mut stream).await;
+        assert_eq!(batch.dp_rank, Some(1));
+        rank1.push(batch.sequence_number);
+    }
+    assert_eq!(rank1, vec![0, 1, 2, 3]);
+    assert_eq!(lab.relay.counts().subscribers_lagged, 1);
+}
+
+#[tokio::test]
+async fn chained_lag_refill_overflows_batch_cap_with_data_loss() {
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(4));
+    let lab = start_rank_lab(2, 6).await;
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(LIVE_CHANNEL));
+
+    let mut stream = lab.subscribe(0).expect("sub");
+    for seq in 0..3 {
+        emit_batch(&lab.relay, &synthetic_batch_for_rank(0, seq, 1));
+    }
+    for seq in 0..6 {
+        emit_batch(&lab.relay, &synthetic_batch_for_rank(1, seq, 1));
+    }
+
+    let mut seen: BTreeMap<i32, Vec<u64>> = BTreeMap::new();
+    for _ in 0..7 {
+        let batch = read(&mut stream).await;
+        seen.entry(batch.dp_rank.expect("dp_rank"))
+            .or_default()
+            .push(batch.sequence_number);
+    }
+    assert_eq!(seen[&0], vec![0, 1, 2]);
+    assert_eq!(seen[&1], vec![0, 1, 2, 3]);
+
+    for seq in 3..6 {
+        emit_batch(&lab.relay, &synthetic_batch_for_rank(0, seq, 1));
+    }
+    for seq in 6..12 {
+        emit_batch(&lab.relay, &synthetic_batch_for_rank(1, seq, 1));
+    }
+    assert_eq!(lab.relay.shared.rank(1).history.oldest(), Some(6));
+
+    let status = read_error(&mut stream).await;
+    assert_eq!(status.code(), tonic::Code::DataLoss);
+    assert!(
+        status.message().contains("fell 4 batches behind on rank 1"),
+        "{status}"
+    );
+    read_end(&mut stream).await;
+}
+
+#[tokio::test]
+async fn chained_lag_refill_overflows_byte_cap_with_data_loss() {
+    let sample = synthetic_batch_for_rank(1, 1, 16);
+    let entry_bytes = prost::Message::encoded_len(&sample) + 96;
+    let history_bytes = 3 * entry_bytes;
+    let mut cfg = RelayConfig::for_publisher("ipc:///tmp/unused-bytes", None, "kv", 2);
+    cfg.history_batches = 10;
+    cfg.history_bytes = history_bytes;
+    let relay = KvEventRelay::new_with_capacity(cfg, 4);
+
+    let mut stream = relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            ..Default::default()
+        })
+        .expect("sub");
+    emit_batch(&relay, &synthetic_batch_for_rank(1, 0, 1));
+    let zero = read(&mut stream).await;
+    assert_eq!((zero.dp_rank, zero.sequence_number), (Some(1), 0));
+
+    for seq in 1..=3 {
+        let batch = synthetic_batch_for_rank(1, seq, 16);
+        assert_eq!(prost::Message::encoded_len(&batch) + 96, entry_bytes);
+        emit_batch(&relay, &batch);
+    }
+    for seq in 0..=1 {
+        emit_batch(&relay, &synthetic_batch_for_rank(0, seq, 1));
+    }
+    assert_eq!(relay.shared.rank(1).history.oldest(), Some(1));
+
+    let mut seen: BTreeMap<i32, Vec<u64>> = BTreeMap::new();
+    for _ in 0..3 {
+        let batch = read(&mut stream).await;
+        seen.entry(batch.dp_rank.expect("dp_rank"))
+            .or_default()
+            .push(batch.sequence_number);
+    }
+    assert_eq!(seen[&0], vec![0, 1]);
+    assert_eq!(seen[&1], vec![1]);
+
+    for seq in 4..=6 {
+        let batch = synthetic_batch_for_rank(1, seq, 16);
+        assert_eq!(prost::Message::encoded_len(&batch) + 96, entry_bytes);
+        emit_batch(&relay, &batch);
+    }
+    assert_eq!(relay.shared.rank(1).history.oldest(), Some(4));
+
+    let status = read_error(&mut stream).await;
+    assert_eq!(status.code(), tonic::Code::DataLoss);
+    assert!(
+        status.message().contains("fell 1 batches behind on rank 1"),
+        "{status}"
+    );
+    read_end(&mut stream).await;
+}
+
+#[tokio::test]
+async fn repeated_rank0_lag_preserves_round_robin_across_all_ranks_without_data_loss() {
+    let mut cfg = RelayConfig::for_publisher("ipc:///tmp/unused-rr", None, "kv", 4);
+    cfg.history_batches = 12;
+    let relay = KvEventRelay::new_with_capacity(cfg, 8);
+    assert_eq!(relay.shared.live_cap, 2);
+
+    let mut stream = relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            ..Default::default()
+        })
+        .expect("sub");
+
+    let mut seen: BTreeMap<i32, Vec<u64>> = BTreeMap::new();
+    let mut order = Vec::new();
+    let mut r0_seq = 0u64;
+    for round in 0..5u64 {
+        for _ in 0..3 {
+            emit_batch(&relay, &synthetic_batch_for_rank(0, r0_seq, 1));
+            r0_seq += 1;
+        }
+        for rank in 1..4 {
+            emit_batch(&relay, &synthetic_batch_for_rank(rank, round, 1));
+        }
+        for _ in 0..3 {
+            let batch = read(&mut stream).await;
+            let rank = batch.dp_rank.expect("dp_rank");
+            order.push(rank);
+            seen.entry(rank).or_default().push(batch.sequence_number);
+        }
+    }
+    assert_eq!(order, vec![0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2]);
+    for _ in 0..15 {
+        let batch = read(&mut stream).await;
+        seen.entry(batch.dp_rank.expect("dp_rank"))
+            .or_default()
+            .push(batch.sequence_number);
+    }
+    assert_eq!(relay.counts().subscribers_lagged, 5);
+
+    for rank in 1..4 {
+        emit_batch(&relay, &synthetic_batch_for_rank(rank, 5, 1));
+    }
+    let mut per_lag_order = Vec::new();
+    for step in 0..4u64 {
+        for _ in 0..3 {
+            emit_batch(&relay, &synthetic_batch_for_rank(0, r0_seq, 1));
+            r0_seq += 1;
+        }
+        if step > 0 {
+            emit_batch(&relay, &synthetic_batch_for_rank(1, 5 + step, 1));
+        }
+        let batch = read(&mut stream).await;
+        let rank = batch.dp_rank.expect("dp_rank");
+        per_lag_order.push(rank);
+        seen.entry(rank).or_default().push(batch.sequence_number);
+    }
+    assert_eq!(per_lag_order, vec![1, 2, 3, 0]);
+    for _ in 0..14 {
+        let batch = read(&mut stream).await;
+        seen.entry(batch.dp_rank.expect("dp_rank"))
+            .or_default()
+            .push(batch.sequence_number);
+    }
+    assert_eq!(seen[&0], (0..27).collect::<Vec<_>>());
+    assert_eq!(seen[&1], (0..9).collect::<Vec<_>>());
+    assert_eq!(seen[&2], (0..6).collect::<Vec<_>>());
+    assert_eq!(seen[&3], (0..6).collect::<Vec<_>>());
 }

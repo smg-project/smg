@@ -178,6 +178,11 @@ impl History {
         self.first = 0;
     }
 
+    pub(crate) fn fits_refill(&self, q: &VecDeque<EncodedBatch>, owed: &[EncodedBatch]) -> bool {
+        let bytes: usize = q.iter().chain(owed).map(|b| b.len() + ENTRY_OVERHEAD).sum();
+        q.len() + owed.len() <= self.max_batches && bytes <= self.max_bytes
+    }
+
     pub(crate) fn after(&self, cursor: u64) -> Result<Vec<EncodedBatch>, Window> {
         let (Some(oldest), Some(newest)) = (self.oldest(), self.newest()) else {
             return Err(Window::Empty);

@@ -2089,12 +2089,38 @@ impl Held {
                     }
                 }
             }
+            let finite_in_flight = |rule: &LoadLimitRule, part: &Option<(f64, f64, f64)>| {
+                rule.terms.in_flight != 0.0 && part.is_some_and(|(_, cap, _)| cap.is_finite())
+            };
+            let record_panicked = |last: &mut i64| {
+                *last = i64::MAX;
+                if since.unobservable {
+                    since.last_unobservable_in_flight.store(i64::MAX, SeqCst);
+                }
+            };
+            // A later rule's load panic leaves earlier finite candidate.in_flight rules clear in `is`.
+            let live_panicked = load.live_worker.is_some() && load.load_panicked.load(SeqCst);
+            let mut reads_full = false;
+            if live_panicked {
+                record_panicked(&mut member.last_in_flight);
+                for (at, ((rule, _), part)) in
+                    load_limits.readings(load).zip(&member.parts).enumerate()
+                {
+                    if finite_in_flight(rule, part) {
+                        is |= entries.every_level() * over_bit(at, 0);
+                        if at < rooms.len() {
+                            rooms[at].fill(f64::NEG_INFINITY);
+                        }
+                        reads_full = true;
+                    }
+                }
+            }
             if let Some(lock) = load.room_lock.as_deref() {
                 let _guard = lock.lock();
                 if load.rejudge.load(SeqCst) {
                     since.invalidate_rooms();
-                } else {
-                    since.store_rooms(&rooms);
+                } else if since.store_rooms(&rooms) && ready && !reads_full {
+                    freed_sized_room = true;
                 }
             }
             if !ready {
@@ -2107,17 +2133,28 @@ impl Held {
             if recheck
                 || (is & !was & OVER_MASK != 0 && load_limits.takes_ends && since.has_sends())
             {
-                let panicked = load.load_panicked.load(SeqCst);
-                cleared |= since.rejudged();
-                if !panicked && load.load_panicked.load(SeqCst) {
-                    // Rejudge once so rules read before the latched panic see the worker as full.
-                    cleared |= since.rejudged();
-                }
+                cleared |= since.stabilize(!recheck && !reads_full);
+            }
+            // Reconcile if load_panicked latched after the check above (in restated or recheck).
+            if !live_panicked && load.live_worker.is_some() && load.load_panicked.load(SeqCst) {
+                record_panicked(&mut member.last_in_flight);
+                let late_cleared = since.stabilize(false);
+                cleared = late_cleared
+                    || (cleared && was & !load.over.load(SeqCst) & !(UNCOUNTED | UNREPORTED) != 0);
+                reads_full = load_limits
+                    .readings(load)
+                    .zip(&member.parts)
+                    .any(|((rule, _), part)| finite_in_flight(rule, part));
+            }
+            if sized_pool && !reads_full && freed_sized_room {
+                let over = load.over.load(SeqCst) & load_limits.queue_rules;
+                freed_sized_room = (0..entries.levels()).any(|level| has_room(over, level));
             }
             if let Some(sizing) = load_limits.sizing(pool) {
                 sizing.refresh_slot(since.sizing_slot, load);
             }
-            if (cleared || (sized_pool && (wake_sized || wake_recheck || freed_sized_room)))
+            if (cleared
+                || (sized_pool && !reads_full && (wake_sized || wake_recheck || freed_sized_room)))
                 && load_limits.latch.load(SeqCst) & WAITS != 0
             {
                 reopened_for_waiters = true;
@@ -3814,6 +3851,10 @@ impl Admitted {
                 }
                 if since.load_limits.reads_request() {
                     since.publish_request_room();
+                    if since.load.load_panicked.load(SeqCst) {
+                        since.rejudged();
+                        continue;
+                    }
                 }
                 if over & ((UNCOUNTED & since.load_limits.queue_rules) | RETIRED) == 0 {
                     since.mark_sizing_dirty();

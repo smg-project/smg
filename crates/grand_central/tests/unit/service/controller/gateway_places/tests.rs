@@ -30,6 +30,7 @@ const OTHER: GatewayId = GatewayId(2);
 const HTTP: WireModes = WireModes::HTTP;
 const GRPC: WireModes = WireModes::GRPC;
 
+mod cache;
 mod joins;
 
 fn engine(name: &str) -> InProcess {
@@ -354,18 +355,21 @@ fn measure_one_ask() {
         "past" => return measure_round(workers, asks, 2, (JOINS + 1, Turn::None)),
         _ => {}
     }
-    let reach = ListReach::new((0..workers).map(|at| {
-        if form == "wires" && at % 3 == 2 {
-            any(GRPC)
-        } else {
-            any(HTTP)
-        }
+    let reach = ListReach::new((0..workers).map(|at| match form {
+        "wires" if at % 3 == 2 => any(GRPC),
+        "local-owner" | "local-foreign" if at % 3 == 2 => local(OTHER, HTTP),
+        "local-owner" | "local-foreign" if at % 3 == 1 => local(ASKER, HTTP),
+        _ => any(HTTP),
     }));
     let vetoed = if form == "vetoed" { 4 } else { 0 };
     let vetoes: Vec<StandingVeto> = (0..vetoed)
         .map(|place| StandingVeto { place, held: false })
         .collect();
-    let asking = stating(ASKER, HTTP);
+    let asking = match form {
+        "local-owner" => plain(ASKER),
+        "local-foreign" => plain(GatewayId(3)),
+        _ => stating(ASKER, HTTP),
+    };
     let mut buffers = GatewayPlaces::default();
     let mut read = 0;
     for _ in 0..asks {
@@ -395,7 +399,7 @@ impl Road {
     fn taken<'a>(
         self,
         (buffers, joins): (&'a mut GatewayPlaces, &mut Joins),
-        (list, reach): (Listed<'_>, &ListReach),
+        (list, reach): (Listed<'_>, &'a ListReach),
         asking: Asking,
         vetoes: GatewayVetoes<'_>,
         now: Instant,
