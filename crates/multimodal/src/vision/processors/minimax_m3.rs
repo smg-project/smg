@@ -258,6 +258,17 @@ impl MiniMaxM3VisionProcessor {
         layered.sglang_resize = config.get_extra::<bool>(SGLANG_RESIZE_KEY).unwrap_or(false);
         layered.explicit_max_pixels = self.explicit_max_pixels || config.max_pixels.is_some();
         layered.explicit_min_pixels = self.explicit_min_pixels || config.min_pixels.is_some();
+        // The aligned size is cut to the 28-pixel grid: a config with another
+        // grid keeps the pixel bounds, as does one that states them.
+        if !source_resized
+            && !layered.sglang_resize
+            && !layered.explicit_max_pixels
+            && !layered.explicit_min_pixels
+            && layered.inner.resizes()
+            && layered.inner.get_factor() == 28
+        {
+            layered.inner.aligned_image_long_side = Some(minimax_resize::IMAGE_DEFAULT_LONG_SIDE);
+        }
         layered.inner.validate()?;
         Ok(layered)
     }
@@ -935,6 +946,40 @@ mod tests {
         data.clone()
     }
 
+    /// The checkpoint processor's pixel bounds, stated.
+    fn stated_bounds() -> PreProcessorConfig {
+        PreProcessorConfig {
+            min_pixels: Some(DEFAULT_MIN_PIXELS),
+            max_pixels: Some(DEFAULT_MAX_PIXELS),
+            ..m3_config()
+        }
+    }
+
+    #[test]
+    fn images_not_resized_at_the_source_take_the_aligned_size() {
+        let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&m3_config()).unwrap();
+        for (width, height, grid, tokens) in [
+            (1, 1, [1, 12, 12], 36),
+            (333, 1000, [1, 72, 24], 432),
+            (512, 384, [1, 28, 38], 266),
+            (640, 480, [1, 36, 46], 414),
+            (1920, 1080, [1, 78, 138], 2691),
+            (2000, 40, [1, 4, 144], 144),
+            (4096, 4096, [1, 144, 144], 5184),
+        ] {
+            let out = processor
+                .preprocess(&[&DynamicImage::new_rgb8(width, height)])
+                .unwrap();
+            assert_eq!(image_grid_thw(&out), grid, "{width}x{height}");
+            assert_eq!(out.feature_token_counts, [tokens]);
+            assert_eq!(out.item_sizes, [(width, height)]);
+            assert_eq!(
+                processor.calculate_num_tokens(width, height).unwrap(),
+                tokens
+            );
+        }
+    }
+
     #[test]
     fn tiny_and_extreme_aspect_images_take_the_checkpoint_processors_grid() {
         // The grids and token counts of the checkpoint's image processor, whose
@@ -943,6 +988,7 @@ mod tests {
         // pixel bounds. Nothing raises a short side first, so a square up to 70 px
         // is a 4x4 grid and a 2000x40 image keeps its rounded long side (28x1988).
         let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&m3_config()).unwrap();
+        let processor = processor.layered_over(&stated_bounds()).unwrap();
         for (width, height, grid, tokens) in [
             (1, 1, [1, 4, 4], 4),
             (2, 2, [1, 4, 4], 4),
@@ -983,6 +1029,7 @@ mod tests {
         // A side that rounds to nothing is floored at one factor while the long
         // side keeps its rounded length; the count and the tensor agree.
         let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&m3_config()).unwrap();
+        let processor = processor.layered_over(&stated_bounds()).unwrap();
         for (width, height, tokens) in [
             (672, 4, 24),
             (1008, 6, 36),
@@ -1062,7 +1109,7 @@ mod tests {
         let out = processor
             .preprocess(&images.iter().collect::<Vec<_>>())
             .unwrap();
-        assert_eq!(out.feature_token_counts, vec![64, 14, 64]);
+        assert_eq!(out.feature_token_counts, vec![64, 360, 64]);
     }
 
     #[test]
@@ -1266,6 +1313,7 @@ mod tests {
     #[test]
     fn large_images_are_bounded_by_max_pixels() {
         let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&m3_config()).unwrap();
+        let processor = processor.layered_over(&stated_bounds()).unwrap();
 
         // Well past the bound: the count must clamp to image_seq_length.
         let tokens = processor.calculate_num_tokens(4096, 4096).unwrap();

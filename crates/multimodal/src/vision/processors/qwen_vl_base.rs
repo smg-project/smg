@@ -630,6 +630,9 @@ pub struct QwenVLProcessorBase {
     /// A frame size `(height, width)` the family planned for one clip, taken
     /// in place of the size `smart_resize_video` gives.
     video_frame_target: Option<(usize, usize)>,
+    /// The long-side cap of MiniMax's aligned size, which images take in place
+    /// of the size the pixel bounds give.
+    pub(super) aligned_image_long_side: Option<u32>,
     transforms: QwenTransforms,
 }
 
@@ -683,6 +686,7 @@ impl QwenVLProcessorBase {
             raise_rounded_sides_to_factor: false,
             video_timing: QwenVideoTiming::SampledRate,
             video_frame_target: None,
+            aligned_image_long_side: None,
         }
     }
 
@@ -980,6 +984,10 @@ impl QwenVLProcessorBase {
                 expected: "aspect ratio < 200:1".to_string(),
                 actual: vec![height, width],
             });
+        }
+        if let Some(long_side) = self.aligned_image_long_side {
+            let (w, h) = crate::minimax_resize::aligned(width as u32, height as u32, long_side);
+            return Ok((h as usize, w as usize));
         }
 
         // Round to nearest factor multiple using Python-compatible rounding
