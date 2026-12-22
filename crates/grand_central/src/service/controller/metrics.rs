@@ -407,6 +407,8 @@ impl HeldKv {
                     );
                 }
             }
+            // Seeded for parity with `init_kv_event_counters`: nothing here resyncs in place (the
+            // controller's sink has no `take_resync`) and `KvEventTotals` has no slot to count it.
             if seeded {
                 set_counter(
                     KV_EVENT_RESYNCS_TOTAL,

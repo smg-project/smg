@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use dashmap::DashMap;
 use kv_index::ContentHash;
@@ -464,7 +467,14 @@ async fn late_join_during_reconnect_backoff_resyncs_cleanly_without_stalling() {
     collector
         .on_worker_added(&r0, SubscriptionKind::Events)
         .await;
-    engine.wait_calls(1).await;
+    let subscribe_deadline = Instant::now() + Duration::from_secs(5);
+    while engine.calls().is_empty() {
+        assert!(
+            Instant::now() < subscribe_deadline,
+            "initial stream subscribes"
+        );
+        tokio::task::yield_now().await;
+    }
     let row_id = open_row_id(&sink, engine_url).expect("engine row open");
     let r0_id = index.worker_id(r0.url()).expect("r0 interned");
 
