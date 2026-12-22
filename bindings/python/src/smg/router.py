@@ -17,6 +17,8 @@ from smg.smg_rs import (
 )
 from smg.smg_rs import Router as _Router
 
+PROVIDER_BACKENDS = (BackendType.Openai, BackendType.Anthropic, BackendType.Gemini)
+
 
 def _is_set(value: object) -> bool:
     """Whether a discovery field was given: an empty string was, so Rust's
@@ -518,7 +520,7 @@ class Router:
         args_dict.update(_discovery_arguments(args))
         backend = backend_from_str(args_dict.get("backend"))
         args_dict["backend"] = backend
-        is_provider = backend in (BackendType.Openai, BackendType.Anthropic, BackendType.Gemini)
+        is_provider = backend in PROVIDER_BACKENDS
         keep_for_controller = args.grand_central_address is not None
         if (
             not keep_for_controller
