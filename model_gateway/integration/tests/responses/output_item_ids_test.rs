@@ -1,9 +1,3 @@
-//! Every output item of a Responses answer carries an id of its own, with the
-//! prefix of its type (`msg_` a message, `rs_` a reasoning item, `fc_` a
-//! function call), distinct from the `call_id` a function call carries, and
-//! the same id on the streamed events, the terminal object and the stored
-//! object.
-
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use axum::{body::to_bytes, http::StatusCode};
@@ -24,8 +18,6 @@ use crate::{common, scripted_worker};
 
 const MODEL: &str = "responses-item-ids-model";
 
-/// What the model says, chunk by chunk, which parsers read it, and the tools
-/// the request offers in its input or top-level fields.
 struct Script {
     chunks: &'static [&'static str],
     tool_parser: Option<&'static str>,
@@ -34,10 +26,6 @@ struct Script {
     hosted_server: Option<smg_mcp::McpServerConfig>,
 }
 
-/// One stored `POST /v1/responses` of `script`, streamed or not: the final
-/// object (the terminal event's for a stream), the stored object read back
-/// under the id the final object carries, and the stream's events (none for
-/// the plain answer).
 #[expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -167,7 +155,6 @@ async fn answer(script: &Script, stream: bool) -> (Value, Value, Vec<Value>) {
     (object, stored, events)
 }
 
-/// The item kinds of a response object's output, in order.
 #[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
 fn kinds(object: &Value) -> Vec<&str> {
     object["output"]
@@ -178,11 +165,6 @@ fn kinds(object: &Value) -> Vec<&str> {
         .collect()
 }
 
-/// Every item of `object` has an id of its own with its kind's prefix, a
-/// function call's distinct from its `call_id`; the stored object carries the
-/// same items under the same ids; on a stream, each item's
-/// `response.output_item.added` and `.done` name its id once and every
-/// item-scoped event at its output index names the same id.
 #[expect(
     clippy::unwrap_used,
     clippy::panic,
@@ -195,7 +177,6 @@ fn assert_item_ids(object: &Value, stored: &Value, events: &[Value]) {
     for (index, item) in output.iter().enumerate() {
         let kind = item["type"].as_str().unwrap();
         let id = item["id"].as_str().unwrap();
-        // The id prefix the API gives an output item of each scripted kind.
         let prefix = match kind {
             "message" => "msg_",
             "reasoning" => "rs_",
@@ -234,9 +215,6 @@ fn assert_item_ids(object: &Value, stored: &Value, events: &[Value]) {
     }
 }
 
-/// A turn that calls a function: the `function_call` item's id is its own
-/// (`fc_`), the `call_id` the client echoes is another string, and the stored
-/// object carries the item under the streamed id.
 #[tokio::test]
 async fn a_function_call_item_has_an_id_of_its_own_beside_its_call_id() {
     let script = Script {
@@ -260,8 +238,6 @@ async fn a_function_call_item_has_an_id_of_its_own_beside_its_call_id() {
     }
 }
 
-/// A turn that reasons before it answers: the reasoning item is `rs_`, the
-/// message `msg_`, on the plain answer, the stream and the stored object.
 #[tokio::test]
 async fn a_reasoning_item_and_a_message_carry_their_kinds_prefixes() {
     let script = Script {
@@ -282,8 +258,6 @@ async fn a_reasoning_item_and_a_message_carry_their_kinds_prefixes() {
     }
 }
 
-/// A Codex agent applies a patch and reports back through its collaboration
-/// namespace. Both the client and a later turn need the original tool identity.
 #[tokio::test]
 async fn inline_codex_calls_keep_their_identity_in_regular_responses() {
     let script = Script {
@@ -338,8 +312,6 @@ async fn inline_codex_calls_keep_their_identity_in_regular_responses() {
     }
 }
 
-/// The model calls the hosted search tool of the server at `url`; the
-/// request's inline tool settings ask for a low search context size.
 #[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
 fn hosted_search_script(url: &str) -> Script {
     Script {
@@ -380,8 +352,6 @@ async fn inline_search_settings_reach_the_hosted_tool_in_regular_responses() {
     }
 }
 
-/// A hosted call streams the progress events of its own kind and no argument
-/// event: those go out for a server call that passes through alone.
 #[tokio::test]
 async fn a_hosted_call_streams_its_progress_events_and_no_argument_event() {
     let mut mcp = common::mock_mcp_server::MockMCPServer::start()

@@ -1,12 +1,5 @@
-//! The Router's media pipeline run worker-side. A Rust gRPC servicer that
-//! processes media references itself fetches, decodes,
-//! preprocesses and expands the placeholders with the code the Router runs
-//! for `--mm-processing router`, so the engine receives what the Router
-//! would have sent, without the Router carrying the pixels.
-//!
-//! Only the pipeline is here; the Router's own concerns (worker selection,
-//! shared-memory transport, metrics) stay with the Router. The servicer's
-//! lifecycle owner implements its `MediaProcessor` over [`WorkerMediaPipeline`].
+//! The Router's media pipeline run worker-side, so the engine receives what the Router would have
+//! sent without the Router carrying the pixels.
 
 use std::{
     collections::HashMap,
@@ -61,7 +54,6 @@ use super::{
 };
 use crate::routers::grpc::proto_wrapper::vllm_mm_identity;
 
-/// A worker serves one model: the config registry's one key.
 const CONFIG_KEY: &str = "worker";
 
 /// The URL schemes the pipeline fetches: what the Router forwards by reference.
@@ -70,99 +62,47 @@ pub const SCHEMES: &str = "http,https,data";
 /// How pixels are written for the engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {
-    /// Rescaled and normalized here, written in the engine's dtype: for an
-    /// engine that applies no normalization of its own.
     Normalized,
-    /// The image's own `0..=255` bytes (`uint8`): for an engine that rescales
-    /// and normalizes on device (vLLM's `mm_device_do_normalize`), which
-    /// would otherwise normalize twice.
+    /// The image's own `0..=255` bytes for an engine that normalizes on device (vLLM's
+    /// `mm_device_do_normalize`), which would otherwise normalize twice.
     RawU8,
 }
 
 /// What a worker's pipeline is built from.
 #[derive(Debug, Clone)]
 pub struct WorkerMediaSettings {
-    /// Directory (or Hub id) holding the model's `config.json` and
-    /// preprocessor configs.
     pub model_dir: String,
-    /// Resolved tokenizer directory; defaults to the model directory.
     pub tokenizer_dir: Option<String>,
-    /// The id the model specs match on: the served model path or Hub id.
     pub model_id: String,
-    /// The name the model is served under, for messages an operator reads;
-    /// `model_id` is often a loader's cache directory.
     pub served_model_name: Option<String>,
     pub pixel_format: PixelFormat,
-    /// The engine's dtype (`bfloat16`, `float16`, `float32`); normalized
-    /// pixels are written in it directly, so nothing downstream casts them.
     pub encoder_dtype: String,
-    /// The engine's `mm_processor_kwargs`, laid over the preprocessor
-    /// configs as its own processor would take them. A key the config has
-    /// no field for is refused at construction.
+    /// A key the preprocessor config has no field for is refused at construction.
     pub processor_kwargs: serde_json::Map<String, serde_json::Value>,
-    /// Media items a request may carry per modality; `None` keeps the model
-    /// spec's limits.
     pub max_items: Option<usize>,
-    /// The engine's own per-prompt media limits (vLLM's
-    /// `--limit-mm-per-prompt`) by modality: the ceiling the pipeline's own
-    /// limits tighten but never loosen. Empty when they are not known.
     pub engine_item_limits: HashMap<Modality, usize>,
-    /// Cap on an inline (`data:`) item's decoded size; fetched items are
-    /// capped by the connector's own limits.
     pub max_item_bytes: Option<usize>,
     pub allowed_domains: Option<Vec<String>>,
-    /// Per-attempt budget for an image or audio fetch by URL, connect to last byte.
     pub fetch_timeout: Duration,
-    /// Per-attempt budget for a video fetch by URL, connect to last byte.
     pub video_fetch_timeout: Duration,
-    /// Retry policy for transient HTTP media URL fetch failures (disabled by default).
     pub fetch_retry: MediaFetchRetryConfig,
-    /// The engine's own video frame budget: its `--media-io-kwargs`
-    /// `video.num_frames` when set (`0` for every frame), else its loader's
-    /// default; `None` when unknown. A spec that samples the way the engine's
-    /// loader does takes it in place of its own constant.
+    /// `0` means every frame; `None` when unknown.
     pub video_frame_budget: Option<usize>,
-    /// The engine's loader rules as the launcher reported them
-    /// (`--media-io-kwargs video.fps=2`, `VLLM_VIDEO_LOADER_BACKEND=opencv_dynamic`,
-    /// several joined by `; `); `None` when it reported none. Refused at
-    /// construction for the entries that reach the family as
-    /// `loader_rule_conflict` classifies them (every rule the default loader
-    /// reads for a family on that loader, the flag rules for a family whose
-    /// loader the engine registers for its processor class, none for a
-    /// sampler that never followed a loader): a spec that samples the way a
-    /// loader does would otherwise sample a clip differently from the engine's
-    /// own server. The interval walk is refused none and takes the rate a
-    /// `video.fps` entry states (`interval_walk_start_fps`).
+    /// The engine's loader rules as the launcher reported them, several joined by `; `; `None` when
+    /// it reported none.
     pub video_loader_rule: Option<String>,
-    /// The engine's encoder budget: the most feature tokens it can place for
-    /// one media item (vLLM's encoder-cache budget, the "budget of N tokens"
-    /// of its start-up line); `None` when the launcher could not tell. An
-    /// item above it is refused before it reaches the engine, which would
-    /// never schedule it (see `super::encoder_budget`).
+    /// An item above the engine's encoder budget is refused here, since the engine would never
+    /// schedule it; `None` when the launcher could not tell.
     pub encoder_budget: Option<usize>,
-    /// What the pipeline does when libjpeg-turbo cannot be loaded, as the
-    /// launcher resolved it: `Require` refuses to construct the pipeline, so
-    /// the servicer does not start, rather than serve the fallback decoder's
-    /// pixels. `None` leaves it to `SMG_MM_TURBOJPEG`, read as the router
-    /// reads it, strictly (an unreadable value refuses the pipeline, never
-    /// passes as the default), for a launcher without the setting or one
-    /// that was not given it.
+    /// When libjpeg-turbo cannot be loaded, `Require` refuses to construct the pipeline. `None`
+    /// leaves it to `SMG_MM_TURBOJPEG`, read strictly, so an unreadable value refuses too.
     pub turbojpeg: Option<TurboJpegPolicy>,
 }
 
-/// The launcher spells a loader rule it was given as a flag with the flag's
-/// own name (`--media-io-kwargs video.fps=2`); the environment rule carries
-/// the variable's name instead (`VLLM_VIDEO_LOADER_BACKEND=opencv_dynamic`).
 const LOADER_FLAG_RULE: &str = "--media-io-kwargs ";
 
-/// Whether the engine's default loader reads a reported rule: the environment
-/// variable and a kwarg naming another loader swap it; a positive `video.fps`
-/// thins its frames by duration, while a non-positive one is no rate to it
-/// (vLLM's own default is `-1`) and a rate it cannot read counts as one; the
-/// kwarg naming the default loader itself and the keys the launcher reports
-/// for the loaders the engine registers for a processor class (`max_frames`,
-/// `min_frames`, `temporal_patch_size`) it never reads, so they are no change
-/// for its families.
+/// A non-positive `video.fps` is no rate to the default loader (vLLM's own default is `-1`), and a
+/// rate it cannot read counts as one.
 fn default_loader_reads(entry: &str) -> bool {
     let Some(kwarg) = entry.trim().strip_prefix(LOADER_FLAG_RULE) else {
         return true;
@@ -177,36 +117,9 @@ fn default_loader_reads(entry: &str) -> bool {
     }
 }
 
-/// Whether the engine's loader rules the launcher reported (the sampling keys
-/// of the media kwargs an engine loader reads, a loader other than the
-/// default; several joined by `; `) conflict with the spec: a spec that
-/// samples the way the loader does would then sample a clip differently from
-/// the engine's own server, so it is refused with the rules named; the
-/// samplers that never followed the loader keep their rule, so the engine
-/// starts as before. Which rules reach a spec depends on whose loader it
-/// follows: the engine's default loader, which samples up to a frame budget
-/// ([`FrameSampling::UpTo`]; [`FrameSampling::UpToThenRate`] takes that
-/// loader's frames and resamples them), reads the environment variable and the
-/// kwargs [`default_loader_reads`] names; a loader the engine registers for a
-/// processor class reads every flag kwarg the launcher reports and never the
-/// environment variable, which names the default loader alone, so a
-/// fleet-wide environment setting must not keep such a family from starting;
-/// an explicit `video.video_backend=opencv` swaps that loader for the default
-/// one and is refused there, while a family on the default loader keeps it.
-/// Three families follow such a loader: the stepped groups of the Qwen2-VL
-/// line and of Qwen3-Omni ([`FrameSampling::SteppedGroups`]); the rate walk
-/// of the GLM-5 family ([`FrameSampling::RateWalk`], whose loader reads `fps`,
-/// `max_frames` and `temporal_patch_size` from the media kwargs); and the
-/// rounded even spread of the Qwen3-VL family ([`FrameSampling::EvenRounded`],
-/// whose loader reads `fps`, `min_frames` and `max_frames` from them, at a
-/// default rate of its own, 2, the rate the pipeline picks at as well; the
-/// preprocessor config's `fps` reaches neither side's picks, only the prompt
-/// stamps of a clip without decoder timing). A key one of these loaders
-/// ignores (`min_frames` for the walk, `temporal_patch_size` for the spread)
-/// is refused with the others rather than telling the per-class loaders apart
-/// by key. The interval walk ([`FrameSampling::Interval`]) is the walk of
-/// such a loader as well, one that reads the rate alone of these keys: no
-/// rule refuses it, and it follows the rate ([`interval_walk_start_fps`]).
+/// A rule that changes the loader a spec samples like would make the pipeline sample a clip unlike
+/// the engine's own server, so it is refused. A per-class loader never reads the environment
+/// variable (`VLLM_VIDEO_LOADER_BACKEND`), so only flag rules reach its specs.
 fn loader_rule_conflict(
     rule: Option<&str>,
     spec_name: &str,
@@ -236,16 +149,7 @@ fn loader_rule_conflict(
     ))
 }
 
-/// The rate the reported loader rules state for the interval walk
-/// ([`FrameSampling::Interval`]): the engine's loader for that walk reads the
-/// `fps` of the media kwargs as its rate, so the engine's own server walks a
-/// clip at the rate its start states, and the pipeline does the same. A value
-/// that is no number inside the range a part's own rate is held to is no
-/// rate: the walk keeps the spec's default, as under a start that states
-/// none, and says so in one warning that names the key and the range. The
-/// engine's own default, `-1`, alone gets no warning: it states no rate. No
-/// other sampler takes a rate from the rules: [`loader_rule_conflict`]
-/// refuses the loader-style ones, and the rest never followed a loader.
+/// The engine's own default, `-1`, states no rate and gets no warning.
 fn interval_walk_start_fps(rule: Option<&str>, sampling: FrameSampling) -> Option<f64> {
     if sampling != FrameSampling::Interval {
         return None;
@@ -273,16 +177,11 @@ fn interval_walk_start_fps(rule: Option<&str>, sampling: FrameSampling) -> Optio
     }
 }
 
-/// What set a modality's effective per-request item limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ItemLimitSource {
-    /// The engine's `--limit-mm-per-prompt`.
     Engine,
-    /// The servicer's `--mm-max-items`.
     Flag,
-    /// `SMG_<MODALITY>_MAX_COUNT` in the environment.
     Env,
-    /// The model spec's declared limit.
     Spec,
 }
 
@@ -300,31 +199,20 @@ impl ItemLimitSource {
     }
 }
 
-/// Whether this pipeline can be handed a video at all: the spec declares the
-/// modality (a text-and-image derivative does not) and the effective limit
-/// leaves room for one (`--limit-mm-per-prompt '{"video": 0}'`, image-only
-/// serving, does not). Such a pipeline never samples a clip, so its engine's
-/// loader rule cannot matter and a fleet-wide loader setting must not keep it
-/// from starting.
 fn serves_video(item_limits: &HashMap<Modality, ItemLimit>) -> bool {
     item_limits
         .get(&Modality::Video)
         .is_some_and(|limit| limit.limit > 0)
 }
 
-/// A modality's effective per-request item limit and what set it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ItemLimit {
     limit: usize,
     source: ItemLimitSource,
 }
 
-/// The per-request item limit of every modality the spec declares: the
-/// pipeline's own limit (`--mm-max-items`, else the `SMG_*_MAX_COUNT`
-/// environment override, else the spec's), never above the engine's
-/// `--limit-mm-per-prompt` where that is known. The engine sizes its encoder
-/// budget by its limit and its own server refuses above it, so this worker
-/// must not accept more on its behalf.
+/// Never above the engine's `--limit-mm-per-prompt`: the engine sizes its encoder budget by its
+/// limit and refuses above it, so this worker must not accept more.
 fn effective_item_limits(
     spec_limits: &HashMap<Modality, usize>,
     engine_limits: &HashMap<Modality, usize>,
@@ -360,9 +248,6 @@ fn effective_item_limits(
         .collect()
 }
 
-/// Refuse a request carrying more items of a modality than this worker
-/// takes, before any fetch, naming the limit and what set it. A modality
-/// without a limit here is left to the spec's own validation.
 fn check_item_counts(
     items: &[WorkerMediaItem],
     limits: &HashMap<Modality, ItemLimit>,
@@ -392,8 +277,8 @@ fn check_item_counts(
     Ok(())
 }
 
-/// One `media_refs` item, with the per-item hints the request carried, which
-/// the pipeline applies and bounds as it does on the Router.
+/// One `media_refs` item, with the per-item hints the request carried, which the pipeline applies
+/// and bounds as it does on the Router.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkerMediaItem {
     pub modality: Modality,
@@ -403,8 +288,7 @@ pub struct WorkerMediaItem {
 }
 
 impl WorkerMediaItem {
-    /// Construct a plain item without per-item image detail overrides or
-    /// hints.
+    /// Construct a plain item without per-item image detail overrides or hints.
     pub fn new(modality: Modality, url: String) -> Self {
         Self {
             modality,
@@ -427,10 +311,7 @@ pub use super::assemble::{
     SglangCompactOutput as WorkerSglangCompactOutput,
 };
 
-/// What the pipeline produced: the prompt with its anchors expanded, the
-/// request's multimodal batches (the first is `mm_inputs`, the rest
-/// `extra_mm_inputs`), and, when asked, the identity a PD prefill side returns
-/// so the decode side is served without pixels.
+/// The request's multimodal batches: the first is `mm_inputs`, the rest `extra_mm_inputs`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkerMediaOutput {
     pub prompt_token_ids: Vec<u32>,
@@ -442,7 +323,6 @@ pub struct WorkerMediaOutput {
 #[error("{0}")]
 struct EncoderPixelBudgetExhausted(String);
 
-/// Plans buffers that coexist during managed preprocessing and native handoff.
 struct EncoderPixels {
     dtype: EncoderDtype,
     copies: usize,
@@ -451,13 +331,11 @@ struct EncoderPixels {
 }
 
 impl PreprocessAdmission for EncoderPixels {
-    /// Apply the request's reservation to media fetched by the shared client.
     fn connector(&self, connector: &MediaConnector) -> Arc<MediaConnector> {
         let reserve = self.reserve.clone();
         Arc::new(connector.with_byte_reservation(move |bytes| reserve(bytes)))
     }
 
-    /// Admit output before decoding images or allocating processor tensors.
     fn admit(
         &mut self,
         batches: &[MediaBatch],
@@ -486,7 +364,6 @@ impl PreprocessAdmission for EncoderPixels {
                         let Some(elements) =
                             processor.image_input_elements(size.width, size.height)
                         else {
-                            // Let preprocessing report the processor's own size refusal.
                             if matches!(
                                 check_image_size_feature_budget(
                                     processor.as_ref(),
@@ -508,8 +385,6 @@ impl PreprocessAdmission for EncoderPixels {
                     })?
                 }
                 MediaBatch::Videos(videos) => {
-                    // The decoded input and a sampled-frame copy can coexist.
-                    // The processor separately reports the geometry of its output.
                     for video in videos {
                         let bytes = video.rgb_video().map_or_else(
                             || {
@@ -534,7 +409,6 @@ impl PreprocessAdmission for EncoderPixels {
         Ok(())
     }
 
-    /// Account for model-planned video output before patch and resize allocations.
     fn video_memory(&self) -> Option<VideoMemoryReservation> {
         let reserve = self.reserve.clone();
         let planned = self.planned.clone();
@@ -553,7 +427,6 @@ impl PreprocessAdmission for EncoderPixels {
 }
 
 impl EncoderPixels {
-    /// Reconcile the plan with the assembled size before allocating SHM or inline IPC.
     fn admit_artifact(&self, bytes: usize) -> anyhow::Result<()> {
         self.reserve_bytes(
             bytes
@@ -562,7 +435,6 @@ impl EncoderPixels {
         )
     }
 
-    /// Preserve the overload classification when admission fails.
     fn reserve_bytes(&self, bytes: usize) -> anyhow::Result<()> {
         (self.reserve)(bytes).map_err(|message| EncoderPixelBudgetExhausted(message).into())
     }
@@ -571,39 +443,21 @@ impl EncoderPixels {
 /// Why a request was refused or failed, by whose fault.
 #[derive(Debug, thiserror::Error)]
 pub enum WorkerMediaError {
-    /// The caller's: a bad reference, a prompt the anchors do not fit, more
-    /// media than the model takes.
     #[error("{0}")]
     Invalid(String),
-    /// This managed encoder has insufficient CPU bytes to admit the request.
     #[error("{0}")]
     ResourceExhausted(String),
-    /// The media the request names failed, by whose fault (see
-    /// [`WorkerMediaFault`]): the request's own (a host that cannot be
-    /// resolved or refuses the connection, its 4xx, a payload that is not the
-    /// media it claims to be or is over a size cap) or its host's for now (a
-    /// fetch that ran out of its budget, a 5xx, a broken transfer). Neither
-    /// is this worker's; the Router answers the request's own a 400 and its
-    /// host's a 502, under `code`.
+    /// The Router answers the request's own fault a 400 and its host's a 502, under `code`.
     #[error("{message}")]
     Media {
         fault: WorkerMediaFault,
-        /// How the public API names the failure (see [`MediaErrorCode`]).
         code: MediaErrorCode,
         message: String,
     },
-    /// This worker's own: a pipeline failure, a decode task that died, a
-    /// scratch file or decoder process that failed on this side (see
-    /// [`MediaFault::Internal`]).
     #[error("{0}")]
     Internal(String),
 }
 
-/// Why the pipeline refuses a model it has no spec for, in the terms an
-/// operator acts on: the model type and architectures from its config and
-/// the served name first, then the families the pipeline supports and the
-/// modes that would start the deployment; the loader's path (often a cache
-/// directory under a streaming loader) last.
 fn unsupported_model_message(
     settings: &WorkerMediaSettings,
     config: &serde_json::Value,
@@ -661,9 +515,8 @@ pub struct WorkerMediaPipeline {
 }
 
 impl WorkerMediaPipeline {
-    /// Load the model's configs, resolve its spec and check the pixel format
-    /// against it. Fails for a model the pipeline does not support, and for
-    /// `RawU8` on a processor that produces normalized floats, not pixels.
+    /// Builds the pipeline for a vLLM engine; fails for an unsupported model, or for `RawU8` on a
+    /// processor that produces normalized floats.
     pub async fn new(
         settings: WorkerMediaSettings,
         tokenizer: Arc<dyn TokenizerTrait>,
@@ -671,7 +524,7 @@ impl WorkerMediaPipeline {
         Self::new_for_runtime(settings, tokenizer, RuntimeType::Vllm).await
     }
 
-    /// Load native SGLang media processing with its checkpoint-specific resize contract.
+    /// Builds the pipeline for an SGLang engine; fails as [`Self::new`] does.
     pub async fn new_sglang(
         settings: WorkerMediaSettings,
         tokenizer: Arc<dyn TokenizerTrait>,
@@ -679,7 +532,6 @@ impl WorkerMediaPipeline {
         Self::new_for_runtime(settings, tokenizer, RuntimeType::Sglang).await
     }
 
-    /// Resolve engine-specific preprocessing once, before any requests are admitted.
     async fn new_for_runtime(
         settings: WorkerMediaSettings,
         tokenizer: Arc<dyn TokenizerTrait>,
@@ -702,9 +554,8 @@ impl WorkerMediaPipeline {
             }
         }
         super::report_jpeg_decoder();
-        // The launcher's policy, else `SMG_MM_TURBOJPEG` read strictly: the
-        // lazily resolved process settings would read an unreadable value as
-        // the default, the one misreading this policy must not have.
+        // Read `SMG_MM_TURBOJPEG` strictly: the lazily resolved process settings would read an
+        // unreadable value as the default.
         let turbojpeg = match settings.turbojpeg {
             Some(policy) => policy,
             None => super::settings::turbojpeg_policy_from_env()?,
@@ -723,10 +574,6 @@ impl WorkerMediaPipeline {
             None => loaded,
         };
         let model_registry = Arc::new(ModelRegistry::default());
-        // A family whose processor in this engine reads other than its
-        // configs say takes that reading through its preprocessor configs,
-        // laid over here as the router lays them per request, with what the
-        // engine's loader did to the images ahead of this pipeline.
         let overlay = model_registry
             .lookup(&ModelMetadata {
                 model_id: &settings.model_id,
@@ -784,9 +631,6 @@ impl WorkerMediaPipeline {
             settings.max_items,
             modality_limit_override,
         );
-        // Both reads of the loader rule stand behind this one test: a
-        // pipeline that is never handed a video walks no clip, so the rate
-        // its start states is not read and a dropped one draws no warning.
         let video_start_fps = if serves_video(&item_limits) {
             if let Some(message) = loader_rule_conflict(
                 settings.video_loader_rule.as_deref(),
@@ -799,9 +643,8 @@ impl WorkerMediaPipeline {
         } else {
             None
         };
-        // The processors of the modalities the pipeline serves are built here,
-        // so a preprocessor config they cannot serve stops the engine's start
-        // rather than failing its requests.
+        // The processors are built here so a preprocessor config they cannot serve stops the
+        // engine's start rather than failing its requests.
         if item_limits
             .get(&Modality::Image)
             .is_some_and(|limit| limit.limit > 0)
@@ -822,10 +665,6 @@ impl WorkerMediaPipeline {
                  --mm-device-do-normalize=false or use --mm-processor inprocess"
             );
         }
-        // The worker fetches the client-supplied media URLs the router
-        // forwards: the engine's own allow-list bounds the hosts by name, and
-        // the address policy refuses private origins unless the worker's
-        // environment allows them (a worker has no flags of its own).
         let connector_config = MediaConnectorConfig {
             allowed_domains: settings.allowed_domains.clone(),
             allow_private_hosts: mm_settings().allow_private_media_hosts.value,
@@ -834,8 +673,6 @@ impl WorkerMediaPipeline {
             video_fetch_timeout: settings.video_fetch_timeout,
             fetch_retry: settings.fetch_retry,
         };
-        // The line shows the allow-list as the connector enforces it (trimmed,
-        // a list with no names being none), not as it was spelled.
         info!(
             allowed_media_domains =
                 ?llm_multimodal::effective_allowed_domains(connector_config.allowed_domains.as_deref()),
@@ -856,8 +693,6 @@ impl WorkerMediaPipeline {
             model_registry,
             config_registry,
             pixel_cache: pixel_cache_with_budget(mm_settings().pixel_cache_mb.value),
-            // The same numbers for the spec's validation of the plan, so
-            // nothing downstream loosens what the engine takes.
             modality_limit_overrides: item_limits
                 .iter()
                 .map(|(&modality, limit)| (modality, limit.limit))
@@ -867,12 +702,9 @@ impl WorkerMediaPipeline {
             inflight: None,
             video_frame_budget: settings.video_frame_budget,
             video_start_fps,
-            // The worker processes its own requests' media: no router's
-            // mode applies.
             pixels_go_to: WorkerType::Regular,
             policy_registry: None,
         };
-        // Only processors with a pixel-less Decode metadata contract advertise reuse.
         let sglang_identity_key = if spec_name == "glm53_flash"
             || (spec_name == "minimax_m3" && runtime == RuntimeType::Sglang)
         {
@@ -930,7 +762,6 @@ impl WorkerMediaPipeline {
             assembly: VllmAssembly {
                 encoder_dtype: settings.encoder_dtype.into(),
                 device_normalizes: settings.pixel_format == PixelFormat::RawU8,
-                // In-process: the batches never leave this process as protos.
                 shm_enabled: false,
                 shm_min_bytes: usize::MAX,
             },
@@ -942,7 +773,8 @@ impl WorkerMediaPipeline {
         })
     }
 
-    /// Fingerprint for the supported pixel-less SGLang Decode contract.
+    /// A hash of the settings that shape the media output, for the models whose SGLang decode can
+    /// run without pixels; `None` for every other model.
     pub fn sglang_identity_key(&self) -> Option<&str> {
         self.sglang_identity_key.as_deref()
     }
@@ -956,8 +788,8 @@ impl WorkerMediaPipeline {
         self.pixel_format
     }
 
-    /// The per-request item limits in force and what set each, for the
-    /// startup log: `image=8 (the engine's --limit-mm-per-prompt), ...`.
+    /// The per-request item limits in force and what set each, for the startup log: `image=8 (the
+    /// engine's --limit-mm-per-prompt), ...`.
     pub fn item_limits_summary(&self) -> String {
         let mut limits: Vec<String> = self
             .item_limits
@@ -984,8 +816,8 @@ impl WorkerMediaPipeline {
         self.encoder_budget
     }
 
-    /// Process one request's references against its prompt, which carries
-    /// one un-expanded anchor token per item as the Router sent it.
+    /// Process one request's references against its prompt, which carries one un-expanded anchor
+    /// token per item as the Router sent it.
     pub async fn process(
         &self,
         prompt_token_ids: Vec<u32>,
@@ -1018,8 +850,8 @@ impl WorkerMediaPipeline {
         })
     }
 
-    /// Run the shared fetch, sampling and token expansion pipeline, then
-    /// encode SGLang's processor output rather than vLLM's feature contract.
+    /// Run the shared fetch, sampling and token expansion pipeline, then encode SGLang's processor
+    /// output rather than vLLM's feature contract.
     pub async fn process_sglang(
         &self,
         prompt_token_ids: Vec<u32>,
@@ -1038,8 +870,6 @@ impl WorkerMediaPipeline {
             .saturating_add(llm_multimodal::buffer_pool::idle_capacity_bytes())
     }
 
-    /// Preprocess items for Managed E into compact metadata + zero-copy `/dev/shm` (or inline)
-    /// pixel bytes with Rust BLAKE3 item hashes, avoiding protobuf pixel serialization.
     /// Returns the artifact and the host bytes to retain during its native handoff.
     pub async fn process_sglang_encoder_compact(
         &self,
@@ -1110,7 +940,6 @@ impl WorkerMediaPipeline {
         })
     }
 
-    /// Share SGLang assembly while applying a visual dtype only when explicitly supplied.
     async fn process_sglang_with_wire_dtype(
         &self,
         prompt_token_ids: Option<Vec<u32>>,
@@ -1138,7 +967,6 @@ impl WorkerMediaPipeline {
         Ok((output.expanded_token_ids, inputs.0, inputs.1))
     }
 
-    /// Fetch and expand media using the destination engine's format and alpha policy.
     async fn process_inputs(
         &self,
         prompt_token_ids: Vec<u32>,
@@ -1156,7 +984,6 @@ impl WorkerMediaPipeline {
         .await
     }
 
-    /// Shared fetch, placeholder synthesis/validation, and preprocessing core.
     async fn process_inputs_inner(
         &self,
         prompt_token_ids: Option<Vec<u32>>,
@@ -1178,9 +1005,7 @@ impl WorkerMediaPipeline {
             .collect::<Result<Vec<_>, _>>()?;
         let plan = MediaPlan::new(parts);
         let tokenizer = self.tokenizer.as_ref();
-        // This worker holds requests to its own engine's limits through the
-        // components' limit overrides; there is no fleet to consult here.
-        let placeholders = prepare_placeholder_tokens(
+        let (placeholders, model_config) = prepare_placeholder_tokens(
             &plan,
             &self.model_id,
             tokenizer,
@@ -1208,12 +1033,10 @@ impl WorkerMediaPipeline {
             &self.components,
             CONFIG_KEY,
             &self.model_dir,
+            Some(model_config),
             image_wire_dtype,
-            // In-process: the tensors ride no gRPC message of this worker's
-            // own; the framing of the hop that carries them answers.
             None,
             super::transparency::runtime_transparency_policy(runtime),
-            // Its configs carry the overlay of its runtime from its build.
             None,
             self.encoder_budget,
             pixels,
@@ -1223,15 +1046,6 @@ impl WorkerMediaPipeline {
         Ok(output)
     }
 
-    /// The content part for one item, with the checks the Python servicer
-    /// makes before fetching: a scheme this worker fetches, an inline payload
-    /// under the cap, a modality the pipeline takes. The cap's message names
-    /// the worker as the flag's owner: the router relays the refusal in its
-    /// 400, and its own per-item input bound (`SMG_*_MAX_INPUT_BYTES`, 256 MiB
-    /// by default) is checked earlier with a message of its own, so a reader
-    /// of either knows which launcher to set. The item's hints become the
-    /// part's, as the Router's request would have carried them; a sampling
-    /// rate on an image is refused, since an image part has none.
     fn part(
         &self,
         index: usize,
@@ -1249,8 +1063,6 @@ impl WorkerMediaPipeline {
         }
         if let (Some(cap), Some(size)) = (self.max_item_bytes, data_url_payload_bytes(&item.url)) {
             if size > cap {
-                // The request's own media, under the code the pipeline answers
-                // for a payload over a size cap.
                 return Err(WorkerMediaError::Media {
                     fault: WorkerMediaFault::Client,
                     code: MediaErrorCode::TooLarge,
@@ -1291,8 +1103,6 @@ impl WorkerMediaPipeline {
     }
 }
 
-/// Synthesize one anchor token per media item in `plan` using the model spec's
-/// resolved placeholder tokens so Managed E does not depend on `hf_config` heuristics.
 fn synthesize_anchor_token_ids(
     plan: &MediaPlan,
     placeholders: &super::plan::PlaceholderTokens,
@@ -1331,9 +1141,6 @@ fn synthesize_anchor_token_ids(
     Ok(token_ids)
 }
 
-/// The model's configs with `kwargs` laid over each preprocessor config, or
-/// `None` when there are none. A key the config has no field for is refused:
-/// the engine's own processor would have honoured it, this pipeline cannot.
 fn apply_processor_kwargs(
     loaded: &MultimodalModelConfig,
     kwargs: &serde_json::Map<String, serde_json::Value>,
@@ -1378,14 +1185,6 @@ fn apply_processor_kwargs(
     )))
 }
 
-/// Whose fault a pipeline failure is, from the typed error in its chain: a
-/// fetch or decode failure is the media's, by the connector's own reading of
-/// it (the request's, or its host's for now) and under the connector's code
-/// (the verdict the router-side pipeline answers directly, see
-/// `multimodal::processing_failed_response`); an image size or preprocessing
-/// transform refusal (other than allocator or CPU-budget refusal) is the
-/// request's media too; a bad part or a prompt the anchors do not fit or an
-/// item above the engine's encoder budget the caller's; anything else ours.
 fn classify(error: anyhow::Error) -> WorkerMediaError {
     let message = format!("{error:#}");
     if error.chain().any(|cause| {
@@ -1409,7 +1208,6 @@ fn classify(error: anyhow::Error) -> WorkerMediaError {
         }
         return classify_fetch(fetch, message);
     }
-    // The request's media, as a decoder's refusal of it is.
     if super::process::ImageSizeRefused::is(&error) {
         return WorkerMediaError::Media {
             fault: WorkerMediaFault::Client,
@@ -1417,9 +1215,6 @@ fn classify(error: anyhow::Error) -> WorkerMediaError {
             message,
         };
     }
-    // Preserve typed transform refusals (e.g. aspect ratio or video frame
-    // shape mismatches) as client media faults instead of falling through to
-    // 500 Internal; allocator refusal remains internal.
     if let Some(transform) = error
         .chain()
         .find_map(|cause| cause.downcast_ref::<TransformError>())
@@ -1449,17 +1244,12 @@ fn classify(error: anyhow::Error) -> WorkerMediaError {
         Some(MultiModalError::UnsupportedContent(_) | MultiModalError::Validation(_)) => {
             WorkerMediaError::Invalid(message)
         }
-        // A tracker task that died, or nothing typed at all.
         Some(MultiModalError::Join(_) | MultiModalError::Media(_)) | None => {
             WorkerMediaError::Internal(message)
         }
     }
 }
 
-/// Whose fault an assembly error is: the typed refusal of normalized floats
-/// by a worker that normalizes on device is the request's (the client can
-/// send images the processor gives as bytes), as the router-side pipeline
-/// answers it; anything else in assembly is ours.
 fn classify_assembly(error: anyhow::Error) -> WorkerMediaError {
     let message = format!("{error:#}");
     if error
@@ -1493,15 +1283,10 @@ mod tests {
 
     use super::{super::process::VideoDecoderUnavailable, *};
 
-    /// Set to a non-empty value where the video tools must be installed (CI sets
-    /// it on the shards that install ffmpeg): the tests that decode a clip then
-    /// fail, instead of skipping, when ffmpeg or ffprobe is missing. The
-    /// multimodal crate's tests read the same variable.
+    /// Set to a non-empty value, the tests that decode a clip fail instead of skipping when ffmpeg
+    /// or ffprobe is missing.
     const REQUIRE_VIDEO_TOOLS: &str = "SMG_REQUIRE_VIDEO_TOOLS";
 
-    /// Whether ffmpeg and ffprobe run on this host. Where they do not, a failure
-    /// under [`REQUIRE_VIDEO_TOOLS`], else a skip said on stderr; the multimodal
-    /// crate's test support carries the same rule.
     #[expect(
         clippy::print_stderr,
         reason = "a skip says so; the harness shows it under --nocapture"
@@ -1535,10 +1320,6 @@ mod tests {
         vec![WorkerMediaItem::new(Modality::Image, "data:image/png;base64,AAAA".to_string()); count]
     }
 
-    /// The settings every pipeline test starts from: a model at `model_dir`
-    /// served under its own path, normalized pixels in bfloat16, one-second
-    /// fetch timeouts, and no limit, budget or override of any kind; a test
-    /// names the fields it is about.
     pub(super) fn pipeline_settings(model_dir: &str) -> WorkerMediaSettings {
         WorkerMediaSettings {
             model_dir: model_dir.to_string(),
@@ -1562,9 +1343,6 @@ mod tests {
         }
     }
 
-    /// The engine's `--limit-mm-per-prompt` caps the pipeline's own limits
-    /// (`--mm-max-items`, the environment override, the spec's), which keep
-    /// their precedence below it; without an engine limit nothing changes.
     #[test]
     fn engine_limits_cap_the_pipelines_own_limits() {
         use ItemLimitSource::{Engine, Env, Flag, Spec};
@@ -1596,10 +1374,6 @@ mod tests {
         assert_eq!(effective[&Modality::Video], at(8, Spec));
     }
 
-    /// The assembly's refusal of normalized floats by a worker that
-    /// normalizes on device is the request's error (a 400 through the
-    /// servicer), as on the router-side pipeline; any other assembly error
-    /// stays this worker's own.
     #[test]
     fn the_float_refusal_is_the_requests_error_and_other_assembly_errors_ours() {
         let refusal = anyhow::Error::new(FloatsForDeviceNormalization).context("assembly");
@@ -1634,7 +1408,6 @@ mod tests {
             "{message}"
         );
         assert!(check_item_counts(&image_items(1), &limits).is_ok());
-        // A modality without a limit here is the spec's to validate.
         let videos =
             vec![
                 WorkerMediaItem::new(Modality::Video, "data:video/mp4;base64,AAAA".to_string());
@@ -1643,9 +1416,6 @@ mod tests {
         assert!(check_item_counts(&videos, &limits).is_ok());
     }
 
-    /// End to end on a pipeline: nine images against an engine limit of one
-    /// are refused before any fetch, with the limit in the message; one image
-    /// goes on into the pipeline.
     #[tokio::test]
     async fn pipeline_refuses_more_images_than_the_engine_takes() {
         let dir = std::env::temp_dir().join(format!(
@@ -1672,7 +1442,6 @@ mod tests {
             pipeline.item_limits_summary(),
             "image=1 (the engine's --limit-mm-per-prompt)"
         );
-        // The engine's encoder budget reaches the pipeline as given.
         assert_eq!(pipeline.encoder_budget(), Some(192_000));
 
         let error = pipeline
@@ -1698,15 +1467,9 @@ mod tests {
         std::fs::remove_dir(dir).unwrap();
     }
 
-    /// End to end on a pipeline, against the engine's encoder budget: an
-    /// image the llava processor turns into 576 feature tokens is refused
-    /// against a budget of 575, one token under it, with both numbers in the
-    /// message, and admitted through the whole pipeline against a budget of
-    /// 576, exactly at it (the admitted path is the one it was).
     #[tokio::test]
     async fn pipeline_refuses_an_item_above_the_engines_encoder_budget() {
         const PIXEL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
-        // The processor registry resolves the family from the model id.
         let dir = tempfile::Builder::new()
             .prefix("llava-1.5-")
             .tempdir()
@@ -1799,7 +1562,6 @@ mod tests {
         assert_ne!(pixels, vllm_pixels);
     }
 
-    /// Build an isolated processor registry with explicit model tokens.
     async fn vision_test_pipeline(
         config: &str,
         tokens: &[(&str, u32)],
@@ -1835,8 +1597,6 @@ mod tests {
         (dir, pipeline)
     }
 
-    /// The GLM pipeline the video tests share: the family's image tokens, its
-    /// video token and the pieces of a frame timestamp.
     async fn glm_video_test_pipeline() -> (tempfile::TempDir, WorkerMediaPipeline) {
         vision_test_pipeline(
             r#"{"model_type":"glm53_flash","image_token_id":32000}"#,
@@ -1890,7 +1650,6 @@ mod tests {
         }) if message.contains("aspect ratio < 200:1")));
     }
 
-    /// A blank 56x56 PNG as an image item.
     fn blank_png_item() -> WorkerMediaItem {
         blank_png_item_with_size(56, 56)
     }
@@ -1910,7 +1669,6 @@ mod tests {
         )
     }
 
-    /// The one-second test clip as a video item.
     fn testsrc_video_item() -> WorkerMediaItem {
         use base64::{engine::general_purpose::STANDARD, Engine};
         let video = include_bytes!(concat!(
@@ -1924,7 +1682,6 @@ mod tests {
     }
 
     #[tokio::test]
-    /// Compare BF16 pixels with an independent nearest-even reference and unchanged metadata.
     async fn sglang_worker_bfloat16_rounds_once_and_preserves_metadata() {
         use base64::{engine::general_purpose::STANDARD, Engine};
         let (_dir, mut pipeline) = vision_test_pipeline(
@@ -1968,7 +1725,6 @@ mod tests {
         assert_eq!(bf.dtype, "bfloat16");
         assert_eq!(float.shape, bf.shape);
         assert_eq!(float.data.len(), bf.data.len() * 2);
-        // Independent IEEE round-to-nearest-even reference for these finite values.
         for (source, actual) in float
             .data
             .as_chunks::<4>()
@@ -1989,10 +1745,6 @@ mod tests {
             .contains("media dtype"));
     }
 
-    /// The identity a worker-side prefill returns to its decode side is the
-    /// batch through the shared pixel-less rule: the expanded prompt, no
-    /// pixels, the inline grid alone of the tensors, the hashes and the
-    /// placeholders as sent. A caller that wants no identity gets none.
     #[tokio::test]
     async fn the_worker_side_identity_is_the_batch_without_its_pixels() {
         let (_dir, pipeline) = vision_test_pipeline(
@@ -2031,9 +1783,6 @@ mod tests {
         assert_eq!(stripped.im_token_id, batch.im_token_id);
         assert_eq!(stripped.batched_keys, ["image_grid_thw"]);
         assert_eq!(stripped.keep_on_cpu_keys, ["image_grid_thw"]);
-        // This family lays its pixels out flat: they are named in `flat_keys`
-        // with their sizes tensor, never in `batched_keys`, and the identity
-        // drops the entry with the pixels.
         assert!(batch.flat_keys.contains_key("pixel_values"));
         assert!(stripped.flat_keys.is_empty());
 
@@ -2044,16 +1793,12 @@ mod tests {
         assert!(output.identity.is_none());
     }
 
-    /// Grouped references retain per-modality anchors in interleaved prompts.
-    /// Runs where ffmpeg and ffprobe are installed, skips elsewhere.
     #[tokio::test]
     async fn sglang_mixed_media_preserves_interleaved_anchors() {
         if !video_tools_available() {
             return;
         }
         let (_dir, pipeline) = glm_video_test_pipeline().await;
-        // Match the reference adapter: URLs grouped by modality, while the
-        // actual prompt interleaves media in either order.
         let image = blank_png_item();
         let video = testsrc_video_item();
         for prompt in [
@@ -2106,8 +1851,6 @@ mod tests {
         }
     }
 
-    /// Check real video sampling, timestamps and temporal patch offsets across engines.
-    /// Runs where ffmpeg and ffprobe are installed, skips elsewhere.
     #[tokio::test]
     async fn sglang_glm_video_preserves_tensors_and_temporal_patch_offsets() {
         if !video_tools_available() {
@@ -2163,11 +1906,6 @@ mod tests {
         assert_eq!(&sglang.pixel_values.as_ref().unwrap().data, pixels);
     }
 
-    /// The identity of a request spanning two modalities strips its extra
-    /// batch by the same rule as the first: the video batch rides without
-    /// its pixels, with its inline grid tensors alone, and with its hashes
-    /// and placeholders as sent. Runs where ffmpeg and ffprobe are
-    /// installed, skips elsewhere.
     #[tokio::test]
     async fn the_worker_side_identity_strips_the_extra_batch_too() {
         if !video_tools_available() {
@@ -2213,9 +1951,7 @@ mod tests {
         assert_eq!(extra.mm_placeholders, video_batch.mm_placeholders);
         assert_eq!(extra.modality, video_batch.modality);
         assert_eq!(extra.im_token_id, video_batch.im_token_id);
-        // The key lists shrink to the tensors that stay: the pixels' entry
-        // goes, the two grids keep theirs. Pinned whole: an emptied list
-        // passes any check over its members.
+        // Pinned whole: an emptied list passes any check over its members.
         let mut batched: Vec<&String> = extra.batched_keys.iter().collect();
         batched.sort();
         assert_eq!(batched, ["video_grid_thw", "video_second_per_grid"]);
@@ -2232,7 +1968,6 @@ mod tests {
         assert!(first.flat_keys.is_empty());
     }
 
-    /// Only GLM with both tokenizer files can advertise the pixel-less contract.
     #[tokio::test]
     async fn sglang_reuse_requires_supported_processor_and_complete_fingerprint() {
         for model_type in ["glm53_flash", "llava", "deepseek_v41"] {
@@ -2267,7 +2002,6 @@ mod tests {
         }
     }
 
-    /// Reuse follows the tokenizer actually loaded, including a separate local directory.
     #[tokio::test]
     async fn sglang_fingerprint_uses_resolved_tokenizer_directory() {
         let model = tempfile::tempdir().unwrap();
@@ -2302,8 +2036,6 @@ mod tests {
         assert!(missing.sglang_identity_key().is_none());
     }
 
-    /// The Rust servicer runs the router's source policy, preserves the resulting
-    /// patch grid through preprocessing and emits exactly that many image tokens.
     #[tokio::test]
     async fn minimax_worker_resizes_once_from_source_geometry() {
         use base64::{engine::general_purpose::STANDARD, Engine};
@@ -2360,8 +2092,6 @@ mod tests {
                 output.batches[0].pixel_values.as_ref().unwrap().shape,
                 vec![(tokens * 4) as u32, 1176]
             );
-            // The same cap on the worker's own item is applied as the router
-            // applies it below.
             let hinted = WorkerMediaItem {
                 hints: MediaItemHints {
                     max_long_side_pixel: Some(1000),
@@ -2383,10 +2113,6 @@ mod tests {
                 router_tokens,
                 "{width}x{height}: the worker applies the item's cap"
             );
-            // The router also accepts a non-grid request cap, before handing
-            // the aligned dimensions to the same cached image processor, and
-            // reads the same in front of SGLang pools: no loader stands ahead
-            // of its pipeline.
             for runtime in [None, Some(RuntimeType::Sglang)] {
                 let plan = MediaPlan::new(vec![MediaContentPart::ImageUrl {
                     url: item.url.clone().into(),
@@ -2402,6 +2128,7 @@ mod tests {
                     &pipeline.components,
                     CONFIG_KEY,
                     &pipeline.model_dir,
+                    None,
                     pipeline.assembly.image_wire_dtype(),
                     None,
                     llm_multimodal::TransparencyPolicy::CompositeOverWhite,
@@ -2423,11 +2150,6 @@ mod tests {
         }
     }
 
-    /// The inline payload cap sizes a `data:` URL by the shared rule: the
-    /// scheme's case does not matter, so an uppercase scheme cannot slip a
-    /// payload past `--mm-max-item-bytes` that the router and the servicer
-    /// refuse; the refusal names the worker as the flag's owner and is the
-    /// request's own media, under the size code.
     #[tokio::test]
     async fn pipeline_caps_an_inline_payload_whatever_the_scheme_case() {
         let dir = std::env::temp_dir().join(format!(
@@ -2476,7 +2198,6 @@ mod tests {
         std::fs::remove_dir(dir).unwrap();
     }
 
-    /// The hints of `max_long_side_pixel` and `fps`.
     fn hints(max_long_side_pixel: Option<u32>, fps: Option<f64>) -> MediaItemHints {
         MediaItemHints {
             max_long_side_pixel,
@@ -2485,9 +2206,6 @@ mod tests {
         }
     }
 
-    /// An item's hints become its content part's, as the Router's request
-    /// would carry them; a sampling rate on an image is refused before any
-    /// fetch, since an image part has none.
     #[tokio::test]
     async fn an_items_hints_become_its_content_parts() {
         let (_dir, pipeline) = glm_video_test_pipeline().await;
@@ -2536,14 +2254,6 @@ mod tests {
         );
     }
 
-    /// The worker holds an item's hints to the bounds the Router's pipeline
-    /// holds them to, as the request's own media fault the Router answers a
-    /// 400 `invalid_multimodal_request` for: a video's rate outside 0.2 to
-    /// 5 fps, a frame cap outside 150 to 3584 pixels or off the 28-pixel
-    /// grid, an image cap off that grid. A process with no video decoder
-    /// refuses a video part up front, so the video cases run where ffmpeg
-    /// and ffprobe are installed and skip elsewhere; the image case runs on
-    /// every host.
     #[tokio::test]
     async fn a_hint_out_of_the_pipelines_bounds_is_the_requests_media_fault() {
         let (_dir, pipeline) = glm_video_test_pipeline().await;
@@ -2608,7 +2318,6 @@ mod tests {
 
     #[test]
     fn data_url_payload_size_is_estimated_like_the_python_servicer() {
-        // The shared estimator counts base64 padding, as the servicer does.
         assert_eq!(
             data_url_payload_bytes("data:image/png;base64,AAAA"),
             Some(3)
@@ -2621,13 +2330,6 @@ mod tests {
         assert_eq!(data_url_payload_bytes("https://example.com/x.png"), None);
     }
 
-    /// A fetch that ran out of its budget is the media host's fault for now
-    /// (a fetch failure to the client); a reference the request got wrong is
-    /// the request's own, refused as sent; neither is the worker's; a clip
-    /// over the decoded-size cap is
-    /// the request's own under the size code; a scratch file that failed on
-    /// this side and a decoder this side cannot start are the worker's own,
-    /// as is a failure with no connector error in its chain.
     #[test]
     fn fetch_failures_are_classified_by_fault() {
         for error in [
@@ -2695,10 +2397,6 @@ mod tests {
         assert!(matches!(classify(decoder), WorkerMediaError::Internal(_)));
         let other = anyhow::anyhow!("preprocess failed");
         assert!(matches!(classify(other), WorkerMediaError::Internal(_)));
-        // A video part on a worker whose host lacks the video decoder is
-        // refused up front as this host's own fault (INTERNAL on the wire),
-        // which the router replays on another worker, as the decode's
-        // DecoderUnavailable was before the short-circuit.
         let no_decoder = anyhow::Error::new(VideoDecoderUnavailable {
             why: "ffmpeg executable not found; install ffmpeg to decode video_url inputs",
         })
@@ -2707,8 +2405,6 @@ mod tests {
             classify(no_decoder),
             WorkerMediaError::Internal(message) if message.contains("ffmpeg executable not found")
         ));
-        // An item above the engine's encoder budget is the caller's, with the
-        // item's size and the budget in the message, at any depth of the chain.
         let over_budget = anyhow::Error::new(ItemOverEncoderBudget {
             modality: Modality::Video,
             position: 1,
@@ -2724,7 +2420,6 @@ mod tests {
                 if message.contains("192001 feature tokens (900 sampled frames)")
                     && message.contains("192000-token encoder budget")
         ));
-        // A size the processor's rule refuses is the request's media.
         let size = anyhow::Error::new(super::super::process::ImageSizeRefused("thin".into()))
             .context("Failed to process the plan");
         assert!(matches!(
@@ -2735,9 +2430,6 @@ mod tests {
                 ..
             }
         ));
-        // Client-side preprocessing transform refusals (direct or wrapped in
-        // PreprocessingError) stay client media faults; allocator ReserveRefused
-        // remains internal, and CpuBudgetExhausted remains resource exhausted.
         for error in [
             anyhow::Error::new(TransformError::EmptyBatch),
             anyhow::Error::new(TransformError::InvalidShape {
@@ -2794,7 +2486,6 @@ mod tests {
             WorkerMediaError::ResourceExhausted(_)
         ));
     }
-    /// SGLang follows its day-0 source geometry and advertises pixel-less Decode reuse.
     #[tokio::test]
     async fn sglang_minimax_matches_day0_image_geometry_and_reuse_contract() {
         use base64::{engine::general_purpose::STANDARD, Engine};
@@ -2813,8 +2504,6 @@ mod tests {
             ("]<]end of image[>[", 32002),
         ]));
         let settings = pipeline_settings(dir.path().to_str().unwrap());
-        // The same checkpoint must keep the pre-existing vLLM defaults. Native
-        // source-policy overrides belong only to the explicit SGLang constructor.
         let vllm = WorkerMediaPipeline::new(settings.clone(), tokenizer.clone())
             .await
             .unwrap();
@@ -2844,7 +2533,6 @@ mod tests {
             loaded.video_preprocessor_config.as_ref().unwrap().do_resize,
             Some(false)
         );
-        // The family's entry stamps a video only where its config carries the mark.
         assert_eq!(
             loaded
                 .video_preprocessor_config
@@ -2889,9 +2577,6 @@ mod tests {
         }
     }
 
-    /// Managed SGLang encoder compact preprocessing honors `WorkerMediaItem.detail`
-    /// (`low` = 672, `auto` = 2016, `high` = 3584) on MiniMax-M3 images and keeps
-    /// distinct item hashes per tier.
     #[tokio::test]
     async fn sglang_minimax_encoder_compact_applies_image_detail_tiers() {
         use base64::{engine::general_purpose::STANDARD, Engine};
@@ -2953,10 +2638,6 @@ mod tests {
         assert_ne!(item_hashes[1], item_hashes[2]);
     }
 
-    /// A Step3-VL checkpoint on an SGLang worker takes SGLang's crop window
-    /// boundary, on a vLLM worker vLLM's: a 728 x 728 image expands to the
-    /// view alone (169 image tokens, 171 in its layout) on the one, and to the
-    /// view and four crops (493, 504) on the other.
     #[tokio::test]
     async fn step3_vl_takes_the_crop_window_boundary_of_the_workers_engine() {
         let (dir, tokenizer, url) = step3_checkpoint("step3_vl");
@@ -2978,10 +2659,6 @@ mod tests {
         assert_eq!(image_reading(&sglang), (169, 171 + 2));
     }
 
-    /// A Step5-VL checkpoint, served by the same processor, keeps the crop
-    /// window of the configs as they stand: a 728 x 728 image expands to the
-    /// view and four crops (493 image tokens, 504 in its layout) on an SGLang
-    /// worker and for SGLang pools alike.
     #[tokio::test]
     async fn step5_vl_keeps_the_crop_window_of_its_configs_on_sglang() {
         let (dir, tokenizer, url) = step3_checkpoint("step5_vl");
@@ -3001,11 +2678,6 @@ mod tests {
         );
     }
 
-    /// The router's own pipeline reads the crop window boundary of the one
-    /// runtime the request's pools run: a 728 x 728 Step3-VL image expands to
-    /// the view alone (169 image tokens, 171 in its layout) for SGLang pools,
-    /// to the view and four crops (493, 504) for vLLM pools, and as the
-    /// configs stand (493, 504) where the pools mix runtimes.
     #[tokio::test]
     async fn the_routers_pipeline_takes_the_crop_window_boundary_of_the_pools_runtime() {
         let (dir, tokenizer, url) = step3_checkpoint("step3_vl");
@@ -3026,9 +2698,6 @@ mod tests {
         }
     }
 
-    /// A checkpoint of the Step3-VL processor under `model_type` in a
-    /// temporary directory, the tokenizer of its image tokens, and a 728 x
-    /// 728 image as a data URL.
     fn step3_checkpoint(model_type: &str) -> (tempfile::TempDir, Arc<MockTokenizer>, String) {
         use base64::{engine::general_purpose::STANDARD, Engine};
         let dir = tempfile::tempdir().unwrap();
@@ -3059,13 +2728,10 @@ mod tests {
         (dir, tokenizer, url)
     }
 
-    /// The image tokens of a prompt and its length.
     fn image_reading(ids: &[u32]) -> (usize, usize) {
         (ids.iter().filter(|&&id| id == 128001).count(), ids.len())
     }
 
-    /// [`image_reading`] of the prompt the router's pipeline expands for one
-    /// image at `url`, for pools that run `runtime`.
     async fn routed_reading(
         pipeline: &WorkerMediaPipeline,
         url: &str,
@@ -3085,6 +2751,7 @@ mod tests {
             &pipeline.components,
             CONFIG_KEY,
             &pipeline.model_dir,
+            None,
             pipeline.assembly.image_wire_dtype(),
             None,
             llm_multimodal::TransparencyPolicy::CompositeOverWhite,
@@ -3136,8 +2803,6 @@ mod processor_kwargs_tests {
         );
     }
 
-    /// A knob the engine's processor takes and this pipeline has no field
-    /// for would silently change the pixels; it is refused by name.
     #[test]
     fn unknown_processor_kwargs_are_refused_by_name() {
         let loaded = MultimodalModelConfig::new(
@@ -3162,8 +2827,6 @@ mod unsupported_model_tests {
 
     use super::{tests::pipeline_settings, *};
 
-    /// A spec whose encoder inputs vLLM does not read never preprocesses for
-    /// this vLLM worker: the pipeline refuses to start.
     #[tokio::test]
     async fn a_spec_vllm_cannot_read_is_refused_at_startup() {
         let dir = tempfile::tempdir().unwrap();
@@ -3183,10 +2846,6 @@ mod unsupported_model_tests {
         assert!(message.contains("--mm-processor inprocess"), "{message}");
     }
 
-    /// A family without a spec is refused in the terms an operator acts on:
-    /// the model type and architectures, the served name, the families the
-    /// pipeline supports and the modes that would start the deployment; the
-    /// loader's directory (a cache path under a streaming loader) comes last.
     #[tokio::test]
     async fn a_family_without_a_spec_is_refused_by_model_type_with_the_supported_families() {
         let dir = tempfile::tempdir().unwrap();
@@ -3221,7 +2880,6 @@ mod unsupported_model_tests {
         );
     }
 
-    /// A served name that is the path itself is not repeated.
     #[test]
     fn the_served_name_is_omitted_when_it_is_the_path() {
         let settings = WorkerMediaSettings {
@@ -3241,8 +2899,6 @@ mod unsupported_model_tests {
         );
     }
 
-    /// A loader rule the pipeline cannot follow refuses only a spec that
-    /// samples the way the loader does; the rate-based samplers never did.
     #[test]
     fn a_loader_rule_refuses_only_a_spec_that_samples_like_the_loader() {
         let loader = FrameSampling::UpTo { max_frames: 32 };
@@ -3271,12 +2927,6 @@ mod unsupported_model_tests {
         assert_eq!(loader_rule_conflict(None, "gemma4", loader), None);
     }
 
-    /// A start that states a loader rate walks a clip of the interval walk at
-    /// that rate, the rate the engine's own loader reads: a clip of twelve
-    /// seconds gives 25 frames at the rate 2 where the spec's default of 1
-    /// gives 13.
-    /// A value the loader takes for no rate, a start that states none and
-    /// every other sampler keep the default.
     #[tokio::test]
     async fn the_interval_walk_follows_the_rate_the_start_states() {
         let dir = tempfile::Builder::new()
@@ -3335,10 +2985,6 @@ mod unsupported_model_tests {
         );
     }
 
-    /// A stated rate the interval walk does not take is named in one warning
-    /// with its key and the range, zero and the negatives too. The engine's
-    /// own default, `-1`, and a rate inside the range, its edges included,
-    /// stay silent.
     #[test]
     fn a_start_rate_the_interval_walk_does_not_take_is_warned() {
         use crate::observability::logging::test_support::every_line;
@@ -3377,12 +3023,6 @@ mod unsupported_model_tests {
         }
     }
 
-    /// A family on the engine's default loader passes the rules that loader
-    /// never reads: the kwarg naming that loader itself, a non-positive rate
-    /// (no rate to it, as its own default is) and the keys of the loaders the
-    /// engine registers for a processor class; a rule it does read is refused
-    /// beside them, alone in the message, and a rate it cannot read counts as
-    /// one.
     #[test]
     fn a_default_loader_family_passes_the_keys_its_loader_never_reads() {
         let loader = FrameSampling::UpTo { max_frames: 32 };
@@ -3430,12 +3070,6 @@ mod unsupported_model_tests {
         }
     }
 
-    /// A family whose loader the engine registers for its processor class
-    /// (the stepped groups of the Qwen2-VL line and of Qwen3-Omni) is refused
-    /// for a launch-flag rule, which reaches that loader, and not for the
-    /// environment variable, which names the engine's default loader alone;
-    /// the refusal names the flag rules only. The default-loader family keeps
-    /// refusing both.
     #[test]
     fn a_per_class_loader_family_is_refused_for_the_flag_rules_alone() {
         let stepped = FrameSampling::SteppedGroups {
@@ -3445,8 +3079,6 @@ mod unsupported_model_tests {
         let environment = "VLLM_VIDEO_LOADER_BACKEND=opencv_dynamic";
         let both = "VLLM_VIDEO_LOADER_BACKEND=opencv_dynamic; --media-io-kwargs video.fps=2";
         for family in ["qwen_vl", "qwen3_omni"] {
-            // An explicit kwarg swaps the per-class loader whatever it names,
-            // the default loader included.
             for flag in [
                 "--media-io-kwargs video.fps=1",
                 "--media-io-kwargs video.fps=0",
@@ -3486,15 +3118,6 @@ mod unsupported_model_tests {
         assert_eq!(loader_rule_conflict(None, "qwen_vl", stepped), None);
     }
 
-    /// The GLM-5 family samples by the rate walk of its own loader, which the
-    /// engine registers for the family's video processor class: a launch-flag
-    /// rule reaches that loader (`video.fps` moves the walk's rate,
-    /// `max_frames` and `temporal_patch_size` its bounds, an explicit
-    /// `video.video_backend` replaces the loader, the default one included;
-    /// `min_frames`, which that loader ignores, is refused with them rather
-    /// than told apart by key) and the environment variable never does, so the
-    /// family is refused for the flag rules alone, like the stepped-groups
-    /// families.
     #[test]
     fn the_rate_walk_family_is_refused_for_the_flag_rules_alone() {
         let walk = FrameSampling::RateWalk {
@@ -3534,15 +3157,6 @@ mod unsupported_model_tests {
         assert_eq!(loader_rule_conflict(None, "glm53_flash", walk), None);
     }
 
-    /// The Qwen3-VL family samples by the rounded even spread of its own
-    /// loader, which the engine registers for the family's video processor
-    /// class: a launch-flag rule reaches that loader (`video.fps` moves its
-    /// rate, a non-positive one included, `min_frames` and `max_frames` its
-    /// bounds, an explicit `video.video_backend` replaces the loader, the
-    /// default one included; `temporal_patch_size`, which that loader ignores,
-    /// is refused with them rather than told apart by key) and the environment
-    /// variable never does, so the family is refused for the flag rules alone,
-    /// like the stepped-groups and rate-walk families.
     #[test]
     fn the_even_rounded_family_is_refused_for_the_flag_rules_alone() {
         let spread = FrameSampling::EvenRounded;
@@ -3580,12 +3194,6 @@ mod unsupported_model_tests {
         assert_eq!(loader_rule_conflict(None, "qwen3_vl", spread), None);
     }
 
-    /// A rule that resamples the engine's default loader's frames at a rate
-    /// takes those frames as that loader picked them, so the rules the default
-    /// loader reads reach it and the keys that loader never reads pass, as for
-    /// the default loader itself. No family on the registry samples this way
-    /// today (the GLM-5 family moved to its own loader's walk); the variant
-    /// keeps its place in the classification.
     #[test]
     fn a_loader_then_rate_rule_is_refused_like_the_default_loader() {
         let loader_then_rate = FrameSampling::UpToThenRate {
@@ -3620,8 +3228,6 @@ mod unsupported_model_tests {
         );
     }
 
-    /// The loader rule matters only to a pipeline that can be handed a video:
-    /// a spec without the modality or an engine limit of 0 never samples one.
     #[test]
     fn the_loader_rule_is_moot_without_video() {
         let at = |limit| {
@@ -3638,9 +3244,6 @@ mod unsupported_model_tests {
         assert!(serves_video(&at(1)));
     }
 
-    /// Nor is the rate the start states read there: a value the interval
-    /// walk does not take draws no warning from a pipeline that walks no
-    /// clip, and the one warning from a pipeline that can be handed one.
     #[tokio::test]
     async fn a_start_rate_is_read_only_where_a_video_can_be_handed_in() {
         use crate::observability::logging::test_support::every_line;

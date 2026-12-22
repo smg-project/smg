@@ -2,6 +2,12 @@ shows: Under a controller a consistent-hash ring sends all ten overlapping reque
 
 controller: { replicas: [lead] }
 
+gateway:
+  # The gateway places a request by itself when the controller's answer
+  # takes longer than this wait (5 ms unwritten): the cell waits the most
+  # the flag allows.
+  args: [--grand-central-answer-wait-ms, "50"]
+
 workers:
   # Three passes of 100 ms a request: the ten requests of a key overlap.
   - name: a
@@ -31,8 +37,8 @@ expect:
   # Any scorer of load would spread a key's overlapping requests.
   - answers: { of: alpha, status: 200, one_worker: true }
   - answers: { of: beta, status: 200, one_worker: true }
-  # Each of the twenty is placed once. Under a controller a placement is
-  # counted under `ring` or under `controller`, so the count is read across both.
+  # Each of the twenty is placed once by the controller.
   - metric:
       name: smg_worker_selection_total
+      labels: { policy: controller }
       is: 20

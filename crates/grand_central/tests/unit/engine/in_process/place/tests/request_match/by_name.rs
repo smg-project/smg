@@ -1,6 +1,3 @@
-//! `InProcess::place_overriding` reuses the binding lookup's uncached-token estimate
-//! for placement. Recomputing after a cache event could switch to the locked binding.
-
 use std::cell::Cell;
 
 use super::{
@@ -15,14 +12,12 @@ const STOCK: [&str; 2] = [
     r#""filter":["healthy"],"pick":"round-robin""#,
 ];
 
-/// Only the plain hash ring reads the target header here.
 const RING: &str = r#""filter":["healthy"],"score":["consistent-hash"],"pick":"best""#;
 
 fn named_by_estimate(cold: &str, warm: &str, key: &str) -> (&'static InProcess, Arc<ChainIndex>) {
     named_over(STOCK, [cold, warm], key)
 }
 
-/// `cold` and `warm` extend the bindings. No binding names `turns`, and neither matches `x-tier`.
 fn named_over(
     [first, named]: [&str; 2],
     [cold, warm]: [&str; 2],
@@ -70,7 +65,6 @@ fn named(
     (profile, record.expect("the decision is kept").binding)
 }
 
-/// A binding defaults to `locked`, so it ignores a request's profile name.
 #[test]
 fn a_named_request_is_decided_under_the_binding_its_estimate_names() {
     let long: Vec<u32> = (0..1_600).collect();
@@ -91,7 +85,6 @@ fn a_named_request_is_decided_under_the_binding_its_estimate_names() {
     }
 }
 
-/// Preload another prompt so the holder appears in the list's table on both reads.
 #[test]
 fn one_estimate_stands_for_a_named_requests_call() {
     let (engine, index) = named_by_estimate(ALLOWED, "", "");
@@ -120,7 +113,6 @@ fn one_estimate_stands_for_a_named_requests_call() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// The lookup reads `TARGET` once. The second read stores the prompt before placement.
 struct StoresAtItsSecondNumber<'a>(StoresAtItsSecondRead<'a>);
 
 impl HeaderRead for StoresAtItsSecondNumber<'_> {
@@ -132,7 +124,6 @@ impl HeaderRead for StoresAtItsSecondNumber<'_> {
     }
 }
 
-/// Both the cold and named profiles use the plain ring so both reads occur even without a number.
 #[test]
 fn one_estimate_stands_for_a_named_requests_call_beside_a_target_source() {
     let (engine, index) = named_over([RING; 2], [ALLOWED, ""], NUMBERED);
@@ -161,7 +152,6 @@ fn one_estimate_stands_for_a_named_requests_call_beside_a_target_source() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// Even an out-of-range target leaves the locked, non-ring `warm` rotation in force.
 #[test]
 fn a_named_request_with_the_target_header_follows_its_estimated_binding() {
     let (engine, index) = named_by_estimate(ALLOWED, "", NUMBERED);
@@ -192,7 +182,6 @@ fn a_named_request_with_the_target_header_follows_its_estimated_binding() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// Without the tenant cap, both requests would bypass admission at their stated priority.
 #[test]
 fn a_named_request_its_estimate_placed_is_cut_to_its_tenants_band() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},

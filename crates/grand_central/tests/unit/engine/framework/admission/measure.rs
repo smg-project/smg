@@ -1,10 +1,13 @@
-//! The measure of a turn of a band that says `best-fit`, and the sized look of `first-fit` and
-//! `best-fit`: a candidate must fit one worker in each pool.
+use std::{cell::Cell, rc::Rc, sync::atomic::Ordering::SeqCst, time::Duration};
 
 use super::*;
 use crate::{
     document::spec::QueueOrder,
-    engine::framework::admission::{booked::Measure, BandTerms},
+    engine::framework::admission::{
+        at_the_in_flight_read,
+        booked::{Measure, Under},
+        BandTerms,
+    },
 };
 
 pub(super) fn sizing(hold: Hold) -> Hold {
@@ -22,7 +25,6 @@ pub(super) fn sizing(hold: Hold) -> Hold {
     }
 }
 
-/// A part of `tokens` tokens that states no tokens left to prefill.
 fn of(tokens: u32) -> Part {
     Part {
         tokens,
@@ -30,8 +32,6 @@ fn of(tokens: u32) -> Part {
     }
 }
 
-/// A room of `workers` workers under `hold`, with the load limits of `limits` in their order:
-/// each a metric and what a worker holds of it at the most. Each report states a queue of three.
 fn limited(hold: Hold, limits: &'static [(CostTerm, f64)], workers: usize) -> Room {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let rules = move |_: &mut Admitted| {
@@ -47,7 +47,6 @@ fn limited(hold: Hold, limits: &'static [(CostTerm, f64)], workers: usize) -> Ro
     room
 }
 
-/// Restate each worker with three queued requests.
 fn restated(room: &Room) {
     let now = Instant::now();
     let queues: Vec<_> = (0..room.workers.len()).map(|worker| (worker, 3)).collect();
@@ -81,7 +80,6 @@ fn the_measure_is_the_tightest_load_limit_that_sizes_a_request() {
         uncached: 0.0,
         pool: FIRST,
     };
-    // Nothing stands on the worker, and the two stand whole: the first listed.
     assert_eq!(load_limits.measure(0), requests);
 
     // 9 of 10 requests are left, and 600 of 1,000 tokens.
@@ -90,7 +88,6 @@ fn the_measure_is_the_tightest_load_limit_that_sizes_a_request() {
     assert!(load_limits.fits(of(600), FIRST), "a look judges");
     assert_eq!(load_limits.measure(0), tokens, "and no look wrote");
 
-    // 3 of 10 requests are left, and 540 of 1,000 tokens.
     for seed in 2..8 {
         assert!(room.pick(seed, 0, of(10)));
     }
@@ -104,8 +101,8 @@ fn the_measure_is_the_tightest_load_limit_that_sizes_a_request() {
 #[test]
 fn the_measure_reads_the_bands_own_mark() {
     let entry = BandTerms {
-        bands: (-10, -1),
-        reserved_share: 0.5,
+        bands: (-100, -11),
+        limit_percent: 50,
         queue_order: QueueOrder::FirstFit,
         ..BandTerms::default()
     };
@@ -117,7 +114,7 @@ fn the_measure_reads_the_bands_own_mark() {
     let load_limits = &room.load_limits;
     assert!(room.pick(1, 0, of(200)));
     let level = load_limits.hold().entries.level_of(-100);
-    assert_eq!(level, 1, "one reserve lies over the band");
+    assert_eq!(level, 1, "one lowered ceiling at the band");
     assert_eq!(load_limits.measure(0).room, 800.0);
     assert_eq!(load_limits.measure(level).room, 300.0);
 }
@@ -211,7 +208,6 @@ fn a_closed_gate_is_a_full_measure_that_holds_no_part() {
     assert!(!load_limits.measure(0).full(), "one token is left");
     assert!(load_limits.fits(of(1), FIRST));
 
-    // The one worker's turn is out: nobody is left for a second.
     assert!(load_limits.book(of(1), FIRST));
     assert_eq!(load_limits.measure(0), Measure::FULL);
     assert!(!load_limits.fits(of(1), FIRST), "behind the turn out");
@@ -228,11 +224,6 @@ fn a_closed_gate_is_a_full_measure_that_holds_no_part() {
     assert!(!Measure::NONE.full());
 }
 
-/// A part leaves the measure's room less what it adds there, as its
-/// booking counts it. A part that books nothing on the measure's pool
-/// leaves the room whole. A part that asks more than the room cannot fit
-/// there, and leaves nothing to say: but one over the load limit's whole
-/// ceiling may book where the load limit stands low, and leaves none.
 #[test]
 fn a_part_leaves_the_measures_room_less_what_it_adds_there() {
     let tokens = Measure {
@@ -254,7 +245,6 @@ fn a_part_leaves_the_measures_room_less_what_it_adds_there() {
         "another pool"
     );
 
-    // A load limit of two metrics: two for the request, half a token.
     let both = Measure {
         room: 100.0,
         request: 2.0,
@@ -263,8 +253,6 @@ fn a_part_leaves_the_measures_room_less_what_it_adds_there() {
     };
     assert_eq!(both.left_by(of(100), FIRST), Some(48.0));
 
-    // The tokens left to prefill: a part that states them counts by
-    // them, and one that states none counts whole.
     let left = Measure {
         room: 1000.0,
         token: 0.0,
@@ -290,8 +278,6 @@ fn a_part_leaves_the_measures_room_less_what_it_adds_there() {
     assert!(tenths.room < 0.1, "a hair under");
     assert_eq!(tenths.left_by(of(800), FIRST), Some(0.0));
 
-    // A room over the whole ceiling: a part over that ceiling leaves none
-    // there too, whether the room would hold it or not.
     let lifted = Measure {
         room: 2000.0,
         ..tokens
@@ -303,8 +289,6 @@ fn a_part_leaves_the_measures_room_less_what_it_adds_there() {
     assert_eq!(Measure::NONE.left_by(of(800), FIRST), Some(0.0));
 }
 
-/// A room of one worker whose one load limit reads `term` by `weight` and holds `capacity` at
-/// the most, under `hold`, where a ticket waits.
 fn weighted(hold: Hold, term: CostTerm, weight: f64, capacity: f64) -> Room {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let rules = move |_: &mut Admitted| vec![load_limit(&[(term, weight)], capacity, Some(&tally))];
@@ -343,4 +327,250 @@ fn a_part_the_measure_says_cannot_fit_is_refused_by_the_look() {
         }
     }
     assert!(spared > 100, "the measure spared {spared} looks");
+}
+
+#[test]
+fn fits_rejects_dispatched_sends_drained_mid_restate_and_requests_rejudge() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&tally));
+    let room = room_holding(sizing(COUNT_ONLY), |_| vec![rule], 1);
+    let start = Instant::now();
+    room.load_limits.waits(true);
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    let sent = start + Duration::from_secs(1);
+    room.send(&tally, 0, 900, sent);
+
+    assert!(!room.load_limits.fits(of(500), FIRST));
+    assert!(!room.load_limits.fits(of(1001), FIRST));
+    assert!(room.load_limits.fits(of(100), FIRST));
+
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("worker counted by load limit");
+    let seen = Rc::new(Cell::new(None));
+    let (captured, limits, member_in) = (
+        Rc::clone(&seen),
+        Arc::clone(&room.load_limits),
+        Arc::clone(&member),
+    );
+    look::at_the_look(move || {
+        captured.set(Some((
+            limits.fits(of(500), FIRST),
+            limits.fits(of(1001), FIRST),
+            limits.fits(of(100), FIRST),
+            member_in.load.rejudge.load(SeqCst),
+        )));
+    });
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    let woke = room.admitted.restated_of_added(&target, &room.clock, sent);
+
+    let (mid_500, mid_over, mid_100, mid_rejudge) = seen.get().expect("look hook ran");
+    assert!(
+        !mid_500,
+        "500 tokens must not fit behind 900 dispatched mid-restate"
+    );
+    assert!(
+        !mid_over,
+        "oversized ticket must not fit above reopen mark mid-restate"
+    );
+    assert!(
+        !mid_100,
+        "odd restate turn must defer sized fit until post-restate"
+    );
+    assert!(
+        mid_rejudge,
+        "odd-turn rejection must request post-restate rejudge"
+    );
+    assert!(
+        woke,
+        "rejudge must wake waiting sized tickets after restate"
+    );
+    assert!(
+        !member.load.rejudge.load(SeqCst),
+        "restate consumed rejudge"
+    );
+    assert!(!room.load_limits.fits(of(500), FIRST));
+    assert!(!room.load_limits.fits(of(1001), FIRST));
+    assert!(room.load_limits.fits(of(100), FIRST));
+}
+
+#[test]
+fn fits_preserves_limit_percent_and_reopen_hysteresis_across_restate() {
+    let entry = BandTerms {
+        bands: (-100, -11),
+        limit_percent: 60,
+        queue_order: QueueOrder::FirstFit,
+        ..BandTerms::default()
+    };
+    let hold = Hold {
+        entries: BandEntries::of([entry]),
+        ..COUNT_ONLY
+    };
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&tally));
+    let room = room_holding(hold, |_| vec![rule], 1);
+    let start = Instant::now();
+    room.load_limits.waits(true);
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    let level = room.load_limits.hold().entries.level_of(-100);
+    assert_eq!(level, 1);
+
+    let sent = start + Duration::from_secs(1);
+    room.send(&tally, 0, 400, sent);
+    let mid = Rc::new(Cell::new(None));
+    let (captured, limits) = (Rc::clone(&mid), Arc::clone(&room.load_limits));
+    look::at_the_look(move || {
+        captured.set(Some((
+            limits.fits(
+                Under {
+                    part: of(250),
+                    level,
+                },
+                FIRST,
+            ),
+            limits.fits(
+                Under {
+                    part: of(200),
+                    level,
+                },
+                FIRST,
+            ),
+        )));
+    });
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    assert!(room.admitted.restated_of_added(&target, &room.clock, sent));
+    assert_eq!(mid.get(), Some((false, false)));
+    assert!(!room.load_limits.fits(
+        Under {
+            part: of(250),
+            level
+        },
+        FIRST
+    ));
+    assert!(room.load_limits.fits(
+        Under {
+            part: of(200),
+            level
+        },
+        FIRST
+    ));
+
+    // Cross level-1 ceiling (600) with a pick, then release back to 400 (above level-1 reopen 300).
+    assert!(room.pick(1, 0, of(200)));
+    room.admitted.unbook(Key::Seed(1), FIRST);
+    assert!(
+        !room.load_limits.fits(Under { part: of(1), level }, FIRST),
+        "level-1 hysteresis keeps band closed at 400 above reopen mark 300"
+    );
+    assert!(room.load_limits.fits(of(600), FIRST));
+    assert!(!room.load_limits.fits(of(601), FIRST));
+
+    // Oversized ticket at top-level reopen mark (500) still fits once restate finishes.
+    room.send(&tally, 0, 100, sent);
+    let over_mid = Rc::new(Cell::new(None));
+    let (captured, limits) = (Rc::clone(&over_mid), Arc::clone(&room.load_limits));
+    look::at_the_look(move || {
+        captured.set(Some(limits.fits(of(1001), FIRST)));
+    });
+    assert!(room.admitted.restated_of_added(&target, &room.clock, sent));
+    assert_eq!(over_mid.get(), Some(false));
+    assert!(room.load_limits.fits(of(1001), FIRST));
+}
+
+#[test]
+fn fits_retries_when_restate_starts_mid_read() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let in_flight = load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None);
+    let tokens = LoadLimitRule {
+        index: 1,
+        ..load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&tally))
+    };
+    let room: &'static Room = Box::leak(Box::new(room_holding(
+        sizing(COUNT_ONLY),
+        |_| vec![in_flight, tokens],
+        1,
+    )));
+    let start = Instant::now();
+    room.load_limits.waits(true);
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    let sent = start + Duration::from_secs(1);
+    room.send(&tally, 0, 900, sent);
+
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("worker counted by load limit");
+
+    // Restate enters an odd turn and drains sent tokens while `takes` is mid-read.
+    let member_odd = Arc::clone(&member);
+    at_the_in_flight_read(move || {
+        member_odd.load.restating.fetch_add(1, SeqCst);
+        member_odd.load.on.less(member_odd.load.sent.take());
+    });
+    assert!(
+        !room.load_limits.fits(of(500), FIRST),
+        "mid-read restate must not admit 500 behind 900 drained tokens"
+    );
+    assert!(
+        member.load.rejudge.load(SeqCst),
+        "mid-read odd turn must request post-restate rejudge"
+    );
+    member.load.restating.fetch_add(1, SeqCst);
+    member.load.rejudge.store(false, SeqCst);
+
+    // Restate runs to completion mid-read: `fits` retries on the fresh even turn.
+    at_the_in_flight_read(move || {
+        room.admitted.swept(&room.clock, sent);
+    });
+    assert!(
+        room.load_limits.fits(of(100), FIRST),
+        "completed mid-read restate retries and admits valid 100-token ticket"
+    );
+    at_the_in_flight_read(move || {
+        room.admitted.swept(&room.clock, sent);
+    });
+    assert!(!room.load_limits.fits(of(500), FIRST));
+}
+
+#[test]
+fn fits_retries_when_completed_restate_updates_earlier_rule() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tokens = load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&tally));
+    let in_flight = LoadLimitRule {
+        index: 1,
+        ..load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None)
+    };
+    let room: &'static Room = Box::leak(Box::new(room_holding(
+        sizing(COUNT_ONLY),
+        |_| vec![tokens, in_flight],
+        1,
+    )));
+    let start = Instant::now();
+    room.load_limits.waits(true);
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    let sent = start + Duration::from_secs(1);
+
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("worker counted by load limit");
+    let before = member.load.restating.load(SeqCst);
+
+    at_the_in_flight_read(move || {
+        room.send(&tally, 0, 900, sent);
+        room.admitted.swept(&room.clock, sent);
+    });
+    assert!(
+        !room.load_limits.fits(of(500), FIRST),
+        "completed mid-read restate must retry instead of accepting stale SentTokens pass"
+    );
+    assert_eq!(member.load.restating.load(SeqCst), before + 2);
+    assert!(room.load_limits.fits(of(100), FIRST));
 }

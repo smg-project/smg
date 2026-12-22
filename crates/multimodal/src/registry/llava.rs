@@ -18,29 +18,16 @@ use crate::{
 pub(super) struct LlavaSpec;
 pub(super) struct LlavaNextSpec;
 
-/// The placeholder a chat template renders for an image under a CLIP-style
-/// tower.
 const IMAGE_TOKEN: &str = "<image>";
-/// The image tokens of the Pixtral tower: one per patch, a break after every
-/// row of patches, an end after the last row.
 pub(super) const PIXTRAL_IMAGE_TOKEN: &str = "[IMG]";
 const PIXTRAL_IMAGE_BREAK_TOKEN: &str = "[IMG_BREAK]";
 const PIXTRAL_IMAGE_END_TOKEN: &str = "[IMG_END]";
-/// The patch size of the Pixtral tower when `vision_config` leaves it out.
 pub(super) const PIXTRAL_PATCH_SIZE: u32 = 16;
 
-/// The vision tower a LLaVA checkpoint pairs with its language model, read
-/// from `vision_config.model_type` as the serving engine reads it: the tower
-/// decides which image processor the checkpoint ships and how its image
-/// tokens are laid out.
+/// Read from `vision_config.model_type` as the serving engine reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VisionTower {
-    /// A CLIP-style tower: a fixed-size crop, one feature token per patch,
-    /// the `<image>` placeholder repeated.
     Clip,
-    /// The Pixtral tower: the image at its own aspect ratio within the box
-    /// its `size` names, one `[IMG]` per patch, `[IMG_BREAK]` closing every
-    /// row of patches and `[IMG_END]` closing the last.
     Pixtral,
 }
 
@@ -57,17 +44,8 @@ impl VisionTower {
     }
 }
 
-/// The Pixtral tower's image tokens, one replacement per image, in the
-/// layout the checkpoint's processor and the serving engine's prompt update
-/// both produce: for every row of the patch grid, one `[IMG]` per patch and
-/// then `[IMG_BREAK]`, with `[IMG_END]` in place of the last row's break.
-/// The grid is the processor's `image_sizes` (the resized height and width)
-/// over `patch`, the side one token covers, and it must hold exactly the
-/// feature tokens the processor counted: `patch` comes from `config.json`
-/// and the processor's from the preprocessor config, so a checkpoint whose
-/// two files disagree is refused here rather than handed to the engine with
-/// the wrong number of `[IMG]` positions. Only the `[IMG]` positions carry
-/// encoder features, which the gateway finds by the placeholder id.
+/// The grid must hold exactly the processor's feature tokens: `patch` comes from `config.json` and
+/// the processor's from the preprocessor config, so a mismatch is refused here.
 pub(super) fn pixtral_replacements(
     metadata: &ModelMetadata,
     preprocessed: &PreprocessedEncoderInputs,
@@ -140,9 +118,8 @@ impl ModelProcessorSpec for LlavaSpec {
         model_id_lower.contains("llava") || model_type.is_some_and(|mt| mt == "llava")
     }
 
-    /// The placeholder (`<image>`, or `[IMG]` under the Pixtral tower; the
-    /// config's `image_token_index`) is the single token the serving
-    /// engine's prompt updates target, so a worker can expand it itself.
+    /// The placeholder is the single token the serving engine's prompt updates target, so a worker
+    /// can expand it itself.
     fn worker_expandable(&self, modality: Modality) -> bool {
         matches!(modality, Modality::Image)
     }
@@ -169,9 +146,6 @@ impl ModelProcessorSpec for LlavaSpec {
         Ok(HashMap::from([(Modality::Image, 4)]))
     }
 
-    /// The processor of the checkpoint's vision tower: the Pixtral processor
-    /// for a Pixtral tower (its `size` box and `patch_size` from the
-    /// preprocessor config), the LLaVA processor otherwise.
     fn vision_processor(
         &self,
         model_config: &Value,
@@ -230,8 +204,7 @@ impl ModelProcessorSpec for LlavaSpec {
     }
 
     fn field_layouts(&self) -> HashMap<String, FieldLayout> {
-        // pixel_values is [num_images, C, H, W]; the Pixtral tower's
-        // image_sizes is [num_images, 2] (a CLIP tower emits none).
+        // The Pixtral tower's image_sizes is [num_images, 2]; a CLIP tower emits none.
         batched_with_image_sizes()
     }
 }
@@ -247,9 +220,6 @@ impl ModelProcessorSpec for LlavaNextSpec {
             .is_some_and(|mt| mt == "llava_next")
     }
 
-    /// `<image>` (the config's `image_token_index`) is the single token the
-    /// serving engine's prompt updates target, so a worker can expand it
-    /// itself.
     fn worker_expandable(&self, modality: Modality) -> bool {
         matches!(modality, Modality::Image)
     }
@@ -296,10 +266,8 @@ impl ModelProcessorSpec for LlavaNextSpec {
         metadata: &ModelMetadata,
         preprocessed: &PreprocessedEncoderInputs,
     ) -> RegistryResult<Vec<PromptReplacement>> {
-        // LLaVA-Next token counts differ from plain LLaVA because of
-        // anyres multi-crop + spatial_unpad.  The correct per-image counts
-        // are already computed by LlavaNextProcessor::calculate_num_tokens
-        // and stored in preprocessed.feature_token_counts.
+        // Counts differ from plain LLaVA because of anyres multi-crop and spatial_unpad; the
+        // per-image counts are already in preprocessed.feature_token_counts.
         let token_id = LlavaSpec.placeholder_token_id(metadata)?;
         let token = LlavaSpec.placeholder_token(metadata)?;
         Ok(PromptReplacement::repeated_per_item(
@@ -311,8 +279,6 @@ impl ModelProcessorSpec for LlavaNextSpec {
     }
 
     fn field_layouts(&self) -> HashMap<String, FieldLayout> {
-        // encoder_input is [num_images, max_patches, C, H, W] (5D, batched).
-        // image_sizes is [num_images, 2] (batched), matching the reference processor's kwargs.
         batched_with_image_sizes()
     }
 }
@@ -342,8 +308,6 @@ mod tests {
         };
         let registry = ModelRegistry::new();
         let spec = registry.lookup(&metadata).expect("llava spec");
-        // Token count comes from preprocessed.feature_token_counts (the patch
-        // grid of each tensor, set by LlavaProcessor::preprocess).
         let preprocessed = test_preprocessed_with_tokens(&[ImageSize::new(336, 336)], &[576]);
         let replacements = spec.prompt_replacements(&metadata, &preprocessed).unwrap();
         assert_eq!(replacements[0].tokens.len(), 576);
@@ -376,7 +340,6 @@ mod tests {
         assert_eq!(replacements[1].tokens.len(), 1024);
     }
 
-    /// A plain LLaVA checkpoint (`config.json`) in the pad mode or not.
     fn plain_config(pad: bool) -> serde_json::Value {
         json!({
             "model_type": "llava",
@@ -386,7 +349,6 @@ mod tests {
         })
     }
 
-    /// Its `preprocessor_config.json` with the four keys a row moves.
     fn plain_preprocessor_config(
         size: u32,
         crop: u32,
@@ -405,13 +367,6 @@ mod tests {
         .unwrap()
     }
 
-    /// The plain tower counts an image by the patch grid of the tensor it
-    /// becomes, as the reference's prompt reads it off its tensor: the crop
-    /// where the center crop is on, the resized image where it is off. Every
-    /// row is the reference's tensor and the image tokens of its prompt for
-    /// that config and picture; the rule the budget check asks before the
-    /// decode gives the same count. A config whose size and crop agree
-    /// counts what it counted before.
     #[test]
     fn the_plain_tower_counts_an_image_by_the_grid_of_its_tensor() {
         use image::{DynamicImage, Rgb, RgbImage};
@@ -420,8 +375,6 @@ mod tests {
 
         let registry = ModelRegistry::new();
         let tokenizer = TestTokenizer::new(&[("<image>", 32000)]);
-        // (pad mode, size, crop, resize, center crop, the picture's (width,
-        // height), the tensor's (height, width), image tokens)
         for (pad, size, crop, resize, center_crop, (width, height), tensor, tokens) in [
             (false, 336, 336, true, true, (1000, 700), (336, 336), 576),
             (false, 448, 336, true, true, (1000, 700), (336, 336), 576),
@@ -483,9 +436,6 @@ mod tests {
         }
     }
 
-    /// A header with a side of zero is no image: the rule asked before the
-    /// decode counts the square target for it, with the center crop on or
-    /// off, and the decode refuses it.
     #[test]
     fn a_size_with_a_side_of_zero_counts_the_square_target() {
         use crate::Modality;
@@ -517,10 +467,6 @@ mod tests {
         }
     }
 
-    /// The rule asked before the decode and the count of the preprocessing
-    /// are one: the patch grid of the tensor, under every branch of the
-    /// resize, the center crop and the pad mode, also where the crop is
-    /// larger than a side of the image, which the processor fills up to it.
     #[test]
     fn the_rule_before_the_decode_counts_the_tensor_under_every_branch() {
         use image::{DynamicImage, Rgb, RgbImage};
@@ -574,8 +520,6 @@ mod tests {
         }
     }
 
-    /// Both specs render the one token the serving engine expands, so their
-    /// images may be forwarded to a worker that processes media itself.
     #[test]
     fn llava_images_can_be_expanded_by_a_worker() {
         use crate::{registry::ModelProcessorSpec, types::Modality};
@@ -625,10 +569,6 @@ mod tests {
             .is_none());
     }
 
-    /// A LLaVA checkpoint declares its vision tower in `vision_config`: the
-    /// Pixtral tower takes the Pixtral processor, built from the
-    /// preprocessor config, and its `[IMG]` placeholder; a CLIP tower keeps
-    /// the LLaVA processor and `<image>`.
     #[test]
     fn the_vision_tower_picks_the_processor_and_the_placeholder() {
         use crate::{types::FieldLayout, Modality};
@@ -675,10 +615,6 @@ mod tests {
         assert_eq!(spec.placeholder_token_id(&metadata).unwrap(), 32000);
     }
 
-    /// Under the Pixtral tower an image takes the grid of its resized size:
-    /// the processor's shape and feature count follow it, and the
-    /// replacement is one `[IMG]` per patch, `[IMG_BREAK]` after every row
-    /// of patches and `[IMG_END]` after the last.
     #[test]
     fn the_pixtral_tower_lays_out_the_image_tokens_by_rows_of_patches() {
         use image::{DynamicImage, Rgb, RgbImage};
@@ -697,8 +633,6 @@ mod tests {
         let processor = spec
             .vision_processor(&config, &pixtral_preprocessor_config(), Modality::Image)
             .unwrap();
-        // (width, height) -> the resized (height, width), rows and columns of
-        // 16-pixel patches within a longest edge of 1024.
         for (width, height, resized, rows, cols) in [
             (256, 256, (256, 256), 16, 16),
             (1024, 768, (768, 1024), 48, 64),
@@ -734,8 +668,6 @@ mod tests {
         }
     }
 
-    /// Without the processor's `image_sizes` the grid is unknown, and the
-    /// spec says which field it misses rather than guessing a layout.
     #[test]
     fn a_pixtral_replacement_without_image_sizes_is_refused() {
         use crate::registry::ModelRegistryError;
@@ -759,11 +691,6 @@ mod tests {
         );
     }
 
-    /// The tower's patch size (`config.json`) and the processor's (the
-    /// preprocessor config) are two files of one checkpoint; when they
-    /// disagree the grid no longer holds the processor's feature tokens and
-    /// the spec refuses the request, naming the field, instead of handing
-    /// the engine the wrong number of `[IMG]` positions.
     #[test]
     fn a_patch_size_that_disagrees_with_the_processor_is_refused() {
         use image::{DynamicImage, Rgb, RgbImage};
@@ -780,7 +707,6 @@ mod tests {
             config: &config,
         };
         let spec = registry.lookup(&metadata).expect("llava spec");
-        // The processor keeps the preprocessor config's 16-pixel patches.
         let processor = spec
             .vision_processor(&config, &pixtral_preprocessor_config(), Modality::Image)
             .unwrap();
@@ -800,8 +726,6 @@ mod tests {
         );
     }
 
-    /// `image_sizes` describes every image of the batch, one row each; a
-    /// row count that differs from the processor's counts is refused.
     #[test]
     fn an_image_sizes_row_count_that_differs_from_the_batch_is_refused() {
         use crate::{encoder_inputs::ModelSpecificValue, registry::ModelRegistryError};
@@ -836,8 +760,6 @@ mod tests {
             "image_token_index": 32000,
             "vision_config": {"model_type": "clip_vision_model", "patch_size": 14, "image_size": 336}
         });
-        // Both keys bare, the older spelling: the grid of the reference image
-        // processor for a 1000 x 700 picture, and that of the map spelling.
         let bare = grid(&config, &tower_config(r#""size": 224, "crop_size": 224"#));
         assert_eq!(bare, (vec![1, 3, 224, 224], vec![256]));
         let maps = r#""size": {"shortest_edge": 224}, "crop_size": {"height": 224, "width": 224}"#;
@@ -854,15 +776,6 @@ mod tests {
         assert_eq!(bare, grid(&config, &tower_config(map)));
     }
 
-    /// The Pixtral tower fits an image into the box its `size` names, a bound
-    /// for each side: `longest_edge` bounds both, `height` and `width` each
-    /// their own, a bare number both. The first seven rows are the tensors of
-    /// the reference image processor for a 1000 x 700 picture; the eighth
-    /// spelling it refuses, and it reads here as the bare number the config
-    /// reader hands on in that form. The last four it refuses as well; they
-    /// hold the order of the spellings: `longest_edge` ahead of `height` with
-    /// `width`, those two ahead of a lone `shortest_edge`, and one of the two
-    /// alone names no box.
     #[test]
     fn the_pixtral_tower_fits_an_image_into_the_box_its_size_names() {
         use image::{DynamicImage, Rgb, RgbImage};
@@ -937,7 +850,6 @@ mod tests {
             "vision_config": {"model_type": "clip_vision_model", "patch_size": 14, "image_size": 336}
         });
         let rest = format!(r#""do_pad": true, "image_grid_pinpoints": {pinpoints}"#);
-        // Ten tiles of 224 x 224 for a 1000 x 700 picture, as in the reference.
         let bare = grid(
             &config,
             &tower_config(&format!(r#""crop_size": 224, {rest}"#)),
@@ -947,8 +859,6 @@ mod tests {
         assert_eq!(bare, grid(&config, &tower_config(&map)));
     }
 
-    /// The `preprocessor_config.json` of a CLIP tower at 336, with `overrides`
-    /// (JSON members) laid over it.
     fn tower_config(overrides: &str) -> PreProcessorConfig {
         let mut config = json!({
             "do_center_crop": true, "do_convert_rgb": true, "do_normalize": true,
@@ -965,8 +875,6 @@ mod tests {
         PreProcessorConfig::from_value(config).expect("the config loads")
     }
 
-    /// What the registry's processor makes of one 1000 x 700 picture: the shape
-    /// of the pixel tensor and the token counts.
     fn grid(
         config: &serde_json::Value,
         preprocessor: &PreProcessorConfig,
@@ -994,10 +902,6 @@ mod tests {
         )
     }
 
-    /// A zero side in `height` and `width`, in a bare number or in a lone
-    /// `shortest_edge` names no box: the stock bound of 1,024 stands for it,
-    /// as it did before those spellings were read. A side of one is a box,
-    /// and `longest_edge` keeps its own reading of a zero.
     #[test]
     fn a_zero_side_of_the_pixtral_size_keeps_the_stock_box() {
         use image::{DynamicImage, Rgb, RgbImage};
@@ -1045,7 +949,6 @@ mod tests {
         TestTokenizer::new(&[("[IMG]", 10), ("[IMG_BREAK]", 12), ("[IMG_END]", 13)])
     }
 
-    /// A LLaVA-format checkpoint with the Pixtral tower (`config.json`).
     fn pixtral_config() -> serde_json::Value {
         json!({
             "model_type": "llava",
@@ -1054,7 +957,6 @@ mod tests {
         })
     }
 
-    /// Its `preprocessor_config.json`.
     fn pixtral_preprocessor_config() -> PreProcessorConfig {
         PreProcessorConfig::from_json(
             r#"{"image_processor_type":"PixtralImageProcessor","size":{"longest_edge":1024},

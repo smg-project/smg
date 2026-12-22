@@ -1,6 +1,5 @@
-//! The workers' roles in a disaggregated fleet (`--worker-type`), on the gRPC
-//! and the HTTP wire: what each side answers, what it advertises, and the
-//! port a prefill worker binds.
+//! The workers' roles in a disaggregated fleet (`--worker-type`), on the gRPC and the HTTP wire:
+//! what each side answers, what it advertises, and the port a prefill worker binds.
 
 use std::{
     sync::Arc,
@@ -33,9 +32,6 @@ use ts::generate_response::Response as GenResp;
 mod common;
 use common::{free_port, generate};
 
-/// Serve one canned worker of `role` on a free port, as worker 0 of its
-/// process (its gRPC port is the base port, so its bootstrap port is the
-/// base bootstrap port): the worker's port and its task.
 async fn serve(
     role: Role,
     bootstrap_base_port: Option<u16>,
@@ -63,7 +59,6 @@ async fn serve(
     Ok((port, server))
 }
 
-/// The gateway's client of the worker on `port`.
 async fn connect(port: u16) -> anyhow::Result<TokenSpeedSchedulerClient> {
     TokenSpeedSchedulerClient::connect(&format!("http://127.0.0.1:{port}"))
         .await
@@ -71,8 +66,6 @@ async fn connect(port: u16) -> anyhow::Result<TokenSpeedSchedulerClient> {
         .context("connect to the mock worker")
 }
 
-/// The gateway's client of a worker by `serve` that binds no bootstrap port,
-/// and the worker's name.
 async fn start(
     role: Role,
     pairing_protocol: Option<&str>,
@@ -83,11 +76,8 @@ async fn start(
 
 const BOOTSTRAP_PORT_DRAWS: usize = 3;
 
-/// What `start` gives on a bootstrap port that `draw` drew, and that port.
-/// Nothing holds a port between its draw and the worker's bind: where another
-/// socket takes it meanwhile the worker stops at its bind and `start` gives
-/// nothing, so the start is tried on a newly drawn port, on
-/// `BOOTSTRAP_PORT_DRAWS` ports at most. An error of a start is handed up.
+/// Nothing holds a port between its draw and the worker's bind: where another socket takes it
+/// meanwhile the worker stops at its bind, so the start is tried on a newly drawn port.
 async fn on_a_bootstrap_port<T, Fut>(
     mut draw: impl FnMut() -> anyhow::Result<u16>,
     start: impl Fn(u16) -> Fut,
@@ -104,20 +94,13 @@ where
     anyhow::bail!("the worker stopped on each of {BOOTSTRAP_PORT_DRAWS} drawn bootstrap ports")
 }
 
-/// What the end of a worker's task says of its start: nothing started where
-/// the worker returned, and a panic is handed up. A worker returns where it
-/// could not bind a port, and for other reasons of its own as well (a script
-/// that does not load, a capture file that does not open): it names the
+/// A worker returns where it could not bind a port, and for other reasons as well; it names the
 /// cause in its error log alone, so every such return reads the same here.
-/// A start asks it ahead of an answer it got: a stopped worker gave its port
-/// back, and another worker may answer there.
 async fn stopped<T>(server: tokio::task::JoinHandle<()>) -> anyhow::Result<Option<T>> {
     server.await.context("the worker's task")?;
     Ok(None)
 }
 
-/// The server info of a prefill worker by `serve` on `bootstrap_port`, or
-/// nothing where the worker stopped before it answered.
 async fn start_answering(bootstrap_port: u16) -> anyhow::Result<Option<ts::GetServerInfoResponse>> {
     let (port, server) = serve(Role::Prefill, Some(bootstrap_port), None).await?;
     let info = async {
@@ -144,13 +127,10 @@ fn request(id: &str, input_ids: &[u32], stream: bool) -> ts::GenerateRequest {
     }
 }
 
-/// The request with the rendezvous the gateway mints for a disaggregated
-/// pair on this wire: the prefill side's bootstrap server and a room.
 fn rendezvous(req: ts::GenerateRequest, port: i32) -> ts::GenerateRequest {
     rendezvous_room(req, port, 7)
 }
 
-/// The request with a rendezvous naming `room` at the bootstrap `port`.
 fn rendezvous_room(mut req: ts::GenerateRequest, port: i32, room: i64) -> ts::GenerateRequest {
     req.kv_bootstrap_info = Some(ts::KvBootstrapInfo {
         bootstrap_host: "127.0.0.1".to_string(),
@@ -160,8 +140,6 @@ fn rendezvous_room(mut req: ts::GenerateRequest, port: i32, room: i64) -> ts::Ge
     req
 }
 
-/// Serve one canned worker of `role` on the SGLang wire, on a free port:
-/// the gateway's client for that wire.
 async fn start_sglang(role: Role) -> anyhow::Result<SglangSchedulerClient> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -188,8 +166,6 @@ async fn start_sglang(role: Role) -> anyhow::Result<SglangSchedulerClient> {
     Ok(client)
 }
 
-/// The SGLang wire's request with a rendezvous naming `room` at the
-/// bootstrap port the gateway would name.
 fn sglang_request(id: &str, room: i32) -> sg::GenerateRequest {
     sg::GenerateRequest {
         request_id: id.to_string(),
@@ -207,7 +183,6 @@ fn sglang_request(id: &str, room: i32) -> sg::GenerateRequest {
     }
 }
 
-/// A server-arg value as a string: what the gateway flattens into a label.
 fn server_arg(info: &ts::GetServerInfoResponse, key: &str) -> Option<String> {
     let value = info.server_args.as_ref()?.fields.get(key)?;
     match value.kind.as_ref()? {
@@ -220,8 +195,6 @@ fn server_arg(info: &ts::GetServerInfoResponse, key: &str) -> Option<String> {
 #[tokio::test]
 async fn a_prefill_worker_answers_the_prompt_side_alone_and_leaves_the_script_to_decode() {
     let (client, name) = start(Role::Prefill, None).await.expect("the worker starts");
-    // The answer a test states is the decode side's: a prefill worker given
-    // it keeps it where it is.
     let scripted = script::Answer::parse(&json!({"output_ids": [7, 8, 9]})).expect("an answer");
     script::enqueue(&name, vec![scripted]).expect("a known worker");
 
@@ -264,13 +237,8 @@ async fn a_prefill_worker_answers_the_prompt_side_alone_and_leaves_the_script_to
     );
 }
 
-/// The `stall_ms` of a scripted line is the decode side's as well: a prefill
-/// worker never takes the line, so on either wire its completion comes long
-/// before the hold would end and the line stays queued.
 #[tokio::test]
 async fn a_prefill_worker_answers_ahead_of_the_stall_its_scripted_line_states() {
-    // A minute of hold that no prefill worker reads: each answer is awaited
-    // a third of it at most.
     let bound = Duration::from_secs(20);
 
     let (client, name) = start(Role::Prefill, None)
@@ -343,7 +311,6 @@ async fn a_prefill_worker_binds_its_bootstrap_port_and_advertises_its_role() {
         .await
         .expect("the worker starts");
 
-    // The gateway's probe: a connection the port accepts, then closes.
     let mut probe = TcpStream::connect(("127.0.0.1", bootstrap_port))
         .await
         .expect("the bootstrap port accepts a connection");
@@ -369,9 +336,6 @@ async fn a_prefill_worker_binds_its_bootstrap_port_and_advertises_its_role() {
     );
 }
 
-/// A bootstrap port another socket took between its draw and the worker's
-/// bind: the worker stops at its bind on either wire, and the start is tried
-/// on a newly drawn port.
 #[tokio::test]
 async fn a_start_on_a_taken_bootstrap_port_draws_a_new_port() {
     let holder = TcpListener::bind("127.0.0.1:0")
@@ -394,8 +358,6 @@ async fn a_start_on_a_taken_bootstrap_port_draws_a_new_port() {
     assert_ne!(port, taken, "the HTTP worker serves on a port it bound");
 }
 
-/// A canned worker of `role` on `port` as worker 0 of its process, with the
-/// base bootstrap port `bootstrap_base_port`.
 fn worker_zero(port: u16, role: Role, bootstrap_base_port: Option<u16>) -> Config {
     Config {
         model_id: "roles-test".to_string(),
@@ -408,9 +370,6 @@ fn worker_zero(port: u16, role: Role, bootstrap_base_port: Option<u16>) -> Confi
     }
 }
 
-/// Serve the worker `configure` makes of its free port and of the port of a
-/// bootstrap listener bound here and handed over as it stands: the worker's
-/// port, the bootstrap port and the worker's task.
 async fn start_handed(
     configure: impl FnOnce(u16, u16) -> Config,
 ) -> anyhow::Result<(u16, u16, tokio::task::JoinHandle<()>)> {
@@ -452,7 +411,6 @@ async fn a_prefill_worker_answers_the_bootstrap_listener_its_caller_bound() {
         server_arg(&info, "disaggregation_bootstrap_port"),
         Some(bootstrap_port.to_string())
     );
-    // The gateway's probe: a connection the worker accepts, then closes.
     let mut probe = TcpStream::connect(("127.0.0.1", bootstrap_port))
         .await
         .expect("the bootstrap port accepts a connection");
@@ -464,10 +422,6 @@ async fn a_prefill_worker_answers_the_bootstrap_listener_its_caller_bound() {
     assert_eq!(read, 0, "the port says nothing and closes");
 }
 
-/// A worker that does not number the port of the bootstrap listener handed
-/// to it stops by itself, as on a bootstrap port it cannot bind: one that
-/// numbers another port, one that numbers none, and a recorder, which binds
-/// none whatever its configuration numbers.
 #[tokio::test]
 async fn a_worker_stops_on_a_bootstrap_listener_it_does_not_number() {
     stops_on_a_handed_listener("another port", |port, bootstrap| {
@@ -491,8 +445,6 @@ async fn a_worker_stops_on_a_bootstrap_listener_it_does_not_number() {
     .expect("the worker is spawned");
 }
 
-/// Hand a bootstrap listener to the worker `configure` makes of its own port
-/// and of the listener's, and wait for the worker to stop by itself.
 async fn stops_on_a_handed_listener(
     row: &str,
     configure: impl FnOnce(u16, u16) -> Config,
@@ -542,8 +494,6 @@ async fn a_decode_worker_generates_as_a_regular_worker_and_advertises_its_role()
     );
 }
 
-/// A realistic prefill worker on a free port and the admin API beside it:
-/// the gateway's client and the worker's fault route.
 async fn start_realistic_prefill(
 ) -> anyhow::Result<(TokenSpeedSchedulerClient, reqwest::Client, String)> {
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -571,8 +521,6 @@ async fn start_realistic_prefill(
     Ok((client, http, fault))
 }
 
-/// The admin API beside the worker on gRPC `port`: an HTTP client and the
-/// worker's fault route, on a port the server held before it was read.
 async fn fault_route(port: u16) -> anyhow::Result<(reqwest::Client, String)> {
     let admin_port = common::start_admin(Config::default()).await?;
     let http = common::http_client();
@@ -580,8 +528,6 @@ async fn fault_route(port: u16) -> anyhow::Result<(reqwest::Client, String)> {
     Ok((http, fault))
 }
 
-/// A realistic encode worker on the vLLM wire (the wire with an encode role)
-/// and the admin API beside it: the gateway's client and the fault route.
 async fn start_realistic_encoder() -> anyhow::Result<(
     vllm::vllm_engine_client::VllmEngineClient<Channel>,
     reqwest::Client,
@@ -618,8 +564,6 @@ async fn start_realistic_encoder() -> anyhow::Result<(
     ))
 }
 
-/// What the gateway sends an encoder: a tokenized prompt with one media
-/// item under a placeholder and the pull connector's empty parameters.
 fn encode_request(id: &str) -> vllm::GenerateRequest {
     vllm::GenerateRequest {
         request_id: id.to_string(),
@@ -646,7 +590,6 @@ fn encode_request(id: &str) -> vllm::GenerateRequest {
     }
 }
 
-/// The encoder's one frame: its completion.
 async fn encoder_completion(
     client: &mut vllm::vllm_engine_client::VllmEngineClient<Channel>,
     id: &str,
@@ -667,7 +610,6 @@ async fn encoder_completion(
     Ok(complete)
 }
 
-/// The worker's fault counters (`failed_total`, `cut_total`).
 async fn fault_counts(http: &reqwest::Client, fault: &str) -> anyhow::Result<(u64, u64)> {
     let state: Value = http
         .get(fault)
@@ -690,8 +632,6 @@ async fn a_realistic_prefill_worker_honors_an_armed_fault_before_it_answers() {
         .await
         .expect("the prefill worker starts");
 
-    // One 503 armed: the prompt side answers it before admission, as any
-    // request of the realistic engine would, and the failure is counted.
     let armed = http
         .post(format!("{fault}/fail?status=503&count=1"))
         .send()
@@ -709,7 +649,6 @@ async fn a_realistic_prefill_worker_honors_an_armed_fault_before_it_answers() {
         (1, 0)
     );
 
-    // Spent: the next request is the prompt side's completion as before.
     let frames = generate(
         &client,
         rendezvous(request("pd-f2", &[1, 2, 3], false), 8998),
@@ -729,8 +668,6 @@ async fn a_realistic_prefill_worker_ends_the_prompt_side_with_error_on_an_armed_
         .await
         .expect("the prefill worker starts");
 
-    // `finish=error` wins over the status, as on any worker: the prompt side
-    // ends with `error` and the cut is counted, not a failure.
     let armed = http
         .post(format!("{fault}/fail?finish=error&status=503&count=1"))
         .send()
@@ -753,7 +690,6 @@ async fn a_realistic_prefill_worker_ends_the_prompt_side_with_error_on_an_armed_
         (0, 1)
     );
 
-    // A status cut: with no output to cut after it fires at once, as a cut.
     let armed = http
         .post(format!("{fault}/fail?status=502&after_tokens=4&count=1"))
         .send()
@@ -776,8 +712,6 @@ async fn a_realistic_prefill_worker_ends_the_prompt_side_with_error_on_an_armed_
 async fn a_realistic_encode_worker_takes_the_fault_hooks_and_counts_in_flight() {
     let (mut client, http, fault) = start_realistic_encoder().await.expect("the encoder starts");
 
-    // One 503 armed: the encoder refuses before it answers, as the prompt
-    // side of a prefill worker does, and the failure is counted.
     let armed = http
         .post(format!("{fault}/fail?status=503&count=1"))
         .send()
@@ -794,8 +728,6 @@ async fn a_realistic_encode_worker_takes_the_fault_hooks_and_counts_in_flight() 
         (1, 0)
     );
 
-    // An armed cut: the encoder's completion ends with `error` and the cut
-    // is counted; the handles still come, the gateway reads the reason.
     let armed = http
         .post(format!("{fault}/fail?finish=error&status=503&count=1"))
         .send()
@@ -811,9 +743,6 @@ async fn a_realistic_encode_worker_takes_the_fault_hooks_and_counts_in_flight() 
         (1, 1)
     );
 
-    // A stall: the request counts in flight while it waits, and no longer
-    // once its completion is out. Sampled over the stall, so a request of
-    // another worker in this process passing by cannot stand in for it.
     let armed = http
         .post(format!("{fault}/fail?status=0&stall_ms=1500&count=1"))
         .send()
@@ -859,8 +788,6 @@ async fn a_realistic_encode_worker_checks_the_request_before_it_spends_a_fault()
         .expect("arm the fault");
     assert_eq!(armed.status(), 200);
 
-    // A request without transfer parameters went to the wrong pool: refused
-    // as such, the armed fault and its counters untouched.
     let mut wrong_pool = encode_request("ec-w1");
     wrong_pool.ec_transfer_params_json = None;
     let refused = client
@@ -873,7 +800,6 @@ async fn a_realistic_encode_worker_checks_the_request_before_it_spends_a_fault()
         (0, 0)
     );
 
-    // The fault still waits for the next encode request.
     let refused = client
         .generate(encode_request("ec-w2"))
         .await
@@ -885,8 +811,6 @@ async fn a_realistic_encode_worker_checks_the_request_before_it_spends_a_fault()
     );
 }
 
-/// A canned encode worker on the vLLM wire that holds each request for
-/// `gen_delay` before its completion: the gateway's client.
 async fn start_canned_encoder(
     gen_delay: Duration,
 ) -> anyhow::Result<vllm::vllm_engine_client::VllmEngineClient<Channel>> {
@@ -916,7 +840,6 @@ async fn start_canned_encoder(
     Ok(vllm::vllm_engine_client::VllmEngineClient::new(channel))
 }
 
-/// The worker's own running count, as its load report tells the gateway.
 async fn running_reqs(
     client: &mut vllm::vllm_engine_client::VllmEngineClient<Channel>,
 ) -> anyhow::Result<i32> {
@@ -934,12 +857,6 @@ async fn running_reqs(
     Ok(running)
 }
 
-// ── The HTTP wire's roles ───────────────────────────────────────────────────
-
-/// Serve one HTTP worker of `cfg`'s role on a free port, as worker 0 of its
-/// process (its port is the base port, so its bootstrap port is the base
-/// bootstrap port): the tests' client, the worker's base URL and its name, or
-/// nothing where the worker stopped before it served.
 async fn start_http_or_stopped(
     cfg: Config,
 ) -> anyhow::Result<Option<(reqwest::Client, String, String)>> {
@@ -979,15 +896,12 @@ async fn start_http_or_stopped(
     Ok(up.map(|()| (client, base, format!("http:{port}"))))
 }
 
-/// An HTTP worker by `start_http_or_stopped` that serves.
 async fn start_http(cfg: Config) -> anyhow::Result<(reqwest::Client, String, String)> {
     start_http_or_stopped(cfg)
         .await?
         .context("the HTTP worker stopped before it served")
 }
 
-/// An HTTP prefill worker on `bootstrap_port`, or nothing where it stopped
-/// before it served.
 async fn start_http_prefill(
     bootstrap_port: u16,
 ) -> anyhow::Result<Option<(reqwest::Client, String, String)>> {
@@ -999,8 +913,6 @@ async fn start_http_prefill(
     .await
 }
 
-/// A realistic HTTP prefill worker on a free port and the admin API beside
-/// it: the tests' client, the worker's base URL and its fault route.
 async fn start_realistic_http_prefill() -> anyhow::Result<(reqwest::Client, String, String)> {
     let (client, base, name) = start_http(Config {
         realistic: true,
@@ -1013,9 +925,6 @@ async fn start_realistic_http_prefill() -> anyhow::Result<(reqwest::Client, Stri
     Ok((client, base, fault))
 }
 
-/// A chat request as the gateway's disaggregated dispatch sends it to both
-/// sides: the prompt, and the rendezvous it injected (`room`, and the
-/// prefill side's `port`).
 fn disaggregated_chat(room: Option<u64>, port: Option<u16>, stream: bool) -> Value {
     let mut body = json!({
         "model": "roles-test",
@@ -1059,7 +968,6 @@ async fn server_info(client: &reqwest::Client, base: &str, route: &str) -> anyho
     Ok(info)
 }
 
-/// The worker's own running count, as its load report tells the gateway.
 async fn http_running_reqs(client: &reqwest::Client, base: &str) -> anyhow::Result<u64> {
     let loads: Value = client
         .get(format!("{base}/v1/loads"))
@@ -1080,7 +988,6 @@ async fn an_http_prefill_worker_binds_its_bootstrap_port_and_advertises_its_role
         .await
         .expect("the HTTP worker starts");
 
-    // The gateway's probe: a connection the port accepts, then closes.
     let mut probe = TcpStream::connect(("127.0.0.1", bootstrap_port))
         .await
         .expect("the bootstrap port accepts a connection");
@@ -1104,8 +1011,6 @@ async fn an_http_prefill_worker_binds_its_bootstrap_port_and_advertises_its_role
         "the older spelling answers the same"
     );
 
-    // The answer a test states is the decode side's: a prefill worker given
-    // it keeps it where it is, and answers the prompt side's completion.
     let scripted = script::Answer::parse(&json!({"output_text": "apricot"})).expect("an answer");
     script::enqueue(&name, vec![scripted]).expect("a known worker");
     for stream in [false, true] {
@@ -1152,8 +1057,6 @@ async fn an_http_prefill_worker_binds_its_bootstrap_port_and_advertises_its_role
         "the scripted answer waits for the decode side, and no miss is counted: {state}"
     );
 
-    // A request without the rendezvous went to the wrong pool; one naming
-    // another port would send the decode partner elsewhere.
     let refused = chat(&client, &base, &disaggregated_chat(None, None, false))
         .await
         .expect("the worker answers");
@@ -1226,8 +1129,6 @@ async fn a_realistic_http_prefill_worker_honors_an_armed_fault_before_it_answers
         .expect("arm the fault");
     assert_eq!(armed.status(), 200);
 
-    // A request without the rendezvous is refused before the hooks: the
-    // armed fault and its counters wait for a request this side serves.
     let refused = chat(&client, &base, &disaggregated_chat(None, None, false))
         .await
         .expect("the worker answers");
@@ -1239,8 +1140,6 @@ async fn a_realistic_http_prefill_worker_honors_an_armed_fault_before_it_answers
         (0, 0)
     );
 
-    // The prompt side answers the armed status before admission, as any
-    // request of the realistic engine would, and the failure is counted.
     let refused = chat(&client, &base, &disaggregated_chat(Some(1), None, false))
         .await
         .expect("the worker answers");
@@ -1252,7 +1151,6 @@ async fn a_realistic_http_prefill_worker_honors_an_armed_fault_before_it_answers
         (1, 0)
     );
 
-    // Spent: the next request is the prompt side's completion as before.
     let body: Value = chat(&client, &base, &disaggregated_chat(Some(2), None, false))
         .await
         .expect("the worker answers")
@@ -1275,8 +1173,6 @@ async fn a_realistic_http_prefill_worker_ends_the_prompt_side_with_error_on_an_a
         .await
         .expect("the prefill worker starts");
 
-    // `finish=error` wins over the status, as on any worker: the prompt side
-    // ends with `error` and the cut is counted, not a failure.
     let armed = client
         .post(format!("{fault}/fail?finish=error&status=503&count=1"))
         .send()
@@ -1297,7 +1193,6 @@ async fn a_realistic_http_prefill_worker_ends_the_prompt_side_with_error_on_an_a
         (0, 1)
     );
 
-    // A status cut: with no output to cut after it fires at once, as a cut.
     let armed = client
         .post(format!("{fault}/fail?status=502&after_tokens=4&count=1"))
         .send()
@@ -1332,9 +1227,6 @@ async fn a_canned_http_prefill_worker_reports_its_held_request_as_running() {
         0
     );
 
-    // Held for the canned delay, the request is the worker's one running
-    // request in its own load report, and the report reads idle again once
-    // the completion is out.
     let held = disaggregated_chat(Some(1), None, false);
     let (response, during) = tokio::join!(
         async {
@@ -1395,9 +1287,6 @@ async fn a_canned_encode_worker_reports_its_held_request_as_running() {
     let mut poller = client.clone();
     assert_eq!(running_reqs(&mut poller).await.expect("the load report"), 0);
 
-    // Held for the canned delay, the request is the worker's one running
-    // request in its own load report (whatever the process's other workers
-    // carry), and the report reads idle again once the completion is out.
     let (complete, during) = tokio::join!(
         async {
             encoder_completion(&mut client, "ec-l1")
@@ -1405,8 +1294,6 @@ async fn a_canned_encode_worker_reports_its_held_request_as_running() {
                 .expect("the encoder completes")
         },
         async {
-            // Sampled once the request is admitted, not after a fixed wait: a
-            // slow box must not let a sample read the worker before it holds it.
             tokio::time::timeout(Duration::from_secs(5), async {
                 while running_reqs(&mut poller).await.expect("the load report") == 0 {
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1441,8 +1328,6 @@ async fn a_canned_encode_worker_reports_its_held_request_as_running() {
 async fn a_disaggregated_worker_refuses_a_request_without_its_rendezvous() {
     for role in [Role::Prefill, Role::Decode] {
         let (client, _) = start(role, None).await.expect("the worker starts");
-        // No rendezvous: the request would pair nowhere, as the engines'
-        // disaggregated servers answer, and the refusal names the field.
         let refused = client
             .generate(request("pd-r1", &[1, 2, 3], false))
             .await
@@ -1457,7 +1342,6 @@ async fn a_disaggregated_worker_refuses_a_request_without_its_rendezvous() {
             refused.message().contains("kv_bootstrap_info"),
             "{refused:?}"
         );
-        // A rendezvous with a port of 0 names none.
         let empty = client
             .generate(rendezvous(request("pd-r2", &[1, 2, 3], false), 0))
             .await
@@ -1468,7 +1352,6 @@ async fn a_disaggregated_worker_refuses_a_request_without_its_rendezvous() {
             tonic::Code::InvalidArgument,
             "{role:?}: {empty:?}"
         );
-        // The rendezvous the gateway mints: answered as before.
         let frames = generate(
             &client,
             rendezvous(request("pd-r3", &[1, 2, 3], false), 8998),
@@ -1482,7 +1365,6 @@ async fn a_disaggregated_worker_refuses_a_request_without_its_rendezvous() {
             ),
             "{role:?}: {frames:?}"
         );
-        // A room of 0 is a room the gateway can mint: taken like any other.
         let frames = generate(
             &client,
             rendezvous_room(request("pd-r4", &[1, 2, 3], false), 8998, 0),
@@ -1499,8 +1381,6 @@ async fn a_disaggregated_worker_refuses_a_request_without_its_rendezvous() {
     }
 }
 
-/// On the SGLang wire the gateway draws a room from 0 up, so 0 is a room
-/// like any other: both disaggregated roles take it.
 #[tokio::test]
 async fn a_disaggregated_worker_takes_a_room_of_zero_on_the_sglang_wire() {
     for role in [Role::Prefill, Role::Decode] {
@@ -1524,12 +1404,6 @@ async fn a_disaggregated_worker_takes_a_room_of_zero_on_the_sglang_wire() {
     }
 }
 
-/// The SGLang wire's encode worker serves the engine's encoder service on
-/// the scheduler's port: the gateway's client for that wire hands it one
-/// part of a request's media references, under any index below the
-/// request's count of parts, and reads its acceptance; a part with no
-/// request id, no media, another modality, no prefill host or an index at
-/// or above the count is refused.
 #[tokio::test]
 async fn an_sglang_encode_worker_takes_one_part_of_a_requests_media_from_the_gateways_client() {
     let client = start_sglang(Role::Encode).await.expect("the worker starts");
@@ -1557,9 +1431,6 @@ async fn an_sglang_encode_worker_takes_one_part_of_a_requests_media_from_the_gat
         )
         .await
         .expect("a part that names no modality is an image part");
-    // Media split over several encoders reaches each as one part of the
-    // request's parts: every index below the count is taken, whatever the
-    // count.
     for (part_idx, num_parts) in [(1, 2), (0, 3), (2, 3)] {
         client
             .encode_native(
@@ -1614,13 +1485,6 @@ async fn an_sglang_encode_worker_takes_one_part_of_a_requests_media_from_the_gat
     }
 }
 
-/// On the prepared-input road of the SGLang wire a prefill worker handed a
-/// prepared control answers its layout before any frame, and a decode
-/// worker handed that layout under the request id it names answers its
-/// tokens; a prefill worker handed a control that names another request or
-/// carries a binding that is not whole, and a decode worker handed the
-/// control with no layout, refuse; a control of another version is answered
-/// ahead of a media batch the worker refuses beside it.
 #[tokio::test]
 async fn an_sglang_prefill_worker_answers_the_layout_its_decode_worker_takes() {
     let whole = epd::PrefillStart {
@@ -1755,8 +1619,6 @@ async fn a_prefill_worker_refuses_a_rendezvous_naming_another_port() {
     let client = TokenSpeedSchedulerClient::connect(&format!("http://127.0.0.1:{port}"))
         .await
         .expect("connect to the mock worker");
-    // Its decode partner would come to the named port for the handoff: a
-    // port other than the one this worker bound is refused with both named.
     let elsewhere = client
         .generate(rendezvous(
             request("pd-p1", &[1, 2, 3], false),
@@ -1789,10 +1651,6 @@ async fn a_prefill_worker_refuses_a_rendezvous_naming_another_port() {
         "the prompt side's completion on its own port: {frames:?}"
     );
 }
-/// An encode worker on the TokenSpeed wire, canned or realistic, worker 0 of
-/// its process with a bootstrap port, and the admin API beside it: the
-/// scheduler client, the encoder client, the HTTP client, the fault route and
-/// the worker's name.
 async fn start_tokenspeed_encoder(
     realistic: bool,
 ) -> anyhow::Result<(
@@ -1802,8 +1660,6 @@ async fn start_tokenspeed_encoder(
     String,
     String,
 )> {
-    // The bootstrap listener is bound here and handed over as it stands: no
-    // other bind of this binary takes its number ahead of the worker.
     let (port, _, _server) = start_handed(|port, bootstrap| Config {
         model_id: "roles-test".to_string(),
         grpc_base_port: port,
@@ -1835,9 +1691,6 @@ async fn start_tokenspeed_encoder(
     ))
 }
 
-/// A media item as the gateway builds it for the TokenSpeed wire: an image
-/// with a content hash, an inline feature and one placeholder token at
-/// `index` of the prompt (the worker checks the shape before it answers).
 fn tokenspeed_media_item(index: usize) -> anyhow::Result<ts::MultimodalItem> {
     Ok(ts::MultimodalItem {
         modality: smg_grpc_client::common_proto::Modality::Image as i32,
@@ -1855,8 +1708,6 @@ fn tokenspeed_media_item(index: usize) -> anyhow::Result<ts::MultimodalItem> {
     })
 }
 
-/// What the gateway sends a TokenSpeed encoder: the request's media items
-/// and one rendezvous room per item.
 fn tokenspeed_encode_request(
     id: &str,
     items: usize,
@@ -1876,8 +1727,6 @@ fn tokenspeed_encode_request(
     })
 }
 
-/// The worker's `encodes` count off the admin API's ops status, as a bed
-/// reads it.
 async fn encodes_served(http: &reqwest::Client, fault: &str, name: &str) -> anyhow::Result<u64> {
     let base = fault
         .split("/admin/fault/")
@@ -1916,7 +1765,6 @@ async fn a_tokenspeed_encode_worker_accepts_the_media_rooms_counts_them_and_refu
         .await
         .expect("the encoder starts");
 
-    // One media item in one room: accepted and counted.
     let before = encodes_served(&http, &fault, &name)
         .await
         .expect("the encode count");
@@ -1933,8 +1781,6 @@ async fn a_tokenspeed_encode_worker_accepts_the_media_rooms_counts_them_and_refu
         before + 1
     );
 
-    // Rooms that do not match the items, no item at all, or a room of 0:
-    // refused as malformed and not counted.
     for (items, rooms) in [(2usize, &[7i64][..]), (0, &[][..]), (1, &[0][..])] {
         let refused = encoder
             .encode(tokenspeed_encode_request("ts-e2", items, rooms).expect("an encode request"))
@@ -1953,9 +1799,6 @@ async fn a_tokenspeed_encode_worker_accepts_the_media_rooms_counts_them_and_refu
         before + 1
     );
 
-    // An item without its feature: the encode worker runs the tower on it
-    // and has no room to fall back on, so the request is refused and not
-    // counted.
     let mut featureless = tokenspeed_encode_request("ts-e3", 1, &[43]).expect("an encode request");
     featureless.mm_inputs.as_mut().expect("the items").items[0].encoder_input = None;
     let refused = encoder
@@ -1975,7 +1818,6 @@ async fn a_tokenspeed_encode_worker_accepts_the_media_rooms_counts_them_and_refu
         before + 1
     );
 
-    // A `Generate` went to the wrong pool: this worker takes `Encode`.
     let wrong_pool = scheduler
         .generate(request("ts-g1", &[1, 2, 3], false))
         .await
@@ -1987,8 +1829,6 @@ async fn a_tokenspeed_encode_worker_accepts_the_media_rooms_counts_them_and_refu
         "{wrong_pool:?}"
     );
 
-    // It advertises its role and the bootstrap port it bound, where the
-    // prefill side's engine would come for the embedding.
     let info = scheduler.get_server_info().await.expect("server info");
     assert_eq!(
         server_arg(&info, "disaggregation_mode").as_deref(),
@@ -2000,10 +1840,8 @@ async fn a_tokenspeed_encode_worker_accepts_the_media_rooms_counts_them_and_refu
     );
 }
 
-/// The encoder servicer reads its feature through the generic tensor reader,
-/// not the scheduler's feature path: an SHM handle in a dtype the scheduler
-/// refuses for its feature is accepted here, with the byte length the
-/// generic reader checks.
+/// The encoder servicer reads its feature through the generic tensor reader, not the scheduler's
+/// feature path: an SHM handle in a dtype the scheduler refuses for its feature is accepted here.
 #[tokio::test]
 async fn a_tokenspeed_encode_worker_reads_an_shm_feature_as_the_encoder_servicer_does() {
     let (_scheduler, mut encoder, http, fault, name) = start_tokenspeed_encoder(false)
@@ -2063,10 +1901,6 @@ async fn a_tokenspeed_encode_worker_reads_an_shm_feature_as_the_encoder_servicer
     );
 }
 
-/// Both servicers pull a remote handle for the item's feature alone: the
-/// encoder accepts a remote feature as the scheduler does, and a remote side
-/// tensor is refused, as the generic reader's `tensor_payload_bytes` refuses
-/// it on either.
 #[tokio::test]
 async fn a_tokenspeed_encode_worker_pulls_a_remote_feature_and_refuses_a_remote_side_tensor() {
     let (_scheduler, mut encoder, http, fault, name) = start_tokenspeed_encoder(false)
@@ -2133,10 +1967,8 @@ async fn a_tokenspeed_encode_worker_pulls_a_remote_feature_and_refuses_a_remote_
     );
 }
 
-/// The engine's encoder takes exactly one media item under one room per
-/// request, named by a request id: the mock refuses the rest as the engine's
-/// adapter does, so a gateway that batched items into one `Encode` or dropped
-/// the id would not pass the mock row.
+/// The engine's encoder takes exactly one media item under one room per request, named by a request
+/// id: the mock refuses the rest as the engine's adapter does.
 #[tokio::test]
 async fn a_tokenspeed_encode_worker_takes_one_item_in_one_room_with_a_request_id() {
     let (_scheduler, mut encoder, http, fault, name) = start_tokenspeed_encoder(false)
@@ -2182,8 +2014,6 @@ async fn a_realistic_tokenspeed_encode_worker_takes_the_fault_hooks() {
         .await
         .expect("the encoder starts");
 
-    // One 503 armed: refused before the answer, as the prompt side of a
-    // prefill worker is, and the failure is counted.
     arm(&http, &fault, "status=503&count=1")
         .await
         .expect("the fault arms");
@@ -2197,8 +2027,6 @@ async fn a_realistic_tokenspeed_encode_worker_takes_the_fault_hooks() {
         (1, 0)
     );
 
-    // An armed cut: the request is not accepted, the cut is counted, and the
-    // side still ran for the bed that counts it.
     arm(&http, &fault, "finish=error&status=503&count=1")
         .await
         .expect("the fault arms");
@@ -2222,8 +2050,6 @@ async fn a_realistic_tokenspeed_encode_worker_takes_the_fault_hooks() {
         before + 1
     );
 
-    // A malformed request spends no armed fault: the fault waits for the
-    // next well-formed one.
     arm(&http, &fault, "status=503&count=1")
         .await
         .expect("the fault arms");
@@ -2256,9 +2082,6 @@ async fn a_tokenspeed_prefill_worker_checks_the_rooms_of_its_media_items() {
         bootstrap_port: 8998,
         bootstrap_room,
     };
-    // The prefill side's own rendezvous rides every request, as on the
-    // gateway's wire: the rooms are read at the top of generate, the
-    // rendezvous as the frames start, and a request without one ends there.
     let with_media = |id: &str, rooms: Option<Vec<ts::EncodeItemBootstrapInfo>>| {
         let mut req = rendezvous(request(id, &[1, 2, 3], false), 8998);
         req.mm_inputs = Some(ts::MultimodalInputs {
@@ -2271,7 +2094,6 @@ async fn a_tokenspeed_prefill_worker_checks_the_rooms_of_its_media_items() {
         req
     };
 
-    // A room for each item: the prompt side's completion, as for any request.
     let frames = generate(
         &client,
         with_media("ts-p1", Some(vec![room(0, 11), room(1, 12)])),
@@ -2284,9 +2106,6 @@ async fn a_tokenspeed_prefill_worker_checks_the_rooms_of_its_media_items() {
     assert!(complete.output_ids.is_empty(), "no output: {complete:?}");
     assert_eq!(complete.finish_reason, "stop");
 
-    // An item without a room, a room of 0, an item named twice, an index off
-    // the end: refused, as the engine's prefill would wait on that room and
-    // fail.
     for rooms in [
         vec![room(0, 11)],
         vec![room(0, 11), room(1, 0)],
@@ -2305,8 +2124,6 @@ async fn a_tokenspeed_prefill_worker_checks_the_rooms_of_its_media_items() {
         );
     }
 
-    // Rooms with no media at all: the first entry's index is out of range
-    // (item 0 of 0), refused as a room off the end is.
     let mut no_media = with_media("ts-p4", Some(vec![room(0, 11)]));
     no_media.mm_inputs = None;
     let refused = client
@@ -2320,7 +2137,6 @@ async fn a_tokenspeed_prefill_worker_checks_the_rooms_of_its_media_items() {
         "{refused:?}"
     );
 
-    // No rooms at all: a request without an encoder, served as before.
     let frames = generate(&client, with_media("ts-p3", None))
         .await
         .expect("the worker answers");

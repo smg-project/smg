@@ -3,7 +3,7 @@
 //! form of a prompt such a renderer hands its backend: control tokens the
 //! renderer wrote, and plain text in which the same spellings stay text.
 
-use std::{borrow::Cow, collections::HashMap};
+use std::{borrow::Cow, collections::HashMap, fmt, ops::Deref};
 
 use serde_json::Value;
 
@@ -15,6 +15,7 @@ use crate::{
 };
 
 mod deepseek_common;
+pub(crate) use deepseek_common::{InvalidToolMessagesDisplay, PromptScratchHold};
 pub mod deepseek_v32;
 pub mod deepseek_v4;
 pub mod deepseek_v41;
@@ -23,6 +24,52 @@ pub mod inkling2;
 pub mod kimi_k25_tools;
 pub mod kimi_k3_xtml;
 pub(crate) mod marks;
+pub mod mistral_v15;
+
+/// Owned or `'static` text payload of a [`PromptSegment`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SegmentText(Cow<'static, str>);
+
+impl SegmentText {
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_borrowed(&self) -> bool {
+        matches!(self.0, Cow::Borrowed(_))
+    }
+}
+
+impl Deref for SegmentText {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SegmentText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(&self.0)
+    }
+}
+
+impl PartialEq<&str> for SegmentText {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl From<String> for SegmentText {
+    #[inline]
+    fn from(s: String) -> Self {
+        Self(Cow::Owned(s))
+    }
+}
 
 /// One piece of a rendered prompt, tagged with how special-token strings in
 /// it must be encoded (the Kimi reference's `EncodeSegment { text,
@@ -31,7 +78,7 @@ pub(crate) mod marks;
 /// Hugging Face backend for the DeepSeek renderers (see `marks`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PromptSegment {
-    pub(crate) text: String,
+    pub(crate) text: SegmentText,
     /// `true`: special-token strings map to their control ids (structural
     /// markers emitted by the renderer). `false`: ordinary BPE, so a literal
     /// marker string inside message text stays text.
@@ -41,14 +88,38 @@ pub(crate) struct PromptSegment {
 impl PromptSegment {
     pub(crate) fn control(text: impl Into<String>) -> Self {
         Self {
-            text: text.into(),
+            text: SegmentText(Cow::Owned(text.into())),
             allow_special: true,
         }
     }
 
     pub(crate) fn text(text: impl Into<String>) -> Self {
         Self {
-            text: text.into(),
+            text: SegmentText(Cow::Owned(text.into())),
+            allow_special: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn static_control(text: &'static str) -> Self {
+        Self {
+            text: SegmentText(Cow::Borrowed(text)),
+            allow_special: true,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn static_text(text: &'static str) -> Self {
+        Self {
+            text: SegmentText(Cow::Borrowed(text)),
+            allow_special: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn cow_text(text: Cow<'static, str>) -> Self {
+        Self {
+            text: SegmentText(text),
             allow_special: false,
         }
     }
@@ -56,7 +127,12 @@ impl PromptSegment {
 
 /// The flat prompt string: segment texts concatenated in order.
 pub(crate) fn join_segments(segments: &[PromptSegment]) -> String {
-    segments.iter().map(|s| s.text.as_str()).collect()
+    let total: usize = segments.iter().map(|s| s.text.len()).sum();
+    let mut out = String::with_capacity(total);
+    for segment in segments {
+        out.push_str(segment.text.as_str());
+    }
+    out
 }
 
 /// Python's truthiness of a JSON value, the test the reference encoders and

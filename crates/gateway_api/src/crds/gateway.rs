@@ -1,5 +1,3 @@
-//! `Gateway` (`gateway.networking.k8s.io/v1`).
-
 use std::collections::BTreeMap;
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, LabelSelector};
@@ -24,10 +22,8 @@ pub struct GatewaySpec {
     pub gateway_class_name: String,
     #[serde(default)]
     pub listeners: Vec<Listener>,
-    /// Addresses requested for the Gateway.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub addresses: Option<Vec<GatewaySpecAddress>>,
-    /// TLS configuration of the Gateway as a whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<GatewayTlsConfig>,
 }
@@ -36,16 +32,12 @@ pub struct GatewaySpec {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Listener {
-    /// The name of the listener, unique within the Gateway.
     pub name: String,
     /// A leading `*.` is a wildcard label. An unset hostname matches every hostname.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hostname: Option<String>,
     pub port: i32,
-    /// The protocol: `HTTP`, `HTTPS`, `TLS`, `TCP`, `UDP` or a
-    /// domain-prefixed implementation-specific protocol.
     pub protocol: String,
-    /// TLS configuration, for the `HTTPS` and `TLS` protocols.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<ListenerTlsConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -58,10 +50,8 @@ pub struct ListenerTlsConfig {
     /// `Terminate` (the default) or `Passthrough`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
-    /// The certificates the listener serves, normally Secrets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certificate_refs: Option<Vec<SecretObjectReference>>,
-    /// Implementation-specific TLS options.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<BTreeMap<String, String>>,
 }
@@ -80,10 +70,8 @@ pub struct AllowedRoutes {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct RouteNamespaces {
-    /// `All`, `Same` (the default) or `Selector`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
-    /// The namespace selector, when `from` is `Selector`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selector: Option<LabelSelector>,
 }
@@ -91,7 +79,6 @@ pub struct RouteNamespaces {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewaySpecAddress {
-    /// `IPAddress` (the default), `Hostname` or a domain-prefixed type.
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
     pub type_: Option<String>,
     /// The address, empty to let the implementation choose.
@@ -112,7 +99,6 @@ pub struct GatewayTlsConfig {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct FrontendTLSConfig {
-    /// Applies to all HTTPS listeners unless [`Self::per_port`] overrides it.
     #[serde(default, skip_serializing_if = "TLSConfig::is_empty")]
     pub default: TLSConfig,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -144,7 +130,6 @@ impl TLSConfig {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct FrontendTLSValidation {
-    /// ConfigMaps holding PEM-encoded CA certificates under `ca.crt`.
     #[serde(default)]
     pub ca_certificate_refs: Vec<ObjectReference>,
     /// `AllowValidOnly` (default) or `AllowInsecureFallback`.
@@ -156,7 +141,6 @@ pub struct FrontendTLSValidation {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewayBackendTls {
-    /// The Gateway presents this certificate to backends that request one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_certificate_ref: Option<SecretObjectReference>,
 }
@@ -164,15 +148,12 @@ pub struct GatewayBackendTls {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewayStatus {
-    /// The addresses the Gateway is reachable at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub addresses: Option<Vec<GatewayStatusAddress>>,
-    /// `Accepted`, `Programmed` and implementation-specific conditions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conditions: Option<Vec<Condition>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listeners: Option<Vec<ListenerStatus>>,
-    /// The number of `ListenerSet` resources attached to this Gateway.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attached_listener_sets: Option<i32>,
 }
@@ -180,7 +161,6 @@ pub struct GatewayStatus {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewayStatusAddress {
-    /// `IPAddress` (the default), `Hostname` or a domain-prefixed type.
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
     pub type_: Option<String>,
     pub value: String,
@@ -190,12 +170,9 @@ pub struct GatewayStatusAddress {
 #[serde(rename_all = "camelCase")]
 pub struct ListenerStatus {
     pub name: String,
-    /// The kinds of Route the listener supports.
     #[serde(default)]
     pub supported_kinds: Vec<RouteGroupKind>,
     pub attached_routes: i32,
-    /// `Accepted`, `Programmed`, `ResolvedRefs`, `Conflicted` and
-    /// implementation-specific conditions.
     #[serde(default)]
     pub conditions: Vec<Condition>,
 }

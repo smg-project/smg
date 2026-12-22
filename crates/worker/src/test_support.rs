@@ -1,25 +1,7 @@
-//! What the crate's tests, and the tests of a crate that hosts the runtime,
-//! build their workers with, behind `test-util`: a health-check configuration
-//! that leaves a worker as the test built it, a ready worker, a worker under
-//! its model's aliases, a removed worker and its witness, and the registry,
-//! the load monitor and the builder a test of this crate names
-//! ([`WorkerRegistry`] and [`WorkerMonitor`] over [`Members`],
-//! [`BasicWorkerBuilder`] with no connector). [`LoadReaders`] is the routing
-//! side a load monitor's test stands beside it. [`RefusedAddress`]
-//! is the loopback address nothing answers at: a dead worker's port, held for
-//! as long as the test needs it. [`NoEngine`] is an engine connection with no
-//! engine behind it, and [`CountingConnector`] the connector that hands those
-//! out; [`ScriptedEngine`] is one whose two pushed streams follow a
-//! [`Script`]. [`ScriptedAnswers`] is a connection whose health call, model
-//! labels and server labels answer as a case scripts them, and [`ScriptedConnector`] the
-//! connector that hands such connections out by runtime. A test of a metric
-//! renders its scrape with
-//! [`render_with_recorder`] and reads it with [`assert_metric`] and
-//! [`sorted_series`].
-
 use std::{
     any::Any,
     collections::HashMap,
+    io::ErrorKind,
     net::{Ipv4Addr, SocketAddr},
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -41,7 +23,7 @@ use crate::{
     },
     health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
     identity::{
-        basic::{ConnectionMode, Worker, WorkerMetadata},
+        basic::{ConnectionMode, RoutingState, Worker, WorkerMetadata},
         builder,
         error::WorkerResult,
     },
@@ -49,7 +31,7 @@ use crate::{
     model_card::ModelCard,
     registry,
     registry::Generation,
-    runtime::WorkerRuntime,
+    runtime::{StallReason, WorkerRuntime},
     worker::{
         EngineDial, HealthCheckConfig, ProfileOptions, RuntimeType, WorkerLoadResponse,
         WorkerStatus, WorkerType,
@@ -59,8 +41,6 @@ use crate::{
 mod scripted_engine;
 pub use scripted_engine::{Script, ScriptedEngine};
 
-/// The members alone: the value of a generation for a test that derives
-/// nothing from one.
 #[derive(Debug)]
 pub struct Members(Arc<[Arc<dyn Worker>]>);
 
@@ -74,23 +54,15 @@ impl Generation for Members {
     }
 }
 
-/// The registry a test of this crate builds: its generations keep their
-/// members and nothing else.
 pub type WorkerRegistry = registry::WorkerRegistry<Members>;
 
-/// The builder a test of this crate names: the one with no connector.
 pub type BasicWorkerBuilder = builder::BasicWorkerBuilder;
 
-/// The load monitor a test of this crate builds, over the same generations.
 pub type WorkerMonitor = monitor::WorkerMonitor<Members>;
 
-/// The routing side a test stands beside the load monitor: it says whether
-/// a reader wants worker loads, and reconciles nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoadReaders {
-    /// No reader wants loads, as under a policy that reads none.
     Blind,
-    /// A reader wants loads, as under a load-aware policy.
     Aware,
 }
 
@@ -102,8 +74,6 @@ impl LoadConsumer for LoadReaders {
     fn reconcile_in_flight(&self, _worker: &dyn Worker) {}
 }
 
-/// The health checker disabled, everything else default: a test's worker
-/// keeps the state it was built with, with no probe behind it.
 pub fn no_health_check() -> HealthCheckConfig {
     HealthCheckConfig {
         disable_health_check: true,
@@ -111,8 +81,6 @@ pub fn no_health_check() -> HealthCheckConfig {
     }
 }
 
-/// A ready HTTP worker at `url` serving `model`, with no health checker
-/// behind it.
 pub fn ready_worker(url: &str, model: &str) -> Arc<dyn Worker> {
     let worker = BasicWorkerBuilder::new(url)
         .worker_type(WorkerType::Regular)
@@ -124,8 +92,6 @@ pub fn ready_worker(url: &str, model: &str) -> Arc<dyn Worker> {
     Arc::new(worker)
 }
 
-/// A worker of `worker_type` at `url` serving `canonical_id` under `aliases`
-/// too, with no health checker behind it.
 pub fn worker_with_model_aliases(
     url: &str,
     canonical_id: &str,
@@ -141,151 +107,95 @@ pub fn worker_with_model_aliases(
     )
 }
 
-/// A loopback address nothing answers at, refused for as long as this value
-/// lives.
-///
-/// The socket behind it is bound and never listening: the host's own stack
-/// refuses every connection at once, the way a dead worker's port does, and
-/// the port stays taken, so no other test's `bind("127.0.0.1:0")` can draw
-/// it in the meantime. A listener bound and dropped for the same purpose
-/// gives its port back, and a neighbouring test's stub then answers in the
-/// unreachable side's place: a `404` or `405` where a transport failure was
-/// expected, or a request held until the test's bound.
-///
-/// Keep the value in a named binding for the whole case: a `_` pattern or a
-/// temporary drops it, and the port is free again. A case whose dead worker
-/// comes up later starts it on [`RefusedAddress::listen`]: the same socket,
-/// so the port is never free in between. A case whose worker comes up, dies
-/// and comes up again reserves with [`RefusedAddress::reserve_shared`].
+/// Refuses connections and keeps its port taken: it holds both ends of a connection to it, and
+/// nothing listens there. Keep it in a named binding: a `_` pattern or a temporary frees the port.
 #[must_use = "the address is refused only while this value lives"]
 pub struct RefusedAddress {
-    reservation: TcpSocket,
+    _connection: (std::net::TcpStream, std::net::TcpStream),
     addr: SocketAddr,
 }
 
 impl RefusedAddress {
-    /// Reserve a loopback port of the system's choice, and refuse it. For a
-    /// port nothing answers at, or one a worker comes up on once: its only
-    /// socket is the one [`RefusedAddress::listen`] hands over.
     #[expect(
         clippy::expect_used,
-        reason = "a test fixture: a loopback socket the system cannot give is a test failure"
+        reason = "a test fixture: a loopback connection the system cannot give is a test failure"
     )]
     pub fn reserve() -> Self {
-        let socket = TcpSocket::new_v4().expect("a TCP socket");
-        socket
-            .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        // The accepted end holds the port: it keeps the `SO_REUSEADDR` std sets on a Unix
+        // listener, and Linux binds `listen`'s socket beside it only then.
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .expect("a loopback port of the system's choice");
-        let addr = socket.local_addr().expect("the bound address");
+        let addr = listener.local_addr().expect("the bound address");
+        let dialed = std::net::TcpStream::connect(addr).expect("the listener answers");
+        let (accepted, _) = listener.accept().expect("the listener accepts");
+        close_listener(listener);
         Self {
-            reservation: socket,
+            _connection: (dialed, accepted),
             addr,
         }
     }
 
-    /// Stop refusing and listen on the reserved socket itself, as a dead
-    /// worker's port does when the worker comes up. No other test can bind
-    /// the port, or be handed it, before the caller's server is on it.
+    /// Listens on the held port; the listener before must be dropped first.
     #[expect(
         clippy::expect_used,
-        reason = "a test fixture: a reserved socket that cannot listen is a test failure"
+        reason = "a test fixture: a held port that takes no listener is a test failure"
     )]
-    pub fn listen(self) -> TcpListener {
-        self.reservation
-            .listen(1024)
-            .expect("the reserved socket listens")
+    pub fn listen(&self) -> TcpListener {
+        let socket = TcpSocket::new_v4().expect("a TCP socket");
+        socket
+            .set_reuseaddr(true)
+            .expect("a socket that binds beside the held connection");
+        socket
+            .bind(self.addr)
+            .expect("the held port takes one listener at a time");
+        socket.listen(1024).expect("the listener listens")
     }
 
-    /// The address, `127.0.0.1:<port>`.
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }
 
-    /// The port alone, for a worker registered with a bootstrap port.
     pub fn port(&self) -> u16 {
         self.addr.port()
     }
 
-    /// The address as a plain HTTP URL, `http://127.0.0.1:<port>`.
     pub fn http_url(&self) -> String {
         format!("http://{}", self.addr)
     }
 }
 
-// A reservation shares its port with its listeners through `SO_REUSEPORT`, a
-// Unix socket option.
-#[cfg(unix)]
-impl RefusedAddress {
-    /// Reserve a loopback port of the system's choice for a worker that
-    /// comes up on it more than once, and refuse it. The reservation shares
-    /// the port with the listeners of [`RefusedAddress::listen_shared`], one
-    /// for each life of the worker, and outlives them: the port is refused
-    /// again when a listener is gone, and stays taken between two lives.
-    /// Unix alone: a test module that calls it is gated `#![cfg(unix)]`.
-    #[expect(
-        clippy::expect_used,
-        reason = "a test fixture: a loopback socket the system cannot give is a test failure"
-    )]
-    pub fn reserve_shared() -> Self {
-        let socket = Self::sharing_socket();
-        socket
-            .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-            .expect("a loopback port of the system's choice");
-        let addr = socket.local_addr().expect("the bound address");
-        Self {
-            reservation: socket,
-            addr,
-        }
-    }
-
-    /// A listener beside the reservation, for one life of the worker:
-    /// connections are answered while it lives and refused again after it.
-    /// The life before must be gone first: a second listener alive at once
-    /// is not refused, and the two share the connections.
-    /// Only a reservation of [`RefusedAddress::reserve_shared`] shares its
-    /// port: on any other the bind is refused, and the test fails here.
-    #[expect(
-        clippy::expect_used,
-        reason = "a test fixture: a shared port that takes no listener is a test failure"
-    )]
-    pub fn listen_shared(&self) -> TcpListener {
-        let socket = Self::sharing_socket();
-        socket
-            .bind(self.addr)
-            .expect("a port reserved by `reserve_shared`");
-        socket.listen(1024).expect("the sharing socket listens")
-    }
-
-    /// A socket that shares the port it binds with every socket made here.
-    #[expect(
-        clippy::expect_used,
-        reason = "a test fixture: a socket the system cannot give is a test failure"
-    )]
-    fn sharing_socket() -> TcpSocket {
-        let socket = TcpSocket::new_v4().expect("a TCP socket");
-        socket
-            .set_reuseport(true)
-            .expect("a socket that shares its port");
-        socket
-    }
+/// A child process started while `listener` was open holds a copy until its exec, and the copy
+/// answers: this returns once the port refuses.
+#[expect(
+    clippy::expect_used,
+    reason = "a test fixture: a port a copy keeps answering is a test failure"
+)]
+fn close_listener(listener: std::net::TcpListener) {
+    let addr = listener.local_addr().expect("the listener's address");
+    drop(listener);
+    let error = (0..10_000)
+        .find_map(|_| match std::net::TcpStream::connect(addr) {
+            Ok(_) => {
+                std::thread::sleep(Duration::from_millis(1));
+                None
+            }
+            Err(error) => Some(error),
+        })
+        .expect("the copy closes within ten seconds");
+    assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
 }
 
-/// A removed worker nothing holds any more: a dead witness for the series
-/// store's `retire`.
 pub fn gone(url: &str) -> Weak<dyn Worker> {
     let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new(url).build());
     Arc::downgrade(&worker)
 }
 
-/// A removed worker a handle still holds: the worker and its witness.
 pub fn held(url: &str) -> (Arc<dyn Worker>, Weak<dyn Worker>) {
     let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new(url).build());
     let witness = Arc::downgrade(&worker);
     (worker, witness)
 }
 
-/// Run `f` under a thread-local Prometheus recorder and return the rendered
-/// scrape, the text a metrics endpoint serves.
 pub fn render_with_recorder(f: impl FnOnce()) -> String {
     let recorder = PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
@@ -293,9 +203,7 @@ pub fn render_with_recorder(f: impl FnOnce()) -> String {
     handle.render()
 }
 
-/// Assert the rendered scrape has a line for `name` carrying every label in
-/// `labels` and ending in `value`. Label order is exporter-defined, so this
-/// matches on substrings rather than a fixed label set.
+/// Label order is exporter-defined, so labels match as substrings.
 #[expect(
     clippy::panic,
     reason = "a test assertion: a missing series is a test failure"
@@ -314,8 +222,6 @@ pub fn assert_metric(rendered: &str, name: &str, labels: &[&str], value: &str) {
     );
 }
 
-/// The lines of a scrape that are series (not `# HELP` or `# TYPE`),
-/// sorted, for comparing two recorders' output.
 pub fn sorted_series(rendered: &str) -> Vec<&str> {
     let mut series: Vec<&str> = rendered
         .lines()
@@ -327,12 +233,12 @@ pub fn sorted_series(rendered: &str) -> Vec<&str> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::ErrorKind;
+    use std::{collections::HashSet, io::ErrorKind, net::Ipv4Addr};
 
-    use super::RefusedAddress;
+    use tokio::net::TcpSocket;
 
-    /// A connection to the address is refused at once, and no other bind
-    /// takes the port while the value lives.
+    use super::{close_listener, RefusedAddress};
+
     #[tokio::test]
     async fn the_address_refuses_connections_and_keeps_its_port() {
         let refused = RefusedAddress::reserve();
@@ -340,7 +246,10 @@ mod tests {
             .await
             .expect_err("nothing answers there");
         assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
-        let taken = std::net::TcpListener::bind(refused.addr()).expect_err("the port is held");
+        let taken = TcpSocket::new_v4()
+            .expect("a TCP socket")
+            .bind(refused.addr())
+            .expect_err("the port is held");
         assert_eq!(taken.kind(), ErrorKind::AddrInUse, "{taken}");
         assert_eq!(
             refused.http_url(),
@@ -348,33 +257,17 @@ mod tests {
         );
     }
 
-    /// The reservation becomes the listener: the same address, refused until
-    /// the hand-over and answered after it.
     #[tokio::test]
-    async fn the_reserved_socket_listens_on_its_own_address() {
+    async fn the_address_is_refused_between_its_listeners() {
         let refused = RefusedAddress::reserve();
         let addr = refused.addr();
-        let error = tokio::net::TcpStream::connect(addr)
-            .await
-            .expect_err("nothing answers there yet");
-        assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
-
-        let listener = refused.listen();
-        assert_eq!(listener.local_addr().expect("the listener's address"), addr);
-        let (accepted, connected) =
-            tokio::join!(listener.accept(), tokio::net::TcpStream::connect(addr));
-        accepted.expect("the listener accepts");
-        connected.expect("the connection is answered");
-    }
-
-    /// A shared reservation takes a listener twice over: refused, and no
-    /// plain bind's, before each of them, answered while one is up, and
-    /// refused again after the last.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_shared_reservation_is_refused_between_its_listeners() {
-        let reserved = RefusedAddress::reserve_shared();
-        let addr = reserved.addr();
+        // Before any dial is answered: an answered dial's TIME_WAIT refuses this bind on its own.
+        drop(refused.listen());
+        let taken = TcpSocket::new_v4()
+            .expect("a TCP socket")
+            .bind(addr)
+            .expect_err("the port is held");
+        assert_eq!(taken.kind(), ErrorKind::AddrInUse, "{taken}");
         for life in 0..2 {
             let error = tokio::net::TcpStream::connect(addr)
                 .await
@@ -384,14 +277,7 @@ mod tests {
                 ErrorKind::ConnectionRefused,
                 "before life {life}: {error}"
             );
-            let taken = std::net::TcpListener::bind(addr).expect_err("the port is held");
-            assert_eq!(
-                taken.kind(),
-                ErrorKind::AddrInUse,
-                "before life {life}: {taken}"
-            );
-
-            let listener = reserved.listen_shared();
+            let listener = refused.listen();
             assert_eq!(listener.local_addr().expect("the listener's address"), addr);
             let (accepted, connected) =
                 tokio::join!(listener.accept(), tokio::net::TcpStream::connect(addr));
@@ -404,28 +290,106 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
     }
 
-    /// Shared reservations alive together hold a port each: a port is shared
-    /// with its own reservation's listeners, never handed to a second
-    /// reservation, so two cases of one binary never serve each other.
-    #[cfg(unix)]
     #[test]
-    fn shared_reservations_alive_together_hold_distinct_ports() {
-        let reserved: Vec<RefusedAddress> =
-            (0..256).map(|_| RefusedAddress::reserve_shared()).collect();
-        let ports: std::collections::HashSet<u16> =
-            reserved.iter().map(RefusedAddress::port).collect();
-        assert_eq!(
-            ports.len(),
-            reserved.len(),
-            "two reservations hold one port"
-        );
+    fn closing_a_listener_waits_out_a_copy_of_it() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a listener");
+        let addr = listener.local_addr().expect("the listener's address");
+        let copy = listener.try_clone().expect("a copy of the listener");
+        let child = std::thread::spawn(move || copy.accept().map(drop));
+        close_listener(listener);
+        let error = std::net::TcpStream::connect(addr).expect_err("nothing listens there");
+        assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
+        child
+            .join()
+            .expect("the copy's thread")
+            .expect("the copy answers one dial and closes");
+    }
+
+    #[test]
+    fn a_bind_to_port_zero_draws_no_held_port() {
+        let held: Vec<RefusedAddress> = (0..64).map(|_| RefusedAddress::reserve()).collect();
+        let ports: HashSet<u16> = held.iter().map(RefusedAddress::port).collect();
+        assert_eq!(ports.len(), held.len(), "two reservations hold one port");
+        for _ in 0..4096 {
+            let stub = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a stub");
+            let port = stub.local_addr().expect("the stub's address").port();
+            assert!(!ports.contains(&port), "a stub drew the held port {port}");
+        }
+    }
+
+    #[test]
+    fn wrapped_worker_forwards_overload_and_stall_vetoes_in_all_modes() {
+        use std::sync::{atomic::AtomicUsize, Arc};
+
+        use super::{count_worker_reads, counting_url_reads, ready_worker, without_runtime_state};
+        use crate::runtime::StallReason;
+
+        let make = |mode: &str| {
+            let inner = ready_worker("http://wrap-veto:8000", "m");
+            let wrapped = match mode {
+                "without_runtime_state" => without_runtime_state(Arc::clone(&inner)),
+                "counting_url_reads" => {
+                    counting_url_reads(Arc::clone(&inner), Arc::new(AtomicUsize::new(0)))
+                }
+                "count_worker_reads" => {
+                    count_worker_reads(Arc::clone(&inner), Arc::new(AtomicUsize::new(0)))
+                }
+                other => panic!("unexpected mode {other}"),
+            };
+            (inner, wrapped)
+        };
+
+        for mode in [
+            "without_runtime_state",
+            "counting_url_reads",
+            "count_worker_reads",
+        ] {
+            let (inner, wrapped) = make(mode);
+            assert!(wrapped.is_available(), "{mode}: starts available");
+            assert!(!wrapped.is_overloaded(), "{mode}: starts not overloaded");
+            assert_eq!(wrapped.stall_reason(), None, "{mode}: starts with no stall");
+
+            assert!(inner.set_overloaded(true));
+            assert!(wrapped.is_overloaded(), "{mode}: sees inner overload");
+            assert!(
+                !wrapped.is_available(),
+                "{mode}: unavailable while overloaded"
+            );
+            assert!(
+                wrapped.routing_state().overloaded,
+                "{mode}: routing_state sees overload"
+            );
+            assert!(
+                wrapped.set_overloaded(false),
+                "{mode}: setter clears overload"
+            );
+            assert!(!inner.is_overloaded(), "{mode}: inner cleared");
+            assert!(
+                wrapped.is_available(),
+                "{mode}: available after clearing overload"
+            );
+
+            assert!(
+                wrapped.set_stall(Some(StallReason::Wedged)),
+                "{mode}: setter sets stall"
+            );
+            assert_eq!(inner.stall_reason(), Some(StallReason::Wedged));
+            assert_eq!(wrapped.stall_reason(), Some(StallReason::Wedged));
+            assert!(!wrapped.is_available(), "{mode}: unavailable while stalled");
+            assert!(
+                wrapped.routing_state().stalled,
+                "{mode}: routing_state sees stall"
+            );
+            assert!(inner.set_stall(None));
+            assert_eq!(wrapped.stall_reason(), None, "{mode}: stall cleared");
+            assert!(
+                wrapped.is_available(),
+                "{mode}: available after clearing stall"
+            );
+        }
     }
 }
 
-/// An engine connection with no engine behind it: alive, without admin
-/// calls, every call refused as unavailable and its two streams as
-/// unimplemented. What a test hands a worker whose connection only has to
-/// exist.
 #[derive(Debug, Default)]
 pub struct NoEngine;
 
@@ -504,8 +468,6 @@ pub fn connected_zmq_group(url: &str, ranks: usize) -> Arc<dyn Worker> {
     )
 }
 
-/// A connector that hands out [`NoEngine`] connections, counts the connects
-/// it was asked for and keeps the API key each keyed gRPC connect brought.
 #[derive(Debug, Default)]
 pub struct CountingConnector {
     connects: AtomicUsize,
@@ -513,13 +475,10 @@ pub struct CountingConnector {
 }
 
 impl CountingConnector {
-    /// How many connects it was asked for.
     pub fn connects(&self) -> usize {
         self.connects.load(Ordering::SeqCst)
     }
 
-    /// The API key of each gRPC connect made through
-    /// [`EngineConnector::connect_grpc_with`], in order.
     pub fn keys(&self) -> Vec<Option<String>> {
         self.keys.lock().clone()
     }
@@ -551,14 +510,11 @@ impl EngineConnector for CountingConnector {
         Ok(Arc::new(NoEngine))
     }
 
-    /// A dial makes no connection, so it is not counted.
     async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
         Ok(())
     }
 }
 
-/// An engine connection with scripted health and label answers.
-/// A case may change the health answer while a connection is held.
 #[derive(Debug)]
 pub struct ScriptedAnswers {
     health: Mutex<Result<HealthAnswer, tonic::Code>>,
@@ -571,8 +527,6 @@ pub struct ScriptedAnswers {
 }
 
 impl ScriptedAnswers {
-    /// A connection that answers its health call as `health` says, and
-    /// refuses the read of its server labels.
     pub fn answering_health(health: Result<HealthAnswer, tonic::Code>) -> Self {
         Self {
             health: Mutex::new(health),
@@ -593,7 +547,6 @@ impl ScriptedAnswers {
         }
     }
 
-    /// A connection that returns the given load report.
     #[cfg(test)]
     pub(crate) fn answering_loads(loads: WorkerLoadResponse) -> Self {
         Self {
@@ -602,15 +555,10 @@ impl ScriptedAnswers {
         }
     }
 
-    /// A connection whose server reports the labels of `server`, or refuses
-    /// their read with its code, and that refuses its health call.
     pub fn reporting(server: Result<&[(&str, &str)], tonic::Code>) -> Self {
         Self::describing(Err(tonic::Code::Unimplemented), server)
     }
 
-    /// A connection whose engine reports the model labels of `model` and the
-    /// server labels of `server`, or refuses either read with its code, and
-    /// that refuses its health call.
     pub fn describing(
         model: Result<&[(&str, &str)], tonic::Code>,
         server: Result<&[(&str, &str)], tonic::Code>,
@@ -626,13 +574,11 @@ impl ScriptedAnswers {
         }
     }
 
-    /// The health answer from now on.
     pub fn set_health(&self, health: Result<HealthAnswer, tonic::Code>) {
         *self.health.lock() = health;
     }
 }
 
-/// The label map `pairs` spell, each name and value owned.
 pub fn labels_of(pairs: &[(&str, &str)]) -> HashMap<String, String> {
     pairs
         .iter()
@@ -710,12 +656,6 @@ impl EngineConnection for ScriptedAnswers {
     }
 }
 
-/// A connector a case scripts. Its dial passes, or fails with a reason. A
-/// connect as a runtime it was given an engine for is answered by that
-/// engine. A connect as any other runtime gets a connection that refuses its
-/// health call as unimplemented, as an engine refuses a service it does not
-/// serve. It counts the connects it was asked for. It keeps a load source
-/// for an HTTP worker where a case says so, and none otherwise.
 #[derive(Debug, Default)]
 pub struct ScriptedConnector {
     dial_refusal: Option<String>,
@@ -724,7 +664,6 @@ pub struct ScriptedConnector {
     keeps_load_source: bool,
 }
 
-/// The load source of a host whose load service is down: every call fails.
 struct DownLoadSource;
 
 #[async_trait]
@@ -735,30 +674,24 @@ impl LoadSource for DownLoadSource {
 }
 
 impl ScriptedConnector {
-    /// The same connector with a dial that fails with `reason`.
     #[must_use]
     pub fn refusing_the_dial(mut self, reason: &str) -> Self {
         self.dial_refusal = Some(reason.to_string());
         self
     }
 
-    /// The same connector with `engine` answering as `runtime`.
     #[must_use]
     pub fn with_engine(mut self, runtime: RuntimeType, engine: Arc<ScriptedAnswers>) -> Self {
         self.engines.push((runtime, engine));
         self
     }
 
-    /// The same connector keeping a load source for every HTTP worker, as
-    /// a host with its own load service does. Its calls fail: that service
-    /// is down.
     #[must_use]
     pub fn keeping_a_load_source(mut self) -> Self {
         self.keeps_load_source = true;
         self
     }
 
-    /// How many connects it was asked for.
     pub fn connects(&self) -> usize {
         self.connects.load(Ordering::SeqCst)
     }
@@ -790,7 +723,6 @@ impl EngineConnector for ScriptedConnector {
         Err("the case scripts no ZMQ link".to_string())
     }
 
-    /// A dial makes no connection, so it is not counted.
     async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
         match &self.dial_refusal {
             Some(reason) => Err(reason.clone()),
@@ -808,19 +740,77 @@ impl EngineConnector for ScriptedConnector {
     }
 }
 
-/// A custom [`Worker`] wrapper that delegates all operations to `inner` except
-/// [`Worker::runtime_state`], which returns `None` (no `WorkerRuntime` load
-/// observer). Used to exercise fallback paths for non-`BasicWorker`
-/// implementations.
+/// Test wrapper in five modes: [`without_runtime_state`] (hides `runtime_state`, field-by-field
+/// `routing_state`, `published_available` false), [`counting_url_reads`] (counts `url`),
+/// [`count_worker_reads`] (counts `routing_state`, `published_available`, and `load`),
+/// [`counting_overload_reads`] (hides `runtime_state`; counts `is_overloaded` and answers `true`),
+/// and [`without_overload_setter`] (`set_overloaded` returns `false` without reaching the inner).
 #[derive(Debug)]
 struct UnobservableWorker {
     inner: Arc<dyn Worker>,
+    url_reads: Option<Arc<AtomicUsize>>,
+    hide_runtime: bool,
+    reads: Option<Arc<AtomicUsize>>,
+    overload_reads: Option<Arc<AtomicUsize>>,
+    noop_overload_setter: bool,
 }
 
-/// Wraps `worker` in a [`Worker`] implementation whose
-/// [`Worker::runtime_state`] returns `None`.
 pub fn without_runtime_state(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
-    Arc::new(UnobservableWorker { inner: worker })
+    Arc::new(UnobservableWorker {
+        inner: worker,
+        url_reads: None,
+        hide_runtime: true,
+        reads: None,
+        overload_reads: None,
+        noop_overload_setter: false,
+    })
+}
+
+pub fn counting_url_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> Arc<dyn Worker> {
+    Arc::new(UnobservableWorker {
+        inner: worker,
+        url_reads: Some(reads),
+        hide_runtime: false,
+        reads: None,
+        overload_reads: None,
+        noop_overload_setter: false,
+    })
+}
+
+pub fn count_worker_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> Arc<dyn Worker> {
+    Arc::new(UnobservableWorker {
+        inner: worker,
+        url_reads: None,
+        hide_runtime: false,
+        reads: Some(reads),
+        overload_reads: None,
+        noop_overload_setter: false,
+    })
+}
+
+pub fn counting_overload_reads(
+    worker: Arc<dyn Worker>,
+    reads: Arc<AtomicUsize>,
+) -> Arc<dyn Worker> {
+    Arc::new(UnobservableWorker {
+        inner: worker,
+        url_reads: None,
+        hide_runtime: true,
+        reads: None,
+        overload_reads: Some(reads),
+        noop_overload_setter: false,
+    })
+}
+
+pub fn without_overload_setter(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
+    Arc::new(UnobservableWorker {
+        inner: worker,
+        url_reads: None,
+        hide_runtime: false,
+        reads: None,
+        overload_reads: None,
+        noop_overload_setter: true,
+    })
 }
 
 #[async_trait]
@@ -830,6 +820,9 @@ impl Worker for UnobservableWorker {
     }
 
     fn url(&self) -> &str {
+        if let Some(reads) = &self.url_reads {
+            reads.fetch_add(1, Ordering::Relaxed);
+        }
         self.inner.url()
     }
 
@@ -853,11 +846,60 @@ impl Worker for UnobservableWorker {
         self.inner.set_status(status);
     }
 
+    fn is_overloaded(&self) -> bool {
+        if let Some(reads) = &self.overload_reads {
+            reads.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        self.inner.is_overloaded()
+    }
+
+    fn set_overloaded(&self, overloaded: bool) -> bool {
+        !self.noop_overload_setter && self.inner.set_overloaded(overloaded)
+    }
+
+    fn stall_reason(&self) -> Option<StallReason> {
+        self.inner.stall_reason()
+    }
+
+    fn set_stall(&self, reason: Option<StallReason>) -> bool {
+        self.inner.set_stall(reason)
+    }
+
     fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
-        None
+        if self.hide_runtime {
+            None
+        } else {
+            self.inner.runtime_state()
+        }
+    }
+
+    fn routing_state(&self) -> RoutingState {
+        if let Some(reads) = &self.reads {
+            reads.fetch_add(1, Ordering::Relaxed);
+            return self.inner.routing_state();
+        }
+        RoutingState {
+            healthy: self.is_healthy(),
+            can_execute: self.circuit_breaker_can_execute(),
+            load: self.load(),
+            processed: self.processed_requests(),
+            overloaded: self.is_overloaded(),
+            stalled: self.stall_reason().is_some(),
+        }
+    }
+
+    fn published_available(&self) -> bool {
+        self.reads.as_ref().is_some_and(|reads| {
+            reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.published_available()
+        })
     }
 
     fn load(&self) -> usize {
+        if let Some(reads) = &self.reads {
+            reads.fetch_add(1, Ordering::Relaxed);
+        }
         self.inner.load()
     }
 

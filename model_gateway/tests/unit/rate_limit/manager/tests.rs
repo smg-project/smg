@@ -1,5 +1,6 @@
 use super::*;
 use crate::rate_limit::{
+    backend::UsageSettlement,
     config::TenantPolicySpec,
     test_support::{reserve_request, RecordingBackend},
 };
@@ -27,8 +28,6 @@ async fn admitted_reservation_carries_a_handle() {
     let manager = manager_with_limits(100, 5);
     match manager.reserve(reserve_request("auth:team-red", 50)).await {
         Reservation::Admitted(handle) => {
-            // The handle is independently usable -- settle through it,
-            // not through the backend directly.
             handle.settle_success(UsageSettlement::default()).await;
         }
         Reservation::Denied { .. } => panic!("expected admission"),
@@ -74,7 +73,6 @@ fn enabled_with_missing_file_fails_startup() {
 fn enabled_with_invalid_policy_fails_startup() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rate_limit.yaml");
-    // default_policy must not set tenant_key -- this is invalid.
     std::fs::write(
         &path,
         "default_policy:\n  tenant_key: auth:oops\n  tokens_per_minute: 1000\n  requests_per_minute: 60\n",
@@ -99,9 +97,6 @@ async fn enabled_with_valid_policy_succeeds() {
     assert!(matches!(RateLimitManager::from_config(&rc), Ok(Some(_))));
 }
 
-/// The in-memory backend's idle sweep needs a runtime to run on: a
-/// valid policy built outside one fails startup rather than panicking
-/// or running without the sweep.
 #[test]
 fn enabled_outside_a_runtime_fails_startup() {
     let dir = tempfile::tempdir().unwrap();
@@ -126,8 +121,6 @@ fn header_tenant_key_without_trust_tenant_header_fails_startup() {
     )
     .unwrap();
 
-    // trust_tenant_header defaults to false, so this override could
-    // never match a real request.
     let rc = RouterConfig::builder()
         .worker_startup_timeout_secs(1)
         .tenant_rate_limit_enabled(true)
@@ -155,7 +148,6 @@ async fn header_tenant_key_with_trust_tenant_header_succeeds() {
     assert!(matches!(RateLimitManager::from_config(&rc), Ok(Some(_))));
 }
 
-/// A manager from a file with one tenant beside the default.
 fn documented_manager(dir: &std::path::Path) -> Arc<RateLimitManager> {
     let path = dir.join("rate_limit.yaml");
     std::fs::write(
@@ -180,8 +172,6 @@ fn policy(tenant_key: Option<&str>, tokens_per_minute: u32) -> TenantPolicySpec 
     }
 }
 
-/// A document over the start file's default policy (1000 tokens, 60
-/// requests a minute).
 fn document(tenants: Vec<TenantPolicySpec>) -> RateLimitYaml {
     RateLimitYaml {
         default_policy: TenantPolicySpec {
@@ -218,10 +208,6 @@ async fn a_write_against_another_revisions_etag_is_refused_with_the_live_one() {
     assert_eq!(manager.document().unwrap().revision, 1);
 }
 
-/// Two writers on one ETag: the second waits for the first's turn and
-/// is refused with the revision the first applied. The holder's writer
-/// turn, held from the ETag check to the swap, is what makes it so; a
-/// turn per writer would let both apply.
 #[tokio::test]
 async fn a_second_writer_on_the_same_etag_waits_its_turn_and_is_refused() {
     use std::{sync::mpsc, thread, time::Duration};
@@ -231,7 +217,6 @@ async fn a_second_writer_on_the_same_etag_waits_its_turn_and_is_refused() {
     let first = manager.document().unwrap();
     let holder = manager.document.as_ref().unwrap();
 
-    // The first writer's turn, held while the second writer calls in.
     let writer = holder.write();
     let (ready, at_the_turn) = mpsc::channel();
     let second = {
@@ -291,7 +276,6 @@ async fn a_dry_run_reports_the_changes_and_leaves_the_revision() {
     assert_eq!(outcome.summary.tenants, 2);
     assert!(outcome.buckets.is_none());
     assert_eq!(manager.document().unwrap().revision, 1);
-    // The start's limit stands: 600 tokens are over team-red's 500.
     assert!(matches!(
         manager.reserve(reserve_request("auth:team-red", 600)).await,
         Reservation::Denied { .. }
@@ -320,7 +304,6 @@ async fn an_applied_document_is_the_next_revision_and_in_force() {
     let now = manager.document().unwrap();
     assert_eq!(now.revision, 2);
     assert_eq!(now.document.tenants[0].tokens_per_minute, 800);
-    // The new limit is in force: 600 tokens fit under 800.
     assert!(matches!(
         manager.reserve(reserve_request("auth:team-red", 600)).await,
         Reservation::Admitted(_)
@@ -340,7 +323,6 @@ async fn a_document_the_start_would_refuse_is_refused_and_nothing_moves() {
         manager.replace_document(&live.etag, twice, "ops", false),
         Err(DocumentRefusal::Invalid(_))
     ));
-    // A header: key without a trusted tenant header, as at the start.
     let header = document(vec![policy(Some("header:team-red"), 500)]);
     match manager.replace_document(&live.etag, header, "ops", false) {
         Err(DocumentRefusal::Invalid(message)) => {

@@ -1,5 +1,3 @@
-//! The discovery series: what the providers and the reconciler record.
-
 use std::time::Duration;
 
 use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram};
@@ -19,23 +17,17 @@ pub(super) const REGISTRATION_SUCCESS: &str = "success";
 pub(super) const REGISTRATION_FAILED: &str = "failed";
 pub(super) const DEREGISTRATION_RECONCILED: &str = "reconciled";
 
-/// `reason` values of `smg_discovery_snapshot_errors_total`: the source could
-/// not be read, or was read and rejected as invalid.
 #[cfg(any(feature = "consul", feature = "file", feature = "slurm"))]
 pub(super) const SNAPSHOT_ERROR_UNREADABLE: &str = "unreadable";
 #[cfg(any(feature = "consul", feature = "file", feature = "slurm"))]
 pub(super) const SNAPSHOT_ERROR_INVALID: &str = "invalid";
 
-/// `reason` values of `smg_discovery_skipped_total`, for a worker a provider
-/// left out of an otherwise good snapshot: its record could not be used, or
-/// one started earlier at its address.
 #[cfg(any(feature = "consul", feature = "slurm"))]
 pub(super) const DISCOVERY_SKIP_INVALID: &str = "invalid";
 #[cfg(any(test, feature = "consul", feature = "kubernetes", feature = "slurm"))]
 pub(super) const DISCOVERY_SKIP_CONFLICT: &str = "conflict";
 
-/// Describe the discovery series to the installed recorder. A host calls it
-/// once, where it describes its own.
+/// A host calls it once, where it describes its own.
 pub fn describe_series() {
     describe_counter!(
         "smg_discovery_registrations_total",
@@ -63,7 +55,6 @@ pub fn describe_series() {
     );
 }
 
-/// Record worker registration attempt
 pub(super) fn record_registration(source: &'static str, result: &'static str) {
     counter!(
         "smg_discovery_registrations_total",
@@ -73,7 +64,6 @@ pub(super) fn record_registration(source: &'static str, result: &'static str) {
     .increment(1);
 }
 
-/// Record worker deregistration
 pub(super) fn record_deregistration(source: &'static str, reason: &'static str) {
     counter!(
         "smg_discovery_deregistrations_total",
@@ -83,7 +73,6 @@ pub(super) fn record_deregistration(source: &'static str, reason: &'static str) 
     .increment(1);
 }
 
-/// Record discovery sync duration
 pub(super) fn record_sync_duration(source: &'static str, duration: Duration) {
     histogram!(
         "smg_discovery_sync_duration_seconds",
@@ -92,7 +81,6 @@ pub(super) fn record_sync_duration(source: &'static str, duration: Duration) {
     .record(duration.as_secs_f64());
 }
 
-/// Set workers discovered count
 pub(super) fn set_workers_discovered(source: &'static str, count: usize) {
     gauge!(
         "smg_discovery_workers_discovered",
@@ -101,8 +89,6 @@ pub(super) fn set_workers_discovered(source: &'static str, count: usize) {
     .set(count as f64);
 }
 
-/// Record a discovered worker a provider left out of a snapshot it
-/// otherwise applied
 #[cfg(any(test, feature = "consul", feature = "kubernetes", feature = "slurm"))]
 pub(super) fn record_skip(source: &'static str, reason: &'static str) {
     counter!(
@@ -113,8 +99,6 @@ pub(super) fn record_skip(source: &'static str, reason: &'static str) {
     .increment(1);
 }
 
-/// Record a discovery source observation that was rejected; the provider
-/// keeps reconciling its last good snapshot meanwhile
 #[cfg(any(feature = "consul", feature = "file", feature = "slurm"))]
 pub(super) fn record_snapshot_error(source: &'static str, reason: &'static str) {
     counter!(

@@ -40,32 +40,24 @@ use crate::{
         },
         elector::{ElectionSettings, Elector},
     },
-    store::{HttpVersion, MemoryStore, Registrant, WorkerFacts, WorkerStatus},
+    store::{HealthPolicy, HttpVersion, MemoryStore, Registrant, WorkerFacts, WorkerStatus},
 };
 
 const TERM: u64 = 3;
-/// Past a removal's settle window, which is the worker crate's default.
+/// Past a removal's settle window (the worker crate's default).
 const WAIT: Duration = Duration::from_secs(30);
 
-/// A queue over a host as a controller builds it ([`host`]).
 fn queue(leads: bool) -> (Arc<MemoryStore>, Arc<Jobs>, Arc<JobQueue<Jobs>>) {
     let (store, jobs) = host(leads, ENDED_RUN_KEPT);
     let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&jobs));
     (store, jobs, queue)
 }
 
-/// A host whose jobs write at the replica's own door, over a store that
-/// stands in [`TERM`]. The door leads that term where `leads`, and refuses
-/// as a replica that does not lead otherwise. An ended run's state stands
-/// for `kept` ahead of its sweep. Its registrations run under the default
-/// overload thresholds and the startup timing of a start that sets no
-/// others.
 fn host(leads: bool, kept: Duration) -> (Arc<MemoryStore>, Arc<Jobs>) {
     let stated = (Config::DEFAULT_WORKER_OVERLOAD, StartTiming::default());
     host_stating(leads, kept, stated)
 }
 
-/// [`host`] of a start that states `overload` and `timing`.
 fn host_stating(
     leads: bool,
     kept: Duration,
@@ -86,9 +78,6 @@ fn host_stating(
     (store, jobs)
 }
 
-/// A store that stands in [`TERM`], the holder of its worker objects and
-/// the replica's own door over both. The door leads that term where
-/// `leads`, and refuses as a replica that does not lead otherwise.
 fn door(
     leads: bool,
 ) -> (
@@ -99,8 +88,6 @@ fn door(
     door_of(leads, FoundDial::default())
 }
 
-/// [`door`] over a holder whose start gave `found` for the workers its
-/// discovery finds.
 fn door_of(
     leads: bool,
     found: FoundDial,
@@ -115,7 +102,6 @@ fn door_of(
     })
 }
 
-/// [`door`] over the holder `build` makes of the door's store.
 fn door_over(
     leads: bool,
     build: impl FnOnce(Arc<MemoryStore>) -> WorkerObjects,
@@ -140,8 +126,6 @@ fn door_over(
     (store, objects, Arc::new(door))
 }
 
-/// The three numbers of a registration's startup timing, in seconds: its
-/// timeout, its delay and its check interval.
 fn timing_of(settings: &RegistrationSettings) -> (u64, u64, u64) {
     (
         settings.startup_timeout_secs,
@@ -150,7 +134,6 @@ fn timing_of(settings: &RegistrationSettings) -> (u64, u64, u64) {
     )
 }
 
-/// The registration a discovery pass asks for the worker at `url`.
 fn found(url: &str) -> WorkerJob {
     WorkerJob::Add {
         spec: Box::new(WorkerSpec::new(url)),
@@ -369,10 +352,6 @@ async fn the_first_http_probe_sends_the_key_to_an_http_worker_at_a_bare_address_
     }
 }
 
-/// A registration dials the worker and writes its row at the replica's own
-/// door, made by the provider `discovery`. The replica's worker objects
-/// hold the row when the job answers. A removal marks the row draining and
-/// takes it out behind the worker's settle window.
 #[tokio::test]
 async fn a_registration_writes_the_workers_row_and_a_removal_takes_it_out() {
     let (url, _engine_stop, _engine) = grpc_engine("served").await;
@@ -420,10 +399,6 @@ async fn a_registration_writes_the_workers_row_and_a_removal_takes_it_out() {
     assert!(jobs.registry.get_by_url(&url).is_none());
 }
 
-/// The job dialed its worker and read its models, so the row it registers
-/// is ready when the job answers, with its checks on and no probe run: a
-/// worker takes traffic at its registration's end, as at a gateway. The
-/// row's object is ready with it.
 #[tokio::test]
 async fn a_registrations_row_is_ready_when_its_job_answers() {
     let (url, _engine_stop, _engine) = grpc_engine("served").await;
@@ -443,9 +418,6 @@ async fn a_registrations_row_is_ready_when_its_job_answers() {
     assert!(object.is_healthy(), "the object is ready with its row");
 }
 
-/// A listener that takes each caller's connection and closes it unanswered.
-/// Beside its address: a read of how many connections it has taken, and
-/// its task.
 async fn silent_worker() -> (String, impl Fn() -> usize, JoinSet<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
     let addr = listener.local_addr().expect("the port's address");
@@ -460,11 +432,6 @@ async fn silent_worker() -> (String, impl Fn() -> usize, JoinSet<()>) {
     (format!("http://{addr}"), move || taken.load(Relaxed), task)
 }
 
-/// A registration that meets a row another maker holds at its address
-/// ends ahead of its dial, with the store's sentence: the worker gets no
-/// call of it, and the rows stay their maker's. The rows of a worker's
-/// ranks hold its address the same. Where no row stands at the address,
-/// and where the row there is the discovery's own, the job dials.
 #[tokio::test]
 async fn a_registration_over_another_makers_row_ends_ahead_of_its_dial() {
     const ENDED: &str = "the registration ended ahead of its dial: the row was made by a control \
@@ -513,8 +480,6 @@ async fn a_registration_over_another_makers_row_ends_ahead_of_its_dial() {
     );
     assert_eq!((store.epoch(), jobs.objects.read_row_under(&plain)), before);
 
-    // No row stands at the third address, and the fourth's row is the
-    // discovery's own: each registration dials.
     for url in [&free, &own] {
         queue.submit(found(url)).await.expect("the job is queued");
     }
@@ -530,8 +495,6 @@ async fn a_registration_over_another_makers_row_ends_ahead_of_its_dial() {
     assert_eq!((plain_dialed(), ranked_dialed()), (0, 0));
 }
 
-/// A source that lists an address with no scheme meets another maker's row
-/// under either wire: the registration ends ahead of its dial.
 #[tokio::test]
 async fn a_bare_address_meets_another_makers_row_under_either_wire() {
     const ENDED: &str = "the registration ended ahead of its dial: the row was made by a control \
@@ -564,8 +527,6 @@ async fn a_bare_address_meets_another_makers_row_under_either_wire() {
     }
 }
 
-/// The door reads the term at the write. A job whose replica leads no more
-/// by then fails with the door's refusal, and no row is written.
 #[tokio::test]
 async fn a_registration_behind_a_lost_lead_writes_nothing() {
     let (url, _engine_stop, _engine) = grpc_engine("served").await;
@@ -581,13 +542,6 @@ async fn a_registration_behind_a_lost_lead_writes_nothing() {
     assert_eq!(store.epoch(), written);
 }
 
-/// No asker of a controller sends an update: a queue that is sent one
-/// answers that it runs none, and writes nothing. The probe loop sends a
-/// labels refresh where a worker comes into service. The queue takes it
-/// and writes nothing: it owes the address of a row this replica's
-/// discovery made, and none where another maker's row stands or no row.
-/// The registration that follows writes nothing where the engine reports
-/// what the row states.
 #[tokio::test]
 async fn an_update_is_refused_and_a_labels_refresh_owes_a_found_workers_address() {
     const URL: &str = "http://worker:8000";
@@ -597,7 +551,6 @@ async fn an_update_is_refused_and_a_labels_refresh_owes_a_found_workers_address(
         .submit_and_wait(found(&url), WAIT)
         .await
         .expect("the registration");
-    // A row the control door's maker states, at another address.
     let stated = WorkerFacts {
         key: URL.to_owned(),
         engine: URL.to_owned(),
@@ -640,35 +593,25 @@ async fn an_update_is_refused_and_a_labels_refresh_owes_a_found_workers_address(
         assert!(taken.is_ok(), "a refresh is taken: {taken:?}");
     }
     assert!(
-        jobs.owed.take_free(|_| false).is_empty(),
+        jobs.owed.take_free(|_| false, |_| true).is_empty(),
         "no row of the discovery stands there"
     );
     let taken = queue.submit_and_wait(refresh(&url), WAIT).await;
     assert!(taken.is_ok(), "a refresh is taken: {taken:?}");
     assert_eq!(
-        jobs.owed.take_free(|_| false).len(),
+        jobs.owed.take_free(|_| false, |_| true).len(),
         1,
         "the found worker's address is owed"
     );
     assert_eq!(store.epoch(), written, "a refresh writes nothing");
-    // The pass that does not list the worker registers it again. Its
-    // engine reports what the row states, and nothing is written.
     let again = queue.submit_and_wait(found(&url), WAIT).await;
     assert!(again.is_ok(), "the registration again: {again:?}");
     assert_eq!(store.epoch(), written, "the same facts write nothing");
 }
 
-/// A registration's settings state two things of the controller's start:
-/// its default overload thresholds, and how long a worker that is still
-/// starting is waited for. A start that states no timing waits as a gateway
-/// that states none: no delay, a probe every 30 seconds, for 1800 seconds.
-/// The rest is fixed: a probe of the worker's HTTP version, and the worker
-/// crate's default checks on the row.
-///
-/// A job waits its worker's whole start: the delay and the timeout, and 30
-/// seconds behind them. A sum past the most a wait holds stops there.
 #[tokio::test]
 async fn a_registrations_settings_state_the_starts_thresholds_and_its_timing() {
+    // A job waits the delay plus the timeout plus 30 seconds, up to the most a wait holds.
     let started = OverloadThresholds {
         waiting_requests: Some(4),
         token_usage: None,
@@ -706,10 +649,6 @@ async fn a_registrations_settings_state_the_starts_thresholds_and_its_timing() {
     assert_eq!(jobs.registration_wait(), Duration::MAX);
 }
 
-/// The timing a discovery's settings state is the one its registrations
-/// run under: the discovery builds the host of its queue with it
-/// ([`Discovery::registering`]). Settings that state none hand a gateway's
-/// defaults.
 #[tokio::test]
 async fn a_discoverys_registrations_run_under_the_timing_its_settings_state() {
     let registering = |settings: &DiscoverySettings| {
@@ -749,13 +688,6 @@ async fn a_discoverys_registrations_run_under_the_timing_its_settings_state() {
     assert_eq!(registering(&stock.starting_by(stated)), (600, 20, 5));
 }
 
-/// The registration a host runs waits for a found worker as the start's
-/// timing says. The line's first step is the dial that reads how the worker
-/// speaks, and no step stands ahead of it. It is left for the delay, it runs
-/// under the timeout, and a try that failed comes again behind the check
-/// interval. A start that states no timing states no delay. How many tries
-/// the timeout and the interval make is the worker crate's rule, as at a
-/// gateway.
 #[tokio::test]
 async fn a_found_worker_is_waited_for_as_the_starts_timing_says() {
     let secs = Duration::from_secs;
@@ -787,13 +719,8 @@ async fn a_found_worker_is_waited_for_as_the_starts_timing_says() {
     assert_eq!(stated, (Some(secs(20)), Some(secs(600)), Some(secs(5))));
 }
 
-/// A job's wait can end ahead of its run, and nobody then takes the run's
-/// state at its end. The host's engines sweep it. Here no job waits for a
-/// registration of a worker nothing serves: the run fails once its probes
-/// are spent, and its state is gone at the next sweep.
 #[tokio::test(start_paused = true)]
 async fn the_state_of_a_run_no_job_waits_for_is_swept_behind_its_end() {
-    // An ended run's state is swept at the first sweep behind its end.
     let (_store, jobs) = host(true, Duration::ZERO);
     let free = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
     let port = free.local_addr().expect("the port's address").port();
@@ -812,7 +739,7 @@ async fn the_state_of_a_run_no_job_waits_for_is_swept_behind_its_end() {
         .expect("the run starts");
     assert!(jobs.registration.get_status(run).await.is_ok());
 
-    // The probes are spent well inside two hours of the runtime's clock.
+    // The probes are spent well inside two hours of the paused clock.
     let swept = async {
         while jobs.registration.get_status(run).await.is_ok() {
             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -822,16 +749,11 @@ async fn the_state_of_a_run_no_job_waits_for_is_swept_behind_its_end() {
     assert!(gone.is_ok(), "no sweep took the state of the ended run");
 }
 
-/// What an engine answers a registration's read of its models: `model`
-/// alone.
 fn models_of(model: &str) -> serde_json::Value {
     let served = serde_json::json!({ "id": model, "object": "model", "owned_by": "vllm" });
     serde_json::json!({ "object": "list", "data": [served] })
 }
 
-/// A stand-in engine that serves `model` over HTTP, on a clear-text URL:
-/// its health route and its list of models, and no other route. It answers
-/// HTTP/1.1, and HTTP/2 by prior knowledge. Beside its address: its task.
 async fn http_engine(model: &'static str) -> (String, JoinSet<()>) {
     use axum::{extract::Request, http::StatusCode, response::IntoResponse, Json, Router};
 
@@ -851,8 +773,6 @@ async fn http_engine(model: &'static str) -> (String, JoinSet<()>) {
     (format!("http://{addr}"), task)
 }
 
-/// [`http_engine`] that answers HTTP/1.1 alone: a caller that opens with
-/// HTTP/2's preface is closed unanswered. A connection takes one request.
 async fn http1_engine(model: &'static str) -> (String, JoinSet<()>) {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -893,20 +813,10 @@ async fn http1_engine(model: &'static str) -> (String, JoinSet<()>) {
     (format!("http://{addr}"), task)
 }
 
-/// A registration finds the HTTP version of a worker whose address states
-/// `http://`, and the row it writes states it: HTTP/2 where the worker
-/// answers the prior-knowledge probe, and HTTP/1.1 where it answers that
-/// version alone. A worker on the gRPC wire states none.
-///
-/// An address with no scheme, as a discovery source lists one, is probed
-/// over HTTP/1.1 alone beside gRPC. A gRPC server answers the HTTP/2 probe
-/// with a status of success, and it stays a gRPC worker here. A worker that
-/// would answer HTTP/2 states HTTP/1.1 under such an address.
-///
-/// The object that stands for each row is dialed over HTTP/1.1 all the
-/// same: the controller's own clients are not built for HTTP/2 upstreams.
 #[tokio::test]
 async fn a_registrations_row_states_the_http_version_its_worker_answered() {
+    // An address with no scheme is probed over HTTP/1.1 alone beside gRPC, since a gRPC server
+    // answers the HTTP/2 probe with success and would be taken for HTTP.
     use ConnectionMode::{Grpc, Http};
 
     let bare = |url: String| {
@@ -933,8 +843,6 @@ async fn a_registrations_row_states_the_http_version_its_worker_answered() {
             .submit_and_wait(found(url), WAIT)
             .await
             .expect("the registration");
-        // A bare address stands under the scheme of the wire its
-        // registration found.
         let http = format!("http://{url}");
         let stands_at = match url.contains("://") {
             true => url.clone(),
@@ -952,22 +860,11 @@ async fn a_registrations_row_states_the_http_version_its_worker_answered() {
     }
 }
 
-/// A registration that a pass asks behind a return confirms what it read
-/// of its engine. The engine fails its model info. The
-/// line's own read leaves that gap, and would write the worker as another
-/// one, under no model of its own and with no label. The strict read ends
-/// the job instead, and nothing is written. The row has its id, its life,
-/// its revision and its ready status. The object is the one that stood,
-/// with its three running requests and its open breaker. The registry is
-/// told nothing, so no decision finds the worker gone. Once the engine
-/// serves its cards again, a registration again writes nothing: the engine
-/// reports what the row states.
 #[tokio::test]
 async fn a_registration_again_whose_engine_fails_an_info_call_leaves_the_standing_row() {
     use mock_worker::overrides::InfoAnswer;
     use smg_worker::health::circuit_breaker::{CircuitBreakerConfig, CircuitState};
 
-    /// The requests the case counts as running on the worker.
     const RUNNING: usize = 3;
 
     let (url, _engine_stop, _engine) = grpc_engine("served").await;
@@ -987,9 +884,12 @@ async fn a_registration_again_whose_engine_fails_an_info_call_leaves_the_standin
     }
     let mut events = jobs.registry.subscribe_events();
     let written = store.epoch();
-    // A pass leaves the owed worker out and asks its registration.
     assert!(jobs.owed.owe(&url));
-    assert_eq!(jobs.owed.take_free(|_| false).len(), 1, "one pass");
+    assert_eq!(
+        jobs.owed.take_free(|_| false, |_| true).len(),
+        1,
+        "one pass"
+    );
 
     let port = url.rsplit(':').next().and_then(|port| port.parse().ok());
     let engine = mock_worker::overrides::for_port(port.expect("the engine's port"));
@@ -1036,11 +936,6 @@ async fn a_registration_again_whose_engine_fails_an_info_call_leaves_the_standin
     assert_eq!(store.epoch(), written, "the same facts write nothing");
 }
 
-/// An engine that implements no info call fails every strict read. A
-/// registration again that no return asked, as a source's changed spec
-/// asks one, is read once as before: it writes the spec's new label in
-/// place. One that a pass asks behind a return ends with the row as it
-/// stood: nothing says what the engine is now.
 #[tokio::test]
 async fn an_engine_with_no_info_call_takes_a_changed_spec_and_keeps_its_row_behind_a_return() {
     use mock_worker::overrides::InfoAnswer;
@@ -1057,7 +952,6 @@ async fn an_engine_with_no_info_call_takes_a_changed_spec_and_keeps_its_row_behi
         .expect("the registration");
     let stood = jobs.objects.read_row_under(&url).expect("the row");
 
-    // A source's changed spec: one label more, and no return asked it.
     let mut spec = WorkerSpec::new(&url);
     spec.labels.insert("tier".to_owned(), "gold".to_owned());
     let changed = WorkerJob::Add {
@@ -1079,9 +973,12 @@ async fn an_engine_with_no_info_call_takes_a_changed_spec_and_keeps_its_row_behi
     );
     let written = store.epoch();
 
-    // Behind a return a pass leaves the worker out and asks its registration.
     assert!(jobs.owed.owe(&url));
-    assert_eq!(jobs.owed.take_free(|_| false).len(), 1, "one pass");
+    assert_eq!(
+        jobs.owed.take_free(|_| false, |_| true).len(),
+        1,
+        "one pass"
+    );
     let again = queue.submit_and_wait(found(&url), WAIT).await;
     let ended = matches!(
         &again,
@@ -1092,12 +989,6 @@ async fn an_engine_with_no_info_call_takes_a_changed_spec_and_keeps_its_row_behi
     assert_eq!(store.epoch(), written, "nothing is written");
 }
 
-/// A found worker's first registration confirms what it read of its
-/// engine. The engine fails its model info. The line's own read leaves
-/// that gap, and would write the worker under no model of its own, ready
-/// and with no label. The strict read ends the job instead, and no row is
-/// written. Once the engine serves its cards, a registration writes the
-/// worker under its model.
 #[tokio::test]
 async fn a_first_registration_whose_engine_fails_an_info_call_writes_no_row() {
     use mock_worker::overrides::InfoAnswer;
@@ -1131,10 +1022,6 @@ async fn a_first_registration_whose_engine_fails_an_info_call_writes_no_row() {
     assert_eq!(row.facts.models, ["served"]);
 }
 
-/// An engine that implements no model info has nothing to confirm: its
-/// first registration stands as it was read, as before. The worker stands
-/// ready under no model of its own, where a request that names no model
-/// reaches it, or under the model its source states by a label.
 #[tokio::test]
 async fn a_first_registration_of_an_engine_with_no_model_info_stands_as_it_was_read() {
     use mock_worker::overrides::InfoAnswer;
@@ -1174,10 +1061,6 @@ async fn a_first_registration_of_an_engine_with_no_model_info_stands_as_it_was_r
     assert_eq!(stands(&labelled), ready("stated"));
 }
 
-/// A first registration whose read got the engine's model is not read
-/// again: a call of it that failed leaves a gap, as before. The engine
-/// fails its server info for good, beside a model info that answers. The
-/// worker stands ready under its own model, with the model's labels.
 #[tokio::test]
 async fn a_first_registration_that_read_its_model_leaves_a_failed_calls_gap_as_before() {
     use mock_worker::overrides::InfoAnswer;
@@ -1199,13 +1082,6 @@ async fn a_first_registration_that_read_its_model_leaves_a_failed_calls_gap_as_b
     assert!(!row.facts.labels.is_empty(), "the model's labels");
 }
 
-/// A source's changed spec over a standing row is confirmed where its
-/// read came back with nothing. The engine fails its model info while the
-/// spec's new label is registered. The line's own read leaves that gap,
-/// and would write the worker anew as another one, under no model of its
-/// own. The strict read ends the job instead: the row stands as it was,
-/// and nothing is written. Once the engine serves its cards, the changed
-/// spec is registered in place.
 #[tokio::test]
 async fn a_changed_spec_whose_engine_fails_an_info_call_leaves_the_standing_row() {
     use mock_worker::overrides::InfoAnswer;
@@ -1258,13 +1134,6 @@ async fn a_changed_spec_whose_engine_fails_an_info_call_leaves_the_standing_row(
     );
 }
 
-/// A found worker's first registration over HTTP is confirmed by the same
-/// rule. Each source states its engine's runtime, so no route is asked to
-/// name it. One engine offers none of the routes that describe it: its
-/// read has nothing to confirm, and its worker is written as it was read,
-/// under no model of its own. The other refuses those routes: no row is
-/// written. Once it answers them, a registration writes the worker under
-/// its model.
 #[tokio::test]
 async fn a_first_registration_over_http_tells_a_refused_route_from_one_not_offered() {
     use std::sync::atomic::AtomicU16;
@@ -1272,9 +1141,6 @@ async fn a_first_registration_over_http_tells_a_refused_route_from_one_not_offer
     use axum::{extract::Request, http::StatusCode, response::IntoResponse, Json, Router};
     use smg_worker::worker::RuntimeType;
 
-    /// An engine over HTTP whose health route passes. Every other route
-    /// answers `describing`'s status. At 200 it serves its list of models,
-    /// and offers no other route.
     async fn engine(describing: Arc<AtomicU16>) -> (String, JoinSet<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
         let addr = listener.local_addr().expect("the port's address");
@@ -1297,8 +1163,6 @@ async fn a_first_registration_over_http_tells_a_refused_route_from_one_not_offer
         });
         (format!("http://{addr}"), task)
     }
-    /// The registration a pass asks for the worker at `url`, whose source
-    /// states its runtime.
     fn stated(url: &str) -> WorkerJob {
         let mut spec = WorkerSpec::new(url);
         spec.runtime_type = RuntimeType::Vllm;
@@ -1352,12 +1216,6 @@ async fn a_first_registration_over_http_tells_a_refused_route_from_one_not_offer
     assert_eq!(row.facts.models, ["served"]);
 }
 
-/// A describing route that hangs ends a first registration in the step's
-/// own sentence. The engine fails its list of models once, so the line's
-/// read comes back with nothing, and leaves every later request for the
-/// list unanswered. The step's read is bounded under the step's timeout:
-/// each of its three attempts ends there, and the job says that no row is
-/// written and that the read did not end.
 #[tokio::test]
 async fn a_first_registration_whose_engine_hangs_on_a_route_ends_in_the_steps_sentence() {
     use std::sync::atomic::AtomicBool;
@@ -1378,8 +1236,8 @@ async fn a_first_registration_whose_engine_hangs_on_a_route_ends_in_the_steps_se
         async move {
             match request.uri().path() {
                 "/health" => StatusCode::OK.into_response(),
-                // The line's read asks the list of models, then this path:
-                // from here on the list is left unanswered.
+                // The line's read asks the list of models, then this path; from
+                // here on the list is left unanswered.
                 "/version" => {
                     hangs.store(true, Relaxed);
                     StatusCode::NOT_FOUND.into_response()
@@ -1422,12 +1280,6 @@ async fn a_first_registration_whose_engine_hangs_on_a_route_ends_in_the_steps_se
     assert_eq!(store.epoch(), written, "nothing is written");
 }
 
-/// A registration asks the clients the replica's holder builds a found
-/// row's object with. Where the start gave no client identity and no CA,
-/// they are the holder's own: a registration's probe and a row's standing
-/// object hold one client. Where the start gave a CA, they are the
-/// holder's found clients, and clients of the jobs' own where the holder
-/// was handed none.
 #[tokio::test]
 async fn a_registration_asks_the_clients_its_rows_object_holds() {
     use smg_worker::worker::HttpPoolConfig;
@@ -1455,7 +1307,6 @@ async fn a_registration_asks_the_clients_its_rows_object_holds() {
         jobs.expect("the two definitions")
     }
 
-    // No identity and no CA: the holder's own clients.
     let (store, objects, writer) = door(true);
     let jobs = jobs_over(&objects, writer, &ClientTls::default());
     let own = objects.registration_clients(false, || panic!("the replica's own clients"));
@@ -1479,7 +1330,6 @@ async fn a_registration_asks_the_clients_its_rows_object_holds() {
     let asked = jobs.clients.get(&HttpPoolConfig::default(), false);
     assert!(Arc::ptr_eq(&held, &asked.expect("a client")));
 
-    // A CA, and a holder that was handed the start's found clients.
     let authority = Authority::mint("engines");
     let dial = ClientTls::for_test(None, &[&authority.pem]);
     let found = Arc::new(clients(&dial));
@@ -1491,17 +1341,12 @@ async fn a_registration_asks_the_clients_its_rows_object_holds() {
     let jobs = jobs_over(&objects, writer, &dial);
     assert!(Arc::ptr_eq(&jobs.clients, &found));
 
-    // The same CA, and a holder that was handed none: the jobs' own.
     let (_store, objects, writer) = door(true);
     let jobs = jobs_over(&objects, writer, &dial);
     let own = objects.registration_clients(false, || panic!("the replica's own clients"));
     assert!(!Arc::ptr_eq(&jobs.clients, &own));
 }
 
-/// A registration dials through the connector the replica's holder builds
-/// each row's object with. Under a stock bind that is the engine clients'
-/// own. Where a bind stated a host's connector, it is that one
-/// (`Controller::bind_dialing`).
 #[tokio::test]
 async fn a_registration_dials_through_the_connector_its_rows_object_dials_through() {
     use smg_worker::{connection::engine::EngineConnector, workflow::WorkflowHost};
@@ -1524,15 +1369,12 @@ async fn a_registration_dials_through_the_connector_its_rows_object_dials_throug
         jobs.expect("the two definitions")
     };
 
-    // A stock holder: the engine clients' connector, its objects' own.
     let (_store, objects, writer) = door(true);
     let jobs = jobs_over(&objects, writer);
-    // Two asks answer one allocation: the stock holder was handed it.
     let held = objects.registration_connector();
     assert_eq!(format!("{held:?}"), "GrpcConnector");
     assert!(Arc::ptr_eq(&jobs.engine_connector(), &held));
 
-    // A holder that a bind handed a host's connector.
     let handed: Arc<dyn EngineConnector> = Arc::new(Lines);
     let (_store, objects, writer) = door_over(true, |store| {
         let overload = Config::DEFAULT_WORKER_OVERLOAD;
@@ -1541,4 +1383,214 @@ async fn a_registration_dials_through_the_connector_its_rows_object_dials_throug
     });
     let jobs = jobs_over(&objects, writer);
     assert!(Arc::ptr_eq(&jobs.engine_connector(), &handed));
+}
+
+#[tokio::test]
+async fn a_discovered_worker_row_takes_the_controllers_default_health_policy() {
+    let (url, _engine_stop, _engine) = grpc_engine("served").await;
+    let (store, jobs, queue) = queue(true);
+
+    queue
+        .submit_and_wait(found(&url), WAIT)
+        .await
+        .expect("the registration");
+
+    let row = jobs
+        .objects
+        .told_row_under(&store, &url)
+        .expect("the discovered row");
+    assert_eq!(
+        row.facts.health,
+        HealthPolicy::default(),
+        "discovered worker row health policy must match HealthPolicy::default()"
+    );
+    assert_eq!(jobs.settings.health_check_timeout_secs, 5);
+    assert_eq!(jobs.settings.health.timeout_secs, 5);
+}
+
+#[tokio::test]
+async fn an_owed_reregistration_downgrades_to_http11_while_the_caches_pooled_http2_client_stays_open(
+) {
+    use std::sync::atomic::{
+        AtomicBool,
+        Ordering::{AcqRel, Acquire, Release},
+    };
+
+    use axum::{extract::Request, http::StatusCode, response::IntoResponse, Json, Router};
+    use smg_worker::worker::HttpPoolConfig;
+    use tokio::{
+        io::{copy_bidirectional, AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpStream,
+    };
+
+    let h2_listener = TcpListener::bind("127.0.0.1:0").await.expect("h2 bind");
+    let h2_addr = h2_listener.local_addr().expect("h2 addr");
+    let front_listener = TcpListener::bind("127.0.0.1:0").await.expect("front bind");
+    let front_addr = front_listener.local_addr().expect("front addr");
+    let url = format!("http://{front_addr}");
+
+    let accept_http2 = Arc::new(AtomicBool::new(true));
+    let accepted_conns = Arc::new(AtomicUsize::new(0));
+    let h2_rejects = Arc::new(AtomicUsize::new(0));
+    let mut tasks = JoinSet::new();
+    tasks.spawn(async move {
+        let routes = Router::new().fallback(move |request: Request| async move {
+            match request.uri().path() {
+                "/health" => StatusCode::OK.into_response(),
+                "/v1/models" => Json(models_of("served")).into_response(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        });
+        let _ = axum::serve(h2_listener, routes).await;
+    });
+    tasks.spawn({
+        let accept_http2 = Arc::clone(&accept_http2);
+        let accepted_conns = Arc::clone(&accepted_conns);
+        let h2_rejects = Arc::clone(&h2_rejects);
+        async move {
+            let mut conns = JoinSet::new();
+            while let Ok((mut client_stream, _)) = front_listener.accept().await {
+                accepted_conns.fetch_add(1, AcqRel);
+                let allow_h2 = accept_http2.load(Acquire);
+                let h2_rejects = Arc::clone(&h2_rejects);
+                conns.spawn(async move {
+                    if allow_h2 {
+                        if let Ok(mut upstream) = TcpStream::connect(h2_addr).await {
+                            let _ = copy_bidirectional(&mut client_stream, &mut upstream).await;
+                        }
+                        return;
+                    }
+                    let mut head = Vec::new();
+                    let mut chunk = [0_u8; 1024];
+                    while head.len() < 4 {
+                        match client_stream.read(&mut chunk).await {
+                            Ok(n) if n > 0 => head.extend_from_slice(&chunk[..n]),
+                            _ => return,
+                        }
+                    }
+                    if head.starts_with(b"PRI ") {
+                        h2_rejects.fetch_add(1, AcqRel);
+                        let _ = client_stream
+                            .write_all(
+                                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    } else {
+                        while !head.windows(4).any(|end| end == b"\r\n\r\n") {
+                            match client_stream.read(&mut chunk).await {
+                                Ok(n) if n > 0 => head.extend_from_slice(&chunk[..n]),
+                                _ => return,
+                            }
+                        }
+                        let head = String::from_utf8_lossy(&head);
+                        let body = match head.split(' ').nth(1) {
+                            Some("/health") => Some(String::new()),
+                            Some("/v1/models") => Some(models_of("served").to_string()),
+                            _ => None,
+                        };
+                        let (status, body) = match body {
+                            Some(body) => ("200 OK", body),
+                            None => ("404 Not Found", String::new()),
+                        };
+                        let answer = format!(
+                            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                             connection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = client_stream.write_all(answer.as_bytes()).await;
+                    }
+                    let _ = client_stream.shutdown().await;
+                });
+            }
+        }
+    });
+
+    let (store, jobs, queue) = queue(true);
+    queue
+        .submit_and_wait(found(&url), WAIT)
+        .await
+        .expect("initial registration");
+    let initial = jobs
+        .objects
+        .told_row_under(&store, &url)
+        .expect("initial row");
+    assert_eq!(initial.facts.http_version, HttpVersion::Http2);
+    assert_eq!(initial.facts.models, ["served"]);
+
+    let pooled_h2 = jobs
+        .clients
+        .get(&HttpPoolConfig::default(), true)
+        .expect("shared pooled h2 client");
+    let health_url = format!("{url}/health");
+    let before = pooled_h2
+        .get(&health_url)
+        .send()
+        .await
+        .expect("pooled h2 before cutover");
+    assert_eq!(before.status().as_u16(), 200);
+    let _ = before.bytes().await;
+
+    accept_http2.store(false, Release);
+
+    let conns_before_reuse = accepted_conns.load(Acquire);
+    let after = pooled_h2
+        .get(&health_url)
+        .send()
+        .await
+        .expect("pooled h2 connection stays open across cutover");
+    assert_eq!(after.status().as_u16(), 200);
+    let _ = after.bytes().await;
+    assert_eq!(
+        accepted_conns.load(Acquire),
+        conns_before_reuse,
+        "held pooled HTTP/2 client must reuse its established connection"
+    );
+
+    queue
+        .submit_and_wait(
+            WorkerJob::RefreshLabels {
+                url: url.clone(),
+                asker: WorkerJobAsker::Health,
+            },
+            WAIT,
+        )
+        .await
+        .expect("refresh labels marks worker owed");
+    assert_eq!(jobs.owed.take_free(|_| false, |_| true).len(), 1);
+
+    queue
+        .submit_and_wait(found(&url), WAIT)
+        .await
+        .expect("owed re-registration");
+    let conns_after_rereg = accepted_conns.load(Acquire);
+
+    let downgraded = jobs
+        .objects
+        .told_row_under(&store, &url)
+        .expect("re-registered row");
+    assert_eq!(
+        downgraded.facts.http_version,
+        HttpVersion::Http11,
+        "owed re-registration must downgrade to HTTP/1.1 even while the cache's pooled HTTP/2 client stays open"
+    );
+    assert!(
+        h2_rejects.load(Acquire) >= 1,
+        "owed re-registration must dial a fresh HTTP/2 connection instead of reusing the pooled stream"
+    );
+    assert_eq!(downgraded.facts.models, ["served"]);
+
+    let still_open = pooled_h2
+        .get(&health_url)
+        .send()
+        .await
+        .expect("pooled h2 client remained open across owed re-registration");
+    assert_eq!(still_open.status().as_u16(), 200);
+    let _ = still_open.bytes().await;
+    assert_eq!(
+        accepted_conns.load(Acquire),
+        conns_after_rereg,
+        "pooled HTTP/2 client stayed open on its established connection"
+    );
+
+    tasks.abort_all();
 }

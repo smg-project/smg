@@ -49,16 +49,48 @@ const V41_MODELS: [&str; 3] = [
     "deepseek-v4.1-flash-1214",
 ];
 
+const DEEPSEEK_MODELS: [&str; 3] = ["deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro"];
+const MIN_MODEL_LEN: usize = 14;
+const MAX_MODEL_LEN: usize = 24;
+
+const fn every_len_in(names: &[&str], min_len: usize, max_len: usize) -> bool {
+    let mut i = 0;
+    while i < names.len() {
+        let len = names[i].len();
+        if len < min_len || len > max_len {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const _: () = assert!(
+    super::every_name_starts_with(&DEEPSEEK_MODELS, b"d")
+        && super::every_name_starts_with(&V41_MODELS, b"d")
+        && super::every_name_is_valid_segment(&DEEPSEEK_MODELS, super::MIN_VENDOR_SEGMENT_LEN)
+        && super::every_name_is_valid_segment(&V41_MODELS, super::MIN_VENDOR_SEGMENT_LEN)
+        && every_len_in(&DEEPSEEK_MODELS, MIN_MODEL_LEN, MAX_MODEL_LEN)
+        && every_len_in(&V41_MODELS, MIN_MODEL_LEN, MAX_MODEL_LEN)
+);
+
+#[inline]
+pub(super) fn matches_model_bytes(segment: &[u8]) -> bool {
+    if segment.len() < MIN_MODEL_LEN || segment.len() > MAX_MODEL_LEN {
+        return false;
+    }
+    let last = segment[segment.len() - 1] | 0x20;
+    DEEPSEEK_MODELS.iter().chain(&V41_MODELS).any(|model| {
+        let b = model.as_bytes();
+        segment.len() == b.len()
+            && last == (b[b.len() - 1] | 0x20)
+            && super::eq_ascii_ci(segment, b)
+    })
+}
+
+#[cfg(test)]
 pub(super) fn matches_model(segment: &str) -> bool {
-    const NAMES: [&str; 3] = ["deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro"];
-    // A segment reaches this test under the letter `d` only, in
-    // `ProviderProfile::from_model_segments`: a name under another letter
-    // does not build before it has its arm there.
-    const _: () = assert!(
-        super::every_name_starts_with(&NAMES, b"d")
-            && super::every_name_starts_with(&V41_MODELS, b"d")
-    );
-    NAMES
+    DEEPSEEK_MODELS
         .iter()
         .chain(&V41_MODELS)
         .any(|model| segment.eq_ignore_ascii_case(model))
@@ -85,12 +117,18 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
         if thinking.r#type == Some(ThinkingType::Adaptive) {
             thinking.r#type = Some(ThinkingType::Enabled);
         }
+        if let Some(effort) = thinking.effort.as_mut() {
+            if let Some(level) = vendor_alias(effort) {
+                *effort = level.into();
+            }
+        }
     }
-    for effort in super::effort_fields(req) {
+    if let Some(effort) = req.reasoning_effort.as_mut() {
         if let Some(level) = vendor_alias(effort) {
             *effort = level.into();
         }
     }
+    drop_forced_choice_without_tools(req);
     // Native V4 and V4.1 renderers have different defaults and effort
     // precedence. Resolve the provider contract once and pass the same
     // highest-priority toggle to rendering, parser arming and validation.
@@ -98,6 +136,59 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
     let kwargs = req.chat_template_kwargs.get_or_insert_default();
     if kwargs.get("thinking").is_none_or(Value::is_null) {
         kwargs.insert("thinking".into(), Value::Bool(enabled));
+    }
+}
+
+/// DeepSeek's API reads a forced tool choice as `auto` on a request without
+/// tools: there is no tool to call, and it renders the prompt without the
+/// choice. The choice is dropped here, so the request validates and renders
+/// that prompt. With thinking off, `tool_choice: "required"` on `[user "q"]`
+/// counts 5 prompt tokens on deepseek-flash and deepseek-v4-pro, the count of
+/// the prompt without it (measured 2026-12-15). A named function counts 5 as
+/// well with thinking off, and 31 on deepseek-flash with thinking on, again
+/// the count without the choice (measured 2026-12-16). The vendor's own
+/// request conversion resolves a choice over no tools to `auto`
+/// (deepseek-recipe 0.2.3, `convert_tools`).
+///
+/// A forced choice is `required` or a named choice of type `function`.
+/// `normalize` migrates the deprecated fields before the profile's rewrites,
+/// so the rule reads `tool_choice` and `tools` alone. By then a
+/// `function_call` sent without a `tool_choice` is the choice it names, and
+/// `functions` sent without `tools` are the tools. The API has no
+/// `function_call` field and serves the plain prompt for one naming a
+/// function (5 tokens on deepseek-flash with thinking off, measured
+/// 2026-12-16). `none` and `auto` stay as sent. A choice of another type
+/// stays too, and validation refuses it without tools: an allowed-tools
+/// choice, which the API does not have either (a 422 on deepseek-flash,
+/// measured 2026-12-16), or an allowed-tools object carrying a `function`
+/// member, which reads as a named choice of type `allowed_tools`.
+///
+/// The migration leaves a `function_call` sent beside a `tool_choice` as
+/// sent, so the rule clears it with the choice. Kept, it would take the
+/// dropped choice's place when the request is normalized again, as a worker
+/// that runs SMG does with the body the HTTP router forwards.
+///
+/// An empty `tools` list lists no tool: with thinking off, `required` beside
+/// one counts 5 on deepseek-flash as well. Under every other profile, core
+/// validation refuses a forced choice without tools
+/// (`tool_choice_requires_tools`).
+#[expect(
+    deprecated,
+    reason = "a function_call sent beside the dropped tool_choice is cleared with it"
+)]
+fn drop_forced_choice_without_tools(req: &mut ChatCompletionRequest) {
+    let forced = match &req.tool_choice {
+        Some(ToolChoice::Value(ToolChoiceValue::Required)) => true,
+        Some(ToolChoice::Function { tool_type, .. }) => tool_type == "function",
+        Some(
+            ToolChoice::Value(ToolChoiceValue::None | ToolChoiceValue::Auto)
+            | ToolChoice::AllowedTools { .. },
+        )
+        | None => false,
+    };
+    if forced && req.tools.as_deref().is_none_or(<[Tool]>::is_empty) {
+        req.tool_choice = None;
+        req.function_call = None;
     }
 }
 
@@ -196,26 +287,26 @@ pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator
 /// (`thinking.effort`, else the top-level field) is what the gateway renders
 /// in that kwarg's place.
 fn thinking_enabled(req: &ChatCompletionRequest) -> bool {
-    let kwargs = req.chat_template_kwargs.as_ref();
-    kwargs
-        .and_then(|kwargs| {
-            kwargs
-                .get("thinking")
-                .and_then(Value::as_bool)
-                .or_else(|| kwargs.get("enable_thinking").and_then(Value::as_bool))
-        })
-        .or_else(|| {
-            if req.effective_reasoning_effort().is_some() {
-                return None;
+    if let Some(kwargs) = req.chat_template_kwargs.as_ref() {
+        if let Some(enabled) = kwargs
+            .get("thinking")
+            .and_then(Value::as_bool)
+            .or_else(|| kwargs.get("enable_thinking").and_then(Value::as_bool))
+        {
+            return enabled;
+        }
+        if req.effective_reasoning_effort().is_none() {
+            if let Some(effort) = kwargs.get("reasoning_effort").and_then(Value::as_str) {
+                match effort {
+                    "none" => return false,
+                    "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" => {
+                        return true;
+                    }
+                    _ => {}
+                }
             }
-            kwargs
-                .and_then(|kwargs| kwargs.get("reasoning_effort").and_then(Value::as_str))
-                .and_then(|effort| match effort {
-                    "none" => Some(false),
-                    "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" => Some(true),
-                    _ => None,
-                })
-        })
-        .or_else(|| req.thinking_toggle())
+        }
+    }
+    req.thinking_toggle()
         .unwrap_or_else(|| req.effective_reasoning_effort() != Some("none"))
 }

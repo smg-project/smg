@@ -1,0 +1,22 @@
+shows: A gRPC worker can join mid-run, and replacing a vetoed gRPC worker at the same URL drops its old pushed load and restores it to rotation.
+
+workers:
+  - name: a
+    wire: grpc
+  - name: b
+    wire: grpc
+    joins: later
+
+script:
+  - state_load: { worker: a, load: { num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: a, waiting: 8 }
+  - join: b
+  - send: { as: vetoed, count: 4 }
+  - replace: a
+  - send: { as: back, count: 4 }
+
+expect:
+  - answers: { of: vetoed, status: 200, worker: { b: 4 } }
+  - answers: { of: back, status: 200, worker: { a: 2, b: 2 }, in_turn: true }
+  - received: { a: 2, b: 6 }

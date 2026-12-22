@@ -1,29 +1,5 @@
 //! Parameters named by an attribute, written from the table's own tags in the family's spelling
 //! ([`Tags`]): MiniMax M2's, MiniCPM5's, dots3's and DSML's.
-//!
-//! A call is the invoke's opener with the tool's name and `">`, then one parameter tag per
-//! property of the tool's schema, in the schema's order, each optional unless the schema requires
-//! it, then the invoke's close. A value is a string as it is, anything else as JSON ([`shape`] pins
-//! this), followed by its closing tag. A schema without properties takes any pairs at all.
-//! - Where the family writes each tag on a line of its own (M2, dots3), a newline follows the
-//!   invoke's opener, each parameter's close and the invoke's close.
-//! - Where a value stands on its own line (dots3), a newline frames it on both sides.
-//! - M2: one block around the turn's calls, opened after a newline on a line of its own and closed
-//!   right after the last invoke's newline.
-//! - dots3: a block around each call; the block's opener triggers the tag, so the newline the
-//!   template writes before it is free text.
-//! - MiniCPM5 (no block): each call is a tag the invoke's opener triggers; the newlines between
-//!   calls are free text.
-//!
-//! Both of those newlines are free text in the tag of a free choice or of one call alone. Where a
-//! turn must hold a call and may hold several, the calls repeat with the text the table's layout
-//! says between them.
-//!
-//! Where the tag's `string` attribute types the value (DSML, [`Typing::StringAttribute`]) the
-//! schema is not consulted: any number of parameters with any name. This is the shape the gateway
-//! hand-wrote for DeepSeek V4.1; a schema-driven spelling is a change of its own.
-//!
-//! [`shape`]: crate::shape
 
 use std::sync::Arc;
 
@@ -36,8 +12,7 @@ use crate::{
     tagged::attributed::{Tags, Typing},
 };
 
-/// The calls for `tools`: in the table's one block, in a block each, or with no block, as many as
-/// `count` lets the model write. `None` for a syntax that needs a block the table has not.
+/// `None` for a syntax that needs a block the table has not.
 pub(super) fn calls(
     markers: &CallMarkers<'_>,
     tags: &Tags,
@@ -67,14 +42,12 @@ pub(super) fn calls(
         )
     };
     let Some(block) = markers.block.as_ref() else {
-        // No block: the invoke's opener triggers each call.
         return Some(count.triggered(
             vec![markers.call_open.to_string()],
             tools.iter().map(|tool| invoke(tool, "", "")).collect(),
         ));
     };
     if tags.block_per_call {
-        // A block around each call: the block's opener triggers the tag.
         let before = format!("{}\n", block.open);
         return Some(
             count.triggered(
@@ -93,10 +66,6 @@ pub(super) fn calls(
     ]))
 }
 
-/// The calls where the tag's `string` attribute types the value: the block after the template's
-/// text before it, in it one invoke per tool, in an invoke any number of parameter tags, each
-/// `string="true"` with any text up to a closing tag or `string="false"` with any JSON value, each
-/// closed with the template's newline; as many calls as `count` lets the model write.
 fn string_attribute_calls(
     markers: &CallMarkers<'_>,
     tags: &Tags,
@@ -158,7 +127,6 @@ struct Ends<'a> {
 }
 
 impl Ends<'_> {
-    /// A value written as it is: any text up to one of the ends.
     fn text(&self) -> Grammar {
         let mut excludes = vec![self.parameter_close.to_string()];
         excludes.extend(self.call_exits.iter().map(|exit| exit.to_string()));
@@ -166,8 +134,6 @@ impl Ends<'_> {
     }
 }
 
-/// The arguments the tool's schema asks for: one pair per property, in the schema's order, each
-/// optional unless required; any pairs at all for a schema without properties.
 fn arguments(tags: &Tags, ends: &Ends<'_>, parameters: &Value) -> Grammar {
     calls::arguments(
         parameters,
@@ -177,8 +143,6 @@ fn arguments(tags: &Tags, ends: &Ends<'_>, parameters: &Value) -> Grammar {
     )
 }
 
-/// One pair; `value_on_its_own_line` frames the value in newlines, and `tags_on_their_own_lines`
-/// ends the closing tag with one.
 fn argument(tags: &Tags, key: Grammar, value: Grammar) -> Grammar {
     let frame = if tags.value_on_its_own_line { "\n" } else { "" };
     let line = if tags.tags_on_their_own_lines {
@@ -210,10 +174,6 @@ mod tests {
 
     #[test]
     fn minimax_m2_writes_its_block_each_invoke_and_each_pair_on_its_own_line() {
-        // MiniMax M2's template: a newline and `<minimax:tool_call>` on its own line, per call
-        // `<invoke name="NAME">` and a newline, each parameter tag, value and closing tag with a
-        // newline, `</invoke>` and a newline, then `</minimax:tool_call>`; a string as it is, the
-        // rest as JSON.
         let tools = [
             tool(
                 "get_weather",
@@ -228,8 +188,6 @@ mod tests {
             .grammar(&tools, true, false)
             .expect("a grammar")
             .payload();
-        // What ends a value is what the table's rows leave the invoke on: its close, a new
-        // invoke's opener, and the block's close.
         let text = value!({
             "type": "any_text",
             "excludes": ["</parameter>", "</invoke>", "<invoke name=\"", "</minimax:tool_call>"],
@@ -290,9 +248,6 @@ mod tests {
 
     #[test]
     fn minicpm5_writes_each_call_as_a_tag_with_nothing_between_its_tags_and_a_newline_after_it() {
-        // MiniCPM5's template: `<function name="NAME">`, each parameter tag, value and closing tag
-        // with nothing between, then `</function>`; calls follow one another on lines of their own.
-        // The table says that newline, so a required turn takes it after a call and no other text.
         let tools = [tool(
             "play",
             value!({"type": "object", "properties": {
@@ -341,9 +296,6 @@ mod tests {
 
     #[test]
     fn dots3_writes_a_block_around_each_call_and_frames_each_value_with_newlines() {
-        // dots3's template: a newline (free text here), `<dots_function_call>`, a newline,
-        // `<invoke name="NAME">`, a newline, each parameter tag, a newline, the value, a newline,
-        // the closing tag and a newline, then `</invoke>`, a newline and the block's close.
         let tools = [tool(
             "play",
             value!({"type": "object", "properties": {

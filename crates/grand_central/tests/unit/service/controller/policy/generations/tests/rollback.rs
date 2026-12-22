@@ -1,6 +1,3 @@
-//! A rollback: a generation on file runs again under the next number, or
-//! is refused.
-
 use super::{applied, bind, enforce, generations, roll_back, stored, switched, DIFFERS};
 use crate::{
     document::operator::test_support::{needs_rows, standing, LEAST_LOAD, RANDOM},
@@ -10,10 +7,6 @@ use crate::{
     },
 };
 
-/// A rollback runs a generation on file again: its bytes are on file
-/// under the next number and run under it, with their digest and the
-/// feed an enforce answers. The standing generation, and a generation
-/// whose document is the standing one's, are no change.
 #[test]
 fn a_rollback_runs_a_generation_on_file_again_under_the_next_number() {
     let (dir, store, generations) = stored();
@@ -39,10 +32,6 @@ fn a_rollback_runs_a_generation_on_file_again_under_the_next_number() {
     assert_eq!(generations.apply_counts(), applied(3, 0));
 }
 
-/// A rollback to a generation on file whose bindings differ on the
-/// overload switch is refused in the refusal's words, and the standing
-/// generation stays. An older build wrote that generation: this
-/// build's bind lists it by its digest and passes the newest alone.
 #[test]
 fn a_rollback_to_a_generation_whose_bindings_differ_on_the_overload_switch_is_refused() {
     let dir = tempfile::tempdir().expect("a temp dir");

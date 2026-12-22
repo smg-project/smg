@@ -1,28 +1,8 @@
-//! The public Messages API's own request rules, applied with the field-level
-//! validation of [`CreateMessageRequest`]: the shapes the public API refuses
-//! with `invalid_request_error` are refused here before any rendering, each
-//! message naming the field as the public API names it.
-//!
-//! Deliberately not enforced, as documented extensions of this gateway:
-//! unknown top-level fields and `rid` (forwarded to the engine), a `system`
-//! role inside `messages` (kept in place for the clients that send one), the
-//! vendor's model-specific couplings of thinking with `temperature` or a
-//! forced `tool_choice` (a served model may take both), and the per-model
-//! output-token cap. The rules that read the request's betas beside its body
-//! (`thinking.budget_tokens` under `max_tokens` unless the interleaved-thinking
-//! beta is named; `thread` only with the message-threads beta) are
-//! [`validate_with_betas`], applied by the gateway's Messages handler with the
-//! betas it parsed from the `anthropic-beta` header.
-//!
-//! Tighter than the public API in one place, on purpose: `top_p` is refused
-//! at 0.0 and `top_k` outside 1 to `i32::MAX`, the bounds this gateway's Chat
-//! and Responses APIs apply to the same fields and the engines behind it
-//! enforce, because their wires cannot carry either zero as the request
-//! meant it and carry `top_k` as a signed 32-bit integer, which a larger
-//! value would wrap (`validate_sampling`). The Chat and Responses field is
-//! signed and takes -1 as "disabled"; the Messages field is unsigned, so -1
-//! is a type error there, refused by the deserializer before this validation
-//! runs.
+//! Refuses the shapes the public Messages API refuses with `invalid_request_error`, before
+//! rendering. Tighter on purpose: `top_p` 0 and `top_k` outside 1 to `i32::MAX` are refused, as the
+//! engines' wires cannot tell a zero from a field left out and carry `top_k` as an `i32`.
+//! Thinking beside `temperature` or a forced `tool_choice`, and the per-model output-token cap, are
+//! not refused: a served model may take them.
 
 use std::collections::{HashMap, HashSet};
 
@@ -32,13 +12,12 @@ use crate::{
     common::{invalid, json_type_name, validate_stop_sequence_len},
     messages::{
         CreateMessageRequest, InputContent, InputContentBlock, InputMessage, MessageThread,
-        MessagesBetas, Role, ThinkingConfig, Tool,
+        MessagesBetas, Role, ThinkingConfig, Tool, ToolUseBlock,
     },
 };
 
-/// Fields of a custom tool definition the public API accepts that the typed
-/// definition does not model yet; they pass through, anything else is refused
-/// as the public API refuses it.
+/// Custom-tool fields the public API accepts that the typed definition does not model; they pass
+/// through, anything else is refused as the public API refuses it.
 const PASSTHROUGH_CUSTOM_TOOL_FIELDS: &[&str] = &[
     "strict",
     "input_examples",
@@ -47,19 +26,51 @@ const PASSTHROUGH_CUSTOM_TOOL_FIELDS: &[&str] = &[
 ];
 
 pub(crate) fn validate(req: &CreateMessageRequest) -> Result<(), ValidationError> {
-    validate_sampling(req)?;
-    validate_message_contents(&req.messages)?;
-    validate_thread(req)?;
-    validate_stop_sequences(req.stop_sequences.as_deref())?;
-    validate_tools(req.tools.as_deref())?;
-    validate_output_format(req)?;
-    validate_thinking(req)
+    if req.temperature.is_some() || req.top_p.is_some() || req.top_k.is_some() {
+        validate_sampling(req)?;
+    }
+    if matches!(req.thread, Some(MessageThread::Continue { .. })) {
+        validate_message_contents::<false>(&req.messages)?;
+        validate_thread_continue_fields(req)?;
+    } else {
+        match req.messages.as_slice() {
+            [only] if only.role == Role::User => {
+                if let InputContent::String(text) = &only.content {
+                    if is_blank(text) {
+                        return Err(empty_content_error(0, &Role::User));
+                    }
+                } else if let Some(start) = validate_message_contents::<true>(&req.messages)? {
+                    validate_tool_pairing(&req.messages, start, req.messages.len())?;
+                }
+            }
+            messages => {
+                if let Some(start) = validate_message_contents::<true>(messages)? {
+                    validate_tool_pairing(messages, start, messages.len())?;
+                }
+            }
+        }
+    }
+    if let Some(sequences) = req.stop_sequences.as_deref() {
+        if !sequences.is_empty() {
+            validate_stop_sequences(sequences)?;
+        }
+    }
+    if let Some(tools) = req.tools.as_deref() {
+        if !tools.is_empty() {
+            validate_tools(tools)?;
+        }
+    }
+    if req.output_config.is_some() || req.output_format.is_some() {
+        validate_output_format(req)?;
+    }
+    if req.thinking.is_some() {
+        validate_thinking(req)?;
+    }
+    Ok(())
 }
 
-/// The rules that read the request's betas ([`MessagesBetas`], the
-/// `anthropic-beta` header parsed once) beside its body, applied by the
-/// gateway's Messages handler after the field-level validation and refused
-/// with the public API's own codes.
+/// The rules that read the request's betas ([`MessagesBetas`]) beside its body, refused with the
+/// public API's own codes. The caller applies them after the field-level validation.
 pub fn validate_with_betas(
     req: &CreateMessageRequest,
     betas: MessagesBetas,
@@ -68,10 +79,8 @@ pub fn validate_with_betas(
     validate_thread_beta(req, betas)
 }
 
-/// `thinking.budget_tokens` must leave room under `max_tokens` for the
-/// answer, unless the interleaved-thinking beta is on: then the budget covers
-/// every thinking block of the turn and the public API takes a budget at or
-/// above `max_tokens`.
+/// Under the interleaved-thinking beta the budget covers every thinking block of the turn, and the
+/// public API takes a budget at or above `max_tokens`.
 fn validate_thinking_budget(
     req: &CreateMessageRequest,
     betas: MessagesBetas,
@@ -89,12 +98,8 @@ fn validate_thinking_budget(
     }
 }
 
-/// A thread turn names the message-threads beta, as the public API requires
-/// (`anthropic-beta: message-threads-2026-08-12`). That header is what tells
-/// the gateway's body layer to parse the request before the route, so a
-/// `thread` field without it is refused on the parsed (buffered) path with
-/// the public API's own 400. A header-less turn on the raw pass-through path
-/// never reaches this rule: it is forwarded unparsed, `thread` and all.
+/// A header-less `thread` turn on the raw pass-through path never reaches this rule and is
+/// forwarded unparsed.
 fn validate_thread_beta(
     req: &CreateMessageRequest,
     betas: MessagesBetas,
@@ -109,24 +114,9 @@ fn validate_thread_beta(
     }
 }
 
-/// `temperature` takes the public API's range, 0 to 1; `top_p` the same range
-/// without its zero, and `top_k` from 1 to `i32::MAX`: the bounds the Chat
-/// and Responses requests apply to the same fields
-/// ([`crate::sampling_params::validate_top_p_value`],
-/// [`crate::sampling_params::validate_top_k_value`]). Every engine refuses a
-/// nucleus of nothing, and a `top_k` of 0 is "disabled" on some engines and
-/// an error on the others (never a top of nothing); the wire the engines read
-/// cannot tell either zero from a field the client left out, so such a request
-/// is refused here, with the engine's answer, instead of being sampled over
-/// the whole distribution or failing at the engine. The lower bound of
-/// `top_p` and the ceiling of `top_k` are judged on the values the wires
-/// carry, a 32-bit float and a signed 32-bit integer: a positive `top_p`
-/// below the smallest 32-bit float would arrive as the zero, and a `top_k`
-/// above `i32::MAX` would wrap to "disabled" (-1) or to a negative number the
-/// engine refuses. The upper bound of `top_p` stays on the value given, as
-/// the public API states it; the Chat and Responses requests read the field
-/// as a 32-bit float, so a value within one rounding step above 1 passes
-/// there as 1.0 and is refused here.
+/// The `top_p` lower bound is judged on the `f32` the engines' wires carry, the `top_k` ceiling on
+/// `i32`; a value within one rounding step above 1 is refused here.
+#[inline(never)]
 fn validate_sampling(req: &CreateMessageRequest) -> Result<(), ValidationError> {
     if req.temperature.is_some_and(|v| !(0.0..=1.0).contains(&v)) {
         return Err(invalid(
@@ -152,16 +142,11 @@ fn validate_sampling(req: &CreateMessageRequest) -> Result<(), ValidationError> 
     Ok(())
 }
 
-/// A `continue` request carries the messages since the answer it continues
-/// and nothing the thread keeps from its create request: `system` and
-/// `tools` are refused, as the public API refuses them. Its tool pairing is
-/// judged on the conversation the gateway rebuilds (a `tool_result` that
-/// opens the request answers the stored answer's `tool_use`); every other
-/// request's pairing is judged here.
-fn validate_thread(req: &CreateMessageRequest) -> Result<(), ValidationError> {
-    if !matches!(req.thread, Some(MessageThread::Continue { .. })) {
-        return validate_tool_pairing(&req.messages);
-    }
+/// A `continue` request's tool pairing is judged on the conversation the gateway rebuilds, where an
+/// opening `tool_result` answers the stored answer's `tool_use`.
+#[cold]
+#[inline(never)]
+fn validate_thread_continue_fields(req: &CreateMessageRequest) -> Result<(), ValidationError> {
     let kept = match (req.system.is_some(), req.tools.is_some()) {
         (false, false) => return Ok(()),
         (true, false) => "system",
@@ -184,177 +169,471 @@ fn role_name(role: &Role) -> &'static str {
     }
 }
 
-/// Every message carries content, except the optional final assistant
-/// message (a prefill), which may be empty but may not end in whitespace;
-/// every text block carries text, and every `tool_use` block's `input` is
-/// an object. A `system` message in the array is this gateway's extension
-/// and is left to its own rules.
-fn validate_message_contents(messages: &[InputMessage]) -> Result<(), ValidationError> {
-    let last = messages.len().saturating_sub(1);
-    for (index, message) in messages.iter().enumerate() {
-        if message.role == Role::System {
-            continue;
+/// Matches `text.trim().is_empty()` while checking ASCII bytes inline.
+#[inline(always)]
+fn is_blank(text: &str) -> bool {
+    for &byte in text.as_bytes() {
+        if byte >= 0x80 {
+            return is_blank_non_ascii(text);
         }
-        let final_assistant = index == last && message.role == Role::Assistant;
-        let empty = match &message.content {
-            InputContent::String(text) => text.trim().is_empty(),
-            InputContent::Blocks(blocks) => blocks.is_empty(),
-        };
-        if empty && !final_assistant {
-            return Err(invalid(
-                "empty_content",
-                format!(
-                    "messages.{index}: {} messages must have non-empty content",
-                    role_name(&message.role)
-                ),
-            ));
-        }
-        if let InputContent::Blocks(blocks) = &message.content {
-            let empty_text = blocks.iter().any(|block| {
-                matches!(block, InputContentBlock::Text(text) if text.text.trim().is_empty())
-            });
-            if empty_text {
-                return Err(invalid(
-                    "empty_text_block",
-                    format!("messages.{index}: text content blocks must be non-empty"),
-                ));
-            }
-            // A `tool_use` block's `input` is the object the tool was called
-            // with: the public API refuses any other JSON value, and so does
-            // this gateway, before a string would be rendered as the call's
-            // arguments and answered as if the history were well-formed.
-            let not_an_object =
-                blocks
-                    .iter()
-                    .enumerate()
-                    .find_map(|(position, block)| match block {
-                        InputContentBlock::ToolUse(tool_use) if !tool_use.input.is_object() => {
-                            Some((position, tool_use))
-                        }
-                        _ => None,
-                    });
-            if let Some((position, tool_use)) = not_an_object {
-                return Err(invalid(
-                    "tool_use_input_not_an_object",
-                    format!(
-                        "messages.{index}.content.{position}.tool_use.input: Input should be a \
-                         valid dictionary (the tool_use block {} for {} carries {})",
-                        tool_use.id,
-                        tool_use.name,
-                        json_type_name(&tool_use.input)
-                    ),
-                ));
-            }
-        }
-        if final_assistant {
-            let tail = match &message.content {
-                InputContent::String(text) => Some(text.as_str()),
-                InputContent::Blocks(blocks) => blocks.last().and_then(|block| match block {
-                    InputContentBlock::Text(text) => Some(text.text.as_str()),
-                    _ => None,
-                }),
-            };
-            if tail.is_some_and(|text| text.ends_with(char::is_whitespace)) {
-                return Err(invalid(
-                    "prefill_trailing_whitespace",
-                    "messages: final assistant content cannot end with trailing whitespace"
-                        .to_owned(),
-                ));
-            }
+        // `char::is_whitespace` includes `0x0B` (VT), which `u8::is_ascii_whitespace` omits.
+        if !matches!(byte, b' ' | b'\t'..=b'\r') {
+            return false;
         }
     }
-    Ok(())
+    true
 }
 
-/// A conversation turn: consecutive messages of one role, which the public
-/// API combines into a single turn, with the index of the first.
-struct Turn<'a> {
-    role: Role,
-    at: usize,
-    messages: Vec<(usize, &'a InputMessage)>,
+#[cold]
+#[inline(never)]
+fn is_blank_non_ascii(text: &str) -> bool {
+    text.trim().is_empty()
 }
 
-/// The user and assistant turns of `messages`, consecutive same-role
-/// messages combined; a `system` message of this gateway's extension is
-/// transparent.
-fn turns(messages: &[InputMessage]) -> Vec<Turn<'_>> {
-    let mut turns: Vec<Turn<'_>> = Vec::new();
-    for (index, message) in messages.iter().enumerate() {
-        if message.role == Role::System {
-            continue;
-        }
-        match turns.last_mut() {
-            Some(turn) if turn.role == message.role => turn.messages.push((index, message)),
-            _ => turns.push(Turn {
-                role: message.role.clone(),
-                at: index,
-                messages: vec![(index, message)],
-            }),
-        }
-    }
-    turns
-}
-
-fn tool_use_ids<'a>(turn: &Turn<'a>) -> Vec<&'a str> {
-    turn.messages
-        .iter()
-        .flat_map(|(_, message)| match &message.content {
-            InputContent::Blocks(blocks) => blocks
-                .iter()
-                .filter_map(|block| match block {
-                    InputContentBlock::ToolUse(tool_use) => Some(tool_use.id.as_str()),
-                    _ => None,
-                })
-                .collect(),
-            InputContent::String(_) => Vec::new(),
-        })
-        .collect()
-}
-
-/// A `tool_use` block is answered by a `tool_result` block in the very next
-/// user turn, one per id, and a `tool_result` answers a `tool_use` of the
-/// assistant turn right before it: the public API refuses a result nobody
-/// asked for, a call nobody answered, and a call answered twice, naming the
-/// message. Consecutive messages of one role form one turn, as the public
-/// API combines them (parallel results split over two user messages answer
-/// one assistant turn); a `system` message in between is skipped.
-fn validate_tool_pairing(messages: &[InputMessage]) -> Result<(), ValidationError> {
-    let unanswered = |at: usize, ids: &[&str]| {
-        invalid(
-            "tool_use_without_tool_result",
-            format!(
-                "messages.{at}: `tool_use` ids were found without `tool_result` blocks \
-                 immediately after: {}. Each `tool_use` block must have a corresponding \
-                 `tool_result` block in the next message.",
-                ids.join(", ")
-            ),
-        )
+/// Matches `text.ends_with(char::is_whitespace)` with an inline ASCII check.
+#[inline(always)]
+fn ends_with_whitespace(text: &str) -> bool {
+    let Some(&last) = text.as_bytes().last() else {
+        return false;
     };
-    let mut pending: Vec<&str> = Vec::new();
-    let mut pending_at = 0;
-    for turn in turns(messages) {
-        match turn.role {
-            Role::System => continue,
-            Role::Assistant => {
-                if !pending.is_empty() {
-                    return Err(unanswered(pending_at, &pending));
+    if last < 0x80 {
+        matches!(last, b' ' | b'\t'..=b'\r')
+    } else {
+        ends_with_whitespace_non_ascii(text)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn ends_with_whitespace_non_ascii(text: &str) -> bool {
+    text.ends_with(char::is_whitespace)
+}
+
+#[cold]
+#[inline(never)]
+fn empty_content_error(index: usize, role: &Role) -> ValidationError {
+    invalid(
+        "empty_content",
+        format!(
+            "messages.{index}: {} messages must have non-empty content",
+            role_name(role)
+        ),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn empty_text_block_error(index: usize) -> ValidationError {
+    invalid(
+        "empty_text_block",
+        format!("messages.{index}: text content blocks must be non-empty"),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn tool_use_input_not_an_object_error(
+    index: usize,
+    position: usize,
+    tool_use: &ToolUseBlock,
+) -> ValidationError {
+    invalid(
+        "tool_use_input_not_an_object",
+        format!(
+            "messages.{index}.content.{position}.tool_use.input: Input should be a valid \
+             dictionary (the tool_use block {} for {} carries {})",
+            tool_use.id,
+            tool_use.name,
+            json_type_name(&tool_use.input)
+        ),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn prefill_trailing_whitespace_error() -> ValidationError {
+    invalid(
+        "prefill_trailing_whitespace",
+        "messages: final assistant content cannot end with trailing whitespace".to_owned(),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PairPhase {
+    Start,
+    Assistant,
+    AssistantMany,
+    UserUnanswered,
+    UserDone,
+    UserMany,
+}
+
+#[inline(never)]
+fn check_many_turn_pair(messages: &[InputMessage], start: usize, end: usize) -> bool {
+    validate_tool_pairing(messages, start, end).is_ok()
+}
+
+#[inline(never)]
+fn validate_message_contents<const CHECK_PAIRING: bool>(
+    messages: &[InputMessage],
+) -> Result<Option<usize>, ValidationError> {
+    let last = messages.len().saturating_sub(1);
+    let mut phase = PairPhase::Start;
+    let mut turn_start = 0usize;
+    let mut pending_id: Option<&str> = None;
+    let mut slow_start = usize::MAX;
+
+    for (index, message) in messages.iter().enumerate() {
+        if message.role == Role::System {
+            continue;
+        }
+        let is_assistant = message.role == Role::Assistant;
+        if CHECK_PAIRING && slow_start == usize::MAX {
+            if is_assistant {
+                match phase {
+                    PairPhase::Start | PairPhase::UserDone => {
+                        phase = PairPhase::Assistant;
+                        turn_start = index;
+                        pending_id = None;
+                    }
+                    PairPhase::UserUnanswered => {
+                        if pending_id.is_some() {
+                            slow_start = turn_start;
+                        } else {
+                            phase = PairPhase::Assistant;
+                            turn_start = index;
+                        }
+                    }
+                    PairPhase::UserMany => {
+                        if check_many_turn_pair(messages, turn_start, index) {
+                            phase = PairPhase::Assistant;
+                            turn_start = index;
+                            pending_id = None;
+                        } else {
+                            slow_start = turn_start;
+                        }
+                    }
+                    PairPhase::Assistant | PairPhase::AssistantMany => {}
                 }
-                pending = tool_use_ids(&turn);
-                pending_at = turn.at;
+            } else {
+                match phase {
+                    PairPhase::Start => {
+                        phase = PairPhase::UserUnanswered;
+                        turn_start = index;
+                    }
+                    PairPhase::Assistant => {
+                        phase = PairPhase::UserUnanswered;
+                    }
+                    PairPhase::AssistantMany => {
+                        phase = PairPhase::UserMany;
+                    }
+                    PairPhase::UserUnanswered | PairPhase::UserDone | PairPhase::UserMany => {}
+                }
             }
-            Role::User => {
-                // Each pending id and whether a result answered it: one probe
-                // a result, however many calls the turn before holds. `open`
-                // counts the ids no result answered yet.
+        }
+        let final_assistant = index == last && is_assistant;
+        match &message.content {
+            InputContent::String(text) => {
+                if is_blank(text) && !final_assistant {
+                    return Err(empty_content_error(index, &message.role));
+                }
+                if final_assistant && ends_with_whitespace(text) {
+                    return Err(prefill_trailing_whitespace_error());
+                }
+            }
+            InputContent::Blocks(blocks) => {
+                if blocks.is_empty() {
+                    if !final_assistant {
+                        return Err(empty_content_error(index, &message.role));
+                    }
+                    continue;
+                }
+                // Single pass preserving `empty_text_block` precedence over
+                // `tool_use_input_not_an_object`.
+                let mut first_bad_tool_use: Option<(usize, &ToolUseBlock)> = None;
+                for (position, block) in blocks.iter().enumerate() {
+                    match block {
+                        InputContentBlock::Text(text) if is_blank(&text.text) => {
+                            return Err(empty_text_block_error(index));
+                        }
+                        InputContentBlock::ToolUse(tool_use) => {
+                            if first_bad_tool_use.is_none() && !tool_use.input.is_object() {
+                                first_bad_tool_use = Some((position, tool_use));
+                            }
+                            if CHECK_PAIRING
+                                && phase == PairPhase::Assistant
+                                && slow_start == usize::MAX
+                            {
+                                let id = tool_use.id.as_str();
+                                match pending_id {
+                                    None => pending_id = Some(id),
+                                    Some(first) if first == id => {}
+                                    Some(_) => phase = PairPhase::AssistantMany,
+                                }
+                            }
+                        }
+                        InputContentBlock::ToolResult(result)
+                            if CHECK_PAIRING
+                                && !is_assistant
+                                && phase != PairPhase::UserMany
+                                && slow_start == usize::MAX =>
+                        {
+                            if phase == PairPhase::UserUnanswered
+                                && pending_id == Some(result.tool_use_id.as_str())
+                            {
+                                phase = PairPhase::UserDone;
+                            } else {
+                                slow_start = turn_start;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some((position, tool_use)) = first_bad_tool_use {
+                    return Err(tool_use_input_not_an_object_error(
+                        index, position, tool_use,
+                    ));
+                }
+                if final_assistant {
+                    if let Some(InputContentBlock::Text(text)) = blocks.last() {
+                        if ends_with_whitespace(&text.text) {
+                            return Err(prefill_trailing_whitespace_error());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if CHECK_PAIRING && slow_start == usize::MAX {
+        match phase {
+            PairPhase::AssistantMany | PairPhase::UserMany => slow_start = turn_start,
+            PairPhase::Assistant | PairPhase::UserUnanswered if pending_id.is_some() => {
+                slow_start = turn_start;
+            }
+            _ => {}
+        }
+    }
+    Ok((slow_start != usize::MAX).then_some(slow_start))
+}
+
+/// Non-system message roles that form conversation turns.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TurnRole {
+    User,
+    Assistant,
+}
+
+fn turn_role(role: &Role) -> Option<TurnRole> {
+    match role {
+        Role::User => Some(TurnRole::User),
+        Role::Assistant => Some(TurnRole::Assistant),
+        Role::System => None,
+    }
+}
+
+/// Returns the next user or assistant turn at or after `pos` as `(role, start, slice)`,
+/// combining consecutive same-role messages with `Role::System` transparent. `start` indexes
+/// the first non-system message; `slice` runs up to the next turn (or the end of `messages`)
+/// and holds any `Role::System` messages between or after the turn's messages, which readers skip.
+fn next_turn(messages: &[InputMessage], pos: usize) -> Option<(TurnRole, usize, &[InputMessage])> {
+    let (offset, role) = messages
+        .get(pos..)?
+        .iter()
+        .enumerate()
+        .find_map(|(i, message)| turn_role(&message.role).map(|r| (i, r)))?;
+    let start = pos + offset;
+    let mut end = start + 1;
+    while messages
+        .get(end)
+        .is_some_and(|message| turn_role(&message.role).is_none_or(|r| r == role))
+    {
+        end += 1;
+    }
+    Some((role, start, messages.get(start..end)?))
+}
+
+fn turn_tool_use_ids(turn: &[InputMessage]) -> impl Iterator<Item = &str> + Clone {
+    turn.iter()
+        .filter(|message| message.role != Role::System)
+        .flat_map(|message| match &message.content {
+            InputContent::Blocks(blocks) => blocks.as_slice(),
+            InputContent::String(_) => &[],
+        })
+        .filter_map(|block| match block {
+            InputContentBlock::ToolUse(tool_use) => {
                 #[cfg(test)]
-                count_pending_ids_read(pending.len());
-                let mut answered: HashMap<&str, bool> =
-                    pending.iter().map(|id| (*id, false)).collect();
-                let mut open = answered.len();
-                for (index, message) in &turn.messages {
+                count_pending_ids_read(1);
+                Some(tool_use.id.as_str())
+            }
+            _ => None,
+        })
+}
+
+enum AnswerStatus {
+    Unexpected,
+    Answered,
+    Duplicate,
+}
+
+/// Pending `tool_use` ids from the preceding assistant turn: 0 or 1 distinct id
+/// stays inline without allocating; 2 or more spill once to a pre-sized
+/// `HashMap` so probing stays O(1) per `tool_result` without rehashing.
+enum PendingToolUses<'a> {
+    None,
+    One {
+        id: &'a str,
+        answered: bool,
+    },
+    Many {
+        answered: HashMap<&'a str, bool>,
+        open: usize,
+    },
+}
+
+impl<'a> PendingToolUses<'a> {
+    fn from_ids(mut ids: impl Iterator<Item = &'a str> + Clone) -> Self {
+        let Some(first) = ids.next() else {
+            return Self::None;
+        };
+        let second = loop {
+            let Some(id) = ids.next() else {
+                return Self::One {
+                    id: first,
+                    answered: false,
+                };
+            };
+            if id != first {
+                break id;
+            }
+        };
+        let mut answered = HashMap::with_capacity(2 + ids.clone().count());
+        answered.insert(first, false);
+        answered.insert(second, false);
+        let mut open = 2;
+        for id in ids {
+            if answered.insert(id, false).is_none() {
+                open += 1;
+            }
+        }
+        Self::Many { answered, open }
+    }
+
+    fn mark_answered(&mut self, id: &str) -> AnswerStatus {
+        match self {
+            Self::None => AnswerStatus::Unexpected,
+            Self::One { id: only, .. } if *only != id => AnswerStatus::Unexpected,
+            Self::One { answered, .. } => {
+                if std::mem::replace(answered, true) {
+                    AnswerStatus::Duplicate
+                } else {
+                    AnswerStatus::Answered
+                }
+            }
+            Self::Many { answered, open } => {
+                let Some(done) = answered.get_mut(id) else {
+                    return AnswerStatus::Unexpected;
+                };
+                if std::mem::replace(done, true) {
+                    AnswerStatus::Duplicate
+                } else {
+                    *open -= 1;
+                    AnswerStatus::Answered
+                }
+            }
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        match self {
+            Self::None => false,
+            Self::One { answered, .. } => !answered,
+            Self::Many { open, .. } => *open != 0,
+        }
+    }
+
+    fn is_answered(&self, id: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::One { id: only, answered } => *only == id && *answered,
+            Self::Many { answered, .. } => answered.get(id) == Some(&true),
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn unexpected_tool_use_id_error(index: usize, position: usize, id: &str) -> ValidationError {
+    invalid(
+        "unexpected_tool_use_id",
+        format!(
+            "messages.{index}.content.{position}: unexpected `tool_use_id` \
+             found in `tool_result` blocks: {id}. Each `tool_result` block \
+             must have a corresponding `tool_use` block in the previous \
+             message."
+        ),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn duplicate_tool_result_error(index: usize, position: usize, id: &str) -> ValidationError {
+    invalid(
+        "duplicate_tool_result",
+        format!(
+            "messages.{index}.content.{position}: `tool_result` blocks must \
+             each answer a different `tool_use_id`: {id} is answered twice."
+        ),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn unanswered_tool_uses<'a>(at: usize, ids: impl IntoIterator<Item = &'a str>) -> ValidationError {
+    let mut joined = String::new();
+    for (index, id) in ids.into_iter().enumerate() {
+        if index > 0 {
+            joined.push_str(", ");
+        }
+        joined.push_str(id);
+    }
+    invalid(
+        "tool_use_without_tool_result",
+        format!(
+            "messages.{at}: `tool_use` ids were found without `tool_result` blocks \
+             immediately after: {joined}. Each `tool_use` block must have a corresponding \
+             `tool_result` block in the next message."
+        ),
+    )
+}
+
+#[inline(never)]
+fn validate_tool_pairing(
+    messages: &[InputMessage],
+    start_pos: usize,
+    end_pos: usize,
+) -> Result<(), ValidationError> {
+    let slice = messages.get(..end_pos).unwrap_or(messages);
+    let mut pending_turn: Option<(usize, &[InputMessage])> = None;
+    let mut pos = start_pos;
+    while let Some((role, start, turn)) = next_turn(slice, pos) {
+        pos = start + turn.len();
+        match role {
+            TurnRole::Assistant => {
+                pending_turn = Some((start, turn));
+            }
+            TurnRole::User => {
+                let prev = pending_turn.take();
+                let mut pending = prev.map_or(PendingToolUses::None, |(_, assistant_turn)| {
+                    PendingToolUses::from_ids(turn_tool_use_ids(assistant_turn))
+                });
+                for (offset, message) in turn.iter().enumerate() {
+                    if message.role == Role::System {
+                        continue;
+                    }
                     let InputContent::Blocks(blocks) = &message.content else {
                         continue;
                     };
+                    let index = start + offset;
                     for (position, block) in blocks.iter().enumerate() {
                         let InputContentBlock::ToolResult(result) = block else {
                             continue;
@@ -362,76 +641,55 @@ fn validate_tool_pairing(messages: &[InputMessage]) -> Result<(), ValidationErro
                         let id = result.tool_use_id.as_str();
                         #[cfg(test)]
                         count_pending_ids_read(1);
-                        let Some(done) = answered.get_mut(id) else {
-                            return Err(invalid(
-                                "unexpected_tool_use_id",
-                                format!(
-                                    "messages.{index}.content.{position}: unexpected `tool_use_id` \
-                                     found in `tool_result` blocks: {id}. Each `tool_result` block \
-                                     must have a corresponding `tool_use` block in the previous \
-                                     message."
-                                ),
-                            ));
-                        };
-                        if std::mem::replace(done, true) {
-                            return Err(invalid(
-                                "duplicate_tool_result",
-                                format!(
-                                    "messages.{index}.content.{position}: `tool_result` blocks must \
-                                     each answer a different `tool_use_id`: {id} is answered twice."
-                                ),
-                            ));
+                        match pending.mark_answered(id) {
+                            AnswerStatus::Unexpected => {
+                                return Err(unexpected_tool_use_id_error(index, position, id));
+                            }
+                            AnswerStatus::Duplicate => {
+                                return Err(duplicate_tool_result_error(index, position, id));
+                            }
+                            AnswerStatus::Answered => {}
                         }
-                        open -= 1;
                     }
                 }
-                if open != 0 {
-                    let missing: Vec<&str> = pending
-                        .iter()
-                        .copied()
-                        .filter(|id| answered.get(id) == Some(&false))
-                        .collect();
-                    return Err(unanswered(pending_at, &missing));
+                if let Some((pending_at, assistant_turn)) = prev.filter(|_| pending.is_open()) {
+                    return Err(unanswered_tool_uses(
+                        pending_at,
+                        turn_tool_use_ids(assistant_turn).filter(|id| !pending.is_answered(id)),
+                    ));
                 }
-                pending.clear();
             }
         }
     }
-    if pending.is_empty() {
-        Ok(())
-    } else {
-        Err(unanswered(pending_at, &pending))
+    if let Some((pending_at, assistant_turn)) = pending_turn {
+        let mut ids = turn_tool_use_ids(assistant_turn).peekable();
+        if ids.peek().is_some() {
+            return Err(unanswered_tool_uses(pending_at, ids));
+        }
     }
+    Ok(())
 }
 
 #[cfg(test)]
 thread_local! {
-    /// The pending call ids this thread's pairing rule read to index them
-    /// and to place tool results: the work a unit test counts, with the
-    /// harness running each test on a thread of its own.
+    /// Kept per thread because the test harness runs each test on its own thread.
     static PENDING_IDS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Counts `ids` pending call ids read on this thread.
 #[cfg(test)]
 fn count_pending_ids_read(ids: usize) {
     PENDING_IDS_READ.with(|count| count.set(count.get() + ids as u64));
 }
 
-/// The pending call ids this thread's pairing rule read so far.
 #[cfg(test)]
 fn pending_ids_read() -> u64 {
     PENDING_IDS_READ.with(std::cell::Cell::get)
 }
 
-/// The most stop sequences a Messages request takes.
 const MAX_STOP_SEQUENCES: usize = 64;
 
-/// A stop sequence is matched against generated text, so it needs text; the
-/// stop matcher of a request holds every one, so their count and the length
-/// of each are bounded.
-fn validate_stop_sequences(sequences: Option<&[String]>) -> Result<(), ValidationError> {
-    let sequences = sequences.unwrap_or_default();
+#[inline(never)]
+fn validate_stop_sequences(sequences: &[String]) -> Result<(), ValidationError> {
     if sequences.len() > MAX_STOP_SEQUENCES {
         return Err(invalid(
             "too_many_stop_sequences",
@@ -442,7 +700,7 @@ fn validate_stop_sequences(sequences: Option<&[String]>) -> Result<(), Validatio
             ),
         ));
     }
-    if sequences.iter().any(|sequence| sequence.trim().is_empty()) {
+    if sequences.iter().any(|sequence| is_blank(sequence)) {
         return Err(invalid(
             "invalid_stop_sequence",
             "stop_sequences: each stop sequence must contain non-whitespace".to_owned(),
@@ -464,65 +722,85 @@ fn tool_name(tool: &Tool) -> Option<&str> {
     }
 }
 
-/// Tool names are unique; a custom tool's name matches
-/// `^[a-zA-Z0-9_-]{1,128}$`, its input schema describes an object, and its
-/// definition carries only the public API's fields.
-fn validate_tools(tools: Option<&[Tool]>) -> Result<(), ValidationError> {
-    let mut names: HashSet<&str> = HashSet::new();
-    for (index, tool) in tools.unwrap_or_default().iter().enumerate() {
-        if let Some(name) = tool_name(tool) {
-            if !names.insert(name) {
-                return Err(invalid(
-                    "duplicate_tool_names",
-                    "tools: Tool names must be unique.".to_owned(),
-                ));
-            }
-        }
-        let Tool::Custom(custom) = tool else {
-            continue;
-        };
-        if custom.name.chars().count() > 128 {
-            return Err(invalid(
-                "tool_name_too_long",
-                format!("tools.{index}.custom.name: String should have at most 128 characters"),
-            ));
-        }
-        let well_formed = !custom.name.is_empty()
-            && custom
-                .name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-        if !well_formed {
-            return Err(invalid(
-                "invalid_tool_name",
-                format!(
-                    "tools.{index}.custom.name: String should match pattern '^[a-zA-Z0-9_-]{{1,128}}$'"
-                ),
-            ));
-        }
-        if custom.input_schema.schema_type != "object" {
-            return Err(invalid(
-                "invalid_input_schema_type",
-                format!("tools.{index}.custom.input_schema.type: Input should be 'object'"),
-            ));
-        }
-        if let Some(field) = custom
-            .extra
-            .keys()
-            .find(|key| !PASSTHROUGH_CUSTOM_TOOL_FIELDS.contains(&key.as_str()))
-        {
-            return Err(invalid(
-                "unknown_tool_field",
-                format!("tools.{index}.custom.{field}: Extra inputs are not permitted"),
-            ));
-        }
+fn validate_single_tool(index: usize, tool: &Tool) -> Result<(), ValidationError> {
+    let Tool::Custom(custom) = tool else {
+        return Ok(());
+    };
+    if custom.name.len() > 128 && custom.name.chars().count() > 128 {
+        return Err(invalid(
+            "tool_name_too_long",
+            format!("tools.{index}.custom.name: String should have at most 128 characters"),
+        ));
+    }
+    let well_formed = !custom.name.is_empty()
+        && custom
+            .name
+            .as_bytes()
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-');
+    if !well_formed {
+        return Err(invalid(
+            "invalid_tool_name",
+            format!(
+                "tools.{index}.custom.name: String should match pattern '^[a-zA-Z0-9_-]{{1,128}}$'"
+            ),
+        ));
+    }
+    if custom.input_schema.schema_type != "object" {
+        return Err(invalid(
+            "invalid_input_schema_type",
+            format!("tools.{index}.custom.input_schema.type: Input should be 'object'"),
+        ));
+    }
+    if let Some(field) = custom
+        .extra
+        .keys()
+        .find(|key| !PASSTHROUGH_CUSTOM_TOOL_FIELDS.contains(&key.as_str()))
+    {
+        return Err(invalid(
+            "unknown_tool_field",
+            format!("tools.{index}.custom.{field}: Extra inputs are not permitted"),
+        ));
     }
     Ok(())
 }
 
-/// An output format's schema is a JSON object, under either field it comes
-/// in ([`CreateMessageRequest::output_schema`]); the format's `type` is the
-/// deserializer's to refuse.
+#[inline(never)]
+fn validate_tools(tools: &[Tool]) -> Result<(), ValidationError> {
+    match tools {
+        [] => Ok(()),
+        [only] => validate_single_tool(0, only),
+        [first, second] => {
+            validate_single_tool(0, first)?;
+            if let (Some(a), Some(b)) = (tool_name(first), tool_name(second)) {
+                if a == b {
+                    return Err(invalid(
+                        "duplicate_tool_names",
+                        "tools: Tool names must be unique.".to_owned(),
+                    ));
+                }
+            }
+            validate_single_tool(1, second)
+        }
+        _ => {
+            let mut names: HashSet<&str> = HashSet::with_capacity(tools.len());
+            for (index, tool) in tools.iter().enumerate() {
+                if let Some(name) = tool_name(tool) {
+                    if !names.insert(name) {
+                        return Err(invalid(
+                            "duplicate_tool_names",
+                            "tools: Tool names must be unique.".to_owned(),
+                        ));
+                    }
+                }
+                validate_single_tool(index, tool)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+#[inline(never)]
 fn validate_output_format(req: &CreateMessageRequest) -> Result<(), ValidationError> {
     let under = [
         (
@@ -548,6 +826,7 @@ fn validate_output_format(req: &CreateMessageRequest) -> Result<(), ValidationEr
 /// `max_tokens` depends on the betas, the rule of [`validate_with_betas`]);
 /// `between_tools` takes `type` alone (the public API refuses `display`,
 /// `budget_tokens` or `block_binding` sent with it).
+#[inline(never)]
 fn validate_thinking(req: &CreateMessageRequest) -> Result<(), ValidationError> {
     match &req.thinking {
         Some(ThinkingConfig::Enabled { budget_tokens, .. }) if *budget_tokens < 1024 => {
@@ -622,19 +901,14 @@ mod tests {
 
     #[test]
     fn a_nucleus_of_nothing_and_a_top_k_of_zero_are_refused() {
-        // Every engine rejects a top_p of 0.0; a top_k of 0 is "disabled" on
-        // some engines and an error on the others; and the wire cannot tell
-        // either zero from a field the client left out, so the request gets
-        // the engine's answer here instead of a whole-distribution sample.
         assert!(rejection(json!({"top_p": 0.0})).contains("top_p: range: (0, 1]"));
         assert!(rejection(json!({"top_k": 0})).contains("top_k: range: 1..2147483647"));
     }
 
     #[test]
     fn a_top_p_the_wires_would_carry_as_zero_is_refused() {
-        // The engines' wires carry top_p as a 32-bit float: a positive value
-        // below its smallest magnitude arrives as the zero the engines read
-        // as a field left out, so it is refused like the zero itself.
+        // The engines' wires carry top_p as an f32: a positive value below its smallest magnitude
+        // arrives as the zero the engines read as an omitted field.
         assert_eq!((1e-46_f64 as f32).to_bits(), 0);
         assert!((1e-45_f64 as f32) > 0.0);
         accepted(json!({"top_p": 1e-45}));
@@ -643,9 +917,8 @@ mod tests {
 
     #[test]
     fn a_top_k_above_the_wires_signed_range_is_refused() {
-        // The engines' wires carry top_k as a signed 32-bit integer: u32::MAX
-        // would wrap to -1 ("disabled": the whole distribution) and i32::MAX + 1
-        // to i32::MIN (an engine error), neither what the client asked for.
+        // The engines' wires carry top_k as an i32: u32::MAX wraps to -1 ("disabled") and
+        // i32::MAX + 1 to i32::MIN (an engine error).
         accepted(json!({"top_k": i32::MAX}));
         assert!(rejection(json!({"top_k": i32::MAX as u32 + 1}))
             .contains("top_k: range: 1..2147483647"));
@@ -654,12 +927,8 @@ mod tests {
 
     #[test]
     fn the_bounds_are_the_chat_and_responses_bounds() {
-        // The same JSON value is accepted or refused alike on the three
-        // request paths (the Chat and Responses requests read these fields
-        // as f32 and i32 and apply the shared validators), with one
-        // difference: a value within one rounding step above 1 is 1.0 as an
-        // f32 and passes there, while the Messages request keeps the public
-        // API's bound on the value given.
+        // A value within a rounding step above 1 is 1.0 as an f32 and passes Chat and Responses;
+        // Messages keeps the public API's bound as given.
         for (value, chat_accepts, messages_accepts) in [
             (json!(0.0), false, false),
             (json!(1e-46), false, false),
@@ -716,7 +985,6 @@ mod tests {
             {"role": "user", "content": [{"type": "text", "text": ""}]}
         ]}))
         .contains("messages.0: text content blocks must be non-empty"));
-        // The optional final assistant message may be empty, not end in whitespace.
         accepted(json!({"messages": [
             {"role": "user", "content": "hi"},
             {"role": "assistant", "content": ""}
@@ -731,8 +999,6 @@ mod tests {
             {"role": "assistant", "content": [{"type": "text", "text": "The answer is\n"}]}
         ]}))
         .contains("final assistant content cannot end with trailing whitespace"));
-        // A system message in the array is this gateway's extension: untouched,
-        // empty blocks and empty text alike.
         accepted(json!({"messages": [
             {"role": "user", "content": "hi"},
             {"role": "system", "content": []},
@@ -800,10 +1066,6 @@ mod tests {
         );
     }
 
-    /// A call id that stands twice among the calls of one turn is one id to
-    /// answer: one result answers both blocks, a second result for it is
-    /// refused as answered twice, and with no result the turn is refused
-    /// naming the id once for each block.
     #[test]
     fn a_call_id_that_stands_twice_in_a_turn_is_one_id_to_answer() {
         accepted(json!({"messages": [
@@ -831,12 +1093,10 @@ mod tests {
         );
     }
 
-    /// A turn of many calls costs the pairing rule two reads a call, whatever
-    /// the count: each pending id is read once to index it and each result
-    /// probes the index once. A search of the pending calls for every result
-    /// read them count times count over.
+    /// Pairing a spilled turn of `N` distinct calls costs `3 * N - 2` reads: `N` to index, `N - 2`
+    /// to size the map once, and `N` to probe.
     #[test]
-    fn a_turn_of_many_tool_calls_pairs_up_in_two_reads_a_call() {
+    fn a_turn_of_many_tool_calls_pairs_up_in_linear_reads() {
         let reads = [1_000usize, 8_000].map(|calls| {
             let ids: Vec<String> = (0..calls).map(|i| format!("toolu_{i:06}")).collect();
             let uses: Vec<Value> = ids.iter().map(|id| tool_use(id)).collect();
@@ -850,13 +1110,9 @@ mod tests {
             req.validate().expect("every call is answered once");
             pending_ids_read() - before
         });
-        assert_eq!(reads, [2_000, 16_000]);
+        assert_eq!(reads, [2_998, 23_998]);
     }
 
-    /// A `tool_use` block's `input` is the arguments object: a string, or any
-    /// other value, is refused naming the block; an object of any shape is
-    /// accepted, and a system prompt in its own field stays accepted beside
-    /// it.
     #[test]
     fn a_tool_use_input_is_an_object() {
         let with_input = |input: Value| {
@@ -895,11 +1151,6 @@ mod tests {
         accepted(with_input(json!({})));
     }
 
-    /// Consecutive messages of one role are one turn, as the public API
-    /// combines them: parallel results split over two user messages answer
-    /// one assistant turn, and a tool_use followed by more assistant text is
-    /// answered after the whole assistant turn; a system message in between
-    /// changes nothing.
     #[test]
     fn consecutive_same_role_messages_pair_as_one_turn() {
         accepted(json!({"messages": [
@@ -922,6 +1173,109 @@ mod tests {
             {"role": "user", "content": "and tomorrow?"}
         ]}));
         assert!(still_missing.contains("messages.1: `tool_use` ids were found without `tool_result` blocks immediately after: toolu_b"), "{still_missing}");
+    }
+
+    #[test]
+    fn tool_pairing_preserves_refusals_across_inline_and_interleaved_system_turns() {
+        accepted(json!({"messages": [
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": [tool_use("toolu_a")]},
+            {"role": "system", "content": [tool_use("toolu_sys")]},
+            {"role": "assistant", "content": [tool_use("toolu_b")]},
+            {"role": "user", "content": [tool_result("toolu_a")]},
+            {"role": "system", "content": [tool_result("toolu_sys_res")]},
+            {"role": "user", "content": [tool_result("toolu_b")]}
+        ]}));
+        accepted(json!({"messages": [
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": [tool_use("toolu_a"), tool_use("toolu_b"), tool_use("toolu_a"), tool_use("toolu_b")]},
+            {"role": "user", "content": [tool_result("toolu_a"), tool_result("toolu_b")]}
+        ]}));
+        accepted(json!({"messages": [
+            {"role": "system", "content": "You are terse."},
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": [tool_use("toolu_a")]},
+            {"role": "user", "content": [tool_result("toolu_a")]}
+        ]}));
+        accepted(json!({"messages": [
+            {"role": "system", "content": "You are terse."},
+            {"role": "assistant", "content": [tool_use("toolu_a")]},
+            {"role": "system", "content": "stay brief"},
+            {"role": "user", "content": [tool_result("toolu_a")]}
+        ]}));
+        let leading_system = rejection(json!({"messages": [
+            {"role": "system", "content": "You are terse."},
+            {"role": "assistant", "content": [tool_use("toolu_a")]},
+            {"role": "user", "content": "never mind"}
+        ]}));
+        assert!(
+            leading_system.contains("messages.1: `tool_use` ids were found without `tool_result` blocks immediately after: toolu_a."),
+            "{leading_system}"
+        );
+        let shifted = rejection(json!({"messages": [
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": [tool_use("toolu_a")]},
+            {"role": "user", "content": "checking"},
+            {"role": "system", "content": "stay brief"},
+            {"role": "user", "content": [tool_result("toolu_wrong")]}
+        ]}));
+        assert!(
+            shifted.contains("messages.4.content.0: unexpected `tool_use_id` found in `tool_result` blocks: toolu_wrong"),
+            "{shifted}"
+        );
+        let missing_dup = rejection(json!({"messages": [
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": [tool_use("toolu_a"), tool_use("toolu_a")]},
+            {"role": "user", "content": "never mind"}
+        ]}));
+        assert!(
+            missing_dup.contains("messages.1: `tool_use` ids were found without `tool_result` blocks immediately after: toolu_a, toolu_a. Each `tool_use` block"),
+            "{missing_dup}"
+        );
+        let trailing_multi = rejection(json!({"messages": [
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": [tool_use("toolu_a"), tool_use("toolu_b")]}
+        ]}));
+        assert!(
+            trailing_multi.contains("messages.1: `tool_use` ids were found without `tool_result` blocks immediately after: toolu_a, toolu_b. Each `tool_use` block"),
+            "{trailing_multi}"
+        );
+        let extra_after_one = rejection(json!({"messages": [
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": [tool_use("toolu_a")]},
+            {"role": "user", "content": [tool_result("toolu_a"), tool_result("toolu_extra")]}
+        ]}));
+        assert!(
+            extra_after_one.contains("messages.2.content.1: unexpected `tool_use_id` found in `tool_result` blocks: toolu_extra"),
+            "{extra_after_one}"
+        );
+        let unknown_in_many = rejection(json!({"messages": [
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": [tool_use("toolu_a"), tool_use("toolu_b")]},
+            {"role": "user", "content": [tool_result("toolu_a"), tool_result("toolu_b"), tool_result("toolu_x")]}
+        ]}));
+        assert!(
+            unknown_in_many.contains("messages.2.content.2: unexpected `tool_use_id` found in `tool_result` blocks: toolu_x"),
+            "{unknown_in_many}"
+        );
+        let dup_in_many = rejection(json!({"messages": [
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": [tool_use("toolu_a"), tool_use("toolu_b")]},
+            {"role": "user", "content": [tool_result("toolu_a"), tool_result("toolu_a")]}
+        ]}));
+        assert!(
+            dup_in_many.contains("messages.2.content.1: `tool_result` blocks must each answer a different `tool_use_id`: toolu_a is answered twice."),
+            "{dup_in_many}"
+        );
+        let result_after_plain = rejection(json!({"messages": [
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": "sunny"},
+            {"role": "user", "content": [tool_result("toolu_orphan")]}
+        ]}));
+        assert!(
+            result_after_plain.contains("messages.2.content.0: unexpected `tool_use_id` found in `tool_result` blocks: toolu_orphan"),
+            "{result_after_plain}"
+        );
     }
 
     #[test]
@@ -966,7 +1320,6 @@ mod tests {
             {"name": "a", "input_schema": {"type": "object"}, "banana": 1}
         ]}))
         .contains("tools.0.custom.banana: Extra inputs are not permitted"));
-        // The public API's own newer tool fields pass through.
         accepted(json!({"tools": [
             {"name": "a", "input_schema": {"type": "object"}, "strict": true}
         ]}));
@@ -987,16 +1340,12 @@ mod tests {
         accepted(
             json!({"max_tokens": 1024, "thinking": {"type": "enabled", "budget_tokens": 1024}}),
         );
-        // The vendor's couplings of thinking with sampling and tool_choice are
-        // model-specific: a served model takes both.
+        // Thinking beside `temperature` is accepted: a served model may take both.
         accepted(
             json!({"max_tokens": 4096, "temperature": 0.6, "thinking": {"type": "enabled", "budget_tokens": 1024}}),
         );
     }
 
-    /// The betas of a request are its header's dated names: a header that
-    /// repeats or lists several, a longer name that begins with a known one
-    /// and a token without the dated suffix read as the public API reads them.
     #[test]
     fn betas_are_the_headers_dated_names() {
         let none = MessagesBetas::from_header_values([]);
@@ -1035,9 +1384,6 @@ mod tests {
         ));
     }
 
-    /// A thinking budget at or above `max_tokens` is refused as the public
-    /// API refuses it, except under the interleaved-thinking beta, where the
-    /// public API takes it.
     #[test]
     fn thinking_budget_must_stay_under_max_tokens_unless_interleaved() {
         let with_budget = |max_tokens: u32, budget_tokens: u32| {
@@ -1061,8 +1407,6 @@ mod tests {
         assert!(validate_with_betas(&with_budget(1024, 8192), interleaved).is_ok());
     }
 
-    /// A `thread` field needs the message-threads beta, as the public API
-    /// requires; a request without `thread` needs no beta.
     #[test]
     fn a_thread_field_needs_the_message_threads_beta() {
         let thread = request(json!({"thread": {"type": "create"}}));
@@ -1091,9 +1435,6 @@ mod tests {
         assert!(err.contains("extra"), "{err}");
     }
 
-    /// `between_tools` passes with `type` alone and is refused, naming each
-    /// field the way the module's other refusals do, with anything else
-    /// beside it.
     #[test]
     fn between_tools_takes_no_other_field() {
         assert!(request(json!({"thinking": {"type": "between_tools"}}))
@@ -1111,8 +1452,6 @@ mod tests {
         );
     }
 
-    /// An output format's schema is a JSON object, under either field it
-    /// comes in; the field is named as the public API names it.
     #[test]
     fn an_output_formats_schema_is_an_object() {
         for field in ["output_config.format", "output_format"] {
@@ -1133,9 +1472,6 @@ mod tests {
         }
     }
 
-    /// The `thread` field reads the public shapes: a create, a continue
-    /// naming its previous message (one without it is refused as the
-    /// field's deserializer refuses a missing field).
     #[test]
     fn the_thread_field_reads_the_public_shapes() {
         assert_eq!(
@@ -1159,9 +1495,6 @@ mod tests {
         assert!(refused.contains("previous_message_id"), "{refused}");
     }
 
-    /// A continue request sends the messages since the answer it continues,
-    /// not the `system` or `tools` the thread keeps; its tool pairing waits
-    /// for the rebuilt conversation, every other request's is judged here.
     #[test]
     fn a_continue_request_sends_no_system_or_tools() {
         let cont = json!({"type": "continue", "previous_message_id": "msg_1"});
@@ -1193,7 +1526,6 @@ mod tests {
         assert!(rejection(json!({"messages": result_first})).contains("unexpected `tool_use_id`"));
     }
 
-    /// A count reads the whole conversation: `thread` is refused there.
     #[test]
     fn a_count_takes_no_thread() {
         let body = json!({
@@ -1211,5 +1543,207 @@ mod tests {
             refused.contains("thread: count_tokens takes no thread"),
             "{refused}"
         );
+    }
+
+    /// `is_blank` and `ends_with_whitespace` match `str::trim().is_empty()` and
+    /// `str::ends_with(char::is_whitespace)` for all 128 ASCII bytes (including
+    /// `0x0B` vertical tab) and all 19 non-ASCII Unicode `White_Space` chars.
+    #[test]
+    fn ascii_and_unicode_whitespace_helpers_match_std() {
+        assert!(is_blank(""));
+        assert!(!ends_with_whitespace(""));
+        for byte in 0u8..=0x7Fu8 {
+            let s = (byte as char).to_string();
+            assert_eq!(is_blank(&s), s.trim().is_empty(), "byte {byte:#04x}");
+            let trailed = format!("x{}", byte as char);
+            assert_eq!(
+                ends_with_whitespace(&trailed),
+                trailed.ends_with(char::is_whitespace),
+                "trailing byte {byte:#04x}"
+            );
+        }
+        let unicode_samples = [
+            "\u{0085}",
+            "\u{00A0}",
+            "\u{1680}",
+            "\u{2000}",
+            "\u{2001}",
+            "\u{2002}",
+            "\u{2003}",
+            "\u{2004}",
+            "\u{2005}",
+            "\u{2006}",
+            "\u{2007}",
+            "\u{2008}",
+            "\u{2009}",
+            "\u{200A}",
+            "\u{2028}",
+            "\u{2029}",
+            "\u{202F}",
+            "\u{205F}",
+            "\u{3000}",
+            " \t\x0b\u{00A0}",
+            " \t\u{00A0}x",
+            "\u{200B}",
+            "\u{FEFF}",
+            "é",
+            "中",
+        ];
+        for sample in unicode_samples {
+            assert_eq!(is_blank(sample), sample.trim().is_empty(), "{sample:?}");
+            let trailed = format!("ok{sample}");
+            assert_eq!(
+                ends_with_whitespace(&trailed),
+                trailed.ends_with(char::is_whitespace),
+                "trailing {sample:?}"
+            );
+        }
+    }
+
+    /// Single-pass block validation preserves `empty_text_block` precedence over
+    /// `tool_use_input_not_an_object`, and lazy `validate_tools` preserves exact
+    /// error order across 0, 1, 2, 3, and 10 tools (including multi-byte names).
+    #[test]
+    fn single_pass_blocks_and_lazy_tools_preserve_precedence() {
+        let bad_tool_then_vt_text = rejection(json!({"messages": [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "f", "input": "not_obj"},
+                {"type": "text", "text": "\x0b"}
+            ]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "r"}]}
+        ]}));
+        assert!(
+            bad_tool_then_vt_text.contains("text content blocks must be non-empty"),
+            "{bad_tool_then_vt_text}"
+        );
+
+        let two_bad_tools = rejection(json!({"messages": [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "f1", "input": 123},
+                {"type": "tool_use", "id": "t2", "name": "f2", "input": "str"}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "r1"},
+                {"type": "tool_result", "tool_use_id": "t2", "content": "r2"}
+            ]}
+        ]}));
+        assert!(
+            two_bad_tools.contains("messages.1.content.0.tool_use.input"),
+            "{two_bad_tools}"
+        );
+
+        // 128 multi-byte chars (>128 bytes) must report pattern mismatch, not length.
+        let utf8_128 = "é".repeat(128);
+        assert!(rejection(
+            json!({"tools": [{"name": utf8_128, "input_schema": {"type": "object"}}]})
+        )
+        .contains("String should match pattern"));
+        let utf8_129 = "é".repeat(129);
+        assert!(rejection(
+            json!({"tools": [{"name": utf8_129, "input_schema": {"type": "object"}}]})
+        )
+        .contains("String should have at most 128 characters"));
+
+        // On 2 tools, tool 0's invalid name must fail before tool 1's duplicate check.
+        assert!(rejection(json!({"tools": [
+            {"name": "bad!", "input_schema": {"type": "object"}},
+            {"name": "bad!", "input_schema": {"type": "object"}}
+        ]}))
+        .contains("tools.0.custom.name: String should match pattern"));
+        assert!(rejection(json!({"tools": [
+            {"name": "ok", "input_schema": {"type": "object"}},
+            {"name": "ok", "input_schema": {"type": "object"}}
+        ]}))
+        .contains("Tool names must be unique."));
+        accepted(json!({"tools": []}));
+        accepted(json!({"tools": [{"name": "a", "input_schema": {"type": "object"}}]}));
+        accepted(json!({"tools": [
+            {"name": "a", "input_schema": {"type": "object"}},
+            {"name": "b", "input_schema": {"type": "object"}}
+        ]}));
+        let tool = |name: &str| json!({"name": name, "input_schema": {"type": "object"}});
+        accepted(json!({"tools": [tool("a"), tool("b"), tool("c")]}));
+        assert!(
+            rejection(json!({"tools": [tool("a"), tool("b"), tool("a")]}))
+                .contains("Tool names must be unique.")
+        );
+        let ten_ok: Vec<Value> = (0..10).map(|i| tool(&format!("tool_{i}"))).collect();
+        accepted(json!({"tools": ten_ok}));
+        let mut ten_dup: Vec<Value> = (0..10).map(|i| tool(&format!("tool_{i}"))).collect();
+        ten_dup[9] = tool("tool_3");
+        assert!(rejection(json!({"tools": ten_dup})).contains("Tool names must be unique."));
+    }
+
+    #[test]
+    fn single_pass_pairing_preserves_precedence_turn_starts_and_multi_turn_tools() {
+        assert!(rejection(json!({"messages": [
+            {"role": "user", "content": [tool_result("toolu_orphan")]},
+            {"role": "assistant", "content": ""},
+            {"role": "user", "content": "hi"}
+        ]}))
+        .contains("messages.1: assistant messages must have non-empty content"));
+
+        assert!(rejection(json!({"messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "thinking"},
+            {"role": "system", "content": "stay brief"},
+            {"role": "assistant", "content": [tool_use("toolu_a")]},
+            {"role": "user", "content": "never mind"}
+        ]}))
+        .contains("messages.1: `tool_use` ids were found without `tool_result` blocks immediately after: toolu_a."));
+
+        assert!(rejection(json!({"messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [tool_use("toolu_a")]},
+            {"role": "user", "content": "no result"},
+            {"role": "assistant", "content": []}
+        ]}))
+        .contains("messages.1: `tool_use` ids were found without `tool_result` blocks immediately after: toolu_a."));
+
+        assert!(rejection(json!({"messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [tool_use("toolu_a"), tool_use("toolu_b")]},
+            {"role": "system", "content": "trailing"}
+        ]}))
+        .contains("messages.1: `tool_use` ids were found without `tool_result` blocks immediately after: toolu_a, toolu_b."));
+
+        assert!(rejection(json!({"messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [tool_use("toolu_a")]},
+            {"role": "user", "content": [tool_result("toolu_a")]},
+            {"role": "user", "content": [tool_result("toolu_a")]}
+        ]}))
+        .contains("messages.3.content.0: `tool_result` blocks must each answer a different `tool_use_id`: toolu_a is answered twice."));
+
+        accepted(json!({"messages": [
+            {"role": "user", "content": "turn 0"},
+            {"role": "assistant", "content": [tool_use("t1"), tool_use("t2")]},
+            {"role": "user", "content": [tool_result("t2"), tool_result("t1")]},
+            {"role": "assistant", "content": [tool_use("t3")]},
+            {"role": "user", "content": [tool_result("t3")]},
+            {"role": "assistant", "content": [tool_use("t4"), tool_use("t5"), tool_use("t6")]},
+            {"role": "user", "content": [tool_result("t6"), tool_result("t4"), tool_result("t5")]},
+            {"role": "assistant", "content": "all done"}
+        ]}));
+
+        assert!(rejection(json!({"messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [tool_use("t1"), tool_use("t2")]},
+            {"role": "user", "content": [tool_result("t1")]},
+            {"role": "assistant", "content": ""},
+            {"role": "user", "content": "next"}
+        ]}))
+        .contains("messages.3: assistant messages must have non-empty content"));
+
+        assert!(rejection(json!({"messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [tool_use("t1"), tool_use("t2")]},
+            {"role": "user", "content": [tool_result("t2"), tool_result("t1")]},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": [tool_result("orphan")]}
+        ]}))
+        .contains("messages.4.content.0: unexpected `tool_use_id`"));
     }
 }

@@ -1,6 +1,3 @@
-//! A retry reshapes a forced call's tag and a JSON answer's constraint for its own worker's engine
-//! and grammar start.
-
 use std::sync::Arc;
 
 use openai_protocol::common::ResponseFormat;
@@ -32,8 +29,6 @@ fn sglang_require_reasoning(request: &ProtoGenerateRequest) -> bool {
     }
 }
 
-/// Each backend's built request carrying `tag` where its builder places a
-/// forced call's structural tag.
 fn requests_with_tag(tag: &str) -> Vec<(&'static str, ProtoGenerateRequest)> {
     vec![
         ("sglang", sglang_request_with_tag(tag, false)),
@@ -84,7 +79,6 @@ fn plan_tag(plan: &ExecutionPlan) -> String {
         .to_string()
 }
 
-/// The one generate request of a single plan.
 fn plan_request(plan: &ExecutionPlan) -> &ProtoGenerateRequest {
     match plan {
         ExecutionPlan::Single(ProtoRequest::Generate(request)) => request,
@@ -92,11 +86,6 @@ fn plan_request(plan: &ExecutionPlan) -> &ProtoGenerateRequest {
     }
 }
 
-/// The table's forced-call tag, built for a pool whose engines start the
-/// grammar at the first token, is no shape the registry rewrites: a retry
-/// keeps it as built, and keeps saying the grammar starts there on the
-/// dialect with a switch for the gate behind a reasoning parser, whatever
-/// the retry's worker says of its start.
 #[test]
 fn a_table_tag_built_for_the_first_token_keeps_its_start_on_a_retry() {
     let tag = r#"{"format":{"type":"triggered_tags","triggers":["<call>"],"tags":[],"at_least_one":true}}"#;
@@ -130,10 +119,6 @@ fn a_table_tag_built_for_the_first_token_keeps_its_start_on_a_retry() {
     }
 }
 
-/// Nothing is stamped, and nothing rewritten, when the request's
-/// constraint is not the forced call's structural tag: a JSON-schema tool
-/// constraint (no shape to follow), or a backend that let the request's
-/// `response_format` outrank the tool constraint.
 #[test]
 fn a_request_without_the_forced_calls_tag_is_left_as_built() {
     let schema = r#"{"type":"object"}"#.to_string();
@@ -151,8 +136,6 @@ fn a_request_without_the_forced_calls_tag_is_left_as_built() {
         ToolConstraintStamp::capture(Some(schema_constraint), false, false, &request, None)
             .is_none()
     );
-    // The forced call's tag that the backend dropped for the request's
-    // response_format: the request carries the schema, not the tag.
     let unshaped = (
         "structural_tag".to_string(),
         r#"{"format":{"type":"json_schema","json_schema":{"type":"object"}}}"#.to_string(),
@@ -173,9 +156,6 @@ fn a_request_without_the_forced_calls_tag_is_left_as_built() {
     );
 }
 
-/// A table's `auto` tag as a test derives it per start: the shape for an
-/// engine starting after its reasoning parser, another for one starting
-/// at the first token, and none for an engine that does not say.
 #[derive(Debug)]
 struct TableTag;
 
@@ -197,10 +177,6 @@ impl TagForStart for TableTag {
     }
 }
 
-/// A JSON answer's tag as a test derives it per start: the closed thought
-/// then the schema for an engine starting at the first token, none for
-/// the others, which take the request's own schema (held here) in its
-/// place.
 #[derive(Debug)]
 struct AnswerTag(Value);
 
@@ -221,8 +197,6 @@ impl TagForStart for AnswerTag {
 const ANSWER_SCHEMA: &str = r#"{"type":"object"}"#;
 const THOUGHT_ANSWER_TAG: &str = r#"{"format":{"type":"sequence","elements":[{"type":"tag","begin":"","content":{"type":"any_text","excludes":[]},"end":"</think>"},{"type":"json_schema","json_schema":{"type":"object"}}]}}"#;
 
-/// Each backend's built request carrying `schema` where its builder places
-/// the request's own JSON schema.
 fn requests_with_schema(schema: &str) -> Vec<(&'static str, ProtoGenerateRequest)> {
     vec![
         (
@@ -274,8 +248,6 @@ fn requests_with_schema(schema: &str) -> Vec<(&'static str, ProtoGenerateRequest
     ]
 }
 
-/// The plan's constraint: its structural tag and its JSON schema, one of
-/// them at most.
 fn plan_constraint(plan: &ExecutionPlan) -> (Option<String>, Option<String>) {
     match plan {
         ExecutionPlan::Single(ProtoRequest::Generate(request)) => (
@@ -286,13 +258,6 @@ fn plan_constraint(plan: &ExecutionPlan) -> (Option<String>, Option<String>) {
     }
 }
 
-/// A JSON answer's tag, shaped at build for the selected worker's start,
-/// reaches a retry's worker derived again for that worker's own start, the
-/// request's own schema standing in where the table gives it no tag: from
-/// a first attempt that carried the tag and from one that carried the
-/// schema alike, on every backend that carries a constraint. The `auto`
-/// tag's derivation stands in for nothing, so a request built with the
-/// schema captures none of it, as before.
 #[test]
 fn retry_derives_the_json_answers_tag_for_its_own_workers_start_or_its_schema() {
     let after_reasoning = worker(&[("constrained_decoding_start", "after_reasoning")]);
@@ -364,9 +329,6 @@ fn retry_derives_the_json_answers_tag_for_its_own_workers_start_or_its_schema() 
     }
 }
 
-/// A JSON answer's tag on a prompt that opened the answer, as a test derives
-/// it: no tag on any start, the request's own schema in its place, and the
-/// first token whatever the worker's start.
 #[derive(Debug)]
 struct OpenedAnswerTag(Value);
 
@@ -388,11 +350,6 @@ impl TagForStart for OpenedAnswerTag {
     }
 }
 
-/// A retry says the first token for a tag that starts at once whatever the
-/// worker's start, also where the worker takes the request's own schema
-/// and none of the table's tag; a tag that leaves it to the start says it
-/// only with a tag derived for a worker that starts there. On the backend
-/// whose request has the switch.
 #[test]
 fn a_retry_says_the_first_token_for_a_tag_that_starts_at_once() {
     let after_reasoning = worker(&[("constrained_decoding_start", "after_reasoning")]);
@@ -430,13 +387,6 @@ fn a_retry_says_the_first_token_for_a_tag_that_starts_at_once() {
 const BARE_TABLE_TAG: &str = r#"{"format":{"type":"const_string","value":"<call>"}}"#;
 const THOUGHT_TABLE_TAG: &str = r#"{"format":{"type":"sequence","elements":[{"type":"tag","begin":"","content":{"type":"any_text","excludes":[]},"end":"</think>"},{"type":"const_string","value":"<call>"}]}}"#;
 
-/// The table's `auto` tag, shaped at build for the selected worker's
-/// start, reaches a retry's worker derived again for that worker's own
-/// start: the other shape on an engine that starts the grammar elsewhere,
-/// and no tag at all, the request left unconstrained, on a worker whose
-/// engine the table gives none. On every backend that carries a
-/// structural tag; a backend whose builder let the request's
-/// `response_format` outrank the tag captures nothing.
 #[test]
 fn retry_derives_the_tables_auto_tag_for_its_own_workers_start() {
     let after_reasoning = worker(&[("constrained_decoding_start", "after_reasoning")]);
@@ -485,7 +435,6 @@ fn retry_derives_the_tables_auto_tag_for_its_own_workers_start() {
             "{backend}: a worker the table gives no tag goes unconstrained"
         );
 
-        // And back: the tag returns on the next worker the table shapes one for.
         restamp_plan_for_attempt(&mut plan, &stamp, &after_reasoning).unwrap();
         assert_eq!(
             plan_tag(&plan),
@@ -507,11 +456,6 @@ fn retry_derives_the_tables_auto_tag_for_its_own_workers_start() {
     assert!(ToolConstraintStamp::capture_table(tag, false, &outranked).is_none());
 }
 
-/// The body's own structural tag, kept by a builder that lets the
-/// `response_format` outrank the forced call's grammar, is no forced call's
-/// tag: nothing is stamped, and a retry keeps the client's tag as sent. The
-/// forced call's tag on the request beside the same `response_format` (a
-/// builder that lets the tool constraint win) is stamped as before.
 #[test]
 fn a_request_carrying_the_bodys_own_tag_is_not_stamped() {
     let unshaped = (
@@ -553,9 +497,6 @@ fn a_request_carrying_the_bodys_own_tag_is_not_stamped() {
     }
 }
 
-/// On SGLang, `set_grammar_from_first_token` clears `require_reasoning` when a
-/// first-token grammar takes over and restores it to the request's baseline
-/// `require_reasoning` otherwise.
 #[test]
 fn sglang_set_grammar_from_first_token_gates_require_reasoning() {
     let mut request = ProtoGenerateRequest::Sglang(Box::new(sglang_proto::GenerateRequest {
@@ -575,9 +516,6 @@ fn sglang_set_grammar_from_first_token_gates_require_reasoning() {
     assert!(!sglang_require_reasoning(&request));
 }
 
-/// A fixed stamp keeps its tag's original start on each worker. A table
-/// stamp re-derives the tag for the retry. Both preserve the initial request's
-/// reasoning expectation for a grammar that starts after reasoning.
 #[test]
 fn sglang_retry_clears_and_restores_require_reasoning_across_grammar_starts() {
     let after_reasoning = worker(&[("constrained_decoding_start", "after_reasoning")]);

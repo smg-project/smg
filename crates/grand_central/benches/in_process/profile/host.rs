@@ -1,15 +1,3 @@
-//! The `_hinted` cells in `host_` and `pair_host_` use stages from "A stage with parameters"
-//! in `docs/extending.md`. Compare each cell and its unsuffixed twin against the preset alone.
-//!
-//! - The hinted scorer and filter read each row independently (`row_wise`). The hinted
-//!   picker takes the best of all supplied rows in order (`takes_best`).
-//! - The twin uses [`Silent`]. Both hints default to false. One missing hint makes the
-//!   profile read every worker's row.
-//! - The example scorer and picker also declare that late reports cannot make them refuse
-//!   a request. The controller reads `refuses_by_reports`, but these benchmarks do not.
-//!
-//! [`OwnsHead`] separately measures keyed placement by a host scorer in place of the ring scorer.
-
 use serde::Deserialize;
 use serde_json::json;
 use smg_grand_central::{
@@ -60,7 +48,6 @@ impl Scorer for PreferWorker {
     }
 }
 
-/// The example filter assumes eight request slots per worker.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MinFree {
@@ -111,14 +98,11 @@ impl Picker for PastFirst {
         self.rows == 0
     }
 
-    /// It declines only where it passes over every row, and reads no report.
     fn refuses_by_reports(&self) -> bool {
         false
     }
 }
 
-/// Leave [`Scorer::own_by_place_most`] at its default to measure how the engine reaches
-/// a host's [`Scorer::own_by_place`] implementation without passing it the caller's bound.
 #[derive(Debug)]
 struct OwnsHead;
 
@@ -146,7 +130,6 @@ impl Scorer for OwnsHead {
         true
     }
 
-    /// The keyed entry consults the owning scorer when its profile needs the host's ring.
     fn needs(&self) -> Needs {
         Needs::NONE.with_ring()
     }
@@ -169,7 +152,6 @@ impl Scorer for OwnsHead {
     }
 }
 
-/// Delegate the stage's work under a second name but keep the trait defaults for its hints.
 #[derive(Debug)]
 struct Silent<S>(&'static str, S);
 
@@ -229,7 +211,6 @@ pub(super) const PICKER: &str = "past-first";
 pub(super) const SILENT_PICKER: &str = "past-first-silent";
 const OWNER: &str = "owns-head";
 
-/// The host can still match labels and honor a pair's first canary decision.
 pub(super) fn catalog() -> StageRegistry {
     let mut stages = super::labelled::catalog();
     let added = stages
@@ -268,14 +249,12 @@ pub(super) fn catalog() -> StageRegistry {
     stages
 }
 
-/// A host scorer or picker means the ring no longer decides the pick alone.
 fn drop_session_exception(profile: &mut ProfileSpec) {
     if let [ScoreSpec::Params(ScoreStage::ConsistentHash(ring))] = &mut profile.score[..] {
         ring.session_key_keeps_overloaded_owner = None;
     }
 }
 
-/// Omitting the weight gives this benchmark's scorer the default weight of one.
 pub(super) fn scorer(mut document: PolicySpec, name: &str) -> PolicySpec {
     for profile in document.profiles.values_mut() {
         drop_session_exception(profile);
@@ -297,7 +276,6 @@ pub(super) fn filter(mut document: PolicySpec, name: &str) -> PolicySpec {
     document
 }
 
-/// Skipping zero rows gives the same picks as `best`.
 pub(super) fn picker(mut document: PolicySpec, name: &str) -> PolicySpec {
     for profile in document.profiles.values_mut() {
         drop_session_exception(profile);

@@ -1,7 +1,3 @@
-//! The process under a termination signal: SIGTERM (what a container runtime
-//! sends when a pod is deleted) or SIGINT stops the mock worker cleanly. No
-//! new connection is accepted, the requests in flight finish up to the drain
-//! deadline, the exit code is 0, and the log says what was drained.
 #![cfg(unix)]
 #![expect(clippy::print_stderr, reason = "integration tests: diagnostic output")]
 
@@ -31,20 +27,16 @@ mod common;
 
 const BIN: &str = env!("CARGO_BIN_EXE_mock-worker");
 
-/// The binary under test: this build's, or the one `MOCK_WORKER_BIN` names
-/// (to run the suite against another build for a before/after).
 fn binary() -> String {
     std::env::var("MOCK_WORKER_BIN").unwrap_or_else(|_| BIN.to_string())
 }
 
-/// A slow stream: one token per decode pass of this many milliseconds.
 const DECODE_MS: &str = "20";
 
 /// The tests run one at a time: each hands free ports to its own process,
 /// and two of them picking at once could pick the same port.
 static SERIAL: Mutex<()> = Mutex::new(());
 
-/// Two distinct ports nothing listens on right now.
 fn free_ports() -> anyhow::Result<(u16, u16)> {
     let first = TcpListener::bind("127.0.0.1:0").context("bind a free port")?;
     let second = TcpListener::bind("127.0.0.1:0").context("bind a free port")?;
@@ -59,9 +51,7 @@ fn addr(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
 }
 
-/// A mock worker process with one gRPC and one HTTP worker, reachable.
 struct Mock {
-    /// Held from the start to the exit: see [`SERIAL`].
     _serial: MutexGuard<'static, ()>,
     child: Child,
     stdout: JoinHandle<String>,
@@ -84,8 +74,6 @@ impl Mock {
             .stderr(Stdio::inherit())
             .spawn()
             .context("spawn the mock worker")?;
-        // The log is read as it comes, so a chatty process never blocks on a
-        // full pipe while the test waits for its exit.
         let mut out = child.stdout.take().context("piped stdout")?;
         let stdout = thread::spawn(move || {
             let mut text = String::new();
@@ -112,7 +100,6 @@ impl Mock {
         Ok(mock)
     }
 
-    /// Send `signal` (`TERM`, `INT`) to the process; returns when it was sent.
     fn signal(&self, signal: &str) -> anyhow::Result<Instant> {
         let status = Command::new("kill")
             .arg(format!("-{signal}"))
@@ -123,16 +110,9 @@ impl Mock {
         Ok(Instant::now())
     }
 
-    /// Wait up to `limit` for the exit; a process still alive by then is
-    /// killed and the test fails. Returns the exit status, when it happened
-    /// and the process's log.
-    ///
-    /// The wait blocks the calling thread. A test that holds a client of the
-    /// process open on a tokio runtime calls it on the multi-thread flavor,
-    /// where the client's connection task keeps running on a worker thread:
-    /// the process's gRPC server closes a connection only after the client
-    /// answers the PING of its graceful shutdown, so a client stopped by this
-    /// wait would hold the connection, and with it the drain, to the deadline.
+    /// The wait blocks the calling thread, so a test with a client open on tokio uses the
+    /// multi-thread flavor: the server closes a connection only after the client answers the
+    /// graceful-shutdown PING, or the drain runs to the deadline.
     fn exit(mut self, limit: Duration) -> anyhow::Result<(ExitStatus, Instant, String)> {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             assert_eq!(
@@ -166,7 +146,6 @@ impl Mock {
     }
 }
 
-/// The ports stop accepting connections soon after the signal.
 fn assert_refuses_connections(port: u16) {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -181,7 +160,6 @@ fn assert_refuses_connections(port: u16) {
     }
 }
 
-/// A streamed gRPC request for `max_new_tokens` tokens.
 fn generate_request(request_id: &str, max_new_tokens: u32) -> ts::GenerateRequest {
     ts::GenerateRequest {
         request_id: request_id.to_string(),
@@ -198,14 +176,12 @@ fn generate_request(request_id: &str, max_new_tokens: u32) -> ts::GenerateReques
     }
 }
 
-/// What a gRPC stream delivered: chunks seen, whether `Complete` arrived.
 struct Delivered {
     chunks: usize,
     complete: bool,
     error: Option<tonic::Status>,
 }
 
-/// Read the rest of a generate stream.
 async fn drain_generate(
     stream: &mut smg_grpc_client::tokenspeed_scheduler::AbortOnDropStream,
     mut delivered: Delivered,
@@ -267,12 +243,9 @@ fn sigint_is_handled_the_same_way() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn sigterm_lets_the_streams_in_flight_finish_then_exits_zero() {
-    // ~40 tokens at 20 ms each: streams of about a second, well inside the
-    // default 5 s drain.
     let mock = Mock::start(&["--engine", "realistic", "--decode-base-ms", DECODE_MS])
         .expect("the mock worker starts");
 
-    // One gRPC and one HTTP stream in flight, each past its first frame.
     let client =
         TokenSpeedSchedulerClient::connect(&format!("http://127.0.0.1:{}", mock.grpc_port))
             .await
@@ -307,11 +280,9 @@ async fn sigterm_lets_the_streams_in_flight_finish_then_exits_zero() {
             .into_owned();
 
     let sent = mock.signal("TERM").expect("the signal is sent");
-    // No new connection from the signal on, on either worker.
     assert_refuses_connections(mock.grpc_port);
     assert_refuses_connections(mock.http_port);
 
-    // The streams already running are served to their end.
     let delivered = drain_generate(
         &mut grpc,
         Delivered {
@@ -358,8 +329,6 @@ async fn sigterm_lets_the_streams_in_flight_finish_then_exits_zero() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn the_drain_deadline_bounds_the_exit() {
-    // A stream of several seconds against a half-second drain: the process
-    // exits at the deadline, cleanly, and says what it left behind.
     let mock = Mock::start(&[
         "--engine",
         "realistic",
@@ -394,8 +363,6 @@ async fn the_drain_deadline_bounds_the_exit() {
         "log:\n{log}"
     );
 
-    // The stream that outlived the deadline ended with the process, short of
-    // its tokens.
     let delivered = drain_generate(
         &mut grpc,
         Delivered {
@@ -414,8 +381,6 @@ async fn the_drain_deadline_bounds_the_exit() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn sigterm_ends_a_kv_event_subscription_held_open() {
-    // The gateway's cache-aware policy keeps a SubscribeKvEvents stream open
-    // on every worker; a stop that waited for it would never drain.
     let mock = Mock::start(&["--engine", "realistic"]).expect("the mock worker starts");
     let client =
         TokenSpeedSchedulerClient::connect(&format!("http://127.0.0.1:{}", mock.grpc_port))
@@ -425,7 +390,6 @@ async fn sigterm_ends_a_kv_event_subscription_held_open() {
         .subscribe_kv_events_with_load_records(0)
         .await
         .expect("subscribe to KV events");
-    // The subscription is live: it carries a load heartbeat before any event.
     let first = tokio::time::timeout(Duration::from_secs(5), events.next())
         .await
         .expect("a first batch within 5 s");
@@ -459,8 +423,6 @@ async fn sigterm_ends_a_kv_event_subscription_held_open() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_second_signal_during_the_drain_exits_at_once() {
-    // A long stream against the default 5 s drain; a second SIGTERM a moment
-    // later ends the wait.
     let mock = Mock::start(&["--engine", "realistic", "--decode-base-ms", DECODE_MS])
         .expect("the mock worker starts");
     let client =
@@ -491,7 +453,6 @@ async fn a_second_signal_during_the_drain_exits_at_once() {
     );
 }
 
-/// A request to a ZMQ rank for `max_tokens` tokens.
 fn zmq_request(request_id: &str, max_tokens: u32) -> EngineCoreRequest {
     EngineCoreRequest {
         request_id: request_id.to_string(),
@@ -506,20 +467,8 @@ fn zmq_request(request_id: &str, max_tokens: u32) -> EngineCoreRequest {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn sigterm_puts_the_last_batch_of_a_drained_zmq_request_on_the_socket() {
-    // Two requests in flight on a ZMQ rank: one the frontend gives up on
-    // during the drain (an Abort; the forwarder it cancels is no fault to
-    // log), one read to its end. A rank's output writer is what puts a batch
-    // on the socket, and the process exits the moment its last rank returns,
-    // so the terminal batch of the drained request has to be on the wire by
-    // then.
-    //
-    // The rank's engine runs one request at a time, and the request to drain
-    // is queued behind the one to abandon: the rank counts it from its
-    // arrival, but it cannot produce a token, let alone finish, until the
-    // abandoned request is gone, which is after the signal. So the count at
-    // the signal is two however late the signal lands. (A request that has
-    // produced output proves nothing about that count: it may have finished
-    // by the time the signal arrives.)
+    // The rank runs one request at a time and the drained request is queued behind the abandoned
+    // one, so the count at the signal is two however late the signal lands.
     let dir = tempfile::tempdir().expect("a directory for the ipc endpoints");
     let endpoint = |name: &str| format!("ipc://{}", dir.path().join(name).display());
     let (handshake, input, output) = (
@@ -540,8 +489,6 @@ async fn sigterm_puts_the_last_batch_of_a_drained_zmq_request_on_the_socket() {
         "1",
     ])
     .expect("the mock worker starts");
-    // The rank dials the frontend: binding the frontend's sockets here lets
-    // it register.
     let transport = connect_handshake(&handshake, 1, &input, &output, Duration::from_secs(20))
         .await
         .expect("the ZMQ rank registers with the frontend");
@@ -555,9 +502,8 @@ async fn sigterm_puts_the_last_batch_of_a_drained_zmq_request_on_the_socket() {
         .submit(zmq_request("drained", 40))
         .await
         .expect("submit the request to drain");
-    // Both are registered at the rank once its load, which rides on every
-    // output batch, reports the abandoned request running and the drained
-    // one waiting behind it.
+    // Both are registered once the rank's load, carried on every output batch, shows the abandoned
+    // request running and the drained one waiting.
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             abandoned
@@ -577,15 +523,10 @@ async fn sigterm_puts_the_last_batch_of_a_drained_zmq_request_on_the_socket() {
     .expect("the rank reports one request running and one waiting within 8 s");
 
     let sent = mock.signal("TERM").expect("the signal is sent");
-    // The stop is in effect once a port refuses connections: the drain's
-    // count is logged before anything else of this test reaches the rank.
+    // A refused port shows the drain's count was logged, before the abort below reaches the rank.
     assert_refuses_connections(mock.grpc_port);
-    // The frontend gives the long request up during the drain: its Abort
-    // reaches the rank, whose forwarder for it is cancelled, and the queued
-    // request takes its place in the engine.
     drop(abandoned);
 
-    // The queued request runs to its end, terminal batch included.
     let mut tokens = 0;
     let finish = tokio::time::timeout(Duration::from_secs(8), async {
         while let Some(item) = drained.next().await {

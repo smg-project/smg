@@ -1,6 +1,3 @@
-//! The encode plan of a prepared prefill control, by cases: every refusal
-//! `parse_external_encode` holds, and the plans it lets through.
-
 use tonic::Code;
 
 use super::*;
@@ -8,7 +5,6 @@ use super::*;
 const A: &str = "http://127.0.0.1:5000";
 const B: &str = "http://127.0.0.1:5001";
 
-/// The limits of these cases: eight media items a request.
 fn limits() -> Limits {
     Limits {
         images: 8,
@@ -16,7 +12,6 @@ fn limits() -> Limits {
     }
 }
 
-/// A control of one endpoint and no lists: the form before the split plan.
 fn single(endpoint: &str, images: u32, videos: u32) -> proto::PrefillStart {
     proto::PrefillStart {
         encoder_receive_endpoint: endpoint.into(),
@@ -26,7 +21,6 @@ fn single(endpoint: &str, images: u32, videos: u32) -> proto::PrefillStart {
     }
 }
 
-/// A control that splits its media over the endpoints `[A, B]`.
 fn split(
     images: u32,
     image_counts: &[u32],
@@ -61,7 +55,6 @@ fn accepted(control: &proto::PrefillStart) -> ManagedExternalEncode {
 
 #[test]
 fn more_media_than_the_limit_is_refused() {
-    // Images and videos count together: eight pass, the ninth is refused.
     assert_eq!(
         accepted(&single(A, 7, 1)),
         ManagedExternalEncode::single(A, 7, 1)
@@ -113,7 +106,6 @@ fn one_endpoint_without_lists_is_the_single_plan() {
     assert_eq!(plan.image_counts, [2]);
     assert_eq!(plan.video_counts, [1]);
     assert!(plan.has_media());
-    // A kind with no item keeps no list, as before the split plan.
     assert_eq!(
         accepted(&single(A, 0, 1)),
         ManagedExternalEncode::single(A, 0, 1)
@@ -148,8 +140,6 @@ fn a_list_for_a_kind_with_no_item_is_refused() {
 
 #[test]
 fn a_count_list_of_another_length_than_the_endpoints_is_refused() {
-    // Too short, then too long: the long list still sums to its count and
-    // leaves no endpoint empty.
     assert_refused(&split(2, &[2], 0, &[]));
     assert_refused(&split(3, &[1, 1, 1], 0, &[]));
     assert_refused(&split(0, &[], 2, &[2]));
@@ -185,7 +175,6 @@ fn a_split_plan_passes_with_its_lists_as_given() {
     assert_eq!(plan.image_counts, [2, 2]);
     assert_eq!(plan.video_counts, [1, 0]);
     assert!(plan.has_media());
-    // One kind alone keeps the other list empty; an endpoint may hold one kind.
     assert!(accepted(&split(2, &[1, 1], 0, &[])).video_counts.is_empty());
     assert!(accepted(&split(0, &[], 2, &[1, 1])).image_counts.is_empty());
     assert_eq!(

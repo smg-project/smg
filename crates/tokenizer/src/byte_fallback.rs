@@ -1,15 +1,5 @@
-//! The piece table of a sentencepiece-style vocabulary with byte fallback.
-//!
-//! Such a vocabulary decodes with `Replace(U+2581 -> " ")`, `ByteFallback`,
-//! `Fuse` and, usually, `Strip(" ", 1, 0)`: a piece contributes its text with
-//! the word marker turned into a space, a `<0xHH>` token one byte of a run
-//! that renders as text when the run is valid UTF-8 and as one replacement
-//! character per byte otherwise, `Fuse` joins, and `Strip` removes one leading
-//! space of the whole text (a chain without the `Replace` keeps the marker,
-//! one without the `Strip` the space). None of that depends on anything but the ids, so
-//! the text of a stream's window (a handful of ids) is a table walk, where the
-//! `tokenizers` decode materializes every token string and runs the chain.
-//! The streaming step keeps its algorithm and gets its window decodes here.
+//! The piece table of a sentencepiece-style vocabulary with byte fallback, which renders a stream's
+//! window by table walk instead of the `tokenizers` decode.
 
 use std::sync::Arc;
 
@@ -22,31 +12,14 @@ use crate::{
     word_cache::{decode_entries, Listing},
 };
 
-/// Flags packed into the low byte of [`Entry::flag_len`].
-///
-/// Ordering invariants pinned at compile time below:
-/// - text and byte flags (`TEXT_*`, `BYTE`) sit below `SPECIAL_PLAIN` and
-///   `ABSENT` is the largest flag, so `skips` is one compare of the flag
-///   against a floor `skip_special_tokens` picks (`SPECIAL_PLAIN` or `ABSENT`),
-/// - the three `SPECIAL_*` flags are the only values in
-///   `SPECIAL_PLAIN..ABSENT` (`render_into_inner`, `plain_text`, and
-///   `is_special` rely on this), and
-/// - overflow entries (`TEXT_OVERFLOW`, `SPECIAL_OVERFLOW`) store their index
-///   into [`PieceTable::overflow`] in `start` and are read cold and out of line.
-///
-/// Non-special text exceeding inline span limits (`PieceTable::overflow` index in `start`).
+/// Text and byte flags sit below `SPECIAL_PLAIN` and `ABSENT` is largest, so `skips` is one
+/// compare; only the three `SPECIAL_*` flags lie in `SPECIAL_PLAIN..ABSENT`.
 const TEXT_OVERFLOW: u8 = 0;
-/// Inline non-special text that is empty or ends in U+FFFD.
 const TEXT_ODD: u8 = 1;
-/// Non-special `<0xHH>` byte-fallback token (byte value in bits `8..16`).
 const BYTE: u8 = 2;
-/// Inline non-special, non-empty text not ending in U+FFFD.
 const TEXT_PLAIN: u8 = 3;
-/// Inline special, non-empty, non-`<0xHH>` text not ending in U+FFFD.
 const SPECIAL_PLAIN: u8 = 4;
-/// Inline special text that is empty, ends in U+FFFD, or spells `<0xHH>`.
 const SPECIAL_ODD: u8 = 5;
-/// Special text exceeding inline span limits (`PieceTable::overflow` index in `start`).
 const SPECIAL_OVERFLOW: u8 = 6;
 /// Id absent from the vocabulary; must remain the largest flag value.
 const ABSENT: u8 = 7;
@@ -63,14 +36,8 @@ const _: () = assert!(
         && size_of::<Entry>() == 8
 );
 
-/// Longest single piece byte length [`Entry`] encodes inline (24 bits, 16 MiB - 1).
 const MAX_ENTRY_LEN: usize = 0xFF_FFFF;
 
-/// One id's classification and store span (or byte value for `BYTE`, or side
-/// index into [`PieceTable::overflow`] for `*_OVERFLOW`) packed into 8 bytes:
-/// `flag_len` holds the flag in its low byte and the 24-bit byte length (or
-/// byte value for `BYTE`) in its upper 24 bits; `start` holds the 32-bit start
-/// offset in `text` (with `end <= u32::MAX`) or the overflow table index.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Entry {
@@ -136,8 +103,6 @@ impl Entry {
         (self.flag_len >> 8) as usize
     }
 
-    /// Byte range into [`PieceTable::text`]; valid only for inline text flags
-    /// (`TEXT_ODD`, `TEXT_PLAIN`, `SPECIAL_PLAIN`, `SPECIAL_ODD`).
     #[inline(always)]
     fn span(self) -> std::ops::Range<usize> {
         debug_assert!(matches!(
@@ -159,20 +124,12 @@ impl Entry {
     }
 }
 
-/// Per-id packed entry and text store for a vocabulary whose decoder chain is
-/// the one this module describes (see [`PieceTable::build`]).
 pub(crate) struct PieceTable {
     entries: Vec<Entry>,
     text: String,
-    /// Full `(start, end)` spans for entries whose length exceeds 24 bits or
-    /// whose store end passes `u32::MAX`; empty (0 bytes allocated) for all
-    /// ordinary vocabularies. Invariant: `overflow.is_empty()` iff no entry in
-    /// `entries` carries `TEXT_OVERFLOW` or `SPECIAL_OVERFLOW`.
+    /// Invariant: `overflow.is_empty()` iff no entry carries `TEXT_OVERFLOW` or `SPECIAL_OVERFLOW`.
     overflow: Box<[(usize, usize)]>,
-    /// The chain ends in `Strip(" ", 1, 0)`: one leading space of the whole
-    /// text goes.
     strips_leading_space: bool,
-    /// Whether any special added token's decode spelling parses as `<0xHH>`.
     has_special_byte: bool,
     /// Whether any non-special piece renders to the empty string `""`, where
     /// an empty vs non-empty window prefix changes whether
@@ -189,17 +146,10 @@ pub(crate) struct PieceTable {
 const WORD_MARKER: char = '\u{2581}';
 
 impl PieceTable {
-    /// `None` unless the decoder is an optional `Replace(U+2581 -> " ")`,
-    /// then `ByteFallback` and `Fuse`, then an optional `Strip(" ", 1, 0)`;
-    /// any other chain keeps the `tokenizers` decode. Entries exceeding 24-bit
-    /// inline length or 32-bit offsets spill into [`Self::overflow`] and are
-    /// read cold and out of line.
     pub(crate) fn build(tokenizer: &HfTokenizer) -> Option<Arc<Self>> {
         Self::build_with_max_id(tokenizer, None, None)
     }
 
-    /// [`Self::build`] with the model's largest id as the file's read saw
-    /// it, when it did (see `byte_level::max_token_id`).
     pub(crate) fn build_with_max_id(
         tokenizer: &HfTokenizer,
         model_max_id: Option<u32>,
@@ -214,8 +164,6 @@ impl PieceTable {
         )
     }
 
-    /// Test constructor with lowered inline limits to exercise overflow spans
-    /// without gigabyte vocabularies.
     #[cfg(test)]
     pub(crate) fn build_with_limits(
         tokenizer: &HfTokenizer,
@@ -240,8 +188,6 @@ impl PieceTable {
         let byte_fallback = serde_json::json!({"type": "ByteFallback"});
         let fuse = serde_json::json!({"type": "Fuse"});
         let strip = serde_json::json!({"type": "Strip", "content": " ", "start": 1, "stop": 0});
-        // An optional leading Replace, then ByteFallback and Fuse, then an
-        // optional Strip: the chains the vocabularies of this kind ship.
         let rest = match decoders.as_slice() {
             [a, rest @ ..] if *a == replace => rest,
             rest => rest,
@@ -252,10 +198,6 @@ impl PieceTable {
             [b, c, d] if *b == byte_fallback && *c == fuse && *d == strip => true,
             _ => return None,
         };
-        // Each id as the decode sees it: `id_to_token` (an added token
-        // before a model piece that shares its id) and the added
-        // vocabulary's own notion of special, as the byte-level table reads
-        // it (`decode_entries`).
         let max_id = max_token_id(tokenizer, model_max_id)?;
         let ids = usize::try_from(max_id).ok()? + 1;
         let mut entries = Vec::with_capacity(ids);
@@ -381,16 +323,13 @@ impl PieceTable {
         self.packed_text_of(entry)
     }
 
-    /// The text of `ids` as the vocabulary's decoder chain renders it.
     pub(crate) fn render(&self, ids: &[TokenIdType], skip_special_tokens: bool) -> String {
         let mut out = String::with_capacity(ids.len() * 4);
         self.render_into(ids, skip_special_tokens, &mut out, &mut Vec::new());
         out
     }
 
-    /// [`Self::render`] appended to `out`, with `run` (left empty) holding
-    /// the bytes of a byte run until it closes: a decode step renders into
-    /// buffers its thread keeps.
+    /// `run` is left empty and holds the bytes of a byte run until it closes.
     pub(crate) fn render_into(
         &self,
         ids: &[TokenIdType],
@@ -459,8 +398,6 @@ impl PieceTable {
         }
     }
 
-    /// A kept special token in [`Self::render_into`]: a byte of the run when
-    /// its text is a `<0xHH>` token, else its text.
     #[cold]
     #[inline(never)]
     fn push_kept_special(&self, entry: Entry, out: &mut String, run: &mut Vec<u8>) {
@@ -475,9 +412,6 @@ impl PieceTable {
         }
     }
 
-    /// `text`, a piece's, as the window's first piece renders it: without its
-    /// one leading space when the chain strips it (`Strip(" ", 1, 0)` over the
-    /// whole text), as it is otherwise. [`Self::render`] of that piece alone.
     pub(crate) fn at_window_start<'t>(&self, text: &'t str) -> &'t str {
         if self.strips_leading_space {
             text.strip_prefix(' ').unwrap_or(text)
@@ -486,11 +420,6 @@ impl PieceTable {
         }
     }
 
-    /// The text `id` adds to a window that has nothing pending, when that is
-    /// all a step needs to know: a plain piece (or a kept special token that
-    /// is no byte token) with text that does not end in a replacement
-    /// character, which the step algorithm would hold as a possibly
-    /// incomplete character.
     pub(crate) fn plain_text(&self, id: TokenIdType, skip_special_tokens: bool) -> Option<&str> {
         let entry = self.entry(id);
         let flag = entry.flag();
@@ -530,10 +459,6 @@ impl PieceTable {
         !self.has_empty_piece && !self.has_special_byte && !self.has_byte_alias
     }
 
-    /// Last non-skipped token in `ids` when it is a packed plain piece within
-    /// [`Self::MAX_SEED_SKIP`] skipped tokens of the end; `None` for a byte,
-    /// `*_ODD`, overflow, or deeper/all-skipped tail so `Sequence` keeps its
-    /// own window with zero copy and zero extra memory.
     pub(crate) fn seeded_plain_tail(
         &self,
         ids: &[TokenIdType],
@@ -548,9 +473,6 @@ impl PieceTable {
         None
     }
 
-    /// Whether [`Self::render`] reads nothing for `id`, wherever it stands
-    /// among the ids: a special token the decode strips under
-    /// `skip_special_tokens`, or an id the vocabulary has no token for.
     pub(crate) fn skips(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
         let floor = if skip_special_tokens {
             SPECIAL_PLAIN
@@ -560,17 +482,11 @@ impl PieceTable {
         self.entry(id).flag() >= floor
     }
 
-    /// Whether `id` is a special token (its decode spelling is, a special
-    /// byte token too): what the decode drops under `skip_special_tokens`.
     pub(crate) fn is_special(&self, id: TokenIdType) -> bool {
         self.entry(id).is_special()
     }
 
-    /// Whether the text [`Self::render`] gives ends in a replacement
-    /// character whenever `id` is the last of the ids: a piece of text (or a
-    /// kept special token) whose own text ends in one. A byte token answers
-    /// no: what its run renders depends on the run (a special one's text,
-    /// its token, ends in `>`).
+    /// A byte token answers no: what its run renders depends on the run.
     pub(crate) fn ends_in_replacement(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
         if !self.overflow.is_empty() {
             return self.ends_in_replacement_overflow(id, skip_special_tokens);
@@ -595,8 +511,7 @@ impl PieceTable {
     }
 }
 
-/// The byte a `<0xHH>` token stands for, exactly as the `ByteFallback`
-/// decoder reads it.
+/// The byte a `<0xHH>` token stands for, exactly as the `ByteFallback` decoder reads it.
 pub(crate) fn byte_token(token: &str) -> Option<u8> {
     (token.len() == 6 && token.starts_with("<0x") && token.ends_with('>'))
         .then(|| u8::from_str_radix(&token[3..5], 16).ok())
@@ -630,10 +545,6 @@ const fn active_plain_limit(skip_special_tokens: bool) -> u8 {
 
 const _: () = assert!(SPECIAL_PLAIN == TEXT_PLAIN + 1);
 
-/// Lazily allocated sliding-window buffers for slow tokens (byte runs, lost
-/// runs, U+FFFD pieces, empty pieces, overflow spans); kept allocated across
-/// `STREAM_WINDOW -> STREAM_FAST` transitions so steady-state alternating byte
-/// runs perform zero heap allocations.
 #[derive(Default)]
 struct BfWindow {
     token_ids: Vec<TokenIdType>,
@@ -724,8 +635,6 @@ impl ByteFallbackStream {
                             (token_id, STREAM_FAST, limit);
                         return Ok(true);
                     }
-                    // Lone `" "` under `Strip(" ", 1, 0)` holds `[token_id]`
-                    // with an empty prefix without a render.
                     let w = self.window.get_or_insert_with(Box::default);
                     w.clear();
                     w.token_ids.push(token_id);
@@ -806,11 +715,16 @@ impl ByteFallbackStream {
         self.step_slow_into(token_id, out)
     }
 
-    pub(crate) fn finish_into(&mut self, out: &mut String) -> Result<bool> {
-        let (was_window, seeded) = (self.state == STREAM_WINDOW, self.seeded);
+    #[inline]
+    pub(crate) fn finish(&mut self) -> Result<String> {
+        let was_window = self.state == STREAM_WINDOW;
+        let seeded = self.seeded;
         (self.state, self.fast_limit, self.seeded) = (STREAM_EMPTY, 0, false);
-        let Some(w) = self.window.as_mut().filter(|_| was_window) else {
-            return Ok(false);
+        if !was_window {
+            return Ok(String::new());
+        }
+        let Some(w) = self.window.as_mut() else {
+            return Ok(String::new());
         };
         let (ids, pfx, idx) = (&mut w.token_ids, &mut w.cached_prefix, &mut w.prefix_index);
         let skip = self.skip_special_tokens;
@@ -819,10 +733,10 @@ impl ByteFallbackStream {
         } else {
             self.tokenizer.finish_unseeded_decode(ids, pfx, idx, skip)?
         };
-        self.mismatches += u32::from(step.prefix_mismatch);
-        let text = step.into_text();
-        out.push_str(&text);
-        Ok(!text.is_empty())
+        if step.prefix_mismatch {
+            self.mismatches += 1;
+        }
+        Ok(step.into_text())
     }
 
     pub(crate) fn reset(&mut self) {
@@ -862,9 +776,6 @@ pub(crate) mod tests {
 
     use super::*;
 
-    /// A small sentencepiece-style vocabulary: word pieces, the byte tokens of
-    /// a CJK character and of a literal U+FFFD, a stray byte, a lone marker, a
-    /// piece that ends in U+FFFD, and two special tokens.
     pub(crate) fn synthetic(strip: bool) -> HfTokenizer {
         let pieces = [
             "<unk>",
@@ -916,8 +827,6 @@ pub(crate) mod tests {
         tokenizer
     }
 
-    /// Ids drawn to make runs valid, incomplete and lost, with specials and
-    /// text pieces in between.
     pub(crate) fn random_ids(state: &mut u64, len: usize) -> Vec<u32> {
         (0..len)
             .map(|_| {
@@ -937,8 +846,6 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// Like [`random_ids`] without anything that loses a run: byte tokens come
-    /// as whole characters (a CJK character, a literal U+FFFD), no stray byte.
     pub(crate) fn random_ids_without_lost_runs(state: &mut u64, len: usize) -> Vec<u32> {
         let mut ids = Vec::with_capacity(len * 3);
         while ids.len() < len {
@@ -1102,8 +1009,6 @@ pub(crate) mod tests {
             assert_eq!(full.plain_text(special_fffd_end, skip), None);
         }
 
-        // Exact max_len=6 packs `" hello"` (6 bytes) inline without spilling;
-        // max_len=5 spills `" hello"` into overflow (1 byte shorter).
         let exact_fit = PieceTable::build_with_limits(&tok, u32::MAX as usize, 6).expect("fit6");
         assert_eq!(exact_fit.entry(4).flag(), TEXT_PLAIN);
         assert_eq!(exact_fit.plain_text(4, false), Some(" hello"));
@@ -1113,9 +1018,6 @@ pub(crate) mod tests {
         assert_eq!(one_short.entry(4).flag(), TEXT_OVERFLOW);
         assert!(!one_short.overflow.is_empty());
 
-        // `fit10` keeps `<|end\u{FFFD}` (8 bytes) inline (`SPECIAL_ODD`) while
-        // spilling `<|fffd\u{FFFD}|>` (11 bytes), exercising both `SPECIAL_ODD`
-        // and `SPECIAL_OVERFLOW` arms of `ends_in_replacement_overflow`.
         let fit10 = PieceTable::build_with_limits(&tok, u32::MAX as usize, 10).expect("fit10");
         assert_eq!(fit10.entry(special_fffd_end).flag(), SPECIAL_ODD);
         assert!(!fit10.overflow.is_empty());
@@ -1274,7 +1176,6 @@ pub(crate) mod tests {
         let special_byte = tok.token_to_id("<0x42>").expect("special byte id");
         let table = PieceTable::build(&tok).expect("table");
 
-        // Exact packed length and skip/keep semantics on specials and absent ids.
         assert_eq!(table.plain_text(4, false), Some(" hello"));
         assert_eq!(table.plain_text(4, true), Some(" hello"));
         assert_eq!(table.render(&[4, 1, 5], true), "hello world");
@@ -1299,8 +1200,6 @@ pub(crate) mod tests {
         assert!(table.skips(999, true));
         assert!(table.skips(999, false));
 
-        // Invalid byte runs of 1..=40 bytes match hf.decode on both unseeded
-        // and seeded Sequences through the stepped window road.
         let smg: Arc<dyn crate::traits::Tokenizer> = Arc::new(
             crate::huggingface::HuggingFaceTokenizer::from_tokenizer(tok.clone()),
         );
@@ -1340,7 +1239,6 @@ pub(crate) mod tests {
                     "seeded step run {run_len} skip {skip}"
                 );
 
-                // Also step after a seed that ends inside the invalid byte run itself.
                 let mut bad_seeded = crate::sequence::Sequence::with_tokens_and_options(
                     Arc::clone(&smg),
                     ids[..ids.len() - 1].to_vec(),
@@ -1573,7 +1471,6 @@ pub(crate) mod tests {
                 Arc::new(HuggingFaceTokenizer::from_tokenizer(hf.clone()));
             let window = ForwardingTokenizer::window_only(Arc::clone(&direct));
 
-            // 1. Plain unseeded stream uses zero window renders and retains no window ids.
             for skip in [false, true] {
                 let before = rendered_ids();
                 let mut seq = Seq::new_with_options(Arc::clone(&direct), skip);
@@ -1587,8 +1484,6 @@ pub(crate) mod tests {
                 assert_eq!(out, hf.decode(&[4, 5, 1, 6, 7, 999, 4, 5], skip).unwrap());
             }
 
-            // 2. Lone space (`id 3`) at token 0 and mid-stream before byte runs
-            //    (`日`, ASCII `<0x41>`, and 4x `<0xFF>` lost run) matches window step-for-step.
             let tricky_streams: &[&[u32]] = &[
                 &[3, 4, 5],
                 &[3, 8, 9, 10, 5],
@@ -1623,10 +1518,6 @@ pub(crate) mod tests {
                 }
             }
 
-            // 3. Seeded streams (0, 1, 8, 1_000 ids; plain, partial byte, U+FFFD,
-            //    all specials, invalid byte runs) match window step-for-step and
-            //    emit nothing on immediate finish(). Each row states explicitly
-            //    whether `sd` enters `ByteFallbackStream` for `(skip=false, skip=true)`.
             let seeds: Vec<(Vec<u32>, bool, bool)> = vec![
                 (vec![], true, true),
                 (vec![4], true, true),
@@ -1643,7 +1534,6 @@ pub(crate) mod tests {
             for (seed, direct_keep, direct_skip) in &seeds {
                 for skip in [false, true] {
                     let expect_direct = if skip { *direct_skip } else { *direct_keep };
-                    // Immediate finish releases nothing.
                     let mut sd0 =
                         Seq::with_tokens_and_options(Arc::clone(&direct), seed.clone(), skip);
                     let mut sw0 =
@@ -1653,7 +1543,6 @@ pub(crate) mod tests {
                     assert_eq!(sd0.finish().unwrap(), sw0.finish().unwrap());
                     assert_eq!(sd0.finish().unwrap(), "");
 
-                    // Step tail then finish matches window step-for-step.
                     let mut sd =
                         Seq::with_tokens_and_options(Arc::clone(&direct), seed.clone(), skip);
                     let mut sw =
@@ -1672,7 +1561,6 @@ pub(crate) mod tests {
                     assert_eq!(sd.finish().unwrap(), sw.finish().unwrap());
                     assert_eq!(sd.prefix_mismatches(), sw.prefix_mismatches());
 
-                    // Reuse after finish() and after clear() matches fresh unseeded window.
                     let mut sw_reuse = Seq::new_with_options(Arc::clone(&window), skip);
                     for &id in &[4u32, 8, 9, 10, 5] {
                         assert_eq!(
@@ -1720,7 +1608,6 @@ pub(crate) mod tests {
         ));
         let window = ForwardingTokenizer::window_only(Arc::clone(&base));
 
-        // 1-deep and 2-deep CachedTokenizer both take ByteFallbackStream (0 renders on plain/skipped).
         for tok in [&cached1, &cached2] {
             let before = rendered_ids();
             let mut seq = Seq::new_with_options(Arc::clone(tok), true);
@@ -1733,8 +1620,6 @@ pub(crate) mod tests {
             assert_eq!(out, "hello worldhello");
         }
 
-        // StopSequenceDecoder in both client (`new`) and eager (`for_stop_matching`)
-        // modes matches window reference step-for-step across lost runs and stops.
         let mut state = 0xD1B5_4A32_D192_ED03u64;
         for round in 0..200 {
             let ids = random_ids(&mut state, 1 + (round % 18));
@@ -1796,8 +1681,6 @@ pub(crate) mod tests {
             let direct: Arc<dyn TokenizerTrait> = Arc::new(hf);
             let window = ForwardingTokenizer::window_only(Arc::clone(&direct));
 
-            // 100,000-id plain-tail seed (and with up to MAX_SEED_SKIP trailing skipped specials):
-            // O(1) entry to STREAM_FAST, 0 B window before and after 33 fast steps, 0 renders.
             let mut plain_100k = vec![4u32; 99_996];
             plain_100k.extend([5, 1, 2, 999]);
             let mut raw =
@@ -1822,9 +1705,6 @@ pub(crate) mod tests {
             assert_eq!(rendered_ids() - before, 0);
             assert!(!out.is_empty());
 
-            // Non-plain tails (1 byte, 17 valid/invalid bytes, U+FFFD piece, all-skipped, >16
-            // trailing skipped specials) refuse direct seed with 0 B window and take the window
-            // road with exact parity.
             let valid_17: Vec<u32> = [8u32, 9, 10]
                 .into_iter()
                 .cycle()
@@ -1882,8 +1762,6 @@ pub(crate) mod tests {
         let window = ForwardingTokenizer::window_only(Arc::clone(&direct));
 
         for skip in [false, true] {
-            // Plain-tail seed enters STREAM_FAST directly so a leading `\u{2581}` on the next
-            // token is preserved (`" world"`), matching the window decoder with zero renders.
             let mut raw = ByteFallbackStream::new(
                 Arc::clone(&table),
                 Arc::clone(&direct),
@@ -1909,8 +1787,6 @@ pub(crate) mod tests {
             assert_eq!(d_out, " world");
             assert_eq!(d_out, w_out);
 
-            // Empty seed starts in STREAM_EMPTY so `Strip(" ", 1, 0)` strips the leading space
-            // of the first `\u{2581}`-prefixed token (`"world"`), still with zero renders.
             let mut empty_raw =
                 ByteFallbackStream::new(Arc::clone(&table), Arc::clone(&direct), skip, false, None);
             assert_eq!(empty_raw.state, STREAM_EMPTY);
@@ -1947,7 +1823,6 @@ pub(crate) mod tests {
         let direct: Arc<dyn TokenizerTrait> = Arc::new(hf);
         let window = ForwardingTokenizer::window_only(Arc::clone(&direct));
 
-        // Exactly 16 trailing skipped special tokens after a plain piece enter STREAM_FAST.
         let seed_16: Vec<u32> = std::iter::once(4)
             .chain(std::iter::repeat_n(1, 16))
             .collect();
@@ -1971,7 +1846,6 @@ pub(crate) mod tests {
         assert_eq!(d16, " world");
         assert_eq!(d16, w16);
 
-        // 17 trailing skipped special tokens exceed the bound and fall to the window road.
         let seed_17: Vec<u32> = std::iter::once(4)
             .chain(std::iter::repeat_n(1, 17))
             .collect();
@@ -2078,7 +1952,6 @@ pub(crate) mod tests {
             "build_adv trips both eligibility guards and stays on the window road"
         );
         let window = ForwardingTokenizer::window_only(Arc::clone(&direct));
-        // "x"(3), "\u{2581}"(7), non-special ""(11), four <0xFF>(21), <0xE6>(18), finish -> 5 U+FFFD.
         let empty_after_space = [3u32, 7, 11, 21, 21, 21, 21, 18];
         let mut sd = Seq::new_with_options(Arc::clone(&direct), true);
         let mut sw = Seq::new_with_options(Arc::clone(&window), true);
@@ -2097,8 +1970,6 @@ pub(crate) mod tests {
         assert_eq!(d_all, w_all);
         assert_eq!(sd.prefix_mismatches(), sw.prefix_mismatches());
 
-        // With 20 <0xFF> bytes behind the empty piece, the live window stays bounded (<= 16)
-        // and sequence_window_len() reports a nonzero peak.
         let mut long_empty_after_space = vec![3u32, 7, 11];
         long_empty_after_space.extend(std::iter::repeat_n(21u32, 20));
         long_empty_after_space.push(18);
@@ -2118,8 +1989,6 @@ pub(crate) mod tests {
         assert!(peak > 0 && peak <= 16, "live window peak={peak}");
         assert_eq!(dec_out, format!("x {}", "\u{FFFD}".repeat(21)));
 
-        // Guarded cases that need non-special `""` (id 11) or special `<0x42>` (id 23):
-        // these run on the window road by `supports_direct_stream()`'s guard.
         let guarded_cases: Vec<(Vec<u32>, Vec<u32>)> = vec![
             (vec![], vec![21, 7, 11, 21, 21, 21, 21, 18]),
             (vec![21, 7], vec![11, 21, 21, 21, 21, 18]),
@@ -2158,10 +2027,6 @@ pub(crate) mod tests {
             }
         }
 
-        // Second vocabulary without non-special `""` and without special `<0xHH>` so
-        // `supports_direct_stream()` holds and every direct-eligible odd-piece case
-        // actually runs through `ByteFallbackStream` (Unigram's list vocab holds real
-        // duplicate piece text at ids 3/11 and 7/12).
         let build_direct_odd = |strip: bool| -> HuggingFaceTokenizer {
             use tokenizers::models::unigram::Unigram;
 
@@ -2219,12 +2084,6 @@ pub(crate) mod tests {
             HuggingFaceTokenizer::from_tokenizer(hf)
         };
 
-        // Direct-eligible cases: `<0x20>` under Strip, doubled strip pieces (`[L]`
-        // anchor with `" "` prefix), duplicate ids (3/11, 7/12), lone space before
-        // bytes (`[L, L]` anchor, unseeded & seeded), lowercase `<0xff>`, U+FFFD,
-        // skipped special between lone space and bytes, and unknown id 999.
-        // Third element states explicitly whether `sd` must enter `ByteFallbackStream`
-        // (all 18 reach it: 14 unseeded + 4 seeded ending in `TEXT_PLAIN` ids 3, 9, 7).
         let direct_cases: Vec<(Vec<u32>, Vec<u32>, bool)> = vec![
             (vec![], vec![3, 16, 21, 21, 21, 21, 18], true),
             (vec![], vec![3, 16, 7, 3], true),
@@ -2302,7 +2161,6 @@ pub(crate) mod tests {
 
         let mut stream = ByteFallbackStream::new(table, tok, true, false, None);
         let mut out = String::new();
-        // Valid 3-byte char (`<0xE6><0x97><0xA5>` = 日) collapsed by invalid `<0xFF>` + plain `"b"`.
         for &id in &[4u32, 8, 9, 10, 14] {
             let _ = stream.step_into(id, &mut out).unwrap();
         }
@@ -2310,7 +2168,6 @@ pub(crate) mod tests {
         let _ = stream.step_into(18, &mut out).unwrap();
         assert_eq!(stream.prefix_mismatches(), 1);
 
-        // Move by value on the stack and then into a Box: counts remain intact without globals.
         let moved = stream;
         assert_eq!(moved.prefix_mismatches(), 1);
         let mut boxed = Box::new(moved);
@@ -2468,10 +2325,8 @@ pub(crate) mod tests {
                 }}
             }}"#
         );
-        // `WordLevel` deserializes `vocab` into a randomly seeded `AHashMap`
-        // before building its reverse table, so which colliding string wins
-        // `id_to_token(1)` varies across parses; retry with a hard bound until
-        // the requested reverse-lookup order is constructed.
+        // `WordLevel` deserializes `vocab` into a randomly seeded `AHashMap`, so which colliding
+        // string wins `id_to_token(1)` varies across parses.
         const MAX_ATTEMPTS: usize = 256;
         for _ in 0..MAX_ATTEMPTS {
             let hf: HfTokenizer = raw.parse().expect("wordlevel tokenizer");
@@ -2494,12 +2349,6 @@ pub(crate) mod tests {
             token_text::tests::ForwardingTokenizer, traits::Tokenizer as TokenizerTrait,
         };
 
-        // WordLevel mapping both a byte spelling and "x" to id 1 while "x" wins
-        // reverse lookup: `byte_fallback_values[1]` classifies id 1 as a byte
-        // while `PieceTable` sees plain "x". Exercise every character class the
-        // `byte_fallback_values` probe walks (decimal digits, upper-case hex,
-        // lower-case hex, and the `+` sign, which `from_str_radix` accepts in
-        // the first place only).
         for (byte_spelling, ascii_strip_world) in [
             ("<0x4A>", true),
             ("<0x4a>", true),
@@ -2559,12 +2408,6 @@ pub(crate) mod tests {
             token_text::tests::ForwardingTokenizer, traits::Tokenizer as TokenizerTrait,
         };
 
-        // Opposite reverse-lookup order: the byte spelling itself wins
-        // `id_to_token(1)`, so both `PieceTable` (`BYTE`) and
-        // `byte_fallback_values` agree that id 1 is a byte. `has_byte_alias`
-        // stays false, `supports_direct_stream()` holds, unseeded and
-        // plain-tail-seeded streams take the direct stream, and every stream
-        // matches `window_only`.
         for byte_spelling in ["<0x4A>", "<0x4a>", "<0x+4>", "<0xAB>", "<0xab>"] {
             let hf = parse_wordlevel_duplicate_byte_id(byte_spelling, byte_spelling);
             let tok = HuggingFaceTokenizer::from_tokenizer(hf);
@@ -2597,8 +2440,6 @@ pub(crate) mod tests {
                     assert_eq!(su.prefix_mismatches(), wu.prefix_mismatches());
                 }
 
-                // Plain-tail seed enters the direct stream, then transitions to
-                // `BfWindow` on the byte id and matches `window_only`.
                 let mut sp = Seq::with_tokens_and_options(Arc::clone(&direct), vec![2], skip);
                 let mut wp = Seq::with_tokens_and_options(Arc::clone(&window), vec![2], skip);
                 assert!(sp.has_direct_stream(), "{byte_spelling}");
@@ -2616,8 +2457,6 @@ pub(crate) mod tests {
                     "{byte_spelling}"
                 );
 
-                // Byte-tail seed stays on the base window road (`seeded_plain_tail`
-                // returns `None` for `BYTE`) and matches `window_only`.
                 let mut sb = Seq::with_tokens_and_options(Arc::clone(&direct), vec![1], skip);
                 let mut wb = Seq::with_tokens_and_options(Arc::clone(&window), vec![1], skip);
                 assert!(!sb.has_direct_stream(), "{byte_spelling}");
@@ -2650,7 +2489,6 @@ pub(crate) mod tests {
             assert!(!table.supports_direct_stream());
         }
 
-        // Calling `with_bytes` on a shared `Arc` cannot mutate and stays closed.
         let shared = PieceTable::build(&native).expect("shared");
         let _keep_shared = Arc::clone(&shared);
         let after = shared.with_bytes(&[]);
@@ -2710,14 +2548,11 @@ pub(crate) mod tests {
             panic!("WordLevel reverse lookup did not select {want:?} within 256 parses");
         };
 
-        // When "<0x41>" wins reverse lookup, `PieceTable` holds `BYTE(0x41)` while
-        // `byte_fallback_values[1]` holds `Some(0xFF)`: values disagree -> decline.
         let tok_mismatch = HuggingFaceTokenizer::from_tokenizer(parse_with_winner("<0x41>"));
         let table_mismatch = tok_mismatch.byte_fallback_pieces().expect("piece table");
         assert!(table_mismatch.has_byte_alias);
         assert!(!table_mismatch.supports_direct_stream());
 
-        // When "<0xFF>" wins reverse lookup, both tables agree on `0xFF` -> direct.
         let tok_match = HuggingFaceTokenizer::from_tokenizer(parse_with_winner("<0xFF>"));
         let table_match = tok_match.byte_fallback_pieces().expect("piece table");
         assert!(!table_match.has_byte_alias);
@@ -2738,5 +2573,141 @@ pub(crate) mod tests {
                 assert_eq!(sd.finish().unwrap(), sw.finish().unwrap());
             }
         }
+    }
+
+    #[test]
+    fn finish_moves_step_text_clears_state_and_carries_mismatches() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::{
+            huggingface::HuggingFaceTokenizer,
+            sequence::Sequence as Seq,
+            traits::{
+                DecodeStep, Decoder, Encoder, Encoding, SpecialTokens, Tokenizer as TokTrait,
+            },
+        };
+
+        struct ProbeTokenizer {
+            inner: Arc<dyn TokTrait>,
+            finish_calls: AtomicUsize,
+            last_ptr: AtomicUsize,
+        }
+        impl Encoder for ProbeTokenizer {
+            fn encode(&self, input: &str, add_special_tokens: bool) -> Result<Encoding> {
+                self.inner.encode(input, add_special_tokens)
+            }
+            fn encode_batch(
+                &self,
+                inputs: &[&str],
+                add_special_tokens: bool,
+            ) -> Result<Vec<Encoding>> {
+                self.inner.encode_batch(inputs, add_special_tokens)
+            }
+        }
+        impl Decoder for ProbeTokenizer {
+            fn decode(
+                &self,
+                token_ids: &[TokenIdType],
+                skip_special_tokens: bool,
+            ) -> Result<String> {
+                self.inner.decode(token_ids, skip_special_tokens)
+            }
+            fn finish_decode(
+                &self,
+                token_ids: &mut Vec<TokenIdType>,
+                cached_prefix: &mut String,
+                prefix_index: &mut usize,
+                _skip_special_tokens: bool,
+            ) -> Result<DecodeStep> {
+                self.finish_calls.fetch_add(1, Ordering::SeqCst);
+                token_ids.clear();
+                cached_prefix.clear();
+                *prefix_index = 0;
+                Ok(DecodeStep::default())
+            }
+            fn finish_unseeded_decode(
+                &self,
+                token_ids: &mut Vec<TokenIdType>,
+                cached_prefix: &mut String,
+                prefix_index: &mut usize,
+                _skip_special_tokens: bool,
+            ) -> Result<DecodeStep> {
+                self.finish_calls.fetch_add(1, Ordering::SeqCst);
+                token_ids.clear();
+                cached_prefix.clear();
+                *prefix_index = 0;
+                let text = String::from("held-tail-buffer");
+                self.last_ptr
+                    .store(text.as_ptr() as usize, Ordering::SeqCst);
+                Ok(DecodeStep {
+                    text: Some(text),
+                    prefix_mismatch: true,
+                })
+            }
+        }
+        impl TokTrait for ProbeTokenizer {
+            fn vocab_size(&self) -> usize {
+                self.inner.vocab_size()
+            }
+            fn token_to_id(&self, token: &str) -> Option<TokenIdType> {
+                self.inner.token_to_id(token)
+            }
+            fn id_to_token(&self, id: TokenIdType) -> Option<String> {
+                self.inner.id_to_token(id)
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn get_special_tokens(&self) -> &SpecialTokens {
+                self.inner.get_special_tokens()
+            }
+        }
+
+        let hf = HuggingFaceTokenizer::from_tokenizer(synthetic(true));
+        let table = Arc::clone(hf.byte_fallback_pieces().expect("piece table"));
+        let inner: Arc<dyn TokTrait> = Arc::new(hf);
+
+        let probe = Arc::new(ProbeTokenizer {
+            inner: Arc::clone(&inner),
+            finish_calls: AtomicUsize::new(0),
+            last_ptr: AtomicUsize::new(0),
+        });
+        let probe_dyn: Arc<dyn TokTrait> = probe.clone();
+        let mut unstepped = ByteFallbackStream::new(
+            Arc::clone(&table),
+            Arc::clone(&probe_dyn),
+            true,
+            false,
+            None,
+        );
+        assert_eq!(unstepped.finish().unwrap(), "");
+        assert_eq!(probe.finish_calls.load(Ordering::SeqCst), 0);
+        unstepped.seed(&[4]).unwrap();
+        assert_eq!(unstepped.finish().unwrap(), "");
+        assert_eq!(probe.finish_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(unstepped.step(4).unwrap(), "hello");
+
+        let mut stream = ByteFallbackStream::new(Arc::clone(&table), probe_dyn, true, false, None);
+        assert_eq!(stream.step(14).unwrap(), "");
+        let flushed = stream.finish().unwrap();
+        assert_eq!(flushed, "held-tail-buffer");
+        assert_eq!(
+            flushed.as_ptr() as usize,
+            probe.last_ptr.load(Ordering::SeqCst),
+            "finish() must move step.into_text() without copying into a second String"
+        );
+        assert_eq!(probe.finish_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(stream.prefix_mismatches(), 1);
+        assert_eq!(stream.finish().unwrap(), "");
+        assert_eq!(probe.finish_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(stream.prefix_mismatches(), 1);
+        assert_eq!(stream.step(4).unwrap(), "hello");
+        stream.reset();
+        assert_eq!(stream.prefix_mismatches(), 0);
+
+        let mut seeded_seq = Seq::with_tokens_and_options(Arc::clone(&inner), vec![4], true);
+        assert!(seeded_seq.has_direct_stream());
+        assert_eq!(seeded_seq.finish().unwrap(), "");
+        assert_eq!(seeded_seq.append_token(4).unwrap(), "hello");
     }
 }

@@ -1,7 +1,3 @@
-//! Grand Central's [`PolicyLabels`] tracks policy decisions by model and applies the specs
-//! the gateway builds. The gateway logs refusals and spec changes. With a supplied spec,
-//! it reads no worker `policy` labels.
-
 use std::{
     collections::BTreeMap,
     fmt,
@@ -17,10 +13,7 @@ use tracing::{debug, info, warn};
 use super::lent_trees::LentTrees;
 use crate::routers::common::snapshot::WorkerRegistry;
 
-/// Rebuilds the routing settings' spec for the given generation (second argument).
-/// `labels` maps exact model IDs to policy preset names. Startup supplies the settings and
-/// the stage table for validation. The result pairs the checked spec with the document that
-/// sizes the lent trees, or gives the refusal message alone.
+/// `labels` maps exact model IDs to policy preset names; the second argument is the generation.
 pub(crate) type Respec = Box<
     dyn Fn(&BTreeMap<String, String>, u64) -> Result<(PolicySpec, AppliedSpec), String>
         + Send
@@ -39,8 +32,7 @@ struct Maker {
 pub(crate) struct Host(OnceLock<Maker>);
 
 impl Host {
-    /// Install the maker at startup with the engine's worker registry and lent trees cell.
-    /// Without a maker the host builds no spec. A second installation leaves the first in place.
+    /// A second installation leaves the first in place.
     pub(crate) fn set_respec(
         &self,
         respec: Respec,
@@ -90,8 +82,6 @@ impl PolicyLabelHost for Host {
         None
     }
 
-    /// A label's spec may be the first to read sent prefixes. [`trees_under`] can then create
-    /// the owner, much as the classic registry builds the model's trees at registration.
     fn before_apply(&self, document: PolicySpec, spec: &AppliedSpec) -> Option<PolicySpec> {
         let Maker { workers, trees, .. } = self.0.get()?;
         trees_under(trees, workers, document, spec)
@@ -115,15 +105,9 @@ impl PolicyLabelHost for Host {
     }
 }
 
-/// Label updates and `PolicyRegistry::put_pushed` share this order after startup.
-///
-/// 1. Before applying `spec`, pass its `document` here. An existing owner follows it and
-///    returns the previous document. If there is no owner, this creates one over `workers`
-///    only if `spec` reads sent prefixes. If the engine refuses the apply, pass the result
-///    to [`trees_back`].
-/// 2. On success, call `WorkerRegistry::publish_again` so new snapshots don't retain cached
-///    values from the previous spec.
-/// 3. Refresh the registry's cached answers with `PolicyRegistry::read_spec_again`.
+/// Before applying `spec`, pass its `document` here; if the engine refuses, pass the result to
+/// [`trees_back`], and on success call `WorkerRegistry::publish_again`, then
+/// `PolicyRegistry::read_spec_again`.
 pub(crate) fn trees_under(
     trees: &OnceLock<Arc<LentTrees>>,
     workers: &WorkerRegistry,
@@ -134,7 +118,6 @@ pub(crate) fn trees_under(
     LentTrees::under(trees, document, reads, spec.block_size(), workers)
 }
 
-/// Restore the document returned by [`trees_under`]. If there was no prior owner, do nothing.
 pub(crate) fn trees_back(trees: &OnceLock<Arc<LentTrees>>, followed: Option<PolicySpec>) {
     if let (Some(document), Some(owner)) = (followed, trees.get()) {
         owner.follow(document);

@@ -1,6 +1,3 @@
-//! Each engine supplies its merge rule and per-key fold. [`OpLogKeeper`] handles
-//! locking, compaction and log generation for both strategies.
-
 use std::{
     collections::HashMap,
     sync::atomic::{AtomicU64, Ordering},
@@ -26,18 +23,14 @@ impl OpLogKeeper {
         }
     }
 
-    /// Count all keys with metadata, including tombstones awaiting GC. Counting only
-    /// live keys can put the trigger below the compacted size and force a futile fold
-    /// on every local write. A trigger of twice the count (minimum 64) amortizes
-    /// compaction while keeping log space O(keys).
+    /// Count all keys with metadata, including tombstones; counting only live keys can put the
+    /// trigger below the compacted size and force a futile fold on every write.
     fn compact_trigger(tracked_keys: usize) -> usize {
         (tracked_keys * 2).max(64)
     }
 
-    /// Local writes only. Defer the metadata count until the log exceeds the
-    /// `compact_trigger` floor because `DashMap::len` scans all shards.
-    /// Above the trigger, compact before applying `OperationLog::truncate_oldest_over_threshold`.
-    /// Warn once if entries were dropped.
+    /// Defer the metadata count until the log exceeds the floor of `compact_trigger` (64) because
+    /// `DashMap::len` scans all shards.
     pub(super) fn append(
         &self,
         op: Operation,
@@ -62,7 +55,6 @@ impl OpLogKeeper {
         }
     }
 
-    /// Append and compact a remote batch under one write lock with one generation bump.
     /// Never truncate here (see `OperationLog::truncate_oldest_over_threshold`).
     pub(super) fn merge_batch(
         &self,
@@ -96,14 +88,12 @@ impl OpLogKeeper {
     }
 }
 
-/// Sample `get` once per touched key before applying the batch.
 pub(super) fn values_before(
     ops: &[Operation],
     current: impl Fn(&str) -> Option<Vec<u8>>,
 ) -> HashMap<String, Option<Vec<u8>>> {
     let mut before: HashMap<String, Option<Vec<u8>>> = HashMap::new();
     for op in ops {
-        // Borrow the key to avoid allocating a string for each repeat in the batch.
         if !before.contains_key(op.key()) {
             before.insert(op.key().to_string(), current(op.key()));
         }
@@ -111,8 +101,7 @@ pub(super) fn values_before(
     before
 }
 
-/// Compare `get` before and after the batch. Even an accepted newer write can
-/// leave the bytes unchanged and must then produce no [`CrdtChange`].
+/// An accepted newer write can leave the bytes unchanged and must then produce no [`CrdtChange`].
 pub(super) fn changes(
     before: HashMap<String, Option<Vec<u8>>>,
     current: impl Fn(&str) -> Option<Vec<u8>>,

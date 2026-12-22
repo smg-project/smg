@@ -1,23 +1,6 @@
-//! The torchvision `uint8` antialiased resample over interleaved RGB bytes on
-//! the targets without the Pillow-exact vector passes (x86-64 routes the torch
-//! taps through those passes in [`transforms`](super::transforms)): the
-//! separable kernel of `transforms` with its `TorchUint8` taps (16-bit, at the
-//! finest scale that keeps the largest tap below 2^15), accumulated in 32
-//! bits, on AArch64 NEON and in plain loops elsewhere. Every path computes the
-//! same integer arithmetic, so the bytes are identical.
-//!
-//! Each output sample is `clip8((half + Σ pixel · tap) >> precision)`. A tap
-//! is below 2^15 in magnitude, a product below 255 · 2^15, and the taps of
-//! one output sum to one at `precision` bits (at most 22, with the negative
-//! lobes of the bicubic kernel adding under a third again), so a sum stays
-//! well inside an `i32`: the design of Pillow's own `INT32` resampler, which
-//! the torch kernel inherits. The earlier loops accumulated in `i64` and
-//! produced the same values; the tests keep that computation as the oracle.
-//!
-//! The AArch64 path is the module's only use of `core::arch` vector loads and
-//! stores, hence the local override of the workspace-wide
-//! `unsafe_code = "deny"`; every pointer it forms is bounded by an exact-size
-//! chunk of a slice or by a scratch row padded for the widest read.
+//! The torchvision `uint8` antialiased resample over interleaved RGB bytes; every path (NEON or
+//! scalar) computes the same integer arithmetic, so the bytes are identical. Taps are below 2^15
+//! and sum to one at `precision` bits (at most 22), so an `i32` sum cannot overflow.
 #![cfg_attr(target_arch = "aarch64", allow(unsafe_code))]
 
 use super::{
@@ -25,35 +8,21 @@ use super::{
     transforms::{FixedKernel, KernelQuantization, PilResizeFilter},
 };
 
-/// One resample axis in the layout the passes read: per output index the
-/// source start and tap count, the taps as `i16` at a fixed stride (a
-/// multiple of four, zero-padded), on a vector architecture the same taps in
-/// the layout its width pass reads ([`wide_taps`]), and the shift that undoes
-/// their scale.
 struct Axis {
     bounds: Vec<(usize, usize)>,
     stride: usize,
     taps: Vec<i16>,
-    /// The taps of the width axis in the vector width pass's layout (sixteen
-    /// lanes per group of four taps), read by that pass only; empty for the
-    /// height axis and for a width axis the scalar loops read.
     #[cfg(target_arch = "aarch64")]
     taps_wide: Vec<i16>,
     precision: u32,
 }
 
-/// Which pass an [`Axis`] serves: the width pass reads the taps four-wide on
-/// the vector unit, the height pass does not.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pass {
     Width,
     Height,
 }
 
-/// Which rows the passes run: the host's vector rows where detected, else the
-/// scalar loops. The tests run the scalar loops on purpose as well, so that an
-/// architecture whose runners all have the vector unit still checks its
-/// fallback.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Rows {
     Detected,
@@ -61,14 +30,9 @@ enum Rows {
     Scalar,
 }
 
-/// On AArch64 only: every caller sits behind the same `cfg`, and a build for
-/// another target has no vector rows to ask about.
 #[cfg(target_arch = "aarch64")]
 impl Rows {
-    /// Whether the passes run the vector rows: the detected rows on a host
-    /// whose unit is present. The width axis builds its wide taps and the
-    /// passes pick their loops on this one answer, so a scalar run never
-    /// allocates a table it does not read.
+    /// The width axis builds its wide taps and the passes pick their loops on this one answer.
     #[inline]
     fn vector(self) -> bool {
         self == Rows::Detected && std::arch::is_aarch64_feature_detected!("neon")
@@ -95,10 +59,7 @@ impl Axis {
         let mut taps = vec![0i16; out_size * stride];
         for (index, output_taps) in kernel.taps.iter().enumerate() {
             for (k, &tap) in output_taps.iter().enumerate() {
-                // Below 2^15 in magnitude by the quantization's rule (the
-                // finest scale that keeps the largest tap under it); a tap
-                // outside `i16` would be a broken invariant, not a value to
-                // clamp.
+                // A tap outside `i16` is a broken quantization invariant, not a value to clamp.
                 debug_assert!(
                     i16::try_from(tap).is_ok(),
                     "torch uint8 tap {tap} exceeds i16"
@@ -140,16 +101,11 @@ impl Axis {
     }
 }
 
-/// Four taps of the width axis as the NEON width pass reads them: each tap
-/// four-wide, one lane per channel of one source pixel.
 #[cfg(target_arch = "aarch64")]
 fn wide_taps(group: [i16; 4]) -> [i16; 16] {
     std::array::from_fn(|lane| group[lane / 4])
 }
 
-/// `data` (`in_w` x `in_h` interleaved RGB) resampled to `out_w` x `out_h`
-/// with `filter`'s kernel in the torch `uint8` quantization: the width pass
-/// first, then the height pass, each skipped on an axis that keeps its size.
 pub(super) fn resize_rgb(
     data: &[u8],
     in_w: usize,
@@ -161,8 +117,6 @@ pub(super) fn resize_rgb(
     resize_rgb_with(data, in_w, in_h, out_w, out_h, filter, Rows::Detected)
 }
 
-/// [`resize_rgb`] through the scalar loops whatever the host has: the oracle
-/// test's second arm.
 #[cfg(test)]
 fn resize_rgb_scalar(
     data: &[u8],
@@ -175,7 +129,6 @@ fn resize_rgb_scalar(
     resize_rgb_with(data, in_w, in_h, out_w, out_h, filter, Rows::Scalar)
 }
 
-/// [`resize_rgb`] on the given rows.
 fn resize_rgb_with(
     data: &[u8],
     in_w: usize,
@@ -189,23 +142,19 @@ fn resize_rgb_with(
     let width_axis = || Axis::new(in_w, out_w, filter, Pass::Width, path);
     let height_axis = || Axis::new(in_h, out_h, filter, Pass::Height, path);
     match (in_w != out_w, in_h != out_h) {
-        // A zero-sized target has no pixels (the passes would band a zero
-        // chunk); the fallible entry point refuses it, the infallible one
-        // keeps its empty answer.
+        // The passes would band a zero chunk; the infallible entry point keeps its empty answer.
         _ if out_w == 0 || out_h == 0 => Vec::new(),
         (false, false) => data.to_vec(),
         (true, false) => horizontal_pass(data, in_w, in_h, out_w, &width_axis(), path),
         (false, true) => vertical_pass(data, out_w, out_h, &height_axis(), path),
         (true, true) => {
+            // Width first, rounded to bytes, as torch does; the other order can give other bytes.
             let mid = horizontal_pass(data, in_w, in_h, out_w, &width_axis(), path);
             vertical_pass(&mid, out_w, out_h, &height_axis(), path)
         }
     }
 }
 
-/// Every input row resampled along its width; rows banded across the pool
-/// (each output row depends on its input row alone, so the banding changes
-/// nothing).
 fn horizontal_pass(
     src: &[u8],
     in_w: usize,
@@ -237,7 +186,6 @@ fn horizontal_pass(
     out
 }
 
-/// Output rows `[y0, y0 + band.len() / (out_w * 3))` of the width pass.
 fn horizontal_rows(
     src: &[u8],
     in_w: usize,
@@ -252,8 +200,7 @@ fn horizontal_rows(
     let _ = path;
     #[cfg(target_arch = "aarch64")]
     if path.vector() {
-        // Scratch for the input row as four bytes per pixel, padded by the
-        // widest read of a tap group (three pixels past the row's end).
+        // Padded by the widest read of a tap group (three pixels past the row's end).
         let mut rgbx = vec![0u8; (in_w + 4) * 4];
         for (i, out_row) in band.chunks_exact_mut(out_w * 3).enumerate() {
             let row = &src[(y0 + i) * row_in..(y0 + i + 1) * row_in];
@@ -291,7 +238,6 @@ fn horizontal_row_scalar(row: &[u8], axis: &Axis, out_row: &mut [u8]) {
     }
 }
 
-/// Every output row resampled along the height; rows banded across the pool.
 fn vertical_pass(src: &[u8], width: usize, out_h: usize, axis: &Axis, path: Rows) -> Vec<u8> {
     let row_len = width * 3;
     let mut out = vec![0u8; out_h * row_len];
@@ -316,7 +262,6 @@ fn vertical_pass(src: &[u8], width: usize, out_h: usize, axis: &Axis, path: Rows
     out
 }
 
-/// Output rows `[y0, y0 + band.len() / row_len)` of the height pass.
 fn vertical_rows(src: &[u8], row_len: usize, axis: &Axis, y0: usize, band: &mut [u8], path: Rows) {
     #[cfg(not(target_arch = "aarch64"))]
     let _ = path;
@@ -361,23 +306,17 @@ mod neon {
 
     use super::Axis;
 
-    /// `(sum >> precision)` clamped to a byte, for four sums.
     #[inline]
     #[target_feature(enable = "neon")]
     fn clip8x4(sums: int32x4_t, shift: int32x4_t) -> uint16x4_t {
         vqmovun_s32(vshlq_s32(sums, shift))
     }
 
-    /// One row of the width pass: the row is spread to four bytes per pixel
-    /// in `rgbx` (zero padded), then every output pixel sums its taps four
-    /// source pixels at a time, the taps four-wide.
     #[target_feature(enable = "neon")]
     pub(super) fn horizontal_row(row: &[u8], rgbx: &mut [u8], axis: &Axis, out_row: &mut [u8]) {
         let pixels = row.len() / 3;
         debug_assert!(rgbx.len() >= (pixels + 4) * 4);
         let (chunks, rest) = row.as_chunks::<48>();
-        // The scratch splits where the row's whole chunks end, so the tail
-        // pixels follow the vector-written ones; the padding stays zero.
         let (wide, wide_rest) = rgbx.split_at_mut(chunks.len() * 64);
         let zero = vdupq_n_u8(0);
         for (chunk, wide) in chunks.iter().zip(wide.as_chunks_mut::<64>().0.iter_mut()) {
@@ -433,14 +372,11 @@ mod neon {
             }
             let narrow = clip8x4(sums, shift);
             let bytes = vqmovn_u16(vcombine_u16(narrow, narrow));
-            // The pixel's three bytes (and a fourth, the clipped value of the
-            // first lane again) as a word, written through the slice: a
-            // 3-byte stride is 4-byte aligned for one pixel in four only, so
-            // no typed `u32` store.
+            // Written through the slice because a 3-byte stride is 4-byte aligned for one pixel in
+            // four only, so no typed `u32` store.
             let word = vget_lane_u32::<0>(vreinterpret_u32_u8(bytes)).to_ne_bytes();
             if index + 1 < out_w {
-                // The fourth byte is the next pixel's first, written again by
-                // the next iteration.
+                // The fourth byte is the next pixel's first, written again by the next iteration.
                 out_row[index * 3..index * 3 + 4].copy_from_slice(&word);
             } else {
                 out_row[index * 3..index * 3 + 3].copy_from_slice(&word[..3]);
@@ -448,8 +384,6 @@ mod neon {
         }
     }
 
-    /// One row of the height pass: sixteen output bytes at a time across the
-    /// taps, four 32-bit accumulators each; the row's last bytes in scalar.
     #[target_feature(enable = "neon")]
     pub(super) fn vertical_row(rows: &[u8], taps: &[i16], axis: &Axis, out_row: &mut [u8]) {
         let row_len = out_row.len();
@@ -498,11 +432,6 @@ mod tests {
         vision::transforms::per_sample_reference_channels,
     };
 
-    /// Up- and downscales, extreme aspect ratios, identity axes, widths that
-    /// leave vector tails (rows not a multiple of 16 or 32 bytes, pixel
-    /// counts not a multiple of 4) and a full-size image: every byte equals
-    /// the `i64` per-sample computation on every target, through the rows
-    /// this host detects and through the scalar loops.
     #[test]
     fn every_byte_equals_the_per_sample_reference() {
         let cases = [
@@ -547,8 +476,6 @@ mod tests {
         }
     }
 
-    /// A zero-sized target is an empty buffer, as the previous resampler
-    /// answered (the infallible entry point keeps that contract).
     #[test]
     fn a_zero_sized_target_is_empty() {
         let data = gradient_rgb(9, 4, 2);
@@ -557,7 +484,6 @@ mod tests {
         assert!(resize_rgb(&data, 9, 4, 0, 0, PilResizeFilter::Bicubic).is_empty());
     }
 
-    /// The identity (no change on either axis) is a plain copy.
     #[test]
     fn an_unchanged_size_copies_the_bytes() {
         let data = gradient_rgb(9, 4, 1);
@@ -567,11 +493,6 @@ mod tests {
         );
     }
 
-    /// The wide taps serve the vector width pass alone: a width axis the
-    /// scalar loops read carries none and allocates none, so a host without
-    /// the vector unit (or the scalar arm above) builds no table it never
-    /// reads. A height axis never has them; the vector width axis holds four
-    /// lanes per tap.
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn a_width_axis_the_scalar_loops_read_carries_no_wide_taps() {

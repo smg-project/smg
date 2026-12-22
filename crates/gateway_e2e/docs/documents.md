@@ -143,7 +143,7 @@ the next request. A case with stated loads whose `flags` set
 
 ## Read the results
 
-The result lines and exit codes follow `gateway-e2e run`. Each case gets an
+The result lines follow `gateway-e2e run`. Each case gets an
 `ok` or `FAIL` line. The summary counts cases as cells. Exit 0 means all
 passed, 1 means a case failed, and 2 means the run could not start, for
 example because a name was unknown.

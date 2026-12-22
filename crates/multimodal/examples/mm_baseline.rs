@@ -1,28 +1,7 @@
-//! Time the gateway's router-side media stages by class. `scripts/bench/multimodal/mm_baseline.py`
-//! resolves the corpus manifest and compares runs at each thread count with the reference
-//! processor on the same files.
-//!
-//! ```text
-//! cargo run --release -p llm-multimodal --example mm_baseline -- \
-//!     --manifest resolved.json --out crate.jsonl --threads 1 --repeats 20
-//! ```
-//!
-//! Each class in `{"classes": [...]}` needs `name`, `kind` (`image`, `batch`, `video` or `audio`),
-//! `model_id`, checkpoint `config_dir` and absolute `files` paths, one per request item.
-//! Images use a one-pass write in the `--wire` dtype (default bf16) when available, otherwise
-//! two passes. Video uses the media connector with family sampling. Audio decodes in process.
-//!
-//! Measure one class per process (`--only` or a single-class manifest). Recycling wire buffers
-//! as after a send warms a bounded process-wide pool, so earlier classes can affect later rows.
-//! Concurrent wires beyond its capacity can require fresh buffers, as in the gateway.
-//! Cold starts can skew averages and p90 at low repeat counts. Only at one repeat does the
-//! median cover first iterations alone. See `WriteThread` for `--write-thread` effects.
-//!
-//! JSON Lines starts with `meta` (host, available decoders, pool, vector kernels and allocator).
-//! Each successful class gets a `row` with stage medians and p90 over all threads' iterations,
-//! wall time, throughput, process CPU time per item, bytes, shape, grid and digests (see `Facts`).
-//! A failed class gets an `error` row and the run continues. The final stderr line on completion
-//! is `BASELINE_DONE classes=<n> ok=<n> err=<n>`.
+//! Time the gateway's router-side media stages by class; measure one class per process, since
+//! recycled wire buffers warm a process-wide pool that affects later rows. Run: `cargo run
+//! --release -p llm-multimodal --example mm_baseline -- --manifest resolved.json --out crate.jsonl
+//! --threads 1 --repeats 20`.
 
 #![expect(
     clippy::print_stdout,
@@ -131,7 +110,6 @@ struct Class {
     model_id: String,
     config_dir: PathBuf,
     files: Vec<PathBuf>,
-    /// Iterations per thread for this class when fewer than `--repeats` (a long clip).
     #[serde(default)]
     repeats: Option<usize>,
 }
@@ -148,7 +126,6 @@ struct Options {
 }
 
 impl Options {
-    /// `None` when `--help` was asked for and printed.
     fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Self>, Fault> {
         let mut manifest = None;
         let mut out = None;
@@ -212,7 +189,6 @@ impl Options {
     }
 }
 
-/// Family lookup here needs only the model ID and `config.json`, without a vocabulary.
 struct NoTokenizer;
 
 impl Tokenizer for NoTokenizer {
@@ -229,7 +205,6 @@ impl Tokenizer for NoTokenizer {
     }
 }
 
-/// The checkpoint's configs, read the way the gateway reads a local model directory.
 struct ModelConfigs {
     config: Value,
     image: PreProcessorConfig,
@@ -271,14 +246,9 @@ enum Work {
     },
 }
 
-/// A gateway blocking-pool writer may also preprocess and reuse float storage, so its
-/// behavior can fall between these two modes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WriteThread {
-    /// Default. Serialization includes a round trip to a dedicated writer per worker.
-    /// Like a runtime worker, it never preprocesses. Float storage may go to the shared shelf.
     Other,
-    /// The preprocessing worker writes, allowing its next iteration to reuse scratch storage.
     Same,
 }
 
@@ -302,7 +272,6 @@ impl Writer {
     }
 
     fn write(&self, input: EncoderInput, wire: EncoderDtype) -> Result<Vec<u8>, String> {
-        // The channels close under a live worker only when the writing thread has died.
         const DIED: &str = "the writing thread panicked";
         self.inputs
             .send((input, wire))
@@ -326,8 +295,6 @@ impl Sample {
     }
 }
 
-/// For images, compare wire bytes against the two-pass write in the requested dtype.
-/// Reference checks use the first image's decoded RGB digest and the two-pass f32 digest.
 struct Facts {
     shape: Vec<usize>,
     grid: Vec<i64>,
@@ -363,14 +330,11 @@ fn sha256(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// The process's CPU time (every thread), in milliseconds.
 fn process_cpu_ms() -> f64 {
     let t = clock_gettime(ClockId::ProcessCPUTime);
     t.tv_sec as f64 * 1000.0 + t.tv_nsec as f64 / 1_000_000.0
 }
 
-/// Decode time in ms includes headers and `ImageFrame::decode_all` (pool or caller thread).
-/// Borrow pixels from the decoded frames as the gateway's batch path does.
 fn decode_images(
     files: &[Bytes],
     transparency: TransparencyPolicy,
@@ -548,7 +512,6 @@ fn iterate(
     Ok((sample, bytes))
 }
 
-/// The untimed main-thread pass collects class metadata and warms the pool before timing.
 fn facts(
     work: &Work,
     wire: EncoderDtype,

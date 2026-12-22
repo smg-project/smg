@@ -76,7 +76,6 @@ fn labels(tier: &str) -> WorkerPatch {
     }
 }
 
-/// What a registry told since the last read of `events`, in its order.
 fn told(events: &mut Receiver<WorkerEvent>) -> Vec<(&'static str, ObjectId)> {
     let mut told = Vec::new();
     while let Ok(event) = events.try_recv() {
@@ -246,7 +245,6 @@ fn demanding(
     }
 }
 
-/// When a retry pins the first plan's wire, the classic router checks runtime and transport.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_stored_workers_demand_facts_are_lent_and_hold_a_retry_to_its_runtime() {
@@ -319,7 +317,6 @@ fn a_stored_workers_demand_facts_are_lent_and_hold_a_retry_to_its_runtime() {
     }
 }
 
-/// The worker's label check supplies realtime support separately from the row's demand facts.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_stored_workers_object_says_whether_it_takes_a_realtime_session() {
@@ -398,7 +395,6 @@ fn a_stored_workers_object_says_whether_it_takes_a_realtime_session() {
     }
 }
 
-/// The registry's next generation carries the new runtime without a store publication.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_registration_that_changes_a_runtime_moves_the_retries_that_demand_it() {
@@ -473,7 +469,6 @@ fn a_registration_that_changes_a_runtime_moves_the_retries_that_demand_it() {
     assert_eq!(retry(&replica, 9), Ok(Some(first)));
     assert_eq!(retry(&replica, 7), unstated);
     assert!(Arc::ptr_eq(&replica.store.snapshot(), &world));
-    // Decisions holding the earlier list still see its original runtime.
     let kept = replica.objects.lent(&ahead, Role::Single);
     let kept = kept.facts.expect("the holder lends facts");
     assert_eq!(kept.len(), 1);
@@ -525,7 +520,6 @@ fn one_side_alone_makes_no_member_and_every_worker_lent_pairs_with_nobody() {
     }
 }
 
-/// Position is a hint. List membership and object identity determine the result.
 #[cfg(feature = "controller")]
 #[test]
 fn a_lent_worker_says_its_rows_revision_while_its_object_stands_for_the_row() {
@@ -573,7 +567,6 @@ fn a_lent_worker_says_its_rows_revision_while_its_object_stands_for_the_row() {
     }
 }
 
-/// New rings go first. A hit leaves the order unchanged.
 #[cfg(feature = "in-process")]
 #[test]
 fn the_holder_keeps_the_last_ring_of_a_few_models() {
@@ -617,7 +610,6 @@ fn the_holder_keeps_the_last_ring_of_a_few_models() {
     assert_eq!(kept.iter().filter(|(name, _)| name == last).count(), 1);
 }
 
-/// The registry's name for the generation determines the ring key.
 #[cfg(feature = "in-process")]
 #[test]
 fn an_alias_and_its_model_keep_one_ring() {
@@ -668,8 +660,7 @@ pub(crate) fn stored_chain(
     })
 }
 
-/// `chain` and `contents` must match `stored_chain`. Each entry in `ends` names the main block
-/// where a retained state block of `width` tokens ends.
+/// `chain` and `contents` must be the `sequence` and `contents` given to `stored_chain`.
 #[cfg(feature = "controller")]
 pub(crate) fn stored_state_group(
     tables: &KvTables,
@@ -697,7 +688,6 @@ pub(crate) fn stored_state_group(
     })
 }
 
-/// Labels supply reference support only when the entire demand block is empty.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_stated_block_keeps_its_word_on_references_over_the_labels() {
@@ -737,4 +727,60 @@ fn a_stated_block_keeps_its_word_on_references_over_the_labels() {
     };
     assert_eq!(references(unstated), Some(true));
     assert_eq!(references(refusing), Some(false));
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn warm_all_collect_deduplicates_distinct_rings_sharing_a_non_fleet_subset() {
+    let replica = Replica::new();
+    let shared_models: Vec<String> = (0..20).map(|i| format!("shared-{i}")).collect();
+    for key in [A, B] {
+        let id = replica.write(WorkerFacts {
+            models: shared_models.clone(),
+            ..facts(key, 1)
+        });
+        let row = replica.objects.read_row(id).expect("registered row");
+        replica
+            .objects
+            .connect_row(&replica.store, id, row.revision);
+    }
+    let other = replica.write(WorkerFacts {
+        models: vec!["other".to_owned()],
+        ..facts(C, 1)
+    });
+    let row = replica.objects.read_row(other).expect("registered row");
+    replica
+        .objects
+        .connect_row(&replica.store, other, row.revision);
+
+    let registry = replica.objects.registry();
+    for model in &shared_models {
+        let g = registry.model_generation(model).expect("model generation");
+        let _ = replica.objects.ring(&g, model);
+    }
+    let first = registry
+        .model_generation(&shared_models[0])
+        .expect("first model");
+    let second = registry
+        .model_generation(&shared_models[1])
+        .expect("second model");
+    assert!(
+        !std::ptr::eq(
+            replica.objects.ring(&first, &shared_models[0]),
+            replica.objects.ring(&second, &shared_models[1]),
+        ),
+        "independent cold builds start with distinct Arcs"
+    );
+
+    let carried = replica.objects.warm_all(true);
+    let max_bucket = carried.strong.values().map(Vec::len).max().unwrap_or(0);
+    let total_entries: usize = carried.strong.values().map(Vec::len).sum();
+    assert_eq!(
+        max_bucket, 1,
+        "distinct rings with identical worker membership must not pile up in one carry bucket"
+    );
+    assert_eq!(
+        total_entries, 3,
+        "fleet, shared subset, and other subset each occupy one carry entry"
+    );
 }

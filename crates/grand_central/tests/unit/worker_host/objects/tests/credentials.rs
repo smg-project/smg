@@ -1,6 +1,3 @@
-//! The host's own discovery identifies rows eligible for its found credential and clients,
-//! including ranks. The writer can be a door or a standby applier.
-
 use smg_worker::connection::http_client::WorkerHttpClientSettings;
 
 use super::*;
@@ -12,7 +9,6 @@ fn found_by_discovery(key: &str) -> Registrant {
     Registrant::provider(DISCOVERY, key).expect("a whole maker")
 }
 
-/// `identity` supplies the client certificate and key.
 fn clients_with(identity: Option<&[u8]>) -> Arc<WorkerHttpClientCache> {
     clients_built(identity, false)
 }
@@ -31,7 +27,6 @@ fn plain_clients() -> Arc<WorkerHttpClientCache> {
     clients_with(None)
 }
 
-/// The default pool leaves the HTTP version unforced here.
 fn holds_client_of(
     registry: &WorkerRegistry<Members>,
     url: &str,
@@ -44,7 +39,6 @@ fn holds_client_of(
     held.is_some_and(|held| Arc::ptr_eq(&held, &theirs))
 }
 
-/// The worker's own slot builds its client on first use.
 fn holds_no_client(registry: &WorkerRegistry<Members>, url: &str) -> bool {
     let object = registry.get_by_url(url).expect("an object");
     object.http_client_handle_if_initialized().is_none()
@@ -97,7 +91,6 @@ fn a_found_rows_object_takes_the_hosts_found_http_client_and_no_other_row_does()
     }
 }
 
-/// An unspecified wire defaults to HTTP here. gRPC takes precedence even when HTTP is also listed.
 #[test]
 fn an_http_rows_object_takes_the_hosts_http_client_and_no_other_wires_does() {
     let wired = |key, wire_modes| WorkerFacts {
@@ -140,7 +133,6 @@ fn an_http_rows_object_takes_the_hosts_http_client_and_no_other_wires_does() {
     }
 }
 
-/// For HTTP calls to workers the host discovered, its found client takes precedence.
 #[test]
 fn a_found_rows_object_keeps_its_found_client_where_the_host_handed_both() {
     let registry = Arc::new(WorkerRegistry::<Members>::new());
@@ -160,7 +152,6 @@ fn a_found_rows_object_keeps_its_found_client_where_the_host_handed_both() {
     );
 }
 
-/// If the host client fails to build, the object keeps the worker's lazy client slot.
 #[test]
 fn a_hosts_clients_that_build_none_leave_an_object_the_worker_crates_own() {
     let unbuilt = clients_with(Some(b"no PEM"));
@@ -171,7 +162,6 @@ fn a_hosts_clients_that_build_none_leave_an_object_the_worker_crates_own() {
     assert!(holds_no_client(&registry, A));
 }
 
-/// The old object must keep the client alive until the cache supplies it to the new object.
 #[test]
 fn a_row_laid_again_takes_the_same_client_of_the_hosts() {
     let clients = plain_clients();
@@ -194,7 +184,6 @@ fn a_row_laid_again_takes_the_same_client_of_the_hosts() {
     assert!(holds_client_of(replica.objects.registry(), A, &clients));
 }
 
-/// Prior knowledge needs cleartext HTTP, reported HTTP/2 and the host's HTTP/2 switch.
 #[test]
 fn a_row_that_states_http2_is_dialed_so_under_its_hosts_own_switch() {
     const TLS: &str = "https://tls:8000";
@@ -237,4 +226,344 @@ fn a_row_that_states_http2_is_dialed_so_under_its_hosts_own_switch() {
         }
         assert_eq!(speaks_http2(D), None, "a gRPC row, switch {switch}");
     }
+}
+
+#[test]
+fn http2_probe_client_selects_only_discovered_clear_text_http2_rows_not_already_dialing_http2() {
+    const TLS: &str = "https://tls:8000";
+    let answered = |key, http_version| WorkerFacts {
+        http_version,
+        ..facts(key, 1)
+    };
+    let rows = [
+        (answered(A, HttpVersion::Http2), found_by_discovery(A)),
+        (answered(B, HttpVersion::Http11), found_by_discovery(B)),
+        (answered(C, HttpVersion::Unknown), found_by_discovery(C)),
+        (answered(TLS, HttpVersion::Http2), found_by_discovery(TLS)),
+        (
+            WorkerFacts {
+                wire_modes: WireModes::GRPC,
+                ..answered(D, HttpVersion::Http2)
+            },
+            found_by_discovery(D),
+        ),
+        (answered(E, HttpVersion::Http2), Registrant::Control),
+    ];
+
+    let own = clients_built(None, false);
+    let found = clients_built(None, false);
+    let registry = Arc::new(WorkerRegistry::<Members>::new());
+    let objects = Objects::new(Arc::clone(&registry))
+        .with_http_clients(Arc::clone(&own))
+        .with_found_http_clients(Arc::clone(&found));
+    let store = MemoryStore::new();
+    for (stated, maker) in rows.clone() {
+        objects.upsert(&store, stated, maker);
+    }
+    let probe_of = |url: &str| {
+        let id = registry.get_id_by_url(url).expect("registered id");
+        objects.http2_probe_client(&id)
+    };
+    let slot = probe_of(A).expect("discovered clear-text Http2 row needs HTTP/2 revalidation");
+    let probe_pool = HttpPoolConfig {
+        pool_max_idle_per_host: Some(0),
+        ..HttpPoolConfig::default()
+    };
+    let expected_h2 = found.get(&probe_pool, true).expect("found probe h2 client");
+    let pooled_h2 = found
+        .get(&HttpPoolConfig::default(), true)
+        .expect("found pooled h2 client");
+    assert!(Arc::ptr_eq(&slot.client(), &expected_h2));
+    assert!(!Arc::ptr_eq(&slot.client(), &pooled_h2));
+    for skipped in [B, C, TLS, D, E] {
+        assert!(probe_of(skipped).is_none(), "{skipped} must not revalidate");
+    }
+
+    let h2_enabled = clients_built(None, true);
+    let registry = Arc::new(WorkerRegistry::<Members>::new());
+    let objects = Objects::new(Arc::clone(&registry)).with_http_clients(Arc::clone(&h2_enabled));
+    let store = MemoryStore::new();
+    objects.upsert(
+        &store,
+        answered(A, HttpVersion::Http2),
+        found_by_discovery(A),
+    );
+    let id = registry.get_id_by_url(A).expect("registered id");
+    assert!(
+        objects.http2_probe_client(&id).is_none(),
+        "object already probing over HTTP/2 needs no separate HTTP/2 revalidation"
+    );
+}
+
+#[test]
+fn http2_probe_client_logs_construction_error_and_retries_after_tls_reload() {
+    use tracing::{
+        subscriber::{self, NoSubscriber},
+        Dispatch, Level,
+    };
+
+    let unbuilt = clients_with(Some(b"no PEM"));
+    let probe_pool = HttpPoolConfig {
+        pool_max_idle_per_host: Some(0),
+        ..HttpPoolConfig::default()
+    };
+    let expected_err = unbuilt
+        .get(&probe_pool, true)
+        .expect_err("invalid identity PEM must fail client construction");
+    let registry = Arc::new(WorkerRegistry::<Members>::new());
+    let objects = Objects::new(Arc::clone(&registry)).with_http_clients(Arc::clone(&unbuilt));
+    let store = MemoryStore::new();
+    objects.upsert(
+        &store,
+        WorkerFacts {
+            http_version: HttpVersion::Http2,
+            ..facts(A, 1)
+        },
+        found_by_discovery(A),
+    );
+    let id = registry.get_id_by_url(A).expect("registered id");
+
+    let log = tempfile::NamedTempFile::new().expect("temp log file");
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(Level::WARN)
+        .with_ansi(false)
+        .without_time()
+        .with_writer(log.reopen().expect("reopen log"))
+        .finish();
+    let _beside = Dispatch::new(NoSubscriber::default());
+    let _kept = subscriber::set_default(subscriber);
+
+    assert!(objects.http2_probe_client(&id).is_none());
+    let logged = std::fs::read_to_string(log.path()).expect("read log");
+    assert!(
+        logged.contains(id.as_str()) && logged.contains(&expected_err),
+        "construction failure must log worker id and error, got: {logged:?}"
+    );
+
+    unbuilt
+        .reload_tls(None, Vec::new())
+        .expect("reloading valid TLS succeeds");
+    assert!(
+        objects.http2_probe_client(&id).is_some(),
+        "next probe retries HTTP/2 probe-client construction after TLS reload"
+    );
+}
+
+#[test]
+fn http2_probe_client_reuses_one_cached_client_across_probes() {
+    let clients = clients_built(None, false);
+    let registry = Arc::new(WorkerRegistry::<Members>::new());
+    let objects = Objects::new(Arc::clone(&registry)).with_http_clients(Arc::clone(&clients));
+    let store = MemoryStore::new();
+    objects.upsert(
+        &store,
+        WorkerFacts {
+            http_version: HttpVersion::Http2,
+            ..facts(A, 1)
+        },
+        found_by_discovery(A),
+    );
+    let id = registry.get_id_by_url(A).expect("registered id");
+
+    let first = objects.http2_probe_client(&id).expect("first probe client");
+    let weak_slot = Arc::downgrade(&first);
+    let weak_client = Arc::downgrade(&first.client());
+    drop(first);
+    let kept_slot = weak_slot
+        .upgrade()
+        .expect("cached HTTP/2 probe slot must stay alive between probes");
+    let kept_client = weak_client
+        .upgrade()
+        .expect("cached HTTP/2 probe client must stay alive between probes");
+    let second = objects
+        .http2_probe_client(&id)
+        .expect("second probe client");
+    assert!(Arc::ptr_eq(&second, &kept_slot));
+    assert!(Arc::ptr_eq(&second.client(), &kept_client));
+}
+
+#[tokio::test]
+async fn http2_probe_client_dials_fresh_connection_per_probe_and_catches_cutover() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::AcqRel};
+
+    use axum::{
+        extract::Request,
+        http::{StatusCode, Version},
+        response::IntoResponse,
+        Router,
+    };
+    use tokio::{
+        io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        task::JoinSet,
+    };
+
+    let h2_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind h2");
+    let h2_addr = h2_listener.local_addr().expect("h2 addr");
+    let front_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind front");
+    let url = format!(
+        "http://{}",
+        front_listener.local_addr().expect("front addr")
+    );
+
+    let accept_http2 = Arc::new(AtomicBool::new(true));
+    let accepted_conns = Arc::new(AtomicUsize::new(0));
+    let mut tasks = JoinSet::new();
+    tasks.spawn(async move {
+        let routes = Router::new().fallback(|request: Request| async move {
+            if request.version() == Version::HTTP_2 {
+                StatusCode::OK.into_response()
+            } else {
+                StatusCode::BAD_REQUEST.into_response()
+            }
+        });
+        let _ = axum::serve(h2_listener, routes).await;
+    });
+    tasks.spawn({
+        let accept_http2 = Arc::clone(&accept_http2);
+        let accepted_conns = Arc::clone(&accepted_conns);
+        async move {
+            let mut conns = JoinSet::new();
+            while let Ok((mut client_stream, _)) = front_listener.accept().await {
+                accepted_conns.fetch_add(1, AcqRel);
+                let allow_h2 = accept_http2.load(Acquire);
+                conns.spawn(async move {
+                    if allow_h2 {
+                        if let Ok(mut upstream) = TcpStream::connect(h2_addr).await {
+                            let _ = copy_bidirectional(&mut client_stream, &mut upstream).await;
+                        }
+                        return;
+                    }
+                    let mut buf = [0_u8; 1024];
+                    let mut read = 0;
+                    while read < 4 {
+                        let n = client_stream.read(&mut buf[read..]).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        read += n;
+                    }
+                    if buf.starts_with(b"PRI ") {
+                        let _ = client_stream
+                            .write_all(
+                                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    } else {
+                        while !buf[..read].windows(4).any(|w| w == b"\r\n\r\n") && read < buf.len()
+                        {
+                            let n = client_stream.read(&mut buf[read..]).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            read += n;
+                        }
+                        let _ = client_stream
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                    let _ = client_stream.shutdown().await;
+                });
+            }
+        }
+    });
+
+    let clients = Arc::new(WorkerHttpClientCache::new(WorkerHttpClientSettings {
+        client_identity: None,
+        ca_certificates: Vec::new(),
+        upstream_http2: false,
+        request_timeout_secs: 5,
+        pool_idle_timeout_secs: 90,
+    }));
+    let pooled_control = WorkerHttpClientCache::new(WorkerHttpClientSettings {
+        client_identity: None,
+        ca_certificates: Vec::new(),
+        upstream_http2: false,
+        request_timeout_secs: 5,
+        pool_idle_timeout_secs: 90,
+    })
+    .get(&HttpPoolConfig::default(), true)
+    .expect("pooled control h2 client");
+
+    let registry = Arc::new(WorkerRegistry::<Members>::new());
+    let objects = Objects::new(Arc::clone(&registry)).with_http_clients(Arc::clone(&clients));
+    let store = MemoryStore::new();
+    objects.upsert(
+        &store,
+        WorkerFacts {
+            http_version: HttpVersion::Http2,
+            ..facts(&url, 1)
+        },
+        found_by_discovery(&url),
+    );
+    let id = registry.get_id_by_url(&url).expect("registered id");
+    let health_url = format!("{url}/health");
+
+    let control_before = pooled_control
+        .get(&health_url)
+        .send()
+        .await
+        .expect("pooled control before cutover");
+    assert_eq!(control_before.status().as_u16(), 200);
+    let _ = control_before.bytes().await;
+
+    let first_slot = objects.http2_probe_client(&id).expect("first probe slot");
+    let first_client = first_slot.client();
+    let probe_before = first_client
+        .get(&health_url)
+        .send()
+        .await
+        .expect("initial HTTP/2 probe");
+    assert_eq!(probe_before.status().as_u16(), 200);
+    let _ = probe_before.bytes().await;
+    let conns_before_cutover = accepted_conns.load(Acquire);
+    assert_eq!(conns_before_cutover, 2);
+
+    accept_http2.store(false, Release);
+
+    let control_after = pooled_control
+        .get(&health_url)
+        .send()
+        .await
+        .expect("existing HTTP/2 connection stays open across cutover");
+    assert_eq!(control_after.status().as_u16(), 200);
+    let _ = control_after.bytes().await;
+    assert_eq!(
+        accepted_conns.load(Acquire),
+        conns_before_cutover,
+        "control client must reuse its established HTTP/2 connection"
+    );
+
+    let h1_after = clients
+        .get(&HttpPoolConfig::default(), false)
+        .expect("h1 client")
+        .get(&health_url)
+        .send()
+        .await
+        .expect("HTTP/1.1 stays healthy after cutover");
+    assert_eq!(h1_after.status().as_u16(), 200);
+    let _ = h1_after.bytes().await;
+    let conns_before_second_probe = accepted_conns.load(Acquire);
+
+    let second_slot = objects.http2_probe_client(&id).expect("second probe slot");
+    let second_client = second_slot.client();
+    assert!(Arc::ptr_eq(&first_slot, &second_slot));
+    assert!(Arc::ptr_eq(&first_client, &second_client));
+
+    let probe_after = second_client.get(&health_url).send().await;
+    let err = probe_after.expect_err(
+        "HTTP/2 probe must dial a fresh connection and fail after new connections switch to HTTP/1.1",
+    );
+    assert!(
+        !err.is_timeout(),
+        "cutover must fail as non-timeout error: {err}"
+    );
+    assert!(
+        accepted_conns.load(Acquire) > conns_before_second_probe,
+        "second HTTP/2 probe must dial a new TCP connection instead of reusing a pooled one"
+    );
+
+    tasks.abort_all();
 }

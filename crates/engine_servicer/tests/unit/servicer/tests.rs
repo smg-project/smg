@@ -19,9 +19,6 @@ fn shared() -> Shared {
     Shared::new(None, metrics, None, None)
 }
 
-/// Before the engine is up every reader answers from the launcher's
-/// figures alone: no capacity, the launcher's window or none, the
-/// launcher's version or `unknown`, the launcher's ranks or one.
 #[test]
 fn the_handshake_readers_fall_back_to_the_launcher_before_the_engine_is_up() {
     let shared = shared();
@@ -36,9 +33,6 @@ fn the_handshake_readers_fall_back_to_the_launcher_before_the_engine_is_up() {
     assert_eq!(shared.rank_count(-2), 1);
 }
 
-/// The stop waits only for an endpoint file of its own: a path nothing
-/// holds yet. A file already there is an earlier process's, and an
-/// address that names no file leaves nothing to wait for.
 #[tokio::test]
 async fn the_stop_waits_only_for_a_handshake_endpoint_of_its_own() {
     use std::os::unix::net::UnixListener;
@@ -72,9 +66,6 @@ async fn the_stop_waits_only_for_a_handshake_endpoint_of_its_own() {
     );
 }
 
-/// The drain switch closes admission with health; the readiness switch
-/// admits the owner's own warm-up requests alone, and its release admits
-/// everyone again.
 #[test]
 fn the_two_switches_differ_in_admission() {
     let shared = shared();
@@ -127,8 +118,6 @@ fn the_two_switches_differ_in_admission() {
     drop(foreign);
 }
 
-/// Without a link the engine is "still connecting"; a recorded failure
-/// names itself.
 #[test]
 fn the_engine_error_reads_the_link() {
     let shared = shared();
@@ -140,11 +129,26 @@ fn the_engine_error_reads_the_link() {
     shared.engine.fail("refused".to_string());
     let status = shared.engine().err().expect("still no client");
     assert_eq!(status.message(), "engine connection failed: refused");
+    assert_eq!(
+        shared
+            .serving_engine()
+            .err()
+            .expect("no serving client")
+            .message(),
+        "engine connection failed: refused"
+    );
+    assert_eq!(
+        shared
+            .loads_engine()
+            .err()
+            .expect("no loads client")
+            .message(),
+        "engine connection failed: refused"
+    );
     assert_eq!(shared.health_message("healthy"), "Engine connection failed");
     assert_eq!(shared.snapshot().state, Some(ServicerState::EngineDown));
 }
 
-/// A wire of the shared state alone: no engine, no load figures.
 struct TestState(Shared);
 
 impl WireState for TestState {
@@ -157,7 +161,10 @@ impl RankLoads for TestState {
     fn rank_load_with_status(
         &self,
         _dp_rank: Option<i32>,
-    ) -> Option<(smg_grpc_client::common_proto::EngineLoad, bool)> {
+    ) -> Option<(
+        smg_grpc_client::common_proto::EngineLoad,
+        crate::load_report::Sample,
+    )> {
         None
     }
 
@@ -170,9 +177,6 @@ impl RankLoads for TestState {
     }
 }
 
-/// Once the listener is bound, the start hands the wire's connect the
-/// inputs the configuration said and runs it on the server runtime; what
-/// the connect records in its error slot is the server's last error.
 #[test]
 fn the_start_hands_the_connect_the_configurations_inputs_once_bound() {
     let state = Arc::new(TestState(shared()));

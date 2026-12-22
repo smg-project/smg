@@ -1,9 +1,3 @@
-//! A worker its host built no client for: the one build of its slot failed
-//! (the slot's seam at the build, `LazyHttpClient::unbuildable`). The health
-//! probe and the admin posts answer the cause as their failure, at each
-//! ask, and none is a panic. An implementation of the trait that is no
-//! `BasicWorker` is asked by the trait, as before.
-
 use std::{any::Any, sync::Arc};
 
 use async_trait::async_trait;
@@ -26,15 +20,12 @@ use crate::{
     worker::WorkerStatus,
 };
 
-/// A worker over HTTP at `url` that its host built no client for.
 fn clientless(url: &str) -> BasicWorker {
     let mut worker = BasicWorkerBuilder::new(url).build();
     worker.http_client = Arc::new(LazyHttpClient::unbuildable());
     worker
 }
 
-/// The health probe fails with the cause, and the message writes the
-/// worker's address redacted.
 #[tokio::test]
 async fn the_probe_fails_with_the_cause() {
     let worker = clientless("http://user:s3cret@worker:8000");
@@ -54,7 +45,6 @@ async fn the_probe_fails_with_the_cause() {
     }
 }
 
-/// Each admin post answers its own call's failure with the cause.
 #[tokio::test]
 async fn each_admin_post_fails_with_the_cause() {
     let worker = clientless("http://worker:8000");
@@ -79,11 +69,6 @@ async fn each_admin_post_fails_with_the_cause() {
     }
 }
 
-/// An implementation of the trait that is no `BasicWorker`: a wrapper that
-/// hands a client of its own and keeps every default. It answers `as_any`
-/// with itself or, where `as_inner` says so, with the worker it wraps. It
-/// answers the two calls for its client with its own, and every other
-/// required call with that worker.
 #[derive(Debug)]
 struct Behind {
     worker: BasicWorker,
@@ -174,12 +159,6 @@ impl Worker for Behind {
     }
 }
 
-/// The crate's ask finds the slot of a `BasicWorker` behind the trait: the
-/// object itself says its type. Any other implementation is asked by the
-/// trait, whatever its `as_any` answers: a wrapper of a worker with no
-/// client hands its own client, and an admin post of its goes out by that
-/// client, to an address where nothing listens. The wrapper's client is
-/// built as the cache's are, with the platform's roots or with none.
 #[tokio::test]
 async fn another_implementation_is_asked_by_the_trait() {
     let behind_the_trait: Arc<dyn Worker> = Arc::new(clientless("http://worker:8000"));

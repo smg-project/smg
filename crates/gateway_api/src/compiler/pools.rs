@@ -1,5 +1,3 @@
-//! The validation of InferencePools and the endpoint picker rules.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, Time};
@@ -18,26 +16,18 @@ use crate::{
     ObjectKey,
 };
 
-/// The most target ports a pool may list.
 const MAX_TARGET_PORTS: usize = 8;
 
 /// A pool the gateway serves by picking among its endpoints itself.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompiledInferencePool {
-    /// The pool.
     pub key: ObjectKey,
-    /// The Pods of the pool, in its namespace.
     pub selector: LabelSelector,
-    /// The ports of the model servers, in the order the pool lists them.
     pub target_ports: Vec<u16>,
-    /// The protocol of the pool's endpoints.
     pub app_protocol: AppProtocol,
-    /// The Gateways of this controller whose accepted routes send traffic
-    /// to the pool.
     pub referenced_by: BTreeSet<ObjectKey>,
 }
 
-/// The outcome of validating a pool.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum PoolPlan {
     Native(CompiledInferencePool),
@@ -47,8 +37,7 @@ pub(crate) enum PoolPlan {
     },
 }
 
-/// Whether a pool's endpoint picker reference names the gateway itself. The
-/// reference is always in the pool's own namespace.
+/// The reference is always in the pool's own namespace.
 fn is_self(reference: &EndpointPickerRef, pool_namespace: &str, own: &SelfEndpointPicker) -> bool {
     let group = reference.group.as_deref().unwrap_or(CORE_GROUP);
     let kind = reference.kind.as_deref().unwrap_or("Service");
@@ -135,7 +124,6 @@ fn plan_pool(pool: &InferencePool, own: Option<&SelfEndpointPicker>) -> PoolPlan
     })
 }
 
-/// Validate every pool.
 pub(crate) fn plan_pools(
     pools: &[std::sync::Arc<InferencePool>],
     own: Option<&SelfEndpointPicker>,
@@ -152,7 +140,6 @@ pub(crate) fn plan_pools(
 /// Maximum parent status entries allowed on an `InferencePool` status (Gateway API CRD `maxItems: 32`).
 const MAX_POOL_STATUS_PARENTS: usize = 32;
 
-/// The status entries of a pool for the Gateways that route to it.
 pub(crate) fn pool_parent_statuses(
     plan: &PoolPlan,
     generation: Option<i64>,

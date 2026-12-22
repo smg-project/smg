@@ -1,9 +1,5 @@
-//! Microbench: decoding a batch of photos one after another versus
-//! `ImageFrame::decode_all` on the preprocessing pool.
-//!
-//! Run:
-//!   REAL_JPEG=/path/x.jpg cargo test -p llm-multimodal --release \
-//!     --test decode_parallel_bench -- --ignored --nocapture
+//! Run: `REAL_JPEG=/path/x.jpg cargo test -p llm-multimodal --release --test decode_parallel_bench
+//! -- --ignored --nocapture`.
 #![allow(clippy::expect_used, clippy::print_stderr)]
 
 use std::{sync::Arc, time::Instant};
@@ -40,7 +36,6 @@ async fn bench_decode_all() {
         MediaConnectorConfig::default(),
     )
     .expect("connector");
-    // Warm up the decoder and the pool.
     ImageFrame::decode_all(&frames(&connector, &bytes, 2).await).expect("warm-up");
 
     for count in [1usize, 4, 8] {

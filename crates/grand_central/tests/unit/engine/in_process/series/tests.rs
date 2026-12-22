@@ -1,7 +1,3 @@
-//! `InProcess::render_series` appends to the gateway's existing page.
-//! The engine keeps the host count and apply counters across specs. The host gauge
-//! appears once after any admission families and before the spec families.
-
 use std::{
     num::NonZeroU32,
     sync::Arc,
@@ -9,7 +5,7 @@ use std::{
 };
 
 use serde_json::{json, Value};
-use smg_worker::{identity::basic::Worker, test_support::ready_worker};
+use smg_worker::{identity::basic::Worker, test_support::ready_worker, worker::WorkerStatus};
 
 use crate::{
     document::spec::{Admission, AppliedSpec, PolicySpec},
@@ -127,6 +123,9 @@ fn a_page_gains_the_count_of_hosts_and_the_specs_two_families_with_no_admission_
          # HELP smg_policy_hosts_wait_seconds How long the policy spec in force waited, or has waited so far, for a first count of hosts (0: it never waited).\n\
          # TYPE smg_policy_hosts_wait_seconds gauge\n\
          smg_policy_hosts_wait_seconds 0\n\
+         # HELP smg_policy_session_table_full_total Keyed decisions a full session table turned away at lookup.\n\
+         # TYPE smg_policy_session_table_full_total counter\n\
+         smg_policy_session_table_full_total 0\n\
          # HELP smg_policy_spec_generation The generation of the policy spec the engine runs.\n\
          # TYPE smg_policy_spec_generation gauge\n\
          {number}\n\
@@ -136,6 +135,50 @@ fn a_page_gains_the_count_of_hosts_and_the_specs_two_families_with_no_admission_
          {rejected}\n"
     );
     assert_eq!(appended(engine(false)), told);
+}
+
+#[cfg(feature = "follower")]
+#[tokio::test(start_paused = true)]
+async fn a_keepers_word_dates_the_two_gauges_of_its_controller() {
+    let engine = engine(false);
+    let gauges = || {
+        let page = appended(engine);
+        let families = [
+            "smg_policy_without_controller_seconds",
+            "smg_policy_worker_list_age_seconds",
+        ];
+        families.map(|family| {
+            let row = page
+                .lines()
+                .find_map(|line| line.strip_prefix(family)?.strip_prefix(' '));
+            let typed = times(&page, &format!("# TYPE {family} gauge"));
+            assert_eq!(typed, usize::from(row.is_some()), "{page}");
+            row.map(|seconds| seconds.parse::<f64>().expect("a gauge's seconds"))
+        })
+    };
+    assert_eq!(gauges(), [None, None], "no keeper told the engine");
+
+    engine.link_keeper_started();
+    tokio::time::advance(Duration::from_secs(90)).await;
+    assert_eq!(gauges(), [Some(90.0), None], "from the keeper's start");
+
+    let session = engine.controller_session_started();
+    engine.list_written();
+    tokio::time::advance(Duration::from_secs(40)).await;
+    assert_eq!(gauges(), [Some(0.0), Some(40.0)], "a session stands");
+
+    engine.controller_session_ended(session);
+    tokio::time::advance(Duration::from_millis(1500)).await;
+    assert_eq!(gauges(), [Some(1.5), Some(41.5)], "from the session's end");
+
+    let older = engine.controller_session_started();
+    let newer = engine.controller_session_started();
+    engine.controller_session_ended(older);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(gauges()[0], Some(0.0), "the newer session stands");
+    engine.controller_session_ended(newer);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert_eq!(gauges()[0], Some(2.0), "from the newer session's end");
 }
 
 #[test]
@@ -200,7 +243,6 @@ fn an_apply_moves_the_gauge_and_a_refused_one_counts_a_refusal_alone() {
     assert!(admissions.is_some() && admissions < spec, "{told}");
 }
 
-/// The load limit brings in the priority cut counter even before the first request.
 #[test]
 fn an_admission_that_is_on_shows_its_rows_ahead_of_any_request() {
     let told = appended(engine(true));
@@ -214,8 +256,8 @@ fn an_admission_that_is_on_shows_its_rows_ahead_of_any_request() {
     ] {
         assert_eq!(times(&told, row), 1, "{row}: {told}");
     }
-    // The cut, the admission's four, the hosts' two and the spec's two.
-    assert_eq!(told.matches("# TYPE ").count(), 9, "{told}");
+    // The cut, the admission's four, the hosts' two, the session table counter and the spec's two.
+    assert_eq!(told.matches("# TYPE ").count(), 10, "{told}");
     assert!(!told.contains("smg_policy_admission_load_limit_"), "{told}");
 }
 
@@ -242,12 +284,11 @@ fn a_page_shows_what_the_engine_counted() {
     ] {
         assert_eq!(times(&told, row), 1, "{row}: {told}");
     }
-    // The cut, the admission's seven, the hosts' two and the spec's two.
-    assert_eq!(told.matches("# TYPE ").count(), 12, "{told}");
+    // The cut, the admission's seven, the hosts' two, the session table counter and the spec's two.
+    assert_eq!(told.matches("# TYPE ").count(), 13, "{told}");
     drop(placement);
 }
 
-/// Each ended ticket contributes one wait, here within the last finite histogram bound.
 #[tokio::test]
 async fn a_page_shows_the_tickets_of_an_admission_that_holds_requests() {
     let engine = holding();
@@ -302,17 +343,14 @@ async fn a_page_shows_the_tickets_of_an_admission_that_holds_requests() {
     drop(fitted);
     engine.sweep(Instant::now());
     assert_eq!(engine.turn(turned).await, Turn::Now);
-    // A turn that stands is held no more, and is no end yet.
     shows(0, 1, 0);
     let placed = place(Some(turned)).expect("its turn came");
     shows(0, 1, 1);
     drop(placed);
 }
 
-/// With ageing enabled, each band the admission holds gets an `aged` row, even without a threshold.
 #[tokio::test]
 async fn a_page_shows_a_starved_tickets_turn_as_aged() {
-    // Only priority -100 ages here.
     let queues = json!([
         { "priority": -101, "size": 8, "timeout_ms": 1000 },
         {
@@ -369,7 +407,6 @@ async fn a_page_shows_a_starved_tickets_turn_as_aged() {
     drop((placed, fitted));
 }
 
-/// Here the same admission name keeps its counts. Request rows follow the new mode.
 #[test]
 fn a_push_to_count_only_shows_the_ticket_it_frees_as_a_turn() {
     let engine = holding();
@@ -402,4 +439,157 @@ fn a_push_to_count_only_shows_the_ticket_it_frees_as_a_turn() {
     }
     assert!(!told.contains(r#"result="held""#), "{told}");
     drop(fitted);
+}
+
+#[test]
+fn a_full_session_table_counts_turned_away_keys_in_the_rendered_series() {
+    let manual = |generation: u64| {
+        let mut document = PolicySpec::preset("manual").expect("a built-in preset");
+        document.generation = generation;
+        AppliedSpec::validate_in(&document, &StageRegistry::builtin(), &[])
+            .expect("the document validates")
+    };
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(manual(1))));
+    let full_row = |count: u64| format!("smg_policy_session_table_full_total {count}");
+    let assert_full = |count: u64| {
+        let told = appended(engine);
+        assert_eq!(
+            times(&told, &full_row(count)),
+            1,
+            "expected {}: {told}",
+            full_row(count)
+        );
+    };
+
+    assert_full(0);
+
+    let list: Arc<[Arc<dyn Worker>]> = (0..2).map(|at| ready_worker(&url(at), MODEL)).collect();
+    let members = PublishedList::new(list);
+    let place = |key: &str, workers: &PublishedList| -> Result<String, Unplaced> {
+        let headers = [("x-smg-routing-key", key)];
+        let request = PlaceRequest {
+            headers: &headers,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(workers.lent()))
+        };
+        let mut placed = engine.place(&request)?;
+        let worker_url = placed.worker.url().to_owned();
+        placed.sent(Side::Single);
+        Ok(worker_url)
+    };
+
+    let held_worker = place("talk-held", &members).expect("held key places");
+
+    engine.standing_spec().engine().sessions().one_room_left();
+    let _ = place("talk-last", &members).expect("last key places");
+    assert_full(0);
+
+    let again = place("talk-held", &members).expect("held key stays pinned");
+    assert_eq!(again, held_worker);
+    assert_full(0);
+
+    let fresh = place("talk-new", &members).expect("new key is placed without a pin");
+    assert!(!fresh.is_empty());
+    assert_full(1);
+
+    let _ = place("talk-new-2", &members).expect("second new key is placed");
+    assert_full(2);
+
+    let empty_worker = ready_worker(&url(9), MODEL);
+    empty_worker.set_status(WorkerStatus::NotReady);
+    let unhealthy = PublishedList::new(Arc::from([empty_worker]));
+    assert!(matches!(
+        place("talk-shed-early", &unhealthy),
+        Err(Unplaced::Shed { .. })
+    ));
+    assert_full(2);
+
+    let kept = {
+        let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
+        document.generation = 2;
+        document.sessions.insert(
+            "sticky".to_owned(),
+            serde_json::from_value(json!({
+                "assignment": "delegate",
+                "inflight_cap": 65535
+            }))
+            .expect("a valid sessions rule"),
+        );
+        document.bindings[0].sessions = Some("sticky".to_owned());
+        AppliedSpec::validate_in(&document, &StageRegistry::builtin(), &[])
+            .expect("the document validates")
+    };
+    engine.apply(kept).expect("a higher generation");
+    assert_full(2);
+    assert!(matches!(
+        place("talk-shed-after-lookup", &unhealthy),
+        Err(Unplaced::Shed { .. })
+    ));
+    assert_full(3);
+}
+
+#[test]
+fn a_full_session_table_counts_both_covered_pair_sides_and_a_decode_call() {
+    use crate::{
+        document::spec::DecodePick,
+        engine::{PairAdmission, PairLists, PartnerClasses},
+    };
+
+    #[derive(Debug)]
+    struct Open;
+    impl PairAdmission for Open {
+        fn has_capacity(&self, _: usize) -> bool {
+            true
+        }
+
+        fn has_room(&self, _: usize) -> bool {
+            true
+        }
+    }
+
+    let mut document = PolicySpec::pair_presets("manual", "manual").expect("presets");
+    document.generation = 1;
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let manual = PolicySpec::preset("manual").expect("a built-in preset");
+    document.set_rule(0, manual.rule(0).cloned());
+    let applied = AppliedSpec::validate_in(&document, &StageRegistry::builtin(), &[])
+        .expect("the document validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+    let assert_full = |count: u64| {
+        let told = appended(engine);
+        let row = format!("smg_policy_session_table_full_total {count}");
+        assert_eq!(times(&told, &row), 1, "expected {row}: {told}");
+    };
+
+    let prefills = PublishedList::new(Arc::from([ready_worker(&url(0), MODEL)]));
+    let decodes = PublishedList::new(Arc::from([ready_worker(&url(1), MODEL)]));
+    let classes = PartnerClasses::number(1, [&[0][..]]);
+    let pair = PairLists::of(prefills.lent(), decodes.lent(), &classes, &Open);
+
+    // Fill the table to its bound: the prefill side takes the last slot, decode is turned away once.
+    engine.standing_spec().engine().sessions().one_room_left();
+    let fill_headers = [("x-smg-routing-key", "talk-fill")];
+    let fill_request = PlaceRequest {
+        headers: &fill_headers,
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
+    };
+    let mut filled = engine.place(&fill_request).expect("fill pair places");
+    filled.sent(Side::Prefill);
+    filled.sent(Side::Decode);
+    drop(filled);
+    assert_full(1);
+
+    // On a full table a pair counts both covered sides, and a decode call counts the decode side again.
+    let headers = [("x-smg-routing-key", "talk-pair")];
+    let request = PlaceRequest {
+        decode_again: true,
+        headers: &headers,
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
+    };
+    let mut placement = engine.place(&request).expect("full pair places");
+    assert_full(3);
+    placement.sent(Side::Prefill);
+    placement
+        .decode_again(&request)
+        .expect("decode call places");
+    assert_full(4);
 }

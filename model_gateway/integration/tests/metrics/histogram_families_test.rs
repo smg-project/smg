@@ -1,18 +1,8 @@
-//! A host that takes the handle `start_prometheus` returns and renders it by
-//! itself reads every histogram family with no `worker` label in that text.
-//!
-//! The gateway's own start asks the per-worker store to keep these families,
-//! because its scrape appends the store's text; a host that never asks keeps
-//! them with the exporter. No test of this binary asks, and the recorder is
-//! this binary's, installed once for all its tests (see `recorder()` in the
-//! group's `mod.rs`).
-
 use metrics::histogram;
 
 use crate::metrics::recorder;
 
-/// The histogram families the gateway records with no `worker` label.
-const FAMILIES: [&str; 31] = [
+const FAMILIES: [&str; 32] = [
     "router_mesh_sync_round_duration_seconds",
     "smg_cache_aware_match_ratio",
     "smg_discovery_sync_duration_seconds",
@@ -23,6 +13,7 @@ const FAMILIES: [&str; 31] = [
     "smg_mm_media_per_request",
     "smg_mm_processing_seconds",
     "smg_mm_request_images",
+    "smg_pd_admission_wait_seconds",
     "smg_pd_decode_ttft_seconds",
     "smg_pd_kv_transfer_duration_seconds",
     "smg_pd_prefill_admission_wait_seconds",
@@ -62,4 +53,39 @@ fn a_host_that_renders_the_handle_alone_reads_every_histogram_family() {
             "{family} left the exporter's text"
         );
     }
+}
+
+#[test]
+fn pd_admission_wait_renders_histogram_buckets() {
+    let handle = recorder();
+
+    histogram!("smg_pd_admission_wait_seconds", "case" => "buckets").record(0.1);
+
+    let body = handle.render();
+    let wait_lines: Vec<&str> = body
+        .lines()
+        .filter(|line| line.contains("smg_pd_admission_wait_seconds"))
+        .collect();
+
+    assert!(
+        wait_lines.contains(&"# TYPE smg_pd_admission_wait_seconds histogram"),
+        "smg_pd_admission_wait_seconds is not a histogram:\n{}",
+        wait_lines.join("\n")
+    );
+    assert!(
+        !wait_lines.iter().any(|line| line.contains("quantile=")),
+        "smg_pd_admission_wait_seconds still renders summary quantiles:\n{}",
+        wait_lines.join("\n")
+    );
+    assert!(
+        wait_lines
+            .contains(&"smg_pd_admission_wait_seconds_bucket{case=\"buckets\",le=\"0.05\"} 0"),
+        "missing le=0.05 bucket:\n{}",
+        wait_lines.join("\n")
+    );
+    assert!(
+        wait_lines.contains(&"smg_pd_admission_wait_seconds_bucket{case=\"buckets\",le=\"0.1\"} 1"),
+        "missing le=0.1 bucket:\n{}",
+        wait_lines.join("\n")
+    );
 }

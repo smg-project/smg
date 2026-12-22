@@ -1,8 +1,3 @@
-//! The cost of reading signals beside the rows: one decision under a
-//! scorer a host registers, which reads two signals of every row, at 8, 64
-//! and 512 rows. Ids: `engine/signals/read_two/<n>`. The cells are
-//! handed by hand, as a host that keeps no store hands them.
-
 #![expect(
     clippy::expect_used,
     reason = "the benchmark requires a valid policy to measure a decision"
@@ -23,7 +18,6 @@ use smg_grand_central::{
 
 use crate::reads_two::ReadsTwo;
 
-/// The decisions' instant on the host's clock.
 const NOW: u64 = 1_000_000;
 
 fn engine() -> Engine {

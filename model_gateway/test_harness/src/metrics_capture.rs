@@ -1,12 +1,9 @@
-//! The metrics one test case emits, rendered: a Prometheus recorder local to
-//! the case, around a current-thread runtime of its own.
+//! The metrics one test case emits, rendered through a Prometheus recorder local to the case.
 
 use std::future::Future;
 
 use metrics_exporter_prometheus::PrometheusBuilder;
 
-/// Run `case` on a current-thread runtime under a recorder local to the call and
-/// return the rendered `/metrics` text.
 #[expect(clippy::expect_used, reason = "test helper")]
 pub fn render_after<F, Fut>(case: F) -> String
 where
@@ -25,9 +22,6 @@ where
     handle.render()
 }
 
-/// The `_sum` or `_count` sample of the histogram `family` whose label set
-/// holds every fragment of `labels` (`endpoint="chat"`, say), parsed; None
-/// when the family was not emitted with those labels.
 pub fn sample(rendered: &str, family: &str, field: &str, labels: &[&str]) -> Option<f64> {
     let prefix = format!("{family}_{field}{{");
     rendered
@@ -41,7 +35,6 @@ pub fn sample(rendered: &str, family: &str, field: &str, labels: &[&str]) -> Opt
 mod tests {
     use super::sample;
 
-    /// Two series of one family, apart by their endpoint label.
     const RENDERED: &str = "# TYPE smg_router_ttft_seconds histogram\n\
         smg_router_ttft_seconds_sum{backend_type=\"regular\",endpoint=\"chat\"} 0.5\n\
         smg_router_ttft_seconds_count{backend_type=\"regular\",endpoint=\"chat\"} 1\n\

@@ -1,10 +1,3 @@
-//! Integration tests of the tokenizer wrapper on a tokenizer file
-//!
-//! The cases build a small BPE in the Llama family's style in code (the word mark, byte
-//! fallback, the strip decoder; `common::word_mark_bpe`), save it as a `tokenizer.json` and
-//! read it through the wrapper. Real vocabularies are pinned by the fixtures run
-//! (`bellwether_fixtures`); the last cases of this file test the hub download itself.
-
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -17,7 +10,6 @@ use llm_tokenizer::{
 
 use crate::common::{word_mark_bpe, EXPECTED_HASHES, TEST_PROMPTS, WORD_MARK_MERGES};
 
-/// The ids [`word_mark_bpe`] gives [`TEST_PROMPTS`].
 const EXPECTED_IDS: [&[u32]; 4] = [
     &[288, 275, 293, 277, 273, 290, 295],
     &[259, 71, 287, 275, 293, 277, 273, 290, 295],
@@ -30,7 +22,6 @@ const EXPECTED_IDS: [&[u32]; 4] = [
     ],
 ];
 
-/// Writes the cases' tokenizer, [`word_mark_bpe`], as `tokenizer.json` in `dir`.
 #[expect(clippy::expect_used, reason = "test helper — panics are intentional")]
 fn write_tokenizer_file(dir: &Path) -> PathBuf {
     let path = dir.join("tokenizer.json");
@@ -40,8 +31,6 @@ fn write_tokenizer_file(dir: &Path) -> PathBuf {
     path
 }
 
-/// The cases' tokenizer file in a directory of its own, which the caller keeps for as
-/// long as it reads the file.
 #[expect(clippy::expect_used, reason = "test helper — panics are intentional")]
 fn tokenizer_file() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::TempDir::new().expect("Failed to create temp dir");
@@ -54,17 +43,14 @@ const LONG_TEST_PROMPTS: [(&str, &str); 7] = [
     ("Tell me about the following text.", "Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum."),
     ("Tell me about the following text.", "Sed ut perspiciatis unde omnis iste natus error sit voluptatem accusantium doloremque laudantium, totam rem aperiam, eaque ipsa quae ab illo inventore veritatis et quasi architecto beatae vitae dicta sunt explicabo. Nemo enim ipsam voluptatem quia voluptas sit aspernatur aut odit aut fugit, sed quia consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt."),
     ("Tell me about the following text.", "Neque porro quisquam est, qui dolorem ipsum quia dolor sit amet, consectetur, adipisci velit, sed quia non numquam eius modi tempora incidunt ut labore et dolore magnam aliquam quaerat voluptatem."),
-    // Tennis-themed prompt for variety
     ("Tell me about the following text.", "In the ancient realm of Tennisia, the very magic of the land is drawn from the sport itself. Forehands light the skies, backhands carve the earth, and serves rumble like thunder across kingdoms. At the center of this balance lie four sacred Grand Slam relics: the Sapphire Trophy of Melbourne, the Emerald Chalice of Paris, the Ruby Crown of London, and the Diamond Orb of New York. Together, they keep the game's spirit alive.
     But the relics are scattered, guarded by champions of legendary skill. The first is the Fire King of Clay, ruler of the crimson courts, whose topspin arcs blaze high and heavy, scorching all who dare stand across from him. The second is the Tempest Trickster, master of the baseline fortress, whose footwork and precision can turn back any storm, and whose returns arrive as if pulled by invisible strings. The third is the Shadow-Dancer of the Highlands, a tactician who thrives in the long rallies of twilight, changing pace and spin until opponents lose their rhythm. The fourth and final guardian is a towering Diamond Titan, a net-charging colossus whose volleys shatter the air itself.
     Into this arena of gods steps the Silver-Wristed Knight — a player of impossible grace, whose game is an art form. His quest: to claim each relic not for glory, but to restore harmony to the rankings of the realm.
     He travels across the Kingdom of Clay, where the points stretch like marathons and the air tastes of iron; through the Grasslands of London, where the ball skids low and the margins are razor-thin; over the Hard Courts of the East, where rallies turn into duels of endurance; and finally to the Cathedral of Lights in New York, where night matches burn with fevered energy.
     Each battle is played under enchanted floodlights, the lines patrolled by spectral line judges whose calls are final. The crowd's roar swells with every break point, and the Silver-Wristed Knight's racket glows brightest when the match teeters at deuce. There are moments when doubt grips him — when his serve falters or his touch deserts him — but each challenge teaches a new stroke, culminating in the legendary Forehand of Dawn.
     When the last relic is claimed, he stands not as a conqueror but as a custodian of the game, knowing that rivalries forge the very magic he protects. The balance is restored — until the next season begins."),
-    // Emoji stress test
     ("Tell me about the following text.", "😀😃😄😁😆🥹😅😂🤣🥲☺️😊😇🙂🙃😉🤩😎 🤪🥳🤓🙄🤪😵👻"),
-    // Accented words: a character of more than one byte right after a letter token, whose
-    // first byte the stream holds back
+    // A multi-byte character right after a letter token, whose first byte the stream holds back.
     ("Tell me about the following text.", "A naïve café, déjà vu."),
 ];
 
@@ -240,7 +226,6 @@ fn test_stop_sequence_decoder() {
         ),
         ("Testing stop sequences.", ".", "Testing stop sequences"),
         ("No stop sequence here", "xyz", "No stop sequence here"),
-        // The stop word arrives in one token with the space before it
         ("deep learning is here", "is", "deep learning "),
     ];
 
@@ -270,7 +255,6 @@ fn test_stop_sequence_decoder() {
         }
 
         if !stopped {
-            // Flush any remaining text
             if let SequenceDecoderOutput::Text(text) = decoder.flush() {
                 output.push_str(&text);
             }
@@ -280,7 +264,6 @@ fn test_stop_sequence_decoder() {
             "Input: '{input}', Stop: '{stop_seq}', Output: '{output}', Expected: '{expected}'"
         );
 
-        // Each row is exact: the text before the stop word, and whether the decoder stopped
         assert_eq!(output, expected, "Stop sequence test failed for {input:?}");
         assert_eq!(
             stopped,
@@ -338,11 +321,9 @@ fn test_special_tokens() {
 
     let special_tokens = tokenizer.get_special_tokens();
 
-    // The file names a start and an end token
     assert!(special_tokens.bos_token.is_some());
     assert!(special_tokens.eos_token.is_some());
 
-    // An encoding that asks for special tokens starts with the start token
     let start = special_tokens
         .bos_token
         .as_deref()
@@ -360,10 +341,6 @@ fn test_special_tokens() {
     println!("Special tokens: {special_tokens:?}");
 }
 
-/// The file's BPE section says `byte_fallback`, so on the sentencepiece path
-/// the load builds no model and its listing answers in the model's place:
-/// `max_token_id` still counts the whole vocabulary (the three added tokens
-/// are below its last id), not just the empty model's added tokens.
 #[test]
 fn max_token_id_counts_the_vocabulary_of_an_unbuilt_model() {
     use llm_tokenizer::traits::Tokenizer as TokenizerTrait;
@@ -413,14 +390,11 @@ fn test_chat_template_discovery() {
 
     use tempfile::TempDir;
 
-    // Create a temporary directory with test files
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let dir_path = temp_dir.path();
 
-    // The cases' tokenizer file, written into the directory
     let tokenizer_path = write_tokenizer_file(dir_path);
 
-    // Test 1: With chat_template.jinja file
     let jinja_path = dir_path.join("chat_template.jinja");
     fs::write(&jinja_path, "{{ messages }}").expect("Failed to write chat template");
 
@@ -430,10 +404,8 @@ fn test_chat_template_discovery() {
         "Should load tokenizer with chat template"
     );
 
-    // Clean up for next test
     fs::remove_file(&jinja_path).ok();
 
-    // Test 2: With tokenizer_config.json containing chat_template
     let config_path = dir_path.join("tokenizer_config.json");
     fs::write(&config_path, r#"{"chat_template": "{{ messages }}"}"#)
         .expect("Failed to write config");
@@ -444,7 +416,6 @@ fn test_chat_template_discovery() {
         "Should load tokenizer with embedded template"
     );
 
-    // Test 3: No chat template
     fs::remove_file(&config_path).ok();
     let tokenizer = HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap());
     assert!(
@@ -459,20 +430,16 @@ fn test_load_chat_template_from_local_file() {
 
     use tempfile::TempDir;
 
-    // Test 1: Load tokenizer with explicit chat template path
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let dir_path = temp_dir.path();
 
-    // The cases' tokenizer file, written into the directory
     let tokenizer_path = write_tokenizer_file(dir_path);
 
-    // Create a chat template file
     let template_path = dir_path.join("my_template.jinja");
     let template_content = r"{% for message in messages %}{{ message.role }}: {{ message.content }}
 {% endfor %}";
     fs::write(&template_path, template_content).expect("Failed to write template");
 
-    // Load tokenizer with explicit template path
     let tokenizer = HuggingFaceTokenizer::from_file_with_chat_template(
         tokenizer_path.to_str().unwrap(),
         Some(template_path.to_str().unwrap()),
@@ -488,16 +455,11 @@ fn test_load_chat_template_from_local_file() {
 async fn test_tinyllama_embedded_template() {
     use llm_tokenizer::hub::download_tokenizer_from_hf;
 
-    // Skip in CI without HF_TOKEN
-
-    // Test 2: TinyLlama has chat template embedded in tokenizer_config.json
     match download_tokenizer_from_hf("TinyLlama/TinyLlama-1.1B-Chat-v1.0").await {
         Ok(cache_dir) => {
-            // Verify tokenizer_config.json exists
             let config_path = cache_dir.join("tokenizer_config.json");
             assert!(config_path.exists(), "tokenizer_config.json should exist");
 
-            // Load the config and check for chat_template
             let config_content =
                 std::fs::read_to_string(&config_path).expect("Failed to read config");
             assert!(
@@ -505,7 +467,6 @@ async fn test_tinyllama_embedded_template() {
                 "TinyLlama should have embedded chat_template in config"
             );
 
-            // Load tokenizer and verify it has chat template
             let tokenizer_path = cache_dir.join("tokenizer.json");
             let _tokenizer = HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap())
                 .expect("Failed to load tokenizer");
@@ -525,13 +486,11 @@ async fn test_tinyllama_embedded_template() {
 async fn test_qwen3_next_embedded_template() {
     use llm_tokenizer::hub::download_tokenizer_from_hf;
 
-    // Test 3: Qwen3-Next has chat template in tokenizer_config.json
     match download_tokenizer_from_hf("Qwen/Qwen3-Next-80B-A3B-Instruct").await {
         Ok(cache_dir) => {
             let config_path = cache_dir.join("tokenizer_config.json");
             assert!(config_path.exists(), "tokenizer_config.json should exist");
 
-            // Verify chat_template in config
             let config_content =
                 std::fs::read_to_string(&config_path).expect("Failed to read config");
             assert!(
@@ -539,7 +498,6 @@ async fn test_qwen3_next_embedded_template() {
                 "Qwen3-Next should have chat_template in tokenizer_config.json"
             );
 
-            // Load tokenizer
             let tokenizer_path = cache_dir.join("tokenizer.json");
             if tokenizer_path.exists() {
                 let _tokenizer = HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap())
@@ -558,15 +516,11 @@ async fn test_qwen3_next_embedded_template() {
 async fn test_qwen3_vl_json_template_priority() {
     use llm_tokenizer::hub::download_tokenizer_from_hf;
 
-    // Test 4: Qwen3-VL has both tokenizer_config.json template and chat_template.json
-    // Should prioritize chat_template.json
     match download_tokenizer_from_hf("Qwen/Qwen3-VL-235B-A22B-Instruct").await {
         Ok(cache_dir) => {
-            // Check for chat_template.json
             let json_template_path = cache_dir.join("chat_template.json");
             let has_json_template = json_template_path.exists();
 
-            // Also check tokenizer_config.json
             let config_path = cache_dir.join("tokenizer_config.json");
             assert!(config_path.exists(), "tokenizer_config.json should exist");
 
@@ -575,14 +529,12 @@ async fn test_qwen3_vl_json_template_priority() {
                     .expect("Failed to read chat_template.json");
                 println!("✓ Qwen3-VL: Found chat_template.json (should be prioritized)");
 
-                // Verify it contains jinja template
                 assert!(
                     !json_content.is_empty(),
                     "chat_template.json should contain template"
                 );
             }
 
-            // Load tokenizer - it should use the appropriate template
             let tokenizer_path = cache_dir.join("tokenizer.json");
             if tokenizer_path.exists() {
                 let _tokenizer = HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap())

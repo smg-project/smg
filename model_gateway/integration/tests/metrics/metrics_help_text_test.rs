@@ -1,15 +1,4 @@
-//! Every `smg_*` family on `/metrics` carries its `# HELP` text.
-//!
-//! Drives the real exporter the way the gateway does: `start_prometheus`
-//! installs the global recorder (so the descriptions have to land on the
-//! installed recorder, not the no-op one that precedes it), the metrics server
-//! serves the scrape, and a sample of families from every layer is recorded
-//! before the scrape is parsed.
-//!
-//! The recorder is this binary's, installed once for all its tests (see
-//! `recorder()` in the group's `mod.rs`).
-
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Duration};
 
 use smg::{
     observability::{
@@ -22,7 +11,6 @@ use smg_worker::metrics::writers::{Metrics as WorkerMetrics, WorkerHandles};
 
 use crate::metrics::recorder;
 
-/// Names of the `smg_` families announced by `# <marker> <name> ...` lines.
 fn families(body: &str, marker: &str) -> BTreeSet<String> {
     body.lines()
         .filter_map(|line| line.strip_prefix(marker))
@@ -45,9 +33,6 @@ async fn every_smg_family_has_help_text() {
     .await
     .expect("metrics server binds an ephemeral port");
 
-    // One family per layer: router, policy, PD, worker protection, retry,
-    // circuit breaker, KV events. The tokenizer families are recorded by the
-    // scrape handler itself.
     let worker = "grpc://worker-a:50051";
     Metrics::record_upstream_send_retry("http");
     Metrics::record_response_not_stored("foreground", "record");
@@ -56,6 +41,9 @@ async fn every_smg_family_has_help_text() {
     Metrics::record_worker_consistent_hashing_policy_branch("routing_key_hit");
     Metrics::record_worker_prefix_hash_policy_branch("ring_hit");
     WorkerMetrics::set_worker_routing_keys_active(&WorkerHandles::new(worker), 1);
+    Metrics::record_pd_admission_queue_entered();
+    Metrics::record_pd_admission_queue_exited();
+    Metrics::record_pd_admission_wait_duration(Duration::from_millis(5));
     Metrics::record_pd_admission_wait();
     Metrics::record_pd_admission_shed();
     Metrics::record_worker_overload_shed("selection");

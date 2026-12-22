@@ -57,14 +57,12 @@ const DEFAULT_ADMIN_LISTEN: &str = "0.0.0.0:30103";
     group = clap::ArgGroup::new("spec_source").required(true).multiple(false).args(["spec_file", "spec_store"])
 )]
 struct Cli {
-    // ==================== Identity ====================
     /// This controller's identity: the holder of the leases it takes and the
     /// name on its log lines (letters, digits, '.', '_' and '-'); under
     /// Kubernetes the pod name, read from HOSTNAME
     #[arg(long, env = "HOSTNAME", help_heading = "Identity")]
     controller_id: String,
 
-    // ==================== Listeners ====================
     /// The gateways' listener: Session, Decide and WatchWorkers
     #[arg(long, default_value = DEFAULT_GATEWAY_LISTEN, help_heading = "Listeners")]
     gateway_listen: SocketAddr,
@@ -89,8 +87,8 @@ struct Cli {
     /// Listeners (gateway, control, replication) that trust x-smg-principal
     /// without verification. Anyone who can reach one can act as any caller
     /// of its scopes. Use only on loopback or behind a mesh that verifies
-    /// callers. Omit listeners with a client CA. On an unlisted listener,
-    /// only Replicate can establish a principal from a verified client certificate
+    /// callers. Omit listeners with a client CA: those identify callers from
+    /// their verified client certificate
     #[arg(
         long,
         value_name = "LISTENER",
@@ -99,7 +97,6 @@ struct Cli {
     )]
     identity_as_told: Vec<String>,
 
-    // ==================== TLS ====================
     /// The server certificate chain (PEM) of every gRPC listener; comes with
     /// --tls-key
     #[arg(long, help_heading = "TLS")]
@@ -125,7 +122,6 @@ struct Cli {
     #[arg(long, help_heading = "TLS")]
     replication_client_ca: Option<PathBuf>,
 
-    // ==================== Election ====================
     /// The lease as a file on this host: the replicas of one host elect
     /// their leader over it; its directory must exist. Each renewal is a
     /// durable write: on a volume whose sync can take over a second the
@@ -176,7 +172,6 @@ struct Cli {
     #[arg(long, default_value_t = millis(ElectionSettings::default().renew_deadline), help_heading = "Election")]
     lease_renew_deadline_ms: u64,
 
-    // ==================== Load Monitoring ====================
     /// Seconds between two load polls of an engine whose stream is not
     /// serving it, and the freshness bound a pushed record must meet to
     /// stand in for the poll; the gateway's flag of the same name
@@ -247,7 +242,6 @@ struct Cli {
     #[arg(long, value_name = "DIR", help_heading = "Policy Spec")]
     spec_store: Option<PathBuf>,
 
-    // ==================== Shutdown ====================
     /// Seconds the listeners keep accepting after readiness fails, so the
     /// probes see the change first; at most half the grace period
     #[arg(long, default_value_t = Config::DEFAULT_SHUTDOWN_SETTLE.as_secs(), help_heading = "Shutdown")]
@@ -260,7 +254,6 @@ struct Cli {
     #[arg(long, default_value_t = Config::DEFAULT_SHUTDOWN_GRACE.as_secs(), help_heading = "Shutdown")]
     shutdown_grace_period_secs: u64,
 
-    // ==================== Runtime ====================
     /// Explicit async runtime worker-thread count, from 1 to 4096 (a
     /// refusal names the ceiling); a count above 4 x the CPUs available to
     /// the process starts with a warning. Leave unset for tokio's default
@@ -275,7 +268,6 @@ struct Cli {
     #[arg(long, default_value_t = default_decide_shards(), value_parser = clap::value_parser!(u16).range(1..=256), help_heading = "Runtime")]
     decide_shards: u16,
 
-    // ==================== Logging ====================
     /// Set the logging level of this binary's own crates; RUST_LOG, when
     /// set, replaces it whole
     #[arg(long, default_value = "info", value_parser = ["debug", "info", "warn", "error"], help_heading = "Logging")]
@@ -392,8 +384,6 @@ impl Cli {
             }
         }
 
-        // Each listener mounts one scope, so its credential rule is that
-        // scope's authority.
         let mounts = [
             ("gateway", self.gateway_listen, Scope::Gateway),
             ("control", self.control_listen, Scope::Control),
@@ -412,11 +402,8 @@ impl Cli {
                 }),
             })
             .collect();
-        // The milliseconds, where typed, are the interval, and the seconds
-        // are not read for it. A zero of the seconds is refused beside them
-        // all the same, as the gateway refuses it: the two programs take
-        // and refuse the same lines. Typed alone, a zero of the seconds
-        // reaches the configuration, whose check refuses it.
+        // A zero of the seconds is refused even when the milliseconds are set, as the gateway
+        // refuses it: the two programs take and refuse the same lines.
         let load_poll_interval = match self.load_monitor_interval_ms {
             Some(_) if self.load_monitor_interval == 0 => {
                 return Err(ConfigError::ZeroLoadPollInterval);

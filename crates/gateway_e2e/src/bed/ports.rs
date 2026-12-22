@@ -1,23 +1,22 @@
-//! The loopback ports this process hands to its beds.
-
 use std::{
     collections::BTreeSet,
     net::TcpListener,
     sync::{Mutex, PoisonError},
 };
+#[cfg(test)]
+use std::{collections::VecDeque, sync::Arc};
 
+#[cfg(test)]
+use anyhow::ensure;
 use anyhow::{Context, Result};
 
 use super::HOST;
 
-/// The ports handed to beds and not taken back. A port is free when it is
-/// picked, and the program it is for binds it a moment later. Until then the
-/// system may offer the same port again, and a bed that took it would answer
-/// in the first one's place.
+/// A port is free when picked and the program binds it a moment later; until then the system may
+/// offer it again, so handed ports are tracked.
 #[derive(Debug)]
 pub(crate) struct Handed(Mutex<BTreeSet<u16>>);
 
-/// The ports this process has handed to its beds.
 pub(crate) static HANDED: Handed = Handed::new();
 
 impl Handed {
@@ -25,16 +24,11 @@ impl Handed {
         Self(Mutex::new(BTreeSet::new()))
     }
 
-    /// `count` loopback ports that are free now, each a different one and
-    /// none handed to a bed that still stands. Every port stays bound while
-    /// the others are picked, and so does a port another bed holds, so that
-    /// the system does not offer it twice.
     pub(crate) fn pick(&'static self, count: usize) -> Result<Ports> {
-        // Declared first, so that a failure gives the ports back once the
-        // lock below is let go.
+        // Declared first, so that a failure gives the ports back once the lock below is let go.
         let mut ports = Ports {
             numbers: Vec::with_capacity(count),
-            from: self,
+            from: Source::Handed(self),
         };
         let mut handed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let mut listeners = Vec::new();
@@ -50,21 +44,51 @@ impl Handed {
     }
 }
 
-/// The ports handed to one bed. They go back when the bed is gone.
+#[derive(Debug, Clone)]
+pub(crate) enum Source {
+    Handed(&'static Handed),
+    #[cfg(test)]
+    Fixed(Arc<Mutex<VecDeque<u16>>>),
+}
+
+impl Source {
+    pub(crate) fn pick(&self, count: usize) -> Result<Ports> {
+        match self {
+            Self::Handed(handed) => handed.pick(count),
+            #[cfg(test)]
+            Self::Fixed(queue) => {
+                let mut queue = queue.lock().unwrap_or_else(PoisonError::into_inner);
+                ensure!(
+                    queue.len() >= count,
+                    "too few preset ports: needed {count}, had {}",
+                    queue.len()
+                );
+                let numbers = queue.drain(..count).collect();
+                Ok(Ports {
+                    numbers,
+                    from: self.clone(),
+                })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn preset(numbers: impl IntoIterator<Item = u16>) -> Source {
+    Source::Fixed(Arc::new(Mutex::new(numbers.into_iter().collect())))
+}
+
 #[derive(Debug)]
 pub(crate) struct Ports {
     numbers: Vec<u16>,
-    /// Where they were handed, and where they go back.
-    from: &'static Handed,
+    from: Source,
 }
 
 impl Ports {
-    /// The port numbers, in the order they were picked.
     pub(crate) fn numbers(&self) -> &[u16] {
         &self.numbers
     }
 
-    /// `count` ports more, picked as the first were and handed to the same bed.
     pub(crate) fn pick_more(&mut self, count: usize) -> Result<Vec<u16>> {
         let mut picked = self.from.pick(count)?;
         // Moved out, so that `picked` gives none of them back when it goes.
@@ -76,9 +100,15 @@ impl Ports {
 
 impl Drop for Ports {
     fn drop(&mut self) {
-        let mut handed = self.from.0.lock().unwrap_or_else(PoisonError::into_inner);
-        for port in &self.numbers {
-            handed.remove(port);
+        match &self.from {
+            Source::Handed(from) => {
+                let mut handed = from.0.lock().unwrap_or_else(PoisonError::into_inner);
+                for port in &self.numbers {
+                    handed.remove(port);
+                }
+            }
+            #[cfg(test)]
+            Source::Fixed(_) => {}
         }
     }
 }

@@ -14,11 +14,8 @@ use super::{
 };
 use crate::routers::common::snapshot::WorkerRegistry;
 
-/// The tokens a spec resolves for a modality, as `(text, id)` pairs, the
-/// anchor first.
 type Tokens = &'static [(&'static str, u32)];
 
-/// `count` image parts, each at its own URL.
 pub(crate) fn image_urls(count: usize) -> MediaPlan {
     MediaPlan::new((0..count).map(|i| MediaContentPart::ImageUrl {
         url: format!("https://example.com/{i}.png").into(),
@@ -28,10 +25,8 @@ pub(crate) fn image_urls(count: usize) -> MediaPlan {
     }))
 }
 
-/// Placeholder preparation records the spec's answer to whether the language
-/// model reads the grid tensors: MiniMax M3's reads none of them, Qwen2-VL's
-/// reads them, and a plan or a placeholder set no spec answered for keeps
-/// `true`, the answer that keeps the refusal of a language-model-only decode.
+/// A plan or a placeholder set no spec answered for keeps `true`, the answer that keeps the refusal
+/// of a language-model-only decode.
 #[tokio::test]
 async fn placeholder_preparation_records_whether_the_language_model_reads_the_grids() {
     assert!(MediaPlan::default().language_model_reads_grids());
@@ -68,7 +63,7 @@ async fn placeholder_preparation_records_whether_the_language_model_reads_the_gr
             MultimodalComponents::new(registry, None, None, &MultimodalSettings::default())
                 .unwrap();
         let tokenizer = MockTokenizer::new().with_tokens(tokens);
-        let placeholders = prepare_placeholder_tokens_with_env(
+        let (placeholders, _) = prepare_placeholder_tokens_with_env(
             &image_urls(1),
             model_id,
             &tokenizer,
@@ -90,7 +85,6 @@ async fn placeholder_preparation_records_whether_the_language_model_reads_the_gr
     }
 }
 
-/// `count` fetchable parts of `modality`.
 fn media_urls(modality: Modality, count: usize) -> MediaPlan {
     match modality {
         Modality::Video => MediaPlan::new((0..count).map(|i| MediaContentPart::VideoUrl {
@@ -108,8 +102,6 @@ fn media_urls(modality: Modality, count: usize) -> MediaPlan {
     }
 }
 
-/// A three-modality checkpoint's config, its token ids nested as the
-/// family's checkpoints nest them.
 fn omni_config() -> serde_json::Value {
     serde_json::json!({
         "model_type": "qwen3_omni_moe",
@@ -121,8 +113,6 @@ fn omni_config() -> serde_json::Value {
     })
 }
 
-/// A Gemma 4 checkpoint's config: the image anchor with its begin and end
-/// markers, and the video anchor.
 fn gemma4_config() -> serde_json::Value {
     serde_json::json!({
         "model_type": "gemma4",
@@ -133,8 +123,6 @@ fn gemma4_config() -> serde_json::Value {
     })
 }
 
-/// A Nemotron Omni checkpoint's config: the geometry the family's
-/// processors implement and the sound encoder's parameters.
 fn nemotron_omni_config() -> serde_json::Value {
     serde_json::json!({
         "model_type": "NemotronH_Nano_Omni_Reasoning_V3",
@@ -152,9 +140,6 @@ fn nemotron_omni_config() -> serde_json::Value {
     })
 }
 
-/// The limit the model's workers advertise for their engine refuses a plan
-/// above it before any placeholder work, naming the limit and the engine's
-/// knob; without one the same plan goes on into the spec's own resolution.
 #[tokio::test]
 async fn placeholder_preparation_holds_the_plan_to_the_engines_limits() {
     let components = MultimodalComponents::new(
@@ -201,9 +186,6 @@ async fn placeholder_preparation_holds_the_plan_to_the_engines_limits() {
             && error.contains("the engine's --limit-mm-per-prompt"),
         "{error}"
     );
-    // Without an engine limit the plan passes the count check and reaches
-    // the placeholder resolution (which the mock tokenizer, lacking the
-    // token, then refuses).
     let error = prepare_placeholder_tokens_with_env(
         &plan,
         "org/llava",
@@ -221,12 +203,6 @@ async fn placeholder_preparation_holds_the_plan_to_the_engines_limits() {
     assert!(!error.contains("limit of"), "{error}");
 }
 
-/// The specs that declare images without a count of their own leave the
-/// bound to the engine's advertised limit and the router's knobs: for
-/// each family, with neither a request above the count the spec used to
-/// declare goes through, and the flag and the engine's limit still refuse
-/// it, each naming itself. A row's tokens are the ones the spec resolves
-/// for images, the anchor first.
 #[tokio::test]
 async fn the_specs_without_an_image_count_of_their_own_leave_the_bound_to_the_engine_and_the_knobs()
 {
@@ -325,6 +301,7 @@ async fn the_specs_without_an_image_count_of_their_own_leave_the_bound_to_the_en
                     |_| None,
                 )
                 .await
+                .map(|(p, _)| p)
             }
         };
 
@@ -363,13 +340,6 @@ async fn the_specs_without_an_image_count_of_their_own_leave_the_bound_to_the_en
     }
 }
 
-/// The specs that declare video or audio without a count of their own
-/// leave the bound to the engine's advertised limit and the router's
-/// environment override: for each family and modality, with neither a
-/// request above the count the spec used to declare goes through and
-/// resolves the family's placeholder, and the override and the engine's
-/// limit still refuse it, each naming itself. A row's tokens are the ones
-/// the spec resolves for the modality, the anchor first.
 #[tokio::test]
 async fn the_specs_without_a_video_or_audio_count_of_their_own_leave_the_bound_to_the_engine_and_the_env(
 ) {
@@ -514,6 +484,7 @@ async fn the_specs_without_a_video_or_audio_count_of_their_own_leave_the_bound_t
                     move |requested| if requested == modality { env } else { None },
                 )
                 .await
+                .map(|(p, _)| p)
             }
         };
 
@@ -541,7 +512,6 @@ async fn the_specs_without_a_video_or_audio_count_of_their_own_leave_the_bound_t
             "{model_id} {modality}: {error}"
         );
 
-        // The engine whose servicer advertises this modality's limit.
         let runtime = if modality == Modality::Audio {
             RuntimeType::Sglang
         } else {
@@ -604,7 +574,6 @@ fn media_plan_preserves_media_order_and_counts() {
     ));
 }
 
-/// An image part at `url`.
 fn image_at(url: &str) -> MediaContentPart {
     MediaContentPart::ImageUrl {
         url: url.to_string().into(),
@@ -614,7 +583,6 @@ fn image_at(url: &str) -> MediaContentPart {
     }
 }
 
-/// An image part that carries its bytes.
 fn image_bytes() -> MediaContentPart {
     MediaContentPart::ImageData {
         data: vec![1, 2, 3],
@@ -624,7 +592,6 @@ fn image_bytes() -> MediaContentPart {
     }
 }
 
-/// An audio part at `url`.
 fn audio_at(url: &str) -> MediaContentPart {
     MediaContentPart::AudioUrl {
         url: url.to_string().into(),
@@ -632,9 +599,6 @@ fn audio_at(url: &str) -> MediaContentPart {
     }
 }
 
-/// A plan's source class is `none` without media, `inline` for `data:`
-/// URLs and carried bytes, `remote` for fetched URLs and `hybrid` for a
-/// mix, read over every modality: the class is the request's.
 #[test]
 fn a_plans_source_class_is_none_inline_remote_or_hybrid_over_every_modality() {
     assert_eq!(MediaPlan::new([]).source_class(), "none");
@@ -669,9 +633,6 @@ fn a_plans_source_class_is_none_inline_remote_or_hybrid_over_every_modality() {
     );
 }
 
-/// The images a request is observed with are the plan's image items:
-/// text is no media, and a part of another modality changes the class,
-/// not the count.
 #[test]
 fn a_plan_counts_its_images_apart_from_its_source_class() {
     let text = || MediaContentPart::Text {
@@ -731,7 +692,6 @@ fn rendered_markers_become_their_anchor_in_text_prompts() {
         ),
         "a<SPECIAL_30>\nb <SPECIAL_30><audio>"
     );
-    // A text-only request carries no placeholders.
     assert_eq!(
         anchor_rendered_markers(None, &PromptEncoding::FromText, text.to_string()),
         text
@@ -751,7 +711,6 @@ fn components(mode: MmProcessingMode) -> MultimodalComponents {
     components
 }
 
-/// A registry holding one worker of `runtime` for model "m".
 fn fleet(runtime: RuntimeType) -> WorkerRegistry {
     use openai_protocol::model_card::ModelCard;
     use smg_worker::identity::basic::{ConnectionMode, WorkerType};
@@ -772,9 +731,6 @@ fn fleet(runtime: RuntimeType) -> WorkerRegistry {
     registry
 }
 
-/// A spec emitting packed inputs applies only to a fleet that reads them:
-/// on TokenSpeed it anchors each modality and rewrites the template's
-/// `<video>`; behind another engine the model is handled as having no spec.
 #[tokio::test]
 async fn a_packed_spec_applies_only_to_a_fleet_that_reads_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -843,6 +799,7 @@ async fn a_packed_spec_applies_only_to_a_fleet_that_reads_it() {
                 |_| None,
             )
             .await
+            .map(|(p, _)| p)
         }
     };
 
@@ -871,10 +828,6 @@ async fn a_packed_spec_applies_only_to_a_fleet_that_reads_it() {
     }
 }
 
-/// A model whose family has no registry spec: the router refuses it only
-/// where it would process the media itself; under worker (or auto)
-/// placement the request is marked worker-only, every modality counts as
-/// expandable by the worker, and the router checks no anchors of its own.
 #[tokio::test]
 async fn a_model_without_a_spec_is_worker_only_unless_the_router_must_process() {
     let dir = tempfile::tempdir().unwrap();
@@ -893,7 +846,7 @@ async fn a_model_without_a_spec_is_worker_only_unless_the_router_must_process() 
     }]);
 
     for mode in [MmProcessingMode::Worker, MmProcessingMode::Auto] {
-        let placeholders = prepare_placeholder_tokens_with_env(
+        let (placeholders, _) = prepare_placeholder_tokens_with_env(
             &plan,
             "m6",
             &tokenizer,
@@ -909,8 +862,6 @@ async fn a_model_without_a_spec_is_worker_only_unless_the_router_must_process() 
         assert!(placeholders.is_worker_only(), "{mode:?}");
         assert!(placeholders.worker_expandable(Modality::Image), "{mode:?}");
         assert!(placeholders.get(Modality::Image).is_none(), "{mode:?}");
-        // The template rendered the engine's own placeholders (or none the
-        // router knows of): nothing to check here, the engine checks.
         validate_rendered_media_anchors(&plan, &placeholders, &tokenizer, &[1, 2, 3])
             .expect("no anchors of the router's own to verify");
     }
@@ -938,11 +889,6 @@ async fn a_model_without_a_spec_is_worker_only_unless_the_router_must_process() 
     assert!(message.contains("--mm-processing worker"), "{message}");
 }
 
-/// Registry failures the request brings are typed as the request's: a
-/// modality the spec does not take, or more items than its limit. A config
-/// field the model's files lack, a token its vocabulary lacks and a
-/// modality counted twice (the plan counts each once) are typed as the
-/// deployment's.
 #[test]
 fn registry_failures_are_typed_by_who_can_fix_them() {
     let typed = |error: ModelRegistryError| {
@@ -986,7 +932,6 @@ fn registry_failures_are_typed_by_who_can_fix_them() {
     );
 }
 
-/// A chat request with one image part, its `max_long_side_pixel` as `cap`.
 fn image_chat_plan(cap: Option<serde_json::Value>) -> MediaPlan {
     let mut image_url = serde_json::json!({"url": "https://invalid.example/image.png"});
     if let Some(cap) = cap {
@@ -1055,6 +1000,7 @@ async fn image_placeholders(
         |_| None,
     )
     .await
+    .map(|(p, _)| p)
 }
 
 #[tokio::test]

@@ -71,7 +71,7 @@ class Workloads(unittest.TestCase):
             setup = rebuild.split("let decide", 1)[0]
             self.assertIn("set_registry(", setup)
         with self.subTest(step="list"):
-            self.assertIn("published(workers)", rebuild)
+            self.assertIn("published_with(workers, host.list.summary().cloned())", rebuild)
             self.assertNotIn("host.place(", rebuild)
             self.assertEqual(rebuild.count(".place("), 1)
         with self.subTest(step="catalog"):
@@ -132,6 +132,29 @@ class Workloads(unittest.TestCase):
                 keys = [mix(turn) % tenants for turn in range(long + CALLER_WARM)]
                 added = len(set(keys)) - len(set(keys[: short + CALLER_WARM]))
                 self.assertEqual(added, long - short)
+
+    def test_planted_strings_are_allocated_after_validation_and_not_while_parsing(self):
+        source = BENCH.with_suffix(".rs").read_text()
+        parse = source.split("fn run() -> Run {", 1)[1].split("\n}\n", 1)[0]
+        main = source.split("fn main() {", 1)[1]
+        first_dispatch = min(main.index(f"{kind}::runs(&run)") for kind in ("pair", "encode"))
+        self.assertNotIn("plant()", parse)
+        self.assertIn("plant();", main[main.index("threads::fits(&run)") : first_dispatch])
+
+    def test_session_affinity_pinned_republishes_after_apply_and_pins_forever(self):
+        source = BENCH.with_suffix(".rs").read_text()
+        main = source.split("fn main() {", 1)[1]
+        self.assertNotIn('"session_affinity_pinned"', main)
+        self.assertIn("run.cell.seeds", main)
+        seed_fn = source.split("fn seed_pinned_sessions(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("mut host: Host", seed_fn)
+        after_apply = seed_fn.split(".apply(", 1)[1]
+        republish = "published_with(workers, host.list.summary().cloned())"
+        self.assertIn(republish, after_apply)
+        self.assertIn("SessionExpiry::Never", after_apply)
+        self.assertLess(after_apply.index(republish), after_apply.index(".place("))
+        seed_spec = source.split("fn session_affinity_seed(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("ttl_s = u32::MAX", seed_spec)
 
 
 @unittest.skipUnless("IN_PROCESS" in os.environ, "requires the in_process benchmark")
@@ -330,6 +353,17 @@ class InProcess(unittest.TestCase):
                 self.assertIn(f"warmup_conversions={expected}", words)
                 self.assertIn("conversions=0", words)
 
+    def test_two_runs_of_a_drawing_cell_make_the_same_allocator_calls(self):
+        plain = next(cell for cell in cells()["cell"] if cell["name"] == "plain")
+        # At 10,000 decisions the rate's four decimals are the count itself.
+        line = plain["args"].replace("{workers}", "64").replace("{count}", "10000")
+        rates = set()
+        for _ in range(8):
+            run = self.bench(*line.split())
+            self.assertEqual(run.returncode, 0, run.stderr)
+            rates.update(w for w in run.stdout.split() if w.startswith("allocations_per_decision="))
+        self.assertEqual(len(rates), 1, rates)
+
     def test_refusals_before_a_pick_can_leave_the_list_partly_read(self):
         for limit, workers, mode, converted in [
             ("admission", 8, "enforce", 1),
@@ -382,6 +416,175 @@ class InProcess(unittest.TestCase):
                 self.refuses(
                     "--tenants", "1", "--entry", "place", "--limit", "tenant", "--cell", name
                 )
+
+    def test_planted_strings_leave_a_counted_run_as_it_is_and_a_clock_run_refuses_them(self):
+        for name in ("power_of_two", *CUSTOM_LOOPS):
+            with self.subTest(cell=name):
+                run = self.bench("--planted", "13", "--cell", name)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIn("planted=13", run.stdout.split())
+                self.assertIn("decisions=2", run.stdout.split())
+        self.refuses("--planted", "13", "--cell", "power_of_two", "--seconds", "1")
+        cleared = self.bench(
+            "--planted", "13", "--planted", "0", "--cell", "power_of_two", "--seconds", "1"
+        )
+        self.assertEqual(cleared.returncode, 0, cleared.stderr)
+        self.assertIn("seconds=1", cleared.stdout.split())
+        self.assertFalse(any(word.startswith("planted=") for word in cleared.stdout.split()))
+
+    def test_pair_decode_later_rejects_unexercised_switches(self):
+        for switch, value, extra in [
+            ("--admission", "held", ""),
+            ("--limit", "admission", ""),
+            ("--publish-ms", "10", "--upkeep-thread 1"),
+            ("--hosts", "2", ""),
+            ("--engines", "2", ""),
+            ("--no-capacity", "half", ""),
+        ]:
+            with self.subTest(switch=switch, value=value):
+                self.refuses(switch, value, "--cell", "pair_decode_later", *extra.split())
+        run = self.bench("--cell", "pair_decode_later")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("entry=decide_decode", run.stdout.split())
+
+    def test_pair_capacity_and_room_shares_run_and_reject_out_of_range_or_conflicting_flags(self):
+        for share in ("none", "one-in-eight", "half", "all-but-one", "all"):
+            for line in [
+                f"--cell pair_round_robin --entry place --live-gates 1 --no-capacity {share}",
+                f"--cell pair_power_of_two --entry place --live-gates 1 --refused-set 1 --no-capacity {share}",
+                f"--cell pair_power_of_two --entry place --live-gates 1 --refused-set 1 --no-room {share}",
+                f"--cell pair_round_robin --entry decide_at --live-gates 1 --no-capacity {share}",
+                f"--cell pair_power_of_two --entry decide_at --no-room {share}",
+                f"--cell pair_power_of_two --entry decide_at --no-capacity {share}",
+            ]:
+                with self.subTest(share=share, line=line):
+                    run = self.bench(*line.split())
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertIn("decisions=2", run.stdout.split())
+        for switch, value, line in [
+            ("--no-capacity", "9", "--cell pair_round_robin --entry place --live-gates 1"),
+            ("--no-room", "9", "--cell pair_power_of_two --entry place --live-gates 1"),
+            ("--no-capacity", "half", "--cell power_of_two --entry place"),
+            (
+                "--no-capacity",
+                "half",
+                "--cell pair_round_robin --entry place --refused limit",
+            ),
+            (
+                "--no-room",
+                "all",
+                "--cell pair_power_of_two --entry place --refused limit",
+            ),
+            (
+                "--no-room",
+                "1",
+                "--cell pair_power_of_two --entry place --refused limit",
+            ),
+            (
+                "--live-gates",
+                "1",
+                "--cell pair_round_robin --entry place --refused limit",
+            ),
+            (
+                "--no-capacity",
+                "1",
+                "--cell pair_round_robin --entry place_held",
+            ),
+            (
+                "--no-capacity",
+                "all-but-one",
+                "--cell pair_round_robin --entry place_but_first",
+            ),
+            (
+                "--no-capacity",
+                "all-but-one",
+                "--cell pair_round_robin --entry place_but_first_kept",
+            ),
+            (
+                "--no-capacity",
+                "half",
+                "--cell pair_round_robin --entry place_but_first --labels 4",
+            ),
+            (
+                "--no-capacity",
+                "half",
+                "--cell pair_round_robin_on_runtime --entry place_but_first --labels 3",
+            ),
+            (
+                "--no-capacity",
+                "all",
+                "--cell pair_power_of_two --entry place --live-gates 1 --refused-set 1 --flips 1",
+            ),
+        ]:
+            with self.subTest(switch=switch, value=value, line=line):
+                self.refuses(switch, value, *line.split())
+
+    def test_prepared_takes_a_conversation_cell_and_the_runs_decisions_at_the_least(self):
+        for name in ("power_of_two", "pair_round_robin", "encode_round_robin"):
+            with self.subTest(cell=name):
+                self.refuses("--prepared", "60", "--cell", name)
+        self.refuses("--prepared", "1", "--cell", "cache_aware")
+
+    def test_a_count_past_the_token_ids_is_refused_before_a_caller_starts(self):
+        # The bench is built with no overflow checks: a count that wrapped would pass,
+        # and the caller that then stops alone leaves the run waiting for it.
+        for switch in ("--prepared", "--decisions", "--callers"):
+            with self.subTest(switch=switch):
+                self.refuses(switch, str(2**64 - 1), "--cell", "cache_aware")
+
+    def test_runs_of_two_lengths_prepare_the_same_conversations_under_one_prepared(self):
+        # A caller's 256 untimed turns and the 60 prepared, at 17 turns a conversation: 19.
+        # With no `--prepared`, a run of 2 decisions prepares its own 258 turns: 16.
+        for name in ("cache_aware", "cache_aware_held", "pair_cache_aware_conversations"):
+            for switches, length, built in [
+                # The bench reads switches in order, so each order catches its own slip:
+                # `--decisions` first, a raise to the prepared count where `--prepared` is read;
+                # `--prepared` first, a check made there against the default 1,000,000.
+                ("--decisions 2 --prepared 60", 2, 19),
+                ("--prepared 60 --decisions 2", 2, 19),
+                ("--decisions 60 --prepared 60", 60, 19),
+                ("--decisions 2", 2, 16),
+            ]:
+                with self.subTest(cell=name, switches=switches):
+                    run = self.bench("--cell", name, *switches.split())
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    counts = ("decisions=", "conversations=", "indexed=")
+                    index = [f"indexed={built}"] if name == "cache_aware_held" else []
+                    self.assertEqual(
+                        [word for word in run.stdout.split() if word.startswith(counts)],
+                        [f"decisions={length}", f"conversations={built}", *index],
+                    )
+
+    def test_a_cell_runs_at_the_sizes_it_states_and_is_refused_one_past_them(self):
+        table = cells()
+        stated = [
+            (cell, cell[key], past)
+            for cell in table["cell"]
+            for key, past in [("smallest_size", -1), ("largest_size", 1)]
+            if key in cell
+        ]
+        self.assertTrue(stated)
+        for cell, bound, past in stated:
+            short = cell.get("counts", table["counts"])[0]
+            for size in (bound, bound + past):
+                with self.subTest(cell=cell["name"], size=size):
+                    line = cell["args"].replace("{workers}", str(size))
+                    run = self.bench(*line.replace("{count}", str(short)).split())
+                    if size == bound:
+                        self.assertEqual(run.returncode, 0, run.stderr)
+                        self.assertIn(f"decisions={short}", run.stdout.split())
+                    else:
+                        self.assertNotEqual(run.returncode, 0, run.stdout)
+                        self.assertNotIn("decisions=", run.stdout)
+
+    def test_session_affinity_pinned_scores_seeded_pins_and_refuses_new_keys(self):
+        run = self.bench("--cell", "session_affinity_pinned", "--entry", "place_keyed")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("decisions=2", run.stdout.split())
+        self.assertIn("entry=place_keyed", run.stdout.split())
+        self.refuses(
+            "--new-keys", "1", "--cell", "session_affinity_pinned", "--entry", "place_keyed"
+        )
 
 
 if __name__ == "__main__":

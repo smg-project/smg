@@ -1,5 +1,3 @@
-//! End-to-end HTTP router tests for opt-in per-tenant token usage metrics.
-
 use std::{
     future::Future,
     sync::{
@@ -440,7 +438,6 @@ fn client_disconnect_mid_stream_records_interrupted() {
                 sock.write_all(chunk).await.unwrap();
                 sock.write_all(b"\r\n").await.unwrap();
                 sock.flush().await.unwrap();
-                // Wait until SMG drops its upstream body stream on client disconnect.
                 let mut buf = [0u8; 16];
                 let _ = sock.read(&mut buf).await;
                 let _ = closed_tx.send(());
@@ -723,7 +720,6 @@ fn non_sse_stream_response_distinguishes_clean_unreported_from_interrupted_cut()
     );
 }
 
-/// A buffered JSON body the worker cuts after its 200 head, counting hits.
 fn cut_json_app(hits: Arc<AtomicUsize>) -> axum::Router {
     axum::Router::new().route(
         "/v1/chat/completions",

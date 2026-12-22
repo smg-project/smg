@@ -1,15 +1,5 @@
-//! The answers to a candidate pool whose every routable worker is vetoed, by the
-//! overload thresholds or by the liveness tracker: by default the request
-//! steers to the least-loaded of them ([`fallback_if_all_vetoed`]); under
-//! `--worker-overload-shed` an all-overloaded pool is refused with a distinct
-//! 503 ([`shed_if_all_overloaded`]) while a liveness veto still steers.
-//! Nothing here runs while some routable worker is free of both vetoes: such workers
-//! are simply left out of selection.
-//!
-//! The verdict is taken from the candidate pool the caller selected over, never
-//! from the model index: selection narrows by worker type and transport first,
-//! and a whole-model predicate would miss a saturated PD side, a mixed-transport
-//! model, or the model-less wildcard.
+//! The verdict comes from the candidate pool the caller selected over, never the model index: a
+//! whole-model predicate misses a saturated PD side, mixed transport, or the wildcard.
 
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -17,10 +7,11 @@ use std::sync::{
 };
 
 use axum::{
-    http::{header::RETRY_AFTER, HeaderValue},
+    http::{header::RETRY_AFTER, HeaderValue, StatusCode},
     response::Response,
 };
 use rand::RngExt;
+use smg_grand_central::engine::RefusalBlock;
 use smg_worker::{
     health::overload::{
         BRANCH_ALL_OVERLOADED_FALLBACK, BRANCH_ALL_OVERLOADED_SHED, BRANCH_ALL_STALLED_FALLBACK,
@@ -28,48 +19,43 @@ use smg_worker::{
         STAGE_PD_ADMISSION, STAGE_SELECTION,
     },
     identity::basic::Worker,
+    runtime::RoutingState,
 };
 use tracing::debug;
 
 use crate::{
     observability::metrics::Metrics,
-    routers::{common::retry::mark_non_retryable, error},
+    routers::{
+        common::{placement, retry::mark_non_retryable},
+        error,
+    },
 };
 
-/// Retry-After seconds advertised on every shed: the load-monitor poll
-/// interval, since the veto provably cannot clear faster. Process-wide because
-/// the shed helpers are free functions called from every router; the value is
-/// a client hint, not a correctness input. Default matches the config default.
+/// Retry-After seconds on every shed: the load-monitor poll interval, since a veto cannot clear
+/// faster.
 static SHED_RETRY_AFTER_SECS: AtomicU64 = AtomicU64::new(10);
 
 /// Client-visible, gateway-owned code for a worker-overload-protection shed.
-///
-/// This deliberately covers both an all-overloaded candidate pool and the
-/// selection-to-dispatch re-check, where another worker may still be eligible.
-pub(crate) const WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE: &str =
-    "worker_overload_protection_shed";
+pub(crate) use smg_external_router::error::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE;
 
-/// Latch the poll interval the shed responses advertise. Called once at
-/// startup when the load monitor is built.
+/// Sets the Retry-After seconds that shed responses advertise, raised to at least 1.
 pub fn set_shed_retry_after_secs(secs: u64) {
     SHED_RETRY_AFTER_SECS.store(secs.max(1), Ordering::Relaxed);
 }
 
-/// Ready and permitted by the circuit breaker, before overload/liveness vetoes.
 pub(crate) fn routable_but_for_veto(worker: &dyn Worker) -> bool {
     worker.is_healthy() && worker.circuit_breaker_can_execute()
 }
 
 /// Whether every otherwise-routable worker in a non-empty pool is overloaded.
 ///
-/// `candidates` is the pool *before* the `is_available()` filter, narrowed by
-/// exactly the worker-type / connection-mode filter selection used. Unhealthy
-/// or circuit-blocked workers must not suppress the verdict on the ready pool.
+/// `candidates` is the pool *before* the `is_available()` filter, narrowed by exactly the
+/// worker-type / connection-mode filter selection used. Unhealthy or circuit-blocked workers must
+/// not suppress the verdict on the ready pool.
 pub fn all_overloaded(candidates: &[Arc<dyn Worker>]) -> bool {
     selection_overloaded(candidates, false)
 }
 
-/// A binding may restrict the pool or replace worker flags with a load limit.
 pub(crate) fn selection_overloaded(
     candidates: &[Arc<dyn Worker>],
     saturated_by_policy: bool,
@@ -81,13 +67,8 @@ pub(crate) fn selection_overloaded(
     ready.peek().is_some() && (saturated_by_policy || ready.all(|w| w.is_overloaded()))
 }
 
-/// Shed when every worker selection could have used is flagged overloaded
-/// and shedding is on (`--worker-overload-shed`, `shedding`).
-///
-/// `None` means the pool is not all-overloaded, or shedding is off and the
-/// caller steers through [`fallback_if_all_vetoed`] instead; either way
-/// the caller's existing not-found / unavailable answer stands when nothing
-/// is routable.
+/// `None` when not all-overloaded or shedding is off; the caller then steers through
+/// [`fallback_if_all_vetoed`], or with nothing routable its not-found answer stands.
 pub fn shed_if_all_overloaded(
     candidates: &[Arc<dyn Worker>],
     model_id: &str,
@@ -97,20 +78,21 @@ pub fn shed_if_all_overloaded(
 }
 
 pub(crate) fn selection_shed(model_id: &str) -> Response {
+    selection_shed_with(model_id, None)
+}
+
+pub(crate) fn selection_shed_with(model_id: &str, block: Option<&RefusalBlock>) -> Response {
     shed(
         BRANCH_ALL_OVERLOADED_SHED,
         STAGE_SELECTION,
         "none",
         format!("All workers for model '{model_id}' are overloaded"),
+        block,
     )
 }
 
-/// Whether every otherwise-routable worker in a non-empty pool is vetoed, by
+/// Whether `candidates` hold a healthy, circuit-closed worker and every such worker is vetoed, by
 /// the overload flag or by the liveness tracker (`Worker::stall_reason`).
-///
-/// `candidates` is the pool *before* the `is_available()` filter, narrowed by
-/// exactly the worker-type / connection-mode filter selection used. A dead
-/// worker without either veto must not prevent fallback to the ready pool.
 pub fn all_vetoed(candidates: &[Arc<dyn Worker>]) -> bool {
     let mut ready = candidates
         .iter()
@@ -119,66 +101,106 @@ pub fn all_vetoed(candidates: &[Arc<dyn Worker>]) -> bool {
     ready.peek().is_some() && ready.all(|w| w.is_overloaded() || w.stall_reason().is_some())
 }
 
-/// Whether `worker` is kept out of selection by the overload thresholds
-/// alone: over them, and otherwise routable (ready, circuit closed, not
-/// vetoed by the liveness tracker).
+/// Whether `worker` is kept out of selection by the overload thresholds alone: over them, and
+/// otherwise routable (ready, circuit closed, not vetoed by the liveness tracker).
 pub fn vetoed_by_overload_alone(worker: &dyn Worker) -> bool {
     let state = worker.routing_state();
     state.overloaded && state.eligible_ignoring_overload()
 }
 
-/// The steering answer to a pool whose every worker is vetoed: the
-/// least-loaded worker that is routable but for its veto (ready, circuit
-/// closed). A fleet that is uniformly over the thresholds, or whose last
-/// worker the liveness tracker doubts, is still a fleet; refusing the request
-/// would turn a load signal or a suspicion into an outage, and a worker that
-/// really is gone fails the request as fast as a refusal would.
-///
-/// Workers vetoed by overload alone are taken first, so a liveness veto still
-/// steers while any other worker can take the request. Under
-/// `--worker-overload-shed` (`shedding`) an overloaded worker is never taken:
-/// the shed is that flag's answer to overload, and the callers shed an
-/// all-overloaded pool before asking here. `None` when the pool is not
-/// all-vetoed, or when no worker in it is routable at all (then the caller's
-/// unavailable answer stands).
-pub fn fallback_if_all_vetoed(
+#[derive(Debug)]
+pub(crate) enum VetoOutcome {
+    Steered(Arc<dyn Worker>),
+    AllOverloaded,
+    AvailableNow(Vec<Arc<dyn Worker>>, bool),
+    Unavailable,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum VetoRead {
+    Published,
+    Live,
+}
+
+fn live_routing_state(worker: &dyn Worker) -> RoutingState {
+    if !(worker.is_healthy() && worker.circuit_breaker_can_execute()) {
+        return RoutingState {
+            healthy: false,
+            can_execute: false,
+            load: 0,
+            processed: 0,
+            overloaded: false,
+            stalled: false,
+        };
+    }
+    RoutingState {
+        healthy: true,
+        can_execute: true,
+        load: worker.load(),
+        processed: 0,
+        overloaded: worker.is_overloaded(),
+        stalled: worker.stall_reason().is_some(),
+    }
+}
+
+pub(crate) fn evaluate_veto_miss(
     candidates: &[Arc<dyn Worker>],
     model_id: &str,
     stage: &'static str,
     shedding: bool,
-) -> Option<Arc<dyn Worker>> {
-    if !all_vetoed(candidates) {
-        return None;
-    }
+    overload_lifted: bool,
+    collect_available: bool,
+    read: VetoRead,
+) -> VetoOutcome {
+    let (mut any_routable, mut any_unvetoed, mut all_overloaded) = (false, false, true);
+    let mut available = Vec::new();
+    let (mut best_overloaded, mut best_stalled) = (LeastLoaded::default(), LeastLoaded::default());
     let mut rng = rand::rng();
-    let ready = |w: &Arc<dyn Worker>| routable_but_for_veto(w.as_ref());
-    let overloaded_first = (!shedding)
-        .then(|| {
-            least_loaded_uniform(
-                candidates
-                    .iter()
-                    .filter(|w| ready(w) && w.stall_reason().is_none()),
-                &mut rng,
-            )
-        })
-        .flatten();
-    let (worker, branch) = match overloaded_first {
-        Some(worker) => (worker, BRANCH_ALL_OVERLOADED_FALLBACK),
-        None => (
-            least_loaded_uniform(
-                candidates
-                    .iter()
-                    .filter(|w| ready(w) && !(shedding && w.is_overloaded())),
-                &mut rng,
-            )?,
-            BRANCH_ALL_STALLED_FALLBACK,
-        ),
-    };
-    if branch == BRANCH_ALL_OVERLOADED_FALLBACK {
-        Metrics::record_worker_overload_fallback(stage);
-    } else {
-        Metrics::record_worker_liveness_fallback(stage);
+
+    for worker in candidates {
+        let state = match read {
+            VetoRead::Published => worker.routing_state(),
+            VetoRead::Live => live_routing_state(worker.as_ref()),
+        };
+        if !(state.healthy && state.can_execute) {
+            continue;
+        }
+        any_routable = true;
+        any_unvetoed |= !state.overloaded && !state.stalled;
+        if !state.stalled && (overload_lifted || !state.overloaded) {
+            if !collect_available {
+                return VetoOutcome::AvailableNow(Vec::new(), any_unvetoed);
+            }
+            available.push(Arc::clone(worker));
+            continue;
+        }
+        if !available.is_empty() {
+            continue;
+        }
+        all_overloaded &= state.overloaded;
+        if !shedding && !state.stalled {
+            best_overloaded.consider(worker, state.load, &mut rng);
+        }
+        if !(shedding && state.overloaded) {
+            best_stalled.consider(worker, state.load, &mut rng);
+        }
     }
+
+    if !available.is_empty() {
+        return VetoOutcome::AvailableNow(available, any_unvetoed);
+    }
+    if any_routable && shedding && all_overloaded {
+        return VetoOutcome::AllOverloaded;
+    }
+    let (worker, branch) = if let Some((worker, _)) = best_overloaded.0 {
+        Metrics::record_worker_overload_fallback(stage);
+        (worker, BRANCH_ALL_OVERLOADED_FALLBACK)
+    } else if let Some((worker, _)) = best_stalled.0 {
+        Metrics::record_worker_liveness_fallback(stage);
+        (worker, BRANCH_ALL_STALLED_FALLBACK)
+    } else {
+        return VetoOutcome::Unavailable;
+    };
     debug!(
         branch,
         stage,
@@ -186,14 +208,54 @@ pub fn fallback_if_all_vetoed(
         model_id,
         "Veto fallback"
     );
-    Some(Arc::clone(worker))
+    VetoOutcome::Steered(Arc::clone(worker))
 }
 
-/// With shedding on, check the chosen worker's flag once for a change since
-/// selection. Only that worker is known to be overloaded, so refuse its
-/// dispatch without claiming the whole pool is full. Otherwise the pick stands.
-/// Under Grand Central local registration drops worker thresholds. Dispatch
-/// never evaluates the role's load limits a second time.
+#[derive(Default)]
+struct LeastLoaded<'a>(Option<(&'a Arc<dyn Worker>, usize)>, u32);
+
+impl<'a> LeastLoaded<'a> {
+    fn consider(&mut self, worker: &'a Arc<dyn Worker>, load: usize, rng: &mut impl RngExt) {
+        match self.0 {
+            Some((_, best)) if load > best => {}
+            Some((_, best)) if load == best => {
+                // The k-th tied worker replaces the pick with probability 1/k.
+                self.1 += 1;
+                if rng.random_range(0..=self.1) == 0 {
+                    self.0 = Some((worker, load));
+                }
+            }
+            _ => *self = Self(Some((worker, load)), 0),
+        }
+    }
+}
+
+/// Overload-only vetoes are taken first; under `shedding` an overloaded worker is never taken, so
+/// callers shed an all-overloaded pool before asking here.
+pub fn fallback_if_all_vetoed(
+    candidates: &[Arc<dyn Worker>],
+    model_id: &str,
+    stage: &'static str,
+    shedding: bool,
+) -> Option<Arc<dyn Worker>> {
+    match evaluate_veto_miss(
+        candidates,
+        model_id,
+        stage,
+        shedding,
+        false,
+        false,
+        VetoRead::Published,
+    ) {
+        VetoOutcome::Steered(worker) => Some(worker),
+        VetoOutcome::AllOverloaded | VetoOutcome::AvailableNow(..) | VetoOutcome::Unavailable => {
+            None
+        }
+    }
+}
+
+/// Only the chosen worker is known to be overloaded, so refuse its dispatch without claiming the
+/// whole pool is full.
 pub fn shed_if_worker_overloaded(
     worker: &dyn Worker,
     model_id: &str,
@@ -208,20 +270,10 @@ pub fn shed_if_worker_overloaded(
         STAGE_DISPATCH,
         url,
         format!("Worker '{url}' for model '{model_id}' became overloaded before dispatch"),
+        None,
     ))
 }
 
-/// Shed a disaggregated dispatch the selected decode cannot admit: the `rooms`
-/// bootstrap rooms it needs do not fit in the engine's running `window`, now
-/// or within the admission wait, while a decode the request can pair with
-/// could hold them.
-///
-/// Same client-visible answer as the two vetoes above — the request was never
-/// sent, and the wait already outlived any backoff a retry would add — under
-/// its own decision branch, because here the *pair* is full rather than a
-/// threshold being crossed. The counts are in the message because the two
-/// causes need different operator responses: a transient full window versus a
-/// batched request wider than this pair.
 pub(crate) fn shed_pd_admission(
     worker: &str,
     model_id: &str,
@@ -237,14 +289,12 @@ pub(crate) fn shed_pd_admission(
             "Decode worker '{worker}' for model '{model_id}' could not admit {rooms} \
              request(s) within its running window of {window}"
         ),
+        None,
     )
 }
 
 const PD_REQUEST_WIDER_THAN_DECODE_WINDOW_ERROR_CODE: &str = "pd_request_wider_than_decode_window";
 
-/// Refuse a plan that no decode the request can pair with could ever hold:
-/// `widest` is the widest of their windows and `rooms` what the plan needs on
-/// that decode.
 pub(crate) fn refuse_wider_than_decode_window(
     model_id: &str,
     widest: usize,
@@ -260,16 +310,27 @@ pub(crate) fn refuse_wider_than_decode_window(
     )
 }
 
-/// One decision line, one counter, one response — marked non-retryable: the
-/// veto clears at the poll interval, which no backoff window outlives, and a
-/// terminal shed is what keeps the counter per-request rather than per-attempt.
-/// Retry-After carries that interval so clients and proxies pace themselves;
-/// internal retries stay off regardless.
-fn shed(branch: &'static str, stage: &'static str, worker: &str, message: String) -> Response {
+/// Marked non-retryable: no backoff window outlives the poll interval a veto needs to clear, nor
+/// the admission wait a PD admission shed has already spent.
+fn shed(
+    branch: &'static str,
+    stage: &'static str,
+    worker: &str,
+    message: String,
+    block: Option<&RefusalBlock>,
+) -> Response {
     Metrics::record_worker_overload_shed(stage);
     debug!(branch, stage, worker, "Overload shed");
+    let reason = message.clone();
+    let status = block.map_or(StatusCode::SERVICE_UNAVAILABLE, RefusalBlock::status);
     let mut response =
-        error::service_unavailable(WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE, message);
+        error::create_error(status, WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE, message);
+    if let Some(block) = block {
+        response
+            .headers_mut()
+            .extend(block.headers().iter().cloned());
+    }
+    placement::attach_refusal_reason(&mut response, reason);
     response.headers_mut().insert(
         RETRY_AFTER,
         HeaderValue::from(SHED_RETRY_AFTER_SECS.load(Ordering::Relaxed)),
@@ -278,33 +339,15 @@ fn shed(branch: &'static str, stage: &'static str, worker: &str, message: String
     response
 }
 
-/// The least-loaded of `candidates`; one of them drawn uniformly when
-/// several share the lowest load, so a fleet whose workers are all equally
-/// loaded does not send every fallback to the first of them.
 pub(crate) fn least_loaded_uniform<'a, R: RngExt>(
     candidates: impl Iterator<Item = &'a Arc<dyn Worker>>,
     rng: &mut R,
 ) -> Option<&'a Arc<dyn Worker>> {
-    let mut best: Option<(&'a Arc<dyn Worker>, usize)> = None;
-    let mut tied = 0u32;
+    let mut best = LeastLoaded::default();
     for worker in candidates {
-        let load = worker.load();
-        match best {
-            Some((_, best_load)) if load > best_load => {}
-            Some((_, best_load)) if load == best_load => {
-                // The k-th tied worker replaces the pick with probability 1/k.
-                tied += 1;
-                if rng.random_range(0..=tied) == 0 {
-                    best = Some((worker, load));
-                }
-            }
-            _ => {
-                best = Some((worker, load));
-                tied = 0;
-            }
-        }
+        best.consider(worker, worker.load(), rng);
     }
-    best.map(|(worker, _)| worker)
+    best.0.map(|(worker, _)| worker)
 }
 
 #[cfg(test)]

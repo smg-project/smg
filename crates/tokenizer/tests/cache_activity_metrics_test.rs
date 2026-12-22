@@ -43,7 +43,6 @@ fn activity_counts_lookups_reuse_and_capacity_evictions_across_instances() {
         assert_eq!(l0.stats().hits, 0);
         assert_eq!(cache_activity_stats()[0].hits, 1);
 
-        // Replacement with spare capacity, clear and drop are not capacity eviction.
         let other = L0Cache::new(10);
         other.insert("x".into(), false, Encoding::Plain(vec![3]));
         other.insert("x".into(), false, Encoding::Plain(vec![4]));
@@ -64,13 +63,11 @@ fn activity_counts_lookups_reuse_and_capacity_evictions_across_instances() {
         assert!(l1.longest_prefix_match("é|tail", &["|"], false).is_none());
         l1.insert_at_boundaries("é|tail", &Bytes, &["|"], false)
             .unwrap();
-        // Multiple probes (the longer prefix is absent) still count as one hit.
         let (_, offset) = l1
             .longest_prefix_match("é|new|tail", &["|"], false)
             .unwrap();
         assert_eq!(offset, 3);
         assert!(l1.longest_prefix_match("é|tail", &["|"], true).is_none());
-        // Each entry fits individually; together they exceed the budget.
         l1.insert_at_boundaries("ab|tail", &Bytes, &["|"], false)
             .unwrap();
         let stats = cache_activity_stats()[1];
@@ -88,7 +85,6 @@ fn activity_counts_lookups_reuse_and_capacity_evictions_across_instances() {
     }
     assert_eq!(cache_activity_stats()[1].evictions, 1);
 
-    // Disabled caches do not count lookups; an L0 hit never probes L1.
     let before_disabled = cache_activity_stats();
     let disabled = llm_tokenizer::CachedTokenizer::new(
         std::sync::Arc::new(llm_tokenizer::mock::MockTokenizer::new()),

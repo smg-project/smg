@@ -1,0 +1,27 @@
+# One worker may carry two requests, by the gateway's own count of the
+# requests in flight on it: a place comes back when its request ends,
+# whatever the worker last reported. The profile picks the worker with the
+# fewest requests in flight. One queue holds the bands under 0.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy]
+    score: [least-requests]
+    pick: best
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 2
+          metrics: [{ name: sent.in_flight }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - priority: -1
+          size: 4
+          timeout_ms: 60000
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate

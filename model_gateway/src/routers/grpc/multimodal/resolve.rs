@@ -21,7 +21,7 @@ use crate::{
             context::SharedComponents,
             multimodal::{
                 self, invalid_multimodal_request, MediaPlan, MultimodalComponents,
-                PlaceholderTokens,
+                MultimodalModelConfig, PlaceholderTokens,
             },
             utils::reported,
         },
@@ -46,16 +46,12 @@ pub(crate) struct MediaContext {
     pub(crate) components: Arc<MultimodalComponents>,
     pub(crate) tokenizer_id: String,
     pub(crate) tokenizer_source: String,
+    /// Retained across rendering so evicting `tokenizer_id` cannot fail the request.
+    pub(crate) model_config: Option<Arc<MultimodalModelConfig>>,
 }
 
-/// Resolve the caller's media plan, placeholders and part order before rendering.
-/// Set `record_media` for chat and Messages (including `max_tokens: 0`). Clear it for
-/// `count_tokens`. When set, media counts once before any refusal or limit here.
-/// `stage` names the caller in logs. Pass the renderer's `has_tools` to check the same template.
-///
-/// `TemplateText` preserves authored order and calls `plan` only for metrics. It returns no plan.
-/// Otherwise an empty plan skips registry lookups. With a usable spec, placeholder preparation
-/// applies the engine's advertised per-request limits before any media fetch.
+/// Set `record_media` for chat and Messages (including `max_tokens: 0`); clear it for
+/// `count_tokens`.
 pub(crate) async fn resolve_media(
     components: &SharedComponents,
     model_id: &str,
@@ -74,7 +70,6 @@ pub(crate) async fn resolve_media(
                 &plan.source_counts(modality),
             );
         }
-        // Classify by all media, including non-images. Record zero under `none` for no media.
         Metrics::record_mm_request_images(
             model_id,
             plan.source_class(),
@@ -101,8 +96,6 @@ pub(crate) async fn resolve_media(
             "The Python chat renderer supports text messages only",
         ));
     }
-    // Check declared parts before fetching, decoding or sending media. See
-    // `ensure_model_accepts_media` for the pixel destination and engine capability rules.
     let router_processes = components
         .multimodal
         .as_ref()
@@ -137,7 +130,7 @@ pub(crate) async fn resolve_media(
         ));
     };
     // Bound straight from the lookup: a named `Option` moved from here would
-    // keep its slot in this future beside `entry` across both awaits below.
+    // keep its slot in this future beside `entry` across the await below.
     let Some(entry) = components
         .tokenizer_registry
         .get_by_name(model_id)
@@ -156,7 +149,7 @@ pub(crate) async fn resolve_media(
 
     // Drop the limits before the order lookup. This future is inlined into the boxed route and
     // stage futures per request, and its largest state already holds the prepared placeholders.
-    let placeholders = {
+    let (placeholders, model_config) = {
         let engine_limits = multimodal::engine_item_limits(&components.worker_registry, model_id);
         multimodal::prepare_placeholder_tokens(
             &plan,
@@ -171,7 +164,6 @@ pub(crate) async fn resolve_media(
         .await
     }
     .map_err(|e| {
-        // Only `RequestRefusal` warrants marking the response as reported, even among 400s.
         if multimodal::RequestRefusal::is(&e) {
             warn!(
                 function = stage,
@@ -181,14 +173,12 @@ pub(crate) async fn resolve_media(
             );
             return reported(invalid_multimodal_request(e));
         }
-        // Log the full chain for the file, token or hub details omitted from generic 5xx responses.
         error!(
             function = stage,
             model = %model_id,
             error = %format!("{e:#}"),
             "Failed to prepare the multimodal prompt plan"
         );
-        // Unclassified failures get 400 even for local setup errors (see `DeploymentFault`).
         multimodal::config_unavailable_response(&e).unwrap_or_else(|| {
             if multimodal::DeploymentFault::is(&e) {
                 multimodal::preparation_fault_response()
@@ -218,17 +208,8 @@ pub(crate) async fn resolve_media(
             ),
         ));
     }
-    // Resolve order after placeholder preparation so both use the same cached checkpoint.
-    // Looking up order first could silently fall back to `MediaFirst` on failure and force
-    // preparation to resolve the checkpoint again.
-    let media_order = multimodal::resolve_media_part_order(
-        model_id,
-        tokenizer,
-        mm_components,
-        &entry.id,
-        &entry.source,
-    )
-    .await;
+    let media_order =
+        multimodal::resolve_media_part_order(model_id, tokenizer, mm_components, &model_config);
 
     Ok(ResolvedMedia {
         media_order,
@@ -238,6 +219,7 @@ pub(crate) async fn resolve_media(
             components: Arc::clone(mm_components),
             tokenizer_id: entry.id,
             tokenizer_source: entry.source,
+            model_config: Some(model_config),
         }),
     })
 }

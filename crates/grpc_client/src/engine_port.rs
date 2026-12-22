@@ -1,27 +1,5 @@
-//! The worker runtime's engine port, stated on each engine family's client.
-//!
-//! [`EngineConnection`] is the worker crate's: the calls its runtime makes on
-//! a connected engine, in the worker crate's own types. Each client of this
-//! crate answers it here, so every host of the runtime reads an engine the
-//! same way: one health verdict, one load answer, one set of labels
-//! ([`crate::engine_labels`]). A call a family's wire lacks answers
-//! `Unimplemented`. [`connect`] makes the connection of a runtime's family,
-//! and [`GrpcConnector`] is the port's other half for a host that reaches its
-//! engines over gRPC alone.
-//!
-//! Where a client has a method of a port call's own name, that method is the
-//! wire call the port call makes. The compiler prefers a type's own method to
-//! a trait's, so no port call comes back to itself.
-//!
-//! Two answers are the same for every client here. A gRPC channel reconnects
-//! in place and keeps no local flag of its engine, so each answers alive and
-//! a probe's health call tells. Each also answers that its wire carries the
-//! admin calls: one a family lacks answers `Unimplemented`, as a missing call
-//! does, where a wire that carries none is refused before any call.
-//!
-//! An event subscription asks the servicer for its load records ahead of the
-//! first batch. The runtime's stream reader skips a load-only batch before
-//! any sequence check.
+//! Where a client has a method of a port call's own name, that is the wire call; the compiler
+//! prefers a type's own method to a trait's, so no port call comes back to itself.
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
@@ -35,7 +13,10 @@ use smg_worker::{
 use tonic::{Status, Streaming};
 
 use crate::{
-    channel::connect_channel_with_timeout,
+    channel::{
+        connect_channel_with_timeout, connect_channel_with_tls, Channel, GrpcTlsConfig,
+        DEFAULT_CONNECT_TIMEOUT,
+    },
     common_proto::{FlushCacheResponse, KvEventBatch, ProfileResponse, StartProfileRequest},
     engine_labels::{ModelInfo, ServerInfo},
     engine_load::LOAD_SECTIONS,
@@ -43,12 +24,10 @@ use crate::{
     TokenSpeedSchedulerClient, TrtllmServiceClient, VllmEngineClient,
 };
 
-/// The sections a load read asks for, as the call takes them.
 fn load_sections() -> Vec<String> {
     LOAD_SECTIONS.into_iter().map(String::from).collect()
 }
 
-/// The engine's profile request, from the worker's options.
 fn profile_request(options: &ProfileOptions) -> StartProfileRequest {
     StartProfileRequest {
         output_dir: options.output_dir.clone(),
@@ -61,7 +40,6 @@ fn profile_request(options: &ProfileOptions) -> StartProfileRequest {
     }
 }
 
-/// A flush's answer in the worker's words.
 fn flushed(answer: FlushCacheResponse) -> AdminAnswer {
     AdminAnswer {
         success: answer.success,
@@ -69,7 +47,6 @@ fn flushed(answer: FlushCacheResponse) -> AdminAnswer {
     }
 }
 
-/// A profile call's answer in the worker's words.
 fn profiled(answer: ProfileResponse) -> AdminAnswer {
     AdminAnswer {
         success: answer.success,
@@ -82,15 +59,12 @@ fn lacks(call: &str) -> Status {
     Status::unimplemented(format!("{call} RPC not supported for this backend"))
 }
 
-/// What a subscription answers on the wire of the one family that streams
-/// neither events nor load records: the words the gateway's dispatch answers
-/// there today.
+/// The words the gateway's dispatch answers on MLX's wire, which streams neither events nor load
+/// records.
 const NO_STREAM: &str = "SubscribeKvEvents RPC not supported for MLX backend";
 
-/// Connect to the gRPC server of an engine of `runtime` at `base_url`: the
-/// family's client, behind the port. Every runtime is named here, so a new
-/// one is answered before this builds. An error is the reason as a worker
-/// reports it.
+/// Connect to the gRPC server of a `runtime` engine at `base_url`; an error for a runtime without a
+/// gRPC client.
 pub async fn connect(
     base_url: &str,
     runtime: RuntimeType,
@@ -98,8 +72,7 @@ pub async fn connect(
     connect_with(base_url, runtime, &EngineDial::default()).await
 }
 
-/// [`connect`] over a channel that sends the worker's API key of `dial` on
-/// every call.
+/// [`connect`] over a channel that sends the worker's API key of `dial` on every call.
 pub async fn connect_with(
     base_url: &str,
     runtime: RuntimeType,
@@ -132,16 +105,90 @@ pub async fn connect_with(
     }
 }
 
+type Conn = Result<Arc<dyn EngineConnection>, String>;
+type Build = fn(Channel, crate::BoxedTraceInjector) -> Arc<dyn EngineConnection>;
+
+fn client_for(runtime: RuntimeType) -> Result<Build, String> {
+    match runtime {
+        RuntimeType::Sglang => Ok(|c, t| Arc::new(SglangSchedulerClient::from_channel(c, t))),
+        RuntimeType::Vllm => Ok(|c, t| Arc::new(VllmEngineClient::from_channel(c, t))),
+        RuntimeType::Trtllm => Ok(|c, t| Arc::new(TrtllmServiceClient::from_channel(c, t))),
+        RuntimeType::Mlx => Ok(|c, t| Arc::new(MlxEngineClient::from_channel(c, t))),
+        RuntimeType::TokenSpeed => {
+            Ok(|c, t| Arc::new(TokenSpeedSchedulerClient::from_channel(c, t)))
+        }
+        RuntimeType::Unspecified | RuntimeType::Generic | RuntimeType::External => {
+            Err(format!("Unknown runtime type: {runtime}"))
+        }
+    }
+}
+
+/// [`connect_with`] using optional TLS/mTLS settings for `grpcs://` endpoints.
+pub async fn connect_with_tls(
+    url: &str,
+    runtime: RuntimeType,
+    dial: &EngineDial,
+    tls: Option<GrpcTlsConfig>,
+) -> Conn {
+    let build = client_for(runtime)?;
+    let ch = connect_channel_with_tls(url, DEFAULT_CONNECT_TIMEOUT, dial, tls)
+        .await
+        .map_err(|e| e.to_string())?;
+    tracing::debug!("Connected to {runtime} gRPC server at {}", ch.peer());
+    Ok(build(ch, Arc::new(NoopTraceInjector)))
+}
+
+/// Wrap an existing channel in the engine client for `runtime`.
+#[cfg(feature = "test-util")]
+pub fn from_channel(ch: Channel, runtime: RuntimeType) -> Conn {
+    client_for(runtime).map(|build| build(ch, Arc::new(NoopTraceInjector)))
+}
+
 /// What [`GrpcConnector`] answers a worker of the host-local wire.
 pub const NO_HOST_LOCAL_WIRE: &str = "this host reaches an engine over gRPC alone: \
     a worker of the host-local wire connects through its gateway";
 
-/// The connector of a host that reaches its engines over gRPC alone: the
-/// port's other half, over [`connect`] and the crate's own dial. It refuses a
-/// worker of the host-local wire with [`NO_HOST_LOCAL_WIRE`]: that wire runs
-/// between an engine and the gateway on its host.
+/// Refuses a worker of the host-local wire: that wire runs between an engine and the gateway on its
+/// host.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GrpcConnector;
+
+impl GrpcConnector {
+    /// A connector that dials `grpcs://` endpoints with `tls` and `grpc://` endpoints in clear.
+    pub fn with_tls(tls: GrpcTlsConfig) -> TlsGrpcConnector {
+        TlsGrpcConnector(tls)
+    }
+}
+
+/// A gRPC [`EngineConnector`] that dials `grpcs://` endpoints with [`GrpcTlsConfig`].
+#[derive(Debug, Clone)]
+pub struct TlsGrpcConnector(GrpcTlsConfig);
+
+#[async_trait]
+impl EngineConnector for TlsGrpcConnector {
+    async fn connect_grpc(&self, url: &str, rt: RuntimeType) -> Conn {
+        connect_with_tls(url, rt, &EngineDial::default(), Some(self.0.clone())).await
+    }
+
+    async fn connect_grpc_with(&self, url: &str, rt: RuntimeType, dial: &EngineDial) -> Conn {
+        connect_with_tls(url, rt, dial, Some(self.0.clone())).await
+    }
+
+    async fn connect_zmq(&self, _link: ZmqLink) -> Conn {
+        Err(NO_HOST_LOCAL_WIRE.to_string())
+    }
+
+    async fn dial_grpc(&self, url: &str, timeout: Duration) -> Result<(), String> {
+        connect_channel_with_tls(url, timeout, &EngineDial::default(), Some(self.0.clone()))
+            .await
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+
+    fn supports_tls(&self) -> bool {
+        true
+    }
+}
 
 #[async_trait]
 impl EngineConnector for GrpcConnector {
@@ -166,8 +213,6 @@ impl EngineConnector for GrpcConnector {
         Err(NO_HOST_LOCAL_WIRE.to_string())
     }
 
-    /// The crate's own dial: the channel every family's client connects
-    /// through, so the dial answers as a connect would.
     async fn dial_grpc(&self, base_url: &str, timeout: Duration) -> Result<(), String> {
         connect_channel_with_timeout(base_url, timeout)
             .await

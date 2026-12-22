@@ -1,11 +1,3 @@
-//! Time reader assignment separately from streaming under the gateway's forced-call JSON schema.
-//! A named `tool_choice` emits arguments and a required call emits a list. On a thought table,
-//! a thought precedes the JSON. Plain tables get JSON alone.
-//! Criterion counts 300 single-token chunks plus completion for per-chunk timing (ns).
-//! Each row prints allocation calls and bytes per stream or per reader assignment.
-//!
-//! We share `StreamBench` but build separately to avoid changing inlining in the gated
-//! `stream_state_machines` rows (`.github/bench-gates/stream-state-machines.toml`).
 #![expect(
     clippy::expect_used,
     clippy::print_stdout,
@@ -93,7 +85,6 @@ fn allocated() -> (u64, u64) {
     }
 }
 
-/// `EngineScript::single_tokens` treats each character as one token.
 fn output(thought: bool, named: bool) -> String {
     const THOUGHT: &str = "<think>The question asks for a lookup; one call will do.</think>";
     const SENTENCE: &str = "The gateway streams each token as the engine produces it. ";
@@ -137,7 +128,6 @@ fn bench_forced_calls(c: &mut Criterion) {
         let forced = request(thought, named);
         let script = EngineScript::single_tokens(&output(thought, named));
         let run = || runtime.block_on(bench.chat_forced(&forced, &script));
-        // Warm up lazy initialization before counting a steady-state stream.
         run();
         let before = allocated();
         let written = run();

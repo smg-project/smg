@@ -13,7 +13,6 @@ use crate::routers::grpc::multimodal::{
     is_request_media_fault, processing_failed_response, settings::MultimodalSettings,
 };
 
-/// Exercise the regular image cache with its fail-fast worker behavior.
 async fn preprocess_modality(
     media: &MediaBatch,
     ctx: &PlanContext<'_>,
@@ -31,10 +30,7 @@ struct Processor {
     calls: Arc<Calls>,
     independent: bool,
     reorder: bool,
-    /// The config's `rescale_factor`, as a processor built from it retains it.
     scale: f32,
-    /// Whether the size-only count is the width, the count the preprocessing
-    /// produces, rather than one.
     size_counted: bool,
 }
 
@@ -108,8 +104,6 @@ impl Tokenizer for NoTokenizer {
     }
 }
 
-/// A Qwen2-VL model config with `preprocessor_config` and the processor its
-/// spec would build from it.
 fn model_config(
     calls: &Arc<Calls>,
     independent: bool,
@@ -126,9 +120,6 @@ fn model_config(
     config_with(processor, preprocessor_config)
 }
 
-/// A Qwen2-VL model config whose processor counts an image's feature tokens
-/// from its size as its preprocessing produces them (one per pixel of
-/// width), so a size alone can put an image over a budget.
 fn size_counted_config(calls: &Arc<Calls>) -> MultimodalModelConfig {
     let processor = Processor {
         calls: calls.clone(),
@@ -140,8 +131,6 @@ fn size_counted_config(calls: &Arc<Calls>) -> MultimodalModelConfig {
     config_with(processor, PreProcessorConfig::default())
 }
 
-/// A Qwen2-VL model config with `preprocessor_config` and `processor` in the
-/// place of the one its spec would build.
 fn config_with(
     processor: impl VisionPreProcessor + 'static,
     preprocessor_config: PreProcessorConfig,
@@ -202,8 +191,6 @@ async fn run_for(
     .unwrap()
 }
 
-/// `ids` as images of that width and a height of one, through the stage
-/// under `encoder_budget`.
 async fn run_budgeted(
     components: &MultimodalComponents,
     config: &MultimodalModelConfig,
@@ -230,7 +217,6 @@ async fn run_budgeted(
     preprocess_modality(&images_of_width(ids), &ctx).await
 }
 
-/// One `width` x 1 frame per entry of `widths`, from pixels.
 fn images_of_width(widths: &[u32]) -> MediaBatch {
     MediaBatch::Images(
         widths
@@ -248,7 +234,6 @@ fn images_of_width(widths: &[u32]) -> MediaBatch {
     )
 }
 
-/// The stage's context for `config` and `spec`, under `encoder_budget`.
 fn context<'a>(
     components: &'a MultimodalComponents,
     config: &'a MultimodalModelConfig,
@@ -276,8 +261,6 @@ fn context<'a>(
     }
 }
 
-/// A result preprocessed for one wire dtype is served again for that wire
-/// only: the neutral form and every other dtype miss, as their bytes differ.
 #[tokio::test]
 async fn a_wire_dtype_keys_the_cache_apart_from_the_other_forms() {
     let (components, calls, config) = setup(true, false);
@@ -476,11 +459,6 @@ async fn large_batches_unconfirmed_processors_and_disabled_cache_use_batch_path(
     }
 }
 
-/// An image whose header size alone puts it over the engine's budget is
-/// refused before the processor is asked for anything, with the item's
-/// place, its count and the budget, on the pixel cache's per-image path and
-/// on the whole-batch path alike; at the budget the same images are
-/// preprocessed.
 #[tokio::test]
 async fn an_image_over_the_budget_on_its_size_is_refused_before_any_preprocessing() {
     for cached in [true, false] {
@@ -520,10 +498,6 @@ async fn an_image_over_the_budget_on_its_size_is_refused_before_any_preprocessin
     }
 }
 
-/// The size-only check and the check on the produced counts are one rule
-/// applied twice: a processor whose size-only count is under the budget and
-/// whose produced count is over passes the first, is preprocessed, and is
-/// refused by the second on the produced count.
 #[tokio::test]
 async fn the_produced_count_is_held_to_the_budget_after_the_size_was() {
     let (components, calls, config) = setup(true, false);
@@ -560,14 +534,6 @@ async fn the_produced_count_is_held_to_the_budget_after_the_size_was() {
     assert_eq!(*calls.batches.lock().unwrap(), vec![vec![2]]);
 }
 
-/// Every image family the registry builds from a model type alone is held to
-/// the budget on its header size: one token over is refused before any
-/// decode (the frame's bytes are empty, so a decode would fail rather than
-/// count), and at the budget a small image goes through the family's own
-/// preprocessing, which produces the count its size gave. The two families
-/// whose encode takes the source grid under `do_resize: false` are counted
-/// in that mode too, on sizes their encode accepts as they are (multiples of
-/// Gemma 4's pooled patch of 48 and of GLM's factor of 28).
 #[tokio::test]
 async fn every_image_family_is_held_to_the_budget_on_its_header_size() {
     let defaults = PreProcessorConfig::default;
@@ -575,7 +541,6 @@ async fn every_image_family_is_held_to_the_budget_on_its_header_size() {
         do_resize: Some(false),
         ..PreProcessorConfig::default()
     };
-    // (model type, preprocessor config, a header size, a small size)
     let families = [
         ("qwen2_vl", defaults(), (1600, 1200), (64, 64)),
         ("qwen3_vl", defaults(), (1600, 1200), (64, 64)),
@@ -667,12 +632,6 @@ async fn every_image_family_is_held_to_the_budget_on_its_header_size() {
     }
 }
 
-/// A size the processor's own rule refuses is refused on the header, in the
-/// words the preprocessing reports it in and as the request's own media
-/// (a 400 under the media stage's code), before any image of the batch is
-/// decoded: the allowed frame in front has no bytes, so a decode of it would
-/// fail first. With a budget and without one, with the pixel cache and
-/// without it.
 #[tokio::test]
 async fn a_size_the_processors_rule_refuses_is_refused_before_any_decode() {
     let (mut components, _, _) = setup(true, false);
@@ -697,13 +656,10 @@ async fn a_size_the_processors_rule_refuses_is_refused_before_any_decode() {
             None,
         ))
     };
-    // The second is past the aspect ratio the Qwen size rule takes.
     let pair = MediaBatch::Images(vec![
         header_only("fits", 64, 64),
         header_only("thin", 4020, 20),
     ]);
-    // Without the pixel cache first (the default, where the whole batch is
-    // decoded at once), then with it.
     let cache = components.pixel_cache.take();
     for (cached, budget) in [
         (false, None),
@@ -740,8 +696,6 @@ async fn a_size_the_processors_rule_refuses_is_refused_before_any_decode() {
     );
 }
 
-/// Hits and misses per model, as `(hits, misses)`; `None` until both series
-/// are rendered.
 fn lookups(
     handle: &metrics_exporter_prometheus::PrometheusHandle,
     model: &str,
@@ -759,9 +713,6 @@ fn lookups(
     ))
 }
 
-/// Every lookup is a hit or a miss on `/metrics`, by model, with both series
-/// present from the first lookup. An image repeated within one request is
-/// deduplicated before the cache and is neither.
 #[test]
 fn lookups_are_counted_as_hits_and_misses_by_model() {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
@@ -785,8 +736,6 @@ fn lookups_are_counted_as_hits_and_misses_by_model() {
     });
 }
 
-/// A processor that records what the stage hands it: whether the image still
-/// carries an alpha channel, and the RGB of its first pixel.
 struct PixelProbe {
     seen: Seen,
 }
@@ -822,7 +771,6 @@ impl VisionPreProcessor for PixelProbe {
     }
 }
 
-/// A 2x1 RGBA PNG: a fully transparent black pixel, then an opaque one.
 fn transparent_png() -> bytes::Bytes {
     let rgba = image::RgbaImage::from_raw(2, 1, vec![0, 0, 0, 0, 10, 20, 30, 255]).unwrap();
     let mut out = Vec::new();
@@ -855,8 +803,6 @@ fn probe_setup() -> (MultimodalComponents, MultimodalModelConfig, Seen) {
     )
 }
 
-/// `count` copies of the transparent PNG, decoded under `policy`, through the
-/// stage (one takes the per-image cached path, two the whole-batch path).
 async fn run_probe(
     components: &MultimodalComponents,
     config: &MultimodalModelConfig,
@@ -953,7 +899,6 @@ async fn the_policy_is_part_of_the_pixel_cache_key() {
     );
 }
 
-/// Fill and reuse a 32-image batch, including the path that waits for a replay.
 #[tokio::test]
 async fn bf16_batch_cache_reuses_large_batches_across_image_families() {
     let frame = |id| {
@@ -1011,7 +956,6 @@ async fn bf16_batch_cache_reuses_large_batches_across_image_families() {
         };
         let first = MediaBatch::Images(cold.clone());
         let uncached = preprocess_batch(&first, &ctx, None).await.unwrap();
-        // A newly cacheable pooled batch can defer filling until it recurs.
         for _ in 0..2 {
             let result = preprocess_modality(&first, &ctx).await.unwrap();
             assert_eq!(result.encoder_input.shape(), uncached.encoder_input.shape());
@@ -1066,10 +1010,6 @@ async fn bf16_batch_cache_reuses_large_batches_across_image_families() {
     }
 }
 
-/// A budget between a wire's length and its pooled class stores the batch
-/// once: the replay views the allocation of the fill, without a gather. The
-/// joined output of a growing request, a pooled buffer too, is stored at its
-/// exact length the same way.
 #[tokio::test]
 async fn a_pooled_buffer_is_cached_at_its_exact_length() {
     let batch = MediaBatch::Images(
@@ -1121,8 +1061,6 @@ async fn a_pooled_buffer_is_cached_at_its_exact_length() {
         assert_eq!(bytes, expected);
     }
 
-    // A request that grows from four of the images to all eight is answered
-    // by a join of two allocations, which the cache then keeps.
     components.pixel_cache = Some(Arc::new(PixelCache::new(4 * len)));
     let ctx = context(&components, &config, spec, model, model, wire, None);
     let MediaBatch::Images(images) = &batch else {
@@ -1133,14 +1071,10 @@ async fn a_pooled_buffer_is_cached_at_its_exact_length() {
     let grown = preprocess_modality(&batch, &ctx).await.unwrap();
     let stored = grown.encoder_input.shared_allocation();
     assert_eq!(stored.map(|(_, capacity)| capacity), Some(len));
-    // The cache kept it: the replay views the joined allocation, without a gather.
     let replay = preprocess_modality(&batch, &ctx).await.unwrap();
     assert_eq!(replay.encoder_input.shared_allocation(), stored);
 }
 
-/// A one-image request on the per-image cache views the entry's wire
-/// allocation instead of copying it: the fill and the replay share it with
-/// the entry, and both carry the bytes of the uncached path.
 #[tokio::test]
 async fn a_one_image_request_views_the_cached_wire() {
     let batch = MediaBatch::Images(vec![Arc::new(ImageFrame::new(
@@ -1165,7 +1099,7 @@ async fn a_one_image_request_views_the_cached_wire() {
             config: &config.config,
         })
         .unwrap();
-    // Not the batch cache's dtype: one image takes the per-image cache.
+    // Not BFloat16: under it even one image takes the batch cache, not the per-image one.
     let wire = Some(EncoderDtype::Float16);
     let ctx = context(&components, &config, spec, model, model, wire, None);
     let uncached = preprocess_batch(&batch, &ctx, None).await.unwrap();
@@ -1186,7 +1120,6 @@ async fn a_one_image_request_views_the_cached_wire() {
     }
 }
 
-/// A processor that hands out what `output` builds, whatever the image.
 struct FixedOutput {
     form: &'static str,
     output: fn() -> EncoderInput,
@@ -1263,8 +1196,6 @@ fn spare_capacity<T>(values: &Vec<T>) -> usize {
     values.capacity() - values.len()
 }
 
-/// `len` values counting from zero, in a buffer of twice as many: what a
-/// processor writes into a larger buffer of its thread's pool.
 fn in_spare_storage<T: From<u8>>(len: u8) -> Vec<T> {
     let mut values = Vec::with_capacity(2 * usize::from(len));
     values.extend((0..len).map(T::from));
@@ -1423,7 +1354,6 @@ async fn a_one_image_entry_holds_no_storage_beyond_its_values() {
     assert_eq!(spare, none, "storage beyond the values, by form");
 }
 
-/// Keep newly computed images when an overlapping request cannot replace its old backing.
 #[tokio::test]
 async fn bf16_recompute_caches_misses_without_replacing_a_partial_backing() {
     for model in [
@@ -1486,8 +1416,6 @@ async fn bf16_recompute_caches_misses_without_replacing_a_partial_backing() {
             .shared_allocation()
             .is_some());
 
-        // One hit and two misses above the recompute threshold. The other
-        // session still owns two slices of the original allocation.
         preprocess_modality(&batch([0, 3, 4]), &ctx).await.unwrap();
         assert!(Arc::ptr_eq(&prefix, &cache.get(&key(0)).unwrap()));
         for id in [3, 4] {
@@ -1501,7 +1429,6 @@ async fn bf16_recompute_caches_misses_without_replacing_a_partial_backing() {
     }
 }
 
-/// Reuse previously cached images across turns and preserve wire bytes and order.
 #[tokio::test]
 async fn minimax_batch_cache_reuses_single_and_batch_misses_in_request_order() {
     let config = MultimodalModelConfig::new(
@@ -1627,8 +1554,6 @@ async fn minimax_batch_cache_reuses_single_and_batch_misses_in_request_order() {
     preprocess_modality(&batch(&[&first]), &small)
         .await
         .unwrap();
-    // A single image fits and is cached. The distinct three-image
-    // working set exceeds the budget.
     preprocess_modality(&batch(&[&first_hit]), &small)
         .await
         .unwrap();
@@ -1645,8 +1570,6 @@ async fn minimax_batch_cache_reuses_single_and_batch_misses_in_request_order() {
         expected.encoder_input.write_as(EncoderDtype::BFloat16)
     );
 
-    // Repeated images still share request-local work when the unique
-    // working set is too large to admit new entries.
     let request = batch(&[&first_hit, &third, &second, &third]);
     let reference = batch(&[&first, &third, &second, &third]);
     let expected = preprocess_batch(&reference, &small, None).await.unwrap();
@@ -1661,8 +1584,6 @@ async fn minimax_batch_cache_reuses_single_and_batch_misses_in_request_order() {
         .is_err());
 }
 
-/// Mixed hits, reordered duplicates and concurrent misses match an uncached batch.
-/// Tiny budgets bypass storage without changing the result.
 #[tokio::test]
 async fn independent_bf16_images_match_uncached_with_mixed_hits_and_budget_bypass() {
     let frames: Vec<_> = [(112, 56), (84, 280), (56, 112), (224, 112)]

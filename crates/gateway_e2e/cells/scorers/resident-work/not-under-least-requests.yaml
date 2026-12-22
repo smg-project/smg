@@ -1,0 +1,17 @@
+# Weight the queue credit above resident work so b wins at idle.
+# Its one queued request cancels the credit and leaves resident tokens to decide.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-pin]
+  labels: [max_model_len=65536]
+profiles:
+  default:
+    filter: [healthy]
+    score: [least-requests]
+    pick: best
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [b] } }
+    labels: [max_model_len=65536]
+    profile: default
+  - match: { model: "*" }
+    profile: default

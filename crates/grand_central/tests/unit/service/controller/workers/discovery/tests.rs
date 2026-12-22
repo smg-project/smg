@@ -27,17 +27,12 @@ use crate::{
     worker_host::DISCOVERY,
 };
 
-/// The `own_client` example's client of a made-up protocol, taken in as it
-/// stands: a host's own connector.
 #[path = "../../../../../../examples/own_client/client.rs"]
 pub(super) mod client;
-/// That example's worker, which speaks the made-up protocol alone.
 #[path = "../../../../../../examples/own_client/worker.rs"]
 mod worker;
 
 impl Discovery {
-    /// A discovery over a host its case built, which hands that host a
-    /// queue of its own.
     fn new(settings: RuntimeDiscoveryConfig, host: Arc<Host>, fence: Arc<Fence>) -> Self {
         Self {
             settings,
@@ -107,8 +102,6 @@ impl Bed {
         })
     }
 
-    /// A bed whose lead ends `lease.renew_deadline` after a take, unless
-    /// the case takes it again.
     fn with_lease(lease: ElectionSettings) -> Result<Self, Box<dyn Error>> {
         let file = ManifestFile(tempfile::tempdir()?);
         let settings = RuntimeDiscoveryConfig::from_config(&file.settings(), Some(Roles::Regular))?;
@@ -175,12 +168,10 @@ impl Bed {
             .is_none()
     }
 
-    /// The row a `RegisterWorker` call writes under `url`.
     fn row(&self, url: &str, labels: BTreeMap<String, String>) -> Option<WorkerRow> {
         self.row_by(url, labels, Registrant::Control)
     }
 
-    /// The row the provider's registration of `url` writes.
     fn found(&self, url: &str, labels: BTreeMap<String, String>) -> Option<WorkerRow> {
         let maker = Registrant::provider(DISCOVERY, url).ok()?;
         self.row_by(url, labels, maker)
@@ -214,8 +205,6 @@ impl Bed {
     }
 }
 
-/// A mock engine that serves `model` over gRPC, under the address a source
-/// names it by: the scheme tells a registration how to dial the worker.
 pub(super) async fn grpc_engine(model: &str) -> (String, oneshot::Sender<()>, JoinSet<()>) {
     let (url, stop, task) = engine(model).await;
     (url.replacen("http://", "grpc://", 1), stop, task)
@@ -235,9 +224,6 @@ async fn until<T>(bound: Duration, mut read: impl FnMut() -> Option<T>) -> Optio
     .ok()
 }
 
-/// A controller that leads registers the worker its source names: the row
-/// stands, made by the provider `discovery`. Once the source lists the
-/// worker no more, the row is drained and taken out.
 #[tokio::test]
 async fn a_leading_controller_registers_what_its_source_names_and_removes_what_it_drops(
 ) -> Result<(), Box<dyn Error>> {
@@ -285,13 +271,6 @@ async fn a_leading_controller_registers_what_its_source_names_and_removes_what_i
     Ok(())
 }
 
-/// A controller bound with a host's connector registers what its source
-/// names through that connector ([`Controller::bind_dialing`]). The
-/// connector is the `own_client` example's, of a made-up protocol, and the
-/// worker speaks that protocol alone. A registration's dial, its question
-/// of the runtime and its read of the model all go through the client: the
-/// row stands with the model the worker said, and no line of another
-/// protocol reached the worker.
 #[tokio::test]
 async fn a_controller_bound_with_a_hosts_connector_registers_a_found_worker_through_it(
 ) -> Result<(), Box<dyn Error>> {
@@ -330,10 +309,6 @@ async fn a_controller_bound_with_a_hosts_connector_registers_a_found_worker_thro
     Ok(())
 }
 
-/// An HTTP engine that asks for a key, serving `model`: its health route
-/// answers any caller, as an engine's does, and every other route answers
-/// a caller that sends [`KEY`] alone. Beside its address: a read of how
-/// many calls it has refused, and its task.
 async fn keyed_engine(model: &'static str) -> (String, impl Fn() -> usize, JoinSet<()>) {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -376,11 +351,6 @@ async fn keyed_engine(model: &'static str) -> (String, impl Fn() -> usize, JoinS
     (format!("http://{addr}"), refused, task)
 }
 
-/// A controller started with a worker key calls the worker its source
-/// names with it. The engine asks for the key on every route but its
-/// health route, and refuses no call: the registration reads its model,
-/// the row stands, made by the provider `discovery`, and the row's object
-/// holds the key for the calls behind the registration. No row holds it.
 #[tokio::test]
 async fn a_leading_controller_calls_a_found_worker_with_its_worker_key(
 ) -> Result<(), Box<dyn Error>> {
@@ -423,8 +393,6 @@ async fn a_leading_controller_calls_a_found_worker_with_its_worker_key(
     Ok(())
 }
 
-/// The same engine before a controller started with no worker key: it
-/// refuses the registration's reads, and no row is written.
 #[tokio::test]
 async fn a_controller_with_no_worker_key_registers_no_worker_that_asks_for_one(
 ) -> Result<(), Box<dyn Error>> {
@@ -442,7 +410,6 @@ async fn a_controller_with_no_worker_key_registers_no_worker_that_asks_for_one(
     });
     let passes = async {
         let asked = until(SERVED, || (refused() > 0).then_some(())).await;
-        // The registration's later reads are refused as its first was.
         time::sleep(PASS).await;
         let row = objects.read_row_under(&url);
         let _ = stop.send(());
@@ -610,10 +577,6 @@ async fn generate_through_follower(address: std::net::SocketAddr, public: &str) 
     keeper.stop().await;
 }
 
-/// The queue's jobs write under the term the replica leads, read at each
-/// write as a control call's is. A controller that was bound and not served
-/// leads no term: a registration its queue is asked dials the worker, and
-/// its write is refused. No row is written.
 #[tokio::test]
 async fn a_job_of_a_replica_that_leads_no_term_writes_nothing() -> Result<(), Box<dyn Error>> {
     use smg_service_discovery::DiscoveryHost;
@@ -689,10 +652,6 @@ async fn a_lost_lead_ends_the_provider() -> Result<(), Box<dyn Error>> {
     bed.stop().await
 }
 
-/// The election thread's end closes the watch of its words. The provider
-/// ends there, and the runner stays until the stop: the serve reads a task
-/// that ends before the stop as a stopped listener, and the election's end
-/// is the serve's own to say.
 #[tokio::test]
 async fn a_closed_watch_ends_the_provider_and_the_runner_stays_until_the_stop(
 ) -> Result<(), Box<dyn Error>> {
@@ -723,8 +682,6 @@ async fn a_closed_watch_ends_the_provider_and_the_runner_stays_until_the_stop(
 #[tokio::test]
 async fn a_lead_that_ends_by_the_clock_ends_the_provider_with_no_word_from_the_election(
 ) -> Result<(), Box<dyn Error>> {
-    // The election takes the lead once and is not heard again: no renewal
-    // moves the fence's window and no word reaches the watch.
     let lead = Duration::from_secs(3);
     let mut bed = Bed::with_lease(ElectionSettings {
         duration: 2 * lead,
@@ -763,7 +720,6 @@ async fn a_second_take_starts_the_provider_again() -> Result<(), Box<dyn Error>>
     bed.run();
     assert!(bed.wait_for_job(0).await.is_some());
 
-    // The old provider would keep the last good manifest across a bad read.
     bed.file.publish_text("{")?;
     bed.leave()?;
     bed.take()?;
@@ -841,9 +797,8 @@ async fn a_row_the_provider_registered_is_not_asked_again_and_one_it_no_longer_l
         bed.stays_at(1).await,
         "the same manifest queued another job"
     );
-    // The queue holds the removal in flight once a pass has asked it, as a
-    // host's queue does. The watch's pass and the tick's can both land
-    // before the row is gone, and the second then asks nothing.
+    // The queue holds a removal in flight once a pass asks for it, as a host's queue does, so a
+    // second pass before the row is gone asks nothing.
     bed.jobs.hold_after_the_next_read("worker:8000");
     bed.file.publish(&[])?;
     let Some(Queued::Remove { url, guards, .. }) = bed.wait_for_job(1).await else {
@@ -952,7 +907,6 @@ async fn a_provider_that_ends_by_itself_is_said_and_starts_again_after_the_check
         .finish();
     let count = AtomicUsize::new(0);
     let (started, mut starts) = mpsc::unbounded_channel();
-    // The first provider returns at once and the second panics.
     let start = || {
         let nth = count.fetch_add(1, Ordering::Relaxed);
         let _ = started.send(Instant::now());
@@ -993,7 +947,6 @@ async fn a_provider_that_ends_by_itself_is_said_and_starts_again_after_the_check
     Ok(())
 }
 
-/// An authority of a case, with the PEM of its certificate.
 pub(super) struct Authority {
     issuer: Issuer<'static, KeyPair>,
     pub(super) pem: String,
@@ -1012,7 +965,6 @@ impl Authority {
         }
     }
 
-    /// A certificate for `127.0.0.1` and its key, as PEM.
     pub(super) fn issue(&self, name: &str) -> (String, String) {
         let key = KeyPair::generate().expect("a key");
         let mut params = CertificateParams::new(vec!["127.0.0.1".to_owned()]).expect("an address");
@@ -1022,10 +974,6 @@ impl Authority {
     }
 }
 
-/// An HTTP engine behind TLS, serving `model`: it answers a caller who
-/// presents a certificate of `authority`, and its TLS takes no other.
-/// Beside its address: a read of how many requests it has answered, and
-/// its task.
 async fn mutual_tls_engine(
     authority: &Authority,
     model: &'static str,
@@ -1077,11 +1025,6 @@ async fn mutual_tls_engine(
     (format!("https://{addr}"), answered, task)
 }
 
-/// A controller started with a client certificate, its key and a CA dials
-/// the worker its source names with them. The engine stands behind TLS
-/// under a private authority and answers only a caller who presents that
-/// authority's certificate. The registration reads its model, the row
-/// stands, and the row's object passes its own health check at the engine.
 #[tokio::test]
 async fn a_leading_controller_dials_a_found_worker_with_its_client_identity(
 ) -> Result<(), Box<dyn Error>> {
@@ -1105,7 +1048,6 @@ async fn a_leading_controller_dials_a_found_worker_with_its_client_identity(
     });
     let passes = async {
         let found = until(SERVED, || objects.read_row_under(&url)).await;
-        // The row's object dials its worker by itself here.
         let object = found
             .as_ref()
             .and_then(|row| objects.registry().get_by_url(&row.facts.key));
@@ -1129,9 +1071,6 @@ async fn a_leading_controller_dials_a_found_worker_with_its_client_identity(
     Ok(())
 }
 
-/// The same engine before a controller that trusts the engine's authority
-/// and presents no certificate: its dial does not pass the engine's TLS,
-/// the engine answers no request, and no row is written.
 #[tokio::test]
 async fn a_controller_with_no_client_certificate_registers_no_worker_behind_mutual_tls(
 ) -> Result<(), Box<dyn Error>> {
@@ -1168,8 +1107,6 @@ async fn a_controller_with_no_client_certificate_registers_no_worker_behind_mutu
     Ok(())
 }
 
-/// A file that holds no PEM of its kind is refused at the bind, under the
-/// flag of the certificate where an identity was given.
 #[tokio::test]
 async fn a_client_identity_that_is_no_pem_is_refused_at_the_bind() -> Result<(), Box<dyn Error>> {
     let file = ManifestFile(tempfile::tempdir()?);
@@ -1185,9 +1122,6 @@ async fn a_client_identity_that_is_no_pem_is_refused_at_the_bind() -> Result<(),
     Ok(())
 }
 
-/// A controller over `file`'s source that leads, served on `gateway`
-/// where one is given, in `served` until its stop is sent: the address of
-/// its gateway listener, its store and its stop.
 #[cfg(feature = "follower")]
 async fn leading_over(
     file: &ManifestFile,
@@ -1218,20 +1152,6 @@ async fn leading_over(
     Ok((address, store, stop))
 }
 
-/// A controller that starts again hands its gateways ready rows, and no
-/// list short of them. A gateway's keeper follows a controller over a
-/// source that names one engine, and the worker's row is ready at its
-/// registration's end, with its checks on. The controller stops, and
-/// another run starts on its address with an empty store, over a source
-/// that names no worker yet. The keeper resumes there from the first
-/// run's place and is held: the new run's list is unproven. The source
-/// then names the engine. The new run registers it, reads its rows
-/// proven for the settle time and tells the keeper to start again, and
-/// the keeper takes that list in one turn: the worker's row of that run,
-/// under another id, ready too. No read of the keeper's store between
-/// the two runs finds the worker's row gone or unready. Neither row
-/// waits for a probe's second pass, which comes one check interval
-/// behind a registration: 60 seconds by default.
 #[cfg(feature = "follower")]
 #[tokio::test]
 async fn a_controller_that_starts_again_hands_its_gateways_ready_rows() -> Result<(), Box<dyn Error>>
@@ -1266,15 +1186,12 @@ async fn a_controller_that_starts_again_hands_its_gateways_ready_rows() -> Resul
     ended.ok_or("no served controller")??;
     file.publish(&[])?;
     let (_, run, stop) = leading_over(&file, Some(address), &mut served).await?;
-    // Each read from here finds the worker's row, ready, or is counted.
     let mut gaps = 0;
     let mut kept = || {
         let row = ready();
         gaps += usize::from(row.is_none());
         row
     };
-    // The keeper's resumed watch is the first that the new run holds:
-    // from there that run decides nothing.
     let held = until(SERVED, || {
         kept();
         run.decides_nothing(Instant::now()).then_some(())
@@ -1294,26 +1211,6 @@ async fn a_controller_that_starts_again_hands_its_gateways_ready_rows() -> Resul
     Ok(())
 }
 
-/// A found worker that comes back into service states the label its
-/// engine reports then, and keeps what its id keeps. A controller finds
-/// two workers by its file source. One engine says it takes no images and
-/// the other says it takes them, and each row states its engine's word.
-/// The second engine then says it takes no images, fails its health check
-/// and passes it again: it may be another process at the address. The
-/// probe loop asks the discovery's queue, the source's next pass registers
-/// the worker again, and the row states the label its engine reports now.
-///
-/// That pass turns the row in place. Between the return and the read the
-/// case counts three running requests on the worker and opens its breaker,
-/// as a gateway's requests would. Behind the read the row has its id, its
-/// life and its ready status, by one write, and the object laid for it has
-/// the count and the open breaker. The registry is told one replacement
-/// and no removal, and each look in between finds the worker under its id
-/// with a ready row: no decision made during that pass finds it gone.
-///
-/// The case states one thing by its own hand: the second row's checks run
-/// each second, and one check moves the worker. A found row states the
-/// worker crate's defaults.
 #[tokio::test]
 async fn a_found_worker_back_in_service_states_its_engines_label_in_place(
 ) -> Result<(), Box<dyn Error>> {
@@ -1325,38 +1222,24 @@ async fn a_found_worker_back_in_service_states_its_engines_label_in_place(
 
     use crate::store::{HealthPolicy, WorkerStatus};
 
-    /// The requests the case counts as running on the worker.
     const RUNNING: usize = 3;
 
-    /// What the case saw of the second worker.
     struct Seen {
-        /// Whether each row took images as its registration read it.
         read: Option<(bool, bool)>,
-        /// The row under the case's checks, ahead of the outage.
         stood: Option<WorkerRow>,
-        /// Whether the prober took the worker out.
         out: bool,
-        /// The breaker as the case's hand left it at the return.
         opened: Option<CircuitState>,
-        /// Whether the row stated the engine's new label behind the return.
         follows: bool,
-        /// The looks between the return and the read that found the worker
-        /// gone or its row not ready.
         missed: usize,
-        /// What the registry told of the worker behind its return.
         told: Vec<&'static str>,
-        /// The count and the breaker of the object laid behind the read.
         behind: Option<(usize, CircuitState)>,
-        /// The row behind the read.
         last: Option<WorkerRow>,
     }
 
-    /// The port of an engine's address.
     fn port_of(url: &str) -> u16 {
         let port = url.rsplit(':').next().and_then(|port| port.parse().ok());
         port.expect("the engine's port")
     }
-    /// The engine at `port` reports from now on whether it takes images.
     fn takes_images(port: u16, takes: bool) {
         let mut patch = serde_json::Map::new();
         patch.insert("supports_vision".to_owned(), json!(takes));
@@ -1388,8 +1271,6 @@ async fn a_found_worker_back_in_service_states_its_engines_label_in_place(
             .zip(found.as_ref())
             .map(|(labelled, found)| (labelled.facts.vision, found.facts.vision));
 
-        // The case's own hand: a check each second, and one check moves
-        // the worker. Every other fact is the registration's.
         let stood = found.and_then(|found| {
             let mut fast = found.facts;
             fast.health = HealthPolicy {
@@ -1412,10 +1293,6 @@ async fn a_found_worker_back_in_service_states_its_engines_label_in_place(
         .await
         .is_some();
 
-        // The return, as the registry tells it: the status of the
-        // promotion, told ahead of the read that the probe loop then asks
-        // for. Between the two, requests run on the worker and its breaker
-        // opens.
         let mut events = registry.subscribe_events();
         engine.set_serving(true);
         let returned = async {
@@ -1443,8 +1320,6 @@ async fn a_found_worker_back_in_service_states_its_engines_label_in_place(
             worker.circuit_breaker_state()
         });
 
-        // The source's next pass registers the worker again: a pass each
-        // second here, and the registration's dial behind it.
         let mut missed = 0_usize;
         let follows = until(Duration::from_secs(10), || {
             let standing = row(&url);
@@ -1457,8 +1332,6 @@ async fn a_found_worker_back_in_service_states_its_engines_label_in_place(
         })
         .await
         .is_some();
-        // The object that the read's write laid in the place of the one
-        // the case's hand touched.
         let laid = until(WAIT, || {
             let (touched, now) = (touched.as_ref()?, registry.get_by_url(&url)?);
             (!Arc::ptr_eq(touched, &now)).then_some(now)
@@ -1513,8 +1386,6 @@ async fn a_found_worker_back_in_service_states_its_engines_label_in_place(
         last.revision,
         last.facts.labels.get("supports_vision")
     );
-    // The return's pass turned the row in place by one write: the same id
-    // and the same life, so what is kept by the id stands.
     assert_eq!(
         (last.id, last.facts.incarnation, last.revision),
         (stood.id, stood.facts.incarnation, stood.revision + 1),
@@ -1534,11 +1405,6 @@ async fn a_found_worker_back_in_service_states_its_engines_label_in_place(
     Ok(())
 }
 
-/// A refresh job holds the address it owes until it ends, and a pass asks
-/// no registration of an address that a job holds. A pass in that window
-/// lists the worker as it stands, and the address stays owed. The pass
-/// behind the job's end leaves the worker out and asks its registration
-/// again, an upsert by the source's spec, once.
 #[tokio::test]
 async fn a_pass_while_a_job_holds_an_owed_address_keeps_it_owed() -> Result<(), Box<dyn Error>> {
     use smg_worker::jobs::WorkerRegistrationMode::Upsert;
@@ -1555,7 +1421,6 @@ async fn a_pass_while_a_job_holds_an_owed_address_keeps_it_owed() -> Result<(), 
     bed.found(WORKER, labels).expect("the found worker's row");
     assert!(bed.stays_at(1).await, "a registered worker was asked again");
 
-    // The refresh job owes the address, and holds it until it ends.
     bed.jobs.hold_for_another_job(WORKER);
     assert!(bed.host.owed().owe(WORKER));
     assert!(bed.stays_at(1).await, "a pass in the window asked a job");
@@ -1568,12 +1433,6 @@ async fn a_pass_while_a_job_holds_an_owed_address_keeps_it_owed() -> Result<(), 
     bed.stop().await
 }
 
-/// A found worker whose engine fails its model info is registered by a
-/// later pass of its source, once the engine serves its cards. A
-/// controller finds one worker by its file source while the engine fails
-/// that call. Three seconds of passes write no row: the worker does not
-/// stand under no model of its own. The engine then serves its cards, and
-/// the row stands ready under the engine's model.
 #[tokio::test]
 async fn a_found_worker_whose_engine_fails_an_info_call_is_registered_by_a_later_pass(
 ) -> Result<(), Box<dyn Error>> {
@@ -1617,6 +1476,255 @@ async fn a_found_worker_whose_engine_fails_an_info_call_is_registered_by_a_later
     let read = read.expect("the worker is registered once its engine serves its cards");
     assert_eq!(read.facts.models, ["served"]);
     Ok(())
+}
+
+#[cfg(feature = "follower")]
+#[tokio::test]
+async fn a_discovered_http2_worker_downgrading_to_http1_only_without_not_ready_revalidates_for_followers(
+) -> Result<(), Box<dyn Error>> {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+
+    use axum::{
+        extract::Request,
+        http::{StatusCode, Version},
+        response::IntoResponse,
+        Json, Router,
+    };
+    use smg_worker::{
+        connection::http_client::{WorkerHttpClientCache, WorkerHttpClientSettings},
+        registry::{event::WorkerEvent, WorkerRegistry},
+    };
+    use tokio::net::TcpListener;
+
+    use crate::{
+        service::{
+            controller::{Scope, State},
+            worker_follower::{LinkKeeper, WorkerFollowerSettings},
+        },
+        store::{HealthPolicy, HttpVersion, WorkerStatus},
+        worker_host::{Members, Objects},
+    };
+
+    let accept_http2 = Arc::new(AtomicBool::new(true));
+    let (version_tx, version_rx) = mpsc::channel::<Version>();
+    let models = json!({
+        "object": "list",
+        "data": [{ "id": "served", "object": "model", "owned_by": "vllm" }],
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let mut servers = JoinSet::new();
+    servers.spawn({
+        let accept_http2 = Arc::clone(&accept_http2);
+        async move {
+            let routes = Router::new().fallback(move |request: Request| {
+                let accept_http2 = Arc::clone(&accept_http2);
+                let version_tx = version_tx.clone();
+                let models = models.clone();
+                async move {
+                    if !accept_http2.load(Ordering::Acquire) && request.version() == Version::HTTP_2
+                    {
+                        return StatusCode::HTTP_VERSION_NOT_SUPPORTED.into_response();
+                    }
+                    match request.uri().path() {
+                        "/health" => StatusCode::OK.into_response(),
+                        "/v1/models" => Json(models).into_response(),
+                        "/generate" => {
+                            let _ = version_tx.send(request.version());
+                            (StatusCode::OK, r#"{"text":"ok"}"#).into_response()
+                        }
+                        _ => StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            });
+            let _ = axum::serve(listener, routes).await;
+        }
+    });
+
+    let file = ManifestFile(tempfile::tempdir()?);
+    file.publish(&[url.as_str()])?;
+    let mut config = valid();
+    config.discovery = Some(DiscoverySettings::new(file.settings(), None, None)?);
+    let mut controller = Controller::bind(config).await?;
+    controller.identity_as_told("gateway")?;
+    let gateway_addr = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("gateway listener");
+    let (workers, store) = (controller.workers(), controller.store());
+    let mut readiness = controller.readiness();
+
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let run = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let found = until(SERVED, || {
+            workers
+                .read_row_under(&url)
+                .filter(|row| row.status == WorkerStatus::Ready)
+        })
+        .await
+        .expect("discovered worker must register Ready");
+        assert_eq!(found.facts.http_version, HttpVersion::Http2);
+
+        let mut fast = found.facts;
+        fast.health = HealthPolicy {
+            failure_threshold: 3,
+            success_threshold: 1,
+            check_interval_ms: 1_000,
+            timeout_ms: 1_000,
+            probes: true,
+        };
+        workers
+            .upsert(&store, fast, found.maker)
+            .expect("fast health policy applied");
+
+        let follower_store = Arc::new(MemoryStore::new());
+        let follower_registry = Arc::new(WorkerRegistry::<Members>::new());
+        let clients = Arc::new(WorkerHttpClientCache::new(WorkerHttpClientSettings {
+            client_identity: None,
+            ca_certificates: Vec::new(),
+            upstream_http2: true,
+            request_timeout_secs: 10,
+            pool_idle_timeout_secs: 30,
+        }));
+        let follower_objects =
+            Arc::new(Objects::new(Arc::clone(&follower_registry)).with_http_clients(clients));
+        let peer = WorkerFollowerSettings::of(
+            gateway_addr.to_string(),
+            None,
+            "gw-http2-downgrade".to_owned(),
+        );
+        let keeper = LinkKeeper::start(peer, follower_store, follower_objects, || {});
+
+        let initial = until(SERVED, || {
+            follower_registry
+                .get_by_url(&url)
+                .filter(|worker| worker.is_healthy() && worker.http2())
+        })
+        .await
+        .expect("follower must dial dual-protocol worker over HTTP/2");
+        let resp = initial
+            .http_client()
+            .post(initial.endpoint_url("/generate"))
+            .send()
+            .await
+            .expect("initial HTTP/2 request");
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(version_rx.try_recv(), Ok(Version::HTTP_2));
+
+        let stood = workers
+            .read_row_under(&url)
+            .expect("row stands after fast health policy");
+        let object_id = workers
+            .registry()
+            .get_id_by_url(&url)
+            .expect("controller object id");
+        let mut events = workers.registry().subscribe_events();
+        let mut missed = 0_usize;
+        accept_http2.store(false, Ordering::Release);
+
+        let downgraded = until(Duration::from_secs(10), || {
+            let row = workers.read_row_under(&url);
+            let ready = row
+                .as_ref()
+                .is_some_and(|row| row.status == WorkerStatus::Ready);
+            let same_object = workers.registry().get_id_by_url(&url).as_ref() == Some(&object_id);
+            missed += usize::from(!(ready && same_object));
+            let row = row?;
+            let followed = follower_registry.get_by_url(&url)?;
+            (row.status == WorkerStatus::Ready
+                && row.facts.http_version == HttpVersion::Http11
+                && followed.is_healthy()
+                && !followed.http2())
+            .then_some((row, followed))
+        })
+        .await;
+        let (last_row, downgraded) = downgraded.expect(
+            "direct HTTP/2 -> HTTP/1.1 downgrade without NotReady must revalidate row and follower",
+        );
+        let resp = downgraded
+            .http_client()
+            .post(downgraded.endpoint_url("/generate"))
+            .send()
+            .await
+            .expect("post-downgrade HTTP/1.1 request");
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(version_rx.try_recv(), Ok(Version::HTTP_11));
+
+        let mut told = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            let (name, id) = match event {
+                WorkerEvent::Registered { worker_id, .. } => ("registered", worker_id),
+                WorkerEvent::Replaced { worker_id, .. } => ("replaced", worker_id),
+                WorkerEvent::Removed { worker_id, .. } => ("removed", worker_id),
+                WorkerEvent::StatusChanged { worker_id, .. } => ("status", worker_id),
+            };
+            assert_eq!(id, object_id, "unexpected event for another worker: {name}");
+            told.push(name);
+        }
+        assert_eq!(
+            told,
+            ["replaced"],
+            "one in-place replacement without removal or status change"
+        );
+        assert_eq!(
+            missed, 0,
+            "worker must stay Ready under the same id throughout revalidation"
+        );
+        assert_eq!(
+            (last_row.id, last_row.facts.incarnation, last_row.revision),
+            (stood.id, stood.facts.incarnation, stood.revision + 1),
+            "in-place revalidation keeps row id and incarnation with one revision step"
+        );
+
+        keeper.stop().await;
+        let _ = stop.send(());
+    };
+    let (served, ()) = tokio::join!(serve, run);
+    served?;
+    servers.abort_all();
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unpublished_worker_repeatedly_marked_owed_is_still_removed(
+) -> Result<(), Box<dyn Error>> {
+    let mut bed = Bed::new()?;
+    bed.file.publish(&[WORKER])?;
+    assert!(bed.install_queue());
+    bed.take()?;
+    bed.run();
+    let Some(Queued::Add { spec, .. }) = bed.wait_for_job(0).await else {
+        panic!("the first pass asked no registration");
+    };
+    let labels = spec.labels.into_iter().collect();
+    bed.found(WORKER, labels).expect("the found worker's row");
+    assert!(bed.stays_at(1).await, "a registered worker was asked again");
+
+    let owed = bed.host.owed();
+    assert!(owed.owe(WORKER));
+    let mut probes = JoinSet::new();
+    probes.spawn(async move {
+        let mut tick = time::interval(Duration::from_millis(50));
+        loop {
+            tick.tick().await;
+            owed.owe(WORKER);
+        }
+    });
+    bed.file.publish(&[])?;
+    let removed = bed.wait_for_job(1).await;
+    probes.abort_all();
+    assert!(
+        matches!(removed, Some(Queued::Remove { .. })),
+        "unpublished worker must be removed even while probes mark it owed: {removed:?}"
+    );
+    bed.stop().await
 }
 
 mod written_rows;

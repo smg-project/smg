@@ -1,7 +1,5 @@
-//! The index's cases: a lane's life with its row, and a lane's admission
-//! held to the `kv-index` crate's reference index over streams with
-//! holes, clears, restarts, gaps and snapshots.
-
+#[cfg(feature = "controller")]
+use std::sync::atomic::Ordering;
 use std::{collections::BTreeMap, ops::Deref, sync::Arc};
 
 use kv_index::{chain_prefix_hash, ApplyError, ContentHash, GroupKind, ReferenceIndexer};
@@ -20,14 +18,15 @@ use crate::{
     worker_host::kv_cursor::{RankCursor, GAP_CLEAR_THRESHOLD},
 };
 
+mod concurrent_recovery;
+mod hybrid_and_namespaces;
+mod memory_reclaim;
 mod new_life;
 mod reference;
 
 const MODEL: &str = "m";
 
 impl KvTables {
-    /// How many rows hold a lane, for the cases: the rows that ask for
-    /// events less these are the rows an index had no place for.
     pub(in crate::worker_host) fn lanes(&self) -> usize {
         self.table.lock().lanes.len()
     }
@@ -36,8 +35,23 @@ impl KvTables {
         self.lane(id, Some(rank)).is_some()
     }
 
-    /// The rows holding a prefix of the request's blocks in `model`'s index, each with the
-    /// leading blocks it holds, by id: every holder listed.
+    #[cfg(feature = "controller")]
+    pub(crate) fn drop_block_size_shard_before_epoch_bump(&self, model: &str) {
+        let epoch = self.block_sizes_epoch();
+        self.forget_block_size(model);
+        assert_eq!(
+            self.block_sizes_epoch(),
+            epoch.wrapping_add(1),
+            "forget_block_size should remove the model and advance block_sizes_epoch"
+        );
+        self.block_sizes_epoch.store(epoch, Ordering::Release);
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn finish_block_size_epoch_bump(&self) {
+        self.block_sizes_epoch.fetch_add(1, Ordering::Release);
+    }
+
     pub(crate) fn overlaps(&self, model: &str, hashes: &[u64]) -> Vec<(WorkerId, u32)> {
         let (index, rows) = {
             let table = self.table.lock();
@@ -71,8 +85,6 @@ impl KvTables {
         self.table.lock().indexes.len()
     }
 
-    /// Blocks `model`'s index holds across its workers (a block two hold
-    /// counts twice).
     fn held_blocks(&self, model: &str) -> usize {
         let table = self.table.lock();
         table
@@ -81,15 +93,12 @@ impl KvTables {
             .map_or(0, |held| held.index.chain.current_size())
     }
 
-    /// Run `body` with the table's lock held: a call that takes the lock waits until `body` ends.
     pub(in crate::worker_host) fn locked<T>(&self, body: impl FnOnce() -> T) -> T {
         let _table = self.table.lock();
         body()
     }
 }
 
-/// A store's rows with the KV tables beside them, as a holder of worker objects keeps the two:
-/// a membership write is stated to the tables in the same step.
 struct Kept {
     store: MemoryStore,
     tables: KvTables,
@@ -111,8 +120,6 @@ impl Kept {
         }
     }
 
-    /// State `change` to the tables as the holder does: a row that arrived or changed is a member,
-    /// a row that left is forgotten.
     fn said(&self, change: MembershipChange) -> MembershipChange {
         let member = |id: WorkerId| {
             if let Some(row) = self.store.row(id) {
@@ -188,10 +195,6 @@ impl Kept {
         self.tables.indexed_blocks(id, rank)
     }
 
-    /// Rows that ask for events and hold no lane. Each was stated while
-    /// its model's index stood at its ceiling ([`INDEX_WORKERS`]): it holds
-    /// nothing in the index until one of its own later writes finds a
-    /// place.
     fn unindexed_rows(&self) -> usize {
         let (_, rows) = self.store.all_rows();
         let asking = rows
@@ -249,20 +252,14 @@ fn chain(contents: &[u64]) -> Vec<StoredBlock> {
 
 #[derive(Clone, Debug)]
 enum Event {
-    /// Blocks stored in order after `parent`, the engine's hash of the block
-    /// before the first; `None` starts a chain.
     Stored {
         parent: Option<SequenceHash>,
         blocks: Vec<StoredBlock>,
     },
-    /// Blocks evicted, by the engine's hashes.
     Removed(Vec<SequenceHash>),
-    /// The engine emptied its cache.
     Cleared,
 }
 
-/// One worker's blocks as a batch's events write them: a lent lane over its
-/// map, or a worker of the reference index.
 trait Written {
     fn stored(
         &mut self,
@@ -296,9 +293,8 @@ impl Written for Writes<'_, '_> {
     }
 }
 
-/// Writes `events` in their order and counts the stores that came under a
-/// parent the worker does not hold. Such a store starts a chain of its own,
-/// as an engine's first stores behind lost history do.
+/// A store under a parent the worker does not hold starts a chain of its own, as an engine's first
+/// stores behind lost history do.
 fn write(blocks: &mut impl Written, events: &[Event]) -> u64 {
     let mut parentless = 0;
     for event in events {
@@ -331,9 +327,6 @@ fn header(facts: BatchFacts, events: &[Event]) -> BatchFacts {
 }
 
 trait Drive {
-    /// The cursor reads the batch's [`header`]. An admitted batch's body
-    /// writes the events over the lane's map, taken for the batch and put
-    /// back.
     fn drive(&self, id: WorkerId, rank: u16, facts: BatchFacts, events: &[Event]) -> BatchOutcome;
 }
 
@@ -402,7 +395,6 @@ fn a_members_blocks_reach_its_models_index_and_a_removal_leaves_a_hole() {
         (store.indexed_blocks(a, 0), store.indexed_blocks(b, 0)),
         (4, 3)
     );
-    // The third block goes: the fourth stays held and stops counting.
     let evicted = vec![Event::Removed(vec![long[2].seq_hash])];
     assert_eq!(store.drive(a, 0, batch(2), &evicted), BatchOutcome::Applied);
     assert_eq!(
@@ -410,7 +402,6 @@ fn a_members_blocks_reach_its_models_index_and_a_removal_leaves_a_hole() {
         BTreeMap::from([(a, 2), (b, 2)])
     );
     assert_eq!(store.indexed_blocks(a, 0), 3);
-    // Stored again under its parent, the chain is whole again.
     let again = stored(Some(long[1].seq_hash), &long[2..3]);
     assert_eq!(store.drive(a, 0, batch(3), &again), BatchOutcome::Applied);
     assert_eq!(held(&store, MODEL, &[1, 2, 3, 4])[&a], 4);
@@ -427,8 +418,6 @@ fn a_row_leaves_with_its_blocks_and_its_successor_starts_empty() {
         held(&store, MODEL, &[1, 2, 3]),
         BTreeMap::from([(a, 3), (b, 1)])
     );
-    // A new incarnation under the key: the old id's blocks leave with it,
-    // and the model's other row keeps its own.
     let successor = store
         .upsert(WorkerFacts {
             incarnation: 2,
@@ -457,8 +446,6 @@ fn a_row_leaves_with_its_blocks_and_its_successor_starts_empty() {
         held(&store, MODEL, &[1, 2, 3]),
         BTreeMap::from([(successor, 2), (b, 1)])
     );
-    // The row removed: its blocks go. The model's index stays while a row
-    // writes it and goes with the last.
     let remove = |id| {
         let revision = store.row(id).expect("the row").revision;
         store.remove(id, revision).expect("removed");
@@ -479,14 +466,12 @@ fn a_row_leaves_with_its_blocks_and_its_successor_starts_empty() {
 fn a_row_is_indexed_under_its_first_model_at_its_own_rank_when_it_asks_for_events() {
     let store = Kept::new();
     let blocks = chain(&[1, 2]);
-    // No row: nothing is heard and nothing is written.
     let stranger = WorkerId(9);
     assert_eq!(
         store.drive(stranger, 0, batch(1), &stored(None, &blocks)),
         BatchOutcome::Skipped
     );
     assert_eq!(store.cursor(stranger, 0), None);
-    // A row whose signals ask for no events, and one that names no model.
     let quiet = store
         .upsert(WorkerFacts {
             signals: Signals::default(),
@@ -502,12 +487,10 @@ fn a_row_is_indexed_under_its_first_model_at_its_own_rank_when_it_asks_for_event
     }
     assert_eq!(store.kv().indexes(), 0);
     assert_eq!(store.unindexed_rows(), 0, "neither asks for a lane");
-    // Two names: the first holds the blocks.
     let two = store.upsert(publisher("two", &["first", "second"])).id();
     store.drive(two, 0, batch(1), &stored(None, &blocks));
     assert_eq!(held(&store, "first", &[1, 2]), BTreeMap::from([(two, 2)]));
     assert_eq!(held(&store, "second", &[1, 2]), BTreeMap::new());
-    // A rank's row takes its own rank's batches alone.
     let ranked = store
         .upsert(WorkerFacts {
             dp_rank: 1,
@@ -525,8 +508,6 @@ fn a_row_is_indexed_under_its_first_model_at_its_own_rank_when_it_asks_for_event
         BatchOutcome::Applied
     );
     assert_eq!(store.cursor(ranked, 1).expect("heard").applied, 1);
-    // The same incarnation with the same first name keeps its blocks; under
-    // another first name it starts over there.
     store.upsert(WorkerFacts {
         priority: 3,
         ..publisher("two", &["first", "second"])
@@ -553,8 +534,6 @@ fn a_row_past_the_ceiling_stands_counted_until_its_own_write_finds_a_place() {
         store.drive(over, 0, batch(1), &stored(None, &blocks)),
         BatchOutcome::Skipped
     );
-    // Written again while the index is full: one row stands out, however
-    // often it is written.
     let rewritten = |priority| {
         store
             .upsert(WorkerFacts {
@@ -567,8 +546,6 @@ fn a_row_past_the_ceiling_stands_counted_until_its_own_write_finds_a_place() {
         assert_eq!(rewritten(priority), over);
         assert_eq!(store.unindexed_rows(), 1);
     }
-    // A row leaves, and no write names the row past the ceiling: it is
-    // still out, and the place is the next written row's.
     let leave = |id| {
         let revision = store.row(id).expect("the row").revision;
         store.remove(id, revision).expect("removed");
@@ -586,7 +563,6 @@ fn a_row_past_the_ceiling_stands_counted_until_its_own_write_finds_a_place() {
     );
     assert_eq!(rewritten(3), over);
     assert_eq!(store.unindexed_rows(), 1);
-    // Another leaves: the row's own next write finds the place.
     leave(ids[4]);
     assert_eq!(rewritten(4), over);
     assert_eq!(store.unindexed_rows(), 0);
@@ -607,8 +583,6 @@ fn write_lent(lane: &mut LaneWriter<'_>, blocks: &[StoredBlock]) {
     placed.expect("stored");
 }
 
-/// A lent batch runs through the row's cursor: an admitted batch runs its body once, inside the
-/// lane's turn; a batch skipped or answered with a gap runs no body.
 #[test]
 fn a_lent_batch_runs_its_body_where_the_cursor_admits_it() {
     let store = Kept::new();
@@ -623,8 +597,6 @@ fn a_lent_batch_runs_its_body_where_the_cursor_admits_it() {
         store.admit_through(a, 0, batch(1), &mut body),
         BatchOutcome::Applied
     );
-    // A duplicate at the cursor, a gap past it, another rank and a row the
-    // store does not hold.
     assert_eq!(
         store.admit_through(a, 0, batch(1), &mut body),
         BatchOutcome::Skipped
@@ -653,9 +625,6 @@ fn a_lent_batch_runs_its_body_where_the_cursor_admits_it() {
     assert_eq!(held(&store, MODEL, &[1, 2, 3]), BTreeMap::from([(a, 2)]));
 }
 
-/// A lent body reads a value that moves each time the store empties the rank (a resync, a
-/// restart its cursor reads, the worker reported gone) and stands still between them. The body
-/// reads it over a map that is empty by then.
 #[test]
 fn a_lent_body_reads_each_emptying_of_its_rank() {
     let store = Kept::new();
@@ -683,8 +652,6 @@ fn a_lent_body_reads_each_emptying_of_its_rank() {
     let (resynced, held) = lent(20, false);
     assert_eq!(held, 0);
     assert_ne!(resynced, first);
-    // A clear under the cursor is a restarted publisher: the cursor empties
-    // the rank ahead of the body.
     let (restarted, held) = lent(5, true);
     assert_eq!(held, 0);
     assert_ne!(restarted, resynced);
@@ -694,10 +661,6 @@ fn a_lent_body_reads_each_emptying_of_its_rank() {
     assert_ne!(gone, restarted);
 }
 
-/// The holder makes a row's lane again under its id (the row stops asking for events, then asks
-/// again). A lane usually sees one resync, its first snapshot, so two lanes that each counted from
-/// nothing would read alike. The new lane reads another value than the old one, so a body that
-/// outlives the lane resets at the next batch.
 #[test]
 fn a_lane_made_again_under_one_row_id_reads_another_value() {
     let store = Kept::new();
@@ -727,8 +690,6 @@ fn a_lane_made_again_under_one_row_id_reads_another_value() {
     assert_ne!(read(), old);
 }
 
-/// A lent body writes the row's view in the model's group views. The view empties with the
-/// rank and its groups stay; it leaves with the row.
 #[test]
 fn a_rows_group_view_empties_with_its_rank_and_leaves_with_the_row() {
     let store = Kept::new();
@@ -764,8 +725,6 @@ fn a_rows_group_view_empties_with_its_rank_and_leaves_with_the_row() {
     assert!(!next.knows(1), "the successor's view is its own");
 }
 
-/// A lent body that unwinds leaves its rank half written. The store has the lane start over
-/// before the unwind goes on, as where the worker was reported gone.
 #[test]
 fn a_lent_body_that_unwinds_starts_its_lane_over() {
     let store = Kept::new();
@@ -808,7 +767,6 @@ fn a_snapshots_start_a_long_gap_and_a_clear_among_the_events_each_empty_the_rank
     let old = chain(&[1, 2, 3]);
     let new = chain(&[7, 8]);
     store.drive(a, 0, batch(1), &stored(None, &old));
-    // A snapshot's start empties the rank, and each of its chunks adds.
     let chunk = BatchFacts {
         sequence: 40,
         clears: false,
@@ -826,7 +784,6 @@ fn a_snapshots_start_a_long_gap_and_a_clear_among_the_events_each_empty_the_rank
     assert_eq!(store.drive(a, 0, chunk, &rest), BatchOutcome::Applied);
     assert_eq!(held(&store, MODEL, &[7, 8]), BTreeMap::from([(a, 2)]));
     assert_eq!(store.resyncs(ResyncReason::Snapshot), 1);
-    // A gap no replay fills, longer than the state is kept across.
     assert_eq!(
         store.drive(a, 0, batch(50), &stored(None, &old)),
         BatchOutcome::Gap {
@@ -842,8 +799,6 @@ fn a_snapshots_start_a_long_gap_and_a_clear_among_the_events_each_empty_the_rank
     assert_eq!(held(&store, MODEL, &[7, 8]), BTreeMap::new());
     assert_eq!(held(&store, MODEL, &[1]), BTreeMap::from([(a, 1)]));
     assert_eq!(store.resyncs(ResyncReason::GapCleared), 1);
-    // A clear among the events of a batch below the cursor is a restarted
-    // publisher, said in the header: the blocks stored after it stay.
     let restarted = vec![
         Event::Cleared,
         Event::Stored {
@@ -861,8 +816,6 @@ fn a_snapshots_start_a_long_gap_and_a_clear_among_the_events_each_empty_the_rank
     assert_eq!(store.cursor(a, 0).expect("heard").applied, far - 5);
 }
 
-/// Rows apply at once, each through its own lane, while a reader looks the
-/// index up: what each holds at the end is what it stored.
 #[test]
 fn rows_apply_at_once_beside_a_reader() {
     const ROWS: usize = 4;
@@ -871,7 +824,6 @@ fn rows_apply_at_once_beside_a_reader() {
     let ids: Vec<WorkerId> = (0..ROWS)
         .map(|n| admitted(&store, &format!("w{n}")))
         .collect();
-    // One shared head of four blocks, then each row's own tail.
     let head = [11, 12, 13, 14];
     std::thread::scope(|scope| {
         for (row, &id) in ids.iter().enumerate() {
@@ -965,7 +917,6 @@ fn a_row_moved_to_another_first_model_leaves_nothing_in_the_old_index() {
         store.upsert(publisher("two", &["second", "first"])).id(),
         two
     );
-    // The old index went with its last lane; the new one starts empty.
     assert_eq!(
         (store.kv().indexes(), store.kv().held_blocks("first")),
         (1, 0)
@@ -973,9 +924,6 @@ fn a_row_moved_to_another_first_model_leaves_nothing_in_the_old_index() {
     assert_eq!(store.kv().held_blocks("second"), 0);
 }
 
-/// A snapshot is an engine's and a lane is a rank's. The relay's chunks, numbered over the ranks
-/// with the clear in the first alone, only add; a rank the snapshot holds nothing for is empty
-/// with its cursor started over.
 #[test]
 fn a_snapshot_said_to_every_rank_of_its_engine_leaves_each_what_the_snapshot_holds() {
     let store = Kept::new();
@@ -992,8 +940,6 @@ fn a_snapshot_said_to_every_rank_of_its_engine_leaves_each_what_the_snapshot_hol
     for &row in &ranks {
         store.resync(row, None, ResyncReason::Snapshot);
     }
-    // The relay's first chunk is rank 0's and carries the clear; its second
-    // is rank 1's; rank 2 holds nothing now, so no chunk is its own.
     let chunk = BatchFacts {
         sequence: 40,
         clears: false,
@@ -1023,8 +969,6 @@ fn a_snapshot_said_to_every_rank_of_its_engine_leaves_each_what_the_snapshot_hol
         .collect();
     assert_eq!(blocks, vec![2, 2, 0]);
     assert_eq!(store.resyncs(ResyncReason::Snapshot), 3, "one a row");
-    // The rank the snapshot left out starts over: a batch below where it
-    // stood is its first, not a late one.
     assert_eq!(
         store.drive(ranks[2], 2, batch(3), &stored(None, &old[..1])),
         BatchOutcome::Applied
@@ -1032,8 +976,6 @@ fn a_snapshot_said_to_every_rank_of_its_engine_leaves_each_what_the_snapshot_hol
     assert_eq!(store.indexed_blocks(ranks[2], 2), 1);
 }
 
-/// A second snapshot with no live batch between says its start again and nothing of the first
-/// is left. A chunk with no start said adds to what its rank holds.
 #[test]
 fn a_second_snapshot_leaves_nothing_of_the_first_and_a_chunk_alone_only_adds() {
     let store = Kept::new();
@@ -1067,9 +1009,6 @@ fn a_second_snapshot_leaves_nothing_of_the_first_and_a_chunk_alone_only_adds() {
     assert_eq!(store.cursor(a, 0).expect("heard").applied, 41);
 }
 
-/// A snapshot its stream did not finish cannot be trusted past what it showed. The cursor starts
-/// over, so the next subscription asks from zero, and the chunks' blocks stay until the next
-/// snapshot's start. Every other reason empties the rank; a rank not the row's resets nothing.
 #[test]
 fn an_abandoned_snapshot_keeps_its_blocks_and_starts_its_cursor_over() {
     let store = Kept::new();
@@ -1095,8 +1034,6 @@ fn an_abandoned_snapshot_keeps_its_blocks_and_starts_its_cursor_over() {
     assert_eq!(store.cursor(a, 0), Some(Default::default()), "from zero");
     assert_eq!(held(&store, MODEL, &[1, 2, 3]), BTreeMap::from([(a, 3)]));
     assert_eq!(store.resyncs(ResyncReason::SnapshotAbandoned), 1);
-    // The stream that follows is taken from wherever it starts, and its
-    // snapshot's start replaces what the abandoned one showed.
     store.resync(a, None, ResyncReason::Snapshot);
     assert_eq!(store.indexed_blocks(a, 0), 0);
     assert_eq!(
@@ -1110,8 +1047,6 @@ fn an_abandoned_snapshot_keeps_its_blocks_and_starts_its_cursor_over() {
     assert_eq!(store.indexed_blocks(a, 0), 0);
 }
 
-/// A batch that clears owes nothing to what came before it, wherever the clear stands among its
-/// events: below the cursor it is a restarted publisher's, applied whole.
 #[test]
 fn a_clear_in_the_middle_of_a_batch_below_the_cursor_is_a_restart() {
     let store = Kept::new();
@@ -1141,8 +1076,6 @@ fn a_clear_in_the_middle_of_a_batch_below_the_cursor_is_a_restart() {
     );
 }
 
-/// A row written at another rank starts over there: its lane is made anew
-/// and empty, and a batch of its old rank is skipped.
 #[test]
 fn a_row_written_at_another_rank_starts_over_there() {
     let store = Kept::new();
@@ -1185,6 +1118,144 @@ fn a_forgotten_block_size_is_gone_and_a_new_one_stands() {
 }
 
 #[test]
+fn the_count_of_block_size_changes_moves_only_where_a_size_is_set_or_dropped() {
+    let tables = KvTables::default();
+    let moves = || tables.block_sizes_epoch();
+    tables.set_block_size("m", 32);
+    assert_eq!(moves(), 1, "a size set");
+    tables.set_block_size("m", 16);
+    assert_eq!(moves(), 1, "the setter only raises");
+    tables.forget_block_size("other");
+    assert_eq!(moves(), 1, "a model with no size of record drops none");
+    tables.forget_block_size("m");
+    assert_eq!(moves(), 2, "a size dropped");
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn block_sizes_and_its_epoch_are_read_under_one_lock() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Barrier,
+    };
+
+    let tables = KvTables::default();
+    let start = Barrier::new(2);
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            for _ in 0..5_000 {
+                tables.set_block_size("m", 64);
+                tables.forget_block_size("m");
+            }
+            done.store(true, Ordering::Release);
+        });
+        start.wait();
+        for read in 0..50_000 {
+            let (epoch, sizes) = tables.block_sizes();
+            let expected = if epoch % 2 == 1 {
+                vec![("m".to_owned(), 64)]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(sizes, expected, "epoch {epoch} disagreed with sizes");
+            if done.load(Ordering::Acquire) && read >= 100 {
+                break;
+            }
+        }
+    });
+}
+
+#[test]
+fn block_size_reads_without_taking_the_table_lock() {
+    use std::{sync::mpsc, time::Duration};
+
+    let tables = KvTables::default();
+    tables.set_block_size("m", 256);
+    let held = tables.table.lock();
+    let (tx, rx) = mpsc::channel();
+    let found = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _ = tx.send((tables.block_size("m"), tables.block_size("other")));
+        });
+        let found = rx.recv_timeout(Duration::from_secs(1));
+        drop(held);
+        found
+    });
+    assert_eq!(
+        found,
+        Ok((Some(256), None)),
+        "first block_size lookup after set must read without taking the table lock"
+    );
+
+    tables.forget_block_size("m");
+    let held = tables.table.lock();
+    let (tx, rx) = mpsc::channel();
+    let cleared = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _ = tx.send(tables.block_size("m"));
+        });
+        let cleared = rx.recv_timeout(Duration::from_secs(1));
+        drop(held);
+        cleared
+    });
+    assert_eq!(
+        cleared,
+        Ok(None),
+        "first block_size lookup after forget must read without taking the table lock"
+    );
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn block_size_record_generation_advances_across_forget_and_restore() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Barrier,
+    };
+
+    let tables = KvTables::default();
+    assert!(!tables.has_block_sizes());
+    tables.set_block_size("m", 256);
+    assert!(tables.has_block_sizes());
+    let first = tables.block_size_entry("m").expect("recorded");
+    assert_eq!(first.1, 256);
+    tables.forget_block_size("m");
+    assert!(!tables.has_block_sizes());
+    assert_eq!(tables.block_size_entry("m"), None);
+    tables.set_block_size("m", 256);
+    let second = tables.block_size_entry("m").expect("restored");
+    assert_eq!(second.1, 256);
+    assert!(second.2 > first.2, "restore must advance generation");
+
+    let start = Barrier::new(2);
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            for _ in 0..5_000 {
+                tables.set_block_size("c", 64);
+                tables.forget_block_size("c");
+            }
+            done.store(true, Ordering::Release);
+        });
+        start.wait();
+        let mut last_rev = 0;
+        for read in 0..50_000 {
+            if let Some((_, size, rev)) = tables.block_size_entry("c") {
+                assert_eq!(size, 64);
+                assert!(rev >= last_rev, "generation moved backwards");
+                last_rev = rev;
+            }
+            if done.load(Ordering::Acquire) && read >= 100 {
+                break;
+            }
+        }
+    });
+}
+
+#[test]
 fn a_cached_lane_refuses_admission_as_soon_as_forget_retires_it() {
     let store = Kept::new();
     let row = publishing(&store, "w", 0);
@@ -1202,9 +1273,6 @@ fn a_cached_lane_refuses_admission_as_soon_as_forget_retires_it() {
     assert!(called);
     assert!(cached.is_some());
 
-    // Hold the lane lock while real `forget` runs on another thread, and
-    // verify `forget` retires the slot as soon as it unlinks the row from
-    // `table` — before `forget` can acquire the lane lock.
     let lane = Arc::clone(&cached.as_ref().expect("cached lane").lane);
     let kv = store.kv();
     let retired_while_locked = std::thread::scope(|scope| {
@@ -1286,8 +1354,6 @@ fn publishing(store: &Kept, key: &str, rank: u16) -> WorkerId {
     store.upsert(facts).id()
 }
 
-/// What the batch of `sequence` writes: one block of its own at a chain's start, so the blocks a
-/// rank holds count the batches applied since its last clear.
 fn one_block(sequence: u64) -> impl FnMut(&mut LaneWriter<'_>) {
     move |lane| {
         let block = StoredBlock {
@@ -1319,10 +1385,6 @@ fn a_reorder_that_moves_the_first_model_moves_the_rows_lane_with_it() {
     }
     let held = || (store.kv().held_blocks("m"), store.kv().held_blocks("n"));
     assert_eq!(held(), (3, 0));
-    // The same two the other way round, written in place. A row's events
-    // are keyed by its first model, and the lane moves with it in the same
-    // write: no block stays under the old key, and the lane made anew is
-    // unheard, which tells a collector to feed it from a snapshot.
     stated.models.reverse();
     assert_eq!(store.upsert(stated).id(), id);
     assert_eq!(held(), (0, 0));
@@ -1411,9 +1473,6 @@ fn kv_batches_apply_in_sequence_skip_duplicates_and_ask_one_replay_per_gap() {
     );
 }
 
-/// The same sequence below the cursor is a late duplicate on the connection
-/// that produced it and a restarted publisher on a fresh one; neither a
-/// clear nor the restart window is needed to tell them apart.
 #[test]
 fn a_fresh_connection_below_the_cursor_is_a_restart_where_a_late_duplicate_is_not() {
     let store = Kept::new();
@@ -1531,9 +1590,6 @@ mod summary {
         models.iter().map(ToString::to_string).collect()
     }
 
-    /// A lane is counted by what its cursor reads. One not heard from is a lane but in neither rank
-    /// count; a heard one is live or resyncing (a replay asked, a set a gap left partial, or both).
-    /// A block two rows hold counts twice.
     #[test]
     fn the_summary_counts_each_lane_by_its_cursor() {
         let store = Kept::new();
@@ -1550,13 +1606,11 @@ mod summary {
             BatchOutcome::Applied
         );
         assert_eq!(store.drive(live, 0, batch(2), &[]), BatchOutcome::Applied);
-        // A gap asks a replay, and the batch that showed it is not applied.
         assert_eq!(
             store.drive(asks, 0, batch(1), &blocks),
             BatchOutcome::Applied
         );
         assert_eq!(store.drive(asks, 0, batch(3), &[]), gap(2, 3));
-        // A second gap is lost history: the set is partial until a resync.
         for row in [partial, both] {
             assert_eq!(store.drive(row, 0, batch(1), &[]), BatchOutcome::Applied);
             assert_eq!(store.drive(row, 0, batch(3), &[]), gap(2, 3));
@@ -1589,9 +1643,6 @@ mod summary {
         );
     }
 
-    /// The summary tells the indexes of the models named, and every index where none is named. A
-    /// row of two models writes its first model's index alone, a name said twice is one index, and
-    /// a model no lane writes has none.
     #[test]
     fn the_summary_tells_the_indexes_of_the_models_named() {
         let store = Kept::new();
@@ -1647,15 +1698,8 @@ mod summary {
         assert_eq!((summary.lanes, summary.live), (1, 1));
     }
 
-    /// A row stated anew between the summary's two steps keeps its id, with its lane made again
-    /// under its new first model. The summary counts it for that model where asked, or for nobody:
-    /// never for the old model.
     #[test]
     fn a_row_made_again_under_another_model_between_the_two_steps_is_not_summed() {
-        // The summary of `asked` over a row stated `m` then `n`, where the
-        // row is stated the other way round between the two steps: the
-        // same id, and a lane made anew that writes the index of `n`, with
-        // a block in it.
         let restated = |asked: &[&str]| {
             let store = Kept::new();
             let moves = store.upsert(publisher("moves", &["m", "n"])).id();
@@ -1674,9 +1718,6 @@ mod summary {
         assert_eq!(restated(&[]), (1, 1, 1), "for every index");
     }
 
-    /// The summary takes no lane's lock under the table's: while a batch's body holds one lane, the
-    /// summary waits for it, but a read of a model's block size or another row's cursor answers
-    /// meanwhile: each takes the table's lock.
     #[test]
     fn the_summary_waits_for_a_lane_with_the_tables_lock_free() {
         let store = Kept::new();
@@ -1686,7 +1727,6 @@ mod summary {
         store.set_block_size(MODEL, 16);
         let store = &store;
         std::thread::scope(|scope| {
-            // A batch's body holds the busy row's lane until the case lets go.
             let (entered, enters) = mpsc::channel();
             let (release, released) = mpsc::channel::<()>();
             scope.spawn(move || {
@@ -1717,12 +1757,6 @@ mod summary {
         });
     }
 
-    /// The summary's first step ([`KvTables::lanes_of`]): it makes its room, then holds the
-    /// table's lock for one copy; the time told is the whole step's, so the hold is no longer
-    /// than it. Tables of 4,096 and 16,384 lanes, under models of 1,024 rows each, each read
-    /// with no model named, one, and 128 (a snapshot's most), under names of 256 bytes (the
-    /// longest), back to back and with a 256 MiB walk ahead of each read to put the table out
-    /// of the caches. Then the whole summary is timed.
     #[test]
     #[ignore = "a measurement for the Numbers table, run by name"]
     fn the_first_hold_of_the_tables_lock_by_a_summary_measured() {
@@ -1752,7 +1786,6 @@ mod summary {
             }
             let lanes = models * INDEX_WORKERS;
             assert_eq!(store.kv().lanes(), lanes);
-            // The first names are the tables' models, and the rest name none.
             let most: Vec<String> = (0..128).map(|model| format!("{model:0>256}")).collect();
             let shapes = [
                 ("no model named", &[][..], lanes),

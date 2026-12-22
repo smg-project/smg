@@ -1,5 +1,3 @@
-//! A deferred file counts as the sole source even before the first generation stands.
-
 use std::{
     cell::{Cell, RefCell},
     sync::{
@@ -127,7 +125,6 @@ fn a_replica_that_deferred_its_document_follows_a_leader_under_any_number() {
     );
 }
 
-/// The validation notice runs between the caller's checks, before the file stands.
 #[test]
 fn a_sources_apply_tells_its_pass_between_its_callers_two_checks() {
     let (_, replica) = generations();
@@ -168,7 +165,6 @@ fn a_local_start_serves_its_document_with_no_replica() {
     assert_eq!((status.generation, status.digest), (1, Some(held.digest)));
 }
 
-/// The apply lock excludes a second source between validation and marking the file as the source.
 #[test]
 fn a_deferred_start_passes_its_document_under_the_doors_lock() {
     thread_local! {
@@ -201,7 +197,6 @@ fn a_deferred_start_passes_its_document_under_the_doors_lock() {
     );
 }
 
-/// The controller makes no decision until the first publication supplies a digest.
 #[test]
 fn a_store_runs_the_unbound_start_until_its_first_publication() {
     let unbound = |store: &MemoryStore| store.snapshot().spec().digest().is_none();
@@ -229,7 +224,6 @@ fn a_store_runs_the_unbound_start_until_its_first_publication() {
     assert!(!unbound(&store), "a followed generation stands");
 }
 
-/// With a deferred file, cap sleep at a known fence opening and skip sleep if already open.
 #[test]
 fn the_watch_sleeps_no_longer_than_to_the_opening_a_starts_document_waits_for() {
     let most = Duration::from_secs(3_600);
@@ -237,7 +231,6 @@ fn the_watch_sleeps_no_longer_than_to_the_opening_a_starts_document_waits_for() 
     let (_, alone) = generations();
     assert_eq!(alone.nap(most), most);
 
-    // The first renewal reveals the opening time for this take.
     let mut elector = candidate_under(deadline);
     let (store, door) = generations_under(elector.fence());
     assert_eq!(door.nap(most), most, "no document waits");
@@ -264,7 +257,6 @@ fn the_watch_sleeps_no_longer_than_to_the_opening_a_starts_document_waits_for() 
     assert_eq!(door.nap(most), most);
 }
 
-/// Keeping the source bound lets the controller continue serving spec calls.
 #[test]
 fn a_starts_document_refused_at_its_take_leaves_the_door_its_source() {
     thread_local! {
@@ -291,11 +283,9 @@ fn a_starts_document_refused_at_its_take_leaves_the_door_its_source() {
     assert!(door.bound(), "a source all the same");
 }
 
-/// The elector and file watch can race. The second caller must wait for the first pass to finish.
 #[test]
 fn a_starts_document_handed_by_two_at_once_is_refused_once() {
     static PASSES: AtomicU32 = AtomicU32::new(0);
-    // Delay the failure so the second caller can arrive during validation.
     fn faulting_slowly(
         document: &PolicySpec,
         digest: Digest,
@@ -304,6 +294,7 @@ fn a_starts_document_handed_by_two_at_once_is_refused_once() {
     ) -> Result<AppliedSpec, SpecError> {
         let passed = PASSES.fetch_add(1, Ordering::SeqCst);
         if passed > 0 {
+            // The failure is late, so the second caller arrives while the first is validating.
             thread::sleep(Duration::from_millis(300));
         }
         assert_eq!(passed, 0, "a fault of the validator");

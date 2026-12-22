@@ -1,5 +1,3 @@
-//! Aggregate backend capacity tracking.
-
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{
@@ -15,24 +13,17 @@ use crate::{
     registry::{event::WorkerEvent, Generation, WorkerRegistry},
 };
 
-/// Upper bound on events folded into one recompute: one awaited event plus
-/// `MAX_COALESCED_EVENTS - 1` immediately ready events.
+/// One awaited event plus `MAX_COALESCED_EVENTS - 1` immediately ready events.
 const MAX_COALESCED_EVENTS: usize = 1024;
 
 /// Which precedence tier produced the most recently computed capacity value.
-/// Exposed as a Prometheus gauge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum CapacitySource {
-    /// Tier 4 — no workers known yet (or unhealthy fleet): the legacy
-    /// `--max-concurrent-requests` value.
     LegacyFallback = 0,
-    /// Tier 1 — operator pinned via `--worker-capacity-override`.
     Override = 1,
-    /// Tier 2 — every healthy worker reported `max_running_requests`; the sum.
     WorkerReported = 2,
-    /// Tier 3 — at least one worker did not report: reporters give their value, the
-    /// rest `slots_per_worker`. Also used when workers exist and none reports.
+    /// Also used when workers exist and none reports.
     Mixed = 3,
 }
 
@@ -47,26 +38,18 @@ impl CapacitySource {
     }
 }
 
-/// Configuration of the `WorkerCapacity` tracker. No field changes at runtime:
-/// `spawn` takes the settings by value.
+/// Configuration of the `WorkerCapacity` tracker.
 #[derive(Debug, Clone)]
 pub struct CapacityTrackerSettings {
-    /// Tier 1 override: `Some(n)` with `n > 0` pins capacity to `n` regardless of
-    /// the fleet. `None` (or `Some(0)`) derives it from workers.
+    /// `None` or `Some(0)` derives capacity from workers.
     pub override_capacity: Option<u16>,
-    /// Slot count per worker that reports no `max_running_requests` (tier 3).
     pub slots_per_worker: u16,
-    /// Tier 4 fallback when no healthy workers are known; typically the
-    /// `--max-concurrent-requests` flag.
     pub legacy_max_concurrent_requests: u16,
 }
 
 impl CapacityTrackerSettings {
-    /// Maps an `i32` override (0 = derive), the shape of the
-    /// `--worker-capacity-override` flag, to the `Option<u16>` field.
-    ///
-    /// Values that don't fit in `u16` (negative or > 65 535) fall back to "derive
-    /// from workers" *and* log a warning, so the ignored override is noticed.
+    /// Maps an `i32` override (0 = derive), the shape of the `--worker-capacity-override` flag, to
+    /// the `Option<u16>` field.
     pub fn with_override(raw: i32) -> Self {
         let override_capacity = u16::try_from(raw).ok().filter(|n| *n > 0);
         if override_capacity.is_none() && raw != 0 {
@@ -116,7 +99,6 @@ pub struct WorkerCapacity {
 }
 
 impl WorkerCapacity {
-    /// Synchronous current capacity. Hot-path safe — single atomic load.
     #[inline]
     pub fn current(&self) -> u16 {
         self.capacity.load(Ordering::Acquire)
@@ -127,12 +109,11 @@ impl WorkerCapacity {
         CapacitySource::from_u8(self.source.load(Ordering::Acquire))
     }
 
-    /// Receiver for reacting to capacity changes. Cheap to clone.
+    /// Receiver for reacting to capacity changes.
     pub fn watch(&self) -> watch::Receiver<u16> {
         self.watch_tx.subscribe()
     }
 
-    /// Test-only constructor that bypasses the event task.
     #[cfg(test)]
     pub(crate) fn for_test_with_value(capacity: u16, source: CapacitySource) -> Arc<Self> {
         let (tx, _rx) = watch::channel(capacity);
@@ -146,10 +127,8 @@ impl WorkerCapacity {
         })
     }
 
-    /// Construct a `WorkerCapacity`, compute the initial value synchronously
-    /// (so `current()` is valid at once), and spawn the supervised event-loop
-    /// task. The task keeps an owned copy of the settings; see the type for
-    /// its exit.
+    /// Construct a `WorkerCapacity`, compute the initial value synchronously (so `current()` is
+    /// valid at once), and spawn the supervised event-loop task.
     pub fn spawn<G: Generation>(
         registry: Arc<WorkerRegistry<G>>,
         settings: CapacityTrackerSettings,
@@ -220,8 +199,7 @@ impl WorkerCapacity {
     }
 }
 
-/// The moves of the windows `workers` hold, subscribed before the windows are
-/// read, so a move made after that read is still told.
+/// Subscribed before the windows are read, so a move made after that read is still told.
 fn window_moves(workers: &[Arc<dyn Worker>]) -> Vec<watch::Receiver<u16>> {
     workers
         .iter()
@@ -229,7 +207,6 @@ fn window_moves(workers: &[Arc<dyn Worker>]) -> Vec<watch::Receiver<u16>> {
         .collect()
 }
 
-/// Resolves once a window in `moves` moves, or its worker is gone.
 async fn window_moved(moves: &mut [watch::Receiver<u16>]) {
     if moves.is_empty() {
         return std::future::pending().await;
@@ -238,8 +215,7 @@ async fn window_moved(moves: &mut [watch::Receiver<u16>]) {
     let _ = futures::future::select_all(told).await;
 }
 
-/// The registry's healthy workers, collected into a Vec so the registry's
-/// internal locks are not held while iterating.
+/// Collected into a Vec so the registry's internal locks are not held while iterating.
 fn healthy_workers<G: Generation>(registry: &WorkerRegistry<G>) -> Vec<Arc<dyn Worker>> {
     registry
         .get_all()
@@ -266,8 +242,6 @@ async fn run_event_loop<G: Generation>(
     let mut wait_for_event = !resync;
     loop {
         if wait_for_event {
-            // Wait for a mutation or a window a load record moved before the
-            // next snapshot; `spawn` already computed the initial value.
             let received = tokio::select! {
                 received = events.recv() => received.map(|_event| ()),
                 () = window_moved(moves) => Ok(()),
@@ -310,7 +284,6 @@ async fn run_event_loop<G: Generation>(
         }
         wait_for_event = true;
 
-        // Upgrade the weak refs only for the recompute; exit if either is gone.
         let Some(t) = tracker.upgrade() else {
             tracing::info!("WorkerCapacity event task exiting: tracker dropped");
             break;
@@ -340,9 +313,6 @@ async fn run_event_loop<G: Generation>(
         let source_changed = new_source_raw != old_source_raw;
 
         if capacity_changed {
-            // send() returns Err if there are no subscribers; we don't care.
-            // The stored watch value is still updated, so late subscribers
-            // see the latest.
             let _ = t.watch_tx.send(new_capacity);
         }
 
@@ -363,8 +333,7 @@ async fn run_event_loop<G: Generation>(
     }
 }
 
-/// Capacity and source tier from `settings` and a snapshot of healthy workers.
-/// Pure: no I/O, no atomics. The caller must filter `workers` to healthy ones.
+/// The caller must filter `workers` to healthy ones.
 pub(super) fn recompute(
     settings: &CapacityTrackerSettings,
     workers: &[Arc<dyn Worker>],
@@ -397,7 +366,6 @@ pub(super) fn recompute(
         return (capped, CapacitySource::WorkerReported);
     }
 
-    // Tier 3 (`CapacitySource::Mixed`), zero reporters included: `non_reporters > 0` here.
     let from_non_reporters =
         (non_reporters as u32).saturating_mul(u32::from(settings.slots_per_worker));
     let total = sum_reported.saturating_add(from_non_reporters);
@@ -615,7 +583,7 @@ mod tests {
                 ..Default::default()
             };
             let report = LoadOutcome::report(Arc::new(record));
-            let _ = state.publish(vec![(Arc::clone(&worker), report)]);
+            state.publish(vec![(Arc::clone(&worker), report)]);
             let told = timeout(Duration::from_secs(2), rx.changed()).await;
             assert!(told.is_ok(), "no recompute after a record stated {window}");
             assert_eq!(i32::from(*rx.borrow_and_update()), window);
@@ -726,8 +694,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_event_task_shrinks_capacity_when_worker_goes_unhealthy() {
-        // Capacity must shed when a worker stops being healthy, or the gateway
-        // over-admits while the backend is hurt.
         let registry = Arc::new(WorkerRegistry::new());
         let settings = CapacityTrackerSettings {
             slots_per_worker: 64,

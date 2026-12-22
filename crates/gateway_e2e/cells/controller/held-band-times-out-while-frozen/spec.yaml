@@ -1,0 +1,24 @@
+# One queue holds the bands under 0, for 300 ms at the most. The load limit
+# of ten sends is never reached: only the controller's silence keeps a
+# request waiting here.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 10
+          metrics: [{ name: sent.requests }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - priority: -1
+          size: 4
+          timeout_ms: 300
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate

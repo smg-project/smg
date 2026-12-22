@@ -1,12 +1,5 @@
-//! WASM HTTP API Routes
-//!
-//! Provides REST API endpoints for managing WASM modules:
-//! - POST /wasm - Add modules
-//! - DELETE /wasm/:uuid - Remove a module
-//! - GET /wasm - List all modules with metrics
-//!
-//! A refusal answers in the control plane's envelope (`{"error", "code"}`),
-//! the shape the worker routes use; a load's per-module results keep theirs.
+//! A refusal answers in the control plane's envelope (`{"error", "code"}`); a load's per-module
+//! results keep theirs.
 
 use std::{sync::Arc, time::Duration};
 
@@ -34,7 +27,6 @@ use crate::{
     },
 };
 
-/// 503 in the envelope: the gateway runs without the WASM module manager.
 fn no_wasm_manager() -> Response {
     refusal(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -43,7 +35,6 @@ fn no_wasm_manager() -> Response {
     )
 }
 
-/// 503 in the envelope: the job queue the module jobs run on is not up.
 fn no_job_queue() -> Response {
     refusal(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -163,10 +154,7 @@ pub(crate) async fn remove_wasm_module(
     }
 }
 
-/// The status and code of a module job the queue did not finish: no queue is a
-/// 503, a wait past its bound a 504 (the job may still finish; the client
-/// re-reads `GET /wasm`), a job that ran and failed a 500, a removal while
-/// another caller waits on one for the same module a 409.
+/// A 504 job may still finish; the client re-reads `GET /wasm`.
 fn job_refusal_parts(error: &JobOutcomeError) -> (StatusCode, &'static str) {
     match error {
         JobOutcomeError::NotQueued(_) => (StatusCode::SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE"),
@@ -181,19 +169,13 @@ fn job_refusal(error: JobOutcomeError) -> Response {
     refusal(status, code, error.to_string())
 }
 
-/// The answer's status for a load's module failures: the highest among
-/// them, so one module refused by the queue (503) beside one that failed
-/// to load (400) answers 503; a load with no failure answers 200.
+/// The status is the highest among the module failures; a load with no failure answers 200.
 fn load_status(failures: impl IntoIterator<Item = StatusCode>) -> StatusCode {
     failures.into_iter().fold(StatusCode::OK, StatusCode::max)
 }
 
-/// The status and the result text of a module whose add job did not end
-/// well. A job that ran and failed is the module's own failure, a 400. A queue
-/// that took no job or a wait past its bound keep the removal route's status
-/// (503, 504): the client retries or re-reads `GET /wasm` instead of fixing
-/// its request. A timed-out job may still register the module, so its text
-/// names the uuid the late registration carries.
+/// A timed-out job may still register the module, so its text names the uuid the late registration
+/// carries.
 fn add_failure(error: &JobOutcomeError, module_uuid: Uuid) -> (StatusCode, String) {
     let status = match error {
         JobOutcomeError::Failed(_) => StatusCode::BAD_REQUEST,

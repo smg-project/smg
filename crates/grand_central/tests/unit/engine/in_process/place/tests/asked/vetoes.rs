@@ -1,8 +1,4 @@
-//! When enabled, the link can report a target rejected by its breaker once per worker per open
-//! window in the session. The veto states the time left and precedes dispatch or release.
-//! A breaker veto needs a substitute or the controller would have to shed. The substitute must be
-//! ready by status, reachable by this gateway and free of link vetoes of any kind. It must support
-//! every wire the refused worker supports.
+use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
 
 use super::*;
 use crate::engine::LiftedVeto;
@@ -89,7 +85,6 @@ async fn a_later_decode_reports_only_a_new_accepted_overload_fallback() {
     }
 }
 
-/// The next frame must be the row's breaker veto. Return its duration in microseconds.
 async fn veto_said(peer: &mut Peer, row: WorkerId) -> u32 {
     let Frame::Veto(said) = report(peer).await else {
         panic!("a veto comes first");
@@ -100,9 +95,14 @@ async fn veto_said(peer: &mut Peer, row: WorkerId) -> u32 {
     said.for_micros
 }
 
-/// What is left of a breaker's open window of 30 seconds, read within a
-/// second of its opening, in the microseconds a veto of it states.
-const WINDOW_LEFT: std::ops::RangeInclusive<u32> = 29_000_001..=30_000_000;
+/// What is left of the default breaker's open window, read within a second of
+/// its opening, in the microseconds a veto of it states.
+const WINDOW_MICROS: u32 = {
+    let micros = CircuitBreakerConfig::DEFAULT.timeout_duration.as_micros();
+    assert!(micros <= u32::MAX as u128 && micros >= 1_000_000);
+    micros as u32
+};
+const WINDOW_LEFT: std::ops::RangeInclusive<u32> = (WINDOW_MICROS - 999_999)..=WINDOW_MICROS;
 
 #[tokio::test(start_paused = true)]
 async fn a_target_its_breaker_refuses_says_the_hosts_veto_once_a_window() {
@@ -139,7 +139,6 @@ async fn a_target_its_breaker_refuses_says_the_hosts_veto_once_a_window() {
     assert!(silent(&mut peer));
 }
 
-/// A missing or unready worker can have an open breaker without the breaker causing the rejection.
 #[tokio::test(start_paused = true)]
 async fn a_target_passed_over_for_another_cause_says_no_veto() {
     let mut peer = Peer::new(1);
@@ -270,7 +269,6 @@ async fn a_worker_left_alone_by_the_others_status_says_no_veto() {
     assert!(silent(&mut peer));
 }
 
-/// The peer still names the first worker even though resetting its breaker leaves its veto active.
 #[tokio::test(start_paused = true)]
 async fn a_worker_left_alone_by_the_links_own_veto_says_no_veto() {
     let mut peer = Peer::new(2);
@@ -313,7 +311,6 @@ async fn a_worker_left_alone_by_the_links_own_veto_says_no_veto() {
 
 const SECOND_MODEL: &str = "second-model";
 
-/// The second model needs a substitute in its registry list even if this request has alternatives.
 #[tokio::test(start_paused = true)]
 async fn a_worker_of_two_models_alone_in_one_says_no_veto() {
     for (beside, turn) in [(false, "\u{1}"), (true, "\u{2}")] {
@@ -352,7 +349,6 @@ async fn a_worker_of_two_models_alone_in_one_says_no_veto() {
     }
 }
 
-/// A liveness veto also excludes a substitute even if the test peer still names it.
 #[tokio::test(start_paused = true)]
 async fn a_worker_left_alone_by_the_hosts_veto_of_another_kind_says_no_veto() {
     let mut peer = Peer::new(1);
@@ -381,8 +377,6 @@ async fn a_worker_left_alone_by_the_hosts_veto_of_another_kind_says_no_veto() {
     assert!(silent(&mut peer));
 }
 
-/// The test peer names both workers. The host tracks the other gateway's local worker as ready,
-/// but the controller would offer it only to that gateway.
 #[tokio::test(start_paused = true)]
 async fn a_worker_beside_one_another_gateway_alone_dials_says_no_veto() {
     for (own, turn) in [(false, "\u{1}"), (true, "\u{2}")] {
@@ -419,7 +413,6 @@ async fn a_worker_beside_one_another_gateway_alone_dials_says_no_veto() {
     }
 }
 
-/// A failed redial leaves the current session's gateway key in force.
 #[tokio::test(start_paused = true)]
 async fn a_redial_that_fails_under_another_name_says_no_veto_beside_one_that_name_dials() {
     let mut peer = Peer::new(1);
@@ -461,7 +454,6 @@ async fn a_redial_that_fails_under_another_name_says_no_veto_beside_one_that_nam
     assert!(silent(&mut peer));
 }
 
-/// The guard uses the gateway echoed in the new welcome.
 #[tokio::test(start_paused = true)]
 async fn a_redial_welcomed_under_another_name_says_its_veto_beside_one_that_name_dials() {
     let other = "another-gateway";
@@ -504,7 +496,6 @@ async fn a_redial_welcomed_under_another_name_says_its_veto_beside_one_that_name
     }
 }
 
-/// A replacement session awaiting its welcome may name a gateway that cannot dial the alternative.
 #[tokio::test(start_paused = true)]
 async fn an_answer_placed_ahead_of_the_next_welcome_says_no_veto() {
     for (redialed, turn) in [(false, "\u{1}"), (true, "\u{2}")] {
@@ -545,7 +536,6 @@ async fn an_answer_placed_ahead_of_the_next_welcome_says_no_veto() {
     }
 }
 
-/// After a welcome without a subject, only workers reachable by every gateway qualify.
 #[tokio::test(start_paused = true)]
 async fn a_welcome_that_echoes_no_subject_says_no_veto_beside_one_a_gateway_alone_dials() {
     for (named, turn) in [(true, "\u{1}"), (false, "\u{2}")] {
@@ -589,8 +579,6 @@ async fn a_welcome_that_echoes_no_subject_says_no_veto_beside_one_a_gateway_alon
     }
 }
 
-/// A frame naming one wire needs that wire. If the refused worker states none, any otherwise
-/// eligible substitute covers its frames, even one with no wires.
 #[tokio::test(start_paused = true)]
 async fn a_worker_beside_one_of_fewer_wires_says_no_veto() {
     let both = WireModes::HTTP.union(WireModes::GRPC);

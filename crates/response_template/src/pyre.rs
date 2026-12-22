@@ -1,7 +1,5 @@
-//! transformers uses Python `regex` with `DOTALL`. Search returns the leftmost match in
-//! backtracking order with its named groups. For partial results see [`Pattern::search_partial`].
-//! The reader accepts more than the matcher runs. Compilation names unsupported constructs
-//! (see README).
+//! Matcher for transformers' Python `regex` with `DOTALL`: search returns the leftmost match in
+//! backtracking order with its named groups.
 
 pub(crate) mod parse;
 
@@ -11,7 +9,6 @@ pub(crate) use parse::Regex;
 
 use crate::error::Unsupported;
 
-/// Rust's Unicode 17 tables classify no post-17 `regex` word character as a letter or digit.
 pub(crate) fn is_word(c: char) -> bool {
     if c.is_ascii() {
         return c.is_ascii_alphanumeric() || c == '_';
@@ -168,7 +165,6 @@ const DIGIT: [(u32, u32); 72] = [
     (0x1fbf0, 0x1fbf9),
 ];
 
-/// A class escape: `\w`, `\W`, `\s`, `\S`, `\d`, `\D`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Escape {
     Word,
@@ -180,7 +176,6 @@ pub(crate) enum Escape {
 }
 
 impl Escape {
-    /// With the `regex` module's tables: `\s` is Unicode White_Space.
     fn matches(self, c: char) -> bool {
         match self {
             Self::Word => is_word(c),
@@ -193,13 +188,11 @@ impl Escape {
     }
 }
 
-/// Matches one character. The matcher excludes sets containing properties.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Set {
     Char(char),
     Any,
     Escape(Escape),
-    /// Unicode property or POSIX class as written (`\pL`, `[:alpha:]`, `\h`).
     Property(Box<str>),
     Class {
         negated: bool,
@@ -249,9 +242,7 @@ enum First {
 #[derive(Debug)]
 struct FirstChars {
     ascii: [bool; 128],
-    /// Other characters, sorted.
     chars: Vec<char>,
-    /// Sets other than one character.
     sets: Vec<Set>,
 }
 
@@ -291,18 +282,14 @@ impl First {
     }
 }
 
-/// The first sets of a pattern that a new set is compared with. The sets
-/// behind them stand in a hash set, so that no set is compared with more.
+/// Only this many first sets are compared with a new set; the sets behind them stand in a hash set.
 pub(crate) const WALKED_SETS: usize = 96;
 
 #[cfg(test)]
 thread_local! {
-    /// The sets `first_sets` compared with a new one: for a test to count.
     pub(crate) static SET_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Collect possible first characters and distinct sets. A leading backreference or
-/// `Other` prevents this optimization. See [`WALKED_SETS`] for the comparison bound.
 fn first_sets<'a>(
     node: &'a Node,
     chars: &mut Vec<char>,
@@ -350,7 +337,6 @@ fn first_sets<'a>(
     }
 }
 
-/// `^`/`\A` start, `\Z`/`\z` end, `$` end or before a final newline, `\b`/`\B` boundary tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Look {
     Start,
@@ -376,7 +362,6 @@ impl Look {
     }
 }
 
-/// How a quantifier repeats: greedy, lazy (`*?`) or possessive (`*+`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Quantifier {
     Greedy,
@@ -384,36 +369,21 @@ pub(crate) enum Quantifier {
     Possessive,
 }
 
-/// Constructs the reader reads that the matcher does not run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Other {
-    /// `(?>...)`.
     Atomic,
-    /// `(?|...|...)`.
     BranchReset,
-    /// `(?(1)yes|no)`, `(?(?=...)yes|no)`.
     Conditional,
-    /// `a{e<=1}`.
     Fuzzy,
-    /// `(?R)`, `(?1)`, `(?&name)`.
     GroupCall,
-    /// `\K`.
     Keep,
-    /// `\G`.
     SearchAnchor,
-    /// `\X`.
     Grapheme,
-    /// `\R`.
     LineBreak,
-    /// `\m`.
     WordStart,
-    /// `\M`.
     WordEnd,
-    /// `(*FAIL)`, `(*F)`.
     Fail,
-    /// `(*PRUNE)`.
     Prune,
-    /// `(*SKIP)`.
     Skip,
 }
 
@@ -438,37 +408,31 @@ impl Other {
     }
 }
 
-/// A pattern as the `regex` module reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Node {
     One(Set),
     Look(Look),
-    /// `(?=...)`, `(?!...)`, `(?<=...)`, `(?<!...)`.
     Around {
         behind: bool,
         negated: bool,
         node: Box<Node>,
     },
-    /// A capturing group (its number) or `(?:...)`.
     Group(Option<usize>, Box<Node>),
     Alt(Vec<Node>),
     Cat(Vec<Node>),
-    /// `None` means no upper bound.
     Repeat {
         node: Box<Node>,
         min: u32,
         max: Option<u32>,
         kind: Quantifier,
     },
-    /// A backreference to a group number.
     Backref(usize),
     Other(Other, Vec<Node>),
 }
 
 impl Node {
-    /// `regex` may factor out a common prefix, flatten alternatives and drop empty groups
-    /// to yield a single negated character. A lone surrogate qualifies, a class escape
-    /// or property does not.
+    /// `regex` may factor out a common prefix, flatten alternatives and drop empty groups to yield
+    /// one negated character; a lone surrogate qualifies, a class escape or property does not.
     fn negated_char(&self) -> bool {
         match self {
             Self::One(Set::Class {
@@ -493,7 +457,6 @@ impl Node {
         }
     }
 
-    /// `regex` drops empty noncapturing groups, even nested ones like `(?:(?:))`.
     fn empty_group(&self) -> bool {
         match self {
             Self::Group(None, node) => node.empty_group(),
@@ -535,7 +498,6 @@ impl Node {
             Self::Other(Other::Atomic | Other::Fuzzy | Other::BranchReset, nodes) => {
                 nodes.iter().all(Self::is_empty)
             }
-            // For lookaround conditionals only the test and `yes` branch need to be empty.
             Self::Other(Other::Conditional, nodes) => match nodes.as_slice() {
                 [Self::Around { node: test, .. }, yes, _] => test.is_empty() && yes.is_empty(),
                 nodes => nodes.iter().all(Self::is_empty),
@@ -545,8 +507,6 @@ impl Node {
     }
 }
 
-/// `LAZY_REPEAT_ONE` tests the tail before allowing the repeat another character.
-/// A single literal and a longer string have different partial-match rules.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Test {
     Char(char),
@@ -557,21 +517,17 @@ enum Test {
 #[derive(Debug, Clone)]
 enum Inst {
     One(Set),
-    /// One-character `x*` or `x*?`. `memo` identifies a repeat or split for [`Run::visit`].
     Star {
         set: Set,
         greedy: bool,
         memo: usize,
     },
-    /// `x{min,max}` (greedy) of one character.
     Count {
         set: Set,
         min: u32,
         max: Option<u32>,
         memo: usize,
     },
-    /// `LAZY_REPEAT_ONE` uses separate memo indices for entering the repeat (`body`)
-    /// and trying its continuation (`tail`).
     Lazy {
         set: Set,
         min: u32,
@@ -581,11 +537,9 @@ enum Inst {
         tail: usize,
     },
     Look(Look),
-    /// On success `(?=...)` resumes at `end` from the original position after its own `Match`.
     Ahead {
         end: usize,
     },
-    /// Try the next instruction before `second`. `memo` works as for `Star`.
     Split {
         second: usize,
         memo: usize,
@@ -596,7 +550,6 @@ enum Inst {
     Match,
 }
 
-/// Opens and closes also use partial search. Start anchors and tags use only `finditer`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Role {
     Delimiter,
@@ -606,23 +559,19 @@ pub(crate) enum Role {
 #[derive(Debug)]
 pub(crate) struct Pattern {
     prog: Vec<Inst>,
-    /// Named groups: name and group number.
     names: Vec<(String, usize)>,
-    /// Per group number: whether a match can leave the group unset.
     optional: Vec<bool>,
     nullable: bool,
     first: Option<First>,
     /// A literal required for complete matches. Compare candidate lengths in characters.
     required: Option<String>,
-    /// Repeat and branch count for memoization. Backreferences make position alone
-    /// insufficient, so they disable memoization (zero).
+    /// Backreferences make position alone insufficient, so they disable memoization (zero).
     memos: usize,
     /// A greedy repeat need not backtrack if every path that follows starts with
     /// a literal character the repeat cannot take, as in `\s*<` and `[^>]+>`.
     gives_back: Vec<bool>,
 }
 
-/// A complete match with its group spans.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Match {
     pub(crate) start: usize,
@@ -630,7 +579,6 @@ pub(crate) struct Match {
     slots: Vec<Option<usize>>,
 }
 
-/// A result of `search(..., partial=True)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Found {
     Complete(Match),
@@ -649,7 +597,6 @@ pub(crate) struct Memo {
 const LAZY_POSITION: &str = "lazy repeat in this position of an open or close pattern";
 
 impl Pattern {
-    /// Read and compile, naming unsupported constructs. `finditer` forbids empty matches.
     pub(crate) fn new(source: &str, role: Role) -> Result<Self, Unsupported> {
         let regex = Regex::parse(source).map_err(|e| Unsupported::Regex(e.to_string()))?;
         Self::compile(&regex, role)
@@ -686,7 +633,6 @@ impl Pattern {
         Ok(pattern)
     }
 
-    /// `"|".join(regex.escape(s) for s in literals)`.
     pub(crate) fn literals(literals: &[String]) -> Self {
         let node = Node::Alt(
             literals
@@ -738,19 +684,16 @@ impl Pattern {
         self.nullable
     }
 
-    /// The names of the named groups (`pattern.groupindex`).
     #[cfg(test)]
     pub(crate) fn group_names(&self) -> impl Iterator<Item = &str> {
         self.names.iter().map(|(name, _)| name.as_str())
     }
 
-    /// Whether the named group exists and every match sets it.
     pub(crate) fn always_sets(&self, name: &str) -> Option<bool> {
         let (_, group) = self.names.iter().find(|(n, _)| n == name)?;
         Some(!self.optional[*group])
     }
 
-    /// `m.groupdict()`: every named group, `None` where the match left it unset.
     pub(crate) fn groupdict<'h>(&self, hay: &'h str, m: &Match) -> Vec<(&str, Option<&'h str>)> {
         self.names
             .iter()
@@ -761,7 +704,6 @@ impl Pattern {
             .collect()
     }
 
-    /// `pattern.search(hay, pos)`.
     pub(crate) fn search(&self, hay: &str, pos: usize, memo: &mut Memo) -> Option<Match> {
         if let Some((from, found)) = &memo.complete {
             if pos >= *from && found.as_ref().is_none_or(|m| m.start >= pos) {
@@ -776,9 +718,8 @@ impl Pattern {
         found
     }
 
-    /// `partial=True` prefers a complete match, then the earliest start before the end
-    /// that reads past it. At the end `regex` can report an empty partial or odd spans.
-    /// transformers neither commits nor holds text for a match starting there.
+    /// At the end `regex` can report an empty partial or odd spans; transformers neither commits
+    /// nor holds text for a match starting there.
     pub(crate) fn search_partial(&self, hay: &str, pos: usize, memo: &mut Memo) -> Option<Found> {
         if let Some(m) = self.search(hay, pos, memo) {
             return Some(Found::Complete(m));
@@ -836,9 +777,8 @@ impl Pattern {
         }
     }
 
-    /// In partial mode, reading past the end counts as partial. Entering a lazy `Star`
-    /// at the end counts too, but extending it there does not. For `Inst::Lazy`,
-    /// see [`Self::lazy`] for the special rules before literals.
+    /// In partial mode, reading past the end counts as partial; entering a lazy `Star` at the end
+    /// counts too, but extending it there does not.
     fn run(&self, hay: &str, pc: usize, start: usize, partial: bool, run: &mut Run) -> Step {
         run.stack.push(Frame::Try(pc, start));
         while let Some(frame) = run.stack.pop() {
@@ -1059,8 +999,6 @@ impl Pattern {
         }
     }
 
-    /// Resume `LAZY_REPEAT_ONE` at byte offset `pos` after `count` characters.
-    /// Look for the next position to try the tail.
     fn lazy(
         &self,
         hay: &str,
@@ -1233,8 +1171,7 @@ enum Frame {
 struct Run {
     slots: Vec<Option<usize>>,
     stack: Vec<Frame>,
-    /// Per repeat or branch point, one bit per position from `base`, grown
-    /// as far as the search gets; empty when not remembering.
+    /// Per repeat or branch point, one bit per position from `base`; empty when not remembering.
     visited: Vec<Vec<u64>>,
     base: usize,
 }
@@ -1263,8 +1200,6 @@ impl Run {
         fresh
     }
 
-    /// Claim a greedy run up to the first previously taken position. Stop at the
-    /// character boundary before that position, or at `run_end` if none was taken.
     fn claim(&mut self, memo: usize, at: usize, run_end: usize, hay: &str) -> usize {
         if self.visited.is_empty() || run_end == at {
             return run_end;
@@ -1320,7 +1255,6 @@ fn literal_firsts(prog: &[Inst], pc: usize) -> Option<Vec<char>> {
     Some(firsts)
 }
 
-/// Can the program reach `Inst::Lazy` before consuming a character?
 fn lazy_first(prog: &[Inst]) -> bool {
     let (mut seen, mut todo) = (vec![false; prog.len()], vec![0]);
     while let Some(pc) = todo.pop() {
@@ -1361,7 +1295,6 @@ fn tail_test(prog: &[Inst], mut pc: usize) -> (Test, bool) {
     (test, branch_follows)
 }
 
-/// The longest run of literal characters in `node` that every match contains.
 fn required_literal(node: &Node, run: &mut String, longest: &mut String) {
     match node {
         Node::One(Set::Char(c)) => run.push(*c),
@@ -1384,7 +1317,6 @@ fn next_memo(memos: &mut usize) -> usize {
     *memos - 1
 }
 
-/// A branch point before the next instruction; [`set_second`] sets the other.
 fn split(prog: &mut Vec<Inst>, memos: &mut usize) -> usize {
     let memo = next_memo(memos);
     prog.push(Inst::Split { second: 0, memo });
@@ -1398,9 +1330,6 @@ fn set_second(prog: &mut [Inst], split: usize) {
     }
 }
 
-/// Whether the `*?` at `items[i]` keeps the matcher's own rule in an open or
-/// close pattern: `.*?` before a literal, or after another item and before
-/// `\b` and a literal (where partial searches match the `regex` module's).
 fn plain_lazy(items: &[Node], i: usize) -> bool {
     let literal = |k: usize| matches!(items.get(k), Some(Node::One(Set::Char(_))));
     let dot_literal = matches!(
@@ -1412,7 +1341,6 @@ fn plain_lazy(items: &[Node], i: usize) -> bool {
     dot_literal || boundary
 }
 
-/// `items` supplies the enclosing sequence and index, when present.
 fn compile(
     node: &Node,
     role: Role,
@@ -1537,7 +1465,6 @@ fn compile_repeat(
     }
 }
 
-/// Report the first unsupported construct in pattern order for this role.
 fn check(regex: &Regex, role: Role) -> Result<(), String> {
     if !regex.flags.is_empty() {
         return Err(format!("inline flags (?{})", regex.flags));
@@ -1553,12 +1480,10 @@ fn check(regex: &Regex, role: Role) -> Result<(), String> {
 
 struct Checker {
     role: Role,
-    /// Per group number: whether the group closed before this point.
     closed: Vec<bool>,
-    /// Inside a lookahead.
     ahead: bool,
-    /// Inside an alternative, a repeat or a lookahead, where the `regex`
-    /// module may rebuild what follows a lazy repeat.
+    /// Inside an alternative, a repeat or a lookahead, where `regex` may rebuild what follows a
+    /// lazy repeat.
     enclosed: bool,
 }
 
@@ -1594,8 +1519,7 @@ impl Checker {
         }
     }
 
-    /// Only positive lookahead in `finditer`. Delimiter searches can be partial,
-    /// where a zero-width assertion would change the result.
+    /// Delimiter searches can be partial, where a zero-width assertion would change the result.
     fn around(&mut self, behind: bool, negated: bool, node: &Node) -> Result<(), String> {
         if self.role == Role::Delimiter || behind || negated {
             return Err("look-around".into());
@@ -1656,8 +1580,7 @@ impl Checker {
             Node::Group(..) if optional => {}
             _ => return Err("repeat of a group or an assertion".into()),
         }
-        // Except for `plain_lazy`, lazy delimiter repeats must be unenclosed and unbounded.
-        // A bound makes `regex` skip starts by its width when looking for the next literal.
+        // A bound makes `regex` skip starts by its width when looking for the next literal;
         // `Pattern::compile` checks the tail.
         let plain = (min, max) == (0, None) && items.is_some_and(|(items, i)| plain_lazy(items, i));
         if kind == Quantifier::Lazy

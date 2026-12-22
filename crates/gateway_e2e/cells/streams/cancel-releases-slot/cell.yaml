@@ -1,0 +1,78 @@
+shows: A placed streamed request cancelled after eight events releases both the worker's in-flight count and the gateway's active count back to 0, letting a waiting request run at once.
+
+not_under:
+  - file: not-under-count-only.yaml
+    why: Under count-only `behind` is placed beside `stream` instead of waiting for `stream` to cancel.
+
+workers:
+  # One decode pass every 250 ms: 40 tokens run ~10 seconds unless cancelled early.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Until the load limit counts the worker: in the bulk band so band 0 counts leave it out.
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, stream: true, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # Runs ~10 seconds if left open, but the client drops it after 8 stream events (~2 seconds).
+  - send:
+      as: stream
+      open: true
+      body: { model: mock-model, max_tokens: 40, stream: true, messages: [{ role: user, content: hello }] }
+      cancel: { after_events: 8 }
+  - until:
+      report_read: { worker: a, running: 1 }
+  - until:
+      metric: { name: smg_worker_requests_active, labels: { worker: "${a}" }, is: 1 }
+  # Held behind `stream`, then placed right after `stream` cancels.
+  - send:
+      as: behind
+      body: { model: mock-model, max_tokens: 2, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "499" }
+        is: 1
+  - until:
+      report_read: { worker: a, running: 0 }
+  - until:
+      metric: { name: smg_worker_requests_active, labels: { worker: "${a}" }, is: 0 }
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  - answers:
+      of: behind
+      status: 200
+      worker: { a: 1 }
+      ended_after: stream
+      took_ms: { max: 6000 }
+  - received: { a: 3 }
+  - metric:
+      name: smg_worker_requests_active
+      labels: { worker: "${a}" }
+      is: 0
+  - metric:
+      name: smg_http_responses_total
+      labels: { path: /v1/chat/completions, status_code: "499" }
+      is: 1
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 1
+  - metric:
+      name: smg_policy_admission_tickets_total
+      labels: { admission: gate, band: "0", end: turn }
+      is: 1

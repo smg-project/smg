@@ -1,17 +1,3 @@
-//! Integration tests for the priority scheduler wiring (M6).
-//!
-//! These are regression/wiring guards: they boot the real `build_app` via the
-//! test harness with `--priority-scheduler-enabled` on and off and assert the
-//! gateway still serves requests through the admission middleware, the
-//! permit on the edge's body wrapper, and the handler `PreemptionGuard` — and
-//! that a scheduler that can't start (reservations exceed capacity) degrades
-//! to legacy admission rather than failing requests.
-//!
-//! The scheduler's behavioral logic (admit / queue / preempt / starvation /
-//! capacity) is covered deterministically by the engine unit tests in
-//! `middleware::scheduler::*`; driving those end-to-end here would depend on
-//! `WorkerCapacity` derivation and request timing, which would be flaky.
-
 use axum::{
     body::Body,
     extract::Request,
@@ -27,8 +13,6 @@ use tower::ServiceExt;
 
 use crate::common;
 
-/// Build a test config matching `AppTestContext::new`'s defaults, with the
-/// priority-scheduler flag and concurrency cap overridden.
 fn scheduler_config(enabled: bool, max_concurrent_requests: i32) -> RouterConfig {
     let mut config = RouterConfig::builder()
         .regular_mode(vec![])
@@ -72,10 +56,9 @@ async fn generate_status(app: axum::Router) -> StatusCode {
     app.oneshot(req).await.unwrap().status()
 }
 
-/// Scheduler enabled with capacity comfortably above the default reservation
-/// sum (160): the priority admission path serves a normal request.
 #[tokio::test]
 async fn scheduler_enabled_serves_generate() {
+    // The default class reservations fit no capacity below 178; there legacy admission serves.
     let ctx = AppTestContext::new_with_config(scheduler_config(true, 512), vec![mock(19090)]).await;
     assert_eq!(generate_status(ctx.create_app()).await, StatusCode::OK);
     assert!(
@@ -85,8 +68,6 @@ async fn scheduler_enabled_serves_generate() {
     ctx.shutdown().await;
 }
 
-/// A request carrying the priority header still serves cleanly (header parse +
-/// tenant clamp path does not break admission).
 #[tokio::test]
 async fn scheduler_enabled_honors_priority_header() {
     let ctx = AppTestContext::new_with_config(scheduler_config(true, 512), vec![mock(19091)]).await;
@@ -103,8 +84,6 @@ async fn scheduler_enabled_honors_priority_header() {
     ctx.shutdown().await;
 }
 
-/// Legacy mode (flag off, the default): the concurrency-limit middleware path
-/// serves requests exactly as before.
 #[tokio::test]
 async fn scheduler_disabled_legacy_serves_generate() {
     let ctx = AppTestContext::new_with_config(scheduler_config(false, 64), vec![mock(19092)]).await;
@@ -112,10 +91,6 @@ async fn scheduler_disabled_legacy_serves_generate() {
     ctx.shutdown().await;
 }
 
-/// Scheduler enabled but the capacity fallback is below the default
-/// reservation sum (160): `AdmissionMode::from_config` fails to build the
-/// scheduler and degrades to legacy admission. The request must still serve —
-/// a misconfigured optional feature never takes the data plane down.
 #[tokio::test]
 async fn scheduler_enabled_low_capacity_falls_back_and_serves() {
     let ctx = AppTestContext::new_with_config(scheduler_config(true, 8), vec![mock(19093)]).await;

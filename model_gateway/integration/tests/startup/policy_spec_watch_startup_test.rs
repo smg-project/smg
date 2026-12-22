@@ -1,11 +1,3 @@
-//! `--policy-spec`, edited while the gateway runs: a gateway that runs Grand
-//! Central in its own process takes an edit of its spec file with no
-//! restart, as an operator's tool writes one (a staged file renamed over the
-//! spec file). The metrics page shows the number the gateway runs its spec
-//! under, and the log says that the file is watched and names each edit that
-//! took force. An edit that the gateway refuses leaves the spec in force,
-//! and one warning says why. The gateway runs as a process on purpose: the
-//! lines an operator reads, and the metrics page, are the binary's.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -27,15 +19,12 @@ use gateway_launch::{
 
 use crate::gateway_launch;
 
-/// The spec the gateway starts with: every request by a rotation.
 const ROTATES: &str =
     "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\n";
 
-/// An edit of it: every request at random.
 const AT_RANDOM: &str =
     "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\n";
 
-/// The gateway reads load limits and warns about the controller's switch.
 const SWITCH_OFF: &str = r#"apiVersion: smg.policy/v1
 profiles:
   default:
@@ -47,20 +36,16 @@ bindings:
     overload: { enabled: false }
 "#;
 
-/// An edit that keeps a sample of the decisions. A gateway states a
-/// request's own id by a layer it lays at its start alone, so under a spec
-/// in force that asks no such id the edit is refused.
+/// A gateway states a request's own id by a layer it lays at its start alone, so under a spec in
+/// force that asks no such id the edit is refused.
 const KEEPS_A_SAMPLE: &str = "apiVersion: smg.policy/v1\nexplain:\n  sample: 1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\n";
 
-/// Writes `file` as an operator's tool does: the new content staged beside
-/// it and renamed over it.
 fn edit(file: &Path, content: &str) {
     let staged = file.with_extension("staged");
     fs::write(&staged, content).unwrap();
     fs::rename(&staged, file).unwrap();
 }
 
-/// Polls `reached` until it holds, within ten seconds.
 fn within_ten_seconds(what: &str, mut reached: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !reached() {
@@ -69,7 +54,6 @@ fn within_ten_seconds(what: &str, mut reached: impl FnMut() -> bool) {
     }
 }
 
-/// The log once it holds `line`, or a failed case that shows the log.
 fn logged(gateway: &Gateway, line: &str) -> String {
     match log_with_line(&gateway.log, line, EXIT_TIMEOUT) {
         Ok(log) => log,
@@ -77,7 +61,6 @@ fn logged(gateway: &Gateway, line: &str) -> String {
     }
 }
 
-/// The value the metrics page at `addr` shows in the row `row`.
 fn shown(addr: SocketAddr, row: &str) -> Option<String> {
     let (_, page) = request(addr, "GET", "/metrics", None, None)?;
     let value = page.lines().find_map(|line| line.strip_prefix(row))?;
@@ -102,15 +85,12 @@ fn an_edit_of_the_spec_file_is_in_force_with_no_restart() {
     let runs = |wanted: &str| number().as_deref() == Some(wanted);
     assert!(runs("1"), "the start's spec: {:?}", number());
 
-    // An edit: in force with no restart, under the engine's next number.
     edit(&spec, AT_RANDOM);
     within_ten_seconds("the edit's taking force", || runs("2"));
     let log = logged(&gateway, "an edit of the policy spec file is in force");
     assert!(log.contains("generation=2"), "the edit's number:\n{log}");
-    // The start said that the file is watched.
     assert!(log.contains("the policy spec file is watched"), "{log}");
 
-    // A file that does not read: one warning, and the spec in force stays.
     edit(&spec, "apiVersion: smg.policy/v1\nprofiles: [");
     let refused = "an edit of the policy spec file is refused: the spec in force stays";
     logged(&gateway, refused);
@@ -125,16 +105,12 @@ fn an_edit_of_the_spec_file_is_in_force_with_no_restart() {
     assert_eq!(log.matches(ignored).count(), 1, "{log}");
     assert!(!log.contains("states no load limit"), "{log}");
 
-    // An edit that turns a word the gateway reads at its start alone is
-    // refused in words that say so: one that keeps a sample under a spec in
-    // force that keeps none and issues no session id.
     edit(&spec, KEEPS_A_SAMPLE);
     let words = "reads each at its start alone: restart it";
     assert!(logged(&gateway, words).contains("explain.sample"));
     assert_eq!(shown(metrics, rejected).as_deref(), Some("2"));
     assert!(runs("3"), "the spec in force stays: {:?}", number());
 
-    // The mended file takes force.
     edit(&spec, ROTATES);
     within_ten_seconds("the mended file's taking force", || runs("4"));
 }

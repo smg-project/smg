@@ -1,6 +1,3 @@
-//! `live`: an open-loop ramp of offered rates on a fresh gateway per step, with the
-//! capacity rule.
-
 use std::{fs, thread, time::Duration};
 
 use anyhow::Result;
@@ -16,7 +13,6 @@ use crate::{
     py_float, py_g, round3, SIDES,
 };
 
-/// The service-level objective a step is judged against.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Slo {
     pub ttft_p99_ms: f64,
@@ -25,7 +21,6 @@ pub struct Slo {
     pub achieved_fraction: f64,
 }
 
-/// One step of the ramp.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Step {
@@ -57,9 +52,8 @@ fn quantile(v: &Value, group: &str, q: &str) -> Option<f64> {
     v.get(group).and_then(|g| g.get(q)).and_then(Value::as_f64)
 }
 
-/// Whether a step holds the SLO, with the reasons it does not. A request the client
-/// skipped or cut off at its drain counts as an error with the failed ones: it has no
-/// latency sample, so the quantiles alone would judge the step on the survivors.
+/// A request the client skipped or cut off at its drain counts as an error: it has no latency
+/// sample, so the quantiles alone would judge the step on the survivors.
 pub fn judge_step(summary: &Value, cpu_s: f64, offered: f64, slo: &Slo) -> Step {
     let sent = count(summary, "sent");
     let failed =
@@ -116,7 +110,6 @@ pub fn judge_step(summary: &Value, cpu_s: f64, offered: f64, slo: &Slo) -> Step 
     }
 }
 
-/// The capacity over the steps.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Capacity {
     pub rule: String,
@@ -127,9 +120,6 @@ pub struct Capacity {
     pub steps: Vec<Step>,
 }
 
-/// The capacity rule over steps sorted by offered rate: HOLD = the highest offered
-/// step at which the SLO holds; STRICT = the last holding step before the first failing
-/// one (the first-break reading). Both are reported; HOLD is the capacity.
 pub fn capacity(mut steps: Vec<Step>) -> Capacity {
     steps.sort_by(|a, b| a.offered.total_cmp(&b.offered));
     let hold = steps
@@ -157,13 +147,11 @@ pub fn capacity(mut steps: Vec<Step>) -> Capacity {
         hold,
         strict,
         failing_steps_below_hold,
-        // The top step held: the capacity is at least the hold, the ladder was too short.
         at_ceiling: steps.last().is_some_and(|top| hold == Some(top.offered)),
         steps,
     }
 }
 
-/// The ramp's parameters.
 #[derive(Clone, Debug)]
 pub struct Ramp {
     pub rates: Vec<f64>,
@@ -210,8 +198,6 @@ fn run_step(
     Ok(step)
 }
 
-/// The ramp over the sides that have a binary; `live.json` and `live.md` under the run
-/// directory, the table printed.
 pub fn run_live(settings: &Settings, spec: &PathSpec, ramp: &Ramp) -> Result<i32> {
     let sides: Vec<&str> = SIDES
         .iter()
@@ -286,7 +272,6 @@ pub fn run_live(settings: &Settings, spec: &PathSpec, ramp: &Ramp) -> Result<i32
     Ok(0)
 }
 
-/// The ramp's table and the capacity lines.
 pub fn live_markdown(
     spec: &PathSpec,
     ramp: &Ramp,

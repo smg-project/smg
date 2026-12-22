@@ -2,8 +2,6 @@
 # times out in 1 ms so a request past the window fails at once, while bulk has
 # a long timeout for the warm-up request.
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 5000
 profiles:
   default:
     filter: [healthy]

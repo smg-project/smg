@@ -284,9 +284,8 @@ def test_single_engine_fallback_preserves_configured_global_rank():
     assert loads.build_loads_response(e, pb.GetLoadsRequest()).loads[0].dp_rank == 5
 
 
-@pytest.mark.asyncio
-async def test_get_loads_rejects_unmanaged_rank_with_invalid_argument(dp4):
-    """The real RPC maps invalid rank filters to gRPC INVALID_ARGUMENT."""
+def _get_loads_rpc():
+    """Compile the real GetLoads RPC from servicer.py without importing vLLM."""
     import ast
 
     import grpc
@@ -304,6 +303,15 @@ async def test_get_loads_rejects_unmanaged_rank_with_invalid_argument(dp4):
         build_loads_response=loads.build_loads_response,
     )
     exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"), namespace)
+    return namespace["GetLoads"]
+
+
+@pytest.mark.asyncio
+async def test_get_loads_rejects_unmanaged_rank_with_invalid_argument(dp4):
+    """The real RPC maps invalid rank filters to gRPC INVALID_ARGUMENT."""
+    import grpc
+
+    get_loads = _get_loads_rpc()
 
     async def abort(code, details):
         """Capture the status emitted by the RPC without starting a server."""
@@ -312,6 +320,376 @@ async def test_get_loads_rejects_unmanaged_rank_with_invalid_argument(dp4):
         raise RuntimeError("aborted")
 
     with pytest.raises(RuntimeError, match="aborted"):
-        await namespace["GetLoads"](
-            NS(engine=dp4, _loads=None), pb.GetLoadsRequest(dp_rank=9), NS(abort=abort)
+        await get_loads(NS(engine=dp4, _loads=None), pb.GetLoadsRequest(dp_rank=9), NS(abort=abort))
+
+
+def test_supports_load_records_distinguishes_disabled_from_empty_snapshots(dp4):
+    """Compatible loggers with empty snapshots stay supported; disabled ones do not."""
+    assert loads.supports_load_records(dp4) is True
+    # Temporarily empty per-rank dict and None scalar snapshot remain supported.
+    assert loads.supports_load_records(engine([NS(last_scheduler_stats_dict={})], (0, 1))) is True
+    assert (
+        loads.supports_load_records(engine([NS(last_scheduler_stats=None, aggregated=False)], (0,)))
+        is True
+    )
+    assert (
+        loads.supports_load_records(
+            engine([NS(per_engine_stat_loggers={4: NS(last_scheduler_stats=None)})], (4, 5))
         )
+        is True
+    )
+    # Disabled stats, Prometheus-only loggers, wrong ranks and multi-rank scalars are unsupported.
+    dp4.logger_manager.stat_loggers = []
+    assert loads.supports_load_records(dp4) is False
+    dp4.logger_manager = None
+    assert loads.supports_load_records(dp4) is False
+    assert loads.supports_load_records(engine([NS()], (0,))) is False
+    assert loads.supports_load_records(engine([NS(last_scheduler_stats=stats())], (0, 1))) is False
+    assert (
+        loads.supports_load_records(
+            engine([NS(last_scheduler_stats=stats(), aggregated=True)], (0,))
+        )
+        is False
+    )
+    assert (
+        loads.supports_load_records(
+            engine([NS(last_scheduler_stats=stats(), engine_index=0)], (5,))
+        )
+        is False
+    )
+    no_ranks = engine([NS(last_scheduler_stats_dict={0: stats()})])
+    del no_ranks.logger_manager.engine_indexes
+    assert loads.supports_load_records(no_ranks) is False
+
+
+@pytest.mark.parametrize("shape", ["aggregated_logger", "per_engine_loggers"])
+def test_single_rank_get_loads_reads_only_the_requested_rank(shape):
+    """Filtering GetLoads to one dp_rank must do an O(1) lookup, not collect every rank."""
+    from collections.abc import Mapping
+
+    class CountingMapping(Mapping):
+        def __init__(self, data):
+            self._data = dict(data)
+            self.lookups = 0
+
+        def __getitem__(self, key):
+            self.lookups += 1
+            return self._data[key]
+
+        def __iter__(self):
+            return iter(self._data)
+
+        def __len__(self):
+            return len(self._data)
+
+    stats_reads = 0
+
+    class CountingStatsLogger:
+        def __init__(self, value):
+            self._value = value
+
+        @property
+        def last_scheduler_stats(self):
+            nonlocal stats_reads
+            stats_reads += 1
+            return self._value
+
+    ranks = tuple(range(8))
+    raw = {rank: stats(rank + 1, rank, (rank + 1) / 10.0) for rank in ranks}
+    if shape == "aggregated_logger":
+        counted = CountingMapping(raw)
+        logger = NS(last_scheduler_stats_dict=counted)
+    else:
+        counted = CountingMapping({rank: CountingStatsLogger(value) for rank, value in raw.items()})
+        logger = NS(per_engine_stat_loggers=counted)
+
+    result = loads.build_loads_response(engine([logger], ranks), pb.GetLoadsRequest(dp_rank=3))
+    assert [(item.dp_rank, item.num_running_reqs) for item in result.loads] == [(3, 4)]
+    assert counted.lookups == 1
+    if shape == "per_engine_loggers":
+        assert stats_reads == 1
+
+
+@pytest.mark.parametrize(
+    "loggers,ranks,expected_by_rank",
+    [
+        pytest.param(
+            [NS(last_scheduler_stats_dict={0: stats(1, 0, 0.1), 1: stats(2, 1, 0.2)})],
+            (0, 1),
+            {0: 1, 1: 2},
+            id="dict",
+        ),
+        pytest.param(
+            [
+                NS(
+                    per_engine_stat_loggers={
+                        0: NS(last_scheduler_stats=stats(3, 0, 0.1)),
+                        1: NS(last_scheduler_stats=None),
+                    }
+                )
+            ],
+            (0, 1),
+            {0: 3},
+            id="per_engine",
+        ),
+        pytest.param(
+            [
+                NS(last_scheduler_stats_dict={0: stats(4, 0, 0.1)}),
+                NS(
+                    per_engine_stat_loggers={
+                        0: NS(last_scheduler_stats=stats(99, 0, 0.9)),
+                        1: NS(last_scheduler_stats=stats(5, 0, 0.2)),
+                    }
+                ),
+            ],
+            (0, 1),
+            {0: 4, 1: 5},
+            id="two_loggers_fallback",
+        ),
+        pytest.param(
+            [NS(last_scheduler_stats=stats(6, 0, 0.3), aggregated=False, engine_index=5)],
+            (5,),
+            {5: 6},
+            id="scalar_single_rank",
+        ),
+        pytest.param(
+            [NS(last_scheduler_stats=stats(7, 0, 0.3), aggregated=True, engine_index=5)],
+            (5,),
+            {},
+            id="scalar_aggregated_rejected",
+        ),
+        pytest.param(
+            [NS(last_scheduler_stats=stats(8, 0, 0.3), aggregated=False, engine_index=0)],
+            (5,),
+            {},
+            id="scalar_mismatched_engine_index_rejected",
+        ),
+        pytest.param(
+            [
+                NS(
+                    per_engine_stat_loggers={0: NS(last_scheduler_stats=None)},
+                    last_scheduler_stats=stats(9, 0, 0.1),
+                )
+            ],
+            (0,),
+            {},
+            id="per_engine_none_blocks_scalar_fallback",
+        ),
+        pytest.param(
+            [
+                NS(
+                    per_engine_stat_loggers={0: NS()},
+                    last_scheduler_stats=stats(9, 0, 0.1),
+                )
+            ],
+            (0,),
+            {0: 9},
+            id="per_engine_missing_attr_falls_through_to_scalar",
+        ),
+    ],
+)
+def test_single_rank_and_all_rank_get_loads_agree_across_logger_shapes(
+    loggers, ranks, expected_by_rank
+):
+    eng = engine(loggers, ranks)
+    all_resp = loads.build_loads_response(eng, pb.GetLoadsRequest())
+    assert {item.dp_rank: item.num_running_reqs for item in all_resp.loads} == expected_by_rank
+    for rank in ranks:
+        single_resp = loads.build_loads_response(eng, pb.GetLoadsRequest(dp_rank=rank))
+        expected = [item for item in all_resp.loads if item.dp_rank == rank]
+        assert list(single_resp.loads) == expected
+
+
+def test_waiting_uncached_tokens_overflow_clamps_without_dropping_ranks(dp4):
+    """Queued token estimates above int32 max clamp without dropping any rank."""
+    from smg_grpc_servicer.vllm.loads import LoadTracker
+
+    max_int32 = 2**31 - 1
+    trackers = LoadTracker(clock=lambda: 1000.0)
+    trackers.submitted("big-a", 2**30, rank=1)
+    trackers.submitted("big-b", 2**30, rank=1)
+    trackers.submitted("normal", 400, rank=2)
+
+    result = loads.build_loads_response(dp4, pb.GetLoadsRequest(), trackers=trackers)
+    assert [item.dp_rank for item in result.loads] == [0, 1, 2, 3]
+    assert [item.num_waiting_uncached_tokens for item in result.loads] == [0, max_int32, 400, 0]
+
+    lookup = loads.load_record_lookup(dp4, trackers=trackers)
+    assert lookup(1).waiting_uncached_tokens == max_int32
+    assert lookup(2).waiting_uncached_tokens == 400
+
+
+@pytest.mark.asyncio
+async def test_get_loads_clamps_overflowing_waiting_uncached_tokens_instead_of_aborting(dp4):
+    """Unfiltered GetLoads clamps overflowing queued work rather than aborting."""
+    from smg_grpc_servicer.vllm.loads import LoadTracker
+
+    max_int32 = 2**31 - 1
+    get_loads = _get_loads_rpc()
+
+    async def abort(code, details):
+        raise AssertionError(f"unexpected abort: {code}: {details}")
+
+    trackers = LoadTracker(clock=lambda: 1000.0)
+    trackers.submitted("big-a", 2**30, rank=1)
+    trackers.submitted("big-b", 2**30, rank=1)
+    trackers.submitted("normal", 400, rank=2)
+
+    result = await get_loads(NS(engine=dp4, _loads=trackers), pb.GetLoadsRequest(), NS(abort=abort))
+    assert [item.dp_rank for item in result.loads] == [0, 1, 2, 3]
+    assert [item.num_waiting_uncached_tokens for item in result.loads] == [0, max_int32, 400, 0]
+
+
+def test_negative_waiting_uncached_tokens_estimate_clamps_to_zero(dp4):
+    """Negative queued token estimates clamp to zero for GetLoads and load records."""
+    from smg_grpc_servicer.vllm.loads import LoadEstimate
+
+    by_rank = {
+        1: LoadEstimate(queued_token_work=-5),
+        2: LoadEstimate(queued_token_work=-(2**31) - 1),
+    }
+    trackers = NS(estimate=lambda _waiting, *, rank: by_rank.get(rank, LoadEstimate()))
+
+    result = loads.build_loads_response(dp4, pb.GetLoadsRequest(), trackers=trackers)
+    assert [item.dp_rank for item in result.loads] == [0, 1, 2, 3]
+    assert [item.num_waiting_uncached_tokens for item in result.loads] == [0, 0, 0, 0]
+
+    lookup = loads.load_record_lookup(dp4, trackers=trackers)
+    for rank in (1, 2):
+        record = lookup(rank)
+        assert record.HasField("waiting_uncached_tokens")
+        assert record.waiting_uncached_tokens == 0
+
+
+def test_unequal_per_rank_capacities_report_each_ranks_own_tokens_on_poll_and_push(dp4):
+    """Per-rank capacities override the frontend scalar on both GetLoads and load records."""
+    from smg_grpc_servicer.vllm.ready_capacity import READY_CAPACITY_ATTR
+
+    dp4.vllm_config.cache_config.kv_cache_size_tokens = 1000
+    dp4.engine_core = NS(**{READY_CAPACITY_ATTR: {0: 1000, 1: 2000, 2: 4000, 3: 8000}})
+
+    # dp4 usages are 1/8, 2/8, 3/8, 4/8.
+    expected_caps = [1000, 2000, 4000, 8000]
+    expected_used = [125, 500, 1500, 4000]
+
+    all_resp = loads.build_loads_response(dp4, pb.GetLoadsRequest())
+    assert [item.max_total_num_tokens for item in all_resp.loads] == expected_caps
+    assert [item.num_used_tokens for item in all_resp.loads] == expected_used
+
+    lookup = loads.load_record_lookup(dp4)
+    for rank, cap, used in zip(range(4), expected_caps, expected_used, strict=True):
+        pinned = loads.build_loads_response(dp4, pb.GetLoadsRequest(dp_rank=rank))
+        assert [(item.max_total_num_tokens, item.num_used_tokens) for item in pinned.loads] == [
+            (cap, used)
+        ]
+        record = lookup(rank)
+        assert (record.max_total_num_tokens, record.num_used_tokens) == (cap, used)
+
+
+def test_rank_without_declared_capacity_reports_zero_and_never_borrows_peer_scalar(dp4):
+    """A rank with None, zero or absent per-rank capacity reports 0 instead of a peer's scalar."""
+    from smg_grpc_servicer.vllm.ready_capacity import READY_CAPACITY_ATTR
+
+    dp4.vllm_config.cache_config.kv_cache_size_tokens = 1000
+    dp4.engine_core = NS(**{READY_CAPACITY_ATTR: {0: 1000, 1: None, 2: 0}})
+
+    all_resp = loads.build_loads_response(dp4, pb.GetLoadsRequest())
+    assert [item.max_total_num_tokens for item in all_resp.loads] == [1000, 0, 0, 0]
+    assert [item.num_used_tokens for item in all_resp.loads] == [125, 0, 0, 0]
+    assert all_resp.loads[3].token_usage == 0.5
+
+    lookup = loads.load_record_lookup(dp4)
+    assert (lookup(0).max_total_num_tokens, lookup(0).num_used_tokens) == (1000, 125)
+    for rank in (1, 2, 3):
+        pinned = loads.build_loads_response(dp4, pb.GetLoadsRequest(dp_rank=rank))
+        assert pinned.loads[0].max_total_num_tokens == 0
+        assert pinned.loads[0].num_used_tokens == 0
+        record = lookup(rank)
+        assert (record.max_total_num_tokens, record.num_used_tokens) == (0, 0)
+
+
+@pytest.mark.parametrize("bad_capacity", [None, False, True, 0, -1, 2**31, "1000"])
+def test_invalid_per_rank_capacity_maps_to_zero_without_falling_back_to_scalar(dp4, bad_capacity):
+    """Invalid per-rank values become 0 while valid peer capacities and int32 max survive."""
+    from smg_grpc_servicer.vllm.ready_capacity import READY_CAPACITY_ATTR
+
+    dp4.vllm_config.cache_config.kv_cache_size_tokens = 9999
+    dp4.engine_core = NS(**{READY_CAPACITY_ATTR: {0: bad_capacity, 1: 2**31 - 1}})
+
+    all_resp = loads.build_loads_response(dp4, pb.GetLoadsRequest())
+    assert [item.max_total_num_tokens for item in all_resp.loads] == [0, 2**31 - 1, 0, 0]
+    assert all_resp.loads[0].num_used_tokens == 0
+    assert all_resp.loads[1].num_used_tokens == round(0.25 * (2**31 - 1))
+
+
+def test_nonzero_global_ranks_resolve_per_rank_capacities_by_global_rank_id():
+    """Secondary DP nodes look up capacities by global rank ID on both poll and push."""
+    from smg_grpc_servicer.vllm.ready_capacity import READY_CAPACITY_ATTR
+
+    nested = NS(
+        per_engine_stat_loggers={
+            4: NS(last_scheduler_stats=stats(1, usage=0.5)),
+            5: NS(last_scheduler_stats=stats(2, usage=0.25)),
+        }
+    )
+    eng = engine([nested], (4, 5), capacity=1000)
+    eng.engine_core = NS(
+        engine_ranks_managed=[4, 5],
+        **{READY_CAPACITY_ATTR: {4: 1200, 5: 3600}},
+    )
+
+    resp = loads.build_loads_response(eng, pb.GetLoadsRequest())
+    assert [
+        (item.dp_rank, item.max_total_num_tokens, item.num_used_tokens) for item in resp.loads
+    ] == [
+        (4, 1200, 600),
+        (5, 3600, 900),
+    ]
+    lookup = loads.load_record_lookup(eng)
+    assert (lookup(4).max_total_num_tokens, lookup(4).num_used_tokens) == (1200, 600)
+    assert (lookup(5).max_total_num_tokens, lookup(5).num_used_tokens) == (3600, 900)
+
+
+def test_empty_per_rank_capacity_map_falls_back_to_frontend_cache_config(dp4):
+    """An empty per-rank map keeps the frontend cache_config fallback for older engines."""
+    from smg_grpc_servicer.vllm.ready_capacity import READY_CAPACITY_ATTR
+
+    dp4.vllm_config.cache_config.kv_cache_size_tokens = 1000
+    dp4.engine_core = NS(**{READY_CAPACITY_ATTR: {}})
+
+    result = loads.build_loads_response(dp4, pb.GetLoadsRequest())
+    assert [item.max_total_num_tokens for item in result.loads] == [1000, 1000, 1000, 1000]
+
+
+def test_single_rank_get_loads_looks_up_only_the_requested_rank_capacity():
+    """Pinned GetLoads performs an O(1) capacity lookup without iterating peer ranks."""
+    from collections.abc import Mapping
+
+    from smg_grpc_servicer.vllm.ready_capacity import READY_CAPACITY_ATTR
+
+    class CountingMapping(Mapping):
+        def __init__(self, data):
+            self._data = dict(data)
+            self.lookups = 0
+
+        def __getitem__(self, key):
+            self.lookups += 1
+            return self._data[key]
+
+        def __iter__(self):
+            raise AssertionError("single-rank GetLoads must not iterate capacity map")
+
+        def __len__(self):
+            return len(self._data)
+
+    ranks = (0, 1, 2, 3)
+    raw_stats = {rank: stats(rank + 1, usage=0.5) for rank in ranks}
+    cap_map = CountingMapping({rank: (rank + 1) * 1000 for rank in ranks})
+    eng = engine([NS(last_scheduler_stats_dict=raw_stats)], ranks, capacity=1000)
+    eng.engine_core = NS(**{READY_CAPACITY_ATTR: cap_map})
+
+    result = loads.build_loads_response(eng, pb.GetLoadsRequest(dp_rank=2))
+    assert [
+        (item.dp_rank, item.max_total_num_tokens, item.num_used_tokens) for item in result.loads
+    ] == [(2, 3000, 1500)]
+    assert cap_map.lookups == 1

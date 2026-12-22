@@ -25,7 +25,6 @@ fn test_parse_sse_block_multiline_data() {
 
 #[test]
 fn test_parse_sse_block_control_only_has_empty_data() {
-    // A block with no `data:` line yields empty data; all callers skip it.
     let (_event, data) = parse_sse_block(": keep-alive");
     assert!(data.is_empty());
 
@@ -33,8 +32,6 @@ fn test_parse_sse_block_control_only_has_empty_data() {
     assert!(data.is_empty());
 }
 
-/// Feed `bytes` split at every position in `cuts` and collect all blocks
-/// plus whatever remains at end of stream.
 fn run_chunks(bytes: &[u8], cuts: &[usize]) -> (Vec<String>, String) {
     let mut cp = ChunkProcessor::new();
     let mut blocks = Vec::new();
@@ -109,14 +106,12 @@ fn test_chunk_processor_crlf_split_across_chunks() {
 
 #[test]
 fn test_chunk_processor_invalid_bytes_still_replaced() {
-    // A byte that can never start a UTF-8 sequence is replaced, the rest kept.
     let (blocks, _) = run_chunks(b"data: a\xffb\n\n", &[]);
     assert_eq!(blocks, vec!["data: a\u{FFFD}b".to_string()]);
 }
 
 #[test]
 fn test_chunk_processor_truncated_tail_at_end_of_stream() {
-    // Stream ends in the middle of a character: the remainder is still returned.
     let bytes = "data: 化".as_bytes();
     let (blocks, rest) = run_chunks(&bytes[..bytes.len() - 1], &[]);
     assert!(blocks.is_empty());
@@ -130,9 +125,6 @@ fn test_parse_sse_block_empty_input() {
     assert!(data.is_empty());
 }
 
-/// Blocks handed out are dropped from the buffer at the end of the
-/// stream too: `take_remaining` returns the unread tail alone (what the
-/// record stores), not the blocks already relayed.
 #[test]
 fn test_chunk_processor_take_remaining_skips_handed_out_blocks() {
     let (blocks, rest) = run_chunks(b"data: 1\n\ndata: 2", &[]);
@@ -140,8 +132,6 @@ fn test_chunk_processor_take_remaining_skips_handed_out_blocks() {
     assert_eq!(rest, "data: 2");
 }
 
-/// The blocks handed out from one chunk are dropped when the next chunk
-/// arrives, and a block split across the two chunks comes out whole.
 #[test]
 fn a_block_split_across_chunks_after_handed_out_blocks_comes_out_whole() {
     let mut cp = ChunkProcessor::new();
@@ -157,10 +147,6 @@ fn a_block_split_across_chunks_after_handed_out_blocks_comes_out_whole() {
     assert_eq!(cp.take_remaining(), "");
 }
 
-/// Draining one pushed chunk of ten blocks hands out ten borrowed blocks
-/// and allocates nothing: no copy per block, no move of the rest per
-/// block (the buffer is compacted once, at the next chunk). The count is
-/// printed for the Numbers table.
 #[test]
 #[expect(
     clippy::print_stderr,
@@ -202,7 +188,6 @@ fn draining_a_chunk_of_ten_blocks_allocates_nothing() {
 
 #[test]
 fn a_block_that_arrives_in_many_chunks_is_searched_once() {
-    // (the bytes of one block, the bytes of a chunk)
     for (block, chunk) in [
         (1_048_576usize, 1_048_576usize),
         (65_536, 16_384),
@@ -223,8 +208,7 @@ fn a_block_that_arrives_in_many_chunks_is_searched_once() {
             }
         }
         assert_eq!(blocks, 1, "block {block}, chunk {chunk}");
-        // Each byte once, and one byte again a chunk: the blank line may
-        // lie across two chunks.
+        // Each byte once, and one byte again a chunk: the blank line may lie across two chunks.
         let chunks = block.div_ceil(chunk);
         assert!(
             reader.searched_bytes <= block + chunks,
