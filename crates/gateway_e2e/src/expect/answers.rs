@@ -416,9 +416,12 @@ fn encode_out_of_turn(of: &str, got: &[Answer], cell: &Cell) -> Option<String> {
     if !cell.workers.iter().any(|w| w.role() == Role::Encode) {
         return None;
     }
-    let has_media = cell.script.iter().any(
-        |s| matches!(s, Step::Send(s) if s.name == of && media_item_count(s.body.as_ref()) > 0),
-    );
+    let has_media = cell.script.iter().any(|s| {
+        matches!(
+            s,
+            Step::Send(s) if s.name == of && media_item_count(s.path.as_deref(), s.body.as_ref()) > 0
+        )
+    });
     if !has_media {
         return broken(of, got, "ran an encode for a text request", |a| {
             a.came() && !a.encodes.is_empty()

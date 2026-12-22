@@ -315,28 +315,59 @@ fn is_cell(dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
-pub(crate) fn media_item_count(body: Option<&Value>) -> usize {
-    fn count(parts: &[Value]) -> usize {
+pub(crate) fn media_item_count(path: Option<&str>, body: Option<&Value>) -> usize {
+    fn is_nested_image(tag: &Value) -> bool {
+        tag.as_str() == Some("image") || tag.as_u64() == Some(1)
+    }
+    fn count_tool_result(parts: &[Value]) -> usize {
+        parts
+            .iter()
+            .filter(|p| match p.as_array() {
+                Some(arr) => arr.first().is_some_and(is_nested_image),
+                None => is_nested_image(&p["type"]),
+            })
+            .count()
+    }
+    fn count_messages_blocks(parts: &[Value]) -> usize {
         parts
             .iter()
             .map(|p| match p.as_array() {
                 Some(arr) => match arr.first().and_then(Value::as_str) {
                     Some("image") => 1,
-                    Some("tool_result") => {
-                        arr.get(2).and_then(Value::as_array).map_or(0, |c| count(c))
-                    }
+                    Some("tool_result") => arr
+                        .get(2)
+                        .and_then(Value::as_array)
+                        .map_or(0, |c| count_tool_result(c)),
                     _ => 0,
                 },
                 None => match p["type"].as_str() {
-                    Some("image_url" | "audio_url" | "input_audio" | "video_url" | "image") => 1,
-                    Some("tool_result") => p["content"].as_array().map_or(0, |c| count(c)),
+                    Some("image") => 1,
+                    Some("tool_result") => {
+                        p["content"].as_array().map_or(0, |c| count_tool_result(c))
+                    }
                     _ => 0,
                 },
             })
             .sum()
     }
+    fn count_chat_parts(parts: &[Value]) -> usize {
+        parts
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p["type"].as_str(),
+                    Some("image_url" | "audio_url" | "input_audio" | "video_url")
+                )
+            })
+            .count()
+    }
     let Some(msgs) = body.and_then(|b| b["messages"].as_array()) else {
         return 0;
+    };
+    let is_messages = match path.unwrap_or(crate::script::CHAT).split(['?', '#']).next() {
+        Some(crate::script::CHAT) => false,
+        Some("/v1/messages") => true,
+        _ => return 0,
     };
     msgs.iter()
         .filter_map(|m| {
@@ -344,12 +375,20 @@ pub(crate) fn media_item_count(body: Option<&Value>) -> usize {
                 Some(arr) => (arr.first().and_then(Value::as_str), arr.get(1)?),
                 None => (m["role"].as_str(), &m["content"]),
             };
-            if matches!(role, Some("assistant" | "function")) {
-                return None;
-            }
-            content.as_array()
+            let include = if is_messages {
+                role == Some("user")
+            } else {
+                !matches!(role, Some("assistant" | "function"))
+            };
+            include.then(|| content.as_array()).flatten()
         })
-        .map(|p| count(p))
+        .map(|p| {
+            if is_messages {
+                count_messages_blocks(p)
+            } else {
+                count_chat_parts(p)
+            }
+        })
         .sum()
 }
 
@@ -800,7 +839,7 @@ impl Cell {
                             .path
                             .as_deref()
                             .is_none_or(|p| p.split(['?', '#']).next() == Some(crate::script::CHAT))
-                        && media_item_count(send.body.as_ref()) > 0
+                        && media_item_count(send.path.as_deref(), send.body.as_ref()) > 0
                     {
                         return Err(not_supported_yet(
                             "`send.ends` on a non-held EPD media send",
@@ -905,7 +944,7 @@ impl Cell {
                             "EPD per-request encode checks on a non-tokenspeed `--grpc-wire`",
                         ),
                         (
-                            turn && media_item_count(send.body.as_ref()) > 1,
+                            turn && media_item_count(send.path.as_deref(), send.body.as_ref()) > 1,
                             "`in_turn: true` on an EPD send with more than one media item",
                         ),
                     ]) {

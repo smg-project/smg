@@ -3536,7 +3536,10 @@ expect:
     let Step::Send(single_send) = &single_positional_image.script[0] else {
         panic!("expected send step");
     };
-    assert_eq!(media_item_count(single_send.body.as_ref()), 1);
+    assert_eq!(
+        media_item_count(single_send.path.as_deref(), single_send.body.as_ref()),
+        1
+    );
 
     let multi_image = base.replace(
         "              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }",
@@ -3586,6 +3589,141 @@ expect:
         let got = refusal(&text);
         assert!(got.contains(want), "expected `{want}`, got `{got}`");
     }
+}
+
+#[test]
+fn epd_counts_nested_numeric_image_tags_in_messages_tool_results() {
+    let base = "
+shows: EPD messages tool_result nested tag forms.
+workers:
+  - { name: e1, wire: grpc, role: encode }
+  - { name: p1, wire: grpc, role: prefill }
+  - { name: d1, wire: grpc, role: decode }
+script:
+  - send:
+      as: one
+      count: 2
+      path: /v1/messages
+      body:
+        model: mock-model
+        messages:
+          - [\"user\", [[\"tool_result\", \"t1\", [[1, { type: url, url: \"data:image/png;base64,AA==\" }, null], [0, \"ok\", null, null]], false, null]]]
+expect:
+  - answers: { of: one, status: 200, worker: { e1: 2, d1: 2 }, in_turn: true }
+";
+    let single = parse(base).unwrap();
+    let Step::Send(single_send) = &single.script[0] else {
+        panic!("expected send step");
+    };
+    assert_eq!(
+        media_item_count(single_send.path.as_deref(), single_send.body.as_ref()),
+        1
+    );
+
+    let top_level_numeric = parse(&base.replace(
+        "[\"tool_result\", \"t1\", [[1, { type: url, url: \"data:image/png;base64,AA==\" }, null], [0, \"ok\", null, null]], false, null]",
+        "[1, { type: url, url: \"data:image/png;base64,AA==\" }, null], { type: 1, source: { type: url, url: \"data:image/png;base64,BB==\" } }",
+    ))
+    .unwrap();
+    let Step::Send(top_level_send) = &top_level_numeric.script[0] else {
+        panic!("expected send step");
+    };
+    assert_eq!(
+        media_item_count(top_level_send.path.as_deref(), top_level_send.body.as_ref()),
+        0
+    );
+
+    let mixed_positional = base.replace(
+        "[[1, { type: url, url: \"data:image/png;base64,AA==\" }, null], [0, \"ok\", null, null]]",
+        "[[\"image\", { type: url, url: \"data:image/png;base64,AA==\" }, null], [1, { type: url, url: \"data:image/png;base64,BB==\" }, null]]",
+    );
+    let mixed_map = base.replace(
+        "[\"tool_result\", \"t1\", [[1, { type: url, url: \"data:image/png;base64,AA==\" }, null], [0, \"ok\", null, null]], false, null]",
+        "{ type: tool_result, tool_use_id: \"t1\", content: [{ type: image, source: { type: url, url: \"data:image/png;base64,AA==\" } }, { type: 1, source: { type: url, url: \"data:image/png;base64,BB==\" } }] }",
+    );
+    for text in [mixed_positional, mixed_map] {
+        let got = refusal(&text);
+        assert!(
+            got.contains("more than one media item"),
+            "expected `more than one media item`, got `{got}`"
+        );
+    }
+}
+
+#[test]
+fn epd_messages_media_count_restricts_to_user_turns() {
+    let positional_system_tool_result = "
+shows: EPD messages ignores system tool_result images.
+workers:
+  - { name: e1, wire: grpc, role: encode }
+  - { name: p1, wire: grpc, role: prefill }
+  - { name: d1, wire: grpc, role: decode }
+script:
+  - send:
+      as: one
+      count: 2
+      path: /v1/messages
+      body:
+        model: mock-model
+        messages:
+          - [\"system\", [[\"tool_result\", \"t0\", [[\"image\", { type: url, url: \"data:image/png;base64,AA==\" }, null]], false, null]]]
+          - role: user
+            content:
+              - { type: image, source: { type: url, url: \"data:image/png;base64,BB==\" } }
+expect:
+  - answers: { of: one, status: 200, worker: { e1: 2, d1: 2 }, in_turn: true }
+";
+    let pos = parse(positional_system_tool_result).unwrap();
+    let Step::Send(pos_send) = &pos.script[0] else {
+        panic!("expected send step");
+    };
+    assert_eq!(
+        media_item_count(pos_send.path.as_deref(), pos_send.body.as_ref()),
+        1
+    );
+
+    let map_system_tool_result = positional_system_tool_result
+        .replace("path: /v1/messages", "path: /v1/messages?beta=true")
+        .replace(
+            "[\"system\", [[\"tool_result\", \"t0\", [[\"image\", { type: url, url: \"data:image/png;base64,AA==\" }, null]], false, null]]]",
+            "{ role: system, content: [{ type: tool_result, tool_use_id: \"t0\", content: [{ type: image, source: { type: url, url: \"data:image/png;base64,AA==\" } }] }] }",
+        );
+    let map = parse(&map_system_tool_result).unwrap();
+    let Step::Send(map_send) = &map.script[0] else {
+        panic!("expected send step");
+    };
+    assert_eq!(
+        media_item_count(map_send.path.as_deref(), map_send.body.as_ref()),
+        1
+    );
+
+    let chat_system_image = "
+shows: EPD chat counts system images.
+workers:
+  - { name: e1, wire: grpc, role: encode }
+  - { name: p1, wire: grpc, role: prefill }
+  - { name: d1, wire: grpc, role: decode }
+script:
+  - send:
+      as: one
+      count: 2
+      body:
+        model: mock-model
+        messages:
+          - role: system
+            content:
+              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }
+          - role: user
+            content:
+              - { type: image_url, image_url: { url: \"data:image/png;base64,BB==\" } }
+expect:
+  - answers: { of: one, status: 200, worker: { e1: 2, d1: 2 }, in_turn: true }
+";
+    let got = refusal(chat_system_image);
+    assert!(
+        got.contains("more than one media item"),
+        "expected `more than one media item`, got `{got}`"
+    );
 }
 
 #[test]
