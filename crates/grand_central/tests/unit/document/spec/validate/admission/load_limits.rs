@@ -19,9 +19,14 @@ fn each_field_of_a_load_limit_is_held_at_its_edge() {
             "request.prompt_tokens",
         ),
         (
-            counted(1.0, json!({ "candidate.in_flight": 1.0 })),
+            counted(1.0, json!({ "candidate.unread": 1.0 })),
             "metrics[1].name",
-            "candidate.in_flight",
+            "candidate.unread",
+        ),
+        (
+            counted(1.0, json!({ "sent.in_flight": 1.0 })),
+            "metrics[1].name",
+            "sent.in_flight",
         ),
         (
             counted(1.0, json!({ "load.unread": 1.0 })),
@@ -173,7 +178,10 @@ fn each_field_of_a_load_limit_is_held_at_its_edge() {
     let uncounted = listing(load_limit(
         json!({ "metrics": [{ "name": "load.queued" }] }),
     ));
-    let told = bad("admissions.held.load_limits.single", "no `sent.` metric");
+    let told = bad(
+        "admissions.held.load_limits.single",
+        "no `sent.` or `candidate.in_flight` metric",
+    );
     assert_eq!(refused_field(&uncounted), told);
 }
 
@@ -460,12 +468,12 @@ fn sent_load_limits_validate_without_a_scheduler() {
 
     let single_in_flight = holding(json!({
         "load_limits": {
-            "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }]
+            "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }]
         }
     }));
     let refused = single_in_flight
         .validate_in(&StageRegistry::builtin(), &[])
-        .expect_err("host without worker load still refuses sent.in_flight");
+        .expect_err("host without worker load still refuses candidate.in_flight");
     assert_eq!(
         refused,
         SpecError::NotInBuild {
@@ -512,12 +520,13 @@ fn sent_load_limits_validate_without_a_scheduler() {
 
 #[test]
 fn a_scheduler_requires_a_send_metric_for_each_non_encode_role() {
+    let missing = "no `sent.` or `candidate.in_flight` metric";
     let single_no_send = listing(load_limit(json!({
         "metrics": [{ "name": "load.queued" }]
     })));
     assert_eq!(
         refused_field(&single_no_send),
-        bad("admissions.held.load_limits.single", "no `sent.` metric")
+        bad("admissions.held.load_limits.single", missing)
     );
 
     let pair = json!({
@@ -542,11 +551,10 @@ fn a_scheduler_requires_a_send_metric_for_each_non_encode_role() {
     );
     let words = refusal(&decode_missing_send).to_string();
     assert!(
-        words.contains(
-            "is not valid with a scheduler: each listed non-`encode` role needs a `sent.` metric"
-        ),
+        words.contains("is not valid with a scheduler: a `decode` role needs a `sent.` metric"),
         "{words}"
     );
+    assert!(!words.contains("candidate.in_flight"), "{words}");
 
     let prefill_missing_send = document(
         json!({
@@ -561,7 +569,14 @@ fn a_scheduler_requires_a_send_metric_for_each_non_encode_role() {
     );
     assert_eq!(
         refused_field(&prefill_missing_send),
-        bad("admissions.held.load_limits.prefill", "no `sent.` metric")
+        bad("admissions.held.load_limits.prefill", missing)
+    );
+    let words = refusal(&prefill_missing_send).to_string();
+    assert!(
+        words.contains(
+            "is not valid with a scheduler: a `single` or `prefill` role needs a `sent.` metric or `candidate.in_flight`"
+        ),
+        "{words}"
     );
 
     let both_have_send = document(
@@ -576,12 +591,29 @@ fn a_scheduler_requires_a_send_metric_for_each_non_encode_role() {
                 }
             }))
         }),
-        json!([pair]),
+        json!([pair.clone()]),
     );
     assert!(taken_where_built(
         &both_have_send,
         &StageRegistry::builtin()
     ));
+
+    #[cfg(feature = "in-process")]
+    {
+        let prefill_in_flight = document(
+            json!({
+                "held": admission(json!({
+                    "load_limits": {
+                        "prefill": [{ "limit": 2.0, "metrics": [{ "name": "candidate.in_flight" }] }],
+                        "decode": [{ "limit": 4.0, "metrics": [{ "name": "sent.requests" }] }],
+                    }
+                }))
+            }),
+            json!([pair]),
+        );
+        let counting = StageRegistry::builtin().counting_worker_load();
+        assert!(prefill_in_flight.validate_in(&counting, &[]).is_ok());
+    }
 
     let epd = json!({
         "plan": "epd",
@@ -616,6 +648,13 @@ fn a_scheduler_requires_a_send_metric_for_each_non_encode_role() {
     );
     assert_eq!(
         refused_field(&encode_only),
-        bad("admissions.held.load_limits", "no `sent.` metric")
+        bad("admissions.held.load_limits", missing)
+    );
+    let words = refusal(&encode_only).to_string();
+    assert!(
+        words.contains(
+            "a scheduler needs a load limit with a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`"
+        ),
+        "{words}"
     );
 }

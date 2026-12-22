@@ -129,13 +129,13 @@ fn a_load_limit_of_the_single_role_or_of_a_pairs_names_the_tokens_left_to_prefil
 }
 
 #[test]
-fn sent_in_flight_is_validated_by_role_and_host_capability() {
-    let metric = |role: &str, multiplier: f64| {
+fn candidate_in_flight_is_validated_by_role_and_host_capability() {
+    let metric = |role: &str, name: &str, multiplier: f64| {
         json!({
             "load_limits": {
                 role: [{
                     "limit": 4,
-                    "metrics": [{ "name": "sent.in_flight", "multiplier": multiplier }],
+                    "metrics": [{ "name": name, "multiplier": multiplier }],
                 }]
             },
             "scheduler": {
@@ -158,33 +158,59 @@ fn sent_in_flight_is_validated_by_role_and_host_capability() {
     };
     let named_single = |role: &str, multiplier: f64| {
         doc(
-            json!({ "held": metric(role, multiplier) }),
+            json!({ "held": metric(role, "candidate.in_flight", multiplier) }),
             json!([{ "match": { "model": "*" }, "profile": "plain", "admission": "held" }]),
         )
     };
-    let unused = |role: &str| {
+    let unused = |role: &str, name: &str| {
         doc(
-            json!({ "held": metric(role, 1.0) }),
+            json!({ "held": metric(role, name, 1.0) }),
             json!([{ "match": { "model": "*" }, "profile": "plain" }]),
         )
     };
 
     for role in ["single", "prefill"] {
-        let taken = unused(role).validate();
+        let taken = unused(role, "candidate.in_flight").validate();
         assert!(taken.is_ok(), "unused {role}: {:?}", taken.err());
     }
 
     for role in ["decode", "encode"] {
         let path = format!("admissions.held.load_limits.{role}[0].metrics[0].name");
         assert_eq!(
-            refused_field(&unused(role)),
-            bad(&path, "sent.in_flight"),
+            refused_field(&unused(role, "candidate.in_flight")),
+            bad(&path, "candidate.in_flight"),
             "unused {role}"
         );
         assert_eq!(
             refused_field(&named_single(role, 1.0)),
-            bad(&path, "sent.in_flight"),
+            bad(&path, "candidate.in_flight"),
             "named {role}"
+        );
+        let said = refusal(&unused(role, "candidate.in_flight")).to_string();
+        assert!(
+            said.contains("a load limit of the `single` or `prefill` role reads it"),
+            "{role}: {said}"
+        );
+    }
+
+    for role in ["single", "prefill", "decode", "encode"] {
+        let path = format!("admissions.held.load_limits.{role}[0].metrics[0].name");
+        let old = unused(role, "sent.in_flight");
+        assert_eq!(refused_field(&old), bad(&path, "sent.in_flight"), "{role}");
+        let said = refusal(&old).to_string();
+        assert!(
+            said.contains("written `candidate.in_flight`"),
+            "{role}: {said}"
+        );
+    }
+
+    for role in ["single", "prefill"] {
+        let path = format!("admissions.held.load_limits.{role}[0].metrics[0].name");
+        let other = unused(role, "candidate.other");
+        assert_eq!(
+            refused_field(&other),
+            bad(&path, "candidate.other"),
+            "{role}"
         );
     }
 
@@ -209,6 +235,10 @@ fn sent_in_flight_is_validated_by_role_and_host_capability() {
     assert_eq!(
         refused_in(&named_single("single", 1.0), &StageRegistry::builtin()),
         stock_refusal
+    );
+    assert!(
+        IN_FLIGHT_WITHOUT_WORKER_LOAD.contains("`candidate.in_flight`"),
+        "{IN_FLIGHT_WITHOUT_WORKER_LOAD}"
     );
 
     #[cfg(feature = "in-process")]
@@ -246,11 +276,13 @@ fn sent_in_flight_is_validated_by_role_and_host_capability() {
                 refused_in(&named_single("single", 1.0), &frames),
                 stock_refusal
             );
-            assert!(unused("single").validate_in(&frames, &[]).is_ok());
+            assert!(unused("single", "candidate.in_flight")
+                .validate_in(&frames, &[])
+                .is_ok());
         }
 
         let paired = doc(
-            json!({ "held": metric("prefill", 1.0) }),
+            json!({ "held": metric("prefill", "candidate.in_flight", 1.0) }),
             json!([{
                 "plan": "pd-pair",
                 "profile": { "prefill": "plain", "decode": "plain" },
@@ -282,7 +314,7 @@ fn sent_in_flight_is_validated_by_role_and_host_capability() {
                 queue.starvation_threshold_ms = threshold;
                 match sized
                     .validate()
-                    .expect_err("prefill sent.in_flight refuses order")
+                    .expect_err("prefill candidate.in_flight refuses order")
                 {
                     SpecError::BadField {
                         path,
@@ -292,7 +324,7 @@ fn sent_in_flight_is_validated_by_role_and_host_capability() {
                         assert_eq!(path, "admissions.held.scheduler.queues[0].order");
                         assert_eq!(value, order);
                         assert!(
-                            reason.contains("supported with `prefill` `sent.in_flight`"),
+                            reason.contains("supported with `prefill` `candidate.in_flight`"),
                             "{order} ({threshold:?}): {reason}"
                         );
                     }
