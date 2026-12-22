@@ -1967,7 +1967,7 @@ struct IntegrationArgs {
     )]
     enable_trace: bool,
 
-    /// OTLP collector endpoint (format: host:port)
+    /// OTLP/gRPC collector endpoint (host:port, http://host:port, or https://host:port)
     #[arg(
         long,
         default_value = "localhost:4317",

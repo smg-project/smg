@@ -7,8 +7,19 @@ use axum::http::{HeaderMap, HeaderValue};
 use tracing::{Level, Subscriber};
 use tracing_subscriber::{filter::LevelFilter, Layer};
 
-use super::{is_otel_enabled, with_trace_context_http, CustomOtelFilter};
+use super::{build_trace_exporter, is_otel_enabled, with_trace_context_http, CustomOtelFilter};
 use crate::observability::logging::test_support::test_subscriber;
+
+#[tokio::test]
+async fn the_trace_exporter_accepts_plaintext_and_https_collectors() {
+    for endpoint in [
+        "localhost:4317",
+        "http://localhost:4317",
+        "https://localhost:4317",
+    ] {
+        build_trace_exporter(endpoint).unwrap_or_else(|err| panic!("{endpoint}: {err}"));
+    }
+}
 
 #[test]
 fn the_callers_headers_are_lent_while_tracing_is_off() {
