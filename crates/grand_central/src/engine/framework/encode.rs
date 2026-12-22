@@ -5,7 +5,9 @@ use std::{any::Any, ops::Range};
 
 use super::{
     carries_a_column, column_fits, debug_assert_cells, debug_assert_indexed,
-    encode_classes::{number, DecodeClasses, EncoderClasses, EncoderFacts, EncoderOpen},
+    encode_classes::{
+        number, DecodeClasses, EncodeClasses, EncoderClasses, EncoderFacts, EncoderOpen,
+    },
     reason_of, run_profile, shed, undecided, written, AllVetoed, Buffers, Engine, Filter as _,
     PairPools, PairSide, Plan, Planned, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
 };
@@ -48,6 +50,8 @@ pub struct EncodePool<'a> {
     /// What each encoder states for hard demands, in order; empty: none states any. Another length
     /// declines a request with items whose demand names a runtime or references (`encode-column`).
     pub demands: &'a [DemandFacts],
+    /// When set, must be the derivation that produced [`Self::facts`] and [`Self::prefill_classes`].
+    pub classes: Option<&'a EncodeClasses>,
     /// `u32::MAX`: none stated; `None` limits none.
     pub(crate) limit: Option<&'a dyn Fn(usize) -> u32>,
 }
@@ -725,6 +729,9 @@ impl Engine {
         if needs
             && (encode.facts.len() != encode.encoders.len()
                 || encode.prefill_classes.len() != pools.prefills.len()
+                || encode.classes.is_some_and(|c| {
+                    c.classes() > 0 && c.encoders().len() != encode.encoders.len()
+                })
                 || !column_fits(encode.affinity, encode.encoders)
                 || (reads_entries(encode_cx.demands)
                     && !column_fits(encode.demands, encode.encoders)))
@@ -834,16 +841,6 @@ impl Engine {
                 }
             })
         };
-        let mut scoped_pair = None;
-        let mut is_pair_scoped = || {
-            *scoped_pair.get_or_insert_with(|| {
-                cfg!(any(feature = "wasm", feature = "controller"))
-                    && super::pair_sides(entry, facts)
-                        .0
-                        .into_iter()
-                        .any(|s| self.marks.get(usize::from(s)).is_some_and(|m| m.scoped()))
-            })
-        };
         if needs {
             let any_member = side.encoders.read(
                 encode.encoders,
@@ -851,7 +848,6 @@ impl Engine {
                 encode_cx.places,
                 |at, row, of| wanted.takes(at, row, of),
                 classify,
-                &mut is_pair_scoped,
             );
             if let Some(places) = encode_cx.places {
                 let mut at_places = reached(&encode, Some(places)).peekable();
@@ -966,7 +962,12 @@ impl Engine {
         if !every_prefill {
             let whole = pools.prefills.len();
             let widens = lift && side.encoders.can_widen();
-            let track = widens && is_pair_scoped();
+            let track = widens
+                && cfg!(any(feature = "wasm", feature = "controller"))
+                && super::pair_sides(entry, facts)
+                    .0
+                    .into_iter()
+                    .any(|s| self.marks.get(usize::from(s)).is_some_and(|m| m.scoped()));
             let deferred = track && side.encoders.has_deferred();
             side.prefill_places.clear();
             let visit = |at: u32| {
@@ -1112,9 +1113,11 @@ impl Engine {
                     std::hint::cold_path();
                     let admits = over_admits
                         || (side.encoders.has_deferred()
-                            && side
-                                .encoders
-                                .admits_matched_deferred(encode.encoders, open_tail));
+                            && side.encoders.admits_matched_deferred(
+                                encode.encoders,
+                                encode.classes,
+                                open_tail,
+                            ));
                     if admits {
                         r.emptied_by = stage;
                     }

@@ -218,6 +218,7 @@ impl Host {
             encoders_held: &self.encoder_vetoes[1],
             facts: said.0,
             prefill_classes: said.1,
+            classes: None,
             prepared_input: said
                 .0
                 .iter()

@@ -482,7 +482,6 @@ fn read_tracks_reachable_overload_only_classes_in_one_pass_without_extra_reads()
             open_asks.set(open_asks.get() + 1);
             classify(row, can_record)
         },
-        || panic!("non-deferred read must not ask whether to index deferred rows"),
     );
     assert!(any);
     assert_eq!(
@@ -498,9 +497,9 @@ fn read_tracks_reachable_overload_only_classes_in_one_pass_without_extra_reads()
         "overloaded bitset is untouched when no reached encoder is overloaded"
     );
     assert_eq!(
-        classes.deferred_index_capacity(),
+        classes.deferred_merge_capacity(),
         0,
-        "non-deferred hot path must not allocate the deferred class index"
+        "non-deferred hot path must not allocate deferred merge storage"
     );
     for class in 1..=4 {
         assert!(
@@ -526,9 +525,8 @@ fn read_tracks_reachable_overload_only_classes_in_one_pass_without_extra_reads()
             open_asks.set(open_asks.get() + 1);
             classify(row, can_record)
         },
-        || panic!("verified overloaded rows must not ask whether to index deferred rows"),
     );
-    assert_eq!(classes.deferred_index_capacity(), 0);
+    assert_eq!(classes.deferred_merge_capacity(), 0);
     assert_eq!(open_asks.get(), 2);
     assert!(classes.opened().is_empty());
     assert_eq!(classes.overloaded(), [1, 3]);
@@ -553,7 +551,6 @@ fn read_tracks_reachable_overload_only_classes_in_one_pass_without_extra_reads()
             }
             classify(row, can_record)
         },
-        || panic!("verified read must not ask whether to index deferred rows"),
     );
     assert_eq!(open_asks.get(), 3);
     assert_eq!(
@@ -588,7 +585,6 @@ fn read_tracks_reachable_overload_only_classes_in_one_pass_without_extra_reads()
             }
             classify(row, can_record)
         },
-        || false,
     );
     assert_eq!(open_asks.get(), 2);
     assert_eq!(
@@ -607,7 +603,6 @@ fn read_tracks_reachable_overload_only_classes_in_one_pass_without_extra_reads()
         None,
         |_, _, _| true,
         classify,
-        || false,
     );
     assert!(!classes.can_widen());
     classes.read(
@@ -616,7 +611,6 @@ fn read_tracks_reachable_overload_only_classes_in_one_pass_without_extra_reads()
         None,
         |_, _, _| true,
         classify,
-        || false,
     );
     assert!(classes.can_widen());
     assert!(classes.note_over_match(u32::MAX - 1));
@@ -627,13 +621,12 @@ fn read_tracks_reachable_overload_only_classes_in_one_pass_without_extra_reads()
         None,
         |_, _, _| true,
         classify,
-        || false,
     );
     assert!(
         !classes.can_widen(),
         "stale far_over must not survive next read"
     );
-    assert_eq!(classes.deferred_index_capacity(), 0);
+    assert_eq!(classes.deferred_merge_capacity(), 0);
 }
 
 #[test]
@@ -670,7 +663,7 @@ fn sparse_overloaded_peers_sharing_open_class_avoid_duplicate_entries_and_scans(
     let mut classes = EncoderClasses::default();
     let encoders: Vec<_> = (0..=peers).map(|at| encoder(at, at > 0)).collect();
     let facts: Vec<_> = (0..=peers).map(|_| fact(u32::MAX)).collect();
-    let any = classes.read(&encoders, &facts, None, |_, _, _| true, classify, || false);
+    let any = classes.read(&encoders, &facts, None, |_, _, _| true, classify);
     assert!(any);
     assert_eq!(
         lifted_asks.get(),
@@ -690,7 +683,7 @@ fn sparse_overloaded_peers_sharing_open_class_avoid_duplicate_entries_and_scans(
     );
 
     let reverse: Vec<_> = (0..=peers).map(|at| encoder(at, at < peers)).collect();
-    classes.read(&reverse, &facts, None, |_, _, _| true, classify, || false);
+    classes.read(&reverse, &facts, None, |_, _, _| true, classify);
     assert!(!classes.can_widen());
     assert_eq!(classes.opened(), [peers]);
     assert!(
@@ -702,14 +695,7 @@ fn sparse_overloaded_peers_sharing_open_class_avoid_duplicate_entries_and_scans(
     let disjoint_facts: Vec<_> = (0..=peers)
         .map(|at| fact(if at == 0 { u32::MAX } else { u32::MAX - 1 }))
         .collect();
-    classes.read(
-        &encoders,
-        &disjoint_facts,
-        None,
-        |_, _, _| true,
-        classify,
-        || false,
-    );
+    classes.read(&encoders, &disjoint_facts, None, |_, _, _| true, classify);
     assert!(classes.can_widen());
     assert!(classes.far_over.is_empty());
     assert!(classes.widen_overloaded(&encoders, |_, _| panic!("verified skips tail")));
@@ -724,14 +710,7 @@ fn sparse_overloaded_peers_sharing_open_class_avoid_duplicate_entries_and_scans(
 
     let all_over: Vec<_> = (0..peers).map(|at| encoder(at, true)).collect();
     let all_facts: Vec<_> = (0..peers).map(|_| fact(u32::MAX)).collect();
-    classes.read(
-        &all_over,
-        &all_facts,
-        None,
-        |_, _, _| true,
-        classify,
-        || false,
-    );
+    classes.read(&all_over, &all_facts, None, |_, _, _| true, classify);
     assert!(!classes.any_open());
     assert!(classes.read_lifted(&all_over, |_, _| panic!("verified skips tail")));
     assert_eq!(classes.opened().len(), peers as usize);
@@ -740,7 +719,7 @@ fn sparse_overloaded_peers_sharing_open_class_avoid_duplicate_entries_and_scans(
 
 #[test]
 fn admits_matched_deferred_checks_only_matched_classes() {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
 
     use crate::engine::view::{Candidate, Role, WorkerId};
 
@@ -754,6 +733,23 @@ fn admits_matched_deferred_checks_only_matched_classes() {
         handoff: EncodeHandoff::Push,
         references: false,
     };
+    let derive_offers = |tags: &[&str]| -> (EncodeClasses, Vec<EncoderFacts>) {
+        let offers: Vec<EncodeOffer> = tags
+            .iter()
+            .map(|tag| EncodeOffer {
+                handoff: EncodeHandoff::Push,
+                producer: true,
+                connector: Some((*tag).to_owned()),
+                ..EncodeOffer::default()
+            })
+            .collect();
+        let derived = EncodeClasses::derive(
+            offers.iter().map(|o| EncodeMember::of("r", o)),
+            std::iter::empty(),
+        );
+        let facts: Vec<EncoderFacts> = derived.encoder_facts(&offers);
+        (derived, facts)
+    };
     let classify = |row: &Candidate, can_record: bool| {
         if !row.health.overloaded {
             EncoderOpen::Open
@@ -765,104 +761,78 @@ fn admits_matched_deferred_checks_only_matched_classes() {
     };
 
     const UNRELATED: u32 = 64;
-    for (unrelated_base, matched) in [(3u32, 2u32), (u32::MAX - UNRELATED, u32::MAX)] {
-        let mut classes = EncoderClasses::default();
-        let encoders: Vec<_> = (0..=UNRELATED + 1).map(|at| encoder(at, at > 0)).collect();
-        let mut facts = Vec::with_capacity(encoders.len());
-        facts.push(fact(1));
-        for i in 0..UNRELATED {
-            facts.push(fact(unrelated_base + i));
-        }
-        facts.push(fact(matched));
+    let mut tags: Vec<String> = Vec::with_capacity((UNRELATED + 2) as usize);
+    tags.push("open".to_owned());
+    for i in 0..UNRELATED {
+        tags.push(format!("u{i}"));
+    }
+    tags.push("matched".to_owned());
+    let tag_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
+    let (derived, derived_facts) = derive_offers(&tag_refs);
+    let matched = derived_facts.last().expect("matched").class;
 
-        let index_checks = Cell::new(0u32);
-        classes.read(
-            &encoders,
-            &facts,
-            None,
-            |_, _, _| true,
-            classify,
-            || {
-                index_checks.set(index_checks.get() + 1);
-                false
-            },
-        );
-        assert_eq!(
-            index_checks.get(),
-            1,
-            "index_deferred gate is evaluated at most once per read"
-        );
-        assert_eq!(
-            classes.deferred_index_capacity(),
-            0,
-            "declining deferred indexing must leave index unallocated"
-        );
-
-        index_checks.set(0);
-        classes.read(
-            &encoders,
-            &facts,
-            None,
-            |_, _, _| true,
-            classify,
-            || {
-                index_checks.set(index_checks.get() + 1);
-                true
-            },
-        );
-        assert_eq!(index_checks.get(), 1);
-        assert!(!classes.note_over_match(matched));
-        let tail_asks = Cell::new(0u32);
-        assert!(classes.admits_matched_deferred(&encoders, |row, skip| {
+    let mut classes = EncoderClasses::default();
+    let encoders: Vec<_> = (0..=UNRELATED + 1).map(|at| encoder(at, at > 0)).collect();
+    classes.read(&encoders, &derived_facts, None, |_, _, _| true, classify);
+    assert_eq!(
+        classes.deferred_merge_capacity(),
+        0,
+        "read must not allocate deferred lookup storage"
+    );
+    assert!(!classes.note_over_match(matched));
+    let tail_asks = Cell::new(0u32);
+    assert!(
+        classes.admits_matched_deferred(&encoders, Some(&derived), |row, skip| {
             assert_eq!(row.position, UNRELATED + 1);
             assert_eq!(skip, 1);
             tail_asks.set(tail_asks.get() + 1);
             true
-        }));
-        assert_eq!(tail_asks.get(), 1);
-        assert_eq!(
-            classes.deferred_visits(),
-            1,
-            "class {matched}: admits_matched_deferred must visit only matched class, not {UNRELATED} unrelated classes"
-        );
+        })
+    );
+    assert_eq!(tail_asks.get(), 1);
+    assert_eq!(
+        classes.deferred_visits(),
+        1,
+        "admits_matched_deferred must visit only matched class via EncodeClasses::list, not {UNRELATED} unrelated classes"
+    );
+    assert_eq!(
+        classes.deferred_merge_capacity(),
+        0,
+        "single-class lookup via EncodeClasses::list must not allocate merge storage"
+    );
 
-        let warmed = classes.deferred_index_capacity();
-        assert!(warmed > 0);
-        classes.read(&encoders, &facts, None, |_, _, _| true, classify, || true);
-        assert!(!classes.note_over_match(matched));
-        tail_asks.set(0);
-        assert!(!classes.admits_matched_deferred(&encoders, |row, _| {
-            assert_eq!(row.position, UNRELATED + 1);
-            tail_asks.set(tail_asks.get() + 1);
-            false
-        }));
-        assert_eq!(tail_asks.get(), 1);
-        assert_eq!(classes.deferred_visits(), 1);
-        assert_eq!(
-            classes.deferred_index_capacity(),
-            warmed,
-            "steady-state repeated deferred reads reuse index capacity without reallocating"
-        );
-    }
-
-    let mut classes = EncoderClasses::default();
-    let encoders: Vec<_> = (0..=UNRELATED + 3).map(|at| encoder(at, at > 0)).collect();
-    let mut facts = Vec::with_capacity(encoders.len());
-    facts.push(fact(1));
+    let mut sparse_facts = Vec::with_capacity(encoders.len());
+    sparse_facts.push(fact(1));
     for i in 0..UNRELATED {
-        facts.push(fact(3 + i));
+        sparse_facts.push(fact(u32::MAX - UNRELATED + i));
     }
-    facts.push(fact(2));
-    facts.push(fact(2));
-    facts.push(fact(2));
-    classes.read(&encoders, &facts, None, |_, _, _| true, classify, || true);
-    assert!(!classes.note_over_match(2));
-    let tail_asks = Cell::new(0u32);
-    assert!(classes.admits_matched_deferred(&encoders, |row, _| {
+    sparse_facts.push(fact(u32::MAX));
+    classes.read(&encoders, &sparse_facts, None, |_, _, _| true, classify);
+    assert!(!classes.note_over_match(u32::MAX));
+    tail_asks.set(0);
+    assert!(!classes.admits_matched_deferred(&encoders, None, |row, _| {
         assert_eq!(row.position, UNRELATED + 1);
         tail_asks.set(tail_asks.get() + 1);
-        true
+        false
     }));
+    assert_eq!(tail_asks.get(), 1);
+
+    tags.push("matched".to_owned());
+    tags.push("matched".to_owned());
+    let multi_tag_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
+    let (multi_derived, multi_facts) = derive_offers(&multi_tag_refs);
+    let matched = multi_facts.last().expect("matched").class;
+    let encoders: Vec<_> = (0..=UNRELATED + 3).map(|at| encoder(at, at > 0)).collect();
+    classes.read(&encoders, &multi_facts, None, |_, _, _| true, classify);
+    assert!(!classes.note_over_match(matched));
+    tail_asks.set(0);
+    assert!(
+        classes.admits_matched_deferred(&encoders, Some(&multi_derived), |row, _| {
+            assert_eq!(row.position, UNRELATED + 1);
+            tail_asks.set(tail_asks.get() + 1);
+            true
+        })
+    );
     assert_eq!(tail_asks.get(), 1);
     assert_eq!(
         classes.deferred_visits(),
@@ -871,31 +841,103 @@ fn admits_matched_deferred_checks_only_matched_classes() {
     );
 
     tail_asks.set(0);
-    assert!(classes.admits_matched_deferred(&encoders, |row, _| {
-        tail_asks.set(tail_asks.get() + 1);
-        row.position == UNRELATED + 2
-    }));
+    assert!(
+        classes.admits_matched_deferred(&encoders, Some(&multi_derived), |row, _| {
+            tail_asks.set(tail_asks.get() + 1);
+            row.position == UNRELATED + 2
+        })
+    );
     assert_eq!(tail_asks.get(), 2);
     assert_eq!(classes.deferred_visits(), 2);
 
     tail_asks.set(0);
-    assert!(!classes.admits_matched_deferred(&encoders, |_, _| {
-        tail_asks.set(tail_asks.get() + 1);
-        false
-    }));
+    assert!(
+        !classes.admits_matched_deferred(&encoders, Some(&multi_derived), |_, _| {
+            tail_asks.set(tail_asks.get() + 1);
+            false
+        })
+    );
     assert_eq!(tail_asks.get(), 3);
     assert_eq!(
         classes.deferred_visits(),
         3,
-        "rejecting all 3 encoders in class 2 must not visit any of the {UNRELATED} unrelated classes"
+        "rejecting all 3 encoders in matched class must not visit any of the {UNRELATED} unrelated classes"
     );
 
     assert!(classes.widen_overloaded(&encoders, |_, _| true));
-    assert!(!classes.admits_matched_deferred(&encoders, |_, _| panic!("widen clears queue")));
+    assert!(
+        !classes.admits_matched_deferred(&encoders, Some(&multi_derived), |_, _| {
+            panic!("widen clears queue")
+        })
+    );
     assert_eq!(classes.deferred_visits(), 0);
 
+    let mut inter_tags: Vec<String> = Vec::with_capacity((UNRELATED + 5) as usize);
+    inter_tags.push("open".to_owned());
+    for i in 0..UNRELATED {
+        inter_tags.push(format!("u{i}"));
+    }
+    inter_tags.push("a".to_owned());
+    inter_tags.push("b".to_owned());
+    inter_tags.push("a".to_owned());
+    inter_tags.push("b".to_owned());
+    let inter_refs: Vec<&str> = inter_tags.iter().map(String::as_str).collect();
+    let (inter_derived, inter_facts) = derive_offers(&inter_refs);
+    let class_a = inter_facts[(UNRELATED + 1) as usize].class;
+    let class_b = inter_facts[(UNRELATED + 2) as usize].class;
+    let inter_encoders: Vec<_> = (0..=UNRELATED + 4).map(|at| encoder(at, at > 0)).collect();
+    classes.read(
+        &inter_encoders,
+        &inter_facts,
+        None,
+        |_, _, _| true,
+        classify,
+    );
+    assert!(!classes.note_over_match(class_b));
+    assert!(!classes.note_over_match(class_a));
+    let seen = RefCell::new(Vec::new());
+    assert!(
+        !classes.admits_matched_deferred(&inter_encoders, Some(&inter_derived), |row, _| {
+            seen.borrow_mut().push(row.position);
+            false
+        })
+    );
+    assert_eq!(
+        *seen.borrow(),
+        vec![UNRELATED + 1, UNRELATED + 2, UNRELATED + 3, UNRELATED + 4],
+        "multi-class merge must visit interleaved encoders in ascending encoder order"
+    );
+    assert_eq!(classes.deferred_visits(), 4);
+
+    classes.reserve_deferred_merge(64);
+    let surplus = classes.deferred_merge_capacity();
+    assert!(surplus >= 64);
+    classes.read(
+        &inter_encoders,
+        &inter_facts,
+        None,
+        |_, _, _| true,
+        classify,
+    );
+    assert!(!classes.note_over_match(class_b));
+    assert!(!classes.note_over_match(class_a));
+    seen.borrow_mut().clear();
+    assert!(
+        classes.admits_matched_deferred(&inter_encoders, Some(&inter_derived), |row, _| {
+            seen.borrow_mut().push(row.position);
+            row.position == UNRELATED + 2
+        })
+    );
+    assert_eq!(*seen.borrow(), vec![UNRELATED + 1, UNRELATED + 2]);
+    assert_eq!(classes.deferred_visits(), 2);
+    assert_eq!(
+        classes.deferred_merge_capacity(),
+        surplus,
+        "repeated multi-class reads must reuse reserved merge capacity rather than rebuilding"
+    );
+
+    let (mixed_derived, mixed_facts) = derive_offers(&["m0", "m1", "m2"]);
     let mixed = [encoder(0, true), encoder(1, true), encoder(2, true)];
-    let mixed_facts = [fact(2), fact(3), fact(4)];
     classes.read(
         &mixed,
         &mixed_facts,
@@ -908,15 +950,20 @@ fn admits_matched_deferred_checks_only_matched_classes() {
                 EncoderOpen::OverloadedDeferred(1)
             }
         },
-        || true,
     );
-    assert!(!classes.note_over_match(2));
-    assert!(classes.admits_matched_deferred(&mixed, |_, _| panic!(
-        "backfilled OverloadedReady entry skips open_tail"
-    )));
+    assert!(!classes.note_over_match(mixed_facts[0].class));
+    assert!(
+        classes.admits_matched_deferred(&mixed, Some(&mixed_derived), |_, _| {
+            panic!("OverloadedReady entry skips open_tail")
+        })
+    );
     assert_eq!(classes.deferred_visits(), 1);
     assert!(classes.read_lifted(&mixed, |_, _| true));
-    assert!(!classes.admits_matched_deferred(&mixed, |_, _| panic!("read_lifted clears queue")));
+    assert!(
+        !classes.admits_matched_deferred(&mixed, Some(&mixed_derived), |_, _| {
+            panic!("read_lifted clears queue")
+        })
+    );
     assert_eq!(classes.deferred_visits(), 0);
 }
 
@@ -929,8 +976,12 @@ impl EncoderClasses {
         self.far_over.capacity()
     }
 
-    pub(in crate::engine::framework) fn deferred_index_capacity(&self) -> usize {
-        self.deferred_heads.capacity() + self.deferred_next.capacity()
+    pub(in crate::engine::framework) fn deferred_merge_capacity(&self) -> usize {
+        self.deferred_merge.capacity()
+    }
+
+    pub(in crate::engine::framework) fn reserve_deferred_merge(&mut self, additional: usize) {
+        self.deferred_merge.reserve(additional);
     }
 
     pub(in crate::engine::framework) fn deferred_visits(&self) -> usize {

@@ -56,6 +56,7 @@ pub(crate) struct BodyFacts {
 pub(crate) struct EncodeColumns {
     pub(crate) facts: Box<[EncoderFacts]>,
     pub(crate) prefill_classes: Box<[u32]>,
+    pub(crate) classes: EncodeClasses,
     pub(crate) pushes: bool,
     pub(crate) prepared_input: bool,
 }
@@ -180,6 +181,7 @@ impl ModelWorkerSnapshot {
                 prefill_classes: (0..prefills.len())
                     .map(|at| classes.prefill_class(at))
                     .collect(),
+                classes,
                 pushes: of_encoders
                     .iter()
                     .any(|offer| offer.handoff == EncodeHandoff::Push),

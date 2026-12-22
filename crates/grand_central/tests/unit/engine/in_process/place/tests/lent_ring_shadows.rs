@@ -299,6 +299,7 @@ fn an_encode_requests_sides_shadows_walk_the_ring_its_call_lends() {
             encoders_held: &[],
             facts: &said,
             prefill_classes: &[1, 1],
+            classes: None,
             prepared_input: false,
         };
         let headers = [("x-smg-routing-key", "conv-1")];

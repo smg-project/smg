@@ -3,6 +3,7 @@
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{cmp::Reverse, collections::BinaryHeap};
 
 use rustc_hash::FxHashMap;
 
@@ -235,7 +236,6 @@ pub(super) fn number(from: &[u32], mask: &[u32], numbered: &mut Vec<u32>) {
 }
 
 const VERIFIED: u32 = u32::MAX;
-const NO_NEXT: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EncoderOpen {
@@ -257,8 +257,7 @@ pub(super) struct EncoderClasses {
     opened: Vec<u32>,
     overloaded: Vec<u32>,
     over_classes: Vec<(u32, u32)>,
-    deferred_heads: FxHashMap<u32, (u32, u32)>,
-    deferred_next: Vec<u32>,
+    deferred_merge: BinaryHeap<Reverse<(u32, u32, u32, u32)>>,
     widens: bool,
     over_dense: bool,
     has_deferred: bool,
@@ -277,7 +276,6 @@ impl EncoderClasses {
         places: Option<&[u32]>,
         takes: impl Fn(usize, &Candidate, EncoderFacts) -> bool,
         classify: impl Fn(&Candidate, bool) -> EncoderOpen,
-        mut index_deferred: impl FnMut() -> bool,
     ) -> bool {
         let width = encoders.len() + 1;
         self.open.reset(width);
@@ -290,16 +288,12 @@ impl EncoderClasses {
         self.opened.clear();
         self.overloaded.clear();
         self.over_classes.clear();
-        if !self.deferred_heads.is_empty() {
-            self.clear_deferred_index();
-        }
         #[cfg(test)]
         {
             *self.deferred_visits.get_mut() = 0;
         }
         let word_cap = self.open.words().len();
         let (mut over_reset, mut over_only, mut has_deferred) = (false, 0u32, false);
-        let mut indexing: Option<bool> = None;
         let mut allowed = places.inspect(|p| super::places::debug_assert_ascending(p));
         for (at, (row, of)) in (0u32..).zip(encoders.iter().zip(facts)) {
             let reached = allowed.as_mut().is_none_or(|rest| {
@@ -358,19 +352,8 @@ impl EncoderClasses {
                         over_only += 1;
                     }
                     has_deferred |= skip != VERIFIED;
-                    if skip != VERIFIED && indexing.is_none() {
-                        let on = index_deferred();
-                        indexing = Some(on);
-                        if on {
-                            self.backfill_deferred_index();
-                        }
-                    }
-                    let idx = self.overloaded.len() as u32;
                     self.overloaded.push(at);
                     self.over_classes.push((of.class, skip));
-                    if indexing == Some(true) {
-                        self.push_deferred_index(of.class, idx);
-                    }
                 }
             }
         }
@@ -380,36 +363,6 @@ impl EncoderClasses {
         self.has_deferred = has_deferred && over_only > 0;
         self.widens = over_only > 0;
         any_member
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn clear_deferred_index(&mut self) {
-        self.deferred_heads.clear();
-        self.deferred_next.clear();
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn backfill_deferred_index(&mut self) {
-        for idx in 0..self.over_classes.len() {
-            let class = self.over_classes[idx].0;
-            self.push_deferred_index(class, idx as u32);
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn push_deferred_index(&mut self, class: u32, idx: u32) {
-        debug_assert!(idx < NO_NEXT);
-        self.deferred_next.push(NO_NEXT);
-        self.deferred_heads
-            .entry(class)
-            .and_modify(|(_, tail)| {
-                self.deferred_next[*tail as usize] = idx;
-                *tail = idx;
-            })
-            .or_insert((idx, idx));
     }
 
     /// `open_tail` runs deferred lifted hard-filter checks on recorded encoders.
@@ -424,9 +377,6 @@ impl EncoderClasses {
         self.over_dense = false;
         self.has_deferred = false;
         self.far_over.clear();
-        if !self.deferred_heads.is_empty() {
-            self.clear_deferred_index();
-        }
         for (at, (class, skip)) in self.overloaded.drain(..).zip(self.over_classes.drain(..)) {
             let kept = encoders
                 .get(at as usize)
@@ -456,9 +406,6 @@ impl EncoderClasses {
         self.over_dense = false;
         self.has_deferred = false;
         self.far_over.clear();
-        if !self.deferred_heads.is_empty() {
-            self.clear_deferred_index();
-        }
         let (open_words, far_open) = (self.open.words(), &self.far_open);
         let (over, far_over, over_dense) =
             (&mut self.over, &mut self.far_over, &mut self.over_dense);
@@ -529,38 +476,89 @@ impl EncoderClasses {
     #[cold]
     #[inline(never)]
     pub(super) fn admits_matched_deferred(
-        &self,
+        &mut self,
         encoders: &[Candidate],
+        classes: Option<&EncodeClasses>,
         open_tail: impl Fn(&Candidate, u32) -> bool,
     ) -> bool {
         #[cfg(test)]
         self.deferred_visits.store(0, Ordering::Relaxed);
-        if self.far_over.is_empty() {
+        if self.far_over.is_empty() || self.overloaded.is_empty() {
             return false;
         }
-        debug_assert!(
-            !self.deferred_heads.is_empty() || self.overloaded.is_empty(),
-            "deferred index must be populated before admits_matched_deferred"
-        );
-        for &class in &self.far_over {
-            let mut cur = self.deferred_heads.get(&class).map(|&(head, _)| head);
-            while let Some(idx) = cur {
+        let admits = |at: u32, skip: u32| {
+            encoders
+                .get(at as usize)
+                .is_some_and(|row| skip == VERIFIED || open_tail(row, skip))
+        };
+        let listed = classes.filter(|c| {
+            c.classes() > 0 && self.far_over.iter().all(|&cl| cl >= 1 && cl <= c.classes())
+        });
+        if let Some(classes) = listed {
+            if let &[class] = self.far_over.as_slice() {
+                let (list, mut li, mut oi) = (classes.list(class), 0, 0);
+                while let Some((at, next_li, next_oi)) =
+                    next_in_overloaded(list, &self.overloaded, li, oi)
+                {
+                    #[cfg(test)]
+                    self.deferred_visits.fetch_add(1, Ordering::Relaxed);
+                    let (recorded, skip) = self.over_classes[next_oi];
+                    debug_assert_eq!(recorded, class);
+                    if recorded == class && admits(at, skip) {
+                        return true;
+                    }
+                    (li, oi) = (next_li + 1, next_oi + 1);
+                }
+                return false;
+            }
+            self.deferred_merge.clear();
+            for &class in &self.far_over {
+                if let Some((at, li, oi)) =
+                    next_in_overloaded(classes.list(class), &self.overloaded, 0, 0)
+                {
+                    self.deferred_merge
+                        .push(Reverse((at, class, li as u32, oi as u32)));
+                }
+            }
+            while let Some(Reverse((at, class, li, oi))) = self.deferred_merge.pop() {
                 #[cfg(test)]
                 self.deferred_visits.fetch_add(1, Ordering::Relaxed);
-                let idx = idx as usize;
-                let at = self.overloaded[idx];
-                let (_, skip) = self.over_classes[idx];
-                if encoders
-                    .get(at as usize)
-                    .is_some_and(|row| skip == VERIFIED || open_tail(row, skip))
-                {
+                let (recorded, skip) = self.over_classes[oi as usize];
+                debug_assert_eq!(recorded, class);
+                if recorded == class && admits(at, skip) {
                     return true;
                 }
-                let next = self.deferred_next[idx];
-                cur = (next != NO_NEXT).then_some(next);
+                if let Some((next_at, next_li, next_oi)) = next_in_overloaded(
+                    classes.list(class),
+                    &self.overloaded,
+                    li as usize + 1,
+                    oi as usize + 1,
+                ) {
+                    self.deferred_merge.push(Reverse((
+                        next_at,
+                        class,
+                        next_li as u32,
+                        next_oi as u32,
+                    )));
+                }
             }
+            return false;
         }
-        false
+        if self.far_over.len() > 1 {
+            self.far_over.sort_unstable();
+        }
+        self.overloaded
+            .iter()
+            .zip(&self.over_classes)
+            .any(|(&at, &(class, skip))| {
+                #[cfg(test)]
+                self.deferred_visits.fetch_add(1, Ordering::Relaxed);
+                let matched = match self.far_over.as_slice() {
+                    &[only] => class == only,
+                    sorted => sorted.binary_search(&class).is_ok(),
+                };
+                matched && admits(at, skip)
+            })
     }
 
     pub(super) fn serves_widened(&self, class: u32) -> bool {
@@ -680,4 +678,24 @@ fn holds_in(words: &[u64], far: &[u32], class: u32) -> bool {
 #[inline(never)]
 fn far_holds(far: &[u32], class: u32) -> bool {
     far.binary_search(&class).is_ok()
+}
+
+fn next_in_overloaded(
+    list: &[u32],
+    overloaded: &[u32],
+    mut li: usize,
+    mut oi: usize,
+) -> Option<(u32, usize, usize)> {
+    while li < list.len() && oi < overloaded.len() {
+        let (at, ov) = (list[li], overloaded[oi]);
+        if at == ov {
+            return Some((at, li, oi));
+        }
+        if at < ov {
+            li += list[li..].partition_point(|&p| p < ov);
+        } else {
+            oi += overloaded[oi..].partition_point(|&p| p < at);
+        }
+    }
+    None
 }

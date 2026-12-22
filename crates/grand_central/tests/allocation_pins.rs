@@ -2337,3 +2337,247 @@ fn a_session_affinity_decision_after_the_first_allocates_nothing() {
     );
     assert_eq!(allocations, 0, "a session-affinity decision allocated");
 }
+
+#[cfg(any(feature = "wasm", feature = "controller"))]
+#[test]
+fn an_epd_deferred_encoder_decision_allocates_nothing_when_widening_is_impossible_or_warmed() {
+    use smg_grand_central::{
+        engine::{
+            DecisionScope, EncodeClasses, EncodeItems, EncodeMember, EncodePlaced, EncodePool,
+            EncoderFacts, Phase, Role,
+        },
+        store::{EncodeHandoff, EncodeOffer},
+    };
+
+    #[derive(Debug)]
+    struct AlwaysKeep;
+
+    impl Filter for AlwaysKeep {
+        fn name(&self) -> &'static str {
+            "always-keep"
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            true
+        }
+    }
+
+    #[derive(Debug)]
+    struct ScopedKeep;
+
+    impl DecisionScope for ScopedKeep {
+        fn open(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &PoolFacts<'_>) {}
+
+        fn close(&self) {}
+    }
+
+    impl Filter for ScopedKeep {
+        fn name(&self) -> &'static str {
+            "scoped-keep"
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            true
+        }
+
+        fn scope(&self) -> Option<&dyn DecisionScope> {
+            Some(self)
+        }
+    }
+
+    let mut stages = StageRegistry::builtin();
+    stages
+        .filter("always-keep", || Box::new(AlwaysKeep))
+        .expect("free filter name");
+    stages
+        .filter("scoped-keep", || Box::new(ScopedKeep))
+        .expect("free filter name");
+
+    let mut unscoped_spec =
+        PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").expect("epd preset");
+    unscoped_spec
+        .profiles
+        .get_mut("encode")
+        .expect("encode")
+        .filter
+        .push("always-keep".into());
+    let unscoped = unscoped_spec
+        .validate_in(&stages, &[])
+        .expect("valid unscoped epd");
+
+    let mut scoped_spec = unscoped_spec.clone();
+    scoped_spec
+        .profiles
+        .get_mut("decode")
+        .expect("decode")
+        .filter
+        .push("scoped-keep".into());
+    let scoped = scoped_spec
+        .validate_in(&stages, &[])
+        .expect("valid scoped epd");
+
+    const UNRELATED: u32 = 64;
+    let encoders: Vec<Candidate> = (0..=UNRELATED)
+        .map(|at| {
+            let mut row = Candidate::ready(at, WorkerId(10_000 + u64::from(at)), Role::Encode);
+            row.ec_compatible = true;
+            row.vision = true;
+            row.health.overloaded = at > 0;
+            row
+        })
+        .collect();
+    let enc_offers: Vec<EncodeOffer> = (0..=UNRELATED)
+        .map(|at| {
+            let mut offer = EncodeOffer::default();
+            offer.handoff = EncodeHandoff::Push;
+            offer.producer = true;
+            offer.connector = Some(format!("c{at}"));
+            offer
+        })
+        .collect();
+    let derived = EncodeClasses::derive(
+        enc_offers.iter().map(|o| EncodeMember::of("r", o)),
+        std::iter::empty(),
+    );
+    let enc_facts: Vec<EncoderFacts> = derived.encoder_facts(&enc_offers);
+    let mut prefill = Candidate::ready(0, WorkerId(20_000), Role::Prefill);
+    prefill.pair_class = 1;
+    prefill.ec_compatible = true;
+    prefill.vision = true;
+    let prefills = [prefill];
+    let mut decode = Candidate::ready(0, WorkerId(30_000), Role::Decode);
+    decode.pair_class = 1;
+    decode.vision = true;
+    let decodes = [decode];
+    let prefill_classes = [1u32];
+
+    let mut pools = PairPools::default();
+    pools.prefills = &prefills;
+    pools.decodes = &decodes;
+    let mut encode = EncodePool::default();
+    encode.encoders = &encoders;
+    encode.facts = &enc_facts;
+    encode.prefill_classes = &prefill_classes;
+    encode.classes = Some(&derived);
+
+    let keys = [Identity::hashed(11)];
+    let mut items = EncodeItems::default();
+    items.keys = &keys;
+    let mut req = facts(1);
+    req.phase = Phase::Prefill;
+    req.media.images = 1;
+    let p = pool(1);
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+    let mut placed = EncodePlaced::new();
+
+    let decision = unscoped.decide_encode_pair(
+        &req,
+        &p,
+        pools,
+        encode,
+        items,
+        &cx,
+        &cx,
+        &cx,
+        &mut scratch,
+        &mut placed,
+    );
+    assert!(decision.pick().is_some());
+
+    let (decision, allocations) = allocations_during(|| {
+        scoped.decide_encode_pair(
+            &req,
+            &p,
+            pools,
+            encode,
+            items,
+            &cx,
+            &cx,
+            &cx,
+            &mut scratch,
+            &mut placed,
+        )
+    });
+    assert!(decision.pick().is_some());
+    assert_eq!(
+        allocations, 0,
+        "scoped epd decision where widening is impossible must not allocate a deferred index"
+    );
+
+    let ((), repeated_allocs) = allocations_during(|| {
+        for seed in 2..=17u64 {
+            req.seed = seed;
+            let decision = scoped.decide_encode_pair(
+                &req,
+                &p,
+                pools,
+                encode,
+                items,
+                &cx,
+                &cx,
+                &cx,
+                &mut scratch,
+                &mut placed,
+            );
+            assert!(decision.pick().is_some());
+        }
+    });
+    assert_eq!(
+        repeated_allocs, 0,
+        "warmed scoped epd decisions with overloaded deferred encoders must allocate nothing"
+    );
+
+    let mut prefill_b = prefill;
+    prefill_b.position = 0;
+    let mut prefill_a = Candidate::ready(1, WorkerId(20_001), Role::Prefill);
+    prefill_a.pair_class = 1;
+    prefill_a.ec_compatible = true;
+    prefill_a.vision = true;
+    let widened_prefills = [prefill_b, prefill_a];
+    let widened_classes = [3u32, 2u32];
+    pools.prefills = &widened_prefills;
+    encode.prefill_classes = &widened_classes;
+
+    let mut widened_req = facts(1);
+    widened_req.phase = Phase::Prefill;
+    widened_req.media.images = 1;
+    let wp = pool(2);
+    assert!(scoped
+        .decide_encode_pair(
+            &widened_req,
+            &wp,
+            pools,
+            encode,
+            items,
+            &cx,
+            &cx,
+            &cx,
+            &mut scratch,
+            &mut placed,
+        )
+        .pick()
+        .is_some());
+    let ((), widened_allocs) = allocations_during(|| {
+        for seed in 2..=17u64 {
+            widened_req.seed = seed;
+            let decision = scoped.decide_encode_pair(
+                &widened_req,
+                &wp,
+                pools,
+                encode,
+                items,
+                &cx,
+                &cx,
+                &cx,
+                &mut scratch,
+                &mut placed,
+            );
+            assert!(decision.pick().is_some());
+        }
+    });
+    assert_eq!(
+        widened_allocs, 0,
+        "warmed widened scoped epd decisions must allocate nothing"
+    );
+}

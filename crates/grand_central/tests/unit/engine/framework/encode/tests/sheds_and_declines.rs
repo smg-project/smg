@@ -2599,9 +2599,9 @@ fn unscoped_pair_profiles_skip_deferred_over_match_queueing() {
         "unscoped pair profiles must not allocate far_over"
     );
     assert_eq!(
-        enc_classes.deferred_index_capacity(),
+        enc_classes.deferred_merge_capacity(),
         0,
-        "unscoped pair profiles must not allocate the deferred class index"
+        "unscoped pair profiles must not allocate deferred merge storage"
     );
 
     #[cfg(any(feature = "wasm", feature = "controller"))]
@@ -2638,7 +2638,7 @@ fn unscoped_pair_profiles_skip_deferred_over_match_queueing() {
             "non-canary request with unscoped live pair profiles skips over-match queueing"
         );
         assert_eq!(enc_classes.queued_over_capacity(), 0);
-        assert_eq!(enc_classes.deferred_index_capacity(), 0);
+        assert_eq!(enc_classes.deferred_merge_capacity(), 0);
 
         let mut closed_bed = Bed::new();
         closed_bed.encoders = bed.encoders.clone();
@@ -2818,6 +2818,8 @@ fn places_refusal_holds_off_verified_overload_only_class_without_widening() {
 #[cfg(any(feature = "wasm", feature = "controller"))]
 #[test]
 fn closed_decode_plugin_deferred_diagnosis_visits_only_matched_class() {
+    use crate::{engine::EncodeMember, store::EncodeOffer};
+
     #[derive(Debug)]
     struct RejectsPosition(u32);
 
@@ -2830,6 +2832,24 @@ fn closed_decode_plugin_deferred_diagnosis_visits_only_matched_class() {
             c.position != self.0
         }
     }
+
+    let derive_bed = |tags: &[&str]| -> (EncodeClasses, Vec<EncoderFacts>) {
+        let offers: Vec<EncodeOffer> = tags
+            .iter()
+            .map(|tag| EncodeOffer {
+                handoff: EncodeHandoff::Push,
+                producer: true,
+                connector: Some((*tag).to_owned()),
+                ..EncodeOffer::default()
+            })
+            .collect();
+        let derived = EncodeClasses::derive(
+            offers.iter().map(|o| EncodeMember::of("r", o)),
+            std::iter::empty(),
+        );
+        let facts: Vec<EncoderFacts> = derived.encoder_facts(&offers);
+        (derived, facts)
+    };
 
     const UNRELATED: u32 = 64;
     let plugin = FailsFromScope::new(1);
@@ -2858,141 +2878,350 @@ fn closed_decode_plugin_deferred_diagnosis_visits_only_matched_class() {
         .insert(0, Box::new(CountsItsAsks(Arc::clone(&prefix_asked))));
     refold(&mut leading);
 
-    for (unrelated_base, matched) in [(3u32, 2u32), (u32::MAX - UNRELATED, u32::MAX)] {
-        let mut bed = Bed::new();
-        bed.encoders = (0..=UNRELATED + 1)
-            .map(|at| {
-                let base = row(at, Role::Encode, 0, 0);
-                if at == 0 {
-                    base
-                } else {
-                    overloaded(base)
-                }
-            })
-            .collect();
-        bed.facts = Vec::with_capacity(bed.encoders.len());
-        bed.facts.push(pushing(1));
-        for i in 0..UNRELATED {
-            bed.facts.push(pushing(unrelated_base + i));
-        }
-        bed.facts.push(pushing(matched));
-        bed.prefills = vec![
-            row(0, Role::Prefill, 1, 0),
-            row(1, Role::Prefill, 1, 0),
-            row(2, Role::Prefill, 1, 0),
-        ];
-        bed.prefill_classes = vec![99, 99, matched];
-        bed.decodes = vec![row(0, Role::Decode, 1, 0)];
-
-        let mut built_in_scratch = Scratch::new();
-        let decision = bed.decide_in(&built_in, &mut built_in_scratch);
-        assert_eq!(
-            shed_of(&decision),
-            (ShedReason::NoEndpoints, "fails-closed")
-        );
-        let built_in_classes = &built_in_scratch
-            .encode
-            .as_ref()
-            .expect("encode scratch")
-            .encoders;
-        assert_eq!(
-            built_in_classes.deferred_index_capacity(),
-            0,
-            "class {matched}: non-deferred built-in profile must not allocate deferred index"
-        );
-        assert_eq!(built_in_classes.deferred_visits(), 0);
-
-        asked.store(0, Ordering::Relaxed);
-        let mut scratch = Scratch::new();
-        let decision = bed.decide_in(&trailing, &mut scratch);
-        assert_eq!(
-            shed_of(&decision),
-            (ShedReason::NoEndpoints, "fails-closed"),
-            "class {matched}: last overloaded encoder matching class attributes refusal to plugin"
-        );
-        assert_eq!(
-            asked.load(Ordering::Relaxed),
-            2,
-            "class {matched}: trailing filter runs once for open encoder 0 and once for matched class"
-        );
-        let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
-        assert_eq!(
-            enc_classes.deferred_visits(),
-            1,
-            "class {matched}: fail-closed deferred diagnosis must visit only matched class, not {UNRELATED} unrelated classes"
-        );
-        let warmed = enc_classes.deferred_index_capacity();
-        assert!(warmed > 0);
-
-        asked.store(0, Ordering::Relaxed);
-        let decision = bed.decide_in(&trailing, &mut scratch);
-        assert_eq!(
-            shed_of(&decision),
-            (ShedReason::NoEndpoints, "fails-closed")
-        );
-        assert_eq!(asked.load(Ordering::Relaxed), 2);
-        let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
-        assert_eq!(enc_classes.deferred_visits(), 1);
-        assert_eq!(
-            enc_classes.deferred_index_capacity(),
-            warmed,
-            "class {matched}: repeated deferred fail-closed decisions reuse index capacity without reallocating"
-        );
-
-        prefix_asked.store(0, Ordering::Relaxed);
-        let decision = bed.decide_in(&leading, &mut scratch);
-        assert_eq!(
-            shed_of(&decision),
-            (ShedReason::NoEndpoints, "fails-closed")
-        );
-        assert_eq!(
-            prefix_asked.load(Ordering::Relaxed),
-            UNRELATED + 3,
-            "class {matched}: leading native filter runs in read ({} rows) plus 1 lifted recheck on matched class only",
-            UNRELATED + 2
-        );
-        let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
-        assert_eq!(enc_classes.deferred_visits(), 1);
-
-        let mut rejects_last = spec.validate_in(&registry, &[]).expect("valid rejecting");
-        let enc = encode_profile(&rejects_last).expect("encode profile") as usize;
-        own(&mut rejects_last.profiles[enc])
-            .filters
-            .push(Box::new(RejectsPosition(UNRELATED + 1)));
-        refold(&mut rejects_last);
-        let decision = bed.decide_in(&rejects_last, &mut scratch);
-        assert_eq!(
-            shed_of(&decision),
-            (ShedReason::NoEndpoints, NO_STAGE),
-            "class {matched}: rejecting matched class keeps NO_STAGE despite {UNRELATED} accepting unrelated classes"
-        );
-        let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
-        assert_eq!(enc_classes.deferred_visits(), 1);
-
-        bed.encoders
-            .push(overloaded(row(UNRELATED + 2, Role::Encode, 0, 0)));
-        bed.facts.push(pushing(matched));
-        asked.store(0, Ordering::Relaxed);
-        let decision = bed.decide_in(&trailing, &mut scratch);
-        assert_eq!(
-            shed_of(&decision),
-            (ShedReason::NoEndpoints, "fails-closed")
-        );
-        assert_eq!(
-            asked.load(Ordering::Relaxed),
-            2,
-            "class {matched}: within matched class, diagnosis stops after the first opening encoder"
-        );
-        let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
-        assert_eq!(enc_classes.deferred_visits(), 1);
-
-        let decision = bed.decide_in(&rejects_last, &mut scratch);
-        assert_eq!(
-            shed_of(&decision),
-            (ShedReason::NoEndpoints, "fails-closed"),
-            "class {matched}: rejecting first encoder in matched class advances to second encoder in same class"
-        );
-        let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
-        assert_eq!(enc_classes.deferred_visits(), 2);
+    let mut tags: Vec<String> = Vec::with_capacity((UNRELATED + 3) as usize);
+    tags.push("open".to_owned());
+    for i in 0..UNRELATED {
+        tags.push(format!("u{i}"));
     }
+    tags.push("matched".to_owned());
+    let tag_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
+    let (derived, derived_facts) = derive_bed(&tag_refs);
+    let matched = derived_facts.last().expect("matched").class;
+
+    let mut bed = Bed::new();
+    bed.encoders = (0..=UNRELATED + 1)
+        .map(|at| {
+            let base = row(at, Role::Encode, 0, 0);
+            if at == 0 {
+                base
+            } else {
+                overloaded(base)
+            }
+        })
+        .collect();
+    bed.facts = derived_facts;
+    bed.classes = Some(derived);
+    bed.prefills = vec![
+        row(0, Role::Prefill, 1, 0),
+        row(1, Role::Prefill, 1, 0),
+        row(2, Role::Prefill, 1, 0),
+    ];
+    bed.prefill_classes = vec![0, 0, matched];
+    bed.decodes = vec![row(0, Role::Decode, 1, 0)];
+
+    let mut built_in_scratch = Scratch::new();
+    let decision = bed.decide_in(&built_in, &mut built_in_scratch);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, "fails-closed")
+    );
+    let built_in_classes = &built_in_scratch
+        .encode
+        .as_ref()
+        .expect("encode scratch")
+        .encoders;
+    assert_eq!(built_in_classes.deferred_merge_capacity(), 0);
+    assert_eq!(built_in_classes.deferred_visits(), 0);
+
+    asked.store(0, Ordering::Relaxed);
+    let mut scratch = Scratch::new();
+    let decision = bed.decide_in(&trailing, &mut scratch);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, "fails-closed"),
+        "last overloaded encoder matching class attributes refusal to plugin"
+    );
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        2,
+        "trailing filter runs once for open encoder 0 and once for matched class"
+    );
+    let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
+    assert_eq!(
+        enc_classes.deferred_visits(),
+        1,
+        "fail-closed deferred diagnosis must visit only matched class via EncodeClasses::list, not {UNRELATED} unrelated classes"
+    );
+    assert_eq!(enc_classes.deferred_merge_capacity(), 0);
+
+    asked.store(0, Ordering::Relaxed);
+    let decision = bed.decide_in(&trailing, &mut scratch);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, "fails-closed")
+    );
+    assert_eq!(asked.load(Ordering::Relaxed), 2);
+    let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
+    assert_eq!(enc_classes.deferred_visits(), 1);
+    assert_eq!(enc_classes.deferred_merge_capacity(), 0);
+
+    prefix_asked.store(0, Ordering::Relaxed);
+    let decision = bed.decide_in(&leading, &mut scratch);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, "fails-closed")
+    );
+    assert_eq!(
+        prefix_asked.load(Ordering::Relaxed),
+        UNRELATED + 3,
+        "leading native filter runs in read ({} rows) plus 1 lifted recheck on matched class only",
+        UNRELATED + 2
+    );
+    let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
+    assert_eq!(enc_classes.deferred_visits(), 1);
+
+    let mut rejects_last = spec.validate_in(&registry, &[]).expect("valid rejecting");
+    let enc = encode_profile(&rejects_last).expect("encode profile") as usize;
+    own(&mut rejects_last.profiles[enc])
+        .filters
+        .push(Box::new(RejectsPosition(UNRELATED + 1)));
+    refold(&mut rejects_last);
+    let decision = bed.decide_in(&rejects_last, &mut scratch);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, NO_STAGE),
+        "rejecting matched class keeps NO_STAGE despite {UNRELATED} accepting unrelated classes"
+    );
+    let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
+    assert_eq!(enc_classes.deferred_visits(), 1);
+
+    tags.push("matched".to_owned());
+    let two_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
+    let (two_derived, two_facts) = derive_bed(&two_refs);
+    bed.encoders
+        .push(overloaded(row(UNRELATED + 2, Role::Encode, 0, 0)));
+    bed.facts = two_facts;
+    bed.classes = Some(two_derived);
+    asked.store(0, Ordering::Relaxed);
+    let decision = bed.decide_in(&trailing, &mut scratch);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, "fails-closed")
+    );
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        2,
+        "within matched class, diagnosis stops after the first opening encoder"
+    );
+    let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
+    assert_eq!(enc_classes.deferred_visits(), 1);
+
+    let decision = bed.decide_in(&rejects_last, &mut scratch);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, "fails-closed"),
+        "rejecting first encoder in matched class advances to second encoder in same class"
+    );
+    let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
+    assert_eq!(enc_classes.deferred_visits(), 2);
+
+    let mut sparse_bed = Bed::new();
+    sparse_bed.encoders = (0..=UNRELATED + 1)
+        .map(|at| {
+            let base = row(at, Role::Encode, 0, 0);
+            if at == 0 {
+                base
+            } else {
+                overloaded(base)
+            }
+        })
+        .collect();
+    sparse_bed.facts = Vec::with_capacity(sparse_bed.encoders.len());
+    sparse_bed.facts.push(pushing(1));
+    for i in 0..UNRELATED {
+        sparse_bed.facts.push(pushing(u32::MAX - UNRELATED + i));
+    }
+    sparse_bed.facts.push(pushing(u32::MAX));
+    sparse_bed.prefills = vec![row(0, Role::Prefill, 1, 0), row(1, Role::Prefill, 1, 0)];
+    sparse_bed.prefill_classes = vec![0, u32::MAX];
+    sparse_bed.decodes = vec![row(0, Role::Decode, 1, 0)];
+
+    asked.store(0, Ordering::Relaxed);
+    let decision = sparse_bed.decide_in(&trailing, &mut scratch);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, "fails-closed")
+    );
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        2,
+        "sparse fallback without EncodeClasses runs trailing filter only for open encoder 0 and matched encoder"
+    );
+    let decision = sparse_bed.decide_in(&rejects_last, &mut scratch);
+    assert_eq!(shed_of(&decision), (ShedReason::NoEndpoints, NO_STAGE));
+}
+
+#[cfg(any(feature = "wasm", feature = "controller"))]
+#[test]
+fn closed_decode_plugin_deferred_diagnosis_preserves_encoder_order_across_matched_classes() {
+    use std::sync::atomic::AtomicU64;
+
+    use crate::{engine::EncodeMember, store::EncodeOffer};
+
+    #[derive(Debug)]
+    struct KeepsFirstLiftedId(Arc<AtomicU64>);
+
+    impl framework::Filter for KeepsFirstLiftedId {
+        fn name(&self) -> &'static str {
+            "keeps-first-lifted-id"
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, c: &Candidate, cx: &Constraints<'_>) -> bool {
+            if !cx.overload_lifted {
+                return true;
+            }
+            let first =
+                match self
+                    .0
+                    .compare_exchange(0, c.id.0, Ordering::Relaxed, Ordering::Relaxed)
+                {
+                    Ok(_) => c.id.0,
+                    Err(existing) => existing,
+                };
+            c.id.0 == first
+        }
+    }
+
+    #[derive(Debug)]
+    struct RejectsPosition(u32);
+
+    impl framework::Filter for RejectsPosition {
+        fn name(&self) -> &'static str {
+            "rejects-position"
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
+            c.position != self.0
+        }
+    }
+
+    let make_closed = |reject_pos: u32, first_lifted: &Arc<AtomicU64>| {
+        let plugin = FailsFromScope::new(1);
+        let registry = plugin.registry();
+        let mut closed_spec = document();
+        closed_spec
+            .profiles
+            .get_mut("decode")
+            .expect("decode")
+            .filter
+            .push("fails-closed".into());
+        let mut closed = closed_spec
+            .validate_in(&registry, &[])
+            .expect("valid closed engine");
+        let enc = encode_profile(&closed).expect("encode profile") as usize;
+        own(&mut closed.profiles[enc])
+            .filters
+            .push(Box::new(KeepsFirstLiftedId(Arc::clone(first_lifted))));
+        own(&mut closed.profiles[enc])
+            .filters
+            .push(Box::new(RejectsPosition(reject_pos)));
+        refold(&mut closed);
+        closed
+    };
+
+    let first_lifted = Arc::new(AtomicU64::new(0));
+    let mut widening = document().validate().expect("valid widening engine");
+    let enc = encode_profile(&widening).expect("encode profile") as usize;
+    own(&mut widening.profiles[enc])
+        .filters
+        .push(Box::new(KeepsFirstLiftedId(Arc::clone(&first_lifted))));
+    own(&mut widening.profiles[enc])
+        .filters
+        .push(Box::new(RejectsPosition(2)));
+    refold(&mut widening);
+    let closed = make_closed(2, &first_lifted);
+    let mut bed = Bed::new();
+    bed.encoders = vec![
+        row(0, Role::Encode, 0, 0),
+        overloaded(row(1, Role::Encode, 0, 0)),
+        overloaded(row(2, Role::Encode, 0, 0)),
+    ];
+    bed.facts = vec![pushing(1), pushing(2), pushing(3)];
+    bed.prefills = vec![row(0, Role::Prefill, 1, 0), row(1, Role::Prefill, 1, 0)];
+    bed.prefill_classes = vec![3, 2];
+    bed.decodes = vec![row(0, Role::Decode, 1, 0)];
+
+    first_lifted.store(0, Ordering::Relaxed);
+    let mut scratch = Scratch::new();
+    let (decision, placed) =
+        bed.decide_asked_in(&widening, &bed.asked().0, &bed.asked().1, &mut scratch);
+    let pick = decision
+        .pick()
+        .expect("widening visits encoder A before B and admits A");
+    assert_eq!(pick.targets.first().map(|t| t.position), Some(1));
+    assert_eq!(placed.encoders().first().map(|t| t.position), Some(1));
+    assert_eq!(first_lifted.load(Ordering::Relaxed), bed.encoders[1].id.0);
+
+    first_lifted.store(0, Ordering::Relaxed);
+    let decision = bed.decide_in(&closed, &mut scratch);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, "fails-closed"),
+        "deferred diagnosis must preserve ascending encoder order across matched classes (A before B)"
+    );
+    assert_eq!(
+        first_lifted.load(Ordering::Relaxed),
+        bed.encoders[1].id.0,
+        "non-row-wise filter must see encoder A before B even when prefills list class B then A"
+    );
+
+    const UNRELATED: u32 = 64;
+    let pos_a = UNRELATED + 1;
+    let pos_b = UNRELATED + 2;
+    let mut offers: Vec<EncodeOffer> = Vec::with_capacity((pos_b + 1) as usize);
+    let push_offer = |tag: String| EncodeOffer {
+        handoff: EncodeHandoff::Push,
+        producer: true,
+        connector: Some(tag),
+        ..EncodeOffer::default()
+    };
+    offers.push(push_offer("open".to_owned()));
+    for i in 0..UNRELATED {
+        offers.push(push_offer(format!("u{i}")));
+    }
+    offers.push(push_offer("a".to_owned()));
+    offers.push(push_offer("b".to_owned()));
+    let derived = EncodeClasses::derive(
+        offers.iter().map(|o| EncodeMember::of("r", o)),
+        std::iter::empty(),
+    );
+    let derived_facts: Vec<EncoderFacts> = derived.encoder_facts(&offers);
+    let class_a = derived_facts[pos_a as usize].class;
+    let class_b = derived_facts[pos_b as usize].class;
+
+    let closed_indexed = make_closed(pos_b, &first_lifted);
+    let mut indexed_bed = Bed::new();
+    indexed_bed.encoders = (0..=pos_b)
+        .map(|at| {
+            let base = row(at, Role::Encode, 0, 0);
+            if at == 0 {
+                base
+            } else {
+                overloaded(base)
+            }
+        })
+        .collect();
+    indexed_bed.facts = derived_facts;
+    indexed_bed.classes = Some(derived);
+    indexed_bed.prefills = vec![row(0, Role::Prefill, 1, 0), row(1, Role::Prefill, 1, 0)];
+    indexed_bed.prefill_classes = vec![class_b, class_a];
+    indexed_bed.decodes = vec![row(0, Role::Decode, 1, 0)];
+
+    first_lifted.store(0, Ordering::Relaxed);
+    let decision = indexed_bed.decide_in(&closed_indexed, &mut scratch);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, "fails-closed"),
+        "indexed EncodeClasses::list merge must preserve A-before-B order across matched classes"
+    );
+    assert_eq!(
+        first_lifted.load(Ordering::Relaxed),
+        indexed_bed.encoders[pos_a as usize].id.0
+    );
+    let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
+    assert_eq!(
+        enc_classes.deferred_visits(),
+        1,
+        "indexed merge stops after A opens without touching B or any of the {UNRELATED} unrelated classes"
+    );
 }
