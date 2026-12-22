@@ -70,10 +70,23 @@ impl<'de> serde::Deserialize<'de> for ValueBody {
 struct BodyVisitor;
 
 #[cfg(feature = "axum")]
-struct BodyKeySeed;
+struct BodyFirstKeySeed;
 
 #[cfg(feature = "axum")]
-impl<'de> serde::de::DeserializeSeed<'de> for BodyKeySeed {
+impl<'de> serde::de::DeserializeSeed<'de> for BodyFirstKeySeed {
+    type Value = String;
+
+    #[inline]
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<String, D::Error> {
+        <String as serde::Deserialize>::deserialize(deserializer)
+    }
+}
+
+#[cfg(feature = "axum")]
+struct BodyNextKeySeed;
+
+#[cfg(feature = "axum")]
+impl<'de> serde::de::DeserializeSeed<'de> for BodyNextKeySeed {
     type Value = String;
 
     #[inline(never)]
@@ -106,22 +119,85 @@ fn read_body_entry<'de, A: MapAccess<'de>>(key: &str, entries: &mut A) -> Result
 }
 
 #[cfg(feature = "axum")]
+#[cold]
 #[inline(never)]
-fn read_nonempty_body_map<'de, A: MapAccess<'de>>(
-    first_key: String,
+fn read_nonempty_body_map_more<'de, A: MapAccess<'de>>(
+    e0: (String, Value),
+    e1: (String, Value),
+    e2: (String, Value),
+    k3: String,
     entries: &mut A,
 ) -> Result<Map<String, Value>, A::Error> {
-    let first_value = read_body_entry(&first_key, entries)?;
-    let mut fields = Map::new();
-    fields.insert(first_key, first_value);
-    while let Some(key) = entries.next_key::<String>()? {
+    if k3 == e0.0 || k3 == e1.0 || k3 == e2.0 {
+        return Err(duplicate_body_field(&k3));
+    }
+    let v3 = read_body_entry(&k3, entries)?;
+    let next = entries.next_key_seed(BodyNextKeySeed)?;
+    let cap = if next.is_some() {
+        entries
+            .size_hint()
+            .unwrap_or(3)
+            .min(128)
+            .saturating_add(5)
+            .max(8)
+    } else {
+        4
+    };
+    let mut fields = Map::with_capacity(cap);
+    fields.insert(e0.0, e0.1);
+    fields.insert(e1.0, e1.1);
+    fields.insert(e2.0, e2.1);
+    fields.insert(k3, v3);
+    let Some(mut key) = next else {
+        return Ok(fields);
+    };
+    loop {
         let slot = match fields.entry(key) {
             Entry::Occupied(slot) => return Err(duplicate_body_field(slot.key())),
             Entry::Vacant(slot) => slot,
         };
         let value = read_body_entry(slot.key().as_str(), entries)?;
         slot.insert(value);
+        match entries.next_key_seed(BodyNextKeySeed)? {
+            Some(k) => key = k,
+            None => return Ok(fields),
+        }
     }
+}
+
+#[cfg(feature = "axum")]
+#[inline(never)]
+fn read_nonempty_body_map<'de, A: MapAccess<'de>>(
+    k0: String,
+    entries: &mut A,
+) -> Result<Map<String, Value>, A::Error> {
+    let v0 = read_body_entry(&k0, entries)?;
+    let Some(k1) = entries.next_key_seed(BodyNextKeySeed)? else {
+        let mut fields = Map::with_capacity(1);
+        fields.insert(k0, v0);
+        return Ok(fields);
+    };
+    if k1 == k0 {
+        return Err(duplicate_body_field(&k1));
+    }
+    let v1 = read_body_entry(&k1, entries)?;
+    let Some(k2) = entries.next_key_seed(BodyNextKeySeed)? else {
+        let mut fields = Map::with_capacity(2);
+        fields.insert(k0, v0);
+        fields.insert(k1, v1);
+        return Ok(fields);
+    };
+    if k2 == k0 || k2 == k1 {
+        return Err(duplicate_body_field(&k2));
+    }
+    let v2 = read_body_entry(&k2, entries)?;
+    if let Some(k3) = entries.next_key_seed(BodyNextKeySeed)? {
+        return read_nonempty_body_map_more((k0, v0), (k1, v1), (k2, v2), k3, entries);
+    }
+    let mut fields = Map::with_capacity(3);
+    fields.insert(k0, v0);
+    fields.insert(k1, v1);
+    fields.insert(k2, v2);
     Ok(fields)
 }
 
@@ -182,7 +258,7 @@ impl<'de> Visitor<'de> for BodyVisitor {
 
     #[inline]
     fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Value, A::Error> {
-        let Some(first_key) = entries.next_key_seed(BodyKeySeed)? else {
+        let Some(first_key) = entries.next_key_seed(BodyFirstKeySeed)? else {
             return Ok(Value::Object(Map::new()));
         };
         read_nonempty_body_map(first_key, &mut entries).map(Value::Object)
@@ -2116,13 +2192,78 @@ fn typed_poll_direct<T: DeserializeOwned + Validate + Normalizable + 'static>(
     poll_stock_ready(bytes)
 }
 
+#[cfg(feature = "axum")]
+type EmptyBodyPollFn<T> = fn(bool) -> std::task::Poll<Result<ValidatedJson<T>, Response>>;
+
+#[cfg(feature = "axum")]
+#[inline(always)]
+fn empty_value_body_ready(
+    empty_array: bool,
+) -> std::task::Poll<Result<ValidatedJson<ValueBody>, Response>> {
+    std::task::Poll::Ready(Ok(ValidatedJson(ValueBody(if empty_array {
+        Value::Array(Vec::new())
+    } else {
+        Value::Object(Map::new())
+    }))))
+}
+
+#[cfg(feature = "axum")]
+#[inline(always)]
+fn empty_value_body_poll_fn<T: 'static>() -> Option<EmptyBodyPollFn<T>> {
+    let mut out: Option<EmptyBodyPollFn<T>> = None;
+    if let Some(slot) =
+        (&mut out as &mut dyn std::any::Any).downcast_mut::<Option<EmptyBodyPollFn<ValueBody>>>()
+    {
+        *slot = Some(empty_value_body_ready);
+    }
+    out
+}
+
+#[cfg(feature = "axum")]
+#[inline(always)]
+fn typed_poll_value_body<T: DeserializeOwned + Validate + Normalizable + 'static>(
+    bytes: Bytes,
+    empty_ready: EmptyBodyPollFn<T>,
+) -> std::task::Poll<Result<ValidatedJson<T>, Response>> {
+    if bytes.len() == 2 {
+        if bytes.as_ref() == b"{}" {
+            drop(bytes);
+            return empty_ready(false);
+        }
+        if bytes.as_ref() == b"[]" {
+            drop(bytes);
+            return empty_ready(true);
+        }
+    }
+    if let Ok(text) = std::str::from_utf8(&bytes) {
+        let mut de = serde_json::Deserializer::from_str(text);
+        let parsed = T::deserialize(&mut de);
+        if parsed.is_ok() && de.end().is_ok() {
+            drop(de);
+            drop(bytes);
+            return match parsed {
+                Ok(data) => std::task::Poll::Ready(Ok(ValidatedJson(data))),
+                Err(err) => std::task::Poll::Ready(Err(json_parse_rejection(&err))),
+            };
+        }
+    }
+    #[cfg(test)]
+    STOCK_FALLBACK_CALLS.with(|calls| calls.set(calls.get() + 1));
+    std::task::Poll::Ready(stock(bytes))
+}
+
 /// Plain-JSON body parsed, normalized, and validated in place (`#[inline(always)]`,
-/// `&mut parsed`, and `check(&mut T)` copy `T` straight from `parsed` into `Poll::Ready`).
+/// `&mut parsed`, and `check(&mut T)` copy `T` straight from `parsed` into `Poll::Ready`;
+/// `ValueBody` routes through `typed_poll_value_body`, since its `normalize` and `validate` are
+/// no-ops).
 #[cfg(feature = "axum")]
 #[inline(always)]
 fn typed_poll<T: DeserializeOwned + Validate + Normalizable + 'static>(
     bytes: Bytes,
 ) -> std::task::Poll<Result<ValidatedJson<T>, Response>> {
+    if let Some(empty_ready) = empty_value_body_poll_fn::<T>() {
+        return typed_poll_value_body(bytes, empty_ready);
+    }
     if let Ok(text) = std::str::from_utf8(&bytes) {
         let mut de = serde_json::Deserializer::from_str(text);
         let guard = crate::kind_read::enter_direct::<T>();
@@ -2165,6 +2306,13 @@ fn typed<T: DeserializeOwned + Validate + Normalizable + 'static>(
         }
         return stock(Bytes::new());
     }
+    if let Some(empty_ready) = empty_value_body_poll_fn::<T>() {
+        let fallback = bytes.clone();
+        return match typed_poll_value_body(bytes, empty_ready) {
+            std::task::Poll::Ready(res) => res,
+            std::task::Poll::Pending => stock(fallback),
+        };
+    }
     if let Ok(text) = std::str::from_utf8(&bytes) {
         let mut de = serde_json::Deserializer::from_str(text);
         let guard = crate::kind_read::enter_direct::<T>();
@@ -2189,7 +2337,8 @@ fn typed<T: DeserializeOwned + Validate + Normalizable + 'static>(
 }
 
 /// Serves only the unreachable `Err` arm after `if let Ok(data) = &mut parsed` in
-/// `typed`/`typed_poll` (`check` only borrows the payload).
+/// `typed`/`typed_poll` (`check` only borrows the payload) and after `if parsed.is_ok() &&
+/// de.end().is_ok()` in `typed_poll_value_body`.
 #[cfg(feature = "axum")]
 #[cold]
 fn json_parse_rejection(err: &serde_json::Error) -> Response {
@@ -8248,5 +8397,189 @@ mod pool_tests {
                 .await
                 .unwrap_or_default()
         );
+    }
+
+    #[tokio::test]
+    async fn value_body_empty_fast_path_and_presized_map_match_stock_parity() {
+        async fn check_vb(raw: &[u8], expect_fb: usize) {
+            let bytes = Bytes::copy_from_slice(raw);
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(bytes.clone()))
+                .expect("request builds");
+            STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+            let direct = ValidatedJson::<ValueBody>::from_request(req, &()).await;
+            assert_eq!(
+                STOCK_FALLBACK_CALLS.with(std::cell::Cell::get),
+                expect_fb,
+                "single-frame fallback mismatch raw={:?}",
+                String::from_utf8_lossy(raw)
+            );
+            let expected = stock::<ValueBody>(bytes.clone());
+            match (direct, expected) {
+                (Ok(ValidatedJson(ValueBody(a))), Ok(ValidatedJson(ValueBody(b)))) => {
+                    assert_eq!(
+                        a.to_string(),
+                        b.to_string(),
+                        "wire mismatch raw={:?}",
+                        String::from_utf8_lossy(raw)
+                    );
+                }
+                (Err(a), Err(b)) => {
+                    assert_eq!(a.status(), b.status());
+                    assert_eq!(
+                        a.extensions().get::<RejectionCode>(),
+                        b.extensions().get::<RejectionCode>()
+                    );
+                    let ab = axum::body::to_bytes(a.into_body(), usize::MAX)
+                        .await
+                        .unwrap_or_default();
+                    let bb = axum::body::to_bytes(b.into_body(), usize::MAX)
+                        .await
+                        .unwrap_or_default();
+                    assert_eq!(ab, bb, "err body raw={:?}", String::from_utf8_lossy(raw));
+                }
+                (d, e) => panic!(
+                    "ok/err mismatch ({},{}) raw={:?}",
+                    d.is_ok(),
+                    e.is_ok(),
+                    String::from_utf8_lossy(raw)
+                ),
+            }
+            if raw.len() >= 2 {
+                struct PendingPair(std::collections::VecDeque<Option<Bytes>>);
+                impl http_body::Body for PendingPair {
+                    type Data = Bytes;
+                    type Error = std::convert::Infallible;
+                    fn poll_frame(
+                        mut self: std::pin::Pin<&mut Self>,
+                        cx: &mut std::task::Context<'_>,
+                    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>>
+                    {
+                        match self.0.pop_front() {
+                            Some(None) => {
+                                cx.waker().wake_by_ref();
+                                std::task::Poll::Pending
+                            }
+                            Some(Some(d)) => {
+                                std::task::Poll::Ready(Some(Ok(http_body::Frame::data(d))))
+                            }
+                            None => std::task::Poll::Ready(None),
+                        }
+                    }
+                }
+                let mid = raw.len() / 2;
+                let steps = [
+                    Some(Bytes::copy_from_slice(&raw[..mid])),
+                    None,
+                    Some(Bytes::copy_from_slice(&raw[mid..])),
+                ]
+                .into();
+                let preq = Request::builder()
+                    .method("POST")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::new(PendingPair(steps)))
+                    .expect("pending request builds");
+                STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+                let pending = ValidatedJson::<ValueBody>::from_request(preq, &()).await;
+                assert_eq!(
+                    STOCK_FALLBACK_CALLS.with(std::cell::Cell::get),
+                    expect_fb,
+                    "pending-frame fallback mismatch raw={:?}",
+                    String::from_utf8_lossy(raw)
+                );
+                let expected = stock::<ValueBody>(bytes);
+                assert_eq!(
+                    pending.is_ok(),
+                    expected.is_ok(),
+                    "pending ok/err mismatch raw={:?}",
+                    String::from_utf8_lossy(raw)
+                );
+            }
+        }
+
+        let cases: &[(&[u8], usize)] = &[
+            (b"{}", 0),
+            (b"[]", 0),
+            (b"  { \t\r\n } \n ", 0),
+            (b"{  }", 0),
+            (br#"{"a":1}"#, 0),
+            (br#"{"a":1,"b":"two"}"#, 0),
+            (br#"{"a":1,"b":2,"c":3}"#, 0),
+            (br#"{"a":1,"b":2,"c":3,"d":4}"#, 0),
+            (br#"{"a":1,"b":2,"c":3,"d":4,"e":5}"#, 0),
+            (
+                br#"{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8}"#,
+                0,
+            ),
+            (br#"{"metadata":{"a":1,"a":2},"other":{"x":1}}"#, 0),
+            (
+                br#"{"metadata":{"$serde_json::private::RawValue":"[]"}}"#,
+                0,
+            ),
+            (br#"{"metadata":{"$serde_json::private::Number":"123"}}"#, 0),
+            (br#"{"$serde_json::private::RawValue":"[]"}"#, 0),
+            (br#"{"other":{"$serde_json::private::RawValue":"[]"}}"#, 0),
+            (br#"[1,"two",true,false,null,{"a":1}]"#, 0),
+            (b"  [\n  1,\n  2,\n  3\n]", 0),
+            (br#""hello\n\"world\"\tcaf\u00e9""#, 0),
+            (b"123456789", 0),
+            (b"null", 0),
+            (b"", 1),
+            (b"   \t\n ", 1),
+            (b"{", 1),
+            (b"}", 1),
+            (b"{}{}", 1),
+            (b"{} trailing", 1),
+            (b"{\x0b}", 1),
+            (b"{\x0c}", 1),
+            ("\u{FEFF}{}".as_bytes(), 1),
+            (b"{\xff}", 1),
+            (b"{\"a\":\"bad\xff\"}", 1),
+            (br#"{"a":1,"a":2}"#, 1),
+            (br#"{"a":1,"a":bad}"#, 1),
+            (br#"{"a":1,"b":2,"a":3}"#, 1),
+            (br#"{"a":1,"b":2,"b":3}"#, 1),
+            (br#"{"a":1,"b":2,"c":3,"a":4}"#, 1),
+            (br#"{"a":1,"b":2,"c":3,"c":4}"#, 1),
+            (br#"{"a":1,"b":2,"c":3,"d":4,"b":5}"#, 1),
+            (br#"{"metadata":{},"metadata":{}}"#, 1),
+            (br#"{"other":{"x":1,"x":2}}"#, 1),
+            (
+                br#"{"metadata":{"$serde_json::private::RawValue":"not_json"}}"#,
+                1,
+            ),
+            (br#"{"metadata":{"$serde_json::private::RawValue":123}}"#, 1),
+            (
+                br#"{"metadata":{"$serde_json::private::RawValue":"[]","x":1}}"#,
+                1,
+            ),
+        ];
+        for &(raw, fb) in cases {
+            check_vb(raw, fb).await;
+        }
+        for depth in 126..=129 {
+            let nested = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+            let raw = format!(r#"{{"a":{nested}}}"#);
+            let expect_fb = usize::from(stock::<ValueBody>(Bytes::from(raw.clone())).is_err());
+            check_vb(raw.as_bytes(), expect_fb).await;
+        }
+        assert!(matches!(
+            typed::<ValueBody>(Bytes::from_static(b"{}")),
+            Ok(ValidatedJson(ValueBody(Value::Object(m)))) if m.is_empty()
+        ));
+        assert!(matches!(
+            typed::<ValueBody>(Bytes::from_static(b"[]")),
+            Ok(ValidatedJson(ValueBody(Value::Array(a)))) if a.is_empty()
+        ));
+        // Large (>= PARSE_OFFLOAD_MIN_BYTES) whitespace-padded empty object exercises `typed`.
+        let mut big_empty = vec![b' '; PARSE_OFFLOAD_MIN_BYTES];
+        big_empty.extend_from_slice(b"{}");
+        let big_res = typed::<ValueBody>(Bytes::from(big_empty));
+        assert!(matches!(
+            big_res,
+            Ok(ValidatedJson(ValueBody(Value::Object(m)))) if m.is_empty()
+        ));
     }
 }
