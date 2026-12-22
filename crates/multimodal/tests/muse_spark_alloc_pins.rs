@@ -124,11 +124,11 @@ fn muse_spark_image_batch_adjacent_runs_reuse_and_drop_resize_scratch() {
         let total: usize = expected.iter().map(|part| part.len()).sum();
         assert_eq!(got.len(), total, "{label}: byte length mismatch");
         let mut offset = 0;
-        for part in expected {
+        for (image_idx, part) in expected.iter().enumerate() {
             assert_eq!(
                 &got[offset..offset + part.len()],
                 *part,
-                "{label}: bytes must match single-image calls"
+                "{label}: image {image_idx} bytes must match single-image calls"
             );
             offset += part.len();
         }
@@ -193,7 +193,7 @@ fn muse_spark_image_batch_adjacent_runs_reuse_and_drop_resize_scratch() {
         ],
         "1-pixel width break [A, A2, one_px_w]",
     );
-    let (_, _, wab_count) = measure_checked(
+    let (_, _, width_break_count) = measure_checked(
         &[&one_px_w, &a, &a2],
         &[
             one_px_w_bytes.as_slice(),
@@ -294,8 +294,8 @@ fn muse_spark_image_batch_adjacent_runs_reuse_and_drop_resize_scratch() {
             "[B, A, A2] must start a run on the second image: baa={baa_count:?} one_off={one_off_count:?}"
         );
         assert_eq!(
-            wab_count.large, baa_count.large,
-            "a 1-px width change must break the run: wab={wab_count:?} baa={baa_count:?}"
+            width_break_count.large, baa_count.large,
+            "a 1-px width change must break the run: width_break={width_break_count:?} baa={baa_count:?}"
         );
         assert_eq!(
             aba_count.large, one_off_count.large,
@@ -317,7 +317,7 @@ fn muse_spark_image_batch_adjacent_runs_reuse_and_drop_resize_scratch() {
             ("[A, A2, A]", aaa_count, one_off_count),
             ("[A, A2, B]", aab_count, one_off_count),
             ("[B, A, A2]", baa_count, one_off_count),
-            ("[one_px_w, A, A2]", wab_count, one_off_count),
+            ("[one_px_w, A, A2]", width_break_count, one_off_count),
             ("[A, B, A2]", aba_count, one_off_count),
             ("[A, A2, B, B2]", aabb_count, four_one_off_count),
             ("[Rgb8, Luma8, Rgba8]", color_run_count, color_one_off_count),
