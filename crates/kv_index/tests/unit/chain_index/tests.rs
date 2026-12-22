@@ -277,7 +277,7 @@ fn dead_runs_and_arrays_are_reused() {
     }
     let stats = index.stats();
     assert!(
-        stats.runs_allocated <= ROOT_SHARDS as usize + 2,
+        stats.runs_allocated <= 1 + 2,
         "runs were not recycled: {stats:?}"
     );
     assert!(
@@ -2724,6 +2724,8 @@ fn a_fleet_within_one_word_holds_one_coverage_word_a_run() {
     assert_eq!(
         stats.header_bytes,
         stats.runs_allocated * (size_of::<Run>() + size_of::<RunWriter>() + size_of::<AtomicU64>())
+            + size_of_val(&*index.roots)
+            + size_of_val(&*index.root_nonempty)
     );
     let mut holders = scores(&index, &held);
     holders.sort_unstable();
@@ -4206,6 +4208,8 @@ fn dedicated_root_shards_pad_lines_and_track_all_nonempty_stripes() {
     assert_eq!(size_of::<RootSlot>(), 128);
     assert_eq!(size_of::<CachePadded<RootSlot>>(), 128);
     assert!(align_of::<CachePadded<RootSlot>>() >= 64);
+    assert_eq!(ROOT_NONEMPTY_WORDS, 16);
+    assert_eq!(ROOT_NONEMPTY_SEQ, 1u64 << 32);
 
     let index = ChainIndex::with_max_workers(8);
     assert!(index.is_empty());
@@ -4213,6 +4217,14 @@ fn dedicated_root_shards_pad_lines_and_track_all_nonempty_stripes() {
     assert_eq!(initial.runs_allocated, 1);
     assert_eq!(initial.runs_live, 0);
     assert_eq!(initial.slab_bytes, slab_chunk_bytes(1));
+    assert_eq!(
+        initial.header_bytes,
+        size_of::<Run>()
+            + size_of::<RunWriter>()
+            + size_of::<AtomicU64>()
+            + size_of_val(&*index.roots)
+            + size_of_val(&*index.root_nonempty)
+    );
 
     assert!(!is_root(ROOT_TAG - 1));
     for idx in 0..ROOT_SHARDS {
@@ -4237,15 +4249,15 @@ fn dedicated_root_shards_pad_lines_and_track_all_nonempty_stripes() {
         let h = content(stream, 0);
         stream += 1;
         let shard = index.root_for(h.0) as usize;
-        let stripe = shard / 64;
-        if !shard.is_multiple_of(64) && by_stripe[stripe].is_none() {
+        let stripe = shard / ROOT_STRIPE_BITS;
+        if !shard.is_multiple_of(ROOT_STRIPE_BITS) && by_stripe[stripe].is_none() {
             let b = blocks_of(&[h]);
             index.apply_stored(w, &b, None, &mut map).expect("store");
             by_stripe[stripe] = Some((shard, h, b[0].seq_hash));
             assert!(!index.is_empty());
             assert_eq!(
                 index.root_nonempty[stripe].load(Ordering::Acquire),
-                1u64 << (shard % 64)
+                ROOT_NONEMPTY_SEQ + (1u64 << (shard % ROOT_STRIPE_BITS))
             );
         }
     }
@@ -4255,7 +4267,10 @@ fn dedicated_root_shards_pad_lines_and_track_all_nonempty_stripes() {
     for (i, &(shard, h, seq)) in entries.iter().enumerate() {
         assert_eq!(scores(&index, &[h]), vec![(w, 1)]);
         index.apply_removed(w, &[seq], &mut map);
-        assert_eq!(index.root_nonempty[shard / 64].load(Ordering::Acquire), 0);
+        assert_eq!(
+            index.root_nonempty[shard / ROOT_STRIPE_BITS].load(Ordering::Acquire),
+            ROOT_NONEMPTY_SEQ
+        );
         if i + 1 < entries.len() {
             assert!(!index.is_empty());
         }
@@ -4357,7 +4372,25 @@ fn inline_root_slot_promotes_and_preserves_recycled_generation() {
         assert_eq!(index.head_entry(h1.0), Some((run1, 1)));
     }
 
+    let mut other_stream = probe + 100;
+    let mut h_other = content(other_stream, 0);
+    while index.root_for(h_other.0) == shard {
+        other_stream += 1;
+        h_other = content(other_stream, 0);
+    }
+    let other_blocks = blocks_of(&[h_other, content(other_stream, 1)]);
+    index
+        .apply_stored(w, &other_blocks, None, &mut map)
+        .expect("recycle pair and run");
+    index.apply_removed(
+        w,
+        &[other_blocks[0].seq_hash, other_blocks[1].seq_hash],
+        &mut map,
+    );
+
     let b2 = blocks_of(&[h2, content(probe, 1)]);
+    let before_ver = slot.run.run.version.load(Ordering::Relaxed);
+    let before_free = index.stats().runs_free;
     let saved_next = index.arena.next.load(Ordering::Relaxed);
     index
         .arena
@@ -4368,8 +4401,13 @@ fn inline_root_slot_promotes_and_preserves_recycled_generation() {
         Err(ApplyError::ArenaCapReached { placed: 0 })
     ));
     index.arena.next.store(saved_next, Ordering::Relaxed);
+    assert_eq!(slot.run.run.version.load(Ordering::Relaxed), before_ver + 2);
     assert_eq!(slot.run.run.children.load(Ordering::Relaxed), NONE);
     assert_eq!(index.head_entry(h1.0), Some((run1, 1)));
+    assert_eq!(index.head_entry(h2.0), None);
+    let after_cap = index.stats();
+    assert_eq!(after_cap.runs_live, 1);
+    assert_eq!(after_cap.runs_free, before_free);
 
     index.apply_stored(w, &b2, None, &mut map).expect("promote");
     let run2 = map.get(b2[0].seq_hash).expect("placed 2").run;
@@ -4406,4 +4444,74 @@ fn inline_root_slot_promotes_and_preserves_recycled_generation() {
     assert_eq!(slot.run.run.children.load(Ordering::Relaxed), NONE);
     let after = index.stats();
     assert_eq!(after.arena_bytes - after.arena_free_bytes, empty_arena);
+}
+
+#[test]
+fn is_empty_never_tears_across_stripes_when_nonempty() {
+    use std::{
+        sync::{atomic::AtomicBool, Barrier},
+        thread,
+    };
+
+    let index = ChainIndex::with_max_workers(4);
+    let w = index.intern_worker("w").expect("id");
+    let last_stripe = ROOT_NONEMPTY_WORDS - 1;
+    let mut h_first = None;
+    let mut h_last = None;
+    let mut stream = 70_000u64;
+    while h_first.is_none() || h_last.is_none() {
+        let h = content(stream, 0);
+        stream += 1;
+        let stripe = index.root_for(h.0) as usize / ROOT_STRIPE_BITS;
+        if stripe == 0 && h_first.is_none() {
+            h_first = Some(h);
+        } else if stripe == last_stripe && h_last.is_none() {
+            h_last = Some(h);
+        }
+    }
+    let b_first = blocks_of(&[h_first.expect("stripe 0")]);
+    let b_last = blocks_of(&[h_last.expect("last stripe")]);
+
+    let mut map = ChainBlockMap::default();
+    index
+        .apply_stored(w, &b_last, None, &mut map)
+        .expect("seed last");
+    let rounds = if cfg!(miri) { 32u64 } else { 4_000u64 };
+    let start = Barrier::new(2);
+    let done = AtomicBool::new(false);
+
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            for _ in 0..rounds {
+                index
+                    .apply_stored(w, &b_first, None, &mut map)
+                    .expect("store first");
+                index.apply_removed(w, &[b_last[0].seq_hash], &mut map);
+                index
+                    .apply_stored(w, &b_last, None, &mut map)
+                    .expect("store last");
+                index.apply_removed(w, &[b_first[0].seq_hash], &mut map);
+            }
+            done.store(true, Ordering::Release);
+        });
+        start.wait();
+        loop {
+            assert!(!index.is_empty(), "is_empty() tore across stripes");
+            if done.load(Ordering::Acquire) {
+                break;
+            }
+        }
+    });
+
+    index.apply_removed(w, &[b_last[0].seq_hash], &mut map);
+    assert!(index.is_empty());
+    assert_eq!(
+        index.root_nonempty[0].load(Ordering::Acquire),
+        rounds << ROOT_STRIPE_BITS
+    );
+    assert_eq!(
+        index.root_nonempty[last_stripe].load(Ordering::Acquire),
+        (rounds + 1) << ROOT_STRIPE_BITS
+    );
 }

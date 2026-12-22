@@ -106,13 +106,15 @@ use pair::*;
 use slab::*;
 
 const ROOT_SHARDS: u32 = 512;
-const ROOT_NONEMPTY_WORDS: usize = (ROOT_SHARDS as usize) / 64;
+const ROOT_STRIPE_BITS: usize = 32;
+const ROOT_NONEMPTY_WORDS: usize = (ROOT_SHARDS as usize) / ROOT_STRIPE_BITS;
+const ROOT_NONEMPTY_SEQ: u64 = 1 << ROOT_STRIPE_BITS;
 const ROOT_TAG: u32 = 1 << 31;
 const ROOT_MASK: u32 = ROOT_SHARDS - 1;
 const ROOT: u32 = ROOT_TAG;
 const _: () = assert!(
     ROOT_SHARDS.is_power_of_two()
-        && ROOT_SHARDS >= u64::BITS
+        && ROOT_SHARDS >= ROOT_STRIPE_BITS as u32
         && RUN_DIR * RUN_CHUNK < ROOT_TAG as usize
 );
 
@@ -229,7 +231,7 @@ pub struct ChainIndex {
     runs_died: AtomicUsize,
     /// Drawn per index so that content hashes, which requests control, pick no slot or root shard.
     child_key_xor: u64,
-    /// Bit `i % 64` of stripe `i / 64` tracks root shard `i`'s non-empty state under its lock.
+    /// Stripes of 32 root shards: low 32 bits are occupancy, high 32 bits count 0->1 transitions.
     root_nonempty: Box<[CachePadded<AtomicU64>; ROOT_NONEMPTY_WORDS]>,
 }
 
@@ -382,7 +384,7 @@ impl ChainIndex {
         let max_workers = max_workers.clamp(1, MAX_WORDS * 64);
         let words = max_workers.div_ceil(64);
         let slab = RunSlab::new(words);
-        // Reserve slab slot 0 so non-root child ids are always non-zero (`table_find` empty sentinel).
+        // Reserve slab slot 0 so non-root child ids are non-zero (`table_find` empty sentinel).
         slab.next.store(1, Ordering::Relaxed);
         let _ = slab.chunk(0);
         let roots = Box::new(std::array::from_fn(|id| {
@@ -491,11 +493,20 @@ impl ChainIndex {
         self.ids_reused.load(Ordering::Acquire)
     }
 
-    /// Whether no worker holds any block: every root shard has an empty child table.
+    /// Whether no worker holds any block: no root shard has a child, inline or in a table.
     pub fn is_empty(&self) -> bool {
-        self.root_nonempty
+        let mut snapshot = [0u64; ROOT_NONEMPTY_WORDS];
+        for (slot, word) in snapshot.iter_mut().zip(&*self.root_nonempty) {
+            let val = word.load(Ordering::SeqCst);
+            if val as u32 != 0 {
+                return false;
+            }
+            *slot = val;
+        }
+        snapshot
             .iter()
-            .all(|word| word.load(Ordering::Acquire) == 0)
+            .zip(&*self.root_nonempty)
+            .all(|(&prev, word)| word.load(Ordering::SeqCst) == prev)
     }
 
     #[inline]
@@ -522,7 +533,10 @@ impl ChainIndex {
     #[inline]
     fn root_stripe(&self, run_id: u32) -> (&AtomicU64, u64) {
         let idx = root_index(run_id);
-        (&self.root_nonempty[idx / 64], 1u64 << (idx % 64))
+        (
+            &self.root_nonempty[idx / ROOT_STRIPE_BITS],
+            1u64 << (idx % ROOT_STRIPE_BITS),
+        )
     }
 
     /// Blocks held across all workers (a block two workers hold counts twice).
@@ -734,7 +748,7 @@ impl ChainIndex {
                             (u64::from(generation) << 32) + u64::from(child),
                             Ordering::Relaxed,
                         );
-                        stripe.fetch_or(mask, Ordering::Release);
+                        stripe.fetch_add(ROOT_NONEMPTY_SEQ + mask, Ordering::SeqCst);
                         run.end_update();
                         return Ok(None);
                     }
@@ -790,7 +804,7 @@ impl ChainIndex {
                     run.begin_update();
                     root.single_key.store(0, Ordering::Relaxed);
                     root.single_val.store(0, Ordering::Relaxed);
-                    stripe.fetch_and(!mask, Ordering::Release);
+                    stripe.fetch_and(!mask, Ordering::SeqCst);
                     run.end_update();
                 }
             }
@@ -809,7 +823,7 @@ impl ChainIndex {
             if self.arena.word(table + 1).load(Ordering::Relaxed) == 0 {
                 run.children.store(NONE, Ordering::Relaxed);
                 if let Some((stripe, mask)) = root_bit {
-                    stripe.fetch_and(!mask, Ordering::Release);
+                    stripe.fetch_and(!mask, Ordering::SeqCst);
                 }
                 run.end_update();
                 self.arena.free_table(table);
@@ -2188,7 +2202,9 @@ impl ChainIndex {
             arena_free_bytes: self.arena.free_words() * size_of::<AtomicU64>(),
             arena_chunk_bytes: self.arena.chunk_bytes(),
             header_bytes: allocated
-                * (size_of::<Run>() + size_of::<RunWriter>() + size_of::<AtomicU64>()),
+                * (size_of::<Run>() + size_of::<RunWriter>() + size_of::<AtomicU64>())
+                + size_of_val(&*self.roots)
+                + size_of_val(&*self.root_nonempty),
             slab_bytes: self.slab.chunk_bytes(),
             engine_conflicts: self.engine_conflicts.load(Ordering::Relaxed),
             cap_refusals: self.cap_refusals.load(Ordering::Relaxed),

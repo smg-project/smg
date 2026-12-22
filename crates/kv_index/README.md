@@ -290,8 +290,8 @@ Net RSS (`VmRSS` minus harness generator overhead, `cap_refusals = 0`) scales li
   both tail-first and hash/hole eviction modes.
 
 Each row below reports the ceiling set by its **first binding limit** (`20 GiB` RSS, the compact
-lane-map transition at `2^20` runs/shard, or the per-shard root child cap of `12,582,912` distinct
-first blocks):
+lane-map transition at `2^20` runs/shard, or—in the earlier 64-root measurement—the `12,582,912`
+root-child cap):
 
 | Workload (`max_workers = 1024`, 1S unless noted) | Workers | Measured Net RSS (`B/live` / `B/mem`) | First Binding Limit | Reachable Distinct `blocks_live` | Reachable Fleet Memberships | Fleet HBM (`5` / `20 MiB/blk`, 70B 16t / 64t) |
 | --- | ---: | ---: | --- | ---: | ---: | ---: |
@@ -301,8 +301,8 @@ first blocks):
 | **Multi-turn branching** (`4–16b + 4 dec`, 1.42× share) | 64 | `105.4` / `74.3` | `20 GiB` RSS | **`204M`** | **`289M`** | `1,378` / `5,510 TiB` |
 | **Multi-turn branching** (`4–16b + 4 dec`, 1.54×–1.62× share) | 512–1024 | `128.7–128.9` / `79.5–83.6` | `20 GiB` RSS | **`167M`** | **`257M–270M`** | `1,225–1,288` / `4,901–5,150 TiB` |
 | **Multi-turn branching, 10 shards** (`<= 64w/shard`, `-21%` RSS at `17.3M` mem) | 512 | `68.2`† / **`66.3`** | Compact lmap (`< 2^20` runs/shard, `~5.4 GiB`; widens past this) | `~84M`† | `~87M` | `~414` / `~1,656 TiB` |
-| **Adversarial unique 4-block** (`4–4b`, 0% share) | 512–1024 | `136.8–139.2` / `136.8–139.2` | Root cap (`12.58M` roots, `~6.4–6.5 GiB`) | **`50.3M`** | **`50.3M`** | `240` / `960 TiB` |
-| **Adversarial 4-block + holes** (`4–4b`, 50% share, `28M` push) | 512 | `214.0` / `87.6` | Root cap (`12.58M` roots, `~14.5 GiB` on 1 shard)‡ | **`~73M`** | **`~178M`** | `~848` / `~3,393 TiB` |
+| **Adversarial unique 4-block** (`4–4b`, 0% share) | 512–1024 | `136.8–139.2` / `136.8–139.2` | Measured at 64 roots (`12.58M` cap, `~6.4–6.5 GiB`); needs re-measure at 512 roots‡ | **`50.3M`** | **`50.3M`** | `240` / `960 TiB` |
+| **Adversarial 4-block + holes** (`4–4b`, 50% share, `28M` push) | 512 | `214.0` / `87.6` | Measured at 64 roots (`12.58M` cap, `~14.5 GiB`); needs re-measure at 512 roots‡ | **`~73M`** | **`~178M`** | `~848` / `~3,393 TiB` |
 
 Capacity notes:
 
@@ -314,12 +314,12 @@ Capacity notes:
   memberships (at the measured `8.05`-block mean run length, `~5.4 GiB` RSS), lane maps widen to
   `16 B/slot`, so `66.3 B/mem` does not carry linearly to 20 GiB (the 1-word slab saving persists).
   `blocks_live` sums per-shard distinct blocks, so cross-shard shared prefixes count once per shard.
-- **‡ Adversarial 4-block root cap:** in the 1-shard `4–4b` 50%-share benchmark (`28.0M` live
-  blocks, `4.84M` live root children), the `12,582,912` root cap binds at `~73M` distinct / `~178M`
-  memberships (`~14.5 GiB` RSS).
-- **‡ Lifting the root cap:** with fewer distinct root first blocks on 1 shard, `20 GiB` RSS at
-  `214.0` / `87.6 B` holds up to `100M` distinct blocks / `245M` memberships (`1,169` /
-  `4,677 TiB` HBM); sharding also multiplies the root cap by `S`.
+- **‡ Adversarial 4-block rows:** those two rows were measured under the prior 64-root layout
+  (`12,582,912` root-child cap). With 512 dedicated root shards (`512 × 196,608 = 100,663,296`
+  aggregate root-table capacity, bounded below by the `67,108,863` usable run-slab slots), the
+  root-child cap no longer binds first; those rows need re-measuring against `20 GiB` RSS and
+  the slab limit (at `214.0` / `87.6 B`, `20 GiB` RSS holds up to `100M` distinct blocks / `245M`
+  memberships, `1,169` / `4,677 TiB` HBM).
 
 ### Caveats and operational limits
 
@@ -340,12 +340,14 @@ Capacity notes:
   (`+33%` lane-map RAM).
 - **Per-shard hard caps:** stores past any limit below are declined with
   `ApplyError::ArenaCapReached` and increment `cap_refusals`:
-  - **Per-run child cap:** `196,608` live children (`2^18` table slots at 3/4 load), capping
-    distinct root first blocks across 64 root shards at `64 × 196,608 = 12,582,912` and distinct
-    live continuations off any single hot shared prefix (such as a system prompt) at `196,608` on
-    one shard.
-  - **Run slab cap:** `RUN_DIR × RUN_CHUNK = 2^26 = 67,108,864` run slots per shard (`64` reserved
-    for root shards), which can bind before the arena on hole-heavy short-run workloads.
+  - **Per-run child cap:** `196,608` live children (`2^18` table slots at 3/4 load), giving
+    `512 × 196,608 = 100,663,296` aggregate root-child capacity across 512 root shards (bounded
+    earlier by the `67,108,863` usable run-slab slots below) and `196,608` distinct live
+    continuations off any single hot shared prefix (such as a system prompt) on one shard.
+  - **Run slab cap:** `RUN_DIR × RUN_CHUNK = 2^26 = 67,108,864` run slots per shard (`1` reserved
+    at slot `0`, leaving `67,108,863` usable non-root run IDs; the 512 root shards live in
+    dedicated slots outside the slab), which can bind before the arena on hole-heavy short-run
+    workloads.
   - **Arena and single-run caps:** `WordArena` caps at `32 GiB` (`4,096 × 8 MiB` chunks) per shard,
     and a single run caps at `815,559` blocks.
 - **1-shard shared-prefix write ceiling:** concurrent writers on one hot chain saturate at

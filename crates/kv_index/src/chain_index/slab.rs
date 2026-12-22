@@ -61,7 +61,7 @@ const _: () = assert!(size_of::<RunWriter>() == 16);
 #[repr(C, align(64))]
 pub(super) struct RootRun {
     pub(super) run: Run,
-    /// Inline single-child entry for 0↔1 root shards; zero when empty or backed by `run.children`.
+    /// Inline single-child slot for 0..=1 root shards; zero when empty or table-backed.
     pub(super) single_key: AtomicU64,
     pub(super) single_val: AtomicU64,
 }
