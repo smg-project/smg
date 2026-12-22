@@ -104,7 +104,23 @@ struct Memberships {
     unnamed: u64,
     incomplete: bool,
     /// Engines keep up to two copies and remove them separately.
-    extra_copies: KeyedMap<(SequenceHash, u8), u8>,
+    extra_copies: KeyedMap<(SequenceHash, u8), u32>,
+    pending_extra: KeyedMap<(SequenceHash, u8), u32>,
+    owned: KeyedMap<SequenceHash, u16>,
+    shared_prefix: KeyedMap<(SequenceHash, u8), u32>,
+}
+
+fn dec_extra(map: &mut KeyedMap<(SequenceHash, u8), u32>, key: SequenceHash, mask: u16) -> u16 {
+    let mut gone = 0u16;
+    for g in bits(mask) {
+        let k = (key, g as u8);
+        if let Some(n) = map.get_mut(&k).filter(|n| **n > 1) {
+            *n -= 1;
+        } else if map.remove(&k).is_none() {
+            gone |= 1 << g;
+        }
+    }
+    gone
 }
 
 impl Memberships {
@@ -127,6 +143,43 @@ impl Memberships {
             .get(&hash)
             .or_else(|| self.lingering.get(&hash))
             .copied()
+    }
+
+    fn move_copies(&mut self, h: SequenceHash, mask: u16, to_owned: bool) -> u16 {
+        let (o, p) = (&mut self.owned, &mut self.pending);
+        let (e, pe) = (&mut self.extra_copies, &mut self.pending_extra);
+        let (dst, de, se) = if to_owned { (o, e, pe) } else { (p, pe, e) };
+        let held = dst.entry(h).or_insert(0);
+        let (added, overlap) = (mask & !*held, *held & mask);
+        *held |= mask;
+        for g in bits(mask) {
+            let k = (h, g as u8);
+            let add = se.remove(&k).unwrap_or(0) + u32::from(overlap & (1 << g) != 0);
+            if add > 0 {
+                let n = de.entry(k).or_insert(0);
+                *n = n.saturating_add(add).min(u32::from(COPIES_CAP - 1));
+            }
+        }
+        added
+    }
+
+    fn retain_prefix(&mut self, prefix: SequenceHash, mask: u16) {
+        if mask != 0 {
+            let held = self.retained.entry(prefix).or_insert(0);
+            for g in bits(*held & mask) {
+                *self.shared_prefix.entry((prefix, g as u8)).or_insert(0) += 1;
+            }
+            *held |= mask;
+        }
+    }
+
+    fn release_prefix(&mut self, prefix: SequenceHash, mask: u16) {
+        if let Some(held) = self.retained.get_mut(&prefix) {
+            *held &= !dec_extra(&mut self.shared_prefix, prefix, *held & mask);
+            if *held == 0 {
+                self.retained.remove(&prefix);
+            }
+        }
     }
 }
 
@@ -192,13 +245,15 @@ impl WorkerGroups {
                 .remove(&hash)
                 .or_else(|| inner.by_engine.get(&hash).copied());
             if let Some(old) = old.filter(|&old| old != prefix) {
-                if let Some(mask) = inner.retained.remove(&old) {
-                    *inner.retained.entry(prefix).or_insert(0) |= mask;
+                if let Some(&mask) = inner.owned.get(&hash) {
+                    inner.release_prefix(old, mask);
+                    inner.retain_prefix(prefix, mask);
                 }
             }
             inner.by_engine.insert(hash, prefix);
             if let Some(mask) = inner.pending.remove(&hash) {
-                *inner.retained.entry(prefix).or_insert(0) |= mask;
+                let added = inner.move_copies(hash, mask, true);
+                inner.retain_prefix(prefix, added);
                 for group in bits(mask) {
                     let at = inner.group_at(group);
                     inner.groups[at].placed += 1;
@@ -215,7 +270,7 @@ impl WorkerGroups {
         let inner = &mut *self.inner.write();
         for &hash in hashes {
             if let Some(prefix) = inner.by_engine.remove(&hash) {
-                if inner.retained.contains_key(&prefix) {
+                if inner.owned.contains_key(&hash) {
                     inner.lingering.insert(hash, prefix);
                 }
             }
@@ -244,20 +299,22 @@ impl WorkerGroups {
             let Some(prefix) = inner.prefix_of(hash) else {
                 unplaced += 1;
                 if inner.pending.len() < PENDING_CAP || inner.pending.contains_key(&hash) {
-                    *inner.pending.entry(hash).or_insert(0) |= mask;
+                    inner.move_copies(hash, mask, false);
                 } else {
                     inner.dropped += 1;
                 }
                 continue;
             };
             placed += 1;
-            let held = inner.retained.entry(prefix).or_insert(0);
+            let held = inner.owned.entry(hash).or_insert(0);
+            let added = mask & !*held;
             let again = *held & mask;
             *held |= mask;
             for group in bits(again) {
-                let extra = inner.extra_copies.entry((prefix, group as u8)).or_insert(0);
-                *extra = extra.saturating_add(1).min(COPIES_CAP - 1);
+                let extra = inner.extra_copies.entry((hash, group as u8)).or_insert(0);
+                *extra = extra.saturating_add(1).min(u32::from(COPIES_CAP - 1));
             }
+            inner.retain_prefix(prefix, added);
         }
         for group in bits(mask) {
             let at = inner.group_at(group);
@@ -276,7 +333,7 @@ impl WorkerGroups {
         for &hash in hashes {
             let Some(prefix) = inner.prefix_of(hash) else {
                 if let Some(waiting) = inner.pending.get_mut(&hash) {
-                    *waiting &= !mask;
+                    *waiting &= !dec_extra(&mut inner.pending_extra, hash, *waiting & mask);
                     if *waiting == 0 {
                         inner.pending.remove(&hash);
                     }
@@ -285,21 +342,23 @@ impl WorkerGroups {
             };
             let mut gone = 0u16;
             for group in bits(mask) {
-                if let Some(extra) = inner.extra_copies.get_mut(&(prefix, group as u8)) {
+                if let Some(extra) = inner.extra_copies.get_mut(&(hash, group as u8)) {
                     *extra -= 1;
                     if *extra == 0 {
-                        inner.extra_copies.remove(&(prefix, group as u8));
+                        inner.extra_copies.remove(&(hash, group as u8));
                     }
                 } else {
                     gone |= 1 << group;
                 }
             }
-            if let Some(held) = inner.retained.get_mut(&prefix) {
-                *held &= !gone;
+            if let Some(held) = inner.owned.get_mut(&hash) {
+                let dropped = *held & gone;
+                *held &= !dropped;
                 if *held == 0 {
-                    inner.retained.remove(&prefix);
+                    inner.owned.remove(&hash);
                     inner.lingering.remove(&hash);
                 }
+                inner.release_prefix(prefix, dropped);
             }
         }
     }
@@ -312,23 +371,26 @@ impl WorkerGroups {
         inner.retained.clear();
         inner.pending.clear();
         inner.extra_copies.clear();
+        inner.pending_extra.clear();
+        inner.owned.clear();
+        inner.shared_prefix.clear();
         inner.incomplete = false;
     }
 
-    /// Pending bits cannot represent extra copies, so those counts are discarded.
+    /// Moves per-engine retained memberships and extra-copy counts back to pending until main stores rename them.
     pub fn restarted(&self) {
         let inner = &mut *self.inner.write();
-        let named: Vec<(SequenceHash, SequenceHash)> = inner
-            .by_engine
-            .drain()
-            .chain(inner.lingering.drain())
-            .collect();
-        for (hash, prefix) in named {
-            if let Some(mask) = inner.retained.remove(&prefix) {
-                *inner.pending.entry(hash).or_insert(0) |= mask;
+        inner.by_engine.clear();
+        inner.lingering.clear();
+        inner.retained.clear();
+        inner.shared_prefix.clear();
+        for (hash, mask) in std::mem::take(&mut inner.owned) {
+            if inner.pending.len() < PENDING_CAP || inner.pending.contains_key(&hash) {
+                inner.move_copies(hash, mask, false);
+            } else {
+                inner.dropped += 1;
             }
         }
-        inner.retained.clear();
         inner.extra_copies.clear();
         inner.incomplete = false;
     }

@@ -542,3 +542,263 @@ fn a_bucket_of_the_group_maps_does_not_follow_from_the_key_alone() {
         }
     }
 }
+
+#[test]
+fn pending_duplicate_stores_survive_partial_removal_and_transfer_to_extra_copies() {
+    let view = WorkerGroups::new();
+    view.learn(1, Some(WINDOW), 0);
+
+    view.group_stored(1, &[engine(0)]);
+    view.group_stored(1, &[engine(0)]);
+    view.group_removed(1, &[engine(0)]);
+    assert_eq!(view.pending_blocks(), 1);
+    assert_eq!(view.main_stored(None, &[(engine(0), ContentHash(100))]), 1);
+    assert_eq!(view.pending_blocks(), 0);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(1, &[engine(0)]);
+    assert_eq!(view.retained_blocks(), 0);
+
+    view.group_stored(1, &[engine(1)]);
+    view.group_stored(1, &[engine(1)]);
+    assert_eq!(view.main_stored(None, &[(engine(1), ContentHash(101))]), 1);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(1, &[engine(1)]);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(1, &[engine(1)]);
+    assert_eq!(view.retained_blocks(), 0);
+
+    for _ in 0..(usize::from(COPIES_CAP) + 4) {
+        view.group_stored(1, &[engine(2)]);
+    }
+    for _ in 0..(COPIES_CAP - 1) {
+        view.group_removed(1, &[engine(2)]);
+        assert_eq!(view.pending_blocks(), 1);
+    }
+    view.group_removed(1, &[engine(2)]);
+    assert_eq!(view.pending_blocks(), 0);
+
+    for _ in 0..(usize::from(COPIES_CAP) + 4) {
+        view.group_stored(1, &[engine(3)]);
+    }
+    assert_eq!(view.main_stored(None, &[(engine(3), ContentHash(103))]), 1);
+    for _ in 0..(COPIES_CAP - 1) {
+        view.group_removed(1, &[engine(3)]);
+        assert_eq!(view.retained_blocks(), 1);
+    }
+    view.group_removed(1, &[engine(3)]);
+    assert_eq!(view.retained_blocks(), 0);
+}
+
+#[test]
+fn clear_and_restarted_handle_pending_extra_copies_consistently() {
+    let view = WorkerGroups::new();
+    view.learn(1, Some(WINDOW), 0);
+
+    view.group_stored(1, &[engine(0)]);
+    view.group_stored(1, &[engine(0)]);
+    view.clear();
+    assert_eq!(view.pending_blocks(), 0);
+    view.group_stored(1, &[engine(0)]);
+    view.group_removed(1, &[engine(0)]);
+    assert_eq!(view.pending_blocks(), 0);
+
+    view.main_stored(None, &[(engine(1), ContentHash(101))]);
+    view.group_stored(1, &[engine(1)]);
+    view.group_stored(1, &[engine(1)]);
+    view.restarted();
+    assert_eq!(view.pending_blocks(), 1);
+    assert_eq!(view.retained_blocks(), 0);
+    view.group_removed(1, &[engine(1)]);
+    assert_eq!(view.pending_blocks(), 1);
+    assert_eq!(view.main_stored(None, &[(engine(1), ContentHash(101))]), 1);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(1, &[engine(1)]);
+    assert_eq!(view.retained_blocks(), 0);
+
+    view.main_stored(None, &[(engine(2), ContentHash(102))]);
+    view.group_stored(1, &[engine(2)]);
+    view.group_stored(1, &[engine(2)]);
+    view.restarted();
+    assert_eq!(view.main_stored(None, &[(engine(2), ContentHash(102))]), 1);
+    view.group_removed(1, &[engine(2)]);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(1, &[engine(2)]);
+    assert_eq!(view.retained_blocks(), 0);
+
+    view.main_stored(None, &[(engine(3), ContentHash(103))]);
+    view.group_stored(1, &[engine(3)]);
+    view.group_stored(1, &[engine(4)]);
+    view.group_stored(1, &[engine(4)]);
+    assert_eq!(view.main_stored(None, &[(engine(4), ContentHash(103))]), 1);
+    view.group_removed(1, &[engine(3)]);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(1, &[engine(4)]);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(1, &[engine(4)]);
+    assert_eq!(view.retained_blocks(), 0);
+}
+
+#[test]
+fn restarted_preserves_per_engine_copy_ownership_at_shared_prefix() {
+    let view = WorkerGroups::new();
+    view.learn(1, Some(WINDOW), 0);
+
+    view.main_stored(None, &[(engine(3), ContentHash(103))]);
+    view.group_stored(1, &[engine(3)]);
+    view.group_stored(1, &[engine(4)]);
+    view.group_stored(1, &[engine(4)]);
+    assert_eq!(view.main_stored(None, &[(engine(4), ContentHash(103))]), 1);
+    view.restarted();
+    assert_eq!(view.pending_blocks(), 2);
+    assert_eq!(view.retained_blocks(), 0);
+
+    view.group_removed(1, &[engine(3)]);
+    assert_eq!(view.pending_blocks(), 1);
+    view.group_removed(1, &[engine(3)]);
+    assert_eq!(view.pending_blocks(), 1);
+    view.group_removed(1, &[engine(4)]);
+    assert_eq!(view.pending_blocks(), 1);
+    view.group_removed(1, &[engine(4)]);
+    assert_eq!(view.pending_blocks(), 0);
+
+    view.main_stored(None, &[(engine(5), ContentHash(105))]);
+    view.group_stored(1, &[engine(5)]);
+    view.group_stored(1, &[engine(6)]);
+    view.group_stored(1, &[engine(6)]);
+    assert_eq!(view.main_stored(None, &[(engine(6), ContentHash(105))]), 1);
+    view.restarted();
+    assert_eq!(view.main_stored(None, &[(engine(5), ContentHash(105))]), 1);
+    assert_eq!(view.main_stored(None, &[(engine(6), ContentHash(105))]), 1);
+    view.group_removed(1, &[engine(6)]);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(1, &[engine(6)]);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(1, &[engine(5)]);
+    assert_eq!(view.retained_blocks(), 0);
+}
+
+#[test]
+fn reparenting_moves_and_merges_copy_counts_without_stranding_old_prefix() {
+    let view = WorkerGroups::new();
+    view.learn(1, Some(GroupKind::State), 0);
+
+    view.group_stored(1, &[engine(1)]);
+    view.group_stored(1, &[engine(1)]);
+    assert_eq!(
+        view.main_stored(
+            None,
+            &[(engine(0), ContentHash(100)), (engine(1), ContentHash(101))],
+        ),
+        1
+    );
+    view.main_stored(None, &[(engine(1), ContentHash(101))]);
+
+    let root_path = request_prefix_hashes(&[ContentHash(101)]);
+    let old_path = request_prefix_hashes(&[ContentHash(100), ContentHash(101)]);
+    assert_eq!(view.cap(&root_path, 1, 16).depth, 1);
+    assert_eq!(view.cap(&old_path, 2, 16).depth, 0);
+
+    view.group_removed(1, &[engine(1)]);
+    assert_eq!(view.retained_blocks(), 1);
+    assert_eq!(view.cap(&root_path, 1, 16).depth, 1);
+    view.group_removed(1, &[engine(1)]);
+    assert_eq!(view.retained_blocks(), 0);
+
+    view.main_stored(Some(engine(0)), &[(engine(2), ContentHash(101))]);
+    view.group_stored(1, &[engine(2)]);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(1, &[engine(2)]);
+    assert_eq!(view.retained_blocks(), 0);
+
+    view.main_stored(None, &[(engine(3), ContentHash(102))]);
+    view.group_stored(1, &[engine(3)]);
+    view.group_stored(1, &[engine(4)]);
+    view.group_stored(1, &[engine(4)]);
+    assert_eq!(
+        view.main_stored(Some(engine(0)), &[(engine(4), ContentHash(102))]),
+        1
+    );
+    view.main_stored(None, &[(engine(4), ContentHash(102))]);
+    view.group_removed(1, &[engine(4)]);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(1, &[engine(4)]);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(1, &[engine(3)]);
+    assert_eq!(view.retained_blocks(), 0);
+}
+
+#[test]
+fn restarted_respects_pending_cap_for_new_and_existing_hashes() {
+    let view = WorkerGroups::new();
+    view.learn(1, Some(WINDOW), 0);
+    view.learn(2, Some(WINDOW), 0);
+
+    let existing = SequenceHash(0);
+    let overflow = SequenceHash(PENDING_CAP as u64 + 1);
+    view.main_stored(
+        None,
+        &[(existing, ContentHash(100)), (overflow, ContentHash(101))],
+    );
+    view.group_stored(1, &[existing, overflow]);
+    view.group_stored(1, &[existing, overflow]);
+
+    let pending_hashes: Vec<SequenceHash> = (0..PENDING_CAP as u64).map(SequenceHash).collect();
+    assert_eq!(view.waiting(mask_of(2), &pending_hashes), PENDING_CAP);
+    assert_eq!(view.dropped_blocks(), 0);
+
+    view.restarted();
+    assert_eq!(view.pending_blocks(), PENDING_CAP);
+    assert_eq!(view.dropped_blocks(), 1);
+    assert_eq!(view.retained_blocks(), 0);
+
+    assert_eq!(view.main_stored(None, &[(overflow, ContentHash(101))]), 0);
+    assert_eq!(view.main_stored(None, &[(existing, ContentHash(100))]), 1);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(1, &[existing]);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(1, &[existing]);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(2, &[existing]);
+    assert_eq!(view.retained_blocks(), 0);
+}
+
+#[test]
+fn shared_prefix_survives_until_third_engine_hash_is_removed() {
+    let view = WorkerGroups::new();
+    view.learn(1, Some(WINDOW), 0);
+
+    view.main_stored(None, &[(engine(0), ContentHash(100))]);
+    view.main_stored(None, &[(engine(1), ContentHash(100))]);
+    view.main_stored(None, &[(engine(2), ContentHash(100))]);
+    view.group_stored(1, &[engine(0), engine(1), engine(2)]);
+    assert_eq!(view.retained_blocks(), 1);
+
+    view.group_removed(1, &[engine(0)]);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(1, &[engine(1)]);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(1, &[engine(2)]);
+    assert_eq!(view.retained_blocks(), 0);
+}
+
+#[test]
+fn removing_pending_hash_from_unrelated_group_preserves_pending_and_copies() {
+    let view = WorkerGroups::new();
+    view.learn(1, Some(WINDOW), 0);
+    view.learn(2, Some(WINDOW), 0);
+
+    view.group_stored(1, &[engine(0)]);
+    view.group_removed(2, &[engine(0)]);
+    assert_eq!(view.pending_blocks(), 1);
+    view.group_removed(1, &[engine(0)]);
+    assert_eq!(view.pending_blocks(), 0);
+
+    view.group_stored(1, &[engine(1)]);
+    view.group_stored(1, &[engine(1)]);
+    view.group_removed(2, &[engine(1)]);
+    assert_eq!(view.pending_blocks(), 1);
+    view.group_removed(1, &[engine(1)]);
+    assert_eq!(view.pending_blocks(), 1);
+    view.group_removed(1, &[engine(1)]);
+    assert_eq!(view.pending_blocks(), 0);
+}
