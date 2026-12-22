@@ -5438,7 +5438,41 @@ fn muse_spark_invalid_clips_refuse_without_large_allocations() {
 
 #[test]
 fn muse_spark_multi_strip_stride2_avoids_per_strip_allocations() {
+    use std::process::Command;
+
+    use common::counting_alloc::{record, recorded};
     use llm_multimodal::audio::{DecodedAudio, MuseSparkAudioProcessor};
+
+    const CHILD: &str = "SMG_MUSE_SPARK_STRIDE2_PIN_CHILD";
+    const PINNED_CAP_BYTES: usize = 2 * 1024 * 1024;
+    let Some(completed) = std::env::var_os(CHILD) else {
+        // Pin SMG_AUDIO_MAX_DECODED_BYTES in a child process so a low host cap cannot refuse
+        // the 8-strip 16 kHz clip (1,572,864 resampled bytes).
+        let dir = tempfile::tempdir().expect("completion directory");
+        let completed = dir.path().join("completed");
+        let output = Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "muse_spark_multi_strip_stride2_avoids_per_strip_allocations",
+                "--nocapture",
+            ])
+            .env(CHILD, &completed)
+            .env("SMG_AUDIO_MAX_DECODED_BYTES", PINNED_CAP_BYTES.to_string())
+            .output()
+            .expect("run muse_spark stride2 pin child");
+        assert!(
+            output.status.success(),
+            "muse_spark stride2 child failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            completed.exists(),
+            "muse_spark stride2 child did not finish"
+        );
+        return;
+    };
 
     let _window = window();
     let processor = MuseSparkAudioProcessor::default();
@@ -5488,13 +5522,17 @@ fn muse_spark_multi_strip_stride2_avoids_per_strip_allocations() {
             .collect(),
         sample_rate: 96_000,
     };
-    let (out_96k, count_96k) =
-        counted(|| processor.preprocess_decoded(std::slice::from_ref(&clip_96k)));
+    let recording = record();
+    let out_96k = processor.preprocess_decoded(std::slice::from_ref(&clip_96k));
+    drop(recording);
+    let (sizes, _) = recorded();
     assert!(!out_96k.expect("96 kHz").encoder_input.as_f32().is_empty());
+    // Strip alone is < 2 * LARGE; strip + deinterleave scratch would exceed 2 * LARGE.
     assert!(
-        count_96k.bytes < 500_000,
-        "96 -> 24 kHz (orig_freq=4) reserved unexpected scratch bytes: {count_96k:?}"
+        sizes.iter().all(|&s| s < 2 * LARGE),
+        "96 -> 24 kHz (orig_freq=4) grew the strip allocation: {sizes:?}"
     );
+    std::fs::write(&completed, b"ok").expect("record child completion");
 }
 
 /// Uncompressed baseline RGB8 TIFF decodes straight into the warm byte pool with zero large
