@@ -7813,10 +7813,14 @@ async fn completion_does_not_grant_starved_first_fit_ticket_while_worker_load_pa
             panic_any("worker load panics during sizing");
         }
     });
+    let fitting_facts = RequestFacts {
+        prompt_tokens: 10,
+        ..facts
+    };
     let Step::Answer(Decision::Queue(q2)) = step(
         engine.under(&doc),
         &room,
-        &facts,
+        &fitting_facts,
         FIRST,
         None,
         None,

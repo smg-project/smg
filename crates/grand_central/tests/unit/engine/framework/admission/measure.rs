@@ -1100,3 +1100,511 @@ fn fits_retries_when_completed_restate_updates_earlier_rule() {
     assert_eq!(member.load.restating.load(SeqCst), before + 2);
     assert!(room.load_limits.fits(of(100), FIRST));
 }
+
+fn assert_matches_oracle(limits: &LoadLimits, levels: usize, parts: &[Part], ctx: &str) {
+    for lv in 0..levels {
+        assert_eq!(
+            limits.measure(lv),
+            sizing_tests::linear_oracle_measure(limits, lv),
+            "measure mismatch at level {lv} ({ctx})"
+        );
+        for &part in parts {
+            for rejudge in [true, false] {
+                assert_eq!(
+                    limits.taken_on(0, (lv, part), rejudge),
+                    sizing_tests::linear_oracle_taken_on(limits, 0, (lv, part), rejudge),
+                    "taken_on mismatch at level {lv} part={part:?} rejudge={rejudge} ({ctx})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn segtree_matches_linear_scan_across_rules_levels_churn_share_and_panics() {
+    let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    // 1. Dual (tokens, uncached) rules + multi-level bands + churn/recycle + NOT_READY + unreported.
+    let whole_tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rem_tally = Arc::new(DispatchCredit::new(SentSettings {
+        uncached_floor: Some(16),
+        ..SentSettings::default()
+    }));
+    let (wt, rt) = (Arc::clone(&whole_tally), Arc::clone(&rem_tally));
+    let entry = BandTerms {
+        bands: (-100, -11),
+        limit_percent: 60,
+        queue_order: QueueOrder::FirstFit,
+        ..BandTerms::default()
+    };
+    let hold = Hold {
+        enforce: true,
+        share: Hold::FOLLOWS,
+        entries: BandEntries::of([entry]),
+        ..COUNT_ONLY
+    };
+    let mut room = room_holding(
+        hold,
+        move |_| {
+            let tokens = LoadLimitRule {
+                reopen: 50,
+                ..load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&wt))
+            };
+            let uncached = LoadLimitRule {
+                index: 1,
+                reopen: 50,
+                uncached: 1.0,
+                left: Some(Arc::clone(&rt)),
+                ..load_limit(&[], 500.0, None)
+            };
+            vec![tokens, uncached]
+        },
+        16,
+    );
+    room.load_limits.waits(true);
+    let mut now = Instant::now();
+    let all_workers = Arc::clone(&room.workers);
+    let all_ids = room.ids.clone();
+    let mut active: Vec<usize> = (0..16).collect();
+    let restaff = |room: &mut Room, active: &[usize], report_all: bool, at: Instant| {
+        let ws: Arc<[Arc<dyn Worker>]> = active
+            .iter()
+            .map(|&i| Arc::clone(&all_workers[i]))
+            .collect();
+        let ids: Vec<_> = active.iter().map(|&i| all_ids[i]).collect();
+        let mut pairs = Vec::new();
+        for (pos, &orig) in active.iter().enumerate() {
+            if report_all || orig % 3 != 0 {
+                pairs.push((pos, 0));
+            }
+        }
+        room.workers = ws;
+        room.ids = ids;
+        let loads = room.loads(&pairs, at);
+        room.staffed(&loads, at);
+    };
+    room.admitted.turn(|| 2, &room.clock, now);
+    restaff(&mut room, &active, true, now);
+
+    let probe_parts = [
+        Part {
+            tokens: 1,
+            uncached: 1,
+            output: 0,
+        },
+        Part {
+            tokens: 100,
+            uncached: 50,
+            output: 0,
+        },
+        Part {
+            tokens: 300,
+            uncached: 200,
+            output: 0,
+        },
+        Part {
+            tokens: 500,
+            uncached: 500,
+            output: 0,
+        },
+        Part {
+            tokens: 600,
+            uncached: 300,
+            output: 0,
+        },
+        Part {
+            tokens: 1000,
+            uncached: 0,
+            output: 0,
+        },
+        Part {
+            tokens: 1001,
+            uncached: 501,
+            output: 0,
+        },
+    ];
+    let mut live_seeds: Vec<u64> = Vec::new();
+    let mut seed = 1_u64;
+    for step in 0..240_usize {
+        now += Duration::from_millis(5);
+        match next() % 10 {
+            0..=3 => {
+                let w = usize::try_from(next() % room.workers.len() as u64).unwrap_or(0);
+                let tokens = u32::try_from(20 + next() % 400).unwrap_or(20);
+                let uncached = u32::try_from(next() % u64::from(tokens + 1)).unwrap_or(0);
+                let part = Part {
+                    tokens,
+                    uncached,
+                    output: 0,
+                };
+                if room.pick(seed, w, part) {
+                    live_seeds.push(seed);
+                    seed += 1;
+                }
+            }
+            4..=5 if !live_seeds.is_empty() => {
+                let idx = usize::try_from(next() % live_seeds.len() as u64).unwrap_or(0);
+                let k = live_seeds.swap_remove(idx);
+                if next().is_multiple_of(2) {
+                    room.admitted.unbook(Key::Seed(k), FIRST);
+                } else {
+                    let w = usize::try_from(next() % room.workers.len() as u64).unwrap_or(0);
+                    let tokens = u32::try_from(20 + next() % 300).unwrap_or(20);
+                    room.admitted.sent_booked(
+                        (0, Key::Seed(k)),
+                        FIRST,
+                        (room.ids[w], 0),
+                        (
+                            Part {
+                                tokens,
+                                uncached: 0,
+                                output: 0,
+                            },
+                            Some(16),
+                        ),
+                    );
+                }
+            }
+            6 => {
+                let hosts = match next() % 3 {
+                    0 => 1,
+                    1 => 2,
+                    _ => 3,
+                };
+                room.admitted.turn(|| hosts, &room.clock, now);
+            }
+            7 => {
+                let w = usize::try_from(next() % room.workers.len() as u64).unwrap_or(0);
+                let status = if next().is_multiple_of(2) {
+                    WorkerStatus::Ready
+                } else {
+                    WorkerStatus::NotReady
+                };
+                room.workers[w].set_status(status);
+                room.admitted.swept(&room.clock, now);
+            }
+            8 => {
+                if active.len() > 6 && next().is_multiple_of(2) {
+                    let drop_at = usize::try_from(next() % active.len() as u64).unwrap_or(0);
+                    active.remove(drop_at);
+                } else if active.len() < 16 {
+                    if let Some(missing) = (0..16).find(|i| !active.contains(i)) {
+                        active.push(missing);
+                    }
+                }
+                restaff(&mut room, &active, next().is_multiple_of(2), now);
+            }
+            _ => {
+                room.admitted.swept(&room.clock, now);
+            }
+        }
+        assert_matches_oracle(
+            &room.load_limits,
+            2,
+            &probe_parts,
+            &format!("dual step={step}"),
+        );
+    }
+
+    // 2. Heterogeneous running-window capacities including `cap == INF`, plus panic/recovery.
+    let rw_room = room_holding(
+        sizing(COUNT_ONLY),
+        |_| {
+            vec![
+                LoadLimitRule {
+                    capacity: Some(OwnLimit::RunningWindow),
+                    rest: 100,
+                    ..load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, None)
+                },
+                LoadLimitRule {
+                    index: 1,
+                    ..load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None)
+                },
+            ]
+        },
+        4,
+    );
+    rw_room.load_limits.waits(true);
+    let rw_snapshot = |windows: [i32; 4], at: Instant| {
+        let reports = windows.into_iter().enumerate().map(|(w, win)| {
+            let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+            report.sampled_at = Some(at);
+            report.loads[0].max_running_requests = win;
+            (rw_room.workers[w].url().to_owned(), report)
+        });
+        LoadSnapshot::from_loads_for_test(reports.collect())
+    };
+    rw_room.staffed(&rw_snapshot([200, 500, 0, 300], now), now);
+    let rw_parts = [of(10), of(200), of(201), of(400), of(600)];
+    assert_matches_oracle(&rw_room.load_limits, 1, &rw_parts, "rw with cap=INF");
+
+    // Give worker 2 a finite window, then panic and recover worker 0.
+    let t1 = now + Duration::from_secs(1);
+    rw_room.staffed(&rw_snapshot([200, 500, 150, 300], t1), t1);
+    assert!(rw_room.pick(1, 0, of(100)));
+    assert!(rw_room.pick(2, 1, of(250)));
+    assert_matches_oracle(&rw_room.load_limits, 1, &rw_parts, "rw all finite");
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let armed_cb = Arc::clone(&armed);
+    let w0_url = rw_room.workers[0].url().to_owned();
+    let _hook = load_panics::on_worker_load(move |w| {
+        if armed_cb.load(SeqCst) && w.url() == w0_url {
+            std::panic::panic_any("injected worker 0 load panic");
+        }
+    });
+    rw_room.workers[0].increment_load();
+    assert_matches_oracle(&rw_room.load_limits, 1, &rw_parts, "rw after panic");
+    armed.store(false, SeqCst);
+    rw_room
+        .admitted
+        .swept(&rw_room.clock, now + Duration::from_secs(2));
+    assert_matches_oracle(&rw_room.load_limits, 1, &rw_parts, "rw after recovery");
+
+    // 3. Hybrid sends+request and pure report+request rules with share changes and hear_no_report.
+    let req_hold = Hold {
+        enforce: true,
+        share: Hold::FOLLOWS,
+        entries: BandEntries::of([entry]),
+        ..COUNT_ONLY
+    };
+    let req_room = room_holding(
+        req_hold,
+        |_| {
+            let hybrid = LoadLimitRule {
+                reopen: 50,
+                request_terms: super::super::RequestTerms {
+                    prompt: 0.0,
+                    output: 1.0,
+                },
+                ..load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, None)
+            };
+            let pure_req = LoadLimitRule {
+                index: 1,
+                reopen: 50,
+                loads: true,
+                request_terms: super::super::RequestTerms {
+                    prompt: 1.0,
+                    output: 0.5,
+                },
+                ..load_limit(&[(CostTerm::Load(LoadField::Running), 100.0)], 800.0, None)
+            };
+            vec![hybrid, pure_req]
+        },
+        6,
+    );
+    req_room.load_limits.waits(true);
+    let t2 = now + Duration::from_secs(3);
+    req_room.admitted.turn(|| 2, &req_room.clock, t2);
+    let loads = req_room.loads(&[(0, 0), (1, 2), (2, 4), (3, 6), (4, 1), (5, 7)], t2);
+    req_room.staffed(&loads, t2);
+    let req_parts = [
+        Part {
+            tokens: 0,
+            uncached: 0,
+            output: 0,
+        },
+        Part {
+            tokens: 100,
+            uncached: 0,
+            output: 50,
+        },
+        Part {
+            tokens: 400,
+            uncached: 0,
+            output: 300,
+        },
+        Part {
+            tokens: 700,
+            uncached: 0,
+            output: 200,
+        },
+        Part {
+            tokens: 1001,
+            uncached: 0,
+            output: 10,
+        },
+    ];
+    assert_matches_oracle(&req_room.load_limits, 2, &req_parts, "req initial");
+    for step in 0..40_usize {
+        let at = t2 + Duration::from_millis(10 * (step as u64 + 1));
+        match step % 4 {
+            0 => {
+                let w = step % 6;
+                let _ = req_room.pick(
+                    step as u64 + 1,
+                    w,
+                    Part {
+                        tokens: 150,
+                        uncached: 0,
+                        output: 50,
+                    },
+                );
+            }
+            1 => {
+                let hosts = if step % 8 == 1 { 1 } else { 3 };
+                req_room.admitted.turn(|| hosts, &req_room.clock, at);
+            }
+            2 => {
+                let loads = req_room.loads(
+                    &[
+                        (0, (step % 5) as i32),
+                        (1, 3),
+                        (2, 6),
+                        (3, 1),
+                        (4, 7),
+                        (5, 0),
+                    ],
+                    at,
+                );
+                req_room.staffed(&loads, at);
+            }
+            _ => {
+                req_room.admitted.unbook(Key::Seed(step as u64 - 2), FIRST);
+            }
+        }
+        assert_matches_oracle(
+            &req_room.load_limits,
+            2,
+            &req_parts,
+            &format!("req step={step}"),
+        );
+    }
+    req_room.admitted.hear_no_report();
+    assert_matches_oracle(&req_room.load_limits, 2, &req_parts, "req hear_no_report");
+}
+
+#[test]
+fn segtree_search_probes_scale_logarithmically_with_worker_count() {
+    for workers in [64_usize, 512, 4096] {
+        let log_w = workers.ilog2() as usize;
+        // Single-rule pool where only the last worker (index W - 1) has 600 room.
+        let room = limited(COUNT_ONLY, TOKENS, workers);
+        for w in 0..workers {
+            let used = if w + 1 == workers { 400 } else { 900 };
+            assert!(room.pick(w as u64 + 1, w, of(used)));
+        }
+        assert_eq!(room.load_limits.measure(0).room, 600.0, "w={workers}");
+
+        sizing_tests::reset_probes();
+        assert!(!room.load_limits.fits(of(601), FIRST), "w={workers}");
+        assert_eq!(
+            sizing_tests::probes(),
+            0,
+            "failed fit must reject at root in O(1) (w={workers})"
+        );
+
+        sizing_tests::reset_probes();
+        assert!(room.load_limits.fits(of(500), FIRST), "w={workers}");
+        let single_hit = sizing_tests::probes();
+        assert!(
+            single_hit <= log_w + 1,
+            "succeeding fit targeting last worker of {workers} probed {single_hit} nodes (expected <= {})",
+            log_w + 1
+        );
+
+        // Dual-rule (tokens, uncached) pool where workers 0..W-1 fail uncached and only W-1 fits.
+        let wt = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let rt = Arc::new(DispatchCredit::new(SentSettings {
+            uncached_floor: Some(16),
+            ..SentSettings::default()
+        }));
+        let (w_rule, r_rule) = (Arc::clone(&wt), Arc::clone(&rt));
+        let dual = room_holding(
+            sizing(COUNT_ONLY),
+            move |_| {
+                vec![
+                    load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&w_rule)),
+                    LoadLimitRule {
+                        index: 1,
+                        uncached: 1.0,
+                        left: Some(Arc::clone(&r_rule)),
+                        ..load_limit(&[], 500.0, None)
+                    },
+                ]
+            },
+            workers,
+        );
+        dual.load_limits.waits(true);
+        restated(&dual);
+        for w in 0..workers {
+            let part = if w + 1 == workers {
+                Part {
+                    tokens: 400,
+                    uncached: 100,
+                    output: 0,
+                }
+            } else {
+                Part {
+                    tokens: 100,
+                    uncached: 450,
+                    output: 0,
+                }
+            };
+            assert!(dual.pick(w as u64 + 1, w, part));
+        }
+        let _ = dual.load_limits.measure(0);
+
+        sizing_tests::reset_probes();
+        assert!(
+            dual.load_limits.fits(
+                Part {
+                    tokens: 300,
+                    uncached: 300,
+                    output: 0,
+                },
+                FIRST,
+            ),
+            "w={workers}"
+        );
+        let dual_hit = sizing_tests::probes();
+        assert!(
+            dual_hit <= log_w + 1,
+            "dual-rule fit targeting last worker of {workers} probed {dual_hit} nodes (expected <= {})",
+            log_w + 1
+        );
+
+        sizing_tests::reset_probes();
+        assert!(
+            !dual.load_limits.fits(
+                Part {
+                    tokens: 300,
+                    uncached: 401,
+                    output: 0,
+                },
+                FIRST,
+            ),
+            "w={workers}"
+        );
+        assert_eq!(
+            sizing_tests::probes(),
+            0,
+            "dual-rule failed fit ruled out by rule 1 must reject at root (w={workers})"
+        );
+
+        sizing_tests::reset_probes();
+        assert!(
+            !dual.load_limits.fits(
+                Part {
+                    tokens: 601,
+                    uncached: 100,
+                    output: 0,
+                },
+                FIRST,
+            ),
+            "w={workers}"
+        );
+        let dual_split_miss = sizing_tests::probes();
+        assert!(
+            dual_split_miss <= 2 * log_w + 2,
+            "dual-rule split miss on {workers} workers probed {dual_split_miss} nodes (expected <= {})",
+            2 * log_w + 2
+        );
+    }
+}
