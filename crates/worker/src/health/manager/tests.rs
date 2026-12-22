@@ -10916,3 +10916,101 @@ async fn status_bounce_before_accelerated_probe_preserves_liveness_cooldown() {
 
     manager.shutdown().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn contact_probe_overwriting_queued_deadline_does_not_renew_liveness_cooldown() {
+    use crate::runtime::StallReason;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let conn = GatedProbeConnection::new(true, None, None);
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://contact-overwrites-queued:1")
+            .connection_mode(ConnectionMode::Grpc)
+            .engine_connection(conn.clone())
+            .health_config(HealthCheckConfig {
+                check_interval_secs: 60,
+                timeout_secs: 5,
+                failure_threshold: 3,
+                success_threshold: 1,
+                ..HealthCheckConfig::default()
+            })
+            .connect_signal_tx(registry.connect_signal_sender())
+            .build(),
+    );
+    let worker_id = registry.register(Arc::clone(&worker)).unwrap();
+
+    let mut manager = WorkerManager::start_with_sink(
+        Arc::clone(&registry),
+        Arc::clone(&registry) as Arc<dyn HealthSink>,
+        WorkerManagerConfig {
+            default_check_interval_secs: 60,
+            remove_unhealthy: UnhealthyRemovalScope::Disabled,
+        },
+        None,
+    );
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_secs(1),
+        "registration probe did not ready worker",
+        || worker.status() == WorkerStatus::Ready && conn.health_calls() == 1,
+    )
+    .await;
+
+    // t=0: accelerated failure leaves worker Ready and queues the next probe at t=5.
+    let t0 = tokio::time::Instant::now();
+    conn.set_healthy(false);
+    assert!(worker.set_stall(Some(StallReason::Unreachable)));
+    wait_until(
+        t0 + Duration::from_millis(100),
+        "t=0 veto did not trigger immediate failure probe",
+        || conn.health_calls() == 2,
+    )
+    .await;
+
+    // t=1: move to NotReady while the queued t=5 deadline stays scheduled.
+    tokio::time::sleep_until(t0 + Duration::from_secs(1)).await;
+    assert_eq!(
+        registry.transition_status(&worker_id, WorkerStatus::NotReady),
+        Some((WorkerStatus::Ready, WorkerStatus::NotReady))
+    );
+
+    // t=2: contact while NotReady queues a contact probe at t=2; promoting back to Ready before
+    // yielding makes it launch as Ready with a non-matching scheduled_due, so it must not renew
+    // not_before to t=7.
+    tokio::time::sleep_until(t0 + Duration::from_secs(2)).await;
+    assert_eq!(worker.stall_reason(), Some(StallReason::Unreachable));
+    conn.set_healthy(true);
+    liveness::on_contact(&worker);
+    assert_eq!(worker.stall_reason(), None);
+    assert_eq!(
+        registry.transition_status(&worker_id, WorkerStatus::Ready),
+        Some((WorkerStatus::NotReady, WorkerStatus::Ready))
+    );
+
+    wait_until(
+        t0 + Duration::from_secs(2) + Duration::from_millis(100),
+        "t=2 contact probe did not run immediately",
+        || conn.health_calls() == 3 && worker.status() == WorkerStatus::Ready,
+    )
+    .await;
+
+    // t=3: fresh veto must wait for the original t=0 cooldown until t=5, not t=7.
+    tokio::time::sleep_until(t0 + Duration::from_secs(3)).await;
+    conn.set_healthy(false);
+    assert!(worker.set_stall(Some(StallReason::Unreachable)));
+
+    tokio::time::sleep_until(t0 + Duration::from_secs(4) + Duration::from_millis(900)).await;
+    assert_eq!(
+        conn.health_calls(),
+        3,
+        "t=3 veto must wait for the original t=0 cooldown until t=5"
+    );
+
+    wait_until(
+        t0 + Duration::from_secs(5) + Duration::from_millis(100),
+        "t=3 veto did not probe at t=5 (contact probe must not renew cooldown to t=7)",
+        || conn.health_calls() == 4,
+    )
+    .await;
+
+    manager.shutdown().await;
+}
