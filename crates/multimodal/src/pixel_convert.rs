@@ -1753,30 +1753,36 @@ pub(crate) mod avx2 {
         }};
     }
 
+    macro_rules! write_bf16_affine_vec_body {
+        ($dst:expr, $src:expr, $sl:expr, $ic:expr, $bias:expr, $lo:expr, $mul_add:ident) => {{
+            let (chunks32, rest32) = $src.as_chunks::<32>();
+            let (out64, out_rest64) = $dst.as_chunks_mut::<64>();
+            for (chunk, out) in chunks32.iter().zip(out64.iter_mut()) {
+                let [c0, c1]: [[u8; 16]; 2] = bytemuck::must_cast(*chunk);
+                *out = bytemuck::must_cast([
+                    bf16_words_eo!(c0, $sl, $ic, $bias, $lo, $mul_add),
+                    bf16_words_eo!(c1, $sl, $ic, $bias, $lo, $mul_add),
+                ]);
+            }
+            let (chunks16, rest) = rest32.as_chunks::<16>();
+            let (out32, out_rest) = out_rest64.as_chunks_mut::<32>();
+            for (chunk, out) in chunks16.iter().zip(out32.iter_mut()) {
+                *out = bf16_words_eo!(*chunk, $sl, $ic, $bias, $lo, $mul_add);
+            }
+            if !rest.is_empty() {
+                let w = bf16_words_eo!(load_head::<16>(rest), $sl, $ic, $bias, $lo, $mul_add);
+                store_head(out_rest, &w);
+            }
+        }};
+    }
+
     macro_rules! write_bf16_affine_body {
         ($dst:expr, $src:expr, $slope:expr, $intercept:expr, $mul_add:ident) => {{
             let n = $src.len().min($dst.len() / 2);
             let (src, dst) = (&$src[..n], &mut $dst[..n * 2]);
             let (sl, ic) = (_mm256_set1_ps($slope), _mm256_set1_ps($intercept));
             let (bias, lo) = (_mm256_set1_epi32(0x8000), _mm256_set1_epi32(0xffff));
-            let (chunks32, rest32) = src.as_chunks::<32>();
-            let (out64, out_rest64) = dst.as_chunks_mut::<64>();
-            for (chunk, out) in chunks32.iter().zip(out64.iter_mut()) {
-                let [c0, c1]: [[u8; 16]; 2] = bytemuck::must_cast(*chunk);
-                *out = bytemuck::must_cast([
-                    bf16_words_eo!(c0, sl, ic, bias, lo, $mul_add),
-                    bf16_words_eo!(c1, sl, ic, bias, lo, $mul_add),
-                ]);
-            }
-            let (chunks16, rest) = rest32.as_chunks::<16>();
-            let (out32, out_rest) = out_rest64.as_chunks_mut::<32>();
-            for (chunk, out) in chunks16.iter().zip(out32.iter_mut()) {
-                *out = bf16_words_eo!(*chunk, sl, ic, bias, lo, $mul_add);
-            }
-            if !rest.is_empty() {
-                let w = bf16_words_eo!(load_head::<16>(rest), sl, ic, bias, lo, $mul_add);
-                store_head(out_rest, &w);
-            }
+            write_bf16_affine_vec_body!(dst, src, sl, ic, bias, lo, $mul_add);
         }};
     }
 
@@ -1792,23 +1798,19 @@ pub(crate) mod avx2 {
         };
     }
 
-    macro_rules! write_bf16_affine_twin_body {
-        ($dst0:expr, $dst1:expr, $src:expr, $slope:expr, $intercept:expr, $mul_add:ident) => {{
-            let n = $src.len().min($dst0.len() / 2).min($dst1.len() / 2);
-            let (src, dst0, dst1) = (&$src[..n], &mut $dst0[..n * 2], &mut $dst1[..n * 2]);
-            let (sl, ic) = (_mm256_set1_ps($slope), _mm256_set1_ps($intercept));
-            let (bias, lo) = (_mm256_set1_epi32(0x8000), _mm256_set1_epi32(0xffff));
-            let (chunks32, rest32) = src.as_chunks::<32>();
-            let (out0_64, out0_rest64) = dst0.as_chunks_mut::<64>();
-            let (out1_64, out1_rest64) = dst1.as_chunks_mut::<64>();
+    macro_rules! write_bf16_affine_twin_vec_body {
+        ($dst0:expr, $dst1:expr, $src:expr, $sl:expr, $ic:expr, $bias:expr, $lo:expr, $mul_add:ident) => {{
+            let (chunks32, rest32) = $src.as_chunks::<32>();
+            let (out0_64, out0_rest64) = $dst0.as_chunks_mut::<64>();
+            let (out1_64, out1_rest64) = $dst1.as_chunks_mut::<64>();
             for (chunk, (o0, o1)) in chunks32
                 .iter()
                 .zip(out0_64.iter_mut().zip(out1_64.iter_mut()))
             {
                 let [c0, c1]: [[u8; 16]; 2] = bytemuck::must_cast(*chunk);
                 let w: [u8; 64] = bytemuck::must_cast([
-                    bf16_words_eo!(c0, sl, ic, bias, lo, $mul_add),
-                    bf16_words_eo!(c1, sl, ic, bias, lo, $mul_add),
+                    bf16_words_eo!(c0, $sl, $ic, $bias, $lo, $mul_add),
+                    bf16_words_eo!(c1, $sl, $ic, $bias, $lo, $mul_add),
                 ]);
                 *o0 = w;
                 *o1 = w;
@@ -1820,15 +1822,25 @@ pub(crate) mod avx2 {
                 .iter()
                 .zip(out0_32.iter_mut().zip(out1_32.iter_mut()))
             {
-                let w = bf16_words_eo!(*chunk, sl, ic, bias, lo, $mul_add);
+                let w = bf16_words_eo!(*chunk, $sl, $ic, $bias, $lo, $mul_add);
                 *o0 = w;
                 *o1 = w;
             }
             if !rest.is_empty() {
-                let w = bf16_words_eo!(load_head::<16>(rest), sl, ic, bias, lo, $mul_add);
+                let w = bf16_words_eo!(load_head::<16>(rest), $sl, $ic, $bias, $lo, $mul_add);
                 store_head(out0_rest, &w);
                 store_head(out1_rest, &w);
             }
+        }};
+    }
+
+    macro_rules! write_bf16_affine_twin_body {
+        ($dst0:expr, $dst1:expr, $src:expr, $slope:expr, $intercept:expr, $mul_add:ident) => {{
+            let n = $src.len().min($dst0.len() / 2).min($dst1.len() / 2);
+            let (src, dst0, dst1) = (&$src[..n], &mut $dst0[..n * 2], &mut $dst1[..n * 2]);
+            let (sl, ic) = (_mm256_set1_ps($slope), _mm256_set1_ps($intercept));
+            let (bias, lo) = (_mm256_set1_epi32(0x8000), _mm256_set1_epi32(0xffff));
+            write_bf16_affine_twin_vec_body!(dst0, dst1, src, sl, ic, bias, lo, $mul_add);
         }};
     }
 
@@ -1922,57 +1934,18 @@ pub(crate) mod avx2 {
                         .enumerate()
                         {
                             let (d0, d1) = dst_ch.split_at_mut(plane_bytes);
-                            let (chunks32, rest32) = src_u8.as_chunks::<32>();
                             if $temporal == 2 && $twin {
                                 #[cfg(test)]
                                 if $patch == 14 {
                                     super::twin14_probe::record();
                                 }
-                                let (o0_64, o0_rest) = d0.as_chunks_mut::<64>();
-                                let (o1_64, o1_rest) = d1.as_chunks_mut::<64>();
-                                for (c32, (o0, o1)) in
-                                    chunks32.iter().zip(o0_64.iter_mut().zip(o1_64.iter_mut()))
-                                {
-                                    let [c0, c1]: [[u8; 16]; 2] = bytemuck::must_cast(*c32);
-                                    let w: [u8; 64] = bytemuck::must_cast([
-                                        bf16_words_eo!(c0, sl[ch], ic[ch], bias, lo, $mul_add),
-                                        bf16_words_eo!(c1, sl[ch], ic[ch], bias, lo, $mul_add),
-                                    ]);
-                                    *o0 = w;
-                                    *o1 = w;
-                                }
-                                if !rest32.is_empty() {
-                                    let w = bf16_words_eo!(
-                                        load_head::<16>(rest32),
-                                        sl[ch],
-                                        ic[ch],
-                                        bias,
-                                        lo,
-                                        $mul_add
-                                    );
-                                    store_head(o0_rest, &w);
-                                    store_head(o1_rest, &w);
-                                }
+                                write_bf16_affine_twin_vec_body!(
+                                    d0, d1, src_u8, sl[ch], ic[ch], bias, lo, $mul_add
+                                );
                             } else {
-                                let (o0_64, o0_rest) = d0.as_chunks_mut::<64>();
-                                for (c32, o0) in chunks32.iter().zip(o0_64.iter_mut()) {
-                                    let [c0, c1]: [[u8; 16]; 2] = bytemuck::must_cast(*c32);
-                                    *o0 = bytemuck::must_cast([
-                                        bf16_words_eo!(c0, sl[ch], ic[ch], bias, lo, $mul_add),
-                                        bf16_words_eo!(c1, sl[ch], ic[ch], bias, lo, $mul_add),
-                                    ]);
-                                }
-                                if !rest32.is_empty() {
-                                    let w = bf16_words_eo!(
-                                        load_head::<16>(rest32),
-                                        sl[ch],
-                                        ic[ch],
-                                        bias,
-                                        lo,
-                                        $mul_add
-                                    );
-                                    store_head(o0_rest, &w);
-                                }
+                                write_bf16_affine_vec_body!(
+                                    d0, src_u8, sl[ch], ic[ch], bias, lo, $mul_add
+                                );
                                 if $temporal == 2 {
                                     d1.copy_from_slice(d0);
                                 }
