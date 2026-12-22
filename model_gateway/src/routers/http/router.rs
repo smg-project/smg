@@ -3709,21 +3709,24 @@ impl RouterTrait for Router {
         model_id: &str,
     ) -> Response {
         let model = ResolvedModel::new(&self.worker_registry, model_id);
-        if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
-            let served = model.id();
-            if !self.has_selection_candidates(served, Some(scope)) {
-                let refusal = self.report_refusal(
-                    "Router::route_typed_request",
-                    served,
-                    placement_response(served, Some(scope), PlacementFailure::NoCandidates),
-                );
-                self.begin_route("/v1/chat/completions", served, body.stream)
-                    .answered_typed(&refusal, Instant::now());
-                return refusal;
-            }
-        }
         let mut body = Arc::unwrap_or_clone(body);
-        if let Err(refusal) = model.prepare_chat(&mut body) {
+        let streaming = body.stream;
+        let check_scope = |served: &str| {
+            if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
+                if !self.has_selection_candidates(served, Some(scope)) {
+                    let refusal = self.report_refusal(
+                        "Router::route_typed_request",
+                        served,
+                        placement_response(served, Some(scope), PlacementFailure::NoCandidates),
+                    );
+                    self.begin_route("/v1/chat/completions", served, streaming)
+                        .answered_typed(&refusal, Instant::now());
+                    return Err(refusal);
+                }
+            }
+            Ok(())
+        };
+        if let Err(refusal) = model.prepare_chat(&mut body, check_scope) {
             return refusal;
         }
         self.route_resolved_request(

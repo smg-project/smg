@@ -3542,7 +3542,7 @@ impl RouterTrait for PDRouter {
         }
         let model = ResolvedModel::new(&self.worker_registry, model_id);
         let mut body = Arc::unwrap_or_clone(body);
-        if let Err(refusal) = model.prepare_chat(&mut body) {
+        if let Err(refusal) = model.prepare_chat(&mut body, |_| Ok(())) {
             return refusal;
         }
         self.route_pd(headers, Some(tenant_meta), tenant_meta, body, &model)
