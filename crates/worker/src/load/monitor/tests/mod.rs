@@ -6061,3 +6061,58 @@ fn incompatible_replacement_sweep_during_pre_deindex_pause_does_not_readmit_wedg
         "subsequent sweep on live drained MLX replacement clears inherited Wedged"
     );
 }
+
+#[tokio::test]
+async fn poll_mode_for_unsuppresses_fallback_poll_when_primary_failed_or_unreachable() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        10,
+        false,
+        false,
+    ));
+    let worker = Arc::new(
+        BasicWorkerBuilder::new("grpc://pushed-fallback.invalid:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .health_config(crate::test_support::no_health_check())
+            .build(),
+    ) as Arc<dyn Worker>;
+    registry.register(Arc::clone(&worker)).expect("register");
+    let t0 = Instant::now();
+    monitor.apply_pushed_load(&worker, 0, &pushed(1), t0);
+    let interval = Duration::from_secs(10);
+    assert_eq!(
+        monitor.poll_mode_for(&worker, t0 + Duration::from_secs(1), interval),
+        PollMode::Suppressed
+    );
+
+    let rt = worker.runtime_state().expect("runtime");
+    rt.note_transport_failure();
+    assert_eq!(
+        monitor.poll_mode_for(&worker, t0 + Duration::from_secs(1), interval),
+        PollMode::Fallback,
+        "transport_failure_pending must unsuppress fallback primary poll"
+    );
+
+    rt.note_contact();
+    assert_eq!(
+        monitor.poll_mode_for(&worker, t0 + Duration::from_secs(1), interval),
+        PollMode::Suppressed
+    );
+
+    worker.set_stall(Some(StallReason::Unreachable));
+    assert_eq!(
+        monitor.poll_mode_for(&worker, t0 + Duration::from_secs(1), interval),
+        PollMode::Fallback,
+        "StallReason::Unreachable must unsuppress fallback primary poll"
+    );
+
+    worker.set_stall(None);
+    assert_eq!(
+        monitor.poll_mode_for(&worker, t0 + Duration::from_secs(1), interval),
+        PollMode::Suppressed
+    );
+}

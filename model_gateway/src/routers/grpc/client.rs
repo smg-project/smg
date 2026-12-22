@@ -262,6 +262,17 @@ impl GrpcClient {
         }
     }
 
+    /// Pre-dial the KV-event sibling channel; returns `true` when KV streams are isolated.
+    pub async fn prepare_kv_events_channel(&self) -> Result<bool, tonic::Status> {
+        match self {
+            Self::Sglang(client) => client.prepare_kv_events_channel().await,
+            Self::Vllm(client) => client.prepare_kv_events_channel().await,
+            Self::Trtllm(client) => client.prepare_kv_events_channel().await,
+            Self::TokenSpeed(client) => client.prepare_kv_events_channel().await,
+            Self::Mlx(_) => Ok(false),
+        }
+    }
+
     /// Asks the servicer for load records before the first batch: the stream reader skips a
     /// `load_only` batch before any sequence check, so a worker's first request is judged like any
     /// later one.

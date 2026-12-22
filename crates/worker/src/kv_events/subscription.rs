@@ -596,6 +596,21 @@ impl Rounds {
         let zmq = *sub.worker.connection_mode() == ConnectionMode::Zmq;
         // ZMQ stays rank-pinned; shared gRPC streams name no rank.
         let dp_rank = zmq.then(|| sub.worker.dp_rank()).flatten();
+        let isolated = match tokio::select! {
+            prepared = backend_client.prepare_kv_events_channel() => prepared,
+            _ = &mut *shutdown_rx => return Round::Shutdown,
+        } {
+            Ok(isolated) => isolated,
+            Err(e) => {
+                warn!(
+                    worker_url = %Endpoint::redacted_str(worker_url),
+                    error = %e,
+                    delay_ms = backoff.delay_ms(),
+                    "Failed to prepare KV event channel, retrying"
+                );
+                return Round::Backoff;
+            }
+        };
         let subscribed = subscribe_with_deadline(
             backend_client.as_ref(),
             start_seq,
@@ -649,7 +664,7 @@ impl Rounds {
                     backoff.reset();
                     return Round::Again;
                 }
-                if liveness::is_connection_code(e.code()) {
+                if !isolated && liveness::is_connection_code(e.code()) {
                     for member in sub.roster.load().all() {
                         liveness::on_contact_failed(member, "kv subscribe");
                     }
@@ -666,7 +681,7 @@ impl Rounds {
 
         let mut snapshot = None;
         let (result, applied) =
-            match Self::drain_stream(sub, stream, &mut snapshot, shutdown_rx).await {
+            match Self::drain_stream(sub, stream, &mut snapshot, shutdown_rx, isolated).await {
                 Drained::Ended { result, applied } => (result, applied),
                 Drained::Shutdown => return Round::Shutdown,
             };
@@ -722,7 +737,7 @@ impl Rounds {
                     backoff.reset();
                     return Round::Again;
                 }
-                if liveness::is_connection_code(e.code()) {
+                if !isolated && liveness::is_connection_code(e.code()) {
                     for member in sub.roster.load().all() {
                         liveness::on_contact_failed(member, "kv stream");
                     }
@@ -775,12 +790,13 @@ impl Rounds {
         sub: &WorkerSubscription<'_, S>,
         batch: &KvEventBatch,
         load: &EngineLoad,
+        contact: fn(&Arc<dyn Worker>),
     ) {
         let dp_rank = batch.dp_rank.unwrap_or(0);
         let roster = sub.roster.load();
         let mut resolved: Option<Option<(Arc<dyn PushedLoadSink>, Instant)>> = None;
         roster.for_rank(dp_rank, |worker| {
-            liveness::on_contact(worker);
+            contact(worker);
             let sink_and_at = resolved.get_or_insert_with(|| {
                 sub.load_sink
                     .and_then(Weak::upgrade)
@@ -797,18 +813,23 @@ impl Rounds {
         stream: impl futures::Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin,
         snapshot: &mut Option<SnapshotProgress>,
         shutdown_rx: &mut oneshot::Receiver<()>,
+        isolated: bool,
     ) -> Drained {
         let mut applied = false;
         let runtime = sub.worker.runtime_state();
-        let on_load =
-            |batch: &KvEventBatch, load: &EngineLoad| Self::forward_record(sub, batch, load);
+        let contact = if isolated {
+            liveness::on_sibling_contact
+        } else {
+            liveness::on_contact
+        };
+        let on_load = |b: &KvEventBatch, l: &EngineLoad| Self::forward_record(sub, b, l, contact);
         let result = match sub.role {
             Role::Index { sink, id } => {
                 let on_batch = |rank: u16| {
                     applied = true;
                     let roster = sub.roster.load();
-                    if !roster.for_rank(i32::from(rank), liveness::on_contact) {
-                        liveness::on_contact(sub.worker);
+                    if !roster.for_rank(i32::from(rank), contact) {
+                        contact(sub.worker);
                     }
                 };
                 tokio::select! {
@@ -1389,7 +1410,7 @@ mod tests {
             }
             let drained = tokio::time::timeout(
                 Duration::from_secs(5),
-                Rounds::drain_stream(&sub, stream, &mut snapshot, &mut shutdown_rx),
+                Rounds::drain_stream(&sub, stream, &mut snapshot, &mut shutdown_rx, false),
             )
             .await
             .unwrap_or_else(|_| panic!("case {which}: the drain ends"));
@@ -1490,7 +1511,7 @@ mod tests {
         };
         let drained = tokio::time::timeout(
             Duration::from_secs(5),
-            Rounds::drain_stream(&sub, stream, &mut snapshot, &mut shutdown_rx),
+            Rounds::drain_stream(&sub, stream, &mut snapshot, &mut shutdown_rx, false),
         )
         .await
         .expect("the drain ends");
@@ -1581,7 +1602,7 @@ mod tests {
             let mut snapshot = None;
             let drained = tokio::time::timeout(
                 Duration::from_secs(5),
-                Rounds::drain_stream(&sub, stream, &mut snapshot, &mut shutdown_rx),
+                Rounds::drain_stream(&sub, stream, &mut snapshot, &mut shutdown_rx, false),
             )
             .await
             .expect("the finite stream ends");
@@ -2857,6 +2878,400 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn isolated_kv_failures_skip_liveness_and_batches_use_sibling_contact() {
+        use crate::{
+            connection::engine::{AdminAnswer, HealthAnswer},
+            health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
+            worker::{ProfileOptions, WorkerLoadResponse},
+        };
+
+        #[derive(Debug)]
+        struct ConfigurableEngine {
+            prepare: Result<bool, Status>,
+            script: Mutex<Option<Script>>,
+        }
+
+        #[async_trait::async_trait]
+        impl EngineConnection for ConfigurableEngine {
+            fn carries_admin_calls(&self) -> bool {
+                false
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            async fn health_answer(&self) -> Result<HealthAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn get_loads(&self) -> Result<WorkerLoadResponse, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn flush_cache(&self, _: f32) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn start_profile(&self, _: &ProfileOptions) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn stop_profile(&self) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn model_labels(
+                &self,
+            ) -> Result<std::collections::HashMap<String, String>, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn server_labels(
+                &self,
+            ) -> Result<std::collections::HashMap<String, String>, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn prepare_kv_events_channel(&self) -> Result<bool, Status> {
+                self.prepare.clone()
+            }
+            async fn subscribe_kv_events(
+                &self,
+                start_seq: u64,
+            ) -> Result<tonic::Streaming<KvEventBatch>, Status> {
+                let script = self.script.lock().unwrap().take().expect("script");
+                ScriptedEngine::new(script)
+                    .subscribe_kv_events(start_seq)
+                    .await
+            }
+            async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
+                let script = self.script.lock().unwrap().take().expect("script");
+                ScriptedEngine::new(script).subscribe_load_records().await
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl EngineConnector for ConfigurableEngine {
+            async fn connect_grpc(
+                &self,
+                _: &str,
+                _: RuntimeType,
+            ) -> Result<Arc<dyn EngineConnection>, String> {
+                Ok(Arc::new(Self {
+                    prepare: self.prepare.clone(),
+                    script: Mutex::new(self.script.lock().unwrap().take()),
+                }))
+            }
+            async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+                Err("unused".into())
+            }
+            async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let make_worker = |url: &str, prepare: Result<bool, Status>, script: Option<Script>| {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Vllm)
+                    .health_config(no_health_check())
+                    .circuit_breaker_config(CircuitBreakerConfig {
+                        failure_threshold: 1,
+                        success_threshold: 1,
+                        timeout_duration: Duration::from_secs(60),
+                        window_duration: Duration::from_secs(60),
+                    })
+                    .engine_connector(Arc::new(ConfigurableEngine {
+                        prepare,
+                        script: Mutex::new(script),
+                    }))
+                    .build(),
+            ) as Arc<dyn Worker>
+        };
+
+        let sink = Said::default();
+        let avail = parking_lot::Mutex::new(());
+        let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
+
+        // 1. Prepare error on sibling does not arm liveness transport failure.
+        let prep_fail = make_worker(
+            "grpc://iso-prep-fail.invalid:50051",
+            Err(Status::unavailable("sibling refused")),
+            None,
+        );
+        let sub = WorkerSubscription {
+            worker: &prep_fail,
+            worker_url: prep_fail.url(),
+            roster: EngineRoster::single_cell(&prep_fail),
+            role: Role::Index { sink: &sink, id: 1 },
+            model_id: "m",
+            load_sink: None,
+            wake: None,
+            avail: &avail,
+        };
+        let mut backoff = Backoff::new();
+        assert!(matches!(
+            Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await,
+            Round::Backoff
+        ));
+        assert!(!prep_fail
+            .runtime_state()
+            .unwrap()
+            .transport_failure_pending());
+
+        // 2. Isolated subscribe error and stream error both skip on_contact_failed.
+        for (url, script) in [
+            (
+                "grpc://iso-sub-err.invalid:50051",
+                Script::Refuse(Status::unavailable("kv subscribe failed")),
+            ),
+            (
+                "grpc://iso-stream-err.invalid:50051",
+                Script::Stream(vec![Err(Status::unavailable("kv stream reset"))]),
+            ),
+        ] {
+            let worker = make_worker(url, Ok(true), Some(script));
+            let sub = WorkerSubscription {
+                worker: &worker,
+                worker_url: worker.url(),
+                roster: EngineRoster::single_cell(&worker),
+                role: Role::Index { sink: &sink, id: 2 },
+                model_id: "m",
+                load_sink: None,
+                wake: None,
+                avail: &avail,
+            };
+            assert!(matches!(
+                Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await,
+                Round::Backoff
+            ));
+            assert!(
+                !worker.runtime_state().unwrap().transport_failure_pending(),
+                "{url}: isolated KV error must not arm transport_failure_pending"
+            );
+        }
+
+        // 3. Isolated KV batch + pushed load record use on_sibling_contact: they do NOT clear
+        // primary transport_failure_pending, Unreachable, or open circuit breaker.
+        let mut batch = stored_batch(&[(1, 16)]);
+        batch.load = Some(EngineLoad {
+            running_requests: 1,
+            waiting_requests: 0,
+            ..Default::default()
+        });
+        let isolated = make_worker(
+            "grpc://iso-sibling-contact.invalid:50051",
+            Ok(true),
+            Some(Script::Stream(vec![Ok(batch.clone())])),
+        );
+        let rt = isolated.runtime_state().unwrap();
+        rt.note_transport_failure();
+        isolated.set_stall(Some(StallReason::Unreachable));
+        isolated.record_circuit_breaker_outcome(false);
+        assert_eq!(isolated.circuit_breaker_state(), CircuitState::Open);
+        let sub = WorkerSubscription {
+            worker: &isolated,
+            worker_url: isolated.url(),
+            roster: EngineRoster::single_cell(&isolated),
+            role: Role::Index { sink: &sink, id: 3 },
+            model_id: "m",
+            load_sink: None,
+            wake: None,
+            avail: &avail,
+        };
+        assert!(matches!(
+            Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await,
+            Round::Backoff
+        ));
+        assert!(rt.transport_failure_pending());
+        assert_eq!(isolated.stall_reason(), Some(StallReason::Unreachable));
+        assert_eq!(isolated.circuit_breaker_state(), CircuitState::Open);
+
+        // 4. Non-isolated connection (prepare returns Ok(false)) preserves on_contact_failed and
+        // on_contact behavior unchanged.
+        let non_iso_fail = make_worker(
+            "grpc://non-iso-fail.invalid:50051",
+            Ok(false),
+            Some(Script::Refuse(Status::unavailable("non-isolated refused"))),
+        );
+        let sub = WorkerSubscription {
+            worker: &non_iso_fail,
+            worker_url: non_iso_fail.url(),
+            roster: EngineRoster::single_cell(&non_iso_fail),
+            role: Role::Index { sink: &sink, id: 4 },
+            model_id: "m",
+            load_sink: None,
+            wake: None,
+            avail: &avail,
+        };
+        let _ = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
+        assert!(non_iso_fail
+            .runtime_state()
+            .unwrap()
+            .transport_failure_pending());
+
+        let non_iso_ok = make_worker(
+            "grpc://non-iso-ok.invalid:50051",
+            Ok(false),
+            Some(Script::Stream(vec![Ok(batch)])),
+        );
+        non_iso_ok.set_stall(Some(StallReason::Unreachable));
+        let sub = WorkerSubscription {
+            worker: &non_iso_ok,
+            worker_url: non_iso_ok.url(),
+            roster: EngineRoster::single_cell(&non_iso_ok),
+            role: Role::Index { sink: &sink, id: 5 },
+            model_id: "m",
+            load_sink: None,
+            wake: None,
+            avail: &avail,
+        };
+        let _ = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
+        assert_eq!(non_iso_ok.stall_reason(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prepare_kv_events_channel_runs_before_subscribe_deadline_and_honors_shutdown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::{
+            connection::engine::{AdminAnswer, HealthAnswer},
+            worker::{ProfileOptions, WorkerLoadResponse},
+        };
+
+        #[derive(Debug)]
+        struct SlowPrepare {
+            delay: Duration,
+            prepares: Arc<AtomicUsize>,
+            subscribes: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl EngineConnection for SlowPrepare {
+            fn carries_admin_calls(&self) -> bool {
+                false
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            async fn health_answer(&self) -> Result<HealthAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn get_loads(&self) -> Result<WorkerLoadResponse, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn flush_cache(&self, _: f32) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn start_profile(&self, _: &ProfileOptions) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn stop_profile(&self) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn model_labels(
+                &self,
+            ) -> Result<std::collections::HashMap<String, String>, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn server_labels(
+                &self,
+            ) -> Result<std::collections::HashMap<String, String>, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn prepare_kv_events_channel(&self) -> Result<bool, Status> {
+                self.prepares.fetch_add(1, Ordering::AcqRel);
+                tokio::time::sleep(self.delay).await;
+                Ok(true)
+            }
+            async fn subscribe_kv_events(
+                &self,
+                _: u64,
+            ) -> Result<tonic::Streaming<KvEventBatch>, Status> {
+                self.subscribes.fetch_add(1, Ordering::AcqRel);
+                Err(Status::unimplemented("reached subscribe"))
+            }
+            async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl EngineConnector for SlowPrepare {
+            async fn connect_grpc(
+                &self,
+                _: &str,
+                _: RuntimeType,
+            ) -> Result<Arc<dyn EngineConnection>, String> {
+                Ok(Arc::new(Self {
+                    delay: self.delay,
+                    prepares: Arc::clone(&self.prepares),
+                    subscribes: Arc::clone(&self.subscribes),
+                }))
+            }
+            async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+                Err("unused".into())
+            }
+            async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        // 1. A 4 s sibling dial (> 2 s SUBSCRIBE_DEADLINE and > 500 ms contact grace) completes
+        // even while primary contacts fire every 100 ms, then enters subscribe_with_deadline.
+        let prepares = Arc::new(AtomicUsize::new(0));
+        let subscribes = Arc::new(AtomicUsize::new(0));
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://slow-prepare.invalid:50051")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .health_config(no_health_check())
+                .engine_connector(Arc::new(SlowPrepare {
+                    delay: Duration::from_secs(4),
+                    prepares: Arc::clone(&prepares),
+                    subscribes: Arc::clone(&subscribes),
+                }))
+                .build(),
+        );
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let wake_bg = Arc::clone(&wake);
+        #[expect(clippy::disallowed_methods, reason = "test primary contact pulse")]
+        let pulse = tokio::spawn(async move {
+            for _ in 0..45 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                wake_bg.notify_one();
+            }
+        });
+        let sink = Said::default();
+        let avail = parking_lot::Mutex::new(());
+        let sub = WorkerSubscription {
+            worker: &worker,
+            worker_url: worker.url(),
+            roster: EngineRoster::single_cell(&worker),
+            role: Role::Index {
+                sink: &sink,
+                id: 10,
+            },
+            model_id: "m",
+            load_sink: None,
+            wake: Some(&wake),
+            avail: &avail,
+        };
+        let mut backoff = Backoff::new();
+        let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
+        let round = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
+        pulse.abort();
+        assert!(matches!(round, Round::Unsupported));
+        assert_eq!(prepares.load(Ordering::Acquire), 1);
+        assert_eq!(subscribes.load(Ordering::Acquire), 1);
+
+        // 2. Shutdown cancels a stalled prepare_kv_events_channel immediately.
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        #[expect(clippy::disallowed_methods, reason = "test shutdown trigger")]
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = shutdown_tx.send(());
+        });
+        let round = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
+        assert!(matches!(round, Round::Shutdown));
+    }
+
+    #[tokio::test]
     async fn stream_connect_and_error_fan_out_across_all_roster_members() {
         #[derive(Default)]
         struct ConnectedSink(Mutex<Vec<String>>);
@@ -2998,7 +3413,7 @@ mod tests {
                 load: Some(load.clone()),
                 ..Default::default()
             };
-            Rounds::forward_record(&sub, &batch, &load);
+            Rounds::forward_record(&sub, &batch, &load, liveness::on_contact);
         }
 
         monitor.flush_pushed_for_test();
@@ -3069,14 +3484,14 @@ mod tests {
             load: Some(load.clone()),
             ..Default::default()
         };
-        Rounds::forward_record(&mixed_sub, &batch, &load);
+        Rounds::forward_record(&mixed_sub, &batch, &load, liveness::on_contact);
         let negative = KvEventBatch {
             sequence_number: 3,
             dp_rank: Some(-1),
             load: Some(load.clone()),
             ..Default::default()
         };
-        Rounds::forward_record(&mixed_sub, &negative, &load);
+        Rounds::forward_record(&mixed_sub, &negative, &load, liveness::on_contact);
         let pushed = shared.0.lock().expect("timestamp lock");
         assert_eq!(pushed.len(), 2);
         assert_eq!(pushed[0].0, workers[1].url());
@@ -3131,7 +3546,7 @@ mod tests {
             let mut snapshot = None;
             let drained = tokio::time::timeout(
                 Duration::from_secs(5),
-                Rounds::drain_stream(&sub, stream, &mut snapshot, &mut shutdown_rx),
+                Rounds::drain_stream(&sub, stream, &mut snapshot, &mut shutdown_rx, false),
             )
             .await
             .expect("the finite stream ends");

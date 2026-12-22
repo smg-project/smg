@@ -1,5 +1,5 @@
-//! The engine clients' HTTP/2 channel: one connection per engine, every call
-//! run over h2 from the task that makes it.
+//! The engine clients' HTTP/2 channel: a primary connection per engine plus a
+//! lazily dialed KV-event sibling, every call run over h2 from its calling task.
 //!
 //! Each gRPC client of this crate (`vllm_engine`, `sglang_scheduler`,
 //! `tokenspeed_scheduler`, `trtllm_service`, `mlx_engine`, and the EPD
@@ -35,10 +35,11 @@ use std::io::{Error as IoError, ErrorKind, Result as IoResult};
 use std::{
     fmt,
     future::{poll_fn, Future},
+    net::SocketAddr,
     pin::{pin, Pin},
     sync::{
         atomic::{fence, AtomicU64, Ordering},
-        Arc, Mutex, PoisonError, Weak,
+        Arc, Mutex, OnceLock, PoisonError, Weak,
     },
     task::{ready, Context, Poll, Waker},
     time::Duration,
@@ -477,6 +478,8 @@ pub(crate) struct Shared {
     dials: AtomicU64,
     transport_hook: Option<TransportStateHook>,
     notify_lock: Mutex<()>,
+    sibling: OnceLock<Arc<Shared>>,
+    primary: Option<Weak<Shared>>,
     #[cfg(feature = "test-util")]
     custom_dial: Option<CustomDial>,
 }
@@ -510,6 +513,8 @@ impl Channel {
             dials: AtomicU64::new(0),
             transport_hook: None,
             notify_lock: Mutex::new(()),
+            sibling: OnceLock::new(),
+            primary: None,
             custom_dial: Some(custom_dial),
         });
         Self {
@@ -584,6 +589,24 @@ impl Channel {
 
     pub(crate) fn peer(&self) -> String {
         peer_of(&self.shared.origin)
+    }
+
+    pub(crate) fn sibling(&self) -> Self {
+        Self {
+            shared: self.shared.sibling(),
+            policy: self.policy.clone(),
+        }
+    }
+
+    pub(crate) async fn prepare_sibling(&self) -> Result<bool, tonic::Status> {
+        if let Some(reason) = self.policy.as_ref().and_then(|p| p.check().err()) {
+            let mut status = tonic::Status::unavailable(reason);
+            status.set_source(Arc::new(GrpcPolicyRefusal(reason)));
+            return Err(status);
+        }
+        let shared = self.shared.sibling();
+        shared.ready().await.map_err(tonic::Status::from_error)?;
+        Ok(!Arc::ptr_eq(&self.shared, &shared))
     }
 }
 
@@ -686,9 +709,51 @@ impl Shared {
             dials: AtomicU64::new(0),
             transport_hook,
             notify_lock: Mutex::new(()),
+            sibling: OnceLock::new(),
+            primary: None,
             #[cfg(feature = "test-util")]
             custom_dial: None,
         }))
+    }
+
+    fn sibling(self: &Arc<Self>) -> Arc<Self> {
+        #[cfg(feature = "test-util")]
+        if self.custom_dial.is_some() {
+            return Arc::clone(self);
+        }
+        Arc::clone(self.sibling.get_or_init(|| {
+            Arc::new(Self {
+                origin: self.origin.clone(),
+                authorization: self.authorization.clone(),
+                connect_timeout: self.connect_timeout,
+                tls: self.tls.clone(),
+                live: Mutex::new(None),
+                dial: tokio::sync::Mutex::new(None),
+                dials: AtomicU64::new(0),
+                transport_hook: None,
+                notify_lock: Mutex::new(()),
+                sibling: OnceLock::new(),
+                primary: Some(Arc::downgrade(self)),
+                #[cfg(feature = "test-util")]
+                custom_dial: None,
+            })
+        }))
+    }
+
+    fn primary_live_peer(&self) -> Option<SocketAddr> {
+        let c = self.primary.as_ref()?.upgrade()?.live()?;
+        (!c.end.closed.load(Ordering::Acquire)).then_some(())?;
+        c.end.peer_addr.get().copied()
+    }
+
+    fn abort_stale_live(&self, peer: SocketAddr) {
+        let mut g = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.as_ref().and_then(|c| c.end.peer_addr.get()) != Some(&peer) {
+            if let Some(c) = g.take() {
+                drop(g);
+                c.end.abort_driver();
+            }
+        }
     }
 
     fn notify(&self, end: Option<&Arc<End>>, state: TransportState) {
@@ -767,15 +832,15 @@ impl Shared {
     /// Dials the origin and publishes the connection to the clones.
     async fn dial(self: &Arc<Self>) -> Result<Connection, BoxError> {
         let owner = self.transport_hook.is_some().then(|| Arc::downgrade(self));
+        let (o, tls, pin) = (&self.origin, self.tls.as_ref(), self.primary_live_peer());
         #[cfg(feature = "test-util")]
         let dialled = if let Some(custom_dial) = &self.custom_dial {
             custom_dial(self.connect_timeout, owner).await
         } else {
-            connection::connect(&self.origin, self.connect_timeout, self.tls.as_ref(), owner).await
+            connection::connect(o, self.connect_timeout, tls, pin, owner).await
         };
         #[cfg(not(feature = "test-util"))]
-        let dialled =
-            connection::connect(&self.origin, self.connect_timeout, self.tls.as_ref(), owner).await;
+        let dialled = connection::connect(o, self.connect_timeout, tls, pin, owner).await;
         let connection = dialled.inspect_err(|_| self.notify(None, TransportState::Failed))?;
         let previous = self
             .live
@@ -783,12 +848,22 @@ impl Shared {
             .unwrap_or_else(PoisonError::into_inner)
             .replace(connection.clone());
         fence(Ordering::SeqCst);
+        if let Some(cur) = self.primary_live_peer() {
+            if connection.end.peer_addr.get().is_some_and(|&a| a != cur) {
+                self.abort_stale_live(cur);
+                return Err(std::io::Error::other("primary peer changed").into());
+            }
+        }
         if connection.end.closed.load(Ordering::Acquire) {
             self.notify(Some(&connection.end), TransportState::Failed);
         }
+        if let (Some(sib), Some(&peer)) = (self.sibling.get(), connection.end.peer_addr.get()) {
+            sib.abort_stale_live(peer);
+        }
         if previous.is_some() {
+            let role = self.primary.as_ref().map_or("primary", |_| "kv events");
             info!(
-                "re-dialled {} after its connection ended",
+                "re-dialled {} ({role}) after its connection ended",
                 peer_of(&self.origin)
             );
         }

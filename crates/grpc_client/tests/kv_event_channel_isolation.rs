@@ -1,0 +1,1365 @@
+#![expect(
+    clippy::expect_used,
+    reason = "integration test helpers panic on setup failure"
+)]
+
+use std::{
+    collections::HashMap,
+    future::Future,
+    io,
+    net::{IpAddr, Ipv4Addr},
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex, PoisonError,
+    },
+    task::{Context, Poll},
+    time::Duration,
+};
+
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    SanType,
+};
+use rustls::{
+    crypto::ring,
+    pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
+    version::{TLS12, TLS13},
+    ServerConfig,
+};
+use smg_grpc_client::{
+    common_proto as common, connect_channel_with_tls, sglang_proto, tokenspeed_proto, trtllm_proto,
+    vllm_proto, Channel, GrpcTlsConfig, NoopTraceInjector, SglangSchedulerClient,
+    TokenSpeedSchedulerClient, TrtllmServiceClient, VllmEngineClient, DEFAULT_CONNECT_TIMEOUT,
+};
+use smg_worker::worker::{EngineDial, GrpcSendPolicy};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::{TcpListener, TcpStream},
+    sync::{mpsc, oneshot},
+};
+use tokio_rustls::{server::TlsStream, TlsAcceptor};
+use tokio_stream::{wrappers::ReceiverStream, StreamExt};
+use tonic::{
+    transport::{server::Connected, Server},
+    Code, Request, Response, Status,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ConnId(usize);
+
+struct CuttableIo<S> {
+    inner: S,
+    conn_id: usize,
+    cut_rx: Option<oneshot::Receiver<()>>,
+    cut: bool,
+}
+
+impl<S> CuttableIo<S> {
+    fn new(inner: S, conn_id: usize) -> (Self, oneshot::Sender<()>) {
+        let (cut_tx, cut_rx) = oneshot::channel();
+        (
+            Self {
+                inner,
+                conn_id,
+                cut_rx: Some(cut_rx),
+                cut: false,
+            },
+            cut_tx,
+        )
+    }
+
+    fn poll_cut(&mut self, cx: &mut Context<'_>) -> bool {
+        if self.cut {
+            return true;
+        }
+        if let Some(rx) = self.cut_rx.as_mut() {
+            match Pin::new(rx).poll(cx) {
+                Poll::Ready(Ok(())) => {
+                    self.cut = true;
+                    self.cut_rx = None;
+                }
+                Poll::Ready(Err(_)) => {
+                    self.cut_rx = None;
+                }
+                Poll::Pending => {}
+            }
+        }
+        self.cut
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Connected for CuttableIo<S> {
+    type ConnectInfo = ConnId;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        ConnId(self.conn_id)
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for CuttableIo<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.poll_cut(cx) {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "test cut connection",
+            )));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for CuttableIo<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.poll_cut(cx) {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "test cut connection",
+            )));
+        }
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.poll_cut(cx) {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "test cut connection",
+            )));
+        }
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.poll_cut(cx) {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "test cut connection",
+            )));
+        }
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CallRecord {
+    call: &'static str,
+    conn_id: usize,
+    auth: Option<String>,
+}
+
+#[derive(Default)]
+struct ServerState {
+    calls: Mutex<Vec<CallRecord>>,
+    cutters: Mutex<HashMap<usize, oneshot::Sender<()>>>,
+    gen_gate: Mutex<Option<oneshot::Receiver<()>>>,
+    kv_senders: Mutex<Vec<mpsc::Sender<Result<common::KvEventBatch, Status>>>>,
+    hold_kv_stream: AtomicBool,
+    reject_get_loads: AtomicBool,
+}
+
+impl ServerState {
+    fn record<T>(&self, call: &'static str, req: &Request<T>) -> usize {
+        let conn_id = req.extensions().get::<ConnId>().expect("ConnId").0;
+        let auth = req
+            .metadata()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        self.calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(CallRecord {
+                call,
+                conn_id,
+                auth,
+            });
+        conn_id
+    }
+
+    fn cut_connection(&self, conn_id: usize) {
+        if let Some(tx) = self
+            .cutters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&conn_id)
+        {
+            let _ = tx.send(());
+        }
+    }
+
+    #[cfg(feature = "engine-port")]
+    fn cut_all(&self) {
+        let cutters: Vec<_> = self
+            .cutters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain()
+            .collect();
+        for (_, tx) in cutters {
+            let _ = tx.send(());
+        }
+    }
+
+    fn calls(&self) -> Vec<CallRecord> {
+        self.calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+#[derive(Clone)]
+struct TrackingEngine {
+    state: Arc<ServerState>,
+}
+
+type KvStream = ReceiverStream<Result<common::KvEventBatch, Status>>;
+
+impl TrackingEngine {
+    async fn handle_subscribe(
+        &self,
+        call: &'static str,
+        req: Request<common::SubscribeKvEventsRequest>,
+    ) -> Result<Response<KvStream>, Status> {
+        self.state.record(call, &req);
+        let asked = req.into_inner();
+        let (tx, rx) = mpsc::channel(16);
+        let batch = common::KvEventBatch {
+            sequence_number: asked.start_sequence_number + 1,
+            load: asked
+                .load_records_before_first_batch
+                .then(|| common::EngineLoad {
+                    running_requests: 1,
+                    waiting_requests: 0,
+                    load_only: asked.loads_only,
+                    ..Default::default()
+                }),
+            ..Default::default()
+        };
+        let _ = tx.send(Ok(batch)).await;
+        if self.state.hold_kv_stream.load(Ordering::Acquire) {
+            self.state
+                .kv_senders
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(tx);
+        }
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+}
+
+#[tonic::async_trait]
+impl vllm_proto::vllm_engine_server::VllmEngine for TrackingEngine {
+    type GenerateStream = ReceiverStream<Result<vllm_proto::GenerateResponse, Status>>;
+    type GetTokenizerStream = ReceiverStream<Result<common::GetTokenizerChunk, Status>>;
+    type SubscribeKvEventsStream = KvStream;
+
+    async fn generate(
+        &self,
+        req: Request<vllm_proto::GenerateRequest>,
+    ) -> Result<Response<Self::GenerateStream>, Status> {
+        self.state.record("vllm Generate", &req);
+        let (tx, rx) = mpsc::channel(4);
+        let gate = self
+            .state
+            .gen_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        #[expect(clippy::disallowed_methods, reason = "test generate stream emitter")]
+        tokio::spawn(async move {
+            let chunk = vllm_proto::GenerateResponse {
+                response: Some(vllm_proto::generate_response::Response::Chunk(
+                    vllm_proto::GenerateStreamChunk {
+                        token_ids: vec![1],
+                        ..Default::default()
+                    },
+                )),
+            };
+            if tx.send(Ok(chunk)).await.is_err() {
+                return;
+            }
+            if let Some(gate) = gate {
+                let _ = gate.await;
+            }
+            let done = vllm_proto::GenerateResponse {
+                response: Some(vllm_proto::generate_response::Response::Complete(
+                    vllm_proto::GenerateComplete {
+                        output_ids: vec![1, 2],
+                        finish_reason: "stop".to_string(),
+                        ..Default::default()
+                    },
+                )),
+            };
+            let _ = tx.send(Ok(done)).await;
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
+    async fn embed(
+        &self,
+        _: Request<vllm_proto::EmbedRequest>,
+    ) -> Result<Response<vllm_proto::EmbedResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn health_check(
+        &self,
+        req: Request<vllm_proto::HealthCheckRequest>,
+    ) -> Result<Response<vllm_proto::HealthCheckResponse>, Status> {
+        self.state.record("vllm HealthCheck", &req);
+        Ok(Response::new(vllm_proto::HealthCheckResponse {
+            healthy: true,
+            message: "ok".to_string(),
+        }))
+    }
+
+    async fn flush_cache(
+        &self,
+        _: Request<common::FlushCacheRequest>,
+    ) -> Result<Response<common::FlushCacheResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn start_profile(
+        &self,
+        _: Request<common::StartProfileRequest>,
+    ) -> Result<Response<common::ProfileResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn stop_profile(
+        &self,
+        _: Request<common::StopProfileRequest>,
+    ) -> Result<Response<common::ProfileResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn abort(
+        &self,
+        _: Request<vllm_proto::AbortRequest>,
+    ) -> Result<Response<vllm_proto::AbortResponse>, Status> {
+        Ok(Response::new(vllm_proto::AbortResponse {}))
+    }
+
+    async fn get_model_info(
+        &self,
+        _: Request<vllm_proto::GetModelInfoRequest>,
+    ) -> Result<Response<vllm_proto::GetModelInfoResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn get_server_info(
+        &self,
+        _: Request<vllm_proto::GetServerInfoRequest>,
+    ) -> Result<Response<vllm_proto::GetServerInfoResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn get_loads(
+        &self,
+        req: Request<vllm_proto::GetLoadsRequest>,
+    ) -> Result<Response<vllm_proto::GetLoadsResponse>, Status> {
+        self.state.record("vllm GetLoads", &req);
+        if self.state.reject_get_loads.load(Ordering::Acquire) {
+            return Err(Status::unavailable("primary get_loads rejected"));
+        }
+        Ok(Response::new(vllm_proto::GetLoadsResponse {
+            dp_rank_count: 1,
+            loads: vec![vllm_proto::SchedulerLoad {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+    }
+
+    async fn get_tokenizer(
+        &self,
+        _: Request<common::GetTokenizerRequest>,
+    ) -> Result<Response<Self::GetTokenizerStream>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn subscribe_kv_events(
+        &self,
+        req: Request<common::SubscribeKvEventsRequest>,
+    ) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
+        self.handle_subscribe("vllm SubscribeKvEvents", req).await
+    }
+}
+
+#[tonic::async_trait]
+impl sglang_proto::sglang_scheduler_server::SglangScheduler for TrackingEngine {
+    type GenerateStream = ReceiverStream<Result<sglang_proto::GenerateResponse, Status>>;
+    type GetTokenizerStream = ReceiverStream<Result<common::GetTokenizerChunk, Status>>;
+    type SubscribeKvEventsStream = KvStream;
+
+    async fn generate(
+        &self,
+        _: Request<sglang_proto::GenerateRequest>,
+    ) -> Result<Response<Self::GenerateStream>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn embed(
+        &self,
+        _: Request<sglang_proto::EmbedRequest>,
+    ) -> Result<Response<sglang_proto::EmbedResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn health_check(
+        &self,
+        req: Request<sglang_proto::HealthCheckRequest>,
+    ) -> Result<Response<sglang_proto::HealthCheckResponse>, Status> {
+        self.state.record("sglang HealthCheck", &req);
+        Ok(Response::new(sglang_proto::HealthCheckResponse {
+            healthy: true,
+            message: "ok".to_string(),
+        }))
+    }
+
+    async fn abort(
+        &self,
+        _: Request<sglang_proto::AbortRequest>,
+    ) -> Result<Response<sglang_proto::AbortResponse>, Status> {
+        Ok(Response::new(sglang_proto::AbortResponse::default()))
+    }
+
+    async fn get_model_info(
+        &self,
+        _: Request<sglang_proto::GetModelInfoRequest>,
+    ) -> Result<Response<sglang_proto::GetModelInfoResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn get_server_info(
+        &self,
+        _: Request<sglang_proto::GetServerInfoRequest>,
+    ) -> Result<Response<sglang_proto::GetServerInfoResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn get_loads(
+        &self,
+        req: Request<sglang_proto::GetLoadsRequest>,
+    ) -> Result<Response<sglang_proto::GetLoadsResponse>, Status> {
+        self.state.record("sglang GetLoads", &req);
+        Ok(Response::new(sglang_proto::GetLoadsResponse::default()))
+    }
+
+    async fn flush_cache(
+        &self,
+        _: Request<common::FlushCacheRequest>,
+    ) -> Result<Response<common::FlushCacheResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn start_profile(
+        &self,
+        _: Request<common::StartProfileRequest>,
+    ) -> Result<Response<common::ProfileResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn stop_profile(
+        &self,
+        _: Request<common::StopProfileRequest>,
+    ) -> Result<Response<common::ProfileResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn get_tokenizer(
+        &self,
+        _: Request<common::GetTokenizerRequest>,
+    ) -> Result<Response<Self::GetTokenizerStream>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn subscribe_kv_events(
+        &self,
+        req: Request<common::SubscribeKvEventsRequest>,
+    ) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
+        self.handle_subscribe("sglang SubscribeKvEvents", req).await
+    }
+
+    async fn load_lo_ra_adapter(
+        &self,
+        _: Request<sglang_proto::LoadLoRaAdapterRequest>,
+    ) -> Result<Response<sglang_proto::LoadLoRaAdapterResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn unload_lo_ra_adapter(
+        &self,
+        _: Request<sglang_proto::UnloadLoRaAdapterRequest>,
+    ) -> Result<Response<sglang_proto::UnloadLoRaAdapterResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn list_loaded_lo_ra_adapters(
+        &self,
+        _: Request<sglang_proto::ListLoadedLoRaAdaptersRequest>,
+    ) -> Result<Response<sglang_proto::ListLoadedLoRaAdaptersResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+}
+
+#[tonic::async_trait]
+impl trtllm_proto::trtllm_service_server::TrtllmService for TrackingEngine {
+    type GenerateStream = ReceiverStream<Result<trtllm_proto::GenerateResponse, Status>>;
+    type GetTokenizerStream = ReceiverStream<Result<common::GetTokenizerChunk, Status>>;
+    type SubscribeKvEventsStream = KvStream;
+
+    async fn generate(
+        &self,
+        _: Request<trtllm_proto::GenerateRequest>,
+    ) -> Result<Response<Self::GenerateStream>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn embed(
+        &self,
+        _: Request<trtllm_proto::EmbedRequest>,
+    ) -> Result<Response<trtllm_proto::EmbedResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn health_check(
+        &self,
+        req: Request<trtllm_proto::HealthCheckRequest>,
+    ) -> Result<Response<trtllm_proto::HealthCheckResponse>, Status> {
+        self.state.record("trtllm HealthCheck", &req);
+        Ok(Response::new(trtllm_proto::HealthCheckResponse {
+            status: "OK".to_string(),
+        }))
+    }
+
+    async fn abort(
+        &self,
+        _: Request<trtllm_proto::AbortRequest>,
+    ) -> Result<Response<trtllm_proto::AbortResponse>, Status> {
+        Ok(Response::new(trtllm_proto::AbortResponse {
+            success: true,
+            message: String::new(),
+        }))
+    }
+
+    async fn get_model_info(
+        &self,
+        _: Request<trtllm_proto::GetModelInfoRequest>,
+    ) -> Result<Response<trtllm_proto::GetModelInfoResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn get_server_info(
+        &self,
+        _: Request<trtllm_proto::GetServerInfoRequest>,
+    ) -> Result<Response<trtllm_proto::GetServerInfoResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn get_loads(
+        &self,
+        req: Request<trtllm_proto::GetLoadsRequest>,
+    ) -> Result<Response<trtllm_proto::GetLoadsResponse>, Status> {
+        self.state.record("trtllm GetLoads", &req);
+        Ok(Response::new(trtllm_proto::GetLoadsResponse::default()))
+    }
+
+    async fn get_tokenizer(
+        &self,
+        _: Request<common::GetTokenizerRequest>,
+    ) -> Result<Response<Self::GetTokenizerStream>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn subscribe_kv_events(
+        &self,
+        req: Request<common::SubscribeKvEventsRequest>,
+    ) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
+        self.handle_subscribe("trtllm SubscribeKvEvents", req).await
+    }
+}
+
+#[tonic::async_trait]
+impl tokenspeed_proto::token_speed_scheduler_server::TokenSpeedScheduler for TrackingEngine {
+    type GenerateStream = ReceiverStream<Result<tokenspeed_proto::GenerateResponse, Status>>;
+    type GetTokenizerStream = ReceiverStream<Result<common::GetTokenizerChunk, Status>>;
+    type SubscribeKvEventsStream = KvStream;
+
+    async fn generate(
+        &self,
+        _: Request<tokenspeed_proto::GenerateRequest>,
+    ) -> Result<Response<Self::GenerateStream>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn health_check(
+        &self,
+        req: Request<tokenspeed_proto::HealthCheckRequest>,
+    ) -> Result<Response<tokenspeed_proto::HealthCheckResponse>, Status> {
+        self.state.record("tokenspeed HealthCheck", &req);
+        Ok(Response::new(tokenspeed_proto::HealthCheckResponse {
+            healthy: true,
+            message: "ok".to_string(),
+        }))
+    }
+
+    async fn abort(
+        &self,
+        _: Request<tokenspeed_proto::AbortRequest>,
+    ) -> Result<Response<tokenspeed_proto::AbortResponse>, Status> {
+        Ok(Response::new(tokenspeed_proto::AbortResponse::default()))
+    }
+
+    async fn get_model_info(
+        &self,
+        _: Request<tokenspeed_proto::GetModelInfoRequest>,
+    ) -> Result<Response<tokenspeed_proto::GetModelInfoResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn get_server_info(
+        &self,
+        _: Request<tokenspeed_proto::GetServerInfoRequest>,
+    ) -> Result<Response<tokenspeed_proto::GetServerInfoResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn get_loads(
+        &self,
+        req: Request<tokenspeed_proto::GetLoadsRequest>,
+    ) -> Result<Response<tokenspeed_proto::GetLoadsResponse>, Status> {
+        self.state.record("tokenspeed GetLoads", &req);
+        Ok(Response::new(tokenspeed_proto::GetLoadsResponse::default()))
+    }
+
+    async fn flush_cache(
+        &self,
+        _: Request<common::FlushCacheRequest>,
+    ) -> Result<Response<common::FlushCacheResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn start_profile(
+        &self,
+        _: Request<common::StartProfileRequest>,
+    ) -> Result<Response<common::ProfileResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn stop_profile(
+        &self,
+        _: Request<common::StopProfileRequest>,
+    ) -> Result<Response<common::ProfileResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn get_tokenizer(
+        &self,
+        _: Request<common::GetTokenizerRequest>,
+    ) -> Result<Response<Self::GetTokenizerStream>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn subscribe_kv_events(
+        &self,
+        req: Request<common::SubscribeKvEventsRequest>,
+    ) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
+        self.handle_subscribe("tokenspeed SubscribeKvEvents", req)
+            .await
+    }
+}
+
+struct RunningServer {
+    url: String,
+    state: Arc<ServerState>,
+    stop_accept: Option<oneshot::Sender<()>>,
+}
+
+impl RunningServer {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let state = Arc::new(ServerState::default());
+        let engine = TrackingEngine {
+            state: Arc::clone(&state),
+        };
+        let (conn_tx, conn_rx) = mpsc::channel::<io::Result<CuttableIo<TcpStream>>>(32);
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        let next_id = Arc::new(AtomicUsize::new(1));
+        let accept_state = Arc::clone(&state);
+        #[expect(clippy::disallowed_methods, reason = "test accept loop")]
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { break };
+                        let id = next_id.fetch_add(1, Ordering::AcqRel);
+                        let (io, cut_tx) = CuttableIo::new(stream, id);
+                        accept_state
+                            .cutters
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(id, cut_tx);
+                        if conn_tx.send(Ok(io)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let router = Server::builder()
+            .add_service(vllm_proto::vllm_engine_server::VllmEngineServer::new(
+                engine.clone(),
+            ))
+            .add_service(
+                sglang_proto::sglang_scheduler_server::SglangSchedulerServer::new(engine.clone()),
+            )
+            .add_service(
+                trtllm_proto::trtllm_service_server::TrtllmServiceServer::new(engine.clone()),
+            )
+            .add_service(
+                tokenspeed_proto::token_speed_scheduler_server::TokenSpeedSchedulerServer::new(
+                    engine,
+                ),
+            );
+        #[expect(clippy::disallowed_methods, reason = "test gRPC server")]
+        tokio::spawn(router.serve_with_incoming(ReceiverStream::new(conn_rx)));
+        Self {
+            url: format!("grpc://{addr}"),
+            state,
+            stop_accept: Some(stop_tx),
+        }
+    }
+
+    fn stop_accepting(&mut self) {
+        if let Some(tx) = self.stop_accept.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        self.stop_accepting();
+    }
+}
+
+struct TogglePolicy(Arc<AtomicBool>);
+
+impl GrpcSendPolicy for TogglePolicy {
+    fn check(&self) -> Result<(), &'static str> {
+        self.0
+            .load(Ordering::Acquire)
+            .then_some(())
+            .ok_or("plaintext refused by policy")
+    }
+}
+
+#[tokio::test]
+async fn every_kv_engine_family_isolates_kv_and_load_streams_on_one_sibling() {
+    assert!(
+        size_of::<Channel>() <= 24,
+        "Channel must stay compact without stack growth (got {} bytes)",
+        size_of::<Channel>()
+    );
+    let server = RunningServer::start().await;
+    let allow_plaintext = Arc::new(AtomicBool::new(true));
+    let dial = EngineDial::default()
+        .with_api_key("secret-token")
+        .with_policy_guard(Some(TogglePolicy(Arc::clone(&allow_plaintext))));
+    let traces: smg_grpc_client::BoxedTraceInjector = Arc::new(NoopTraceInjector);
+
+    // SGLang
+    let sglang = SglangSchedulerClient::connect_with(&server.url, Arc::clone(&traces), &dial)
+        .await
+        .expect("sglang connect");
+    sglang.health_check().await.expect("sglang health");
+    sglang.get_loads(vec![]).await.expect("sglang loads");
+    let mut s1 = sglang.subscribe_kv_events(0).await.expect("sglang kv");
+    assert_eq!(s1.message().await.unwrap().unwrap().sequence_number, 1);
+    let mut s2 = sglang
+        .subscribe_kv_events_with_load_records(1)
+        .await
+        .expect("sglang kv+loads");
+    assert_eq!(s2.message().await.unwrap().unwrap().sequence_number, 2);
+    let mut s3 = sglang.subscribe_load_records().await.expect("sglang loads");
+    assert_eq!(s3.message().await.unwrap().unwrap().sequence_number, 1);
+
+    // vLLM
+    let vllm = VllmEngineClient::connect_with(&server.url, Arc::clone(&traces), &dial)
+        .await
+        .expect("vllm connect");
+    vllm.health_check().await.expect("vllm health");
+    let mut v1 = vllm.subscribe_kv_events(0).await.expect("vllm kv");
+    assert_eq!(v1.message().await.unwrap().unwrap().sequence_number, 1);
+    let mut v2 = vllm
+        .subscribe_kv_events_with_load_records(1)
+        .await
+        .expect("vllm kv+loads");
+    assert_eq!(v2.message().await.unwrap().unwrap().sequence_number, 2);
+    let mut v3 = vllm.subscribe_load_records().await.expect("vllm loads");
+    assert_eq!(v3.message().await.unwrap().unwrap().sequence_number, 1);
+
+    // TensorRT-LLM
+    let trt = TrtllmServiceClient::connect_with(&server.url, Arc::clone(&traces), &dial)
+        .await
+        .expect("trt connect");
+    trt.health_check().await.expect("trt health");
+    let mut t1 = trt.subscribe_kv_events(0).await.expect("trt kv");
+    assert_eq!(t1.message().await.unwrap().unwrap().sequence_number, 1);
+    let mut t2 = trt
+        .subscribe_kv_events_with_load_records(1)
+        .await
+        .expect("trt kv+loads");
+    assert_eq!(t2.message().await.unwrap().unwrap().sequence_number, 2);
+    let mut t3 = trt.subscribe_load_records().await.expect("trt loads");
+    assert_eq!(t3.message().await.unwrap().unwrap().sequence_number, 1);
+
+    // TokenSpeed
+    let ts = TokenSpeedSchedulerClient::connect_with(&server.url, Arc::clone(&traces), &dial)
+        .await
+        .expect("ts connect");
+    ts.health_check().await.expect("ts health");
+    let mut k1 = ts.subscribe_kv_events(0).await.expect("ts kv");
+    assert_eq!(k1.message().await.unwrap().unwrap().sequence_number, 1);
+    let mut k2 = ts
+        .subscribe_kv_events_with_load_records(1)
+        .await
+        .expect("ts kv+loads");
+    assert_eq!(k2.message().await.unwrap().unwrap().sequence_number, 2);
+    let mut k3 = ts.subscribe_load_records().await.expect("ts loads");
+    assert_eq!(k3.message().await.unwrap().unwrap().sequence_number, 1);
+
+    let calls = server.state.calls();
+    for (family, primary_call, kv_call) in [
+        ("sglang", "sglang HealthCheck", "sglang SubscribeKvEvents"),
+        ("vllm", "vllm HealthCheck", "vllm SubscribeKvEvents"),
+        ("trtllm", "trtllm HealthCheck", "trtllm SubscribeKvEvents"),
+        (
+            "tokenspeed",
+            "tokenspeed HealthCheck",
+            "tokenspeed SubscribeKvEvents",
+        ),
+    ] {
+        let primary = calls
+            .iter()
+            .find(|c| c.call == primary_call)
+            .expect("primary call");
+        let kvs: Vec<&CallRecord> = calls.iter().filter(|c| c.call == kv_call).collect();
+        assert_eq!(kvs.len(), 3, "{family}: expected 3 subscribe calls");
+        assert_ne!(
+            primary.conn_id, kvs[0].conn_id,
+            "{family}: SubscribeKvEvents must run on a dedicated HTTP/2 connection separate from primary"
+        );
+        assert!(
+            kvs.iter().all(|c| c.conn_id == kvs[0].conn_id),
+            "{family}: all KV/load streams must share one sibling connection: {kvs:?}"
+        );
+        assert!(
+            kvs.iter()
+                .all(|c| c.auth.as_deref() == Some("Bearer secret-token")),
+            "{family}: sibling must preserve Authorization header: {kvs:?}"
+        );
+    }
+
+    // Sibling must also honor GrpcSendPolicy.
+    allow_plaintext.store(false, Ordering::Release);
+    let refused = vllm
+        .subscribe_kv_events(9)
+        .await
+        .expect_err("sibling must refuse when policy forbids plaintext");
+    assert_eq!(refused.code(), Code::Unavailable);
+    assert!(refused.message().contains("plaintext refused by policy"));
+}
+
+#[tokio::test]
+async fn grpcs_tls_isolates_kv_events_onto_a_dedicated_tls_sibling() {
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "test-ca");
+    let ca_key = KeyPair::generate().expect("ca key");
+    let ca_cert = ca_params.self_signed(&ca_key).expect("ca cert");
+    let ca_pem = ca_cert.pem().into_bytes();
+    let issuer = Issuer::new(ca_params, ca_key);
+
+    let mut srv_params = CertificateParams::default();
+    srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    srv_params
+        .subject_alt_names
+        .push(SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    let srv_key = KeyPair::generate().expect("srv key");
+    let srv_cert = srv_params.signed_by(&srv_key, &issuer).expect("srv cert");
+    let cert_der: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(srv_cert.pem().as_bytes())
+            .collect::<Result<_, _>>()
+            .expect("cert der");
+    let key_der = PrivateKeyDer::from_pem_slice(srv_key.serialize_pem().as_bytes()).expect("key");
+
+    let mut tls_server = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        .with_protocol_versions(&[&TLS13, &TLS12])
+        .expect("versions")
+        .with_no_client_auth()
+        .with_single_cert(cert_der, key_der)
+        .expect("single cert");
+    tls_server.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(tls_server));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let state = Arc::new(ServerState::default());
+    let engine = TrackingEngine {
+        state: Arc::clone(&state),
+    };
+    let (conn_tx, conn_rx) = mpsc::channel::<io::Result<CuttableIo<TlsStream<TcpStream>>>>(16);
+    let next_id = Arc::new(AtomicUsize::new(1));
+    #[expect(clippy::disallowed_methods, reason = "test TLS accept loop")]
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let conn_tx = conn_tx.clone();
+            let next_id = Arc::clone(&next_id);
+            #[expect(clippy::disallowed_methods, reason = "test TLS handshake task")]
+            tokio::spawn(async move {
+                if let Ok(tls) = acceptor.accept(stream).await {
+                    let id = next_id.fetch_add(1, Ordering::AcqRel);
+                    let (io, _cut_tx) = CuttableIo::new(tls, id);
+                    let _ = conn_tx.send(Ok(io)).await;
+                }
+            });
+        }
+    });
+    #[expect(clippy::disallowed_methods, reason = "test TLS gRPC server")]
+    tokio::spawn(
+        Server::builder()
+            .add_service(vllm_proto::vllm_engine_server::VllmEngineServer::new(
+                engine,
+            ))
+            .serve_with_incoming(ReceiverStream::new(conn_rx)),
+    );
+
+    let tls = GrpcTlsConfig::from_pem(&[ca_pem], None).expect("tls config");
+    let dial = EngineDial::default().with_api_key("tls-secret");
+    let channel = connect_channel_with_tls(
+        &format!("grpcs://{addr}"),
+        DEFAULT_CONNECT_TIMEOUT,
+        &dial,
+        Some(tls),
+    )
+    .await
+    .expect("grpcs connect");
+    let client = VllmEngineClient::from_channel(channel, Arc::new(NoopTraceInjector));
+    client.health_check().await.expect("tls health");
+    let mut kv = client.subscribe_kv_events(0).await.expect("tls kv");
+    assert_eq!(kv.message().await.unwrap().unwrap().sequence_number, 1);
+
+    let calls = state.calls();
+    let primary = calls
+        .iter()
+        .find(|c| c.call == "vllm HealthCheck")
+        .expect("tls health record");
+    let sibling = calls
+        .iter()
+        .find(|c| c.call == "vllm SubscribeKvEvents")
+        .expect("tls kv record");
+    assert_ne!(
+        primary.conn_id, sibling.conn_id,
+        "grpcs:// SubscribeKvEvents must run on a dedicated TLS sibling connection"
+    );
+    assert_eq!(sibling.auth.as_deref(), Some("Bearer tls-secret"));
+}
+
+#[tokio::test]
+async fn kv_stream_fault_leaves_inflight_generate_alive_and_redials_lazily() {
+    let server = RunningServer::start().await;
+    server.state.hold_kv_stream.store(true, Ordering::Release);
+    let (gate_tx, gate_rx) = oneshot::channel();
+    *server
+        .state
+        .gen_gate
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(gate_rx);
+
+    let client = VllmEngineClient::connect(&server.url)
+        .await
+        .expect("vllm connect");
+    let mut gen_stream = client
+        .generate(vllm_proto::GenerateRequest {
+            request_id: "req-1".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("generate start");
+    let first = gen_stream
+        .next()
+        .await
+        .expect("first chunk")
+        .expect("chunk ok");
+    assert!(matches!(
+        first.response,
+        Some(vllm_proto::generate_response::Response::Chunk(_))
+    ));
+
+    let mut kv_stream = client.subscribe_kv_events(0).await.expect("kv subscribe");
+    let batch1 = kv_stream
+        .message()
+        .await
+        .expect("batch1 ok")
+        .expect("batch1 some");
+    assert_eq!(batch1.sequence_number, 1);
+
+    let calls = server.state.calls();
+    let gen_conn = calls
+        .iter()
+        .find(|c| c.call == "vllm Generate")
+        .expect("generate call")
+        .conn_id;
+    let kv_conn1 = calls
+        .iter()
+        .find(|c| c.call == "vllm SubscribeKvEvents")
+        .expect("kv call")
+        .conn_id;
+    assert_ne!(
+        gen_conn, kv_conn1,
+        "SubscribeKvEvents must run on a dedicated HTTP/2 connection separate from Generate"
+    );
+
+    // Cut ONLY the sibling TCP socket carrying SubscribeKvEvents.
+    server.state.cut_connection(kv_conn1);
+
+    // The KV stream sees the transport fault.
+    let kv_err = tokio::time::timeout(Duration::from_secs(5), kv_stream.message())
+        .await
+        .expect("kv fault in time")
+        .expect_err("kv stream must fail when its socket is cut");
+    assert_ne!(kv_err.code(), Code::Ok);
+
+    // In-flight Generate completes cleanly on the primary connection.
+    let _ = gate_tx.send(());
+    let done = tokio::time::timeout(Duration::from_secs(5), gen_stream.next())
+        .await
+        .expect("generate completion in time")
+        .expect("completion frame")
+        .expect("in-flight Generate must survive a sibling KV socket fault");
+    assert!(matches!(
+        done.response,
+        Some(vllm_proto::generate_response::Response::Complete(_))
+    ));
+    gen_stream.mark_completed();
+
+    // Next KV subscribe lazily redials a new sibling connection separate from primary and old sibling.
+    let mut kv_stream2 = client.subscribe_kv_events(1).await.expect("kv lazy redial");
+    let batch2 = kv_stream2
+        .message()
+        .await
+        .expect("batch2 ok")
+        .expect("batch2 some");
+    assert_eq!(batch2.sequence_number, 2);
+
+    let kv_conn2 = server
+        .state
+        .calls()
+        .into_iter()
+        .rev()
+        .find(|c| c.call == "vllm SubscribeKvEvents")
+        .expect("second kv call")
+        .conn_id;
+    assert_ne!(
+        kv_conn2, gen_conn,
+        "redialled sibling must stay separate from primary"
+    );
+    assert_ne!(
+        kv_conn2, kv_conn1,
+        "redialled sibling must use a new TCP connection"
+    );
+}
+
+#[cfg(feature = "engine-port")]
+#[tokio::test]
+async fn isolated_kv_fault_leaves_liveness_clean_whole_engine_drop_arms_unreachable_and_sibling_cannot_clear_it(
+) {
+    use smg_grpc_client::engine_port::GrpcConnector;
+    use smg_worker::{
+        connection::engine::NoConnector,
+        health::{
+            circuit_breaker::{CircuitBreakerConfig, CircuitState},
+            liveness,
+        },
+        identity::{basic::Worker, builder::BasicWorkerBuilder},
+        kv_events::{
+            port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason},
+            KvEventCollector, KvEventFeed, KvEventHost, SubscriptionKind,
+        },
+        load::monitor::{LoadConsumer, WorkerMonitor},
+        registry::{RoutingSnapshot, WorkerRegistry},
+        runtime::StallReason,
+        worker::{ConnectionMode, HealthCheckConfig, RuntimeType, WorkerType},
+    };
+
+    struct TestConsumer;
+
+    impl LoadConsumer for TestConsumer {
+        fn needs_loads(&self) -> bool {
+            true
+        }
+        fn reconcile_in_flight(&self, _: &dyn Worker) {}
+    }
+
+    struct CountingSink {
+        admitted: AtomicUsize,
+    }
+
+    impl KvEventSink for CountingSink {
+        type Batch = common::KvEventBatch;
+        type Id = usize;
+
+        fn admit(&self, _: usize, _: u16, _: BatchFacts, _: &Self::Batch) -> BatchOutcome {
+            self.admitted.fetch_add(1, Ordering::AcqRel);
+            BatchOutcome::Applied
+        }
+        fn reconnected(&self, _: usize) {}
+        fn resync(&self, _: usize, _: Option<u16>, _: ResyncReason) {}
+        fn cursor(&self, _: usize, _: u16) -> Option<KvCursor> {
+            None
+        }
+        fn removed(&self, _: usize) {}
+        fn block_size(&self, _: &str) -> Option<u32> {
+            None
+        }
+        fn set_block_size(&self, _: &str, _: u32) {}
+    }
+
+    struct Host(Arc<CountingSink>);
+
+    impl KvEventHost for Host {
+        type Sink = CountingSink;
+        type Ticket = ();
+
+        fn enroll(&self, _: &Arc<dyn Worker>, _: &str) {}
+        fn open(&self, (): (), _: &Arc<dyn Worker>, _: &str) -> Option<KvEventFeed<Self::Sink>> {
+            Some((Arc::clone(&self.0), 1))
+        }
+    }
+
+    let mut server = RunningServer::start().await;
+    server.state.hold_kv_stream.store(true, Ordering::Release);
+
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::<NoConnector>::new(&server.url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                success_threshold: 1,
+                timeout_duration: Duration::from_secs(60),
+                window_duration: Duration::from_secs(60),
+            })
+            .engine_connector(Arc::new(GrpcConnector))
+            .build(),
+    );
+    let runtime = worker.runtime_state().expect("runtime");
+    let registry = Arc::new(WorkerRegistry::<RoutingSnapshot>::new());
+    registry.register(Arc::clone(&worker)).expect("register");
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(TestConsumer),
+        1,
+        false,
+        false,
+    ));
+    monitor.start_event_loop();
+
+    let conn = worker
+        .engine_connection()
+        .await
+        .expect("connect")
+        .expect("grpc conn");
+    let _ = conn.health_answer().await.expect("initial primary health");
+    liveness::on_contact(&worker);
+
+    let sink = Arc::new(CountingSink {
+        admitted: AtomicUsize::new(0),
+    });
+    let collector = KvEventCollector::new(Arc::new(Host(Arc::clone(&sink))));
+    collector.set_worker_registry(&registry);
+    collector.set_load_sink(&monitor);
+    collector
+        .on_worker_added(&worker, SubscriptionKind::Events)
+        .await;
+
+    // Wait for first KV batch to arrive on sibling.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while sink.admitted.load(Ordering::Acquire) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("first KV batch admitted");
+
+    let calls = server.state.calls();
+    let primary_conn = calls
+        .iter()
+        .find(|c| c.call == "vllm HealthCheck")
+        .expect("primary health")
+        .conn_id;
+    let sibling_conn1 = calls
+        .iter()
+        .find(|c| c.call == "vllm SubscribeKvEvents")
+        .expect("sibling subscribe")
+        .conn_id;
+    assert_ne!(primary_conn, sibling_conn1);
+
+    // 1. Cut ONLY sibling socket: KV reconnects, liveness stays clean.
+    server.state.cut_connection(sibling_conn1);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while sink.admitted.load(Ordering::Acquire) < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("sibling reconnected and delivered batch 2");
+    assert!(
+        !runtime.transport_failure_pending(),
+        "isolated KV socket fault must not arm transport_failure_pending"
+    );
+    assert_eq!(worker.stall_reason(), None);
+
+    // 2. Cut ONLY primary socket while sibling stays alive and keeps sending heartbeats, and
+    // primary GetLoads is temporarily refused.
+    server.state.reject_get_loads.store(true, Ordering::Release);
+    server.state.cut_connection(primary_conn);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !runtime.transport_failure_pending() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("primary driver exit must arm transport_failure_pending");
+    worker.record_circuit_breaker_outcome(false);
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+
+    // Wait for real liveness sweep loop to arm Unreachable after the 2 s stall budget.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while worker.stall_reason() != Some(StallReason::Unreachable) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("real liveness sweep must arm Unreachable on primary failure");
+
+    // Push fresh KV batches + load heartbeats on the surviving sibling stream.
+    let kv_tx = server
+        .state
+        .kv_senders
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .last()
+        .cloned()
+        .expect("live sibling sender");
+    for seq in 10..13 {
+        kv_tx
+            .send(Ok(common::KvEventBatch {
+                sequence_number: seq,
+                load: Some(common::EngineLoad {
+                    running_requests: 1,
+                    waiting_requests: 0,
+                    load_only: false,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .await
+            .expect("send sibling heartbeat");
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while sink.admitted.load(Ordering::Acquire) < 5 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("sibling heartbeats admitted");
+
+    // Surviving sibling heartbeats MUST NOT clear primary Unreachable, transport_failure_pending,
+    // or open circuit breaker.
+    assert!(
+        runtime.transport_failure_pending(),
+        "sibling heartbeats must not clear primary transport_failure_pending"
+    );
+    assert_eq!(
+        worker.stall_reason(),
+        Some(StallReason::Unreachable),
+        "sibling heartbeats must not lift primary Unreachable veto"
+    );
+    assert_eq!(
+        worker.circuit_breaker_state(),
+        CircuitState::Open,
+        "sibling heartbeats must not close open circuit breaker"
+    );
+
+    // Primary recovers while sibling continues pushing fresh load heartbeats and health checks are
+    // disabled: WorkerMonitor must not suppress fallback GetLoads while Unreachable/pending, so
+    // primary recovers automatically within bounded ticks.
+    server
+        .state
+        .reject_get_loads
+        .store(false, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut seq = 20u64;
+        while worker.stall_reason().is_some()
+            || runtime.transport_failure_pending()
+            || worker.circuit_breaker_state() != CircuitState::Closed
+        {
+            let _ = kv_tx
+                .send(Ok(common::KvEventBatch {
+                    sequence_number: seq,
+                    load: Some(common::EngineLoad {
+                        running_requests: 1,
+                        waiting_requests: 0,
+                        load_only: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }))
+                .await;
+            seq += 1;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("fallback primary GetLoads must recover Unreachable even while sibling pushes loads");
+
+    // 3. Whole-engine shutdown (listener stops + all sockets cut) triggers 2 s Unreachable.
+    server.stop_accepting();
+    server.state.cut_all();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while worker.stall_reason() != Some(StallReason::Unreachable) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("whole-engine shutdown must trigger 2 s StallReason::Unreachable via primary hook");
+
+    collector.stop().await;
+    monitor.stop().await;
+}

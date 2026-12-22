@@ -21,7 +21,7 @@ use smg_worker::{
     runtime::StallReason,
     worker::{ConnectionMode, HealthCheckConfig, ProfileOptions, RuntimeType, WorkerType},
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_stream::{
     wrappers::{ReceiverStream, TcpListenerStream},
     StreamExt,
@@ -389,6 +389,13 @@ async fn an_event_subscription_asks_for_the_load_records_first() {
     let (url, seen) = engines(READY).await;
     for (runtime, _, _, _, streams) in FAMILIES {
         let port = connect(&url, runtime).await;
+        assert_eq!(
+            port.prepare_kv_events_channel()
+                .await
+                .expect("prepare_kv_events_channel"),
+            streams,
+            "{runtime}"
+        );
         let served = lock(&seen.calls).len();
         if streams {
             let mut events = port.subscribe_kv_events(7).await.expect("the events");
@@ -1420,36 +1427,54 @@ async fn subscription_oversized_first_data_frame_over_channel_leaves_unreachable
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
 
     let listener = tokio::net::TcpListener::bind(addr).await.expect("rebind");
-    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    let (stop_tx, stop_rx) = watch::channel(false);
     #[expect(clippy::disallowed_methods, reason = "test-only oversized frame peer")]
     let peer = tokio::spawn(async move {
-        let (io, _) = listener.accept().await.expect("accept");
-        let mut h2 = h2::server::handshake(io).await.expect("h2");
-        let mut held = Vec::new();
+        let mut stop = stop_rx.clone();
         loop {
-            tokio::select! {
-                _ = &mut stop_rx => break,
-                next = h2.accept() => {
-                    let Some(Ok((req, mut respond))) = next else { break };
-                    let reply = http::Response::builder()
-                        .status(200)
-                        .header("content-type", "application/grpc")
-                        .body(())
-                        .expect("response");
-                    let mut send = respond.send_response(reply, false).expect("headers");
-                    if req.uri().path().ends_with("/SubscribeKvEvents") {
-                        send.send_data(Bytes::from_static(&[0, 0x04, 0x00, 0x00, 0x01, 0]), false)
-                            .expect("oversized prefix");
-                        held.push(send);
-                    } else {
-                        send.send_data(Bytes::from_static(&[0, 0, 0, 0, 2, 0x08, 0x01]), false)
-                            .expect("health reply");
-                        let mut trailers = http::HeaderMap::new();
-                        trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
-                        send.send_trailers(trailers).expect("trailers");
+            let io = tokio::select! {
+                _ = stop.changed() => break,
+                accepted = listener.accept() => match accepted {
+                    Ok((io, _)) => io,
+                    Err(_) => break,
+                },
+            };
+            let mut conn_stop = stop_rx.clone();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test-only per-connection h2 loop"
+            )]
+            tokio::spawn(async move {
+                let Ok(mut h2) = h2::server::handshake(io).await else {
+                    return;
+                };
+                let mut held = Vec::new();
+                loop {
+                    tokio::select! {
+                        _ = conn_stop.changed() => break,
+                        next = h2.accept() => {
+                            let Some(Ok((req, mut respond))) = next else { break };
+                            let reply = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .body(())
+                                .expect("response");
+                            let mut send = respond.send_response(reply, false).expect("headers");
+                            if req.uri().path().ends_with("/SubscribeKvEvents") {
+                                send.send_data(Bytes::from_static(&[0, 0x04, 0x00, 0x00, 0x01, 0]), false)
+                                    .expect("oversized prefix");
+                                held.push(send);
+                            } else {
+                                send.send_data(Bytes::from_static(&[0, 0, 0, 0, 2, 0x08, 0x01]), false)
+                                    .expect("health reply");
+                                let mut trailers = http::HeaderMap::new();
+                                trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                                send.send_trailers(trailers).expect("trailers");
+                            }
+                        }
                     }
                 }
-            }
+            });
         }
     });
 
@@ -1486,83 +1511,99 @@ async fn subscription_oversized_first_data_frame_over_channel_leaves_unreachable
     );
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
 
-    let _ = stop_tx.send(());
+    let _ = stop_tx.send(true);
     let _ = peer.await;
 }
 
 #[tokio::test]
 async fn partial_health_check_after_subscription_failure_leaves_unreachable_and_breaker_open() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use tonic::codegen::{http, Bytes};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
     let addr = listener.local_addr().expect("addr");
-    let (fail_sub_tx, fail_sub_rx) = oneshot::channel::<()>();
-    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    let (fail_sub_tx, fail_sub_rx) = watch::channel(false);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let health_calls = Arc::new(AtomicUsize::new(0));
     #[expect(clippy::disallowed_methods, reason = "test-only partial probe peer")]
     let peer = tokio::spawn(async move {
-        let (io, _) = listener.accept().await.expect("accept");
-        let mut h2 = h2::server::handshake(io).await.expect("h2");
-        let mut fail_sub_rx = Some(fail_sub_rx);
-        let mut sub_send: Option<h2::SendStream<Bytes>> = None;
-        let mut held = Vec::new();
-        let mut health_calls = 0usize;
+        let mut stop = stop_rx.clone();
         loop {
-            tokio::select! {
-                _ = &mut stop_rx => break,
-                () = async {
-                    if let Some(rx) = fail_sub_rx.as_mut() {
-                        let _ = rx.await;
-                    }
-                }, if fail_sub_rx.is_some() && sub_send.is_some() => {
-                    fail_sub_rx = None;
-                    if let Some(mut send) = sub_send.take() {
-                        let mut trailers = http::HeaderMap::new();
-                        trailers.insert("grpc-status", http::HeaderValue::from_static("14"));
-                        send.send_trailers(trailers).expect("sub unavailable");
-                    }
-                }
-                next = h2.accept() => {
-                    let Some(Ok((req, mut respond))) = next else { break };
-                    let reply = http::Response::builder()
-                        .status(200)
-                        .header("content-type", "application/grpc")
-                        .body(())
-                        .expect("response");
-                    let mut send = respond.send_response(reply, false).expect("headers");
-                    let path = req.uri().path();
-                    if path.ends_with("/SubscribeKvEvents") {
-                        send.send_data(Bytes::from_static(&[0, 0, 0, 0, 0]), false)
-                            .expect("sub record");
-                        sub_send = Some(send);
-                    } else if path.ends_with("/HealthCheck") {
-                        health_calls += 1;
-                        if health_calls == 1 {
-                            send.send_data(Bytes::from_static(&[0, 0, 0, 0, 4, 0x08]), false)
-                                .expect("partial health data");
-                            held.push(send);
-                        } else {
-                            let body: &'static [u8] = if health_calls == 2 {
-                                &[0, 0, 0, 0, 0]
-                            } else {
-                                &[0, 0, 0, 0, 2, 0x08, 0x01]
-                            };
-                            send.send_data(Bytes::from_static(body), false)
-                                .expect("health reply");
-                            let mut trailers = http::HeaderMap::new();
-                            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
-                            send.send_trailers(trailers).expect("health trailers");
+            let io = tokio::select! {
+                _ = stop.changed() => break,
+                accepted = listener.accept() => match accepted {
+                    Ok((io, _)) => io,
+                    Err(_) => break,
+                },
+            };
+            let mut conn_stop = stop_rx.clone();
+            let mut fail_sub = fail_sub_rx.clone();
+            let health_calls = Arc::clone(&health_calls);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test-only per-connection h2 loop"
+            )]
+            tokio::spawn(async move {
+                let Ok(mut h2) = h2::server::handshake(io).await else {
+                    return;
+                };
+                let mut sub_send: Option<h2::SendStream<Bytes>> = None;
+                let mut held = Vec::new();
+                loop {
+                    tokio::select! {
+                        _ = conn_stop.changed() => break,
+                        _ = fail_sub.changed(), if sub_send.is_some() => {
+                            if let Some(mut send) = sub_send.take() {
+                                let mut trailers = http::HeaderMap::new();
+                                trailers.insert("grpc-status", http::HeaderValue::from_static("14"));
+                                send.send_trailers(trailers).expect("sub unavailable");
+                            }
                         }
-                    } else {
-                        send.send_data(Bytes::from_static(&[0, 0, 0, 0, 2, 0x08, 0x01]), false)
-                            .expect("rpc reply");
-                        let mut trailers = http::HeaderMap::new();
-                        trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
-                        send.send_trailers(trailers).expect("rpc trailers");
+                        next = h2.accept() => {
+                            let Some(Ok((req, mut respond))) = next else { break };
+                            let reply = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .body(())
+                                .expect("response");
+                            let mut send = respond.send_response(reply, false).expect("headers");
+                            let path = req.uri().path();
+                            if path.ends_with("/SubscribeKvEvents") {
+                                send.send_data(Bytes::from_static(&[0, 0, 0, 0, 0]), false)
+                                    .expect("sub record");
+                                sub_send = Some(send);
+                            } else if path.ends_with("/HealthCheck") {
+                                let n = health_calls.fetch_add(1, Ordering::AcqRel) + 1;
+                                if n == 1 {
+                                    send.send_data(Bytes::from_static(&[0, 0, 0, 0, 4, 0x08]), false)
+                                        .expect("partial health data");
+                                    held.push(send);
+                                } else {
+                                    let body: &'static [u8] = if n == 2 {
+                                        &[0, 0, 0, 0, 0]
+                                    } else {
+                                        &[0, 0, 0, 0, 2, 0x08, 0x01]
+                                    };
+                                    send.send_data(Bytes::from_static(body), false)
+                                        .expect("health reply");
+                                    let mut trailers = http::HeaderMap::new();
+                                    trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                                    send.send_trailers(trailers).expect("health trailers");
+                                }
+                            } else {
+                                send.send_data(Bytes::from_static(&[0, 0, 0, 0, 2, 0x08, 0x01]), false)
+                                    .expect("rpc reply");
+                                let mut trailers = http::HeaderMap::new();
+                                trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                                send.send_trailers(trailers).expect("rpc trailers");
+                            }
+                        }
                     }
                 }
-            }
+            });
         }
     });
 
@@ -1596,7 +1637,7 @@ async fn partial_health_check_after_subscription_failure_leaves_unreachable_and_
     let wait = (liveness::budgets().stall + Duration::from_millis(50))
         .saturating_sub(runtime.contact_age());
     tokio::time::sleep(wait).await;
-    let _ = fail_sub_tx.send(());
+    let _ = fail_sub_tx.send(true);
     let err = sub
         .next()
         .await
@@ -1651,7 +1692,7 @@ async fn partial_health_check_after_subscription_failure_leaves_unreachable_and_
     assert!(!runtime.transport_failure_pending());
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
 
-    let _ = stop_tx.send(());
+    let _ = stop_tx.send(true);
     let _ = peer.await;
 }
 

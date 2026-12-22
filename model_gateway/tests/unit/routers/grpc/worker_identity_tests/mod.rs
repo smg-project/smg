@@ -659,3 +659,97 @@ async fn abort_background_tasks_cancels_the_zmq_handshake_driver() {
         "handshake guard must reset so a later probe can retry"
     );
 }
+
+#[tokio::test]
+async fn grpc_backend_client_prepares_kv_events_channel_for_kv_families_only() {
+    use std::sync::atomic::AtomicUsize;
+
+    use smg_grpc_client::{
+        connect_channel, h2, MlxEngineClient, NoopTraceInjector, SglangSchedulerClient,
+        TokenSpeedSchedulerClient, TrtllmServiceClient, VllmEngineClient,
+    };
+    use smg_worker::connection::engine::EngineConnection;
+
+    use crate::routers::grpc::client::GrpcClient;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_srv = Arc::clone(&accepted);
+    #[expect(clippy::disallowed_methods, reason = "test h2 accept loop")]
+    let server = tokio::spawn(async move {
+        while let Ok((io, _)) = listener.accept().await {
+            accepted_srv.fetch_add(1, Ordering::AcqRel);
+            #[expect(clippy::disallowed_methods, reason = "test h2 handshake")]
+            tokio::spawn(async move {
+                if let Ok(mut h2) = h2::server::handshake(io).await {
+                    while h2.accept().await.is_some() {}
+                }
+            });
+        }
+    });
+
+    let url = format!("grpc://{addr}");
+    let traces: smg_grpc_client::BoxedTraceInjector = Arc::new(NoopTraceInjector);
+    let cases = [
+        (
+            "sglang",
+            BackendClient::Grpc(GrpcClient::Sglang(SglangSchedulerClient::from_channel(
+                connect_channel(&url).await.unwrap(),
+                Arc::clone(&traces),
+            ))),
+            true,
+        ),
+        (
+            "vllm",
+            BackendClient::Grpc(GrpcClient::Vllm(VllmEngineClient::from_channel(
+                connect_channel(&url).await.unwrap(),
+                Arc::clone(&traces),
+            ))),
+            true,
+        ),
+        (
+            "trtllm",
+            BackendClient::Grpc(GrpcClient::Trtllm(TrtllmServiceClient::from_channel(
+                connect_channel(&url).await.unwrap(),
+                Arc::clone(&traces),
+            ))),
+            true,
+        ),
+        (
+            "tokenspeed",
+            BackendClient::Grpc(GrpcClient::TokenSpeed(
+                TokenSpeedSchedulerClient::from_channel(
+                    connect_channel(&url).await.unwrap(),
+                    Arc::clone(&traces),
+                ),
+            )),
+            true,
+        ),
+        (
+            "mlx",
+            BackendClient::Grpc(GrpcClient::Mlx(MlxEngineClient::from_channel(
+                connect_channel(&url).await.unwrap(),
+                Arc::clone(&traces),
+            ))),
+            false,
+        ),
+    ];
+
+    for (name, client, expected_isolated) in cases {
+        let before = accepted.load(Ordering::Acquire);
+        let isolated = client
+            .prepare_kv_events_channel()
+            .await
+            .expect("prepare_kv_events_channel");
+        assert_eq!(isolated, expected_isolated, "{name}");
+        if !expected_isolated {
+            assert_eq!(
+                accepted.load(Ordering::Acquire),
+                before,
+                "{name}: must not dial a sibling socket"
+            );
+        }
+    }
+    server.abort();
+}

@@ -11,7 +11,7 @@
 //! Two vetoes, both read by routing through [`Worker::stall_reason`]
 //! (the second reached by two rules):
 //!
-//! - **unreachable**: a connection failure (load poll, KV event stream) while
+//! - **unreachable**: a failure (primary channel, load poll, unisolated KV) while
 //!   nothing has been heard from the worker for the stall threshold. Any
 //!   successful contact clears it. Health probes count as contact when they
 //!   pass; a failed probe is left to the health state machine, because probe

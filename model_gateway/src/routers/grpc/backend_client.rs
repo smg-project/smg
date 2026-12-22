@@ -447,6 +447,13 @@ impl EngineConnection for BackendClient {
         Ok(BackendClient::get_server_info(self).await?.to_labels())
     }
 
+    async fn prepare_kv_events_channel(&self) -> Result<bool, tonic::Status> {
+        match self {
+            Self::Grpc(client) => client.prepare_kv_events_channel().await,
+            Self::Zmq(_) => Ok(false),
+        }
+    }
+
     async fn subscribe_kv_events(
         &self,
         start_seq: u64,
@@ -777,6 +784,10 @@ impl EngineConnection for Fronted {
 
     async fn kv_engine_id(&self) -> Result<Option<String>, tonic::Status> {
         self.front.kv_engine_id().await
+    }
+
+    async fn prepare_kv_events_channel(&self) -> Result<bool, tonic::Status> {
+        self.front.prepare_kv_events_channel().await
     }
 
     async fn subscribe_kv_events(
@@ -1794,6 +1805,11 @@ mod tests {
             Ok(None)
         }
 
+        async fn prepare_kv_events_channel(&self) -> Result<bool, tonic::Status> {
+            self.tell("prepare_kv_events_channel");
+            Ok(false)
+        }
+
         async fn subscribe_kv_events(
             &self,
             start_seq: u64,
@@ -1836,6 +1852,7 @@ mod tests {
         fronted.model_labels().await.ok();
         fronted.server_labels().await.ok();
         fronted.kv_engine_id().await.ok();
+        fronted.prepare_kv_events_channel().await.ok();
         fronted.subscribe_kv_events(0).await.ok();
         fronted.subscribe_load_records().await.ok();
         fronted.subscribe_load_records_for(Some(1)).await.ok();
@@ -1853,6 +1870,7 @@ mod tests {
                 "model_labels",
                 "server_labels",
                 "kv_engine_id",
+                "prepare_kv_events_channel",
                 "subscribe_kv_events",
                 "subscribe_load_records",
                 "subscribe_load_records_for",

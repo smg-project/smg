@@ -265,6 +265,10 @@ impl EngineConnection for SglangSchedulerClient {
         Ok(ServerInfo::Sglang(Box::new(self.get_server_info().await?)).to_labels())
     }
 
+    async fn prepare_kv_events_channel(&self) -> Result<bool, Status> {
+        self.prepare_kv_events_channel().await
+    }
+
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
         self.subscribe_kv_events_with_load_records(start_seq).await
     }
@@ -320,6 +324,10 @@ impl EngineConnection for VllmEngineClient {
         Ok(ServerInfo::Vllm(Box::new(self.get_server_info().await?)).to_labels())
     }
 
+    async fn prepare_kv_events_channel(&self) -> Result<bool, Status> {
+        self.prepare_kv_events_channel().await
+    }
+
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
         self.subscribe_kv_events_with_load_records(start_seq).await
     }
@@ -371,6 +379,10 @@ impl EngineConnection for TrtllmServiceClient {
 
     async fn server_labels(&self) -> Result<HashMap<String, String>, Status> {
         Ok(ServerInfo::Trtllm(self.get_server_info().await?).to_labels())
+    }
+
+    async fn prepare_kv_events_channel(&self) -> Result<bool, Status> {
+        self.prepare_kv_events_channel().await
     }
 
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
@@ -480,6 +492,10 @@ impl EngineConnection for TokenSpeedSchedulerClient {
 
     async fn server_labels(&self) -> Result<HashMap<String, String>, Status> {
         Ok(ServerInfo::TokenSpeed(Box::new(self.get_server_info().await?)).to_labels())
+    }
+
+    async fn prepare_kv_events_channel(&self) -> Result<bool, Status> {
+        self.prepare_kv_events_channel().await
     }
 
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {

@@ -132,7 +132,7 @@ use crate::{
         event::WorkerEvent, worker_model_ids, Generation, MonitorEvent, WorkerGroupSummary,
         WorkerRegistry,
     },
-    runtime::WorkerRuntime,
+    runtime::{StallReason, WorkerRuntime},
     value_bounds,
     worker::{
         LoadRecord, LoadReportSource, LoadTelemetry, RuntimeType, SchedulerLoadSnapshot,
@@ -1571,6 +1571,14 @@ impl<G: Generation> WorkerMonitor<G> {
         interval: Duration,
     ) -> PollMode {
         let mode = self.sink.poll_mode(worker, now, interval);
+        if mode == PollMode::Suppressed
+            && (worker.stall_reason() == Some(StallReason::Unreachable)
+                || worker
+                    .runtime_state()
+                    .is_some_and(|state| state.transport_failure_pending()))
+        {
+            return PollMode::Fallback;
+        }
         if mode == PollMode::Poll || self.classic.is_none() {
             return mode;
         }

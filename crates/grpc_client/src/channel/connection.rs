@@ -13,7 +13,7 @@ use std::{
     pin::pin,
     sync::{
         atomic::{fence, AtomicBool, Ordering},
-        Arc, Weak,
+        Arc, OnceLock, Weak,
     },
     task::{Context, Poll, Wake, Waker},
     time::Duration,
@@ -28,6 +28,7 @@ use smg_worker::worker::TransportState;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
+    task::AbortHandle,
     time::{sleep, sleep_until, timeout_at, Instant},
 };
 use tokio_rustls::TlsConnector;
@@ -37,6 +38,7 @@ use tracing::{debug, info, warn};
 use super::{keep_alive_timeout_status, BoxError, Shared};
 
 pub(super) const ALPN_H2: &[u8] = b"h2";
+#[derive(Clone)]
 pub(super) struct TlsDial(pub(super) TlsConnector, pub(super) ServerName<'static>);
 
 /// HTTP/2 keepalive: a ping every 30 seconds, answered within 10. The
@@ -95,9 +97,17 @@ pub(super) struct End {
     pub(super) confirmed: AtomicBool,
     pub(super) closed: AtomicBool,
     pub(super) failed_reported: AtomicBool,
+    pub(super) peer_addr: OnceLock<std::net::SocketAddr>,
+    driver: OnceLock<AbortHandle>,
 }
 
 impl End {
+    pub(super) fn abort_driver(&self) {
+        self.closed.store(true, Ordering::Release);
+        if let Some(driver) = self.driver.get() {
+            driver.abort();
+        }
+    }
     /// The error a call reports for `error`, an h2 fault on this connection.
     /// A fault with a frame reason (a GOAWAY, a stream reset, a protocol
     /// error) is h2's own error, so tonic picks the gRPC code from the
@@ -229,6 +239,7 @@ pub(super) async fn connect(
     origin: &Uri,
     connect_timeout: Duration,
     tls: Option<&TlsDial>,
+    pin: Option<std::net::SocketAddr>,
     owner: Option<Weak<Shared>>,
 ) -> Result<Connection, BoxError> {
     // `Uri::host()` keeps an IPv6 literal's brackets ("[::1]"); the resolver
@@ -242,11 +253,12 @@ pub(super) async fn connect(
     let port = super::port_of(origin);
     let peer = super::peer_of(origin);
     let deadline = crate::RequestDeadline::after(connect_timeout).at();
-    let socket = timeout_at(deadline, connect_tcp(host, port, connect_timeout))
+    let socket = timeout_at(deadline, connect_tcp((host, port), connect_timeout, pin))
         .await
         .map_err(|_| DialFailure::timed_out(&peer, connect_timeout))??;
-    if let Some(TlsDial(connector, server_name)) = tls {
-        return Box::pin(async {
+    let peer_addr = socket.peer_addr().ok();
+    let conn = if let Some(TlsDial(connector, server_name)) = tls {
+        Box::pin(async {
             let stream = timeout_at(deadline, connector.connect(server_name.clone(), socket))
                 .await
                 .map_err(|_| DialFailure::timed_out(&peer, connect_timeout))?
@@ -257,12 +269,21 @@ pub(super) async fn connect(
             }
             connect_io(stream, peer, Some(deadline), owner).await
         })
-        .await;
+        .await?
+    } else {
+        connect_io(socket, peer, None, owner).await?
+    };
+    if let Some(addr) = peer_addr {
+        let _ = conn.end.peer_addr.set(addr);
     }
-    connect_io(socket, peer, None, owner).await
+    Ok(conn)
 }
 
-async fn connect_tcp(host: &str, port: u16, within: Duration) -> io::Result<TcpStream> {
+async fn connect_tcp(
+    (host, port): (&str, u16),
+    within: Duration,
+    pin: Option<std::net::SocketAddr>,
+) -> io::Result<TcpStream> {
     // The keep-alive idle time stays the kernel's: setting it needs socket2, kept out of this
     // crate.
     fn socket_for(address: std::net::SocketAddr) -> io::Result<tokio::net::TcpSocket> {
@@ -275,10 +296,16 @@ async fn connect_tcp(host: &str, port: u16, within: Duration) -> io::Result<TcpS
         socket.set_nodelay(true)?;
         Ok(socket)
     }
-    let addresses: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|e| DialFailure::at(&format_args!("{host}:{port}"), &e))?
-        .collect();
+    let resolved = pin.map(|a| vec![a]);
+    #[cfg(test)]
+    let resolved = resolved.or_else(|| test_hosts::resolve(host));
+    let addresses: Vec<std::net::SocketAddr> = match resolved {
+        Some(addrs) => addrs,
+        None => tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|e| DialFailure::at(&format_args!("{host}:{port}"), &e))?
+            .collect(),
+    };
     let each = within / u32::try_from(addresses.len()).unwrap_or(u32::MAX).max(1);
     let mut last = DialFailure::no_address(host);
     for address in addresses {
@@ -337,7 +364,7 @@ where
         clippy::disallowed_methods,
         reason = "the connection's task lives as long as the connection, not as long as a request"
     )]
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         match drive(driver, pings, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, &ended).await {
             Ok(()) => debug!("the connection to {peer} closed"),
             Err(e) if ended.keep_alive_timed_out.load(Ordering::Acquire) => {
@@ -351,6 +378,7 @@ where
             shared.notify(Some(&ended), TransportState::Failed);
         }
     });
+    let _ = end.driver.set(handle.abort_handle());
     Ok(Connection { requests, end })
 }
 
@@ -487,5 +515,54 @@ where
             }
         }
         clock.as_mut().reset(Instant::now() + interval);
+    }
+}
+
+#[cfg(test)]
+pub(super) mod test_hosts {
+    use std::{
+        collections::HashMap,
+        net::SocketAddr,
+        sync::{LazyLock, Mutex, PoisonError},
+    };
+
+    static HOSTS: LazyLock<Mutex<HashMap<String, Vec<SocketAddr>>>> =
+        LazyLock::new(Default::default);
+
+    pub(crate) struct HostOverride(String);
+
+    impl HostOverride {
+        pub(crate) fn bind(host: impl Into<String>, addrs: Vec<SocketAddr>) -> Self {
+            let host = host.into();
+            HOSTS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(host.clone(), addrs);
+            Self(host)
+        }
+
+        pub(crate) fn set(&self, addrs: Vec<SocketAddr>) {
+            HOSTS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(self.0.clone(), addrs);
+        }
+    }
+
+    impl Drop for HostOverride {
+        fn drop(&mut self) {
+            HOSTS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    pub(super) fn resolve(host: &str) -> Option<Vec<SocketAddr>> {
+        HOSTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(host)
+            .cloned()
     }
 }
