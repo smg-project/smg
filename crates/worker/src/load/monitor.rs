@@ -3512,6 +3512,12 @@ const LOAD_POLL_DEADLINE: Duration = Duration::from_secs(3);
 pub(super) const KEPT_REPORT_LIFE: Duration =
     Duration::from_secs(10 * LOAD_POLL_DEADLINE.as_secs());
 
+fn sweep_liveness_once<G: Generation>(registry: &WorkerRegistry<G>) {
+    for worker in registry.global_generation().members().iter() {
+        registry.with_current_worker(worker, || liveness::sweep(worker));
+    }
+}
+
 async fn liveness_sweep_loop<G: Generation>(monitor: Weak<WorkerMonitor<G>>) {
     let mut ticker = tokio::time::interval(liveness::SWEEP_INTERVAL);
     loop {
@@ -3519,9 +3525,7 @@ async fn liveness_sweep_loop<G: Generation>(monitor: Weak<WorkerMonitor<G>>) {
         let Some(monitor) = monitor.upgrade() else {
             return;
         };
-        for worker in monitor.worker_registry.global_generation().members().iter() {
-            liveness::sweep(worker);
-        }
+        sweep_liveness_once(&monitor.worker_registry);
     }
 }
 
