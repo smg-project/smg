@@ -141,19 +141,19 @@ pub struct RelayConfig {
 }
 
 impl RelayConfig {
-    pub(crate) fn for_publisher(
+    fn build_for_publisher(
         kv_events_endpoint: &str,
         replay_endpoint: Option<&str>,
         topic: &str,
         ranks: u32,
     ) -> Self {
-        Self::from_sources(
+        Self::build_from_sources(
             rank_sources(kv_events_endpoint, replay_endpoint, ranks),
             topic,
         )
     }
 
-    pub(crate) fn from_sources(sources: Vec<RankSource>, topic: &str) -> Self {
+    fn build_from_sources(sources: Vec<RankSource>, topic: &str) -> Self {
         Self {
             sources,
             topic: topic.to_string(),
@@ -165,6 +165,36 @@ impl RelayConfig {
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
             heartbeat_backoff: DEFAULT_HEARTBEAT_BACKOFF,
         }
+    }
+
+    #[cfg(not(feature = "test-util"))]
+    pub(crate) fn for_publisher(
+        kv_events_endpoint: &str,
+        replay_endpoint: Option<&str>,
+        topic: &str,
+        ranks: u32,
+    ) -> Self {
+        Self::build_for_publisher(kv_events_endpoint, replay_endpoint, topic, ranks)
+    }
+
+    #[cfg(feature = "test-util")]
+    pub fn for_publisher(
+        kv_events_endpoint: &str,
+        replay_endpoint: Option<&str>,
+        topic: &str,
+        ranks: u32,
+    ) -> Self {
+        Self::build_for_publisher(kv_events_endpoint, replay_endpoint, topic, ranks)
+    }
+
+    #[cfg(not(feature = "test-util"))]
+    pub(crate) fn from_sources(sources: Vec<RankSource>, topic: &str) -> Self {
+        Self::build_from_sources(sources, topic)
+    }
+
+    #[cfg(feature = "test-util")]
+    pub fn from_sources(sources: Vec<RankSource>, topic: &str) -> Self {
+        Self::build_from_sources(sources, topic)
     }
 
     fn label(&self) -> &str {
@@ -552,36 +582,45 @@ pub(crate) fn install_handshake_relay(
     }
 }
 
-pub(crate) struct LoadSample {
-    pub(crate) record: common::EngineLoad,
-    pub(crate) sampled_at: Option<Instant>,
-    pub(crate) measured_at: Option<tokio::time::Instant>,
-}
+mod load_source {
+    use super::*;
 
-impl LoadSample {
-    pub(crate) fn measured_now(record: common::EngineLoad) -> Self {
-        Self {
-            record,
-            sampled_at: None,
-            measured_at: Some(tokio::time::Instant::now()),
+    pub struct LoadSample {
+        pub(crate) record: common::EngineLoad,
+        pub(crate) sampled_at: Option<Instant>,
+        pub(crate) measured_at: Option<tokio::time::Instant>,
+    }
+
+    impl LoadSample {
+        pub(crate) fn measured_now(record: common::EngineLoad) -> Self {
+            Self {
+                record,
+                sampled_at: None,
+                measured_at: Some(tokio::time::Instant::now()),
+            }
         }
     }
-}
 
-pub(crate) trait LoadSource: Send + Sync {
-    /// `None` while nothing is known (the engine is not up yet); `sample` and `load_only` are the
-    /// relay's to set.
-    fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad>;
+    pub trait LoadSource: Send + Sync {
+        /// `None` while nothing is known (the engine is not up yet); `sample` and `load_only` are the
+        /// relay's to set.
+        fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad>;
 
-    /// `sampled_at` and `measured_at` are `None` for unreported placeholders.
-    fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
-        self.load(dp_rank).map(LoadSample::measured_now)
+        /// `sampled_at` and `measured_at` are `None` for unreported placeholders.
+        fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
+            self.load(dp_rank).map(LoadSample::measured_now)
+        }
+
+        /// Called only for a batch read live off a publisher socket, never for a replayed batch, a
+        /// snapshot chunk or a `load_only` batch.
+        fn note_engine_progress(&self) {}
     }
-
-    /// Called only for a batch read live off a publisher socket, never for a replayed batch, a
-    /// snapshot chunk or a `load_only` batch.
-    fn note_engine_progress(&self) {}
 }
+
+#[cfg(not(feature = "test-util"))]
+pub(crate) use load_source::{LoadSample, LoadSource};
+#[cfg(feature = "test-util")]
+pub use load_source::{LoadSample, LoadSource};
 
 pub(crate) trait RankLoads: Send + Sync {
     /// Status and record come from a single lookup so a snapshot arriving between two reads cannot
@@ -1249,11 +1288,20 @@ impl Drop for KvEventRelay {
 impl KvEventRelay {
     /// A config without any source is a caller bug.
     pub fn new(config: RelayConfig) -> Arc<Self> {
+        Self::new_with_capacity(config, live_channel_capacity())
+    }
+
+    #[cfg(feature = "test-util")]
+    pub fn with_live_channel_capacity(config: RelayConfig, capacity: usize) -> Arc<Self> {
+        Self::new_with_capacity(config, capacity)
+    }
+
+    fn new_with_capacity(config: RelayConfig, live_capacity: usize) -> Arc<Self> {
         assert!(
             !config.sources.is_empty(),
             "a KV event relay needs at least one rank source"
         );
-        let (live, _) = broadcast::channel(live_channel_capacity());
+        let (live, _) = broadcast::channel(live_capacity);
         let ranks = config
             .sources
             .iter()
@@ -1284,8 +1332,18 @@ impl KvEventRelay {
         })
     }
 
-    pub(crate) fn set_load_source(&self, source: Arc<dyn LoadSource>) {
+    fn install_load_source(&self, source: Arc<dyn LoadSource>) {
         let _ = self.load_source.set(source);
+    }
+
+    #[cfg(not(feature = "test-util"))]
+    pub(crate) fn set_load_source(&self, source: Arc<dyn LoadSource>) {
+        self.install_load_source(source);
+    }
+
+    #[cfg(feature = "test-util")]
+    pub fn set_load_source(&self, source: Arc<dyn LoadSource>) {
+        self.install_load_source(source);
     }
 
     pub(crate) fn for_publisher(
