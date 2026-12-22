@@ -22,7 +22,7 @@ The word *today* marks what main does.
 | load limit | A limit for one worker, and the metrics that are measured against it. |
 | load | What a worker carries under one load limit: each metric times its multiplier, added up. |
 | cap | A load limit on the gateway's requests in flight alone: its every metric is `candidate.in_flight`. |
-| overloaded | A worker is overloaded while its load is at or over a load limit that is not an admission's cap. A written `reopen_at_percent` keeps it overloaded longer. |
+| overloaded | A worker is overloaded from reaching a non-cap load limit until its load falls to `reopen_at_percent` of it (90 by default) and below it. |
 | full | A worker is full while it is at an admission's cap on requests in flight and is not overloaded. |
 | capacity | A worker has capacity while it is neither overloaded nor full under the limits read for it. The scheduler reads the admission's limits, and the filter `has-capacity` its own lookup. |
 | wait | A request that waits is held in a queue of the scheduler. Its client gets nothing until the wait ends. |
@@ -341,18 +341,18 @@ A load limit has these keys:
 | `metrics` | What is measured against the limit. | At least one metric. | Required |
 | `metrics[].name` | One value of a worker, or of the request. | One name of the table below. | Required |
 | `metrics[].multiplier` | What one unit of that value counts. | A number above 0, at most 1e15. | `1` |
-| `reopen_at_percent` | A worker that reached the limit is overloaded until its load has fallen to this percent of it and is under the limit. | A whole number from 1 to 100. | `100` |
+| `reopen_at_percent` | A worker that reached the limit is overloaded until its load has fallen to this percent of it and is under the limit. | A whole number from 1 to 100. | `90` |
 | `headroom_percent` | The percent of the limit that is kept free. | A whole number from 0 to 99. | `0` |
 
 Small examples for the two percents:
 
-- `reopen_at_percent: 100`, the default, with a limit of 200,000.
+- `reopen_at_percent: 90`, the default, with a limit of 200,000.
+  The worker rests until its load has fallen to 180,000.
+  That gap stops a busy worker from flapping between overloaded and open.
+
+- `reopen_at_percent: 100`, with the same limit.
   There is one mark: a worker is overloaded exactly while its load is at or over the limit.
   A worker that reached the limit has capacity again as soon as its load is under 200,000.
-
-- `reopen_at_percent: 90`, with the same limit.
-  The worker rests until its load has fallen to 180,000.
-  Write it where a worker should drain before it takes more.
 
 - `headroom_percent: 10`, with a limit of 200,000.
   A worker is overloaded from 180,000 on.
@@ -1107,7 +1107,6 @@ The interfaces that a gateway or a plugin builds on stay.
 | Where the numbers stand | The gateway's flags or a worker's registration, a rule of `has-room`, and a load limit. | Load limits. Today's two defaults stay built in where a spec writes no limit on a load. |
 | A load limit's test | Each worker by itself, for the scheduler alone: a filter judges a worker by a rule of its own. | One test for both: the filter `has-capacity` reads the load limits too. |
 | Load limits and a scheduler | Load limits may stand with no scheduler. A scheduler needs a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`, for each listed non-`encode` role. | Load limits may stand with no scheduler. |
-| Where a load limit reopens by default | At `reopen_at_percent: 90`. | At `reopen_at_percent: 100`. A written 90 keeps main's rest. |
 | `scheduler.mode` | A scheduler only counts until `mode: enforce` is written. | A scheduler that is written holds requests. |
 | Eviction | A request can be evicted until its answer's first data frame. It is refused with 503, or its stream ends where the head has already left. | It is put back in its queue. `preemptible` says how far an eviction reaches. |
 | The default of `preemptible` | Main reaches every request of a lower queue, until its answer's first data frame. | `never`. A spec that evicts today writes `before_first_byte` on the queue that may be evicted. |

@@ -5,7 +5,7 @@ use reqwest::header::{HeaderName, HeaderValue};
 use serde::{de, Deserialize, Deserializer};
 use serde_json::Value;
 
-use super::{each_text, kind, not_supported_yet, only_one, spec_change::SpecChange, Bound};
+use super::{each_text, kind, not_supported_yet, only_one, spec_change::SpecChange, Bound, Role};
 use crate::{
     metrics::Metric,
     written::{key_written, Written},
@@ -27,6 +27,7 @@ pub enum Step {
     Resume(String),
     Kill(Kill),
     Health(Health),
+    Fault(FaultStep),
     Reports(Reports),
     Spec(SpecChange),
     Load(LoadStep),
@@ -51,6 +52,7 @@ impl Step {
             Self::Resume(_) => "resume",
             Self::Kill(_) => "kill",
             Self::Health(_) => "health",
+            Self::Fault(_) => "fault",
             Self::Reports(_) => "reports",
             Self::Spec(_) => "spec",
             Self::Load(_) => "load",
@@ -91,6 +93,8 @@ struct StepFile {
     #[serde(default, deserialize_with = "key_written")]
     health: Written<Health>,
     #[serde(default, deserialize_with = "key_written")]
+    fault: Written<FaultStep>,
+    #[serde(default, deserialize_with = "key_written")]
     reports: Written<Reports>,
     #[serde(default, deserialize_with = "key_written")]
     spec: Written<SpecChange>,
@@ -122,6 +126,7 @@ impl TryFrom<StepFile> for Step {
             resume,
             kill,
             health,
+            fault,
             reports,
             spec,
             load,
@@ -144,6 +149,7 @@ impl TryFrom<StepFile> for Step {
                 kind(resume, Step::Resume),
                 kind(kill, Step::Kill),
                 kind(health, Step::Health),
+                kind(fault, Step::Fault),
                 kind(spec, Step::Spec),
             ],
             [
@@ -154,8 +160,8 @@ impl TryFrom<StepFile> for Step {
                 ("together", kind(together, Step::Together)),
             ],
             "a step is one of `send`, `wait`, `until`, `state_load`, `mark`, `join`, `leave`, \
-             `restart`, `replace`, `pause`, `resume`, `kill`, `health`, `reports`, `spec`, \
-             `load`, `load_rate`, `end_load` and `together`",
+             `restart`, `replace`, `pause`, `resume`, `kill`, `health`, `fault`, `reports`, \
+             `spec`, `load`, `load_rate`, `end_load` and `together`",
         )
     }
 }
@@ -315,6 +321,7 @@ pub enum Condition {
     Ended(UntilCount),
     Metric(Metric),
     Ready(String),
+    Aborts(WorkerCount),
 }
 
 impl Condition {
@@ -327,6 +334,7 @@ impl Condition {
             Self::Ended(_) => "ended",
             Self::Metric(_) => "metric",
             Self::Ready(_) => "ready",
+            Self::Aborts(_) => "aborts",
         }
     }
 }
@@ -348,6 +356,8 @@ struct UntilFile {
     metric: Written<Metric>,
     #[serde(default, deserialize_with = "key_written")]
     ready: Written<String>,
+    #[serde(default, deserialize_with = "key_written")]
+    aborts: Written<WorkerCount>,
     #[serde(default = "ten_seconds")]
     within_ms: u64,
 }
@@ -361,6 +371,7 @@ impl TryFrom<UntilFile> for Until {
                 kind(file.report_read, Condition::ReportRead),
                 kind(file.metric, Condition::Metric),
                 kind(file.ready, Condition::Ready),
+                kind(file.aborts, Condition::Aborts),
             ],
             [
                 ("overloaded", kind(file.overloaded, Condition::Overloaded)),
@@ -369,7 +380,7 @@ impl TryFrom<UntilFile> for Until {
                 ("ended", kind(file.ended, Condition::Ended)),
             ],
             "`until` waits for one of `report_read`, `overloaded`, `leader`, `answered`, `ended`, \
-             `metric` and `ready`",
+             `metric`, `ready` and `aborts`",
         )?;
         Ok(Self {
             condition,
@@ -421,6 +432,14 @@ impl<'de> de::Visitor<'de> for ReportReadVisitor {
 pub struct UntilCount {
     pub of: String,
     pub count: u64,
+}
+
+/// Worker abort count awaited by an `until.aborts` step.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerCount {
+    pub worker: String,
+    pub count: Bound,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -602,6 +621,73 @@ pub enum Renewal {
 pub struct Health {
     pub worker: String,
     pub serving: bool,
+}
+
+/// Request fault armed on a realistic mock worker via `POST /admin/fault/{worker}/fail`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FaultStep {
+    pub worker: String,
+    pub status: Option<u16>,
+    pub count: Option<u32>,
+    pub after_tokens: Option<u32>,
+    pub finish: Option<String>,
+    pub stall_ms: Option<u64>,
+}
+
+impl FaultStep {
+    pub(crate) fn check(
+        &self,
+        known: &impl Fn(&str) -> Result<()>,
+        realistic: bool,
+        role: Role,
+    ) -> Result<()> {
+        known(&self.worker)?;
+        let (st, stall, fin) = (
+            self.status.unwrap_or(0),
+            self.stall_ms.unwrap_or(0),
+            self.finish.as_deref(),
+        );
+        let clr = st == 0 && stall == 0 && fin.is_none();
+        ensure!(realistic, "`fault` requires `--engine realistic`");
+        ensure!(
+            st == 0 || (400..=599).contains(&st),
+            "`fault.status` must be 0 or 400..=599"
+        );
+        ensure!(self.count != Some(0), "`fault.count` must be at least 1");
+        ensure!(
+            fin.is_none_or(|f| f == "error"),
+            "`fault.finish` must be `error`"
+        );
+        let ok_after = self.after_tokens.is_none() || st != 0 || fin.is_some();
+        ensure!(ok_after, "`fault.after_tokens` needs `status` or `finish`");
+        ensure!(
+            !(self.after_tokens.is_some_and(|n| n > 0)
+                && matches!(role, Role::Encode | Role::Prefill)),
+            "`fault.after_tokens` cannot be positive on `{}` workers",
+            role.as_str()
+        );
+        let any = self.status.is_some() || stall > 0 || fin.is_some();
+        ensure!(any, "`fault` sets no action");
+        let ok_clr = !clr
+            || (self.count.is_none() && self.after_tokens.is_none() && self.stall_ms.is_none());
+        ensure!(
+            ok_clr,
+            "`fault` clear takes no `count`, `after_tokens`, or `stall_ms`"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn query(&self) -> String {
+        let p = [
+            self.status.map(|v| format!("status={v}")),
+            self.count.map(|v| format!("count={v}")),
+            self.after_tokens.map(|v| format!("after_tokens={v}")),
+            self.finish.as_ref().map(|v| format!("finish={v}")),
+            self.stall_ms.map(|v| format!("stall_ms={v}")),
+        ];
+        p.into_iter().flatten().collect::<Vec<_>>().join("&")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
