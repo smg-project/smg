@@ -154,6 +154,43 @@ fn a_waiting_pair_is_filed_by_its_prefills_own_dispatch() {
 }
 
 #[test]
+fn a_waiting_pair_is_filed_by_its_decodes_own_dispatch() {
+    for chosen in [false, true] {
+        let bed = Bed::new();
+        let at = bed.now + Duration::from_secs(40);
+        let mut decode = side(1, proto::Side::Decode, false);
+        decode.chosen = chosen;
+        let pages = listed(vec![side(1, proto::Side::Prefill, false), decode]);
+        assert_eq!(restored(&bed.store, &pages, at), 2, "the pair that waits");
+        assert_eq!(sides(&bed.store, 1), None);
+        assert_eq!(bed.told(), []);
+
+        let hand = open(&bed.store, GATEWAY);
+        dispatched(&bed.store, &hand, &frame(1, proto::Side::Decode), at).expect("the frame reads");
+        let sent = LeaseState::Dispatched { at };
+        assert_eq!(stands(&bed.store, 1), Some((LeaseState::ISSUED, sent)));
+        let laid = sides(&bed.store, 1)
+            .and_then(|pair| pair.decode)
+            .expect("the decode is on file");
+        assert!(laid.picked.restored());
+        assert_eq!(laid.replayed_at(), (!chosen).then_some(at));
+        assert_eq!(
+            words(&bed),
+            [
+                ("issued", Side::Prefill, SERVED),
+                ("issued", Side::Decode, DECODE),
+                ("dispatched", Side::Decode, DECODE),
+            ]
+        );
+
+        dispatched(&bed.store, &hand, &frame(1, proto::Side::Prefill), at)
+            .expect("the frame reads");
+        assert_eq!(stands(&bed.store, 1), Some((sent, sent)));
+        assert_eq!(words(&bed), [("dispatched", Side::Prefill, SERVED)]);
+    }
+}
+
+#[test]
 fn a_dispatched_side_no_page_lists_is_released_where_the_pages_list_a_pair() {
     let bed = Bed::new();
     let hand = open(&bed.store, GATEWAY);
