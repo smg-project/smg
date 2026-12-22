@@ -3505,4 +3505,85 @@ async fn symphony_streams_post_eot_text_under_ignore_eos_on_framing_tables() {
         stream_events_through(held_muse_tokenizer, held_muse_responses, held_muse_spec).await;
     assert!(held_muse_res.is_ok(), "{held_muse_res:?}");
     assert_eq!(chat_text(&held_muse_events, 0, "content"), "tail");
+
+    for split_after_second_eot in [false, true] {
+        let mut adj_spec = assigned(
+            chat_spec(true),
+            (*Table::MuseSpark.shared()).clone(),
+            "<|start|>assistant",
+        );
+        adj_spec.ignore_eos = true;
+        adj_spec.symphony.past_the_end = true;
+        adj_spec.stop = Some(openai_protocol::common::StringOrArray::String(
+            "<|eot|>X".to_string(),
+        ));
+        let adj_tokenizer: Arc<dyn Tokenizer> =
+            Arc::new(StopTokenTokenizer::new(vec![StopTokenTokenizer::EOT]));
+        let prefix = StopTokenTokenizer::ids_for(" to=user<|message|>OK");
+        let tail = StopTokenTokenizer::ids_for("tail");
+        let adj_responses = if split_after_second_eot {
+            let mut first = prefix;
+            first.push(StopTokenTokenizer::EOT);
+            first.push(StopTokenTokenizer::EOT);
+            vec![
+                chunk_of_ids(0, first),
+                chunk_of_ids(0, tail),
+                complete(0, "length"),
+            ]
+        } else {
+            let mut whole = prefix;
+            whole.push(StopTokenTokenizer::EOT);
+            whole.push(StopTokenTokenizer::EOT);
+            whole.extend(tail);
+            vec![chunk_of_ids(0, whole), complete(0, "length")]
+        };
+        let (adj_res, adj_events) =
+            stream_events_through(adj_tokenizer, adj_responses, adj_spec).await;
+        assert!(adj_res.is_ok(), "{adj_res:?}");
+        assert_eq!(
+            chat_text(&adj_events, 0, "content"),
+            "OK<|eot|>tail",
+            "split_after_second_eot={split_after_second_eot}"
+        );
+    }
+
+    for whole in [true, false] {
+        let mut json_spec = assigned(
+            chat_spec(true),
+            (*Table::MuseSpark.shared()).clone(),
+            "<|start|>assistant",
+        );
+        json_spec.ignore_eos = true;
+        json_spec.symphony.past_the_end = true;
+        json_spec.symphony.json_answer = true;
+        json_spec.stop = Some(openai_protocol::common::StringOrArray::Array(vec![
+            "\"}X".to_string(),
+            "<|eot|>X".to_string(),
+        ]));
+        let json_tokenizer: Arc<dyn Tokenizer> =
+            Arc::new(StopTokenTokenizer::new(vec![StopTokenTokenizer::EOT]));
+        let prefix = StopTokenTokenizer::ids_for(" to=user<|message|>{\"x\":\"ok\"}");
+        let tail = StopTokenTokenizer::ids_for("tail");
+        let json_responses = if whole {
+            let mut all = prefix;
+            all.push(StopTokenTokenizer::EOT);
+            all.extend(tail);
+            vec![chunk_of_ids(0, all), complete(0, "length")]
+        } else {
+            vec![
+                chunk_of_ids(0, prefix),
+                chunk_of_ids(0, vec![StopTokenTokenizer::EOT]),
+                chunk_of_ids(0, tail),
+                complete(0, "length"),
+            ]
+        };
+        let (json_res, json_events) =
+            stream_events_through(json_tokenizer, json_responses, json_spec).await;
+        assert!(json_res.is_ok(), "{json_res:?}");
+        assert_eq!(
+            chat_text(&json_events, 0, "content"),
+            "{\"x\":\"ok\"}tail",
+            "whole={whole}"
+        );
+    }
 }

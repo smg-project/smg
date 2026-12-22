@@ -832,6 +832,7 @@ impl Engine {
                     if !text.is_empty() && pos >= stop.end {
                         self.passed_the_stop = true;
                         self.active_stop = None;
+                        self.stop_candidates.clear();
                         out.push_content(self.tokens.text(text));
                     } else if pos + text.len() <= stop.end {
                         out.push(Event::Dropped {
@@ -846,6 +847,7 @@ impl Engine {
                         });
                         self.passed_the_stop = true;
                         self.active_stop = None;
+                        self.stop_candidates.clear();
                         out.push_content(self.tokens.text(part(&text, split..text.len())));
                     }
                 } else {
@@ -1395,7 +1397,6 @@ impl Engine {
                 }
                 if !quoted.in_string {
                     self.active_stop = Some(cand);
-                    self.stop_candidates.clear();
                     return;
                 }
             }
@@ -1415,7 +1416,6 @@ impl Engine {
             self.stop_candidates.pop_front();
             if !quoted {
                 self.active_stop = Some(cand);
-                self.stop_candidates.clear();
                 return;
             }
         }
@@ -1910,32 +1910,69 @@ impl Parser for Engine {
                 self.tokens.note(text, spans);
                 if self.past_the_end && !self.passed_the_stop && !self.stop_token_ids.is_empty() {
                     if !self.tokens.counting() {
+                        if self.active_stop.is_some_and(|stop| self.parsed >= stop.end) {
+                            self.passed_the_stop = true;
+                        }
                         self.tokenized_stops = false;
                         self.stop_candidates.clear();
                         self.active_stop = None;
                     } else if !spans.is_empty() {
                         self.tokenized_stops = true;
-                        for span in spans {
+                        let mut active_extended = false;
+                        let mut extended_idx: Option<usize> = None;
+                        for (span_idx, span) in spans.iter().enumerate() {
                             if !self.stop_token_ids.contains(&span.token_id) {
                                 continue;
                             }
                             let start = delta_start + span.start;
                             let end = delta_start + span.end;
                             if span.continued {
-                                if let Some(active) = self.active_stop.as_mut() {
-                                    if active.token_id == span.token_id
-                                        && (active.empty || active.end == start)
-                                    {
+                                let extend_active = !active_extended
+                                    && self.active_stop.is_some_and(|active| {
+                                        if active.token_id != span.token_id {
+                                            return false;
+                                        }
+                                        if active.empty {
+                                            return true;
+                                        }
+                                        if active.end != start {
+                                            return false;
+                                        }
+                                        let waiting = self
+                                            .stop_candidates
+                                            .iter()
+                                            .filter(|c| c.token_id == span.token_id && c.empty)
+                                            .count();
+                                        if waiting == 0 {
+                                            return true;
+                                        }
+                                        let incoming = spans[span_idx..]
+                                            .iter()
+                                            .take_while(|s| {
+                                                s.continued || s.token_id != span.token_id
+                                            })
+                                            .filter(|s| s.continued && s.token_id == span.token_id)
+                                            .count();
+                                        incoming > waiting
+                                    });
+                                if extend_active {
+                                    if let Some(active) = self.active_stop.as_mut() {
                                         if active.empty {
                                             active.start = start;
                                             active.empty = start == end;
                                         }
                                         active.end = end;
+                                        active_extended = true;
                                         continue;
                                     }
                                 }
-                                if let Some(prev) =
-                                    self.stop_candidates.iter_mut().rev().find(|c| {
+                                let min_idx = extended_idx.map_or(0, |i| i + 1);
+                                if let Some((offset, prev)) = self
+                                    .stop_candidates
+                                    .iter_mut()
+                                    .skip(min_idx)
+                                    .enumerate()
+                                    .find(|(_, c)| {
                                         c.token_id == span.token_id && (c.empty || c.end == start)
                                     })
                                 {
@@ -1944,8 +1981,9 @@ impl Parser for Engine {
                                         prev.empty = start == end;
                                     }
                                     prev.end = end;
-                                    continue;
+                                    extended_idx = Some(min_idx + offset);
                                 }
+                                continue;
                             }
                             self.stop_candidates.push_back(StopCandidate {
                                 token_id: span.token_id,

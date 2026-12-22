@@ -550,4 +550,102 @@ mod tests {
         let message = adapt::chat::message(0, &events).message;
         assert_eq!(message.content.as_deref(), Some("OKtail"));
     }
+
+    #[test]
+    fn past_the_end_preserves_consumed_stop_when_falling_back_to_uncounted() {
+        use crate::{
+            event::Events,
+            input::{EngineFinish, Input, TokenSpan},
+            parser::Parser,
+        };
+
+        let prompt = "<|start|>user<|message|>Hi<|end|><|start|>assistant";
+        for bad_tail in [
+            vec![],
+            vec![TokenSpan {
+                token_id: 206,
+                start: 0,
+                end: 1,
+                continued: false,
+            }],
+        ] {
+            let mut engine = Engine::new(beam(), Declared::default())
+                .past_the_end()
+                .with_stop_token_ids([105]);
+            let mut out = Events::new();
+            engine
+                .feed(
+                    Input::Prompt {
+                        token_ids: &[],
+                        text: prompt,
+                    },
+                    &mut out,
+                )
+                .expect("prompt");
+            let first = "<|channel|>final<|message|>OK<|end|>";
+            let stop = "<|return|>";
+            let first_text = format!("{first}{stop}");
+            let spans = [
+                TokenSpan {
+                    token_id: 1,
+                    start: 0,
+                    end: first.len(),
+                    continued: false,
+                },
+                TokenSpan {
+                    token_id: 105,
+                    start: first.len(),
+                    end: first_text.len(),
+                    continued: false,
+                },
+            ];
+            let mut local = Events::new();
+            engine
+                .feed(
+                    Input::Delta {
+                        token_ids: &[1, 105],
+                        text: &first_text,
+                        spans: &spans,
+                    },
+                    &mut local,
+                )
+                .expect("first delta");
+            for event in local.consume() {
+                out.push(event.into_owned());
+            }
+            let mut local = Events::new();
+            engine
+                .feed(
+                    Input::Delta {
+                        token_ids: &[206],
+                        text: "tail",
+                        spans: &bad_tail,
+                    },
+                    &mut local,
+                )
+                .expect("uncounted fallback delta");
+            for event in local.consume() {
+                out.push(event.into_owned());
+            }
+            let mut end = Events::new();
+            engine
+                .feed(
+                    Input::End {
+                        finish: EngineFinish::Length,
+                    },
+                    &mut end,
+                )
+                .expect("end");
+            for event in end.consume() {
+                out.push(event.into_owned());
+            }
+            let events = out.into_owned().drain();
+            let message = adapt::chat::message(0, &events).message;
+            assert_eq!(
+                message.content.as_deref(),
+                Some("OKtail"),
+                "bad_tail={bad_tail:?}"
+            );
+        }
+    }
 }

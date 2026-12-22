@@ -583,6 +583,7 @@ impl Reader {
                             .iter()
                             .find(|(text, _)| text == stop)
                             .map(|(_, id)| *id)
+                            .filter(|&id| !fallback_id_conflicts(tokenizer, id, stop))
                     })
                     .flatten()
             });
@@ -595,8 +596,12 @@ impl Reader {
                 if self.format.all_stop_tokens().any(|stop| stop == text) {
                     continue;
                 }
-                let id = resolve_stop_token_id(tokenizer, self.table, text).unwrap_or(*own_id);
-                push_stop_atom(&mut atoms, id, Some(text.clone()));
+                let resolved = resolve_stop_token_id(tokenizer, self.table, text).or_else(|| {
+                    (!fallback_id_conflicts(tokenizer, *own_id, text)).then_some(*own_id)
+                });
+                if let Some(id) = resolved {
+                    push_stop_atom(&mut atoms, id, Some(text.clone()));
+                }
             }
         }
         for &id in tokenizer.eos_token_ids() {
@@ -699,19 +704,20 @@ impl Reader {
         }
         if !continued_current || cursor < end {
             if !continued_current {
-                if let Some(orig) = origin.filter(|orig| {
-                    orig.end <= abs_end && orig.start > base + cursor && orig.start <= abs_end
-                }) {
-                    let stop_start = orig.start - base;
-                    if delta.text.is_char_boundary(stop_start) {
-                        let pre_id = self.last_non_stop_token.unwrap_or(token_id);
-                        delta.spans.push(TokenSpan {
-                            token_id: pre_id,
-                            start: cursor,
-                            end: stop_start,
-                            continued: true,
-                        });
-                        cursor = stop_start;
+                if let Some(orig) = origin.filter(|orig| orig.start > base + cursor) {
+                    let split_abs = orig.start.min(abs_end);
+                    if split_abs > base + cursor {
+                        let stop_start = split_abs - base;
+                        if delta.text.is_char_boundary(stop_start) {
+                            let pre_id = self.last_non_stop_token.unwrap_or(token_id);
+                            delta.spans.push(TokenSpan {
+                                token_id: pre_id,
+                                start: cursor,
+                                end: stop_start,
+                                continued: true,
+                            });
+                            cursor = stop_start;
+                        }
                     }
                 }
             }
@@ -1186,6 +1192,20 @@ fn release_before_the_finish(released: String, out: &mut Events<'_>) {
         }
         _ => out.push(content),
     }
+}
+
+fn fallback_id_conflicts(tokenizer: &dyn Tokenizer, id: u32, stop: &str) -> bool {
+    if let Some(token) = tokenizer.id_to_token(id) {
+        if token != stop {
+            return true;
+        }
+    }
+    if let Ok(decoded) = tokenizer.decode(&[id], false) {
+        if !decoded.is_empty() && decoded != stop {
+            return true;
+        }
+    }
+    false
 }
 
 fn push_stop_atom(atoms: &mut Vec<(u32, Option<String>)>, id: u32, atom: Option<String>) {

@@ -1174,6 +1174,60 @@ fn stop_tokenizer_resolution_verifies_vocab_rejects_unk_and_uses_model_fallback(
         .with_stop_tokenizer(word_level.as_ref(), true);
     let ids: Vec<u32> = verified.stop_atoms.iter().map(|(id, _)| *id).collect();
     assert!(ids.contains(&200_002) && ids.contains(&200_012), "{ids:?}");
+
+    struct ConflictingFallbackTokenizer {
+        special: SpecialTokens,
+    }
+    impl Encoder for ConflictingFallbackTokenizer {
+        fn encode(&self, _: &str, _: bool) -> anyhow::Result<Encoding> {
+            Ok(Encoding::Plain(Vec::new()))
+        }
+        fn encode_batch(&self, texts: &[&str], _: bool) -> anyhow::Result<Vec<Encoding>> {
+            Ok(vec![Encoding::Plain(Vec::new()); texts.len()])
+        }
+    }
+    impl Decoder for ConflictingFallbackTokenizer {
+        fn decode(&self, ids: &[u32], _: bool) -> anyhow::Result<String> {
+            Ok(ids
+                .iter()
+                .map(|&id| match id {
+                    200_002 => "ordinary",
+                    200_012 => "also_ordinary",
+                    _ => "",
+                })
+                .collect())
+        }
+    }
+    impl Tokenizer for ConflictingFallbackTokenizer {
+        fn vocab_size(&self) -> usize {
+            200_013
+        }
+        fn get_special_tokens(&self) -> &SpecialTokens {
+            &self.special
+        }
+        fn token_to_id(&self, _: &str) -> Option<u32> {
+            None
+        }
+        fn id_to_token(&self, id: u32) -> Option<String> {
+            (id == 200_002).then(|| "ordinary".to_string())
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    let conflicting = ConflictingFallbackTokenizer {
+        special: SpecialTokens::default(),
+    };
+    let mut events = Events::new();
+    let rejected = Reader::new(&assignment, tools().into(), &mut events)
+        .expect("reader")
+        .with_stop_tokenizer(&conflicting, true);
+    assert!(
+        rejected.stop_atoms.is_empty(),
+        "must reject conflicting vocab/decoded fallback IDs: {:?}",
+        rejected.stop_atoms
+    );
 }
 
 #[test]
