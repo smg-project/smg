@@ -182,7 +182,7 @@ impl PoolMembers {
         let records = self.records(spec, &own.clock);
         let cut = records.carrying(labels);
         let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
-        let woke = admitted.staffed_into(
+        let (woke, faults) = admitted.staffed_into(
             &load_limits,
             (pool, phase),
             list,
@@ -190,6 +190,7 @@ impl PoolMembers {
             (&own.clock, now),
             drops,
         );
+        own.note_upkeep(faults);
         (Some((load_limits, every && catches)), woke)
     }
 
@@ -330,7 +331,9 @@ impl<'d> Loaded<'_, 'd> {
             let at = engine.binding_position_of(facts, facts.phase)?;
             admitted.of_binding(at)?;
         }
-        if admitted.refresh(&self.clock, now) {
+        let (reopened, faults) = admitted.refresh(&self.clock, now);
+        self.note_upkeep(faults);
+        if reopened {
             self.object.tickets.reported(self.document, now);
         }
         if limits.needs_unobservable_recheck()
@@ -947,7 +950,7 @@ impl InProcess {
     pub(crate) fn admitted_loads(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
         let document = self.in_force();
         if let Some(admitted) = document.spec.engine().admitted() {
-            admitted.reported(loads, &self.clock, now);
+            self.note_upkeep(admitted.reported(loads, &self.clock, now));
             self.tickets.reported(&*document, now);
         }
     }
@@ -1023,10 +1026,13 @@ impl InProcess {
             }
         }
         let mut drops = admission::DeferredDrops::default();
-        if !batches.is_empty()
-            && admitted.restaff_pools(&batches, loads, (&self.clock, now), &mut drops)
-        {
-            self.tickets.reported(&*doc, now);
+        if !batches.is_empty() {
+            let (applied, faults) =
+                admitted.restaff_pools(&batches, loads, (&self.clock, now), &mut drops);
+            self.note_upkeep(faults);
+            if applied {
+                self.tickets.reported(&*doc, now);
+            }
         }
         drop(drops);
     }
@@ -1042,15 +1048,20 @@ impl InProcess {
             return admission::DeferredDrops::default();
         };
         if self.lists.get().is_none() {
-            return admitted.swept(&self.clock, now);
+            let (deferred, faults) = admitted.swept(&self.clock, now);
+            self.note_upkeep(faults);
+            return deferred;
         }
-        if let Ok(drops) = admitted.swept_for_lists(&self.clock, now, &uncov, retry) {
+        if let Ok((drops, faults)) = admitted.swept_for_lists(&self.clock, now, &uncov, retry) {
+            self.note_upkeep(faults);
             return drops;
         }
         let _ = self.held(|| self.restaff_unlisted(now, Some(&mut uncov)));
-        admitted
+        let (drops, faults) = admitted
             .swept_for_lists(&self.clock, now, &uncov, false)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        self.note_upkeep(faults);
+        drops
     }
 
     /// Call once ahead of the first request and at each change of the count. The engine states the

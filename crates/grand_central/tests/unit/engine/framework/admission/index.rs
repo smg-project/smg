@@ -879,7 +879,7 @@ fn a_restate_panic_leaves_the_published_deadline_in_place() {
     look::at_the_look(|| {});
     assert_eq!(
         refreshed.ok(),
-        Some(false),
+        Some((false, 0)),
         "refresh must not retry before the published deadline"
     );
 }
