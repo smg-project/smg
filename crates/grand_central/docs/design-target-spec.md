@@ -1,7 +1,7 @@
 # Grand Central: the target design of the policy spec
 
 **Main reads this target spec but for the keys and names below; [What changes against main](#what-changes-against-main) lists the changes, and main has made some already.**
-**Unread on main: `has-capacity.limits` and the load-limit names `candidate.in_flight`, `request.prompt_tokens` and `request.max_output_tokens`.**
+**Unread on main: `has-capacity.limits`, the load-limit names `request.prompt_tokens` and `request.max_output_tokens`, and `candidate.in_flight` in a `decode` load limit.**
 
 Section 17 of [the design](design.md), on a page of its own.
 [The full spec in one file](full-spec.md) shows every key of the target spec at once.
@@ -1058,7 +1058,7 @@ Beside `--policy-spec` a gateway refuses the first three **[built]**:
 | `--pd-admission-wait-secs` | It bounds how long a pair waits for a free place on its decode worker. | A load limit of the role `decode` on `candidate.in_flight`, and a queue's `timeout_ms`. |
 | `--disable-pd-admission` | It switches the gateway's own decode admission off. | Nothing: that admission does not apply under a spec. |
 
-Main writes the prefill cap under its own name for that count, `sent.in_flight` **[built]**.
+Main reads the prefill cap on `candidate.in_flight` **[built]**.
 
 The flags go in four steps, in this order:
 
@@ -1106,7 +1106,7 @@ The interfaces that a gateway or a plugin builds on stay.
 | Who asks whether a worker is overloaded | Three filters, `not-overloaded`, `has-capacity` and `has-room`, and a binding's `overload` block. | One filter, `has-capacity`. |
 | Where the numbers stand | The gateway's flags or a worker's registration, a rule of `has-room`, and a load limit. | Load limits. Today's two defaults stay built in where a spec writes no limit on a load. |
 | A load limit's test | Each worker by itself, for the scheduler alone: a filter judges a worker by a rule of its own. | One test for both: the filter `has-capacity` reads the load limits too. |
-| Load limits and a scheduler | Load limits may stand with no scheduler. A scheduler needs load limits with a `sent.` metric for each listed non-`encode` role. | Load limits may stand with no scheduler. |
+| Load limits and a scheduler | Load limits may stand with no scheduler. A scheduler needs a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`, for each listed non-`encode` role. | Load limits may stand with no scheduler. |
 | Where a load limit reopens by default | At `reopen_at_percent: 90`. | At `reopen_at_percent: 100`. A written 90 keeps main's rest. |
 | `scheduler.mode` | A scheduler only counts until `mode: enforce` is written. | A scheduler that is written holds requests. |
 | `starvation_threshold_ms` | Two jobs: it lets a queue's first request go ahead, and every order but `fifo` needs it. | One job, the first. Half of `timeout_ms` bounds the passing inside a queue. |
@@ -1120,7 +1120,7 @@ The interfaces that a gateway or a plugin builds on stay.
 | A request that is sent anyway, where every worker is overloaded | Past the overload veto the profile's scorers and picker choose; fewest requests in flight remains past the liveness veto, for a sessions rule, or under an assignment picker. | Workers under their cap come first, and the profile's scorers and picker choose among them. |
 | A pair's wait for a prefill or decode worker | A line of the gateway's own, set by five flags. Beside `--policy-spec` the gateway refuses the prefill line's three. The decode line stands, so a request can wait twice. | The scheduler's queue: one wait. A gateway that runs a spec refuses the five flags. |
 | A decode worker's free places | Each decode worker states its own number, and a request takes one place for each sub-request. | A load limit on `candidate.in_flight`, against the worker's own number by `load.max_running`. A request counts once. |
-| The metric that load limits must name | Under a scheduler, a `sent.` name for each listed non-`encode` role; without one, any metric. | A `sent.` name or `candidate.in_flight`, once for each role that writes limits. |
+| The metric that load limits must name | Under a scheduler, each listed non-`encode` role needs a `sent.` name, or `candidate.in_flight` on `single` or `prefill`; without one, any metric. | A `sent.` name or `candidate.in_flight`, once for each role that writes limits. |
 | A binding | It has settings: `overload`, `match.phase` and `match.labels`. It names its profile by two keys. | Who and what: `match`, and the names of things defined elsewhere. One key names the profile. |
 | A single request, where the first binding that matches is of `pd-pair` or `epd` | It is refused with 501. | It passes over that binding, and the next that matches decides. A spec writes those bindings first, and the spec check says so where it does not. |
 | A tenant that a binding or a canary names | It needs no entry. | It is listed under `tenants`, as a tenant that a rate limit names is. |

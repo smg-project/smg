@@ -1226,7 +1226,7 @@ pub struct Unsent(KeptSlot);
 
 impl Unsent {
     /// Whether this prefill owes the engine a send (or carries engine routing metadata): `false`
-    /// for an unkeyed drop-only hook kept only to wake `sent.in_flight` tickets on an unobservable
+    /// for an unkeyed drop-only hook kept only to wake `candidate.in_flight` tickets on an unobservable
     /// worker.
     #[inline]
     #[must_use]
@@ -1235,7 +1235,7 @@ impl Unsent {
     }
 
     /// Load guard on `worker` under `key` ahead of [`Self::sent`]; a paired prefill takes its
-    /// booking's `sent.in_flight` unit so it counts once.
+    /// booking's `candidate.in_flight` unit so it counts once.
     #[inline]
     pub fn ahead(&mut self, worker: Arc<dyn Worker>, key: Option<&str>) -> WorkerLoadGuard {
         match self.0.as_deref_mut() {
@@ -1287,7 +1287,7 @@ impl ByEngine {
         self.named.key().or(key)
     }
 
-    /// For the primary guard, moves the unsent booking's `sent.in_flight` unit into `worker.load()`
+    /// For the primary guard, moves the unsent booking's `candidate.in_flight` unit into `worker.load()`
     /// in one transfer, before `side.sent()` runs any wakeups or eviction callbacks.
     fn guard(
         &self,
@@ -1366,8 +1366,8 @@ impl ByEngine {
         }
     }
 
-    /// Moves an unsent booking's `sent.in_flight` unit into the guard in one transfer, so no
-    /// `sent.in_flight` read counts both.
+    /// Moves an unsent booking's `candidate.in_flight` unit into the guard in one transfer, so no
+    /// `candidate.in_flight` read counts both.
     fn ahead(&self, worker: Arc<dyn Worker>, key: Option<&str>) -> WorkerLoadGuard {
         let paired = {
             let slot = self.side.lock();

@@ -734,7 +734,7 @@ impl Restated {
     }
 
     /// Credit is capped at `reported` so cleared sends cannot fabricate credit against remaining
-    /// `sent.in_flight` load.
+    /// `candidate.in_flight` load.
     fn without(&self, off: [i64; 3], weighed: impl Fn([f64; 4]) -> f64) -> ((f64, f64), f64) {
         let (reported, sends) = *self.0.lock();
         let left = [0, 1, 2].map(|i| sends[i] - i128::from(off[i]));
@@ -828,7 +828,7 @@ impl LoadLimits {
                 _ => (whole, 0.0),
             };
             // Under a finite `sent_ttl_ms` after dispatch, TTL-backed dispatch
-            // credits stay until expiry while `sent.in_flight` drops with the guards.
+            // credits stay until expiry while `candidate.in_flight` drops with the guards.
             let mut added = if booking_free {
                 rule.weighed_units([
                     stays.0 as f64,
@@ -973,7 +973,7 @@ impl LoadLimits {
         (list.holds(band), looks)
     }
 
-    /// [`PutOut::Deferred`] means an unobservable `sent.in_flight` unbook hold or stale refresh is
+    /// [`PutOut::Deferred`] means an unobservable `candidate.in_flight` unbook hold or stale refresh is
     /// active: defer eviction until the post-unbook refresh completes.
     pub(crate) fn put_out_at(&self, band: i32, aged: bool, arrival: Option<(Part, u8)>) -> PutOut {
         let Some(list) = self.outs.as_deref() else {

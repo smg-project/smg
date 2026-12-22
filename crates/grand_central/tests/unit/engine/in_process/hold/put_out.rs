@@ -5175,7 +5175,7 @@ fn sizing_only_guard_add_recheck_does_not_rearm_parked_turns_out_pd_head() {
                 "load_limits": {
                     "single": [
                         { "limit": 100, "metrics": [{ "name": "sent.tokens" }] },
-                        { "limit": 10, "metrics": [{ "name": "sent.in_flight" }] }
+                        { "limit": 10, "metrics": [{ "name": "candidate.in_flight" }] }
                     ]
                 },
                 "scheduler": {
@@ -5502,7 +5502,7 @@ fn listed_primary_guard_drop_rearms_parked_turns_out_head_without_prior_restate(
                     "single": [{
                         "limit": 3,
                         "reopen_at_percent": 50,
-                        "metrics": [{ "name": "sent.in_flight" }]
+                        "metrics": [{ "name": "candidate.in_flight" }]
                     }]
                 },
                 "scheduler": {
@@ -5538,7 +5538,7 @@ fn listed_primary_guard_drop_rearms_parked_turns_out_head_without_prior_restate(
             { "match": { "model": "model-a" }, "profile": "single", "admission": "adm" }
         ]
     }))
-    .expect("first-fit sent.in_flight spec with 50% reopen");
+    .expect("first-fit candidate.in_flight spec with 50% reopen");
 
     let engine = in_flight::counting_hosted(&spec);
     let single = PublishedList::new(side("single-listed-drop", WorkerType::Regular, 2));
@@ -5617,7 +5617,7 @@ fn routine_sweep_does_not_replay_pre_park_in_flight_guard_drop() {
                 "load_limits": {
                     "single": [
                         { "limit": 100, "metrics": [{ "name": "sent.tokens" }] },
-                        { "limit": 10, "metrics": [{ "name": "sent.in_flight" }] }
+                        { "limit": 10, "metrics": [{ "name": "candidate.in_flight" }] }
                     ]
                 },
                 "scheduler": {
@@ -5653,7 +5653,7 @@ fn routine_sweep_does_not_replay_pre_park_in_flight_guard_drop() {
             { "match": { "model": "model-a" }, "profile": "single", "admission": "adm_a" }
         ]
     }))
-    .expect("first-fit sent.tokens + sent.in_flight spec");
+    .expect("first-fit sent.tokens + candidate.in_flight spec");
 
     let engine = in_flight::counting_hosted(&spec);
     let ids = [7_u32; 100];
@@ -5914,7 +5914,7 @@ fn listed_guard_ahead_drop_restoring_unsent_unit_does_not_rearm_parked_turns_out
                 "load_limits": {
                     "single": [
                         { "limit": 100, "metrics": [{ "name": "sent.tokens" }] },
-                        { "limit": 10, "metrics": [{ "name": "sent.in_flight" }] }
+                        { "limit": 10, "metrics": [{ "name": "candidate.in_flight" }] }
                     ]
                 },
                 "scheduler": {
@@ -5950,7 +5950,7 @@ fn listed_guard_ahead_drop_restoring_unsent_unit_does_not_rearm_parked_turns_out
             { "match": { "model": "model-a" }, "profile": "single", "admission": "adm_a" }
         ]
     }))
-    .expect("first-fit sent.tokens + sent.in_flight spec");
+    .expect("first-fit sent.tokens + candidate.in_flight spec");
 
     let engine = in_flight::counting_hosted(&spec);
     let ids = [7_u32; 100];
@@ -6039,7 +6039,7 @@ fn listed_guard_drop_on_pinned_worker_does_not_signal_release_on_wide_worker_roo
                 "load_limits": {
                     "single": [
                         { "limit": 100, "metrics": [{ "name": "sent.tokens" }] },
-                        { "limit": 10, "metrics": [{ "name": "sent.in_flight" }] }
+                        { "limit": 10, "metrics": [{ "name": "candidate.in_flight" }] }
                     ]
                 },
                 "scheduler": {
@@ -6073,7 +6073,7 @@ fn listed_guard_drop_on_pinned_worker_does_not_signal_release_on_wide_worker_roo
             "adm_pin": {
                 "load_limits": {
                     "single": [
-                        { "limit": 10, "metrics": [{ "name": "sent.in_flight" }] }
+                        { "limit": 10, "metrics": [{ "name": "candidate.in_flight" }] }
                     ]
                 },
                 "scheduler": {
@@ -6227,7 +6227,7 @@ fn deferred_in_flight_crossing_inside_restate_does_not_rearm_parked_turns_out_he
                 "load_limits": {
                     "single": [
                         { "limit": 100, "metrics": [{ "name": "sent.tokens" }] },
-                        { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }
+                        { "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }
                     ]
                 },
                 "scheduler": {
@@ -6263,7 +6263,7 @@ fn deferred_in_flight_crossing_inside_restate_does_not_rearm_parked_turns_out_he
             { "match": { "model": "model-a" }, "profile": "single", "admission": "adm_a" }
         ]
     }))
-    .expect("first-fit sent.tokens + sent.in_flight limit-2 spec");
+    .expect("first-fit sent.tokens + candidate.in_flight limit-2 spec");
 
     let engine = in_flight::counting_hosted(&spec);
     let ids = [7_u32; 100];
@@ -6372,7 +6372,7 @@ fn listed_guard_drop_after_worker_registry_replace_rearms_parked_turns_out_head(
                     "single": [{
                         "limit": 3,
                         "reopen_at_percent": 50,
-                        "metrics": [{ "name": "sent.in_flight" }]
+                        "metrics": [{ "name": "candidate.in_flight" }]
                     }]
                 },
                 "scheduler": {
@@ -6408,7 +6408,7 @@ fn listed_guard_drop_after_worker_registry_replace_rearms_parked_turns_out_head(
             { "match": { "model": "model-a" }, "profile": "single", "admission": "adm" }
         ]
     }))
-    .expect("first-fit sent.in_flight spec with 50% reopen");
+    .expect("first-fit candidate.in_flight spec with 50% reopen");
 
     let build_worker = |url: &str| -> Arc<dyn Worker> {
         let mut spec = WorkerSpec::new(url.to_owned());
@@ -6531,7 +6531,7 @@ fn abandoning_or_completing_pinned_placement_does_not_rearm_wide_turns_out_head(
                 "load_limits": {
                     "single": [
                         { "limit": 100, "metrics": [{ "name": "sent.tokens" }] },
-                        { "limit": 10, "metrics": [{ "name": "sent.in_flight" }] }
+                        { "limit": 10, "metrics": [{ "name": "candidate.in_flight" }] }
                     ]
                 },
                 "scheduler": {
@@ -6564,7 +6564,7 @@ fn abandoning_or_completing_pinned_placement_does_not_rearm_wide_turns_out_head(
             },
             "adm_pin": {
                 "load_limits": {
-                    "single": [{ "limit": 10, "metrics": [{ "name": "sent.in_flight" }] }]
+                    "single": [{ "limit": 10, "metrics": [{ "name": "candidate.in_flight" }] }]
                 },
                 "scheduler": {
                     "mode": "enforce",
@@ -6703,7 +6703,7 @@ fn abandoning_or_completing_pinned_placement_does_not_rearm_wide_turns_out_head(
     let _ = engine.tickets.give_up(h_w.id, &*doc, Instant::now());
     drop((fill_w2, fill_w1, stays_w0, v_w, wait_w));
 
-    // 2. On a sent.in_flight-only wide room (takes_ends == false), neither Said::Released nor
+    // 2. On a candidate.in_flight-only wide room (takes_ends == false), neither Said::Released nor
     // Said::Completed from pinned (id, 1) (including Placed::guard) may signal a release on wide.
     let spec_if: PolicySpec = serde_json::from_value(json!({
         "apiVersion": "smg.policy/v1",
@@ -6717,7 +6717,7 @@ fn abandoning_or_completing_pinned_placement_does_not_rearm_wide_turns_out_head(
                     "single": [{
                         "limit": 3,
                         "reopen_at_percent": 50,
-                        "metrics": [{ "name": "sent.in_flight" }]
+                        "metrics": [{ "name": "candidate.in_flight" }]
                     }]
                 },
                 "scheduler": {
@@ -6750,7 +6750,7 @@ fn abandoning_or_completing_pinned_placement_does_not_rearm_wide_turns_out_head(
             },
             "adm_pin": {
                 "load_limits": {
-                    "single": [{ "limit": 10, "metrics": [{ "name": "sent.in_flight" }] }]
+                    "single": [{ "limit": 10, "metrics": [{ "name": "candidate.in_flight" }] }]
                 },
                 "scheduler": {
                     "mode": "enforce",
@@ -6779,7 +6779,7 @@ fn abandoning_or_completing_pinned_placement_does_not_rearm_wide_turns_out_head(
             { "match": { "model": "model-pin" }, "profile": "single", "admission": "adm_pin" }
         ]
     }))
-    .expect("wide + pinned sent.in_flight-only spec");
+    .expect("wide + pinned candidate.in_flight-only spec");
 
     let shared_if_url = "grpc://shared-dp-complete-0:9000";
     let wide_if_workers: Arc<[Arc<dyn Worker>]> = Arc::from([
@@ -6921,7 +6921,7 @@ fn in_flight_guard_added_with_missing_counter_does_not_leak_live_guards() {
         "admissions": {
             "adm": {
                 "load_limits": {
-                    "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }]
+                    "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }]
                 },
                 "scheduler": {
                     "mode": "enforce",
@@ -6947,7 +6947,7 @@ fn in_flight_guard_added_with_missing_counter_does_not_leak_live_guards() {
             { "match": { "model": "model-a" }, "profile": "single", "admission": "adm" }
         ]
     }))
-    .expect("preemptible sent.in_flight limit-2 spec");
+    .expect("preemptible candidate.in_flight limit-2 spec");
 
     let engine = in_flight::counting_hosted(&spec);
     let single = PublishedList::new(side("single-missing-counter", WorkerType::Regular, 1));
@@ -7019,7 +7019,7 @@ fn listed_primary_guard_drop_on_not_ready_worker_with_status_panic_does_not_evic
                     "single": [{
                         "limit": 3,
                         "reopen_at_percent": 50,
-                        "metrics": [{ "name": "sent.in_flight" }]
+                        "metrics": [{ "name": "candidate.in_flight" }]
                     }]
                 },
                 "scheduler": {
@@ -7055,7 +7055,7 @@ fn listed_primary_guard_drop_on_not_ready_worker_with_status_panic_does_not_evic
             { "match": { "model": "model-a" }, "profile": "single", "admission": "adm" }
         ]
     }))
-    .expect("first-fit sent.in_flight spec with 50% reopen");
+    .expect("first-fit candidate.in_flight spec with 50% reopen");
 
     let engine = in_flight::counting_hosted(&spec);
     let raw = side("single-listed-status-panic", WorkerType::Regular, 2);
