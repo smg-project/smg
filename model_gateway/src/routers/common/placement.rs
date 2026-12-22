@@ -46,6 +46,7 @@ use smg_worker::{
         ConnectionMode, ConnectionModeExt, RuntimeType, Worker, WorkerLoadGuard, WorkerType,
     },
     registry::RoutingSnapshot,
+    runtime::PoolRoutingSummary,
 };
 use tracing::{debug, warn};
 
@@ -179,7 +180,7 @@ impl<'a> PlacementInputs<'a> {
 }
 
 pub(crate) enum Candidates {
-    Shared(Arc<[Arc<dyn Worker>]>),
+    Shared(Arc<[Arc<dyn Worker>]>, Option<Arc<PoolRoutingSummary>>),
     Pinned(Vec<Arc<dyn Worker>>),
 }
 
@@ -189,20 +190,39 @@ impl Candidates {
         pool: RoutingPool,
         wire: Option<WireConstraint>,
     ) -> Self {
-        Self::Shared(Arc::clone(drawn_list(snapshot, pool, wire)))
+        let routing = snapshot.routing();
+        let summary = match wire {
+            None => routing.pool_summary(pool),
+            Some(w) => routing.pool_on_summary(pool, w.runtime, w.connection),
+        };
+        Self::Shared(
+            Arc::clone(drawn_list(snapshot, pool, wire)),
+            summary.cloned(),
+        )
     }
 
     pub(crate) fn as_slice(&self) -> &[Arc<dyn Worker>] {
         match self {
-            Self::Shared(shared) => shared,
+            Self::Shared(shared, _) => shared,
             Self::Pinned(pinned) => pinned,
         }
+    }
+
+    pub(crate) fn summary(&self) -> Option<&PoolRoutingSummary> {
+        match self {
+            Self::Shared(_, summary) => summary.as_deref(),
+            Self::Pinned(_) => None,
+        }
+    }
+
+    pub(crate) fn failure(&self, miss: SingleMiss, model: &str, shed: bool) -> PlacementFailure {
+        miss_failure(miss, self.as_slice(), self.summary(), model, shed)
     }
 
     #[cfg(test)]
     fn shared(&self) -> Option<&Arc<[Arc<dyn Worker>]>> {
         match self {
-            Self::Shared(shared) => Some(shared),
+            Self::Shared(shared, _) => Some(shared),
             Self::Pinned(_) => None,
         }
     }
@@ -347,16 +367,19 @@ impl PrefillCandidateError for PairFailure {
 /// An encoder can saturate before the pair is checked. Building the 503 counts a shed.
 pub(crate) enum EngineMiss {
     Pair(Box<PairFailure>),
-    Saturated,
+    Saturated(Option<RefusalBlock>),
 }
 
 impl EngineMiss {
     pub(crate) fn into_failure(self, model_id: &str) -> Box<PairFailure> {
         match self {
             Self::Pair(failure) => failure,
-            Self::Saturated => Box::new(PairFailure {
+            Self::Saturated(block) => Box::new(PairFailure {
                 role: WorkerRole::Decode,
-                verdict: PlacementFailure::AllOverloaded(overload::selection_shed(model_id)),
+                verdict: PlacementFailure::AllOverloaded(overload::selection_shed_with(
+                    model_id,
+                    block.as_ref(),
+                )),
             }),
         }
     }
@@ -470,6 +493,7 @@ pub(crate) enum Unnamed {
     Unbound,
     Profile,
     Refused,
+    Overloaded(RefusalBlock),
     Typed(EngineRefusal, Option<RefusalDetails>),
     LostPoolShed(&'static str),
 }
@@ -503,7 +527,9 @@ impl SingleMiss {
     }
 
     pub(crate) fn is_shed(&self) -> bool {
-        matches!(self, Self::Shed(_)) || self.shed_after_controller_wait().is_some()
+        matches!(self, Self::Shed(_))
+            || matches!(self.reason(), Some(Unnamed::Overloaded(_)))
+            || self.shed_after_controller_wait().is_some()
     }
 
     pub(crate) fn shed_after_controller_wait(&self) -> Option<&'static str> {
@@ -532,7 +558,10 @@ impl SingleMiss {
             (_, Some(Declined::Unbound), _) => Self::unnamed(Unnamed::Unbound),
             (_, Some(Declined::Profile), _) => Self::unnamed(Unnamed::Profile),
             (_, None, Unplaced::Shed { reason, .. }) if *reason == ShedReason::Saturated => {
-                Self::Shed(NotOverloaded.name())
+                match details.and_then(|details| details.block) {
+                    Some(block) => Self::unnamed(Unnamed::Overloaded(block)),
+                    None => Self::Shed(NotOverloaded.name()),
+                }
             }
             (_, _, Unplaced::Shed { emptied_by, .. }) => Self::Shed(emptied_by),
             (_, _, Unplaced::Refused(_)) => Self::unnamed(Unnamed::Refused),
@@ -1504,25 +1533,29 @@ pub(crate) fn single_failure(
     miss_failure(
         miss,
         candidates.as_slice(),
+        candidates.summary(),
         model_id,
         registry.overload_shed_enabled(),
     )
 }
 
 pub(crate) enum MissVerdict {
-    AllOverloaded,
+    AllOverloaded(Option<RefusalBlock>),
     Other(PlacementFailure),
 }
 
 pub(crate) fn miss_failure(
     miss: SingleMiss,
     candidates: &[Arc<dyn Worker>],
+    summary: Option<&PoolRoutingSummary>,
     model_id: &str,
     shedding: bool,
 ) -> PlacementFailure {
     use MissVerdict::{AllOverloaded, Other};
-    match classify_miss(miss, candidates, model_id, shedding) {
-        AllOverloaded => PlacementFailure::AllOverloaded(overload::selection_shed(model_id)),
+    match classify_miss(miss, candidates, summary, model_id, shedding) {
+        AllOverloaded(block) => {
+            PlacementFailure::AllOverloaded(overload::selection_shed_with(model_id, block.as_ref()))
+        }
         Other(failure) => failure,
     }
 }
@@ -1532,6 +1565,7 @@ pub(crate) fn miss_failure(
 pub(crate) fn classify_miss(
     miss: SingleMiss,
     candidates: &[Arc<dyn Worker>],
+    summary: Option<&PoolRoutingSummary>,
     model_id: &str,
     shedding: bool,
 ) -> MissVerdict {
@@ -1547,8 +1581,9 @@ pub(crate) fn classify_miss(
         );
     }
     let by_pool = |stage: Option<&'static str>, saturated: bool| {
-        if (saturated || shedding) && overload::selection_overloaded(candidates, saturated) {
-            AllOverloaded
+        if (saturated || shedding) && overload::selection_overloaded(candidates, summary, saturated)
+        {
+            AllOverloaded(None)
         } else {
             Other(stage.map_or(Unavailable, ShedUnder))
         }
@@ -1563,6 +1598,10 @@ pub(crate) fn classify_miss(
             Unnamed::Unbound => Other(NoPlanBound(no_plan_bound(model_id, "single-request"))),
             Unnamed::Profile => Other(Refused(unknown_profile())),
             Unnamed::Refused => Other(DecisionFailed(decision_failed(model_id))),
+            Unnamed::Overloaded(block) => match by_pool(Some(NotOverloaded.name()), true) {
+                AllOverloaded(_) => AllOverloaded(Some(block)),
+                Other(failure) => Other(failure),
+            },
             Unnamed::Typed(refusal, details) => refusal_answer(refusal, details.as_ref())
                 .map_or_else(|| by_pool(None, false), |answer| Other(Refused(answer))),
             Unnamed::LostPoolShed(name) => Other(ShedUnder(name)),
@@ -1575,7 +1614,7 @@ pub(crate) fn failure_from(
     model_id: &str,
     shedding: bool,
 ) -> PlacementFailure {
-    miss_failure(SingleMiss::UNSAID, candidates, model_id, shedding)
+    miss_failure(SingleMiss::UNSAID, candidates, None, model_id, shedding)
 }
 
 /// A pacing hint, not a recovery estimate: the breaker timeout and the health interval are far
@@ -2578,12 +2617,12 @@ fn relaxed_pair(
 
 /// `admitted` is asked only of a worker whose state stands: a route's rule can take a lock.
 fn pairs_over_vetoes(
-    registry: &WorkerRegistry,
+    shedding: bool,
     pairs: &PdPairIndex,
     admitted: impl Fn(&Arc<dyn Worker>) -> bool,
 ) -> bool {
-    let shedding = registry.overload_shed_enabled();
     let stands = |w: &Arc<dyn Worker>| {
+        overload::scan_step();
         overload::routable_but_for_veto(w.as_ref())
             && !(shedding && w.is_overloaded())
             && admitted(w)
@@ -3259,7 +3298,11 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                     PlacementFailure::NoPlanBound(no_plan_bound(model_id, "encode"))
                 }
                 Some(Declined::Profile) => PlacementFailure::Refused(unknown_profile()),
-                _ if refuses_overloaded(&refused) => return Err(EngineMiss::Saturated),
+                _ if refuses_overloaded(&refused) => {
+                    return Err(EngineMiss::Saturated(
+                        details.and_then(|details| details.block),
+                    ));
+                }
                 _ => return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable)),
             };
             return Err(fail(WorkerRole::Single, verdict));
@@ -3361,8 +3404,13 @@ fn pair_came_free(
     if !no_endpoint || named || inputs.asked_again {
         return false;
     }
-    let open = |pool: &[Arc<dyn Worker>]| {
+    let unfiltered = wire.is_none() && inputs.candidate_filter.is_none();
+    let open = |pool: &[Arc<dyn Worker>], side: PairSide| {
+        if unfiltered {
+            return overload::any_available_with(pool, pairs.side_summary(side));
+        }
         pool.iter().any(|worker| {
+            overload::scan_step();
             WireConstraint::admits(wire, worker.as_ref())
                 && inputs
                     .candidate_filter
@@ -3370,7 +3418,7 @@ fn pair_came_free(
                 && worker.is_available()
         })
     };
-    open(&pairs.prefill) && open(&pairs.decode_pool)
+    open(&pairs.prefill, PairSide::Prefill) && open(&pairs.decode_pool, PairSide::Decode)
 }
 
 fn stated_before(stated: Stated) -> impl FnOnce() -> Stated {
@@ -3423,6 +3471,7 @@ fn pair_unplaced(
     if let Some(answer) = typed.and_then(|refusal| refusal_answer(refusal, details)) {
         return fail(WorkerRole::Single, PlacementFailure::Refused(answer));
     }
+    let unfiltered = wire.is_none() && inputs.candidate_filter.is_none();
     let admitted = |worker: &Arc<dyn Worker>| {
         WireConstraint::admits(wire, worker.as_ref())
             && inputs
@@ -3450,15 +3499,34 @@ fn pair_unplaced(
         {
             let role = named.unwrap_or(WorkerRole::Decode);
             row(role);
-            let refusal = overload::selection_shed(model_id);
+            let block = details.and_then(|details| details.block.as_ref());
+            let refusal = overload::selection_shed_with(model_id, block);
             return fail(role, PlacementFailure::AllOverloaded(refusal));
         }
         _ => {}
     }
-    let available = |pool: &[Arc<dyn Worker>]| pool.iter().any(|w| admitted(w) && w.is_available());
-    let prefill_available = available(&pairs.prefill);
-    let both_open = (prefill_available && available(&pairs.decode_pool))
-        || pairs_over_vetoes(registry, pairs, admitted);
+    let shedding = registry.overload_shed_enabled();
+    let side_sum = |s| unfiltered.then(|| pairs.side_summary(s)).flatten();
+    let (p_sum, d_sum) = (side_sum(PairSide::Prefill), side_sum(PairSide::Decode));
+    let available = |pool: &[Arc<dyn Worker>], s| {
+        if unfiltered {
+            overload::any_available_with(pool, s)
+        } else {
+            pool.iter().any(|w| admitted(w) && w.is_available())
+        }
+    };
+    let prefill_available = available(&pairs.prefill, p_sum);
+    let none_stands = |s: Option<&PoolRoutingSummary>| {
+        s.and_then(PoolRoutingSummary::try_snapshot)
+            .is_some_and(|n| {
+                n.selection_overloaded(true) == Some(false)
+                    || (shedding && n.selection_overloaded(false) == Some(true))
+            })
+    };
+    let both_open = (prefill_available && available(&pairs.decode_pool, d_sum))
+        || (!none_stands(d_sum)
+            && !none_stands(p_sum)
+            && pairs_over_vetoes(shedding, pairs, admitted));
     let role = if !both_open && !prefill_available {
         WorkerRole::Prefill
     } else if !both_open {
@@ -3478,9 +3546,17 @@ fn pair_unplaced(
     } else {
         &pairs.prefill
     };
-    let judged = admitted_pool(pool, wire, inputs);
-    let shedding = registry.overload_shed_enabled();
-    let verdict = match (failure_from(&judged, model_id, shedding), unplaced) {
+    let summary = if role == WorkerRole::Decode {
+        d_sum
+    } else {
+        p_sum
+    };
+    let failure = if unfiltered {
+        miss_failure(SingleMiss::UNSAID, pool, summary, model_id, shedding)
+    } else {
+        failure_from(&admitted_pool(pool, wire, inputs), model_id, shedding)
+    };
+    let verdict = match (failure, unplaced) {
         (PlacementFailure::Unavailable, &Unplaced::Shed { emptied_by, .. }) => {
             PlacementFailure::ShedUnder(emptied_by)
         }

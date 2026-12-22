@@ -64,7 +64,7 @@ fn panic_message(payload: &(dyn Any + Send)) -> Option<&str> {
         .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
 }
 
-fn register_pending_ask(link: &Link, id: u8) -> oneshot::Receiver<Answer> {
+fn register_pending_ask(link: &Link, id: u8) -> oneshot::Receiver<Delivered> {
     let (sender, receiver) = oneshot::channel();
     let mut state = link.shared.state();
     let open = state.open.as_mut().expect("session stands");
@@ -394,7 +394,7 @@ async fn reader_frame_panic_contains_final_shared_drop_with_panicking_watch_wake
     assert!(weak.upgrade().is_none(), "Shared must not leak");
     assert!(matches!(
         poll(ask.as_mut()),
-        Poll::Ready(Ok(Answer::Busy(_)))
+        Poll::Ready(Ok((Answer::Busy(_), None)))
     ));
     assert!(matches!(poll(closed.as_mut()), Poll::Ready(Err(_))));
     assert_eq!(poll(next_spec.as_mut()), Poll::Ready(None));
