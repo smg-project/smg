@@ -1215,6 +1215,7 @@ pub(super) fn usage_unread(worker: &dyn Worker, state: &AtomicU8, panic: Box<dyn
     }
 }
 
+/// Runs the step before the `&&` operand drops its temporaries, so a test sees any upgraded `Arc`.
 #[inline(always)]
 fn observe_liveness(live: bool) -> bool {
     #[cfg(test)]
