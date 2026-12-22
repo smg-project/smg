@@ -294,7 +294,12 @@ impl Engine {
         let held = held.filter(|_| admitted.sized());
         let held = held.map(|held| if whole { 0 } else { held });
         if let Some(key) = stated.booked() {
-            if admitted.sent_booked(key, pool_of(side), (worker, rank), (part, held)) {
+            let matched = if stated.retain_in_flight() {
+                admitted.sent_booked_at_issue(key, pool_of(side), (worker, rank), (part, held))
+            } else {
+                admitted.sent_booked(key, pool_of(side), (worker, rank), (part, held))
+            };
+            if matched {
                 return;
             }
         }
@@ -608,6 +613,12 @@ pub(crate) trait Stated {
     fn booked(&self) -> Option<BookingKey> {
         None
     }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn retain_in_flight(&self) -> bool {
+        false
+    }
 }
 
 impl<F: Fn() -> u32> Stated for F {
@@ -624,6 +635,9 @@ impl Stated for BookingKey {
     }
     fn booked(&self) -> Option<BookingKey> {
         Some(*self)
+    }
+    fn retain_in_flight(&self) -> bool {
+        true
     }
 }
 

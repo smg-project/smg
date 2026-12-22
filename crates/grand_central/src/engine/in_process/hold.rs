@@ -288,6 +288,9 @@ impl Booking<'_> {
                 .is_some_and(|on| admitted.record(key, self.load_limits, self.part, recorded, on));
             if kept {
                 if pick.targets.book() {
+                    if heard & DECODES != 0 && self.load_limits.reads_in_flight_on(1) {
+                        pick.targets.book_decode_in_flight();
+                    }
                     if to_send {
                         admitted.books_to_send(key);
                     }
@@ -382,6 +385,9 @@ impl Booking<'_> {
             }
             if booked {
                 if pick.targets.book() {
+                    if heard & DECODES != 0 && self.load_limits.reads_in_flight_on(1) {
+                        pick.targets.book_decode_in_flight();
+                    }
                     if to_send {
                         admitted.books_to_send(key);
                     }

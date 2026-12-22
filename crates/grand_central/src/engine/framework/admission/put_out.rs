@@ -260,12 +260,16 @@ impl Listed {
         self.in_flight_sent.load(Acquire) & (1 << pool) != 0
     }
 
-    pub(crate) fn guard_added(&self) {
-        self.live_guards[0].fetch_add(1, SeqCst);
+    pub(crate) fn guard_added(&self, pool: usize) {
+        if let Some(guards) = self.live_guards.get(pool) {
+            guards.fetch_add(1, SeqCst);
+        }
     }
 
-    pub(crate) fn guard_removed(&self) {
-        self.live_guards[0].fetch_sub(1, SeqCst);
+    pub(crate) fn guard_removed(&self, pool: usize) {
+        if let Some(guards) = self.live_guards.get(pool) {
+            guards.fetch_sub(1, SeqCst);
+        }
     }
 
     pub(crate) fn live_guards_on(&self, pool: usize) -> u32 {

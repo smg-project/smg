@@ -749,7 +749,8 @@ pub(crate) type BookingKey = (u64, Key);
 pub(crate) const FIRST_POOL: u8 = 1;
 pub(crate) const DECODE_POOL: u8 = 2;
 /// Passed with `DECODE_POOL` to `Admitted::record` when pool 1 was already credited at issue.
-pub(crate) const DECODE_IN_FLIGHT: u8 = 4;
+pub(crate) const DECODE_IN_FLIGHT: u8 = 1 << 7;
+const _: () = assert!(DECODE_IN_FLIGHT & (FIRST_POOL | DECODE_POOL | ENCODERS) == 0);
 
 pub(crate) const fn pool_of(side: Side) -> u8 {
     match side {
@@ -1061,10 +1062,33 @@ impl Admitted {
     /// its worker.
     pub(crate) fn sent_booked(
         &self,
+        booking: BookingKey,
+        pool: u8,
+        went: (WorkerId, u16),
+        sent: (Part, Option<u32>),
+    ) -> bool {
+        self.sent_booked_inner(booking, pool, went, sent, false)
+    }
+
+    /// Converts sent metrics at decode issue while retaining or moving a decode
+    /// `candidate.in_flight` reservation until guard takeover, dispatch or release.
+    pub(crate) fn sent_booked_at_issue(
+        &self,
+        booking: BookingKey,
+        pool: u8,
+        went: (WorkerId, u16),
+        sent: (Part, Option<u32>),
+    ) -> bool {
+        self.sent_booked_inner(booking, pool, went, sent, true)
+    }
+
+    fn sent_booked_inner(
+        &self,
         (generation, key): BookingKey,
         pool: u8,
         went: (WorkerId, u16),
         sent: (Part, Option<u32>),
+        retain_in_flight: bool,
     ) -> bool {
         if pool == 0 {
             return false;
@@ -1081,6 +1105,45 @@ impl Admitted {
         };
         let booking = record.get_mut();
         let beside = |member: &Arc<Since>| self.sent_beside(went, sent.0, sent.1, member);
+        if retain_in_flight
+            && same
+            && pool == DECODE_POOL
+            && self.in_flight_pools & DECODE_POOL != 0
+            && booking.pools & DECODE_POOL != 0
+            && !booking.decode_in_flight_only
+        {
+            if let Some(member) = booking.on[1].clone() {
+                let memberships = member.memberships(went);
+                if memberships != 0 && member.load.live_worker.is_some() {
+                    let (part, left) = (booking.part, booking.left_in(1));
+                    booking.decode_in_flight_only = true;
+                    booking.to_send = true;
+                    drop(kept);
+                    member.went((part, left), (sent.0, member.left_of(sent.0, sent.1)));
+                    if memberships > 1 {
+                        beside(&member);
+                    }
+                    return true;
+                }
+                if memberships == 0 {
+                    let senders = self.senders.load();
+                    let next = member_among(&senders, &member.load_limits, 1, went)
+                        .filter(|m| m.load.live_worker.is_some())
+                        .cloned();
+                    if let Some(next) = next {
+                        next.picked_in_flight();
+                        let (old_part, old_left) = (booking.part, booking.left_in(1));
+                        let release_old = release_slot(&mut booking.in_flight[1], false);
+                        booking.on[1] = Some(next);
+                        booking.decode_in_flight_only = true;
+                        booking.to_send = true;
+                        drop(kept);
+                        member.unpicked(old_part, old_left, release_old);
+                        return false;
+                    }
+                }
+            }
+        }
         let mut booking = if booking.pools & !pool == 0 {
             record.remove()
         } else {
@@ -1189,7 +1252,24 @@ impl Bookings {
                 booking.to_send = true;
             }
         } else {
-            self.unbook(key, DECODES);
+            let mut shard = self.of(key).lock();
+            let Some(mut record) = shard.record_of(key) else {
+                return;
+            };
+            let booking = record.get_mut();
+            if booking.decode_in_flight_only {
+                booking.to_send = true;
+                return;
+            }
+            if booking.pools & !DECODES == 0 {
+                let mut booking = record.remove();
+                drop(shard);
+                booking.ends(DECODES);
+            } else {
+                let ending = booking.take_ending(DECODES);
+                drop(shard);
+                ending.unpick();
+            }
         }
     }
 
@@ -1434,11 +1514,13 @@ impl Admitted {
         is_ahead: bool,
         make_guard: impl FnOnce() -> R,
     ) -> (R, Option<super::AheadState>, bool) {
-        if !self.reads_in_flight {
+        if !self.reads_in_flight() {
             return (make_guard(), None, false);
         }
         let at = usize::from(pool == DECODE_POOL);
-        if let Some(key) = key.filter(|_| pool == FIRST_POOL || pool == DECODE_POOL) {
+        if let Some(key) = key.filter(|_| {
+            (pool == FIRST_POOL || pool == DECODE_POOL) && self.in_flight_pools & pool != 0
+        }) {
             let _defer = super::defer_in_flight_observers();
             let mut kept = self.bookings.of(key).lock();
             let paired = kept

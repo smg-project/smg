@@ -2138,8 +2138,9 @@ impl Held {
             tests::run_the_join_step(reads_if, &*self.worker);
             let runtime = reads_if.then(|| self.worker.runtime_state()).flatten();
             let unobservable = reads_if && runtime.is_none();
+            let recheck = pool == 0 && unobservable;
             let sizing = load_limits.sizing(pool);
-            let sizing_slot = sizing.map_or(sizing::NO_SLOT, |s| s.register(&load, unobservable));
+            let sizing_slot = sizing.map_or(sizing::NO_SLOT, |s| s.register(&load, recheck));
             let since = Arc::new(Since {
                 load_limits: Arc::clone(load_limits),
                 pool,
@@ -2157,7 +2158,7 @@ impl Held {
                 });
                 runtime.register_load_observer(obs)
             });
-            if unobservable {
+            if recheck {
                 load_limits.unobservable_joined();
             }
             self.of.push(Member {
@@ -2167,7 +2168,7 @@ impl Held {
                 parts: load_limits.no_parts(),
                 last_in_flight: 0,
                 warned: 0,
-                unobservable,
+                unobservable: recheck,
                 _observer: observer,
             });
             return true;
@@ -2255,7 +2256,7 @@ struct Kept {
     dirty: FxHashMap<Key, u16>,
     /// Bound keys grouped by each binding's `filed` address; kept in lockstep with `workers`.
     by_url: FxHashMap<Box<str>, FxHashSet<Key>>,
-    /// `Since::unobservable` members keyed by `LoadLimits::number` and `(pool, key)`; kept in lockstep with `workers`.
+    /// Pool-0 `Since::unobservable` members keyed by `LoadLimits::number`; kept in lockstep with `workers`.
     unobservable: Unobservable,
     expiries: BTreeSet<(u64, Key)>,
     /// Keys whose last report read or restate failed; publications and sweeps force them, never
@@ -2311,26 +2312,25 @@ fn unindex_url(by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>, url: &str, key:
     debug_assert!(removed, "{key:?} was not filed under {url}");
 }
 
-type Unobservable = FxHashMap<u64, FxHashMap<(usize, Key), Arc<Since>>>;
+type Unobservable = FxHashMap<u64, FxHashMap<Key, Arc<Since>>>;
 
-fn unindex_unobservable(map: &mut Unobservable, room: u64, entry: (usize, Key)) {
+fn unindex_unobservable(map: &mut Unobservable, room: u64, key: Key) {
     let empty = map
         .get_mut(&room)
-        .is_some_and(|m| m.remove(&entry).is_some() && m.is_empty());
+        .is_some_and(|m| m.remove(&key).is_some() && m.is_empty());
     if empty {
         map.remove(&room);
     }
 }
 
 fn sync_unobservable(map: &mut Unobservable, key: Key, held: &Held) {
-    for m in &held.of {
+    for m in held.of.iter().filter(|m| m.pool == 0) {
         let room = m.load_limits.number();
-        let entry = (m.pool, key);
         if m.unobservable {
             let members = map.entry(room).or_default();
-            members.insert(entry, Arc::clone(&m.since));
+            members.insert(key, Arc::clone(&m.since));
         } else {
-            unindex_unobservable(map, room, entry);
+            unindex_unobservable(map, room, key);
         }
     }
 }
@@ -2536,7 +2536,7 @@ pub(crate) struct Admitted {
     sized: bool,
     reads_sends: bool,
     takes_ends: bool,
-    reads_in_flight: bool,
+    in_flight_pools: u8,
     reads_window: bool,
     listed: ArcSwap<ListedSet>,
     /// Publish additions before advancing this generation and both before reading send counts.
@@ -2583,7 +2583,7 @@ impl Admitted {
             sized: false,
             reads_sends: false,
             takes_ends: false,
-            reads_in_flight: false,
+            in_flight_pools: 0,
             reads_window: false,
             listed: ArcSwap::default(),
             listed_born: AtomicU64::new(0),
@@ -2629,7 +2629,7 @@ impl Admitted {
     }
 
     pub(crate) const fn reads_in_flight(&self) -> bool {
-        self.reads_in_flight
+        self.in_flight_pools != 0
     }
 
     /// A cached negative [`Self::lists_one`] needs the same generation. A cached positive
@@ -2821,7 +2821,11 @@ impl Admitted {
         self.takes_ends |= rules
             .iter()
             .any(|r| r.reads_dispatch_credits() && r.counts_take_ends());
-        self.reads_in_flight |= rules.iter().any(|rule| rule.terms.in_flight != 0.0);
+        for rule in &rules {
+            if rule.terms.in_flight != 0.0 {
+                self.in_flight_pools |= 1 << rule.pool;
+            }
+        }
         self.reads_window |= rules
             .iter()
             .any(|rule| matches!(rule.capacity, Some(OwnLimit::RunningWindow)));
@@ -3295,8 +3299,7 @@ impl Admitted {
                 }
                 for member in leave {
                     if member.unobservable {
-                        let room = member.load_limits.number();
-                        unindex_unobservable(unobservable, room, (member.pool, *key));
+                        unindex_unobservable(unobservable, member.load_limits.number(), *key);
                     }
                     member.since.gone();
                 }

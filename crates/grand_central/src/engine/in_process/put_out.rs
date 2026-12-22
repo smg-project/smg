@@ -233,17 +233,21 @@ impl Listings {
         }
     }
 
-    pub(super) fn guard_added(&self, lease: u64) -> Option<(Arc<LoadLimits>, Arc<Listed>)> {
+    pub(super) fn guard_added(
+        &self,
+        lease: u64,
+        pool: usize,
+    ) -> Option<(Arc<LoadLimits>, Arc<Listed>)> {
         if self.kept.load(Ordering::Relaxed) == 0 {
             return None;
         }
         let shard = self.of(lease)?;
         let shard = shard.lock();
         let listing = shard.get(&lease)?;
-        if !listing.room.reads_in_flight_on(0) {
+        if !listing.room.reads_in_flight_on(pool) {
             return None;
         }
-        listing.listed.guard_added();
+        listing.listed.guard_added(pool);
         Some((Arc::clone(&listing.room), Arc::clone(&listing.listed)))
     }
 
@@ -882,7 +886,7 @@ impl LoadReleased for InProcess {
     }
 
     fn in_flight_replica(&'static self, worker: WorkerId, rank: u16) {
-        let _ = Self::replica_guard_added(self, worker, rank, None);
+        let _ = Self::replica_guard_added(self, worker, rank, None, FIRST);
     }
 
     fn listed_guard_dropped(&self, room: &Arc<LoadLimits>, listed: &Listed, went: &Target) {
@@ -946,6 +950,7 @@ pub(crate) struct GuardHold {
     listed: Arc<Listed>,
     target: Target,
     lease: u64,
+    pool: usize,
     released: bool,
 }
 
@@ -957,6 +962,7 @@ impl GuardHold {
         worker: WorkerId,
         dp_rank: u16,
         lease: u64,
+        pool: usize,
     ) -> Self {
         Self {
             door,
@@ -968,6 +974,7 @@ impl GuardHold {
                 ..Target::default()
             },
             lease,
+            pool,
             released: false,
         }
     }
@@ -976,12 +983,16 @@ impl GuardHold {
         self.lease
     }
 
+    pub(crate) const fn pool(&self) -> usize {
+        self.pool
+    }
+
     /// Decrements `Listed::live_guards` immediately before `WorkerLoadGuard`
     /// decrements `worker.load()`, preserving `live_guards <= worker.load()`.
     pub(crate) fn before_release(&mut self) {
         if !self.released {
             self.released = true;
-            self.listed.guard_removed();
+            self.listed.guard_removed(self.pool);
         }
     }
 }

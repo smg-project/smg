@@ -19,7 +19,7 @@ use smg_worker::identity::basic::{BasicWorker, GuardKept, RuntimeType, Worker, W
 use super::{
     ahead_guard::AheadGuard,
     placement::{DropTarget, Encoders, SendOwed},
-    placement_side::{reported, GuardedSide, RequestEnd},
+    placement_side::{reported, GuardedSide, InFlightTarget, RequestEnd},
     rank_credit::RankSend,
     Placement, PlacementSide, SideEnd,
 };
@@ -28,8 +28,8 @@ use crate::engine::WithoutController;
 use crate::{
     document::spec::routing_key::ISSUED_BYTES,
     engine::{
+        framework::admission::booked,
         in_process::{GuardHold, InFlightDrop, InProcess},
-        view::WorkerId,
         IssuedSession,
     },
 };
@@ -124,6 +124,9 @@ impl PlacedPair {
             let drop_target = placement
                 .in_flight_target()
                 .map(|(d, r, _)| DropTarget(d, r));
+            let decode_drop = placement
+                .decode_in_flight_target()
+                .map(|(d, r, _)| DropTarget(d, r));
             let Placement {
                 worker: prefill,
                 decode,
@@ -140,11 +143,20 @@ impl PlacedPair {
                     _ => prefill.engine = KeptSlot::new(Kept::Drop(target, Owed::default())),
                 }
             }
+            let mut decode = Placed::stating(decode?, routing_key, stated);
+            if let Some(target) = decode_drop {
+                match decode.engine.as_deref_mut() {
+                    Some(Kept::Engine(e)) => {
+                        *e.side.get_mut() = SideSlot::DropOnly(target);
+                    }
+                    _ => decode.engine = KeptSlot::new(Kept::Drop(target, Owed::default())),
+                }
+            }
             #[cfg(feature = "follower")]
             let prefill = prefill.counting(owed);
             return Some(Self {
                 prefill,
-                decode: Placed::stating(decode?, routing_key, stated),
+                decode,
                 runtime,
             });
         }
@@ -302,7 +314,12 @@ impl OwedSend {
 
     fn into_slot(self, worker: Arc<dyn Worker>) -> SideSlot {
         if self.sent.load(Ordering::Acquire) {
-            return SideSlot::Sent(Some((self.send.door(), self.send.target(), None)));
+            return SideSlot::Sent(Some((
+                self.send.door(),
+                self.send.target(),
+                None,
+                booked::FIRST_POOL,
+            )));
         }
         let mut placement = Placement::alone(worker, "");
         placement.encoders = Encoders::from_send(self.send);
@@ -336,7 +353,7 @@ impl OwedSend {
         let door = self.send.door();
         let (worker, rank) = self.send.target();
         if door.reads_in_flight() {
-            let _ = InProcess::in_flight_guard_added(door, worker, rank, None);
+            let _ = InProcess::in_flight_guard_added(door, worker, rank, None, booked::FIRST_POOL);
         }
         self.attach_in_flight_drop(guard)
     }
@@ -349,9 +366,13 @@ impl OwedSend {
         }
         let door = self.send.door();
         let (worker_id, rank) = self.send.target();
-        let (guard, _) = door.pair_primary_guard(None, Some((worker_id, rank)), true, || {
-            WorkerLoadGuard::with_key(worker, key)
-        });
+        let (guard, _) = door.pair_primary_guard(
+            None,
+            booked::FIRST_POOL,
+            Some((worker_id, rank)),
+            true,
+            || WorkerLoadGuard::with_key(worker, key),
+        );
         guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker_id, rank)))
     }
 
@@ -388,7 +409,7 @@ fn attach_in_flight(target: DropTarget, guard: WorkerLoadGuard) -> WorkerLoadGua
     if guard.has_kept::<InFlightDrop>(|d| d.matches(door, worker_id, rank)) {
         return guard;
     }
-    let _ = InProcess::replica_guard_added(door, worker_id, rank, None);
+    let _ = InProcess::replica_guard_added(door, worker_id, rank, None, booked::FIRST_POOL);
     guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker_id, rank)))
 }
 
@@ -588,8 +609,6 @@ impl CountAtSend {
     }
 }
 
-type InFlightTarget = (&'static InProcess, (WorkerId, u16), Option<u64>);
-
 enum SideSlot {
     Unsent(Box<PlacementSide>),
     Sent(Option<InFlightTarget>),
@@ -602,7 +621,7 @@ impl fmt::Debug for SideSlot {
             Self::Unsent(side) => f.debug_tuple("Unsent").field(side).finish(),
             Self::Sent(target) => f
                 .debug_tuple("Sent")
-                .field(&target.map(|(_, rank, _)| rank))
+                .field(&target.map(|(_, rank, ..)| rank))
                 .finish(),
             Self::DropOnly(target) => f.debug_tuple("DropOnly").field(&target.1).finish(),
         }
@@ -624,7 +643,7 @@ impl SideSlot {
     fn unleased_drop(&self) -> Option<DropTarget> {
         match *self {
             Self::DropOnly(target) => Some(target),
-            Self::Sent(Some((door, rank, None))) => Some(DropTarget(door, rank)),
+            Self::Sent(Some((door, rank, None, _))) => Some(DropTarget(door, rank)),
             Self::Unsent(_) | Self::Sent(_) => None,
         }
     }
@@ -1248,20 +1267,25 @@ impl ByEngine {
         match taken {
             Ok((mut side, target)) => {
                 let booking = side.in_flight_booking_key();
+                let pool = booking
+                    .map(|(.., pool)| pool)
+                    .or_else(|| target.map(|(.., pool)| pool))
+                    .unwrap_or(booked::FIRST_POOL);
                 let (guard, _) = match booking
-                    .map(|(door, _)| door)
+                    .map(|(door, ..)| door)
                     .or_else(|| target.map(|(door, ..)| door))
                 {
                     Some(door) => door.pair_primary_guard(
-                        booking.map(|(_, key)| key),
-                        target.map(|(_, wr, _)| wr),
+                        booking.map(|(_, key, _)| key),
+                        pool,
+                        target.map(|(_, wr, ..)| wr),
                         false,
                         || WorkerLoadGuard::with_key(worker, key),
                     ),
                     None => (WorkerLoadGuard::with_key(worker, key), None),
                 };
-                let primary = target.and_then(|(door, (worker_id, rank), lease)| {
-                    InProcess::primary_guard_added(door, worker_id, rank, lease)
+                let primary = target.and_then(|(door, (worker_id, rank), lease, pool)| {
+                    InProcess::primary_guard_added(door, worker_id, rank, lease, pool)
                 });
                 side.sent();
                 if keeping_end {
@@ -1279,9 +1303,11 @@ impl ByEngine {
                     }
                 }
             }
-            Err(Some((door, (worker_id, rank), lease))) => {
+            Err(Some((door, (worker_id, rank), lease, pool))) => {
                 let guard = WorkerLoadGuard::with_key(worker, key);
-                if let Some(hold) = InProcess::in_flight_guard_added(door, worker_id, rank, lease) {
+                if let Some(hold) =
+                    InProcess::in_flight_guard_added(door, worker_id, rank, lease, pool)
+                {
                     guard.keeping_with_release(Box::new(hold))
                 } else {
                     guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker_id, rank)))
@@ -1306,28 +1332,42 @@ impl ByEngine {
         let Some((booking, target)) = paired else {
             return WorkerLoadGuard::with_key(worker, key);
         };
+        Self::make_ahead_guard(booking, target, || WorkerLoadGuard::with_key(worker, key))
+    }
+
+    fn make_ahead_guard(
+        booking: Option<(&'static InProcess, booked::Key, u8)>,
+        target: Option<InFlightTarget>,
+        make_guard: impl FnOnce() -> WorkerLoadGuard,
+    ) -> WorkerLoadGuard {
         let door = booking
-            .map(|(door, _)| door)
+            .map(|(door, ..)| door)
             .or_else(|| target.map(|(door, ..)| door));
+        let pool = booking
+            .map(|(.., pool)| pool)
+            .or_else(|| target.map(|(.., pool)| pool))
+            .unwrap_or(booked::FIRST_POOL);
         let (guard, paired) = match door {
             Some(door) => door.pair_primary_guard(
-                booking.map(|(_, key)| key),
-                target.map(|(_, wr, _)| wr),
+                booking.map(|(_, key, _)| key),
+                pool,
+                target.map(|(_, wr, ..)| wr),
                 true,
-                || WorkerLoadGuard::with_key(worker, key),
+                make_guard,
             ),
-            None => (WorkerLoadGuard::with_key(worker, key), None),
+            None => (make_guard(), None),
         };
-        let hold = target.and_then(|(door, (worker_id, rank), lease)| {
-            InProcess::primary_guard_added(door, worker_id, rank, lease)
+        let hold = target.and_then(|(door, (worker_id, rank), lease, pool)| {
+            InProcess::primary_guard_added(door, worker_id, rank, lease, pool)
         });
         let has_hold = hold.is_some();
+        let plain_target = target.map(|(door, wr, lease, _)| (door, wr, lease));
         let guard = match paired {
             Some(state) => {
-                guard.keeping_with_release(Box::new(AheadGuard::new(state, target, has_hold)))
+                guard.keeping_with_release(Box::new(AheadGuard::new(state, plain_target, has_hold)))
             }
             None => match target {
-                Some((door, (worker_id, rank), _)) if !has_hold => {
+                Some((door, (worker_id, rank), ..)) if !has_hold => {
                     guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker_id, rank)))
                 }
                 _ => guard,
@@ -1352,12 +1392,15 @@ impl ByEngine {
             Ok((mut side, target)) => {
                 // Record the primary guard ahead of `side.sent()` so flipping `Listed::sent` never
                 // exposes `dispatched && live_guards == 0`; skip if `Placed::ahead` already
-                // attached a `GuardHold` for this lease.
-                let primary = target.and_then(|(door, (worker, rank), lease)| {
-                    if lease.is_some_and(|id| guard.has_kept::<GuardHold>(|h| h.lease() == id)) {
+                // attached a `GuardHold` for this lease and pool.
+                let primary = target.and_then(|(door, (worker, rank), lease, pool)| {
+                    let pool_idx = usize::from(pool == booked::DECODE_POOL);
+                    if lease.is_some_and(|id| {
+                        guard.has_kept::<GuardHold>(|h| h.lease() == id && h.pool() == pool_idx)
+                    }) {
                         None
                     } else {
-                        InProcess::primary_guard_added(door, worker, rank, lease)
+                        InProcess::primary_guard_added(door, worker, rank, lease, pool)
                     }
                 });
                 side.sent();
@@ -1369,7 +1412,7 @@ impl ByEngine {
                         guard.keeping_with_release(Box::new(GuardedSide::new(side, hold)))
                     }
                     None => {
-                        if let Some((door, (worker, rank), _)) = target {
+                        if let Some((door, (worker, rank), ..)) = target {
                             if !guard.has_kept::<InFlightDrop>(|d| d.matches(door, worker, rank))
                                 && !guard.has_kept::<AheadGuard<InProcess>>(|a| {
                                     a.matches(door, worker, rank)
@@ -1382,9 +1425,14 @@ impl ByEngine {
                     }
                 }
             }
-            Err(Some((door, (worker, rank), lease))) => {
-                let lease = lease.filter(|&id| !guard.has_kept::<GuardHold>(|h| h.lease() == id));
-                if let Some(hold) = InProcess::in_flight_guard_added(door, worker, rank, lease) {
+            Err(Some((door, (worker, rank), lease, pool))) => {
+                let pool_idx = usize::from(pool == booked::DECODE_POOL);
+                let lease = lease.filter(|&id| {
+                    !guard.has_kept::<GuardHold>(|h| h.lease() == id && h.pool() == pool_idx)
+                });
+                if let Some(hold) =
+                    InProcess::in_flight_guard_added(door, worker, rank, lease, pool)
+                {
                     guard.keeping_with_release(Box::new(hold))
                 } else if !guard.has_kept::<InFlightDrop>(|d| d.matches(door, worker, rank))
                     && !guard.has_kept::<AheadGuard<InProcess>>(|a| a.matches(door, worker, rank))
@@ -1457,7 +1505,9 @@ impl ByEngine {
             return (None, ahead);
         };
         drop(held);
-        let guard = ahead.onto(Arc::clone(&worker));
+        let booking = side.in_flight_booking_key();
+        let target = side.in_flight_target();
+        let guard = Self::make_ahead_guard(booking, target, || ahead.onto(Arc::clone(&worker)));
         let moved = Moved {
             worker,
             side,

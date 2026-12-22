@@ -370,7 +370,7 @@ The scheduler uses only those that count sends.
 ### The values and the pool
 
 - **Which values.**
-  The names are `has-room`'s: the `load.` fields of a report, `sent.requests`, `sent.tokens`, `candidate.in_flight` (on `single` and `prefill`) and a declared `signal.<name>`.
+  The names are `has-room`'s: the `load.` fields of a report, `sent.requests`, `sent.tokens`, `candidate.in_flight` (on `single`, `prefill` and `decode`) and a declared `signal.<name>`.
   There is no second vocabulary.
 
 - **Which pool.**
@@ -645,7 +645,7 @@ The tally counts a send until a report sampled at or after it states the work.
 A report ends the count of the sends before it, and such a load limit reads nothing of what the report states.
 So a request that runs on past its worker's report is counted no more.
 To bound the work in flight, a load limit reads a `load.` metric beside its `sent.` metric.
-On `single` or `prefill`, `candidate.in_flight` counts that work, and no report clears it.
+On `single`, `prefill` or `decode`, `candidate.in_flight` counts that work, and no report clears it.
 
 **Missing measurements close the limits that need them.**
 A failed poll leaves the last sample and its original time intact.
@@ -879,7 +879,7 @@ Built too: a controller's side: it names the request's lease to the gateway that
 
 The priority scheduler has four classes, each with a reserve, a queue's size and timeout, a starvation threshold and a right to preempt, and a tenant has a highest class.
 An admission states the same in the list `scheduler.queues`, of one to eight queues, but for the reserve: a queue states a ceiling of its own.
-A scheduler is optional with load limits; when written, each non-`encode` role under `load_limits` needs a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`.
+A scheduler is optional with load limits; when written, each non-`encode` role under `load_limits` needs a `sent.` metric, or `candidate.in_flight` on `single`, `prefill` or `decode`.
 A tenant is the caller that a request belongs to, under the gateway's own key for it: [the spec's page](policy-spec.md#the-tenant-and-the-priority-band) lists that key's four forms.
 Decisions 29 to 34 are this section's.
 

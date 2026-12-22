@@ -585,7 +585,7 @@ admissions:                          # at most 16
               multiplier: 1
           headroom_percent: 0        # a whole number, 0 to 99
           reopen_at_percent: 90      # a whole number, 1 to 100
-    scheduler:                       # optional; when written, each non-encode role under load_limits needs a sent. metric, or candidate.in_flight on single or prefill
+    scheduler:                       # optional; when written, each non-encode role under load_limits needs a sent. metric, or candidate.in_flight on single, prefill or decode
       mode: count-only               # count-only | enforce
       retry_after_s:                 # required; the range of a refusal's retry hint, in seconds
         min:
@@ -608,7 +608,7 @@ admissions:                          # at most 16
 | Field | What it holds | Default |
 |---|---|---|
 | `load_limits` | Up to six load limits across all roles. | None |
-| `scheduler` | Queues for limits that count sends or requests in flight. | None (optional; requires a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`, per non-`encode` role) |
+| `scheduler` | Queues for limits that count sends or requests in flight. | None (optional; requires a `sent.` metric, or `candidate.in_flight` on `single`, `prefill` or `decode`, per non-`encode` role) |
 | `share` | A host's part of each worker's ceiling and each budget: above 0 to 1, or `auto`. Under 1, or where `auto` follows a count, a `count-only` pass stays booked. | `auto` |
 | `rate_limits` | The rate limits, at most 4. An empty list reads as left out. | None |
 
@@ -620,7 +620,7 @@ A load limit reads each worker of one pool as the filter `has-room` reads one wo
 |---|---|---|
 | `limit` | The most for one worker, in `metrics` units: from 1e-12 to 1e12, `signal.<name>` (read from 1e-12 to 1e12), or `load.max_running`, its running window ([The load limits](admission.md#the-load-limits)). | Required |
 | `metrics` | A list of one or more metrics measured against the limit. | Required |
-| `metrics[].name` | A `load.` or `sent.` name, `candidate.in_flight` (`single` or `prefill`), or `signal.<name>`. No `request.` or other `candidate.` name, and no name twice. | Required |
+| `metrics[].name` | A `load.` or `sent.` name, `candidate.in_flight` (`single`, `prefill` or `decode`), or `signal.<name>`. No `request.` or other `candidate.` name, and no name twice. | Required |
 | `metrics[].multiplier` | What one unit of the value counts. Above 0, at most 1e15. | `1` |
 | `headroom_percent` | The percent of the limit kept free: a whole number from 0 to 99. What is left is the worker's ceiling. | `0` |
 | `reopen_at_percent` | The percent of its ceiling at which an overloaded worker has capacity again: a whole number from 1 to 100. | `90` |
@@ -712,7 +712,7 @@ A queue states what the scheduler keeps for the priorities it holds:
   One that is on with neither is refused.
 
 - Load limits may stand without a scheduler.
-  When a scheduler is written, each non-`encode` role under `load_limits` needs a limit with a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`.
+  When a scheduler is written, each non-`encode` role under `load_limits` needs a limit with a `sent.` metric, or `candidate.in_flight` on `single`, `prefill` or `decode`.
 
 - Six words of the old admission layout are refused at their paths, with a message naming the new field.
   [The field reference](spec-field-reference.md#the-six-words-of-the-old-layout) lists them and a seventh outside an admission, the `capacity` of a `has-room` rule.

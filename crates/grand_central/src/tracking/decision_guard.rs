@@ -536,6 +536,14 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
 
     #[cfg(feature = "in-process")]
     #[must_use]
+    pub(crate) fn decode_in_flight_target(&self) -> Option<(&D, (WorkerId, u16), Option<u64>)> {
+        let pair = self.target.pair?;
+        let lease = self.lease().map(|leased| leased.lease.id.0);
+        Some((self.door()?, (pair.decode_id, pair.decode_dp_rank), lease))
+    }
+
+    #[cfg(feature = "in-process")]
+    #[must_use]
     pub(crate) fn pairs(&self) -> bool {
         self.target.pair.is_some()
     }

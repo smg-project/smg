@@ -30,9 +30,12 @@ use super::{
 use crate::{
     engine::{
         decision::{Pair, Target},
-        framework::admission::{booked::tests::records, on_worker_load},
+        framework::admission::{
+            at_the_unobservable_recheck, booked::tests::records, on_worker_load,
+        },
+        worker_id,
     },
-    tracking::{PlacedPair, Placement, Stated},
+    tracking::{PlacedPair, Placement, RequestEnd, Stated},
 };
 
 fn one_each_sides(decode_window: Option<u32>, unobservable_decode: bool) -> Sides {
@@ -759,4 +762,360 @@ fn dual_pool_put_on_unwind_in_pool_1_rolls_back_pool_0_without_leaking() {
         "pool 1 load.on and unsent_in_flight must roll back on unwind too"
     );
     assert_eq!((booked(admitted), records(admitted)), (0, 0));
+}
+
+#[tokio::test]
+async fn decode_ahead_guard_consumes_unsent_reservation_without_double_counting() {
+    let spec = pair_spec(json!({
+        "decode": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }],
+    }));
+    let engine = counting_hosted(&spec);
+    let sides = one_each_sides(None, false);
+    let decode = Arc::clone(&sides.published[1].workers()[0]);
+
+    let p1 = place_pair(engine, &sides, false, None).expect("first pair places");
+    let pair1 = PlacedPair::by_engine(p1, Stated::nothing()).expect("first placed pair");
+    let d1_ahead = pair1.decode.ahead(None);
+    assert_eq!(decode.load(), 1);
+    assert_eq!(
+        stood(engine).0,
+        vec![vec![1.0]],
+        "decode ahead guard must consume unsent reservation instead of double-counting"
+    );
+
+    let p2 = place_pair(engine, &sides, false, None)
+        .expect("second pair places under decode cap 2 while first holds decode ahead guard");
+    let pair2 = PlacedPair::by_engine(p2, Stated::nothing()).expect("second placed pair");
+    let d2_ahead = pair2.decode.ahead(None);
+    assert_eq!(decode.load(), 2);
+    assert_eq!(stood(engine).0, vec![vec![2.0]]);
+
+    let Err(Unplaced::Held(t3)) = place_pair(engine, &sides, false, None) else {
+        panic!("third pair must wait once two decode ahead guards fill cap 2");
+    };
+    let mut turn3 = pin!(engine.turn(t3));
+    let (woke3, waker3) = recording_waker();
+    let mut cx3 = Context::from_waker(&waker3);
+    assert!(turn3.as_mut().poll(&mut cx3).is_pending());
+
+    drop(d1_ahead);
+    assert_eq!(
+        (decode.load(), stood(engine).0),
+        (1, vec![vec![2.0]]),
+        "dropping unsent decode ahead guard must restore unsent reservation"
+    );
+    assert!(!woke3.0.load(Ordering::SeqCst));
+
+    let d1_again = pair1.decode.ahead(None);
+    let p1_guard = pair1.prefill.guard(None);
+    let d1_sent = pair1.decode.sent(d1_again);
+    assert_eq!((decode.load(), stood(engine).0), (2, vec![vec![2.0]]));
+    assert!(!woke3.0.load(Ordering::SeqCst));
+
+    drop((p1_guard, d1_sent));
+    assert!(woke3.0.load(Ordering::SeqCst));
+    assert_eq!(turn3.as_mut().poll(&mut cx3), Poll::Ready(Turn::Now));
+    let p3 = place_pair(engine, &sides, false, Some(t3)).expect("third pair places after release");
+    drop((p3, d2_ahead, pair2));
+}
+
+#[tokio::test]
+async fn after_prefill_decode_again_retains_in_flight_reservation_until_dispatch_or_release() {
+    let mut spec = pair_spec(json!({
+        "decode": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }],
+    }));
+    spec.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let engine = counting_hosted(&spec);
+    let sides = one_each_sides(None, false);
+
+    let mut p1 = place_pair(engine, &sides, true, None).expect("first pair places");
+    p1.sent(Side::Prefill);
+    p1.decode_again(&sides.request(true))
+        .expect("direct decode_again re-selects decode worker");
+    assert_eq!(
+        stood(engine).0,
+        vec![vec![1.0]],
+        "AfterPrefill decode_again must retain decode in_flight reservation before dispatch"
+    );
+    let Err(Unplaced::Held(t2)) = place_pair(engine, &sides, true, None) else {
+        panic!("second pair must wait while first pair holds post-decode_again reservation");
+    };
+    let mut turn2 = pin!(engine.turn(t2));
+    let (woke2, waker2) = recording_waker();
+    let mut cx2 = Context::from_waker(&waker2);
+    assert!(turn2.as_mut().poll(&mut cx2).is_pending());
+
+    drop(p1);
+    assert!(woke2.0.load(Ordering::SeqCst));
+    assert_eq!(turn2.as_mut().poll(&mut cx2), Poll::Ready(Turn::Now));
+    let p2 = place_pair(engine, &sides, true, Some(t2)).expect("second pair places after release");
+    drop(p2);
+
+    let two_decode = Sides {
+        published: [
+            side("prefill", WorkerType::Prefill, 1),
+            side("decode", WorkerType::Decode, 2),
+        ]
+        .map(PublishedList::new),
+        classes: PartnerClasses::number(2, [&[0_u32, 1][..]]),
+    };
+    let mut move_spec = holding(
+        PolicySpec::pair_presets("round_robin", "least_load").expect("presets"),
+        1,
+        json!({ "decode": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
+        8,
+    );
+    move_spec.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    for profile in move_spec.profiles.values_mut() {
+        profile.filter = vec!["healthy".into(), "has-capacity".into()];
+    }
+    let engine2 = counting_hosted(&move_spec);
+    let workers = two_decode.published[1].workers();
+    let mut m1 = place_pair(engine2, &two_decode, true, None).expect("m1 places");
+    let first_idx = usize::from(m1.decode_id() != Some(worker_id(workers[0].as_ref())));
+    let other_idx = 1 - first_idx;
+    let (first, other) = (
+        Arc::clone(&workers[first_idx]),
+        Arc::clone(&workers[other_idx]),
+    );
+    m1.sent(Side::Prefill);
+    let busy = (
+        WorkerLoadGuard::with_key(Arc::clone(&first), None),
+        WorkerLoadGuard::with_key(Arc::clone(&first), None),
+    );
+    m1.decode_again(&two_decode.request(true))
+        .expect("decode_again moves m1 to other decode worker");
+    drop(busy);
+    assert_eq!(m1.decode_id(), Some(worker_id(other.as_ref())));
+    let mut expected = vec![0.0, 0.0];
+    expected[other_idx] = 1.0;
+    assert_eq!(
+        stood(engine2).0,
+        vec![expected],
+        "moving decode worker on decode_again must free first worker and reserve new one"
+    );
+    let m2 = place_pair(engine2, &two_decode, true, None).expect("m2 takes freed worker");
+    assert_eq!(m2.decode_id(), Some(worker_id(first.as_ref())));
+    assert!(
+        matches!(
+            place_pair(engine2, &two_decode, true, None),
+            Err(Unplaced::Held(_))
+        ),
+        "both original and moved decode workers must now be full"
+    );
+    drop((m1, m2));
+
+    let engine3 = counting_hosted(&move_spec);
+    let p_move = place_pair(engine3, &two_decode, true, None).expect("placed move starts");
+    let move_first_idx = usize::from(p_move.decode_id() != Some(worker_id(workers[0].as_ref())));
+    let move_other_idx = 1 - move_first_idx;
+    let (m_first, m_other) = (
+        Arc::clone(&workers[move_first_idx]),
+        Arc::clone(&workers[move_other_idx]),
+    );
+    let pair_move = PlacedPair::by_engine(p_move, Stated::nothing()).expect("placed pair");
+    let d_ahead = pair_move.decode.ahead(None);
+    let p_guard = pair_move.prefill.guard(None);
+    let busy2 = WorkerLoadGuard::with_key(Arc::clone(&m_first), None);
+    let (moved, d_moved) = pair_move.decode.decode_again(d_ahead, |side, _, _| {
+        side.decode_again(&two_decode.request(true)).ok()
+    });
+    drop(busy2);
+    let moved = moved.expect("decode_again moves Placed to other decode worker");
+    assert_eq!((m_first.load(), m_other.load()), (0, 1));
+    let mut expected_moved = vec![0.0, 0.0];
+    expected_moved[move_other_idx] = 1.0;
+    assert_eq!(
+        stood(engine3).0,
+        vec![expected_moved],
+        "Placed::decode_again guard migration must not double-count destination worker"
+    );
+    let d_sent = moved.sent(d_moved);
+    drop((p_guard, d_sent));
+}
+
+#[tokio::test]
+async fn dispatched_decode_filling_decode_only_in_flight_limit_is_preempted_by_higher_priority() {
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let spec = putting_out(holding(
+        presets,
+        1,
+        json!({ "decode": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
+        8,
+    ));
+    let engine = counting_hosted(&spec);
+    let sides = one_each_sides(None, false);
+
+    let (low, preempted) =
+        engine.preemptible(|| engine.place(&sides.request(false)).map(Placement::kept));
+    let low = low.expect("low priority pair places");
+    let preempted = preempted.expect("victim is listed");
+    let pair = PlacedPair::by_engine(low, Stated::nothing()).expect("placed pair");
+    let p_guard = pair.prefill.guard(None);
+    let d_guard = pair.decode.guard(None);
+    let d_replica = RequestEnd::kept_by_replica_of(&d_guard);
+
+    let mut evicted = pin!(preempted.preempted());
+    let (evicted_woke, evicted_waker) = recording_waker();
+    let mut ev_cx = Context::from_waker(&evicted_waker);
+    assert!(evicted.as_mut().poll(&mut ev_cx).is_pending());
+
+    let high_req = PlaceRequest {
+        priority: -5,
+        ..sides.request(false)
+    };
+    let Err(Unplaced::Held(high_ticket)) = engine.place(&high_req) else {
+        panic!("high priority arrival waits for evicted dispatched decode");
+    };
+    assert!(
+        evicted_woke.0.load(Ordering::SeqCst),
+        "dispatched decode filling decode-only candidate.in_flight limit must be preempted"
+    );
+    assert!(evicted.as_mut().poll(&mut ev_cx).is_ready());
+
+    let mut high_turn = pin!(engine.turn(high_ticket));
+    let (high_woke, high_waker) = recording_waker();
+    let mut hi_cx = Context::from_waker(&high_waker);
+    assert!(high_turn.as_mut().poll(&mut hi_cx).is_pending());
+
+    drop((p_guard, d_guard));
+    assert!(
+        !high_woke.0.load(Ordering::SeqCst),
+        "room must wait until replica decode guard also drops"
+    );
+    drop(d_replica);
+    assert!(high_woke.0.load(Ordering::SeqCst));
+    assert_eq!(high_turn.as_mut().poll(&mut hi_cx), Poll::Ready(Turn::Now));
+    let high = engine
+        .place(&PlaceRequest {
+            ticket: Some(high_ticket),
+            ..high_req
+        })
+        .expect("high priority pair places after decode guards drop");
+    drop(high);
+}
+
+#[tokio::test]
+async fn reload_from_decode_in_flight_to_sent_requests_clears_earlier_booking() {
+    let gen1 = pair_spec(json!({
+        "decode": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }],
+    }));
+    let mut gen2 = pair_spec(json!({
+        "decode": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }],
+    }));
+    gen2.generation = 2;
+
+    let engine = counting_hosted(&gen1);
+    let sides = one_each_sides(None, false);
+
+    let mut p1 = place_pair(engine, &sides, false, None).expect("gen1 pair 1 places");
+    let gen1_admitted = Arc::clone(
+        engine
+            .in_force()
+            .spec
+            .engine()
+            .admitted()
+            .expect("gen1 admitted"),
+    );
+    assert_eq!(booked(&gen1_admitted), 1);
+
+    engine
+        .apply(counting_validated(&gen2))
+        .expect("gen2 applies");
+    p1.sent(Side::Prefill);
+    p1.sent(Side::Decode);
+    assert_eq!(
+        booked(&gen1_admitted),
+        0,
+        "Dispatched(Decode) after reload to sent.requests must clear gen1 decode booking"
+    );
+    p1.ended(Side::Prefill, ok_outcome(Side::Prefill, p1.id()));
+    p1.ended(
+        Side::Decode,
+        ok_outcome(Side::Decode, p1.decode_id().expect("decode id")),
+    );
+    drop(p1);
+    assert_eq!(records(&gen1_admitted), 0);
+
+    let engine2 = counting_hosted(&gen1);
+    let mut p2 = place_pair(engine2, &sides, false, None).expect("gen1 pair 2 places");
+    let gen1_admitted2 = Arc::clone(
+        engine2
+            .in_force()
+            .spec
+            .engine()
+            .admitted()
+            .expect("gen1 admitted"),
+    );
+    assert_eq!(booked(&gen1_admitted2), 1);
+    engine2
+        .apply(counting_validated(&gen2))
+        .expect("gen2 applies");
+    p2.ended(Side::Prefill, ok_outcome(Side::Prefill, p2.id()));
+    p2.ended(
+        Side::Decode,
+        ok_outcome(Side::Decode, p2.decode_id().expect("decode id")),
+    );
+    drop(p2);
+    assert_eq!(
+        booked(&gen1_admitted2),
+        0,
+        "Completed(Decode) after reload to sent.requests must clear gen1 decode booking"
+    );
+    assert_eq!(records(&gen1_admitted2), 0);
+}
+
+#[tokio::test]
+async fn unobservable_decode_worker_does_not_scan_on_placement_and_wakes_on_sweep() {
+    let spec = pair_spec(json!({
+        "decode": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }],
+    }));
+    let engine = counting_hosted(&spec);
+    let sides = one_each_sides(None, true);
+    let decode = Arc::clone(&sides.published[1].workers()[0]);
+
+    drop(place_pair(engine, &sides, false, None).expect("warm membership"));
+
+    let scanned = Arc::new(AtomicBool::new(false));
+    let scanned_hook = Arc::clone(&scanned);
+    at_the_unobservable_recheck(move |_| {
+        scanned_hook.store(true, Ordering::SeqCst);
+    });
+    let p1 = place_pair(engine, &sides, false, None).expect("p1 places");
+    assert!(
+        !scanned.load(Ordering::SeqCst),
+        "decode worker without runtime observer must not trigger O(n) recheck scan on placement"
+    );
+    let pair1 = PlacedPair::by_engine(p1, Stated::nothing()).expect("placed pair");
+    let p1_guard = pair1.prefill.guard(None);
+    let d1_guard = pair1.decode.guard(None);
+    let Err(Unplaced::Held(t1)) = place_pair(engine, &sides, false, None) else {
+        panic!("second pair must wait while decode guard is held");
+    };
+    let mut turn1 = pin!(engine.turn(t1));
+    let (woke1, waker1) = recording_waker();
+    let mut cx1 = Context::from_waker(&waker1);
+    assert!(turn1.as_mut().poll(&mut cx1).is_pending());
+    drop((p1_guard, d1_guard));
+    assert!(woke1.0.load(Ordering::SeqCst));
+    assert_eq!(turn1.as_mut().poll(&mut cx1), Poll::Ready(Turn::Now));
+    drop(place_pair(engine, &sides, false, Some(t1)).expect("t1 places after guard drop"));
+
+    let external = WorkerLoadGuard::with_key(Arc::clone(&decode), None);
+    engine.sweep(Instant::now());
+    let Err(Unplaced::Held(t2)) = place_pair(engine, &sides, false, None) else {
+        panic!("arrival must wait while external guard fills unobservable decode worker");
+    };
+    let mut turn2 = pin!(engine.turn(t2));
+    let (woke2, waker2) = recording_waker();
+    let mut cx2 = Context::from_waker(&waker2);
+    assert!(turn2.as_mut().poll(&mut cx2).is_pending());
+    drop(external);
+    engine.sweep(Instant::now());
+    assert!(
+        woke2.0.load(Ordering::SeqCst),
+        "off-path sweep must refresh unobservable decode worker and wake waiter"
+    );
+    assert_eq!(turn2.as_mut().poll(&mut cx2), Poll::Ready(Turn::Now));
+    drop(place_pair(engine, &sides, false, Some(t2)).expect("t2 places after sweep"));
 }

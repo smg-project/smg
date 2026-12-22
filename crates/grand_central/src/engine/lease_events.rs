@@ -288,8 +288,10 @@ pub(crate) fn decode_target(decision: &Decision) -> Option<Target> {
     })
 }
 
-fn reads_in_flight(sends: &Engine) -> bool {
-    sends.admitted().is_some_and(|a| a.reads_in_flight())
+pub(crate) fn booked_decode_in_flight(decision: &Decision) -> bool {
+    decision
+        .pick()
+        .is_some_and(|pick| pick.targets.booked_decode_in_flight())
 }
 
 pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) -> bool>(
@@ -394,7 +396,7 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
             let Some(engine) = hearers.issuing else {
                 return;
             };
-            if counted && I::BOOKS && reads_in_flight(hearers.sends) {
+            if counted && I::BOOKS && booked_decode_in_flight(held.decision) {
                 engine.unbooked(held, DECODE_POOL);
             }
             engine.dispatched_table(&lease, &target, dispatch.side);
@@ -440,7 +442,7 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
                 if I::BOOKS
                     && outcome.side == Side::Decode
                     && !chosen
-                    && reads_in_flight(hearers.sends)
+                    && booked_decode_in_flight(held.decision)
                 {
                     if let Some(engine) = hearers.issuing {
                         engine.unbooked(held, DECODE_POOL);

@@ -880,6 +880,7 @@ impl InProcess {
     pub(crate) fn pair_primary_guard<R>(
         &self,
         key: Option<booked::Key>,
+        pool: u8,
         target: Option<(WorkerId, u16)>,
         is_ahead: bool,
         make_guard: impl FnOnce() -> R,
@@ -897,24 +898,28 @@ impl InProcess {
             return (make_guard(), None);
         };
         let (guard, state, reopened) =
-            admitted.pair_primary_guard(key, booked::FIRST_POOL, target, is_ahead, make_guard);
+            admitted.pair_primary_guard(key, pool, target, is_ahead, make_guard);
         if reopened {
             self.word_caught(|| self.wake_owed(&document));
         }
         (guard, state)
     }
 
-    /// Call before dispatch notification for a single or prefill placement, or from
+    /// Call before dispatch notification for a single, prefill or decode placement, or from
     /// [`Self::replica_guard_added`] for a live replica.
     pub(crate) fn primary_guard_added(
         door: &'static Self,
         worker: WorkerId,
         rank: u16,
         lease: Option<u64>,
+        pool: u8,
     ) -> Option<GuardHold> {
         let lease = lease?;
-        let (room, listed) = door.listings.guard_added(lease)?;
-        Some(GuardHold::new(door, room, listed, worker, rank, lease))
+        let pool = usize::from(pool == booked::DECODE_POOL);
+        let (room, listed) = door.listings.guard_added(lease, pool)?;
+        Some(GuardHold::new(
+            door, room, listed, worker, rank, lease, pool,
+        ))
     }
 
     /// For a guard that has already raised `worker.load()` (a replica of a live primary guard, or
@@ -925,6 +930,7 @@ impl InProcess {
         worker: WorkerId,
         rank: u16,
         lease: Option<u64>,
+        pool: u8,
     ) -> Option<GuardHold> {
         if door.reads_in_flight.load(Ordering::Acquire) {
             let document = door.in_force();
@@ -941,7 +947,7 @@ impl InProcess {
                 });
             }
         }
-        Self::primary_guard_added(door, worker, rank, lease)
+        Self::primary_guard_added(door, worker, rank, lease, pool)
     }
 
     pub(crate) fn in_flight_guard_added(
@@ -949,6 +955,7 @@ impl InProcess {
         worker: WorkerId,
         rank: u16,
         lease: Option<u64>,
+        pool: u8,
     ) -> Option<GuardHold> {
         let document = door.in_force();
         if let Some(admitted) = document.spec.engine().admitted() {
@@ -969,8 +976,11 @@ impl InProcess {
             }
         }
         let lease = lease?;
-        let (room, listed) = door.listings.guard_added(lease)?;
-        Some(GuardHold::new(door, room, listed, worker, rank, lease))
+        let pool = usize::from(pool == booked::DECODE_POOL);
+        let (room, listed) = door.listings.guard_added(lease, pool)?;
+        Some(GuardHold::new(
+            door, room, listed, worker, rank, lease, pool,
+        ))
     }
 
     pub(crate) fn in_flight_wake_id(&self) -> usize {
@@ -1023,7 +1033,7 @@ impl InProcess {
                 }
             }
             let sends = document.spec.engine();
-            let decode_if = self.reads_in_flight.load(Ordering::Acquire)
+            let decode_if = lease_events::booked_decode_in_flight(held.decision)
                 && held.lease.side == Side::Prefill
                 && !held.decode.chosen;
             // Under a send-reading document the counts' `sent_booked` ends the earlier booking
