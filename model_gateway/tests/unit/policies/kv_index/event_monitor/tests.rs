@@ -15,6 +15,7 @@ use crate::{
 };
 
 mod concurrent_recovery;
+mod hybrid_and_namespaces;
 
 async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
     for _ in 0..200 {

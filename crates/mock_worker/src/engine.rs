@@ -30,6 +30,7 @@ pub enum TimingModel {
         pass_intercept_ms: f64,
         pass_ms_per_token: f64,
         decode: [f64; 3],
+        decode_table: Option<Vec<(f64, f64)>>,
     },
 }
 
@@ -57,8 +58,12 @@ impl TimingModel {
             (Some(table), pass) if table.len() >= 2 => {
                 let (pass_intercept_ms, pass_ms_per_token) = pass.unwrap_or_else(|| {
                     let n = table.len();
-                    let slope =
-                        (table[n - 1].1 - table[n - 2].1) / (table[n - 1].0 - table[n - 2].0);
+                    let dx = table[n - 1].0 - table[n - 2].0;
+                    let slope = if dx > 0.0 {
+                        (table[n - 1].1 - table[n - 2].1) / dx
+                    } else {
+                        0.0
+                    };
                     (table[0].1, slope.max(0.0))
                 });
                 Self::Calibrated {
@@ -66,6 +71,7 @@ impl TimingModel {
                     pass_intercept_ms,
                     pass_ms_per_token,
                     decode: c.decode,
+                    decode_table: c.decode_table.clone(),
                 }
             }
             _ => Self::Polynomial {
@@ -75,23 +81,31 @@ impl TimingModel {
         }
     }
 
-    fn table_ms(table: &[(f64, f64)], tokens: f64) -> f64 {
+    pub(crate) fn reads_utilisation(&self) -> bool {
+        match self {
+            Self::Polynomial { .. } => true,
+            Self::Linear { .. } => false,
+            Self::Calibrated { decode_table, .. } => decode_table.is_none(),
+        }
+    }
+
+    fn table_ms(table: &[(f64, f64)], x: f64) -> f64 {
         let Some(first) = table.first() else {
             return 0.0;
         };
-        if tokens <= first.0 || table.len() == 1 {
+        if x <= first.0 || table.len() == 1 {
             return first.1;
         }
         for w in table.windows(2) {
             let ((x0, y0), (x1, y1)) = (w[0], w[1]);
-            if tokens <= x1 {
-                return y0 + (y1 - y0) * (tokens - x0) / (x1 - x0).max(f64::EPSILON);
+            if x <= x1 {
+                return y0 + (y1 - y0) * (x - x0) / (x1 - x0).max(f64::EPSILON);
             }
         }
         let n = table.len();
         let ((x0, y0), (x1, y1)) = (table[n - 2], table[n - 1]);
         let slope = ((y1 - y0) / (x1 - x0).max(f64::EPSILON)).max(0.0);
-        y1 + slope * (tokens - x1)
+        y1 + slope * (x - x1)
     }
 
     fn prefill_pass_ms(&self, total: u32, largest: u32) -> f64 {
@@ -150,8 +164,13 @@ impl TimingModel {
                 ..
             } => decode_base_ms + decode_per_req_ms * batch as f64,
             Self::Calibrated {
-                decode: [a, b, c], ..
+                decode: [a, b, c],
+                decode_table,
+                ..
             } => {
+                if let Some(table) = decode_table.as_deref() {
+                    return Self::table_ms(table, batch as f64).max(0.0);
+                }
                 let u = (active_tokens as f64 / capacity_tokens.max(1) as f64).min(1.0);
                 (a + b * u + c * u * u).max(1.0)
             }
@@ -165,6 +184,7 @@ pub(crate) struct Calibration {
     pub decode: [f64; 3],
     pub prefill_table: Option<Vec<(f64, f64)>>,
     pub prefill_pass: Option<(f64, f64)>,
+    pub decode_table: Option<Vec<(f64, f64)>>,
     pub kv_capacity_tokens: Option<u64>,
     pub block_size: Option<u32>,
     pub request_overhead_ms: f64,
@@ -201,7 +221,15 @@ impl Calibration {
             }
             Ok(out)
         };
-        let prefill_table = Self::table_of(v);
+        let prefill_table = Self::table_of(v)?;
+        let decode_table = Self::decode_table_of(v)?;
+        if decode_table.is_some() && prefill_table.is_none() {
+            return Err(
+                "decode_table_vs_batch_ms requires a prefill point table (prefill_table_ms) \
+                 with at least two points"
+                    .to_string(),
+            );
+        }
         let prefill_pass = v
             .get("prefill_pass_ms")
             .or_else(|| v.get("batched_prefill_ms"))
@@ -226,7 +254,15 @@ impl Calibration {
         let decode_keys = ["decode_fit_vs_utilisation_ms", "decode_ms", "decode"];
         let decode = poly(decode_keys, ["d_ms", "e_ms_per_u", "f_ms_per_u2"])
             .or_else(|_| poly(decode_keys, ["d", "e", "f"]))
-            .or_else(|_| poly(decode_keys, ["a", "b", "c"]))?;
+            .or_else(|_| poly(decode_keys, ["a", "b", "c"]))
+            .or_else(|e| {
+                let absent = decode_keys.iter().all(|k| v.get(*k).is_none());
+                if decode_table.is_some() && absent {
+                    Ok([0.0; 3])
+                } else {
+                    Err(e)
+                }
+            })?;
         let block_size = v
             .get("block_size")
             .and_then(serde_json::Value::as_u64)
@@ -248,18 +284,56 @@ impl Calibration {
             decode,
             prefill_table,
             prefill_pass,
+            decode_table,
             kv_capacity_tokens,
             block_size,
             request_overhead_ms,
         })
     }
 
-    fn table_of(v: &serde_json::Value) -> Option<Vec<(f64, f64)>> {
+    fn decode_table_of(v: &serde_json::Value) -> Result<Option<Vec<(f64, f64)>>, String> {
+        const KEY: &str = "decode_table_vs_batch_ms";
+        let Some(node) = v.get(KEY) else {
+            return Ok(None);
+        };
+        let rows = node
+            .as_array()
+            .ok_or_else(|| format!("{KEY} must be an array of [batch, ms] pairs"))?;
+        let mut points = Vec::with_capacity(rows.len());
+        for (i, row) in rows.iter().enumerate() {
+            let pair = row
+                .as_array()
+                .filter(|pair| pair.len() == 2)
+                .ok_or_else(|| format!("{KEY}[{i}] must be a two-number [batch, ms] pair"))?;
+            let (Some(batch), Some(ms)) = (pair[0].as_f64(), pair[1].as_f64()) else {
+                return Err(format!("{KEY}[{i}] must be two finite numbers"));
+            };
+            if !(batch.is_finite() && batch >= 1.0) {
+                return Err(format!("{KEY}[{i}] batch must be >= 1, got {batch}"));
+            }
+            if !(ms.is_finite() && ms >= 0.0) {
+                return Err(format!("{KEY}[{i}] time must be >= 0, got {ms}"));
+            }
+            points.push((batch, ms + 0.0));
+        }
+        if points.len() < 2 {
+            return Err(format!("{KEY} needs at least two [batch, ms] points"));
+        }
+        points.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some(dup) = points.windows(2).find(|w| w[0].0 == w[1].0) {
+            return Err(format!("{KEY} has repeated batch {}", dup[0].0));
+        }
+        Ok(Some(points))
+    }
+
+    fn table_of(v: &serde_json::Value) -> Result<Option<Vec<(f64, f64)>>, String> {
         let mut points: Vec<(f64, f64)> = Vec::new();
+        let key;
         if let Some(rows) = v
             .get("prefill_table_ms")
             .and_then(serde_json::Value::as_array)
         {
+            key = "prefill_table_ms";
             for row in rows {
                 if let (Some(t), Some(ms)) = (
                     row.get(0).and_then(serde_json::Value::as_f64),
@@ -272,6 +346,7 @@ impl Calibration {
             .get("prefill_points")
             .and_then(serde_json::Value::as_array)
         {
+            key = "prefill_points";
             for row in rows {
                 let ms = ["ms", "prefill_ms", "median_ms"]
                     .iter()
@@ -286,21 +361,29 @@ impl Calibration {
             .get("prefill_points_ms")
             .and_then(serde_json::Value::as_object)
         {
+            key = "prefill_points_ms";
             for (tokens, entry) in map {
                 let ms = entry
                     .get("median_ms")
                     .and_then(serde_json::Value::as_f64)
                     .or_else(|| entry.as_f64());
-                if let (Ok(t), Some(ms)) = (tokens.parse::<f64>(), ms) {
+                if let (Some(t), Some(ms)) =
+                    (tokens.parse::<f64>().ok().filter(|t| t.is_finite()), ms)
+                {
                     points.push((t, ms));
                 }
             }
+        } else {
+            return Ok(None);
         }
         if points.len() < 2 {
-            return None;
+            return Ok(None);
         }
-        points.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        Some(points)
+        points.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some(dup) = points.windows(2).find(|w| w[0].0 == w[1].0) {
+            return Err(format!("{key} has repeated token count {}", dup[0].0 + 0.0));
+        }
+        Ok(Some(points))
     }
 }
 
@@ -4586,6 +4669,7 @@ mod tests {
             pass_intercept_ms: 35.0,
             pass_ms_per_token: 0.0095,
             decode: TimingModel::POLY_DECODE,
+            decode_table: None,
         };
         let close = |a: f64, b: f64| (a - b).abs() < 0.5;
         assert!(close(model.prefill_pass_ms(1024, 1024), 75.0));
@@ -4653,6 +4737,307 @@ mod tests {
             TimingModel::fitted(&c),
             TimingModel::Calibrated { .. }
         ));
+    }
+
+    #[test]
+    fn calibration_prefill_table_rejects_repeated_token_counts() {
+        let repeated = [
+            (
+                r#"{"prefill_table_ms": [[1, 20], [4096, 100], [4096, 104]], "decode_ms": [5, 20, -4]}"#,
+                "prefill_table_ms",
+                "4096",
+            ),
+            (
+                r#"{"prefill_table_ms": [[4096, 100], [1, 20], [4096, 104]], "decode_ms": [5, 20, -4]}"#,
+                "prefill_table_ms",
+                "4096",
+            ),
+            (
+                r#"{"prefill_table_ms": [[16, 10], [16, 11]], "decode_ms": [5, 20, -4]}"#,
+                "prefill_table_ms",
+                "16",
+            ),
+            (
+                r#"{"prefill_points": [{"tokens": 512, "ms": 50}, {"tokens": 1, "ms": 20}, {"tokens": 512, "median_ms": 55}], "decode_ms": [5, 20, -4]}"#,
+                "prefill_points",
+                "512",
+            ),
+            (
+                r#"{"prefill_points_ms": {"1024": {"median_ms": 70}, "1": 20, "1024.0": {"median_ms": 75}}, "decode_ms": [5, 20, -4]}"#,
+                "prefill_points_ms",
+                "1024",
+            ),
+        ];
+        for (raw, key, count) in repeated {
+            let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let err = Calibration::from_value(&v).expect_err(raw);
+            assert_eq!(
+                err,
+                format!("{key} has repeated token count {count}"),
+                "{raw}"
+            );
+        }
+
+        let valid = [
+            (
+                r#"{"prefill_table_ms": [[4096, 100], [1, 20], [512, 50]], "decode_ms": [5, 20, -4]}"#,
+                50.0 / 3584.0,
+            ),
+            (
+                r#"{"prefill_table_ms": [[1, 20], [512, 50], [4096, 45]], "decode_ms": [5, 20, -4]}"#,
+                0.0,
+            ),
+            (
+                r#"{"prefill_points": [{"tokens": 512, "ms": 50}, {"tokens": 1, "ms": 20}], "decode_ms": [5, 20, -4]}"#,
+                30.0 / 511.0,
+            ),
+            (
+                r#"{"prefill_points_ms": {"1024": {"median_ms": 70}, "1": 20}, "decode_ms": [5, 20, -4]}"#,
+                50.0 / 1023.0,
+            ),
+        ];
+        for (raw, want_slope) in valid {
+            let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let c = Calibration::from_value(&v).expect(raw);
+            let TimingModel::Calibrated {
+                pass_intercept_ms,
+                pass_ms_per_token,
+                ..
+            } = TimingModel::fitted(&c)
+            else {
+                panic!("expected Calibrated for {raw}");
+            };
+            assert!(
+                (pass_intercept_ms - 20.0).abs() < 1e-9
+                    && (pass_ms_per_token - want_slope).abs() < 1e-9,
+                "got ({pass_intercept_ms}, {pass_ms_per_token}), want (20.0, {want_slope})"
+            );
+        }
+
+        let non_finite: serde_json::Value = serde_json::from_str(
+            r#"{"prefill_points_ms": {"1": 20, "NaN": 30, "inf": 35, "1024": 70}, "decode_ms": [5, 20, -4]}"#,
+        )
+        .unwrap();
+        let filtered = Calibration::from_value(&non_finite).unwrap();
+        assert_eq!(
+            filtered.prefill_table.as_deref(),
+            Some(&[(1.0, 20.0), (1024.0, 70.0)][..])
+        );
+
+        let skipped: serde_json::Value = serde_json::from_str(
+            r#"{"prefill_table_ms": [[1, 20], ["bad", 30]], "prefill_ms": [20, 0.01, 0], "decode_ms": [5, 20, -4]}"#,
+        )
+        .unwrap();
+        let fallback = Calibration::from_value(&skipped).unwrap();
+        assert_eq!(fallback.prefill_table, None);
+        assert!(matches!(
+            TimingModel::fitted(&fallback),
+            TimingModel::Polynomial { .. }
+        ));
+    }
+
+    #[test]
+    fn calibration_decode_table_is_read_sorted_and_validated() {
+        let with_table: serde_json::Value = serde_json::from_str(
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]],
+                "decode_table_vs_batch_ms": [[128, 14], [1, 6], [32, 10], [8, 7]]}"#,
+        )
+        .unwrap();
+        let c = Calibration::from_value(&with_table).unwrap();
+        assert_eq!(
+            c.decode_table.as_deref(),
+            Some(&[(1.0, 6.0), (8.0, 7.0), (32.0, 10.0), (128.0, 14.0)][..]),
+            "sorted by batch"
+        );
+        assert_eq!(
+            c.decode, [0.0; 3],
+            "a decode table alone is a complete decode model"
+        );
+        let fitted = TimingModel::fitted(&c);
+        assert!(!fitted.reads_utilisation());
+        assert!(matches!(
+            fitted,
+            TimingModel::Calibrated {
+                decode_table: Some(ref rows),
+                ..
+            } if rows == &[(1.0, 6.0), (8.0, 7.0), (32.0, 10.0), (128.0, 14.0)]
+        ));
+
+        let with_both: serde_json::Value = serde_json::from_str(
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]],
+                "decode_fit_vs_utilisation_ms": {"d_ms": 5.0, "e_ms_per_u": 20.0, "f_ms_per_u2": -4.0},
+                "decode_table_vs_batch_ms": [[1, -0.0], [8, 0.0]]}"#,
+        )
+        .unwrap();
+        let both = Calibration::from_value(&with_both).unwrap();
+        assert_eq!(both.decode, [5.0, 20.0, -4.0]);
+        let zero_rows = both.decode_table.as_deref().unwrap();
+        assert_eq!(zero_rows, &[(1.0, 0.0), (8.0, 0.0)]);
+        assert_eq!(zero_rows[0].1.to_bits(), 0.0_f64.to_bits());
+
+        let without_key: serde_json::Value = serde_json::from_str(
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]],
+                "prefill_pass_ms": {"intercept_ms": 25.0, "ms_per_token": 0.01},
+                "decode_ms": [5.0, 20.0, -4.0]}"#,
+        )
+        .unwrap();
+        let plain = Calibration::from_value(&without_key).unwrap();
+        assert_eq!(plain.decode_table, None);
+        let plain_model = TimingModel::fitted(&plain);
+        assert!(plain_model.reads_utilisation());
+        assert_eq!(
+            plain_model,
+            TimingModel::Calibrated {
+                table: vec![(1.0, 20.0), (1024.0, 70.0)],
+                pass_intercept_ms: 25.0,
+                pass_ms_per_token: 0.01,
+                decode: [5.0, 20.0, -4.0],
+                decode_table: None,
+            }
+        );
+
+        let malformed = [
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]], "decode_table_vs_batch_ms": null}"#,
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]], "decode_table_vs_batch_ms": {}}"#,
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]], "decode_table_vs_batch_ms": []}"#,
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]], "decode_table_vs_batch_ms": [[1, 6]]}"#,
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]], "decode_table_vs_batch_ms": [[1, 6], {"batch": 8, "ms": 7}]}"#,
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]], "decode_table_vs_batch_ms": [[1, 6], [8]]}"#,
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]], "decode_table_vs_batch_ms": [[1, 6], [8, 7, 9]]}"#,
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]], "decode_table_vs_batch_ms": [[1, 6], ["8", 7]]}"#,
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]], "decode_table_vs_batch_ms": [[1, 6], [8, null]]}"#,
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]], "decode_table_vs_batch_ms": [[0, 6], [8, 7]]}"#,
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]], "decode_table_vs_batch_ms": [[-2, 6], [8, 7]]}"#,
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]], "decode_table_vs_batch_ms": [[0.5, 6], [8, 7]]}"#,
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]], "decode_table_vs_batch_ms": [[1, -0.5], [8, 7]]}"#,
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]], "decode_table_vs_batch_ms": [[8, 7], [1, 6], [8, 7.5]]}"#,
+            r#"{"prefill_ms": [20, 0.01, 0], "decode_table_vs_batch_ms": [[1, 6], [8, 7]]}"#,
+            r#"{"prefill_table_ms": [[1, 20]], "prefill_ms": [20, 0, 0], "decode_table_vs_batch_ms": [[1, 6], [8, 7]]}"#,
+        ];
+        for raw in malformed {
+            let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let err = Calibration::from_value(&v).expect_err(raw);
+            assert!(
+                err.contains("decode_table_vs_batch_ms"),
+                "error should name the key for {raw}: {err}"
+            );
+        }
+
+        let bad_poly: serde_json::Value = serde_json::from_str(
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]],
+                "decode_table_vs_batch_ms": [[1, 6], [8, 7]],
+                "decode_ms": [5, 20]}"#,
+        )
+        .unwrap();
+        let err = Calibration::from_value(&bad_poly).expect_err("malformed decode poly fails");
+        assert!(err.contains("decode"), "{err}");
+    }
+
+    #[test]
+    fn calibrated_decode_table_interpolates_extrapolates_and_ignores_utilisation() {
+        let model = TimingModel::Calibrated {
+            table: vec![(1.0, 20.0), (1024.0, 70.0)],
+            pass_intercept_ms: 20.0,
+            pass_ms_per_token: 0.05,
+            decode: [5.0, 50.0, -20.0],
+            decode_table: Some(vec![(4.0, 6.0), (8.0, 7.0), (32.0, 10.0), (128.0, 14.0)]),
+        };
+        let close = |got: f64, want: f64| {
+            assert!((got - want).abs() < 1e-9, "got {got}, want {want}");
+        };
+        close(model.decode_ms(0, 2048, 4096), 0.0);
+        close(model.decode_ms(1, 16, 4096), 6.0);
+        close(model.decode_ms(2, 16, 4096), 6.0);
+        close(model.decode_ms(4, 16, 4096), 6.0);
+        close(model.decode_ms(6, 16, 4096), 6.5);
+        close(model.decode_ms(8, 16, 4096), 7.0);
+        close(model.decode_ms(20, 16, 4096), 8.5);
+        close(model.decode_ms(32, 16, 4096), 10.0);
+        close(model.decode_ms(80, 16, 4096), 12.0);
+        close(model.decode_ms(128, 16, 4096), 14.0);
+        let extra = 14.0 + (14.0 - 10.0) / (128.0 - 32.0) * (256.0 - 128.0);
+        close(model.decode_ms(256, 16, 4096), extra);
+        close(
+            model.decode_ms(20, 64, 1_000_000),
+            model.decode_ms(20, 500_000, 4096),
+        );
+
+        let downward = TimingModel::Calibrated {
+            table: vec![(1.0, 20.0), (1024.0, 70.0)],
+            pass_intercept_ms: 20.0,
+            pass_ms_per_token: 0.05,
+            decode: [0.0; 3],
+            decode_table: Some(vec![(1.0, 10.0), (4.0, 8.0)]),
+        };
+        close(downward.decode_ms(16, 16, 4096), 8.0);
+
+        let without_table = TimingModel::Calibrated {
+            table: vec![(1.0, 20.0), (1024.0, 70.0)],
+            pass_intercept_ms: 20.0,
+            pass_ms_per_token: 0.05,
+            decode: [5.0, 50.0, -20.0],
+            decode_table: None,
+        };
+        close(without_table.decode_ms(1, 0, 4096), 5.0);
+        close(without_table.decode_ms(1, 2048, 4096), 25.0);
+        close(without_table.decode_ms(64, 2048, 4096), 25.0);
+    }
+
+    #[test]
+    fn scheduler_decode_pass_uses_calibrated_batch_table_and_pass_time_scale() {
+        let raw = r#"{
+            "prefill_table_ms": [[1, 20], [1024, 70], [4096, 100]],
+            "decode_fit_vs_utilisation_ms": {"d_ms": 5.0, "e_ms_per_u": 50.0, "f_ms_per_u2": -20.0},
+            "decode_table_vs_batch_ms": [[1, 6], [8, 7], [32, 10], [128, 14]],
+            "kv_capacity_tokens": 65536
+        }"#;
+        let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let cal = Calibration::from_value(&v).unwrap();
+        let timing = TimingModel::fitted(&cal);
+
+        let base = EngineParams {
+            timing,
+            kv_capacity_tokens: 65536,
+            block_size: 16,
+            prefix_cache: false,
+            ..Default::default()
+        };
+        let decode_pass_ms = |p: &EngineParams, k: usize, prompt_len: usize| -> f64 {
+            let mut st = SchedulerState::new();
+            let mut rxs = Vec::with_capacity(k);
+            for i in 0..k {
+                let (r, rx) = req(&format!("r{i}"), vec![1; prompt_len], 4);
+                st.enqueue(r, p);
+                rxs.push(rx);
+            }
+            st.step(p);
+            let ms = st.step(p).duration.as_secs_f64() * 1000.0;
+            drop(rxs);
+            ms
+        };
+
+        let one = decode_pass_ms(&base, 1, 16);
+        assert!((one - 6.0).abs() < 1e-6, "k=1: {one}");
+        let twenty = decode_pass_ms(&base, 20, 16);
+        assert!((twenty - 8.5).abs() < 1e-6, "k=20: {twenty}");
+
+        let long_prompt = EngineParams {
+            kv_capacity_tokens: 4096,
+            decode_reference_tokens: Some(4096),
+            ..base.clone()
+        };
+        let high_u = decode_pass_ms(&long_prompt, 1, 2048);
+        assert!((high_u - 6.0).abs() < 1e-6, "high u k=1: {high_u}");
+
+        let scaled = EngineParams {
+            pass_time_scale: 2.0,
+            ..base
+        };
+        let scaled_twenty = decode_pass_ms(&scaled, 20, 16);
+        assert!(
+            (scaled_twenty - 17.0).abs() < 1e-6,
+            "scaled k=20: {scaled_twenty}"
+        );
     }
 
     #[test]
@@ -4757,6 +5142,7 @@ mod tests {
             pass_intercept_ms: 36.12,
             pass_ms_per_token: 0.01028,
             decode: [3.7646, 15.2448, -2.8663],
+            decode_table: None,
         };
         let within = |value: f64, lo: f64, hi: f64| (lo..=hi).contains(&value);
         assert!(within(model.prefill_pass_ms(4096, 1024), 74.0, 86.0));
