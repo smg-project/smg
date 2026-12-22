@@ -1068,7 +1068,7 @@ struct WorkerLoad {
     restating: AtomicU32,
     /// Bumped when a withdrawal widens caps outside a restate turn so cap reads recheck room.
     caps: AtomicU32,
-    /// First-pool `sent.in_flight` only. A booking can outlive the worker without retaining it.
+    /// First-pool `candidate.in_flight` only. A booking can outlive the worker without retaining it.
     live_worker: Option<Weak<dyn Worker>>,
     /// Picks add one until the primary guard takes over, the request sends or it ends.
     unsent_in_flight: AtomicI64,

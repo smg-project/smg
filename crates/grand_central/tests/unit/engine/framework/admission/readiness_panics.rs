@@ -1773,7 +1773,7 @@ fn single_in_flight_and_queued_spec() -> PolicySpec {
         "load_limits": {
             "single": [
                 { "limit": 5, "metrics": [{ "name": "load.queued" }] },
-                { "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }
+                { "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }
             ]
         },
         "scheduler": {
@@ -1846,7 +1846,7 @@ async fn guard_release_during_withdrawal_wakes_waiter_after_readiness_panic() {
         assert_eq!(engine.upkeep_faults(), 0);
 
         let Err(Unplaced::Held(ticket)) = place(None) else {
-            panic!("second request must wait while sent.in_flight is at limit 1");
+            panic!("second request must wait while candidate.in_flight is at limit 1");
         };
         let mut turn = pin!(engine.turn(ticket));
         let (woke, waker) = recording_waker();
@@ -1962,7 +1962,7 @@ async fn deferred_guard_release_during_restate_wakes_waiter_after_later_readines
         "load_limits": {
             "single": [
                 { "limit": 5, "metrics": [{ "name": "load.queued" }] },
-                { "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }
+                { "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }
             ]
         },
         "scheduler": {
@@ -2009,7 +2009,7 @@ async fn deferred_guard_release_during_restate_wakes_waiter_after_later_readines
         assert_eq!(engine.upkeep_faults(), 0);
 
         let Err(Unplaced::Held(ticket)) = place_a(None) else {
-            panic!("second request must wait while sent.in_flight is at limit 1");
+            panic!("second request must wait while candidate.in_flight is at limit 1");
         };
         let mut turn = pin!(engine.turn(ticket));
         let (woke, waker) = recording_waker();
@@ -2333,7 +2333,7 @@ async fn reopening_worker_before_nested_guard_drop_during_peer_live_load_read_do
         "load_limits": {
             "single": [
                 { "limit": 5, "metrics": [{ "name": "load.queued" }] },
-                { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }
+                { "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }
             ]
         }
     }))
