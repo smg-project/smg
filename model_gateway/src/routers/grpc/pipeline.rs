@@ -774,11 +774,24 @@ impl RequestPipeline {
     }
 
     pub(crate) fn record_request(&self, endpoint: &'static str, model: &str, streaming: bool) {
+        self.record_labeled_request(
+            endpoint,
+            self.worker_registry.metric_model_label(model),
+            streaming,
+        );
+    }
+
+    pub(super) fn record_labeled_request(
+        &self,
+        endpoint: &'static str,
+        label: &str,
+        streaming: bool,
+    ) {
         Metrics::record_router_request(
             metrics_labels::ROUTER_GRPC,
             self.backend_type,
             metrics_labels::CONNECTION_GRPC,
-            self.worker_registry.metric_model_label(model),
+            label,
             endpoint,
             bool_to_static_str(streaming),
         );
@@ -791,16 +804,30 @@ impl RequestPipeline {
         response: &Response,
     ) {
         if let Some(endpoint) = endpoint {
-            Metrics::record_router_error(
-                metrics_labels::ROUTER_GRPC,
-                self.backend_type,
-                metrics_labels::CONNECTION_GRPC,
-                self.worker_registry.metric_model_label(model),
+            self.record_labeled_error(
                 endpoint,
-                error_type_for_response(response),
-                error_reason_for_response(response),
+                self.worker_registry.metric_model_label(model),
+                response,
             );
         }
+    }
+
+    /// The label was bounded at admission. The last serving worker may have left since then.
+    pub(super) fn record_labeled_error(
+        &self,
+        endpoint: &'static str,
+        label: &str,
+        response: &Response,
+    ) {
+        Metrics::record_router_error(
+            metrics_labels::ROUTER_GRPC,
+            self.backend_type,
+            metrics_labels::CONNECTION_GRPC,
+            label,
+            endpoint,
+            error_type_for_response(response),
+            error_reason_for_response(response),
+        );
     }
 
     /// PD/EPD retries record `prefill` and `decode` labels, never `encode`.
@@ -829,11 +856,24 @@ impl RequestPipeline {
     }
 
     pub(crate) fn record_duration(&self, endpoint: &'static str, model: &str, start: Instant) {
+        self.record_labeled_duration(
+            endpoint,
+            self.worker_registry.metric_model_label(model),
+            start,
+        );
+    }
+
+    pub(super) fn record_labeled_duration(
+        &self,
+        endpoint: &'static str,
+        label: &str,
+        start: Instant,
+    ) {
         Metrics::record_router_duration(
             metrics_labels::ROUTER_GRPC,
             self.backend_type,
             metrics_labels::CONNECTION_GRPC,
-            self.worker_registry.metric_model_label(model),
+            label,
             endpoint,
             start.elapsed(),
         );

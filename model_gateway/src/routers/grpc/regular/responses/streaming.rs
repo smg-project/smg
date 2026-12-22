@@ -985,8 +985,8 @@ async fn execute_tool_loop_streaming_internal(
             }
             // The outer route already returned 200. A refused follow-up has no stream
             // source of its own to account for this error.
-            ctx.pipeline.record_error(
-                Some(metrics_labels::ENDPOINT_RESPONSES),
+            ctx.pipeline.record_labeled_error(
+                metrics_labels::ENDPOINT_RESPONSES,
                 &params.model_id,
                 &response,
             );

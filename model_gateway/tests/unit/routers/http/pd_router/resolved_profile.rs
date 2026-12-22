@@ -237,3 +237,37 @@ async fn neither_http_route_grants_medium_to_a_direct_k3_with_an_inactive_k31_al
         .iter()
         .all(|log| log.lock().expect("requests").is_empty()));
 }
+
+#[cfg(feature = "gateway-api")]
+#[tokio::test]
+async fn a_direct_k3_outside_the_http_pool_cannot_refuse_medium() {
+    use smg_worker::inference_pool::InferencePoolKey;
+
+    use crate::routers::{
+        error::extract_error_code_from_response, inference_pool::InferencePoolScope,
+    };
+    const BASE: &str = "scoped-direct-http/kimi-k3";
+    ProviderProfile::register_model_aliases([(BASE, "scoped-direct-http/kimi-k3.1-pro")]);
+    let (single, pair, recorded) = http_workers(BASE, "scoped-direct-http/unused").await;
+    let scope = InferencePoolScope::new(InferencePoolKey::new("ml", "empty").expect("pool"), None);
+    let tenant =
+        TenantRequestMeta::new(TenantKey::new("test-tenant")).with_extension(Arc::new(scope));
+    let routes: [(&dyn RouterTrait, &str); 2] = [
+        (&single, "inference_pool_unavailable"),
+        (&pair, "inference_pool_unsupported_mode"),
+    ];
+    for (router, code) in routes {
+        let response = send(
+            router,
+            &tenant,
+            BASE,
+            json!({"thinking":{"effort":"medium"}}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(extract_error_code_from_response(&response), code);
+    }
+    assert!(recorded
+        .iter()
+        .all(|log| log.lock().expect("requests").is_empty()));
+}

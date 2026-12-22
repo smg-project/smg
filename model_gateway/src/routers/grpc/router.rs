@@ -264,21 +264,24 @@ impl GrpcRouter {
         debug!("Processing chat completion request for model: {}", model_id);
 
         let canonical = self.worker_registry.resolve_model_alias(model_id);
-        if let Some(served) = canonical.as_deref() {
-            if let Err(refusal) = self.check_inference_pool_scope(tenant_meta, served) {
-                const ENDPOINT: &str = metrics_labels::ENDPOINT_CHAT;
-                self.pipeline.record_request(ENDPOINT, served, body.stream);
-                self.pipeline.record_error(Some(ENDPOINT), served, &refusal);
-                return Err(refusal);
-            }
+        let served = canonical.as_deref().unwrap_or(model_id);
+        if let Err(refusal) = self.check_inference_pool_scope(tenant_meta, served) {
+            const ENDPOINT: &str = metrics_labels::ENDPOINT_CHAT;
+            self.pipeline.record_request(ENDPOINT, served, body.stream);
+            self.pipeline.record_error(Some(ENDPOINT), served, &refusal);
+            return Err(refusal);
         }
-        let provider = ProviderProfile::for_resolved_model(model_id, canonical.as_deref());
-        if let Err(err) =
-            provider.prepare_resolved_chat(Arc::make_mut(&mut body), model_id, canonical.as_deref())
+        // LoRA selection replaced the ingress name with a live base. Never follow a
+        // configured outbound alias on that base when the registry serves it directly.
+        let target = canonical
+            .as_deref()
+            .or_else(|| body.lora_path.as_ref().map(|_| served));
+        let provider = ProviderProfile::for_resolved_model(model_id, target);
+        if let Err(err) = provider.prepare_resolved_chat(Arc::make_mut(&mut body), model_id, target)
         {
             return Err(openai_protocol::validated::validation_error_response(&err));
         }
-        let model_id_cloned = canonical.as_deref().unwrap_or(model_id).to_string();
+        let model_id_cloned = served.to_owned();
         Ok((body, model_id_cloned, provider))
     }
 
@@ -389,10 +392,18 @@ impl GrpcRouter {
 
         const ENDPOINT: &str = metrics_labels::ENDPOINT_RESPONSES;
         let started = Instant::now();
+        // The canonical id is the label carried by every admitted turn. Never admit a
+        // client-supplied unknown model to a metric series, or recheck membership afterward.
+        let served = self.worker_registry.contains_canonical_model(model_id);
+        let label = if served || model_id == UNKNOWN_MODEL_ID {
+            model_id
+        } else {
+            metrics_labels::MODEL_OTHER
+        };
         self.pipeline
-            .record_request(ENDPOINT, model_id, body.stream.unwrap_or(false));
+            .record_labeled_request(ENDPOINT, label, body.stream.unwrap_or(false));
         let response = async move {
-            if !self.worker_registry.contains_canonical_model(model_id) {
+            if !served {
                 return error::model_not_found(model_id);
             }
             if let Err(response) = self.check_inference_pool_scope(tenant_meta, model_id) {
@@ -444,10 +455,11 @@ impl GrpcRouter {
         }
         .await;
         if response.status().is_success() {
-            self.pipeline.record_duration(ENDPOINT, model_id, started);
+            self.pipeline
+                .record_labeled_duration(ENDPOINT, label, started);
         } else {
             self.pipeline
-                .record_error(Some(ENDPOINT), model_id, &response);
+                .record_labeled_error(ENDPOINT, label, &response);
         }
         response
     }

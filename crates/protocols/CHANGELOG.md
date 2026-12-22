@@ -12,7 +12,9 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   configured for K3 still gets K2 validation at ingress. On gRPC and the regular and
   prefill/decode HTTP routers, a live K3 checkpoint behind that name applies K3 defaults
   and checks; an inactive mapping does not. An opaque checkpoint can still take its
-  version from its card alias.
+  version from its card alias. A direct version wins at dispatch only: if ingress already
+  refused `medium` for a K3.1 name mapped to K3, the route cannot undo that decision.
+  A normalized LoRA adapter uses the live base's contract, not its inactive mapping.
 - Buffered Chat on both self-hosted HTTP routers now checks aliases against the same live
   target as gRPC before dispatch, including forced tool choices and GLM-5.3 and Kimi K3
   sampling and thinking. Both HTTP routes map the effort aliases `minimal`, `medium`,

@@ -56,6 +56,7 @@ pub(crate) struct ResponsesProfile {
 
 pub(super) struct ResponsesCallContext {
     pub headers: Option<http::HeaderMap>,
+    /// The admitted canonical model id, also the bounded label for late turn errors.
     pub model_id: String,
     /// The provider profile the route selected when it resolved `model_id`.
     pub profile: ResponsesProfile,

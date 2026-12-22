@@ -2568,7 +2568,14 @@ fn later_turn_refusal_persists_failed_record_and_emits_terminal_and_metric() {
 
     ::metrics::with_local_recorder(&recorder, || {
         runtime.block_on(async {
-            let cases: [(&str, bool, Option<&str>, &str, bool); 3] = [
+            let cases: [(&str, bool, Option<&str>, &str, bool); 4] = [
+                (
+                    "later-turn-removed-model",
+                    true,
+                    None,
+                    "model_not_found",
+                    false,
+                ),
                 (
                     "later-turn-fg-stored-model",
                     true,
@@ -2598,7 +2605,11 @@ fn later_turn_refusal_persists_failed_record_and_emits_terminal_and_metric() {
                     store,
                     background_id,
                     |registry, worker_id, tokenizers| {
-                        if drop_worker {
+                        if expected_code == "model_not_found" {
+                            Box::new(move || {
+                                assert!(registry.remove(&worker_id).is_some());
+                            })
+                        } else if drop_worker {
                             Box::new(move || {
                                 registry.transition_status(&worker_id, WorkerStatus::NotReady);
                             })

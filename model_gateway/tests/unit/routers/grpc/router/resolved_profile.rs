@@ -1650,3 +1650,77 @@ async fn generic_live_alias_recovers_the_original_effort_and_thinking_override()
         assert_eq!(prepared.template_thinking_for(profile), Some(false));
     }
 }
+
+#[tokio::test]
+async fn a_direct_k31_adapter_ignores_the_bases_inactive_deepseek_mapping() {
+    const ADAPTER: &str = "direct-adapter/kimi-k3.1-pro:adapter";
+    const BASE: &str = "direct-adapter/kimi-k3.1-pro";
+    ProviderProfile::register_model_aliases([(BASE, "direct-adapter/deepseek-v4-pro")]);
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let worker = BasicWorkerBuilder::new("grpc://127.0.0.1:1")
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Sglang)
+        .model(ModelCard::new(BASE))
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        })
+        .build();
+    ctx.worker_registry
+        .register(Arc::new(worker))
+        .expect("register base");
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    let mut chat: ChatCompletionRequest = validated(json!({
+        "model":ADAPTER, "messages":[{"role":"user","content":"hi"}],"thinking":{"effort":"medium"}
+    }))
+    .await;
+    let base = lora::normalize_model(
+        &ctx.worker_registry,
+        false,
+        None,
+        &mut chat.model,
+        &mut chat.lora_path,
+    )
+    .expect("normalize")
+    .expect("adapter");
+    assert_eq!(base, BASE);
+    assert_eq!(ProviderProfile::for_model(BASE), ProviderProfile::DeepSeek);
+    assert!(ctx.worker_registry.resolve_model_alias(BASE).is_none());
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let (prepared, target, profile) = router
+        .chat_request_for_pipeline(&tenant, Arc::new(chat), &base)
+        .expect("live K3.1 base");
+    assert_eq!(target, BASE);
+    assert_eq!(profile, ProviderProfile::Kimi);
+    assert_eq!(prepared.effective_reasoning_effort(), Some("medium"));
+    assert!(prepared.chat_template_kwargs.is_none());
+}
+
+#[cfg(feature = "gateway-api")]
+#[tokio::test]
+async fn a_direct_k3_outside_the_grpc_pool_cannot_refuse_medium() {
+    use smg_worker::inference_pool::InferencePoolKey;
+
+    use crate::routers::inference_pool::InferencePoolScope;
+    const BASE: &str = "scoped-direct/kimi-k3";
+    ProviderProfile::register_model_aliases([(BASE, "scoped-direct/kimi-k3.1-pro")]);
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(BASE)).await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    let scope = InferencePoolScope::new(InferencePoolKey::new("ml", "empty").expect("pool"), None);
+    let tenant =
+        TenantRequestMeta::new(TenantKey::new("test-tenant")).with_extension(Arc::new(scope));
+    let chat: ChatCompletionRequest = validated(json!({
+        "model": BASE,"messages":[{"role":"user","content":"hi"}],"thinking":{"effort":"medium"}
+    }))
+    .await;
+    let response = router.route_chat(None, &tenant, Arc::new(chat), BASE).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        error::extract_error_code_from_response(&response),
+        "inference_pool_unavailable"
+    );
+    assert!(prompt_sent(&seen).is_none());
+}

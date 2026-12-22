@@ -516,7 +516,8 @@ impl ProviderProfile {
             _ => return false,
         };
         let Some(served) = canonical else {
-            // A directly served checkpoint shadows a configured alias of that same name.
+            // A direct version wins only at dispatch: a route can refuse what ingress
+            // accepted but cannot undo an earlier refusal. Opaque ids retain alias inference.
             return if family(requested) {
                 matches(requested)
             } else {

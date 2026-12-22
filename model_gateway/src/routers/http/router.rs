@@ -3709,9 +3709,8 @@ impl RouterTrait for Router {
         model_id: &str,
     ) -> Response {
         let model = ResolvedModel::new(&self.worker_registry, model_id);
-        if let (Some(served), Some(scope)) =
-            (model.canonical.as_deref(), scope_of_meta(Some(tenant_meta)))
-        {
+        if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
+            let served = model.id();
             if !self.has_selection_candidates(served, Some(scope)) {
                 let refusal = self.report_refusal(
                     "Router::route_typed_request",
