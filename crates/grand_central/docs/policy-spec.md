@@ -1791,7 +1791,7 @@ The block also says what a decision does when the overload veto refuses every us
 
 | Field | Default | Meaning |
 |---|---|---|
-| `enabled` | `true` | Controls a standalone controller's default thresholds. The gateway ignores it for load decisions and names every supplied switch in one startup warning. |
+| `enabled` | `true` | Controls a standalone controller's default thresholds and gates followed default-judged vetoes under a controller. A standalone gateway ignores it with one startup warning. |
 | `shed_when_all_vetoed` | `false` | `true` sheds a request where the overload veto refuses every usable worker. `has-capacity` with `refuse_when_all_overloaded` says the same on the profile. |
 
 A binding with no block takes the defaults; a block reads as in `overload: { shed_when_all_vetoed: true }`.
@@ -1844,7 +1844,7 @@ A standalone controller builds its workers with one default set of thresholds, s
 | Host | What it reads | What it refuses |
 |---|---|---|
 | A gateway that runs the spec in its own process | The shed word, from the spec it starts with. The switch has no reader there. | At its start, a spec whose bindings differ on the shed word. |
-| A gateway under a controller | The shed word, from each spec its controller pushes. The switch has no reader there. | No pushed spec. Where the bindings differ on the shed word, its routes steer. |
+| A gateway under a controller | The shed word and the switch, from its start spec and each spec its controller pushes; the switch gates followed default-judged vetoes. | No pushed spec. Where the bindings differ on the shed word, its routes steer; where they differ on the switch, default-judged vetoes stay on. |
 | A standalone controller | The switch, on its worker objects, at each spec that takes force. | A spec whose bindings differ on the switch, by the path of the first binding that differs from the first. |
 
 - A gateway refuses either threshold flag beside a supplied spec.
