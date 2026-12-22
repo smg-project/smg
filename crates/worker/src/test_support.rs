@@ -740,11 +740,7 @@ impl EngineConnector for ScriptedConnector {
     }
 }
 
-/// Test wrapper in five modes: [`without_runtime_state`] (hides `runtime_state`, field-by-field
-/// `routing_state`, `published_available` false), [`counting_url_reads`] (counts `url`),
-/// [`count_worker_reads`] (counts `routing_state`, `published_available`, and `load`),
-/// [`counting_overload_reads`] (hides `runtime_state`; counts `is_overloaded` and answers `true`),
-/// and [`without_overload_setter`] (`set_overloaded` returns `false` without reaching the inner).
+/// Test wrapper over an inner worker; each constructor's doc says what it hides or counts.
 #[derive(Debug)]
 struct UnobservableWorker {
     inner: Arc<dyn Worker>,
@@ -756,6 +752,7 @@ struct UnobservableWorker {
     noop_overload_setter: bool,
 }
 
+/// Hides `runtime_state`; builds `routing_state` field by field; `published_available` is `false`.
 pub fn without_runtime_state(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
     Arc::new(UnobservableWorker {
         inner: worker,
@@ -768,6 +765,7 @@ pub fn without_runtime_state(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
     })
 }
 
+/// Counts `url` reads.
 pub fn counting_url_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> Arc<dyn Worker> {
     Arc::new(UnobservableWorker {
         inner: worker,
@@ -780,6 +778,7 @@ pub fn counting_url_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> A
     })
 }
 
+/// Counts `url` and `metadata` reads.
 pub fn counting_url_and_metadata_reads(
     worker: Arc<dyn Worker>,
     url_reads: Arc<AtomicUsize>,
@@ -796,6 +795,7 @@ pub fn counting_url_and_metadata_reads(
     })
 }
 
+/// Counts `routing_state`, `published_available` and `load` reads.
 pub fn count_worker_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> Arc<dyn Worker> {
     Arc::new(UnobservableWorker {
         inner: worker,
@@ -808,6 +808,7 @@ pub fn count_worker_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> A
     })
 }
 
+/// Hides `runtime_state`; counts `is_overloaded` reads and answers `true`.
 pub fn counting_overload_reads(
     worker: Arc<dyn Worker>,
     reads: Arc<AtomicUsize>,
@@ -823,6 +824,7 @@ pub fn counting_overload_reads(
     })
 }
 
+/// `set_overloaded` returns `false` without reaching the inner worker.
 pub fn without_overload_setter(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
     Arc::new(UnobservableWorker {
         inner: worker,
