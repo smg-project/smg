@@ -906,11 +906,11 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   Write RPCs (`APPLY_MODE_ENFORCE`, `APPLY_MODE_AUDIT` and `RollbackPolicySpec`) return `UNIMPLEMENTED`.
   The library's `Controller::spec_store` still uses an existing directory with a lock and support for hard links, with a process-local lease.
 
-- Startup loads the newest file that runs, or starts with no spec in an empty store.
-  An empty store can report ready.
-  Until the first apply its controller answers each request `Busy` with no reason, and the request's gateway decides it, or asks again where the request holds a ticket.
+- Startup loads the newest file that runs.
+  An empty directory is refused at bind time, because write RPCs return `UNIMPLEMENTED` and no first apply can arrive.
+  Preload a generation file or use `spec_file`.
 
-- Enforce persists before publishing, and retains the newest eight files normally.
+- The store is read-only through `Controller`: no RPC persists new files to it, and files already on disk stay as preloaded.
 
 - A competing start waits up to the shutdown grace for the lock.
 
@@ -922,7 +922,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - Each refused file counts once in `smg_policy_spec_apply_total{result="rejected"}` and logs one `policy spec rejected` line with its number and reason.
 
-- `smg_grand_central_spec_store_refused` counts the refused files above the running spec, until an apply runs above them.
+- `smg_grand_central_spec_store_refused` counts the refused files above the running spec for the life of that process.
   It is the series to alert on: the start counts its refusals before the first scrape, so the counter's rate shows none.
 
 - A file that cannot be read refuses the start, and no older file is tried: a fault of the storage never starts an older spec.
@@ -936,22 +936,14 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - The read call refuses a file over the size bound, by that bound.
 
-- The next apply takes a number above a refused file, and a rollback to it is refused with its reason.
+- A dry run takes a number above any refused file on disk; write modes and `RollbackPolicySpec` return `UNIMPLEMENTED`.
 
 - Where no file runs, the spec store is not bound, and the refusal names the newest file and its reason.
 
-- Where a refused file holds the largest number a `u64` holds, no number is left: each change is refused as `no number is left`, its dry run too.
-  The running spec applied again is no change, and is answered, as is an audit that composes it again.
+- Where a refused file holds the largest number a `u64` holds, no number is left: a dry run of a changed spec is refused as `no number is left`.
+  A dry run of the running spec is answered as no change.
 
-- To go on from there, stop the controller and move that file out of the store: the next start numbers above the files left.
-
-**A generation the store refuses behind its write.**
-
-- If the file cannot be removed, the apply fails as `not persisted` and says both.
-
-- The store tries to remove that file again before its next write.
-
-- A process that starts before that write reads it as a generation on file, and runs it if it is the newest that runs.
+- To go on from there, stop the controller and move that file out of the store before restarting.
 
 ### Generation numbers
 
@@ -959,7 +951,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   A file can claim a higher number.
   Behind the largest number a `u64` holds, a change that states none is refused as `no number is left`.
 
-- Enforce through the store takes the next number.
+- A dry run against a preloaded store takes the next number above the highest generation on file.
 
 - Changed content under the standing number, a stale number, or an out-of-order store number is refused.
 

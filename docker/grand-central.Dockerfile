@@ -7,12 +7,12 @@
 # From the repository root:
 #   docker build --file docker/grand-central.Dockerfile --tag smg-grand-central .
 #   docker run --rm --publish 30103:30103 \
-#     --tmpfs /var/lib/smg/spec:uid=65532,gid=65532,mode=0700 \
-#     smg-grand-central --spec-store /var/lib/smg/spec
+#     --volume "$PWD/crates/grand_central/tests/specs/one-profile.yaml:/etc/smg/policy-spec/spec.yaml:ro" \
+#     smg-grand-central --spec-file /etc/smg/policy-spec/spec.yaml
 #
-# A start names the source of its policy spec. The directory above is one the
-# controller keeps, empty until the first apply and gone with the container:
-# mount a volume there to keep it, or pass a document's file as --spec-file.
+# A start names its policy spec file with --spec-file, mounted read-only into
+# the container; the controller watches that file and applies accepted edits
+# in place.
 #
 # An image for another architecture than the builder's (`--platform`) is
 # cross-compiled: the build stage runs on the builder's own architecture, and

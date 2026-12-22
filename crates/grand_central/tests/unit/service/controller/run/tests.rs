@@ -1253,6 +1253,9 @@ fn the_spec_file_is_a_required_flag() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dropped_spec_store_call_that_binds_later_leaves_its_series() {
     let dir = tempfile::tempdir().expect("a directory");
+    let document =
+        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\n";
+    std::fs::write(dir.path().join("00000000000000000001.yaml"), document).expect("the file");
     let holder = SpecStore::open(dir.path().to_owned()).expect("the holder");
     let config = parse(&EPHEMERAL).config().expect("the flags are in order");
     let mut controller = Controller::bind_with(config, StageRegistry::builtin())
@@ -1559,4 +1562,45 @@ fn a_start_with_spec_store_is_refused() {
         told.contains("--spec-file") && !told.contains("--spec-store"),
         "{told}"
     );
+}
+
+#[tokio::test]
+async fn an_empty_spec_store_is_refused_at_bind_with_guidance() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let config = parse(&EPHEMERAL).config().expect("the flags are in order");
+    let mut controller = Controller::bind_with(config, StageRegistry::builtin())
+        .await
+        .expect("the controller binds");
+    for setup in [false, true] {
+        if setup {
+            std::fs::write(dir.path().join("notes.txt"), "not a generation").expect("notes");
+        }
+        match controller.spec_store(dir.path().to_owned()).await {
+            Err(
+                refused @ Error::SpecStore {
+                    source: StoreRefused::Empty,
+                    ..
+                },
+            ) => {
+                let told = refused.to_string();
+                assert!(
+                    told.contains("preload") && told.contains("spec_file"),
+                    "{told}"
+                );
+            }
+            other => panic!("an empty store must be refused with Empty: {other:?}"),
+        }
+        assert!(!controller.shared.generations.bound());
+        assert!(!controller.metrics.spec_bound());
+    }
+    let file = dir.path().join("policy.yaml");
+    std::fs::write(
+        &file,
+        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    pick: random\n",
+    )
+    .expect("the spec file");
+    controller
+        .spec_file(file)
+        .await
+        .expect("controller remains usable with spec_file after empty store refusal");
 }

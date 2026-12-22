@@ -1170,6 +1170,10 @@ writes none: whether it runs is the controller's word, and a generation
 line is the document's own.
 */}}
 {{- define "smg.grandCentralSpec" -}}
+{{- $claim := (.Values.grandCentral).specStoreClaim -}}
+{{- if not (or (kindIs "invalid" $claim) (and (kindIs "string" $claim) (eq $claim ""))) -}}
+{{- fail "grandCentral.specStoreClaim was removed: copy the newest generation from the claim into grandCentral.spec and leave grandCentral.specStoreClaim empty" -}}
+{{- end -}}
 {{- $spec := (.Values.grandCentral).spec -}}
 {{- if not (or (kindIs "invalid" $spec) (kindIs "map" $spec)) -}}
 {{- fail (printf "grandCentral.spec is %s: the policy spec document as a map" (toJson $spec)) -}}

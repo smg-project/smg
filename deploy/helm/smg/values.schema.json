@@ -465,6 +465,11 @@
           }
         },
         "spec": { "type": ["object", "null"] },
+        "specStoreClaim": {
+          "description": "Removed: kept empty/null only so helm upgrade --reuse-values from charts 1.16.0-1.17.1 validates. Copy the newest generation from the claim into grandCentral.spec.",
+          "type": ["string", "null"],
+          "maxLength": 0
+        },
         "ports": {
           "type": ["object", "null"],
           "additionalProperties": false,

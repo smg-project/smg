@@ -293,10 +293,8 @@ def test_turned_on_over_values_with_no_block_renders_a_fresh_install(chart_with_
     chart's own values until it renders, the upgrade renders a fresh install,
     byte for byte: nothing is left to another default."""
     rounds, answered, given = answered_as_the_schema_names(chart_with_no_block)
-    # With no spec store named the document is required too, by the
-    # condition under the block's own.
     turned_on = schema_block()["then"]
-    assert rounds[0] == {*turned_on["required"], *turned_on["else"]["required"]}
+    assert rounds[0] == set(turned_on["required"])
     fresh = helm_template(ON)
     assert fresh.returncode == 0, fresh.stderr
     assert answered == fresh.stdout
@@ -604,11 +602,69 @@ def test_a_controller_with_no_spec_document_is_refused_by_name(tmp_path):
 
 @needs_helm
 def test_spec_store_claim_is_refused_by_the_schema():
-    """The chart no longer accepts grandCentral.specStoreClaim."""
+    """Non-empty grandCentral.specStoreClaim is refused by schema and helper."""
     err = render_error(*ON, "grandCentral.specStoreClaim=smg-policy-spec")
     assert "specStoreClaim" in err
-    assert "Additional property" in err or "not allowed" in err
+    assert "length" in err.lower()
+    off_err = render_error("grandCentral.specStoreClaim=smg-policy-spec")
+    assert "specStoreClaim" in off_err
+    assert "length" in off_err.lower()
+    helper_err = render_error(*ON, "grandCentral.specStoreClaim=smg-policy-spec", skip_schema=True)
+    assert "grandCentral.specStoreClaim was removed" in helper_err
+    assert "grandCentral.spec" in helper_err
+    non_string = render_error(*ON, "grandCentral.specStoreClaim=5", skip_schema=True)
+    assert "grandCentral.specStoreClaim was removed" in non_string
     assert "securityContext" not in one(render(*ON), "Deployment")["spec"]["template"]["spec"]
+
+
+@needs_helm
+def test_upgrade_reusing_v1_17_1_spec_store_claim_default(chart_with_no_block):
+    """Charts 1.16.0-1.17.1 ship grandCentral.specStoreClaim: "" by default.
+    helm upgrade --reuse-values carries that empty key into this chart's schema
+    validation, both with the controller off and with it enabled on a spec."""
+    defaults = yaml.safe_load(VALUES.read_text())["grandCentral"]
+    reused_off = chart_with_no_block.parent / "v1_17_1_off.yaml"
+    reused_off.write_text(yaml.safe_dump({"grandCentral": {**defaults, "specStoreClaim": ""}}))
+    default_render = helm_template(())
+    assert default_render.returncode == 0, default_render.stderr
+    upgraded_off = helm_template((), files=(reused_off,), chart=chart_with_no_block)
+    assert upgraded_off.returncode == 0, upgraded_off.stderr
+    assert upgraded_off.stdout == default_render.stdout
+
+    upgraded_off_null = helm_template(
+        ("grandCentral.specStoreClaim=null",),
+        files=(reused_off,),
+        chart=chart_with_no_block,
+    )
+    assert upgraded_off_null.returncode == 0, upgraded_off_null.stderr
+    assert upgraded_off_null.stdout == default_render.stdout
+
+    fresh_on = helm_template(ON)
+    assert fresh_on.returncode == 0, fresh_on.stderr
+    reused_on = chart_with_no_block.parent / "v1_17_1_on.yaml"
+    reused_on.write_text(
+        yaml.safe_dump(
+            {
+                "grandCentral": {
+                    **defaults,
+                    "enabled": True,
+                    "spec": DOCUMENT,
+                    "specStoreClaim": "",
+                }
+            }
+        )
+    )
+    upgraded_on = helm_template((), files=(reused_on,), chart=chart_with_no_block)
+    assert upgraded_on.returncode == 0, upgraded_on.stderr
+    assert upgraded_on.stdout == fresh_on.stdout
+
+    upgraded_on_null = helm_template(
+        ("grandCentral.specStoreClaim=null",),
+        files=(reused_on,),
+        chart=chart_with_no_block,
+    )
+    assert upgraded_on_null.returncode == 0, upgraded_on_null.stderr
+    assert upgraded_on_null.stdout == fresh_on.stdout
 
 
 def without_the_document(documents: list[dict]) -> list[dict]:
@@ -1373,10 +1429,26 @@ def unlisted(values: dict, schema: dict, path: str) -> list[str]:
     return found
 
 
+# Legacy keys removed from values.yaml but kept empty/null in the schema
+# so `helm upgrade --reuse-values` from charts 1.16.0-1.17.1 validates.
+RETIRED_SCHEMA_KEYS = {"specStoreClaim"}
+
+
 def test_the_schema_lists_every_value_of_the_block_and_no_other():
     values = yaml.safe_load(VALUES.read_text())["grandCentral"]
-    assert unlisted(values, schema_block(), "grandCentral") == []
-    assert schema_block()["additionalProperties"] is False
+    schema = schema_block()
+    assert RETIRED_SCHEMA_KEYS <= set(schema["properties"])
+    assert RETIRED_SCHEMA_KEYS.isdisjoint(values)
+    active = {
+        **schema,
+        "properties": {
+            key: prop
+            for key, prop in schema["properties"].items()
+            if key not in RETIRED_SCHEMA_KEYS
+        },
+    }
+    assert unlisted(values, active, "grandCentral") == []
+    assert schema["additionalProperties"] is False
 
 
 @needs_helm
