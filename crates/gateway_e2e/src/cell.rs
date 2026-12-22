@@ -318,10 +318,19 @@ pub(crate) fn media_item_count(body: Option<&Value>) -> usize {
     fn count(parts: &[Value]) -> usize {
         parts
             .iter()
-            .map(|p| match p["type"].as_str() {
-                Some("image_url" | "audio_url" | "input_audio" | "video_url" | "image") => 1,
-                Some("tool_result") => p["content"].as_array().map_or(0, |c| count(c)),
-                _ => 0,
+            .map(|p| match p.as_array() {
+                Some(arr) => match arr.first().and_then(Value::as_str) {
+                    Some("image") => 1,
+                    Some("tool_result") => {
+                        arr.get(2).and_then(Value::as_array).map_or(0, |c| count(c))
+                    }
+                    _ => 0,
+                },
+                None => match p["type"].as_str() {
+                    Some("image_url" | "audio_url" | "input_audio" | "video_url" | "image") => 1,
+                    Some("tool_result") => p["content"].as_array().map_or(0, |c| count(c)),
+                    _ => 0,
+                },
             })
             .sum()
     }

@@ -3521,11 +3521,46 @@ expect:
     ))
     .unwrap();
 
+    let single_positional_image = parse(
+        &base
+            .replace(
+                "      count: 2\n",
+                "      count: 2\n      path: /v1/messages\n",
+            )
+            .replace(
+                "          - role: user\n            content:\n              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }",
+                "          - [\"user\", [[\"image\", { type: url, url: \"data:image/png;base64,AA==\" }, null]]]",
+            ),
+    )
+    .unwrap();
+    let Step::Send(single_send) = &single_positional_image.script[0] else {
+        panic!("expected send step");
+    };
+    assert_eq!(media_item_count(single_send.body.as_ref()), 1);
+
     let multi_image = base.replace(
         "              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }",
         "              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }\n\
          \x20             - { type: image_url, image_url: { url: \"data:image/png;base64,BB==\" } }",
     );
+    let mixed_messages_images = base
+        .replace(
+            "      count: 2\n",
+            "      count: 2\n      path: /v1/messages\n",
+        )
+        .replace(
+            "          - role: user\n            content:\n              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }",
+            "          - [\"user\", [{ type: image, source: { type: url, url: \"data:image/png;base64,AA==\" } }, [\"image\", { type: url, url: \"data:image/png;base64,BB==\" }, null]]]",
+        );
+    let positional_tool_result_images = base
+        .replace(
+            "      count: 2\n",
+            "      count: 2\n      path: /v1/messages\n",
+        )
+        .replace(
+            "          - role: user\n            content:\n              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }",
+            "          - [\"user\", [{ type: image, source: { type: url, url: \"data:image/png;base64,AA==\" } }, [\"tool_result\", \"t1\", [[\"image\", { type: url, url: \"data:image/png;base64,BB==\" }, null]], false, null]]]",
+        );
     let sglang_space = base.replace(
         "role: encode }",
         "role: encode, args: [--grpc-wire, sglang] }",
@@ -3541,6 +3576,8 @@ expect:
 
     for (text, want) in [
         (multi_image, "more than one media item"),
+        (mixed_messages_images, "more than one media item"),
+        (positional_tool_result_images, "more than one media item"),
         (sglang_space, "non-tokenspeed `--grpc-wire`"),
         (sglang_eq, "non-tokenspeed `--grpc-wire`"),
         (sglang_worker_only, "non-tokenspeed `--grpc-wire`"),
