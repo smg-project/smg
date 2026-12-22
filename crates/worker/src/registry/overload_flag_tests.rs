@@ -1446,3 +1446,256 @@ fn predecessor_probe_cannot_admit_unprobed_wrapper_declining_inheritance() {
     ));
     assert_eq!(declined2.status(), WorkerStatus::Pending);
 }
+
+#[test]
+fn replaying_handoff_in_wrapper_replace_preserves_receiver_publish_ownership() {
+    use crate::{
+        health::circuit_breaker::CircuitBreakerConfig,
+        runtime::{WorkerReadinessObserver, AVAILABLE_CODE, STALE_BIT},
+        test_support::no_health_check,
+    };
+
+    #[derive(Debug)]
+    struct Spy {
+        worker: Arc<dyn Worker>,
+        observed: parking_lot::Mutex<Vec<bool>>,
+    }
+    impl WorkerReadinessObserver for Spy {
+        fn on_readiness_changed(&self) {
+            self.observed
+                .lock()
+                .push(self.worker.routing_state().eligible_ignoring_overload());
+        }
+    }
+
+    let registry = WorkerRegistry::new();
+
+    // Case 1: same circuit-breaker config; direct handoff followed by delegating wrapper replace.
+    let a: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://127.0.0.1:9766")
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    a.set_status(WorkerStatus::Ready);
+    let rt = a.runtime_state().expect("runtime");
+    let id = registry.register(Arc::clone(&a)).expect("registers");
+
+    let b_inner = BasicWorkerBuilder::new("http://127.0.0.1:9766")
+        .model(ModelCard::new("m"))
+        .health_config(no_health_check())
+        .build();
+    assert!(b_inner.inherit_shared_state_from(&*a));
+    let w: Arc<dyn Worker> = Arc::new(ForwardingAsAnyWrapper {
+        inner: b_inner,
+        allow_inherit: true,
+        inherit_called: Arc::new(AtomicBool::new(false)),
+    });
+    let spy = Arc::new(Spy {
+        worker: Arc::clone(&w),
+        observed: parking_lot::Mutex::new(Vec::new()),
+    });
+    let _guard =
+        rt.register_readiness_observer(Arc::clone(&spy) as Arc<dyn WorkerReadinessObserver>);
+
+    assert!(registry.replace(&id, Arc::clone(&w)));
+    spy.observed.lock().clear();
+
+    w.set_status(WorkerStatus::NotReady);
+    assert_eq!(
+        rt.published_state() & STALE_BIT,
+        0,
+        "replaying handoff in wrapper replace must not revoke receiver publish ownership"
+    );
+    assert_eq!(*spy.observed.lock(), vec![false]);
+
+    w.set_status(WorkerStatus::Ready);
+    assert_eq!(rt.published_state(), AVAILABLE_CODE);
+    assert_eq!(
+        *spy.observed.lock(),
+        vec![false, true],
+        "NotReady -> Ready recovery must notify readiness observers after replayed handoff"
+    );
+
+    // Case 2: different circuit-breaker config; also confirm an unrelated worker whose private
+    // runtime happens to have the same generation number cannot claim ownership from inactive A.
+    let a2: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://127.0.0.1:9767")
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    a2.set_status(WorkerStatus::Ready);
+    let rt2 = a2.runtime_state().expect("runtime2");
+    let id2 = registry.register(Arc::clone(&a2)).expect("registers a2");
+
+    let diff_cb = CircuitBreakerConfig {
+        failure_threshold: 1,
+        ..Default::default()
+    };
+    let b2_inner = BasicWorkerBuilder::new("http://127.0.0.1:9767")
+        .model(ModelCard::new("m"))
+        .health_config(no_health_check())
+        .circuit_breaker_config(diff_cb.clone())
+        .build();
+    let b2_breaker_id = b2_inner.breaker_id();
+    assert!(b2_inner.inherit_shared_state_from(&*a2));
+    let w2: Arc<dyn Worker> = Arc::new(ForwardingAsAnyWrapper {
+        inner: b2_inner,
+        allow_inherit: true,
+        inherit_called: Arc::new(AtomicBool::new(false)),
+    });
+    let spy2 = Arc::new(Spy {
+        worker: Arc::clone(&w2),
+        observed: parking_lot::Mutex::new(Vec::new()),
+    });
+    let _guard2 =
+        rt2.register_readiness_observer(Arc::clone(&spy2) as Arc<dyn WorkerReadinessObserver>);
+
+    assert!(registry.replace(&id2, Arc::clone(&w2)));
+
+    let unrelated = BasicWorkerBuilder::new("http://127.0.0.1:9767")
+        .model(ModelCard::new("m"))
+        .health_config(no_health_check())
+        .circuit_breaker_config(diff_cb)
+        .build();
+    let unrelated_rt = unrelated.runtime_state().expect("unrelated runtime");
+    while unrelated.publish_generation() < rt2.publish_generation() {
+        unrelated.claim_publish_generation(&unrelated_rt);
+    }
+    assert!(unrelated.inherit_shared_state_from(&*a2));
+    assert!(
+        !unrelated.is_active_publisher(&rt2),
+        "unrelated worker adopting from inactive A must not keep its private generation on rt2"
+    );
+    assert_eq!(rt2.published_breaker(), b2_breaker_id);
+
+    spy2.observed.lock().clear();
+    w2.set_status(WorkerStatus::NotReady);
+    assert_eq!(rt2.published_state() & STALE_BIT, 0);
+    w2.set_status(WorkerStatus::Ready);
+    assert_eq!(rt2.published_state(), AVAILABLE_CODE);
+    assert_eq!(*spy2.observed.lock(), vec![false, true]);
+}
+
+#[test]
+fn replacement_across_runtimeless_worker_preserves_monotonic_revision() {
+    use crate::{
+        health::port::{HealthSink, ProbeAnswer},
+        test_support::without_runtime_state,
+    };
+
+    let registry = WorkerRegistry::new();
+    let url = "http://127.0.0.1:9768";
+    let a0 = ready_worker(url, "m");
+    let id = registry.register(Arc::clone(&a0)).expect("registers a0");
+    assert_eq!(a0.revision(), 0);
+
+    let a1 = ready_worker(url, "m");
+    assert!(registry.replace(&id, Arc::clone(&a1)));
+    let a1_rev = a1.revision();
+    assert_eq!(a1_rev, 1);
+
+    let runtimeless = without_runtime_state(ready_worker(url, "m"));
+    assert_eq!(runtimeless.revision(), 0);
+    assert!(registry.replace(&id, Arc::clone(&runtimeless)));
+
+    let stale = ready_worker(url, "stale");
+    assert!(
+        !registry.replace_claiming_local(&id, Arc::clone(&stale), 0),
+        "stale revision 0 update must be rejected while runtimeless worker is installed"
+    );
+    assert!(
+        !registry.replace_claiming_local(&id, Arc::clone(&stale), a1_rev),
+        "stale revision 1 update targeting A must be rejected while runtimeless worker is installed"
+    );
+    assert!(matches!(
+        registry.probe_outcome(&id, true, a1_rev, WorkerStatus::Ready),
+        ProbeAnswer::Stale
+    ));
+
+    let c = ready_worker(url, "c");
+    assert!(registry.replace(&id, Arc::clone(&c)));
+    assert!(
+        c.revision() > a1_rev,
+        "replacement after runtimeless worker must advance revision past A ({a1_rev}), got {}",
+        c.revision()
+    );
+    assert_eq!(c.revision(), 3);
+
+    assert!(
+        !registry.replace_claiming_local(&id, Arc::clone(&stale), a1_rev),
+        "delayed replace_claiming_local targeting A (revision {a1_rev}) must not overwrite C"
+    );
+    assert!(Arc::ptr_eq(&registry.get(&id).expect("present"), &c));
+
+    let c_rev = c.revision();
+    let d = ready_worker(url, "d");
+    assert!(registry.replace_claiming_local(&id, Arc::clone(&d), c_rev));
+    assert_eq!(d.revision(), c_rev + 1);
+}
+
+#[test]
+fn wrapper_exposing_runtime_uses_same_revision_for_zmq_connect_signal() {
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::{
+        health::port::HealthSink, registry::event::WorkerSignal, test_support::count_worker_reads,
+    };
+
+    let registry = WorkerRegistry::new();
+    let url = "ipc:///tmp/zmq-wrapper-rev.ipc";
+    let (tx, mut rx) = mpsc::unbounded_channel();
+
+    let old: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .connection_mode(ConnectionMode::Zmq)
+            .model(ModelCard::new("m"))
+            .build(),
+    );
+    assert_eq!(old.revision(), 0);
+    let id = registry.register(Arc::clone(&old)).expect("registers old");
+
+    let inner: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .connection_mode(ConnectionMode::Zmq)
+            .model(ModelCard::new("m"))
+            .connect_signal_tx(tx)
+            .build(),
+    );
+    let wrapped = count_worker_reads(Arc::clone(&inner), Arc::new(AtomicUsize::new(0)));
+    assert_eq!(wrapped.status(), WorkerStatus::Pending);
+
+    assert!(registry.replace(&id, Arc::clone(&wrapped)));
+    assert_eq!(inner.revision(), 1);
+    assert_eq!(
+        wrapped.revision(),
+        inner.revision(),
+        "wrapper exposing inner runtime must report the same revision as the inner worker"
+    );
+
+    inner.signal_connected();
+    let connected = match rx.try_recv().expect("connect signal sent") {
+        WorkerSignal::Connected(connected) => connected,
+        other @ WorkerSignal::LivenessMoved { .. } => {
+            panic!("expected WorkerSignal::Connected, got {other:?}")
+        }
+    };
+    assert_eq!(connected.revision, inner.revision());
+
+    let promoted = registry.connected(&id, connected.revision);
+    assert_eq!(
+        promoted,
+        Some((WorkerStatus::Pending, WorkerStatus::Ready)),
+        "replacement wrapper must accept its own ZMQ handshake signal at revision {}",
+        connected.revision
+    );
+    assert_eq!(wrapped.status(), WorkerStatus::Ready);
+    assert!(registry
+        .transition_status_if_revision(&id, 0, WorkerStatus::NotReady)
+        .is_none());
+    assert_eq!(
+        registry.transition_status_if_revision(&id, connected.revision, WorkerStatus::NotReady),
+        Some((WorkerStatus::Ready, WorkerStatus::NotReady))
+    );
+}

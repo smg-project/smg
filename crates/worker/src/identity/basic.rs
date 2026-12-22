@@ -192,11 +192,15 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
 
     /// Get the current monotonic worker revision.
     fn revision(&self) -> u64 {
-        0
+        self.runtime_state().map_or(0, |state| state.revision())
     }
 
-    /// Raise the revision to at least `floor`; a worker whose revision is always `0` ignores it.
-    fn raise_revision_to(&self, _floor: u64) {}
+    /// Raise the revision to at least `floor`; a worker without a runtime ignores it.
+    fn raise_revision_to(&self, floor: u64) {
+        if let Some(state) = self.runtime_state() {
+            state.raise_revision_to(floor);
+        }
+    }
 
     /// Epochs reported during metadata discovery, as the registration advertises them: current only
     /// while [`Self::cache_trace_epochs_valid`] holds.
@@ -1431,43 +1435,51 @@ impl BasicWorker {
         self.install_shared_state_from_basic(other, false);
     }
 
-    fn install_shared_state_from_basic(
-        &self,
-        other: &BasicWorker,
-        publish_on_different_breaker: bool,
-    ) {
+    fn install_shared_state_from_basic(&self, other: &BasicWorker, direct_handoff: bool) {
         let shared_runtime = other.shared_runtime();
         shared_runtime.bump_revision();
-        let prev_runtime = self.runtime.swap(Arc::clone(&shared_runtime));
-        if !Arc::ptr_eq(&prev_runtime, &shared_runtime) {
-            prev_runtime.invalidate_handle_summaries(self.handle_id, false);
-        }
-
-        let existing_cb = self.circuit_breaker.load();
         let other_cb = other.circuit_breaker.load_full();
-        let same_breaker = other_cb.config() == existing_cb.config();
-        if same_breaker {
-            self.circuit_breaker.store(other_cb);
-            self.breaker_id.store(other.breaker_id(), Ordering::Release);
-        }
-        if publish_on_different_breaker {
-            let notify = {
-                let _publish = shared_runtime.publish_lock();
+        let same_breaker = other_cb.config() == self.circuit_breaker.load().config();
+
+        let (prev_runtime, notify) = {
+            let _publish = shared_runtime.publish_lock();
+            let prev_runtime = self.runtime.swap(Arc::clone(&shared_runtime));
+            let same_runtime = Arc::ptr_eq(&prev_runtime, &shared_runtime);
+            let notify = if direct_handoff {
                 if other.is_active_publisher(&shared_runtime) {
+                    if same_breaker {
+                        self.circuit_breaker.store(other_cb);
+                        self.breaker_id.store(other.breaker_id(), Ordering::Release);
+                    }
                     self.claim_and_publish_locked(&shared_runtime, false)
+                } else if same_runtime && self.is_active_publisher(&shared_runtime) {
+                    self.publish_state_locked(&shared_runtime, false)
                 } else {
+                    if same_breaker {
+                        self.circuit_breaker.store(other_cb);
+                        self.breaker_id.store(other.breaker_id(), Ordering::Release);
+                    }
                     self.publish_generation.store(0, Ordering::Release);
                     false
                 }
+            } else if same_runtime && self.is_active_publisher(&shared_runtime) {
+                self.publish_state_locked(&shared_runtime, false)
+            } else if same_breaker {
+                self.circuit_breaker.store(other_cb);
+                self.breaker_id.store(other.breaker_id(), Ordering::Release);
+                self.publish_generation
+                    .store(other.publish_generation(), Ordering::Release);
+                self.publish_state_locked(&shared_runtime, false)
+            } else {
+                self.publish_generation.store(0, Ordering::Release);
+                false
             };
-            shared_runtime.notify_or_defer_readiness(usize::from(notify));
-        } else if same_breaker {
-            self.publish_generation
-                .store(other.publish_generation(), Ordering::Release);
-            self.publish_state();
-        } else {
-            self.publish_generation.store(0, Ordering::Release);
+            (prev_runtime, notify)
+        };
+        if !Arc::ptr_eq(&prev_runtime, &shared_runtime) {
+            prev_runtime.invalidate_handle_summaries(self.handle_id, false);
         }
+        shared_runtime.notify_or_defer_readiness(usize::from(notify));
 
         self.adopt_backend_client_from(other);
     }

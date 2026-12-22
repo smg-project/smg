@@ -410,7 +410,7 @@ pub struct WorkerRegistry<G> {
 
     url_to_id: Arc<DashMap<String, WorkerId, FxBuildHasher>>,
 
-    worker_mutation_locks: Arc<DashMap<WorkerId, Arc<parking_lot::Mutex<()>>>>,
+    worker_mutation_locks: Arc<DashMap<WorkerId, Arc<parking_lot::Mutex<u64>>>>,
 
     model_overloaded: Arc<DashMap<String, AtomicUsize, FxBuildHasher>>,
 
@@ -609,17 +609,17 @@ impl<G: Generation> WorkerRegistry<G> {
         let lock = self
             .worker_mutation_locks
             .entry(worker_id.clone())
-            .or_insert_with(|| Arc::new(parking_lot::Mutex::new(())))
+            .or_insert_with(|| Arc::new(parking_lot::Mutex::new(0)))
             .clone();
-        let _guard = lock.lock();
+        let revision_floor = lock.lock();
 
         let Some(worker) = self.workers.get(worker_id).map(|entry| entry.clone()) else {
-            drop(_guard);
+            drop(revision_floor);
             self.forget_lock_of_missing(worker_id, lock);
             return None;
         };
         let status = worker.status();
-        let revision = worker.revision();
+        let revision = (*revision_floor).max(worker.revision());
         let origin = self.worker_origins.get(worker_id).map(|entry| *entry);
         Some(ProbeSnapshot {
             worker,
@@ -1598,13 +1598,13 @@ impl<G: Generation> WorkerRegistry<G> {
         let lock = self
             .worker_mutation_locks
             .entry(worker_id.clone())
-            .or_insert_with(|| Arc::new(parking_lot::Mutex::new(())))
+            .or_insert_with(|| Arc::new(parking_lot::Mutex::new(0)))
             .clone();
-        let _guard = lock.lock();
+        let mut revision_floor = lock.lock();
 
         if let Some(record) = import {
             if !self.import_rebuild_wanted(worker_id, record) {
-                drop(_guard);
+                drop(revision_floor);
                 self.forget_lock_of_missing(worker_id, lock);
                 return false;
             }
@@ -1613,24 +1613,24 @@ impl<G: Generation> WorkerRegistry<G> {
         let old_worker = match self.workers.get(worker_id) {
             Some(entry) => entry.clone(),
             None => {
-                drop(_guard);
+                drop(revision_floor);
                 self.forget_lock_of_missing(worker_id, lock);
                 return false;
             }
         };
 
+        let current_revision = (*revision_floor).max(old_worker.revision());
         if let Some(Expected {
             revision: expected,
             refuse_draining,
         }) = expected
         {
-            let current = old_worker.revision();
-            if current != expected {
+            if current_revision != expected {
                 tracing::warn!(
                     worker_id = %worker_id.as_str(),
                     worker_url = old_worker.redacted_url(),
                     expected,
-                    current,
+                    current = current_revision,
                     "Aborting replacement: worker was replaced before the lock was acquired"
                 );
                 return false;
@@ -1676,8 +1676,8 @@ impl<G: Generation> WorkerRegistry<G> {
             || new_worker.connection_mode() != old_worker.connection_mode()
             || new_worker.metadata().spec.runtime_type != old_worker.metadata().spec.runtime_type
             || new_worker.metadata().base_url() != old_worker.metadata().base_url();
+        let next_revision = current_revision.saturating_add(1);
         let prepare = || {
-            let next_revision = old_worker.revision().saturating_add(1);
             let inherited = match (basic_worker(&*new_worker), basic_worker(&*old_worker)) {
                 (Some(next), Some(old)) => {
                     next.inherit_shared_state_for_registry_swap(old);
@@ -1685,9 +1685,6 @@ impl<G: Generation> WorkerRegistry<G> {
                 }
                 _ => new_worker.inherit_shared_state_from(&*old_worker),
             };
-            if let Some(state) = new_worker.runtime_state() {
-                state.raise_revision_to(next_revision);
-            }
             new_worker.raise_revision_to(next_revision);
             if !inherited {
                 tracing::warn!(
@@ -1753,6 +1750,7 @@ impl<G: Generation> WorkerRegistry<G> {
         };
         let (left, mut update) =
             self.leave_with_flag_lowered(worker_id, Some(&old_worker), entering, prepare);
+        *revision_floor = next_revision.max(new_worker.revision());
         self.note_entering(&mut update, new_worker.as_ref(), left.is_some());
 
         Metrics::worker_replaced(old_worker.url(), Arc::downgrade(&old_worker));
@@ -1837,7 +1835,9 @@ impl<G: Generation> WorkerRegistry<G> {
             // The revision is raised past the record's version before the `Replaced` event, since
             // the shared runtime's revision restarts at zero with the process.
             if let Some((_, record)) = self.import_records.remove(worker_id) {
-                new_worker.raise_revision_to(record.version + 1);
+                let floor = record.version.saturating_add(1);
+                new_worker.raise_revision_to(floor);
+                *revision_floor = (*revision_floor).max(floor).max(new_worker.revision());
             }
         }
         if let Some(record) = import {
@@ -1913,7 +1913,7 @@ impl<G: Generation> WorkerRegistry<G> {
         let lock = self
             .worker_mutation_locks
             .entry(worker_id.clone())
-            .or_insert_with(|| Arc::new(parking_lot::Mutex::new(())))
+            .or_insert_with(|| Arc::new(parking_lot::Mutex::new(0)))
             .clone();
         let _guard = lock.lock();
         match self.workers.get(&worker_id) {
@@ -1944,7 +1944,7 @@ impl<G: Generation> WorkerRegistry<G> {
         let lock = self
             .worker_mutation_locks
             .entry(worker_id.clone())
-            .or_insert_with(|| Arc::new(parking_lot::Mutex::new(())))
+            .or_insert_with(|| Arc::new(parking_lot::Mutex::new(0)))
             .clone();
 
         #[cfg(any(test, feature = "test-util"))]
@@ -1963,14 +1963,16 @@ impl<G: Generation> WorkerRegistry<G> {
         }
 
         let _defer = WorkerRuntime::defer_readiness_notifications();
-        let _guard = lock.lock();
+        let revision_floor = lock.lock();
 
         let Some(worker) = self.workers.get(worker_id).map(|entry| entry.clone()) else {
-            drop(_guard);
+            drop(revision_floor);
             self.forget_lock_of_missing(worker_id, lock);
             return None;
         };
-        if expected_revision.is_some_and(|revision| worker.revision() != revision) {
+        if expected_revision
+            .is_some_and(|revision| (*revision_floor).max(worker.revision()) != revision)
+        {
             return None;
         }
 
@@ -2290,7 +2292,7 @@ impl<G: Generation> WorkerRegistry<G> {
         let lock = self
             .worker_mutation_locks
             .entry(worker_id.clone())
-            .or_insert_with(|| Arc::new(parking_lot::Mutex::new(())))
+            .or_insert_with(|| Arc::new(parking_lot::Mutex::new(0)))
             .clone();
         let _guard = lock.lock();
 
@@ -2390,7 +2392,7 @@ impl<G: Generation> WorkerRegistry<G> {
         }
     }
 
-    fn forget_lock_of_missing(&self, worker_id: &WorkerId, lock: Arc<parking_lot::Mutex<()>>) {
+    fn forget_lock_of_missing(&self, worker_id: &WorkerId, lock: Arc<parking_lot::Mutex<u64>>) {
         // Dropped first: of several late calls the last one out then finds
         // the map's reference alone.
         drop(lock);
@@ -2527,9 +2529,9 @@ impl<G: Generation> WorkerRegistry<G> {
         let lock = self
             .worker_mutation_locks
             .entry(worker_id.clone())
-            .or_insert_with(|| Arc::new(parking_lot::Mutex::new(())))
+            .or_insert_with(|| Arc::new(parking_lot::Mutex::new(0)))
             .clone();
-        let _guard = lock.lock();
+        let mut revision_floor = lock.lock();
 
         // Read before the worker is current, so no refresh of its cards
         // falls between the fleet's read of them and the index's.
@@ -2550,7 +2552,7 @@ impl<G: Generation> WorkerRegistry<G> {
         {
             drop(update);
             drop(edge);
-            drop(_guard);
+            drop(revision_floor);
             drop(_defer);
             self.forget_lock_of_missing(&worker_id, lock);
             return self.register_inner(worker, origin, use_reservation);
@@ -2580,6 +2582,7 @@ impl<G: Generation> WorkerRegistry<G> {
         } else {
             false
         };
+        *revision_floor = (*revision_floor).max(worker.revision());
         let left = self.workers.insert(worker_id.clone(), Arc::clone(&worker));
         drop(edge);
         self.forget_emptied_overload_counts(empty);
