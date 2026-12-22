@@ -96,6 +96,7 @@ fn the_look_credits_a_sent_request_what_its_send_counts() {
             load_limits,
             (victim, FIRST, -50),
             &target,
+            None,
             Carried::default(),
         );
         let listed = listed.expect("a band under the right");
@@ -164,9 +165,9 @@ fn a_look_inside_a_restate_reads_the_send_it_moves() {
     };
     assert!(room.pick(1, 0, victim));
     let listed = (victim, FIRST, -50);
-    let listed = room
-        .admitted
-        .list_placed(&room.load_limits, listed, &target, Carried::default());
+    let listed =
+        room.admitted
+            .list_placed(&room.load_limits, listed, &target, None, Carried::default());
     assert!(listed.is_some(), "listed");
     let inside = Rc::new(Cell::new(Some(Some(0))));
     let looked = Rc::clone(&inside);
@@ -203,9 +204,9 @@ fn an_arrival_puts_out_a_request_whose_size_dwarfs_the_cap() {
     let sent = start + Duration::from_secs(1);
     room.send(&tally, 0, large.tokens, sent);
     let listed = (large, FIRST, -50);
-    let listed = room
-        .admitted
-        .list_placed(&room.load_limits, listed, &target, Carried::default());
+    let listed =
+        room.admitted
+            .list_placed(&room.load_limits, listed, &target, None, Carried::default());
     assert!(listed.is_some(), "listed");
     room.admitted.swept(&room.clock, sent);
     assert_eq!(room.first().0, weight * weight, "restated");
@@ -249,6 +250,7 @@ fn the_second_look_reads_the_decodes_credit_after_its_send() {
             limits,
             (estimate, DECODES, -50),
             &target,
+            None,
             Carried::default(),
         )
         .expect("listed");
@@ -302,6 +304,7 @@ fn a_decode_over_what_a_count_holds_frees_what_it_counts() {
             load_limits,
             (pair, DECODES, -50),
             &target,
+            None,
             Carried::default(),
         );
         let listed = listed.expect("listed");
@@ -385,9 +388,13 @@ impl Paired {
         assert!(room
             .admitted
             .record(Key::Seed(1), limits, pair, pools, &target));
-        let listed =
-            room.admitted
-                .list_placed(limits, (pair, pools, -50), &target, Carried::default());
+        let listed = room.admitted.list_placed(
+            limits,
+            (pair, pools, -50),
+            &target,
+            None,
+            Carried::default(),
+        );
         assert!(listed.is_some(), "listed");
         let sent = start + Duration::from_secs(1);
         Self {

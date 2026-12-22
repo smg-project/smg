@@ -4377,6 +4377,19 @@ fn member_among<'s>(
         .find(|member| member.stands_in(load_limits, pool))
 }
 
+#[inline(always)]
+fn member_for_booking<'s>(
+    senders: &'s Senders,
+    load_limits: &Arc<LoadLimits>,
+    pool: usize,
+    picked: (WorkerId, u16),
+) -> Option<&'s Arc<Since>> {
+    senders
+        .get(&picked)?
+        .iter()
+        .find(|member| member.stands_in(load_limits, pool) && !member.is_suspended())
+}
+
 impl Kept {
     fn held(
         &self,

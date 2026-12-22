@@ -172,9 +172,6 @@ impl Verdicts<'_> {
             return Some(Err(()));
         }
         let mut word = member.load.over.load(SeqCst) & !NOT_READY;
-        if word & SUSPENDED != 0 {
-            return Some(Err(()));
-        }
         if word & UNREPORTED != 0 {
             word &= !self.limits.report_rules;
         }
@@ -1177,6 +1174,8 @@ impl Since {
         self.load.over.load(SeqCst) & RETIRED != 0
     }
 
+    /// A member suspended by a failed automatic rebind stays in senders only to veto its key, so
+    /// bookings and put-out listings skip it; a merely retired one still takes them for a revival.
     pub(super) fn is_suspended(&self) -> bool {
         self.load.over.load(SeqCst) & SUSPENDED != 0
     }

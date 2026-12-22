@@ -17,8 +17,10 @@ use std::{
 
 use parking_lot::{Mutex, MutexGuard};
 
+#[cfg(feature = "controller")]
+use super::booked::Key;
 use super::{
-    booked::{Booked, Left, DECODES, FIRST},
+    booked::{Booked, BookingKey, Left, DECODES, FIRST},
     fits, has_room, over_bit, Admitted, BandEntries, LoadLimitRule, LoadLimits, Part, WorkerLoad,
     WAITS,
 };
@@ -376,13 +378,20 @@ impl Listed {
         admitted: Option<&Admitted>,
         room: &Arc<LoadLimits>,
         placed: &Target,
+        booked: Option<BookingKey>,
         tokens: u32,
     ) {
         if self.pools & DECODES != 0 {
             let on = admitted.and_then(|admitted| {
-                let [_, on] = admitted.members_of(room, DECODES, placed);
+                let [_, on] = admitted.listed_members(room, DECODES, placed, booked);
                 on
             });
+            self.set_decode_on(on, tokens);
+        }
+    }
+
+    pub(super) fn set_decode_on(&self, on: Option<Weak<WorkerLoad>>, tokens: u32) {
+        if self.pools & DECODES != 0 {
             let tokens = Some(SendSize::stated(tokens).tokens());
             *self.decode.lock() = DecodeState { on, tokens };
         }
@@ -1074,10 +1083,11 @@ impl Admitted {
         room: &Arc<LoadLimits>,
         (part, pools, band): (Part, u8, i32),
         placed: &Target,
+        booked: Option<BookingKey>,
         carried: Carried,
     ) -> Option<Arc<Listed>> {
         let list = room.put_out_list()?;
-        let on = self.members_of(room, pools, placed);
+        let on = self.listed_members(room, pools, placed, booked);
         list.list_as((part, pools, band), on, Mark::new(), Some(carried), |_| {})
     }
 
@@ -1087,11 +1097,17 @@ impl Admitted {
         room: &Arc<LoadLimits>,
         (part, pools, band): (Part, u8, i32),
         placed: &Target,
+        booked: Option<Key>,
         waker: Waker,
         sent: impl FnOnce(&Listed),
     ) -> Option<Arc<Listed>> {
         let list = room.put_out_list()?;
-        let on = self.members_of(room, pools, placed);
+        let on = self.listed_members(
+            room,
+            pools,
+            placed,
+            booked.map(|key| (self.generation, key)),
+        );
         list.list_as((part, pools, band), on, Mark::waking(waker), None, sent)
     }
 }

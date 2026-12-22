@@ -342,6 +342,7 @@ impl Bed {
             load_limits,
             (part, pools, band),
             &target,
+            None,
             Carried::default(),
         );
         let on = |pool: usize, worker: usize| {

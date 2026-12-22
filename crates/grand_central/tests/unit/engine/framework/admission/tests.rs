@@ -4325,7 +4325,7 @@ fn ordinary_rebind_during_put_preserves_booking_across_revival_while_skipping_su
     let sent = Arc::new(DispatchCredit::new(SentSettings::default()));
     let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&sent));
     let mut admitted = Admitted::new(1);
-    admitted.admit("cap", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    admitted.admit("cap", (i32::MIN, -1), vec![rule], look::putting_out(), [0]);
     let admitted = Arc::new(admitted);
     let lim = admitted.load_limits(0, MODEL).expect("load limits");
 
@@ -4384,6 +4384,15 @@ fn ordinary_rebind_during_put_preserves_booking_across_revival_while_skipping_su
         rebound.load(SeqCst),
         "rebind hook must run between senders snapshot and Booking::put"
     );
+    let listed = admitted
+        .list_placed(
+            &lim,
+            (Part::default(), FIRST, -50),
+            &target,
+            Some((0, Key::Seed(1))),
+            super::put_out::Carried::default(),
+        )
+        .expect("low-priority band must list");
 
     drop((token_b, slice_b));
     assert_eq!(admitted.swept(&clock, t0 + Duration::from_secs(1)).1, 0);
@@ -4402,6 +4411,15 @@ fn ordinary_rebind_during_put_preserves_booking_across_revival_while_skipping_su
         Some(true),
         "revived A must still count the unsent pick booked across the ordinary rebind"
     );
+    assert_eq!(
+        lim.put_out(0, None),
+        Some(-50),
+        "preemption must succeed when listed before B expires after ordinary rebind during put"
+    );
+    assert!(listed.was_put_out());
+    let list = lim.put_out_list().expect("put-out list");
+    assert!(list.let_go(&listed));
+    assert!(list.ended(&listed));
     admitted.unbook(Key::Seed(1), FIRST);
     assert_eq!(
         admitted
@@ -4532,6 +4550,7 @@ fn ordinary_rebind_between_booking_and_list_placed_preserves_preemption_after_re
                     &lim_cb,
                     (part, FIRST, -50),
                     &target_a,
+                    None,
                     super::put_out::Carried::default(),
                 )
                 .expect("low-priority band must list");
@@ -4615,6 +4634,152 @@ fn ordinary_rebind_between_booking_and_list_placed_preserves_preemption_after_re
         "suspended veto entry must still be filtered out of Listed.on"
     );
     drop((deferred, token_a, slice_a));
+}
+
+#[test]
+fn suspended_pinned_registration_preserves_veto_without_masking_covering_booking_or_listing() {
+    use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+
+    use smg_worker::test_support::{panicking_reads, PANIC_METADATA};
+
+    let t0 = Instant::now();
+    let clock = DecisionClock::new();
+    let sent = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&sent));
+    let mut admitted = Admitted::new(1);
+    admitted.admit("cap", (i32::MIN, -1), vec![rule], look::putting_out(), [0]);
+    let lim = admitted.load_limits(0, MODEL).expect("load limits");
+
+    let url = "http://suspended-pin-covering:8000";
+    let wide = ranked(url, None, Some(4));
+    let id = worker_id(&*wide);
+    let mask_pin = Arc::new(AtomicU8::new(0));
+    let pin_a = panicking_reads(ranked(url, Some(2), None), Arc::clone(&mask_pin));
+    let pin_b = ranked(url, Some(2), None);
+    let slice_wide: Arc<[Arc<dyn Worker>]> = Arc::from([wide]);
+    let slice_pin_a: Arc<[Arc<dyn Worker>]> = Arc::from([pin_a]);
+    let slice_pin_b: Arc<[Arc<dyn Worker>]> = Arc::from([pin_b]);
+    let token_wide = Arc::new(());
+    let token_pin_a = Arc::new(());
+    let token_pin_b = Arc::new(());
+    let mut deferred = super::DeferredDrops::default();
+
+    admitted.staffed_into(
+        &lim,
+        0,
+        (&slice_wide, Some(Arc::downgrade(&token_wide)), &[id], None),
+        None,
+        (&clock, t0),
+        &mut deferred,
+    );
+    admitted.staffed_into(
+        &lim,
+        0,
+        (
+            &slice_pin_a,
+            Some(Arc::downgrade(&token_pin_a)),
+            &[id],
+            None,
+        ),
+        None,
+        (&clock, t0),
+        &mut deferred,
+    );
+    admitted.staffed_into(
+        &lim,
+        0,
+        (
+            &slice_pin_b,
+            Some(Arc::downgrade(&token_pin_b)),
+            &[id],
+            None,
+        ),
+        None,
+        (&clock, t0 + Duration::from_millis(1)),
+        &mut deferred,
+    );
+
+    drop((token_pin_b, slice_pin_b));
+    mask_pin.store(PANIC_METADATA, SeqCst);
+    assert_eq!(admitted.swept(&clock, t0 + Duration::from_secs(1)).1, 1);
+    mask_pin.store(0, SeqCst);
+
+    let suspended_pin = admitted
+        .member_of(&lim, 0, (id, 2))
+        .expect("suspended pin must stay first in senders for verdicts");
+    assert!(suspended_pin.is_suspended());
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(0))
+            .overloaded(Role::Single, (id, 2)),
+        Some(true),
+        "suspended pin must keep verdict veto on rank 2"
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(0))
+            .overloaded(Role::Single, (id, 0)),
+        Some(false),
+        "covering wide worker must stay open before booking"
+    );
+
+    let target_rank2 = Target {
+        id,
+        dp_rank: 2,
+        ..Target::default()
+    };
+    let part = Part {
+        tokens: 10,
+        uncached: 0,
+        output: 0,
+    };
+    assert!(admitted.record(Key::Seed(1), &lim, part, FIRST, &target_rank2));
+    assert_eq!(
+        suspended_pin.load.on.read().0,
+        0,
+        "suspended pin itself must not take bookings"
+    );
+    let wide_member = admitted.member_of(&lim, 0, (id, 0)).expect("wide member");
+    assert_eq!(
+        wide_member.load.on.read().0,
+        1,
+        "suspended pin must not mask live covering worker for booking"
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(0))
+            .overloaded(Role::Single, (id, 0)),
+        Some(true),
+        "covering worker must close once its sole sent.requests slot is booked via rank 2"
+    );
+
+    let listed = admitted
+        .list_placed(
+            &lim,
+            (part, FIRST, -50),
+            &target_rank2,
+            None,
+            super::put_out::Carried::default(),
+        )
+        .expect("low-priority band must list");
+    assert_eq!(
+        lim.put_out(0, None),
+        Some(-50),
+        "suspended pin must not mask live covering worker for preemption listing"
+    );
+    assert!(listed.was_put_out());
+    let list = lim.put_out_list().expect("put-out list");
+    assert!(list.let_go(&listed));
+    assert!(list.ended(&listed));
+    admitted.unbook(Key::Seed(1), FIRST);
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(0))
+            .overloaded(Role::Single, (id, 0)),
+        Some(false),
+        "unbooking must release the slot on the covering worker"
+    );
+    drop((deferred, token_pin_a, slice_pin_a, token_wide, slice_wide));
 }
 
 #[test]

@@ -360,19 +360,50 @@ impl<'d> Loaded<'_, 'd> {
     #[cold]
     #[inline(never)]
     fn staff_pools<'m>(
-        self,
-        place: (&str, Phase),
+        &self,
+        facts: &RequestFacts<'_>,
         pools: &[&'m PoolMembers],
-        mut found: Option<(&'m Arc<LoadLimits>, bool)>,
-        (loads, now): (Option<&LoadSnapshot>, Instant),
+        loads_now: &(Option<&Arc<LoadSnapshot>>, Instant),
     ) -> Option<(&'m Arc<LoadLimits>, bool)> {
-        let mut staffed = Staffed::new(self, now);
+        let place = (facts.model, facts.phase);
+        let (loads, now) = *loads_now;
+        let loads = loads.map(|loads| &**loads);
+        let mut staffed = Staffed::new(*self, now);
+        let mut found = None;
         for (pool, members) in pools.iter().enumerate() {
             if pool == LoadLimits::ENCODERS && !pools[0].may_gate_encoders() {
                 break;
             }
-            let word = members.load_limits(self, place, pool, loads, now, &mut staffed);
+            let word = members.load_limits(*self, place, pool, loads, now, &mut staffed);
             found = found.or(word);
+        }
+        found
+    }
+
+    fn rest_limits<'m>(
+        self,
+        facts: &RequestFacts<'_>,
+        pools: &[&'m PoolMembers],
+        mut found: Option<(&'m Arc<LoadLimits>, bool)>,
+        loads_now: &(Option<&Arc<LoadSnapshot>>, Instant),
+    ) -> Option<(&'m Arc<LoadLimits>, bool)> {
+        for (offset, members) in pools[1..].iter().enumerate() {
+            let pool = offset + 1;
+            if pool == LoadLimits::ENCODERS && !pools[0].may_gate_encoders() {
+                break;
+            }
+            let Some(slot) = members.load_limits.get(pool) else {
+                continue;
+            };
+            let Some((named, word)) = slot.get() else {
+                return self.staff_pools(facts, pools, loads_now);
+            };
+            if found.is_none() {
+                found = word
+                    .as_ref()
+                    .filter(|_| str_eq(named, facts.model))
+                    .map(|(l, e)| (l, *e));
+            }
         }
         found
     }
@@ -386,28 +417,22 @@ impl<'d> Loaded<'_, 'd> {
     ) -> Option<(&'d Arc<Admitted>, &'m Arc<LoadLimits>)> {
         let engine = self.document.spec.engine();
         let admitted = engine.admitted()?;
-        let loads = loads.map(|loads| &**loads);
-        let place = (facts.model, facts.phase);
         // Every list is asked: a list's first ask enters its workers.
-        let mut found = None;
-        for (pool, members) in pools.iter().enumerate() {
-            if pool == LoadLimits::ENCODERS && !pools[0].may_gate_encoders() {
-                break;
-            }
-            let Some(slot) = members.load_limits.get(pool) else {
-                continue;
-            };
-            let Some((named, word)) = slot.get() else {
-                found = self.staff_pools(place, pools, found, (loads, now));
-                break;
-            };
-            if found.is_none() {
-                found = word
+        let first = *pools.first()?;
+        let found = match first.load_limits[0].get() {
+            Some((named, word)) => {
+                let found = word
                     .as_ref()
-                    .filter(|_| str_eq(named, place.0))
+                    .filter(|_| str_eq(named, facts.model))
                     .map(|(l, e)| (l, *e));
+                if pools.len() == 1 {
+                    found
+                } else {
+                    self.rest_limits(facts, pools, found, &(loads, now))
+                }
             }
-        }
+            None => self.staff_pools(facts, pools, &(loads, now)),
+        };
         let (limits, every) = found?;
         if !every {
             let at = engine.binding_position_of(facts, facts.phase)?;

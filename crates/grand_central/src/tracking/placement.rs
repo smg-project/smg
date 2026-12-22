@@ -918,11 +918,20 @@ impl Placement<'_> {
     }
 
     #[cfg(feature = "in-process")]
-    pub(crate) fn listed_as(&self) -> Option<(u64, u64, crate::engine::Target)> {
+    pub(crate) fn listed_as(
+        &self,
+    ) -> Option<(u64, u64, u64, Option<booked::Key>, crate::engine::Target)> {
         let held = self.held.guard()?;
         let leased = held.lease()?;
         let seed = held.decision().trace().seed;
-        Some((seed, leased.lease.id.0, *held.target()))
+        let booking = booked::booked(held.decision(), &leased.lease);
+        Some((
+            seed,
+            leased.lease.id.0,
+            leased.lease.generation,
+            booking,
+            *held.target(),
+        ))
     }
 
     #[cfg(feature = "follower")]
