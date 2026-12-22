@@ -30,6 +30,8 @@ pub struct Config {
     pub zmq_add_delay_ms: u64,
     pub model_id: String,
     pub tokenizer_path: String,
+    pub advertised_tokenizer_path: Option<String>,
+    pub tokenizer_bundle: Option<PathBuf>,
     pub default_sampling_params_json: String,
     pub gen_delay: Duration,
     pub output_tokens: u32,
@@ -252,6 +254,8 @@ impl Default for Config {
             zmq_add_delay_ms: 0,
             model_id: "mock-model".to_string(),
             tokenizer_path: String::new(),
+            advertised_tokenizer_path: None,
+            tokenizer_bundle: None,
             default_sampling_params_json: String::new(),
             gen_delay: Duration::from_millis(0),
             output_tokens: 8,
@@ -289,6 +293,12 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn advertised_tokenizer_path(&self) -> &str {
+        self.advertised_tokenizer_path
+            .as_deref()
+            .unwrap_or(&self.tokenizer_path)
+    }
+
     pub fn from_args() -> Result<Self, String> {
         let mut cfg = Self::parse(std::env::args().skip(1))?;
         cfg.pairing_protocol = std::env::var("SMG_PAIRING_PROTOCOL")
@@ -330,6 +340,12 @@ impl Config {
                 }
                 "--model" => cfg.model_id = value(&mut args, &flag)?,
                 "--tokenizer" => cfg.tokenizer_path = value(&mut args, &flag)?,
+                "--advertised-tokenizer-path" => {
+                    cfg.advertised_tokenizer_path = Some(value(&mut args, &flag)?);
+                }
+                "--tokenizer-bundle" => {
+                    cfg.tokenizer_bundle = Some(value(&mut args, &flag)?.into());
+                }
                 "--gen-ms" => {
                     cfg.gen_delay = Duration::from_millis(parse(value(&mut args, &flag)?, &flag)?);
                 }
@@ -595,6 +611,13 @@ impl Config {
             return Err(
                 "--worker-type is not served on --grpc-wire trtllm: a worker of that wire \
                  answers whole requests and takes no role"
+                    .to_string(),
+            );
+        }
+        if cfg.advertised_tokenizer_path.is_some() && cfg.grpc_wire == SchedulerWire::Trtllm {
+            return Err(
+                "--advertised-tokenizer-path is not served on --grpc-wire trtllm: that wire's \
+                 GetModelInfo states no tokenizer path"
                     .to_string(),
             );
         }
@@ -1169,6 +1192,8 @@ pub fn usage() -> String {
                                 generation_config.json gives the sampling defaults gRPC\n\
                                 workers report (default mock-model)\n\
        --tokenizer <path>       tokenizer path for gRPC autoload (default = model)\n\
+       --advertised-tokenizer-path <path>  override tokenizer path advertised in GetModelInfo\n\
+       --tokenizer-bundle <dir> zip and stream tokenizer files from <dir> on GetTokenizer\n\
        --gen-ms <ms>            canned per-request latency (default 0)\n\
        --output-tokens <n>      output tokens per request when unspecified (default 8)\n\
        --output-prefix-ids <a,b,..>  token ids every output starts with, before the synthetic ids\n\
@@ -2878,6 +2903,71 @@ mod tests {
         let ok = parse(&["--http-count", "1", "--context-length", "0"])
             .expect("HTTP keeps zero --context-length accepted");
         assert_eq!(ok.context_length, 0);
+    }
+
+    #[test]
+    fn advertised_tokenizer_path_overrides_get_model_info_only() {
+        let plain = parse(&[
+            "--grpc-base-port",
+            "50051",
+            "--grpc-count",
+            "1",
+            "--tokenizer",
+            "/local/tok",
+        ])
+        .expect("plain");
+        assert_eq!(plain.tokenizer_path, "/local/tok");
+        assert_eq!(plain.advertised_tokenizer_path(), "/local/tok");
+
+        let remote = parse(&[
+            "--grpc-base-port",
+            "50051",
+            "--grpc-count",
+            "1",
+            "--tokenizer",
+            "/local/tok",
+            "--advertised-tokenizer-path",
+            "/absent/tok",
+            "--tokenizer-bundle",
+            "/local/tok",
+        ])
+        .expect("remote");
+        assert_eq!(remote.tokenizer_path, "/local/tok");
+        assert_eq!(remote.advertised_tokenizer_path(), "/absent/tok");
+        assert_eq!(remote.tokenizer_bundle, Some(PathBuf::from("/local/tok")));
+    }
+
+    #[test]
+    fn advertised_tokenizer_path_on_the_trtllm_wire_is_refused() {
+        let refused = parse(&[
+            "--grpc-base-port",
+            "50051",
+            "--grpc-count",
+            "1",
+            "--grpc-wire",
+            "trtllm",
+            "--advertised-tokenizer-path",
+            "/absent/tok",
+        ])
+        .expect_err("advertised tokenizer path on trtllm wire");
+        assert!(
+            refused.contains("--advertised-tokenizer-path is not served on --grpc-wire trtllm"),
+            "{refused}"
+        );
+        for wire in ["tokenspeed", "vllm", "sglang"] {
+            let ok = parse(&[
+                "--grpc-base-port",
+                "50051",
+                "--grpc-count",
+                "1",
+                "--grpc-wire",
+                wire,
+                "--advertised-tokenizer-path",
+                "/absent/tok",
+            ])
+            .expect(wire);
+            assert_eq!(ok.advertised_tokenizer_path(), "/absent/tok");
+        }
     }
 
     #[test]
