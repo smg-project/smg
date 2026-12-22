@@ -215,7 +215,9 @@ fn a_held_lease_is_let_go_by_no_later_end_and_leaves_no_table_behind() {
 #[cfg(feature = "controller")]
 #[test]
 fn sparse_offers_allocate_nothing_unused_and_evict_with_their_leases() {
-    use crate::engine::framework::admission::booked::tests::kept_offer_stub;
+    use crate::{
+        engine::framework::admission::booked::tests::kept_offer_stub, store::memory::UNSAID,
+    };
 
     let (mut table, t0) = (Remembered::default(), Instant::now());
     for id in 1..=REMEMBERED as u64 {
@@ -256,13 +258,13 @@ fn sparse_offers_allocate_nothing_unused_and_evict_with_their_leases() {
     table.keep_offer(key(1, 6), kept_offer_stub());
     let held = key(1, 6);
     let later = t0 + Duration::from_secs(1);
-    table.hold(held, single(held, later), false, (false, 0, 0), later);
+    table.hold(held, single(held, later), false, UNSAID, later);
     assert_eq!(offers_len(&table), 1, "hold preserves existing offer");
     assert!(table.take_offer(&held).is_some());
     assert_eq!(offers_len(&table), 0);
 
     let other = key(2, 1);
-    table.keep(other, single(other, later), false, (false, 0, 0), later);
+    table.keep(other, single(other, later), false, UNSAID, later);
     table.keep_offer(key(1, 7), kept_offer_stub());
     table.keep_offer(other, kept_offer_stub());
     table.forget_gateways(&[GatewayId(1)]);

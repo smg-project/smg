@@ -7,7 +7,7 @@ use crate::{
         sticky_sessions::SessionVerdict,
         view::{Session, WorkerId},
     },
-    store::{DecodeMark, GatewayId, LeaseRecord, LeaseState, PickRecord},
+    store::{memory::UNSAID, DecodeMark, GatewayId, LeaseRecord, LeaseState, PickRecord},
     tracking::lease::{Dispatch, LeaseId, Outcome, ReleaseReason, TransportClass, DISPATCH_TTL},
 };
 
@@ -206,7 +206,7 @@ fn a_pairs_second_abandoned_side_no_longer_ends_alone() {
             .push((ended_alone(found, said), said));
     }));
     store
-        .issue_decided_pair(record, decode, (false, 0, 0), |_| ())
+        .issue_decided_pair(record, decode, UNSAID, |_| ())
         .expect("pair files");
     assert_eq!(
         store
