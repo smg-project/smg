@@ -1801,6 +1801,7 @@ struct Held {
     overlapped: u16,
     /// The summed row, sample running window, and oldest rank's sample on the engine's clock.
     report: Option<(StatedReport, u64)>,
+    applied_report_window: Option<u32>,
     publication: u64,
     /// The report and rank samples at full precision for detecting repeats.
     samples: Vec<ReportSample>,
@@ -1822,6 +1823,7 @@ impl Held {
             ranks: u16::try_from(stated_ranks(spec)).unwrap_or(u16::MAX),
             overlapped: 0,
             report: None,
+            applied_report_window: None,
             publication: 0,
             samples: Vec::new(),
             cells: SignalCells::default(),
@@ -2164,6 +2166,7 @@ impl Held {
                 }
             }
         }
+        self.applied_report_window = report.and_then(|(r, _)| r.running_window);
         Some(reopened_for_waiters)
     }
 
@@ -2189,8 +2192,12 @@ impl Held {
     #[cold]
     fn expire_due(&mut self, now_micros: u64) {
         let unreported = self.report.is_none();
+        let stale_window = self.applied_report_window.is_some()
+            && self.applied_report_window != self.report.and_then(|(r, _)| r.running_window);
         let due = |rule: &LoadLimitRule, through: u64| {
-            now_micros > through || (unreported && rule.reads_report())
+            now_micros > through
+                || (unreported && rule.reads_report())
+                || (stale_window && matches!(rule.capacity, Some(OwnLimit::RunningWindow)))
         };
         for member in &mut self.of {
             let (since, pool) = (&*member.since, member.pool);
@@ -2268,6 +2275,9 @@ impl Held {
             if let Some(sizing) = load_limits.sizing(pool) {
                 sizing.refresh_slot(since.sizing_slot, load);
             }
+        }
+        if stale_window {
+            self.applied_report_window = None;
         }
         self.valid_through = self.applied_valid_through();
     }
@@ -3649,8 +3659,7 @@ impl Admitted {
                 reopened = true;
             }
         }
-        self.latched(known);
-        self.valid_through.store(through, Release);
+        self.latched_with_deadline(known, through);
         for key in cleared {
             retry.remove(&key);
         }
@@ -3697,12 +3706,25 @@ impl Admitted {
         reopened
     }
 
+    fn latched_with_deadline(&self, known: &mut [Known], next: u64) {
+        let cur = self.valid_through.load(Relaxed);
+        if next < cur {
+            self.valid_through.store(next, Release);
+        }
+        self.latched(known);
+        if next > cur {
+            self.valid_through.store(next, Release);
+        }
+    }
+
     /// Keep the restate lock through logging to preserve transition order.
     fn latched(&self, known: &mut [Known]) {
         #[cfg(test)]
         tests::run_the_latch_step();
         for known in known {
             known.load_limits.latched();
+            #[cfg(test)]
+            tests::run_after_latch_step();
             if let Some(admission) = self.admissions.get(known.admission) {
                 let (load_limits, said) = (&known.load_limits, &mut known.said);
                 load_limits.say(said, &admission.name, &known.model);
@@ -3786,15 +3808,14 @@ impl Admitted {
                 }
             }
         }
-        self.latched(known);
-        if expiry_moved {
+        let next = if expiry_moved {
             let cur = self.valid_through.load(Relaxed);
             let peek = expiries.first().map_or(u64::MAX, |&(at, _)| at);
-            let next = cur.min(earliest).max(peek);
-            if next != cur {
-                self.valid_through.store(next, Release);
-            }
-        }
+            cur.min(earliest).max(peek)
+        } else {
+            self.valid_through.load(Relaxed)
+        };
+        self.latched_with_deadline(known, next);
         let faults = defer.sink().faults;
         drop(kept);
         drop(defer);
