@@ -1230,6 +1230,267 @@ async fn suppressed_final_batch_schedules_trailing_refresh_cancelled_by_newer_st
 }
 
 #[tokio::test(start_paused = true)]
+async fn slow_if_changed_read_crossing_max_gap_stamps_instead_of_suppressing() {
+    struct SlowClockLoad {
+        usage: Mutex<f64>,
+        delay_until: Mutex<Option<tokio::time::Instant>>,
+    }
+
+    impl LoadSource for SlowClockLoad {
+        fn load(&self, _dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            let usage = *self.usage.lock().unwrap_or_else(PoisonError::into_inner);
+            Some(common::EngineLoad {
+                running_requests: 3,
+                waiting_requests: 1,
+                token_usage: usage,
+                max_total_num_tokens: Some(4_096),
+                ..Default::default()
+            })
+        }
+
+        fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
+            if let Some(target) = self
+                .delay_until
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+            {
+                tokio::time::resume();
+                while tokio::time::Instant::now() < target {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                tokio::time::pause();
+            }
+            self.load(dp_rank).map(|record| LoadSample {
+                record,
+                sampled_at: None,
+                measured_at: Some(tokio::time::Instant::now()),
+            })
+        }
+    }
+
+    let loads = Arc::new(SlowClockLoad {
+        usage: Mutex::new(0.801),
+        delay_until: Mutex::new(None),
+    });
+    let relay = KvEventRelay::new(RelayConfig {
+        sources: vec![RankSource {
+            rank: 0,
+            endpoint: "tcp://127.0.0.1:1".to_string(),
+            replay_endpoint: None,
+            topic: None,
+        }],
+        topic: "kv".to_string(),
+        history_batches: 16,
+        history_bytes: 1 << 20,
+        replay_timeout: Duration::from_secs(1),
+        replay_idle: Duration::from_millis(50),
+        load_tick: Duration::from_secs(1),
+        heartbeat_interval: Duration::from_secs(2),
+        heartbeat_backoff: Duration::from_secs(5),
+    });
+    let (tx, rx) = broadcast::channel(16);
+    let t0 = tokio::time::Instant::now();
+    let (source, source_installed) = load_slot(Some(Arc::clone(&loads) as Arc<dyn LoadSource>));
+    let mut subscriber = Subscriber {
+        snapshot: SnapshotPhase::None,
+        replay: VecDeque::new(),
+        pending_live: None,
+        rx,
+        generation: 0,
+        sent: BTreeMap::new(),
+        ranks: vec![0],
+        shared: Arc::clone(&relay.shared),
+        endpoint: "test".to_string(),
+        done: false,
+        source,
+        source_installed,
+        records_before_first_batch: false,
+        load_tick: Duration::from_secs(1),
+        heartbeat_interval: Duration::from_secs(2),
+        heartbeat_backoff: Duration::from_secs(5),
+        clocks: vec![RankClock::new()],
+        subscribed_at: t0,
+        next_tick: Some(t0 + Duration::from_secs(1)),
+        tick_sleep: None,
+        due: VecDeque::new(),
+        sample: 0,
+        last_telemetry_at: BTreeMap::new(),
+    };
+    let send = |seq: u64| {
+        let batch = common::KvEventBatch {
+            sequence_number: seq,
+            dp_rank: Some(0),
+            ..Default::default()
+        };
+        let _ = tx.send(Live::Batch(Arc::new(LiveBatch::new(batch, 1))));
+    };
+
+    send(1);
+    let b1 = next_batch(&mut subscriber).await;
+    assert_eq!(record_of(&b1).sample, 1);
+    assert_eq!(record_of(&b1).token_usage, 0.801);
+
+    tokio::time::advance(Duration::from_millis(1)).await;
+    send(2);
+    let b2 = next_batch(&mut subscriber).await;
+    assert!(b2.load.is_none());
+    assert_eq!(
+        subscriber.clocks[0].trailing_refresh_at(),
+        Some(t0 + Duration::from_millis(21))
+    );
+
+    tokio::time::advance(Duration::from_millis(18)).await;
+    assert_eq!(tokio::time::Instant::now(), t0 + Duration::from_millis(19));
+    *loads.usage.lock().unwrap_or_else(PoisonError::into_inner) = 0.799;
+    *loads
+        .delay_until
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(t0 + Duration::from_millis(23));
+    send(3);
+    let b3 = next_batch(&mut subscriber).await;
+    assert!(tokio::time::Instant::now() >= t0 + Duration::from_millis(23));
+    assert!(!load_only_marker(&b3));
+    assert_eq!(record_of(&b3).sample, 2);
+    assert_eq!(record_of(&b3).token_usage, 0.799);
+    assert_eq!(subscriber.clocks[0].trailing_refresh_at(), None);
+
+    tokio::time::advance(Duration::from_millis(19)).await;
+    *loads.usage.lock().unwrap_or_else(PoisonError::into_inner) = 0.801;
+    send(4);
+    let b4 = next_batch(&mut subscriber).await;
+    assert!(b4.load.is_none());
+    assert!(subscriber.clocks[0].trailing_refresh_at().is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn overdue_trailing_refresh_runs_before_routine_tick_heartbeat_on_late_wake() {
+    let loads = StubLoads::new(3, 1);
+    loads.set_token_usage(0.801);
+    let relay = KvEventRelay::new(RelayConfig {
+        sources: vec![
+            RankSource {
+                rank: 0,
+                endpoint: "tcp://127.0.0.1:1".to_string(),
+                replay_endpoint: None,
+                topic: None,
+            },
+            RankSource {
+                rank: 1,
+                endpoint: "tcp://127.0.0.1:2".to_string(),
+                replay_endpoint: None,
+                topic: None,
+            },
+        ],
+        topic: "kv".to_string(),
+        history_batches: 16,
+        history_bytes: 1 << 20,
+        replay_timeout: Duration::from_secs(1),
+        replay_idle: Duration::from_millis(50),
+        load_tick: Duration::from_secs(1),
+        heartbeat_interval: Duration::from_secs(1),
+        heartbeat_backoff: Duration::from_secs(5),
+    });
+    let (tx, rx) = broadcast::channel(16);
+    let t0 = tokio::time::Instant::now();
+    let (source, source_installed) = load_slot(Some(Arc::clone(&loads) as Arc<dyn LoadSource>));
+    let mut subscriber = Subscriber {
+        snapshot: SnapshotPhase::None,
+        replay: VecDeque::new(),
+        pending_live: None,
+        rx,
+        generation: 0,
+        sent: BTreeMap::new(),
+        ranks: vec![0, 1],
+        shared: Arc::clone(&relay.shared),
+        endpoint: "test".to_string(),
+        done: false,
+        source,
+        source_installed,
+        records_before_first_batch: false,
+        load_tick: Duration::from_secs(1),
+        heartbeat_interval: Duration::from_secs(1),
+        heartbeat_backoff: Duration::from_secs(5),
+        clocks: vec![RankClock::new(), RankClock::new()],
+        subscribed_at: t0,
+        next_tick: Some(t0 + Duration::from_secs(1)),
+        tick_sleep: None,
+        due: VecDeque::new(),
+        sample: 0,
+        last_telemetry_at: BTreeMap::new(),
+    };
+    let send = |rank: i32, seq: u64| {
+        let batch = common::KvEventBatch {
+            sequence_number: seq,
+            dp_rank: Some(rank),
+            ..Default::default()
+        };
+        let _ = tx.send(Live::Batch(Arc::new(LiveBatch::new(batch, 1))));
+    };
+
+    send(0, 1);
+    let r0_1 = next_batch(&mut subscriber).await;
+    assert_eq!((r0_1.dp_rank, r0_1.sequence_number), (Some(0), 1));
+    assert_eq!(record_of(&r0_1).token_usage, 0.801);
+
+    tokio::time::advance(Duration::from_millis(970)).await;
+    send(1, 10);
+    let r1_10 = next_batch(&mut subscriber).await;
+    assert_eq!((r1_10.dp_rank, r1_10.sequence_number), (Some(1), 10));
+    assert_eq!(record_of(&r1_10).token_usage, 0.801);
+
+    tokio::time::advance(Duration::from_millis(5)).await;
+    loads.set_token_usage(0.799);
+    send(1, 11);
+    let r1_11 = next_batch(&mut subscriber).await;
+    assert_eq!((r1_11.dp_rank, r1_11.sequence_number), (Some(1), 11));
+    assert!(r1_11.load.is_none());
+    assert_eq!(
+        subscriber.clocks[1].trailing_refresh_at(),
+        Some(t0 + Duration::from_millis(995))
+    );
+    assert_eq!(
+        subscriber.next_tick,
+        Some(t0 + Duration::from_millis(1_000))
+    );
+
+    tokio::time::advance(Duration::from_millis(30)).await;
+    assert_eq!(
+        tokio::time::Instant::now(),
+        t0 + Duration::from_millis(1_005)
+    );
+
+    let first = next_batch(&mut subscriber).await;
+    assert_eq!(
+        tokio::time::Instant::now(),
+        t0 + Duration::from_millis(1_005)
+    );
+    assert!(load_only_marker(&first));
+    assert_eq!((first.dp_rank, first.sequence_number), (Some(1), 11));
+    assert_eq!(record_of(&first).token_usage, 0.799);
+    assert_eq!(record_of(&first).max_total_num_tokens, None);
+    assert_eq!(subscriber.clocks[1].trailing_refresh_at(), None);
+    assert_eq!(
+        subscriber.next_tick,
+        Some(t0 + Duration::from_millis(1_000))
+    );
+
+    let second = next_batch(&mut subscriber).await;
+    assert_eq!(
+        tokio::time::Instant::now(),
+        t0 + Duration::from_millis(1_005)
+    );
+    assert!(load_only_marker(&second));
+    assert_eq!((second.dp_rank, second.sequence_number), (Some(0), 1));
+    assert_eq!(record_of(&second).max_total_num_tokens, Some(4_096));
+    assert_eq!(
+        subscriber.next_tick,
+        Some(t0 + Duration::from_millis(2_005))
+    );
+    assert!(subscriber.due.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn overdue_trailing_refresh_preempts_another_ranks_replay_and_snapshot() {
     let loads = StubLoads::new(3, 1);
     loads.set_token_usage(0.799);

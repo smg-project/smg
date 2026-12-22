@@ -2171,32 +2171,25 @@ impl Subscriber {
         let now = tokio::time::Instant::now();
         let rank = batch.dp_rank;
         let index = self.ranks.iter().position(|&known| Some(known) == rank);
-        let gate = match index.and_then(|i| self.clocks.get_mut(i)) {
-            Some(clock) => {
-                clock.published();
-                let gate = clock.stamp_gate(now);
-                if gate == StampGate::Skip {
-                    clock.schedule_trailing_refresh(now);
-                }
-                gate
+        if let Some(clock) = index.and_then(|i| self.clocks.get_mut(i)) {
+            clock.published();
+            if clock.stamp_gate(now) == StampGate::Skip {
+                clock.schedule_trailing_refresh(now);
+                return batch;
             }
-            None => StampGate::Always,
-        };
-        if gate == StampGate::Skip {
-            return batch;
         }
         let Some(sample) = self.current(rank) else {
             return batch;
         };
-        if gate == StampGate::IfChanged {
-            if let Some(clock) = index.and_then(|i| self.clocks.get_mut(i)) {
-                if !clock.changed_since_sent(&sample.record, sample.sampled_at) {
-                    clock.schedule_trailing_refresh(now);
-                    return batch;
-                }
+        let stamped_at = tokio::time::Instant::now();
+        if let Some(clock) = index.and_then(|i| self.clocks.get_mut(i)) {
+            if clock.stamp_gate(stamped_at) == StampGate::IfChanged
+                && !clock.changed_since_sent(&sample.record, sample.sampled_at)
+            {
+                clock.schedule_trailing_refresh(now);
+                return batch;
             }
         }
-        let stamped_at = tokio::time::Instant::now();
         let record = self.record(rank, sample.record, false, false, stamped_at);
         if let Some(clock) = index.and_then(|i| self.clocks.get_mut(i)) {
             clock.sent(&record, sample.sampled_at, stamped_at);
@@ -2405,12 +2398,14 @@ impl Subscriber {
                     received = self.rx.recv() => received,
                     () = sleep.as_mut() => {
                         let now = tokio::time::Instant::now();
-                        let on_tick = now >= next_tick;
-                        if on_tick {
+                        if wake < next_tick {
+                            self.queue_due_records(now, false, None);
+                        }
+                        if now >= next_tick && self.due.is_empty() {
                             next_tick = now + self.load_tick;
                             self.next_tick = Some(next_tick);
+                            self.queue_due_records(now, true, None);
                         }
-                        self.queue_due_records(now, on_tick, None);
                         let next_wake = self.next_wake(next_tick);
                         if let Some(sleep) = self.tick_sleep.as_mut() {
                             sleep.as_mut().reset(next_wake);

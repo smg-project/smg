@@ -11,8 +11,14 @@ use std::{ops::RangeInclusive, time::Duration};
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use engine_servicer::{ServicerConfig, VllmModelInfo, VllmServicerConfig, VllmServicerServer};
 use engine_zmq_client::{
-    mock_engine::{connect_to_frontend, default_ready_response, MockEngine},
-    protocol::handshake::EngineCoreReadyResponse,
+    mock_engine::{connect_to_frontend, default_ready_response, MockEngineInput, MockEngineOutput},
+    protocol::{
+        handshake::EngineCoreReadyResponse,
+        vllm::{
+            output::{EngineCoreOutputs, RequestBatchOutputs},
+            stats::SchedulerStats,
+        },
+    },
     EngineId,
 };
 use serde_json::json;
@@ -54,6 +60,19 @@ fn frame(seq: u64, body: &[u8]) -> ZmqMessage {
     message
 }
 
+fn scheduler_stats_output(step: u64) -> EngineCoreOutputs {
+    EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 8 + (step % 4),
+            num_waiting_reqs: step % 3,
+            num_skipped_waiting_reqs: 0,
+            kv_cache_usage: 0.40 + ((step % 5) as f64) * 0.02,
+        }),
+        ..Default::default()
+    })
+}
+
 struct BurstCounts {
     received: u64,
     stamped: u64,
@@ -63,13 +82,15 @@ struct BurstCounts {
 
 struct Bed {
     _dir: tempfile::TempDir,
-    _engine: MockEngine,
+    _engine_in: MockEngineInput,
+    engine_out: MockEngineOutput,
     server: VllmServicerServer,
     publisher: PubSocket,
     client: VllmEngineClient,
     stream: tonic::Streaming<smg_grpc_client::common_proto::KvEventBatch>,
     ring: Vec<Vec<u8>>,
     next_seq: u64,
+    stat_step: u64,
 }
 
 impl Bed {
@@ -119,6 +140,7 @@ impl Bed {
         )
         .await
         .map_err(|err| format!("mock engine handshake failed: {err}"))?;
+        let (engine_in, mut engine_out) = engine.split();
         let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         while !server.engine_ready() {
             if let Some(err) = server
@@ -135,6 +157,10 @@ impl Bed {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        engine_out
+            .send_outputs(&scheduler_stats_output(0))
+            .await
+            .map_err(|err| format!("initial scheduler stats publish failed: {err}"))?;
         let client = VllmEngineClient::connect(&format!("http://{}", server.address()))
             .await
             .map_err(|err| format!("client connect failed: {err}"))?;
@@ -144,17 +170,28 @@ impl Bed {
             .map_err(|err| format!("subscribe failed: {err}"))?;
         let ring: Vec<Vec<u8>> = (0..RING_SIZE as u64).map(payload).collect();
         let mut primed = false;
+        let mut reported = false;
         for _ in 0..500 {
             publisher
                 .send(frame(0, &ring[0]))
                 .await
                 .map_err(|err| format!("prime publish failed: {err}"))?;
             match tokio::time::timeout(Duration::from_millis(20), stream.message()).await {
-                Ok(Ok(Some(batch))) if !batch.events.is_empty() => {
-                    primed = true;
-                    break;
+                Ok(Ok(Some(batch))) => {
+                    if batch
+                        .load
+                        .as_ref()
+                        .and_then(|load| load.dp_rank_count)
+                        .is_some_and(|count| count > 0)
+                    {
+                        reported = true;
+                    }
+                    if !batch.events.is_empty() {
+                        primed = true;
+                        break;
+                    }
                 }
-                Ok(Ok(Some(_))) | Err(_) => {}
+                Err(_) => {}
                 Ok(Ok(None)) => return Err("kv event stream closed during priming".to_string()),
                 Ok(Err(status)) => {
                     return Err(format!("kv event stream failed during priming: {status}"));
@@ -166,20 +203,48 @@ impl Bed {
                 "kv event stream did not deliver priming batch after 500 attempts".to_string(),
             );
         }
+        let reported_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !reported {
+            let message = tokio::time::timeout_at(reported_deadline, stream.message())
+                .await
+                .map_err(|_| {
+                    "timed out waiting for reported engine load (dp_rank_count > 0) before measuring"
+                        .to_string()
+                })?
+                .map_err(|status| format!("stream error waiting for reported load: {status}"))?;
+            let Some(batch) = message else {
+                return Err("kv event stream closed waiting for reported load".to_string());
+            };
+            if batch
+                .load
+                .as_ref()
+                .and_then(|load| load.dp_rank_count)
+                .is_some_and(|count| count > 0)
+            {
+                reported = true;
+            }
+        }
         Ok(Self {
             _dir: dir,
-            _engine: engine,
+            _engine_in: engine_in,
+            engine_out,
             server,
             publisher,
             client,
             stream,
             ring,
             next_seq: 1,
+            stat_step: 0,
         })
     }
 
     async fn run_burst(&mut self, count: u64, attr_start: u64) -> Result<BurstCounts, String> {
         const CHUNK_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+        self.stat_step = self.stat_step.wrapping_add(1);
+        self.engine_out
+            .send_outputs(&scheduler_stats_output(self.stat_step))
+            .await
+            .map_err(|err| format!("scheduler stats publish failed: {err}"))?;
         let start = self.next_seq;
         let end = start + count - 1;
         self.next_seq = end + 1;
