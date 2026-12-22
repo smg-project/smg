@@ -70,11 +70,11 @@ impl Worker {
     }
 
     pub(crate) fn expected_engines(&self) -> Vec<String> {
-        if flag_value(&self.place.spec.args, "--engine") != Some("realistic") {
+        if mock_flag_value(&self.place.spec.args, "--engine") != Some("realistic") {
             return Vec::new();
         }
-        let dp_size = flag_value(&self.place.spec.args, "--grpc-dp-size")
-            .and_then(|v| v.parse::<usize>().ok())
+        let dp_size = mock_flag_value(&self.place.spec.args, "--grpc-dp-size")
+            .and_then(|v| v.parse::<u16>().ok())
             .filter(|&n| n > 1 && self.place.spec.speaks_grpc());
         match dp_size {
             Some(n) => (0..n).map(|r| format!("{}:r{r}", self.listener)).collect(),
@@ -358,6 +358,24 @@ pub(crate) fn lists_all(body: &str, expected: &[String]) -> bool {
             .iter()
             .all(|name| rows(&body).any(|row| row["worker"] == name.as_str()))
     })
+}
+
+fn mock_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let mut found = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--zmq-lockstep" => {}
+            "-h" | "--help" => return None,
+            other => {
+                let value = iter.next().map(String::as_str);
+                if other == flag {
+                    found = value;
+                }
+            }
+        }
+    }
+    found
 }
 
 fn scheme(worker: &cell::Worker) -> &'static str {

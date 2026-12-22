@@ -441,6 +441,43 @@ async fn wait_worker_waits_for_realistic_engines_before_fault_post() {
     );
 }
 
+#[test]
+fn expected_engines_follows_mock_worker_cli_boundaries() {
+    let args = |words: &[&str]| words.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+    let mut http = bed_of(&[("a", "http://127.0.0.1:7002")]).workers.remove(0);
+    http.listener = "http:7002".to_string();
+    http.place.spec.args = args(&["--model", "--engine=realistic"]);
+    assert!(http.expected_engines().is_empty());
+
+    http.place.spec.args = args(&["--engine=realistic"]);
+    assert!(http.expected_engines().is_empty());
+
+    http.place.spec.args = args(&["--model", "--engine", "realistic"]);
+    assert!(http.expected_engines().is_empty());
+
+    http.place.spec.args = args(&["--model", "--engine", "--engine", "realistic"]);
+    assert_eq!(http.expected_engines(), ["http:7002"]);
+
+    http.place.spec.args = args(&["--engine", "realistic", "--engine", "canned"]);
+    assert!(http.expected_engines().is_empty());
+
+    let mut grpc = bed_of(&[("g", "grpc://127.0.0.1:7001")]).workers.remove(0);
+    grpc.listener = "grpc:7001".to_string();
+    grpc.place.spec.wire = Some(Some(cell::Wire::Grpc));
+    grpc.place.spec.args = args(&["--engine", "realistic", "--model", "--grpc-dp-size=2"]);
+    assert_eq!(grpc.expected_engines(), ["grpc:7001"]);
+
+    grpc.place.spec.args = args(&[
+        "--zmq-lockstep",
+        "--engine",
+        "realistic",
+        "--grpc-dp-size",
+        "2",
+    ]);
+    assert_eq!(grpc.expected_engines(), ["grpc:7001:r0", "grpc:7001:r1"]);
+}
+
 #[tokio::test]
 async fn wait_worker_skips_fault_poll_for_canned_and_times_out_missing_realistic_engine() {
     use std::{
@@ -454,7 +491,7 @@ async fn wait_worker_skips_fault_poll_for_canned_and_times_out_missing_realistic
         time::Duration,
     };
 
-    use crate::bed::tests::with_admin;
+    use crate::bed::tests::{timed_out_behind_an_answer, with_admin};
 
     let fault_polls = Arc::new(AtomicUsize::new(0));
     let listener = TcpListener::bind((HOST, 0)).unwrap();
@@ -491,15 +528,24 @@ async fn wait_worker_skips_fault_poll_for_canned_and_times_out_missing_realistic
         .unwrap();
     assert_eq!(fault_polls.load(Ordering::SeqCst), 0);
 
+    bed.workers[0].place.spec.args = vec!["--model".into(), "--engine=realistic".into()];
+    let flag_shaped_model = bed.workers[0].clone();
+    bed.wait_worker(&flag_shaped_model, Instant::now() + Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(fault_polls.load(Ordering::SeqCst), 0);
+
     bed.workers[0].place.spec.args = vec!["--engine".into(), "realistic".into()];
     let realistic = bed.workers[0].clone();
-    let err = bed
-        .wait_worker(&realistic, Instant::now() + Duration::from_millis(150))
-        .await
-        .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("/admin/fault/http:7002"),
-        "{err:#}"
-    );
+    let err = timed_out_behind_an_answer("/admin/ops/all not ready", async |deadline| {
+        match bed.wait_worker(&realistic, deadline).await {
+            Err(err) if fault_polls.load(Ordering::SeqCst) == 0 => {
+                Err(err.context("/admin/ops/all not ready"))
+            }
+            other => other,
+        }
+    })
+    .await;
+    assert!(err.contains("/admin/fault/http:7002 not ready"), "{err}");
     assert!(fault_polls.load(Ordering::SeqCst) >= 1);
 }
