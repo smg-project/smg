@@ -55,7 +55,10 @@ pub(crate) fn on_worker_load(step: impl Fn(&dyn Worker) + 'static) -> WorkerLoad
 }
 
 pub(in crate::engine::framework::admission) fn run_the_worker_load_step(worker: &dyn Worker) {
-    let step = WORKER_LOAD_STEP.with(|slot| slot.borrow().clone());
+    let step = WORKER_LOAD_STEP
+        .try_with(|slot| slot.borrow().clone())
+        .ok()
+        .flatten();
     if let Some(step) = step {
         step(worker);
     }
@@ -176,6 +179,7 @@ fn a_panicking_dispatch_completes_its_transfer_and_keeps_the_crossing() {
     let of = |tokens| Part {
         tokens,
         uncached: 0,
+        output: 0,
     };
     assert!(room.pick(1, 0, of(4)));
     assert!(!room.overloaded(0), "four tokens of ten");
@@ -952,6 +956,171 @@ fn a_partial_healthy_scrape_across_shared_admissions_does_not_reset_the_warning(
 }
 
 #[test]
+fn unbooking_request_in_flight_load_panic_recovers_on_drop_without_deadlocking_room_lock() {
+    use std::sync::mpsc;
+
+    use crate::engine::{records::WorkerVerdict, view::Role};
+
+    struct RecoverOnDrop {
+        room: &'static Room,
+        at: Instant,
+        armed: Arc<AtomicBool>,
+    }
+    impl Drop for RecoverOnDrop {
+        fn drop(&mut self) {
+            self.armed.store(false, SeqCst);
+            self.room.admitted.swept(&self.room.clock, self.at);
+        }
+    }
+
+    let room: &'static Room = Box::leak(Box::new(room_holding(
+        COUNT_ONLY,
+        |_| {
+            let mut rule = load_limit(&[(CostTerm::InFlight, 100.0)], 1000.0, None);
+            rule.request_terms = super::super::RequestTerms {
+                prompt: 1.0,
+                output: 0.0,
+            };
+            vec![rule]
+        },
+        1,
+    )));
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    assert!(room.pick(1, 0, Part::default()));
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let drop_recover = Arc::new(AtomicBool::new(true));
+    let (done_tx, done_rx) = mpsc::channel();
+    let armed_bg = Arc::clone(&armed);
+    let drop_bg = Arc::clone(&drop_recover);
+    thread::spawn(move || {
+        let armed_cb = Arc::clone(&armed_bg);
+        let drop_cb = Arc::clone(&drop_bg);
+        let _hook = on_worker_load(move |_| {
+            if !armed_cb.load(SeqCst) {
+                return;
+            }
+            if drop_cb.swap(false, SeqCst) {
+                panic_any(RecoverOnDrop {
+                    room,
+                    at: start + Duration::from_secs(1),
+                    armed: Arc::clone(&armed_cb),
+                });
+            }
+            panic_any("second episode panic");
+        });
+        let first_log = logged(|| {
+            room.admitted.unbook(Key::Seed(1), FIRST);
+        });
+        let _ = done_tx.send(first_log);
+    });
+
+    let first_log = done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("unbooking with RecoverOnDrop payload must not deadlock on room_lock");
+    assert_eq!(
+        first_log
+            .lines()
+            .filter(|l| l.contains("a worker's load read panicked"))
+            .count(),
+        1
+    );
+    assert!(!room.overloaded(0), "sweep during payload drop recovered");
+    assert_eq!(
+        room.admitted
+            .verdicts(&room.load_limits, None)
+            .for_request(100, 0)
+            .overloaded(Role::Single, (room.ids[0], 0)),
+        Some(false),
+        "recovered request room must accept fitting request"
+    );
+    armed.store(true, SeqCst);
+    let armed_cb = Arc::clone(&armed);
+    let _hook = on_worker_load(move |_| {
+        if armed_cb.load(SeqCst) {
+            panic_any("second episode panic");
+        }
+    });
+    let second_log = logged(|| {
+        room.admitted
+            .swept(&room.clock, start + Duration::from_secs(2));
+    });
+    assert_eq!(
+        second_log
+            .lines()
+            .filter(|l| l.contains("a worker's load read panicked"))
+            .count(),
+        1,
+        "next failure episode still warns after recovery during payload drop: {second_log}"
+    );
+}
+
+#[test]
+fn thread_teardown_dropping_worker_load_guard_with_request_in_flight_rule_does_not_abort() {
+    use std::cell::RefCell;
+
+    use smg_worker::identity::basic::WorkerLoadGuard;
+
+    use crate::engine::{records::WorkerVerdict, view::Role};
+
+    let room = room_holding(
+        COUNT_ONLY,
+        |_| {
+            let mut rule = load_limit(&[(CostTerm::InFlight, 100.0)], 1000.0, None);
+            rule.request_terms = super::super::RequestTerms {
+                prompt: 1.0,
+                output: 0.0,
+            };
+            vec![rule]
+        },
+        1,
+    );
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    assert!(
+        room.workers[0].runtime_state().is_some(),
+        "test requires an observable worker whose guard drop invokes rejudged"
+    );
+
+    thread::scope(|s| {
+        let room_ref = &room;
+        s.spawn(move || {
+            thread_local! {
+                static HOST_GUARD: RefCell<Option<WorkerLoadGuard>> = const { RefCell::new(None) };
+            }
+            // Register HOST_GUARD's TLS destructor before acquiring the guard (whose increment
+            // runs `judged` -> `publish_request_room`) so LIFO TLS teardown drops HOST_GUARD after
+            // any TLS slot initialized during increment.
+            HOST_GUARD.with(|slot| assert!(slot.borrow().is_none()));
+            let guard = WorkerLoadGuard::with_key(Arc::clone(&room_ref.workers[0]), None);
+            assert_eq!(
+                room_ref
+                    .admitted
+                    .verdicts(&room_ref.load_limits, None)
+                    .for_request(950, 0)
+                    .overloaded(Role::Single, (room_ref.ids[0], 0)),
+                Some(true),
+                "increment must publish reduced room 900 before thread teardown"
+            );
+            HOST_GUARD.with(|slot| *slot.borrow_mut() = Some(guard));
+        })
+        .join()
+        .expect("thread exit dropping WorkerLoadGuard must not panic or abort");
+    });
+
+    assert_eq!(room.workers[0].load(), 0);
+    assert_eq!(
+        room.admitted
+            .verdicts(&room.load_limits, None)
+            .for_request(950, 0)
+            .overloaded(Role::Single, (room.ids[0], 0)),
+        Some(false),
+        "published request room must reopen to 1000 after thread-exit guard drop"
+    );
+}
+
+#[test]
 fn dirty_slot_retry_panic_on_unbound_running_window_marks_finite_in_flight_full() {
     let finite = live(0, 10.0);
     let unbound = LoadLimitRule {
@@ -1018,7 +1187,7 @@ fn dirty_slot_retry_panic_on_unbound_running_window_marks_finite_in_flight_full(
     assert_ne!(
         member.load.over.load(SeqCst) & over_bit(0, 0),
         0,
-        "finite sent.in_flight rule must be marked overloaded after dirty-slot retry panic"
+        "finite candidate.in_flight rule must be marked overloaded after dirty-slot retry panic"
     );
     assert!(
         room.overloaded(0),
@@ -1088,7 +1257,7 @@ fn unsized_retry_panic_on_unbound_running_window_marks_finite_in_flight_full() {
     assert_ne!(
         member.load.over.load(SeqCst) & over_bit(0, 0),
         0,
-        "finite sent.in_flight rule must be marked overloaded after unsized retry panic"
+        "finite candidate.in_flight rule must be marked overloaded after unsized retry panic"
     );
     assert!(
         room.overloaded(0),
@@ -1103,4 +1272,190 @@ fn unsized_retry_panic_on_unbound_running_window_marks_finite_in_flight_full() {
     assert_eq!(member.load.over.load(SeqCst), 0);
     assert!(!room.overloaded(0));
     assert!(room.load_limits.open());
+}
+
+#[test]
+fn follow_hosts_request_in_flight_load_panic_drops_after_locks_and_allows_reentrant_sweep() {
+    use std::num::NonZeroU32;
+
+    use serde_json::json;
+
+    use crate::{
+        document::spec::{AppliedSpec, PolicySpec},
+        engine::{
+            decision_engine::DecisionEngine,
+            in_process::{lists::PublishedList, InProcess, WorkerLists},
+            PlaceRequest, Prompt,
+        },
+        stages::registry::StageRegistry,
+    };
+
+    struct RecoverOnDrop {
+        engine: &'static InProcess,
+        at: Instant,
+        armed: Arc<AtomicBool>,
+        saw_kept_locked: Arc<AtomicBool>,
+        saw_turning_locked: Arc<AtomicBool>,
+        reentered: Arc<AtomicUsize>,
+    }
+    impl Drop for RecoverOnDrop {
+        fn drop(&mut self) {
+            self.armed.store(false, SeqCst);
+            let (kept_locked, turning_locked) = self.engine.with_spec(|spec| {
+                let admitted = spec.engine().admitted().expect("admitted");
+                (admitted.kept.is_locked(), admitted.turning.is_locked())
+            });
+            self.saw_kept_locked.store(kept_locked, SeqCst);
+            self.saw_turning_locked.store(turning_locked, SeqCst);
+            self.engine
+                .set_hosts(NonZeroU32::new(3).expect("three hosts"));
+            self.engine.sweep(self.at);
+            self.reentered.fetch_add(1, SeqCst);
+        }
+    }
+
+    let doc: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "default": {
+                "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                "score": [{ "least-cost": { "terms": { "load.queued": 1 }, "unreported": "missing-as-zero" } }],
+                "pick": "best"
+            }
+        },
+        "admissions": {
+            "batch": {
+                "share": "auto",
+                "load_limits": {
+                    "single": [{
+                        "limit": 1000,
+                        "metrics": [
+                            { "name": "candidate.in_flight", "multiplier": 100 },
+                            { "name": "request.prompt_tokens" }
+                        ]
+                    }]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "batch" }]
+    }))
+    .expect("valid policy spec");
+    let catalog = StageRegistry::builtin()
+        .stating_hosts()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("auto-share spec");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+    let start = Instant::now();
+    engine.set_hosts(NonZeroU32::new(1).expect("one host"));
+    engine.sweep(start);
+    assert!(!engine.awaits_hosts());
+
+    let w: Arc<dyn Worker> = ready_worker("http://w0:8000", MODEL);
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w)]);
+    let members = PublishedList::new(workers);
+    let tokens_100 = vec![1_u32; 100];
+    let mut prime = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+    prime.prompt = Prompt {
+        tokens: Some(&tokens_100),
+        ..Prompt::NONE
+    };
+    let placed = engine.place(&prime).expect("prime staffs worker");
+    drop(placed);
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let drop_recover = Arc::new(AtomicBool::new(true));
+    let saw_kept_locked = Arc::new(AtomicBool::new(false));
+    let saw_turning_locked = Arc::new(AtomicBool::new(false));
+    let reentered = Arc::new(AtomicUsize::new(0));
+    let (done_tx, done_rx) = mpsc::channel();
+    let armed_bg = Arc::clone(&armed);
+    let drop_bg = Arc::clone(&drop_recover);
+    let kept_bg = Arc::clone(&saw_kept_locked);
+    let turning_bg = Arc::clone(&saw_turning_locked);
+    let reentered_bg = Arc::clone(&reentered);
+    let at = start + Duration::from_secs(1);
+    thread::spawn(move || {
+        let armed_cb = Arc::clone(&armed_bg);
+        let drop_cb = Arc::clone(&drop_bg);
+        let _hook = on_worker_load(move |_| {
+            if !armed_cb.load(SeqCst) {
+                return;
+            }
+            if drop_cb.swap(false, SeqCst) {
+                panic_any(RecoverOnDrop {
+                    engine,
+                    at,
+                    armed: Arc::clone(&armed_cb),
+                    saw_kept_locked: Arc::clone(&kept_bg),
+                    saw_turning_locked: Arc::clone(&turning_bg),
+                    reentered: Arc::clone(&reentered_bg),
+                });
+            }
+            panic_any("follow_hosts load panic");
+        });
+        let first_log = logged(|| {
+            engine.set_hosts(NonZeroU32::new(2).expect("two hosts"));
+            engine.sweep(at);
+        });
+        let _ = done_tx.send(first_log);
+    });
+
+    let first_log = done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("follow_hosts with RecoverOnDrop payload must not deadlock on kept or turning");
+    assert_eq!(
+        first_log
+            .lines()
+            .filter(|l| l.contains("a worker's load read panicked"))
+            .count(),
+        1
+    );
+    assert!(
+        !saw_kept_locked.load(SeqCst),
+        "turn must unlock kept before dropping panic payload"
+    );
+    assert!(
+        !saw_turning_locked.load(SeqCst),
+        "turn must unlock turning before dropping panic payload"
+    );
+    assert_eq!(
+        reentered.load(SeqCst),
+        1,
+        "RecoverOnDrop must re-enter sweep cleanly after follow_hosts"
+    );
+    assert_eq!(
+        engine.with_spec(|spec| spec.engine().admitted().expect("admitted").hosts()),
+        3,
+        "re-entrant follow_hosts inside payload drop must apply host count change"
+    );
+
+    let mut check = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+    check.prompt = Prompt {
+        tokens: Some(&tokens_100),
+        ..Prompt::NONE
+    };
+    engine
+        .place(&check)
+        .expect("recovered worker must accept fitting request after re-entrant sweep");
+
+    armed.store(true, SeqCst);
+    let armed_cb = Arc::clone(&armed);
+    let _hook = on_worker_load(move |_| {
+        if armed_cb.load(SeqCst) {
+            panic_any("second follow_hosts episode panic");
+        }
+    });
+    let second_log = logged(|| {
+        engine.set_hosts(NonZeroU32::new(4).expect("four hosts"));
+        engine.sweep(start + Duration::from_secs(2));
+    });
+    assert_eq!(
+        second_log
+            .lines()
+            .filter(|l| l.contains("a worker's load read panicked"))
+            .count(),
+        1,
+        "next failure episode still warns after recovery during payload drop: {second_log}"
+    );
 }

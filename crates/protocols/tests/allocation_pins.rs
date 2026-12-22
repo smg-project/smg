@@ -1391,3 +1391,170 @@ fn nested_tag_last_documents_and_tool_results_allocate_linearly() {
         "sequence-form ignored arrays must stream without buffering (n16={seq_16_peak}, n4096={seq_4096_peak})"
     );
 }
+
+#[cfg(feature = "axum")]
+#[test]
+fn chat_large_array_fallback_returns_live_bytes_to_baseline() {
+    use axum::{body::Body, extract::FromRequest, http::Request};
+    use openai_protocol::validated::ValidatedJson;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("current-thread runtime");
+    let body: &'static str = Box::leak(
+        format!(
+            r#"{{"model":"gpt\u002d4","messages":[{{"role":"user","content":"hi"}}],"ext":[{}0]}}"#,
+            "0,".repeat(1250)
+        )
+        .into_boxed_str(),
+    );
+    let posted = || {
+        Request::builder()
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .expect("request builds")
+    };
+    let warm = runtime
+        .block_on(ValidatedJson::<ChatCompletionRequest>::from_request(
+            posted(),
+            &(),
+        ))
+        .expect("warm large array-ext fallback must succeed");
+    assert_eq!(warm.0.model, "gpt-4");
+    drop(warm);
+
+    let live_before = LIVE.with(Cell::get);
+    let parsed = runtime
+        .block_on(ValidatedJson::<ChatCompletionRequest>::from_request(
+            posted(),
+            &(),
+        ))
+        .expect("large array-ext fallback must succeed");
+    assert_eq!(parsed.0.messages.len(), 1);
+    drop(parsed);
+    let live_after = LIVE.with(Cell::get);
+    eprintln!(
+        "chat large array-ext fallback live delta: {}",
+        live_after - live_before
+    );
+    assert_eq!(
+        live_after,
+        live_before,
+        "large array-ext replay leaked {} bytes",
+        live_after - live_before
+    );
+}
+
+#[cfg(feature = "axum")]
+#[test]
+fn reading_multiturn_escaped_and_tool_round_chat_requests() {
+    let esc_turn = format!(
+        r#"{{"role":"user","content":"{}"}}"#,
+        "line of conversation text with a newline\\n".repeat(12)
+    );
+    let plain_turn = format!(
+        r#"{{"role":"user","content":"{}"}}"#,
+        "line of conversation text with a newline  ".repeat(12)
+    );
+    let esc_10: &'static str = Box::leak(
+        format!(
+            r#"{{"model":"m","messages":[{}]}}"#,
+            vec![esc_turn; 10].join(",")
+        )
+        .into_boxed_str(),
+    );
+    let plain_10: &'static str = Box::leak(
+        format!(
+            r#"{{"model":"m","messages":[{}]}}"#,
+            vec![plain_turn; 10].join(",")
+        )
+        .into_boxed_str(),
+    );
+
+    let mut tool_msgs = vec![
+        format!(
+            r#"{{"role":"system","content":"{}"}}"#,
+            "Follow all instructions carefully and cite sources.\\n".repeat(30)
+        ),
+        r#"{"role":"user","content":"Inspect all ten services and summarize status."}"#.to_string(),
+    ];
+    for i in 0..10 {
+        tool_msgs.push(format!(
+            r#"{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_{i}","type":"function","function":{{"name":"lookup_{i}","arguments":"{{\"key\":\"svc-{i}\",\"fields\":[\"a\",\"b\",\"c\"],\"limit\":10}}"}}}}]}}"#
+        ));
+        tool_msgs.push(format!(
+            r#"{{"role":"tool","tool_call_id":"call_{i}","content":"{{\"key\":\"svc-{i}\",\"status\":\"ok\",\"notes\":\"shard healthy for svc-{i}\",\"metrics\":[1,2,3]}}"}}"#
+        ));
+    }
+    let tool_rounds_10: &'static str = Box::leak(
+        format!(r#"{{"model":"m","messages":[{}]}}"#, tool_msgs.join(",")).into_boxed_str(),
+    );
+
+    let mut stress_msgs = vec![
+        format!(
+            r#"{{"role":"system","content":"{}"}}"#,
+            "alpha beta gamma delta ".repeat(10)
+        ),
+        r#"{"role":"user","content":"Run lookup tools for this tenant."}"#.to_string(),
+    ];
+    for t in 0..2 {
+        stress_msgs.push(format!(
+            r#"{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_0_{t}","type":"function","function":{{"name":"lookup_{t}","arguments":"{{\"fields\":[\"a\",\"b\",\"c\"],\"key\":\"k0-{t}\",\"limit\":10}}"}}}}]}}"#
+        ));
+        stress_msgs.push(format!(
+            r#"{{"role":"tool","tool_call_id":"call_0_{t}","content":"{{\"a\":\"one two three four five six\",\"b\":{t},\"c\":[1,2,3],\"key\":\"k0-{t}\"}}"}}"#
+        ));
+        stress_msgs.push(format!(
+            r#"{{"role":"user","content":"Follow up on turn {t} results."}}"#
+        ));
+    }
+    let mut stress_tools = Vec::new();
+    for t in 0..4 {
+        stress_tools.push(format!(
+            r#"{{"type":"function","function":{{"name":"lookup_{t}","description":"Lookup records for key","parameters":{{"type":"object","properties":{{"key":{{"type":"string"}},"fields":{{"type":"array","items":{{"type":"string"}}}},"limit":{{"type":"integer"}}}},"required":["key"]}}}}}}"#
+        ));
+    }
+    let stress_body: &'static str = Box::leak(
+        format!(
+            r#"{{"model":"m","messages":[{}],"tools":[{}],"tool_choice":"auto","max_tokens":16,"stream":false}}"#,
+            stress_msgs.join(","),
+            stress_tools.join(",")
+        )
+        .into_boxed_str(),
+    );
+
+    let (r_esc, esc_calls, esc_bytes) =
+        read_through_entry_check::<ChatCompletionRequest>("chat-multiturn-escaped", esc_10)
+            .expect("escaped 10-turn accepted");
+    let (r_plain, plain_calls, plain_bytes) =
+        read_through_entry_check::<ChatCompletionRequest>("chat-multiturn-plain", plain_10)
+            .expect("plain 10-turn accepted");
+    let (r_tools, tool_calls, tool_bytes) =
+        read_through_entry_check::<ChatCompletionRequest>("chat-tool-rounds-10", tool_rounds_10)
+            .expect("10-round tool conversation accepted");
+    let (r_stress, stress_calls, stress_bytes) =
+        read_through_entry_check::<ChatCompletionRequest>("chat-stress-tools", stress_body)
+            .expect("stress tools body accepted");
+
+    assert_eq!(r_esc.messages.len(), 10);
+    assert_eq!(r_plain.messages.len(), 10);
+    assert_eq!(r_tools.messages.len(), 22);
+    assert_eq!(r_stress.messages.len(), 8);
+    assert_eq!(
+        esc_calls, plain_calls,
+        "escaped plain turns must not allocate extra scratch buffers (esc={esc_calls}/{esc_bytes}B vs plain={plain_calls}/{plain_bytes}B)"
+    );
+    assert!(
+        esc_calls <= 15,
+        "10 escaped plain turns allocated {esc_calls} calls ({esc_bytes}B), expected <= 15"
+    );
+    assert!(
+        tool_calls <= 220,
+        "10 tool-call rounds allocated {tool_calls} calls ({tool_bytes}B), expected <= 220"
+    );
+    assert!(
+        stress_calls <= 290,
+        "stress tools body allocated {stress_calls} calls ({stress_bytes}B), expected <= 290"
+    );
+}

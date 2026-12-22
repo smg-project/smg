@@ -31,7 +31,8 @@ use crate::routers::grpc::backend_client::BasicWorkerBuilder;
 
 const VIRTUAL_WAIT_LIMIT: Duration = Duration::from_secs(120);
 const SUBSCRIBE_DEADLINE: Duration = Duration::from_secs(2);
-const RECONNECT_FLOOR: Duration = Duration::from_millis(100);
+const RECONNECT_INITIAL_STEP: Duration = Duration::from_millis(100);
+const RECONNECT_FLOOR: Duration = Duration::from_millis(50);
 const RECONNECT_CAP: Duration = Duration::from_secs(5);
 
 fn assert_snapshot_wire_shape(chunks: &[KvEventBatch], first_seq: u64) {
@@ -302,48 +303,44 @@ async fn wait_for_partition(
     .await;
 }
 
-fn expected_partition_gaps(partition_duration: Duration) -> Vec<Duration> {
-    let mut gaps = Vec::new();
-    let mut elapsed = Duration::ZERO;
-    let mut delay = RECONNECT_FLOOR;
-    let mut hung_once = false;
-    while elapsed < partition_duration {
-        let step = if !hung_once && !gaps.is_empty() {
-            hung_once = true;
-            SUBSCRIBE_DEADLINE + delay
-        } else {
-            delay
-        };
-        gaps.push(step);
-        elapsed += step;
-        delay = (delay * 2).min(RECONNECT_CAP);
-    }
-    gaps
-}
-
 fn assert_partition_backoff_schedule(
     attempts: &[(u64, VirtualInstant)],
     partition_duration: Duration,
+    min_healed: usize,
+    max_healed: usize,
 ) -> usize {
-    let expected = expected_partition_gaps(partition_duration);
-    let healed_index = expected.len();
+    assert!(!attempts.is_empty(), "expected subscribe attempts");
+    let start = attempts[0].1;
+    let healed_index = attempts
+        .iter()
+        .position(|(_, at)| at.saturating_duration_since(start) >= partition_duration)
+        .unwrap_or_else(|| {
+            panic!("expected an attempt at or past {partition_duration:?}, saw {attempts:?}")
+        });
     assert!(
-        attempts.len() > healed_index,
-        "expected at least {} attempts across {partition_duration:?}, saw {}",
-        healed_index + 1,
-        attempts.len()
+        (min_healed..=max_healed).contains(&healed_index),
+        "expected healed attempt in {min_healed}..={max_healed} across {partition_duration:?}, got {healed_index}: {attempts:?}"
     );
     let actual: Vec<Duration> = attempts[..=healed_index]
         .windows(2)
         .map(|pair| pair[1].1.saturating_duration_since(pair[0].1))
         .collect();
-    assert_eq!(
-        actual, expected,
-        "partition retry gaps must follow deterministic backoff up to {RECONNECT_CAP:?}"
-    );
-    let outage = attempts[healed_index]
-        .1
-        .saturating_duration_since(attempts[0].1);
+    let mut step = RECONNECT_INITIAL_STEP;
+    for (index, &gap) in actual.iter().enumerate() {
+        let deadline = if index == 1 {
+            SUBSCRIBE_DEADLINE
+        } else {
+            Duration::ZERO
+        };
+        let floor = deadline + step / 2;
+        let ceiling = deadline + step;
+        assert!(
+            (floor..=ceiling).contains(&gap),
+            "partition retry gap {index} ({gap:?}) outside [{floor:?}, {ceiling:?}]: {actual:?}"
+        );
+        step = step.saturating_mul(2).min(RECONNECT_CAP);
+    }
+    let outage = attempts[healed_index].1.saturating_duration_since(start);
     assert!(
         outage >= partition_duration,
         "virtual outage must span at least {partition_duration:?}, saw {outage:?}"
@@ -352,7 +349,7 @@ fn assert_partition_backoff_schedule(
 }
 
 /// A 5-second virtual-time partition retries across the hung subscribe deadline and
-/// deterministic backoff ramp, then replays missed evictions and stores from cursor 3
+/// jittered backoff ramp, then replays missed evictions and stores from cursor 3
 /// without degrading the rank or leaking pre-partition runs.
 #[tokio::test(start_paused = true)]
 async fn five_second_partition_recovers_via_replay_cursor_without_degrading() {
@@ -395,24 +392,14 @@ async fn five_second_partition_recovers_via_replay_cursor_without_degrading() {
 
     assert_eq!(engine.floor_violation(), None);
     let attempts = engine.attempts();
-    let healed_index = assert_partition_backoff_schedule(&attempts, Duration::from_secs(5));
-    assert_eq!(healed_index, 5);
-    assert_eq!(attempts.len(), 6);
-    assert_eq!(
-        attempts
-            .windows(2)
-            .map(|pair| pair[1].1.saturating_duration_since(pair[0].1))
-            .collect::<Vec<_>>(),
-        [
-            Duration::from_millis(100),
-            SUBSCRIBE_DEADLINE + Duration::from_millis(200),
-            Duration::from_millis(400),
-            Duration::from_millis(800),
-            Duration::from_millis(1_600),
-        ]
-    );
+    let healed_index = assert_partition_backoff_schedule(&attempts, Duration::from_secs(5), 5, 6);
+    assert_eq!(attempts.len(), healed_index + 1);
     assert_eq!(engine.hangs(), 1, "first post-drop attempt hangs");
-    assert_eq!(engine.refusals(), 3, "three refusals span the 5s partition");
+    assert_eq!(
+        engine.refusals(),
+        healed_index - 2,
+        "refusals span the 5s partition after the hung attempt"
+    );
     assert_eq!(attempts[0].0, 0, "initial subscribe starts at cursor 0");
     assert!(
         attempts[1..].iter().all(|(seq, _)| *seq == 3),
@@ -437,7 +424,7 @@ async fn five_second_partition_recovers_via_replay_cursor_without_degrading() {
     assert_eq!(cleared_stats.runs_died, 4);
 }
 
-/// A 60-second virtual-time partition follows the full deterministic backoff ramp up to
+/// A 60-second virtual-time partition follows the full jittered backoff ramp up to
 /// the 5s cap, clears pre-partition blocks on `OutOfRange` and resubscribes immediately at
 /// cursor 0, then recovers cleanly from a 2-chunk complete snapshot plus live batch 1001.
 #[tokio::test(start_paused = true)]
@@ -502,29 +489,14 @@ async fn sixty_second_partition_recovers_via_out_of_range_resync_and_snapshot() 
 
     assert_eq!(engine.floor_violation(), None);
     let attempts = engine.attempts();
-    let healed_index = assert_partition_backoff_schedule(&attempts, Duration::from_secs(60));
-    assert_eq!(healed_index, 17);
-    assert_eq!(attempts.len(), 19);
-    assert_eq!(
-        attempts[..=7]
-            .windows(2)
-            .map(|pair| pair[1].1.saturating_duration_since(pair[0].1))
-            .collect::<Vec<_>>(),
-        [
-            Duration::from_millis(100),
-            SUBSCRIBE_DEADLINE + Duration::from_millis(200),
-            Duration::from_millis(400),
-            Duration::from_millis(800),
-            Duration::from_millis(1_600),
-            Duration::from_millis(3_200),
-            RECONNECT_CAP,
-        ]
-    );
+    let healed_index =
+        assert_partition_backoff_schedule(&attempts, Duration::from_secs(60), 17, 28);
+    assert_eq!(attempts.len(), healed_index + 2);
     assert_eq!(engine.hangs(), 1, "first post-drop attempt hangs");
     assert_eq!(
         engine.refusals(),
-        15,
-        "fifteen refusals span the 60s partition"
+        healed_index - 2,
+        "refusals span the 60s partition after the hung attempt"
     );
     assert_eq!(attempts[0].0, 0, "initial subscribe starts at cursor 0");
     assert!(
@@ -650,8 +622,8 @@ async fn sixty_second_partition_recovers_via_out_of_range_resync_and_snapshot() 
     assert_eq!(cleared_stats.runs_died, 5);
 }
 
-/// After a 60-second partition and `OutOfRange` resync, a transient refusal grows backoff
-/// to 200ms before a partial snapshot marks the rank degraded and resets backoff to 100ms.
+/// After a 60-second partition and `OutOfRange` resync, a transient refusal grows the backoff
+/// step to 200ms before a partial snapshot marks the rank degraded and resets it to 100ms.
 /// Rejecting the refresh cursor with `OutOfRange` clears degraded state and retries at
 /// cursor 0 immediately, where a complete snapshot plus live batch finishes recovery.
 #[tokio::test(start_paused = true)]
@@ -819,9 +791,15 @@ async fn sixty_second_partition_partial_snapshot_stays_degraded_until_out_of_ran
 
     assert_eq!(engine.floor_violation(), None);
     let attempts = engine.attempts();
-    let healed_index = assert_partition_backoff_schedule(&attempts, Duration::from_secs(60));
-    assert_eq!(healed_index, 17);
-    assert_eq!(attempts.len(), 22);
+    let healed_index =
+        assert_partition_backoff_schedule(&attempts, Duration::from_secs(60), 17, 28);
+    assert_eq!(attempts.len(), healed_index + 5);
+    assert_eq!(engine.hangs(), 1, "first post-drop attempt hangs");
+    assert_eq!(
+        engine.refusals(),
+        healed_index - 2,
+        "refusals span the 60s partition after the hung attempt"
+    );
     let (rejected_seq, rejected_at) = attempts[healed_index];
     let (settling_seq, settling_at) = attempts[healed_index + 1];
     let (partial_seq, partial_at) = attempts[healed_index + 2];
@@ -834,16 +812,16 @@ async fn sixty_second_partition_partial_snapshot_stays_degraded_until_out_of_ran
         "OutOfRange resync must resubscribe from cursor 0 without sleeping"
     );
     assert_eq!(partial_seq, 0);
-    assert_eq!(
-        partial_at.saturating_duration_since(settling_at),
-        RECONNECT_FLOOR,
-        "post-OutOfRange refusal must back off from initial 100ms floor"
+    let post_resync_wait = partial_at.saturating_duration_since(settling_at);
+    assert!(
+        (RECONNECT_FLOOR..=RECONNECT_INITIAL_STEP).contains(&post_resync_wait),
+        "post-OutOfRange refusal must wait in [{RECONNECT_FLOOR:?}, {RECONNECT_INITIAL_STEP:?}], got {post_resync_wait:?}"
     );
     assert_eq!(refresh_rejected_seq, 1000);
-    assert_eq!(
-        refresh_rejected_at.saturating_duration_since(partial_at),
-        RECONNECT_FLOOR,
-        "applied partial snapshot must reset grown 200ms backoff back to 100ms floor"
+    let post_snapshot_wait = refresh_rejected_at.saturating_duration_since(partial_at);
+    assert!(
+        (RECONNECT_FLOOR..=RECONNECT_INITIAL_STEP).contains(&post_snapshot_wait),
+        "applied partial snapshot must reset grown 200ms step back into [{RECONNECT_FLOOR:?}, {RECONNECT_INITIAL_STEP:?}], got {post_snapshot_wait:?}"
     );
     assert_eq!(complete_zero_seq, 0);
     assert_eq!(
