@@ -573,7 +573,7 @@ impl Fields {
                 if prefix < span {
                     // Fewer hashes describe the tail, never pair them with the head.
                     let Ok(width) = usize::try_from(block_size) else {
-                        return WireEvent::Malformed("block_size");
+                        return WireEvent::WideToken(None);
                     };
                     if width == 0
                         || prefix < width

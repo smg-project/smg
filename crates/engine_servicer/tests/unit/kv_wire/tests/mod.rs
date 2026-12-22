@@ -183,6 +183,16 @@ fn wide_tokens_reject_boolean_cells_even_after_a_pad() {
 }
 
 #[test]
+fn wide_tokens_with_nonpositive_block_sizes_count_as_wide_drops() {
+    let batch = one(vec![
+        json!(["BlockStored", [1], null, [1, 1_u64 << 32], -1]),
+        json!(["BlockStored", [2], null, [1, 1_u64 << 32], 0]),
+    ]);
+    let (_, normalizer) = normalize_all(vec![batch]);
+    assert_eq!(normalizer.counts().dropped(DropReason::WideToken), 2);
+}
+
+#[test]
 fn wide_tokens_never_pair_a_tail_hash_with_prefix_tokens() {
     let pad = 1_u64 << 32;
     let legacy = |hashes: &[i64], ids: Value, width: usize| {
