@@ -1334,6 +1334,16 @@ impl RoutingMode {
             .chain(third.iter().map(String::as_str))
     }
 
+    /// The first URL declaring gRPC or ZMQ, in `urls` order, picks the transport; HTTP otherwise.
+    pub fn connection_mode(&self) -> ConnectionMode {
+        self.urls()
+            .find_map(|url| match ConnectionMode::from_url(url) {
+                mode @ (Some(ConnectionMode::Zmq) | Some(ConnectionMode::Grpc)) => mode,
+                _ => None,
+            })
+            .unwrap_or(ConnectionMode::Http)
+    }
+
     /// Get the effective prefill policy for PD mode
     /// Falls back to the main policy if no specific prefill policy is set
     pub fn get_prefill_policy<'a>(&'a self, main_policy: &'a PolicyConfig) -> &'a PolicyConfig {
@@ -3278,6 +3288,37 @@ mod tests {
             worker_urls: vec![],
         };
         assert_eq!(empty_regular.worker_count(), 0);
+    }
+
+    #[test]
+    fn test_routing_mode_connection_mode() {
+        let http_regular = RoutingMode::Regular {
+            worker_urls: vec!["http://worker1:8000".to_string()],
+        };
+        assert_eq!(http_regular.connection_mode(), ConnectionMode::Http);
+
+        let grpc_then_zmq = RoutingMode::EncodePrefillDecode {
+            encode_urls: vec![("grpc://encode:50051".to_string(), None)],
+            prefill_urls: vec![("ipc:///tmp/prefill.ipc".to_string(), None)],
+            decode_urls: vec!["http://decode:8001".to_string()],
+            encode_policy: None,
+            prefill_policy: None,
+            decode_policy: None,
+        };
+        assert_eq!(grpc_then_zmq.connection_mode(), ConnectionMode::Grpc);
+
+        let zmq_pd = RoutingMode::PrefillDecode {
+            prefill_urls: vec![("http://prefill:8000".to_string(), None)],
+            decode_urls: vec!["tcp://127.0.0.1:5555".to_string()],
+            prefill_policy: None,
+            decode_policy: None,
+        };
+        assert_eq!(zmq_pd.connection_mode(), ConnectionMode::Zmq);
+
+        let provider_http = RoutingMode::OpenAI {
+            worker_urls: vec!["https://provider.example".to_string()],
+        };
+        assert_eq!(provider_http.connection_mode(), ConnectionMode::Http);
     }
 
     #[test]

@@ -996,7 +996,9 @@ class TestParseRouterArgs:
     def test_zmq_startup_timeout_help_omits_none_default(self, use_prefix):
         """CustomHelpFormatter must not append (default: None) after (default: 3600)."""
         prefix = "--router-" if use_prefix else "--"
-        parser = argparse.ArgumentParser(formatter_class=CustomHelpFormatter)
+        parser = argparse.ArgumentParser(
+            formatter_class=lambda prog: CustomHelpFormatter(prog, width=10_000)
+        )
         RouterArgs.add_cli_args(parser, use_router_prefix=use_prefix)
         help_text = parser.format_help()
         match = re.search(

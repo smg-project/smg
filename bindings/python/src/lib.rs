@@ -796,18 +796,6 @@ fn parse_discovery(mapping: &Bound<'_, PyAny>) -> PyResult<Option<config::Discov
 }
 
 impl Router {
-    fn determine_connection_mode<'a>(
-        worker_urls: impl IntoIterator<Item = &'a str>,
-    ) -> ConnectionMode {
-        worker_urls
-            .into_iter()
-            .find_map(|url| match ConnectionMode::from_url(url) {
-                mode @ (Some(ConnectionMode::Zmq) | Some(ConnectionMode::Grpc)) => mode,
-                _ => None,
-            })
-            .unwrap_or(ConnectionMode::Http)
-    }
-
     fn effective_connection_mode(
         mode: &config::RoutingMode,
         epd_disaggregation: bool,
@@ -816,7 +804,7 @@ impl Router {
         if epd_disaggregation && matches!(backend, Some(BackendType::Sglang)) {
             ConnectionMode::Grpc
         } else {
-            Self::determine_connection_mode(mode.urls())
+            mode.connection_mode()
         }
     }
 
@@ -1302,7 +1290,7 @@ impl Router {
         let connection_mode =
             Self::effective_connection_mode(&mode, self.epd_disaggregation, self.backend.as_ref());
         // Over ZMQ, or for explicit SGLang EPD, an engine backend pins the startup workers'
-        // runtime; otherwise None keeps auto-detection. Mirrors `to_router_config` in
+        // runtime; otherwise None keeps auto-detection. Mirrors `routing_part` in
         // model_gateway/src/cli/configure.rs.
         let startup_worker_runtime_type = if matches!(connection_mode, ConnectionMode::Zmq)
             || (self.epd_disaggregation && matches!(self.backend, Some(BackendType::Sglang)))

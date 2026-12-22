@@ -516,8 +516,15 @@ class Router:
         for field in _DISCOVERY_FIELDS:
             del args_dict[field]
         args_dict.update(_discovery_arguments(args))
+        backend = backend_from_str(args_dict.get("backend"))
+        args_dict["backend"] = backend
+        is_provider = backend in (BackendType.Openai, BackendType.Anthropic, BackendType.Gemini)
         keep_for_controller = args.grand_central_address is not None
-        if not keep_for_controller and (args.pd_disaggregation or args.epd_disaggregation):
+        if (
+            not keep_for_controller
+            and not is_provider
+            and (args.pd_disaggregation or args.epd_disaggregation)
+        ):
             args_dict["worker_urls"] = []
         args_dict["policy"] = policy_from_str(args_dict["policy"])
         args_dict["encode_urls"] = (
@@ -542,9 +549,6 @@ class Router:
         args_dict["encode_policy"] = policy_from_str(args_dict["encode_policy"])
         args_dict["prefill_policy"] = policy_from_str(args_dict["prefill_policy"])
         args_dict["decode_policy"] = policy_from_str(args_dict["decode_policy"])
-
-        # Convert backend
-        args_dict["backend"] = backend_from_str(args_dict.get("backend"))
 
         # Convert history_backend to enum first
         history_backend_raw = args_dict.get("history_backend", "memory")

@@ -1080,3 +1080,48 @@ def test_print_policy_spec_pd_ignores_inactive_zmq_urls_for_transport(capfd, ina
     single_bindings = [b for b in printed["bindings"] if b.get("plan") is None]
     assert single_bindings, f"HTTP PD single-request binding dropped: {printed['bindings']}"
     assert printed == baseline
+
+
+@pytest.mark.parametrize("backend", ["openai", "anthropic", "gemini"])
+@pytest.mark.parametrize(
+    "disagg",
+    [
+        {"pd_disaggregation": True, "prefill_urls": [("ipc:///tmp/p", None)]},
+        {"epd_disaggregation": True, "encode_urls": [("ipc:///tmp/e", None)]},
+    ],
+)
+def test_provider_from_args_preserves_worker_urls_beside_disaggregation(
+    monkeypatch, backend, disagg
+):
+    """Provider mode wins over PD/EPD flags, so Router.from_args keeps its worker_urls."""
+    import smg.router as router_mod
+
+    captured = {}
+
+    def record_router(**kwargs):
+        captured.update(kwargs)
+        return _Router(**kwargs)
+
+    monkeypatch.setattr(router_mod, "_Router", record_router)
+    Router.from_args(
+        RouterArgs(
+            backend=backend,
+            worker_urls=["https://provider.example"],
+            **disagg,
+        )
+    )
+    assert captured["worker_urls"] == ["https://provider.example"]
+
+
+def test_provider_from_args_validates_worker_urls_beside_disaggregation():
+    """End-to-end Rust validation receives provider worker_urls even with --pd-disaggregation."""
+    with pytest.raises(ValueError, match="not-a-url"):
+        Router.from_args(
+            RouterArgs(
+                backend="openai",
+                worker_urls=["not-a-url"],
+                pd_disaggregation=True,
+                prefill_urls=[("ipc:///tmp/p", None)],
+                port=0,
+            )
+        ).start()

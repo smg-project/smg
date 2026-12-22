@@ -203,16 +203,6 @@ impl CliArgs {
         })
     }
 
-    fn determine_connection_mode(worker_urls: &[String]) -> ConnectionMode {
-        worker_urls
-            .iter()
-            .find_map(|url| match ConnectionMode::from_url(url) {
-                mode @ (Some(ConnectionMode::Zmq) | Some(ConnectionMode::Grpc)) => mode,
-                _ => None,
-            })
-            .unwrap_or(ConnectionMode::Http)
-    }
-
     fn selected_discovery_provider(&self) -> Option<DiscoveryProvider> {
         if self.discovery.service_discovery {
             Some(DiscoveryProvider::Kubernetes)
@@ -982,12 +972,6 @@ impl CliArgs {
             || self.discovery.slurm_partition.is_some()
     }
 
-    /// In the order the flags list them (encode, prefill, decode for the disaggregated modes): the
-    /// first url that declares a wire protocol decides the connection mode.
-    fn startup_worker_urls(mode: &RoutingMode) -> Vec<String> {
-        mode.urls().map(str::to_owned).collect()
-    }
-
     /// Over ZMQ the EngineCore handshake carries no engine identity, so the runtime cannot be
     /// probed and must be declared; HTTP/gRPC keep auto-detection (None).
     fn startup_worker_runtime_type(&self, connection_mode: ConnectionMode) -> Option<RuntimeType> {
@@ -1033,7 +1017,7 @@ impl CliArgs {
         if self.is_sglang_epd() {
             ConnectionMode::Grpc
         } else {
-            Self::determine_connection_mode(&Self::startup_worker_urls(mode))
+            mode.connection_mode()
         }
     }
 
