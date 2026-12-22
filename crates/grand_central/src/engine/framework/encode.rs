@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use super::{
     carries_a_column, column_fits, debug_assert_cells, debug_assert_indexed,
-    encode_classes::{number, DecodeClasses, EncoderClasses, EncoderFacts},
+    encode_classes::{number, DecodeClasses, EncoderClasses, EncoderFacts, EncoderOpen},
     reason_of, run_profile, shed, undecided, written, AllVetoed, Buffers, Engine, Filter as _,
     PairPools, PairSide, Plan, Planned, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
 };
@@ -768,23 +768,52 @@ impl Engine {
         let steered;
         let mut key_cx = encode_cx;
         let mut held_off = false;
-        let open = |cx: &Constraints<'_>, row: &Candidate| {
-            let hard = profile.hard_filters();
-            hard.into_iter().all(|f| f.keep(&encode_facts, row, cx))
-        };
         let lifted = Constraints {
             overload_lifted: true,
             ..*encode_cx
         };
-        let open_lifted = |row: &Candidate| open(&lifted, row);
+        let record_over = vetoed == AllVetoed::Steer && !encode_cx.overload_lifted;
+        let built_in = self.row_tests[usize::from(index)].is_some();
+        let classify = |row: &Candidate| {
+            let mut hard = profile.hard_filters();
+            let total = hard.len();
+            while let Some(f) = hard.next() {
+                if !f.keep(&encode_facts, row, encode_cx) {
+                    if !record_over
+                        || !row.health.overloaded
+                        || !f.keep(&encode_facts, row, &lifted)
+                    {
+                        return EncoderOpen::Rejected;
+                    }
+                    let rem = hard.len();
+                    if rem == 0 {
+                        return EncoderOpen::OverloadedReady;
+                    }
+                    if built_in {
+                        return if hard.all(|r| r.keep(&encode_facts, row, &lifted)) {
+                            EncoderOpen::OverloadedReady
+                        } else {
+                            EncoderOpen::Rejected
+                        };
+                    }
+                    return EncoderOpen::OverloadedDeferred((total - rem) as u32);
+                }
+            }
+            EncoderOpen::Open
+        };
+        let open_tail = |row: &Candidate, skip: u32| {
+            profile
+                .hard_filters()
+                .skip(skip as usize)
+                .all(|f| f.keep(&encode_facts, row, &lifted))
+        };
         if needs {
             let any_member = side.encoders.read(
                 encode.encoders,
                 encode.facts,
                 encode_cx.places,
                 |at, row, of| wanted.takes(at, row, of),
-                |row| open(encode_cx, row),
-                vetoed == AllVetoed::Steer && !encode_cx.overload_lifted,
+                classify,
             );
             if let Some(places) = encode_cx.places {
                 let mut at_places = reached(&encode, Some(places)).peekable();
@@ -809,7 +838,7 @@ impl Engine {
                     *room = turned_away(ShedReason::Saturated, stage, bare);
                     return;
                 }
-                let opened = side.encoders.read_lifted(encode.encoders, open_lifted);
+                let opened = side.encoders.read_lifted(encode.encoders, open_tail);
                 if !opened {
                     *room = gap(encode_gap(&encode, &wanted, any_member));
                     return;
@@ -881,7 +910,7 @@ impl Engine {
         let (oc, mut cx, mut decode_cx) = (cx, cx, decode_cx);
         let (prefill_held, decode_held);
         let (mut widened, mut prefill_narrowed) = (false, !every_prefill);
-        let widen = |enc: &mut EncoderClasses| enc.widen_overloaded(encode.encoders, open_lifted);
+        let widen = |enc: &mut EncoderClasses| enc.widen_overloaded(encode.encoders, open_tail);
         let admit_widened = |enc: &EncoderClasses, prefill_places: &mut Vec<u32>| {
             let narrowed = !encode
                 .prefill_classes
@@ -893,12 +922,42 @@ impl Engine {
             }
             Some(narrowed)
         };
+        let mut over_admits = false;
         if !every_prefill {
-            let open = side.encoders.open();
-            let serves = |at: u32| open.holds(class_of(at as usize));
             let whole = pools.prefills.len();
-            let admitted = admitted_places(&mut side.prefill_places, whole, cx.places, serves);
-            if admitted.is_none() {
+            let track = lift && side.encoders.can_widen();
+            let deferred = track && side.encoders.has_deferred();
+            side.prefill_places.clear();
+            let visit = |at: u32| {
+                let c = class_of(at as usize);
+                if side.encoders.open().holds(c) {
+                    side.prefill_places.push(at);
+                } else if side.prefill_places.is_empty()
+                    && track
+                    && (!over_admits || deferred)
+                    && side.encoders.note_over_match(c)
+                {
+                    over_admits = true;
+                }
+            };
+            let rows = (0..whole).map_while(|at| u32::try_from(at).ok());
+            let held_off = if let Some(stated) = cx.places {
+                super::places::debug_assert_ascending(stated);
+                stated
+                    .iter()
+                    .copied()
+                    .take_while(|&at| (at as usize) < whole)
+                    .for_each(visit);
+                let names_a_row = stated.first().is_some_and(|&at| (at as usize) < whole);
+                let open = side.encoders.open();
+                side.prefill_places.is_empty()
+                    && names_a_row
+                    && rows.into_iter().any(|at| open.holds(class_of(at as usize)))
+            } else {
+                rows.for_each(visit);
+                false
+            };
+            if held_off {
                 widened = lift && side.encoders.can_widen() && widen(&mut side.encoders);
                 let Some(narrowed) = widened
                     .then(|| admit_widened(&side.encoders, &mut side.prefill_places))
@@ -1000,22 +1059,13 @@ impl Engine {
                     !widened && may_widen && prefill_narrowed && side.prefill_places.is_empty();
                 if blocked && r.reason == ShedReason::NoEndpoints && r.emptied_by == NO_STAGE {
                     std::hint::cold_path();
-                    let classes = encode.prefill_classes;
-                    let any = oc.places.map_or(!classes.is_empty(), |p| {
-                        p.first().is_some_and(|&i| (i as usize) < classes.len())
-                    });
-                    if any && widen(&mut side.encoders) {
-                        let serves = |c| side.encoders.serves_widened(c);
-                        let admits = match oc.places {
-                            None => classes.iter().copied().any(serves),
-                            Some(p) => p
-                                .iter()
-                                .map_while(|&i| classes.get(i as usize).copied())
-                                .any(serves),
-                        };
-                        if admits {
-                            r.emptied_by = stage;
-                        }
+                    let admits = over_admits
+                        || (side.encoders.has_deferred()
+                            && side
+                                .encoders
+                                .admits_matched_deferred(encode.encoders, open_tail));
+                    if admits {
+                        r.emptied_by = stage;
                     }
                 }
             }

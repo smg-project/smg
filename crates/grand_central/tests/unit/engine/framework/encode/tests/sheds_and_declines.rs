@@ -1740,7 +1740,8 @@ fn populated_epd_closed_decode_plugin_failure_attributes_to_plugin_when_widening
     );
     assert!(placed.encoders().is_empty());
 
-    bed.encoders[1] = unready(overloaded(row(1, Role::Encode, 0, 0)));
+    bed.encoders[1] = overloaded(unready(row(1, Role::Encode, 0, 0)));
+    assert!(bed.encoders[1].health.overloaded && !bed.encoders[1].health.healthy);
     let (decision, _) = bed.decide_with(&steering);
     assert_eq!(
         shed_of(&decision),
@@ -1769,6 +1770,182 @@ fn populated_epd_closed_decode_plugin_failure_attributes_to_plugin_when_widening
         shed_of(&decision),
         (ShedReason::NoEndpoints, NO_STAGE),
         "genuinely empty prefill pool keeps NO_STAGE"
+    );
+}
+
+#[cfg(any(feature = "wasm", feature = "controller"))]
+#[test]
+fn closed_decode_plugin_diagnosis_reuses_single_pass_eligibility() {
+    #[derive(Debug)]
+    struct RejectsPosition(u32);
+
+    impl framework::Filter for RejectsPosition {
+        fn name(&self) -> &'static str {
+            "rejects-position"
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
+            c.position != self.0
+        }
+    }
+
+    let plugin = FailsFromScope::new(1);
+    let registry = plugin.registry();
+    let mut spec = document();
+    spec.profiles
+        .get_mut("decode")
+        .expect("decode")
+        .filter
+        .push("fails-closed".into());
+
+    let asked = Arc::new(AtomicU32::new(0));
+    let mut leading = spec.validate_in(&registry, &[]).expect("valid leading");
+    let enc = encode_profile(&leading).expect("encode profile") as usize;
+    own(&mut leading.profiles[enc])
+        .filters
+        .insert(0, Box::new(CountsItsAsks(Arc::clone(&asked))));
+    refold(&mut leading);
+
+    let mut bed = Bed::new();
+    bed.encoders = vec![
+        row(0, Role::Encode, 0, 0),
+        overloaded(row(1, Role::Encode, 0, 0)),
+    ];
+    bed.facts = vec![pushing(1), pushing(2)];
+    bed.prefills = vec![
+        row(0, Role::Prefill, 1, 0),
+        row(1, Role::Prefill, 1, 0),
+        row(2, Role::Prefill, 1, 0),
+    ];
+    bed.prefill_classes = vec![99, 99, 2];
+    bed.decodes = vec![row(0, Role::Decode, 1, 0)];
+
+    let (decision, placed) = bed.decide_with(&leading);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, "fails-closed"),
+        "last caller-allowed prefill served by overloaded encoder attributes refusal to plugin"
+    );
+    assert!(placed.encoders().is_empty());
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        2,
+        "fail-closed refusal must not rerun hard filters on overloaded encoders"
+    );
+
+    asked.store(0, Ordering::Relaxed);
+    let (facts, _) = bed.asked();
+    let open = Constraints::default();
+    let only_unserved = Constraints {
+        places: Some(&[0]),
+        ..Constraints::default()
+    };
+    let (decision, _) = decide_under(
+        &bed,
+        &leading,
+        &facts,
+        bed.pools(),
+        [&only_unserved, &open, &open],
+    );
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, NO_STAGE),
+        "unstated prefill served by overloaded encoder must not leak past caller places"
+    );
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        2,
+        "unmatched caller places must not rerun encoder hard filters"
+    );
+
+    asked.store(0, Ordering::Relaxed);
+    bed.encoders[1] = overloaded(unready(row(1, Role::Encode, 0, 0)));
+    assert!(bed.encoders[1].health.overloaded && !bed.encoders[1].health.healthy);
+    let (decision, _) = bed.decide_with(&leading);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, NO_STAGE),
+        "unready overloaded encoder fails health in the first pass and keeps NO_STAGE"
+    );
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        2,
+        "unready overloaded encoder must not trigger a lifted hard-filter rerun"
+    );
+
+    let mut reversed_spec = spec.clone();
+    reversed_spec
+        .profiles
+        .get_mut("encode")
+        .expect("encode")
+        .filter = vec!["not-overloaded".into(), "healthy".into()];
+    let reversed = reversed_spec
+        .validate_in(&registry, &[])
+        .expect("valid reversed");
+    let (decision, _) = bed.decide_with(&reversed);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, NO_STAGE),
+        "reversed built-in filter order still rejects unready overloaded encoder"
+    );
+    bed.encoders[1] = overloaded(row(1, Role::Encode, 0, 0));
+    let (decision, _) = bed.decide_with(&reversed);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, "fails-closed"),
+        "reversed built-in filter order still attributes healthy overloaded encoder to plugin"
+    );
+
+    asked.store(0, Ordering::Relaxed);
+    let mut trailing = spec.validate_in(&registry, &[]).expect("valid trailing");
+    let enc = encode_profile(&trailing).expect("encode profile") as usize;
+    own(&mut trailing.profiles[enc])
+        .filters
+        .push(Box::new(CountsItsAsks(Arc::clone(&asked))));
+    refold(&mut trailing);
+
+    bed.encoders.push(overloaded(row(2, Role::Encode, 0, 0)));
+    bed.facts.push(pushing(3));
+    let (decision, _) = bed.decide_with(&trailing);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, "fails-closed"),
+        "deferred trailing filter attributes matched overloaded class to plugin"
+    );
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        2,
+        "deferred check evaluates only matched class 2 encoder (1 open + 1 matched), skipping class 3"
+    );
+
+    asked.store(0, Ordering::Relaxed);
+    bed.encoders.push(unready(row(3, Role::Encode, 0, 0)));
+    bed.facts.push(pushing(99));
+    bed.prefill_classes = vec![99, 99, 99];
+    let (decision, _) = bed.decide_with(&trailing);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, NO_STAGE),
+        "unmatched prefill classes keep NO_STAGE"
+    );
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        1,
+        "no caller-allowed prefill matched an overload class, so trailing filter skips overloaded encoders"
+    );
+
+    let mut rejects_class2 = spec.validate_in(&registry, &[]).expect("valid rejecting");
+    let enc = encode_profile(&rejects_class2).expect("encode profile") as usize;
+    own(&mut rejects_class2.profiles[enc])
+        .filters
+        .push(Box::new(RejectsPosition(1)));
+    refold(&mut rejects_class2);
+    bed.prefill_classes = vec![99, 99, 2];
+    let (decision, _) = bed.decide_with(&rejects_class2);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, NO_STAGE),
+        "trailing filter rejecting matched class 2 while accepting unmatched class 3 keeps NO_STAGE"
     );
 }
 

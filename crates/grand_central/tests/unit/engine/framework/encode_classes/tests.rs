@@ -1,4 +1,4 @@
-use super::{hands_to, DecodeClasses, EncodeClasses, EncodeMember, EncoderClasses};
+use super::{hands_to, DecodeClasses, EncodeClasses, EncodeMember, EncoderClasses, EncoderOpen};
 use crate::{
     engine::EncoderFacts,
     store::{EncodeHandoff, EncodeOffer},
@@ -450,6 +450,14 @@ fn read_tracks_reachable_overload_only_classes_in_one_pass_without_extra_reads()
         references: false,
     };
 
+    let classify = |row: &Candidate| {
+        if row.health.overloaded {
+            EncoderOpen::OverloadedReady
+        } else {
+            EncoderOpen::Open
+        }
+    };
+
     let mut classes = EncoderClasses::default();
     let encoders = [
         encoder(0, false),
@@ -466,9 +474,8 @@ fn read_tracks_reachable_overload_only_classes_in_one_pass_without_extra_reads()
         |_, _, _| true,
         |row| {
             open_asks.set(open_asks.get() + 1);
-            !row.health.overloaded
+            classify(row)
         },
-        true,
     );
     assert!(any);
     assert_eq!(
@@ -505,9 +512,8 @@ fn read_tracks_reachable_overload_only_classes_in_one_pass_without_extra_reads()
         |_, _, _| true,
         |row| {
             open_asks.set(open_asks.get() + 1);
-            !row.health.overloaded
+            classify(row)
         },
-        true,
     );
     assert_eq!(open_asks.get(), 2);
     assert!(classes.opened().is_empty());
@@ -527,9 +533,8 @@ fn read_tracks_reachable_overload_only_classes_in_one_pass_without_extra_reads()
         |_, _, _| true,
         |row| {
             open_asks.set(open_asks.get() + 1);
-            !row.health.overloaded
+            classify(row)
         },
-        true,
     );
     assert_eq!(open_asks.get(), 3);
     assert_eq!(classes.opened(), [1]);
@@ -537,6 +542,10 @@ fn read_tracks_reachable_overload_only_classes_in_one_pass_without_extra_reads()
     assert!(
         !classes.can_widen(),
         "overloaded class seen before an open encoder of the same class cannot widen"
+    );
+    assert!(
+        !classes.note_over_match(1),
+        "class opened after an overloaded peer is removed from overload-only bits"
     );
 
     let big_encoders: Vec<_> = (0u32..130).map(|at| encoder(at, at > 0)).collect();
@@ -549,9 +558,8 @@ fn read_tracks_reachable_overload_only_classes_in_one_pass_without_extra_reads()
         |_, _, _| true,
         |row| {
             open_asks.set(open_asks.get() + 1);
-            !row.health.overloaded
+            classify(row)
         },
-        true,
     );
     assert_eq!(open_asks.get(), 2);
     assert_eq!(classes.opened(), [0]);
@@ -564,8 +572,7 @@ fn read_tracks_reachable_overload_only_classes_in_one_pass_without_extra_reads()
         &[fact(u32::MAX), fact(u32::MAX)],
         None,
         |_, _, _| true,
-        |row| !row.health.overloaded,
-        true,
+        classify,
     );
     assert!(!classes.can_widen());
     classes.read(
@@ -573,17 +580,17 @@ fn read_tracks_reachable_overload_only_classes_in_one_pass_without_extra_reads()
         &[fact(u32::MAX - 1), fact(u32::MAX)],
         None,
         |_, _, _| true,
-        |row| !row.health.overloaded,
-        true,
+        classify,
     );
     assert!(classes.can_widen());
+    assert!(classes.note_over_match(u32::MAX - 1));
+    assert!(!classes.note_over_match(u32::MAX));
     classes.read(
         &[encoder(0, false)],
         &[fact(1)],
         None,
         |_, _, _| true,
-        |row| !row.health.overloaded,
-        true,
+        classify,
     );
     assert!(
         !classes.can_widen(),
@@ -605,19 +612,19 @@ fn sparse_overloaded_peers_sharing_open_class_avoid_duplicate_entries_and_scans(
         handoff: EncodeHandoff::Push,
         references: false,
     };
+    let classify = |row: &Candidate| {
+        if row.health.overloaded {
+            EncoderOpen::OverloadedReady
+        } else {
+            EncoderOpen::Open
+        }
+    };
 
     let peers = 64u32;
     let mut classes = EncoderClasses::default();
     let encoders: Vec<_> = (0..=peers).map(|at| encoder(at, at > 0)).collect();
     let facts: Vec<_> = (0..=peers).map(|_| fact(u32::MAX)).collect();
-    let any = classes.read(
-        &encoders,
-        &facts,
-        None,
-        |_, _, _| true,
-        |row| !row.health.overloaded,
-        true,
-    );
+    let any = classes.read(&encoders, &facts, None, |_, _, _| true, classify);
     assert!(any);
     assert!(!classes.can_widen());
     assert_eq!(classes.opened(), [0]);
@@ -632,14 +639,7 @@ fn sparse_overloaded_peers_sharing_open_class_avoid_duplicate_entries_and_scans(
     );
 
     let reverse: Vec<_> = (0..=peers).map(|at| encoder(at, at < peers)).collect();
-    classes.read(
-        &reverse,
-        &facts,
-        None,
-        |_, _, _| true,
-        |row| !row.health.overloaded,
-        true,
-    );
+    classes.read(&reverse, &facts, None, |_, _, _| true, classify);
     assert!(!classes.can_widen());
     assert_eq!(classes.opened(), [peers]);
     assert!(
@@ -651,17 +651,10 @@ fn sparse_overloaded_peers_sharing_open_class_avoid_duplicate_entries_and_scans(
     let disjoint_facts: Vec<_> = (0..=peers)
         .map(|at| fact(if at == 0 { u32::MAX } else { u32::MAX - 1 }))
         .collect();
-    classes.read(
-        &encoders,
-        &disjoint_facts,
-        None,
-        |_, _, _| true,
-        |row| !row.health.overloaded,
-        true,
-    );
+    classes.read(&encoders, &disjoint_facts, None, |_, _, _| true, classify);
     assert!(classes.can_widen());
     assert!(classes.far_over.is_empty());
-    assert!(classes.widen_overloaded(&encoders, |_| true));
+    assert!(classes.widen_overloaded(&encoders, |_, _| panic!("verified skips tail")));
     assert_eq!(
         classes.far_over,
         [u32::MAX - 1],
@@ -673,16 +666,9 @@ fn sparse_overloaded_peers_sharing_open_class_avoid_duplicate_entries_and_scans(
 
     let all_over: Vec<_> = (0..peers).map(|at| encoder(at, true)).collect();
     let all_facts: Vec<_> = (0..peers).map(|_| fact(u32::MAX)).collect();
-    classes.read(
-        &all_over,
-        &all_facts,
-        None,
-        |_, _, _| true,
-        |row| !row.health.overloaded,
-        true,
-    );
+    classes.read(&all_over, &all_facts, None, |_, _, _| true, classify);
     assert!(!classes.any_open());
-    assert!(classes.read_lifted(&all_over, |_| true));
+    assert!(classes.read_lifted(&all_over, |_, _| panic!("verified skips tail")));
     assert_eq!(classes.opened().len(), peers as usize);
     assert_eq!(classes.far_open, [u32::MAX]);
 }

@@ -231,6 +231,16 @@ pub(super) fn number(from: &[u32], mask: &[u32], numbered: &mut Vec<u32>) {
     }
 }
 
+const VERIFIED: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EncoderOpen {
+    Open,
+    OverloadedReady,
+    OverloadedDeferred(u32),
+    Rejected,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct EncoderClasses {
     open: ClassBits,
@@ -242,8 +252,10 @@ pub(super) struct EncoderClasses {
     far_states: FxHashMap<u32, bool>,
     opened: Vec<u32>,
     overloaded: Vec<u32>,
-    over_classes: Vec<u32>,
+    over_classes: Vec<(u32, u32)>,
     widens: bool,
+    over_dense: bool,
+    has_deferred: bool,
 }
 
 impl EncoderClasses {
@@ -256,8 +268,7 @@ impl EncoderClasses {
         facts: &[EncoderFacts],
         places: Option<&[u32]>,
         takes: impl Fn(usize, &Candidate, EncoderFacts) -> bool,
-        open: impl Fn(&Candidate) -> bool,
-        record_overloaded: bool,
+        classify: impl Fn(&Candidate) -> EncoderOpen,
     ) -> bool {
         let width = encoders.len() + 1;
         self.open.reset(width);
@@ -271,7 +282,7 @@ impl EncoderClasses {
         self.overloaded.clear();
         self.over_classes.clear();
         let word_cap = self.open.words().len();
-        let (mut over_reset, mut over_only) = (false, 0u32);
+        let (mut over_reset, mut over_only, mut has_deferred) = (false, 0u32, false);
         let mut allowed = places.inspect(|p| super::places::debug_assert_ascending(p));
         for (at, (row, of)) in (0u32..).zip(encoders.iter().zip(facts)) {
             let reached = allowed.as_mut().is_none_or(|rest| {
@@ -289,7 +300,8 @@ impl EncoderClasses {
                     continue;
                 }
                 let was_open = self.open.has(of.class);
-                if open(row) {
+                let state = classify(row);
+                if matches!(state, EncoderOpen::Open) {
                     self.opened.push(at);
                     if !self.open.insert(of.class) {
                         let prev = self.far_states.insert(of.class, true);
@@ -297,10 +309,18 @@ impl EncoderClasses {
                             self.far_open.push(of.class);
                             over_only -= u32::from(prev == Some(false));
                         }
-                    } else if !was_open && over_reset && self.over.has(of.class) {
+                    } else if !was_open && over_reset && self.over.remove(of.class) {
                         over_only -= 1;
                     }
-                } else if record_overloaded && row.health.overloaded && !was_open {
+                } else if !was_open {
+                    let skip = match state {
+                        EncoderOpen::OverloadedReady => VERIFIED,
+                        EncoderOpen::OverloadedDeferred(skip) => {
+                            debug_assert!(skip < VERIFIED);
+                            skip
+                        }
+                        EncoderOpen::Open | EncoderOpen::Rejected => continue,
+                    };
                     if (of.class as usize / 64) < word_cap {
                         if !over_reset {
                             self.over.reset(width);
@@ -313,28 +333,36 @@ impl EncoderClasses {
                     } else if self.far_states.insert(of.class, false).is_none() {
                         over_only += 1;
                     }
+                    has_deferred |= skip != VERIFIED;
                     self.overloaded.push(at);
-                    self.over_classes.push(of.class);
+                    self.over_classes.push((of.class, skip));
                 }
             }
         }
         self.far_open.sort_unstable();
         self.far_member.sort_unstable();
+        self.over_dense = over_reset;
+        self.has_deferred = has_deferred && over_only > 0;
         self.widens = over_only > 0;
         any_member
     }
 
-    /// `open` is asked with the overload veto lifted over recorded overloaded encoders.
+    /// `open_tail` runs any hard filters deferred past the overload veto on recorded encoders.
     #[cold]
     #[inline(never)]
     pub(super) fn read_lifted(
         &mut self,
         encoders: &[Candidate],
-        open: impl Fn(&Candidate) -> bool,
+        open_tail: impl Fn(&Candidate, u32) -> bool,
     ) -> bool {
         self.widens = false;
-        for (at, class) in self.overloaded.drain(..).zip(self.over_classes.drain(..)) {
-            if encoders.get(at as usize).is_some_and(&open) {
+        self.over_dense = false;
+        self.has_deferred = false;
+        for (at, (class, skip)) in self.overloaded.drain(..).zip(self.over_classes.drain(..)) {
+            let kept = encoders
+                .get(at as usize)
+                .is_some_and(|row| skip == VERIFIED || open_tail(row, skip));
+            if kept {
                 self.opened.push(at);
                 if !self.open.insert(class) {
                     self.far_open.push(class);
@@ -346,30 +374,38 @@ impl EncoderClasses {
         self.any_open()
     }
 
-    /// Evaluates lifted hard filters once over overloaded encoders outside `open()`; leaves
-    /// `open()` and `opened()` intact.
+    /// Evaluates any deferred lifted hard filters once over overloaded encoders outside `open()`;
+    /// leaves `open()` and `opened()` intact.
     #[cold]
     #[inline(never)]
     pub(super) fn widen_overloaded(
         &mut self,
         encoders: &[Candidate],
-        open: impl Fn(&Candidate) -> bool,
+        open_tail: impl Fn(&Candidate, u32) -> bool,
     ) -> bool {
         self.widens = false;
+        self.over_dense = false;
+        self.has_deferred = false;
+        self.far_over.clear();
         let (open_words, far_open) = (self.open.words(), &self.far_open);
-        let (over, far_over) = (&mut self.over, &mut self.far_over);
+        let (over, far_over, over_dense) =
+            (&mut self.over, &mut self.far_over, &mut self.over_dense);
         let (mut any, mut classes) = (false, self.over_classes.drain(..));
         self.overloaded.retain(|&at| {
-            let class = classes.next().unwrap_or(0);
+            let (class, skip) = classes.next().unwrap_or((0, VERIFIED));
             let keep = !holds_in(open_words, far_open, class)
-                && encoders.get(at as usize).is_some_and(&open);
+                && encoders
+                    .get(at as usize)
+                    .is_some_and(|row| skip == VERIFIED || open_tail(row, skip));
             if keep {
-                if !any {
-                    over.reset(encoders.len() + 1);
-                    far_over.clear();
-                    any = true;
-                }
-                if !over.insert(class) {
+                any = true;
+                if (class as usize / 64) < open_words.len() {
+                    if !*over_dense {
+                        over.reset(open_words.len() * 64);
+                        *over_dense = true;
+                    }
+                    over.insert(class);
+                } else {
                     far_over.push(class);
                 }
             }
@@ -384,8 +420,58 @@ impl EncoderClasses {
         self.widens
     }
 
+    pub(super) fn has_deferred(&self) -> bool {
+        self.has_deferred
+    }
+
+    pub(super) fn note_over_match(&mut self, class: u32) -> bool {
+        let dense = (class as usize / 64) < self.open.words().len();
+        if !self.has_deferred {
+            return if dense {
+                self.over_dense && self.over.has(class)
+            } else {
+                self.far_states.get(&class) == Some(&false)
+            };
+        }
+        let matched = if dense {
+            self.over_dense && self.over.remove(class)
+        } else {
+            self.far_states
+                .get_mut(&class)
+                .is_some_and(|open| !std::mem::replace(open, true))
+        };
+        if matched {
+            self.far_over.push(class);
+        }
+        false
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn admits_matched_deferred(
+        &mut self,
+        encoders: &[Candidate],
+        open_tail: impl Fn(&Candidate, u32) -> bool,
+    ) -> bool {
+        if self.far_over.is_empty() {
+            return false;
+        }
+        self.far_over.sort_unstable();
+        self.overloaded
+            .iter()
+            .zip(&self.over_classes)
+            .any(|(&at, &(class, skip))| {
+                self.far_over.binary_search(&class).is_ok()
+                    && encoders
+                        .get(at as usize)
+                        .is_some_and(|row| skip == VERIFIED || open_tail(row, skip))
+            })
+    }
+
     pub(super) fn serves_widened(&self, class: u32) -> bool {
-        self.open().holds(class) || holds(&self.over, &self.far_over, class)
+        self.open().holds(class)
+            || (self.over_dense && self.over.has(class))
+            || self.far_over.binary_search(&class).is_ok()
     }
 
     #[inline(always)]

@@ -2192,6 +2192,16 @@ impl ClassBits {
         true
     }
 
+    fn remove(&mut self, class: u32) -> bool {
+        let Some(word) = self.words.get_mut(class as usize / 64) else {
+            return false;
+        };
+        let bit = 1 << (class % 64);
+        let had = *word & bit != 0;
+        *word &= !bit;
+        had
+    }
+
     fn has(&self, class: u32) -> bool {
         Self::has_in(&self.words, class)
     }

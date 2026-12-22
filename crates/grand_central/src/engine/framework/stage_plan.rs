@@ -113,6 +113,22 @@ impl<'a> Iterator for HardFilters<'a> {
             Self::Indexed(filters, indices) => indices.next().map(|&i| &*filters[i as usize]),
         }
     }
+
+    #[inline(always)]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl ExactSizeIterator for HardFilters<'_> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        match self {
+            Self::Slice(iter) => iter.len(),
+            Self::Indexed(_, indices) => indices.len(),
+        }
+    }
 }
 
 #[cold]
