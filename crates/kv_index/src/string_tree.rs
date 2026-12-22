@@ -254,6 +254,14 @@ fn get_epoch() -> u64 {
     EPOCH_COUNTER.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Ceiling for syncing `EPOCH_COUNTER` from snapshots so near-`u64::MAX` epochs cannot wrap.
+const MAX_SYNCED_EPOCH: u64 = u64::MAX / 2;
+
+#[inline]
+fn synced_epoch_after(epoch: u64) -> Option<u64> {
+    (epoch < MAX_SYNCED_EPOCH).then(|| epoch + 1)
+}
+
 struct Node {
     /// Children nodes indexed by first character.
     /// Using custom hasher optimized for char keys.
@@ -361,6 +369,10 @@ struct MutationQuiesce {
 struct MutationGuard<'a> {
     quiesce: &'a MutationQuiesce,
 }
+
+trait MutationProof {}
+impl MutationProof for MutationGuard<'_> {}
+impl MutationProof for &MutationGuard<'_> {}
 
 impl Drop for MutationGuard<'_> {
     fn drop(&mut self) {
@@ -1071,10 +1083,10 @@ impl Tree {
             self.touch_sampled_registered(match_curr, &matched_key);
             return result;
         };
-        let _mutation = self.enter_mutation();
+        let mutation = self.enter_mutation();
         let same_tenant = matched_key.as_ref() == tenant;
         if !(same_tenant && remaining.is_empty()) {
-            Self::touch_sampled(match_curr, &matched_key, || None);
+            Self::touch_sampled(match_curr, &matched_key, || &mutation);
         }
         let tenant_id = if same_tenant {
             matched_key
@@ -1151,11 +1163,12 @@ impl Tree {
         result
     }
 
+    /// `enter` runs only on sampled hits and must prove a `MutationGuard` on this tree.
     #[inline]
-    fn touch_sampled<'a>(
+    fn touch_sampled<G: MutationProof>(
         node: &NodeRef,
         tenant: &TenantKey,
-        enter: impl FnOnce() -> Option<MutationGuard<'a>>,
+        enter: impl FnOnce() -> G,
     ) {
         // Touch only 1 in 8 to keep tenant-map contention low, and skip the synthetic "empty"
         // tenant so it never enters the tree.
@@ -1170,7 +1183,7 @@ impl Tree {
 
     #[inline(never)]
     fn touch_sampled_registered(&self, node: &NodeRef, tenant: &TenantKey) {
-        Self::touch_sampled(node, tenant, || Some(self.enter_mutation()));
+        Self::touch_sampled(node, tenant, || self.enter_mutation());
     }
 
     #[inline]
@@ -1766,8 +1779,9 @@ impl Tree {
     ///
     /// # Concurrency
     ///
-    /// Captures a consistent point-in-time view via up to 8 optimistic tries;
-    /// under sustained writes, the fallback stalls new mutations for the full capture.
+    /// Captures a consistent point-in-time view via up to 8 optimistic tries. Lookup touches
+    /// register as mutations, so sustained lookups alone can exhaust the tries; the fallback
+    /// then stalls new writes and those lookups for the full capture.
     pub fn snapshot(&self) -> TreeSnapshot {
         let mut remote_nodes = Self::clone_remote_for_merge(self);
         let mut nodes = Vec::with_capacity(remote_nodes.len());
@@ -2243,10 +2257,11 @@ impl Tree {
 
         let nodes = &snapshot.nodes;
         let mut idx = 0usize;
+        let mut next_epoch = None;
         #[expect(clippy::expect_used, reason = "a fresh tree's root is unshared")]
         let root = Arc::get_mut(&mut tree.root).expect("a fresh tree's root is unshared");
         root.text = RwLock::new(NodeText::new(&nodes[0].edge));
-        let root_children = tree.populate_restored_node(&tree.root, &nodes[idx]);
+        let root_children = tree.populate_restored_node(&tree.root, &nodes[idx], &mut next_epoch);
         idx += 1;
 
         let mut stack: Vec<(NodeRef, u32)> = Vec::new();
@@ -2282,7 +2297,7 @@ impl Tree {
                 tree.release_tenant_counts(&replaced);
             }
 
-            let child_count = tree.populate_restored_node(&child_node, child_snap);
+            let child_count = tree.populate_restored_node(&child_node, child_snap, &mut next_epoch);
             idx += 1;
 
             if child_count > 0 {
@@ -2290,12 +2305,22 @@ impl Tree {
             }
         }
 
+        if let Some(next) = next_epoch {
+            EPOCH_COUNTER.fetch_max(next, Ordering::Relaxed);
+        }
+
         tree
     }
 
-    fn populate_restored_node(&self, target: &NodeRef, snap_node: &SnapshotNode) -> u32 {
+    fn populate_restored_node(
+        &self,
+        target: &NodeRef,
+        snap_node: &SnapshotNode,
+        next_epoch: &mut Option<u64>,
+    ) -> u32 {
         let edge_chars = target.text.read().char_count();
         for (tenant_str, epoch) in &snap_node.tenants {
+            *next_epoch = (*next_epoch).max(synced_epoch_after(*epoch));
             let tenant_id = intern_tenant(tenant_str);
             let listed_before = target
                 .tenant_last_access_time
@@ -2336,8 +2361,8 @@ impl Tree {
     }
 
     /// Merge another tree into this tree from one consistent capture of `remote` (remote wins on a
-    /// newer epoch). After 8 tries that each meet a write to `remote` in flight, the capture blocks
-    /// new writes to `remote` until the in-flight ones finish and the capture ends.
+    /// newer epoch). After 8 tries that meet an in-flight write or lookup touch on `remote`, the
+    /// capture stalls new writes and touching lookups on `remote` until capture ends.
     pub fn merge_tree(&self, remote: &Tree) {
         if Arc::ptr_eq(&self.root, &remote.root) {
             return;
@@ -2394,11 +2419,6 @@ impl Tree {
         while cursor < nodes.len() {
             captured.clear();
             for entry in &sources[cursor].children {
-                if let Some((started, expected)) = abort_if_moved {
-                    if started.load(Ordering::Relaxed) != expected {
-                        return None;
-                    }
-                }
                 let key = *entry.key();
                 let source = Arc::clone(entry.value());
                 let text_guard = source.text.read();
@@ -2410,6 +2430,11 @@ impl Tree {
                     .clone()
                     .filter(|t| tenants.contains_key(t));
                 drop(text_guard);
+                if let Some((started, expected)) = abort_if_moved {
+                    if started.load(Ordering::Relaxed) != expected {
+                        return None;
+                    }
+                }
                 captured.push(CapturedChild {
                     key,
                     source,

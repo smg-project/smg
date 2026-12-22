@@ -5875,6 +5875,7 @@ fn snapshot_concurrent_split_purge_evict_and_child_insert_preserve_invariants() 
     tree.insert_text("bcde", "t_b");
     let blk = Arc::clone(tree.root.children.get(&'0').unwrap().value());
     let tgt = Arc::clone(tree.root.children.get(&'b').unwrap().value());
+    assert_eq!(Arc::strong_count(&blk), 2);
     let done = AtomicBool::new(false);
     let snap = thread::scope(|scope| {
         let hold = blk.text.write();
@@ -5883,9 +5884,7 @@ fn snapshot_concurrent_split_purge_evict_and_child_insert_preserve_invariants() 
             tree.snapshot()
         });
         assert!(
-            wait_until(|| {
-                tree.root.children.try_get_mut(&'0').is_locked() || done.load(Ordering::Acquire)
-            }),
+            wait_until(|| Arc::strong_count(&blk) >= 3 || done.load(Ordering::Acquire)),
             "snapshot did not park on '0' text lock"
         );
         assert!(!done.load(Ordering::Acquire));
@@ -5930,6 +5929,7 @@ fn snapshot_concurrent_split_purge_evict_and_child_insert_preserve_invariants() 
     purge_tree.insert_text("0lpha", "t_a");
     purge_tree.insert_text("carpet", "A");
     let p_blk = Arc::clone(purge_tree.root.children.get(&'0').unwrap().value());
+    assert_eq!(Arc::strong_count(&p_blk), 2);
     let p_done = AtomicBool::new(false);
     let p_snap = thread::scope(|scope| {
         let hold = p_blk.text.write();
@@ -5938,10 +5938,7 @@ fn snapshot_concurrent_split_purge_evict_and_child_insert_preserve_invariants() 
             purge_tree.snapshot()
         });
         assert!(
-            wait_until(|| {
-                purge_tree.root.children.try_get_mut(&'0').is_locked()
-                    || p_done.load(Ordering::Acquire)
-            }),
+            wait_until(|| Arc::strong_count(&p_blk) >= 3 || p_done.load(Ordering::Acquire)),
             "snapshot did not park on '0' text lock"
         );
         assert!(!p_done.load(Ordering::Acquire));
@@ -5971,6 +5968,7 @@ fn snapshot_concurrent_split_purge_evict_and_child_insert_preserve_invariants() 
     pfx_tree.insert_text("acde", "X");
     pfx_tree.insert_text("acdef", "X");
     let x_blk = Arc::clone(pfx_tree.root.children.get(&'0').unwrap().value());
+    assert_eq!(Arc::strong_count(&x_blk), 2);
     let x_done = AtomicBool::new(false);
     let x_snap = thread::scope(|scope| {
         let hold = x_blk.text.write();
@@ -5979,10 +5977,7 @@ fn snapshot_concurrent_split_purge_evict_and_child_insert_preserve_invariants() 
             pfx_tree.snapshot()
         });
         assert!(
-            wait_until(|| {
-                pfx_tree.root.children.try_get_mut(&'0').is_locked()
-                    || x_done.load(Ordering::Acquire)
-            }),
+            wait_until(|| Arc::strong_count(&x_blk) >= 3 || x_done.load(Ordering::Acquire)),
             "snapshot did not park on '0' text lock"
         );
         assert!(!x_done.load(Ordering::Acquire));
@@ -6196,6 +6191,7 @@ fn snapshot_concurrent_lookup_touches_preserve_lru_eviction_order() {
         assert!(ts_b < ts_a && ts_a < ts_c);
 
         let done = AtomicBool::new(false);
+        assert_eq!(Arc::strong_count(&n0x), 2);
         let snap = thread::scope(|scope| {
             let hold = n0x.text.write();
             let handle = scope.spawn(|| {
@@ -6203,9 +6199,7 @@ fn snapshot_concurrent_lookup_touches_preserve_lru_eviction_order() {
                 tree.snapshot()
             });
             assert!(
-                wait_until(|| {
-                    n0.children.try_get_mut(&'x').is_locked() || done.load(Ordering::Acquire)
-                }),
+                wait_until(|| Arc::strong_count(&n0x) >= 3 || done.load(Ordering::Acquire)),
                 "snapshot did not park on '0'/'x' text lock"
             );
             assert!(!done.load(Ordering::Acquire));
@@ -6320,7 +6314,7 @@ fn delayed_sampled_touch_preserves_newer_lru_timestamp() {
             tree.insert_text("b", "T");
             tree.insert_text("a", "T");
             ts_after_update = *na.tenant_last_access_time.get("T").unwrap();
-            Some(tree.enter_mutation())
+            tree.enter_mutation()
         });
         if entered {
             break;
@@ -6367,6 +6361,7 @@ fn capture_remote_tree_aborts_early_when_mutations_started_moves() {
     .is_none());
 
     let done = AtomicBool::new(false);
+    assert_eq!(Arc::strong_count(&n0x), 2);
     let (parked, still_running, completed_before_release, aborted) = thread::scope(|scope| {
         let hold_0x = n0x.text.write();
         let hold_1y = n1y.text.write();
@@ -6374,9 +6369,7 @@ fn capture_remote_tree_aborts_early_when_mutations_started_moves() {
             let _done = SetOnDrop(&done);
             Tree::capture_remote_tree(&tree.root, Some((&*tree.quiesce.mutations_started, s0)))
         });
-        let parked = wait_until(|| {
-            n0.children.try_get_mut(&'x').is_locked() || done.load(Ordering::Acquire)
-        });
+        let parked = wait_until(|| Arc::strong_count(&n0x) >= 3 || done.load(Ordering::Acquire));
         let still_running = !done.load(Ordering::Acquire);
         if parked && still_running {
             tree.insert_text("z", "t");
@@ -6394,4 +6387,97 @@ fn capture_remote_tree_aborts_early_when_mutations_started_moves() {
         "capture did not abort before reaching '1'/'y'"
     );
     assert!(aborted.is_none());
+}
+
+#[test]
+fn restored_entries_with_higher_epochs_are_refreshed_by_sampled_lookups() {
+    assert_eq!(synced_epoch_after(0), Some(1));
+    assert_eq!(synced_epoch_after(1001), Some(1002));
+    assert_eq!(
+        synced_epoch_after(MAX_SYNCED_EPOCH - 1),
+        Some(MAX_SYNCED_EPOCH)
+    );
+    assert_eq!(synced_epoch_after(MAX_SYNCED_EPOCH), None);
+    assert_eq!(synced_epoch_after(u64::MAX), None);
+
+    let base = EPOCH_COUNTER.load(Ordering::Relaxed);
+    let epoch_a = base + 100_000;
+    let epoch_b = epoch_a + 1;
+    let snap = TreeSnapshot {
+        nodes: vec![
+            SnapshotNode {
+                edge: String::new(),
+                tenants: vec![("T".to_string(), epoch_a)],
+                child_count: 2,
+            },
+            SnapshotNode {
+                edge: "a".to_string(),
+                tenants: vec![("T".to_string(), epoch_a)],
+                child_count: 0,
+            },
+            SnapshotNode {
+                edge: "b".to_string(),
+                tenants: vec![("T".to_string(), epoch_b)],
+                child_count: 0,
+            },
+        ],
+    };
+
+    let restored = Tree::from_snapshot(&snap);
+    assert!(EPOCH_COUNTER.load(Ordering::Relaxed) > epoch_b);
+
+    let na = Arc::clone(restored.root.children.get(&'a').unwrap().value());
+    let nb = Arc::clone(restored.root.children.get(&'b').unwrap().value());
+    let refresh = |text: &str, node: &NodeRef, prev: u64| -> u64 {
+        for _ in 0..1_024 {
+            let _ = restored.match_prefix_with_counts(text);
+            let now = *node.tenant_last_access_time.get("T").unwrap();
+            if now > prev {
+                assert_eq!(now & 0x7, 0);
+                return now;
+            }
+        }
+        panic!("sampled lookup did not refresh `{text}` past {prev}");
+    };
+    let refreshed_b = refresh("b", &nb, epoch_b);
+    let refreshed_a = refresh("a", &na, epoch_a);
+    assert!(
+        refreshed_a > refreshed_b,
+        "expected a ({refreshed_a}) > b ({refreshed_b})"
+    );
+
+    restored.evict_by_tenant(&tenant("T"), 1 + NODE_WEIGHT);
+    assert_eq!(restored.prefix_match_tenant("a", "T"), "a");
+    assert_eq!(restored.prefix_match_tenant("b", "T"), "");
+    assert_tenant_counts_match(&restored);
+
+    let valid_high = EPOCH_COUNTER.load(Ordering::Relaxed) + 100_000;
+    let bounded_snap = TreeSnapshot {
+        nodes: vec![
+            SnapshotNode {
+                edge: String::new(),
+                tenants: vec![("T".to_string(), valid_high)],
+                child_count: 3,
+            },
+            SnapshotNode {
+                edge: "a".to_string(),
+                tenants: vec![("T".to_string(), valid_high)],
+                child_count: 0,
+            },
+            SnapshotNode {
+                edge: "m".to_string(),
+                tenants: vec![("T".to_string(), MAX_SYNCED_EPOCH)],
+                child_count: 0,
+            },
+            SnapshotNode {
+                edge: "z".to_string(),
+                tenants: vec![("T".to_string(), u64::MAX)],
+                child_count: 0,
+            },
+        ],
+    };
+    let _bounded = Tree::from_snapshot(&bounded_snap);
+    let after = EPOCH_COUNTER.load(Ordering::Relaxed);
+    assert!(after > valid_high);
+    assert!(after < MAX_SYNCED_EPOCH);
 }
