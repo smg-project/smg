@@ -1,27 +1,17 @@
 //! Allocation pins for the AVX2 stride-2 exact audio resampling strip scratch.
-//! Runs in its own binary so counting-allocator measurements stay isolated.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::expect_used)]
 
 mod common;
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
-
-use common::counting_alloc::{counted, Counting};
+use common::counting_alloc::{counted, record, recorded, Counting};
 
 #[global_allocator]
 static GLOBAL: Counting = Counting;
-
-static WINDOW: Mutex<()> = Mutex::new(());
-
-fn window() -> MutexGuard<'static, ()> {
-    WINDOW.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 #[test]
 fn muse_spark_multi_strip_stride2_avoids_per_strip_allocations() {
     use std::process::Command;
 
-    use common::counting_alloc::{record, recorded};
     use llm_multimodal::audio::{DecodedAudio, MuseSparkAudioProcessor};
 
     const CHILD: &str = "SMG_MUSE_SPARK_STRIDE2_PIN_CHILD";
@@ -55,7 +45,6 @@ fn muse_spark_multi_strip_stride2_avoids_per_strip_allocations() {
         return;
     };
 
-    let _window = window();
     let processor = MuseSparkAudioProcessor::default();
     for sample_rate in [48_000_usize, 16_000] {
         // Warm the exact polyphase kernel cache before counting allocations.
