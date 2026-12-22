@@ -451,10 +451,10 @@ impl ChainIndex {
                         let id = (registry.names.len() - 1) as u32;
                         // Published before the id can hold anything: the worker's first store
                         // comes after this returns.
-                        self.interned.fetch_max(id as usize + 1, Ordering::SeqCst);
                         self.slab
                             .live_words
-                            .fetch_max(id as usize / 64 + 1, Ordering::SeqCst);
+                            .fetch_max(id as usize / 64 + 1, Ordering::Release);
+                        self.interned.fetch_max(id as usize + 1, Ordering::SeqCst);
                         id
                     }
                     None => return Err(WorkerIdExhausted),
@@ -1484,6 +1484,7 @@ impl ChainIndex {
                         InRun::Continue(rest) => {
                             remaining = rest;
                             let end = run.len();
+                            offset = end;
                             self.store_at(
                                 worker,
                                 run_id,
@@ -1493,11 +1494,7 @@ impl ChainIndex {
                                 blocks.len() - remaining.len(),
                                 pending,
                             )
-                            .or_else(|e| {
-                                offset = end;
-                                let g = self.hot_grow(worker, run_id, remaining);
-                                g.then_some(Some((run_id, expected))).ok_or(e)
-                            })
+                            .or_else(|e| self.hot_add(worker, run_id, remaining).ok_or(e))
                         }
                         InRun::ContinueAt(rest, at) => {
                             remaining = rest;
@@ -1692,9 +1689,14 @@ impl ChainIndex {
             offset <= len,
             "a child hangs off the run: {offset} <= {len}"
         );
-        let own_leaf = self.leaf(run_id, coverage, worker, offset) == Some(0);
+        let own_leaf = offset == len
+            && !is_root(run_id)
+            && children == NONE
+            && writer.forwards.load(Ordering::Relaxed) == NONE
+            && run.version.load(Ordering::Relaxed) & HOT_MASK == 0
+            && covered_only_by(coverage, worker, self.coverage_words());
         let (target, first) = if own_leaf {
-            self.append(&run, writer, remaining)?;
+            self.append(run_id, worker, remaining)?;
             (run_id, len)
         } else {
             if !self.arena.array_fits(capacity_for(remaining.len())) {
@@ -1750,14 +1752,17 @@ impl ChainIndex {
         Ok(None)
     }
 
-    fn append(&self, run: &Run, writer: &RunWriter, blocks: &[StoredBlock]) -> Result<(), AtCap> {
+    fn append(&self, id: u32, worker: u32, blocks: &[StoredBlock]) -> Result<(), AtCap> {
+        let (run, writer) = self.slab.run_and_writer(id);
         let block = run.block.load(Ordering::Relaxed);
         let engine = writer.engine.load(Ordering::Relaxed);
         let base = run.base.load(Ordering::Relaxed) as usize;
         let len = run.len();
         let header = self.arena.array_header(block);
+        let (used, class) = unpack_array(header.load(Ordering::Acquire));
         let end = base + len;
-        if self.fits_in_place(run, blocks.len()) {
+        if used as usize == end && end + blocks.len() <= class_capacity(class) {
+            self.hot_lock(id, worker, run, true).ok_or(AtCap)?;
             // Only this locked trailing run ends at `used`; adding `blocks.len()` stays within
             // `ARRAY_USED_MASK` and commutes with concurrent `refs` updates in bits 28..64.
             header.fetch_add(blocks.len() as u64, Ordering::AcqRel);
@@ -1773,6 +1778,7 @@ impl ChainIndex {
             }
             run.len
                 .store((len + blocks.len()) as u32, Ordering::Release);
+            (run.version.load(Ordering::Relaxed) & 1 != 0).then(|| run.end_update());
             return Ok(());
         }
         if !self.arena.array_fits(capacity_for(len + blocks.len())) {
@@ -1795,8 +1801,9 @@ impl ChainIndex {
                 capacity_for(grown),
             )
             .ok_or(AtCap)?;
-        let run = RunAt(run, &self.slab.wraps);
         run.begin_update();
+        self.hot_lock(id, worker, run, false)
+            .ok_or_else(|| (self.arena.pair_release(new_block, new_engine), AtCap).1)?;
         run.block.store(new_block, Ordering::Relaxed);
         run.base.store(0, Ordering::Relaxed);
         writer.engine.store(new_engine, Ordering::Relaxed);

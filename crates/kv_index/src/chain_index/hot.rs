@@ -3,9 +3,9 @@
 //! - Witness: outside a handoff, `witness.0 == GONE` iff all stripes are 0; a departing
 //!   witness stores `witness.0 = GONE` (`SeqCst`) and drains without stepping `version`.
 //! - Dekker: `try_hot_flip` stores `active_runs[w]` then loads `version` and `witness.0`,
-//!   paired with `drain_hot` in splits, kills, the combined-mode switch, and witness handoffs.
+//!   paired with `drain_hot` in splits, kills, mode switches, witness handoffs, and leaf growth.
 
-use super::{Ordering::*, *};
+use super::{Claim::*, Ordering::*, *};
 
 pub(super) const HOT_DIRECT: u64 = 0x0100_0000;
 pub(super) const HOT_MASK: u64 = 0x7F << 25;
@@ -38,6 +38,11 @@ impl HotCoverage {
         let f = |i: usize| Some(self.s.as_flattened()[i].load(Relaxed)).filter(|&b| b != 0);
         let at = |i| f(i).map(|b| b.trailing_zeros() * 64 + i as u32);
         (0..64).find_map(at).unwrap_or(GONE)
+    }
+
+    pub(super) fn only(&self, w: u32) -> bool {
+        let (t, s) = ((w & 63) as usize, w >> 6);
+        (0..64).all(|i| self.s.as_flattened()[i].load(Acquire) == u64::from(i == t) << s)
     }
 
     pub(super) fn read_words(&self, dst: &mut [u64], n: usize) {
@@ -90,11 +95,13 @@ impl ChainIndex {
         h.map_or_else(empty, |h| h.witness.0.load(Acquire) == GONE)
     }
 
+    #[cold]
     pub(super) fn lock_slow(&self, id: u32, exp: u32) -> parking_lot::MutexGuard<'_, RunMeta> {
-        let ((run, w, c), n) = (self.slab.run_writer_and_coverage(id), self.coverage_words());
+        let (run, w, c) = self.slab.run_writer_and_coverage(id);
         let (meta, v) = (w.meta.lock(), run.version.load(Relaxed));
         if !meta.dead && !is_root(id) && v & HOT_MASK == 0 && (v >> 32) as u32 == exp {
             let m = &self.hot_misses[id as usize & 63];
+            const _: () = assert!(RUN_DIR * RUN_CHUNK <= 1 << 28);
             let (tag, cur) = ((v >> 32 << 32) + ((id as u64) << 4), m.load(Relaxed));
             let hits = u64::from(cur & !0xF == tag) * (cur & 0xF) + 1;
             m.store(u64::from(hits < PROMOTE_MISSES) * (tag + hits), Relaxed);
@@ -102,11 +109,16 @@ impl ChainIndex {
             let take = |m: u64| (m != 0).then(|| m & (m - 1));
             let p = (hits >= PROMOTE_MISSES).then(|| self.slab.hot.get_or_init(mk));
             if let Some((p, Ok(prev))) = p.map(|p| (p, p.1.try_update(AcqRel, Relaxed, take))) {
-                let (slot, own) = (prev.trailing_zeros() as usize, (v >> 32 << 32) + id as u64);
+                let (slot, o) = (prev.trailing_zeros() as usize, (v >> 32 << 32) + id as u64);
                 let (h, ()) = (p.0[slot].get_or_init(Default::default), run.begin_update());
-                let (s, ()) = (h.s.as_flattened(), h.witness.1.store(own, Relaxed));
-                let f = |b, v| (0..64).for_each(|k| _ = s[k].fetch_or(((v >> k) & 1) * b, Relaxed));
-                (0..n).for_each(|i| f(1 << i, c.cell(i).map_or(0, |x| x.swap(0, Relaxed))));
+                for i in 0..self.coverage_words() {
+                    let mut val = c.cell(i).map_or(0, |x| x.swap(0, Relaxed));
+                    while val != 0 {
+                        h.s.as_flattened()[val.trailing_zeros() as usize].fetch_or(1 << i, Relaxed);
+                        val &= val - 1;
+                    }
+                }
+                h.witness.1.store(o, Relaxed);
                 h.witness.0.store(h.any_holder(), Relaxed);
                 run.end_update_flags(0, (((slot + 1) as u64) << 25) + HOT_DIRECT);
             }
@@ -187,42 +199,35 @@ impl ChainIndex {
             && (covers_whole_run(off, x.len) && self.try_hot_flip(w, id, r, x.len as usize, false))
     }
 
-    pub(super) fn leaf(&self, id: u32, c: Coverage<'_>, w: u32, o: usize) -> Option<u64> {
-        let ((r, wr), nw) = (self.slab.run_and_writer(id), self.coverage_words());
-        let leaf = o == r.len() && !is_root(id) && r.children.load(Relaxed) == NONE;
-        let v = (leaf && wr.forwards.load(Relaxed) == NONE).then(|| r.version.load(Relaxed))?;
-        (v & HOT_MASK != 0 || covered_only_by(c, w, nw)).then_some(v & HOT_MASK)
-    }
-
-    pub(super) fn fits_in_place(&self, r: &Run, extra: usize) -> bool {
-        let (u, k) = unpack_array(self.arena.array_header(r.block.load(Relaxed)).load(Acquire));
-        u == r.base.load(Relaxed) + r.len() as u32 && u as usize + extra <= class_capacity(k)
-    }
-
     /// Links `c` under `meta`; returns `Changed` if stale or `id` became an appendable leaf.
-    pub(super) fn claim_locked(&self, w: u32, id: u32, e: u32, o: usize, c: u32, h: u64) -> Claim {
-        let ((r, wr, cov), k) = (self.slab.run_writer_and_coverage(id), self.slab.run(c));
-        let (m, n, v) = (wr.meta.lock(), r.len(), r.version.load(Relaxed));
+    pub(super) fn claim_locked(&self, w: u32, i: u32, e: u32, o: usize, c: u32, h: u64) -> Claim {
+        let ((r, u, cov), k) = (self.slab.run_writer_and_coverage(i), self.slab.run(c));
+        let (m, n, v) = (u.meta.lock(), r.len(), r.version.load(Relaxed));
         let ok = !m.dead && (v >> 32) as u32 == e && o <= n && (o == n || self.hash_at(r, o) != h);
-        let lf = ok.then(|| self.leaf(id, cov, w, o)).flatten();
-        let f = |x: Option<(u32, u32)>| x.map_or(Claim::Inserted, |(o, g)| Claim::Exists(o, g));
-        let fl = lf.map_or(Claim::Full, |_| Claim::Changed);
-        let q = ok && !(lf == Some(0) && self.fits_in_place(&r, k.len()));
-        let g = |()| self.link_child(id, r, wr, o, h, c).map_or(fl, f);
-        q.then(|| k.start.store((r.start() + o) as u32, Relaxed))
-            .map_or(Claim::Changed, g)
+        let z = o == n && !is_root(i) && (r.children.load(Relaxed) | u.forwards.load(Relaxed)) == 0;
+        let d = z && v & HOT_MASK == 0 && covered_only_by(cov, w, self.coverage_words());
+        let l = Option::unwrap_or((d || (z && v & HOT_MASK != 0)).then_some(Changed), Full);
+        let (b, base) = (r.block.load(Relaxed), r.base.load(Relaxed) + n as u32);
+        let fit = |(x, a)| x == base && x as usize + k.len() <= class_capacity(a);
+        let q = ok && !(d && fit(unpack_array(self.arena.array_header(b).load(Acquire))));
+        let f = |x: Option<(u32, u32)>| x.map_or(Inserted, |(a, b)| Exists(a, b));
+        let s = q.then(|| k.start.store((r.start() + o) as u32, Relaxed));
+        s.map_or(Changed, |()| self.link_child(i, r, u, o, h, c).map_or(l, f))
     }
 
-    /// Under `meta`, appends onto a promoted leaf in place after child allocation hits `AtCap`.
-    pub(super) fn hot_grow(&self, w: u32, id: u32, b: &[StoredBlock]) -> bool {
-        let ((r, wr, c), t) = (self.slab.run_writer_and_coverage(id), (w & 63) as usize);
-        Option::and_then(self.leaf(id, c, w, r.len()), |v| self.slab.hot_get(v)).is_some_and(|h| {
-            let _ = (r.begin_update(), self.drain_hot(id, HOT_MASK));
-            let f = |i: usize| h.s[i >> 5][i & 31].load(Acquire) == u64::from(i == t) << (w >> 6);
-            let ok = (0..64).all(f) && self.fits_in_place(&r, b.len());
-            let _ = (ok.then(|| self.append(&r, wr, b)), r.end_update());
-            Option::is_some(&ok.then(|| (self.credit(w, b.len()), self.distinct_add(w, b.len()))))
-        })
+    pub(super) fn hot_lock(&self, id: u32, w: u32, r: RunAt<'_>, open: bool) -> Option<()> {
+        let f = || (open.then(|| r.begin_update()), self.drain_hot(id, HOT_MASK));
+        let g = |h: &HotCoverage| ((f(), h.only(w)).1 || (r.end_update(), false).1).then_some(());
+        Option::map_or(self.slab.hot_get(r.version.load(Relaxed)), Some(()), g)
+    }
+
+    /// Under `meta`, appends onto an exclusive promoted leaf after child allocation hits `AtCap`.
+    pub(super) fn hot_add(&self, w: u32, id: u32, b: &[StoredBlock]) -> Option<Option<(u32, u32)>> {
+        let ((r, u), n) = (self.slab.run_and_writer(id), b.len());
+        let lf = !is_root(id) && (r.children.load(Relaxed) | u.forwards.load(Relaxed)) == NONE;
+        let h = self.slab.hot_get(r.version.load(Relaxed))?;
+        (lf && h.only(w) && self.append(id, w, b).is_ok()).then(|| self.credit(w, n))?;
+        (self.distinct_add(w, n), Some(Some((id, r.generation())))).1
     }
 }
 
@@ -249,6 +254,16 @@ fn notify_drain_busy(id: u32) {
             hits.fetch_add(1, Release);
         }
     });
+}
+
+#[cfg(test)]
+pub(super) fn test_set_stripe(h: &HotCoverage, w: u32, on: bool) {
+    let (s, b) = (&h.s.as_flattened()[(w & 63) as usize], 1u64 << (w >> 6));
+    if on {
+        s.fetch_or(b, SeqCst);
+    } else {
+        s.fetch_and(!b, SeqCst);
+    }
 }
 
 #[cfg(test)]
