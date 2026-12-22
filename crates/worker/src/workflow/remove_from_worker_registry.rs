@@ -65,14 +65,15 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for RemoveFromW
                             // whose window still runs.
                             Some(Some(pinned)) => {
                                 let pinned = *pinned;
-                                let removed = registry.remove_if(&worker_id, |worker| {
-                                    worker.revision() == pinned
-                                        || (worker.status() == WorkerStatus::Draining
-                                            && worker
-                                                .as_any()
-                                                .downcast_ref::<BasicWorker>()
-                                                .is_none_or(|basic| basic.drained_at() <= pinned))
-                                });
+                                let removed =
+                                    registry.remove_if_with_revision(&worker_id, |worker, revision| {
+                                        revision == pinned
+                                            || (worker.status() == WorkerStatus::Draining
+                                                && worker
+                                                    .as_any()
+                                                    .downcast_ref::<BasicWorker>()
+                                                    .is_none_or(|basic| basic.drained_at() <= pinned))
+                                    });
                                 if removed.is_none() && registry.get(&worker_id).is_some() {
                                     debug!(
                                         worker_url = %Endpoint::redacted_str(worker_url),
@@ -559,5 +560,78 @@ mod tests {
             let kept: Vec<&str> = kept.iter().map(|w| w.url()).collect();
             assert_eq!(kept, ["http://b:8080"], "{} URLs standing", standing.len());
         }
+    }
+
+    #[tokio::test]
+    async fn runtimeless_wrapper_drain_and_removal_use_effective_revision() {
+        use crate::{
+            test_support::without_runtime_state,
+            workflow::{DrainWorkersStep, FindWorkersToRemoveStep},
+        };
+
+        let url = "http://runtimeless-rm:8080";
+        let registry = Arc::new(WorkerRegistry::new());
+        let a0 = build_worker(url);
+        a0.set_status(WorkerStatus::Ready);
+        let id = registry.register(Arc::clone(&a0)).expect("registers a0");
+        assert!(registry.replace(&id, build_worker(url)));
+        let runtimeless = without_runtime_state(build_worker(url));
+        runtimeless.set_status(WorkerStatus::Ready);
+        assert_eq!(runtimeless.revision(), 0);
+        assert!(registry.replace(&id, Arc::clone(&runtimeless)));
+
+        let stale_pins = HashMap::from([(id.as_str().to_string(), Some(0))]);
+        let mut stale_ctx = make_context(
+            make_host(Arc::clone(&registry)),
+            url,
+            vec![Arc::clone(&runtimeless)],
+            Some(stale_pins),
+        );
+        FindWorkersToRemoveStep
+            .execute(&mut stale_ctx)
+            .await
+            .expect("find step runs");
+        assert!(
+            stale_ctx
+                .data
+                .actual_workers_to_remove
+                .as_ref()
+                .is_some_and(Vec::is_empty),
+            "stale revision 0 pin must not select runtimeless wrapper at effective revision 2"
+        );
+
+        let pins = HashMap::from([(id.as_str().to_string(), Some(2))]);
+        let mut ctx = make_context(
+            make_host(Arc::clone(&registry)),
+            url,
+            vec![Arc::clone(&runtimeless)],
+            Some(pins),
+        );
+        FindWorkersToRemoveStep
+            .execute(&mut ctx)
+            .await
+            .expect("find step accepts effective revision 2");
+        assert_eq!(
+            ctx.data.actual_workers_to_remove.as_ref().map(Vec::len),
+            Some(1),
+            "effective revision 2 pin must select runtimeless wrapper"
+        );
+        DrainWorkersStep
+            .execute(&mut ctx)
+            .await
+            .expect("drain step succeeds");
+        assert_eq!(
+            runtimeless.status(),
+            WorkerStatus::Draining,
+            "drain step must transition runtimeless wrapper to Draining"
+        );
+        RemoveFromWorkerRegistryStep
+            .execute(&mut ctx)
+            .await
+            .expect("remove step succeeds");
+        assert!(
+            registry.get(&id).is_none(),
+            "pinned removal at effective revision 2 must remove runtimeless wrapper"
+        );
     }
 }

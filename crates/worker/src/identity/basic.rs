@@ -996,14 +996,9 @@ fn shared_card_provider(cards: &[ModelCard]) -> Option<&ProviderType> {
 }
 
 static NEXT_WORKER_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
-static NEXT_BREAKER_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn next_worker_handle_id() -> u64 {
     NEXT_WORKER_HANDLE_ID.fetch_add(1, Ordering::Relaxed)
-}
-
-pub(crate) fn next_breaker_id() -> u64 {
-    NEXT_BREAKER_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 pub struct BasicWorker {
@@ -1055,9 +1050,10 @@ pub struct BasicWorker {
 
 impl Clone for BasicWorker {
     fn clone(&self) -> Self {
+        let circuit_breaker = self.circuit_breaker.load_full();
         Self {
             handle_id: next_worker_handle_id(),
-            breaker_id: AtomicU64::new(self.breaker_id.load(Ordering::Acquire)),
+            breaker_id: AtomicU64::new(circuit_breaker.id()),
             publish_generation: AtomicU64::new(self.publish_generation.load(Ordering::Acquire)),
             grpc_dial: self.grpc_dial.clone(),
             key_check: self.key_check.clone(),
@@ -1067,7 +1063,7 @@ impl Clone for BasicWorker {
             completion_sink: Arc::clone(&self.completion_sink),
             metric_handles: Arc::clone(&self.metric_handles),
             runtime: ArcSwap::from(self.runtime.load_full()),
-            circuit_breaker: ArcSwap::from(self.circuit_breaker.load_full()),
+            circuit_breaker: ArcSwap::from(circuit_breaker),
             engine_connection: Arc::clone(&self.engine_connection),
             engine_connector: self.engine_connector.clone(),
             load_source: Arc::clone(&self.load_source),
@@ -1354,7 +1350,7 @@ impl BasicWorker {
             let _ = rt.update_published_state_raw(|p| (p != 0).then_some(0), None, None);
         }
         let breaker = self.circuit_breaker.load();
-        let breaker_id = self.breaker_id();
+        let breaker_id = breaker.id();
         if let Some(notify) =
             Self::publish_snapshot_locked_with(rt, self.url(), &breaker, breaker_id, on_snapshot)
         {
@@ -1438,26 +1434,31 @@ impl BasicWorker {
     fn install_shared_state_from_basic(&self, other: &BasicWorker, direct_handoff: bool) {
         let shared_runtime = other.shared_runtime();
         shared_runtime.bump_revision();
-        let other_cb = other.circuit_breaker.load_full();
-        let same_breaker = other_cb.config() == self.circuit_breaker.load().config();
 
         let (prev_runtime, notify) = {
             let _publish = shared_runtime.publish_lock();
+            let other_cb = other.circuit_breaker.load_full();
+            let same_breaker = other_cb.config() == self.circuit_breaker.load().config();
             let prev_runtime = self.runtime.swap(Arc::clone(&shared_runtime));
             let same_runtime = Arc::ptr_eq(&prev_runtime, &shared_runtime);
+            let other_active = Arc::ptr_eq(&other.runtime.load(), &shared_runtime)
+                && other.is_active_publisher(&shared_runtime);
+            let adopt_breaker = |cb: Arc<CircuitBreaker>| {
+                let id = cb.id();
+                self.circuit_breaker.store(cb);
+                self.breaker_id.store(id, Ordering::Release);
+            };
             let notify = if direct_handoff {
-                if other.is_active_publisher(&shared_runtime) {
+                if other_active {
                     if same_breaker {
-                        self.circuit_breaker.store(other_cb);
-                        self.breaker_id.store(other.breaker_id(), Ordering::Release);
+                        adopt_breaker(other_cb);
                     }
                     self.claim_and_publish_locked(&shared_runtime, false)
                 } else if same_runtime && self.is_active_publisher(&shared_runtime) {
                     self.publish_state_locked(&shared_runtime, false)
                 } else {
                     if same_breaker {
-                        self.circuit_breaker.store(other_cb);
-                        self.breaker_id.store(other.breaker_id(), Ordering::Release);
+                        adopt_breaker(other_cb);
                     }
                     self.publish_generation.store(0, Ordering::Release);
                     false
@@ -1465,8 +1466,7 @@ impl BasicWorker {
             } else if same_runtime && self.is_active_publisher(&shared_runtime) {
                 self.publish_state_locked(&shared_runtime, false)
             } else if same_breaker {
-                self.circuit_breaker.store(other_cb);
-                self.breaker_id.store(other.breaker_id(), Ordering::Release);
+                adopt_breaker(other_cb);
                 self.publish_generation
                     .store(other.publish_generation(), Ordering::Release);
                 self.publish_state_locked(&shared_runtime, false)

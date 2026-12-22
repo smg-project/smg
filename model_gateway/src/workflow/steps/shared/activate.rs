@@ -65,9 +65,13 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for ActivateWorke
                 };
                 // The revision is only a precondition (`ptr_eq` is the identity test); a mesh
                 // publication can raise it in place behind the read, so it is read once more.
-                let outcome = registry
-                    .apply_if_revision(&worker_id, worker.revision(), decide)
-                    .or_else(|| registry.apply_if_revision(&worker_id, worker.revision(), decide));
+                let activate = || {
+                    let (held, revision) = registry.get_with_revision(&worker_id)?;
+                    Arc::ptr_eq(&held, worker)
+                        .then(|| registry.apply_if_revision(&worker_id, revision, decide))
+                        .flatten()
+                };
+                let outcome = activate().or_else(activate);
                 match outcome {
                     Some((true, _)) => {
                         return Err(WorkflowError::StepFailed {
@@ -93,8 +97,8 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for ActivateWorke
             if let Some(status) = activation_status(worker) {
                 let activate = || {
                     let id = registry.get_id_by_url(worker.url())?;
-                    let held = registry.get(&id)?;
-                    registry.apply_if_revision(&id, held.revision(), |held| {
+                    let (_held, revision) = registry.get_with_revision(&id)?;
+                    registry.apply_if_revision(&id, revision, |held| {
                         let mine = registered_or_successor(held, worker);
                         let leaving = held.status() == WorkerStatus::Draining;
                         ((), (mine && !leaving).then_some(status))

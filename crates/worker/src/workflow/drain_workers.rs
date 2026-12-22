@@ -44,11 +44,8 @@ pub fn pin<G: Generation>(
             Some(None) => {}
         }
     }
-    match registry.get(&id) {
-        Some(worker) => Pin::Held {
-            id,
-            revision: worker.revision(),
-        },
+    match registry.get_with_revision(&id) {
+        Some((_, revision)) => Pin::Held { id, revision },
         None => Pin::Absent,
     }
 }
@@ -154,12 +151,12 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for DrainWorker
                 // job leaves alone; otherwise the worker stays the job's.
                 None => match (
                     pins.and_then(|pins| pins.get(worker_id.as_str()).copied().flatten()),
-                    registry.get(&worker_id),
+                    registry.get_with_revision(&worker_id),
                 ) {
-                    (Some(pinned), Some(current)) => debug!(
+                    (Some(pinned), Some((_, current_revision))) => debug!(
                         worker_url = %Endpoint::redacted_str(url),
                         pinned_revision = pinned,
-                        current_revision = current.revision(),
+                        current_revision,
                         "Worker was replaced after the removal's selection, left alone"
                     ),
                     _ => {

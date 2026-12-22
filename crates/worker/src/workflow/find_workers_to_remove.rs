@@ -49,11 +49,17 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for FindWorkers
                     continue;
                 };
                 if let Some(pin) = expected_revisions.get(id.as_str()).copied() {
-                    if pin.is_none_or(|expected| expected == *revision && worker.revision() == 0) {
-                        if let Some(rank_id) = registry.get_id_by_url(worker.url()) {
-                            expected_revisions
-                                .entry(rank_id.as_str().to_owned())
-                                .or_insert_with(|| pin.map(|_| worker.revision()));
+                    if let Some(rank_id) = registry.get_id_by_url(worker.url()) {
+                        if let Some((held, rank_revision)) = registry.get_with_revision(&rank_id) {
+                            if std::sync::Arc::ptr_eq(&held, worker)
+                                && pin.is_none_or(|expected| {
+                                    expected == *revision && rank_revision == 0
+                                })
+                            {
+                                expected_revisions
+                                    .entry(rank_id.as_str().to_owned())
+                                    .or_insert_with(|| pin.map(|_| rank_revision));
+                            }
                         }
                     }
                 }
@@ -63,10 +69,12 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for FindWorkers
             workers_to_remove.retain(|worker| {
                 registry
                     .get_id_by_url(worker.url())
-                    .and_then(|id| expected_revisions.get(id.as_str()).copied())
-                    .is_some_and(|expected| {
-                        expected.is_none_or(|revision| revision == worker.revision())
+                    .and_then(|id| {
+                        let expected = expected_revisions.get(id.as_str()).copied()?;
+                        let (_, current_revision) = registry.get_with_revision(&id)?;
+                        Some(expected.is_none_or(|revision| revision == current_revision))
                     })
+                    .unwrap_or(false)
             });
             if workers_to_remove.is_empty() {
                 debug!(

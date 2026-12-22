@@ -3898,3 +3898,105 @@ fn delayed_direct_handoff_cannot_revoke_registered_replacement_publish_ownership
     );
     assert!(PoolRoutingSummary::from_workers(&[Arc::clone(&direct_b)]).is_some());
 }
+
+#[test]
+fn concurrent_handoffs_cannot_publish_closed_breaker_under_open_breaker_id() {
+    use std::{thread, time::Duration};
+
+    use crate::{
+        registry::{RoutingSnapshot, WorkerRegistry},
+        runtime::CIRCUIT_OPEN_CODE,
+    };
+
+    let cfg_x = CircuitBreakerConfig {
+        failure_threshold: 1,
+        success_threshold: 1,
+        timeout_duration: Duration::from_secs(3600),
+        window_duration: Duration::from_secs(3600),
+    };
+    let cfg_y = CircuitBreakerConfig {
+        failure_threshold: 5,
+        ..cfg_x.clone()
+    };
+
+    let mut observed_r_then_d = false;
+    for attempt in 0..32 {
+        let url = format!("http://127.0.0.1:{}", 19800 + attempt);
+        let registry = WorkerRegistry::<RoutingSnapshot>::new();
+        let build = |cfg: &CircuitBreakerConfig| {
+            Arc::new(
+                BasicWorkerBuilder::new(&url)
+                    .model(ModelCard::new("m"))
+                    .health_config(no_health_check())
+                    .circuit_breaker_config(cfg.clone())
+                    .build(),
+            )
+        };
+
+        let a = build(&cfg_x);
+        a.set_status(WorkerStatus::Ready);
+        let id = registry.register(a.clone() as Arc<dyn Worker>).expect("a");
+        let r = Arc::new((*a).clone());
+
+        let b = build(&cfg_y);
+        assert!(registry.replace(&id, b as Arc<dyn Worker>));
+        let c = build(&cfg_x);
+        assert!(registry.replace(&id, c.clone() as Arc<dyn Worker>));
+
+        c.record_circuit_breaker_outcome(false);
+        let rt = c.runtime_state().expect("shared runtime");
+        assert_eq!(rt.published_state(), CIRCUIT_OPEN_CODE);
+        assert!(!c.is_available());
+
+        let d = build(&cfg_x);
+        let publish = rt.publish_lock();
+        let rev0 = rt.revision();
+
+        let r_for_t1 = Arc::clone(&r);
+        let c_for_t1 = Arc::clone(&c);
+        let r_for_t2 = Arc::clone(&r);
+        let d_for_t2 = Arc::clone(&d);
+
+        thread::scope(|scope| {
+            let t1 = scope.spawn(move || {
+                assert!(r_for_t1.inherit_shared_state_from(c_for_t1.as_ref()));
+            });
+            while rt.revision() < rev0 + 1 {
+                thread::yield_now();
+            }
+            thread::sleep(Duration::from_millis(10));
+
+            let t2 = scope.spawn(move || {
+                assert!(d_for_t2.inherit_shared_state_from(r_for_t2.as_ref()));
+            });
+            while rt.revision() < rev0 + 2 {
+                thread::yield_now();
+            }
+            thread::sleep(Duration::from_millis(10));
+
+            drop(publish);
+            t1.join().expect("R handoff");
+            t2.join().expect("D handoff");
+        });
+
+        assert_eq!(
+            rt.published_state(),
+            CIRCUIT_OPEN_CODE,
+            "concurrent handoffs must not publish AVAILABLE_CODE under C's open breaker ID"
+        );
+        assert!(
+            !c.is_available(),
+            "open-breaker worker C must not trust AVAILABLE_CODE after concurrent handoffs"
+        );
+        assert!(!c.routing_state().can_execute);
+
+        if d.is_active_publisher(&rt) {
+            observed_r_then_d = true;
+            break;
+        }
+    }
+    assert!(
+        observed_r_then_d,
+        "expected R-then-D publish_lock handoff ordering"
+    );
+}

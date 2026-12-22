@@ -58,9 +58,9 @@ impl<G: Generation> WorkerRegistry<G> {
         // and retirement.
         let mut published = Vec::with_capacity(size);
         let mut conflict = None;
-        let mut retire = |held: &Arc<dyn Worker>| {
+        let mut retire = |held: &Arc<dyn Worker>, effective_revision: u64| {
             if !Arc::ptr_eq(source, held)
-                || held.revision() != revision
+                || effective_revision != revision
                 || held.status() == WorkerStatus::Draining
                 || self.origin_of(id) != Some(WorkerOrigin::Local)
                 || basic.discovered_zmq_ranks() != Some(size)

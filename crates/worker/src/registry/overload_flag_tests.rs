@@ -1614,8 +1614,17 @@ fn replacement_across_runtimeless_worker_preserves_monotonic_revision() {
         ProbeAnswer::Stale
     ));
 
+    let (held, runtimeless_rev) = registry
+        .get_with_revision(&id)
+        .expect("runtimeless effective revision");
+    assert!(Arc::ptr_eq(&held, &runtimeless));
+    assert_eq!(runtimeless_rev, 2);
+
     let c = ready_worker(url, "c");
-    assert!(registry.replace(&id, Arc::clone(&c)));
+    assert!(
+        registry.replace_claiming_local(&id, Arc::clone(&c), runtimeless_rev),
+        "fresh guarded replacement using effective revision {runtimeless_rev} must succeed while runtimeless worker is installed"
+    );
     assert!(
         c.revision() > a1_rev,
         "replacement after runtimeless worker must advance revision past A ({a1_rev}), got {}",
@@ -1698,4 +1707,238 @@ fn wrapper_exposing_runtime_uses_same_revision_for_zmq_connect_signal() {
         registry.transition_status_if_revision(&id, connected.revision, WorkerStatus::NotReady),
         Some((WorkerStatus::Ready, WorkerStatus::NotReady))
     );
+}
+
+#[test]
+fn detached_lock_cannot_mutate_or_read_stale_floor_of_reimported_mesh_worker() {
+    use std::{sync::Arc, thread};
+
+    use crate::registry::RemoteWorkerState;
+
+    let registry = WorkerRegistry::new();
+    let url = "http://127.0.0.1:9771";
+    let worker_id_str = "mesh-reimport-detached-lock-1";
+    let import = |version: u64, health: bool| RemoteWorkerState {
+        worker_id: worker_id_str.to_string(),
+        model_id: "m".to_string(),
+        url: url.to_string(),
+        health,
+        version,
+        spec: Vec::new(),
+    };
+
+    registry.on_remote_worker_state(&import(1, false));
+    let id = WorkerId::from_string(worker_id_str.to_string());
+    assert!(registry.replace(&id, ready_worker(url, "m")));
+    assert_eq!(registry.get(&id).expect("w1").revision(), 1);
+
+    let outcome = registry.with_another_write_before_the_lock(
+        |reg| reg.apply_if_revision(&id, 1, |_| ((), Some(WorkerStatus::Ready))),
+        |reg| {
+            assert!(reg.remove(&id).is_some());
+            reg.on_remote_worker_state(&import(2, false));
+        },
+    );
+    assert!(
+        outcome.is_none(),
+        "delayed revision-1 transition on detached lock must be rejected for reimported worker"
+    );
+    let reimported = registry.get(&id).expect("reimported mesh worker");
+    assert_eq!(reimported.revision(), 0);
+    assert_eq!(
+        reimported.status(),
+        WorkerStatus::NotReady,
+        "stale transition on detached lock must not promote reimported NotReady mesh worker"
+    );
+
+    let url2 = "http://127.0.0.1:9772";
+    let worker_id_str2 = "mesh-reimport-detached-lock-2";
+    let import2 = |version: u64, health: bool| RemoteWorkerState {
+        worker_id: worker_id_str2.to_string(),
+        model_id: "m".to_string(),
+        url: url2.to_string(),
+        health,
+        version,
+        spec: Vec::new(),
+    };
+    registry.on_remote_worker_state(&import2(1, false));
+    let id2 = WorkerId::from_string(worker_id_str2.to_string());
+    assert!(registry.replace(&id2, ready_worker(url2, "m")));
+    let stale_lock = registry
+        .worker_mutation_locks
+        .get(&id2)
+        .expect("stale lock")
+        .clone();
+    assert_eq!(*stale_lock.lock(), 1);
+
+    let hold = stale_lock.lock();
+    let (replaced, snap, got, w2) = thread::scope(|scope| {
+        let replace_handle =
+            scope.spawn(|| registry.replace_claiming_local(&id2, ready_worker(url2, "stale"), 1));
+        let probe_handle = scope.spawn(|| registry.snapshot_for_probe(&id2));
+        let get_handle = scope.spawn(|| registry.get_with_revision(&id2));
+        while Arc::strong_count(&stale_lock) < 5 {
+            thread::yield_now();
+        }
+        registry.workers.remove(&id2);
+        registry.url_to_id.remove(url2);
+        registry.worker_origins.remove(&id2);
+        registry.import_records.remove(&id2);
+        registry.worker_mutation_locks.remove(&id2);
+
+        registry.on_remote_worker_state(&import2(2, false));
+        let w2 = registry.get(&id2).expect("reimported w2");
+        assert_eq!(w2.revision(), 0);
+        drop(hold);
+
+        (
+            replace_handle.join().expect("replace thread"),
+            probe_handle.join().expect("probe thread"),
+            get_handle.join().expect("get_with_revision thread"),
+            w2,
+        )
+    });
+    assert!(
+        !replaced,
+        "delayed revision-1 replace on detached lock must not overwrite reimported worker"
+    );
+    assert!(Arc::ptr_eq(&registry.get(&id2).expect("w2 present"), &w2));
+    let snap = snap.expect("probe snapshot");
+    assert!(Arc::ptr_eq(&snap.worker, &w2));
+    assert_eq!(
+        snap.revision, 0,
+        "probe snapshot must not read stale floor 1 from detached lock"
+    );
+    let (got_worker, got_rev) = got.expect("get_with_revision");
+    assert!(Arc::ptr_eq(&got_worker, &w2));
+    assert_eq!(
+        got_rev, 0,
+        "get_with_revision must not read stale floor 1 from detached lock"
+    );
+}
+
+#[cfg(feature = "workflow")]
+#[test]
+fn reregistering_reserved_zmq_parent_raises_revision_and_rejects_predecessor_signals() {
+    use std::collections::HashMap;
+
+    use crate::{
+        health::port::{HealthSink, ProbeAnswer},
+        identity::basic::ZmqRankDiscovery,
+        registry::event::WorkerSignal,
+        test_support::ScriptedAnswers,
+    };
+
+    for do_replace in [true, false] {
+        let registry = WorkerRegistry::new();
+        let base_url = if do_replace {
+            "ipc:///tmp/zmq-reserved-rev1.ipc"
+        } else {
+            "ipc:///tmp/zmq-reserved-rev0.ipc"
+        };
+        let report = HashMap::from([
+            ("max_num_seqs".to_owned(), "8".to_owned()),
+            ("attn_dp_size".to_owned(), "2".to_owned()),
+        ]);
+        let build_parent = || -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(base_url)
+                    .connection_mode(ConnectionMode::Zmq)
+                    .engine_connection(ScriptedAnswers::reporting_zmq_ranks(2))
+                    .labels(report.clone())
+                    .discovered_labels(report.clone())
+                    .zmq_rank_discovery(ZmqRankDiscovery::AwaitingHandshake)
+                    .build(),
+            )
+        };
+
+        let p0 = build_parent();
+        let id = registry.register(Arc::clone(&p0)).expect("registers p0");
+        let parent = if do_replace {
+            let p1 = build_parent();
+            assert!(registry.replace_claiming_local(&id, Arc::clone(&p1), 0));
+            p1
+        } else {
+            p0
+        };
+        let parent_rev = parent.revision();
+        assert_eq!(parent_rev, u64::from(do_replace));
+
+        let ranks = registry
+            .expand_connected_zmq_ranks(&id, parent_rev, &parent)
+            .expect("expands ranks");
+        assert_eq!(ranks.len(), 2);
+        for (_, rank) in &ranks {
+            assert_eq!(rank.revision(), 0, "fresh rank workers stay at revision 0");
+        }
+        assert!(registry.get(&id).is_none());
+        assert_eq!(
+            registry.get_id_by_url_or_reservation(base_url).as_ref(),
+            Some(&id)
+        );
+
+        assert!(matches!(
+            registry.probe_outcome(&id, true, parent_rev, WorkerStatus::Pending),
+            ProbeAnswer::Stale
+        ));
+        assert!(registry
+            .transition_status_if_revision(&id, parent_rev, WorkerStatus::Ready)
+            .is_none());
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let fresh: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(base_url)
+                .connection_mode(ConnectionMode::Zmq)
+                .model(ModelCard::new("m"))
+                .connect_signal_tx(tx)
+                .build(),
+        );
+        let re_id = registry
+            .register(Arc::clone(&fresh))
+            .expect("adopts reserved parent ID");
+        assert_eq!(re_id, id);
+        assert!(
+            fresh.revision() > parent_rev,
+            "re-registered reserved parent (do_replace={do_replace}) must advance past {parent_rev}, got {}",
+            fresh.revision()
+        );
+
+        assert!(
+            registry.connected(&id, parent_rev).is_none(),
+            "stale predecessor ZMQ handshake at revision {parent_rev} must be rejected"
+        );
+        assert_eq!(fresh.status(), WorkerStatus::Pending);
+        assert!(
+            registry
+                .transition_status_if_revision(&id, parent_rev, WorkerStatus::Ready)
+                .is_none(),
+            "stale predecessor transition at revision {parent_rev} must be rejected"
+        );
+
+        fresh.signal_connected();
+        let connected = match rx.try_recv().expect("connect signal") {
+            WorkerSignal::Connected(connected) => connected,
+            other @ WorkerSignal::LivenessMoved { .. } => {
+                panic!("expected Connected signal, got {other:?}")
+            }
+        };
+        assert_eq!(connected.revision, fresh.revision());
+        assert_eq!(
+            registry.connected(&id, connected.revision),
+            Some((WorkerStatus::Pending, WorkerStatus::Ready)),
+            "fresh re-registered parent must accept its own ZMQ handshake at revision {}",
+            connected.revision
+        );
+        assert_eq!(fresh.status(), WorkerStatus::Ready);
+        assert_eq!(
+            registry.transition_status_if_revision(&id, fresh.revision(), WorkerStatus::NotReady),
+            Some((WorkerStatus::Ready, WorkerStatus::NotReady))
+        );
+
+        assert!(registry.remove(&id).is_some());
+        for (rank_id, _) in ranks {
+            assert!(registry.remove(&rank_id).is_some());
+        }
+        assert!(registry.worker_mutation_locks.is_empty());
+    }
 }

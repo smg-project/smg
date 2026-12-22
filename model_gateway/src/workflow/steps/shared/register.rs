@@ -53,8 +53,8 @@ pub fn registered_entries<D: WorkerRegistrationData>(
         .flatten()
         .filter_map(|worker| {
             let id = registry.get_id_by_url(worker.url())?;
-            let entry = registry.get(&id)?;
-            Arc::ptr_eq(&entry, worker).then(|| (id.as_str().to_string(), entry.revision()))
+            let (entry, revision) = registry.get_with_revision(&id)?;
+            Arc::ptr_eq(&entry, worker).then(|| (id.as_str().to_string(), revision))
         })
         .collect()
 }

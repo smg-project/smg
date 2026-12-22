@@ -241,3 +241,47 @@ fn an_update_fails_whole_when_one_found_rank_was_replaced() {
         "{error}"
     );
 }
+
+#[test]
+fn write_guards_accepts_fresh_replacement_while_runtimeless_wrapper_is_installed() {
+    use smg_worker::test_support::without_runtime_state;
+
+    let url = "http://worker-runtimeless:8000";
+    let build = || -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .connection_mode(ConnectionMode::Http)
+                .build(),
+        )
+    };
+    let registry = WorkerRegistry::new();
+    let a0 = build();
+    let id = registry.register(Arc::clone(&a0)).expect("registers a0");
+    let a1 = build();
+    assert!(registry.replace(&id, Arc::clone(&a1)));
+    assert_eq!(a1.revision(), 1);
+
+    let runtimeless = without_runtime_state(build());
+    assert_eq!(runtimeless.revision(), 0);
+    assert!(registry.replace(&id, Arc::clone(&runtimeless)));
+
+    let [(guard_id, guard_revision)] = <[_; 1]>::try_from(
+        write_guards(&registry, &[Arc::clone(&runtimeless)], false)
+            .expect("fresh update guard must succeed while runtimeless wrapper is installed"),
+    )
+    .expect("one guard");
+    assert_eq!(guard_id, id);
+    assert_eq!(guard_revision, 2);
+    assert!(!registry.replace_claiming_local(&id, build(), 0));
+    assert!(!registry.replace_claiming_local(&id, build(), 1));
+
+    let next = build();
+    assert!(
+        registry.replace_claiming_local(&guard_id, Arc::clone(&next), guard_revision),
+        "fresh guarded replacement must succeed at effective revision {guard_revision}"
+    );
+    assert_eq!(next.revision(), 3);
+    assert!(registry
+        .get(&id)
+        .is_some_and(|held| std::ptr::addr_eq(Arc::as_ptr(&held), Arc::as_ptr(&next))));
+}

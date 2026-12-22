@@ -186,10 +186,17 @@ fn now_ms() -> u64 {
     start.elapsed().as_millis() as u64
 }
 
+static NEXT_BREAKER_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_breaker_id() -> u64 {
+    NEXT_BREAKER_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Circuit breaker whose routing read takes no lock; every record and move reads the circuit and
 /// clock and writes it under one lock (`Self::change`).
 #[derive(Debug)]
 pub struct CircuitBreaker {
+    id: u64,
     circuit: Mutex<Circuit>,
     routing: AtomicU64,
     total_failures: AtomicU64,
@@ -210,6 +217,7 @@ impl CircuitBreaker {
     pub fn with_config_and_label(config: CircuitBreakerConfig, metric_label: String) -> Self {
         let circuit = Circuit::new(now_ms());
         Self {
+            id: next_breaker_id(),
             circuit: Mutex::new(circuit),
             routing: AtomicU64::new(circuit.routing_word()),
             total_failures: AtomicU64::new(0),
@@ -218,6 +226,11 @@ impl CircuitBreaker {
             metrics: WorkerHandles::new(metric_label),
             gauge_lock: Mutex::new(()),
         }
+    }
+
+    #[inline]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     pub fn metric_label(&self) -> &str {
@@ -514,6 +527,7 @@ impl Clone for CircuitBreaker {
     fn clone(&self) -> Self {
         let circuit = *self.circuit.lock();
         Self {
+            id: next_breaker_id(),
             circuit: Mutex::new(circuit),
             routing: AtomicU64::new(circuit.routing_word()),
             total_failures: AtomicU64::new(self.total_failures.load(Ordering::Relaxed)),

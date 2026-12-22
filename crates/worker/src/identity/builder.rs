@@ -5,8 +5,8 @@ use tokio::sync::mpsc;
 
 use super::{
     basic::{
-        next_breaker_id, next_worker_handle_id, BasicWorker, CardIndex, ConnectionMode,
-        RuntimeType, WorkerMetadata, WorkerRuntime, WorkerType, ZmqRankDiscovery,
+        next_worker_handle_id, BasicWorker, CardIndex, ConnectionMode, RuntimeType, WorkerMetadata,
+        WorkerRuntime, WorkerType, ZmqRankDiscovery,
     },
     endpoint::Endpoint,
     metadata::{resolved_bootstrap_port, DecodingLabels, WorkerKeyCheck},
@@ -488,10 +488,14 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
 
         let metric_handles = Arc::new(WorkerHandles::new(metadata.spec.url.as_str()));
         let card_index = Arc::new(CardIndex::from_spec(metadata.spec.models.all()));
+        let circuit_breaker = Arc::new(CircuitBreaker::with_config_and_label(
+            self.circuit_breaker_config,
+            metadata.spec.url.clone(),
+        ));
 
         BasicWorker {
             handle_id: next_worker_handle_id(),
-            breaker_id: AtomicU64::new(next_breaker_id()),
+            breaker_id: AtomicU64::new(circuit_breaker.id()),
             publish_generation: AtomicU64::new(1),
             grpc_dial: Default::default(),
             key_check: self.key_check,
@@ -501,10 +505,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             )),
             kv_engine_id_unconfirmed: Arc::new(AtomicBool::new(false)),
             runtime: ArcSwap::from_pointee(WorkerRuntime::new(&metadata.spec.url, initial_status)),
-            circuit_breaker: ArcSwap::from_pointee(CircuitBreaker::with_config_and_label(
-                self.circuit_breaker_config,
-                metadata.spec.url.clone(),
-            )),
+            circuit_breaker: ArcSwap::from(circuit_breaker),
             prepared_input: PreparedInputCapability::of(&metadata.spec.labels).map(Arc::new),
             metadata,
             engine_connection,

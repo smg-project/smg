@@ -82,20 +82,13 @@ pub(crate) fn write_guards(
     workers
         .iter()
         .map(|worker| {
-            let revision = worker.revision();
-            let id = registry.get_id_by_url(worker.url()).filter(|id| {
-                registry
-                    .apply_if_revision(id, revision, |held| {
-                        (
-                            std::ptr::addr_eq(Arc::as_ptr(held), Arc::as_ptr(worker)),
-                            None,
-                        )
-                    })
-                    .is_some_and(|(held_is_found, _)| held_is_found)
+            let found = registry.get_id_by_url(worker.url()).and_then(|id| {
+                let (held, revision) = registry.get_with_revision(&id)?;
+                std::ptr::addr_eq(Arc::as_ptr(&held), Arc::as_ptr(worker)).then_some((id, revision))
             });
-            match id {
-                Some(id) => Ok((id, revision)),
-                None if refresh => Ok((WorkerId::from_string(String::new()), revision)),
+            match found {
+                Some((id, revision)) => Ok((id, revision)),
+                None if refresh => Ok((WorkerId::from_string(String::new()), worker.revision())),
                 None => Err(WorkflowError::StepFailed {
                     step_id: StepId::new("find_worker_to_update"),
                     message: format!(

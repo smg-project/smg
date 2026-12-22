@@ -760,12 +760,12 @@ impl WorkerService {
     ) -> Result<UpdateWorkerResult, WorkerServiceError> {
         let worker_id = Self::parse_worker_id(worker_id_raw)?;
 
-        let existing =
-            self.worker_registry
-                .get(&worker_id)
-                .ok_or_else(|| WorkerServiceError::NotFound {
-                    worker_id: worker_id_raw.to_string(),
-                })?;
+        let (existing, expected_revision) = self
+            .worker_registry
+            .get_with_revision(&worker_id)
+            .ok_or_else(|| WorkerServiceError::NotFound {
+                worker_id: worker_id_raw.to_string(),
+            })?;
         // Checked before the body is validated: a discovered worker's own spec sent back carries
         // the reserved labels, and the useful answer is where to make the change.
         refuse_discovery_owned(existing.as_ref())?;
@@ -809,7 +809,7 @@ impl WorkerService {
             config: Box::new(config),
             registration_mode: WorkerRegistrationMode::ReplaceById {
                 worker_id: worker_id.as_str().to_string(),
-                expected_revision: existing.revision(),
+                expected_revision,
             },
             asker: WorkerJobAsker::Api,
             expected_pool_tls_digest: None,

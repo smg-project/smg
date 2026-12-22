@@ -336,7 +336,14 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                 snapshot.as_ref().and_then(|entries| entries.first())
             {
                 let (source, revision) = match updated_workers.first() {
-                    Some(updated) => (updated, updated.revision()),
+                    Some(updated) => (
+                        updated,
+                        app_context
+                            .worker_registry
+                            .get_with_revision(id)
+                            .filter(|(held, _)| Arc::ptr_eq(held, updated))
+                            .map_or_else(|| updated.revision(), |(_, revision)| revision),
+                    ),
                     None => (&workers_to_update[0], *found_revision),
                 };
                 let published = app_context
