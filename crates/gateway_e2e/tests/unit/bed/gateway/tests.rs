@@ -493,6 +493,63 @@ expect: [{ answers: { of: read, status: 200 } }]
 }
 
 #[test]
+fn an_epd_gateway_launches_in_epd_disaggregation_mode_with_encode_prefill_and_decode_flags() {
+    let mut bed = bed_of(&[
+        ("e1", "grpc://127.0.0.1:7001"),
+        ("e2", "grpc://127.0.0.1:7004"),
+        ("p1", "grpc://127.0.0.1:7007"),
+        ("d1", "grpc://127.0.0.1:7010"),
+    ]);
+    bed.workers[0].place.spec.role = Some(Some(cell::Role::Encode));
+    bed.workers[0].place.bootstrap_port = Some(7003);
+    bed.workers[1].place.spec.role = Some(Some(cell::Role::Encode));
+    bed.workers[1].place.bootstrap_port = Some(7006);
+    bed.workers[2].place.spec.role = Some(Some(cell::Role::Prefill));
+    bed.workers[2].place.bootstrap_port = Some(7009);
+    bed.workers[3].place.spec.role = Some(Some(cell::Role::Decode));
+    let cell: cell::Cell = serde_yaml::from_str(
+        "
+shows: An EPD cell.
+workers:
+  - { name: e1, wire: grpc, role: encode }
+  - { name: e2, wire: grpc, role: encode }
+  - { name: p1, wire: grpc, role: prefill }
+  - { name: d1, wire: grpc, role: decode }
+script: [{ send: { as: read } }]
+expect: [{ answers: { of: read, status: 200 } }]
+",
+    )
+    .unwrap();
+    let command = bed.launch(Path::new("gateway"), &cell, Path::new("run"), (7000, 7100));
+    let words: Vec<String> = command
+        .as_std()
+        .get_args()
+        .map(|word| word.to_string_lossy().into_owned())
+        .collect();
+    let tok = words.iter().position(|word| word == TOKENIZER).unwrap();
+    assert_eq!(
+        words[tok + 1..],
+        [
+            "--epd-disaggregation",
+            "--encode",
+            "grpc://127.0.0.1:7001",
+            "7003",
+            "--encode",
+            "grpc://127.0.0.1:7004",
+            "7006",
+            "--prefill",
+            "grpc://127.0.0.1:7007",
+            "7009",
+            "--decode",
+            "grpc://127.0.0.1:7010",
+        ]
+    );
+    let owned: Vec<&str> = owned_flags().into_iter().map(|(flag, _)| flag).collect();
+    assert!(owned.contains(&"--epd-disaggregation"), "{owned:?}");
+    assert!(owned.contains(&"--encode"), "{owned:?}");
+}
+
+#[test]
 fn a_gateway_under_the_controller_sets_hostname_for_stable_identity() {
     let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
     bed.controller = Some(Controller {

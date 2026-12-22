@@ -35,7 +35,7 @@ pub fn check(cell: &Cell, seen: &Seen, fill: &dyn Fn(&str) -> String) -> Vec<Str
                             "`{}`: no answer carries status {only}, which the entry reads alone",
                             want.of
                         )),
-                        _ => answers(want, &got, &cell.workers, seen, &mut findings),
+                        _ => answers(want, &got, cell, seen, &mut findings),
                     }
                 }
                 None => findings.push(format!("`{}`: the send did not run", want.of)),

@@ -238,12 +238,25 @@ async fn load_tokenizer_of_import(
             ),
         ) {
             (ImportLoadMode::Direct, _) => true,
-            (_, None) => !context
+            (ImportLoadMode::ReadyRecovery, None) => false,
+            (ImportLoadMode::Reconcile, None) => !context
                 .tokenizer_load_failures
-                .blocks_auto_reload(&model_id),
-            (ImportLoadMode::Reconcile, Some(src)) => !context
-                .tokenizer_load_failures
-                .blocks_reconcile(&model_id, src, tpl.as_deref()),
+                .blocks_no_source_reconcile(&model_id),
+            (ImportLoadMode::Reconcile, Some(src)) => {
+                let recovery = is_standing_ready_import(context, worker_id, worker).then(|| {
+                    PendingReadyRecovery {
+                        worker_id: worker_id.clone(),
+                        worker: Arc::downgrade(worker),
+                        candidate: (src.to_owned(), tpl.clone()),
+                    }
+                });
+                context.tokenizer_load_failures.should_submit_reconcile(
+                    &model_id,
+                    src,
+                    tpl.as_deref(),
+                    recovery,
+                )
+            }
             (ImportLoadMode::ReadyRecovery, Some(src)) => context
                 .tokenizer_load_failures
                 .should_submit_ready_recovery(

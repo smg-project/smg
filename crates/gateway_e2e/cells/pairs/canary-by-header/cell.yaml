@@ -54,3 +54,8 @@ mutants:
           canary:
             profile: { prefill: stable_p, decode: canary_d }
             header: { name: x-canary, values: [blue] }
+  - name: stable-prefill-round-robin
+    spec:
+      profiles:
+        stable_p:
+          pick: round-robin
