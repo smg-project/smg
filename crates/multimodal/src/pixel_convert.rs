@@ -1806,22 +1806,24 @@ pub(crate) mod avx2 {
 
     macro_rules! write_bf16_affine_vec_body {
         ($dst:expr, $src:expr, $sl:expr, $ic:expr, $bias:expr, $lo:expr, $mul_add:ident) => {{
-            let (chunks32, rest32) = $src.as_chunks::<32>();
-            let (out64, out_rest64) = $dst.as_chunks_mut::<64>();
+            let (src, dst): (&[u8], &mut [u8]) = ($src, $dst);
+            let (sl, ic, bias, lo) = ($sl, $ic, $bias, $lo);
+            let (chunks32, rest32) = src.as_chunks::<32>();
+            let (out64, out_rest64) = dst.as_chunks_mut::<64>();
             for (chunk, out) in chunks32.iter().zip(out64.iter_mut()) {
                 let [c0, c1]: [[u8; 16]; 2] = bytemuck::must_cast(*chunk);
                 *out = bytemuck::must_cast([
-                    bf16_words_eo!(c0, $sl, $ic, $bias, $lo, $mul_add),
-                    bf16_words_eo!(c1, $sl, $ic, $bias, $lo, $mul_add),
+                    bf16_words_eo!(c0, sl, ic, bias, lo, $mul_add),
+                    bf16_words_eo!(c1, sl, ic, bias, lo, $mul_add),
                 ]);
             }
             let (chunks16, rest) = rest32.as_chunks::<16>();
             let (out32, out_rest) = out_rest64.as_chunks_mut::<32>();
             for (chunk, out) in chunks16.iter().zip(out32.iter_mut()) {
-                *out = bf16_words_eo!(*chunk, $sl, $ic, $bias, $lo, $mul_add);
+                *out = bf16_words_eo!(*chunk, sl, ic, bias, lo, $mul_add);
             }
             if !rest.is_empty() {
-                let w = bf16_words_eo!(load_head::<16>(rest), $sl, $ic, $bias, $lo, $mul_add);
+                let w = bf16_words_eo!(load_head::<16>(rest), sl, ic, bias, lo, $mul_add);
                 store_head(out_rest, &w);
             }
         }};
@@ -1851,17 +1853,19 @@ pub(crate) mod avx2 {
 
     macro_rules! write_bf16_affine_twin_vec_body {
         ($dst0:expr, $dst1:expr, $src:expr, $sl:expr, $ic:expr, $bias:expr, $lo:expr, $mul_add:ident) => {{
-            let (chunks32, rest32) = $src.as_chunks::<32>();
-            let (out0_64, out0_rest64) = $dst0.as_chunks_mut::<64>();
-            let (out1_64, out1_rest64) = $dst1.as_chunks_mut::<64>();
+            let (src, dst0, dst1): (&[u8], &mut [u8], &mut [u8]) = ($src, $dst0, $dst1);
+            let (sl, ic, bias, lo) = ($sl, $ic, $bias, $lo);
+            let (chunks32, rest32) = src.as_chunks::<32>();
+            let (out0_64, out0_rest64) = dst0.as_chunks_mut::<64>();
+            let (out1_64, out1_rest64) = dst1.as_chunks_mut::<64>();
             for (chunk, (o0, o1)) in chunks32
                 .iter()
                 .zip(out0_64.iter_mut().zip(out1_64.iter_mut()))
             {
                 let [c0, c1]: [[u8; 16]; 2] = bytemuck::must_cast(*chunk);
                 let w: [u8; 64] = bytemuck::must_cast([
-                    bf16_words_eo!(c0, $sl, $ic, $bias, $lo, $mul_add),
-                    bf16_words_eo!(c1, $sl, $ic, $bias, $lo, $mul_add),
+                    bf16_words_eo!(c0, sl, ic, bias, lo, $mul_add),
+                    bf16_words_eo!(c1, sl, ic, bias, lo, $mul_add),
                 ]);
                 *o0 = w;
                 *o1 = w;
@@ -1873,12 +1877,12 @@ pub(crate) mod avx2 {
                 .iter()
                 .zip(out0_32.iter_mut().zip(out1_32.iter_mut()))
             {
-                let w = bf16_words_eo!(*chunk, $sl, $ic, $bias, $lo, $mul_add);
+                let w = bf16_words_eo!(*chunk, sl, ic, bias, lo, $mul_add);
                 *o0 = w;
                 *o1 = w;
             }
             if !rest.is_empty() {
-                let w = bf16_words_eo!(load_head::<16>(rest), $sl, $ic, $bias, $lo, $mul_add);
+                let w = bf16_words_eo!(load_head::<16>(rest), sl, ic, bias, lo, $mul_add);
                 store_head(out0_rest, &w);
                 store_head(out1_rest, &w);
             }
