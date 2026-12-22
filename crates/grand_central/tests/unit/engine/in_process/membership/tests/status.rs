@@ -397,7 +397,7 @@ async fn readiness_observer_does_not_lock_tickets_or_scan_unrelated_pools_inline
             "single": [{
                 "limit": 10,
                 "metrics": [
-                    { "name": "sent.in_flight" },
+                    { "name": "candidate.in_flight" },
                     { "name": "sent.tokens" }
                 ],
                 "reopen_at_percent": 100
@@ -570,7 +570,7 @@ async fn status_not_ready_for_custom_worker_does_not_wake_sized_waiters_or_deadl
             "single": [{
                 "limit": 10,
                 "metrics": [
-                    { "name": "sent.in_flight" },
+                    { "name": "candidate.in_flight" },
                     { "name": "sent.tokens" }
                 ],
                 "reopen_at_percent": 100

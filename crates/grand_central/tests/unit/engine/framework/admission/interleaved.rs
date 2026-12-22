@@ -49,6 +49,7 @@ fn a_send_of_another_size_than_its_pick_moves_the_tally_by_the_difference() {
     let of = |tokens| Part {
         tokens,
         uncached: 0,
+        output: 0,
     };
     assert!(room.pick(1, 0, of(60)));
     let named = (room.ids[0], 0);
@@ -79,6 +80,7 @@ fn unsized_booking_and_send_record_full_prompt_as_left_on_first_pool() {
     let of = |tokens| Part {
         tokens,
         uncached: 0,
+        output: 0,
     };
     assert!(room.pick(1, 0, of(200)));
     let member = room
@@ -243,6 +245,7 @@ fn a_release_inside_a_restate_leaves_the_worker_to_the_restates_judgment() {
         let part = Part {
             tokens: booked,
             uncached: 0,
+            output: 0,
         };
         assert!(room.pick(1, 0, part));
         assert!(

@@ -312,6 +312,7 @@ fn sized_pool_drain_closes_and_ready_reopens_and_wakes_waiters() {
     let large = Part {
         tokens: 8,
         uncached: 0,
+        output: 0,
     };
     assert!(room.load_limits.fits(large, FIRST));
 
