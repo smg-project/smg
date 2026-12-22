@@ -13,6 +13,7 @@ use smg_worker::{
         port::{LoadSink, PollMode, PolledMember, PolledRanks},
         state::{one_rank_load_reqs_only, LoadSnapshot},
     },
+    model_card::ModelCard,
     test_support::{
         counting_url_reads, no_health_check, ready_worker, WorkerMonitor, WorkerRegistry,
     },
@@ -75,14 +76,14 @@ impl Admitted {
         now: Instant,
     ) -> bool {
         let mut deferred = super::DeferredDrops::default();
-        let phase = if pool == 0 {
-            super::Phase::Single
-        } else {
-            super::Phase::Prefill
+        let (phase, role) = match pool {
+            1 => (super::Phase::Prefill, Role::Decode),
+            LoadLimits::ENCODERS => (super::Phase::Prefill, Role::Encode),
+            _ => (super::Phase::Single, Role::Single),
         };
         self.staffed_into(
             load_limits,
-            (pool, phase),
+            (pool, super::slot_bit(phase, role), false),
             listed,
             loads,
             (clock, now),
@@ -3678,6 +3679,7 @@ type JoinStep = Box<dyn Fn(&dyn Worker)>;
 thread_local! {
     static AT_THE_JOIN: RefCell<Option<JoinStep>> = const { RefCell::new(None) };
     static SENDER_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REBIND_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn run_the_join_step(reads_if: bool, worker: &dyn Worker) {
@@ -3692,6 +3694,10 @@ pub(super) fn run_the_join_step(reads_if: bool, worker: &dyn Worker) {
 
 pub(super) fn count_sender_probe() {
     SENDER_PROBES.with(|count| count.set(count.get() + 1));
+}
+
+pub(super) fn count_rebind_probe() {
+    REBIND_PROBES.with(|count| count.set(count.get() + 1));
 }
 
 struct JoinHookGuard;
@@ -3711,6 +3717,12 @@ fn sender_probes(f: impl FnOnce()) -> usize {
     SENDER_PROBES.with(|count| count.set(0));
     f();
     SENDER_PROBES.with(std::cell::Cell::get)
+}
+
+fn rebind_probes(f: impl FnOnce()) -> usize {
+    REBIND_PROBES.with(|count| count.set(0));
+    f();
+    REBIND_PROBES.with(std::cell::Cell::get)
 }
 
 #[test]
@@ -3961,4 +3973,103 @@ fn batched_pinned_rank_removals_update_wide_overlap_in_linear_probes() {
     drop(pin5);
     admitted.swept(&clock, now + Duration::from_secs(4));
     assert!(admitted.senders.load().is_empty());
+}
+
+#[test]
+fn rebind_through_delayed_old_list_reconstructs_live_other_model_membership() {
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "live",
+        (i32::MIN, -1),
+        vec![load_limit(&[(CostTerm::InFlight, 1.0)], 5.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    let lim_a = admitted.load_limits(0, "model-a").expect("model-a");
+    let lim_b = admitted.load_limits(0, "model-b").expect("model-b");
+    let lim_c = admitted.load_limits(0, "model-c").expect("model-c");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+
+    let url = "http://shared-rebind:8000";
+    let make = || -> Arc<dyn Worker> {
+        let w = <BasicWorkerBuilder>::new(url)
+            .models(vec![ModelCard::new("model-a"), ModelCard::new("model-b")])
+            .health_config(no_health_check())
+            .build();
+        w.set_status(WorkerStatus::Ready);
+        Arc::new(w)
+    };
+    let w_old = make();
+    let w_new = make();
+    let id = worker_id(&*w_new);
+
+    let live_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w_new)]);
+    admitted.staffed(&lim_a, 0, (&live_a, &[id], None), None, &clock, now);
+    // Label-filtered list on model-c excludes w_new (empty cut).
+    let live_c: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w_new)]);
+    admitted.staffed(&lim_c, 0, (&live_c, &[id], Some(&[])), None, &clock, now);
+    assert!(admitted.member_of(&lim_a, 0, (id, 0)).is_some());
+    assert!(admitted.member_of(&lim_c, 0, (id, 0)).is_none());
+
+    // Delayed old model-b list rebinds to w_old, dropping model-a's membership.
+    let old_b: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w_old)]);
+    admitted.staffed(&lim_b, 0, (&old_b, &[id], None), None, &clock, now);
+
+    // Current model-b list rebinds back to w_new while live_a is still standing.
+    let new_b: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w_new)]);
+    admitted.staffed(&lim_b, 0, (&new_b, &[id], None), None, &clock, now);
+
+    assert!(
+        admitted.member_of(&lim_a, 0, (id, 0)).is_some(),
+        "direct rebind back to w_new must reconstruct confirmed membership in live model-a list"
+    );
+    assert!(
+        admitted.member_of(&lim_b, 0, (id, 0)).is_some(),
+        "model-b must count w_new"
+    );
+    assert!(
+        admitted.member_of(&lim_c, 0, (id, 0)).is_none(),
+        "direct rebind must not add w_new to a list whose label filter excluded it"
+    );
+    drop((live_a, live_c, old_b, new_b));
+}
+
+#[test]
+fn bulk_rebind_with_pinned_old_generation_stays_linear() {
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "bulk",
+        (i32::MIN, -1),
+        vec![load_limit(&[(CostTerm::InFlight, 1.0)], 5.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    let lim = admitted.load_limits(0, MODEL).expect("bulk");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let n = 128;
+
+    let build = || -> (Arc<[Arc<dyn Worker>]>, Vec<WorkerId>) {
+        let ws: Arc<[Arc<dyn Worker>]> = (0..n)
+            .map(|i| ready_worker(&format!("http://bulk-{i}:8000"), MODEL))
+            .collect();
+        let ids: Vec<WorkerId> = ws.iter().map(|w| worker_id(&**w)).collect();
+        (ws, ids)
+    };
+    let (old_list, ids) = build();
+    admitted.staffed(&lim, 0, (&old_list, &ids, None), None, &clock, now);
+
+    let (new_list, new_ids) = build();
+    let probes = rebind_probes(|| {
+        admitted.staffed(&lim, 0, (&new_list, &new_ids, None), None, &clock, now);
+    });
+    assert!(
+        probes <= 4 * n,
+        "bulk replacement of {n} workers with old generation pinned must stay linear, got {probes} probes"
+    );
+    for id in &new_ids {
+        assert!(admitted.member_of(&lim, 0, (*id, 0)).is_some());
+    }
+    drop((old_list, new_list));
 }

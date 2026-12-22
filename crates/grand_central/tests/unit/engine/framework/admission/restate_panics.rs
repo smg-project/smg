@@ -227,7 +227,11 @@ async fn url_panic_in_read_still_restates_other_worker_and_publishes_latch() {
             admitted
                 .staffed_into(
                     &limits1,
-                    (0, Phase::Single),
+                    (
+                        0,
+                        super::super::slot_bit(Phase::Single, Role::Single),
+                        false
+                    ),
                     (&other_list, &other_ids, None),
                     Some(&join_snap),
                     (&clock, t3),
@@ -777,7 +781,11 @@ fn panic_payload_drops_after_kept_unlocks_and_allows_reentrant_sweep() {
     mask.store(PANIC_ROUTING_STATE, SeqCst);
     let (_, faults) = admitted.staffed_into(
         &limits1,
-        (0, Phase::Single),
+        (
+            0,
+            super::super::slot_bit(Phase::Single, Role::Single),
+            false,
+        ),
         (&other_only, &[ids[1]], None),
         None,
         (&clock, t0 + Duration::from_secs(2)),
@@ -2341,7 +2349,11 @@ fn staffed_into_unwind_transfers_live_load_payload_to_caller_deferred_drops() {
                 self.admitted
                     .staffed_into(
                         &self.limits,
-                        (0, Phase::Single),
+                        (
+                            0,
+                            super::super::slot_bit(Phase::Single, Role::Single),
+                            false,
+                        ),
                         (&self.workers, &self.ids, None),
                         None,
                         (&self.clock, self.at),
@@ -2455,7 +2467,11 @@ fn staffed_into_unwind_transfers_live_load_payload_to_caller_deferred_drops() {
                 admitted
                     .staffed_into(
                         &limits,
-                        (0, Phase::Single),
+                        (
+                            0,
+                            super::super::slot_bit(Phase::Single, Role::Single),
+                            false,
+                        ),
                         (&workers, &ids, None),
                         None,
                         (&clock, t0),

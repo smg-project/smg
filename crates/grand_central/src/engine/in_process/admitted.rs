@@ -35,7 +35,7 @@ use crate::{
             limits::{self, Charged, Held, Limit, NoRoom},
             ADMISSIONS,
         },
-        view::{Phase, RequestFacts, WireModes},
+        view::{Phase, RequestFacts, Role, WireModes},
         HeldDecision,
     },
     tracking::lease::Said,
@@ -181,10 +181,17 @@ impl PoolMembers {
         };
         let records = self.records(spec, &own.clock);
         let cut = records.carrying(labels);
+        let role = match pool {
+            1 => Role::Decode,
+            LoadLimits::ENCODERS => Role::Encode,
+            _ if phase == Phase::Single => records.list_role().unwrap_or(Role::Single),
+            _ => phase.role(),
+        };
+        let slot = admission::slot_bit(phase, role);
         let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
         let (woke, faults) = admitted.staffed_into(
             &load_limits,
-            (pool, phase),
+            (pool, slot, own.object.lists.get().is_some()),
             list,
             loads,
             (&own.clock, now),
@@ -958,89 +965,110 @@ impl InProcess {
     pub(super) fn restaff_unlisted(
         &self,
         now: Instant,
-        mut uncovered: Option<&mut Vec<(u64, usize, u8)>>,
+        mut uncovered: Option<&mut Vec<(u64, usize, u16)>>,
+        mut failed: Option<&mut Vec<(u64, usize, u16)>>,
     ) {
-        use crate::engine::view::Role;
+        const PHASES: [Phase; 4] = [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode];
+        const ROLES: [Role; 4] = [Role::Single, Role::Prefill, Role::Decode, Role::Encode];
         let doc = self.in_force();
         let engine = doc.spec.engine();
         let (Some(lists), Some(admitted)) = (self.lists.get(), engine.admitted()) else {
             return;
         };
-        let unlisted = admitted.unlisted_pools();
-        if unlisted.is_empty() {
-            return;
-        }
         let newest = self.loads.newest_if(doc.reads_loads);
         let loads = newest.as_ref().and_then(|g| g.as_ref()).map(|l| &**l);
         let loaded = self.under(&doc);
-        let mut batches = Vec::with_capacity(unlisted.len());
-        for (adm, model, lim, pool, ask, seq) in unlisted {
-            let (mut owned, mut cov) = (Vec::new(), 0u8);
-            for phase in [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode] {
-                let bit = admission::phase_bit(phase);
-                if ask & bit == 0 {
-                    continue;
-                }
-                let Some((_, _, _, labels)) =
-                    engine.admission_for(&model, phase).filter(|a| a.0 == adm)
-                else {
-                    continue;
-                };
-                let role = match pool {
-                    1 => Role::Decode,
-                    LoadLimits::ENCODERS => Role::Encode,
-                    _ => phase.role(),
-                };
-                let (before, mut ok) = (owned.len(), true);
-                let mut take = |lent: super::lists::LentList<'_>| {
-                    if lent.workers.is_empty() {
-                        return owned.push(((Arc::clone(lent.workers), Box::default(), None), bit));
-                    }
-                    ok &= self
-                        .held(|| {
-                            let m = loaded.members_of(lent);
-                            let r = m.records(&doc.spec, &self.clock);
-                            let cut = (labels != 0).then(|| r.carrying(labels).into());
-                            owned.push(((Arc::clone(m.workers()), r.ids().into(), cut), bit));
-                        })
-                        .is_some();
-                };
-                if self
-                    .held(|| lists.role_lists_of(&model, role, &mut take))
-                    .is_some()
-                    && ok
-                    && owned.len() > before
-                {
-                    cov |= bit;
-                } else {
-                    owned.truncate(before);
-                }
-            }
-            if let (Some(u), missed) = (uncovered.as_deref_mut(), ask & !cov) {
-                if missed != 0 {
-                    u.push((lim.number(), pool, missed));
-                }
-            }
-            if cov != 0 {
-                batches.push((lim, pool, cov, seq, owned));
-            }
-        }
         let mut drops = admission::DeferredDrops::default();
-        if !batches.is_empty() {
-            let (applied, faults) =
+        let mut any_applied = false;
+        let mut prior_failed: Vec<(u64, usize, u16)> = Vec::new();
+        for _ in 0..3 {
+            let unlisted = admitted.unlisted_pools();
+            if unlisted.is_empty() {
+                break;
+            }
+            if let Some(u) = uncovered.as_deref_mut() {
+                u.clear();
+            }
+            let mut batches = Vec::with_capacity(unlisted.len());
+            for (adm, model, lim, pool, ask, seq) in unlisted {
+                let skip = prior_failed
+                    .iter()
+                    .filter(|&&(n, p, _)| n == lim.number() && p == pool)
+                    .fold(0u16, |acc, &(_, _, m)| acc | m);
+                let (mut owned, mut cov, mut uncov, mut fail) = (Vec::new(), 0u16, 0u16, 0u16);
+                let mut bits = ask & !skip;
+                while bits != 0 {
+                    let idx = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let bit = 1u16 << idx;
+                    let (phase, role) = (PHASES[idx / 4], ROLES[idx % 4]);
+                    let Some((_, _, _, labels)) =
+                        engine.admission_for(&model, phase).filter(|a| a.0 == adm)
+                    else {
+                        uncov |= bit;
+                        continue;
+                    };
+                    let (before, mut ok) = (owned.len(), true);
+                    let mut take = |lent: super::lists::LentList<'_>| {
+                        if lent.workers.is_empty() {
+                            return owned
+                                .push(((Arc::clone(lent.workers), Box::default(), None), bit));
+                        }
+                        ok &= self
+                            .held(|| {
+                                let m = loaded.members_of(lent);
+                                let r = m.records(&doc.spec, &self.clock);
+                                let cut = (labels != 0).then(|| r.carrying(labels).into());
+                                owned.push(((Arc::clone(m.workers()), r.ids().into(), cut), bit));
+                            })
+                            .is_some();
+                    };
+                    let ran = self
+                        .held(|| lists.role_lists_of(&model, role, &mut take))
+                        .is_some();
+                    if !ran || !ok {
+                        owned.truncate(before);
+                        fail |= bit;
+                    } else if owned.len() > before {
+                        cov |= bit;
+                    } else {
+                        uncov |= bit;
+                    }
+                }
+                if let Some(u) = uncovered.as_deref_mut().filter(|_| uncov != 0) {
+                    u.push((lim.number(), pool, uncov));
+                }
+                if fail != 0 {
+                    prior_failed.push((lim.number(), pool, fail));
+                    if let Some(f) = failed.as_deref_mut() {
+                        f.push((lim.number(), pool, fail));
+                    }
+                }
+                if cov != 0 {
+                    batches.push((lim, pool, cov, seq, owned));
+                }
+            }
+            if batches.is_empty() {
+                break;
+            }
+            let (applied, conflicted, faults) =
                 admitted.restaff_pools(&batches, loads, (&self.clock, now), &mut drops);
             self.note_upkeep(faults);
-            if applied {
-                self.tickets.reported(&*doc, now);
+            any_applied |= applied;
+            if !conflicted {
+                break;
             }
+        }
+        if any_applied {
+            self.tickets.reported(&*doc, now);
         }
         drop(drops);
     }
 
     pub(super) fn admitted_swept(&self, now: Instant) -> admission::DeferredDrops {
-        let mut uncov = Vec::new();
+        let (mut uncov, mut failed) = (Vec::new(), Vec::new());
         let retry = self
-            .held(|| self.restaff_unlisted(now, Some(&mut uncov)))
+            .held(|| self.restaff_unlisted(now, Some(&mut uncov), Some(&mut failed)))
             .is_some();
         let document = self.in_force();
         self.follow_hosts(&document, now);
@@ -1052,13 +1080,17 @@ impl InProcess {
             self.note_upkeep(faults);
             return deferred;
         }
-        if let Ok((drops, faults)) = admitted.swept_for_lists(&self.clock, now, &uncov, retry) {
+        if let Ok((drops, faults)) =
+            admitted.swept_for_lists(&self.clock, now, &uncov, &failed, retry)
+        {
             self.note_upkeep(faults);
             return drops;
         }
-        let _ = self.held(|| self.restaff_unlisted(now, Some(&mut uncov)));
+        uncov.clear();
+        failed.clear();
+        let _ = self.held(|| self.restaff_unlisted(now, Some(&mut uncov), Some(&mut failed)));
         let (drops, faults) = admitted
-            .swept_for_lists(&self.clock, now, &uncov, false)
+            .swept_for_lists(&self.clock, now, &uncov, &failed, false)
             .unwrap_or_default();
         self.note_upkeep(faults);
         drops

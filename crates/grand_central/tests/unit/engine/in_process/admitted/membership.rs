@@ -1484,17 +1484,25 @@ async fn heard_removal_of_last_worker_wakes_fifo_ticket_immediately() {
 
 #[tokio::test(start_paused = true)]
 async fn list_expiring_between_restaff_scan_and_sweep_grants_no_unbooked_turn() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+
     #[derive(Debug)]
     struct DropHeldOnTrigger {
         registry: Arc<WorkerRegistry<RoleLists>>,
         held: Mutex<Option<Arc<RoleLists>>>,
+        armed: AtomicBool,
+        model_fetches: AtomicUsize,
+        model_fetches_at_drop: AtomicUsize,
     }
 
     impl ModelLists for DropHeldOnTrigger {
         fn role_lists_of(&self, model: &str, role: Role, hand: &mut dyn FnMut(LentList<'_>)) {
-            if model == "trigger" {
-                // Release MODEL's old generation AFTER unlisted_pools scanned it as live,
-                // BEFORE admitted_swept runs.
+            if model == MODEL {
+                self.model_fetches.fetch_add(1, SeqCst);
+            }
+            if model == "trigger" && self.armed.swap(false, SeqCst) {
+                self.model_fetches_at_drop
+                    .store(self.model_fetches.load(SeqCst), SeqCst);
                 let _ = self.held.lock().take();
             }
             let gen = self.registry.generation(model);
@@ -1552,11 +1560,18 @@ async fn list_expiring_between_restaff_scan_and_sweep_grants_no_unbooked_turn() 
         panic!("second request must be held");
     };
 
-    // Keep gen1 alive in the provider until role_lists_of("trigger") fires during sweep.
-    engine.set_lists(Arc::new(DropHeldOnTrigger {
+    let provider = Arc::new(DropHeldOnTrigger {
         registry: Arc::clone(&registry),
         held: Mutex::new(Some(gen1)),
-    }));
+        armed: AtomicBool::new(false),
+        model_fetches: AtomicUsize::new(0),
+        model_fetches_at_drop: AtomicUsize::new(usize::MAX),
+    });
+    engine.set_lists(Arc::clone(&provider) as Arc<dyn ModelLists>);
+
+    // Clear initial staffing refresh bits while the trigger is unarmed and gen1 is still pinned.
+    engine.sweep(now);
+    provider.model_fetches.store(0, SeqCst);
 
     let mut fut1 = Box::pin(engine.turn(t1));
     let mut fut2 = Box::pin(engine.turn(t2));
@@ -1565,8 +1580,19 @@ async fn list_expiring_between_restaff_scan_and_sweep_grants_no_unbooked_turn() 
 
     registry.remove(&id1);
     registry.remove(&trig_id);
+    provider.armed.store(true, SeqCst);
     engine.sweep(now + Duration::from_secs(1));
 
+    assert_eq!(
+        provider.model_fetches_at_drop.load(SeqCst),
+        0,
+        "MODEL must not be fetched on the first pass while gen1 is pinned"
+    );
+    assert_eq!(
+        provider.model_fetches.load(SeqCst),
+        1,
+        "sweep retry must fetch MODEL after gen1 expires during the first pass"
+    );
     assert_eq!(
         poll_once(fut1.as_mut()),
         Poll::Pending,
@@ -1652,4 +1678,354 @@ async fn panic_during_restaff_in_sweep_does_not_skip_admitted_and_ticket_sweeps(
         "panic in restaff_unlisted must not skip admitted_swept and tickets.sweep"
     );
     drop(gen_b);
+}
+
+#[test]
+fn multi_model_in_place_replacement_racing_heard_emits_no_false_no_worker_warning() {
+    let make = || -> Arc<dyn Worker> {
+        let w = <BasicWorkerBuilder>::new(url(0))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .models(vec![ModelCard::new(MODEL), ModelCard::new("model-b")])
+            .health_config(no_health_check())
+            .build();
+        w.set_status(WorkerStatus::Ready);
+        Arc::new(w)
+    };
+
+    let registry = Arc::new(WorkerRegistry::<RoleLists>::new());
+    registry.register(make()).expect("register shared worker");
+
+    let engine = enforced(&single_enforce_spec(4));
+    engine.set_lists(Arc::new(HostLists(Arc::clone(&registry))));
+    let now = Instant::now();
+    let (_feed, ch) = monitor(&queued_report(&[(0, 0)]));
+    let snap = Arc::clone(&ch.borrow());
+    engine.admitted_loads(&snap, now);
+
+    let gen_a = registry.generation(MODEL);
+    drop(
+        engine
+            .place(&request(-100, 0, WorkerLists::Single(gen_a.single.lent())))
+            .expect("placed model-a"),
+    );
+    drop(gen_a);
+
+    let gen_b = registry.generation("model-b");
+    let req_b = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("model-b", WorkerLists::Single(gen_b.single.lent()))
+    };
+    drop(engine.place(&req_b).expect("placed model-b"));
+    drop(gen_b);
+
+    assert_eq!(gauge_for(engine, MODEL, "single"), ("1".into(), "0".into()));
+    assert_eq!(
+        gauge_for(engine, "model-b", "single"),
+        ("1".into(), "0".into())
+    );
+
+    // Replace in place; model-a placement races ahead of heard/upkeep restaffing model-b.
+    registry.register_or_replace(make());
+    let logs = logged(|| {
+        let gen_a2 = registry.generation(MODEL);
+        drop(
+            engine
+                .place(&request(-100, 0, WorkerLists::Single(gen_a2.single.lent())))
+                .expect("placed model-a on replacement"),
+        );
+        drop(gen_a2);
+        assert_eq!(
+            gauge_for(engine, "model-b", "single"),
+            ("1".into(), "0".into()),
+            "in-place replacement serving model-b must keep model-b counted before upkeep"
+        );
+        engine.upkeep(now + Duration::from_secs(1));
+    });
+
+    assert!(
+        !logs.contains("counts no worker"),
+        "in-place replacement of multi-model worker must emit no false no-worker warning: {logs}"
+    );
+    assert_eq!(gauge_for(engine, MODEL, "single"), ("1".into(), "0".into()));
+    assert_eq!(
+        gauge_for(engine, "model-b", "single"),
+        ("1".into(), "0".into())
+    );
+}
+
+#[test]
+fn single_phase_prefill_list_keeps_prefill_role_across_refresh() {
+    let registry = Arc::new(WorkerRegistry::<RoleLists>::new());
+    registry
+        .register(typed_worker(0, MODEL, WorkerType::Prefill))
+        .expect("register p0");
+    let id1 = registry
+        .register(typed_worker(1, MODEL, WorkerType::Prefill))
+        .expect("register p1");
+
+    let engine = enforced(&single_enforce_spec(4));
+    engine.set_lists(Arc::new(HostLists(Arc::clone(&registry))));
+    let now = Instant::now();
+    let (_feed, ch) = monitor(&queued_report(&[(0, 0), (1, 0)]));
+    let snap = Arc::clone(&ch.borrow());
+    engine.admitted_loads(&snap, now);
+
+    // Mirrors HTTP PD token counting: WorkerLists::Single over a prefill list on a PD-only model.
+    let gen1 = registry.generation(MODEL);
+    drop(
+        engine
+            .place(&request(-100, 0, WorkerLists::Single(gen1.prefill.lent())))
+            .expect("placed over prefill list"),
+    );
+    assert_eq!(gauge_pair(engine, "single"), ("2".into(), "0".into()));
+
+    engine.upkeep(now + Duration::from_secs(1));
+    assert_eq!(
+        gauge_pair(engine, "single"),
+        ("2".into(), "0".into()),
+        "refresh must preserve the prefill list role rather than replacing it with empty regular workers"
+    );
+    drop(gen1);
+
+    registry.remove(&id1);
+    engine.upkeep(now + Duration::from_secs(2));
+    assert_eq!(
+        gauge_pair(engine, "single"),
+        ("1".into(), "0".into()),
+        "leaving prefill worker must still restaff from Role::Prefill"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn sequence_conflict_with_empty_filtered_http_list_grants_no_unbooked_turn() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+
+    #[derive(Debug)]
+    struct DualGen {
+        http: PublishedList,
+        grpc: PublishedList,
+        all: Arc<[Arc<dyn Worker>]>,
+    }
+
+    impl Generation for DualGen {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            let pick = |mode: ConnectionMode| -> PublishedList {
+                let workers: Arc<[Arc<dyn Worker>]> = members
+                    .iter()
+                    .filter(|w| *w.connection_mode() == mode)
+                    .cloned()
+                    .collect();
+                PublishedList::new(workers)
+            };
+            Self {
+                http: pick(ConnectionMode::Http),
+                grpc: pick(ConnectionMode::Grpc),
+                all: members,
+            }
+        }
+
+        fn again(&self) -> Self {
+            Self::of(Arc::clone(&self.all))
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            &self.all
+        }
+    }
+
+    #[derive(Debug)]
+    struct RacingDualLists {
+        registry: Arc<WorkerRegistry<DualGen>>,
+        engine: &'static InProcess,
+        race_once: AtomicBool,
+        calls: AtomicUsize,
+    }
+
+    impl ModelLists for RacingDualLists {
+        fn role_lists_of(&self, model: &str, role: Role, hand: &mut dyn FnMut(LentList<'_>)) {
+            if role != Role::Single {
+                return;
+            }
+            self.calls.fetch_add(1, SeqCst);
+            let gen = self.registry.generation(model);
+            if self.race_once.swap(false, SeqCst) {
+                // Intervening HTTP placement installs an empty filtered cut and advances staff_seq.
+                let _ = self
+                    .engine
+                    .place(&request(-100, 0, WorkerLists::Single(gen.http.lent())));
+            }
+            let mut handed = false;
+            for list in [&gen.http, &gen.grpc] {
+                if !list.workers().is_empty() {
+                    hand(list.lent());
+                    handed = true;
+                }
+            }
+            if !handed {
+                let own = ListCell::default();
+                hand(LentList::of(gen.http.workers(), &own));
+            }
+        }
+    }
+
+    let make = |at: usize, mode: ConnectionMode, tier: &str| -> Arc<dyn Worker> {
+        let w = <BasicWorkerBuilder>::new(url(at))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(mode)
+            .model(ModelCard::new(MODEL))
+            .label("tier", tier)
+            .health_config(no_health_check())
+            .build();
+        w.set_status(WorkerStatus::Ready);
+        Arc::new(w)
+    };
+
+    let mut doc = single_enforce_spec(1);
+    doc.view.labels = vec!["tier=gold".to_owned()];
+    doc.bindings[0].labels = vec!["tier=gold".to_owned()];
+
+    let registry = Arc::new(WorkerRegistry::<DualGen>::new());
+    registry
+        .register(make(0, ConnectionMode::Http, "silver"))
+        .expect("register silver http");
+    registry
+        .register(make(1, ConnectionMode::Grpc, "gold"))
+        .expect("register gold g0");
+    let id_g1 = registry
+        .register(make(2, ConnectionMode::Grpc, "gold"))
+        .expect("register gold g1");
+
+    let engine = enforced(&doc);
+    let provider = Arc::new(RacingDualLists {
+        registry: Arc::clone(&registry),
+        engine,
+        race_once: AtomicBool::new(false),
+        calls: AtomicUsize::new(0),
+    });
+    engine.set_lists(Arc::clone(&provider) as Arc<dyn ModelLists>);
+
+    let now = Instant::now();
+    let (_feed, ch) = monitor(&queued_report(&[(0, 0), (1, 1), (2, 1)]));
+    let snap = Arc::clone(&ch.borrow());
+    engine.admitted_loads(&snap, now);
+
+    let gen1 = registry.generation(MODEL);
+    let Err(Unplaced::Held(t1)) =
+        engine.place(&request(-100, 0, WorkerLists::Single(gen1.grpc.lent())))
+    else {
+        panic!("first request must be held while gold gRPC workers are full");
+    };
+    let Err(Unplaced::Held(t2)) =
+        engine.place(&request(-100, 0, WorkerLists::Single(gen1.grpc.lent())))
+    else {
+        panic!("second request must be held");
+    };
+    drop(gen1);
+
+    let mut fut1 = Box::pin(engine.turn(t1));
+    let mut fut2 = Box::pin(engine.turn(t2));
+    assert_eq!(poll_once(fut1.as_mut()), Poll::Pending);
+    assert_eq!(poll_once(fut2.as_mut()), Poll::Pending);
+
+    registry.remove(&id_g1);
+    provider.race_once.store(true, SeqCst);
+    engine.sweep(now + Duration::from_secs(1));
+
+    assert_eq!(
+        poll_once(fut1.as_mut()),
+        Poll::Pending,
+        "sequence conflict with empty filtered HTTP cut must not grant unbooked turns against full gRPC survivor"
+    );
+    assert_eq!(poll_once(fut2.as_mut()), Poll::Pending);
+    assert_eq!(gauge_pair(engine, "single"), ("1".into(), "1".into()));
+    assert!(
+        provider.calls.load(SeqCst) >= 2,
+        "conflicting pool must be reconciled before sweep completes"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn panicking_provider_refresh_protects_expired_pool_from_unlisted_turn() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    #[derive(Debug)]
+    struct PanicAfterHand {
+        registry: Arc<WorkerRegistry<RoleLists>>,
+        should_panic: AtomicBool,
+    }
+
+    impl ModelLists for PanicAfterHand {
+        fn role_lists_of(&self, model: &str, role: Role, hand: &mut dyn FnMut(LentList<'_>)) {
+            if role != Role::Single {
+                return;
+            }
+            let gen = self.registry.generation(model);
+            hand(gen.single.lent());
+            assert!(
+                !self.should_panic.load(SeqCst),
+                "simulated provider panic after handing surviving worker"
+            );
+        }
+    }
+
+    let registry = Arc::new(WorkerRegistry::<RoleLists>::new());
+    registry
+        .register(ready_worker(&url(0), MODEL))
+        .expect("register w0");
+    let id1 = registry
+        .register(ready_worker(&url(1), MODEL))
+        .expect("register w1");
+
+    let engine = enforced(&single_enforce_spec(1));
+    let provider = Arc::new(PanicAfterHand {
+        registry: Arc::clone(&registry),
+        should_panic: AtomicBool::new(true),
+    });
+    engine.set_lists(Arc::clone(&provider) as Arc<dyn ModelLists>);
+
+    let now = Instant::now();
+    let (_feed, ch) = monitor(&queued_report(&[(0, 1), (1, 1)]));
+    let snap = Arc::clone(&ch.borrow());
+    engine.admitted_loads(&snap, now);
+
+    let gen1 = registry.generation(MODEL);
+    let Err(Unplaced::Held(t1)) =
+        engine.place(&request(-100, 0, WorkerLists::Single(gen1.single.lent())))
+    else {
+        panic!("first request must be held while workers are full");
+    };
+    let Err(Unplaced::Held(t2)) =
+        engine.place(&request(-100, 0, WorkerLists::Single(gen1.single.lent())))
+    else {
+        panic!("second request must be held");
+    };
+    drop(gen1);
+
+    let mut fut1 = Box::pin(engine.turn(t1));
+    let mut fut2 = Box::pin(engine.turn(t2));
+    assert_eq!(poll_once(fut1.as_mut()), Poll::Pending);
+    assert_eq!(poll_once(fut2.as_mut()), Poll::Pending);
+
+    registry.remove(&id1);
+    engine.sweep(now + Duration::from_secs(1));
+
+    assert!(
+        engine.upkeep_faults() >= 1,
+        "provider panic must be counted as an upkeep fault"
+    );
+    assert_eq!(
+        poll_once(fut1.as_mut()),
+        Poll::Pending,
+        "failed provider refresh must not mark the phase uncovered or grant an unbooked FIFO turn"
+    );
+    assert_eq!(poll_once(fut2.as_mut()), Poll::Pending);
+    assert_eq!(gauge_pair(engine, "single"), ("1".into(), "1".into()));
+
+    // Once the provider recovers, the next sweep reconciles cleanly.
+    provider.should_panic.store(false, SeqCst);
+    engine.sweep(now + Duration::from_secs(2));
+    assert_eq!(poll_once(fut1.as_mut()), Poll::Pending);
+    assert_eq!(poll_once(fut2.as_mut()), Poll::Pending);
+    assert_eq!(gauge_pair(engine, "single"), ("1".into(), "1".into()));
 }

@@ -897,6 +897,15 @@ impl PoolRecords {
         self.regular
     }
 
+    #[cfg(feature = "in-process")]
+    pub(crate) fn list_role(&self) -> Option<Role> {
+        let first = self.fixed.first()?.role;
+        self.fixed
+            .iter()
+            .all(|row| row.role == first)
+            .then_some(first)
+    }
+
     /// Each worker's id, by its place in the list: the one its program stated ([`FixedFacts::id`]),
     /// or the fingerprint of its address ([`worker_id`]).
     #[must_use]
