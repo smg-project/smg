@@ -6,6 +6,8 @@ use image::{imageops::FilterType, DynamicImage, GenericImageView};
 use ndarray::Array2;
 
 use super::qwen_vl_base::pixel_norm;
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+use crate::pixel_convert::VerifiedBf16Affine;
 use crate::{
     buffer_pool,
     encoder_inputs::{EncoderDtype, EncoderInput, ModelSpecificValue, PixelNorm},
@@ -797,6 +799,15 @@ fn write_image_wire_in_bands(
     band: &mut [u8],
     tasks: usize,
 ) -> Result<(), TransformError> {
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    if params.patch == 14 && params.temporal == 2 {
+        if let Some(affine) = writer.bf16_affine_params() {
+            if try_write_image_wire_bf16_fused(rgb, geometry, params, writer, band, tasks, affine)?
+            {
+                return Ok(());
+            }
+        }
+    }
     if writer.uses_bf16_affine_twin(params.patch, params.temporal, band.len()) {
         write_image_wire_in_bands_twin14(rgb, geometry, params, writer, band, tasks)
     } else if splits_short_rows(params.patch) {
@@ -804,6 +815,164 @@ fn write_image_wire_in_bands(
     } else {
         write_image_wire_in_bands_of::<false, _>(rgb, geometry, params, writer, band, tasks)
     }
+}
+
+fn checked_wire_band(
+    rgb: &[u8],
+    geometry: Geometry,
+    params: Params,
+    element_size: usize,
+    band_len: usize,
+) -> Result<(usize, usize, usize, usize), TransformError> {
+    let (content_h, content_w) = geometry.content;
+    validate_rgb(content_w, content_h, rgb.len())?;
+    let (grid_h, grid_w) = params.patch_grid(geometry);
+    let (block_rows, block_cols) = (grid_h / params.merge, grid_w / params.merge);
+    let blocks = product(&[block_rows, block_cols], "GLM merged block count")?;
+    let block_bytes = product(
+        &[params.merge, params.merge, params.features(), element_size],
+        "GLM merged block bytes",
+    )?;
+    if product(&[blocks, block_bytes], "GLM image wire bytes")? != band_len {
+        return Err(shape(format!(
+            "GLM image wire band holds {band_len} bytes, {blocks} merged blocks of {block_bytes} needed"
+        )));
+    }
+    Ok((block_rows, block_cols, blocks, block_bytes))
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+fn try_write_image_wire_bf16_fused(
+    rgb: &[u8],
+    geometry: Geometry,
+    params: Params,
+    writer: &WireWriter,
+    band: &mut [u8],
+    tasks: usize,
+    affine: VerifiedBf16Affine,
+) -> Result<bool, TransformError> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::pixel_convert::avx2::write_bf16_affine_patch_grid;
+
+    const PATCH: usize = 14;
+    const TEMPORAL: usize = 2;
+
+    if params.patch != PATCH || params.temporal != TEMPORAL {
+        return Ok(false);
+    }
+    let (block_rows, block_cols, blocks, block_bytes) =
+        checked_wire_band(rgb, geometry, params, writer.element_size(), band.len())?;
+    let (content_h, content_w) = geometry.content;
+    let twin = writer.uses_bf16_affine_twin(PATCH, TEMPORAL, band.len());
+    let merged_patch = params.merge * PATCH;
+    let full_br = (content_h / merged_patch).min(block_rows);
+    let full_bc = (content_w / merged_patch).min(block_cols);
+    let all_wrote = AtomicBool::new(true);
+
+    let call_fused = |src: &[u8], cols: usize, start: usize, dst: &mut [u8]| {
+        let wrote = if twin {
+            write_bf16_affine_patch_grid::<PATCH, TEMPORAL, true>(
+                src,
+                content_w,
+                params.merge,
+                cols,
+                start,
+                dst,
+                affine,
+            )
+        } else {
+            write_bf16_affine_patch_grid::<PATCH, TEMPORAL, false>(
+                src,
+                content_w,
+                params.merge,
+                cols,
+                start,
+                dst,
+                affine,
+            )
+        };
+        if !wrote {
+            all_wrote.store(false, Ordering::Relaxed);
+        }
+    };
+
+    let write_edge = |first_block: usize, dst: &mut [u8], scratch: &mut [u8; 3 * PATCH * PATCH]| {
+        if twin {
+            write_wire_blocks::<true, _>(
+                rgb,
+                geometry.content,
+                params,
+                &TwinBf16(writer),
+                (block_cols, first_block),
+                dst,
+                block_bytes,
+                scratch,
+            );
+        } else {
+            write_wire_blocks::<true, _>(
+                rgb,
+                geometry.content,
+                params,
+                writer,
+                (block_cols, first_block),
+                dst,
+                block_bytes,
+                scratch,
+            );
+        }
+    };
+
+    if full_bc == block_cols && full_br == block_rows {
+        if tasks <= 1 {
+            call_fused(rgb, block_cols, 0, band);
+        } else {
+            let band_blocks = blocks.div_ceil(tasks).max(1);
+            execution::scope(|spawner| {
+                let call_fused = &call_fused;
+                for (index, sub) in band.chunks_mut(band_blocks * block_bytes).enumerate() {
+                    spawner.spawn(move |_| call_fused(rgb, block_cols, index * band_blocks, sub));
+                }
+            });
+        }
+        return Ok(all_wrote.load(Ordering::Relaxed));
+    }
+
+    let row_bytes = block_cols * block_bytes;
+    let write_row_range = |start_row: usize, slice: &mut [u8]| {
+        let mut scratch = [0u8; 3 * PATCH * PATCH];
+        for (offset, row_band) in slice.chunks_exact_mut(row_bytes).enumerate() {
+            let br = start_row + offset;
+            if br < full_br {
+                if full_bc > 0 {
+                    let rgb_row = &rgb[br * merged_patch * content_w * 3..];
+                    call_fused(rgb_row, full_bc, 0, &mut row_band[..full_bc * block_bytes]);
+                }
+                if full_bc < block_cols {
+                    write_edge(
+                        br * block_cols + full_bc,
+                        &mut row_band[full_bc * block_bytes..],
+                        &mut scratch,
+                    );
+                }
+            } else {
+                write_edge(br * block_cols, row_band, &mut scratch);
+            }
+        }
+    };
+
+    if tasks <= 1 {
+        write_row_range(0, band);
+    } else {
+        let band_rows = block_rows.div_ceil(tasks).max(1);
+        execution::scope(|spawner| {
+            let write_row_range = &write_row_range;
+            for (index, sub) in band.chunks_mut(band_rows * row_bytes).enumerate() {
+                spawner.spawn(move |_| write_row_range(index * band_rows, sub));
+            }
+        });
+    }
+    Ok(all_wrote.load(Ordering::Relaxed))
 }
 
 #[inline(never)]
@@ -965,24 +1134,8 @@ fn write_image_wire_in_bands_of<const SHORT_ROWS: bool, W: RunWriter>(
     band: &mut [u8],
     tasks: usize,
 ) -> Result<(), TransformError> {
-    let (grid_h, grid_w) = params.patch_grid(geometry);
-    let (block_rows, block_cols) = (grid_h / params.merge, grid_w / params.merge);
-    let blocks = product(&[block_rows, block_cols], "GLM merged block count")?;
-    let block_bytes = product(
-        &[
-            params.merge,
-            params.merge,
-            params.features(),
-            writer.element_size(),
-        ],
-        "GLM merged block bytes",
-    )?;
-    if product(&[blocks, block_bytes], "GLM image wire bytes")? != band.len() {
-        return Err(shape(format!(
-            "GLM image wire band holds {} bytes, {blocks} merged blocks of {block_bytes} needed",
-            band.len()
-        )));
-    }
+    let (_block_rows, block_cols, blocks, block_bytes) =
+        checked_wire_band(rgb, geometry, params, writer.element_size(), band.len())?;
     let scratch_len = 3 * params.patch * params.patch;
     let scratch = || {
         let mut planes = Vec::new();
