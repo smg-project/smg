@@ -27,7 +27,7 @@ use crate::{
         preprocessor_config::PreProcessorConfig,
         processor::VisionPreProcessor,
         scratch,
-        transforms::{self, TransformError},
+        transforms::{self, PilResizeFilter, TransformError},
     },
 };
 
@@ -87,6 +87,8 @@ pub(crate) struct Lfm2VlProcessor {
     /// mean and std: the float path's values, and the table of `norm` bit
     /// for bit (a scale of one leaves each byte's `f32` as it is).
     table: [[f32; 256]; 3],
+    /// The kernel every resize takes.
+    filter: PilResizeFilter,
 }
 
 /// `number / factor` rounded half to even, as Python's `round`, times `factor`.
@@ -402,10 +404,20 @@ impl Lfm2VlProcessor {
                  finite"
             ));
         }
+        let filter = match config.resampling {
+            None | Some(2) => PilResizeFilter::Bilinear,
+            Some(3) => PilResizeFilter::Bicubic,
+            Some(other) => {
+                return Err(format!(
+                    "resample must be 2 (bilinear) or 3 (bicubic), got {other}"
+                ))
+            }
+        };
         Ok(Self {
             params,
             norm: Self::norm(mean, std),
             table,
+            filter,
         })
     }
 
@@ -481,12 +493,13 @@ impl Lfm2VlProcessor {
         for (image, layout) in images.iter().zip(layouts) {
             let (width, height, rgb) = transforms::rgb_bytes(image);
             let resize = |out_w: usize, out_h: usize| {
-                transforms::resize_bilinear_torch_aa_rgb_bytes(
+                transforms::resize_torch_aa_rgb_bytes(
                     &rgb,
                     width as u32,
                     height as u32,
                     out_w as u32,
                     out_h as u32,
+                    self.filter,
                 )
             };
             let mut visit = |resized: &[u8], stride: usize, at, size| {
@@ -866,6 +879,7 @@ mod tests {
             serde_json::json!({"min_tiles": 0}),
             serde_json::json!({"max_image_tokens": 0}),
             serde_json::json!({"tile_size": 500}),
+            serde_json::json!({"resample": 1}),
         ] {
             let read: PreProcessorConfig = serde_json::from_value(config.clone()).unwrap();
             assert!(Lfm2VlProcessor::from_config(&read).is_err(), "{config}");
@@ -889,6 +903,25 @@ mod tests {
         let first: Vec<f32> = out.encoder_input.as_f32().iter().take(3).copied().collect();
         // (1 - 0) / 1, (0 - 0.5) / 0.5 and (1 - 1) / 0.25.
         assert_eq!(first, [1.0, -1.0, 0.0]);
+    }
+
+    #[test]
+    fn the_resize_takes_the_kernel_the_config_gives_it() {
+        // torchvision's antialiased resize of this image to 224 x 320, the first four pixels.
+        let bilinear = [108, 78, 116, 108, 78, 116, 108, 78, 116, 116, 66, 100];
+        let bicubic = [98, 84, 120, 100, 80, 116, 104, 74, 109, 114, 62, 97];
+        let image = lcg_rgb_image(64, 48, 7);
+        for (config, expected) in [
+            (serde_json::json!({}), bilinear),
+            (serde_json::json!({"resample": 2}), bilinear),
+            (serde_json::json!({"resample": 3}), bicubic),
+        ] {
+            let processor = configured(config);
+            let out = processor.preprocess(&[&image]).unwrap();
+            let pixels = out.encoder_input.as_f32();
+            let first: Vec<f32> = pixels.iter().take(12).copied().collect();
+            assert_eq!(first, expected.map(|byte: usize| processor.table[0][byte]));
+        }
     }
 
     #[test]
