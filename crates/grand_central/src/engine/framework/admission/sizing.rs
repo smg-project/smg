@@ -29,10 +29,8 @@ impl DirtyPage {
     #[inline(always)]
     fn mark(&self, offset: usize) {
         let (word, bit, word_bit) = (offset >> 6, 1_u64 << (offset & 63), 1_u64 << (offset >> 6));
-        // Publish word bit before summary; drain swaps summary before words.
-        if self.words[word].load(SeqCst) & bit == 0 {
-            self.words[word].fetch_or(bit, SeqCst);
-        }
+        // Unconditional releasing RMW on the leaf word so drain's swap acquires prior stores.
+        self.words[word].fetch_or(bit, SeqCst);
         if self.summary.load(SeqCst) & word_bit == 0 {
             self.summary.fetch_or(word_bit, SeqCst);
         }

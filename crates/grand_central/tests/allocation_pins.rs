@@ -2197,7 +2197,8 @@ mod in_process {
                 req.max_output_tokens = 10;
 
                 // Warm every worker's Dispatches VecDeque past a power-of-two growth step and warm
-                // all 16 Booked shards before measuring steady-state pick/send/ended/release.
+                // all 16 Booked shards deterministically before measuring steady-state paths.
+                smg_grand_central::same_seeds_each_run(0);
                 let warm = if n == 1 { 130 } else { 9 * n };
                 for _ in 0..warm {
                     let mut placed = engine.place(&req).expect("warmup pick succeeds");

@@ -438,6 +438,309 @@ impl SlotHeap {
     }
 }
 
+#[inline(always)]
+fn dom_key(rq: &Row, slot: u32) -> (u64, u64, u32) {
+    (rq[0].to_bits(), rq[1].to_bits(), slot)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DomNode {
+    left: u32,
+    right: u32,
+    height: u8,
+    present: bool,
+    rq: Row,
+    sub_max: Row,
+}
+
+impl Default for DomNode {
+    fn default() -> Self {
+        Self {
+            left: NO_SLOT,
+            right: NO_SLOT,
+            height: 0,
+            present: false,
+            rq: [0.0; RULES],
+            sub_max: [0.0; RULES],
+        }
+    }
+}
+
+#[derive(Debug)]
+struct DomTree {
+    root: u32,
+    nodes: Vec<DomNode>,
+}
+
+impl Default for DomTree {
+    fn default() -> Self {
+        Self {
+            root: NO_SLOT,
+            nodes: Vec::new(),
+        }
+    }
+}
+
+impl DomTree {
+    fn reserve_slot(&mut self, slot: usize) {
+        if slot >= self.nodes.len() {
+            self.nodes.resize(slot + 1, DomNode::default());
+        }
+    }
+
+    #[inline(always)]
+    fn h(&self, n: u32) -> u8 {
+        if n == NO_SLOT {
+            0
+        } else {
+            self.nodes[n as usize].height
+        }
+    }
+
+    fn pull(&mut self, n: u32, rc: usize) {
+        let (l, r, mut sm) = {
+            let node = &self.nodes[n as usize];
+            (node.left, node.right, node.rq)
+        };
+        let mut lh = 0;
+        if l != NO_SLOT {
+            let ln = &self.nodes[l as usize];
+            lh = ln.height;
+            for (dst, &v) in sm.iter_mut().zip(&ln.sub_max).take(rc) {
+                if v > *dst {
+                    *dst = v;
+                }
+            }
+        }
+        let mut rh = 0;
+        if r != NO_SLOT {
+            let rn = &self.nodes[r as usize];
+            rh = rn.height;
+            for (dst, &v) in sm.iter_mut().zip(&rn.sub_max).take(rc) {
+                if v > *dst {
+                    *dst = v;
+                }
+            }
+        }
+        let node = &mut self.nodes[n as usize];
+        node.height = lh.max(rh) + 1;
+        node.sub_max = sm;
+    }
+
+    fn rot_left(&mut self, x: u32, rc: usize) -> u32 {
+        let y = self.nodes[x as usize].right;
+        let mid = self.nodes[y as usize].left;
+        self.nodes[y as usize].left = x;
+        self.nodes[x as usize].right = mid;
+        self.pull(x, rc);
+        self.pull(y, rc);
+        y
+    }
+
+    fn rot_right(&mut self, y: u32, rc: usize) -> u32 {
+        let x = self.nodes[y as usize].left;
+        let mid = self.nodes[x as usize].right;
+        self.nodes[x as usize].right = y;
+        self.nodes[y as usize].left = mid;
+        self.pull(y, rc);
+        self.pull(x, rc);
+        x
+    }
+
+    fn balance(&mut self, n: u32, rc: usize) -> u32 {
+        self.pull(n, rc);
+        let (l, r) = (self.nodes[n as usize].left, self.nodes[n as usize].right);
+        let bf = i16::from(self.h(l)) - i16::from(self.h(r));
+        if bf > 1 {
+            let (ll, lr) = (self.nodes[l as usize].left, self.nodes[l as usize].right);
+            if self.h(lr) > self.h(ll) {
+                let nl = self.rot_left(l, rc);
+                self.nodes[n as usize].left = nl;
+            }
+            return self.rot_right(n, rc);
+        }
+        if bf < -1 {
+            let (rl, rr) = (self.nodes[r as usize].left, self.nodes[r as usize].right);
+            if self.h(rl) > self.h(rr) {
+                let nr = self.rot_right(r, rc);
+                self.nodes[n as usize].right = nr;
+            }
+            return self.rot_left(n, rc);
+        }
+        n
+    }
+
+    fn insert_at(&mut self, cur: u32, slot: u32, key: (u64, u64, u32), rc: usize) -> u32 {
+        if cur == NO_SLOT {
+            return slot;
+        }
+        let cur_key = dom_key(&self.nodes[cur as usize].rq, cur);
+        if key < cur_key {
+            let nl = self.insert_at(self.nodes[cur as usize].left, slot, key, rc);
+            self.nodes[cur as usize].left = nl;
+        } else {
+            let nr = self.insert_at(self.nodes[cur as usize].right, slot, key, rc);
+            self.nodes[cur as usize].right = nr;
+        }
+        self.balance(cur, rc)
+    }
+
+    fn take_min(&mut self, cur: u32, rc: usize) -> (u32, u32) {
+        let l = self.nodes[cur as usize].left;
+        if l == NO_SLOT {
+            let r = self.nodes[cur as usize].right;
+            self.nodes[cur as usize].right = NO_SLOT;
+            return (cur, r);
+        }
+        let (min, nl) = self.take_min(l, rc);
+        self.nodes[cur as usize].left = nl;
+        (min, self.balance(cur, rc))
+    }
+
+    fn remove_at(&mut self, cur: u32, key: (u64, u64, u32), rc: usize) -> u32 {
+        if cur == NO_SLOT {
+            return NO_SLOT;
+        }
+        let cur_key = dom_key(&self.nodes[cur as usize].rq, cur);
+        if key < cur_key {
+            let nl = self.remove_at(self.nodes[cur as usize].left, key, rc);
+            self.nodes[cur as usize].left = nl;
+            return self.balance(cur, rc);
+        }
+        if key > cur_key {
+            let nr = self.remove_at(self.nodes[cur as usize].right, key, rc);
+            self.nodes[cur as usize].right = nr;
+            return self.balance(cur, rc);
+        }
+        let (l, r) = (
+            self.nodes[cur as usize].left,
+            self.nodes[cur as usize].right,
+        );
+        self.nodes[cur as usize].left = NO_SLOT;
+        self.nodes[cur as usize].right = NO_SLOT;
+        if l == NO_SLOT {
+            return r;
+        }
+        if r == NO_SLOT {
+            return l;
+        }
+        let (succ, nr) = self.take_min(r, rc);
+        self.nodes[succ as usize].left = l;
+        self.nodes[succ as usize].right = nr;
+        self.balance(succ, rc)
+    }
+
+    fn set(&mut self, slot: u32, rq: Row, rc: usize) {
+        self.remove(slot, rc);
+        let node = &mut self.nodes[slot as usize];
+        node.left = NO_SLOT;
+        node.right = NO_SLOT;
+        node.height = 1;
+        node.present = true;
+        node.rq = rq;
+        node.sub_max = rq;
+        self.root = self.insert_at(self.root, slot, dom_key(&rq, slot), rc);
+    }
+
+    fn remove(&mut self, slot: u32, rc: usize) {
+        let Some(node) = self.nodes.get(slot as usize) else {
+            return;
+        };
+        if !node.present {
+            return;
+        }
+        let key = dom_key(&node.rq, slot);
+        self.root = self.remove_at(self.root, key, rc);
+        let node = &mut self.nodes[slot as usize];
+        node.present = false;
+        node.height = 0;
+    }
+
+    fn max_x_with_y_gt(&self, min_y: f64) -> Option<Row> {
+        let mut cur = self.root;
+        while cur != NO_SLOT {
+            let n = &self.nodes[cur as usize];
+            if n.sub_max[1] <= min_y {
+                return None;
+            }
+            if n.right != NO_SLOT && self.nodes[n.right as usize].sub_max[1] > min_y {
+                cur = n.right;
+            } else if n.rq[1] > min_y {
+                return Some(n.rq);
+            } else {
+                cur = n.left;
+            }
+        }
+        None
+    }
+
+    fn frontier_2d(&self, pts: &mut [Row; FRONTIER_CAP]) -> (usize, bool) {
+        let mut len = 0;
+        let mut min_y = f64::NEG_INFINITY;
+        while let Some(rq) = self.max_x_with_y_gt(min_y) {
+            if len == FRONTIER_CAP {
+                return (len, false);
+            }
+            pts[len] = rq;
+            len += 1;
+            min_y = rq[1];
+        }
+        (len, true)
+    }
+
+    fn fits_2d(&self, a0: f64, a1: f64) -> bool {
+        let mut cur = self.root;
+        while cur != NO_SLOT {
+            let n = &self.nodes[cur as usize];
+            if !(a0 < n.sub_max[0] && a1 < n.sub_max[1]) {
+                return false;
+            }
+            if a0 < n.rq[0] {
+                if a1 < n.rq[1]
+                    || (n.right != NO_SLOT && a1 < self.nodes[n.right as usize].sub_max[1])
+                {
+                    return true;
+                }
+                cur = n.left;
+            } else {
+                cur = n.right;
+            }
+        }
+        false
+    }
+
+    fn fits_any(&self, rc: usize, asked: &Row, on: u8) -> bool {
+        if on == 0b11 {
+            return self.fits_2d(asked[0], asked[1]);
+        }
+        if self.root == NO_SLOT {
+            return false;
+        }
+        let mut stack = [NO_SLOT; 64];
+        let mut top = 1;
+        stack[0] = self.root;
+        while top > 0 {
+            top -= 1;
+            let n = &self.nodes[stack[top] as usize];
+            if !(0..rc).all(|r| on & (1 << r) == 0 || asked[r] < n.sub_max[r]) {
+                continue;
+            }
+            if (0..rc).all(|r| on & (1 << r) == 0 || asked[r] < n.rq[r]) {
+                return true;
+            }
+            if (on & 1 == 0 || asked[0] < n.rq[0]) && n.left != NO_SLOT {
+                stack[top] = n.left;
+                top += 1;
+            }
+            if n.right != NO_SLOT {
+                stack[top] = n.right;
+                top += 1;
+            }
+        }
+        false
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct LevelSnap {
     seq: AtomicU64,
@@ -508,7 +811,7 @@ impl LevelSnap {
         }
     }
 
-    fn read_fits(&self, rc: usize, asked: &Row, on: u8) -> bool {
+    fn read_fits(&self, rc: usize, asked: &Row, on: u8) -> Option<bool> {
         let hit = |row: &[AtomicU64; RULES]| {
             (0..rc).all(|r| on & (1 << r) == 0 || asked[r] < f64::from_bits(row[r].load(Relaxed)))
         };
@@ -517,13 +820,17 @@ impl LevelSnap {
             let flags = s.flags.load(Relaxed);
             let (usable, exact) = (flags & 1 != 0, flags & 2 != 0);
             let len = (((flags >> 8) & 0xff) as usize).min(FRONTIER_CAP);
-            usable
-                && hit(&s.max_rq)
-                && (!multi
-                    || !exact
-                    || s.pts
-                        .as_deref()
-                        .is_none_or(|pts| pts.iter().take(len).any(hit)))
+            if !usable || !hit(&s.max_rq) {
+                return Some(false);
+            }
+            if !multi
+                || s.pts
+                    .as_deref()
+                    .is_none_or(|pts| pts.iter().take(len).any(hit))
+            {
+                return Some(true);
+            }
+            exact.then_some(false)
         })
     }
 
@@ -544,6 +851,7 @@ impl LevelSnap {
 struct LevelState {
     rows: Vec<Option<(u64, Row, Row)>>,
     heaps: [SlotHeap; RULES],
+    dom: DomTree,
 }
 
 #[derive(Debug)]
@@ -552,7 +860,8 @@ pub(super) struct RequestState {
     levels: Box<[LevelState]>,
 }
 
-/// Lock-free per-pool request-room snapshot reconciled lazily from dirty worker slots.
+/// Per-pool request-room snapshot: lock-free dirty marks on writes, seqlock reads when clean,
+/// and amortized lazy reconciliation under `inner` when dirty.
 #[derive(Debug)]
 pub(super) struct RequestPool {
     rule_at: Box<[usize]>,
@@ -599,6 +908,9 @@ impl RequestPool {
                 for h in lvl.heaps.iter_mut().take(rc) {
                     h.reserve_slot(idx);
                 }
+                if rc >= 2 {
+                    lvl.dom.reserve_slot(idx);
+                }
             }
         }
         self.mark_dirty(slot);
@@ -638,20 +950,25 @@ impl RequestPool {
             return;
         }
         let mut st = self.inner.lock();
-        if self.clean_gen.load(SeqCst) >= want {
+        self.drain_locked(&mut st, lim);
+    }
+
+    fn drain_locked(&self, st: &mut RequestState, lim: &LoadLimits) {
+        let target = self.dirty_gen.load(SeqCst);
+        if self.clean_gen.load(SeqCst) >= target {
             return;
         }
-        let (target, mut changed) = (self.dirty_gen.load(SeqCst), 0_u16);
+        let mut changed = 0_u16;
         self.dirty.drain(|idx| {
             let Some((id, load)) = st.slots.get(idx).and_then(Option::as_ref) else {
                 return;
             };
             let (id, slot) = (*id, idx as u32);
             let rows = self.read_rows(load, id, st.levels.len(), lim);
-            changed |= self.apply_rows(&mut st, slot, id, rows);
+            changed |= self.apply_rows(st, slot, id, rows);
         });
         if changed != 0 {
-            self.publish_levels(&st, changed, lim);
+            self.publish_levels(st, changed, lim);
         }
         self.clean_gen.store(target, SeqCst);
     }
@@ -723,6 +1040,12 @@ impl RequestPool {
                     None => lvl.heaps[r].remove(slot),
                 }
             }
+            if rc >= 2 {
+                match row {
+                    Some(n) => lvl.dom.set(slot, n.1, rc),
+                    None => lvl.dom.remove(slot, rc),
+                }
+            }
             lvl.rows[idx] = row;
             changed |= 1 << lvl_idx;
         }
@@ -761,6 +1084,8 @@ impl RequestPool {
                 });
                 if let Some(rq) = root_dom {
                     (pts[0], pts_len) = (rq, 1);
+                } else if rc == 2 {
+                    (pts_len, exact) = lvl.dom.frontier_2d(&mut pts);
                 } else if lvl.heaps[0].heap.len() <= FRONTIER_WORKERS {
                     for &(_, s) in &lvl.heaps[0].heap {
                         let Some((_, rq, _)) = lvl.rows[s as usize] else {
@@ -785,6 +1110,16 @@ impl RequestPool {
                         }
                     }
                 } else {
+                    for h in &lvl.heaps[..rc] {
+                        let Some((_, rq, _)) =
+                            h.heap.first().and_then(|&(_, s)| lvl.rows[s as usize])
+                        else {
+                            continue;
+                        };
+                        if !pts[..pts_len].iter().any(|p| dom(p, &rq)) && pts_len < FRONTIER_CAP {
+                            (pts[pts_len], pts_len) = (rq, pts_len + 1);
+                        }
+                    }
                     exact = false;
                 }
             }
@@ -808,7 +1143,25 @@ impl RequestPool {
         on == 0 || {
             self.reconcile(lim);
             snap.read_fits(rc, &asked, on)
+                .unwrap_or_else(|| self.fits_overflow(level, rc, &asked, on, lim))
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fits_overflow(
+        &self,
+        level: usize,
+        rc: usize,
+        asked: &Row,
+        on: u8,
+        lim: &LoadLimits,
+    ) -> bool {
+        let mut st = self.inner.lock();
+        self.drain_locked(&mut st, lim);
+        st.levels
+            .get(level)
+            .is_some_and(|lvl| lvl.dom.fits_any(rc, asked, on))
     }
 
     fn measure(&self, level: usize, lim: &LoadLimits) -> Option<(bool, Option<Best>)> {

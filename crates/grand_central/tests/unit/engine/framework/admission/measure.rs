@@ -1208,7 +1208,6 @@ fn request_arrival_and_measure_read_published_room_without_locking_sizing_member
     ]);
     room.staffed(&snap, now);
 
-    let limits = Arc::clone(&room.load_limits);
     let p_fits_w0 = Part {
         tokens: 70,
         uncached: 0,
@@ -1219,26 +1218,22 @@ fn request_arrival_and_measure_read_published_room_without_locking_sizing_member
         uncached: 0,
         output: 50,
     };
-    let (tx, rx) = mpsc::channel();
-    let handle = thread::spawn(move || {
-        let _ = tx.send(());
-        let open_w0 = limits.open_for_request(p_fits_w0, FIRST, 0);
-        let open_split = limits.open_for_request(p_split, FIRST, 0);
-        let cand_w0 = limits.candidate(p_fits_w0) && limits.fits_request(p_fits_w0, FIRST);
-        let cand_split = limits.candidate(p_split) && limits.fits_request(p_split, FIRST);
-        let m = limits.measure(0);
-        (open_w0, open_split, cand_w0, cand_split, m)
-    });
-    let res = sizing_tests::while_members_locked(&room.load_limits, 0, || {
-        rx.recv().expect("worker started");
+    let (got, watcher) = sizing_tests::while_members_locked(&room.load_limits, 0, || {
+        let limits = Arc::clone(&room.load_limits);
+        let handle = thread::spawn(move || {
+            let open_w0 = limits.open_for_request(p_fits_w0, FIRST, 0);
+            let open_split = limits.open_for_request(p_split, FIRST, 0);
+            let cand_w0 = limits.candidate(p_fits_w0) && limits.fits_request(p_fits_w0, FIRST);
+            let cand_split = limits.candidate(p_split) && limits.fits_request(p_split, FIRST);
+            let m = limits.measure(0);
+            (open_w0, open_split, cand_w0, cand_split, m)
+        });
         let (done_tx, done_rx) = mpsc::channel();
         let watcher = thread::spawn(move || {
             let _ = done_tx.send(handle.join());
         });
-        let got = done_rx.recv_timeout(Duration::from_millis(200));
-        (got, watcher)
+        (done_rx.recv_timeout(Duration::from_millis(200)), watcher)
     });
-    let (got, watcher) = res;
     let out = match got {
         Ok(Ok(v)) => {
             let _ = watcher.join();
@@ -1264,8 +1259,8 @@ fn request_sizing_dirty_mark_on_pick_send_release_is_lock_free_and_rc2_frontier_
 
     use crate::stages::cost_terms::LoadField;
 
-    // Subcase A: mixed sent.requests * 20 + request.prompt_tokens limit; pick, send, and release
-    // must never block on RequestPool's internal mutex.
+    // Subcase A: mixed sent.requests * 20 + request.prompt_tokens limit; acquire RequestPool's
+    // mutex before spawning so pick, send, and release truly execute under contention.
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let tally_r = Arc::clone(&tally);
     let room = Arc::new(room_holding(
@@ -1283,35 +1278,31 @@ fn request_sizing_dirty_mark_on_pick_send_release_is_lock_free_and_rc2_frontier_
     restated(&room);
     assert!(room.load_limits.open_for_request(of(10), FIRST, 0));
 
-    let bg = Arc::clone(&room);
-    let (tx, rx) = mpsc::channel();
-    let handle = thread::spawn(move || {
-        let _ = tx.send(());
-        let w0 = bg.ids[0];
-        assert!(bg.pick(1, 0, of(10)), "pick must succeed");
-        assert!(
-            bg.admitted
-                .sent_booked((0, Key::Seed(1)), FIRST, (w0, 0), (of(10), None)),
-            "send must convert booking"
-        );
-        assert!(bg.pick(2, 1, of(10)), "second pick must succeed");
-        bg.admitted.unbook(Key::Seed(2), FIRST);
-    });
-    let got = {
+    let (got, watcher) = {
         let _g = room
             .load_limits
             .request_pool(0)
             .expect("request pool")
             .inner
             .lock();
-        rx.recv().expect("worker started");
+        let bg = Arc::clone(&room);
+        let handle = thread::spawn(move || {
+            let w0 = bg.ids[0];
+            assert!(bg.pick(1, 0, of(10)), "pick must succeed");
+            assert!(
+                bg.admitted
+                    .sent_booked((0, Key::Seed(1)), FIRST, (w0, 0), (of(10), None)),
+                "send must convert booking"
+            );
+            assert!(bg.pick(2, 1, of(10)), "second pick must succeed");
+            bg.admitted.unbook(Key::Seed(2), FIRST);
+        });
         let (done_tx, done_rx) = mpsc::channel();
         let watcher = thread::spawn(move || {
             let _ = done_tx.send(handle.join());
         });
         (done_rx.recv_timeout(Duration::from_millis(200)), watcher)
     };
-    let (got, watcher) = got;
     match got {
         Ok(Ok(())) => {
             let _ = watcher.join();
@@ -1328,7 +1319,7 @@ fn request_sizing_dirty_mark_on_pick_send_release_is_lock_free_and_rc2_frontier_
     );
 
     // Subcase B: report-only request.* rule leaves request row unchanged on pick/send/release,
-    // so both write and read paths complete without touching RequestPool's internal mutex.
+    // so both write and read paths complete while RequestPool's internal mutex is held.
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let tally_r = Arc::clone(&tally);
     let ro_room = Arc::new(room_holding(
@@ -1347,19 +1338,6 @@ fn request_sizing_dirty_mark_on_pick_send_release_is_lock_free_and_rc2_frontier_
     ));
     restated(&ro_room);
     assert!(ro_room.load_limits.open_for_request(of(10), FIRST, 0));
-    let bg = Arc::clone(&ro_room);
-    let (tx, rx) = mpsc::channel();
-    let handle = thread::spawn(move || {
-        let _ = tx.send(());
-        let w0 = bg.ids[0];
-        assert!(bg.pick(10, 0, of(10)));
-        assert!(bg
-            .admitted
-            .sent_booked((0, Key::Seed(10)), FIRST, (w0, 0), (of(10), None)));
-        assert!(bg.load_limits.open_for_request(of(10), FIRST, 0));
-        assert!(bg.load_limits.fits_request(of(10), FIRST));
-        assert!((bg.load_limits.measure(0).request_room - 55.0).abs() < 1e-6);
-    });
     let (got, watcher) = {
         let _g = ro_room
             .load_limits
@@ -1367,7 +1345,17 @@ fn request_sizing_dirty_mark_on_pick_send_release_is_lock_free_and_rc2_frontier_
             .expect("request pool")
             .inner
             .lock();
-        rx.recv().expect("worker started");
+        let bg = Arc::clone(&ro_room);
+        let handle = thread::spawn(move || {
+            let w0 = bg.ids[0];
+            assert!(bg.pick(10, 0, of(10)));
+            assert!(bg
+                .admitted
+                .sent_booked((0, Key::Seed(10)), FIRST, (w0, 0), (of(10), None)));
+            assert!(bg.load_limits.open_for_request(of(10), FIRST, 0));
+            assert!(bg.load_limits.fits_request(of(10), FIRST));
+            assert!((bg.load_limits.measure(0).request_room - 55.0).abs() < 1e-6);
+        });
         let (done_tx, done_rx) = mpsc::channel();
         let watcher = thread::spawn(move || {
             let _ = done_tx.send(handle.join());
@@ -1385,7 +1373,8 @@ fn request_sizing_dirty_mark_on_pick_send_release_is_lock_free_and_rc2_frontier_
         Ok(Err(e)) => std::panic::resume_unwind(e),
     }
 
-    // Subcase C: rc == 2 with > 64 workers must bound the frontier instead of scanning all workers.
+    // Subcase C: 80-worker rc == 2 pool with split (80, 10) / (10, 80) rooms must preserve exact
+    // same-worker feasibility without scanning all 80 workers.
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let tally_r = Arc::clone(&tally);
     let big = room_holding(
@@ -1423,14 +1412,266 @@ fn request_sizing_dirty_mark_on_pick_send_release_is_lock_free_and_rc2_frontier_
         .collect();
     big.staffed(&LoadSnapshot::from_loads_for_test(loads), now);
     let _ = big.load_limits.measure(0);
+    let p_split = Part {
+        tokens: 50,
+        uncached: 0,
+        output: 50,
+    };
+    assert!(
+        !big.load_limits.fits_request(p_split, FIRST),
+        "(50, 50) must be rejected on 80-worker pool when workers only have (80, 10) or (10, 80)"
+    );
+    assert!(
+        !big.load_limits.open_for_request(p_split, FIRST, 0),
+        "(50, 50) arrival must not bypass queue on 80-worker pool"
+    );
+    assert!(
+        big.load_limits.fits_request(
+            Part {
+                tokens: 70,
+                uncached: 0,
+                output: 5,
+            },
+            FIRST
+        ),
+        "(70, 5) fits the (80, 10) workers"
+    );
+    assert!(
+        big.load_limits.fits_request(
+            Part {
+                tokens: 5,
+                uncached: 0,
+                output: 70,
+            },
+            FIRST
+        ),
+        "(5, 70) fits the (10, 80) worker"
+    );
+
+    // Subcase D: 80-worker rc == 2 pool with 12 distinct Pareto points overflows FRONTIER_CAP (8)
+    // (exact == false), yet preserves exact same-worker feasibility via O(log N) DomTree lookup.
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tally_r = Arc::clone(&tally);
+    let overflow2 = room_holding(
+        sizing(COUNT_ONLY),
+        move |_| {
+            let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 4.0, Some(&tally_r));
+            let mut prompt_rule = load_limit(&[(QUEUED, 5.0)], 100.0, None);
+            prompt_rule.index = 1;
+            prompt_rule.request_terms = RequestTerms {
+                prompt: 1.0,
+                output: 0.0,
+            };
+            let mut out_rule =
+                load_limit(&[(CostTerm::Load(LoadField::Running), 5.0)], 100.0, None);
+            out_rule.index = 2;
+            out_rule.request_terms = RequestTerms {
+                prompt: 0.0,
+                output: 1.0,
+            };
+            vec![sends, prompt_rule, out_rule]
+        },
+        80,
+    );
+    // Workers 0..12 have rooms (90 - 5*i, 10 + 5*i); workers 12..80 are dominated at (10, 10).
+    let loads_ov2: Vec<_> = overflow2
+        .workers
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let (q, run) = if i < 12 {
+                (2 + i as i32, 18 - i as i32)
+            } else {
+                (18, 18)
+            };
+            let mut r = one_rank_load_reqs_only(q, 0.0, 0.0);
+            r.loads[0].num_running_reqs = run;
+            r.sampled_at = Some(now);
+            (w.url().to_owned(), r)
+        })
+        .collect();
+    overflow2.staffed(&LoadSnapshot::from_loads_for_test(loads_ov2), now);
+    let _ = overflow2.load_limits.measure(0);
     assert_eq!(
-        big.load_limits
+        overflow2
+            .load_limits
             .request_pool(0)
             .expect("request pool")
             .snaps
             .first()
             .map(|s| s.flags.load(SeqCst) & 2 != 0),
         Some(false),
-        "rc == 2 frontier must enforce the 64-worker bound instead of scanning all 80 workers"
+        "12 distinct Pareto points must overflow the 8-point inline frontier"
     );
+    assert!(
+        overflow2.load_limits.fits_request(
+            Part {
+                tokens: 42,
+                uncached: 0,
+                output: 52,
+            },
+            FIRST
+        ),
+        "(42, 52) must fit 10th Pareto worker (45, 55) past the 8-point frontier"
+    );
+    assert!(
+        !overflow2.load_limits.fits_request(
+            Part {
+                tokens: 55,
+                uncached: 0,
+                output: 55,
+            },
+            FIRST
+        ),
+        "(55, 55) must be rejected on frontier overflow when every worker has prompt + output <= 100"
+    );
+
+    // Subcase E: 80-worker rc == 3 pool (> 64 workers) overflows to exact DomTree::fits_any.
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tally_r = Arc::clone(&tally);
+    let overflow3 = room_holding(
+        sizing(COUNT_ONLY),
+        move |_| {
+            let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 4.0, Some(&tally_r));
+            let mut r0 = load_limit(&[(QUEUED, 10.0)], 100.0, None);
+            r0.index = 1;
+            r0.request_terms = RequestTerms {
+                prompt: 1.0,
+                output: 0.0,
+            };
+            let mut r1 = load_limit(&[(CostTerm::Load(LoadField::Running), 10.0)], 100.0, None);
+            r1.index = 2;
+            r1.request_terms = RequestTerms {
+                prompt: 0.0,
+                output: 1.0,
+            };
+            let mut r2 = load_limit(&[(QUEUED, 2.0)], 100.0, None);
+            r2.index = 3;
+            r2.request_terms = RequestTerms {
+                prompt: 1.0,
+                output: 1.0,
+            };
+            vec![sends, r0, r1, r2]
+        },
+        80,
+    );
+    // Worker 0..78: (80, 10, 96); worker 78: (10, 80, 82); worker 79: (50, 50, 90).
+    let loads_ov3: Vec<_> = overflow3
+        .workers
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let (q, run) = match i {
+                78 => (9, 2),
+                79 => (5, 5),
+                _ => (2, 9),
+            };
+            let mut r = one_rank_load_reqs_only(q, 0.0, 0.0);
+            r.loads[0].num_running_reqs = run;
+            r.sampled_at = Some(now);
+            (w.url().to_owned(), r)
+        })
+        .collect();
+    overflow3.staffed(&LoadSnapshot::from_loads_for_test(loads_ov3), now);
+    let _ = overflow3.load_limits.measure(0);
+    assert_eq!(
+        overflow3
+            .load_limits
+            .request_pool(0)
+            .expect("request pool")
+            .snaps
+            .first()
+            .map(|s| s.flags.load(SeqCst) & 2 != 0),
+        Some(false),
+        "80-worker rc == 3 pool must overflow the 64-worker frontier cap"
+    );
+    assert!(
+        !overflow3.load_limits.fits_request(
+            Part {
+                tokens: 46,
+                uncached: 0,
+                output: 46,
+            },
+            FIRST
+        ),
+        "(46, 46) sums to 92 > 90 on worker 79 and misses both split workers"
+    );
+    assert!(
+        overflow3.load_limits.fits_request(
+            Part {
+                tokens: 40,
+                uncached: 0,
+                output: 40,
+            },
+            FIRST
+        ),
+        "(40, 40) fits non-root worker 79 (50, 50, 90) on rc == 3 frontier overflow"
+    );
+}
+
+#[test]
+fn request_pool_dom_tree_matches_exact_scan_across_mutations_and_overflow() {
+    use crate::stages::cost_terms::LoadField;
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tally_r = Arc::clone(&tally);
+    let pool = room_holding(
+        sizing(COUNT_ONLY),
+        move |_| {
+            let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 4.0, Some(&tally_r));
+            let mut prompt_rule = load_limit(&[(QUEUED, 5.0)], 100.0, None);
+            prompt_rule.index = 1;
+            prompt_rule.request_terms = RequestTerms {
+                prompt: 1.0,
+                output: 0.0,
+            };
+            let mut out_rule =
+                load_limit(&[(CostTerm::Load(LoadField::Running), 5.0)], 100.0, None);
+            out_rule.index = 2;
+            out_rule.request_terms = RequestTerms {
+                prompt: 0.0,
+                output: 1.0,
+            };
+            vec![sends, prompt_rule, out_rule]
+        },
+        80,
+    );
+    let now = Instant::now();
+    let mut seed = 0x5eed_cafe_1234_u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) as i32
+    };
+    for round in 0..25 {
+        let loads: Vec<_> = pool
+            .workers
+            .iter()
+            .map(|w| {
+                // Include full workers (q >= 20 or run >= 20) so rows insert, update, and remove
+                // under reopen hysteresis.
+                let q = next().rem_euclid(23);
+                let run = next().rem_euclid(23);
+                let mut r = one_rank_load_reqs_only(q, 0.0, 0.0);
+                r.loads[0].num_running_reqs = run;
+                r.sampled_at = Some(now);
+                (w.url().to_owned(), r)
+            })
+            .collect();
+        pool.staffed(&LoadSnapshot::from_loads_for_test(loads), now);
+        for p in (0..=100).step_by(5) {
+            for o in (0..=100).step_by(5) {
+                let part = Part {
+                    tokens: p,
+                    uncached: 0,
+                    output: o,
+                };
+                let want = pool.load_limits.taken_on(0, (0, part), false);
+                let got = pool.load_limits.fits_request(part, FIRST);
+                assert_eq!(
+                    got, want,
+                    "round {round} query ({p}, {o}): fits_request disagreed with exact member scan"
+                );
+            }
+        }
+    }
 }

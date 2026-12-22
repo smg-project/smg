@@ -1028,3 +1028,64 @@ async fn fifo_ticket_does_not_strand_when_restated_of_added_overlaps_release_roo
         .expect("woken FIFO ticket must place after room restored");
     drop(placed);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn fifo_does_not_wake_infeasible_ticket_on_large_pool_frontier_overflow() {
+    let mut cx = Context::from_waker(Waker::noop());
+    let doc = queue_spec(
+        json!([
+            { "limit": 4, "metrics": [{ "name": "sent.requests" }] },
+            { "limit": 100, "metrics": [{ "name": "load.queued", "multiplier": 5 }, { "name": "request.prompt_tokens" }] },
+            { "limit": 100, "metrics": [{ "name": "load.running", "multiplier": 5 }, { "name": "request.max_output_tokens" }] }
+        ]),
+        "fifo",
+        None,
+    );
+    let engine = hosted_enforcing(&doc);
+    let workers = pool(80);
+    let members = PublishedList::new(Arc::clone(&workers));
+    // 12 distinct Pareto points (90 - 5*i, 10 + 5*i) overflow FRONTIER_CAP (8); max sum is 100.
+    let mut loads = HashMap::with_capacity(80);
+    for (i, w) in workers.iter().enumerate() {
+        let (q, run) = if i < 12 {
+            (2 + i as i32, 18 - i as i32)
+        } else {
+            (18, 18)
+        };
+        loads.insert(w.url().to_owned(), report_with(run, q));
+    }
+    publish_reports(engine, &loads);
+    let prime = place_req(engine, &members, &[1_u32], 1, None).expect("small prime staffs pool");
+    drop(prime);
+
+    let t55 = vec![1_u32; 55];
+    let q = held_ticket(
+        place_req(engine, &members, &t55, 55, None),
+        "(55, 55) must wait in FIFO when no single worker has >55 on both rules",
+    );
+    let mut w = pin!(engine.turn(q));
+    assert!(
+        w.as_mut().poll(&mut cx).is_pending(),
+        "FIFO must not wake (55, 55) across frontier overflow"
+    );
+
+    // Raise worker 12 from (10, 10) to (15, 15) to trigger a FIFO wake pass while still infeasible.
+    loads.insert(workers[12].url().to_owned(), report_with(17, 17));
+    publish_reports(engine, &loads);
+    assert!(
+        w.as_mut().poll(&mut cx).is_pending(),
+        "FIFO ticket stays pending on wake pass while no single worker fits (55, 55)"
+    );
+
+    // Give worker 15 (70, 70) room: FIFO wakes and places cleanly.
+    loads.insert(workers[15].url().to_owned(), report_with(6, 6));
+    publish_reports(engine, &loads);
+    assert_eq!(
+        w.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "FIFO must wake once a single worker can serve (55, 55)"
+    );
+    let placed = place_req(engine, &members, &t55, 55, Some(q))
+        .expect("woken FIFO ticket must place on worker 15");
+    drop(placed);
+}

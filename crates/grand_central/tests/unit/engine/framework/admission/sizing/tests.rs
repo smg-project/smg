@@ -494,3 +494,99 @@ fn mark_missing_overflow_page_triggers_debug_assert() {
     let sizing = Sizing::new();
     sizing.mark_dirty(u32::try_from(PAGE_SLOTS).expect("page size fits u32"));
 }
+
+#[test]
+fn concurrent_mark_on_already_dirty_slot_synchronizes_release_store_with_drain() {
+    use std::{
+        hint::spin_loop,
+        sync::atomic::Ordering::{Acquire, Relaxed, Release},
+        thread,
+    };
+
+    use super::Dirty;
+
+    #[repr(align(64))]
+    struct Aligned(AtomicU64);
+
+    struct State {
+        room: Aligned,
+        dirty: Dirty,
+        dirty_gen: Aligned,
+        clean_gen: Aligned,
+        cached: Aligned,
+        round: Aligned,
+        acked: Aligned,
+        done: AtomicBool,
+    }
+
+    let state = Arc::new(State {
+        room: Aligned(AtomicU64::new(0)),
+        dirty: Dirty::new(),
+        dirty_gen: Aligned(AtomicU64::new(0)),
+        clean_gen: Aligned(AtomicU64::new(0)),
+        cached: Aligned(AtomicU64::new(0)),
+        round: Aligned(AtomicU64::new(0)),
+        acked: Aligned(AtomicU64::new(0)),
+        done: AtomicBool::new(false),
+    });
+
+    let reconcile = |st: &State| {
+        let want = st.dirty_gen.0.load(SeqCst);
+        if st.clean_gen.0.load(SeqCst) >= want {
+            return;
+        }
+        let target = st.dirty_gen.0.load(SeqCst);
+        st.dirty.drain(|_| {
+            st.cached.0.store(st.room.0.load(Acquire), Relaxed);
+        });
+        st.clean_gen.0.store(target, SeqCst);
+    };
+
+    let reader_st = Arc::clone(&state);
+    let reader = thread::spawn(move || {
+        let mut last = 0_u64;
+        while !reader_st.done.load(Acquire) {
+            reconcile(&reader_st);
+            let r = reader_st.round.0.load(Acquire);
+            if r != last {
+                reconcile(&reader_st);
+                let got = reader_st.cached.0.load(Relaxed);
+                let want = r * 2;
+                if got != want {
+                    reader_st.done.store(true, Release);
+                    reader_st.acked.0.store(u64::MAX, Release);
+                    assert_eq!(
+                        got, want,
+                        "lost concurrent room update on already-dirty slot in round {r}"
+                    );
+                }
+                last = r;
+                reader_st.acked.0.store(r, Release);
+            }
+        }
+    });
+
+    for r in 1..=100_000_u64 {
+        if state.done.load(Acquire) {
+            break;
+        }
+        // First update leaves slot 0 dirty; second update races with reader draining slot 0.
+        state.room.0.store(r * 2 - 1, Release);
+        state.dirty.mark(0);
+        state.dirty_gen.0.fetch_add(1, SeqCst);
+
+        for _ in 0..(r & 31) {
+            spin_loop();
+        }
+        state.room.0.store(r * 2, Release);
+        state.dirty.mark(0);
+        state.dirty_gen.0.fetch_add(1, SeqCst);
+
+        state.round.0.store(r, Release);
+        while state.acked.0.load(Acquire) < r {
+            spin_loop();
+        }
+    }
+    state.done.store(true, Release);
+    reader.join().expect("reader thread");
+}
