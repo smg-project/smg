@@ -9,7 +9,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        atomic::{fence, AtomicBool, AtomicU64, Ordering},
+        atomic::{fence, AtomicBool, AtomicU64, AtomicU8, Ordering},
         Arc, OnceLock, Weak,
     },
 };
@@ -218,10 +218,14 @@ enum Slot {
     Removing(Reservation),
 }
 
+const PENDING_LOADS_WAITING: u8 = 0;
+const PENDING_LOADS_CANCELED: u8 = 1;
+const PENDING_LOADS_PROMOTED: u8 = 2;
+
 struct PendingLoads {
     worker: Weak<dyn Worker>,
     model_id: String,
-    alive: Arc<AtomicBool>,
+    state: Arc<AtomicU8>,
 }
 
 /// The task lifts it itself, since the registry's removal runs under a timeout and a reservation
@@ -306,7 +310,7 @@ struct WorkerGenEntry {
     generation: u64,
     adds_in_flight: usize,
     retire_pending: bool,
-    forget_pushed_pending: bool,
+    forget_pushed_pending: Option<u64>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -320,6 +324,12 @@ struct ExitAdd {
 enum RetireMode {
     Full { clear_pushed: bool },
     PushOnly,
+}
+
+#[derive(Clone, Copy)]
+enum DeferPushed<'a> {
+    SameStream(&'a str, u64),
+    AfterLift,
 }
 
 #[derive(Default)]
@@ -361,7 +371,7 @@ impl WorkerGenerations {
                 generation: 0,
                 adds_in_flight: 0,
                 retire_pending: false,
-                forget_pushed_pending: false,
+                forget_pushed_pending: None,
             });
             v.len() - 1
         });
@@ -378,7 +388,7 @@ impl WorkerGenerations {
         self.next = self.next.wrapping_add(1).max(1);
         let next = self.next;
         let e = self.entry_mut(w);
-        (e.generation, e.retire_pending, e.forget_pushed_pending) = (next, false, false);
+        (e.generation, e.retire_pending, e.forget_pushed_pending) = (next, false, None);
         next
     }
 
@@ -388,10 +398,10 @@ impl WorkerGenerations {
             if e.addr == addr {
                 e.adds_in_flight = e.adds_in_flight.saturating_sub(1);
                 if e.adds_in_flight > 0 && left_slot_gen == Some(e.generation) {
-                    e.forget_pushed_pending = true;
+                    e.forget_pushed_pending.get_or_insert(0);
                 }
                 let retire = e.adds_in_flight == 0 && std::mem::take(&mut e.retire_pending);
-                let forget = e.adds_in_flight == 0 && std::mem::take(&mut e.forget_pushed_pending);
+                let forget = e.adds_in_flight == 0 && e.forget_pushed_pending.take().is_some();
                 out = ExitAdd {
                     remaining: e.adds_in_flight,
                     retire_stall: retire.then_some(e.generation),
@@ -426,7 +436,7 @@ impl WorkerGenerations {
                             action = clear_pushed.then_some(false);
                         }
                         RetireMode::PushOnly => {
-                            e.forget_pushed_pending = true;
+                            e.forget_pushed_pending.get_or_insert(0);
                             action = None;
                         }
                     }
@@ -449,16 +459,45 @@ impl WorkerGenerations {
         deferred
     }
 
-    fn defer_forget_pushed(&mut self, w: &Arc<dyn Worker>) -> bool {
+    fn defer_forget_pushed(&mut self, w: &Arc<dyn Worker>, stream_id: u64) -> bool {
         let (addr, mut deferred) = (Self::addr(Arc::as_ptr(w)), false);
         self.retain_url(w.url(), |e| {
             if e.addr == addr && e.adds_in_flight > 0 {
-                e.forget_pushed_pending = true;
+                e.forget_pushed_pending = Some(stream_id);
                 deferred = true;
             }
             true
         });
         deferred
+    }
+
+    fn take_deferred_pushed(&mut self, w: &Arc<dyn Worker>) -> bool {
+        let (addr, mut had) = (Self::addr(Arc::as_ptr(w)), false);
+        self.retain_url(w.url(), |e| {
+            if e.addr == addr {
+                had = e.forget_pushed_pending.take().is_some();
+            }
+            true
+        });
+        had
+    }
+
+    fn take_deferred_pushed_for_stream(
+        &mut self,
+        url: &str,
+        stream_id: u64,
+    ) -> Vec<Arc<dyn Worker>> {
+        let mut out = Vec::new();
+        self.retain_url(url, |e| {
+            if e.forget_pushed_pending == Some(stream_id) {
+                e.forget_pushed_pending = None;
+                if let Some(w) = e.worker.upgrade() {
+                    out.push(w);
+                }
+            }
+            true
+        });
+        out
     }
 
     fn retain_url(&mut self, url: &str, mut keep: impl FnMut(&mut WorkerGenEntry) -> bool) {
@@ -627,7 +666,7 @@ struct RetireOnDrop<'a, H: KvEventHost> {
     tracked_add: Option<&'a Arc<dyn Worker>>,
     generation: u64,
     left_slot: bool,
-    pending_alive: Option<Arc<AtomicBool>>,
+    pending_state: Option<Arc<AtomicU8>>,
 }
 
 impl<'a, H: KvEventHost> RetireOnDrop<'a, H> {
@@ -650,20 +689,41 @@ impl<'a, H: KvEventHost> RetireOnDrop<'a, H> {
         self.left_slot = left_slot;
     }
 
-    fn set_pending_alive(&mut self, alive: Arc<AtomicBool>) {
-        if let Some(old) = self.pending_alive.replace(alive) {
-            old.store(false, Ordering::Release);
+    fn set_pending_state(&mut self, state: Arc<AtomicU8>) {
+        if let Some(old) = self.pending_state.replace(state) {
+            let _ = old.compare_exchange(
+                PENDING_LOADS_WAITING,
+                PENDING_LOADS_CANCELED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         }
     }
 
-    fn clear_pending_alive(&mut self) {
-        if let Some(alive) = self.pending_alive.take() {
-            alive.store(false, Ordering::Release);
+    fn take_promoted(&mut self) -> bool {
+        let Some(state) = self.pending_state.take() else {
+            return false;
+        };
+        match state.compare_exchange(
+            PENDING_LOADS_WAITING,
+            PENDING_LOADS_CANCELED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => false,
+            Err(PENDING_LOADS_PROMOTED) => {
+                self.worker = None;
+                self.tracked_add = None;
+                true
+            }
+            Err(_) => false,
         }
     }
 
     fn finish(&mut self) {
-        self.clear_pending_alive();
+        if self.take_promoted() {
+            return;
+        }
         self.worker = None;
         if let Some(worker) = self.tracked_add.take() {
             let _ = self
@@ -677,7 +737,9 @@ impl<'a, H: KvEventHost> RetireOnDrop<'a, H> {
 
 impl<H: KvEventHost> Drop for RetireOnDrop<'_, H> {
     fn drop(&mut self) {
-        self.clear_pending_alive();
+        if self.take_promoted() {
+            return;
+        }
         let (tracked, gs) = (self.tracked_add.take(), &self.collector.worker_generations);
         let left_gen = self.left_slot.then_some(self.generation);
         let exit = tracked.map_or_else(ExitAdd::default, |w| gs.lock().exit_add(w, left_gen));
@@ -754,7 +816,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             tracked_add: None,
             generation,
             left_slot: false,
-            pending_alive: None,
+            pending_state: None,
         }
     }
 
@@ -959,6 +1021,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                         .is_some_and(|k| matches!(handles.get(k), Some(Slot::Active(_)))));
             if let Some(mut done) = Self::claim_leaving(&mut handles, worker, skip_delivery_only) {
                 retire_on_drop.sync(worker);
+                Self::flush_worker_deferred_pushed(&handles, &self.worker_generations, worker);
                 drop(handles);
                 let _ = done.changed().await;
                 continue;
@@ -984,6 +1047,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     info!(worker_url = %Endpoint::redacted_str(&url), "Restarting KV event subscription for a re-registered worker");
                 }
                 self.finish_removal(old, left).await;
+                if retire_on_drop.take_promoted() {
+                    return;
+                }
                 continue;
             }
             let key = filed.unwrap_or_else(|| slot_key.to_string());
@@ -995,7 +1061,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 }
                 Some(Slot::Active(sub)) => match sub.roster.upgrade() {
                     Some(r) => (
-                        Some((r, sub.kind, sub.runtime.clone(), sub.streamless)),
+                        Some((r, sub.id, sub.kind, sub.runtime.clone(), sub.streamless)),
                         None,
                     ),
                     None if sub.done.has_changed().is_ok() => {
@@ -1004,6 +1070,11 @@ impl<H: KvEventHost> KvEventCollector<H> {
                             hook();
                         }
                         let mut done = sub.done.clone();
+                        Self::flush_worker_deferred_pushed(
+                            &handles,
+                            &self.worker_generations,
+                            worker,
+                        );
                         drop(handles);
                         let _ = done.changed().await;
                         continue;
@@ -1011,6 +1082,11 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     None => match (&mut sub.handle).now_or_never() {
                         Some(result) => (None, Some(result)),
                         None => {
+                            Self::flush_worker_deferred_pushed(
+                                &handles,
+                                &self.worker_generations,
+                                worker,
+                            );
                             drop(handles);
                             tokio::task::yield_now().await;
                             continue;
@@ -1026,8 +1102,12 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     // requeues stall retirement, or terminal `retire_unstarted_stalls` does.
                     Self::take_forget(&mut handles, &key, worker);
                     retire_on_drop.sync(worker);
+                    Self::flush_worker_deferred_pushed(&handles, &self.worker_generations, worker);
                     drop(handles);
                     let _ = done.changed().await;
+                    if retire_on_drop.take_promoted() {
+                        return;
+                    }
                     continue;
                 }
                 Some(Slot::Removing(held)) => {
@@ -1037,7 +1117,11 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     }
                     Self::take_forget(&mut handles, &key, worker);
                     retire_on_drop.sync(worker);
+                    Self::flush_worker_deferred_pushed(&handles, &self.worker_generations, worker);
                     Self::lift_reservation(&mut handles, &self.start(), &key, id);
+                    if retire_on_drop.take_promoted() {
+                        return;
+                    }
                     continue;
                 }
                 None => (None, None),
@@ -1057,7 +1141,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 self.worker_generations.lock().remove(&url, &old.worker);
                 Self::clear_flags(&handles, &self.avail_lock, &url, None, old.runtime.as_ref());
             }
-            if let Some((roster, active_kind, carrier_rt, streamless)) = roster {
+            if let Some((roster, sub_id, active_kind, carrier_rt, streamless)) = roster {
                 let updated = Self::roster(&handles, &self.start(), &key);
                 if let Some(Slot::Active(sub)) = handles.get_mut(&key) {
                     sub.served
@@ -1073,7 +1157,14 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     prev
                 };
                 let cur = roster.load();
-                Self::drain_dropped_gates(&mut handles, &self.start(), &prev, &cur, None);
+                Self::drain_dropped_gates(
+                    &mut handles,
+                    &self.start(),
+                    (&key, sub_id),
+                    &prev,
+                    &cur,
+                    None,
+                );
                 let mut restart =
                     kind == SubscriptionKind::Events && active_kind == SubscriptionKind::Loads;
                 if kind == SubscriptionKind::Events && active_kind == SubscriptionKind::Events {
@@ -1153,6 +1244,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                         url,
                         &w,
                         true,
+                        None,
                     );
                 }
             }
@@ -1182,8 +1274,12 @@ impl<H: KvEventHost> KvEventCollector<H> {
         match handles.get(key) {
             Some(Slot::Active(sub)) => {
                 let held = |w: &Arc<dyn Worker>| Self::still_held(start, w);
-                let (roster, kind, sub_url) =
-                    (sub.roster.upgrade(), sub.kind, sub.worker_url.clone());
+                let (roster, sub_id, kind, sub_url) = (
+                    sub.roster.upgrade(),
+                    sub.id,
+                    sub.kind,
+                    sub.worker_url.clone(),
+                );
                 let stay = match kind {
                     SubscriptionKind::Events => !handles.events_members(key, &held).is_empty(),
                     SubscriptionKind::Loads => !handles.workers(key, &|_| true).is_empty(),
@@ -1211,11 +1307,24 @@ impl<H: KvEventHost> KvEventCollector<H> {
                             roster.swap(Arc::new(updated))
                         };
                         let cur = roster.load();
-                        Self::drain_dropped_gates(handles, start, &prev, &cur, Some(url));
+                        Self::drain_dropped_gates(
+                            handles,
+                            start,
+                            (key, sub_id),
+                            &prev,
+                            &cur,
+                            Some(url),
+                        );
                         if m.kind == SubscriptionKind::Events || drained.is_some() {
-                            let events = (m.kind == SubscriptionKind::Events).then_some((key, m));
+                            let events = (m.kind == SubscriptionKind::Events).then_some(m);
                             return Self::leave_one(
-                                handles, start, url, events, writer, forget, drained,
+                                handles,
+                                start,
+                                (key, sub_id, url),
+                                events,
+                                writer,
+                                forget,
+                                drained,
                             );
                         }
                         return Settled::Done;
@@ -1265,13 +1374,31 @@ impl<H: KvEventHost> KvEventCollector<H> {
         model_id: &str,
         retire_on_drop: &mut RetireOnDrop<'_, H>,
     ) {
-        let alive = Arc::new(AtomicBool::new(true));
+        if !res.pending_loads.is_empty() {
+            let mut seen_canceled = HashSet::new();
+            res.pending_loads.retain_mut(|p| {
+                if p.worker.strong_count() == 0 {
+                    return false;
+                }
+                if p.state.load(Ordering::Acquire) == PENDING_LOADS_WAITING {
+                    return true;
+                }
+                let addr = WorkerGenerations::addr(p.worker.as_ptr());
+                if seen_canceled.insert(addr) {
+                    p.model_id = String::new();
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        let state = Arc::new(AtomicU8::new(PENDING_LOADS_WAITING));
         res.pending_loads.push(PendingLoads {
             worker: Arc::downgrade(worker),
             model_id: model_id.to_owned(),
-            alive: Arc::clone(&alive),
+            state: Arc::clone(&state),
         });
-        retire_on_drop.set_pending_alive(alive);
+        retire_on_drop.set_pending_state(state);
     }
 
     fn claim_leaving(
@@ -1307,6 +1434,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
     fn drain_dropped_gates(
         handles: &mut Slots<Slot>,
         start: &Start<'_, H>,
+        slot: (&str, u64),
         prev: &EngineRoster,
         cur: &EngineRoster,
         skip_url: Option<&str>,
@@ -1320,7 +1448,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 Self::leave_one(
                     handles,
                     start,
-                    url,
+                    (slot.0, slot.1, url),
                     None,
                     Some(Arc::clone(w)),
                     None,
@@ -1333,18 +1461,21 @@ impl<H: KvEventHost> KvEventCollector<H> {
     fn leave_one(
         handles: &mut Slots<Slot>,
         start: &Start<'_, H>,
-        url: &str,
-        events: Option<(&str, &Member)>,
+        target_slot: (&str, u64, &str),
+        events: Option<&Member>,
         writer: Option<Arc<dyn Worker>>,
         forget: Option<Weak<dyn Worker>>,
         drained: Option<watch::Receiver<()>>,
     ) -> Settled {
         let (done_tx, done_rx) = watch::channel(());
         let id = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
-        let target = url.to_owned();
-        let ev = events.map(|(k, m)| {
+        let (slot_key, stream_id, target) = (
+            target_slot.0.to_owned(),
+            target_slot.1,
+            target_slot.2.to_owned(),
+        );
+        let ev = events.map(|m| {
             (
-                k.to_owned(),
                 Arc::<str>::from(m.model_id.as_str()),
                 m.unavailable.clone(),
                 m.runtime.clone(),
@@ -1367,8 +1498,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
         tokio::spawn(async move {
             let _done = done_tx;
             let _writer = writer;
-            if let Some((engine, model, _, _)) = &ev {
-                let (bg, engine) = (target.clone(), engine.clone());
+            if let Some((model, _, _)) = &ev {
+                let (bg, engine) = (target.clone(), slot_key.clone());
                 let rm = move || host.remove_member_count(&engine, &bg);
                 for _ in 0..Rounds::run_sink_removal(&target, rm).await {
                     let _ = freed.send((Arc::clone(model), Arc::default()));
@@ -1380,9 +1511,10 @@ impl<H: KvEventHost> KvEventCollector<H> {
             if let Some(slots) = slots.upgrade() {
                 let mut guard = slots.lock().await;
                 let forgets = take_leaving(&mut guard, &target, id);
-                if let Some((_, _, gauge, runtime)) = &ev {
+                if let Some((_, gauge, runtime)) = &ev {
                     Self::clear_flags(&guard, &avail, &target, gauge.as_ref(), runtime.as_ref());
                 }
+                let defer = Some(DeferPushed::SameStream(slot_key.as_str(), stream_id));
                 for (w, retire_stall) in &forgets {
                     Self::forget_loads_if_unfiled(
                         &guard,
@@ -1391,6 +1523,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                         &target,
                         w,
                         *retire_stall,
+                        defer,
                     );
                 }
             }
@@ -1635,6 +1768,11 @@ impl<H: KvEventHost> KvEventCollector<H> {
                                     Some(Slot::Active(s)) if s.id == id => {
                                         s.streamless = true;
                                         liveness::retire_stream_stalls(roster.load().all());
+                                        if let Some(Slot::Active(s)) = h.get(key) {
+                                            Self::flush_deferred_pushed(
+                                                &h, task_reg, task_gens, id, &s.served,
+                                            );
+                                        }
                                         true
                                     }
                                     _ => false,
@@ -1918,6 +2056,15 @@ impl<H: KvEventHost> KvEventCollector<H> {
         match handles.get_mut(key) {
             Some(Slot::Active(sub)) if sub.id == id => {
                 sub.ended = true;
+                if let Some(Slot::Active(sub)) = handles.get(key) {
+                    Self::flush_deferred_pushed(
+                        &handles,
+                        start.registry,
+                        start.gens,
+                        id,
+                        &sub.served,
+                    );
+                }
                 let before = Self::roster(&handles, start, key);
                 if let Some(c) = refused {
                     handles.refuse(key, c);
@@ -2001,7 +2148,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         };
         let mut unpromoted = Vec::new();
         if !held.pending_loads.is_empty() {
-            type PendingGroup = (Arc<dyn Worker>, String, Vec<Arc<AtomicBool>>);
+            type PendingGroup = (Arc<dyn Worker>, String, Vec<Arc<AtomicU8>>);
             let mut by_worker: Vec<PendingGroup> = Vec::new();
             let mut dead: Vec<Arc<dyn Worker>> = Vec::new();
             let push_unique = |list: &mut Vec<Arc<dyn Worker>>, w: Arc<dyn Worker>| {
@@ -2016,7 +2163,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 let Some(w) = p.worker.upgrade() else {
                     continue;
                 };
-                if !p.alive.load(Ordering::Acquire) {
+                if p.state.load(Ordering::Acquire) != PENDING_LOADS_WAITING {
                     push_unique(&mut dead, w);
                     continue;
                 }
@@ -2025,9 +2172,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     .find(|(e, _, _)| std::ptr::addr_eq(Arc::as_ptr(e), Arc::as_ptr(&w)))
                 {
                     *model = p.model_id;
-                    tokens.push(p.alive);
+                    tokens.push(p.state);
                 } else {
-                    by_worker.push((w, p.model_id, vec![p.alive]));
+                    by_worker.push((w, p.model_id, vec![p.state]));
                 }
             }
             if !start.stopped.load(Ordering::Relaxed) {
@@ -2044,13 +2191,39 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     live[1..].iter().any(|(w, ..)| w.url() != first.url())
                 });
                 if has_sibling || multi_url {
+                    let claim = |s: &&Arc<AtomicU8>| {
+                        s.compare_exchange(
+                            PENDING_LOADS_WAITING,
+                            PENDING_LOADS_PROMOTED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    };
                     for (w, model_id, tokens) in live {
-                        if !tokens.iter().any(|a| a.swap(false, Ordering::AcqRel)) {
+                        let promoted = tokens.iter().filter(claim).count();
+                        if promoted == 0 {
                             push_unique(&mut unpromoted, w);
                             continue;
                         }
-                        handles.join(key, &w, model_id, SubscriptionKind::Loads);
-                        start.gens.lock().advance(&w);
+                        if let Some(old) = handles.join(key, &w, model_id, SubscriptionKind::Loads)
+                        {
+                            start.gens.lock().remove(w.url(), &old.worker);
+                            Self::clear_flags(
+                                handles,
+                                start.avail_lock,
+                                w.url(),
+                                None,
+                                old.runtime.as_ref(),
+                            );
+                        }
+                        {
+                            let mut gs = start.gens.lock();
+                            gs.advance(&w);
+                            for _ in 0..promoted {
+                                let _ = gs.exit_add(&w, None);
+                            }
+                        }
                         Self::cancel_forget(handles, w.url());
                         if start.load_sink.get().and_then(Weak::upgrade).is_some() {
                             w.enable_load_timeline();
@@ -2058,7 +2231,10 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     }
                 } else {
                     for (w, _, tokens) in live {
-                        if !tokens.iter().any(|a| a.load(Ordering::Acquire)) {
+                        if !tokens
+                            .iter()
+                            .any(|s| s.load(Ordering::Acquire) == PENDING_LOADS_WAITING)
+                        {
                             push_unique(&mut unpromoted, w);
                         }
                     }
@@ -2090,6 +2266,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 &url,
                 &w,
                 retire_stall,
+                Some(DeferPushed::AfterLift),
             );
         }
         for w in unpromoted {
@@ -2101,6 +2278,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 w.url(),
                 &weak,
                 false,
+                Some(DeferPushed::AfterLift),
             );
         }
     }
@@ -2294,6 +2472,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         url: &str,
         worker: &Weak<dyn Worker>,
         retire_stall: bool,
+        defer: Option<DeferPushed<'_>>,
     ) {
         let Some(w) = worker.upgrade() else {
             return;
@@ -2310,9 +2489,61 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 if !gens.lock().defer_stall_retire(&w) {
                     liveness::retire_engine_stall(&w, "load stream disabled");
                 }
-            } else if !gens.lock().defer_forget_pushed(&w) {
-                let _ = w.runtime_state().inspect(|s| s.forget_load_records());
+            } else {
+                let defer_id = match defer {
+                    Some(DeferPushed::SameStream(key, stream_id)) => matches!(
+                        handles.get(key),
+                        Some(Slot::Active(sub))
+                            if sub.id == stream_id
+                                && !sub.ended
+                                && !sub.streamless
+                                && sub.roster.strong_count() > 0
+                    )
+                    .then_some(stream_id),
+                    Some(DeferPushed::AfterLift) => {
+                        let blocked =
+                            matches!(handles.get(Self::slot_key(&w)), Some(Slot::Removing(_)))
+                                || handles.leaving.get(url).is_some_and(|list| {
+                                    list.iter().any(|e| e.done.has_changed().is_ok())
+                                });
+                        (!blocked).then_some(0)
+                    }
+                    None => None,
+                };
+                if defer_id.is_none_or(|id| !gens.lock().defer_forget_pushed(&w, id)) {
+                    let _ = w.runtime_state().inspect(|s| s.forget_load_records());
+                }
             }
+        }
+    }
+
+    fn flush_worker_deferred_pushed(
+        handles: &Slots<Slot>,
+        gens: &parking_lot::Mutex<WorkerGenerations>,
+        worker: &Arc<dyn Worker>,
+    ) {
+        if gens.lock().take_deferred_pushed(worker) && !roster_covers(handles, worker.url()) {
+            let _ = worker.runtime_state().inspect(|s| s.forget_load_records());
+        }
+    }
+
+    fn flush_deferred_pushed(
+        handles: &Slots<Slot>,
+        registry: &OnceLock<Weak<dyn WorkerLookup>>,
+        gens: &parking_lot::Mutex<WorkerGenerations>,
+        stream_id: u64,
+        served: &HashSet<String>,
+    ) {
+        let pending: Vec<_> = {
+            let mut gs = gens.lock();
+            served
+                .iter()
+                .flat_map(|url| gs.take_deferred_pushed_for_stream(url, stream_id))
+                .collect()
+        };
+        for w in pending {
+            let weak = Arc::downgrade(&w);
+            Self::forget_loads_if_unfiled(handles, registry, gens, w.url(), &weak, false, None);
         }
     }
 
@@ -2388,6 +2619,13 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     let _g = start.avail_lock.lock();
                     roster.swap(Arc::new(EngineRoster::default()))
                 });
+                Self::flush_deferred_pushed(
+                    handles,
+                    start.registry,
+                    start.gens,
+                    sub.id,
+                    &sub.served,
+                );
                 if sub.ended || sub.done.has_changed().is_err() {
                     Self::subscription_gone(
                         handles,
