@@ -198,6 +198,7 @@ struct AppliedRecord {
 }
 
 pub(super) type ResyncRecord = (ResyncReason, usize, Option<KvCursor>, Option<f64>);
+pub(super) type ResyncSnapshot = (ResyncReason, usize, usize, Option<KvCursor>, Option<f64>);
 
 pub(super) struct NotifyingRow {
     inner: OpenRow,
@@ -205,7 +206,7 @@ pub(super) struct NotifyingRow {
     handle: Arc<PrometheusHandle>,
     worker_label: String,
     applied: Arc<Mutex<Vec<AppliedRecord>>>,
-    resyncs: Arc<Mutex<Vec<ResyncRecord>>>,
+    resyncs: Arc<Mutex<Vec<ResyncSnapshot>>>,
     updated: Arc<Notify>,
 }
 
@@ -241,9 +242,15 @@ impl KvEventSink for NotifyingRow {
 
     fn resync(&self, id: RowId, rank: Option<u16>, reason: ResyncReason) {
         self.inner.resync(id, rank, reason);
+        let runs_live = self
+            .index
+            .chain_stats()
+            .expect("chain index stats")
+            .runs_live;
         self.resyncs.lock().push((
             reason,
             self.index.current_size(),
+            runs_live,
             self.inner.cursor(id, 0),
             self.blocks_gauge(),
         ));
@@ -256,6 +263,13 @@ impl KvEventSink for NotifyingRow {
 
     fn removed(&self, id: RowId) {
         self.inner.removed(id);
+        self.updated.notify_waiters();
+    }
+
+    fn removed_count(&self, id: RowId) -> usize {
+        let count = self.inner.removed_count(id);
+        self.updated.notify_waiters();
+        count
     }
 
     fn block_size(&self, model: &str) -> Option<u32> {
@@ -274,7 +288,7 @@ pub(super) struct TestHost {
     worker_label: String,
     row_id: Mutex<Option<RowId>>,
     applied: Arc<Mutex<Vec<AppliedRecord>>>,
-    resyncs: Arc<Mutex<Vec<ResyncRecord>>>,
+    resyncs: Arc<Mutex<Vec<ResyncSnapshot>>>,
     updated: Arc<Notify>,
 }
 
@@ -345,11 +359,29 @@ impl TestHost {
     }
 
     pub(super) fn resyncs(&self) -> Vec<ResyncRecord> {
+        self.resyncs
+            .lock()
+            .iter()
+            .map(|&(reason, blocks, _, cursor, gauge)| (reason, blocks, cursor, gauge))
+            .collect()
+    }
+
+    pub(super) fn resync_snapshots(&self) -> Vec<ResyncSnapshot> {
         self.resyncs.lock().clone()
     }
 
-    pub(super) async fn wait_for(&self, what: &str, mut condition: impl FnMut(&Self) -> bool) {
-        wait_for(&self.updated, VIRTUAL_WAIT_LIMIT, what, || condition(self)).await;
+    pub(super) async fn wait_for(&self, what: &str, condition: impl FnMut(&Self) -> bool) {
+        self.wait_for_within(VIRTUAL_WAIT_LIMIT, what, condition)
+            .await;
+    }
+
+    pub(super) async fn wait_for_within(
+        &self,
+        limit: Duration,
+        what: &str,
+        mut condition: impl FnMut(&Self) -> bool,
+    ) {
+        wait_for(&self.updated, limit, what, || condition(self)).await;
     }
 }
 
@@ -387,68 +419,31 @@ impl KvEventHost for TestHost {
     }
 }
 
-/// After a transport reset mid-stream, the collector backs off, resumes from the last
-/// applied cursor, applies missed evictions and stores so the index matches the
-/// reference with no phantom or missing blocks, and leaves the rank undegraded.
-#[tokio::test(start_paused = true)]
-async fn reconnecting_after_transport_drop_replays_evictions_and_stores_without_degrading() {
-    let recorder = PrometheusBuilder::new().build_recorder();
-    let handle = Arc::new(recorder.handle());
-    let _guard = metrics::set_default_local_recorder(&recorder);
+pub(super) fn replay_batches() -> [KvEventBatch; 6] {
+    [
+        event_batch(
+            1,
+            vec![
+                stored_event(None, &[1, 2, 3]),
+                stored_event(None, &[10, 11]),
+            ],
+        ),
+        event_batch(2, vec![stored_event(Some(3), &[4])]),
+        event_batch(3, vec![removed_event(&[4])]),
+        event_batch(4, vec![removed_event(&[3, 11])]),
+        event_batch(5, vec![stored_event(Some(2), &[5, 6])]),
+        event_batch(6, vec![stored_event(Some(10), &[12])]),
+    ]
+}
 
-    let b1 = event_batch(
-        1,
-        vec![
-            stored_event(None, &[1, 2, 3]),
-            stored_event(None, &[10, 11]),
-        ],
-    );
-    let b2 = event_batch(2, vec![stored_event(Some(3), &[4])]);
-    let b3 = event_batch(3, vec![removed_event(&[4])]);
-    let b4 = event_batch(4, vec![removed_event(&[3, 11])]);
-    let b5 = event_batch(5, vec![stored_event(Some(2), &[5, 6])]);
-    let b6 = event_batch(6, vec![stored_event(Some(10), &[12])]);
-
-    let engine = ScriptedEngine::new(Script::Sequence(vec![
-        Script::Stream(vec![
-            Ok(b1.clone()),
-            Ok(b2.clone()),
-            Ok(b3.clone()),
-            Err(Status::unavailable("connection reset")),
-        ]),
-        Script::StreamOpen(vec![Ok(b4.clone()), Ok(b5.clone()), Ok(b6.clone())]),
-    ]));
-
-    let worker_url = "grpc://connection-reset-replay:9000";
-    let worker_label = format!("worker=\"{worker_url}\"");
-    let worker = engine.worker(worker_url);
-
-    let host = Arc::new(TestHost::new(Arc::clone(&handle), worker_label.clone()));
-    let collector = KvEventCollector::new(Arc::clone(&host));
-    let began = VirtualInstant::now();
-    collector
-        .on_worker_added(&worker, SubscriptionKind::Events)
-        .await;
-
-    host.wait_for("stream 2 to apply seq 6", |h| {
-        h.cursor(0).is_some_and(|cursor| cursor.applied == 6)
-    })
-    .await;
-
-    assert!(
-        began.elapsed() > Duration::ZERO,
-        "reconnect must wait out backoff on virtual time"
-    );
-    let cursors: Vec<u64> = engine
-        .calls()
-        .into_iter()
-        .map(|(request, _)| request.start_sequence_number)
-        .collect();
-    assert_eq!(cursors, [0, 3], "reconnect must resume from seq 3");
-
+pub(super) fn assert_replay_recovered(
+    host: &TestHost,
+    worker_url: &str,
+    batches: &[KvEventBatch; 6],
+) {
     let worker_id = host.index.worker_id(worker_url).expect("worker interned");
     let mut reference = ReferenceIndexer::new();
-    for batch in [&b1, &b2, &b3, &b4, &b5, &b6] {
+    for batch in batches {
         apply_to_reference(&mut reference, worker_id, batch);
     }
 
@@ -497,6 +492,12 @@ async fn reconnecting_after_transport_drop_replays_evictions_and_stores_without_
         ],
     );
 
+    assert_eq!(host.index.entry_count(), 6);
+    let stats = host.index.chain_stats().expect("chain index stats");
+    assert_eq!(stats.blocks_live, 9);
+    assert_eq!(stats.runs_live, 4);
+    assert_eq!(stats.runs_died, 0);
+
     assert_eq!(
         host.cursor(0),
         Some(KvCursor {
@@ -508,17 +509,76 @@ async fn reconnecting_after_transport_drop_replays_evictions_and_stores_without_
     assert!(!host.is_rank_degraded(0));
     assert_eq!(host.degraded_ranks(), 0);
     assert_eq!(
-        series_value(&handle, "smg_kv_event_degraded_ranks", &[&worker_label]),
+        series_value(
+            &host.handle,
+            "smg_kv_event_degraded_ranks",
+            &[&host.worker_label],
+        ),
         Some(0.0)
     );
     assert_eq!(
         series_value(
-            &handle,
+            &host.handle,
             "smg_kv_event_stream_errors_total",
-            &[&worker_label, "error=\"unavailable\""],
+            &[&host.worker_label, "error=\"unavailable\""],
         ),
         Some(1.0)
     );
+}
+
+/// After a transport reset mid-stream, the collector backs off, resumes from the last
+/// applied cursor, applies missed evictions and stores so the index matches the
+/// reference with no phantom or missing blocks, and leaves the rank undegraded.
+#[tokio::test(start_paused = true)]
+async fn reconnecting_after_transport_drop_replays_evictions_and_stores_without_degrading() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = Arc::new(recorder.handle());
+    let _guard = metrics::set_default_local_recorder(&recorder);
+
+    let batches = replay_batches();
+
+    let engine = ScriptedEngine::new(Script::Sequence(vec![
+        Script::Stream(vec![
+            Ok(batches[0].clone()),
+            Ok(batches[1].clone()),
+            Ok(batches[2].clone()),
+            Err(Status::unavailable("connection reset")),
+        ]),
+        Script::StreamOpen(vec![
+            Ok(batches[3].clone()),
+            Ok(batches[4].clone()),
+            Ok(batches[5].clone()),
+        ]),
+    ]));
+
+    let worker_url = "grpc://connection-reset-replay:9000";
+    let worker_label = format!("worker=\"{worker_url}\"");
+    let worker = engine.worker(worker_url);
+
+    let host = Arc::new(TestHost::new(Arc::clone(&handle), worker_label.clone()));
+    let collector = KvEventCollector::new(Arc::clone(&host));
+    let began = VirtualInstant::now();
+    collector
+        .on_worker_added(&worker, SubscriptionKind::Events)
+        .await;
+
+    host.wait_for("stream 2 to apply seq 6", |h| {
+        h.cursor(0).is_some_and(|cursor| cursor.applied == 6)
+    })
+    .await;
+
+    assert!(
+        began.elapsed() > Duration::ZERO,
+        "reconnect must wait out backoff on virtual time"
+    );
+    let cursors: Vec<u64> = engine
+        .calls()
+        .into_iter()
+        .map(|(request, _)| request.start_sequence_number)
+        .collect();
+    assert_eq!(cursors, [0, 3], "reconnect must resume from seq 3");
+
+    assert_replay_recovered(&host, worker_url, &batches);
 
     collector.on_worker_removed(worker_url).await;
     assert_eq!(host.index.current_size(), 0);

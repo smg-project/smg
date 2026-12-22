@@ -532,15 +532,11 @@ pub fn budgets() -> Budgets {
 /// Offset so instants captured before `EPOCH` keep exact millisecond differences.
 const EPOCH_ORIGIN_MS: u64 = 3_600_000;
 
-/// Monotonic millisecond timestamp on the liveness clock.
-pub fn now_ms() -> u64 {
-    ms_at(tokio::time::Instant::now().into_std())
+fn epoch_for(at: Instant, now: Instant) -> Instant {
+    at.min(now)
 }
 
-/// `at` in milliseconds on the clock [`now_ms`] reads, for a stamp read once and shared by several
-/// notes.
-pub fn ms_at(at: Instant) -> u64 {
-    let epoch = *EPOCH.get_or_init(|| at.min(Instant::now()));
+fn ms_since(epoch: Instant, at: Instant) -> u64 {
     match at.checked_duration_since(epoch) {
         Some(after) => {
             EPOCH_ORIGIN_MS.saturating_add(u64::try_from(after.as_millis()).unwrap_or(u64::MAX))
@@ -556,6 +552,17 @@ pub fn ms_at(at: Instant) -> u64 {
             EPOCH_ORIGIN_MS.saturating_sub(before_ms)
         }
     }
+}
+
+/// Monotonic millisecond timestamp on the liveness clock.
+pub fn now_ms() -> u64 {
+    ms_at(tokio::time::Instant::now().into_std())
+}
+
+/// `at` in milliseconds on the clock [`now_ms`] reads, for a stamp read once and shared by several
+/// notes.
+pub fn ms_at(at: Instant) -> u64 {
+    ms_since(*EPOCH.get_or_init(|| epoch_for(at, Instant::now())), at)
 }
 
 /// A deadline or engine-side error means slow or wrong, not gone; this is not interchangeable with
@@ -3482,7 +3489,7 @@ mod tests {
     }
 
     #[test]
-    fn now_ms_outside_tokio_runtime_and_ms_at_across_epoch_stay_monotonic() {
+    fn now_ms_outside_tokio_runtime_and_ms_at_stay_monotonic() {
         let before = now_ms();
         let paused_delta = thread::spawn(|| {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -3505,27 +3512,73 @@ mod tests {
         assert!(after - before < 60_000);
 
         let base = Instant::now();
+        assert!(ms_at(base) >= EPOCH_ORIGIN_MS);
         assert_eq!(ms_at(base + Duration::from_millis(250)) - ms_at(base), 250);
-        if let Some(earlier) = base.checked_sub(Duration::from_secs(600)) {
-            assert_eq!(
-                ms_at(earlier + Duration::from_secs(1_000)) - ms_at(earlier),
-                1_000_000
-            );
-            assert_eq!(
-                ms_at(earlier + Duration::from_millis(10)) - ms_at(earlier),
-                10
-            );
-            let sub_ms = earlier + Duration::from_micros(500);
-            assert_eq!(
-                ms_at(sub_ms + Duration::from_secs(1_000)) - ms_at(sub_ms),
-                1_000_000
-            );
-        }
     }
 
     #[test]
-    fn paused_advance_before_unpaused_read_does_not_poison_epoch() {
-        let paused_delta = thread::spawn(|| {
+    fn epoch_for_and_ms_since_stay_exact_across_epoch_regardless_of_order() {
+        let origin = Instant::now();
+        assert_eq!(
+            epoch_for(origin + Duration::from_secs(10_000), origin),
+            origin
+        );
+        let later = origin + Duration::from_secs(5);
+        assert_eq!(epoch_for(origin, later), origin);
+        assert_eq!(epoch_for(origin, origin), origin);
+
+        let epoch = origin + Duration::from_secs(7_200);
+        assert_eq!(ms_since(epoch, epoch), EPOCH_ORIGIN_MS);
+        assert_eq!(
+            ms_since(epoch, epoch + Duration::from_millis(250)),
+            EPOCH_ORIGIN_MS + 250
+        );
+
+        let five_before = epoch - Duration::from_secs(5);
+        assert_eq!(ms_since(epoch, five_before), EPOCH_ORIGIN_MS - 5_000);
+        assert_eq!(
+            ms_since(epoch, five_before + Duration::from_millis(10)) - ms_since(epoch, five_before),
+            10
+        );
+        assert_eq!(
+            ms_since(epoch, five_before + Duration::from_secs(10)) - ms_since(epoch, five_before),
+            10_000
+        );
+
+        assert_eq!(ms_since(epoch, epoch - Duration::from_secs(3_600)), 0);
+        assert_eq!(ms_since(epoch, epoch - Duration::from_secs(3_599)), 1_000);
+        assert_eq!(ms_since(epoch, origin), 0);
+
+        let sub_before = epoch - Duration::from_micros(500);
+        let sub_after = epoch + Duration::from_micros(500);
+        assert_eq!(ms_since(epoch, sub_before), EPOCH_ORIGIN_MS - 1);
+        assert_eq!(ms_since(epoch, sub_after), EPOCH_ORIGIN_MS);
+        assert_eq!(ms_since(epoch, sub_after) - ms_since(epoch, sub_before), 1);
+        assert_eq!(
+            ms_since(epoch, sub_before + Duration::from_secs(1_000)) - ms_since(epoch, sub_before),
+            1_000_000
+        );
+        assert_eq!(
+            ms_since(epoch, epoch - Duration::from_nanos(1)),
+            EPOCH_ORIGIN_MS - 1
+        );
+        assert_eq!(
+            ms_since(epoch, epoch - Duration::from_millis(1)),
+            EPOCH_ORIGIN_MS - 1
+        );
+        assert_eq!(
+            ms_since(epoch, epoch - Duration::from_nanos(1_000_001)),
+            EPOCH_ORIGIN_MS - 2
+        );
+
+        let fresh_epoch = OnceLock::new();
+        let ms_at_fresh = |at: Instant| {
+            ms_since(
+                *fresh_epoch.get_or_init(|| epoch_for(at, Instant::now())),
+                at,
+            )
+        };
+        let (paused_a, paused_b) = thread::spawn(|| {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_time()
                 .start_paused(true)
@@ -3533,20 +3586,21 @@ mod tests {
                 .expect("build paused runtime");
             rt.block_on(async {
                 tokio::time::advance(Duration::from_secs(10_000)).await;
-                let a = now_ms();
+                let a = tokio::time::Instant::now().into_std();
                 tokio::time::advance(Duration::from_secs(5)).await;
-                now_ms() - a
+                let b = tokio::time::Instant::now().into_std();
+                (a, b)
             })
         })
         .join()
         .expect("paused thread");
-        assert_eq!(paused_delta, 5_000);
+        assert_eq!(ms_at_fresh(paused_b) - ms_at_fresh(paused_a), 5_000);
 
         let unpaused = Instant::now();
         assert_eq!(
-            ms_at(unpaused + Duration::from_millis(50)) - ms_at(unpaused),
+            ms_at_fresh(unpaused + Duration::from_millis(50)) - ms_at_fresh(unpaused),
             50
         );
-        assert!(now_ms() >= ms_at(unpaused));
+        assert!(ms_at_fresh(unpaused) >= EPOCH_ORIGIN_MS);
     }
 }
