@@ -2996,53 +2996,104 @@ async fn transport_hook_requires_complete_grpc_frame_before_connected() {
     let _ = server.await;
 }
 
+struct StalledWriteIo {
+    dropped: Arc<AtomicBool>,
+}
+
+impl Drop for StalledWriteIo {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::Release);
+    }
+}
+
+impl tokio::io::AsyncRead for StalledWriteIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Pending
+    }
+}
+
+impl tokio::io::AsyncWrite for StalledWriteIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Pending
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Pending
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+struct GatedWriteIo {
+    inner: DuplexStream,
+    writable: Arc<AtomicBool>,
+    writes: Arc<AtomicUsize>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl Drop for GatedWriteIo {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::Release);
+    }
+}
+
+impl tokio::io::AsyncRead for GatedWriteIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for GatedWriteIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if !self.writable.load(Ordering::Acquire) {
+            return Poll::Pending;
+        }
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.writable.load(Ordering::Acquire) {
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn stalled_preface_write_times_out_and_drops_socket_without_waiters() {
-    struct StalledWriteIo {
-        dropped: Arc<AtomicBool>,
-    }
-
-    impl Drop for StalledWriteIo {
-        fn drop(&mut self) {
-            self.dropped.store(true, Ordering::Release);
-        }
-    }
-
-    impl tokio::io::AsyncRead for StalledWriteIo {
-        fn poll_read(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            _buf: &mut tokio::io::ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            Poll::Pending
-        }
-    }
-
-    impl tokio::io::AsyncWrite for StalledWriteIo {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            _buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            Poll::Pending
-        }
-
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Pending
-        }
-
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-    }
-
     let connect_timeout = Duration::from_millis(300);
+    let prior_phase = Duration::from_millis(200);
+    let remaining = connect_timeout - prior_phase;
     for verify_peer in [false, true] {
         let dropped = Arc::new(AtomicBool::new(false));
         let io = StalledWriteIo {
             dropped: Arc::clone(&dropped),
         };
         let dial_deadline = crate::RequestDeadline::after(connect_timeout);
+        tokio::time::advance(prior_phase).await;
         #[expect(
             clippy::disallowed_methods,
             reason = "test-only detached connect_io task with zero waiters"
@@ -3061,7 +3112,7 @@ async fn stalled_preface_write_times_out_and_drops_socket_without_waiters() {
             "verify_peer={verify_peer}"
         );
 
-        tokio::time::advance(connect_timeout - Duration::from_millis(1)).await;
+        tokio::time::advance(remaining - Duration::from_millis(1)).await;
         tokio::task::yield_now().await;
         assert!(!task.is_finished(), "verify_peer={verify_peer}");
         assert!(
@@ -3091,6 +3142,96 @@ async fn stalled_preface_write_times_out_and_drops_socket_without_waiters() {
             "{status:?}"
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn preface_write_becoming_ready_at_or_after_deadline_still_times_out() {
+    let connect_timeout = Duration::from_millis(300);
+    for (label, advance_by) in [
+        ("at-deadline", connect_timeout),
+        ("past-deadline", connect_timeout + Duration::from_millis(10)),
+    ] {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let writable = Arc::new(AtomicBool::new(false));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let io = GatedWriteIo {
+            inner: client_io,
+            writable: Arc::clone(&writable),
+            writes: Arc::clone(&writes),
+            dropped: Arc::clone(&dropped),
+        };
+        let dial_deadline = crate::RequestDeadline::after(connect_timeout);
+        let mut fut = Box::pin(super::connection::connect_io(
+            io,
+            "127.0.0.1:1".into(),
+            dial_deadline,
+            false,
+            None,
+        ));
+        assert!(futures::poll!(&mut fut).is_pending(), "{label}");
+        assert!(!dropped.load(Ordering::Acquire), "{label}");
+
+        tokio::time::advance(advance_by).await;
+        writable.store(true, Ordering::Release);
+
+        let err = fut
+            .await
+            .expect_err("write becoming ready at or after deadline must still time out");
+        let status = tonic::Status::from_error(tonic::ConnectError(err).into());
+        assert_eq!(
+            status.code(),
+            tonic::Code::Unavailable,
+            "{label}: {status:?}"
+        );
+        assert_eq!(
+            io_error_kind_in(&status),
+            Some(io::ErrorKind::TimedOut),
+            "{label}: {status:?}"
+        );
+        assert_eq!(
+            dial_failure_without_peer(&status),
+            Some("no connection within 300ms"),
+            "{label}: {status:?}"
+        );
+        assert!(dropped.load(Ordering::Acquire), "{label}");
+        assert_eq!(writes.load(Ordering::SeqCst), 0, "{label}");
+
+        let mut buf = [0u8; 32];
+        assert_eq!(
+            server_io.read(&mut buf).await.expect("peer sees clean EOF"),
+            0,
+            "{label}"
+        );
+    }
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let writable = Arc::new(AtomicBool::new(false));
+    let writes = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let io = GatedWriteIo {
+        inner: client_io,
+        writable: Arc::clone(&writable),
+        writes: Arc::clone(&writes),
+        dropped: Arc::clone(&dropped),
+    };
+    let dial_deadline = crate::RequestDeadline::after(connect_timeout);
+    let mut fut = Box::pin(super::connection::connect_io(
+        io,
+        "127.0.0.1:1".into(),
+        dial_deadline,
+        false,
+        None,
+    ));
+    assert!(futures::poll!(&mut fut).is_pending());
+    tokio::time::advance(connect_timeout - Duration::from_millis(1)).await;
+    writable.store(true, Ordering::Release);
+    let conn = fut
+        .await
+        .expect("write becoming ready before deadline succeeds");
+    assert!(writes.load(Ordering::SeqCst) > 0);
+    drop(conn);
+    drop(server_io);
 }
 
 #[tokio::test(start_paused = true)]
@@ -3280,4 +3421,49 @@ async fn expired_test_util_dial_never_invokes_one_shot_connector() {
     assert_eq!(invocations.load(Ordering::SeqCst), 1);
     drop(conn);
     peer_task.abort();
+}
+
+#[cfg(feature = "test-util")]
+#[tokio::test(start_paused = true)]
+async fn channel_dial_shares_one_deadline_across_connector_and_handshake() {
+    let started = tokio::time::Instant::now();
+    let connector_delay = Duration::from_secs(6);
+    assert!(connector_delay < DEFAULT_CONNECT_TIMEOUT);
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    let err = Channel::connect_with_connector({
+        let dropped = Arc::clone(&dropped);
+        move || {
+            let io = StalledWriteIo {
+                dropped: Arc::clone(&dropped),
+            };
+            async move {
+                tokio::time::sleep(connector_delay).await;
+                Ok::<_, io::Error>(io)
+            }
+        }
+    })
+    .await
+    .err()
+    .expect("stalled preface must time out at the shared dial deadline");
+    assert_eq!(
+        started.elapsed(),
+        DEFAULT_CONNECT_TIMEOUT,
+        "handshake must share the deadline with the connector phase: {err}"
+    );
+    assert!(dropped.load(Ordering::Acquire));
+
+    let status = tonic::Status::from_error(tonic::ConnectError(err).into());
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+    assert_eq!(
+        io_error_kind_in(&status),
+        Some(io::ErrorKind::TimedOut),
+        "{status:?}"
+    );
+    let expected = format!("no connection within {DEFAULT_CONNECT_TIMEOUT:?}");
+    assert_eq!(
+        dial_failure_without_peer(&status),
+        Some(expected.as_str()),
+        "{status:?}"
+    );
 }

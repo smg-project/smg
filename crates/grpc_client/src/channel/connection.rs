@@ -28,7 +28,7 @@ use smg_worker::worker::TransportState;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
-    time::{sleep, sleep_until, timeout_at, Instant},
+    time::{sleep, sleep_until, Instant},
 };
 use tokio_rustls::TlsConnector;
 use tonic::codegen::{http::Uri, Bytes};
@@ -224,10 +224,24 @@ impl fmt::Display for DialFailure {
 
 impl std::error::Error for DialFailure {}
 
+/// Runs `fut` under `d`, never polling once `d` passes (`timeout_at` polls `fut` first).
 async fn before<T>(d: RequestDeadline, peer: &str, fut: impl Future<Output = T>) -> io::Result<T> {
     let err = || DialFailure::timed_out(&peer, d.timeout());
-    (Instant::now() < d.at()).then_some(()).ok_or_else(err)?;
-    timeout_at(d.at(), fut).await.map_err(|_| err())
+    let mut fut = pin!(fut);
+    let mut timer = pin!(sleep_until(d.at()));
+    poll_fn(|cx| {
+        if Instant::now() >= d.at() {
+            return Poll::Ready(Err(err()));
+        }
+        if let Poll::Ready(out) = fut.as_mut().poll(cx) {
+            return Poll::Ready(Ok(out));
+        }
+        if timer.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(err()));
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 /// A connection to `origin`, dialled under `dial_deadline`: the TCP
