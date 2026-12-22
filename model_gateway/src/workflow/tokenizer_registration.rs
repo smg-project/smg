@@ -365,12 +365,49 @@ async fn ensure_worker_backed(
     Err(String::new())
 }
 
+struct PublishedGuard<'a> {
+    ctx: &'a AppContext,
+    name: &'a str,
+    id: Option<String>,
+    next_id: &'a mut String,
+}
+
+impl PublishedGuard<'_> {
+    fn rollback(&mut self) -> bool {
+        let Some(id) = self.id.take() else {
+            return false;
+        };
+        let removed = self
+            .ctx
+            .tokenizer_registry
+            .remove_if_id(self.name, &id)
+            .is_some();
+        if removed {
+            self.ctx.multimodal_config_registry.remove(&id);
+            self.ctx.worker_loaded_tokenizers.remove(&id);
+        }
+        *self.next_id = TokenizerRegistry::generate_id();
+        removed
+    }
+}
+
+impl Drop for PublishedGuard<'_> {
+    fn drop(&mut self) {
+        self.rollback();
+    }
+}
+
 fn finish_stale(
     model: &str,
     old_source: &str,
     live: LiveModelCandidates,
+    allow_retry: bool,
 ) -> WorkflowResult<ControlFlow<(), WorkerCandidate>> {
     if let Some(next) = live.candidates.into_iter().next() {
+        if !allow_retry {
+            debug!(model = %model, old_source = %old_source, "Worker tokenizer entry left the registry before its rollback; not republishing");
+            return Ok(ControlFlow::Break(()));
+        }
         debug!(model = %model, old_source = %old_source, new_source = %next.0, "Worker tokenizer backing changed mid-load; re-resolving");
         Ok(ControlFlow::Continue(next))
     } else if !live.live_workers.is_empty() {
@@ -387,10 +424,9 @@ async fn execute_worker_load(
     app_context: &Arc<AppContext>,
     context: &mut WorkflowContext<TokenizerWorkflowData>,
 ) -> WorkflowResult<StepResult> {
-    let config = &context.data.config;
-    let name = config.name.clone();
-    let mut id = config.id.clone();
-    let mut cand = (config.source.clone(), config.chat_template_path.clone());
+    let cfg = &context.data.config;
+    let (name, cache_config) = (cfg.name.clone(), cfg.cache_config.clone());
+    let mut cand = (cfg.source.clone(), cfg.chat_template_path.clone());
 
     for _ in 0..MAX_WORKER_REVALIDATION_ROUNDS {
         if !app_context.tokenizer_registry.contains(&name) {
@@ -404,16 +440,14 @@ async fn execute_worker_load(
         #[cfg(test)]
         tests::run_step_hook("before_lock", &cand.0).await;
 
+        let id = context.data.config.id.clone();
         let stale = Arc::new(parking_lot::Mutex::new(None::<LiveModelCandidates>));
         let supplier_slot = Arc::new(parking_lot::Mutex::new(None::<Arc<dyn Worker>>));
         let result = app_context
             .tokenizer_registry
             .load(&id, &name, &cand.0, || {
-                let (cand, cache_cfg, ctx) = (
-                    cand.clone(),
-                    config.cache_config.clone(),
-                    Arc::clone(app_context),
-                );
+                let (cand, cache_cfg, ctx) =
+                    (cand.clone(), cache_config.clone(), Arc::clone(app_context));
                 let (name, id) = (name.clone(), id.clone());
                 let (stale, supplier_slot) = (Arc::clone(&stale), Arc::clone(&supplier_slot));
                 async move {
@@ -421,7 +455,7 @@ async fn execute_worker_load(
                     let res =
                         load_tokenizer(&ctx, &name, &cand.0, cand.1.as_deref(), cache_cfg).await;
                     #[cfg(test)]
-                    tests::run_step_hook("after_load", &cand.0).await;
+                    tests::run_after_load_hook(&res, &cand.0).await;
                     let (tokenizer, supplier, mm_config) = match res {
                         Ok(loaded) => loaded,
                         Err(err) => {
@@ -440,57 +474,63 @@ async fn execute_worker_load(
             })
             .await;
 
-        match result {
+        let (live, allow_retry) = match result {
             Ok(outcome) => {
+                let mut rolled_back = None;
                 if let LoadOutcome::Loaded { id: ref lid } = outcome {
+                    let mut guard = PublishedGuard {
+                        ctx: app_context,
+                        name: &name,
+                        id: Some(lid.clone()),
+                        next_id: &mut context.data.config.id,
+                    };
                     let supplier = supplier_slot.lock().take();
                     let live = snapshot_live_candidates(app_context, &name).await?;
-                    if !live.is_backed(&cand, supplier.as_ref()) {
+                    if live.is_backed(&cand, supplier.as_ref()) {
+                        guard.id = None;
+                    } else {
                         #[cfg(test)]
                         tests::run_step_hook("before_rollback_remove", &cand.0).await;
-                        if app_context
-                            .tokenizer_registry
-                            .remove_if_id(&name, lid)
-                            .is_none()
-                        {
+                        let removed = guard.rollback();
+                        drop(guard);
+                        let live = if removed || !app_context.tokenizer_registry.contains(&name) {
+                            let live = snapshot_live_candidates(app_context, &name).await?;
+                            (removed || !app_context.tokenizer_registry.contains(&name))
+                                .then_some(live)
+                        } else {
+                            None
+                        };
+                        let Some(live) = live else {
                             debug!(model = %name, old_source = %cand.0, "Worker tokenizer entry left the registry before its rollback; not republishing");
                             return Ok(StepResult::Success);
-                        }
-                        app_context.multimodal_config_registry.remove(lid);
-                        app_context.worker_loaded_tokenizers.remove(lid);
-                        let live = snapshot_live_candidates(app_context, &name).await?;
-                        match finish_stale(&name, &cand.0, live)? {
-                            ControlFlow::Break(()) => return Ok(StepResult::Success),
-                            ControlFlow::Continue(next) => {
-                                cand = next;
-                                id = TokenizerRegistry::generate_id();
-                                continue;
-                            }
-                        }
+                        };
+                        rolled_back = Some((live, removed));
                     }
                 }
-                let vocab_size = note_load_outcome(app_context, config, &outcome)?;
-                if matches!(outcome, LoadOutcome::Loaded { .. }) {
-                    ReleaseTokenizerStep::release_if_unserved(app_context, &name);
-                }
-                if let Some(size) = vocab_size {
-                    context.data.vocab_size = Some(size);
-                }
-                return Ok(StepResult::Success);
-            }
-            Err(e) => {
-                if let Some(live) = stale.lock().take() {
-                    match finish_stale(&name, &cand.0, live)? {
-                        ControlFlow::Break(()) => return Ok(StepResult::Success),
-                        ControlFlow::Continue(next) => {
-                            cand = next;
-                            continue;
-                        }
+                let Some(stale_outcome) = rolled_back else {
+                    let vocab_size =
+                        note_load_outcome(app_context, &context.data.config, &outcome)?;
+                    if matches!(outcome, LoadOutcome::Loaded { .. }) {
+                        ReleaseTokenizerStep::release_if_unserved(app_context, &name);
                     }
-                }
-                error!("Failed to load tokenizer '{}': {}", name, e);
-                return Err(step_failed(e.to_string()));
+                    if let Some(size) = vocab_size {
+                        context.data.vocab_size = Some(size);
+                    }
+                    return Ok(StepResult::Success);
+                };
+                stale_outcome
             }
+            Err(e) => match stale.lock().take() {
+                Some(live) => (live, true),
+                None => {
+                    error!("Failed to load tokenizer '{}': {}", name, e);
+                    return Err(step_failed(e.to_string()));
+                }
+            },
+        };
+        match finish_stale(&name, &cand.0, live, allow_retry)? {
+            ControlFlow::Break(()) => return Ok(StepResult::Success),
+            ControlFlow::Continue(next) => cand = next,
         }
     }
 
@@ -504,7 +544,7 @@ async fn snapshot_live_candidates(
     ctx: &AppContext,
     model_id: &str,
 ) -> WorkflowResult<LiveModelCandidates> {
-    'snapshot: for _ in 0..MAX_SNAPSHOT_RETRIES {
+    for _ in 0..MAX_SNAPSHOT_RETRIES {
         let Some(generation) = ctx.worker_registry.canonical_model_generation(model_id) else {
             return Ok(LiveModelCandidates::default());
         };
@@ -525,8 +565,7 @@ async fn snapshot_live_candidates(
                     .is_some_and(|id| registered_by_no_workflow(ctx, &id));
                 (worker.status(), imported)
             }) else {
-                tokio::task::yield_now().await;
-                continue 'snapshot;
+                continue;
             };
             let tier = match status {
                 WorkerStatus::Ready => 0,
