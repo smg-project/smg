@@ -18,7 +18,7 @@ use std::{
 use parking_lot::{Mutex, MutexGuard};
 use prost::{length_delimiter_len, Message as _};
 use rustc_hash::FxHashMap;
-use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
+use smg_worker::{health::circuit_breaker::CircuitBreakerConfig, identity::basic::Worker};
 use tokio::{
     sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard},
     task::JoinHandle,
@@ -220,7 +220,7 @@ impl Shared {
                 running: None,
                 breaker: None,
                 vetoes: FxHashMap::default(),
-                peer_indexes: Vec::new(),
+                peer_workers: FxHashMap::default(),
                 unanswered: Unanswered::default(),
                 leases: FxHashMap::default(),
                 decodes: FxHashMap::default(),
@@ -412,7 +412,7 @@ impl Shared {
             });
             let (src, now) = (std::ptr::from_ref(self).addr(), Instant::now());
             for w in cleared {
-                state.notify_peer_indexes(src, w, now);
+                state.notify_peer_worker(src, w, now);
             }
         }
         state.floor = state.floor.max(floor);
@@ -750,28 +750,43 @@ impl Shared {
         self.state.lock().vetoed(worker, Instant::now())
     }
 
-    pub(super) fn find_peer(
-        &self,
-        index: &Arc<smg_worker::runtime::PoolPeerIndex>,
-        q: (u8, Option<u64>, u64, Instant),
-    ) -> Option<u64> {
+    pub(super) fn bind_peer_worker(&self, row: WorkerId, worker: &Arc<dyn Worker>) {
         let src = std::ptr::from_ref(self).addr();
-        if let Some(hit) = index.try_find_peer(src, q) {
-            return hit;
-        }
+        let now = Instant::now();
         let mut st = self.state.lock();
-        st.peer_indexes.retain(|w| w.strong_count() > 0);
-        if !st
-            .peer_indexes
-            .iter()
-            .any(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(index)))
-        {
-            st.peer_indexes.push(Arc::downgrade(index));
+        st.peer_workers.insert(row, Arc::downgrade(worker));
+        let end = st.veto_end(row, now);
+        if let Some(runtime) = worker.runtime_state() {
+            runtime.set_peer_excluded_until(src, row.0, end);
         }
-        let active = st.vetoes.iter().filter_map(|(&(r, _), &e)| {
-            (e > q.3).then(|| st.veto_end(r, q.3).map(|e| (r.0, e)))?
-        });
-        index.sync_and_find_peer(src, q, active)
+    }
+
+    pub(super) fn bind_peer_workers(&self, workers: &[(WorkerId, Arc<dyn Worker>)]) {
+        let src = std::ptr::from_ref(self).addr();
+        let now = Instant::now();
+        let mut st = self.state.lock();
+        for (row, worker) in workers {
+            st.peer_workers.insert(*row, Arc::downgrade(worker));
+            let end = st.veto_end(*row, now);
+            if let Some(runtime) = worker.runtime_state() {
+                runtime.set_peer_excluded_until(src, row.0, end);
+            }
+        }
+    }
+
+    pub(super) fn unbind_peer_worker(&self, row: WorkerId, worker: &Arc<dyn Worker>) {
+        let src = std::ptr::from_ref(self).addr();
+        let mut st = self.state.lock();
+        let same = st
+            .peer_workers
+            .get(&row)
+            .is_some_and(|w| std::ptr::addr_eq(w.as_ptr(), Arc::as_ptr(worker)));
+        if same {
+            st.peer_workers.remove(&row);
+            if let Some(runtime) = worker.runtime_state() {
+                runtime.set_peer_excluded_until(src, row.0, None);
+            }
+        }
     }
 
     pub(super) fn breaker_vetoes(&self) -> Vec<WorkerId> {
@@ -827,7 +842,7 @@ impl Shared {
             }
             state.vetoes.insert(key, end);
         }
-        state.notify_peer_indexes(std::ptr::from_ref(self).addr(), worker, now);
+        state.notify_peer_worker(std::ptr::from_ref(self).addr(), worker, now);
         let frame = gateway_frame::Frame::Veto(GatewayVeto {
             worker_id: worker.0,
             kind: kind.into(),

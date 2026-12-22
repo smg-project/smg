@@ -332,7 +332,7 @@ impl Members {
             } else {
                 DecodeMembers::default()
             };
-            ListCell::with_members(summary, decode_members)
+            ListCell::with_members_for(&cut.workers[at], summary, decode_members)
         });
         ByRole { cut, cells }
     }

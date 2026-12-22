@@ -2,7 +2,7 @@
 //! the registry publishes a generation and the reach is made again.
 
 use super::remainder::RowRemainder;
-#[cfg(any(test, feature = "follower", feature = "controller"))]
+#[cfg(any(test, feature = "controller"))]
 use crate::store::GatewayId;
 use crate::{engine::view::WireModes, store::Reachability};
 
@@ -12,7 +12,7 @@ pub(crate) struct Reach {
     pub(crate) from: Reachability,
 }
 
-#[cfg(any(test, feature = "follower", feature = "controller"))]
+#[cfg(any(test, feature = "controller"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Take {
     Unreached,
@@ -28,7 +28,7 @@ impl Reach {
         }
     }
 
-    #[cfg(any(test, feature = "follower", feature = "controller"))]
+    #[cfg(any(test, feature = "controller"))]
     fn taken_by(self, gateway: GatewayId, wires: Option<WireModes>) -> Take {
         let dials = match self.from {
             Reachability::Any => true,
@@ -44,16 +44,6 @@ impl Reach {
         } else {
             Take::Unreached
         }
-    }
-
-    /// A veto outlives the frame it was said behind, so the frame at hand is not what is asked.
-    #[cfg(any(test, feature = "follower"))]
-    #[cfg_attr(not(test), expect(dead_code, reason = "tested directly"))]
-    pub(crate) fn stands_in_for(self, other: Self, gateway: GatewayId) -> bool {
-        let place = |wires: Option<WireModes>| self.taken_by(gateway, wires) == Take::Place;
-        let stated = |wire: &WireModes| other.wires.intersects(*wire);
-        let alone = (0..WIRE_SETS.trailing_zeros()).map(|bit| WireModes::from_bits(1 << bit));
-        place(None) && alone.filter(stated).all(|wire| place(Some(wire)))
     }
 }
 

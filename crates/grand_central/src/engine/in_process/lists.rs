@@ -16,9 +16,15 @@ use tracing::warn;
 use super::{InProcess, PoolMembers};
 use crate::engine::view::FixedFacts;
 
+struct StandaloneMeta {
+    decode_members: DecodeMembers,
+    #[cfg(feature = "follower")]
+    peers: Option<Arc<PoolPeerIndex>>,
+}
+
 enum ListMeta {
     Summary(Arc<PoolRoutingSummary>),
-    Members(Box<DecodeMembers>),
+    Members(Box<StandaloneMeta>),
 }
 
 /// After [`InProcess::apply`], republish each list with a fresh cell carrying its summary
@@ -63,14 +69,14 @@ impl ListCell {
         Self::with_members(summary, DecodeMembers::default())
     }
 
-    /// Lists without a summary publish their membership before the first decision.
+    /// Lists without a summary publish their membership and peer index before the first decision.
     fn for_published(
         workers: &[Arc<dyn Worker>],
         summary: Option<Arc<PoolRoutingSummary>>,
     ) -> Self {
         match summary {
             Some(summary) => Self::with_summary(Some(summary)),
-            None => Self::with_members(None, DecodeMembers::from_workers(workers)),
+            None => Self::with_members_for(workers, None, DecodeMembers::from_workers(workers)),
         }
     }
 
@@ -79,10 +85,34 @@ impl ListCell {
         summary: Option<Arc<PoolRoutingSummary>>,
         decode_members: DecodeMembers,
     ) -> Self {
+        Self::with_members_for(&[], summary, decode_members)
+    }
+
+    /// Publishes standalone membership and prebuilds the fallback peer index when `summary` is `None`.
+    pub(crate) fn with_members_for(
+        workers: &[Arc<dyn Worker>],
+        summary: Option<Arc<PoolRoutingSummary>>,
+        decode_members: DecodeMembers,
+    ) -> Self {
         let meta = match summary {
             Some(summary) => Some(ListMeta::Summary(summary)),
-            None if decode_members.count() > 0 => Some(ListMeta::Members(Box::new(decode_members))),
-            None => None,
+            None => {
+                #[cfg(feature = "follower")]
+                let peers = PoolPeerIndex::from_workers(workers);
+                #[cfg(not(feature = "follower"))]
+                let _ = workers;
+                #[cfg(feature = "follower")]
+                let keep = decode_members.count() > 0 || peers.is_some();
+                #[cfg(not(feature = "follower"))]
+                let keep = decode_members.count() > 0;
+                keep.then(|| {
+                    ListMeta::Members(Box::new(StandaloneMeta {
+                        decode_members,
+                        #[cfg(feature = "follower")]
+                        peers,
+                    }))
+                })
+            }
         };
         Self(
             OnceLock::new(),
@@ -106,7 +136,9 @@ impl ListCell {
     #[inline]
     pub(super) fn standalone_members(&self) -> Option<DecodeMembers> {
         match &self.1 {
-            Some(ListMeta::Members(members)) => Some(**members),
+            Some(ListMeta::Members(meta)) if meta.decode_members.count() > 0 => {
+                Some(meta.decode_members)
+            }
             _ => None,
         }
     }
@@ -200,17 +232,12 @@ impl ListCell {
         places.place_of(workers, worker)
     }
 
-    pub(super) fn peer_index(
-        &self,
-        workers: &Arc<[Arc<dyn Worker>]>,
-    ) -> Option<&Arc<PoolPeerIndex>> {
-        self.summary().and_then(|s| s.peer_index()).or_else(|| {
-            self.2
-                .get_or_init(|| Box::new(Places::of(workers)))
-                .peers
-                .get_or_init(|| PoolPeerIndex::from_workers(workers))
-                .as_ref()
-        })
+    pub(super) fn peer_index(&self) -> Option<&Arc<PoolPeerIndex>> {
+        match &self.1 {
+            Some(ListMeta::Summary(summary)) => summary.peer_index(),
+            Some(ListMeta::Members(meta)) => meta.peers.as_ref(),
+            None => None,
+        }
     }
 }
 
@@ -228,7 +255,6 @@ pub(super) const WALKED: usize = 21;
 struct Places {
     list: Arc<[Arc<dyn Worker>]>,
     by_address: FxHashMap<usize, usize>,
-    peers: OnceLock<Option<Arc<PoolPeerIndex>>>,
 }
 
 #[cfg(feature = "follower")]
@@ -241,7 +267,6 @@ impl Places {
         Self {
             list: Arc::clone(workers),
             by_address,
-            peers: OnceLock::new(),
         }
     }
 

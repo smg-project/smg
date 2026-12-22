@@ -6860,3 +6860,71 @@ fn ranked_dp_bases_track_register_replace_and_remove() {
     assert!(registry.ranked_dp_bases.is_empty());
     assert!(registry.remove(&plain_id).is_some());
 }
+
+#[test]
+fn extra_model_peer_indexes_does_not_drop_missing_model_index() {
+    use super::ExtraModelPeerIndexes;
+    use crate::runtime::PeerEntry;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let multi: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://multi-gap:8000")
+            .models(vec![ModelCard::new("m1"), ModelCard::new("m2")])
+            .peer_entry(PeerEntry(1, 0b001, None))
+            .build(),
+    );
+    let other: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://m1-only:8000")
+            .models(vec![ModelCard::new("m1")])
+            .peer_entry(PeerEntry(2, 0b001, None))
+            .build(),
+    );
+    registry.register_or_replace(Arc::clone(&multi));
+    registry.register_or_replace(Arc::clone(&other));
+
+    assert!(matches!(
+        registry.extra_model_peer_indexes(other.as_ref()),
+        ExtraModelPeerIndexes::SingleModel
+    ));
+    assert!(matches!(
+        registry.extra_model_peer_indexes(multi.as_ref()),
+        ExtraModelPeerIndexes::Complete(ref indexes) if indexes.len() == 2
+    ));
+
+    assert!(registry.drop_model_peer_index_for_test("m2", WorkerType::Regular));
+    assert!(
+        matches!(
+            registry.extra_model_peer_indexes(multi.as_ref()),
+            ExtraModelPeerIndexes::Incomplete
+        ),
+        "missing model index must report Incomplete rather than silently dropping m2"
+    );
+
+    // Mid-registration between indexing the first and second model must also report Incomplete.
+    let mid: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://multi-mid:8000")
+            .models(vec![ModelCard::new("m3"), ModelCard::new("m4")])
+            .peer_entry(PeerEntry(3, 0b001, None))
+            .build(),
+    );
+    let (reached, resume) = registry.arm_after_model_index_write_pause();
+    let reg_clone = Arc::clone(&registry);
+    let mid_clone = Arc::clone(&mid);
+    let handle = std::thread::spawn(move || {
+        reg_clone.register_or_replace(mid_clone);
+    });
+    reached.recv().expect("paused after first model index");
+    assert!(
+        matches!(
+            registry.extra_model_peer_indexes(mid.as_ref()),
+            ExtraModelPeerIndexes::Incomplete
+        ),
+        "partially indexed multi-model worker must report Incomplete"
+    );
+    resume.send(()).expect("resume registration");
+    handle.join().expect("registration completed");
+    assert!(matches!(
+        registry.extra_model_peer_indexes(mid.as_ref()),
+        ExtraModelPeerIndexes::Complete(ref indexes) if indexes.len() == 2
+    ));
+}

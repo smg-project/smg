@@ -360,6 +360,7 @@ impl LinkKeeper {
     ) -> Self {
         objects.follow_overload();
         let link = Link::idle();
+        objects.bind_peer_vetoes(&link);
         link.state_breaker_settings(objects.breaker_settings());
         if let Some(engine) = settings.engine {
             link.read_spec_from(engine.digest_in_force());

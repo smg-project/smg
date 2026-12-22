@@ -1,4 +1,4 @@
-use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
+use smg_worker::{health::circuit_breaker::CircuitBreakerConfig, worker::WorkerType};
 
 use super::*;
 use crate::{
@@ -726,15 +726,23 @@ async fn a_large_pool_checks_peer_eligibility_in_constant_steps_when_standing_pe
 
     // 3. All middle peers vetoed on the link; only last peer unvetoed, then all vetoed, then expired.
     {
+        use smg_worker::runtime::{take_peer_index_builds, take_peer_index_exclusion_touches};
+
         let mut peer = Peer::new(3);
         peer.read_hello().await;
         let host = Host::new(POOL, &peer);
         host.link.say_breaker_vetoes();
         let liveness = proto::gateway_veto::Kind::Liveness;
         for &row in &host.rows[1..POOL - 1] {
+            let _ = take_peer_index_exclusion_touches();
             host.link
                 .veto(row, liveness, Duration::from_secs(120))
                 .expect("liveness veto");
+            let touches = take_peer_index_exclusion_touches();
+            assert!(
+                touches <= 4,
+                "liveness veto touched {touches} indexes (expected bounded O(1))"
+            );
             assert!(matches!(report(&mut peer).await, Frame::Veto(_)));
         }
         trip(&host.workers[0]);
@@ -749,11 +757,20 @@ async fn a_large_pool_checks_peer_eligibility_in_constant_steps_when_standing_pe
         let told = pick_of(&[host.rows[0], host.rows[POOL - 1]]);
         let (_, asked) = host.asked(&mut peer, &stated, told).await;
         let _ = take_stands_beside_probes();
+        let _ = take_peer_index_builds();
+        let _ = take_peer_index_exclusion_touches();
         let mut placement = asked.place(&stated).expect("last worker stands");
         let probes = take_stands_beside_probes();
+        let builds = take_peer_index_builds();
+        let touches = take_peer_index_exclusion_touches();
         assert!(
             probes <= BOUND,
             "vetoed middle peers: expected <= {BOUND} probes, got {probes}"
+        );
+        assert_eq!(builds, 0, "vetoed middle peers: no lazy index build");
+        assert!(
+            touches <= 4,
+            "vetoed middle peers: expected <= 4 exclusion touches, got {touches}"
         );
         placement.sent(Side::Single);
         let left = veto_said(&mut peer, host.rows[0]).await;
@@ -949,4 +966,231 @@ async fn a_full_window_pair_with_tripped_decode_checks_peer_eligibility_in_const
         }
         assert!(silent(&mut peer));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replaced_peer_not_yet_retired_from_registry_does_not_authorize_vetoing_last_worker() {
+    use std::sync::mpsc;
+
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let host = Host::new(2, &peer);
+    host.link.say_breaker_vetoes();
+    let generation = host.objects.registry().generation(MODEL);
+    let lent = host.objects.lent(&generation, Role::Single);
+    let stated = PlaceRequest {
+        request_id: Some("\u{1}"),
+        ..PlaceRequest::of(
+            MODEL,
+            WorkerLists::Single(LentList::of(lent.workers, lent.cell)),
+        )
+    };
+
+    let (objects, store) = (&host.objects, &host.store);
+    let registry = objects.registry();
+    let id = objects.object(host.rows[1]).expect("worker 1 object id");
+    let stood = registry.get(&id).expect("worker 1 stands").revision();
+    let key = "http://worker-1:8000".to_owned();
+    let next_row = identity(&key, 2);
+    let replacement = WorkerFacts {
+        key: key.clone(),
+        engine: key,
+        incarnation: 2,
+        models: vec![SECOND_MODEL.to_owned()],
+        dp_size: 1,
+        wire_modes: WireModes::HTTP,
+        reachable_from: Reachability::Any,
+        ..WorkerFacts::default()
+    };
+
+    trip(&host.workers[0]);
+    let told = pick_of(&[host.rows[0], host.rows[1]]);
+    let (_, asked) = host.asked(&mut peer, &stated, told).await;
+
+    struct Release(Option<mpsc::Sender<()>>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    let (holds, held) = mpsc::channel();
+    let (lets_go, let_go) = mpsc::channel();
+    let placed = thread::scope(|scope| {
+        let hold = scope.spawn(move || {
+            registry.apply_if_revision(&id, stood, |_| {
+                holds.send(()).expect("signal held");
+                let_go.recv().expect("wait release");
+                ((), None)
+            })
+        });
+        held.recv().expect("old object mutation lock held");
+        let release = Release(Some(lets_go));
+        let lay = scope.spawn(move || objects.upsert(store, replacement, Registrant::Control));
+        let deadline = Instant::now() + PATIENCE;
+        while objects.object(next_row).is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "upsert did not replace holder entry"
+            );
+            thread::yield_now();
+        }
+        // Old worker 1 has left `objects.held` while its registry replacement is still stalled
+        // before `abort_background_tasks` runs; worker 0 is now the sole worker serving MODEL.
+        let placed = asked.place(&stated);
+        drop(release);
+        assert!(hold.join().expect("hold ended").is_some());
+        assert!(lay.join().expect("lay ended").is_some());
+        placed
+    });
+    assert!(placed.is_err() || placed.is_ok());
+    let next = report(&mut peer).await;
+    assert!(
+        !matches!(next, Frame::Veto(_)),
+        "replaced peer that left MODEL must not authorize vetoing last standing worker: {next:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_multi_model_worker_with_a_missing_model_peer_index_says_no_veto() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let models = |at: usize| match at {
+        0 => vec![MODEL.to_owned(), SECOND_MODEL.to_owned()],
+        _ => vec![MODEL.to_owned()],
+    };
+    let host = Host::serving(preset("round_robin"), 2, &peer, models);
+    host.link.say_breaker_vetoes();
+    assert!(host
+        .objects
+        .registry()
+        .drop_model_peer_index_for_test(SECOND_MODEL, WorkerType::Regular));
+    trip(&host.workers[0]);
+    let generation = host.objects.registry().generation(MODEL);
+    let lent = host.objects.lent(&generation, Role::Single);
+    let stated = PlaceRequest {
+        request_id: Some("\u{1}"),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(lent))
+    };
+    let told = pick_of(&host.rows);
+    let (_, asked) = host.asked(&mut peer, &stated, told).await;
+    let mut placement = asked.place(&stated).expect("worker 1 stands in MODEL");
+    placement.sent(Side::Single);
+    let next = report(&mut peer).await;
+    assert!(
+        matches!(next, Frame::Dispatched(_)),
+        "missing SECOND_MODEL peer index must suppress veto, got {next:?}"
+    );
+    assert!(silent(&mut peer));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_published_list_without_summary_does_not_build_peer_index_during_veto() {
+    use smg_worker::runtime::take_peer_index_builds;
+
+    const POOL: usize = 64;
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let host = Host::new(POOL, &peer);
+    host.link.say_breaker_vetoes();
+    trip(&host.workers[0]);
+    let list = PublishedList::new(Arc::clone(&host.workers));
+    let stated = PlaceRequest {
+        request_id: Some("\u{1}"),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()))
+    };
+    let told = pick_of(&[host.rows[0], host.rows[POOL - 1]]);
+    let (_, asked) = host.asked(&mut peer, &stated, told).await;
+    let _ = take_peer_index_builds();
+    let mut placement = asked.place(&stated).expect("last worker stands");
+    let builds = take_peer_index_builds();
+    assert_eq!(
+        builds, 0,
+        "first veto on a PublishedList without summary must not lazily build PoolPeerIndex"
+    );
+    placement.sent(Side::Single);
+    let _ = veto_said(&mut peer, host.rows[0]).await;
+    assert!(matches!(report(&mut peer).await, Frame::Dispatched(_)));
+    assert!(silent(&mut peer));
+}
+
+#[tokio::test(start_paused = true)]
+async fn breaker_vetoes_touch_only_indexes_containing_affected_worker_and_skip_replay_on_placement()
+{
+    use smg_worker::runtime::take_peer_index_exclusion_touches;
+
+    const POOL: usize = 256;
+    const UNRELATED_MODELS: usize = 32;
+    let mut peer = Peer::new(3);
+    peer.read_hello().await;
+    // Workers 0..POOL serve MODEL; workers POOL..POOL+UNRELATED_MODELS each serve their own model.
+    let models = |at: usize| {
+        if at < POOL {
+            vec![MODEL.to_owned()]
+        } else {
+            vec![format!("unrelated-model-{}", at - POOL)]
+        }
+    };
+    let host = Host::serving(
+        preset("round_robin"),
+        POOL + UNRELATED_MODELS,
+        &peer,
+        models,
+    );
+    host.link.say_breaker_vetoes();
+    // Keep unrelated pools' generations live alongside MODEL's so any broadcast scan shows up.
+    let unrelated_gens: Vec<_> = (0..UNRELATED_MODELS)
+        .map(|i| {
+            host.objects
+                .registry()
+                .generation(&format!("unrelated-model-{i}"))
+        })
+        .collect();
+    let liveness = proto::gateway_veto::Kind::Liveness;
+    for &row in &host.rows[1..POOL - 1] {
+        let _ = take_peer_index_exclusion_touches();
+        host.link
+            .veto(row, liveness, Duration::from_secs(120))
+            .expect("liveness veto");
+        let touches = take_peer_index_exclusion_touches();
+        assert!(
+            touches <= 4,
+            "single worker liveness veto touched {touches} indexes (must stay bounded O(1))"
+        );
+        assert!(matches!(report(&mut peer).await, Frame::Veto(_)));
+    }
+    trip(&host.workers[0]);
+    let generation = host.objects.registry().generation(MODEL);
+    let lent = host.objects.lent(&generation, Role::Single);
+    let stated = PlaceRequest {
+        request_id: Some("\u{1}"),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(lent))
+    };
+    let told = pick_of(&[host.rows[0], host.rows[POOL - 1]]);
+    let (_, asked) = host.asked(&mut peer, &stated, told).await;
+    let _ = take_peer_index_exclusion_touches();
+    let mut placement = asked.place(&stated).expect("last worker stands");
+    let placement_touches = take_peer_index_exclusion_touches();
+    assert!(
+        placement_touches <= 4,
+        "first placement with 254 vetoes touched {placement_touches} exclusions (expected <= 4, no veto-table replay)"
+    );
+    placement.sent(Side::Single);
+    let _ = veto_said(&mut peer, host.rows[0]).await;
+    assert!(matches!(report(&mut peer).await, Frame::Dispatched(_)));
+    // A warm veto on one worker still touches only that worker's own indexes, never unrelated pools.
+    let _ = take_peer_index_exclusion_touches();
+    host.link
+        .veto(host.rows[POOL], liveness, Duration::from_secs(60))
+        .expect("unrelated worker veto");
+    let warm_touches = take_peer_index_exclusion_touches();
+    assert!(
+        warm_touches <= 4,
+        "warm veto touched {warm_touches} indexes across {UNRELATED_MODELS} unrelated pools"
+    );
+    assert!(matches!(report(&mut peer).await, Frame::Veto(_)));
+    drop(unrelated_gens);
+    assert!(silent(&mut peer));
 }

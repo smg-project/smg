@@ -274,18 +274,87 @@ fn one_rule_says_what_a_gateway_takes_of_a_worker() {
 
 #[test]
 fn a_worker_stands_in_for_another_where_it_takes_every_frame_the_other_takes() {
+    use smg_worker::{
+        connection::engine::NoConnector,
+        identity::{basic::Worker, builder::BasicWorkerBuilder},
+        model_card::ModelCard,
+        runtime::{PeerEntry, PoolPeerIndex},
+        worker::{HealthCheckConfig, WorkerStatus},
+    };
+    use tokio::time::Instant;
+
+    let peer_stands = |peer: Reach, refused: Reach, gateway: GatewayId| -> bool {
+        let from_opt = |r: Reachability| match r {
+            Reachability::Any => None,
+            Reachability::Gateway(g) => Some(g.0),
+        };
+        let make = |url: &str, row: u64, reach: Reach| -> Arc<dyn Worker> {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::<NoConnector>::new(url)
+                    .models(vec![ModelCard::new(MODEL)])
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..HealthCheckConfig::default()
+                    })
+                    .peer_entry(PeerEntry(row, reach.wires.bits(), from_opt(reach.from)))
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            w
+        };
+        let workers = [
+            make("http://refused:8000", 1, refused),
+            make("http://peer:8000", 2, peer),
+        ];
+        let index = PoolPeerIndex::from_workers(&workers).expect("index built");
+        index
+            .find_peer((refused.wires.bits(), Some(gateway.0), 1, Instant::now()))
+            .is_some_and(|(row, _)| row == 2)
+    };
+
     let me = GatewayId(7);
     let both = HTTP.union(GRPC);
-    assert!(any(HTTP).stands_in_for(any(HTTP), me));
-    assert!(any(both).stands_in_for(any(HTTP), me));
-    assert!(!any(HTTP).stands_in_for(any(both), me));
-    assert!(!any(GRPC).stands_in_for(any(HTTP), me));
-    assert!(any(HTTP).stands_in_for(any(WireModes::NONE), me));
-    assert!(any(WireModes::NONE).stands_in_for(any(WireModes::NONE), me));
-    assert!(!any(WireModes::NONE).stands_in_for(any(HTTP), me));
-    assert!(local(7, HTTP).stands_in_for(any(HTTP), me));
-    assert!(!local(9, HTTP).stands_in_for(any(HTTP), me));
-    assert!(!local(9, both).stands_in_for(any(WireModes::NONE), me));
-    assert!(any(HTTP).stands_in_for(local(7, HTTP), me));
-    assert!(any(HTTP).stands_in_for(local(9, HTTP), me));
+    assert!(peer_stands(any(HTTP), any(HTTP), me));
+    assert!(peer_stands(any(both), any(HTTP), me));
+    assert!(!peer_stands(any(HTTP), any(both), me));
+    assert!(!peer_stands(any(GRPC), any(HTTP), me));
+    assert!(peer_stands(any(HTTP), any(WireModes::NONE), me));
+    assert!(peer_stands(any(WireModes::NONE), any(WireModes::NONE), me));
+    assert!(!peer_stands(any(WireModes::NONE), any(HTTP), me));
+    assert!(peer_stands(local(7, HTTP), any(HTTP), me));
+    assert!(!peer_stands(local(9, HTTP), any(HTTP), me));
+    assert!(!peer_stands(local(9, both), any(WireModes::NONE), me));
+    assert!(peer_stands(any(HTTP), local(7, HTTP), me));
+    assert!(peer_stands(any(HTTP), local(9, HTTP), me));
+
+    // Exhaustive check across all 8 x 8 wire sets and the three reachabilities against `taken_by`.
+    let froms = [
+        Reachability::Any,
+        Reachability::Gateway(me),
+        Reachability::Gateway(GatewayId(9)),
+    ];
+    for peer_from in froms {
+        for peer_bits in 0..8u8 {
+            let peer = Reach {
+                wires: WireModes::from_bits(peer_bits),
+                from: peer_from,
+            };
+            for ref_bits in 0..8u8 {
+                let refused = Reach {
+                    wires: WireModes::from_bits(ref_bits),
+                    from: Reachability::Any,
+                };
+                let expected = peer.taken_by(me, None) == Take::Place
+                    && (0..3u8)
+                        .map(|bit| WireModes::from_bits(1 << bit))
+                        .filter(|wire| refused.wires.intersects(*wire))
+                        .all(|wire| peer.taken_by(me, Some(wire)) == Take::Place);
+                assert_eq!(
+                    peer_stands(peer, refused, me),
+                    expected,
+                    "peer={peer:?} refused={refused:?}"
+                );
+            }
+        }
+    }
 }

@@ -6,7 +6,8 @@ use std::{sync::Arc, time::Duration};
 
 use smg_worker::{
     identity::basic::{BasicWorker, Worker},
-    registry::Generation,
+    registry::{ExtraModelPeerIndexes, Generation},
+    runtime::PoolPeerIndex,
 };
 use tokio::time::Instant;
 
@@ -100,6 +101,12 @@ fn stands_beside<G: Generation>(
         link,
         list,
     } = found;
+    let source = objects.peer_link_source();
+    if source == 0 {
+        objects.bind_peer_vetoes(link);
+    } else if source != link.source_id() {
+        return None;
+    }
     // Without a welcome subject, gateway zero admits only workers reachable by all gateways.
     let q = (
         objects.reach_of(row)?.wires.bits(),
@@ -107,17 +114,25 @@ fn stands_beside<G: Generation>(
         row.0,
         Instant::now(),
     );
-    let find = |index| link.find_peer(index, q).map(WorkerId);
-    let first = find(list.cell.peer_index(list.workers)?)?;
-    let Some(extra) = objects.registry().extra_model_peer_indexes(worker) else {
-        return Some((first, None));
+    let find = |index: &Arc<PoolPeerIndex>| {
+        let (peer, ptr) = index.find_peer(q)?;
+        objects
+            .stands_with_object(WorkerId(peer), ptr)
+            .then_some(WorkerId(peer))
     };
-    let mut beside = Vec::with_capacity(1 + extra.len());
-    beside.push(first);
-    for index in &extra {
-        beside.push(find(index)?);
+    let first = find(list.cell.peer_index()?)?;
+    match objects.registry().extra_model_peer_indexes(worker) {
+        ExtraModelPeerIndexes::SingleModel => Some((first, None)),
+        ExtraModelPeerIndexes::Incomplete => None,
+        ExtraModelPeerIndexes::Complete(extra) => {
+            let mut beside = Vec::with_capacity(1 + extra.len());
+            beside.push(first);
+            for index in &extra {
+                beside.push(find(index)?);
+            }
+            Some((first, Some(beside)))
+        }
     }
-    Some((first, Some(beside)))
 }
 
 /// Only `BasicWorker` supplies a window here. Peek without advancing the breaker.

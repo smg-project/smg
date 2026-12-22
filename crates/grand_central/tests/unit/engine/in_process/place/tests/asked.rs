@@ -100,6 +100,7 @@ impl Host {
     ) -> Self {
         let store = MemoryStore::new();
         let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
+        objects.bind_peer_vetoes(&peer.link);
         let row = |at: usize| {
             let key = format!("http://worker-{at}:8000");
             let mut stated = WorkerFacts {

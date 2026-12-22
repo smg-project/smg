@@ -10,7 +10,7 @@ use std::{
 };
 
 use rustc_hash::FxHashMap;
-use smg_worker::{health::circuit_breaker::CircuitBreakerConfig, runtime::PoolPeerIndex};
+use smg_worker::{health::circuit_breaker::CircuitBreakerConfig, identity::basic::Worker};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     time::Instant,
@@ -411,12 +411,20 @@ impl Link {
         self.shared.vetoed(worker)
     }
 
-    pub(crate) fn find_peer(
-        &self,
-        index: &Arc<PoolPeerIndex>,
-        q: (u8, Option<u64>, u64, Instant),
-    ) -> Option<u64> {
-        self.shared.find_peer(index, q)
+    pub(crate) fn source_id(&self) -> usize {
+        std::ptr::from_ref(&*self.shared).addr()
+    }
+
+    pub(crate) fn bind_peer_worker(&self, row: WorkerId, worker: &Arc<dyn Worker>) {
+        self.shared.bind_peer_worker(row, worker);
+    }
+
+    pub(crate) fn bind_peer_workers(&self, workers: &[(WorkerId, Arc<dyn Worker>)]) {
+        self.shared.bind_peer_workers(workers);
+    }
+
+    pub(crate) fn unbind_peer_worker(&self, row: WorkerId, worker: &Arc<dyn Worker>) {
+        self.shared.unbind_peer_worker(row, worker);
     }
 
     pub(crate) fn gateway(&self) -> Option<GatewayId> {
@@ -547,7 +555,9 @@ struct State {
     running: Option<Arc<DigestInForce>>,
     breaker: Option<CircuitBreakerConfig>,
     vetoes: FxHashMap<(WorkerId, gateway_veto::Kind), Instant>,
-    peer_indexes: Vec<Weak<PoolPeerIndex>>,
+    /// Mirrors `vetoes` into each bound worker's `PoolPeerIndex`es: every change that sets or
+    /// lifts a veto in force calls `notify_peer_worker`.
+    peer_workers: FxHashMap<WorkerId, Weak<dyn Worker>>,
     unanswered: Unanswered,
     leases: FxHashMap<u64, Held>,
     decodes: FxHashMap<u64, Decode>,
@@ -711,14 +721,19 @@ impl State {
             .max()
     }
 
-    fn notify_peer_indexes(&mut self, source: usize, worker: WorkerId, now: Instant) {
-        if let Some(end) = (!self.peer_indexes.is_empty()).then(|| self.veto_end(worker, now)) {
-            self.peer_indexes.retain(|w| {
-                w.upgrade().is_some_and(|i| {
-                    i.set_excluded_until(source, worker.0, end);
-                    true
-                })
-            });
+    /// Mirrors `vetoes` into only the `PoolPeerIndex`es containing `worker`; every mutation that
+    /// sets or lifts a veto in force must call this so peer lookups stay consistent with `vetoes`.
+    fn notify_peer_worker(&mut self, source: usize, worker: WorkerId, now: Instant) {
+        let Some(weak) = self.peer_workers.get(&worker) else {
+            return;
+        };
+        let Some(object) = weak.upgrade() else {
+            self.peer_workers.remove(&worker);
+            return;
+        };
+        let end = self.veto_end(worker, now);
+        if let Some(runtime) = object.runtime_state() {
+            runtime.set_peer_excluded_until(source, worker.0, end);
         }
     }
 

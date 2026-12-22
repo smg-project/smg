@@ -145,9 +145,11 @@ pub(crate) struct LivenessGuard<'a> {
     _defer: ReadinessNotifyDefer,
 }
 
+pub use crate::peer_index::{retire_peer_worker, PeerEntry, PoolPeerIndex};
 #[cfg(any(test, feature = "test-util"))]
-pub use crate::peer_index::take_peer_bucket_probes;
-pub use crate::peer_index::{PeerEntry, PoolPeerIndex};
+pub use crate::peer_index::{
+    take_peer_bucket_probes, take_peer_index_builds, take_peer_index_exclusion_touches,
+};
 use crate::{
     identity::basic::{BasicWorker, Worker, WorkerLivenessGuard, WorkerRoutingKeyLoad},
     kv_events::{
@@ -816,6 +818,51 @@ impl Drop for PendingSummary {
     }
 }
 
+#[derive(Debug, Default)]
+struct PeerAttachments {
+    indexes: Vec<(Weak<PoolPeerIndex>, u64, usize)>,
+    exclusions: Vec<(usize, u64, tokio::time::Instant)>,
+}
+
+impl PeerAttachments {
+    fn push_index(&mut self, index: &Arc<PoolPeerIndex>, row: u64, ptr: usize) {
+        self.indexes.retain(|(w, _, _)| w.strong_count() > 0);
+        if !self
+            .indexes
+            .iter()
+            .any(|(w, _, a)| std::ptr::eq(w.as_ptr(), Arc::as_ptr(index)) && *a == ptr)
+        {
+            self.indexes.push((Arc::downgrade(index), row, ptr));
+        }
+    }
+
+    fn exclusion_for(&self, row: u64) -> Option<tokio::time::Instant> {
+        self.exclusions
+            .iter()
+            .filter(|&&(_, r, _)| r == row)
+            .map(|&(_, _, until)| until)
+            .max()
+    }
+}
+
+#[derive(Debug)]
+struct PendingPeer {
+    index: Weak<PoolPeerIndex>,
+    ptr: usize,
+    entry: PeerEntry,
+    retired: Arc<AtomicBool>,
+    next: Option<Arc<PendingPeer>>,
+}
+
+impl Drop for PendingPeer {
+    fn drop(&mut self) {
+        let mut next = self.next.take();
+        while let Some(node) = next {
+            next = Arc::into_inner(node).and_then(|mut n| n.next.take());
+        }
+    }
+}
+
 #[cfg(test)]
 std::thread_local! {
     pub(crate) static SUMMARY_HOOK: std::cell::Cell<Option<fn(u8)>> =
@@ -973,8 +1020,10 @@ pub struct WorkerRuntime {
     has_pending_summaries: AtomicBool,
     routing_summaries: Mutex<RoutingSummaries>,
     pending_summaries: ArcSwapOption<PendingSummary>,
+    has_pending_peers: AtomicBool,
     has_peer_indexes: AtomicBool,
-    peer_indexes: Mutex<Vec<(Weak<PoolPeerIndex>, u64, usize)>>,
+    peer_indexes: Mutex<PeerAttachments>,
+    pending_peers: ArcSwapOption<PendingPeer>,
     /// In [`super::health::liveness::now_ms`] milliseconds.
     last_contact_ms: AtomicU64,
     last_sibling_contact_ms: AtomicU64,
@@ -1451,8 +1500,10 @@ impl WorkerRuntime {
                 ..Default::default()
             }),
             pending_summaries: ArcSwapOption::empty(),
+            has_pending_peers: AtomicBool::new(false),
             has_peer_indexes: AtomicBool::new(false),
-            peer_indexes: Mutex::new(Vec::new()),
+            peer_indexes: Mutex::new(PeerAttachments::default()),
+            pending_peers: ArcSwapOption::empty(),
             last_contact_ms: AtomicU64::new(super::health::liveness::now_ms()),
             last_sibling_contact_ms: AtomicU64::new(0),
             last_waiting_reqs: AtomicI64::new(0),
@@ -2260,11 +2311,64 @@ impl WorkerRuntime {
         }
     }
 
+    #[inline]
+    fn drain_pending_peers(&self, peers: &mut PeerAttachments) {
+        if self.has_pending_peers.load(Ordering::Relaxed) {
+            self.drain_pending_peers_slow(peers);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drain_pending_peers_slow(&self, peers: &mut PeerAttachments) {
+        self.has_pending_peers.swap(false, Ordering::Acquire);
+        let Some(mut node) = self.pending_peers.swap(None) else {
+            return;
+        };
+        let healthy =
+            WorkerStatus::from_u8(self.status.load(Ordering::SeqCst)) == WorkerStatus::Ready;
+        loop {
+            if let Some(index) = node.index.upgrade() {
+                if !node.retired.load(Ordering::SeqCst) {
+                    peers.push_index(&index, node.entry.0, node.ptr);
+                    let until = peers.exclusion_for(node.entry.0);
+                    index.insert_slot(node.ptr, node.entry, healthy, until);
+                }
+                index.complete_init_step();
+            }
+            let Some(next) = node.next.as_ref().cloned() else {
+                break;
+            };
+            node = next;
+        }
+    }
+
+    #[inline]
+    fn unlock_and_drain_peers<'a>(&'a self, mut guard: MutexGuard<'a, PeerAttachments>) {
+        loop {
+            self.drain_pending_peers(&mut guard);
+            drop(guard);
+            fence(Ordering::SeqCst);
+            if !self.has_pending_peers.load(Ordering::Relaxed) {
+                return;
+            }
+            let Some(next) = self.peer_indexes.try_lock() else {
+                return;
+            };
+            guard = next;
+        }
+    }
+
     fn visit_peers(&self, f: impl Fn(&PoolPeerIndex, u64, usize, bool) -> bool) {
         if self.has_peer_indexes.load(Ordering::SeqCst) {
-            let mut list = self.peer_indexes.lock();
-            let healthy = self.status() == WorkerStatus::Ready;
-            list.retain(|&(ref w, r, p)| w.upgrade().is_some_and(|i| f(&i, r, p, healthy)));
+            let mut peers = self.peer_indexes.lock();
+            self.drain_pending_peers(&mut peers);
+            let healthy =
+                WorkerStatus::from_u8(self.status.load(Ordering::SeqCst)) == WorkerStatus::Ready;
+            peers
+                .indexes
+                .retain(|&(ref w, r, p)| w.upgrade().is_some_and(|i| f(&i, r, p, healthy)));
+            self.unlock_and_drain_peers(peers);
         }
     }
 
@@ -2273,21 +2377,121 @@ impl WorkerRuntime {
         index: &Arc<PoolPeerIndex>,
         ptr: usize,
         entry: PeerEntry,
-        superseded: &AtomicBool,
+        retired: &Arc<AtomicBool>,
     ) {
-        self.has_peer_indexes.store(true, Ordering::SeqCst);
-        let mut list = self.peer_indexes.lock();
-        if superseded.load(Ordering::Acquire) {
+        if retired.load(Ordering::Acquire) {
             return;
         }
-        list.retain(|(w, _, _)| w.strong_count() > 0);
-        if !list
-            .iter()
-            .any(|(w, _, a)| std::ptr::eq(w.as_ptr(), Arc::as_ptr(index)) && *a == ptr)
-        {
-            list.push((Arc::downgrade(index), entry.0, ptr));
+        self.has_peer_indexes.store(true, Ordering::SeqCst);
+        if let Some(mut peers) = self.peer_indexes.try_lock() {
+            if !retired.load(Ordering::SeqCst) {
+                let healthy = WorkerStatus::from_u8(self.status.load(Ordering::SeqCst))
+                    == WorkerStatus::Ready;
+                peers.push_index(index, entry.0, ptr);
+                let until = peers.exclusion_for(entry.0);
+                index.insert_slot(ptr, entry, healthy, until);
+            }
+            self.unlock_and_drain_peers(peers);
+            return;
         }
-        index.insert_slot(ptr, entry, self.status() == WorkerStatus::Ready);
+        self.attach_peer_index_deferred(index, ptr, entry, retired);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn attach_peer_index_deferred(
+        &self,
+        index: &Arc<PoolPeerIndex>,
+        ptr: usize,
+        entry: PeerEntry,
+        retired: &Arc<AtomicBool>,
+    ) {
+        index.begin_deferred_init();
+        let weak = Arc::downgrade(index);
+        let retired = Arc::clone(retired);
+        self.pending_peers.rcu(|head| {
+            Some(Arc::new(PendingPeer {
+                index: weak.clone(),
+                ptr,
+                entry,
+                retired: Arc::clone(&retired),
+                next: head.as_ref().cloned(),
+            }))
+        });
+        self.has_pending_peers.swap(true, Ordering::Release);
+        fence(Ordering::SeqCst);
+        if let Some(guard) = self.peer_indexes.try_lock() {
+            self.unlock_and_drain_peers(guard);
+        }
+    }
+
+    pub fn set_peer_excluded_until(
+        &self,
+        source: usize,
+        row: u64,
+        until: Option<tokio::time::Instant>,
+    ) {
+        let mut peers = self.peer_indexes.lock();
+        self.drain_pending_peers(&mut peers);
+        peers
+            .exclusions
+            .retain(|&(s, r, _)| !(s == source && r == row));
+        if let Some(end) = until {
+            peers.exclusions.push((source, row, end));
+        }
+        let effective = peers.exclusion_for(row);
+        peers.indexes.retain(|&(ref w, r, _)| {
+            w.upgrade().is_some_and(|i| {
+                if r == row {
+                    i.set_excluded_until(row, effective);
+                }
+                true
+            })
+        });
+        self.unlock_and_drain_peers(peers);
+    }
+
+    pub fn clear_peer_exclusion_source(&self, source: usize) {
+        let mut peers = self.peer_indexes.lock();
+        self.drain_pending_peers(&mut peers);
+        let mut rows = Vec::new();
+        peers.exclusions.retain(|&(s, r, _)| {
+            if s == source {
+                if !rows.contains(&r) {
+                    rows.push(r);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        for row in rows {
+            let effective = peers.exclusion_for(row);
+            peers.indexes.retain(|&(ref w, r, _)| {
+                w.upgrade().is_some_and(|i| {
+                    if r == row {
+                        i.set_excluded_until(row, effective);
+                    }
+                    true
+                })
+            });
+        }
+        self.unlock_and_drain_peers(peers);
+    }
+
+    pub(crate) fn transfer_peer_exclusions_to(&self, target: &Self, row: u64) {
+        let carried: Vec<(usize, tokio::time::Instant)> = {
+            let peers = self.peer_indexes.lock();
+            peers
+                .exclusions
+                .iter()
+                .filter(|&&(_, r, _)| r == row)
+                .map(|&(s, _, t)| (s, t))
+                .collect()
+        };
+        for (source, until) in carried {
+            target.set_peer_excluded_until(source, row, Some(until));
+        }
     }
 
     pub(crate) fn retire_peer_worker(&self, ptr: usize) {
@@ -2299,6 +2503,20 @@ impl WorkerRuntime {
                 true
             }
         });
+    }
+
+    /// Hold the `peer_indexes` mutex so a test can verify a path does not lock it.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn lock_peer_indexes_for_test(&self) -> impl Drop + '_ {
+        struct Guard<'a>(&'a WorkerRuntime, Option<MutexGuard<'a, PeerAttachments>>);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                if let Some(guard) = self.1.take() {
+                    self.0.unlock_and_drain_peers(guard);
+                }
+            }
+        }
+        Guard(self, Some(self.peer_indexes.lock()))
     }
 
     #[cfg(feature = "workflow")]
@@ -5210,5 +5428,100 @@ pub(crate) mod tests {
             };
             assert_eq!(classify_published_state(code), expected, "code={code:#x}");
         }
+    }
+
+    #[test]
+    fn pool_routing_summary_from_workers_does_not_block_while_peer_indexes_lock_is_held() {
+        use std::{sync::mpsc, thread};
+
+        use crate::{
+            connection::engine::NoConnector, identity::builder::BasicWorkerBuilder,
+            model_card::ModelCard, worker::HealthCheckConfig,
+        };
+
+        let make = |url: &str, row: u64| -> Arc<dyn Worker> {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::<NoConnector>::new(url)
+                    .models(vec![ModelCard::new("m")])
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..HealthCheckConfig::default()
+                    })
+                    .peer_entry(PeerEntry(row, 0b001, None))
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            w
+        };
+        let workers = vec![make("http://nb-0:8000", 1), make("http://nb-1:8000", 2)];
+        let rt = workers[0].runtime_state().expect("basic worker runtime");
+        let guard = rt.lock_peer_indexes_for_test();
+        let workers_clone = workers.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let summary = PoolRoutingSummary::from_workers(&workers_clone);
+            let _ = tx.send(summary);
+        });
+        let received = rx.recv_timeout(Duration::from_millis(250));
+        let summary = received
+            .expect("PoolRoutingSummary::from_workers blocked while peer_indexes lock was held")
+            .expect("summary built");
+        let index = summary.peer_index().expect("peer index built");
+        assert!(
+            !index.is_ready(),
+            "peer index must remain unready while deferred attachment is pending"
+        );
+        let now = time::Instant::now();
+        assert_eq!(
+            index.find_peer((0b001, None, 1, now)),
+            None,
+            "peer eligibility must be withheld until deferred attachment completes"
+        );
+        drop(guard);
+        let _ = handle.join();
+        assert!(
+            index.is_ready(),
+            "releasing peer_indexes lock must drain deferred attachment"
+        );
+        assert_eq!(
+            index.find_peer((0b001, None, 1, now)).map(|(row, _)| row),
+            Some(2),
+            "peer becomes eligible once deferred attachment completes"
+        );
+        assert_eq!(
+            index.find_peer((0b001, None, 2, now)).map(|(row, _)| row),
+            Some(1),
+            "deferred worker itself becomes eligible once attachment drains"
+        );
+
+        // Retiring a worker while its attachment is deferred completes init without inserting it.
+        let retired_guard = rt.lock_peer_indexes_for_test();
+        let retired_summary =
+            PoolRoutingSummary::from_workers(&workers).expect("second summary built");
+        let retired_index = retired_summary.peer_index().expect("second peer index");
+        assert!(!retired_index.is_ready());
+        let retiring = Arc::clone(&workers[0]);
+        let retire_thread = thread::spawn(move || retire_peer_worker(retiring.as_ref()));
+        // Wait until `retire_peer_worker` sets the retired flag before dropping the lock.
+        if let Some((_, retired)) = &workers[0]
+            .as_any()
+            .downcast_ref::<BasicWorker>()
+            .expect("basic")
+            .peer_entry
+        {
+            while !retired.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+        }
+        drop(retired_guard);
+        retire_thread.join().expect("retire completed");
+        assert!(retired_index.is_ready());
+        assert_eq!(
+            retired_index
+                .find_peer((0b001, None, 2, now))
+                .map(|(row, _)| row),
+            None,
+            "retired deferred worker must not enter peer index"
+        );
     }
 }

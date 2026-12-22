@@ -1120,7 +1120,7 @@ pub struct BasicWorker {
     /// and replaced on registration.
     #[cfg(feature = "workflow")]
     pub(crate) explicit_card_fields: ExplicitCardFields,
-    pub(crate) peer_entry: Option<crate::peer_index::PeerEntry>,
+    pub(crate) peer_entry: Option<(crate::peer_index::PeerEntry, Arc<AtomicBool>)>,
 }
 
 impl Clone for BasicWorker {
@@ -1156,7 +1156,10 @@ impl Clone for BasicWorker {
             status_tables: self.status_tables.clone(),
             #[cfg(feature = "workflow")]
             explicit_card_fields: self.explicit_card_fields,
-            peer_entry: self.peer_entry,
+            peer_entry: self
+                .peer_entry
+                .as_ref()
+                .map(|(e, r)| (*e, Arc::new(AtomicBool::new(r.load(Ordering::Relaxed))))),
         }
     }
 }
@@ -1489,7 +1492,10 @@ impl BasicWorker {
             self.engine_activity
                 .store(other.engine_activity.load_full());
         }
-        self.runtime.store(Arc::clone(&shared_runtime));
+        let prev_runtime = self.runtime.swap(Arc::clone(&shared_runtime));
+        if let Some((entry, _)) = &self.peer_entry {
+            prev_runtime.transfer_peer_exclusions_to(&shared_runtime, entry.0);
+        }
 
         let existing_cb = self.circuit_breaker.load();
         let other_cb = other.circuit_breaker.load_full();
@@ -2401,7 +2407,8 @@ impl Worker for BasicWorker {
     fn abort_background_tasks(&self) {
         self.superseded.store(true, Ordering::Release);
         self.liveness_retired.store(true, Ordering::Release);
-        if self.peer_entry.is_some() {
+        if let Some((_, retired)) = &self.peer_entry {
+            retired.store(true, Ordering::SeqCst);
             self.runtime
                 .load()
                 .retire_peer_worker(std::ptr::from_ref(self).addr());

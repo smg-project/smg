@@ -158,7 +158,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             {
                 builder.explicit_card_fields = previous.explicit_card_fields;
             }
-            builder.peer_entry = previous.peer_entry;
+            builder.peer_entry = previous.peer_entry.as_ref().map(|(e, _)| *e);
             builder
                 .http_request_base_url
                 .clone_from(&previous.http_request_base_url);
@@ -566,7 +566,9 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             metric_handles,
             #[cfg(feature = "workflow")]
             explicit_card_fields: self.explicit_card_fields,
-            peer_entry: self.peer_entry,
+            peer_entry: self
+                .peer_entry
+                .map(|e| (e, Arc::new(AtomicBool::new(false)))),
         }
     }
 }

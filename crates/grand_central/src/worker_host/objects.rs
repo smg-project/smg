@@ -5,6 +5,8 @@
 use std::any::Any;
 #[cfg(feature = "in-process")]
 use std::any::TypeId;
+#[cfg(feature = "follower")]
+use std::sync::atomic::AtomicUsize;
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -24,7 +26,7 @@ use rustc_hash::FxHashMap;
 #[cfg(feature = "discovery")]
 use smg_worker::identity::endpoint::{endpoint_key, EndpointKey};
 #[cfg(feature = "follower")]
-use smg_worker::runtime::PeerEntry;
+use smg_worker::runtime::{retire_peer_worker, PeerEntry};
 use smg_worker::{
     connection::{
         engine::EngineConnector,
@@ -70,6 +72,8 @@ use super::{
 };
 #[cfg(feature = "controller")]
 use crate::document::spec::ViewLists;
+#[cfg(feature = "follower")]
+use crate::service::client::Link;
 #[cfg(feature = "in-process")]
 use crate::{
     document::spec::Pairing,
@@ -337,6 +341,10 @@ pub struct Objects<G> {
     /// alone, and under it nothing is taken.
     #[cfg(feature = "in-process")]
     rings: Mutex<Vec<(Box<str>, Arc<MembersRing>)>>,
+    #[cfg(feature = "follower")]
+    peer_link: RwLock<Option<Link>>,
+    #[cfg(feature = "follower")]
+    peer_link_source: AtomicUsize,
 }
 
 impl<G> fmt::Debug for Objects<G> {
@@ -408,6 +416,10 @@ impl<G: Generation> Objects<G> {
             staged: Mutex::new(Staged::default()),
             #[cfg(feature = "in-process")]
             rings: Mutex::new(Vec::new()),
+            #[cfg(feature = "follower")]
+            peer_link: RwLock::new(None),
+            #[cfg(feature = "follower")]
+            peer_link_source: AtomicUsize::new(0),
         }
     }
 
@@ -783,16 +795,59 @@ impl<G: Generation> Objects<G> {
             .map(|(_, laid)| Reach::of(&laid.remainder))
     }
 
-    #[cfg(feature = "in-process")]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "a host under a controller reads it")
-    )]
-    pub(crate) fn reach_standing(&self, object: &Arc<dyn Worker>) -> Option<(WorkerId, Reach)> {
-        let held = self.held.read();
-        let row = *held.by_object.get(&place_of(object))?;
-        let (_, laid) = held.objects.get(&row)?;
-        Some((row, Reach::of(&laid.remainder)))
+    #[cfg(any(test, feature = "follower"))]
+    pub(crate) fn stands_with_object(&self, row: WorkerId, ptr: usize) -> bool {
+        self.held
+            .read()
+            .objects
+            .get(&row)
+            .is_some_and(|(_, laid)| place_of(&laid.object) == ptr)
+    }
+
+    #[cfg(feature = "follower")]
+    pub(crate) fn peer_link_source(&self) -> usize {
+        self.peer_link_source.load(Acquire)
+    }
+
+    #[cfg(feature = "follower")]
+    pub(crate) fn bind_peer_vetoes(&self, link: &Link) {
+        let new_source = link.source_id();
+        let old_source = {
+            let mut slot = self.peer_link.write();
+            let prev = slot.as_ref().map(Link::source_id);
+            *slot = Some(link.clone());
+            prev.filter(|&s| s != new_source)
+        };
+        let standing: Vec<(WorkerId, Arc<dyn Worker>)> = {
+            let held = self.held.read();
+            held.objects
+                .iter()
+                .map(|(&row, (_, laid))| (row, Arc::clone(&laid.object)))
+                .collect()
+        };
+        if let Some(old_src) = old_source {
+            for (_, worker) in &standing {
+                if let Some(runtime) = worker.runtime_state() {
+                    runtime.clear_peer_exclusion_source(old_src);
+                }
+            }
+        }
+        link.bind_peer_workers(&standing);
+        self.peer_link_source.store(new_source, Release);
+    }
+
+    #[cfg(feature = "follower")]
+    fn bind_peer_row(&self, row: WorkerId, object: &Arc<dyn Worker>) {
+        if let Some(link) = self.peer_link.read().clone() {
+            link.bind_peer_worker(row, object);
+        }
+    }
+
+    #[cfg(feature = "follower")]
+    fn unbind_peer_row(&self, row: WorkerId, object: &Arc<dyn Worker>) {
+        if let Some(link) = self.peer_link.read().clone() {
+            link.unbind_peer_worker(row, object);
+        }
     }
 
     #[cfg(feature = "follower")]
@@ -967,6 +1022,11 @@ impl<G: Generation> Objects<G> {
             }
         }
         let stood = self.held.write().end(id);
+        #[cfg(feature = "follower")]
+        if let Some(old) = stood.as_ref() {
+            retire_peer_worker(old.object.as_ref());
+            self.unbind_peer_row(id, &old.object);
+        }
         self.unstage(stood.as_ref().map(|laid| place_of(&laid.object)));
     }
 
@@ -1113,6 +1173,11 @@ impl<G: Generation> Objects<G> {
                     held.tell_a_list_left(other.row, &object, &row.facts);
                     held.leave(other.row)
                 };
+                #[cfg(feature = "follower")]
+                if let Some(old) = stood.as_ref() {
+                    retire_peer_worker(old.object.as_ref());
+                    self.unbind_peer_row(other.row, &old.object);
+                }
                 self.unstage(stood.as_ref().map(|laid| place_of(&laid.object)));
             }
         }
@@ -1166,6 +1231,14 @@ impl<G: Generation> Objects<G> {
             };
             entries.replace(row.id, Some((id.clone(), first)))
         };
+        #[cfg(feature = "follower")]
+        if let Some(old) = standing.as_ref() {
+            if !Arc::ptr_eq(&old.object, &object) {
+                retire_peer_worker(old.object.as_ref());
+            }
+        }
+        #[cfg(feature = "follower")]
+        self.bind_peer_row(row.id, &object);
         let told_draining = object.status() == ObjectStatus::Draining;
         let clear_drain = handed && !told_draining;
         let follows = self.follows_published_overload();
@@ -1209,6 +1282,8 @@ impl<G: Generation> Objects<G> {
         }
         #[cfg(feature = "in-process")]
         drop(_staged);
+        #[cfg(feature = "follower")]
+        self.bind_peer_row(row.id, &object);
         self.date_status(&id, object.revision(), Since::follow);
         if standing.is_some() || left.is_some() {
             self.held.write().replace(row.id, Some((id, laid)));

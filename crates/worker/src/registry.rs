@@ -307,6 +307,17 @@ type ModelGroupSummaries =
 
 type ModelPeerIndexes = DashMap<(String, WorkerType), Arc<PoolPeerIndex>, FxBuildHasher>;
 
+/// Outcome of resolving per-model peer indexes for a worker that may serve multiple models.
+#[derive(Debug)]
+pub enum ExtraModelPeerIndexes {
+    /// Worker serves at most one model; the primary list's peer index suffices.
+    SingleModel,
+    /// Worker serves multiple models and every required model peer index is available.
+    Complete(Vec<Arc<PoolPeerIndex>>),
+    /// Worker serves multiple models and at least one required model peer index is missing.
+    Incomplete,
+}
+
 type WorkerIndexedModels = DashMap<usize, (Weak<dyn Worker>, FxHashSet<String>), FxBuildHasher>;
 type WorkerRegisteredModels = DashMap<usize, (Weak<dyn Worker>, Arc<[Arc<str>]>), FxBuildHasher>;
 
@@ -1319,26 +1330,52 @@ impl<G: Generation> WorkerRegistry<G> {
         .unwrap_or_default()
     }
 
-    pub fn extra_model_peer_indexes(&self, worker: &dyn Worker) -> Option<Vec<Arc<PoolPeerIndex>>> {
+    pub fn extra_model_peer_indexes(&self, worker: &dyn Worker) -> ExtraModelPeerIndexes {
         let ptr = std::ptr::from_ref(worker).cast::<()>().addr();
-        let models: Vec<String> = {
-            let entry = self.worker_indexed_models.get(&ptr)?;
-            let (stored, models) = entry.value();
-            (stored.strong_count() > 0
+        let same = |stored: &Weak<dyn Worker>| {
+            stored.strong_count() > 0
                 && std::ptr::addr_eq(stored.as_ptr(), std::ptr::from_ref(worker))
-                && models.len() > 1)
-                .then(|| models.iter().cloned().collect())?
         };
-        let role = *worker.worker_type();
-        let indexes: Vec<_> = models
-            .into_iter()
-            .filter_map(|m| {
-                self.model_peer_indexes
-                    .get(&(m, role))
-                    .map(|e| Arc::clone(e.value()))
+        let mut models: Vec<String> = self
+            .worker_indexed_models
+            .get(&ptr)
+            .and_then(|e| {
+                let (stored, indexed) = e.value();
+                same(stored).then(|| indexed.iter().cloned().collect())
             })
-            .collect();
-        (!indexes.is_empty()).then_some(indexes)
+            .unwrap_or_default();
+        if let Some(entry) = self.worker_registered_models.get(&ptr) {
+            let (stored, registered) = entry.value();
+            if same(stored) {
+                for m in registered.iter() {
+                    if !models.iter().any(|known| known == m.as_ref()) {
+                        models.push(m.to_string());
+                    }
+                }
+            }
+        }
+        if models.is_empty() && worker.metadata().spec.models.all().len() > 1 {
+            return ExtraModelPeerIndexes::Incomplete;
+        }
+        if models.len() <= 1 {
+            return ExtraModelPeerIndexes::SingleModel;
+        }
+        let role = *worker.worker_type();
+        let mut indexes = Vec::with_capacity(models.len());
+        for m in models {
+            let Some(entry) = self.model_peer_indexes.get(&(m, role)) else {
+                return ExtraModelPeerIndexes::Incomplete;
+            };
+            indexes.push(Arc::clone(entry.value()));
+        }
+        ExtraModelPeerIndexes::Complete(indexes)
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn drop_model_peer_index_for_test(&self, model: &str, role: WorkerType) -> bool {
+        self.model_peer_indexes
+            .remove(&(model.to_string(), role))
+            .is_some()
     }
 
     pub(crate) fn registered_models(&self, worker: &Arc<dyn Worker>) -> Option<Arc<[Arc<str>]>> {
@@ -2808,8 +2845,8 @@ impl<G: Generation> WorkerRegistry<G> {
                 self.untrack_worker_indexed_model(old, model_id);
             }
         }
-        self.track_worker_indexed_model(added, model_id);
         self.record_peer_index_add(model_id, added, evicted);
+        self.track_worker_indexed_model(added, model_id);
     }
 
     fn record_group_index_remove(&self, model_id: &str, worker: &Arc<dyn Worker>, count: usize) {
@@ -2838,13 +2875,13 @@ impl<G: Generation> WorkerRegistry<G> {
         added: &Arc<dyn Worker>,
         evicted: &[&Arc<dyn Worker>],
     ) {
-        for old in evicted.iter().filter(|old| !Arc::ptr_eq(old, added)) {
-            self.record_peer_index_remove(model, old);
-        }
         if basic_peer_entry(added.as_ref()).is_some() {
             let key = (model.to_string(), *added.worker_type());
             let index = Arc::clone(self.model_peer_indexes.entry(key).or_default().value());
             index.insert_worker(added);
+        }
+        for old in evicted.iter().filter(|old| !Arc::ptr_eq(old, added)) {
+            self.record_peer_index_remove(model, old);
         }
     }
 
