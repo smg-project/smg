@@ -1376,39 +1376,45 @@ fn an_ignored_profile_keeps_its_key_ring_decode_owner_after_reload() {
     );
 }
 
+fn prefix_reload_spec(
+    generation: u64,
+    locked_match: Option<&str>,
+    turns_prefix: u32,
+    boundaries: &str,
+) -> AppliedSpec {
+    let locked = locked_match.map_or_else(String::new, |cond| {
+        format!(
+            r#"{{ "match": {{ "model": "{BOOKED}", "uncached_tokens": {{ {cond} }} }},
+              "plan": "pd-pair", "profile": {{ "prefill": "p256", "decode": "p256" }} }},"#
+        )
+    });
+    let text = format!(
+        r#"{{
+          "apiVersion": "smg.policy/v1",
+          "generation": {generation},
+          "plans": {{ "pd-pair": {{ "decode": "after-prefill" }} }},
+          "view": {{ "max_block_hashes": 512{boundaries} }},
+          "profiles": {{
+            "p256": {{ "filter": ["healthy"], "score": [{{ "consistent-hash": {{ "prefix_tokens": 256 }} }}], "pick": "best" }},
+            "turns": {{ "filter": ["healthy"], "score": [{{ "consistent-hash": {{ "prefix_tokens": {turns_prefix} }} }}], "pick": "best" }}
+          }},
+          "bindings": [
+            {locked}
+            {{ "match": {{ "model": "{BOOKED}" }},
+              "plan": "pd-pair", "profile": {{ "prefill": "p256", "decode": "p256" }},
+              "override": "allowed" }}
+          ]
+        }}"#
+    );
+    let document: PolicySpec = serde_json::from_str(&text).expect("spec");
+    let served_cat = Controller::served_catalog(StageRegistry::builtin()).holding_requests();
+    AppliedSpec::validate_in(&document, &served_cat, &[]).expect("validates")
+}
+
 #[test]
 fn an_ignored_profile_keeps_matching_and_drops_mismatched_prefix_rings_after_reload() {
-    let build = |generation: u64, cold_min: Option<u32>, turns_prefix: u32, boundaries: &str| {
-        let cold = cold_min.map_or_else(String::new, |min| {
-            format!(
-                r#"{{ "match": {{ "model": "{BOOKED}", "uncached_tokens": {{ "min": {min} }} }},
-                  "plan": "pd-pair", "profile": {{ "prefill": "p256", "decode": "p256" }} }},"#
-            )
-        });
-        let text = format!(
-            r#"{{
-              "apiVersion": "smg.policy/v1",
-              "generation": {generation},
-              "plans": {{ "pd-pair": {{ "decode": "after-prefill" }} }},
-              "view": {{ "max_block_hashes": 512{boundaries} }},
-              "profiles": {{
-                "p256": {{ "filter": ["healthy"], "score": [{{ "consistent-hash": {{ "prefix_tokens": 256 }} }}], "pick": "best" }},
-                "turns": {{ "filter": ["healthy"], "score": [{{ "consistent-hash": {{ "prefix_tokens": {turns_prefix} }} }}], "pick": "best" }}
-              }},
-              "bindings": [
-                {cold}
-                {{ "match": {{ "model": "{BOOKED}" }},
-                  "plan": "pd-pair", "profile": {{ "prefill": "p256", "decode": "p256" }},
-                  "override": "allowed" }}
-              ]
-            }}"#
-        );
-        let document: PolicySpec = serde_json::from_str(&text).expect("spec");
-        let served_cat = Controller::served_catalog(StageRegistry::builtin()).holding_requests();
-        AppliedSpec::validate_in(&document, &served_cat, &[]).expect("validates")
-    };
-
-    let (bed, _, _) = pair_bed_with_head(build(1, Some(64), 256, ""), false);
+    let (bed, _, _) =
+        pair_bed_with_head(prefix_reload_spec(1, Some(r#""min": 64"#), 256, ""), false);
     let [pos_a, pos_b] = three_decodes_and_two_places(&bed);
     let hand = open(&bed.0, GATEWAY);
 
@@ -1419,7 +1425,7 @@ fn an_ignored_profile_keeps_matching_and_drops_mismatched_prefix_rings_after_rel
         Rid,
         Text,
     }
-    let make_frame = |id: u8, blocks: u64, kind: Kind, place: u64, later: bool| {
+    let make_frame = |id: u8, blocks: u64, kind: Kind, places: &[u64], later: bool| {
         let mut frame = pair_prompt(id, blocks, later, false);
         if matches!(kind, Kind::Session | Kind::Rid) {
             frame = keyed(frame, 17);
@@ -1432,11 +1438,11 @@ fn an_ignored_profile_keeps_matching_and_drops_mismatched_prefix_rings_after_rel
             facts.block_size = BLOCK * 4;
         }
         facts.block_hashes = (9_001..9_001 + blocks).collect();
-        facts.ring_positions = vec![place];
+        facts.ring_positions = places.to_vec();
         frame
     };
     let file_pair = |id: u8, blocks: u64, kind: Kind| {
-        let (_, lease) = pair_filed(&bed, make_frame(id, blocks, kind, pos_a, true), false);
+        let (_, lease) = pair_filed(&bed, make_frame(id, blocks, kind, &[pos_a], true), false);
         let lease = lease.expect("pair lease");
         let dispatched = sent(&lease, proto::Side::Prefill, 0);
         lifecycle::dispatched(&bed.0, &hand, &dispatched, Instant::now()).expect("dispatched");
@@ -1449,18 +1455,25 @@ fn an_ignored_profile_keeps_matching_and_drops_mismatched_prefix_rings_after_rel
     let long_rid = file_pair(4, 20, Kind::Rid);
     let short_text = file_pair(5, 8, Kind::Text);
     let edge_text = file_pair(6, 16, Kind::Text);
+    let edge_unkeyed = file_pair(7, 16, Kind::Unkeyed);
+    let bounded_short_text = file_pair(8, 20, Kind::Text);
+    let bounded_long_text = file_pair(9, 80, Kind::Text);
+    let multi_boundary_text = file_pair(10, 24, Kind::Text);
 
-    let decode_pair = |lease: LeaseId, id: u8, blocks: u64, kind: Kind| {
-        let pick = |place: u64| {
+    let decode_places = |lease: LeaseId, id: u8, blocks: u64, kind: Kind, a: &[u64], b: &[u64]| {
+        let pick = |places: &[u64]| {
             let decision =
-                decode_again_under(&bed, lease, make_frame(id, blocks, kind, place, false));
+                decode_again_under(&bed, lease, make_frame(id, blocks, kind, places, false));
             pairs_of(&decision)[0].1
         };
-        (pick(pos_a), pick(pos_b))
+        (pick(a), pick(b))
+    };
+    let decode_pair = |lease: LeaseId, id: u8, blocks: u64, kind: Kind| {
+        decode_places(lease, id, blocks, kind, &[pos_a], &[pos_b])
     };
 
     bed.0
-        .apply(build(2, None, 256, ""))
+        .apply(prefix_reload_spec(2, None, 256, ""))
         .expect("reloaded same prefix");
     let (same_a, same_b) = decode_pair(long_unkeyed, 1, 20, Kind::Unkeyed);
     assert_ne!(
@@ -1469,12 +1482,17 @@ fn an_ignored_profile_keeps_matching_and_drops_mismatched_prefix_rings_after_rel
     );
 
     bed.0
-        .apply(build(3, None, 512, ""))
+        .apply(prefix_reload_spec(3, None, 512, ""))
         .expect("reloaded deeper prefix");
     let (short_a, short_b) = decode_pair(short_unkeyed, 2, 8, Kind::Unkeyed);
     assert_ne!(
         short_a, short_b,
         "short unkeyed prompt (<= both depths) must keep the lent decode ring under 256 vs 512"
+    );
+    let (edge_tok_a, edge_tok_b) = decode_pair(edge_unkeyed, 7, 16, Kind::Unkeyed);
+    assert_ne!(
+        edge_tok_a, edge_tok_b,
+        "unkeyed token prompt at exact shallow depth (256) must keep the lent ring under 256 vs 512"
     );
     let (keyed_a, keyed_b) = decode_pair(long_keyed, 3, 20, Kind::Session);
     assert_ne!(
@@ -1503,11 +1521,116 @@ fn an_ignored_profile_keeps_matching_and_drops_mismatched_prefix_rings_after_rel
     );
 
     bed.0
-        .apply(build(4, None, 512, r#", "boundaries": [64, 128]"#))
+        .apply(prefix_reload_spec(
+            4,
+            None,
+            512,
+            r#", "boundaries": [64, 128]"#,
+        ))
         .expect("reloaded deeper prefix with shared boundaries");
     let (bounded_a, bounded_b) = decode_pair(long_unkeyed, 1, 20, Kind::Unkeyed);
     assert_ne!(
         bounded_a, bounded_b,
         "long unkeyed prompt reaching shared boundaries must keep the lent ring under 256 vs 512"
+    );
+
+    bed.0
+        .apply(prefix_reload_spec(5, None, 512, r#", "boundaries": [320]"#))
+        .expect("reloaded deeper prefix with 320 boundary");
+    let (bshort_a, bshort_b) = decode_pair(bounded_short_text, 8, 20, Kind::Text);
+    assert_eq!(
+        bshort_a, bshort_b,
+        "320-token text with one ring position can miss boundary 320 and must drop the lent ring"
+    );
+    let (blong_a, blong_b) = decode_pair(bounded_long_text, 9, 80, Kind::Text);
+    assert_ne!(
+        blong_a, blong_b,
+        "1280-token text always reaches boundary 320 even at 4 bytes/char and must keep the ring"
+    );
+
+    bed.0
+        .apply(prefix_reload_spec(
+            6,
+            None,
+            512,
+            r#", "boundaries": [320, 384]"#,
+        ))
+        .expect("reloaded deeper prefix with [320, 384] boundaries");
+    let (multi_a, multi_b) = decode_places(
+        multi_boundary_text,
+        10,
+        24,
+        Kind::Text,
+        &[pos_a, pos_b],
+        &[pos_b, pos_a],
+    );
+    assert_ne!(
+        multi_a, multi_b,
+        "384-token text stating two shared boundary positions must keep the lent ring"
+    );
+    let (single_a, single_b) = decode_pair(multi_boundary_text, 10, 24, Kind::Text);
+    assert_eq!(
+        single_a, single_b,
+        "384-token text stating one ring position can be a depth fallback and must drop the ring"
+    );
+}
+
+#[test]
+fn an_ignored_profile_keeps_a_zero_count_text_prefix_ring_after_reload() {
+    let (bed, _, _) =
+        pair_bed_with_head(prefix_reload_spec(1, Some(r#""max": 64"#), 256, ""), false);
+    let [pos_a, pos_b] = three_decodes_and_two_places(&bed);
+    let hand = open(&bed.0, GATEWAY);
+
+    let make_frame = |id: u8, text: bool, place: u64, later: bool| {
+        let mut frame = pair_prompt(id, 1, later, false);
+        frame.named_profile = b"turns".to_vec();
+        let facts = frame.facts.as_mut().expect("facts");
+        facts.prompt_tokens = 0;
+        facts.block_hashes = vec![9_001];
+        if text {
+            facts.hash_kind = proto::HashKind::Text.into();
+            facts.block_size = BLOCK * 4;
+        }
+        facts.ring_positions = vec![place];
+        frame
+    };
+    let file_pair = |id: u8, text: bool| {
+        let (decision, lease) = pair_filed(&bed, make_frame(id, text, pos_a, true), false);
+        assert_eq!(
+            decision.trace().made_under(),
+            Some(0),
+            "prefill must match the locked uncached_tokens.max binding"
+        );
+        let lease = lease.expect("pair lease");
+        let dispatched = sent(&lease, proto::Side::Prefill, 0);
+        lifecycle::dispatched(&bed.0, &hand, &dispatched, Instant::now()).expect("dispatched");
+        lease.id
+    };
+
+    let text_lease = file_pair(1, true);
+    let token_lease = file_pair(2, false);
+
+    bed.0
+        .apply(prefix_reload_spec(2, None, 512, ""))
+        .expect("reloaded deeper prefix");
+
+    let decode_pair = |lease: LeaseId, id: u8, text: bool| {
+        let pick = |place: u64| {
+            let decision = decode_again_under(&bed, lease, make_frame(id, text, place, false));
+            pairs_of(&decision)[0].1
+        };
+        (pick(pos_a), pick(pos_b))
+    };
+
+    let (text_a, text_b) = decode_pair(text_lease, 1, true);
+    assert_ne!(
+        text_a, text_b,
+        "zero-count unkeyed text prompt (e.g. 2-byte \"hi\") must keep the lent decode ring"
+    );
+    let (tok_a, tok_b) = decode_pair(token_lease, 2, false);
+    assert_eq!(
+        tok_a, tok_b,
+        "zero-count token frame must drop the lent decode ring when prefix depths differ"
     );
 }

@@ -34,7 +34,7 @@ use crate::{
             Asker, Loaded, PoolMembers, WorkerLists,
         },
         records::PoolRecords,
-        view::{HashKind, Identity, Phase, RequestFacts, Role, Session, WorkerId},
+        view::{Identity, Phase, RequestFacts, Role, Session, WorkerId},
         EncodeLists, LentList, PairLists,
     },
     policies::consistent_hashing::LentRing,
@@ -623,19 +623,9 @@ fn ignored_name_ring_matches(
     let (false, Some(rule)) = (named.key_place_of(chosen), named.head_rule_of(chosen)) else {
         return false;
     };
-    if base == rule || (!facts.session_key.is_none() && !facts.session_key_from_rid) {
-        return true;
-    }
-    let len = facts.prompt_tokens;
-    let base_b = &base.boundaries[..base.boundaries.partition_point(|&at| at <= len)];
-    let named_b = &rule.boundaries[..rule.boundaries.partition_point(|&at| at <= len)];
-    let shallow = base.depth.min(rule.depth);
-    let text = facts.hash_kind == HashKind::Text;
-    let same = match base_b.first() {
-        Some(&first) => !text || first <= shallow || first <= len / 4,
-        None => len < shallow || (!text && len == shallow),
-    };
-    len > 0 && base_b == named_b && (base.depth == rule.depth || same)
+    let places = frame.ring_places().len();
+    (!facts.session_key.is_none() && !facts.session_key_from_rid)
+        || base.cuts_alike(rule, facts.prompt_tokens, facts.hash_kind, places)
 }
 
 fn generation_of(objects: &Objects<Members>, model: &str) -> Option<Arc<Members>> {
