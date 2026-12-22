@@ -28,6 +28,7 @@ use rustls::{
 use smg_grpc_client::{
     common_proto as common, connect_channel_with_tls, dial_failure_without_peer,
     engine_port::{connect_with_tls, GrpcConnector, NO_HOST_LOCAL_WIRE},
+    is_transport_failure,
     sglang_proto::{
         self,
         sglang_scheduler_server::{SglangScheduler, SglangSchedulerServer},
@@ -48,9 +49,9 @@ use smg_worker::{
     worker::{ConnectionMode, EngineDial, RuntimeType, WorkerType},
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{mpsc, oneshot},
 };
 use tokio_rustls::{server::TlsStream, TlsAcceptor};
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
@@ -914,6 +915,56 @@ async fn grpcs_redial_hostname_mismatch_omits_peer_and_san_from_client_message()
     }
 }
 
+async fn wait_for_h2_ping<R: AsyncRead + Unpin>(reader: &mut R) -> bool {
+    let mut preface = [0u8; 24];
+    if reader.read_exact(&mut preface).await.is_err()
+        || &preface != b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+    {
+        return false;
+    }
+    loop {
+        let mut header = [0u8; 9];
+        if reader.read_exact(&mut header).await.is_err() {
+            return false;
+        }
+        let len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+        let mut payload = vec![0u8; len];
+        if reader.read_exact(&mut payload).await.is_err() {
+            return false;
+        }
+        if header[3] == 0x6 && header[4] & 0x1 == 0 {
+            return true;
+        }
+    }
+}
+
+async fn advance_once_ping_seen<F>(
+    dial: &mut F,
+    ping_seen: oneshot::Receiver<()>,
+    connect_timeout: Duration,
+) -> F::Output
+where
+    F: std::future::Future + Unpin,
+    F::Output: std::fmt::Debug,
+{
+    tokio::select! {
+        biased;
+        ready = tokio::time::timeout(connect_timeout, ping_seen) => {
+            ready
+                .expect("peer timed out waiting for HTTP/2 ping")
+                .expect("peer task exited before receiving HTTP/2 ping");
+            tokio::time::pause();
+            tokio::time::advance(connect_timeout + Duration::from_secs(1)).await;
+            let output = tokio::time::timeout(Duration::from_secs(1), dial)
+                .await
+                .expect("HTTP/2 ping timeout did not fire after advancing clock");
+            tokio::time::resume();
+            output
+        }
+        output = &mut *dial => panic!("dial finished before peer received HTTP/2 ping: {output:?}"),
+    }
+}
+
 #[tokio::test]
 async fn grpcs_http2_ping_timeout_reports_timed_out_without_peer() {
     let pki = TestPki::new("ping-timeout-ca");
@@ -921,6 +972,10 @@ async fn grpcs_http2_ping_timeout_reports_timed_out_without_peer() {
     let acceptor = build_server_acceptor(&cert, &key, None, vec![b"h2".to_vec()]);
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
+    let (conn1_closed_tx, conn1_closed_rx) = oneshot::channel();
+    let (redial_ping_tx, redial_ping_rx) = oneshot::channel();
+    let (initial_ping_tx, initial_ping_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
 
     #[expect(
         clippy::disallowed_methods,
@@ -948,16 +1003,21 @@ async fn grpcs_http2_ping_timeout_reports_timed_out_without_peer() {
                 }
             }
         }
-        // Hold connections 2 (redial) and 3 (initial dial) open after TLS + ALPN h2 with no HTTP/2 frames.
+        let _ = conn1_closed_tx.send(());
+
+        // Hold connections 2 (redial) and 3 (initial dial) silent after reading each client PING.
         let mut held = Vec::new();
-        for _ in 0..2 {
+        for ping_tx in [redial_ping_tx, initial_ping_tx] {
             if let Ok((tcp, _)) = listener.accept().await {
-                if let Ok(tls) = acceptor.accept(tcp).await {
+                if let Ok(mut tls) = acceptor.accept(tcp).await {
+                    if wait_for_h2_ping(&mut tls).await {
+                        let _ = ping_tx.send(());
+                    }
                     held.push(tls);
                 }
             }
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        let _ = release_rx.await;
         drop(held);
     });
 
@@ -965,7 +1025,7 @@ async fn grpcs_http2_ping_timeout_reports_timed_out_without_peer() {
     let url = format!("grpcs://{addr}");
     let ch = connect_channel_with_tls(
         &url,
-        Duration::from_millis(200),
+        DEFAULT_CONNECT_TIMEOUT,
         &EngineDial::default(),
         Some(tls.clone()),
     )
@@ -973,12 +1033,30 @@ async fn grpcs_http2_ping_timeout_reports_timed_out_without_peer() {
     .expect("initial tls channel");
     let client = VllmEngineClient::from_channel(ch, Arc::new(NoopTraceInjector));
     let _ = client.health_check().await.expect("first call over tls");
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    let status = tokio::time::timeout(Duration::from_secs(5), client.health_check())
+    tokio::time::timeout(DEFAULT_CONNECT_TIMEOUT, conn1_closed_rx)
         .await
-        .expect("redial ping timeout did not hang")
-        .expect_err("redial fails on HTTP/2 ping timeout");
+        .expect("server timed out closing connection 1")
+        .expect("server dropped before closing connection 1");
+
+    let mut redial = std::pin::pin!(async {
+        let first = client
+            .health_check()
+            .await
+            .expect_err("conn 1 closed or redial timed out");
+        if dial_failure_without_peer(&first).is_some() {
+            first
+        } else {
+            assert!(
+                is_transport_failure(&first),
+                "expected transport failure before redial: {first:?}"
+            );
+            client
+                .health_check()
+                .await
+                .expect_err("redial fails on HTTP/2 ping timeout")
+        }
+    });
+    let status = advance_once_ping_seen(&mut redial, redial_ping_rx, DEFAULT_CONNECT_TIMEOUT).await;
     let client_msg = dial_failure_without_peer(&status).expect("dial failure without peer");
     assert_eq!(client_msg, "HTTP/2 ping timed out");
     assert!(!client_msg.contains("127.0.0.1"));
@@ -990,15 +1068,20 @@ async fn grpcs_http2_ping_timeout_reports_timed_out_without_peer() {
         });
     assert!(has_timed_out, "expected TimedOut source on {status:?}");
 
-    let initial_err = connect_channel_with_tls(
-        &url,
-        Duration::from_millis(150),
-        &EngineDial::default(),
-        Some(tls),
-    )
-    .await
-    .err()
-    .expect("initial dial fails on HTTP/2 ping timeout");
+    let mut initial_dial = std::pin::pin!(async {
+        connect_channel_with_tls(
+            &url,
+            DEFAULT_CONNECT_TIMEOUT,
+            &EngineDial::default(),
+            Some(tls),
+        )
+        .await
+        .map(drop)
+    });
+    let initial_err =
+        advance_once_ping_seen(&mut initial_dial, initial_ping_rx, DEFAULT_CONNECT_TIMEOUT)
+            .await
+            .expect_err("initial dial fails on HTTP/2 ping timeout");
     assert_eq!(
         initial_err
             .downcast_ref::<std::io::Error>()
@@ -1010,6 +1093,7 @@ async fn grpcs_http2_ping_timeout_reports_timed_out_without_peer() {
         initial_err.to_string().contains("HTTP/2 ping timed out"),
         "expected HTTP/2 ping timeout detail, got {initial_err}"
     );
+    let _ = release_tx.send(());
 }
 
 #[tokio::test]
