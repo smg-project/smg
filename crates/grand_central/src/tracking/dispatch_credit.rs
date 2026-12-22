@@ -113,6 +113,12 @@ impl DispatchCredit {
     }
 
     #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn credits_id(&self) -> usize {
+        std::ptr::from_ref(self.credits()) as usize
+    }
+
+    #[cfg(feature = "in-process")]
     pub(crate) fn follow(&self, leader: &Arc<Self>) {
         let alike = |count: &Self| (count.ttl_micros, count.floor, count.settings.credits_text);
         debug_assert_eq!(alike(self), alike(leader), "one time limit, one size");
@@ -346,7 +352,7 @@ impl DispatchCredit {
 
     /// Where the send is born ended, the row keeps it among its ended sends in the same step, under
     /// the lock that holds the send: no release or membership change comes between.
-    #[cfg(feature = "in-process")]
+    #[cfg(all(test, feature = "in-process"))]
     #[inline(always)]
     pub(crate) fn dispatched_from<const ENDED: bool>(
         &self,
@@ -357,30 +363,63 @@ impl DispatchCredit {
         since_decision_micros: u32,
         present: &impl Fn() -> bool,
     ) {
+        self.dispatched_from_into::<ENDED>(
+            told,
+            lease,
+            target,
+            side,
+            since_decision_micros,
+            present,
+            &mut |_, _| {},
+        );
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "dispatched_from plus write-sequence recorder"
+    )]
+    pub(crate) fn dispatched_from_into<const ENDED: bool>(
+        &self,
+        told: (u64, u32),
+        lease: &Lease,
+        target: &Target,
+        side: Side,
+        since_decision_micros: u32,
+        present: &impl Fn() -> bool,
+        on_write: &mut dyn FnMut(usize, u64),
+    ) {
         let (teller, held) = told;
         let credits = self.credits();
         let mut laid = None;
         let credit = |row: &RankCredit, at_micros: u64, size: SendSize| {
             let size = self.remainder(side, size, held);
-            let copied = if ENDED {
+            let (copied, seq) = if ENDED {
                 credits.record_told(row, at_micros, size, || true)
             } else {
                 credits.record_marked(row, at_micros, size)
             };
-            laid = Some((copied, at_micros, size));
+            laid = Some((copied, seq, at_micros, size));
         };
         let since = since_decision_micros;
         let rank = credits.dispatched(lease, target, side, since, present, credit);
-        if let Some((copied, at_micros, size)) = laid.filter(|laid| laid.0 > teller) {
-            let word = move |heir: &Self, row: &RankCredit| {
-                heir.credits
-                    .record_told(row, at_micros, size, || heir.ahead(lease))
-            };
-            self.forward((teller, copied), rank, present(), &word);
+        if let Some((copied, seq, at_micros, size)) = laid {
+            on_write(std::ptr::from_ref(credits) as usize, seq);
+            if copied > teller {
+                let mut word = |heir: &Self, row: &RankCredit| {
+                    let (copied, seq) = heir
+                        .credits
+                        .record_told(row, at_micros, size, || heir.ahead(lease));
+                    on_write(std::ptr::from_ref(&heir.credits) as usize, seq);
+                    copied
+                };
+                self.forward((teller, copied), rank, present(), &mut word);
+            }
         }
     }
 
-    #[cfg(feature = "in-process")]
+    #[cfg(all(test, feature = "in-process"))]
     pub(crate) fn sent_from(
         &self,
         teller: u64,
@@ -388,16 +427,34 @@ impl DispatchCredit {
         present: &impl Fn() -> bool,
         holding: bool,
     ) {
+        self.sent_from_into(teller, sent, present, holding, &mut |_, _| {});
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn sent_from_into(
+        &self,
+        teller: u64,
+        sent: RankSend,
+        present: &impl Fn() -> bool,
+        holding: bool,
+        on_write: &mut dyn FnMut(usize, u64),
+    ) {
         let held = if holding { sent.held() } else { 0 };
         let size = self.remainder(Side::Single, sent.size, held);
-        let word = |count: &Self, row: &RankCredit| {
-            count.credits().record_marked(row, sent.at_micros, size)
-        };
-        let mut copied = 0;
-        self.credits()
-            .sent(sent, present, |row, _, _| copied = word(self, row));
-        if copied > teller {
-            self.forward((teller, copied), sent.rank, present(), &word);
+        let mut laid = None;
+        self.credits().sent(sent, present, |row, _, _| {
+            laid = Some(self.credits().record_marked(row, sent.at_micros, size));
+        });
+        if let Some((copied, seq)) = laid {
+            on_write(std::ptr::from_ref(self.credits()) as usize, seq);
+            if copied > teller {
+                let mut word = |heir: &Self, row: &RankCredit| {
+                    let (copied, seq) = heir.credits.record_marked(row, sent.at_micros, size);
+                    on_write(std::ptr::from_ref(&heir.credits) as usize, seq);
+                    copied
+                };
+                self.forward((teller, copied), sent.rank, present(), &mut word);
+            }
         }
     }
 
@@ -432,7 +489,7 @@ impl DispatchCredit {
         told: (u64, u64),
         rank: (WorkerId, u16),
         listed: bool,
-        word: &dyn Fn(&Self, &RankCredit) -> u64,
+        word: &mut dyn FnMut(&Self, &RankCredit) -> u64,
     ) {
         let (teller, copied) = told;
         let heirs = self.heirs.get().map(|heirs| heirs.lock());
@@ -489,10 +546,10 @@ impl DispatchCredit {
             credits.send_ended(row, took, issued, || takes(self))
         });
         if copied > teller {
-            let word = move |heir: &Self, row: &RankCredit| {
+            let mut word = move |heir: &Self, row: &RankCredit| {
                 heir.credits.send_ended(row, took, issued, || takes(heir))
             };
-            self.forward((teller, copied), rank, false, &word);
+            self.forward((teller, copied), rank, false, &mut word);
         }
     }
 
@@ -605,6 +662,14 @@ impl DispatchCreditPass<'_> {
                 let sample = row.load.map_or(0, |_| row.load_sampled_at_micros);
                 since.counts_through(self.through(sample))
             })
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn write_seq(&self, row: &Candidate) -> u64 {
+        self.tally
+            .get(&(row.id, row.dp_rank))
+            .map_or(0, |row| row.write_seq())
     }
 
     /// Past the row's far bound the ended sends may stand under zero: the row then holds fewer

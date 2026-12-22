@@ -29,7 +29,6 @@ use crate::{
         view::{Role, WorkerId},
     },
     load::{ReportSignals, SignalColumn},
-    tracking::dispatch_credit::DispatchCredit,
 };
 
 #[derive(Debug)]
@@ -621,60 +620,148 @@ impl Since {
     }
 
     #[inline(always)]
-    pub(super) fn sent_since(&self, part: Part, held: Option<u32>, window: CreditWindow<'_>) {
+    pub(super) fn sent_since(
+        &self,
+        rank: u16,
+        part: Part,
+        held: Option<u32>,
+        window: CreditWindow<'_>,
+    ) {
         if !self.owns_slot() {
-            return self.sent_slow(part, held, window);
+            return self.sent_slow(rank, part, held, window);
         }
-        self.sent_as_owner(part, held, window);
+        self.sent_as_owner(rank, part, held, window);
     }
 
     #[inline(always)]
-    fn sent_as_owner(&self, part: Part, held: Option<u32>, window: CreditWindow<'_>) {
+    fn sent_as_owner(&self, rank: u16, part: Part, held: Option<u32>, window: CreditWindow<'_>) {
         let left = self.left_of(part, held);
-        if window.before != 0 && self.load.restate_started.load(SeqCst) > window.before {
-            return self.sent_overlapped(part, left, held, window);
-        }
-        self.load.on.add(part, left);
-        self.load.sent.add(part, left);
-        self.judged();
-        self.recheck_owner();
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn sent_slow(&self, part: Part, held: Option<u32>, window: CreditWindow<'_>) {
-        if let Some(owner) = self.owner_slow() {
-            owner.sent_as_owner(part, held, window);
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn sent_overlapped(&self, part: Part, left: i64, held: Option<u32>, window: CreditWindow<'_>) {
-        if self.load.generation.load(SeqCst) != self.load_limits.generation {
-            return self.sent_slow(part, held, window);
-        }
-        if window.after != 0
-            && self.load.restate_published.load(SeqCst) > window.after
-            && self.all_dispatch_credits_covered(window.wrote)
-        {
-            self.load_limits.close(self.pool);
+        let (covered, may_overlap) = {
+            let _owner = self.load.owner.lock();
             if self.load.generation.load(SeqCst) != self.load_limits.generation {
-                self.rejudge_owner(false);
+                drop(_owner);
+                return self.sent_slow(rank, part, held, window);
             }
+            if window.after != 0
+                && self.load.restate_published.load(SeqCst) > window.after
+                && self.all_dispatch_credits_covered(window)
+            {
+                (true, false)
+            } else {
+                let overlap = self.send_may_overlap(rank, window);
+                if overlap {
+                    self.load.converting.add(part, left);
+                }
+                self.load.on.add(part, left);
+                #[cfg(test)]
+                super::tests::run_the_sent_add_step();
+                self.load.sent.add(part, left);
+                (false, overlap)
+            }
+        };
+        if covered {
+            self.finish_covered_send();
             return;
         }
-        self.load.converting.add(part, left);
-        self.load.on.add(part, left);
-        self.load.sent.add(part, left);
         self.judged();
+        if may_overlap {
+            self.finish_overlapped_send(part, left);
+        } else {
+            self.recheck_owner();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sent_slow(&self, rank: u16, part: Part, held: Option<u32>, window: CreditWindow<'_>) {
+        if let Some(owner) = self.owner_slow() {
+            owner.sent_as_owner(rank, part, held, window);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_covered_send(&self) {
+        if self.load.load_panicked.load(SeqCst) {
+            self.recheck_marks();
+        }
+        self.load_limits.close(self.pool);
+        if self.load.generation.load(SeqCst) != self.load_limits.generation {
+            self.rejudge_owner(false);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_overlapped_send(&self, part: Part, left: i64) {
         self.load.convert_epoch.fetch_add(1, SeqCst);
         self.load.converting.less(one(part, left));
         self.recheck_marks();
         self.recheck_owner_marks();
     }
 
-    fn all_dispatch_credits_covered(&self, wrote: &dyn Fn(&Arc<DispatchCredit>) -> bool) -> bool {
+    #[inline(always)]
+    fn send_may_overlap(&self, rank: u16, window: CreditWindow<'_>) -> bool {
+        if !window.wrote_any() {
+            return false;
+        }
+        let drained = self.load.restate_drained.load(SeqCst);
+        let read = self.load.restate_read.load(SeqCst);
+        let reading_credits = self.load.restating.load(SeqCst) & 1 != 0 && drained > read;
+        let after_writes = window.after != 0 && drained > window.after;
+        if self.any_dispatch_credit_written(window) {
+            reading_credits || after_writes || self.stated_may_include(rank, window)
+        } else {
+            self.load_limits.generation > window.generation
+                && (reading_credits || after_writes)
+                && self.reads_dispatch_credits()
+        }
+    }
+
+    fn stated_may_include(&self, rank: u16, window: CreditWindow<'_>) -> bool {
+        let offset = usize::from(rank.saturating_sub(self.worker.1));
+        for (rule, stated) in self.load_limits.readings(&self.load) {
+            if rule.pool != self.pool || !rule.reads_dispatch_credits() {
+                continue;
+            }
+            if f64::from_bits(stated.cap.load(SeqCst)).is_infinite() {
+                continue;
+            }
+            let credits = [&rule.sent, &rule.left, &rule.untold];
+            for (slot, credit) in credits.into_iter().enumerate() {
+                if let Some(seq) = credit.as_ref().and_then(|c| window.seq_of(c)) {
+                    if stated.credit_seq.load(offset, slot) >= seq {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn any_dispatch_credit_written(&self, window: CreditWindow<'_>) -> bool {
+        for (rule, _) in self.load_limits.limits() {
+            if rule.pool != self.pool || !rule.reads_dispatch_credits() {
+                continue;
+            }
+            let credits = [&rule.sent, &rule.left, &rule.untold];
+            if credits
+                .into_iter()
+                .any(|credit| credit.as_ref().is_some_and(|c| window.seq_of(c).is_some()))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn reads_dispatch_credits(&self) -> bool {
+        self.load_limits
+            .limits()
+            .any(|(rule, _)| rule.pool == self.pool && rule.reads_dispatch_credits())
+    }
+
+    fn all_dispatch_credits_covered(&self, window: CreditWindow<'_>) -> bool {
         let mut any = false;
         for (rule, _) in self.load_limits.limits() {
             if rule.pool != self.pool || !rule.reads_dispatch_credits() {
@@ -682,10 +769,19 @@ impl Since {
             }
             any = true;
             let whole = rule.terms.sent_requests == 0.0 && rule.terms.sent_tokens == 0.0
-                || rule.sent.as_ref().is_some_and(|c| wrote(c.leader()));
-            let left =
-                rule.uncached == 0.0 || rule.left.as_ref().is_some_and(|c| wrote(c.leader()));
-            let untold = rule.untold.as_ref().is_some_and(|c| wrote(c.leader()));
+                || rule
+                    .sent
+                    .as_ref()
+                    .is_some_and(|c| window.seq_of(c).is_some());
+            let left = rule.uncached == 0.0
+                || rule
+                    .left
+                    .as_ref()
+                    .is_some_and(|c| window.seq_of(c).is_some());
+            let untold = rule
+                .untold
+                .as_ref()
+                .is_some_and(|c| window.seq_of(c).is_some());
             if !((whole && left) || untold) {
                 return false;
             }

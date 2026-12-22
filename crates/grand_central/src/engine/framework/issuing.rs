@@ -7,7 +7,7 @@ use super::{Engine, StagePlace, Tells};
 use crate::engine::decision_engine::HeldDecision;
 #[cfg(feature = "in-process")]
 use crate::engine::view::Session;
-#[cfg(any(feature = "controller", feature = "in-process"))]
+#[cfg(feature = "controller")]
 use crate::tracking::dispatch_credit::DispatchCredit;
 #[cfg(feature = "in-process")]
 use crate::tracking::rank_credit::RankSend;
@@ -251,31 +251,39 @@ impl Engine {
             let key = stated.booked()?;
             admitted.take_booked(key, pool_of(side))
         });
-        let before = admitted.map_or(0, super::admission::Admitted::restate_epoch);
+        let mut writes = super::admission::CreditWrites::default();
+        #[cfg(test)]
+        super::admission::run_the_before_credit_step();
         let told = (self.generation, held.unwrap_or(0));
         for credit in &self.sent_credits {
+            let mut record = |id, seq| writes.record(id, seq);
             if credit.ahead(lease) {
-                credit.dispatched_from::<true>(told, lease, target, side, since, present);
+                credit.dispatched_from_into::<true>(
+                    told,
+                    lease,
+                    target,
+                    side,
+                    since,
+                    present,
+                    &mut record,
+                );
             } else {
-                credit.dispatched_from::<false>(told, lease, target, side, since, present);
+                credit.dispatched_from_into::<false>(
+                    told,
+                    lease,
+                    target,
+                    side,
+                    since,
+                    present,
+                    &mut record,
+                );
             }
         }
         let after = admitted.map_or(0, super::admission::Admitted::restate_epoch);
         #[cfg(test)]
         super::admission::run_the_credit_step();
         if let Some(admitted) = admitted {
-            let wrote = |credit: &std::sync::Arc<DispatchCredit>| {
-                present()
-                    && self
-                        .sent_credits
-                        .iter()
-                        .any(|c| std::sync::Arc::ptr_eq(c.leader(), credit))
-            };
-            let window = super::admission::CreditWindow {
-                before,
-                after,
-                wrote: &wrote,
-            };
+            let window = writes.window(self.generation, after);
             Self::load_limits_take(admitted, lease, target, side, (pending, held), window);
         }
     }
@@ -348,19 +356,19 @@ impl Engine {
         let pending = stated
             .booked()
             .and_then(|key| admitted.take_booked(key, pool_of(side)));
-        let before = admitted.restate_epoch();
-        admitted.dispatched_untold(lease, target, side, since_decision_micros, present);
+        let mut writes = super::admission::CreditWrites::default();
+        admitted.dispatched_untold_into(
+            lease,
+            target,
+            side,
+            since_decision_micros,
+            present,
+            &mut |id, seq| writes.record(id, seq),
+        );
         let after = admitted.restate_epoch();
         #[cfg(test)]
         super::admission::run_the_credit_step();
-        let wrote = |credit: &std::sync::Arc<DispatchCredit>| {
-            present() && admitted.untold_writes(side, credit)
-        };
-        let window = super::admission::CreditWindow {
-            before,
-            after,
-            wrote: &wrote,
-        };
+        let window = writes.window(admitted.generation(), after);
         Self::load_limits_take(admitted, lease, target, side, (pending, Some(0)), window);
     }
 
@@ -507,24 +515,15 @@ impl Engine {
         } else {
             None
         };
-        let before = admitted.map_or(0, super::admission::Admitted::restate_epoch);
+        let mut writes = super::admission::CreditWrites::default();
         for credit in &self.sent_credits {
-            credit.sent_from(self.generation, sent, present, holding);
+            credit.sent_from_into(self.generation, sent, present, holding, &mut |id, seq| {
+                writes.record(id, seq);
+            });
         }
         let after = admitted.map_or(0, super::admission::Admitted::restate_epoch);
         if let Some(admitted) = admitted {
-            let wrote = |credit: &std::sync::Arc<DispatchCredit>| {
-                present()
-                    && self
-                        .sent_credits
-                        .iter()
-                        .any(|c| std::sync::Arc::ptr_eq(c.leader(), credit))
-            };
-            let window = super::admission::CreditWindow {
-                before,
-                after,
-                wrote: &wrote,
-            };
+            let window = writes.window(self.generation, after);
             let held = holding.then(|| sent.held());
             Self::lines_sent(admitted, sent, held, window);
         }

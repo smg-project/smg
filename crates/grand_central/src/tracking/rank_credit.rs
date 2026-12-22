@@ -152,11 +152,11 @@ impl Dispatches {
     }
 }
 
-/// One lane of a row's dispatches, on a cache line of its own, so its traffic never invalidates
-/// another lane. Spare 24 bytes (`ended`) hold, in lanes 0..7: ended sends ([`Ended`]), what the
-/// far bound let go ([`RankCredit::gone`]), copy mark (`RankCredit::copied`),
-/// [`RankCredit::released_through`], ended-request test words (`RankCredit::told`), and the told
-/// delay (`RankCredit::told_delay`) and generation. A send/end reads `copied` after `copy_told`.
+/// One lane of a row's dispatches, on a cache line of its own. Spare 24 bytes (`ended`) hold, in
+/// lanes 0..7: ended sends ([`Ended`]), what the far bound let go ([`RankCredit::gone`]), copy
+/// mark (`RankCredit::copied`), [`RankCredit::released_through`], ended-request test words
+/// (`RankCredit::told`), told delay (`RankCredit::told_delay`), generation, and monotonic write
+/// sequence (`RankCredit::writes`). A send/end reads `copied` after `copy_told`.
 #[derive(Debug, Default)]
 #[repr(align(64))]
 struct DispatchLane {
@@ -339,7 +339,7 @@ impl RankCredit {
     }
 
     pub(crate) fn record(&self, at_micros: u64, size: SendSize) {
-        self.record_with(at_micros, size, |_| {});
+        let _ = self.record_with(at_micros, size, |_| {});
     }
 
     #[cfg(feature = "controller")]
@@ -350,14 +350,14 @@ impl RankCredit {
         size: SendSize,
         ended: impl FnOnce() -> bool,
     ) {
-        self.record_with(at_micros, size, |row| {
+        let _ = self.record_with(at_micros, size, |row| {
             if ended() && at_micros > row.ended().since.load(Ordering::SeqCst) {
                 row.end(1, i64::from(size.read()));
             }
         });
     }
 
-    #[cfg(feature = "in-process")]
+    #[cfg(all(test, feature = "in-process"))]
     #[inline(always)]
     pub(crate) fn record_told(
         &self,
@@ -366,8 +366,20 @@ impl RankCredit {
         ended: impl FnOnce() -> bool,
         marked: &AtomicU64,
     ) -> u64 {
+        self.record_told_seq(at_micros, size, ended, marked).0
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn record_told_seq(
+        &self,
+        at_micros: u64,
+        size: SendSize,
+        ended: impl FnOnce() -> bool,
+        marked: &AtomicU64,
+    ) -> (u64, u64) {
         let mut copied = 0;
-        self.record_with(at_micros, size, |row| {
+        let seq = self.record_with(at_micros, size, |row| {
             if ended() && at_micros > row.ended().since.load(Ordering::SeqCst) {
                 row.end(1, i64::from(size.read()));
             }
@@ -375,18 +387,27 @@ impl RankCredit {
                 copied = row.copied().load(Ordering::Relaxed);
             }
         });
-        copied
+        (copied, seq)
     }
 
     #[cfg(feature = "in-process")]
-    pub(crate) fn record_marked(&self, at_micros: u64, size: SendSize, marked: &AtomicU64) -> u64 {
-        self.record_told(at_micros, size, || false, marked)
+    pub(crate) fn record_marked_seq(
+        &self,
+        at_micros: u64,
+        size: SendSize,
+        marked: &AtomicU64,
+    ) -> (u64, u64) {
+        self.record_told_seq(at_micros, size, || false, marked)
     }
 
     #[inline(always)]
-    fn record_with(&self, at_micros: u64, size: SendSize, held_too: impl FnOnce(&Self)) {
+    fn record_with(&self, at_micros: u64, size: SendSize, held_too: impl FnOnce(&Self)) -> u64 {
         let at = lane_of_this_thread();
         let mut dispatches = self.lanes[at].dispatches.lock();
+        #[cfg(feature = "in-process")]
+        let seq = self.writes().fetch_add(1, Ordering::SeqCst) + 1;
+        #[cfg(not(feature = "in-process"))]
+        let seq = 0;
         dispatches.hold(at_micros, size);
         // `SeqCst`: a load limit reads this word behind its store of its table of senders, and a
         // send reads that table behind this add, so one side finds the other's write.
@@ -410,6 +431,7 @@ impl RankCredit {
         } else {
             drop(dispatches);
         }
+        seq
     }
 
     #[cold]
@@ -684,6 +706,18 @@ impl RankCredit {
     #[inline(always)]
     fn copied(&self) -> &AtomicU64 {
         &self.lanes[2].ended.since
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn writes(&self) -> &AtomicU64 {
+        &self.lanes[7].ended.since
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn write_seq(&self) -> u64 {
+        self.writes().load(Ordering::SeqCst)
     }
 
     #[cfg(feature = "in-process")]

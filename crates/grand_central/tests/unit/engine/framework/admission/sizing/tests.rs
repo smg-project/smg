@@ -44,7 +44,8 @@ fn stub_load(id: u64) -> Arc<WorkerLoad> {
         worker: (WorkerId(id), 0, 1),
         report_at: AtomicU64::new(0),
         load_panicked: AtomicBool::new(false),
-        restate_started: AtomicU64::new(0),
+        restate_drained: AtomicU64::new(0),
+        restate_read: AtomicU64::new(0),
         restate_published: AtomicU64::new(0),
     })
 }

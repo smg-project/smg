@@ -262,7 +262,7 @@ impl LoadLimitRule {
         ];
         // A starting record, which no engine stated, ends no send.
         let stated = report.filter(|(row, _)| row.source != SignalSource::None);
-        for (sent, whole, left) in counts {
+        for (slot, (sent, whole, left)) in counts.into_iter().enumerate() {
             let Some(sent) = sent else {
                 continue;
             };
@@ -278,13 +278,16 @@ impl LoadLimitRule {
                 load_sampled_at_micros: stated.map_or(0, |(_, at)| *at),
                 ..Candidate::default()
             };
-            for rank in ranks.0..ranks.0.saturating_add(ranks.1) {
+            for (offset, rank) in (ranks.0..ranks.0.saturating_add(ranks.1)).enumerate() {
                 row.dp_rank = rank;
                 let counted = if ends {
                     pass.flying(&row)
                 } else {
                     pass.counts(&row)
                 };
+                stated_out
+                    .credit_seq
+                    .store(offset, slot, pass.write_seq(&row));
                 if whole {
                     self.terms.add_sent(&mut used, counted);
                     self.terms.add_sent(&mut sends, counted);
@@ -585,20 +588,126 @@ struct LiveReading {
     exact: bool,
 }
 
+/// Per-dispatch record of `(credits_id, write_seq)` pairs written to shared `DispatchCredit`
+/// tables, inline for up to 8 distinct tables.
+#[derive(Default)]
+pub(crate) struct CreditWrites {
+    inline: [(usize, u64); 8],
+    len: usize,
+    overflow: Vec<(usize, u64)>,
+}
+
+impl CreditWrites {
+    pub(crate) fn record(&mut self, id: usize, seq: u64) {
+        for (cur, cur_seq) in &mut self.inline[..self.len] {
+            if *cur == id {
+                *cur_seq = (*cur_seq).min(seq);
+                return;
+            }
+        }
+        if self.len < self.inline.len() {
+            self.inline[self.len] = (id, seq);
+            self.len += 1;
+            return;
+        }
+        for (cur, cur_seq) in &mut self.overflow {
+            if *cur == id {
+                *cur_seq = (*cur_seq).min(seq);
+                return;
+            }
+        }
+        self.overflow.push((id, seq));
+    }
+
+    fn seq_of(&self, credit: &DispatchCredit) -> Option<u64> {
+        let id = credit.credits_id();
+        for &(cur, seq) in &self.inline[..self.len] {
+            if cur == id {
+                return Some(seq);
+            }
+        }
+        self.overflow
+            .iter()
+            .find_map(|&(cur, seq)| (cur == id).then_some(seq))
+    }
+
+    pub(crate) fn window(&self, generation: u64, after: u64) -> CreditWindow<'_> {
+        CreditWindow {
+            generation,
+            after,
+            writes: Some(self),
+        }
+    }
+}
+
+/// Credit-write bracket for one dispatch: `after` is read from `Slots::restate_epoch` immediately
+/// after all credit writes finish, and `writes` maps each written `DispatchCredit` table to the
+/// monotonic per-rank write sequence reserved ahead of its credit update.
 #[derive(Clone, Copy)]
 pub(crate) struct CreditWindow<'a> {
-    pub(crate) before: u64,
+    pub(crate) generation: u64,
     pub(crate) after: u64,
-    pub(crate) wrote: &'a dyn Fn(&Arc<DispatchCredit>) -> bool,
+    writes: Option<&'a CreditWrites>,
+}
+
+impl CreditWindow<'_> {
+    #[inline(always)]
+    pub(super) fn wrote_any(&self) -> bool {
+        self.writes.is_some_and(|w| w.len != 0)
+    }
+
+    #[inline(always)]
+    pub(super) fn seq_of(&self, credit: &DispatchCredit) -> Option<u64> {
+        self.writes?.seq_of(credit)
+    }
 }
 
 #[cfg(test)]
 impl CreditWindow<'static> {
     pub(crate) const NONE: Self = Self {
-        before: 0,
+        generation: 0,
         after: 0,
-        wrote: &|_| false,
+        writes: None,
     };
+}
+
+#[derive(Debug)]
+enum ReadSeq {
+    One([AtomicU64; 3]),
+    Wide(Box<[[AtomicU64; 3]]>),
+}
+
+impl ReadSeq {
+    fn new(ranks: u16) -> Self {
+        let zeros = || [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+        if ranks <= 1 {
+            Self::One(zeros())
+        } else {
+            Self::Wide((0..ranks).map(|_| zeros()).collect())
+        }
+    }
+
+    #[inline(always)]
+    fn store(&self, offset: usize, slot: usize, seq: u64) {
+        match self {
+            Self::One(row) if offset == 0 => row[slot].store(seq, SeqCst),
+            Self::Wide(rows) => {
+                if let Some(row) = rows.get(offset) {
+                    row[slot].store(seq, SeqCst);
+                }
+            }
+            Self::One(_) => {}
+        }
+    }
+
+    #[inline(always)]
+    fn load(&self, offset: usize, slot: usize) -> u64 {
+        match self {
+            Self::One(row) if offset == 0 => row[slot].load(SeqCst),
+            Self::Wide(rows) => rows.get(offset).map_or(0, |row| row[slot].load(SeqCst)),
+            Self::One(_) => 0,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -620,6 +729,8 @@ struct Stated {
     reported: AtomicU64,
     /// Highest mark. Infinity prevents sends crossing a mark while the worker is uncounted.
     cap: AtomicU64,
+    /// Per-rank `RankCredit::write_seq` sampled immediately after reading `[sent, left, untold]`.
+    credit_seq: ReadSeq,
     before_end: Option<Box<put_out::Restated>>,
 }
 
@@ -1107,12 +1218,13 @@ impl LoadLimits {
         false
     }
 
-    fn unstated(&self) -> Box<[Stated]> {
+    fn unstated(&self, ranks: u16) -> Box<[Stated]> {
         let unstated = |rule: &LoadLimitRule| Stated {
             load: AtomicU64::new(0.0_f64.to_bits()),
             sends: AtomicU64::new(0.0_f64.to_bits()),
             reported: AtomicU64::new(0.0_f64.to_bits()),
             cap: AtomicU64::new(f64::INFINITY.to_bits()),
+            credit_seq: ReadSeq::new(ranks),
             before_end: (self.outs.is_some() && rule.reads_sends()).then(Box::default),
         };
         self.rules.iter().map(unstated).collect()
@@ -1194,15 +1306,6 @@ struct BookedSlot {
     key: booked::SlotKey,
 }
 
-impl BookedSlot {
-    fn drain_sent(&self, generation: u64) {
-        let _owner = self.owner.lock();
-        if self.generation.load(SeqCst) == generation {
-            self.on.less(self.sent.take());
-        }
-    }
-}
-
 /// One membership's counters. A waiting ticket and a listing may observe
 /// them without keeping the worker or its admission alive.
 #[derive(Debug)]
@@ -1228,9 +1331,23 @@ struct WorkerLoad {
     /// Set when an admission or restate read of `worker.load()` panics; a usage scrape's panic
     /// leaves it unset. Only `Held::restate` retries and clears it.
     load_panicked: AtomicBool,
-    /// `Slots` restate clock captured when this member's latest restate started and finished.
-    restate_started: AtomicU64,
+    /// Start epoch (`Slots::next_restate`) stored under `slot.owner` once this member's latest
+    /// restate drained `sent`, and once it published `stated` credit reads.
+    restate_drained: AtomicU64,
+    restate_read: AtomicU64,
+    /// Start epoch of the latest finished restate that stated every dispatch-credit rule of this
+    /// pool: its stated sends hold any send whose credits were written before that start.
     restate_published: AtomicU64,
+}
+
+impl WorkerLoad {
+    fn drain_sent(&self, generation: u64, restate_epoch: u64) {
+        let _owner = self.slot.owner.lock();
+        if self.slot.generation.load(SeqCst) == generation {
+            self.slot.on.less(self.slot.sent.take());
+        }
+        self.restate_drained.store(restate_epoch, SeqCst);
+    }
 }
 
 impl std::ops::Deref for WorkerLoad {
@@ -1981,7 +2098,6 @@ impl Held {
             let prov = load.provisional.load(SeqCst);
             let convert_epoch = load.convert_epoch.load(SeqCst);
             let restate_epoch = load_limits.slots.next_restate();
-            load.restate_started.store(restate_epoch, SeqCst);
             let turn = worker::Turn::begin(&load.restating);
             let at = report
                 .filter(|(r, _)| r.source != SignalSource::None)
@@ -2006,7 +2122,7 @@ impl Held {
             } else {
                 0
             };
-            load.drain_sent(load_limits.generation);
+            load.drain_sent(load_limits.generation, restate_epoch);
             #[cfg(test)]
             tests::look::run_the_look_step();
             let mut is = if ready { 0 } else { NOT_READY };
@@ -2058,6 +2174,7 @@ impl Held {
             }
             // Publish only the minimum over all rules, before rechecking the tally.
             load.near.state(near);
+            load.restate_read.store(restate_epoch, SeqCst);
             let mut freed_sized_room = false;
             for (at, ((rule, _), part)) in load_limits.readings(load).zip(&member.parts).enumerate()
             {
@@ -2241,7 +2358,7 @@ impl Held {
                 slot: Arc::clone(&claim.1),
                 over: AtomicU64::new(UNCOUNTED | UNREPORTED),
                 provisional: AtomicU64::new(0),
-                stated: load_limits.unstated(),
+                stated: load_limits.unstated(self.ranks),
                 near: Tally::default(),
                 restating: AtomicU32::new(0),
                 live_worker: (pool == 0 && load_limits.reads_in_flight())
@@ -2250,7 +2367,8 @@ impl Held {
                 worker: (id, first, self.ranks),
                 report_at: AtomicU64::new(0),
                 load_panicked: AtomicBool::new(false),
-                restate_started: AtomicU64::new(0),
+                restate_drained: AtomicU64::new(0),
+                restate_read: AtomicU64::new(0),
                 restate_published: AtomicU64::new(0),
             });
             load.near.state((i64::MAX, i64::MAX, i64::MAX));
@@ -3697,6 +3815,11 @@ impl Admitted {
     }
 
     #[inline(always)]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[inline(always)]
     pub(super) fn is_superseded(&self) -> bool {
         self.active.get().is_some_and(|active| {
             let current = active.current_generation();
@@ -3769,6 +3892,7 @@ impl Admitted {
         if let Some((generation, current)) = self
             .active
             .get()
+            .filter(|_| self.is_superseded())
             .and_then(|active| active.current_senders())
         {
             if generation != self.generation {
@@ -3821,11 +3945,12 @@ impl Admitted {
             {
                 continue;
             }
-            since.sent_since(part, held, window);
+            since.sent_since(rank.1, part, held, window);
         }
         Some(Arc::clone(pools))
     }
 
+    #[cfg(test)]
     pub(crate) fn dispatched_untold(
         &self,
         lease: &crate::tracking::Lease,
@@ -3834,26 +3959,50 @@ impl Admitted {
         since_decision_micros: u32,
         present: &impl Fn() -> bool,
     ) {
+        self.dispatched_untold_into(
+            lease,
+            target,
+            side,
+            since_decision_micros,
+            present,
+            &mut |_, _| {},
+        );
+    }
+
+    pub(crate) fn dispatched_untold_into(
+        &self,
+        lease: &crate::tracking::Lease,
+        target: &crate::engine::Target,
+        side: crate::tracking::Side,
+        since_decision_micros: u32,
+        present: &impl Fn() -> bool,
+        on_write: &mut dyn FnMut(usize, u64),
+    ) {
         let pool = usize::from(side == crate::tracking::Side::Decode);
         let since = since_decision_micros;
         for (_, count) in self.untold.iter().filter(|(of, _)| *of == pool) {
             if count.ahead(lease) {
-                count.dispatched_from::<true>((0, 0), lease, target, side, since, present);
+                count.dispatched_from_into::<true>(
+                    (0, 0),
+                    lease,
+                    target,
+                    side,
+                    since,
+                    present,
+                    on_write,
+                );
             } else {
-                count.dispatched(lease, target, side, since, present);
+                count.dispatched_from_into::<false>(
+                    (0, 0),
+                    lease,
+                    target,
+                    side,
+                    since,
+                    present,
+                    on_write,
+                );
             }
         }
-    }
-
-    pub(crate) fn untold_writes(
-        &self,
-        side: crate::tracking::Side,
-        target: &Arc<DispatchCredit>,
-    ) -> bool {
-        let pool = usize::from(side == crate::tracking::Side::Decode);
-        self.untold
-            .iter()
-            .any(|(of, count)| *of == pool && Arc::ptr_eq(count.leader(), target))
     }
 
     pub(crate) fn untold_ended(
@@ -3883,6 +4032,7 @@ impl Admitted {
         if let Some((generation, senders, owes)) = self
             .active
             .get()
+            .filter(|_| self.is_superseded())
             .and_then(|active| active.current_document())
         {
             if generation != self.generation && owes.1.load(SeqCst) != 0 {
@@ -4417,7 +4567,8 @@ pub struct AdmissionLoadLimitUse<'a> {
 
 #[cfg(test)]
 pub(crate) use tests::{
-    at_the_credit, clear_set_step, load_panics::on_worker_load, on_set_step, run_the_credit_step,
+    at_the_before_credit, at_the_credit, at_the_sent_add, clear_set_step,
+    load_panics::on_worker_load, on_set_step, run_the_before_credit_step, run_the_credit_step,
 };
 
 #[cfg(test)]

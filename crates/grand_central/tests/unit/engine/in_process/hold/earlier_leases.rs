@@ -790,7 +790,8 @@ fn a_retained_guard_pairing_whose_observer_drops_the_last_spec_handle_does_not_d
         .holding_requests()
         .counting_worker_load();
     let spec = |generation: u64| {
-        let ll = json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] });
+        let ll =
+            json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] });
         let document = holding(stock("round_robin"), generation, ll, 8);
         AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates")
     };
@@ -872,7 +873,8 @@ fn a_retained_guard_pairing_whose_observer_drops_another_placement_on_the_same_s
         .holding_requests()
         .counting_worker_load();
     let in_flight_spec = |generation: u64| {
-        let ll = json!({ "single": [{ "limit": 20, "metrics": [{ "name": "sent.in_flight" }] }] });
+        let ll =
+            json!({ "single": [{ "limit": 20, "metrics": [{ "name": "candidate.in_flight" }] }] });
         let document = holding(stock("round_robin"), generation, ll, 8);
         AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates")
     };

@@ -244,8 +244,8 @@ impl Credits {
         at_micros: u64,
         size: SendSize,
         ended: impl FnOnce() -> bool,
-    ) -> u64 {
-        row.record_told(at_micros, size, ended, &self.copied)
+    ) -> (u64, u64) {
+        row.record_told_seq(at_micros, size, ended, &self.copied)
     }
 
     #[cfg(feature = "in-process")]
@@ -255,8 +255,8 @@ impl Credits {
         row: &RankCredit,
         at_micros: u64,
         size: SendSize,
-    ) -> u64 {
-        row.record_marked(at_micros, size, &self.copied)
+    ) -> (u64, u64) {
+        row.record_marked_seq(at_micros, size, &self.copied)
     }
 
     #[cfg(feature = "in-process")]
