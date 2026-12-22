@@ -741,7 +741,7 @@ impl LoadLimits {
     }
 
     fn clear_share_stale(&self) -> bool {
-        self.share_stale.swap(false, SeqCst)
+        self.share_stale.load(Relaxed) && self.share_stale.swap(false, SeqCst)
     }
 
     #[inline(always)]
@@ -2095,6 +2095,34 @@ impl Held {
             let was = m.since.load.over.fetch_or(NOT_READY, SeqCst);
             if was & NOT_READY == 0 && m.since.load_limits.moved(m.pool, was, was | NOT_READY) {
                 m.since.load_limits.close_only();
+            }
+        }
+    }
+
+    #[cold]
+    fn mark_share_unreconciled(&mut self) {
+        for m in &mut self.of {
+            let load_limits = &*m.since.load_limits;
+            if !load_limits.hold.follows() {
+                continue;
+            }
+            let mut marks = 0;
+            for (at, rule) in load_limits.rules.iter().enumerate() {
+                if rule.pool == m.pool && rule.reads_sends() {
+                    marks |= NOT_READY | uncounted_bit(at);
+                }
+            }
+            if marks == 0 {
+                continue;
+            }
+            m.parts.fill(None);
+            let was = m.since.load.over.fetch_or(marks, SeqCst);
+            let is = was | marks;
+            if is != was {
+                m.since.load.caps.fetch_add(1, SeqCst);
+                if load_limits.moved(m.pool, was, is) {
+                    load_limits.close_only();
+                }
             }
         }
     }
@@ -3459,15 +3487,6 @@ impl Admitted {
                     || !stale_gens.is_empty()
                     || self.reads_sends
                     || self.reads_window);
-            let mut share_clear: Vec<bool> = if force_all
-                && known
-                    .iter()
-                    .any(|k| k.load_limits.share_stale.load(Relaxed))
-            {
-                vec![true; known.len()]
-            } else {
-                Vec::new()
-            };
             struct ShareStaleGuard<'a> {
                 known: &'a [Known],
                 admissions: &'a [Admission],
@@ -3489,7 +3508,6 @@ impl Admitted {
                 admissions: &self.admissions,
                 armed: force_all && *share_tightened,
             };
-            let mut all_ok = true;
             let mut through = u64::MAX;
             for (&key, held) in workers.iter_mut() {
                 let old = held.valid_through;
@@ -3500,24 +3518,9 @@ impl Admitted {
                 let (until, woke, ok) =
                     held.step_update(key, (given, pub_snap), ctx, flags, owed, out);
                 if !ok {
-                    all_ok = false;
                     keep_stale(&mut stale_gens, known, held);
-                    for (at, k) in known.iter().enumerate() {
-                        if held
-                            .of
-                            .iter()
-                            .any(|m| Arc::ptr_eq(&m.load_limits, &k.load_limits))
-                        {
-                            if let Some(clear) = share_clear.get_mut(at) {
-                                *clear = false;
-                            }
-                            if force_all
-                                && *share_tightened
-                                && self.admissions[k.admission].hold.follows()
-                            {
-                                k.load_limits.mark_share_stale();
-                            }
-                        }
+                    if force_all && *share_tightened {
+                        held.mark_share_unreconciled();
                     }
                 }
                 if whole || published.is_some() || !ok {
@@ -3532,15 +3535,10 @@ impl Admitted {
             share_guard.armed = false;
             drop(share_guard);
             if force_all {
-                if all_ok {
-                    *share_changed = false;
-                    *share_tightened = false;
-                }
-                for (known, clear) in known.iter().zip(share_clear) {
-                    if clear
-                        && known.load_limits.clear_share_stale()
-                        && known.load_limits.has_waiters()
-                    {
+                *share_changed = false;
+                *share_tightened = false;
+                for k in &*known {
+                    if k.load_limits.clear_share_stale() && k.load_limits.has_waiters() {
                         reopened = true;
                         *owed = true;
                     }

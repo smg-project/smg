@@ -2456,6 +2456,7 @@ async fn failed_sweep_after_host_share_tightening_does_not_grant_aged_ticket() {
     let mut spec: PolicySpec = serde_json::from_value(json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,
+        "tenants": { "*": { "max_priority": 100 } },
         "profiles": {
             "p": { "filter": ["healthy", "not-overloaded"], "pick": "random" }
         },
@@ -2574,5 +2575,213 @@ async fn failed_sweep_after_host_share_tightening_does_not_grant_aged_ticket() {
         fifth.sent(Side::Single);
         drop(fifth);
         drop(active);
+    }
+}
+
+#[tokio::test]
+async fn persistent_readiness_panic_after_host_share_tightening_keeps_healthy_peer_admitting() {
+    let panic_rs = Arc::new(AtomicBool::new(false));
+    let panic_st = Arc::new(AtomicBool::new(false));
+    let worker_a = panicking_readiness(
+        ready_worker("http://share-panic-a:8000", MODEL),
+        Some(Arc::clone(&panic_rs)),
+        Some(Arc::clone(&panic_st)),
+    );
+    let worker_b = ready_worker("http://share-healthy-b:8000", MODEL);
+
+    let mut spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "tenants": { "*": { "max_priority": 100 } },
+        "profiles": {
+            "p": { "filter": ["healthy", "not-overloaded"], "pick": "round-robin" }
+        },
+        "bindings": [
+            { "match": { "model": MODEL }, "profile": "p", "admission": "batch" }
+        ]
+    }))
+    .expect("share auto policy spec");
+    let adm: Admission = serde_json::from_value(json!({
+        "share": "auto",
+        "load_limits": {
+            "single": [{ "limit": 10, "metrics": [{ "name": "sent.requests" }] }]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [
+                { "priority": 100, "size": 4, "timeout_ms": 60_000, "limit_percent": 100 },
+                {
+                    "priority": 0,
+                    "size": 4,
+                    "timeout_ms": 60_000,
+                    "limit_percent": 50,
+                    "starvation_threshold_ms": 100
+                }
+            ]
+        }
+    }))
+    .expect("auto-share banded admission");
+    spec.admissions.insert("batch".to_owned(), adm);
+
+    let catalog = StageRegistry::builtin().holding_requests().stating_hosts();
+    for panic_flag in [&panic_rs, &panic_st] {
+        let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("spec validates");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+        let list_a = PublishedList::new(Arc::from([Arc::clone(&worker_a)]));
+        let list_b = PublishedList::new(Arc::from([Arc::clone(&worker_b)]));
+        let list_ab = PublishedList::new(Arc::from([Arc::clone(&worker_a), Arc::clone(&worker_b)]));
+        let t0 = Instant::now();
+        engine.set_hosts(NonZeroU32::new(1).expect("one host"));
+        engine.upkeep(t0);
+        assert!(!engine.awaits_hosts());
+
+        // Join all three lists into the same pool and put 5/10 active picks on worker_a.
+        let mut active_a = Vec::new();
+        for _ in 0..5 {
+            let mut placement = engine
+                .place(&PlaceRequest {
+                    priority: 100,
+                    ..PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()))
+                })
+                .expect("five picks on worker_a fit within 1-host limit 10");
+            placement.sent(Side::Single);
+            active_a.push(placement);
+        }
+        drop(
+            engine
+                .place(&PlaceRequest {
+                    priority: 100,
+                    ..PlaceRequest::of(MODEL, WorkerLists::Single(list_b.lent()))
+                })
+                .expect("worker_b joins the shared pool"),
+        );
+        drop(
+            engine
+                .place(&PlaceRequest {
+                    priority: 100,
+                    ..PlaceRequest::of(MODEL, WorkerLists::Single(list_ab.lent()))
+                })
+                .expect("combined list joins the shared pool"),
+        );
+
+        // Tighten from 1 to 2 hosts (limit 10 -> 5) and keep worker_a panicking across 3 sweeps.
+        engine.set_hosts(NonZeroU32::new(2).expect("two hosts"));
+        panic_flag.store(true, SeqCst);
+        for step in 1..=3 {
+            engine.upkeep(t0 + Duration::from_secs(step));
+            assert_eq!(engine.upkeep_faults(), step);
+        }
+
+        // Healthy worker_b still admits up to its tightened 2-host limit of 5 while worker_a panics.
+        let mut active_b = Vec::new();
+        for pick in 0..5 {
+            let mut placement = engine
+                .place(&PlaceRequest {
+                    priority: 100,
+                    ..PlaceRequest::of(MODEL, WorkerLists::Single(list_b.lent()))
+                })
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "healthy peer must still admit pick {pick} under tightened share while panicking worker stays isolated: {err:?}"
+                    )
+                });
+            placement.sent(Side::Single);
+            active_b.push(placement);
+        }
+
+        // A 6th pick holds because worker_b is full at 5/5 and worker_a's stale room is neutralized.
+        let Err(Unplaced::Held(aged_ticket)) = engine.place(&PlaceRequest {
+            priority: 0,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(list_b.lent()))
+        }) else {
+            panic!("6th pick must hold once worker_b reaches 5/5 and worker_a is isolated");
+        };
+        let mut turn = pin!(engine.turn(aged_ticket));
+        let (woke, waker) = recording_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(turn.as_mut().poll(&mut cx), Poll::Pending));
+
+        // Another sweep past starvation_threshold_ms while worker_a still panics must not grant it.
+        let t_aged = (t0 + Duration::from_secs(3)).max(Instant::now()) + Duration::from_secs(1);
+        engine.upkeep(t_aged);
+        assert_eq!(engine.upkeep_faults(), 4);
+        assert!(
+            !woke.0.load(SeqCst),
+            "panicking worker_a must not grant aged ticket against unreconciled room"
+        );
+        assert!(matches!(turn.as_mut().poll(&mut cx), Poll::Pending));
+
+        // Releasing one pick on worker_b opens a slot and grants the aged ticket while worker_a still panics.
+        active_b.pop();
+        engine.upkeep(t_aged + Duration::from_secs(1));
+        assert_eq!(engine.upkeep_faults(), 5);
+        assert!(
+            woke.0.load(SeqCst),
+            "healthy worker_b freeing a slot must wake the aged ticket while worker_a still panics"
+        );
+        assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+        let mut turned = engine
+            .place(&PlaceRequest {
+                priority: 0,
+                ticket: Some(aged_ticket),
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(list_b.lent()))
+            })
+            .expect("aged ticket places on healthy worker_b");
+        turned.sent(Side::Single);
+        active_b.push(turned);
+
+        // Even if worker_a stops panicking before the next sweep, worker_a remains vetoed until restated.
+        active_b.pop();
+        panic_flag.store(false, SeqCst);
+        for _ in 0..2 {
+            let picked = engine
+                .place(&PlaceRequest {
+                    priority: 100,
+                    ..PlaceRequest::of(MODEL, WorkerLists::Single(list_ab.lent()))
+                })
+                .expect("combined list still places on healthy worker_b");
+            assert_eq!(
+                picked.worker.url(),
+                worker_b.url(),
+                "combined list must route to healthy worker_b, never unreconciled worker_a"
+            );
+            drop(picked);
+        }
+        let mut refill_b = engine
+            .place(&PlaceRequest {
+                priority: 100,
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(list_ab.lent()))
+            })
+            .expect("combined list refills healthy worker_b to 5/5");
+        assert_eq!(refill_b.worker.url(), worker_b.url());
+        refill_b.sent(Side::Single);
+        active_b.push(refill_b);
+
+        // Recovery sweep reconciles worker_a at 5/5 (still full), then dropping one pick reopens worker_a.
+        engine.upkeep(t_aged + Duration::from_secs(2));
+        assert_eq!(engine.upkeep_faults(), 5);
+        let full = engine.place(&PlaceRequest {
+            priority: 100,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()))
+        });
+        let Err(Unplaced::Held(full_ticket)) = full else {
+            panic!("worker_a still at 5/5 after recovery sweep must hold: {full:?}");
+        };
+        engine.give_up(full_ticket, ReleaseReason::ClientGone);
+
+        active_a.pop();
+        engine.upkeep(t_aged + Duration::from_secs(3));
+        assert_eq!(engine.upkeep_faults(), 5);
+        let recovered = engine
+            .place(&PlaceRequest {
+                priority: 100,
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()))
+            })
+            .expect("worker_a admits again once reconciled at 4/5 under 2 hosts");
+        assert_eq!(recovered.worker.url(), worker_a.url());
+        drop(recovered);
+        drop(active_b);
+        drop(active_a);
     }
 }
