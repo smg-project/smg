@@ -1068,7 +1068,7 @@ impl Members for Lends {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_worker_object_its_host_keeps_no_longer_than_a_call_is_still_told() {
+async fn a_dropped_worker_object_is_not_kept_alive_or_told_from_a_copy() {
     let (engine, heard) = keeping("least_load", false);
     let host = Arc::new(Lends {
         registry: registry(2),
@@ -1081,15 +1081,46 @@ async fn a_worker_object_its_host_keeps_no_longer_than_a_call_is_still_told() {
     let lent = std::mem::take(&mut *host.lent.lock());
     let gone = lent.iter().all(|worker| worker.upgrade().is_none());
     assert!(!lent.is_empty() && gone, "no object outlives its answer");
-    let told = steps_of(&engine, &told_since(&heard));
-    assert_eq!(told, [(id(0), 1), (id(1), 2)], "by what the follow read");
+    assert_eq!(told_since(&heard), [], "weak pointer dead: no cached copy");
     feed.publish(&reports(&[3, 4], 0));
     settle().await;
-    let told = steps_of(&engine, &told_since(&heard));
+    assert_eq!(told_since(&heard), [], "still nothing told once dropped");
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replaced_worker_reads_live_role_and_dp_rank_directly() {
+    let (engine, heard) = keeping("least_load", false);
+    let workers = registry(1);
+    engine.set_registry(Arc::clone(&workers) as Arc<dyn Members>);
+    let (feed, channel) = monitor(&reports(&[1], 0));
+    engine.set_loads(channel);
+    let task = running(&engine).await;
+    let first = told_since(&heard);
+    assert_eq!(first.len(), 1);
+    assert_eq!((first[0].dp_rank, first[0].row.live_rate), (0, 1_000));
+
+    let obj = workers.get_id_by_url(&url(0)).expect("worker 0");
+    let mut spec = WorkerSpec::new(url(0));
+    spec.dp_rank = Some(2);
+    spec.dp_size = Some(4);
+    let next = Arc::new(
+        <BasicWorkerBuilder>::from_spec(spec)
+            .worker_type(WorkerType::Prefill)
+            .model(ModelCard::new(MODEL))
+            .health_config(no_health_check())
+            .build(),
+    );
+    next.set_status(WorkerStatus::Ready);
+    assert!(workers.replace(&obj, next));
+    feed.publish(&reports(&[2], 0));
+    settle().await;
+    let after = told_since(&heard);
+    assert_eq!(after.len(), 1);
     assert_eq!(
-        told,
-        [(id(0), 3), (id(1), 4)],
-        "and at each snapshot behind"
+        (after[0].dp_rank, after[0].row.live_rate),
+        (2, 0),
+        "live role and dp_rank read from the replacement"
     );
     task.abort();
 }

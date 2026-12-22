@@ -259,6 +259,10 @@ impl Members for Stating {
             ..FixedFacts::default()
         }
     }
+
+    fn id_by_url(&self, url: &str) -> Option<Option<ObjectId>> {
+        Members::id_by_url(&*self.registry, url)
+    }
 }
 
 #[test]
@@ -1204,4 +1208,57 @@ async fn a_closed_channel_is_taken_again_and_no_standing_worker_is_told_twice() 
     assert_eq!(engine.upkeep_faults(), 0, "a close is no fault");
     assert!(!task.is_finished(), "the task goes on");
     task.abort();
+}
+
+#[test]
+fn a_dropped_worker_does_not_pin_an_affinity_record_via_a_stale_stated_copy() {
+    struct MutableStanding {
+        words: Sender<WorkerEvent>,
+        standing: Mutex<Vec<(ObjectId, Arc<dyn Worker>)>>,
+    }
+    impl Members for MutableStanding {
+        fn events(&self) -> Receiver<WorkerEvent> {
+            self.words.subscribe()
+        }
+
+        fn standing(&self) -> Vec<(ObjectId, Arc<dyn Worker>)> {
+            self.standing.lock().clone()
+        }
+    }
+    let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    document.generation = 1;
+    let spec = AppliedSpec::validate(&keyed_by_block(document)).expect("the document validates");
+    let engine = InProcess::new(spec);
+    let worker = ready_worker(&url(0), MODEL);
+    let weak = Arc::downgrade(&worker);
+    let host = Arc::new(MutableStanding {
+        words: broadcast::channel(4).0,
+        standing: Mutex::new(vec![(ObjectId::new(), worker)]),
+    });
+    engine.set_registry(handed(&host));
+    let mut members = started(&engine);
+    let list = PublishedList::new(pool(2));
+    for prompt in 0..16u32 {
+        let tokens: Vec<u32> = (prompt * 100_000..prompt * 100_000 + 1_024).collect();
+        let hashes = engine.prompt_hashes(MODEL, Some(&tokens), None, HashSeeds::PLAIN);
+        let mut asked = request();
+        asked.facts.seed = u64::from(prompt);
+        hashes.write_to(&mut asked.facts);
+        let decided = decided(&engine, &Asks::of(asked, Some(&list)));
+        assert!(decided.decision.pick().is_some());
+    }
+    drop(list);
+    assert_eq!(engine.affinity.held().len(), 1);
+
+    host.standing.lock().clear();
+    assert!(
+        weak.upgrade().is_none(),
+        "follow holds weak pointer only; clearing host drops the worker"
+    );
+    engine.follow_registry(&mut members);
+    assert_eq!(
+        engine.affinity.held().len(),
+        0,
+        "stale stated-model copy must not pin an affinity record after the worker is gone"
+    );
 }

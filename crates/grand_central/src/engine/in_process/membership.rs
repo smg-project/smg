@@ -26,18 +26,19 @@ use tokio::sync::broadcast::{
 use super::InProcess;
 use crate::{
     engine::{
-        records::{stated_rank, stated_ranks, stated_role, worker_id},
-        view::{FixedFacts, Role, WorkerId},
+        records::worker_id,
+        view::{FixedFacts, WorkerId},
     },
     load::load_report::ReportSample,
     stages::Lifecycle,
     tracking::lease::Membership,
 };
 
-/// The engine's task calls all three, so a blocking call delays upkeep and load snapshots.
-/// [`InProcess::apply`] calls the last two on its caller's thread under `telling`: neither may call
-/// [`InProcess::forget`], [`InProcess::joined`] or [`InProcess::apply`]. A host that wraps each
-/// worker anew must hand on [`Worker::runtime_state`], else a whole read takes it for a new worker.
+/// The engine's task calls every method, so a blocking call delays upkeep and load snapshots.
+/// [`InProcess::apply`] calls [`Self::standing`] and [`Self::facts_of`] on its caller's thread
+/// under `telling`: neither may call [`InProcess::forget`], [`InProcess::joined`] or
+/// [`InProcess::apply`]. A host keeps each standing worker alive while it stands and hands on
+/// [`Worker::runtime_state`] when wrapping anew.
 pub trait Members: Send + Sync {
     /// A subscription to the registry's events from this call on.
     fn events(&self) -> Receiver<WorkerEvent>;
@@ -50,6 +51,11 @@ pub trait Members: Send + Sync {
     fn facts_of(&self, _worker: &Arc<dyn Worker>) -> FixedFacts {
         FixedFacts::default()
     }
+
+    /// Look up the live object id at `url`; `None` if this host does not index by URL.
+    fn id_by_url(&self, _url: &str) -> Option<Option<ObjectId>> {
+        None
+    }
 }
 
 impl<G: Generation> Members for WorkerRegistry<G> {
@@ -59,6 +65,10 @@ impl<G: Generation> Members for WorkerRegistry<G> {
 
     fn standing(&self) -> Vec<(ObjectId, Arc<dyn Worker>)> {
         self.get_all_with_ids()
+    }
+
+    fn id_by_url(&self, url: &str) -> Option<Option<ObjectId>> {
+        Some(self.get_id_by_url(url))
     }
 }
 
@@ -113,38 +123,18 @@ fn lost_models(held: &[String], worker: &dyn Worker) -> Vec<String> {
     held.iter().filter(|model| !kept(model)).cloned().collect()
 }
 
+pub(super) struct Joined<'a>(
+    pub(super) Arc<dyn Worker>,
+    pub(super) &'a RefCell<Vec<ReportSample>>,
+);
+
 /// The pointers are weak: each keeps its address from reuse while the follow holds it.
 struct Held {
     id: WorkerId,
     object: Weak<dyn Worker>,
     state: Option<Weak<WorkerRuntime>>,
     models: Option<Vec<String>>,
-    first: Option<Box<str>>,
-    joined: Option<Joined>,
-}
-
-/// Read off the worker's object when taken, so a telling reads through no kept pointer: a host may
-/// hand an object it keeps no longer than the call.
-#[derive(Debug)]
-pub(super) struct Joined {
-    pub(super) address: Box<str>,
-    pub(super) role: Role,
-    pub(super) dp_rank: u16,
-    pub(super) ranks: usize,
-    pub(super) told: RefCell<Vec<ReportSample>>,
-}
-
-impl Joined {
-    fn of(worker: &dyn Worker) -> Self {
-        let spec = &worker.metadata().spec;
-        Self {
-            address: worker.url().into(),
-            role: stated_role(spec),
-            dp_rank: stated_rank(spec),
-            ranks: stated_ranks(spec),
-            told: RefCell::default(),
-        }
-    }
+    told: Option<RefCell<Vec<ReportSample>>>,
 }
 
 impl Held {
@@ -152,7 +142,6 @@ impl Held {
         id: WorkerId,
         worker: &Arc<dyn Worker>,
         models: Option<Vec<String>>,
-        first: Option<Box<str>>,
         keeps_loads: bool,
     ) -> Self {
         let state = worker.runtime_state();
@@ -161,8 +150,7 @@ impl Held {
             object: Arc::downgrade(worker),
             state: state.as_ref().map(Arc::downgrade),
             models,
-            first,
-            joined: keeps_loads.then(|| Joined::of(worker.as_ref())),
+            told: keeps_loads.then(RefCell::default),
         }
     }
 
@@ -186,7 +174,6 @@ pub(super) struct Follow {
     events: Option<Receiver<WorkerEvent>>,
     workers: FxHashMap<ObjectId, Held>,
     under: FxHashMap<WorkerId, u32>,
-    stated: FxHashMap<Box<str>, u32>,
     unread: bool,
     late: bool,
     stating: bool,
@@ -194,7 +181,6 @@ pub(super) struct Follow {
     filling: bool,
     listing: Vec<(Box<str>, Weak<dyn Worker>)>,
     lost: Vec<Lost>,
-    by_address: FxHashMap<Box<str>, Vec<ObjectId>>,
     pub(super) untold: FxHashSet<ObjectId>,
     pub(super) told_cursor: LoadCursor,
     pub(super) tell_all: bool,
@@ -207,47 +193,28 @@ impl Follow {
         facts.id_or(worker_id(worker.as_ref()))
     }
 
+    fn joined_held<'a>(&self, held: &'a Held) -> Option<(WorkerId, Joined<'a>)> {
+        let told = held.told.as_ref()?;
+        (self.under.get(&held.id) == Some(&1))
+            .then(|| Some((held.id, Joined(held.object.upgrade()?, told))))?
+    }
+
     /// While two workers are held under one id, neither is named: nothing says which of the two the
     /// id is now.
-    pub(super) fn joined(&self) -> impl Iterator<Item = (WorkerId, &Joined)> + '_ {
-        let alone = |held: &&Held| self.under.get(&held.id) == Some(&1);
-        let held = self.workers.values().filter(alone);
-        held.filter_map(|held| Some((held.id, held.joined.as_ref()?)))
+    pub(super) fn joined(&self) -> impl Iterator<Item = (WorkerId, Joined<'_>)> + '_ {
+        self.workers.values().filter_map(|h| self.joined_held(h))
     }
 
-    pub(super) fn joined_object(&self, object: &ObjectId) -> Option<(WorkerId, &Joined)> {
-        let held = self.workers.get(object)?;
-        (self.under.get(&held.id) == Some(&1))
-            .then(|| held.joined.as_ref().map(|joined| (held.id, joined)))
-            .flatten()
+    pub(super) fn joined_object(&self, object: &ObjectId) -> Option<(WorkerId, Joined<'_>)> {
+        self.workers.get(object).and_then(|h| self.joined_held(h))
     }
 
-    pub(super) fn joined_at<'a>(
-        &'a self,
-        address: &str,
-    ) -> impl Iterator<Item = (WorkerId, &'a Joined)> + 'a {
-        let objects = self
-            .by_address
-            .get(address)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        objects
-            .iter()
-            .filter_map(|object| self.joined_object(object))
-    }
-
-    fn unindex_address(&mut self, object: &ObjectId, joined: Option<&Joined>) {
-        let Some(joined) = joined else {
-            return;
-        };
-        if let Some(objects) = self.by_address.get_mut(&joined.address) {
-            if let Some(pos) = objects.iter().position(|id| id == object) {
-                objects.swap_remove(pos);
-            }
-            if objects.is_empty() {
-                self.by_address.remove(&joined.address);
-            }
-        }
+    pub(super) fn joined_at(&self, address: &str) -> Option<Option<(WorkerId, Joined<'_>)>> {
+        Some(
+            self.registry
+                .id_by_url(address)?
+                .and_then(|id| self.joined_object(&id)),
+        )
     }
 
     fn left(&mut self) -> Vec<(WorkerId, Vec<String>)> {
@@ -283,42 +250,17 @@ impl Follow {
         left
     }
 
-    fn states(&mut self, model: Option<&str>, added: bool) {
-        let Some(model) = model else {
-            return;
-        };
-        match self.stated.get_mut(model) {
-            Some(count) if added => *count += 1,
-            Some(count) if *count > 1 => *count -= 1,
-            Some(_) => {
-                self.stated.remove(model);
-            }
-            None if added => {
-                self.stated.insert(model.into(), 1);
-            }
-            None => {}
-        }
-    }
-
     fn debug_assert_counts(&self) {
         if !cfg!(debug_assertions) {
             return;
         }
         let mut under = FxHashMap::default();
-        let mut stated = FxHashMap::default();
         for held in self.workers.values() {
             *under.entry(held.id).or_insert(0) += 1;
-            if let Some(model) = &held.first {
-                *stated.entry(model.clone()).or_insert(0) += 1;
-            }
         }
         debug_assert_eq!(
             self.under, under,
             "the count under each id is the held workers with that id"
-        );
-        debug_assert_eq!(
-            self.stated, stated,
-            "the count of each model is the held workers that stated it"
         );
     }
 
@@ -364,7 +306,6 @@ impl InProcess {
                     events: None,
                     workers: FxHashMap::default(),
                     under: FxHashMap::default(),
-                    stated: FxHashMap::default(),
                     unread: true,
                     late: false,
                     stating: false,
@@ -372,7 +313,6 @@ impl InProcess {
                     filling: false,
                     listing: Vec::new(),
                     lost: Vec::new(),
-                    by_address: FxHashMap::default(),
                     untold: FxHashSet::default(),
                     told_cursor: LoadCursor::default(),
                     tell_all: false,
@@ -397,9 +337,7 @@ impl InProcess {
             follow.filling = owed;
         }
         self.fill_owed(follow);
-        let mut unstated = self
-            .affinity
-            .unstated(|model| follow.stated.contains_key(model));
+        let mut unstated = self.affinity.unstated(|_| false);
         if !unstated.is_empty() {
             let asked = self.held(|| {
                 follow.listing.retain(|(model, worker)| {
@@ -407,8 +345,10 @@ impl InProcess {
                     let Some(at) = unstated.iter().position(named) else {
                         return true;
                     };
-                    let lists =
-                        |worker: Arc<dyn Worker>| worker.any_model(&mut |card| *card.id == **model);
+                    let lists = |worker: Arc<dyn Worker>| {
+                        worker.model_id() == &**model
+                            || worker.any_model(&mut |card| *card.id == **model)
+                    };
                     let listed = worker.upgrade().is_some_and(lists);
                     if listed {
                         unstated.swap_remove(at);
@@ -423,7 +363,15 @@ impl InProcess {
                         break;
                     }
                     let stated = worker.model_id();
-                    unstated.retain(|(model, _)| **model != *stated);
+                    unstated.retain(|(model, _)| {
+                        let listed = **model == *stated;
+                        if listed {
+                            follow
+                                .listing
+                                .push((model.clone(), Arc::downgrade(&worker)));
+                        }
+                        !listed
+                    });
                     worker.any_model(&mut |card| {
                         unstated.retain(|(model, _)| {
                             let listed = **model == *card.id;
@@ -583,26 +531,11 @@ impl InProcess {
             follow.owed.extend(models.iter().flatten().cloned());
         }
         let keeps_loads = self.document.load().spec.engine().keeps_loads();
-        let first = self.held(|| Box::from(worker.model_id()));
         // Built before the count: a panic of the object's code here
         // leaves the follow's count as it was.
-        let record = Held::of(id, worker, models, first, keeps_loads);
-        let new_addr = record.joined.as_ref().map(|j| j.address.clone());
-        let held = follow.workers.get(&object);
-        let counted = held.is_some_and(|was| was.first == record.first);
-        if !counted {
-            follow.states(record.first.as_deref(), true);
-        }
+        let record = Held::of(id, worker, models, keeps_loads);
         let previous = follow.workers.insert(object.clone(), record);
-        if let Some(was) = &previous {
-            follow.unindex_address(&object, was.joined.as_ref());
-        }
-        if let Some(addr) = new_addr {
-            follow
-                .by_address
-                .entry(addr)
-                .or_default()
-                .push(object.clone());
+        if keeps_loads {
             if !follow.tell_all {
                 follow.untold.insert(object);
             }
@@ -610,9 +543,6 @@ impl InProcess {
             follow.untold.remove(&object);
         }
         if let Some(was) = previous {
-            if !counted {
-                follow.states(was.first.as_deref(), false);
-            }
             if was.id == id && (replaced || was.is(worker)) {
                 return;
             }
@@ -634,9 +564,7 @@ impl InProcess {
             return;
         }
         if let Some(was) = follow.workers.remove(object) {
-            follow.unindex_address(object, was.joined.as_ref());
             follow.untold.remove(object);
-            follow.states(was.first.as_deref(), false);
             self.unnamed(follow, was.id, was.models);
         }
     }

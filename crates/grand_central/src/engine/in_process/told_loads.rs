@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     engine::{
-        records::{stated_report, stated_signals},
+        records::{stated_rank, stated_ranks, stated_report, stated_role, stated_signals},
         view::WorkerId,
     },
     load::{load_report::report_samples, ReportSignals, SignalCells},
@@ -52,13 +52,18 @@ impl InProcess {
                         self.tell_one(&document, id, worker, newest, cells);
                     }
                 }
-                for url in changed {
-                    for (id, worker) in follow.joined_at(url) {
-                        self.tell_one(&document, id, worker, newest, cells);
+                'delta: {
+                    for url in changed {
+                        let Some(found) = self.held(|| follow.joined_at(url)).flatten() else {
+                            break 'delta;
+                        };
+                        if let Some((id, worker)) = found {
+                            self.tell_one(&document, id, worker, newest, cells);
+                        }
                     }
+                    follow.told_cursor = cursor;
+                    return;
                 }
-                follow.told_cursor = cursor;
-                return;
             }
         }
         follow.tell_all = false;
@@ -73,7 +78,7 @@ impl InProcess {
         &self,
         document: &InForce,
         id: WorkerId,
-        worker: &Joined,
+        worker: Joined<'_>,
         newest: &LoadSnapshot,
         cells: &mut SignalCells,
     ) {
@@ -91,24 +96,26 @@ impl InProcess {
         &self,
         document: &InForce,
         id: WorkerId,
-        worker: &Joined,
+        worker: Joined<'_>,
         newest: &LoadSnapshot,
         cells: &'c mut SignalCells,
     ) -> Option<Signal<'c>> {
-        let (report, sampled_at) = newest.report(&worker.address)?;
-        if !report_samples(report, sampled_at, &mut worker.told.borrow_mut()) {
+        let (report, sampled_at) = self.held(|| newest.report(worker.0.url()))??;
+        if !report_samples(report, sampled_at, &mut worker.1.borrow_mut()) {
             return None;
         }
         self.held(move || {
+            let spec = &worker.0.metadata().spec;
             let clock = &self.clock;
-            let (row, sampled_at_micros) = stated_report(report, sampled_at, worker.role, clock);
+            let (row, sampled_at_micros) =
+                stated_report(report, sampled_at, stated_role(spec), clock);
             let signals = if document.keepers_read_signals {
-                let columns = document.spec.signal_columns();
-                stated_signals(report, sampled_at, worker.ranks, columns, clock, cells)
+                let (columns, ranks) = (document.spec.signal_columns(), stated_ranks(spec));
+                stated_signals(report, sampled_at, ranks, columns, clock, cells)
             } else {
                 ReportSignals::NONE
             };
-            Signal::load(id, worker.dp_rank, row, sampled_at_micros).with_signals(signals)
+            Signal::load(id, stated_rank(spec), row, sampled_at_micros).with_signals(signals)
         })
     }
 }
