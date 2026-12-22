@@ -34,6 +34,7 @@ fn any(wires: WireModes) -> Reach {
     Reach {
         wires,
         from: Reachability::Any,
+        tls: false,
     }
 }
 
@@ -41,6 +42,7 @@ fn local(gateway: u64, wires: WireModes) -> Reach {
     Reach {
         wires,
         from: Reachability::Gateway(GatewayId(gateway)),
+        tls: false,
     }
 }
 
@@ -258,20 +260,38 @@ fn asks_of_a_list_and_of_its_reach_that_meet_cut_both_once() {
 #[test]
 fn one_rule_says_what_a_gateway_takes_of_a_worker() {
     let (me, other) = (GatewayId(7), GatewayId(9));
-    assert_eq!(any(HTTP).taken_by(me, None), Take::Place);
-    assert_eq!(any(HTTP).taken_by(me, Some(HTTP)), Take::Place);
-    assert_eq!(any(HTTP).taken_by(me, Some(HTTP.union(GRPC))), Take::Place);
-    assert_eq!(any(HTTP).taken_by(me, Some(GRPC)), Take::Unshared);
-    assert_eq!(any(WireModes::NONE).taken_by(me, None), Take::Place);
+    assert_eq!(any(HTTP).taken_by(me, None, false), Take::Place);
+    assert_eq!(any(HTTP).taken_by(me, Some(HTTP), false), Take::Place);
     assert_eq!(
-        any(WireModes::NONE).taken_by(me, Some(HTTP)),
+        any(HTTP).taken_by(me, Some(HTTP.union(GRPC)), false),
+        Take::Place
+    );
+    assert_eq!(any(HTTP).taken_by(me, Some(GRPC), false), Take::Unshared);
+    assert_eq!(any(WireModes::NONE).taken_by(me, None, false), Take::Place);
+    assert_eq!(
+        any(WireModes::NONE).taken_by(me, Some(HTTP), false),
         Take::Unshared
     );
-    assert_eq!(local(7, HTTP).taken_by(me, None), Take::Place);
-    assert_eq!(local(7, HTTP).taken_by(me, Some(HTTP)), Take::Place);
-    assert_eq!(local(7, HTTP).taken_by(me, Some(GRPC)), Take::Unshared);
-    assert_eq!(local(7, HTTP).taken_by(other, None), Take::Unreached);
-    assert_eq!(local(7, HTTP).taken_by(other, Some(HTTP)), Take::Unreached);
+    assert_eq!(local(7, HTTP).taken_by(me, None, false), Take::Place);
+    assert_eq!(local(7, HTTP).taken_by(me, Some(HTTP), false), Take::Place);
+    assert_eq!(
+        local(7, HTTP).taken_by(me, Some(GRPC), false),
+        Take::Unshared
+    );
+    assert_eq!(local(7, HTTP).taken_by(other, None, false), Take::Unreached);
+    assert_eq!(
+        local(7, HTTP).taken_by(other, Some(HTTP), false),
+        Take::Unreached
+    );
+    let tls_grpc = any(GRPC).with_tls(true);
+    assert_eq!(tls_grpc.taken_by(me, None, false), Take::Unshared);
+    assert_eq!(tls_grpc.taken_by(me, Some(GRPC), false), Take::Unshared);
+    assert_eq!(tls_grpc.taken_by(me, None, true), Take::Place);
+    assert_eq!(tls_grpc.taken_by(me, Some(GRPC), true), Take::Place);
+    assert_eq!(
+        local(7, GRPC).with_tls(true).taken_by(other, None, false),
+        Take::Unreached
+    );
 }
 
 #[test]
@@ -297,7 +317,7 @@ fn a_worker_stands_in_for_another_where_it_takes_every_frame_the_other_takes() {
 fn merged_projection_builds_outside_write_lock() {
     let reach = ListReach::new([any(HTTP), any(HTTP), local(1, HTTP), local(2, HTTP)]);
     let mut hold = None;
-    let first = reach.project(GatewayId(1), Some(HTTP), None, &mut hold);
+    let first = reach.project(GatewayId(1), Some(HTTP), None, false, &mut hold);
     assert!(matches!(first, super::Projected::Narrowed(&[0, 1, 2], 0)));
     assert_eq!(reach.merges(), 1);
 
@@ -308,7 +328,7 @@ fn merged_projection_builds_outside_write_lock() {
         let worker = scope.spawn(|| {
             let mut other_hold = None;
             started.wait();
-            let got = reach.project(GatewayId(2), Some(HTTP), None, &mut other_hold);
+            let got = reach.project(GatewayId(2), Some(HTTP), None, false, &mut other_hold);
             match got {
                 super::Projected::Narrowed(places, undialed) => (places.to_vec(), undialed),
                 other => panic!("expected narrowed places, got {other:?}"),
@@ -375,6 +395,11 @@ impl ListReach {
 
     pub(crate) fn with_local_bounds(self, max_entries: usize, max_places: usize) -> Self {
         if let Some(local) = &self.local {
+            let mut table = local.merged.write();
+            table.max_entries = max_entries;
+            table.max_places = max_places;
+        }
+        if let Some(local) = &self.non_tls {
             let mut table = local.merged.write();
             table.max_entries = max_entries;
             table.max_places = max_places;

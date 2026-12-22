@@ -67,7 +67,9 @@ use crate::{
             self,
             grand_central_server::{GrandCentral, GrandCentralServer},
         },
-        protocol::{settings_digest, spec_once_applied, SpecState, WATCH_CAUGHT_UP},
+        protocol::{
+            settings_digest, spec_once_applied, SpecState, GRPC_TLS_ENTRY, WATCH_CAUGHT_UP,
+        },
         replication::{Log, NotLeading},
     },
     stages::registry::StageRegistry,
@@ -1103,7 +1105,16 @@ impl GrandCentral for Service {
         request: Request<Streaming<proto::DecideRequest>>,
     ) -> Result<Response<Self::DecideStream>, Status> {
         let principal = self.admit(Call::Decide, &request)?.clone();
-        let answers = decide::serve(Arc::clone(&self.shared), &principal, request.into_inner())?;
+        let dials_tls = request
+            .metadata()
+            .get(GRPC_TLS_ENTRY)
+            .is_some_and(|v| v == "1");
+        let answers = decide::serve(
+            Arc::clone(&self.shared),
+            &principal,
+            dials_tls,
+            request.into_inner(),
+        )?;
         Ok(Response::new(answers))
     }
 

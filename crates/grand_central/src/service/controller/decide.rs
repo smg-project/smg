@@ -197,12 +197,14 @@ pub(crate) struct Answers<S = Streaming<proto::DecideRequest>> {
     deciding: u32,
     own: Option<(proto::DecideAnswer, bool)>,
     ended: bool,
+    dials_tls: bool,
     _place: Place,
 }
 
 pub(crate) fn serve<S>(
     shared: Arc<Shared>,
     principal: &Principal,
+    dials_tls: bool,
     inbound: S,
 ) -> Result<Answers<S>, Status> {
     let gateway = principal.gateway();
@@ -256,6 +258,7 @@ pub(crate) fn serve<S>(
         deciding: 0,
         own: None,
         ended: false,
+        dials_tls,
         _place: place,
     })
 }
@@ -341,6 +344,9 @@ impl<S> Answers<S> {
         let speaks = self.presence.as_ref().map_or(0, Presence::speaks);
         if speaks < TAKES_TICKETS {
             request.say_no_ticket();
+        }
+        if self.dials_tls {
+            request.say_dials_tls();
         }
         if request.budget().is_zero() {
             let busy = deciders.busy(request.into_id(), Reason::BudgetGoneOnArrival);

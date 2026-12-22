@@ -74,6 +74,7 @@ pub(super) struct Shared {
     // Whether the host turned the saying of its breaker vetoes on
     // (`Link::say_breaker_vetoes`). It is never turned off.
     says_breaker: AtomicBool,
+    dials_grpc_tls: AtomicBool,
     pub(super) keys: Mutex<Keys>,
 }
 
@@ -239,6 +240,7 @@ impl Shared {
             gateways: watch::Sender::new(0),
             hashing: Arc::default(),
             says_breaker: AtomicBool::new(false),
+            dials_grpc_tls: AtomicBool::new(false),
             keys: Mutex::default(),
         })
     }
@@ -250,6 +252,14 @@ impl Shared {
 
     pub(super) fn state_breaker_settings(&self, settings: CircuitBreakerConfig) {
         self.state.lock().breaker = Some(settings);
+    }
+
+    pub(super) fn state_grpc_tls(&self, enabled: bool) {
+        self.dials_grpc_tls.store(enabled, Ordering::Relaxed);
+    }
+
+    pub(super) fn dials_grpc_tls(&self) -> bool {
+        self.dials_grpc_tls.load(Ordering::Relaxed)
     }
 
     pub(super) fn read_spec_from(&self, running: Arc<DigestInForce>) {

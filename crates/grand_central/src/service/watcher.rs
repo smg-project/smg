@@ -165,6 +165,7 @@ impl<G: Generation> Watcher<G> {
     /// only at a place its journal accepts ([`WatchPositionLost::Apart`] otherwise).
     #[must_use]
     pub fn new(store: Arc<MemoryStore>, objects: Arc<Objects<G>>) -> Self {
+        objects.follow_workers();
         objects.follow_overload();
         Self {
             store,

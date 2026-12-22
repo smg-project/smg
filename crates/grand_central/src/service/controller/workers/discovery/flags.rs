@@ -15,6 +15,7 @@ use rustls::{
     pki_types::{pem::PemObject, CertificateDer},
     RootCertStore,
 };
+use smg_grpc_client::GrpcTlsConfig;
 use smg_service_discovery::{
     ConsulDiscoveryConfig, DiscoveryConfig, DiscoveryConfigError, FileDiscoveryConfig,
     KubernetesDiscoveryConfig, ModelIdSource, Roles, SlurmDiscoveryConfig,
@@ -216,18 +217,20 @@ pub(crate) struct DiscoveryFlags {
     #[arg(long, help_heading = "Service Discovery")]
     api_key_file: Option<PathBuf>,
 
-    /// Client certificate (PEM) presented to discovered workers for mTLS;
-    /// with --client-key-path, both or neither
+    /// Client certificate (PEM) presented to discovered HTTP workers for mTLS,
+    /// and to discovered `grpcs://` workers when `--ca-cert-paths` is also set;
+    /// with `--client-key-path`, both or neither
     #[arg(long, help_heading = "Service Discovery")]
     client_cert_path: Option<PathBuf>,
 
     /// Client private key (PEM) for mTLS with discovered workers; with
-    /// --client-cert-path
+    /// `--client-cert-path`
     #[arg(long, help_heading = "Service Discovery")]
     client_key_path: Option<PathBuf>,
 
-    /// CA certificates (PEM) the discovered workers' TLS certificates are
-    /// verified against; several paths per flag, and the flag repeats
+    /// CA certificates (PEM) discovered workers' TLS certificates are verified
+    /// against (beside host roots for HTTP; sole trust roots turning on TLS for
+    /// `grpcs://`); several paths per flag, and the flag repeats
     #[arg(long, num_args = 0.., help_heading = "Service Discovery")]
     ca_cert_paths: Vec<PathBuf>,
 }
@@ -282,6 +285,24 @@ impl ClientTls {
         } else {
             "--ca-cert-paths"
         }
+    }
+
+    pub(super) fn grpc_tls(&self) -> Result<Option<GrpcTlsConfig>, ConfigError> {
+        if self.ca_certificates.is_empty() {
+            return Ok(None);
+        }
+        GrpcTlsConfig::from_pem(&self.ca_certificates, self.identity.as_deref())
+            .map(Some)
+            .map_err(|error| {
+                let flag = if self.identity.is_some()
+                    && GrpcTlsConfig::from_pem(&self.ca_certificates, None).is_ok()
+                {
+                    "--client-cert-path"
+                } else {
+                    "--ca-cert-paths"
+                };
+                refuse(flag, error.to_string())
+            })
     }
 }
 
@@ -693,6 +714,10 @@ fn read_ca(path: &Path) -> Result<Vec<u8>, ConfigError> {
     if roots.is_empty() {
         return Err(bad_file("the file holds no certificate"));
     }
+    GrpcTlsConfig::from_pem(std::slice::from_ref(&pem), None).map_err(|error| {
+        let detail = error.to_string();
+        bad_file(detail.strip_prefix("CA bundle #0: ").unwrap_or(&detail))
+    })?;
     Ok(pem)
 }
 

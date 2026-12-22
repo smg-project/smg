@@ -151,6 +151,10 @@ impl Link {
         self.shared.state_breaker_settings(settings);
     }
 
+    pub(crate) fn state_grpc_tls(&self, enabled: bool) {
+        self.shared.state_grpc_tls(enabled);
+    }
+
     pub(crate) fn read_spec_from(&self, running: Arc<DigestInForce>) {
         self.shared.read_spec_from(running);
     }
@@ -186,7 +190,8 @@ impl Link {
         // Kept now: a decide stream that fails to open starts no session.
         shared.welcomed(session, term, gateways, &welcome.hashing);
         let requests = shared.decide_requests(session, requests);
-        let decisions = Decide::opened(&mut stub, requests, ANSWER_WAIT).await?;
+        let decisions =
+            Decide::opened(&mut stub, requests, shared.dials_grpc_tls(), ANSWER_WAIT).await?;
         match shared.start(session, welcome, term, controller, decisions) {
             Some(_) => Ok(()),
             None => Err(shared.unstarted(session)),

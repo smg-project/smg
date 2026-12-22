@@ -1053,3 +1053,48 @@ fn a_ca_file_is_held_to_whole_certificates_and_refused_with_its_path() -> Result
     assert_eq!(kept.ca_certificates(), [bundle.as_bytes()]);
     Ok(())
 }
+
+#[test]
+fn a_ca_file_with_bad_pem_framing_is_refused_with_its_path() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let path = |name: &str| {
+        let path = dir.path().join(name);
+        path.to_str().expect("a UTF-8 path").to_owned()
+    };
+    let authority = Authority::mint("framing");
+    let (client, key) = authority.issue("client");
+    let (cert_path, key_path) = (path("client.pem"), path("client-key.pem"));
+    fs::write(&cert_path, &client)?;
+    fs::write(&key_path, &key)?;
+    let identity = [
+        "--client-cert-path",
+        &cert_path,
+        "--client-key-path",
+        &key_path,
+    ];
+    let bad = path("non-utf8-ca.pem");
+    fs::write(&bad, [authority.pem.as_bytes(), b"\xff\n"].concat())?;
+
+    for beside in [&[][..], &identity[..]] {
+        let mut args = vec!["--discovery-provider", "file", "--discovery-file", "w.json"];
+        args.extend(beside);
+        args.extend(["--ca-cert-paths", &bad]);
+        let error = parse(&args)?
+            .configured(|_| None)
+            .expect_err("non-UTF-8 CA PEM must be refused at read_ca");
+        assert!(
+            matches!(&error, ConfigError::DiscoveryFlag { flag, .. } if *flag == "--ca-cert-paths"),
+            "{args:?}: {error:?}"
+        );
+        let text = error.to_string();
+        assert!(
+            text.contains(&bad),
+            "refusal must name the CA file path: {text}"
+        );
+        assert!(
+            !text.contains("CA bundle #"),
+            "refusal must not report a 0-based bundle index: {text}"
+        );
+    }
+    Ok(())
+}

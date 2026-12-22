@@ -19,6 +19,7 @@ use crate::{engine::view::WireModes, store::Reachability};
 pub(crate) struct Reach {
     pub(crate) wires: WireModes,
     pub(crate) from: Reachability,
+    pub(crate) tls: bool,
 }
 
 #[cfg(any(test, feature = "follower", feature = "controller"))]
@@ -34,17 +35,24 @@ impl Reach {
         Self {
             wires: row.wire_modes,
             from: row.reachable_from,
+            tls: false,
         }
     }
 
+    pub(crate) const fn with_tls(mut self, tls: bool) -> Self {
+        self.tls = tls;
+        self
+    }
+
     #[cfg(any(test, feature = "follower", feature = "controller"))]
-    fn taken_by(self, gateway: GatewayId, wires: Option<WireModes>) -> Take {
+    fn taken_by(self, gateway: GatewayId, wires: Option<WireModes>, dials_tls: bool) -> Take {
         let dials = match self.from {
             Reachability::Any => true,
             Reachability::Gateway(only) => only == gateway,
         };
         if dials {
-            let shares = wires.is_none_or(|wires| self.wires.intersects(wires));
+            let shares =
+                (dials_tls || !self.tls) && wires.is_none_or(|wires| self.wires.intersects(wires));
             if shares {
                 Take::Place
             } else {
@@ -58,7 +66,7 @@ impl Reach {
     /// A veto outlives the frame it was said behind, so the frame at hand is not what is asked.
     #[cfg(any(test, feature = "follower"))]
     pub(crate) fn stands_in_for(self, other: Self, gateway: GatewayId) -> bool {
-        let place = |wires: Option<WireModes>| self.taken_by(gateway, wires) == Take::Place;
+        let place = |wires: Option<WireModes>| self.taken_by(gateway, wires, true) == Take::Place;
         let stated = |wire: &WireModes| other.wires.intersects(*wire);
         let alone = (0..WIRE_SETS.trailing_zeros()).map(|bit| WireModes::from_bits(1 << bit));
         place(None) && alone.filter(stated).all(|wire| place(Some(wire)))
@@ -74,15 +82,18 @@ fn wire_miss(wires: WireModes) -> u8 {
     (0..WIRE_SETS).fold(0, |h, m| h | (u8::from(wires.bits() & m == 0) << m))
 }
 
-fn scan_workers(workers: impl IntoIterator<Item = Reach>) -> (Box<[Reach]>, bool, WireModes, u8) {
+fn scan_workers(
+    workers: impl IntoIterator<Item = Reach>,
+) -> (Box<[Reach]>, bool, bool, WireModes, u8) {
     let workers: Box<[Reach]> = workers.into_iter().collect();
-    let (mut locals, mut or, mut miss) = (false, WireModes::NONE, 0_u8);
+    let (mut locals, mut has_tls, mut or, mut miss) = (false, false, WireModes::NONE, 0_u8);
     for worker in &workers {
         locals |= worker.from != Reachability::Any;
+        has_tls |= worker.tls;
         or = or.union(worker.wires);
         miss |= wire_miss(worker.wires);
     }
-    (workers, locals, or, miss)
+    (workers, locals, has_tls, or, miss)
 }
 
 #[cfg(all(test, feature = "controller"))]
@@ -302,10 +313,13 @@ mod cache {
     }
 
     impl LocalReach {
-        pub(super) fn of(workers: &[Reach], eager: bool) -> Self {
+        pub(super) fn of(workers: &[Reach], eager: bool, keep: impl Fn(Reach) -> bool) -> Self {
             let mut any = WireSet::default();
             let mut owners = FxHashMap::<GatewayId, WireSet>::default();
             for (place, w) in (0_u32..).zip(workers.iter()) {
+                if !keep(*w) {
+                    continue;
+                }
                 match w.from {
                     Reachability::Any => any.push(place, w.wires),
                     Reachability::Gateway(gw) => owners.entry(gw).or_default().push(place, w.wires),
@@ -340,23 +354,28 @@ mod cache {
             reach: &ListReach,
             gateway: GatewayId,
             wires: Option<WireModes>,
+            reachable: Option<usize>,
             hold: &'a mut Option<Arc<[u32]>>,
         ) -> Projected<'a> {
+            if reachable == Some(0) {
+                return Projected::Unreached;
+            }
             let (any, any_u, any_s) = self.any.places(&reach.workers, wires);
             let Some(owner) = self.owners.get(&gateway) else {
-                return if self.any.all.is_empty() {
+                let undialed = reachable.map_or(any_u, |n| (n - any.len()) as u64);
+                return if reachable.is_none() && self.any.all.is_empty() {
                     Projected::Unreached
                 } else if any.is_empty() {
-                    Projected::Emptied(WIRES, any_u)
+                    Projected::Emptied(WIRES, undialed)
                 } else {
-                    Projected::Narrowed(any, any_u)
+                    Projected::Narrowed(any, undialed)
                 };
             };
             let (own, own_u, own_s) = owner.places(&reach.workers, wires);
-            if any.len() + own.len() == reach.workers.len() {
+            if reachable.is_none() && any.len() + own.len() == reach.workers.len() {
                 return Projected::Whole;
             }
-            let undialed = any_u + own_u;
+            let undialed = reachable.map_or(any_u + own_u, |n| (n - any.len() - own.len()) as u64);
             match (any.is_empty(), own.is_empty()) {
                 (true, true) => Projected::Emptied(WIRES, undialed),
                 (true, false) => Projected::Narrowed(own, undialed),
@@ -389,6 +408,8 @@ pub(crate) struct ListReach {
     by_wire: cache::WireSlices,
     #[cfg(feature = "controller")]
     local: Option<Box<cache::LocalReach>>,
+    #[cfg(feature = "controller")]
+    non_tls: Option<Box<cache::LocalReach>>,
     #[cfg(all(test, feature = "controller"))]
     stats: [AtomicU64; 2],
 }
@@ -417,13 +438,21 @@ impl ListReach {
         }
         #[cfg(not(feature = "controller"))]
         {
-            let (workers, locals, _, miss) = scan_workers(workers);
+            let (workers, locals, _, _, miss) = scan_workers(workers);
             Self {
                 workers,
                 locals,
                 dialed_whole: !miss & ALL_WIRE_BITS,
             }
         }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn non_tls_addr(&self) -> Option<usize> {
+        const _: () = assert!(align_of::<cache::LocalReach>() >= WIRE_SETS as usize);
+        self.non_tls
+            .as_deref()
+            .map(|p| std::ptr::from_ref(p).addr())
     }
 
     #[cfg_attr(
@@ -456,8 +485,9 @@ impl ListReach {
     }
 
     fn build(workers: impl IntoIterator<Item = Reach>, eager: bool) -> Self {
-        let (workers, locals, or, miss) = scan_workers(workers);
-        let local = locals.then(|| Box::new(cache::LocalReach::of(&workers, eager)));
+        let (workers, locals, has_tls, or, miss) = scan_workers(workers);
+        let local = locals.then(|| Box::new(cache::LocalReach::of(&workers, eager, |_| true)));
+        let non_tls = has_tls.then(|| Box::new(cache::LocalReach::of(&workers, eager, |w| !w.tls)));
         let mut this = Self {
             workers,
             locals,
@@ -465,6 +495,7 @@ impl ListReach {
             or,
             by_wire: Default::default(),
             local,
+            non_tls,
             #[cfg(test)]
             stats: Default::default(),
         };
@@ -481,18 +512,29 @@ impl ListReach {
 
     #[inline]
     pub(crate) fn is_staged(&self) -> bool {
-        self.local
+        let main = self
+            .local
             .as_ref()
-            .map_or_else(|| self.by_wire.is_staged(), |l| l.is_staged())
+            .map_or_else(|| self.by_wire.is_staged(), |l| l.is_staged());
+        main && self
+            .non_tls
+            .as_deref()
+            .is_none_or(cache::LocalReach::is_staged)
     }
 
     #[inline]
-    pub(crate) fn takes(&self, place: u32, gateway: GatewayId, wires: Option<WireModes>) -> bool {
+    pub(crate) fn takes(
+        &self,
+        place: u32,
+        gateway: GatewayId,
+        wires: Option<WireModes>,
+        dials_tls: bool,
+    ) -> bool {
         #[cfg(test)]
         self.stats[1].fetch_add(1, Ordering::Relaxed);
         self.workers
             .get(place as usize)
-            .is_some_and(|worker| worker.taken_by(gateway, wires) == Take::Place)
+            .is_some_and(|worker| worker.taken_by(gateway, wires, dials_tls) == Take::Place)
     }
 
     #[inline]
@@ -501,6 +543,7 @@ impl ListReach {
         gateway: GatewayId,
         wires: Option<WireModes>,
         subset: Option<u32>,
+        dials_tls: bool,
         hold: &'a mut Option<Arc<[u32]>>,
     ) -> Projected<'a> {
         if subset == Some(0) {
@@ -512,8 +555,16 @@ impl ListReach {
                 _ => Projected::Emptied(SUBSET_HINT, 0),
             };
         }
+        if !dials_tls {
+            if let Some(plain) = &self.non_tls {
+                let reachable = self.local.as_deref().map_or(self.workers.len(), |all| {
+                    all.any.all.len() + all.owners.get(&gateway).map_or(0, |o| o.all.len())
+                });
+                return plain.project(self, gateway, wires, Some(reachable), hold);
+            }
+        }
         if let Some(local) = &self.local {
-            return local.project(self, gateway, wires, hold);
+            return local.project(self, gateway, wires, None, hold);
         }
         let Some(wires) = wires.filter(|&w| !self.whole(Some(w))) else {
             return Projected::Whole;

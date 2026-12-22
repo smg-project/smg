@@ -1084,3 +1084,52 @@ async fn a_standalone_host_ignores_worker_kv_block_size() {
     assert_eq!(facts.block_size, SPEC_BLOCK);
     task.abort();
 }
+
+#[tokio::test(start_paused = true)]
+async fn undialed_grpcs_rows_add_no_excluded_ids_to_asked_frames() {
+    use smg_worker::UNKNOWN_MODEL_ID;
+
+    let mut peer = Peer::new(9);
+    peer.read_hello().await;
+    let host = Host::of(preset("round_robin"), 1, &peer);
+    host.objects.follow_as(gateway_id("gw-no-tls"));
+    for i in 0..8 {
+        let url = format!("grpcs://10.0.0.{}:50051", i + 1);
+        host.objects.upsert(
+            &host.store,
+            WorkerFacts {
+                key: url.clone(),
+                engine: url,
+                incarnation: 1,
+                wire_modes: WireModes::GRPC,
+                models: vec![MODEL.to_owned()],
+                dp_size: 1,
+                ..WorkerFacts::default()
+            },
+            Registrant::Control,
+        );
+    }
+
+    let named_req = PlaceRequest {
+        request_id: Some("a"),
+        ..host.request()
+    };
+    let named = host.frame(&mut peer, &named_req);
+    assert_eq!(
+        named.constraints.map(|c| c.excluded),
+        Some(Vec::new()),
+        "named ask must not serialize excluded IDs for undialed grpcs:// workers"
+    );
+
+    let wildcard = PlaceRequest {
+        request_id: Some("b"),
+        model: UNKNOWN_MODEL_ID,
+        ..host.request()
+    };
+    let sent = host.frame(&mut peer, &wildcard);
+    assert_eq!(
+        sent.constraints.map(|c| c.excluded),
+        Some(Vec::new()),
+        "wildcard ask must not serialize excluded IDs for undialed grpcs:// workers"
+    );
+}

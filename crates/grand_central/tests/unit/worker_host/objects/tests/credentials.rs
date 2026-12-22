@@ -236,6 +236,192 @@ fn a_row_that_states_http2_is_dialed_so_under_its_hosts_own_switch() {
 }
 
 #[test]
+fn a_found_rows_object_takes_the_hosts_found_connector_and_no_other_row_does() {
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use smg_worker::{
+        connection::engine::{EngineConnection, EngineConnector, ZmqLink},
+        worker::RuntimeType,
+    };
+
+    #[derive(Debug)]
+    struct StubConnector(bool);
+
+    #[async_trait]
+    impl EngineConnector for StubConnector {
+        async fn connect_grpc(
+            &self,
+            _: &str,
+            _: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("stub".to_owned())
+        }
+
+        async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("stub".to_owned())
+        }
+
+        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+            Err("stub".to_owned())
+        }
+
+        fn supports_tls(&self) -> bool {
+            self.0
+        }
+    }
+
+    let plain: Arc<dyn EngineConnector> = Arc::new(StubConnector(false));
+    let found: Arc<dyn EngineConnector> = Arc::new(StubConnector(true));
+    let registry = Arc::new(WorkerRegistry::<Members>::new());
+    let objects = Objects::new(Arc::clone(&registry))
+        .with_connector(Arc::clone(&plain))
+        .with_found_connector(Arc::clone(&found));
+    #[cfg(feature = "discovery")]
+    assert!(Arc::ptr_eq(&objects.registration_connector(), &found));
+    let store = MemoryStore::new();
+    let stranger = Registrant::provider("cluster", C).expect("a whole maker");
+    for (url, maker) in [
+        (A, found_by_discovery(A)),
+        (B, Registrant::Control),
+        (C, stranger),
+    ] {
+        let stated = WorkerFacts {
+            wire_modes: WireModes::GRPC,
+            ..facts(url, 1)
+        };
+        objects.upsert(&store, stated, maker);
+    }
+    let conn_of = |url: &str| {
+        registry
+            .get_by_url(url)
+            .expect("an object")
+            .engine_connector()
+            .expect("a connector")
+    };
+    assert!(Arc::ptr_eq(&conn_of(A), &found));
+    assert!(Arc::ptr_eq(&conn_of(B), &plain));
+    assert!(Arc::ptr_eq(&conn_of(C), &plain));
+}
+
+#[test]
+fn a_follower_without_tls_keeps_grpcs_rows_out_of_its_registry_and_tracks_them_as_undialed() {
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use smg_worker::{
+        connection::engine::{EngineConnection, EngineConnector, ZmqLink},
+        worker::RuntimeType,
+    };
+
+    #[derive(Debug)]
+    struct StubConnector(bool);
+
+    #[async_trait]
+    impl EngineConnector for StubConnector {
+        async fn connect_grpc(
+            &self,
+            _: &str,
+            _: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("stub".to_owned())
+        }
+
+        async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("stub".to_owned())
+        }
+
+        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+            Err("stub".to_owned())
+        }
+
+        fn supports_tls(&self) -> bool {
+            self.0
+        }
+    }
+
+    let grpcs = "grpcs://10.0.0.1:50051";
+    let plain_grpc = "grpc://10.0.0.2:50051";
+    let https_http = "https://10.0.0.3:8443";
+    let row_facts = |url: &str, wire_modes, model: &str, incarnation| WorkerFacts {
+        key: url.to_owned(),
+        engine: url.to_owned(),
+        incarnation,
+        wire_modes,
+        models: vec![model.to_owned()],
+        dp_size: 1,
+        ..WorkerFacts::default()
+    };
+
+    let registry = Arc::new(WorkerRegistry::<Members>::new());
+    let objects =
+        Objects::new(Arc::clone(&registry)).with_connector(Arc::new(StubConnector(false)));
+    objects.follow_as(GatewayId(7));
+    let store = MemoryStore::new();
+
+    let tls_row = objects
+        .upsert(
+            &store,
+            row_facts(grpcs, WireModes::GRPC, "served", 1),
+            found_by_discovery(grpcs),
+        )
+        .expect("grpcs row written");
+    let MembershipChange::Registered { id: tls_id } = tls_row else {
+        panic!("expected Registered, got {tls_row:?}");
+    };
+    objects.upsert(
+        &store,
+        row_facts(plain_grpc, WireModes::GRPC, "served", 1),
+        found_by_discovery(plain_grpc),
+    );
+    objects.upsert(
+        &store,
+        row_facts(https_http, WireModes::HTTP, "served", 1),
+        found_by_discovery(https_http),
+    );
+
+    assert!(registry.get_by_url(grpcs).is_none());
+    assert!(registry.get_by_url(plain_grpc).is_some());
+    assert!(registry.get_by_url(https_http).is_some());
+    assert!(!objects.supports_grpc_tls());
+
+    let mut restated = objects.row_under(grpcs).expect("held alone");
+    restated.admitted_at += Duration::from_secs(1);
+    objects.restate(&restated);
+    assert!(registry.get_by_url(grpcs).is_none());
+
+    let replaced = objects
+        .upsert(
+            &store,
+            row_facts(grpcs, WireModes::GRPC, "served", 2),
+            found_by_discovery(grpcs),
+        )
+        .expect("grpcs row replaced");
+    let MembershipChange::Replaced { new: tls_id2, .. } = replaced else {
+        panic!("expected Replaced, got {replaced:?}");
+    };
+    assert!(registry.get_by_url(grpcs).is_none());
+
+    let rev = objects.row_under(grpcs).expect("new row").revision;
+    objects.remove(&store, tls_id2, rev);
+    assert!(registry.get_id_by_url_or_reservation(grpcs).is_none());
+
+    let tls_registry = Arc::new(WorkerRegistry::<Members>::new());
+    let tls_objects =
+        Objects::new(Arc::clone(&tls_registry)).with_connector(Arc::new(StubConnector(true)));
+    tls_objects.follow_as(GatewayId(8));
+    let tls_store = MemoryStore::new();
+    tls_objects.upsert(
+        &tls_store,
+        row_facts(grpcs, WireModes::GRPC, "served", 1),
+        found_by_discovery(grpcs),
+    );
+    assert!(tls_registry.get_by_url(grpcs).is_some());
+    assert!(tls_objects.supports_grpc_tls());
+    let _ = tls_id;
+}
+
+#[test]
 fn http2_probe_client_selects_only_discovered_clear_text_http2_rows_not_already_dialing_http2() {
     const TLS: &str = "https://tls:8000";
     let answered = |key, http_version| WorkerFacts {

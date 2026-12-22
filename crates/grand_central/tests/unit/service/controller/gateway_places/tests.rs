@@ -43,6 +43,7 @@ fn any(wires: WireModes) -> Reach {
     Reach {
         wires,
         from: Reachability::Any,
+        tls: false,
     }
 }
 
@@ -50,6 +51,7 @@ fn local(gateway: GatewayId, wires: WireModes) -> Reach {
     Reach {
         wires,
         from: Reachability::Gateway(gateway),
+        tls: false,
     }
 }
 
@@ -58,6 +60,14 @@ fn plain(gateway: GatewayId) -> Asking {
         gateway,
         wires: None,
         subset: None,
+        dials_tls: false,
+    }
+}
+
+fn with_tls(asking: Asking) -> Asking {
+    Asking {
+        dials_tls: true,
+        ..asking
     }
 }
 
@@ -563,5 +573,199 @@ fn measure_round(workers: usize, asks: usize, elsewhere: usize, (gateways, turn)
             }
             assert_eq!(std::hint::black_box(read), asks * workers);
         },
+    );
+}
+
+#[test]
+fn non_tls_views_are_precomputed_per_generation_and_borrowed_without_scanning() {
+    use std::ptr;
+
+    let mut frame = Checked::new(proto::DecideRequest {
+        request_id: vec![1],
+        facts: Some(proto::RequestFacts {
+            model: MODEL.to_owned(),
+            ..proto::RequestFacts::default()
+        }),
+        ..proto::DecideRequest::default()
+    })
+    .expect("valid frame");
+    assert!(!Asking::of(ASKER, &frame).dials_tls);
+    frame.say_dials_tls();
+    assert!(Asking::of(ASKER, &frame).dials_tls);
+
+    let _ = ListReach::take_wire_index_builds();
+    let reach = ListReach::new([any(GRPC).with_tls(true), any(HTTP), any(GRPC)]);
+    assert!(reach.non_tls_addr().is_some());
+    assert!(reach.is_staged());
+    assert!(ListReach::take_wire_index_builds() >= 1);
+
+    let (mut first, mut second) = (GatewayPlaces::default(), GatewayPlaces::default());
+    let Taken::Held(a) = first.taken(&reach, plain(ASKER), std::iter::empty()) else {
+        panic!("expected non-TLS narrowed places");
+    };
+    let Taken::Held(b) = second.taken(&reach, plain(OTHER), std::iter::empty()) else {
+        panic!("expected non-TLS narrowed places");
+    };
+    let (a, b) = (a.places.expect("narrowed"), b.places.expect("narrowed"));
+    assert_eq!(a, &[1, 2]);
+    assert_eq!(b, &[1, 2]);
+    assert!(
+        ptr::eq(a.as_ptr(), b.as_ptr()),
+        "repeated non-TLS asks must borrow one precomputed generation slice"
+    );
+    assert_eq!((first.undialed(), second.undialed()), (1, 1));
+
+    let Taken::Held(grpc_a) = first.taken(&reach, stating(ASKER, GRPC), std::iter::empty()) else {
+        panic!("expected non-TLS GRPC places");
+    };
+    let Taken::Held(grpc_b) = second.taken(&reach, stating(OTHER, GRPC), std::iter::empty()) else {
+        panic!("expected non-TLS GRPC places");
+    };
+    let (grpc_a, grpc_b) = (
+        grpc_a.places.expect("narrowed"),
+        grpc_b.places.expect("narrowed"),
+    );
+    assert_eq!(grpc_a, &[2]);
+    assert!(ptr::eq(grpc_a.as_ptr(), grpc_b.as_ptr()));
+    assert_eq!(first.undialed(), 2);
+
+    assert_eq!(
+        Answer::from(first.taken(&reach, stating(ASKER, HTTP), std::iter::empty())),
+        held(Some(&[1]), &[], &[])
+    );
+    assert_eq!(first.undialed(), 2);
+    assert_eq!(
+        Answer::from(first.taken(&reach, with_tls(plain(ASKER)), std::iter::empty())),
+        whole()
+    );
+    assert_eq!(first.undialed(), 0);
+    assert_eq!(
+        Answer::from(first.taken(&reach, with_tls(stating(ASKER, GRPC)), std::iter::empty())),
+        held(Some(&[0, 2]), &[], &[])
+    );
+    assert_eq!(first.undialed(), 1);
+    assert_eq!(
+        (ListReach::take_wire_index_builds(), reach.takes_calls()),
+        (0, 0),
+        "request path must not build wire indexes or scan workers"
+    );
+
+    let all_tls = ListReach::new([any(GRPC).with_tls(true)]);
+    assert_eq!(
+        Answer::from(first.taken(&all_tls, plain(ASKER), std::iter::empty())),
+        Answer::Emptied(WIRES)
+    );
+    assert_eq!(first.undialed(), 1);
+    assert_eq!(
+        Answer::from(first.taken(&all_tls, with_tls(plain(ASKER)), std::iter::empty())),
+        whole()
+    );
+
+    let mixed_local = ListReach::new([
+        any(GRPC).with_tls(true),
+        local(ASKER, GRPC).with_tls(true),
+        local(ASKER, GRPC),
+        any(HTTP),
+        local(OTHER, GRPC),
+    ]);
+    assert_eq!(
+        Answer::from(first.taken(&mixed_local, plain(ASKER), std::iter::empty())),
+        held(Some(&[2, 3]), &[], &[])
+    );
+    assert_eq!(first.undialed(), 2);
+    assert_eq!(
+        Answer::from(first.taken(&mixed_local, stating(ASKER, GRPC), std::iter::empty())),
+        held(Some(&[2]), &[], &[])
+    );
+    assert_eq!(first.undialed(), 3);
+    assert_eq!(
+        Answer::from(first.taken(&mixed_local, plain(GatewayId(99)), std::iter::empty())),
+        held(Some(&[3]), &[], &[])
+    );
+    assert_eq!(first.undialed(), 1);
+    assert_eq!(
+        Answer::from(first.taken(&mixed_local, with_tls(plain(ASKER)), std::iter::empty())),
+        held(Some(&[0, 1, 2, 3]), &[], &[])
+    );
+    assert_eq!(first.undialed(), 0);
+
+    let foreign_tls = ListReach::new([local(OTHER, GRPC).with_tls(true)]);
+    assert_eq!(
+        Answer::from(first.taken(&foreign_tls, plain(ASKER), std::iter::empty())),
+        Answer::Unreached
+    );
+    assert_eq!(first.undialed(), 0);
+    assert_eq!(
+        Answer::from(first.taken(&foreign_tls, plain(OTHER), std::iter::empty())),
+        Answer::Emptied(WIRES)
+    );
+    assert_eq!(first.undialed(), 1);
+}
+
+#[test]
+fn joins_cache_separates_non_tls_and_tls_veto_views_for_one_gateway() {
+    use smg_worker::registry::Generation;
+
+    let now = Instant::now();
+    let until = Some(now + Duration::from_secs(60));
+    let store = MemoryStore::new();
+    let tls_id = store
+        .upsert(WorkerFacts {
+            key: "grpcs://tls:50051".to_owned(),
+            engine: "grpcs://tls:50051".to_owned(),
+            role: Role::Single,
+            models: vec![MODEL.to_owned()],
+            dp_size: 1,
+            wire_modes: GRPC,
+            ..WorkerFacts::default()
+        })
+        .id();
+    let plain_id = store
+        .upsert(WorkerFacts {
+            key: "grpc://plain:50051".to_owned(),
+            engine: "grpc://plain:50051".to_owned(),
+            role: Role::Single,
+            models: vec![MODEL.to_owned()],
+            dp_size: 1,
+            wire_modes: GRPC,
+            ..WorkerFacts::default()
+        })
+        .id();
+    assert_eq!(
+        store.gateway_veto_noted(ASKER, tls_id, until, until, false, now),
+        VetoWrite::Written
+    );
+    assert_eq!(
+        store.gateway_veto_noted(ASKER, plain_id, until, None, false, now),
+        VetoWrite::Written
+    );
+    let world = store.snapshot();
+    let vetoes = world.gateway_vetoes(ASKER);
+    let members = Arc::new(Members::of(Arc::new([])));
+    let mut ids = vec![(tls_id, 0), (plain_id, 1)];
+    ids.sort_unstable_by_key(|&(id, _)| id);
+    let list = Listed {
+        of: &members,
+        ids: &ids,
+    };
+    let reach = ListReach::new([any(GRPC).with_tls(true), any(GRPC)]);
+    let (mut buffers, mut joins) = (GatewayPlaces::default(), Joins::default());
+
+    for _ in 0..3 {
+        let non_tls = buffers.taken_under(&mut joins, &reach, plain(ASKER), vetoes, list, now);
+        assert_eq!(Answer::from(non_tls), held(Some(&[1]), &[1], &[]));
+        let tls = buffers.taken_under(
+            &mut joins,
+            &reach,
+            with_tls(plain(ASKER)),
+            vetoes,
+            list,
+            now,
+        );
+        assert_eq!(Answer::from(tls), held(None, &[0, 1], &[0]));
+    }
+    assert_eq!(
+        joins.made, 2,
+        "one cached join per TLS capability without collision"
     );
 }

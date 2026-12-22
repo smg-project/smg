@@ -685,6 +685,7 @@ fn by_hand(bed: &Bed) -> (Frames, impl Stream<Item = super::Out> + Unpin) {
     match serve(
         Arc::clone(&bed.shared),
         &told(NAME),
+        false,
         ReceiverStream::new(inbound),
     ) {
         Ok(stream) => (frames, stream),
@@ -837,6 +838,7 @@ async fn a_decision_made_leaves_before_an_answer_of_the_streams_own() {
     let mut stream = match serve(
         Arc::clone(&bed.shared),
         &gateway,
+        false,
         ReceiverStream::new(inbound),
     ) {
         Ok(stream) => stream,
@@ -902,6 +904,7 @@ async fn two_queued_of(
     let mut stream = match serve(
         Arc::clone(&bed.shared),
         &gateway,
+        false,
         ReceiverStream::new(inbound),
     ) {
         Ok(stream) => stream,

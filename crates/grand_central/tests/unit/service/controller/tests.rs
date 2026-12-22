@@ -882,6 +882,7 @@ async fn a_serve_that_leaves_by_an_error_ends_a_decide_stream_still_open() {
     let open = decide::serve(
         Arc::clone(&controller.shared),
         &told("gateway-a"),
+        false,
         ReceiverStream::new(inbound),
     );
     let Ok(open) = open else {

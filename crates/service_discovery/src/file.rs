@@ -8,11 +8,11 @@ use std::{
     time::Duration,
 };
 
-use openai_protocol::worker::{WorkerInfo, WorkerType};
+use openai_protocol::worker::{WorkerInfo, WorkerSpec, WorkerType};
 use serde::{Deserialize, Serialize};
 use smg_worker::identity::{
     endpoint::{Endpoint, EndpointKey},
-    url_door::listed_worker_url_refusal,
+    url_door::{listed_worker_url_refusal_under, DoorSettings},
 };
 use tokio::{sync::mpsc, task, time};
 use tracing::{info, warn};
@@ -155,9 +155,9 @@ pub fn export_manifest(workers: &[WorkerInfo]) -> Manifest {
 }
 
 impl ManifestWorker {
-    fn into_worker(self, roles: Roles) -> Result<DiscoveredWorker, String> {
+    fn into_worker(self, roles: Roles, door: DoorSettings) -> Result<DiscoveredWorker, String> {
         let written = self.url.trim();
-        if let Some(reason) = listed_worker_url_refusal(written) {
+        if let Some(reason) = listed_worker_url_refusal_under(written, door) {
             return Err(format!("invalid url: {reason}"));
         }
         let endpoint = Endpoint::parse(&self.url).map_err(|e| format!("invalid url: {e}"))?;
@@ -165,7 +165,7 @@ impl ManifestWorker {
         // the check ignores under `http` and `https` alone.
         let kept = endpoint.render();
         let kept_refusal = (kept != written)
-            .then(|| listed_worker_url_refusal(&kept))
+            .then(|| listed_worker_url_refusal_under(&kept, door))
             .flatten();
         if let Some(reason) = kept_refusal {
             return Err(format!("invalid url: {reason}"));
@@ -222,7 +222,17 @@ fn takes_bootstrap_port(worker_type: WorkerType) -> bool {
     matches!(worker_type, WorkerType::Encode | WorkerType::Prefill)
 }
 
+#[cfg(test)]
 fn parse_manifest(bytes: &[u8], roles: Roles) -> Result<Vec<DiscoveredWorker>, String> {
+    parse_manifest_under(bytes, roles, DoorSettings::default(), |_| {})
+}
+
+fn parse_manifest_under(
+    bytes: &[u8],
+    roles: Roles,
+    door: DoorSettings,
+    stamp: impl Fn(&mut WorkerSpec),
+) -> Result<Vec<DiscoveredWorker>, String> {
     let ManifestVersion { version } = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     if version != MANIFEST_VERSION {
         return Err(format!(
@@ -236,8 +246,13 @@ fn parse_manifest(bytes: &[u8], roles: Roles) -> Result<Vec<DiscoveredWorker>, S
     let mut endpoints: HashMap<EndpointKey, String> = HashMap::new();
     for (index, record) in manifest.workers.into_iter().enumerate() {
         let worker = record
-            .into_worker(roles)
+            .into_worker(roles, door)
             .map_err(|reason| format!("workers[{index}]: {reason}"))?;
+        let mut probe = WorkerSpec::new(worker.endpoint.render());
+        stamp(&mut probe);
+        if let Err(reason) = probe.check_key() {
+            return Err(format!("workers[{index}]: {reason}"));
+        }
         if !ids.insert(worker.discovery_id.clone()) {
             let defaulted = worker.discovery_id == worker.endpoint.redacted()
                 && !endpoints.contains_key(&worker.endpoint.key());
@@ -284,7 +299,11 @@ impl SnapshotError for ManifestError {
     }
 }
 
-async fn read_manifest(config: &FileProviderConfig) -> Result<DesiredState, ManifestError> {
+async fn read_manifest(
+    config: &FileProviderConfig,
+    door: DoorSettings,
+    host: &dyn DiscoveryHost,
+) -> Result<DesiredState, ManifestError> {
     let path = || config.path.display().to_string();
     let bytes =
         tokio::fs::read(&config.path)
@@ -293,8 +312,8 @@ async fn read_manifest(config: &FileProviderConfig) -> Result<DesiredState, Mani
                 path: path(),
                 source,
             })?;
-    let workers =
-        parse_manifest(&bytes, config.roles).map_err(|reason| ManifestError::Invalid {
+    let workers = parse_manifest_under(&bytes, config.roles, door, |spec| host.stamp(spec))
+        .map_err(|reason| ManifestError::Invalid {
             path: path(),
             reason,
         })?;
@@ -444,7 +463,9 @@ impl FileDiscovery {
     }
 
     async fn reread(&mut self) {
-        self.last_good.update(read_manifest(&self.config).await);
+        let door = DoorSettings::default().with_grpcs(self.host.supports_grpcs());
+        self.last_good
+            .update(read_manifest(&self.config, door, self.host.as_ref()).await);
     }
 }
 

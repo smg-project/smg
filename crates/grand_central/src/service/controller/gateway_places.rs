@@ -30,6 +30,7 @@ pub(crate) struct Asking {
     /// `None` where the gateway states no wires.
     pub(crate) wires: Option<WireModes>,
     pub(crate) subset: Option<u32>,
+    pub(crate) dials_tls: bool,
 }
 
 impl Asking {
@@ -38,6 +39,7 @@ impl Asking {
             gateway,
             wires: frame.wires(),
             subset: frame.subset(),
+            dials_tls: frame.dials_tls(),
         }
     }
 }
@@ -72,7 +74,13 @@ fn project_places<'a>(
     asking: Asking,
 ) -> Result<Option<&'a [u32]>, Taken<'a>> {
     (*cached, *undialed) = (None, 0);
-    match reach.project(asking.gateway, asking.wires, asking.subset, cached) {
+    match reach.project(
+        asking.gateway,
+        asking.wires,
+        asking.subset,
+        asking.dials_tls,
+        cached,
+    ) {
         Projected::Unreached => Err(Taken::Unreached),
         Projected::Emptied(stage, n) => {
             *undialed = n;
@@ -102,7 +110,7 @@ impl GatewayPlaces {
         let narrowed = places.is_some();
         vetoes.for_each(|StandingVeto { place, held }| {
             debug_assert!((place as usize) < reach.worker_count(), "of the list");
-            if narrowed && !reach.takes(place, asking.gateway, asking.wires) {
+            if narrowed && !reach.takes(place, asking.gateway, asking.wires, asking.dials_tls) {
                 return;
             }
             self.stalled.push(place);
@@ -165,13 +173,18 @@ impl GatewayPlaces {
         };
         let narrowed = places.is_some();
         let tag = usize::from(narrowed) * asking.wires.map_or(0, |w| usize::from(w.bits()));
-        debug_assert_eq!(list.ids.as_ptr().addr() & (usize::from(WIRE_SETS) - 1), 0);
+        let base = (!asking.dials_tls)
+            .then(|| reach.non_tls_addr())
+            .flatten()
+            .unwrap_or_else(|| list.ids.as_ptr().addr());
+        debug_assert_eq!(base & (usize::from(WIRE_SETS) - 1), 0);
         debug_assert!(!narrowed || asking.wires != Some(WireModes::NONE));
+        let key = base | tag;
         let made;
-        let kept = match joins.held(asking.gateway, tag, places, vetoes, list) {
+        let kept = match joins.held(asking.gateway, key, places, vetoes, list) {
             Some(kept) => kept,
-            None => match joins.keep(asking.gateway, tag, vetoes, list, |p| {
-                !narrowed || reach.takes(p, asking.gateway, asking.wires)
+            None => match joins.keep(asking.gateway, key, vetoes, list, |p| {
+                !narrowed || reach.takes(p, asking.gateway, asking.wires, asking.dials_tls)
             }) {
                 Ok(kept) => kept,
                 Err(kept) => {
@@ -256,12 +269,12 @@ impl Joins {
     fn held(
         &self,
         gateway: GatewayId,
-        tag: usize,
+        key: usize,
         places: Option<&[u32]>,
         vetoes: GatewayVetoes<'_>,
         list: Listed<'_>,
     ) -> Option<&Kept> {
-        let join = self.joins.get(&(gateway, list.ids.as_ptr().addr() | tag))?;
+        let join = self.joins.get(&(gateway, key))?;
         let held = join.run == vetoes.address() && ptr::eq(join.of.as_ptr(), Arc::as_ptr(list.of));
         debug_assert!(
             !held
@@ -281,7 +294,7 @@ impl Joins {
     fn keep(
         &mut self,
         gateway: GatewayId,
-        tag: usize,
+        key: usize,
         vetoes: GatewayVetoes<'_>,
         list: Listed<'_>,
         takes: impl Fn(u32) -> bool,
@@ -290,7 +303,7 @@ impl Joins {
         {
             self.made += 1;
         }
-        let named = (gateway, list.ids.as_ptr().addr() | tag);
+        let named = (gateway, key);
         let made = vetoes.kept_among(list.ids, takes);
         if self.short_of(named, vetoes, &made) {
             self.evict();
