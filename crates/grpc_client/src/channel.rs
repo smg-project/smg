@@ -558,6 +558,11 @@ fn origin_of(endpoint: &str, has_tls: bool) -> Result<Uri, BoxError> {
 
 const INVALID_KEY: &str = "the worker's API key is not a valid header value";
 
+/// Whether `reason` from a stock gRPC channel connect is independent of the worker's API key.
+pub fn is_key_independent_connect_failure(reason: &str) -> bool {
+    reason != INVALID_KEY
+}
+
 pub(crate) fn checked_key(dial: &EngineDial) -> Result<Option<&Arc<str>>, &'static str> {
     if dial.key_unsent() {
         return Err(INVALID_KEY);

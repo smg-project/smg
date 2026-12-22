@@ -173,21 +173,18 @@ struct ProfileVerb {
     doing: &'static str,
     done: &'static str,
     call: &'static str,
-    operation: &'static str,
 }
 
 const PROFILE_START: ProfileVerb = ProfileVerb {
     doing: "Starting",
     done: "started",
     call: "start",
-    operation: "start_profile",
 };
 
 const PROFILE_STOP: ProfileVerb = ProfileVerb {
     doing: "Stopping",
     done: "stopped",
     call: "stop",
-    operation: "stop_profile",
 };
 
 enum AdminOp<'a> {
@@ -226,10 +223,9 @@ impl AdminOp<'_> {
     fn http_body(&self) -> Result<Option<&serde_json::Value>, &str> {
         match self {
             Self::Flush | Self::StopProfile => Ok(None),
-            Self::StartProfile { http_body, .. } => match http_body {
-                Ok(body) => Ok(Some(body)),
-                Err(reason) => Err(reason.as_str()),
-            },
+            Self::StartProfile { http_body, .. } => {
+                http_body.as_ref().map(Some).map_err(String::as_str)
+            }
         }
     }
 
@@ -2122,7 +2118,7 @@ impl WorkerManager {
         members.sort_by_key(|w| (w.engine_connection_if_initialized().is_none(), w.dp_rank()));
         let pairs = Self::worker_url_pairs(&members);
         let mut per_rank = Vec::with_capacity(members.len());
-        let mut tried_dials: Vec<(_, _, _, String)> = Vec::new();
+        let mut tried_dials: Vec<(_, _, Option<Option<String>>, String)> = Vec::new();
         let mut tried_auth_clients: Vec<(Arc<dyn EngineConnection>, tonic::Status)> = Vec::new();
         let mut tried_auth_dials: Vec<(Arc<dyn EngineConnector>, Option<String>, tonic::Status)> =
             Vec::new();
@@ -2135,7 +2131,9 @@ impl WorkerManager {
                 if let Some(ref conn) = connector {
                     if let Some((_, _, _, prior_reason)) =
                         tried_dials.iter().find(|(c, rt, k, _)| {
-                            Arc::ptr_eq(c, conn) && *rt == runtime && *k == api_key
+                            Arc::ptr_eq(c, conn)
+                                && *rt == runtime
+                                && k.as_ref().is_none_or(|prior| *prior == api_key)
                         })
                     {
                         let err = WorkerError::ConnectionFailed {
@@ -2167,8 +2165,12 @@ impl WorkerManager {
                             && reason.starts_with(GRPC_CONNECT_FAILED)
                             && !reason.contains(NO_ENGINE_CONNECTOR)
                         {
-                            if let Some(conn) = connector {
-                                tried_dials.push((conn, runtime, api_key, reason.clone()));
+                            if let (Some(conn), Some(detail)) =
+                                (connector, reason.strip_prefix(GRPC_CONNECT_FAILED))
+                            {
+                                let key = (!conn.is_key_independent_connect_failure(detail))
+                                    .then_some(api_key);
+                                tried_dials.push((conn, runtime, key, reason.clone()));
                             }
                         }
                     }
@@ -2223,6 +2225,7 @@ impl WorkerManager {
             .iter()
             .filter(|w| matches!(w.connection_mode(), ConnectionMode::Http))
             .count();
+        let op = AdminOp::Flush;
         let mut direct: HashMap<_, Vec<Arc<dyn Worker>>> = HashMap::new();
         let mut zmq = HashMap::new();
         let mut prefailed = Vec::new();
@@ -2237,7 +2240,7 @@ impl WorkerManager {
                     }
                     Ok(Some(_)) => zmq_skipped += 1,
                     Ok(None) => {
-                        let err = no_backend_client(worker.url(), "flush_cache");
+                        let err = no_backend_client(worker.url(), op.operation());
                         prefailed.push((worker.redacted_url().to_string(), err.to_string()));
                     }
                     Err(e) => prefailed.push((worker.redacted_url().to_string(), e.to_string())),
@@ -2281,7 +2284,6 @@ impl WorkerManager {
         );
 
         // One flush per DP engine (or shared ZMQ handle); all groups share MAX_CONCURRENT.
-        let op = AdminOp::Flush;
         let op_ref = &op;
         let flushes: Vec<_> = direct
             .into_iter()
@@ -2411,12 +2413,12 @@ impl WorkerManager {
                     match worker
                         .engine_connection()
                         .await
-                        .and_then(|conn| admin_backend_client(&raw, verb.operation, conn))
+                        .and_then(|conn| admin_backend_client(&raw, op.operation(), conn))
                     {
                         Ok(client) => {
                             let key = Arc::as_ptr(&client).cast::<()>().addr();
                             zmq.entry(key)
-                                .or_insert_with(|| (client, Vec::new()))
+                                .or_insert((client, Vec::new()))
                                 .1
                                 .push((redacted, raw));
                         }

@@ -7422,6 +7422,116 @@ async fn a_grpc_dp_engine_profile_falls_back_when_connector_rejects_stale_api_ke
 }
 
 #[tokio::test]
+async fn a_grpc_dp_engine_reuses_transport_connect_failure_across_distinct_api_keys() {
+    const TRANSPORT_ERR: &str = "no connection to dead-keyed-prof:9000 within 10s";
+
+    #[derive(Debug)]
+    struct ClassifiedConnectConnector {
+        fail_transport: bool,
+        connects: AtomicUsize,
+        fresh_engine: ProfiledEngine,
+    }
+
+    #[async_trait]
+    impl EngineConnector for ClassifiedConnectConnector {
+        async fn connect_grpc(
+            &self,
+            _base_url: &str,
+            _runtime: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("connect_grpc_with expected".to_string())
+        }
+
+        async fn connect_grpc_with(
+            &self,
+            _base_url: &str,
+            _runtime: RuntimeType,
+            dial: &EngineDial,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            self.connects.fetch_add(1, Ordering::SeqCst);
+            if self.fail_transport {
+                return Err(TRANSPORT_ERR.to_string());
+            }
+            match dial.api_key() {
+                Some("fresh-key") => Ok(Arc::new(self.fresh_engine.clone())),
+                _ => Err("stale api key rejected at connect".to_string()),
+            }
+        }
+
+        async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err(link.base_url)
+        }
+
+        async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
+            Err(TRANSPORT_ERR.to_string())
+        }
+
+        fn is_key_independent_connect_failure(&self, reason: &str) -> bool {
+            reason == TRANSPORT_ERR
+        }
+    }
+
+    let options = ProfileOptions::default();
+
+    let unreachable = Arc::new(ClassifiedConnectConnector {
+        fail_transport: true,
+        connects: AtomicUsize::new(0),
+        fresh_engine: ProfiledEngine::default(),
+    });
+    let dead_reg = WorkerRegistry::new();
+    for (rank, key) in [(0, "key-a"), (1, "key-b"), (2, "key-c")] {
+        let worker = BasicWorkerBuilder::new("grpc://dead-keyed-prof:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(rank, 3)
+            .api_key(key)
+            .engine_connector(Arc::clone(&unreachable) as Arc<dyn EngineConnector>)
+            .build();
+        dead_reg.register(Arc::new(worker)).unwrap();
+    }
+    let dead = WorkerManager::start_profile_all(&dead_reg, &options, None).await;
+    assert_eq!(
+        unreachable.connects.load(Ordering::SeqCst),
+        1,
+        "confirmed transport failure must not redial sibling ranks with distinct API keys"
+    );
+    assert!(dead.successful.is_empty());
+    let mut failed = dead.failed;
+    failed.sort();
+    assert_eq!(failed.len(), 3);
+    for (rank, (worker, err)) in failed.iter().enumerate() {
+        assert_eq!(worker, &format!("grpc://dead-keyed-prof:9000@{rank}"));
+        assert!(err.contains(TRANSPORT_ERR), "{err}");
+    }
+
+    let auth_reject = Arc::new(ClassifiedConnectConnector {
+        fail_transport: false,
+        connects: AtomicUsize::new(0),
+        fresh_engine: ProfiledEngine::default(),
+    });
+    let auth_reg = WorkerRegistry::new();
+    for (rank, key) in [(0, "stale-key"), (1, "stale-key"), (2, "fresh-key")] {
+        let worker = BasicWorkerBuilder::new("grpc://auth-keyed-prof:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(rank, 3)
+            .api_key(key)
+            .engine_connector(Arc::clone(&auth_reject) as Arc<dyn EngineConnector>)
+            .build();
+        auth_reg.register(Arc::new(worker)).unwrap();
+    }
+    let started = WorkerManager::start_profile_all(&auth_reg, &options, None).await;
+    assert_eq!(
+        (
+            auth_reject.connects.load(Ordering::SeqCst),
+            auth_reject.fresh_engine.starts(),
+        ),
+        (2, 1),
+        "connect-time auth rejection must skip duplicate stale rank and fall back to fresh key"
+    );
+    assert_eq!(started.successful.len(), 3);
+    assert!(started.failed.is_empty(), "{:?}", started.failed);
+}
+
+#[tokio::test]
 async fn unranked_http_and_grpc_profile_workers_stay_independent_of_peers_and_dp_groups() {
     let options = ProfileOptions::default();
 

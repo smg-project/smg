@@ -259,6 +259,11 @@ pub trait EngineConnector: fmt::Debug + Send + Sync {
         false
     }
 
+    /// Whether `reason` from [`Self::connect_grpc_with`] is independent of the worker's API key.
+    fn is_key_independent_connect_failure(&self, _reason: &str) -> bool {
+        false
+    }
+
     /// Asked at an HTTP worker's first load poll and kept for its life, `None` included; a late ask
     /// is dropped at the poll's deadline, so it must be safe to cancel.
     async fn http_load_source(
