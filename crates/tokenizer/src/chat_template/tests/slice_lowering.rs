@@ -570,8 +570,13 @@ fn ast_kinds_and_binding_targets_fail_closed() {
         ("expr_getattr_method", format!("{prefix}|{{{{ v.count(1) }}}}"), false),
         ("expr_getitem_as_subscript", format!("{prefix}|{{{{ {{}}[v] }}}}"), false),
         ("expr_filter_with_args", format!("{prefix}|{{{{ v | length(bad=1) }}}}"), false),
+        ("expr_call_pos", format!("{{%- macro f(a) -%}}{{{{ a is sequence }}}}{{%- endmacro -%}}{prefix}|{{{{ f(v) }}}}"), false),
+        ("expr_call_kwarg", format!("{{%- macro f(a=0) -%}}{{{{ a is sequence }}}}{{%- endmacro -%}}{prefix}|{{{{ f(a=v) }}}}"), false),
+        ("expr_call_kwarg_valid_twin", format!("{{%- macro f(a=0) -%}}{{{{ a }}}}{{%- endmacro -%}}{prefix}|{{{{ f(a=1) }}}}"), true),
         ("expr_call_pos_splat", format!("{{%- macro f(a, b) -%}}{{{{ a['role'] }}}}{{%- endmacro -%}}{prefix}|{{{{ f(*v) }}}}"), false),
         ("expr_call_kwarg_splat", format!("{{%- macro f(a=0) -%}}{{{{ a is sequence }}}}{{%- endmacro -%}}{prefix}|{{{{ f(**{{'a': v}}) }}}}"), false),
+        ("expr_test_arg", format!("{prefix}|{{{{ [messages[1], messages[2]] is eq(v) }}}}"), false),
+        ("expr_test_arg_valid_twin", format!("{prefix}|{{{{ 1 is eq(1) }}}}"), true),
         ("expr_list_literal", format!("{prefix}|{{{{ [v][0] is sequence }}}}"), false),
         ("expr_map_literal", format!("{prefix}|{{{{ {{'k': v}}['k'] is sequence }}}}"), false),
         ("expr_map_key", format!("{prefix}|{{{{ {{v: 1}} }}}}"), false),
@@ -597,5 +602,5 @@ fn ast_kinds_and_binding_targets_fail_closed() {
             untouched += 1;
         }
     }
-    assert_eq!((rewritten, untouched), (1, 38));
+    assert_eq!((rewritten, untouched), (3, 41));
 }
