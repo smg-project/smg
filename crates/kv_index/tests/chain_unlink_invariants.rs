@@ -1,8 +1,8 @@
-//! Unlink, cascade, and tombstone-compaction invariants of `ChainIndex`.
+//! Unlink, cascade, tombstone, splitting, append, and removal invariants of `ChainIndex`.
 
 use std::collections::BTreeMap;
 
-use kv_index::{ChainBlockMap, ChainIndex, ContentHash, SequenceHash, StoredBlock};
+use kv_index::{ApplyError, ChainBlockMap, ChainIndex, ContentHash, SequenceHash, StoredBlock};
 
 mod common;
 use common::{blocks_of, content};
@@ -432,4 +432,256 @@ fn unlinking_past_half_of_a_child_table_compacts_tombstones() {
         final_stats.arena_bytes - final_stats.arena_free_bytes,
         empty_arena_bytes
     );
+}
+
+struct ReincarnatedSuffix {
+    index: ChainIndex,
+    worker: u32,
+    map: ChainBlockMap,
+    stale_twin: SequenceHash,
+    unrelated: Vec<StoredBlock>,
+}
+
+/// Splits a run, frees its suffix while a twin engine hash still points at the old offset in the
+/// prefix, and stores an unrelated chain to reuse the freed suffix slot at a higher generation.
+fn reincarnated_suffix_fixture() -> Result<ReincarnatedSuffix, Box<dyn std::error::Error>> {
+    let index = ChainIndex::new();
+    let worker = index.intern_worker("w")?;
+    let mut map = ChainBlockMap::default();
+
+    let original = blocks_of(&chain_contents(1, 4));
+    index.apply_stored(worker, &original, None, &mut map)?;
+
+    // Twin engine hashes share the tail's content so `map` retains an entry into the prefix even
+    // after the original tail hashes are evicted and the suffix run is recycled.
+    let twins = [
+        StoredBlock {
+            seq_hash: SequenceHash(original[2].seq_hash.0 ^ 1),
+            content_hash: original[2].content_hash,
+        },
+        StoredBlock {
+            seq_hash: SequenceHash(original[3].seq_hash.0 ^ 1),
+            content_hash: original[3].content_hash,
+        },
+    ];
+    index.apply_stored(worker, &twins, Some(original[1].seq_hash), &mut map)?;
+
+    index.apply_removed(worker, &[original[1].seq_hash], &mut map);
+    assert_eq!(index.stats().splits_by_hole, 1);
+    assert_eq!(index.stats().runs_live, 2);
+
+    index.apply_removed(
+        worker,
+        &[original[2].seq_hash, original[3].seq_hash],
+        &mut map,
+    );
+    assert_eq!(index.stats().runs_live, 1);
+    assert_eq!(index.stats().runs_free, 1);
+
+    let unrelated = blocks_of(&chain_contents(2, 3));
+    index.apply_stored(worker, &unrelated, None, &mut map)?;
+    assert_eq!(index.stats().runs_free, 0);
+    assert_eq!(index.stats().runs_live, 2);
+    assert!(
+        map.contains_key(twins[0].seq_hash),
+        "stale twin hash must remain in `map` after suffix reincarnation"
+    );
+
+    Ok(ReincarnatedSuffix {
+        index,
+        worker,
+        map,
+        stale_twin: twins[0].seq_hash,
+        unrelated,
+    })
+}
+
+#[test]
+fn stale_forwarded_store_is_rejected_after_suffix_reincarnation() {
+    let ReincarnatedSuffix {
+        index,
+        worker,
+        mut map,
+        stale_twin,
+        unrelated,
+    } = reincarnated_suffix_fixture().unwrap();
+    let child = blocks_of(&chain_contents(3, 1))[0];
+
+    let result = index.apply_stored(worker, &[child], Some(stale_twin), &mut map);
+    assert!(
+        matches!(result, Err(ApplyError::ParentBlockNotFound)),
+        "a stale forwarded parent must not resolve onto a reincarnated suffix run, got {result:?}"
+    );
+
+    let probe = [unrelated[0].content_hash, child.content_hash];
+    assert_eq!(
+        index.find_matches(&probe, false).scores.get(&worker),
+        Some(&1),
+        "rejected store must not attach its block onto the unrelated reincarnated run"
+    );
+    let unrelated_contents: Vec<_> = unrelated.iter().map(|b| b.content_hash).collect();
+    assert_eq!(
+        index
+            .find_matches(&unrelated_contents, false)
+            .scores
+            .get(&worker),
+        Some(&3)
+    );
+}
+
+#[test]
+fn stale_forwarded_removal_is_ignored_after_suffix_reincarnation() {
+    let ReincarnatedSuffix {
+        index,
+        worker,
+        mut map,
+        stale_twin,
+        unrelated,
+    } = reincarnated_suffix_fixture().unwrap();
+
+    index.apply_removed(worker, &[stale_twin], &mut map);
+
+    let unrelated_contents: Vec<_> = unrelated.iter().map(|b| b.content_hash).collect();
+    assert_eq!(
+        index
+            .find_matches(&unrelated_contents, false)
+            .scores
+            .get(&worker),
+        Some(&3),
+        "a stale forwarded removal must not evict blocks from a reincarnated suffix run"
+    );
+    assert_eq!(index.worker_block_count(worker), 4);
+}
+
+#[test]
+fn medium_append_grows_run_without_hitting_chunk_cap() {
+    let index = ChainIndex::new();
+    let worker = index.intern_worker("w").unwrap();
+    let mut map = ChainBlockMap::default();
+    let blocks = blocks_of(&chain_contents(4, 1_900));
+
+    index
+        .apply_stored(worker, &blocks[..900], None, &mut map)
+        .unwrap();
+    index
+        .apply_stored(worker, &blocks[900..], Some(blocks[899].seq_hash), &mut map)
+        .unwrap();
+
+    let query: Vec<_> = blocks.iter().map(|b| b.content_hash).collect();
+    assert_eq!(
+        index.find_matches(&query, false).scores.get(&worker),
+        Some(&1_900)
+    );
+    assert_eq!(index.worker_block_count(worker), 1_900);
+    assert_eq!(index.stats().runs_live, 1);
+}
+
+#[test]
+fn split_at_exact_partial_cutoff_leaves_no_zombie_partials() {
+    let index = ChainIndex::new();
+    let w0 = index.intern_worker("w0").unwrap();
+    let w1 = index.intern_worker("w1").unwrap();
+    let (mut map0, mut map1) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let blocks = blocks_of(&chain_contents(5, 8));
+
+    index.apply_stored(w0, &blocks, None, &mut map0).unwrap();
+    index
+        .apply_stored(w1, &blocks[..4], None, &mut map1)
+        .unwrap();
+    assert_eq!(index.stats().partial_entries, 1);
+
+    // Removing block 3 splits the run at offset 4, matching w1's exact partial cutoff.
+    index.apply_removed(w0, &[blocks[3].seq_hash], &mut map0);
+    assert_eq!(index.stats().splits_by_hole, 1);
+    let partials_after_split = index.stats().partial_entries;
+
+    let query: Vec<_> = blocks.iter().map(|b| b.content_hash).collect();
+    let scores = index.find_matches(&query, false).scores;
+    assert_eq!(scores.get(&w0), Some(&3));
+    assert_eq!(scores.get(&w1), Some(&4));
+
+    let w0_rest: Vec<_> = blocks[..3]
+        .iter()
+        .chain(&blocks[4..])
+        .map(|b| b.seq_hash)
+        .collect();
+    let w1_all: Vec<_> = blocks[..4].iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(w0, &w0_rest, &mut map0);
+    index.apply_removed(w1, &w1_all, &mut map1);
+
+    let stats = index.stats();
+    assert!(
+        index.is_empty(),
+        "removing every block after a cutoff-aligned split must leave the index empty (runs_live={}, partial_entries={})",
+        stats.runs_live,
+        stats.partial_entries
+    );
+    assert_eq!(stats.runs_live, 0);
+    assert_eq!(stats.partial_entries, 0);
+    assert_eq!(partials_after_split, 1);
+    assert_eq!(index.entry_count(), 0);
+}
+
+#[test]
+fn ascending_prefix_staircase_splits_at_median_cutoff() {
+    let index = ChainIndex::with_max_workers(128);
+    let blocks = blocks_of(&chain_contents(6, 64));
+    let workers: Vec<u32> = (0..64)
+        .map(|i| index.intern_worker(&format!("w{i}")).unwrap())
+        .collect();
+    let mut maps: Vec<ChainBlockMap> = (0..64).map(|_| ChainBlockMap::default()).collect();
+
+    index
+        .apply_stored(workers[63], &blocks, None, &mut maps[63])
+        .unwrap();
+    for step in 0..63 {
+        index
+            .apply_stored(workers[step], &blocks[..=step], None, &mut maps[step])
+            .unwrap();
+        if step == 16 {
+            let after_first_split = index.stats();
+            assert_eq!(after_first_split.splits_by_prefix_holders, 1);
+            assert_eq!(
+                after_first_split.max_partials, 8,
+                "first split at 17 partials must divide evenly 8/8 at the median cutoff"
+            );
+        }
+    }
+
+    let stats = index.stats();
+    assert_eq!(
+        (stats.splits_by_prefix_holders, stats.runs_live),
+        (6, 7),
+        "64-worker ascending staircase must produce exactly 6 median splits and 7 live runs"
+    );
+
+    let query: Vec<_> = blocks.iter().map(|b| b.content_hash).collect();
+    let scores = index.find_matches(&query, false).scores;
+    assert_eq!(scores.len(), 64);
+    for (step, &worker) in workers.iter().enumerate() {
+        assert_eq!(scores.get(&worker), Some(&((step + 1) as u32)));
+    }
+}
+
+#[test]
+fn contiguous_full_run_removal_coalesces_without_allocating_partials() {
+    let index = ChainIndex::new();
+    let worker = index.intern_worker("w").unwrap();
+    let mut map = ChainBlockMap::default();
+    let blocks = blocks_of(&chain_contents(7, 4));
+
+    index.apply_stored(worker, &blocks, None, &mut map).unwrap();
+    let before = index.stats().arena_bytes;
+
+    let all: Vec<_> = blocks.iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(worker, &all, &mut map);
+
+    let stats = index.stats();
+    assert_eq!(
+        stats.arena_bytes, before,
+        "coalesced full-run removal must not allocate a partial table"
+    );
+    assert!(index.is_empty());
+    assert_eq!(stats.runs_live, 0);
+    assert_eq!(stats.partial_entries, 0);
 }

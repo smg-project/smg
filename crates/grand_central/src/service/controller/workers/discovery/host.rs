@@ -44,15 +44,26 @@ impl Owed {
 
     /// A pass skips registration while a job holds that address, including the refresh job until it
     /// ends; keep it owed until free.
-    pub(super) fn take_free(&self, held: impl Fn(&str) -> bool) -> HashSet<EndpointKey> {
+    pub(super) fn take_free(
+        &self,
+        held: impl Fn(&str) -> bool,
+        is_desired: impl Fn(&EndpointKey) -> bool,
+    ) -> HashSet<EndpointKey> {
         let mut marks = self.0.lock();
-        let free: HashSet<EndpointKey> = marks
+        let mut free: HashSet<EndpointKey> = marks
             .owed
             .iter()
             .filter(|(_, form)| !held(form))
             .map(|(endpoint, _)| endpoint.clone())
             .collect();
         marks.owed.retain(|endpoint, _| !free.contains(endpoint));
+        free.retain(|endpoint| {
+            let keep = is_desired(endpoint);
+            if !keep {
+                marks.asked.remove(endpoint);
+            }
+            keep
+        });
         marks.asked.extend(free.iter().cloned());
         free
     }
@@ -95,7 +106,6 @@ impl Host {
 }
 
 impl DiscoveryHost for Host {
-    /// Without a queue the pass cannot request registration, so it spends no marks.
     fn workers(&self) -> Vec<(WorkerId, Arc<dyn Worker>)> {
         let mut workers = self.objects.registry().get_all_with_ids();
         workers.retain(|(id, _)| {
@@ -103,17 +113,16 @@ impl DiscoveryHost for Host {
                 |row| matches!(&row.maker, Registrant::Provider(by) if by.provider() == DISCOVERY),
             )
         });
-        let Some(jobs) = self.queue() else {
-            return workers;
-        };
-        let owed = self.owed.take_free(|asked| jobs.job_in_flight(asked));
-        if !owed.is_empty() {
-            workers.retain(|(_, worker)| {
-                let endpoint = Endpoint::parse_with_rank(worker.url());
-                !endpoint.is_ok_and(|(endpoint, _)| owed.contains(&endpoint.key()))
-            });
-        }
         workers
+    }
+
+    /// Without a queue the pass cannot request registration, so it spends no marks.
+    fn refresh_owed(&self, is_desired: &dyn Fn(&EndpointKey) -> bool) -> HashSet<EndpointKey> {
+        let Some(jobs) = self.queue() else {
+            return HashSet::new();
+        };
+        self.owed
+            .take_free(|asked| jobs.job_in_flight(asked), is_desired)
     }
 
     fn origin_of(&self, worker_id: &WorkerId) -> Option<WorkerOrigin> {

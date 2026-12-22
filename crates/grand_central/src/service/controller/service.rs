@@ -14,6 +14,7 @@ use smg_worker::load::state::LoadReceiver;
 use tokio::sync::watch;
 use tonic::{
     codegen::http,
+    metadata::AsciiMetadataValue,
     server::NamedService,
     service::{interceptor::InterceptedService, Routes},
     Code, Request, Response, Status, Streaming,
@@ -66,7 +67,7 @@ use crate::{
             self,
             grand_central_server::{GrandCentral, GrandCentralServer},
         },
-        protocol::{settings_digest, spec_once_applied, SpecState},
+        protocol::{settings_digest, spec_once_applied, SpecState, WATCH_CAUGHT_UP},
         replication::{Log, NotLeading},
     },
     stages::registry::StageRegistry,
@@ -195,7 +196,7 @@ impl Shared {
         let gateways = Arc::new(gateways.reading(objects.kv_tables()));
         // Given ahead of the deciders' start and of any hand: a word the store was given before
         // fails a debug build.
-        let kept = lifecycle::tells(&store, &objects);
+        let kept = lifecycle::tells(&store, &objects, loads.clone());
         debug_assert!(
             kept,
             "the store held a word to the engine before its replica's"
@@ -1115,7 +1116,14 @@ impl GrandCentral for Service {
         let asked = request.get_ref();
         let start = watch_workers::start(asked)?;
         let watching = self.shared.watch(term, by, start, &asked.models)?;
-        Ok(Response::new(watching))
+        let caught_up = watching.caught_up();
+        let mut response = Response::new(watching);
+        if caught_up {
+            response
+                .metadata_mut()
+                .insert(WATCH_CAUGHT_UP, AsciiMetadataValue::from_static("1"));
+        }
+        Ok(response)
     }
 
     async fn register_worker(

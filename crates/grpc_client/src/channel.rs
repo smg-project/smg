@@ -30,6 +30,8 @@ mod connection;
 #[cfg(test)]
 mod tests;
 
+#[cfg(feature = "test-util")]
+use std::io::{Error as IoError, ErrorKind, Result as IoResult};
 use std::{
     fmt,
     future::{poll_fn, Future},
@@ -54,6 +56,8 @@ use rustls::{
 use smg_worker::worker::{
     EngineDial, GrpcPolicyRefusal, GrpcSendPolicy, TransportState, TransportStateHook,
 };
+#[cfg(feature = "test-util")]
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsConnector;
 use tonic::{
     codegen::{
@@ -440,6 +444,16 @@ pub fn normalize_grpc_endpoint(endpoint: &str) -> String {
     }
 }
 
+#[cfg(feature = "test-util")]
+type CustomDial = Arc<
+    dyn Fn(
+            Duration,
+            Option<Weak<Shared>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Connection, BoxError>> + Send>>
+        + Send
+        + Sync,
+>;
+
 pub(crate) struct Shared {
     /// The `http://` or `https://` origin: the scheme and authority of every call's URI.
     origin: Uri,
@@ -463,9 +477,75 @@ pub(crate) struct Shared {
     dials: AtomicU64,
     transport_hook: Option<TransportStateHook>,
     notify_lock: Mutex<()>,
+    #[cfg(feature = "test-util")]
+    custom_dial: Option<CustomDial>,
 }
 
 impl Channel {
+    /// Build an unconnected channel that dials and re-dials through `connector`.
+    #[cfg(feature = "test-util")]
+    pub fn from_connector<F, Fut, IO>(connector: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = IoResult<IO>> + Send + 'static,
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let origin = Uri::from_static("http://in-memory.invalid");
+        let peer = peer_of(&origin);
+        let connector = Arc::new(connector);
+        let custom_dial: CustomDial = Arc::new(move |timeout, owner| {
+            let connector = Arc::clone(&connector);
+            let peer = peer.clone();
+            Box::pin(
+                async move { connection::connect_with(&*connector, &peer, timeout, owner).await },
+            )
+        });
+        let shared = Arc::new(Shared {
+            origin,
+            authorization: None,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            tls: None,
+            live: Mutex::new(None),
+            dial: tokio::sync::Mutex::new(None),
+            dials: AtomicU64::new(0),
+            transport_hook: None,
+            notify_lock: Mutex::new(()),
+            custom_dial: Some(custom_dial),
+        });
+        Self {
+            shared,
+            policy: None,
+        }
+    }
+
+    /// Connect a channel eagerly through `connector`, reusing it on redials.
+    #[cfg(feature = "test-util")]
+    pub async fn connect_with_connector<F, Fut, IO>(connector: F) -> Result<Self, BoxError>
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = IoResult<IO>> + Send + 'static,
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let channel = Self::from_connector(connector);
+        channel.shared.dial().await?;
+        Ok(channel)
+    }
+
+    /// Connect a channel over one in-memory stream; subsequent redials fail with `NotConnected`.
+    #[cfg(feature = "test-util")]
+    pub async fn connect_io<IO>(io: IO) -> Result<Self, BoxError>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let slot = Mutex::new(Some(io));
+        Self::connect_with_connector(move || {
+            let io = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let closed = || IoError::new(ErrorKind::NotConnected, "in-memory transport closed");
+            std::future::ready(io.ok_or_else(closed))
+        })
+        .await
+    }
+
     /// A channel to `endpoint` that dials on its first call.
     #[cfg(test)]
     pub(crate) fn unconnected(endpoint: &str, connect_timeout: Duration) -> Result<Self, BoxError> {
@@ -606,6 +686,8 @@ impl Shared {
             dials: AtomicU64::new(0),
             transport_hook,
             notify_lock: Mutex::new(()),
+            #[cfg(feature = "test-util")]
+            custom_dial: None,
         }))
     }
 
@@ -685,10 +767,16 @@ impl Shared {
     /// Dials the origin and publishes the connection to the clones.
     async fn dial(self: &Arc<Self>) -> Result<Connection, BoxError> {
         let owner = self.transport_hook.is_some().then(|| Arc::downgrade(self));
-        let connection =
-            connection::connect(&self.origin, self.connect_timeout, self.tls.as_ref(), owner)
-                .await
-                .inspect_err(|_| self.notify(None, TransportState::Failed))?;
+        #[cfg(feature = "test-util")]
+        let dialled = if let Some(custom_dial) = &self.custom_dial {
+            custom_dial(self.connect_timeout, owner).await
+        } else {
+            connection::connect(&self.origin, self.connect_timeout, self.tls.as_ref(), owner).await
+        };
+        #[cfg(not(feature = "test-util"))]
+        let dialled =
+            connection::connect(&self.origin, self.connect_timeout, self.tls.as_ref(), owner).await;
+        let connection = dialled.inspect_err(|_| self.notify(None, TransportState::Failed))?;
         let previous = self
             .live
             .lock()

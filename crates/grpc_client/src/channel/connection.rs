@@ -354,6 +354,26 @@ where
     Ok(Connection { requests, end })
 }
 
+#[cfg(feature = "test-util")]
+pub(super) async fn connect_with<F, Fut, IO>(
+    connector: &F,
+    peer: &str,
+    timeout: Duration,
+    owner: Option<Weak<Shared>>,
+) -> Result<Connection, BoxError>
+where
+    F: Fn() -> Fut + Sync,
+    Fut: Future<Output = io::Result<IO>> + Send,
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::time::timeout(timeout, async {
+        let io = connector().await.map_err(|e| DialFailure::at(&peer, &e))?;
+        connect_io(io, peer.to_owned(), None, owner).await
+    })
+    .await
+    .map_err(|_| DialFailure::timed_out(&peer, timeout))?
+}
+
 /// The HTTP/2 handshake over `io` with the given receive windows and the
 /// channel's bounds; the connection future still has to be driven.
 pub(super) async fn open<IO>(
