@@ -104,10 +104,10 @@ impl LiveVllmEngines {
 
     async fn stop(self) {
         for stop in self.stops {
-            let _ = stop.send(());
+            stop.send(()).expect("mock vllm server stopped prematurely");
         }
         for task in self.tasks {
-            let _ = task.await;
+            task.await.expect("mock vllm server task panicked");
         }
     }
 }
