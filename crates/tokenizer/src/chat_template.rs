@@ -1090,6 +1090,27 @@ pub struct ChatTemplateParams<'a> {
     pub prepared_tools: Option<&'a PreparedTools>,
 }
 
+/// Maximum byte length retained in one native-tools text slot on [`PreparedTools`].
+/// Larger outputs stay uncached so each slot bounds memory outside [`TojsonBudget`].
+pub(crate) const MAX_NATIVE_TOOLS_TEXT_BYTES: usize = 128 * 1024;
+
+/// Output format of a native tool-schema text slot on [`PreparedTools`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum NativeToolsFormat {
+    /// Newline-joined spaced JSON schemas shared by DeepSeek V3.2, V4, and V4.1.
+    DeepseekSchemas = 0,
+    #[cfg(test)]
+    Other = 1,
+}
+
+impl NativeToolsFormat {
+    #[cfg(not(test))]
+    const SLOTS: usize = 1;
+    #[cfg(test)]
+    const SLOTS: usize = 2;
+}
+
 /// The tools of a request converted for the render once, so a caller can keep
 /// the conversion per distinct tool set and hand it to every request that
 /// carries the same tools instead of having the render convert the values
@@ -1103,18 +1124,23 @@ pub struct PreparedTools {
     /// as these were, for a checkpoint whose own tokenizer class reads them
     /// so ([`Self::key_sorted`]); made on the first such render.
     key_sorted: OnceLock<Box<PreparedTools>>,
+    /// Per-format native tool-schema text slots, each capped at
+    /// [`MAX_NATIVE_TOOLS_TEXT_BYTES`] outside [`TojsonBudget`].
+    native_tools_text: [OnceLock<Option<String>>; NativeToolsFormat::SLOTS],
 }
 
 impl PreparedTools {
     /// Per-cache argument-set cap and shared byte-budget multiplier (times compact
     /// JSON length) capping list/nested texts and all owned option keys (reserving
-    /// `8 B` per tool slot for tool keys); top-level tool texts sit outside the cap.
+    /// `8 B` per tool slot for tool keys); top-level tool texts sit outside the cap,
+    /// and native tool-schema slots carry their own byte cap.
     pub const KEPT_TOJSON_TEXTS_PER_TOOL: usize = KEPT_TOJSON_TEXTS_PER_TOOL;
 
     /// Converts `tools` into prepared sequence and map values. One lazily sized
     /// byte budget (`KEPT_TOJSON_TEXTS_PER_TOOL * compact_json_len`) caps list and
     /// shallow (depth <= 2) map texts plus all owned option keys, reserving `8 B`
-    /// per tool slot so top-level tool texts (outside the cap) keep standard keys.
+    /// per tool slot for top-level tool texts; native tool-schema slots cap
+    /// themselves separately at `MAX_NATIVE_TOOLS_TEXT_BYTES`.
     pub fn new(tools: Vec<JsonValue>) -> Self {
         let budget = Arc::new(TojsonBudget {
             tools,
@@ -1141,6 +1167,7 @@ impl PreparedTools {
             budget,
             value,
             key_sorted: OnceLock::new(),
+            native_tools_text: std::array::from_fn(|_| OnceLock::new()),
         }
     }
 
@@ -1168,6 +1195,46 @@ impl PreparedTools {
     /// is read for.
     pub(crate) fn is_of(&self, tools: &[JsonValue]) -> bool {
         std::ptr::eq(self.tools().as_ptr(), tools.as_ptr()) && self.tools().len() == tools.len()
+    }
+
+    /// Lazily caches `format`'s native tool-schema text when `tools` is the
+    /// non-empty slice owned immutably by `TojsonBudget` for `&self`'s lifetime
+    /// (preventing aliasing). Outputs past [`MAX_NATIVE_TOOLS_TEXT_BYTES`] are
+    /// returned once as `Cow::Owned` without retaining bytes in the slot.
+    pub(crate) fn native_tools_text(
+        &self,
+        tools: &[JsonValue],
+        format: NativeToolsFormat,
+        build: impl FnOnce(&[JsonValue]) -> String,
+    ) -> Option<Cow<'_, str>> {
+        if tools.is_empty() || !self.is_of(tools) {
+            return None;
+        }
+        let slot = &self.native_tools_text[format as usize];
+        if let Some(cached) = slot.get() {
+            return cached.as_deref().map(Cow::Borrowed);
+        }
+        let mut overflow: Option<String> = None;
+        let cached = slot.get_or_init(|| {
+            let text = build(self.tools());
+            if text.len() <= MAX_NATIVE_TOOLS_TEXT_BYTES {
+                Some(text)
+            } else {
+                overflow = Some(text);
+                None
+            }
+        });
+        match cached {
+            Some(text) => Some(Cow::Borrowed(text.as_str())),
+            None => overflow.map(Cow::Owned),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_native_tools_text(&self, format: NativeToolsFormat) -> bool {
+        self.native_tools_text[format as usize]
+            .get()
+            .is_some_and(Option::is_some)
     }
 
     /// These tools with the keys of every map in them sorted, at every depth
@@ -1212,7 +1279,8 @@ struct TojsonBudget {
     /// upgraded once to `KEPT_TOJSON_TEXTS_PER_TOOL * compact_json_len | EXACT_LIMIT_BIT`.
     limit: AtomicUsize,
     /// Capped bytes reserved by list/nested texts and every entry's owned option
-    /// keys (never exceeds `limit`); top-level tool texts sit outside this cap.
+    /// keys (never exceeds `limit`); top-level tool texts and native tool-schema
+    /// slots sit outside this cap.
     used: AtomicUsize,
     /// Serializes one-time lower-bound and exact sizing in separate critical sections.
     sizing: Mutex<()>,

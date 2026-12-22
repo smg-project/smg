@@ -4896,6 +4896,7 @@ fn apply_deepseek_v32_spans(
     deepseek_v32::render_spans(
         messages,
         request_tools,
+        params.prepared_tools,
         thinking_mode,
         &encode_params,
         prefix_reserve,
