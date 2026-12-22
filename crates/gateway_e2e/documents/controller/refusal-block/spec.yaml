@@ -1,0 +1,16 @@
+apiVersion: smg.policy/v1
+profiles:
+  main:
+    filter: [healthy]
+    pick: round-robin
+admissions:
+  batch:
+    rate_limits:
+      - shared: true
+        requests_per_minute: 60
+        refusal:
+          status: 503
+bindings:
+  - match: { model: "*" }
+    profile: main
+    admission: batch

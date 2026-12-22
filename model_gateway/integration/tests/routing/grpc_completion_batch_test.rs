@@ -1,10 +1,3 @@
-//! gRPC /v1/completions prompt-array acceptance (issue #1903).
-//!
-//! Prompt arrays previously short-circuited in `CompletionPreparationStage`
-//! with `batch_prompts_not_supported` (400). They now tokenize per prompt and
-//! flow into the shared pipeline in every gRPC mode, so with no workers
-//! registered the request must die at worker selection instead.
-
 use std::sync::Arc;
 
 use axum::http::StatusCode;
@@ -58,12 +51,8 @@ async fn grpc_ctx(mode: RoutingMode) -> Arc<AppContext> {
         .queue_timeout_secs(60)
         .build_unchecked();
 
-    // The test pins where a prompt array ends up, not a vocabulary: the
-    // harness's mock tokenizer encodes the prompts below from its own small
-    // vocabulary, without a file or the network, where a hub download made a
-    // host without egress fail the test on head and base alike. The context
-    // is the harness's own, so a run with Grand Central on places these
-    // requests by it.
+    // The harness's mock tokenizer needs no file or network; a hub download fails on hosts
+    // without egress.
     create_test_context_with_mock_tokenizer(config, MODEL).await
 }
 
@@ -80,9 +69,6 @@ fn completion_request(prompt: serde_json::Value) -> CompletionRequest {
     .expect("completion request")
 }
 
-/// Every gRPC mode must carry prompt arrays past preparation: no workers are
-/// registered, so both scalar and array requests hit the same worker-selection
-/// wall instead of the removed array gate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn grpc_completion_accepts_prompt_arrays_in_every_mode() {
     for mode in grpc_modes() {

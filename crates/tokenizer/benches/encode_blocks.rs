@@ -1,15 +1,3 @@
-//! One row that pins the block pass of the native encoder's pre-tokenizer
-//! (`src/native/block.rs`): a 10 KB text of long words through the public
-//! encode path. The pass marks the piece starts of 64 bytes at a time from
-//! flag bytes that a plain loop writes, and the compiler emits that loop as
-//! vector compares; nothing in the source asks for vectors, so a toolchain
-//! or a change that leaves the loop scalar is silent everywhere else. Built
-//! with the loop and SLP vectorizers off, this row reads 2.5 times slower,
-//! against a gate of 10 % (`.github/bench-gates/tokenizer-blocks.toml`).
-//! The words are long so that the pass, and not the vocabulary's table, is
-//! most of the row, and the text ends in a character beyond ASCII because an
-//! all-ASCII unit takes the scanner's lean scan and never reaches the pass.
-//! A vocabulary built in code, no model download.
 #![allow(clippy::expect_used)]
 
 use std::hint::black_box;
@@ -18,7 +6,6 @@ use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use llm_tokenizer::{EncodePath, Encoder, HuggingFaceTokenizer};
 use tokenizers::pre_tokenizers::byte_level::ByteLevel;
 
-/// The GPT-4 family's pre-tokenizer template, the shape the block pass reads.
 const TEMPLATE: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 const WORDS: [&str; 16] = [
@@ -40,16 +27,11 @@ const WORDS: [&str; 16] = [
     "transcontinental",
 ];
 
-/// 520 of the words with a space between two, and an ellipsis at the end as
-/// the one character beyond ASCII: 10 KB.
 fn long_words() -> String {
     let words: Vec<&str> = WORDS.iter().copied().cycle().take(520).collect();
     format!("The {}\u{2026}\n", words.join(" "))
 }
 
-/// A byte-level BPE tokenizer with the template as its split and every word
-/// of the text whole in its vocabulary (`Ġ` is the byte-level space), so a
-/// word is one piece and one token.
 fn tokenizer() -> HuggingFaceTokenizer {
     let mut alphabet: Vec<char> = ByteLevel::alphabet().into_iter().collect();
     alphabet.sort_unstable();
@@ -79,8 +61,6 @@ fn tokenizer() -> HuggingFaceTokenizer {
 fn bench_long_words(c: &mut Criterion) {
     let tokenizer = tokenizer();
     let text = long_words();
-    // A pipeline the native encoder declines, or a vocabulary that splits
-    // the words, would time something else under this row's name.
     assert!(
         tokenizer.encode_path() == EncodePath::Native,
         "the row times the native encoder"

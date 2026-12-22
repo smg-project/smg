@@ -1,62 +1,114 @@
-//! What a holder keeps of a registry's generation: the members, and where
-//! the build holds the engine over worker lists, the members by role, each
-//! role's list with its cell, its facts and its reach, the pair classes of
-//! its prefill and decode lists, and the columns an encode request's
-//! decision reads beside its encoder and prefill lists.
-
+#[cfg(feature = "in-process")]
+use std::cell::RefCell;
 use std::sync::Arc;
 #[cfg(feature = "in-process")]
-use std::{array, mem, sync::OnceLock};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    OnceLock, Weak,
+};
 
-use smg_worker::{identity::basic::Worker, registry::Generation};
+#[cfg(feature = "in-process")]
+use rustc_hash::FxHashMap;
+#[cfg(feature = "in-process")]
+use smg_worker::runtime::{DecodeMembers, PoolRoutingSummary};
+#[cfg(feature = "controller")]
+use smg_worker::UNKNOWN_MODEL_ID;
+use smg_worker::{
+    identity::basic::Worker,
+    registry::{Generation, PublishedModelAlias},
+};
 
 #[cfg(feature = "in-process")]
 use super::reach::{ListReach, Reach};
 #[cfg(feature = "in-process")]
-use crate::engine::{FixedFacts, LentList, PublishedList, Role};
+use crate::engine::{FixedFacts, LentList, ListCell, Role};
 
-/// What a host keeps of a registry's generation: the members.
-///
-/// Where the build holds the engine over worker lists (the `in-process`
-/// feature), the value also keeps the members by role, for the holder to
-/// lend (`Objects::lent`): each role's list in the registry's order, with a
-/// cell of its own and with what the holder's rows say of each worker. The
-/// reach of each list is cut with it (`Objects::reach`). They
-/// stand for as long as the generation does. A membership change publishes
-/// another generation, whose cells are empty.
-///
-/// The registry makes the value under its own guard, where no member is
-/// read and no lock taken. So the lists are cut behind that, at the
-/// generation's first ask.
+/// The registry constructs a generation under its guard: take no lock there. With `in-process`
+/// the worker crate builds role summaries without blocking, and [`Members::of`] cuts lists, facts
+/// and reach before publication from row data staged on the writer thread (lazy fallback for stray
+/// writes and uncarried [`Members::of_fleet`]; under `controller`, [`Generation::of_model`] and
+/// carried [`Members::of_fleet`] cut and seed rings). [`Members::again`] shares summaries and cut.
 #[derive(Debug)]
 pub struct Members {
     members: Arc<[Arc<dyn Worker>]>,
-    /// The pair classes of the prefill and decode lists, one set a pairing
-    /// mode.
+    /// One a role, over every member of the role.
     #[cfg(feature = "in-process")]
-    pairs: pairs::PairSets,
-    /// The columns an encode request's decision reads beside the encoder
-    /// and prefill lists: derived at the first ask, once.
+    summaries: [Option<Arc<PoolRoutingSummary>>; 4],
     #[cfg(feature = "in-process")]
-    encode: OnceLock<EncodeColumns>,
-    /// The members by role: each role's list with its cell, its facts and
-    /// its reach, cut at the generation's first ask, all four by one pass
-    /// over the members.
-    #[cfg(feature = "in-process")]
-    by_role: OnceLock<Cut>,
+    by_role: OnceLock<ByRole>,
+}
+
+/// A cut with the cells of one publication of it.
+#[cfg(feature = "in-process")]
+#[derive(Debug)]
+struct ByRole {
+    cut: Arc<Cut>,
+    cells: [ListCell; 4],
+}
+
+impl Members {
+    fn uninitialized(members: Arc<[Arc<dyn Worker>]>) -> Self {
+        #[cfg(feature = "in-process")]
+        let summaries = PoolRoutingSummary::by_worker_type(&members, |worker_type| {
+            place(Role::from(worker_type))
+        });
+        Self {
+            members,
+            #[cfg(feature = "in-process")]
+            summaries,
+            #[cfg(feature = "in-process")]
+            by_role: OnceLock::new(),
+        }
+    }
 }
 
 impl Generation for Members {
     fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
-        Self {
-            members,
-            #[cfg(feature = "in-process")]
-            pairs: pairs::PairSets::default(),
-            #[cfg(feature = "in-process")]
-            encode: OnceLock::new(),
-            #[cfg(feature = "in-process")]
-            by_role: OnceLock::new(),
+        let this = Self::uninitialized(members);
+        #[cfg(feature = "in-process")]
+        this.init_staged(None);
+        this
+    }
+
+    #[cfg(feature = "controller")]
+    fn of_model(model_id: &str, members: &Arc<[Arc<dyn Worker>]>) -> Option<Self> {
+        let this = Self::uninitialized(Arc::clone(members));
+        this.init_staged(Some(model_id));
+        Some(this)
+    }
+
+    fn of_fleet(
+        members: &Arc<[Arc<dyn Worker>]>,
+        _: impl FnOnce() -> Vec<PublishedModelAlias>,
+    ) -> Option<Self> {
+        let this = Self::uninitialized(Arc::clone(members));
+        #[cfg(feature = "controller")]
+        if CARRY_RINGS.with(|c| !c.borrow().strong.is_empty()) {
+            this.init_staged(None);
         }
+        Some(this)
+    }
+
+    fn again(&self) -> Self {
+        Self {
+            members: Arc::clone(&self.members),
+            #[cfg(feature = "in-process")]
+            summaries: self.summaries.clone(),
+            #[cfg(feature = "in-process")]
+            by_role: self
+                .by_role
+                .get()
+                .map(|by_role| self.with_cells(Arc::clone(&by_role.cut)))
+                .map_or_else(OnceLock::new, OnceLock::from),
+        }
+    }
+
+    fn again_model(&self, _: &str) -> Option<Self> {
+        None
+    }
+
+    fn again_fleet(&self, _: impl FnOnce() -> Vec<PublishedModelAlias>) -> Option<Self> {
+        None
     }
 
     fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
@@ -64,35 +116,187 @@ impl Generation for Members {
     }
 }
 
-/// What a holder states of one member where the generation's lists are
-/// cut: what its row says of the worker, and who can dial it.
+#[cfg(feature = "in-process")]
+#[derive(Default)]
+pub(super) struct Staged {
+    pub(super) by_object: FxHashMap<usize, (Weak<dyn Worker>, Stated)>,
+    unstated: u64,
+}
+
+#[cfg(feature = "controller")]
+#[derive(Default)]
+pub(super) struct CarriedRings {
+    pub(super) strong: FxHashMap<(usize, u64), Vec<Arc<MembersRing>>>,
+    weak: FxHashMap<(usize, u64), Vec<Weak<MembersRing>>>,
+    last: FxHashMap<String, Weak<MembersRing>>,
+}
+
+#[cfg(feature = "controller")]
+impl CarriedRings {
+    pub(super) fn find(&self, k: (usize, u64), l: &[LentList<'_>; 4]) -> Option<Arc<MembersRing>> {
+        let same = |r: &&Arc<MembersRing>| r.same_workers(l);
+        self.strong.get(&k)?.iter().find(same).cloned()
+    }
+
+    fn seed(&mut self, model: Option<&str>, by_role: &ByRole) {
+        if self.strong.is_empty() {
+            return;
+        }
+        let l = std::array::from_fn(|at| by_role.lent(at));
+        let k = MembersRing::lists_key(&l);
+        if k.0 == 0 {
+            return;
+        }
+        let ring = self.find(k, &l).unwrap_or_else(|| {
+            let mut hit = None;
+            if self.weak.get_mut(&k).is_some_and(|b| {
+                b.retain(|w| {
+                    let Some(r) = w.upgrade() else { return false };
+                    hit = hit.take().or_else(|| r.same_workers(&l).then_some(r));
+                    true
+                });
+                b.is_empty()
+            }) {
+                self.weak.remove(&k);
+            }
+            hit.unwrap_or_else(|| {
+                let prev = model.and_then(|m| self.last.get(m)).and_then(Weak::upgrade);
+                let before = prev.as_ref().filter(|r| r.carry_within(k.0));
+                let ring = MembersRing::carry_or_over(l, before);
+                self.weak.entry(k).or_default().push(Arc::downgrade(&ring));
+                ring
+            })
+        });
+        if let Some(m) = model {
+            if let Some(s) = self.last.get_mut(m) {
+                *s = Arc::downgrade(&ring);
+            } else {
+                self.last.insert(m.to_owned(), Arc::downgrade(&ring));
+            }
+        }
+        let _ = by_role.cut.ring.set(ring);
+    }
+
+    pub(super) fn record(&mut self, ring: &Arc<MembersRing>, add: bool, model: Option<&str>) {
+        let mut kept = None;
+        if add {
+            let b = self.strong.entry(ring.key()).or_default();
+            let same = |k: &&Arc<MembersRing>| Arc::ptr_eq(k, ring) || k.same_ring(ring);
+            match b.iter().find(same) {
+                Some(k) => kept = model.map(|_| Arc::downgrade(k)),
+                None => b.push(Arc::clone(ring)),
+            }
+        }
+        if let Some(m) = model {
+            self.last
+                .insert(m.to_owned(), kept.unwrap_or_else(|| Arc::downgrade(ring)));
+        }
+    }
+
+    pub(super) fn stage(self) -> CarryRingsGuard {
+        CarryRingsGuard(CARRY_RINGS.with(|c| c.replace(self)))
+    }
+}
+
+#[cfg(feature = "controller")]
+thread_local! {
+    static CARRY_RINGS: RefCell<CarriedRings> = RefCell::new(CarriedRings::default());
+}
+#[cfg(feature = "controller")]
+pub(super) struct CarryRingsGuard(CarriedRings);
+#[cfg(feature = "controller")]
+impl Drop for CarryRingsGuard {
+    fn drop(&mut self) {
+        CARRY_RINGS.with(|c| c.replace(std::mem::take(&mut self.0)));
+    }
+}
+
+#[cfg(feature = "in-process")]
+thread_local! {
+    static STAGED: RefCell<Option<Staged>> = const { RefCell::new(None) };
+}
+
+#[cfg(feature = "in-process")]
+pub(super) struct StagedGuard<'a>(
+    parking_lot::MutexGuard<'a, Staged>,
+    &'a AtomicU64,
+    Option<Staged>,
+);
+
+#[cfg(feature = "in-process")]
+pub(super) fn enter_staged<'a>(
+    staged: &'a parking_lot::Mutex<Staged>,
+    unstated: &'a AtomicU64,
+    remove: Option<usize>,
+    insert: Option<(&Arc<dyn Worker>, Stated)>,
+) -> StagedGuard<'a> {
+    let mut guard = staged.lock();
+    if let Some(ptr) = remove {
+        guard.by_object.remove(&ptr);
+    }
+    if let Some((object, stated)) = insert {
+        let key = Arc::as_ptr(object).cast::<()>().addr();
+        guard
+            .by_object
+            .insert(key, (Arc::downgrade(object), stated));
+    }
+    let prev = STAGED.with(|s| s.replace(Some(std::mem::take(&mut *guard))));
+    StagedGuard(guard, unstated, prev)
+}
+
+#[cfg(feature = "in-process")]
+impl Drop for StagedGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(mut ret) = STAGED.with(|s| s.replace(self.2.take())) {
+            let missed = std::mem::take(&mut ret.unstated);
+            *self.0 = ret;
+            if missed > 0 {
+                self.1.fetch_add(missed, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "in-process")]
+fn staged_for(members: &[Arc<dyn Worker>]) -> Option<Box<[Option<Stated>]>> {
+    STAGED.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let staged = borrow.as_mut()?;
+        let lookup = |member: &Arc<dyn Worker>| {
+            let ptr = Arc::as_ptr(member).cast::<()>();
+            let found = staged
+                .by_object
+                .get(&ptr.addr())
+                .filter(|(w, _)| w.strong_count() > 0 && std::ptr::eq(w.as_ptr().cast(), ptr))
+                .map(|(_, s)| *s);
+            staged.unstated += u64::from(found.is_none());
+            found
+        };
+        Some(members.iter().map(lookup).collect())
+    })
+}
+
 #[cfg(feature = "in-process")]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Stated {
-    /// What is lent with the worker's list.
     pub(super) facts: FixedFacts,
-    /// The wires the worker states and the gateways that dial it.
     pub(super) reach: Reach,
 }
 
-/// What one pass over a generation's members cuts, each at its role's
-/// place: the role's workers that the holder answered for, published with
-/// the cell beside them and with what it stated of each, and the reach of
-/// the same workers at the same places.
+/// Workers, facts and reach must align at each position within a role.
 #[cfg(feature = "in-process")]
 #[derive(Debug)]
-struct Cut {
-    lists: [PublishedList; 4],
+pub(super) struct Cut {
+    workers: [Arc<[Arc<dyn Worker>]>; 4],
+    facts: [Box<[FixedFacts]>; 4],
     reach: [ListReach; 4],
-    /// The hash ring over the lists' workers ([`Members::ring`]): laid at
-    /// its first ask, once. Behind a pointer: the cell is two words of
-    /// the generation's value, which stays in memory past the
-    /// generation's fall wherever a weak hold names it. A shared pointer:
-    /// the host keeps the ring past the generation, for the next lay.
+    decode_members: DecodeMembers,
+    /// Indirection keeps the cell at two words while weak references retain the allocation.
     ring: OnceLock<Arc<MembersRing>>,
+    pairs: pairs::PairSets,
+    encode: OnceLock<Box<EncodeColumns>>,
 }
 
-/// A role's place among a generation's lists and cells.
 #[cfg(feature = "in-process")]
 const fn place(role: Role) -> usize {
     match role {
@@ -104,91 +308,153 @@ const fn place(role: Role) -> usize {
 }
 
 #[cfg(feature = "in-process")]
+impl ByRole {
+    #[inline]
+    fn lent(&self, at: usize) -> LentList<'_> {
+        LentList {
+            workers: &self.cut.workers[at],
+            cell: &self.cells[at],
+            facts: Some(&self.cut.facts[at]),
+        }
+    }
+}
+
+#[cfg(feature = "in-process")]
 impl Members {
-    /// The members of `role`, lent with the cell beside them and with what
-    /// was stated of each. At the generation's first ask `state` says what
-    /// is known of the members, one answer a member in their order, and the
-    /// lists are cut with it: a member it answers `None` for is in no list.
-    /// Asks that meet there wait for the one that cuts. No later ask calls
-    /// `state`.
+    /// `cut` with an empty cell a role. A role's cell carries the role's summary where the
+    /// cut left no member of the role out: the summary is then of the list's own workers.
+    fn with_cells(&self, cut: Arc<Cut>) -> ByRole {
+        let cells = std::array::from_fn(|at| {
+            let whole = |summary: &&Arc<PoolRoutingSummary>| summary.len() == cut.workers[at].len();
+            let summary = self.summaries[at].as_ref().filter(whole).cloned();
+            let decode_members = if at == place(Role::Decode) {
+                cut.decode_members
+            } else {
+                DecodeMembers::default()
+            };
+            ListCell::with_members(summary, decode_members)
+        });
+        ByRole { cut, cells }
+    }
+
+    #[inline]
+    fn by_role_or_init(
+        &self,
+        state: impl FnOnce(&[Arc<dyn Worker>]) -> Box<[Option<Stated>]>,
+    ) -> &ByRole {
+        self.by_role
+            .get_or_init(|| self.with_cells(self.cut(&state(&self.members))))
+    }
+
+    #[inline]
+    pub(super) fn cut_or_init(
+        &self,
+        state: impl FnOnce(&[Arc<dyn Worker>]) -> Box<[Option<Stated>]>,
+    ) -> &Cut {
+        &self.by_role_or_init(state).cut
+    }
+
+    /// `state` must supply one answer per member in registry order; `None` excludes that member.
+    /// Only the first call runs `state`; concurrent calls wait.
     pub(super) fn lent(
         &self,
         role: Role,
         state: impl FnOnce(&[Arc<dyn Worker>]) -> Box<[Option<Stated>]>,
     ) -> LentList<'_> {
-        let cut = || self.cut(&state(&self.members));
-        self.by_role.get_or_init(cut).lists[place(role)].lent()
+        self.by_role_or_init(state).lent(place(role))
     }
 
-    /// The reach of the list [`Self::lent`] lends for `role`: one worker's
-    /// reach at each place of that list, and as many as the list. The two
-    /// are cut by one pass, at the generation's first ask of either, and
-    /// `state` is asked there as `lent` asks it.
+    /// One entry per worker in [`Self::lent`] order. The same `state` contract applies.
     pub(super) fn reach(
         &self,
         role: Role,
         state: impl FnOnce(&[Arc<dyn Worker>]) -> Box<[Option<Stated>]>,
     ) -> &ListReach {
-        let cut = || self.cut(&state(&self.members));
-        &self.by_role.get_or_init(cut).reach[place(role)]
+        &self.cut_or_init(state).reach[place(role)]
     }
 
-    /// The hash ring over the generation's workers, as a gateway lays its
-    /// own over them and the wire contract spells it ([`MembersRing`]):
-    /// every worker of the lists [`Self::lent`] lends, each once. A host
-    /// that decides for gateways lends it to the decision of a request
-    /// whose gateway states its place on that ring, and the decision then
-    /// finds the worker the gateway's own ring finds.
-    ///
-    /// It is laid at its first ask, once, of the lists as they were cut,
-    /// and `state` is asked as [`Self::lent`] asks it where no list was
-    /// cut yet. A generation whose requests state no place lays none. A
-    /// walk names a worker by the id the lists state of it.
-    ///
-    /// The ask that lays it asks `before` for a ring the host kept of an
-    /// earlier generation: the workers both hold keep their points, and
-    /// the lay hashes the ones that joined alone ([`MembersRing::over`]).
-    /// No other ask calls `before`.
+    fn init_staged(&self, model: Option<&str>) {
+        if let Some(stated) = staged_for(&self.members) {
+            let by_role = self.with_cells(self.cut(&stated));
+            #[cfg(not(feature = "controller"))]
+            let _ = model;
+            #[cfg(feature = "controller")]
+            if model != Some(UNKNOWN_MODEL_ID) {
+                // The `unknown` index entry: `generation_of` sends its decisions to the fleet ring.
+                CARRY_RINGS.with(|c| c.borrow_mut().seed(model, &by_role));
+            }
+            let _ = self.by_role.set(by_role);
+        }
+    }
+
+    /// Only the initializer calls `before` for a ring the host kept from an earlier generation.
     pub(super) fn ring(
         &self,
         state: impl FnOnce(&[Arc<dyn Worker>]) -> Box<[Option<Stated>]>,
         before: impl FnOnce() -> Option<Arc<MembersRing>>,
     ) -> &Arc<MembersRing> {
-        let cut = || self.cut(&state(&self.members));
-        let cut = self.by_role.get_or_init(cut);
+        let by_role = self.by_role_or_init(state);
         let laid = || {
-            let lists = cut.lists.iter().map(PublishedList::lent);
+            let lists = (0..4).map(|at| by_role.lent(at));
             Arc::new(MembersRing::over(lists, before().as_deref()))
         };
-        cut.ring.get_or_init(laid)
+        by_role.cut.ring.get_or_init(laid)
     }
 
-    /// Each role's members that `stated` answers for, in the members'
-    /// order, with what it says of each, and the reach of each role's
-    /// list. Answers of another count than the members are refused, in
-    /// every build: a pass cut short would leave workers out unseen.
-    fn cut(&self, stated: &[Option<Stated>]) -> Cut {
+    #[cfg(feature = "controller")]
+    pub(super) fn warm_ring(
+        &self,
+        state: impl FnOnce(&[Arc<dyn Worker>]) -> Box<[Option<Stated>]>,
+        build: impl FnOnce([LentList<'_>; 4]) -> Arc<MembersRing>,
+    ) -> &Arc<MembersRing> {
+        let r = self.by_role_or_init(state);
+        let f = || build(std::array::from_fn(|i| r.lent(i)));
+        r.cut.ring.get_or_init(f)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_cut(&self) -> bool {
+        self.by_role.get().is_some()
+    }
+
+    #[cfg(all(test, feature = "controller"))]
+    pub(crate) fn ring_weak(&self) -> Option<Weak<MembersRing>> {
+        Some(Arc::downgrade(self.by_role.get()?.cut.ring.get()?))
+    }
+
+    #[cfg(all(test, feature = "controller"))]
+    pub(crate) fn take_ring_counts() -> [usize; 3] {
+        ring::take_ring_counts()
+    }
+
+    /// Check the count in every build. A short zip would silently omit workers.
+    fn cut(&self, stated: &[Option<Stated>]) -> Arc<Cut> {
         assert_eq!(stated.len(), self.members.len(), "one answer a member");
         let mut workers: [Vec<Arc<dyn Worker>>; 4] = Default::default();
         let mut facts: [Vec<FixedFacts>; 4] = Default::default();
         let mut reach: [Vec<Reach>; 4] = Default::default();
+        let mut decode_members = DecodeMembers::default();
         for (member, stated) in self.members.iter().zip(stated) {
             let Some(stated) = stated else {
                 continue;
             };
             let at = place(Role::from(*member.worker_type()));
+            if at == place(Role::Decode) {
+                decode_members.add_worker(member.as_ref());
+            }
             workers[at].push(Arc::clone(member));
             facts[at].push(stated.facts);
             reach[at].push(stated.reach);
         }
-        Cut {
-            lists: array::from_fn(|at| {
-                let (workers, facts) = (mem::take(&mut workers[at]), mem::take(&mut facts[at]));
-                PublishedList::stating(workers.into(), facts.into())
-            }),
+        Arc::new(Cut {
+            workers: workers.map(Into::into),
+            facts: facts.map(Into::into),
             reach: reach.map(ListReach::new),
+            decode_members,
             ring: OnceLock::new(),
-        }
+            pairs: pairs::PairSets::default(),
+            encode: OnceLock::new(),
+        })
     }
 }
 

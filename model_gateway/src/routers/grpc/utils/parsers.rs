@@ -1,13 +1,9 @@
-//! Reasoning and tool parser helpers.
-
 use std::sync::Arc;
 
 use llm_tokenizer::{
     chat_template::{ThinkingKeyName, ThinkingToggle},
     traits::Tokenizer,
 };
-/// The structural-tag vocabulary label lives beside `ConstrainedDecoding` in the
-/// protocol crate; it is re-exported here, where the routers read it.
 pub use openai_protocol::worker::TagVocabulary;
 use openai_protocol::{
     chat::{thinking_from_reasoning_effort, ChatCompletionRequest},
@@ -23,18 +19,12 @@ use crate::routers::{
     grpc::{context::WorkerSelection, regular::symphony::ByAlias},
 };
 
-/// Per-request parser-name resolution.
-///
-/// Lookups borrow straight from worker metadata (no card clones); only the
-/// resolved name is cloned.
+/// Resolves the parser names for a model from its workers' cards, the configured names and aliases.
 #[derive(Clone)]
 pub struct ParserResolver {
     /// `None` disables card lookups (parser-free endpoints, tests).
     worker_registry: Option<Arc<WorkerRegistry>>,
-    /// The gateway's `--tool-call-parser` and `--reasoning-parser`.
     flags: Names,
-    /// The served models a `--model-alias` reads under Symphony, as the context of this
-    /// resolver read them at its start ([`Self::reading_by_alias`]); none until then.
     by_alias: Arc<[ByAlias]>,
 }
 
@@ -55,18 +45,13 @@ impl ParserResolver {
         }
     }
 
-    /// This resolver with the record of the served models an alias reads, as its context read
-    /// them at the start (`regular::symphony::read_by_alias`): the names it hands Symphony
-    /// ([`Self::names_of`], [`Self::names_for`]) carry that record, and no other context's.
     #[must_use]
     pub(crate) fn reading_by_alias(mut self, by_alias: Arc<[ByAlias]>) -> Self {
         self.by_alias = by_alias;
         self
     }
 
-    /// The record [`Self::reading_by_alias`] gave, for what owns the names of a model past this
-    /// resolver's borrow (`regular::symphony::AutoTag`); `None` where no alias reads any served
-    /// model, so a request of such a gateway writes no shared count for it.
+    /// `None` where no alias reads any served model, so the request writes no shared count for it.
     pub(crate) fn by_alias(&self) -> Option<Arc<[ByAlias]>> {
         (!self.by_alias.is_empty()).then(|| Arc::clone(&self.by_alias))
     }
@@ -80,8 +65,6 @@ impl ParserResolver {
         Self::new(worker_registry, tool, reasoning)
     }
 
-    /// Resolver that never consults model cards and carries no configured
-    /// names — preserves the parser-free endpoints' behavior.
     #[cfg(test)]
     pub(crate) fn disabled() -> Self {
         Self {
@@ -91,9 +74,6 @@ impl ParserResolver {
         }
     }
 
-    /// [`Self::names_of`] over this resolver's own registry walk, for the
-    /// tests: a request's readers take the names its preparation resolved
-    /// ([`Self::names_for`]).
     #[cfg(test)]
     pub(crate) fn names(&self, model: &str) -> ModelNames<'_> {
         ModelNames {
@@ -103,15 +83,6 @@ impl ParserResolver {
         }
     }
 
-    /// The parser names set for a model, apart by who set them: its cards'
-    /// (its workers' labels), `cards` as [`Self::card_names_among`] read them
-    /// among the model's workers, which a resolver without a registry does
-    /// not read; and the gateway's flags as set. A request's preparation
-    /// hands in the card names the registry's membership snapshot keeps of
-    /// that walk, so no request walks the workers for them. Symphony reads
-    /// the table the cards' facts mark first, where they mark one, then the
-    /// two in that order with its registry between
-    /// (`regular::symphony::names::reads`).
     pub(crate) fn names_of(&self, cards: Names) -> ModelNames<'_> {
         ModelNames {
             labels: if self.worker_registry.is_some() {
@@ -124,9 +95,6 @@ impl ParserResolver {
         }
     }
 
-    /// [`Self::names_of`] for a request whose preparation resolved the card names once
-    /// (`ProcessingState::parser_names`): `resolved` as they were then, with the flags, and no
-    /// second walk over the model's workers; `None` resolves them now, over the registry's walk.
     pub(crate) fn names_for(&self, resolved: Option<&Names>, model: &str) -> ModelNames<'_> {
         ModelNames {
             labels: resolved.map_or_else(|| self.card_names(model), Names::clone),
@@ -143,18 +111,12 @@ impl ParserResolver {
             })
     }
 
-    /// Both names `model`'s cards set among `workers`, in one walk. Cards
-    /// built by the label pipeline agree across the workers of one model; where
-    /// they do not (mixed labels, e.g. mid rolling-upgrade) each kind takes
-    /// the lexicographically smallest name, so the choice does not depend on
-    /// the registry's iteration order. Registration logs the conflict as a
-    /// warning; here it is debug.
+    /// Where cards conflict (e.g. mid rolling-upgrade) each kind takes the lexicographically
+    /// smallest name, so the choice does not depend on the registry's iteration order.
     pub(crate) fn card_names_among(workers: &[Arc<dyn Worker>], model: &str) -> Names {
         let mut tool = CardPick::default();
         let mut reasoning = CardPick::default();
-        // The table the cards' facts mark: the card of the model where a worker holds one, the
-        // worker's own id where it holds none. One row of the registry says marks, so two
-        // workers cannot mark two tables; the first found in the walk's order stands.
+        // Two workers cannot mark two tables; the first found in the walk's order stands.
         let mut table = None;
         for worker in workers {
             let Some(card) = worker.metadata().spec.models.find(model) else {
@@ -181,7 +143,6 @@ impl ParserResolver {
     }
 }
 
-/// Which of a card's two parser names a reader asks for.
 #[derive(Clone, Copy)]
 enum ParserKind {
     Tool,
@@ -189,7 +150,6 @@ enum ParserKind {
 }
 
 impl ParserKind {
-    /// The card's name of this kind, borrowed.
     fn of(self, card: &ModelCard) -> Option<&String> {
         match self {
             Self::Tool => card.tool_parser.as_ref(),
@@ -197,7 +157,6 @@ impl ParserKind {
         }
     }
 
-    /// The kind's word in the conflict log.
     fn label(self) -> &'static str {
         match self {
             Self::Tool => "tool",
@@ -206,8 +165,6 @@ impl ParserKind {
     }
 }
 
-/// One parser kind's choice over a model's cards: the name the cards agree
-/// on, or the lexicographically smallest where they conflict.
 #[derive(Default)]
 struct CardPick<'a> {
     chosen: Option<&'a String>,
@@ -245,43 +202,24 @@ impl<'a> CardPick<'a> {
     }
 }
 
-/// The parser names one source sets for a model: the tool-call parser's and the reasoning
-/// parser's, each `None` when nothing names one. A source is a model's card (its workers' labels,
-/// or the operator's card for it) or the gateway's `--tool-call-parser` and `--reasoning-parser`
-/// flags, which every model shares; [`ModelNames`] holds a model's two. A card's source also holds
-/// the table the card's facts mark, when they mark one (`table`): it reads the model ahead of both
-/// names.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Names {
     pub tool: Option<String>,
     pub reasoning: Option<String>,
-    /// The table the facts of the model's cards mark (`symphony::formats::table_for_card`): it
-    /// reads the model ahead of every name. `None` in the flags, and where no card marks one.
+    /// `None` in the flags, and where no card marks one.
     pub table: Option<symphony::formats::Table>,
 }
 
-/// No names at all.
 static NO_NAMES: Names = Names {
     table: None,
     tool: None,
     reasoning: None,
 };
 
-/// The parser names set for one model, apart by who set them ([`ParserResolver::names_of`]): the
-/// names of its card, which its workers' labels (or the operator's card) set for the one model,
-/// and the gateway's flags, which every model shares. Symphony reads the two in that order ahead
-/// of its registry (`regular::symphony::names::reads`): the table the card's facts mark, when
-/// they mark one (`Names::table`), else the card's names when they select
-/// anything, else the flags when they select anything (a reasoning name alone that selects a table
-/// excepted, `regular::symphony::names::flags_read_first`), else the registry's table for a model it
-/// knows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ModelNames<'a> {
     pub labels: Names,
     pub flags: &'a Names,
-    /// The served models a `--model-alias` reads, as the context of these names read them at
-    /// its start (`regular::symphony::read_by_alias`): Symphony reads a model by them where no
-    /// name is set for it. Empty where the context read none.
     pub by_alias: &'a [ByAlias],
 }
 
@@ -297,7 +235,6 @@ impl Default for ModelNames<'_> {
 
 #[cfg(test)]
 impl ModelNames<'_> {
-    /// The names a model's workers label it with, and no flags.
     pub(crate) fn labeled(labels: Names) -> ModelNames<'static> {
         ModelNames {
             labels,
@@ -306,7 +243,6 @@ impl ModelNames<'_> {
         }
     }
 
-    /// The gateway's flags, for a model whose workers label nothing.
     pub(crate) fn flagged(flags: &Names) -> ModelNames<'_> {
         ModelNames {
             labels: Names::default(),
@@ -316,16 +252,8 @@ impl ModelNames<'_> {
     }
 }
 
-/// Determine if thinking is effectively ON based on the template's thinking
-/// toggle and the user's request.
-///
-/// `user_thinking`: `Some(true)` = user enabled thinking, `Some(false)` = user
-/// disabled it, `None` = not specified (use template default).
-///
-/// A template without a switch cannot turn thinking off, whatever the request
-/// asks: when its generation prompt opens the think block (GLM-5.3), the
-/// completion starts inside it and the parser must start there too, or the
-/// reasoning streams as content.
+/// A template without a switch cannot turn thinking off: when its generation prompt opens the think
+/// block (GLM-5.3), the parser must start there too.
 pub fn should_mark_reasoning_started(
     user_thinking: Option<bool>,
     tokenizer: &dyn Tokenizer,
@@ -337,18 +265,6 @@ pub fn should_mark_reasoning_started(
     }
 }
 
-/// Extract the user's thinking preference from chat_template_kwargs.
-///
-/// Only checks the key that the template actually uses (e.g. `enable_thinking`
-/// for Qwen3, `thinking` for Kimi-K2.5), plus vLLM's `enable_thinking` alias
-/// for renderers that declare it (`RendererCapabilities::enable_thinking_alias`).
-/// This prevents mismatches where the user passes a key name the template
-/// ignores. A renderer that takes a `thinking_mode` of `"thinking"` or
-/// `"chat"` ahead of its boolean key (`RendererCapabilities::thinking_mode_words`,
-/// DeepSeek-V4.1's templates) is read from that word first, as it renders. A
-/// template keyed on `reasoning_effort` is read from the value it sees: the
-/// request-level field written over a kwargs entry, as the render's merge
-/// does.
 pub(crate) fn extract_thinking_from_kwargs(
     kwargs: Option<&std::collections::HashMap<String, Value>>,
     reasoning_effort: Option<&str>,
@@ -373,10 +289,8 @@ pub(crate) fn extract_thinking_from_kwargs(
         Some(ThinkingKeyName::EnableThinking) => {
             kwargs?.get("enable_thinking").and_then(Value::as_bool)
         }
-        // Renderers that honour vLLM's `enable_thinking` alias (DeepSeek-V3.2,
-        // V4 and V4.1) read it too; `thinking` wins when both are present, the
-        // order their shims render in (V3.2 and V4 resolve a disagreeing pair
-        // silently that way; V4.1 rejects it before anything is dispatched).
+        // `thinking` wins over vLLM's `enable_thinking` alias when both are present, the order the
+        // DeepSeek shims render in.
         Some(ThinkingKeyName::Thinking) => {
             let kwargs = kwargs?;
             kwargs.get("thinking").and_then(Value::as_bool).or_else(|| {
@@ -387,8 +301,6 @@ pub(crate) fn extract_thinking_from_kwargs(
                     .flatten()
             })
         }
-        // The template's own on/off words for `reasoning_effort`, read from
-        // the value the template renders (`reasoning_effort_as_rendered`).
         Some(ThinkingKeyName::ReasoningEffort) => {
             let effort = reasoning_effort_as_rendered(kwargs, reasoning_effort)?;
             native_effort_thinking(effort, tokenizer)
@@ -405,14 +317,6 @@ pub(crate) fn extract_thinking_from_kwargs(
     }
 }
 
-/// The thinking preference implied by `reasoning_effort` for a renderer that
-/// reads the kwarg natively, so the reasoning parser is armed consistently
-/// with the rendered prompt: `Some(true)` for one of its on words, `Some(false)`
-/// for one of its off words (which short-circuits the generic
-/// `reasoning_effort` fallback in `resolve_thinking_pref`), `None` otherwise.
-/// Mirrors the template-kwargs merge: the request-level `reasoning_effort`
-/// is written over an explicit kwargs entry, as sent
-/// ([`reasoning_effort_as_rendered`] names where the MiniMax render differs).
 fn extract_template_effort_thinking(
     kwargs: Option<&std::collections::HashMap<String, Value>>,
     reasoning_effort: Option<&str>,
@@ -427,13 +331,8 @@ fn extract_template_effort_thinking(
     native_effort_thinking(effort, tokenizer)
 }
 
-/// The `reasoning_effort` a renderer with its own effort words sees: the
-/// request-level field (`thinking.effort`, else the top-level field), written
-/// over a `chat_template_kwargs` entry as the engine's own server renders it,
-/// else the entry. The render's merge (`build_chat_template_kwargs` in
-/// `chat_utils`) writes the same under every profile but MiniMax, where it
-/// writes the profile's reading of the field instead; no MiniMax template
-/// declares effort words, so the arming reads the same there.
+/// The request-level field is written over a `chat_template_kwargs` entry, as the engine's own
+/// server renders it.
 fn reasoning_effort_as_rendered<'a>(
     kwargs: Option<&'a std::collections::HashMap<String, Value>>,
     reasoning_effort: Option<&'a str>,
@@ -445,14 +344,8 @@ fn reasoning_effort_as_rendered<'a>(
     })
 }
 
-/// What a `reasoning_effort` value means to this renderer, wherever it
-/// arrives (kwargs or top-level; the gateway forwards both to the template).
-/// A renderer that declares its own off words (Hy4's `no_think`, DeepSeek
-/// V4's and V4.1's `none`) is read by those alone: an off word disarms the
-/// parser and every other value renders the template's default (thinking,
-/// for the DeepSeek renderers), so the protocol switch must not apply. One
-/// that declares none is switched off by the protocol's `"none"`/`"minimal"`
-/// and armed by an on word.
+/// A renderer that declares its own off words is read by those alone; the protocol's
+/// `"none"`/`"minimal"` switch must not apply.
 fn native_effort_thinking(effort: &str, tokenizer: &dyn Tokenizer) -> Option<bool> {
     let off_values = tokenizer.native_reasoning_effort_off_values();
     let on_values = tokenizer.native_reasoning_effort_values();
@@ -471,14 +364,6 @@ fn native_effort_thinking(effort: &str, tokenizer: &dyn Tokenizer) -> Option<boo
     )
 }
 
-/// Precedence for the effective thinking preference: an explicit template
-/// toggle always wins, then a native template effort for renderers that
-/// support it, then the typed `thinking.type` toggle, then the provider
-/// profile's reading of `reasoning_effort`
-/// ([`ProviderProfile::thinking_from_reasoning_effort`]: the OpenAI mapping
-/// for every profile but MiniMax, where `none` alone switches off).
-/// The typed rank matches where K3, V3.2, V4 and V4.1 read `params.thinking`:
-/// each ranks its native effort above it, as here.
 fn resolve_thinking_pref(
     explicit: Option<bool>,
     template_effort: Option<bool>,
@@ -488,18 +373,8 @@ fn resolve_thinking_pref(
     explicit.or(template_effort).or(typed).or(effort_thinking)
 }
 
-/// Whether the reasoning parser must start in reasoning mode, i.e. whether
-/// the rendered prompt ends inside `<think>`.
-///
-/// The effective thinking preference decides, with one exception: a renderer
-/// that continues a trailing assistant message natively
-/// (`continue_final_message`, see `RendererCapabilities`) renders that
-/// message past its `</think>`, so the completion starts in content mode and
-/// the parser must not be armed. `continues_final_assistant` says whether
-/// the prompt does that. Once the prompt is rendered it is the prompt's
-/// `continued_final_message`, not the request's ask: a template that cannot
-/// continue the message appends its text after the generation prompt, and
-/// the completion then starts wherever that prompt leaves it.
+/// A renderer that natively continues a trailing assistant message renders it past its `</think>`,
+/// so the parser must not be armed.
 pub fn reasoning_starts_in_prefill(
     kwargs: Option<&std::collections::HashMap<String, Value>>,
     reasoning_effort: Option<&str>,
@@ -521,33 +396,9 @@ pub fn reasoning_starts_in_prefill(
     )
 }
 
-/// `reasoning_starts_in_prefill` for a chat request, without its rendered
-/// prompt (the Go binding): a trailing assistant message is taken to be
-/// continued whenever the request asks for it, and the generation header to
-/// be rendered unless the request asks for none. The gateway decides from the
-/// rendered prompt with `chat_reasoning_starts_in_rendered_prefill`.
-pub fn chat_reasoning_starts_in_prefill(
-    request: &ChatCompletionRequest,
-    tokenizer: &dyn Tokenizer,
-) -> bool {
-    let continues_final_assistant = request.continues_final_assistant();
-    chat_reasoning_starts_in_rendered_prefill(
-        request,
-        request.adds_generation_prompt() || continues_final_assistant,
-        continues_final_assistant,
-        tokenizer,
-    )
-}
-
-/// `reasoning_starts_in_prefill` for a chat request whose prompt is
-/// rendered: `generation_prompt` and `continued_final_message` are the
-/// rendered prompt's (`ProcessedMessages`), not the request's. A renderer
-/// with an encoder of its own writes the generation header whatever the
-/// request asked, as the engines' own encoders do, and its prompt arms as
-/// before; a prompt rendered without the header (`add_generation_prompt:
-/// false`, honoured by the renderer, and no continued message) opens no
-/// `<think>`: the completion starts in content mode after the closed last
-/// message.
+/// [`chat_reasoning_starts_in_rendered_prefill_for`] with the model's provider
+/// profile derived here, as the tests ask it.
+#[cfg(test)]
 pub fn chat_reasoning_starts_in_rendered_prefill(
     request: &ChatCompletionRequest,
     generation_prompt: bool,
@@ -563,9 +414,17 @@ pub fn chat_reasoning_starts_in_rendered_prefill(
     )
 }
 
-/// [`chat_reasoning_starts_in_rendered_prefill`] with the model's provider
-/// profile already derived: the preparation stage derives it once per request
-/// and the later reads take that copy.
+/// `reasoning_starts_in_prefill` for a chat request whose prompt is
+/// rendered, with the model's provider profile already derived (the
+/// preparation stage derives it once per request and the later reads take
+/// that copy): `generation_prompt` and `continued_final_message` are the
+/// rendered prompt's (`ProcessedMessages`), not the request's. A renderer
+/// with an encoder of its own writes the generation header whatever the
+/// request asked, as the engines' own encoders do, and its prompt arms as
+/// before; a prompt rendered without the header (`add_generation_prompt:
+/// false`, honoured by the renderer, and no continued message) opens no
+/// `<think>`: the completion starts in content mode after the closed last
+/// message.
 pub fn chat_reasoning_starts_in_rendered_prefill_for(
     request: &ChatCompletionRequest,
     provider: ProviderProfile,
@@ -586,8 +445,6 @@ pub fn chat_reasoning_starts_in_rendered_prefill_for(
     )
 }
 
-/// [`messages_reasoning_starts_in_prefill_for`] with the model's provider
-/// profile derived here, as the tests ask it.
 #[cfg(test)]
 pub fn messages_reasoning_starts_in_prefill(
     request: &openai_protocol::messages::CreateMessageRequest,
@@ -637,8 +494,8 @@ pub fn messages_reasoning_starts_in_prefill_for(
     )
 }
 
-/// [`resolve_user_thinking`] for a Messages API request, its `thinking` block
-/// handed to the renderer as the prompt is rendered with it.
+/// [`resolve_user_thinking`] for a Messages API request, its `thinking` block handed to the
+/// renderer as the prompt is rendered with it.
 pub fn messages_user_thinking_for(
     request: &openai_protocol::messages::CreateMessageRequest,
     provider: ProviderProfile,
@@ -655,23 +512,12 @@ pub fn messages_user_thinking_for(
     )
 }
 
-/// The selected worker's constrained decoding; under PD the decode worker's,
-/// whose engine generates the tokens the grammar constrains. Request building
-/// decides a request's constraint on it (`regular::symphony::worker_constraint`).
+/// The selected worker's constrained decoding; under PD the decode worker's, whose engine generates
+/// the tokens the grammar constrains.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WorkerDecoding {
-    /// Whether the engine takes a grammar on every turn or only when the
-    /// request asks, from the worker's spec or its `constrained_decoding`
-    /// label ([`ConstrainedDecoding::of`]); `requested` without a selection.
     pub policy: ConstrainedDecoding,
-    /// Where the engine starts a grammar on a prompt that ends inside the
-    /// model's thinking block, from the worker's `constrained_decoding_start`
-    /// label (the servicers advertise it off the engine's config); unknown
-    /// without a selection or a label.
     pub start: GrammarStart,
-    /// The vocabulary of structural-tag nodes the engine's grammar compiler
-    /// takes, from the worker's `structural_tag_vocabulary` label; the
-    /// current one without a selection or a label.
     pub vocabulary: TagVocabulary,
 }
 
@@ -688,8 +534,6 @@ impl WorkerDecoding {
         }
     }
 
-    /// The worker's labels as its metadata parsed them at construction
-    /// (`WorkerMetadata::decoding`): no lookup on a request path.
     fn of_worker(worker: &dyn Worker) -> Self {
         let labels = worker.metadata().decoding;
         Self {
@@ -699,21 +543,12 @@ impl WorkerDecoding {
         }
     }
 
-    /// The whole turn's grammar applies: the engine takes a grammar on every
-    /// turn and starts it at the first token.
+    /// Whether the engine constrains every turn with a grammar that starts at the first token.
     pub fn takes_the_whole_turn(self) -> bool {
         self.policy == ConstrainedDecoding::Always && self.start == GrammarStart::FirstToken
     }
 
-    /// Whether `worker` decides a request's constraint as this one does: the
-    /// same policy, the whole turn's grammar on both or on neither, and, where
-    /// the whole turn's applies, the same vocabulary of structural-tag nodes.
-    /// A plan whose constraint the policy chose holds a retry to such workers,
-    /// since the decision reads the request, which is gone once the plan is
-    /// built; the attempt stamp shapes a tag for the start of the worker the
-    /// retry takes (`helpers::ToolConstraintStamp`), and the whole turn's tag,
-    /// spelled once for the first worker's compiler, for its start only. A
-    /// prefill worker generates no token a grammar constrains.
+    /// A prefill worker generates no token a grammar constrains.
     pub fn decides_alike(self, worker: &dyn Worker) -> bool {
         if *worker.worker_type() == WorkerType::Prefill {
             return true;
@@ -725,16 +560,8 @@ impl WorkerDecoding {
     }
 }
 
-/// Resolve the user's effective thinking preference: the answer of a
-/// renderer that resolves the mode by its own rule, else the generic
-/// precedence of [`resolve_thinking_pref`]. `provider` reads the protocol's
-/// `reasoning_effort` by its contract; the typed `thinking.type` toggle
-/// ranks above that reading under every profile (a renderer's native
-/// template effort still ranks above the toggle, see
-/// [`resolve_thinking_pref`]), so under a renderer without native efforts an
-/// explicit `disabled` next to an effort disarms the parser the way the
-/// prompt was rendered (`ChatCompletionRequest::template_thinking` resolves
-/// the render the same way).
+/// Resolve the user's effective thinking preference: the answer of a renderer that resolves the
+/// mode by its own rule, else the generic precedence of [`resolve_thinking_pref`].
 pub fn resolve_user_thinking(
     kwargs: Option<&std::collections::HashMap<String, Value>>,
     reasoning_effort: Option<&str>,
@@ -784,8 +611,6 @@ fn rendered_thinking_mode(
         return tokenizer.native_thinking_mode(kwargs, template_thinking);
     }
     let mut as_rendered = kwargs.cloned().unwrap_or_default();
-    // The template's own switch counts where the template reads that key, as
-    // the render gates it.
     let explicit = matches!(
         tokenizer.thinking_key_name(),
         Some(ThinkingKeyName::ThinkingMode)

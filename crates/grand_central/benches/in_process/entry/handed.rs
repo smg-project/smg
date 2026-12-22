@@ -1,13 +1,3 @@
-//! `--entry place_handed` measures placement with allocation and release on different
-//! threads. As in the gateway, each side stays with its send and ends on drop. The benchmark
-//! omits the load guard, response and runtime. `allocations_per_decision` counts caller
-//! allocations. Plain and pair cells use this entry without a rule or named worker.
-//!
-//! Each caller, including the warmup thread, starts its own receiver on the first handoff.
-//! As in the gateway, requests owing no events keep no sides. A run of such requests starts
-//! no receiver. Timing ends with the callers. Pending drops may happen later or never if
-//! the process exits first.
-
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -43,7 +33,6 @@ pub(super) fn stated(run: &Run) -> bool {
     stated
 }
 
-/// Dispatch each boxed side before handoff. `None` means the receiver is gone.
 pub(super) fn over(placement: Placement<'_>) -> Option<u32> {
     let (first, second) = placement.kept().sides();
     let mut first = Box::new(first);

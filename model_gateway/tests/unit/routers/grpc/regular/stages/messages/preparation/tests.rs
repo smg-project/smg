@@ -1,5 +1,3 @@
-/// A byte-level tokenizer over `template`, in a directory the caller keeps
-/// alive for as long as the tokenizer is used.
 fn byte_tokenizer_with_template(
     template: &str,
 ) -> (
@@ -30,8 +28,6 @@ fn byte_tokenizer_with_template(
     (dir, std::sync::Arc::new(tokenizer))
 }
 
-/// The stage renders `output_config.effort` as the `reasoning_effort`
-/// template kwarg, renders none without it, and refuses another type.
 #[tokio::test]
 async fn the_stage_renders_output_config_effort() {
     use std::sync::Arc;
@@ -90,11 +86,6 @@ async fn the_stage_renders_output_config_effort() {
     }
 }
 
-/// The stage derives the request model's profile once, keeps it on the
-/// request state and hands that one to the render: `output_config.effort:
-/// none` switches thinking off under both, renders no effort under a
-/// MiniMax model id and renders as sent under a self-hosted id, and the
-/// stored profile is the model's in both cases.
 #[tokio::test]
 async fn the_stage_hands_the_render_the_request_models_profile() {
     use std::sync::Arc;
@@ -164,12 +155,6 @@ async fn the_stage_hands_the_render_the_request_models_profile() {
     }
 }
 
-/// A structured output format, under `output_config.format` or the
-/// field's earlier top-level name, is the answer's schema: where no table
-/// reads the response the stage hands it to the engine as its own
-/// JSON-schema constraint (a table gives it its tag instead, see
-/// `regular::symphony::constraint`). A request without one is constrained
-/// by nothing.
 #[tokio::test]
 async fn the_stage_constrains_the_answer_to_the_output_formats_schema() {
     use std::sync::Arc;
@@ -257,11 +242,6 @@ async fn the_stage_constrains_the_answer_to_the_output_formats_schema() {
     }
 }
 
-/// Media of a model without a media spec is judged by the template the
-/// request renders through, the one for requests with tools when the
-/// request declares tools and the default one otherwise: refused where
-/// that template takes one string per message, served where it takes
-/// content parts.
 #[tokio::test]
 async fn media_without_a_spec_is_judged_by_the_template_the_request_renders_through() {
     use std::sync::Arc;
@@ -337,11 +317,6 @@ async fn media_without_a_spec_is_judged_by_the_template_the_request_renders_thro
     }
 }
 
-/// The stage hands the constraint what the prepared set of the tools its
-/// template rendered keeps for forced calls: of two forced requests over one
-/// list the first builds the constraint and keeps it, and the second keeps
-/// nothing more: both are given the same constraint and the set keeps one
-/// behind each.
 #[test]
 fn the_stage_keeps_a_forced_calls_constraint_with_the_tools_its_template_rendered() {
     use std::sync::Arc;
@@ -419,7 +394,6 @@ fn the_stage_keeps_a_forced_calls_constraint_with_the_tools_its_template_rendere
                 matches!(tool_constraints, Ok(symphony::Prepared::Constraint { .. })),
                 "{tool_constraints:?}"
             );
-            // `any` narrows nothing: the template rendered every tool.
             let kept = forced_calls(&spec.chat_tools).map_or(0, |calls| calls.kept().len());
             behind_each.push((format!("{tool_constraints:?}"), kept));
         }

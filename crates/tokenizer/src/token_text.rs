@@ -1,24 +1,7 @@
-//! The text of each id under a decoder that reads tokens one at a time.
-//!
-//! The `WordPiece` and `Metaspace` decoders render a token from the token
-//! alone and its place: first or later. `WordPiece` keeps a first token as it
-//! is, strips the continuation prefix off a later one or leads it with a
-//! space, and takes the space before punctuation and clitics out again;
-//! `Metaspace` drops a first token's word markers under a prepend scheme and
-//! turns every later marker into a space. The decode is the texts joined. So
-//! the text of any ids is a table walk once every id's two texts are known,
-//! where the `tokenizers` decode clones every token's string and runs the
-//! decoder's passes over each (eleven `replace` calls per token for
-//! `WordPiece`). The streaming step keeps its algorithm and gets its window
-//! decodes here; a step that adds a plain token to a window with nothing
-//! pending takes the token's text without a decode at all.
-//!
-//! The table is built at load, where its cost sits beside the vocabulary's own
-//! parse and no request waits for it: about 3,000 instructions per id (25 ms
-//! for a vocabulary of 30 thousand ids, a few MB and a fraction of a second for
-//! one of 250 thousand). A tokenizer that only encodes carries it unused.
+//! The text of each id under a `WordPiece` or `Metaspace` decoder, which renders a token from the
+//! token alone and whether it comes first, so a decode is a table walk.
 
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use anyhow::Result;
 use tokenizers::{
@@ -33,27 +16,16 @@ use crate::{
     word_cache::{decode_entries, Listing},
 };
 
-/// What an id contributes to a decode while the table is built.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Token {
-    /// A token with text.
     Text,
-    /// A special added token: text when kept, nothing when
-    /// `skip_special_tokens` strips it.
     Special,
-    /// Not in the vocabulary: the decode skips it.
     Absent,
 }
 
-/// The per-id flags packed into the first byte of [`Later`].
-///
-/// Ordered so every decode predicate is a single range compare:
-/// kept tokens with `skip_special_tokens` on are `<= TEXT_PLAIN` (`0..=2`),
-/// kept tokens with it off are `<= SPECIAL_OVERFLOW` (`0..=5`), plain packed
-/// tokens for a direct step are `flag.wrapping_sub(TEXT_PLAIN) < limit`
-/// (`limit` is `0` while inactive, `1` when skipping specials, `2` when
-/// keeping them), and overflow entries on kept tokens are
-/// `flag.wrapping_sub(TEXT_ODD) >= 4` (`0` or `5`).
+/// Flags are ordered so each decode predicate is one range compare: kept is `<= TEXT_PLAIN` with
+/// `skip_special_tokens`, `<= SPECIAL_OVERFLOW` without; overflow on a kept token is
+/// `wrapping_sub(TEXT_ODD) >= 4`.
 const TEXT_OVERFLOW: u8 = 0;
 const TEXT_ODD: u8 = 1;
 const TEXT_PLAIN: u8 = 2;
@@ -62,11 +34,8 @@ const SPECIAL_ODD: u8 = 4;
 const SPECIAL_OVERFLOW: u8 = 5;
 const ABSENT: u8 = 6;
 
-/// The widest `later` piece length [`Later`] encodes inline (24 bits, 16 MiB - 1).
 const MAX_LATER_LEN: usize = 0xFF_FFFF;
 
-/// The upper bound for `flag.wrapping_sub(TEXT_PLAIN) < limit` on a direct
-/// step once the stream has seen a kept token and holds nothing back.
 #[inline(always)]
 const fn active_limit(skip_special_tokens: bool) -> u8 {
     if skip_special_tokens {
@@ -76,7 +45,6 @@ const fn active_limit(skip_special_tokens: bool) -> u8 {
     }
 }
 
-/// The highest [`Later`] flag kept by a decode under `skip_special_tokens`.
 #[inline(always)]
 const fn kept_limit(skip_special_tokens: bool) -> u8 {
     if skip_special_tokens {
@@ -86,28 +54,13 @@ const fn kept_limit(skip_special_tokens: bool) -> u8 {
     }
 }
 
-/// One id's later-token span and classification in 8 bytes.
-///
-/// Keeping `flag` as a separate leading byte lets `render_into` test skipped
-/// tokens with one byte compare against memory rather than loading all 8 bytes.
-/// For `TEXT_OVERFLOW` and `SPECIAL_OVERFLOW`, `start` holds the index into
-/// [`TokenTextTable::overflow`].
+/// Bits `0..8` hold the flag, `8..32` the length, `32..64` the start offset; for `*_OVERFLOW`, bits
+/// `8..64` index [`TokenTextTable::overflow`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(C)]
-struct Later {
-    flag: u8,
-    len_lo: u8,
-    len_hi: u16,
-    start: u32,
-}
+struct Later(u64);
 
 impl Later {
-    const ABSENT: Self = Self {
-        flag: ABSENT,
-        len_lo: 0,
-        len_hi: 0,
-        start: 0,
-    };
+    const ABSENT: Self = Self(ABSENT as u64);
 
     #[inline(always)]
     fn is_plain(text: &str) -> bool {
@@ -129,79 +82,66 @@ impl Later {
             (Token::Special, false) => SPECIAL_ODD,
             (Token::Absent, _) => ABSENT,
         };
-        let len_u32 = len as u32;
-        Some(Self {
-            flag,
-            len_lo: len_u32 as u8,
-            len_hi: (len_u32 >> 8) as u16,
-            start: start as u32,
-        })
+        Some(Self(
+            u64::from(flag) | ((len as u64) << 8) | ((start as u64) << 32),
+        ))
     }
 
     fn overflow(kind: Token, side_index: usize) -> Self {
-        let Ok(idx) = u32::try_from(side_index) else {
-            assert!(
-                side_index <= u32::MAX as usize,
-                "token-text overflow list exceeds u32 index"
-            );
-            // Unreachable: `u32::try_from` failed so the assert above always
-            // panics; this return is not a fallback and only satisfies the
-            // crate's `-D clippy::panic` / `unreachable` lints.
-            return Self::ABSENT;
-        };
+        const MAX_OVERFLOW_INDEX: u64 = u64::MAX >> 8;
+        let idx = side_index as u64;
+        assert!(
+            idx <= MAX_OVERFLOW_INDEX,
+            "token-text overflow list exceeds 56-bit index"
+        );
         let flag = match kind {
             Token::Text => TEXT_OVERFLOW,
             Token::Special => SPECIAL_OVERFLOW,
             Token::Absent => ABSENT,
         };
-        Self {
-            flag,
-            len_lo: 0,
-            len_hi: 0,
-            start: idx,
-        }
+        Self(u64::from(flag) | (idx << 8))
     }
 
     #[inline(always)]
     const fn flag(self) -> u8 {
-        self.flag
+        self.0 as u8
     }
 
     #[inline(always)]
     const fn start(self) -> usize {
-        self.start as usize
+        (self.0 >> 32) as usize
     }
 
     #[inline(always)]
     const fn len(self) -> usize {
-        (self.len_lo as usize) | ((self.len_hi as usize) << 8)
+        ((self.0 as u32) >> 8) as usize
+    }
+
+    #[inline(always)]
+    const fn span(self) -> Range<usize> {
+        let start = self.start();
+        start..start + self.len()
+    }
+
+    #[inline(always)]
+    const fn overflow_index(self) -> usize {
+        (self.0 >> 8) as usize
     }
 
     #[inline(always)]
     const fn is_kept(self, skip_special_tokens: bool) -> bool {
-        self.flag <= kept_limit(skip_special_tokens)
+        self.flag() <= kept_limit(skip_special_tokens)
     }
 }
 
-/// Per-id text, as the first token decoded and as a later one, for a
-/// vocabulary whose decoder is one this module describes (see
-/// [`TokenTextTable::build`]).
 pub(crate) struct TokenTextTable {
-    /// `later[id]` packs the token's text after another token (`start`, `len`)
-    /// and its step flag into one word.
     later: Vec<Later>,
-    /// `first[id]` spans `text`: the token's text as the first token decoded
-    /// (a slice of its later text when it is one). When `first[id].0 == u32::MAX`,
-    /// `first[id].1` indexes [`Self::overflow`].
+    /// `first[id].0 == u32::MAX` means `.1` indexes [`Self::overflow`].
     first: Vec<(u32, u32)>,
     text: String,
-    /// Full `(start, end)` spans for entries whose length exceeds 24 bits or
-    /// whose store end passes `u32::MAX`; empty (0 bytes allocated) for all
-    /// ordinary vocabularies.
     overflow: Box<[(usize, usize)]>,
 }
 
-/// How a decoder renders one token.
 enum Rule {
     WordPiece {
         prefix: String,
@@ -228,7 +168,6 @@ impl Rule {
         }
     }
 
-    /// `token` as the first token decoded and as a later one.
     fn texts(&self, token: &str) -> (String, String) {
         match self {
             Self::WordPiece { prefix, cleanup } => {
@@ -257,12 +196,8 @@ impl Rule {
     }
 }
 
-/// `text` as the `WordPiece` decoder's cleanup leaves it: eleven space-led
-/// patterns replaced one after the other. A text without a space is its own
-/// cleanup. A text whose one space leads it matches at most one pattern
-/// (every pattern starts with the space, and none is left once it is
-/// replaced), so its space goes when the rest starts with a pattern's tail.
-/// Any other text takes the crate's pass.
+/// A text whose one space leads it matches at most one cleanup pattern, so the space goes when the
+/// rest starts with a pattern's tail; any other spaced text takes the crate's pass.
 fn clean(text: &str, cleanup: bool) -> String {
     const TAILS: [&str; 9] = [".", "?", "!", ",", "n't", "'m", "'s", "'ve", "'re"];
     if !cleanup {
@@ -282,7 +217,6 @@ fn clean(text: &str, cleanup: bool) -> String {
 }
 
 impl TokenTextTable {
-    /// Whether [`Self::build`] takes the tokenizer's decoder.
     #[cfg(test)]
     pub(crate) fn applies(tokenizer: &HfTokenizer) -> bool {
         tokenizer
@@ -296,8 +230,6 @@ impl TokenTextTable {
         Self::build_with_max_id(tokenizer, None, None)
     }
 
-    /// `build` with the model's largest id as the file's read saw it, when
-    /// it did (see `max_token_id` in `byte_level`).
     pub(crate) fn build_with_max_id(
         tokenizer: &HfTokenizer,
         model_max_id: Option<u32>,
@@ -312,9 +244,6 @@ impl TokenTextTable {
         )
     }
 
-    /// Test constructor with configurable inline packing limits so both the
-    /// 24-bit entry length bound and the 32-bit store-offset bound can be
-    /// exercised end to end without allocating 4 GiB.
     #[cfg(test)]
     fn build_with_limits(
         tokenizer: &HfTokenizer,
@@ -332,10 +261,8 @@ impl TokenTextTable {
         max_len: usize,
     ) -> Option<Arc<Self>> {
         let rule = Rule::of(tokenizer.get_decoder()?)?;
-        // Each id as the decode sees it: `id_to_token` (an added token
-        // before a model piece that shares its id) and the added
-        // vocabulary's own notion of special, as the other tables read it
-        // (`decode_entries`).
+        // Each id as the decode sees it: an added token before a model piece that shares its id,
+        // and the added vocabulary's own notion of special.
         let max_id = max_token_id(tokenizer, model_max_id)?;
         let ids = usize::try_from(max_id).ok()? + 1;
         let mut later = Vec::with_capacity(ids);
@@ -376,8 +303,6 @@ impl TokenTextTable {
         }))
     }
 
-    /// Reads an oversized entry's slice from [`Self::overflow`] out of line so
-    /// packed paths carry no overflow indexing or spills.
     #[cold]
     #[inline(never)]
     fn overflow_text(&self, index: usize) -> &str {
@@ -389,11 +314,7 @@ impl TokenTextTable {
     /// overflow (sound whenever `overflow` is empty or `later` is packed plain).
     #[inline(always)]
     fn packed_text_of(&self, (start, end): (u32, u32)) -> &str {
-        // The spans were cut at the ends of whole texts and of slices found
-        // by `str::find`: character boundaries.
-        self.text
-            .get(start as usize..end as usize)
-            .unwrap_or_default()
+        &self.text[start as usize..end as usize]
     }
 
     #[inline(always)]
@@ -404,26 +325,23 @@ impl TokenTextTable {
         self.packed_text_of((start, end))
     }
 
-    /// Reads the slice of a non-overflow [`Later`] entry directly from its
-    /// inline packed span.
     #[inline(always)]
     fn packed_later_text(&self, entry: Later) -> &str {
-        let start = entry.start();
-        self.text
-            .get(start..start + entry.len())
-            .unwrap_or_default()
+        debug_assert!(
+            entry.flag().wrapping_sub(TEXT_ODD) < 4,
+            "packed_later_text expects a packed entry, not *_OVERFLOW or ABSENT"
+        );
+        &self.text[entry.span()]
     }
 
     #[inline(always)]
     fn later_text(&self, entry: Later) -> &str {
-        if entry.flag.wrapping_sub(TEXT_ODD) >= 4 {
-            return self.overflow_text(entry.start());
+        if entry.flag().wrapping_sub(TEXT_ODD) >= 4 {
+            return self.overflow_text(entry.overflow_index());
         }
         self.packed_later_text(entry)
     }
 
-    /// The index of a token the decode keeps: in the vocabulary, and not a
-    /// special token `skip_special_tokens` strips.
     #[inline(always)]
     fn kept(&self, id: TokenIdType, skip_special_tokens: bool) -> Option<usize> {
         let index = usize::try_from(id).ok()?;
@@ -433,17 +351,11 @@ impl TokenTextTable {
             .then_some(index)
     }
 
-    /// Whether [`Self::render`] reads nothing for `id`, wherever it stands
-    /// among the ids: a special token the decode strips under
-    /// `skip_special_tokens`, or an id the vocabulary has no token for.
     #[inline]
     pub(crate) fn skips(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
         self.kept(id, skip_special_tokens).is_none()
     }
 
-    /// Whether the text [`Self::render`] gives ends in a replacement
-    /// character whenever `id` is the last of the ids: a kept token whose
-    /// text ends in one as the first token decoded and as a later one.
     pub(crate) fn ends_in_replacement(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
         self.kept(id, skip_special_tokens).is_some_and(|index| {
             self.later_text(self.later[index]).ends_with('\u{FFFD}')
@@ -451,14 +363,12 @@ impl TokenTextTable {
         })
     }
 
-    /// The text of `ids` as the vocabulary's decoder renders it.
     pub(crate) fn render(&self, ids: &[TokenIdType], skip_special_tokens: bool) -> String {
         let mut out = String::with_capacity(ids.len() * 6);
         self.render_into(ids, skip_special_tokens, &mut out);
         out
     }
 
-    /// [`Self::render`] appended to `out`.
     pub(crate) fn render_into(
         &self,
         ids: &[TokenIdType],
@@ -478,7 +388,7 @@ impl TokenTextTable {
             let Some(entry) = self.later.get(index) else {
                 continue;
             };
-            if entry.flag > limit {
+            if entry.flag() > limit {
                 continue;
             }
             let piece = if at_start {
@@ -508,7 +418,7 @@ impl TokenTextTable {
             let Some(entry) = self.later.get(index) else {
                 continue;
             };
-            if entry.flag > limit {
+            if entry.flag() > limit {
                 continue;
             }
             let piece = if at_start {
@@ -521,11 +431,8 @@ impl TokenTextTable {
         }
     }
 
-    /// What a step reads for `id` when the window has a kept token and
-    /// nothing pending: the text the token adds after it, and the token's
-    /// text on its own, the prefix of the window it becomes. `None` for a
-    /// token the step algorithm skips or holds: absent, a skipped special,
-    /// an empty text, a text ending in the replacement character.
+    /// For use when the window has a kept token and nothing pending; `None` for a token the step
+    /// skips or holds: absent, skipped special, empty text, text ending in U+FFFD.
     // Kept out of line so `HuggingFaceTokenizer::decode_step_into` keeps its
     // register frame for byte-fallback decoders (matching `PieceTable::plain_text`).
     #[inline(never)]
@@ -536,9 +443,8 @@ impl TokenTextTable {
     ) -> Option<(&str, &str)> {
         let index = usize::try_from(id).ok()?;
         let entry = *self.later.get(index)?;
-        // `pack_later` forces any entry whose `first` spilled into overflow onto
-        // an `*_OVERFLOW` flag, so `TEXT_PLAIN` / `SPECIAL_PLAIN` guarantees
-        // both spans are packed inline.
+        // `pack_later` forces any entry whose `first` spilled onto an `*_OVERFLOW` flag, so
+        // `TEXT_PLAIN` / `SPECIAL_PLAIN` guarantees both spans are packed inline.
         (entry.flag().wrapping_sub(TEXT_PLAIN) < active_limit(skip_special_tokens)).then(|| {
             (
                 self.packed_later_text(entry),
@@ -548,8 +454,6 @@ impl TokenTextTable {
     }
 }
 
-/// Appends `first` and `later` into `store`, sharing one slice when either is a
-/// substring of the other (the common case).
 fn append_pair(store: &mut String, first: &str, later: &str) -> ((usize, usize), (usize, usize)) {
     let append = |store: &mut String, s: &str| -> (usize, usize) {
         let start = store.len();
@@ -569,8 +473,6 @@ fn append_pair(store: &mut String, first: &str, later: &str) -> ((usize, usize),
     }
 }
 
-/// Packs a `first` span into `(u32, u32)`, spilling to `overflow` with sentinel
-/// `(u32::MAX, overflow_index)` when `end` passes `max_end` or `u32::MAX`.
 fn pack_first(
     (start, end): (usize, usize),
     overflow: &mut Vec<(usize, usize)>,
@@ -595,10 +497,8 @@ fn pack_first(
     (u32::MAX, idx as u32)
 }
 
-/// Packs a `later` span into [`Later`], spilling to `overflow` when its length
-/// exceeds `max_len` (24 bits), `end` passes `max_end` (`u32::MAX`), or its
-/// paired `first` span spilled (preserving the invariant that packed plain
-/// entries have both spans inline).
+/// Also spills when the paired `first` span spilled, so packed plain entries always have both spans
+/// inline.
 fn pack_later(
     kind: Token,
     (start, end): (usize, usize),
@@ -618,31 +518,13 @@ fn pack_later(
     Later::overflow(kind, idx)
 }
 
-/// Per-stream state for a standalone `WordPiece` or `Metaspace` decoder over
-/// its [`TokenTextTable`], with no decode window.
-///
-/// Under both standalone `Metaspace` and standalone `WordPiece` (where
-/// `tokenizers` runs `cleanup` per token before joining, never across token
-/// borders), any slice of ids renders as the `first` text of its first kept
-/// token followed by the `later` text of every subsequent kept token. A stream
-/// therefore depends only on whether a kept token has been seen and on any
-/// text held back while the latest non-empty piece ended in U+FFFD (`pending`,
-/// which stays empty and unallocated on vocabularies with no U+FFFD-ending
-/// pieces). On every plain token after the first kept one,
-/// `entry.flag.wrapping_sub(TEXT_PLAIN) < self.fast_limit` succeeds in one
-/// entry load and appends `later` straight to `out`.
-///
-/// Returned only from [`crate::traits::Decoder::sequence_decoder`] (used by
-/// [`crate::Sequence`]), not from [`crate::traits::Decoder::incremental_decoder`],
-/// so callers that expect a decode window for context replay keep the window
-/// path.
+/// Returned only from `Decoder::sequence_decoder`, not `incremental_decoder`, so callers that
+/// expect a decode window for context replay keep the window path.
 pub(crate) struct TokenTextStream {
     table: Arc<TokenTextTable>,
-    /// Held text while the latest non-empty piece ended in U+FFFD (or while a
-    /// seed ending in U+FFFD awaits a settling generated token).
     pending: String,
     /// `0` while `!seen_kept` or `!pending.is_empty()`; otherwise
-    /// `active_limit(skip_special_tokens)`.
+    /// `active_limit(skip_special_tokens)`, the bound of the one-compare path for a plain token.
     fast_limit: u8,
     seen_kept: bool,
     skip_special_tokens: bool,
@@ -705,7 +587,6 @@ impl TokenTextStream {
         true
     }
 
-    /// The last kept token in `ids[..end]`, as `(position, table_index)`.
     #[inline]
     fn prev_kept(&self, ids: &[TokenIdType], end: usize) -> Option<(usize, usize)> {
         let mut pos = end;
@@ -732,7 +613,13 @@ impl IncrementalDecoder for TokenTextStream {
             .and_then(|index| self.table.later.get(index))
         {
             if entry.flag().wrapping_sub(TEXT_PLAIN) < self.fast_limit {
-                out.push_str(self.table.packed_later_text(entry));
+                let text = self.table.packed_later_text(entry);
+                // Never taken: `TEXT_PLAIN`/`SPECIAL_PLAIN` admit only non-empty pieces.
+                // Kept for codegen: drops register spills around `push_str` on this fast path.
+                if text.is_empty() {
+                    return Ok(false);
+                }
+                out.push_str(text);
                 return Ok(true);
             }
         }
@@ -755,18 +642,8 @@ impl IncrementalDecoder for TokenTextStream {
         self.seed_held = false;
     }
 
-    /// Initializes the stream after `ids` of prompt context, matching the
-    /// window step: if the seed renders to text ending in U+FFFD, that text is
-    /// held in `pending` and released once a generated token settles it (or on
-    /// `finish` after at least one generated token); otherwise the seed is
-    /// prompt context and only `seen_kept` carries forward.
-    ///
-    /// Both facts live at the tail of `ids`: scanning backward finds the last
-    /// kept token and whether any kept token precedes it (choosing `later` vs
-    /// `first`), continuing further back only while the piece is empty. Plain
-    /// tails finish in two lookups without touching `self.table.text`; the
-    /// whole seed is rendered only when the last non-empty piece ends in
-    /// U+FFFD.
+    /// A seed ending in U+FFFD is held in `pending` until a generated token settles it (or `finish`
+    /// after at least one generated token).
     #[cold]
     #[inline(never)]
     fn seed(&mut self, ids: &[TokenIdType]) -> Result<()> {
@@ -836,13 +713,6 @@ pub(crate) mod tests {
         traits::{AppendedStep, DecodeStep, Decoder, Encoder, Encoding, SpecialTokens, Tokenizer},
     };
 
-    /// A delegating wrapper that forwards every `Encoder`, `Decoder`, and
-    /// `Tokenizer` method while returning itself from `as_any`, hiding the
-    /// wrapped tokenizer from downcasts. Setting `forward_sequence_decoder` to
-    /// `false` returns `None` from `sequence_decoder` and
-    /// `incremental_decoder`, forcing `Sequence` and `StopSequenceDecoder`
-    /// onto the window step while still exercising `TokenTextTable`'s window
-    /// shortcuts.
     pub(crate) struct ForwardingTokenizer {
         inner: Arc<dyn Tokenizer>,
         forward_sequence_decoder: bool,
@@ -1018,10 +888,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A small WordPiece vocabulary: words and continuations, the
-    /// punctuation and clitics the cleanup reads, tokens with spaces in them
-    /// (the crate's pass), a continuation with no text, a piece ending in
-    /// U+FFFD, and three special tokens; the `[CLS] ... [SEP]` template.
     pub(crate) fn word_piece(cleanup: bool) -> HfTokenizer {
         let pieces = [
             "[UNK]",
@@ -1082,9 +948,6 @@ pub(crate) mod tests {
         tokenizer
     }
 
-    /// A small Unigram vocabulary under a `Metaspace` decoder: marked and
-    /// unmarked pieces, a lone marker, a piece with a marker inside, a piece
-    /// ending in U+FFFD, and two special tokens.
     pub(crate) fn metaspace(scheme: PrependScheme) -> HfTokenizer {
         let pieces = [
             "<unk>",
@@ -1121,7 +984,6 @@ pub(crate) mod tests {
         tokenizer
     }
 
-    /// Ids over the whole vocabulary plus one outside it, specials included.
     fn random_ids(state: &mut u64, len: usize, vocabulary: u32) -> Vec<u32> {
         (0..len)
             .map(|_| {
@@ -1300,7 +1162,6 @@ pub(crate) mod tests {
         tokenizer.with_decoder(None::<DecoderWrapper>);
         assert!(!TokenTextTable::applies(&tokenizer));
         assert!(TokenTextTable::build(&tokenizer).is_none());
-        // A Metaspace decoder inside a Sequence (carrying Strip, etc.) stays out.
         let mut chained = metaspace(PrependScheme::Always);
         chained.with_decoder(Some(DecoderWrapper::Sequence(DecoderSequence::new(vec![
             Metaspace::new('\u{2581}', PrependScheme::Always, true).into(),
@@ -1310,13 +1171,6 @@ pub(crate) mod tests {
         assert!(TokenTextTable::build(&chained).is_none());
     }
 
-    /// A Metaspace vocabulary carrying every edge case of the step rules:
-    /// specials, `<unk>`, a normalized special whose lowercase decode spelling
-    /// is kept, lone and double markers, internal and trailing markers, an
-    /// empty piece, pieces holding U+FFFD in the middle and at the end
-    /// (including `x\u{FFFD}\u{2581}`, whose `first` ends in U+FFFD while its
-    /// `later` ends in a space), a special ending in U+FFFD, combining and
-    /// joining characters, added tokens with strip rules, and an id gap.
     fn rich_metaspace(marker: char, scheme: PrependScheme) -> HfTokenizer {
         let m = marker.to_string();
         let pieces: Vec<String> = vec![
@@ -1362,9 +1216,8 @@ pub(crate) mod tests {
                 AddedToken::from("</s>", true),
                 AddedToken::from("<unk>", true),
                 AddedToken::from(format!("{m}sp\u{FFFD}"), true),
-                // Normalized special: `Lowercase` turns its spelling to `<up>`,
-                // which `is_special_token` does not treat as special, so decode
-                // keeps it even when `skip_special_tokens` is on.
+                // `Lowercase` turns its spelling to `<up>`, which `is_special_token` does not treat
+                // as special, so decode keeps it even when `skip_special_tokens` is on.
                 AddedToken::from("<UP>", true).normalized(true), // 19
             ])
             .expect("specials");
@@ -1377,8 +1230,6 @@ pub(crate) mod tests {
         tokenizer
     }
 
-    /// Runs `main`'s window step (`Decoder::decode_step_into` + `finish_[unseeded_]decode`)
-    /// directly on `tokenizer`, giving `(per-step outputs, finish output)` with no test hook.
     fn window_stream(
         tokenizer: &dyn Tokenizer,
         seed: &[u32],
@@ -1416,11 +1267,6 @@ pub(crate) mod tests {
         (steps, tail.into_text())
     }
 
-    /// Every `Later` flag matches the token's kind and `later` text;
-    /// `incremental_decoder` stays `None` for both standalone `Metaspace` and
-    /// standalone `WordPiece` so gateway logprob replay keeps its decode-window
-    /// context; both standalone decoders and their `CachedTokenizer` wrappers
-    /// hand out `sequence_decoder`.
     #[test]
     fn the_packed_later_flags_classify_every_token_kind() {
         let hf = rich_metaspace('\u{2581}', PrependScheme::Always);
@@ -1452,9 +1298,7 @@ pub(crate) mod tests {
             SPECIAL_ODD,
             "special ending in U+FFFD"
         );
-        // Oversized length rejected.
         assert!(Later::try_new(Token::Text, 0, MAX_LATER_LEN + 1, "x").is_none());
-        // Absent slot from a vocabulary gap (ids 0, 1 and 5 present; ids 2..5 absent).
         let gapped_json = serde_json::json!({
             "version": "1.0",
             "added_tokens": [],
@@ -1509,15 +1353,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// `Sequence` (direct, wrapped in `CachedTokenizer`, and inside
-    /// `StopSequenceDecoder`) emits the exact same bytes at every step and at
-    /// `finish` as `main`'s window step on every Metaspace edge case: first-id
-    /// marker rule, all three `PrependScheme`s, seeds of every shape (empty,
-    /// specials only, absent ids, lone marker, ending in U+FFFD, 0 generated
-    /// tokens), skipped and normalized specials, `<unk>`, U+FFFD pieces,
-    /// combining/joining characters, lone and double markers, empty pieces,
-    /// out-of-vocabulary ids, strip-rule added tokens, and reuse after
-    /// `finish` / `clear`.
     #[test]
     fn metaspace_stream_matches_the_window_step_on_every_edge_case() {
         use crate::{
@@ -1602,7 +1437,6 @@ pub(crate) mod tests {
                             ("cached_twice", &cached_twice),
                             ("forwarded", &forwarded),
                         ] {
-                            // `append_token_into`
                             let mut seq = if seed.is_empty() {
                                 Sequence::new_with_options(Arc::clone(tok), skip)
                             } else {
@@ -1633,7 +1467,6 @@ pub(crate) mod tests {
                                 "{wrap} finish {scheme:?} seed={seed:?} ids={ids:?} skip={skip}"
                             );
 
-                            // Reuse after `finish` (and `clear`) behaves as a fresh unseeded stream.
                             seq.clear();
                             let mut owned_steps = Vec::with_capacity(ids.len());
                             for &id in ids {
@@ -1654,7 +1487,6 @@ pub(crate) mod tests {
                 }
             }
 
-            // Through `StopSequenceDecoder` (`new` and `for_stop_matching`, direct and cached).
             for &ids in sequences {
                 for skip in [false, true] {
                     let (want_steps, want_tail) = window_stream(smg.as_ref(), &[], ids, skip);
@@ -1699,15 +1531,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// Reusing a `Sequence` after `finish` without calling `clear` starts a
-    /// fresh stream: the next marked word drops its leading marker and any
-    /// previously held U+FFFD text is not re-emitted.
     #[test]
     fn reusing_a_sequence_after_finish_without_clear_starts_fresh() {
         let hf = rich_metaspace('\u{2581}', PrependScheme::Always);
         let smg: Arc<dyn Tokenizer> = Arc::new(HuggingFaceTokenizer::from_tokenizer(hf));
         for skip in [false, true] {
-            // Plain stream finished, then reused without `clear`.
             let mut seq = Sequence::new_with_options(Arc::clone(&smg), skip);
             let mut out = String::new();
             assert!(seq.append_token_into(5, &mut out).expect("first"));
@@ -1718,7 +1546,6 @@ pub(crate) mod tests {
             assert_eq!(out, "world", "reused stream must drop the leading marker");
             assert_eq!(seq.finish().expect("second finish"), "");
 
-            // Held U+FFFD stream finished, then reused without `clear`.
             let mut seq = Sequence::new_with_options(Arc::clone(&smg), skip);
             out.clear();
             assert!(seq.append_token_into(5, &mut out).expect("first"));
@@ -1737,9 +1564,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A wrapper that forwards `sequence_decoder` and returns itself from
-    /// `as_any` seeds `TokenTextStream` identically to the direct tokenizer
-    /// and window step, including when the seed renders ending in U+FFFD.
     #[test]
     fn forwarding_wrapper_seeds_metaspace_without_downcasting() {
         use crate::{cache::CachedTokenizer, CacheConfig};
@@ -1794,9 +1618,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// An unseeded Metaspace `Sequence` (bare, cached, or forwarded) retains no
-    /// token ids after a plain token, and `StopSequenceDecoder` keeps a zero
-    /// window length — catching any regression that falls back to the window.
     #[test]
     fn unseeded_metaspace_stream_retains_no_window_ids() {
         use crate::{
@@ -1857,17 +1678,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// Direct `TokenTextStream::seed` suppresses seed-held U+FFFD text on an
-    /// immediate `finish_into`, leaves the stream clean afterward, rebuilds
-    /// from `ids` alone if called after stepping, clears its guard on a slow
-    /// step so a generated held tail still flushes, and keeps `main`'s window
-    /// bytes when a settling token follows.
     #[test]
     fn metaspace_stream_direct_seed_suppresses_immediate_finish_and_clears_on_step() {
         let hf = rich_metaspace('\u{2581}', PrependScheme::Always);
         let smg: Arc<dyn Tokenizer> = Arc::new(HuggingFaceTokenizer::from_tokenizer(hf));
         for skip in [false, true] {
-            // Immediate finish releases nothing and resets cleanly.
             let mut dec = smg.sequence_decoder(skip).expect("metaspace stream");
             dec.seed(&[5, 12]).expect("seed");
             let mut out = String::new();
@@ -1875,20 +1690,16 @@ pub(crate) mod tests {
             assert_eq!(out, "");
             assert_eq!(dec.step(5).expect("fresh after finish"), "hello");
 
-            // Fresh seed + settling token matches the window step.
             let mut dec = smg.sequence_decoder(skip).expect("metaspace stream");
             dec.seed(&[5, 12]).expect("seed");
             assert_eq!(dec.step(6).expect("settle"), "hello x\u{FFFD} world");
 
-            // Re-seeding a stepped stream rebuilds state from `ids` alone.
             let mut dec = smg.sequence_decoder(skip).expect("metaspace stream");
             assert_eq!(dec.step(5).expect("step 5"), "hello");
             dec.seed(&[0]).expect("re-seed with special");
             let expected = if skip { "world" } else { " world" };
             assert_eq!(dec.step(6).expect("step 6"), expected);
 
-            // Stepping another held token clears the immediate-finish guard so
-            // `finish_into` flushes the combined held tail.
             let mut dec = smg.sequence_decoder(skip).expect("metaspace stream");
             dec.seed(&[5, 12]).expect("seed");
             assert_eq!(dec.step(12).expect("held step"), "");
@@ -1898,9 +1709,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Default `IncrementalDecoder::seed` steps a fresh or reset decoder
-    /// without emitting output and leaves any held state at `finish_into` as
-    /// documented unless the caller calls `reset()`.
     #[test]
     fn default_incremental_decoder_seed_steps_and_finishes_as_documented() {
         struct HoldDecoder {
@@ -1940,8 +1748,6 @@ pub(crate) mod tests {
         dec.seed(&[1]).expect("seed fresh");
         assert_eq!(dec.step(2).expect("step 2"), "h!");
 
-        // As documented, a decoder using only the default `seed` may release
-        // seed-held state on `finish_into` unless the caller calls `reset()`.
         dec.reset();
         dec.seed(&[1]).expect("seed after reset");
         let mut out = String::new();
@@ -1956,8 +1762,6 @@ pub(crate) mod tests {
         assert_eq!(out, "");
     }
 
-    /// The original forward walk over every seed id, kept as the oracle for
-    /// the backward tail read in [`TokenTextStream::seed`].
     fn seed_forward_oracle(
         table: &TokenTextTable,
         skip_special_tokens: bool,
@@ -1992,14 +1796,6 @@ pub(crate) mod tests {
         (seen_kept, pending, fast_limit, seed_held)
     }
 
-    /// The backward tail read in [`TokenTextStream::seed`] leaves the exact
-    /// same `(seen_kept, pending, fast_limit, seed_held)` state as the
-    /// forward walk over three Metaspace vocabularies (`Always`, `First`,
-    /// `Never`) across every piece kind (lone marker whose `first` is empty
-    /// and `later` is a space, `x\u{FFFD}\u{2581}` whose `first` ends in
-    /// U+FFFD while `later` ends in a space, empty pieces, specials kept and
-    /// skipped, absent ids, and U+FFFD at every distance from the end) and
-    /// produces the same `Sequence` output as the window step.
     #[test]
     fn metaspace_seed_tail_matches_forward_oracle_and_window_step() {
         let schemes = [
@@ -2007,8 +1803,6 @@ pub(crate) mod tests {
             ("first", PrependScheme::First),
             ("never", PrependScheme::Never),
         ];
-        // All 21 ids of `rich_metaspace` plus three absent ids (just past,
-        // sparse gap, and `u32::MAX`).
         let pool: [u32; 24] = [
             0,
             1,
@@ -2035,7 +1829,6 @@ pub(crate) mod tests {
             99,
             u32::MAX,
         ];
-        // `SEED_ORACLE_SEEDS` opts into a longer run (it must be a count).
         let total_random: usize = std::env::var("SEED_ORACLE_SEEDS").map_or(15_000, |seeds| {
             seeds
                 .parse()
@@ -2087,9 +1880,6 @@ pub(crate) mod tests {
                 }
             };
 
-            // Targeted boundary seeds: empty, every single token, `x\u{FFFD}\u{2581}`
-            // as first kept vs later kept, lone marker first vs later, and U+FFFD
-            // placed at every distance from the end behind empty/skipped tails.
             for skip in [false, true] {
                 check_seed(&[], skip, true);
                 for &id in &pool {
@@ -2108,7 +1898,6 @@ pub(crate) mod tests {
                 }
             }
 
-            // Random seeds across every piece kind, length 0..=16.
             let mut seed = Vec::with_capacity(16);
             for round in 0..per_vocab {
                 let skip = (round & 1) == 1;
@@ -2123,12 +1912,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A standalone Metaspace vocabulary carrying an oversized plain token, an
-    /// oversized U+FFFD-ending token, an oversized special token, and tokens
-    /// past the store-offset bound keeps `TokenTextTable` via `overflow` spans:
-    /// direct `TokenTextStream`, `Sequence`, `StopSequenceDecoder`, `render`,
-    /// `step_texts`, `ends_in_replacement`, and `skips` match `window_stream`
-    /// (seeded and unseeded, kept and skipped specials).
     #[test]
     fn oversized_entries_keep_token_text_table_and_match_window_decoder() {
         use std::any::Any;
@@ -2207,9 +1990,8 @@ pub(crate) mod tests {
         ])
         .expect("specials");
 
-        // Limits (max_end=53, max_len=8): ids 2..=4 spill `later` on length
-        // alone (their `first` stays packed, matching a real 16 MiB entry);
-        // ids 5..=6 spill both spans on the store offset (7 overflow slots).
+        // With max_end=53 and max_len=8, ids 2..=4 spill `later` on length alone and ids 5..=6
+        // spill both spans on the store offset (7 overflow slots).
         let table = TokenTextTable::build_with_limits(&hf, 53, 8).expect("table");
         assert_eq!(table.overflow.len(), 7, "overflow={}", table.overflow.len());
         for id in [2usize, 3, 4] {
@@ -2267,7 +2049,6 @@ pub(crate) mod tests {
 
                 let (want_steps, want_tail) = window_stream(&*inner, seed, ids, skip);
 
-                // 1. Direct TokenTextStream (`step_into` + owned `step`).
                 let mut d_into = TokenTextStream::new(Arc::clone(&table), skip);
                 let mut d_own = TokenTextStream::new(Arc::clone(&table), skip);
                 if !seed.is_empty() {
@@ -2293,7 +2074,6 @@ pub(crate) mod tests {
                     "direct tail skip={skip} seed={seed:?} ids={ids:?}"
                 );
 
-                // 2. Sequence.
                 let mut seq = if seed.is_empty() {
                     Sequence::new_with_options(Arc::clone(&wrapped), skip)
                 } else {
@@ -2315,7 +2095,6 @@ pub(crate) mod tests {
                     "seq tail skip={skip} seed={seed:?} ids={ids:?}"
                 );
 
-                // 3. StopSequenceDecoder (unseeded).
                 if seed.is_empty() {
                     let mut stop = StopSequenceDecoder::new(
                         Arc::clone(&wrapped),
@@ -2337,11 +2116,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A standalone Metaspace WordLevel vocabulary with an unused 16 MiB entry
-    /// keeps `TokenTextTable` and `TokenTextStream`: streaming `a` followed by
-    /// repeated U+FFFD-ending tokens retains zero window ids (linear holds
-    /// instead of quadratic window renders), and the 16 MiB token itself
-    /// decodes and streams cleanly.
     #[test]
     fn a_16_mib_unused_token_keeps_metaspace_table_and_linear_fffd_holds() {
         let big_len = 16 * 1024 * 1024;
@@ -2385,7 +2159,6 @@ pub(crate) mod tests {
         let smg: Arc<dyn Tokenizer> = Arc::new(HuggingFaceTokenizer::from_tokenizer(hf));
         assert!(smg.sequence_decoder(true).is_some());
 
-        // Stream `a` then 200 repeated U+FFFD tokens then `a`: window stays empty (linear).
         let mut seq = Sequence::new_with_options(Arc::clone(&smg), true);
         let mut out = String::new();
         assert!(seq.append_token_into(1, &mut out).expect("first a"));
@@ -2404,9 +2177,6 @@ pub(crate) mod tests {
         assert_eq!(out, want);
         assert_eq!(seq.finish().expect("finish"), "");
 
-        // The 16 MiB token itself streams intact both as first token and as a
-        // later token (reading its overflow `later` span) across direct
-        // `step_into`, `Sequence`, and `StopSequenceDecoder`.
         let mut seq_big = Sequence::new_with_options(Arc::clone(&smg), true);
         let mut big_out = String::new();
         assert!(seq_big
@@ -2415,7 +2185,6 @@ pub(crate) mod tests {
         assert_eq!(big_out.len(), big_len);
         assert!(big_out.bytes().all(|b| b == b'x'));
 
-        // Later-token position (`[1, 4]` -> `"a "` + 16 MiB `'x'`).
         let check_later = |got: &str, label: &str| {
             assert_eq!(got.len(), 2 + big_len, "{label} len");
             assert!(got.starts_with("a "), "{label} prefix");
@@ -2450,12 +2219,6 @@ pub(crate) mod tests {
         check_later(&st_out, "StopSequenceDecoder");
     }
 
-    /// When only an entry's `first` span spills to `overflow` while its `later`
-    /// span still fits the inline bounds (WordPiece prefix `##`, token `###` at
-    /// offset zero with `max_end = 1`: `first` is `###` at `0..3` and `later`
-    /// is `#` at `0..1`), `pack_later` must still force `later` onto an
-    /// `*_OVERFLOW` flag so `step_texts` never reads the `first` overflow
-    /// sentinel as an inline span.
     #[test]
     fn first_only_overflow_keeps_later_off_the_fast_path() {
         let mut vocab = Vocab::default();
@@ -2471,8 +2234,7 @@ pub(crate) mod tests {
         let mut hf = HfTokenizer::new(model);
         hf.with_decoder(Some(WordPieceDecoder::new("##".to_owned(), true)));
 
-        // At offset 0, id 0 has `first = "###"` (0..3 > max_end=1) and
-        // `later = "#"` (0..1 <= max_end=1, len=1 <= MAX_LATER_LEN).
+        // Id 0 has `first = "###"` (0..3 > max_end=1) and `later = "#"` (0..1, which fits).
         let table = TokenTextTable::build_with_limits(&hf, 1, MAX_LATER_LEN).expect("table");
         assert_eq!(table.first[0].0, u32::MAX, "id 0 first span must spill");
         assert_eq!(
@@ -2488,9 +2250,6 @@ pub(crate) mod tests {
         assert_eq!(table.render(&[2, 0], false), "hello#");
     }
 
-    /// Default [`IncrementalDecoder::seed`] resets the decoder when stepping an
-    /// id returns an error, so an immediate `finish_into` emits nothing and
-    /// subsequent steps behave as a fresh stream.
     #[test]
     fn default_incremental_decoder_seed_resets_on_error() {
         struct FailDecoder {
@@ -2534,10 +2293,6 @@ pub(crate) mod tests {
         assert_eq!(dec.step(2).expect("fresh step"), "!");
     }
 
-    /// Build a rich WordPiece tokenizer exercising custom prefixes, cleanup
-    /// on/off, all eleven WordPiece cleanup patterns, prefix-only and empty
-    /// tokens, U+FFFD pieces, vocabulary gaps, special tokens, and a normalized
-    /// special token whose decode spelling is kept.
     fn rich_wordpiece(prefix: &str, cleanup: bool) -> HfTokenizer {
         let p = prefix;
         let entries: Vec<(u32, String)> = vec![
@@ -2565,7 +2320,6 @@ pub(crate) mod tests {
             (21, "\u{FFFD}".into()),
             (22, "sp\u{FFFD}".into()),
             (23, "[NORM]".into()),
-            // Gap at ids 24..27 to exercise absent slots inside the table.
             (28, "aftergap".into()),
         ];
         let mut vocab = serde_json::Map::new();
@@ -2592,13 +2346,6 @@ pub(crate) mod tests {
         HfTokenizer::from_bytes(serde_json::to_vec(&json).expect("wp json")).expect("wp tok")
     }
 
-    /// Standalone `WordPiece` (both `cleanup: true` and `cleanup: false`,
-    /// default `##` and custom `@@` prefixes) emits the exact same bytes at
-    /// every step and at `finish` as the decode window across `Sequence`,
-    /// one- and two-layer `CachedTokenizer`, `ForwardingTokenizer`, and
-    /// `StopSequenceDecoder`, including cleanup patterns, prefix-only/empty
-    /// tokens, gaps/OOV, specials, U+FFFD seeds, and reuse after `finish`
-    /// without `clear`.
     #[test]
     fn wordpiece_stream_matches_the_window_step_on_every_edge_case() {
         use crate::{
@@ -2724,7 +2471,6 @@ pub(crate) mod tests {
                                 );
                             }
 
-                            // Reuse after `finish` without calling `clear` starts fresh.
                             let mut reused_steps = Vec::with_capacity(ids.len());
                             for &id in ids {
                                 let mut out = String::new();
@@ -2746,7 +2492,6 @@ pub(crate) mod tests {
                 }
             }
 
-            // Through `StopSequenceDecoder` (`new` and `for_stop_matching`, direct/cached/forwarded).
             for &ids in sequences {
                 for skip in [false, true] {
                     let (want_steps, want_tail) = window_stream(smg.as_ref(), &[], ids, skip);
@@ -2789,10 +2534,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A wrapper that forwards `sequence_decoder` and returns itself from
-    /// `as_any` seeds WordPiece's `TokenTextStream` identically to the window
-    /// step across every WordPiece seed shape: empty, special only,
-    /// continuation piece, cleanup-joined piece, and U+FFFD-ending seed.
     #[test]
     fn forwarding_wrapper_seeds_wordpiece_without_downcasting() {
         use crate::{cache::CachedTokenizer, CacheConfig};
@@ -2864,8 +2605,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A `WordPiece` decoder wrapped inside a `Sequence` decoder alongside
-    /// another stage keeps the decode window instead of taking `TokenTextStream`.
     #[test]
     fn non_standalone_wordpiece_sequence_keeps_the_decode_window() {
         let mut hf = rich_wordpiece("##", true);
@@ -2887,12 +2626,6 @@ pub(crate) mod tests {
         assert_eq!(out, smg.decode(&[3, 4, 5, 6], true).expect("full decode"));
     }
 
-    /// Direct `TokenTextStream::seed` on standalone `WordPiece` reproduces the
-    /// forward walk oracle and `Sequence` window on every edge (continuation
-    /// pieces, prefix-only `##` whose `later` is empty, skipped/kept specials,
-    /// `[UNK]`, U+FFFD at every distance from the end, and absent ids), and
-    /// enforces the `seed_held` suppression/clear contract on immediate finish,
-    /// slow-step guard clear, and rebuild after stepping.
     #[test]
     fn wordpiece_seed_tail_and_guard_match_forward_oracle_and_window_step() {
         let configs = [
@@ -2900,33 +2633,27 @@ pub(crate) mod tests {
             ("hash-raw", "##", false),
             ("at-clean", "@@", true),
         ];
-        // Direct seed_held contract cases (mirroring 12477 reviewer cases).
         let hf_guard = rich_wordpiece("##", true);
         let smg_guard: Arc<dyn Tokenizer> =
             Arc::new(HuggingFaceTokenizer::from_tokenizer(hf_guard));
         for skip in [false, true] {
-            // 1. Immediate finish after U+FFFD-ending seed releases nothing and resets.
             let mut dec = smg_guard.sequence_decoder(skip).expect("wordpiece stream");
             dec.seed(&[3, 4, 19]).expect("seed");
             let mut out = String::new();
             assert!(!dec.finish_into(&mut out).expect("immediate finish"));
             assert_eq!(out, "");
-            // 2. Fresh step after reset renders as first token (unspaced).
             assert!(dec.step_into(5, &mut out).expect("step after reset"));
             assert_eq!(out, "world");
-            // 3. Re-seeding after stepping rebuilds from ids alone.
             dec.seed(&[3, 19]).expect("reseed");
             out.clear();
             assert!(!dec.finish_into(&mut out).expect("finish after reseed"));
             assert_eq!(out, "");
-            // 4. Slow step clears seed_held so a generated U+FFFD tail flushes on finish.
             dec.seed(&[3, 19]).expect("seed before slow");
             assert!(!dec.step_into(20, &mut out).expect("fffd continuation"));
             assert!(dec
                 .finish_into(&mut out)
                 .expect("finish flushes after step"));
             assert_eq!(out, "hello x\u{FFFD}\u{FFFD}");
-            // 5. Absent/skipped-special step clears seed_held too.
             out.clear();
             dec.seed(&[3, 19]).expect("seed before absent");
             assert!(!dec.step_into(25, &mut out).expect("absent id"));
@@ -2934,7 +2661,6 @@ pub(crate) mod tests {
                 .finish_into(&mut out)
                 .expect("finish flushes after absent"));
             assert_eq!(out, "hello x\u{FFFD}");
-            // 6. Settling continuation after U+FFFD seed matches window bytes.
             let mut seq =
                 Sequence::with_tokens_and_options(Arc::clone(&smg_guard), vec![3, 19], skip);
             let mut got = String::new();
@@ -2945,7 +2671,6 @@ pub(crate) mod tests {
             assert_eq!(tail, want_tail);
         }
 
-        // Tail-read oracle + window parity across three WordPiece configs.
         let pool: [u32; 22] = [
             0,
             1,
@@ -3054,11 +2779,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A standalone `WordPiece` vocabulary with oversized entries (forced into
-    /// `TokenTextTable::overflow` via `build_with_limits`) keeps `TokenTextTable`
-    /// and `TokenTextStream`, streaming identically to the decode window on
-    /// plain, `##` continuation, U+FFFD, special, and seeded sequences; a failed
-    /// default `seed` over a `TokenTextStream` leaves it reset.
     #[test]
     fn oversized_wordpiece_entries_stream_as_window_decoder_and_failed_seed_resets() {
         use std::any::Any;
@@ -3184,7 +2904,6 @@ pub(crate) mod tests {
             }
         }
 
-        // Failed default `seed` wrapping a `TokenTextStream` leaves it reset.
         struct FailOnId {
             stream: TokenTextStream,
             fail_id: u32,
@@ -3222,5 +2941,172 @@ pub(crate) mod tests {
             .step_into(1, &mut out)
             .expect("fresh step after failed seed"));
         assert_eq!(out, "hi", "fresh step renders as first token (unspaced)");
+    }
+
+    #[test]
+    fn later_u64_packing_round_trips_at_field_limits_and_rejects_past_them() {
+        assert_eq!(size_of::<Later>(), 8);
+        assert_eq!(align_of::<Later>(), 8);
+        assert_eq!(Later::ABSENT.flag(), ABSENT);
+        assert_eq!(Later::ABSENT.span(), 0..0);
+        assert!(!Later::ABSENT.is_kept(false));
+
+        let u32_max = u32::MAX as usize;
+        for (kind, start, end, text, want_flag) in [
+            (Token::Text, 0, 0, "", TEXT_ODD),
+            (Token::Special, 0, 0, "", SPECIAL_ODD),
+            (Token::Text, 0, 1, "a", TEXT_PLAIN),
+            (Token::Special, 7, 10, "[S]", SPECIAL_PLAIN),
+            (Token::Text, 0, MAX_LATER_LEN, "x", TEXT_PLAIN),
+            (
+                Token::Text,
+                u32_max - MAX_LATER_LEN,
+                u32_max,
+                "x",
+                TEXT_PLAIN,
+            ),
+            (Token::Special, u32_max - 1, u32_max, "s", SPECIAL_PLAIN),
+            (Token::Text, u32_max, u32_max, "", TEXT_ODD),
+            (Token::Text, 12, 15, "\u{FFFD}", TEXT_ODD),
+            (Token::Special, 12, 15, "\u{FFFD}", SPECIAL_ODD),
+        ] {
+            let entry = Later::try_new(kind, start, end, text).expect("fits inline");
+            assert_eq!(entry.flag(), want_flag);
+            assert_eq!(entry.start(), start);
+            assert_eq!(entry.len(), end - start);
+            assert_eq!(entry.span(), start..end);
+            assert!(entry.is_kept(false));
+            assert_eq!(entry.is_kept(true), kind == Token::Text);
+        }
+
+        assert!(Later::try_new(Token::Text, 0, MAX_LATER_LEN + 1, "x").is_none());
+        assert!(Later::try_new(Token::Text, 5, 4, "x").is_none());
+        if usize::BITS > 32 {
+            assert!(Later::try_new(Token::Text, u32_max, u32_max + 1, "x").is_none());
+            assert!(Later::try_new(Token::Text, u32_max + 1, u32_max + 2, "x").is_none());
+        }
+
+        for (kind, flag) in [
+            (Token::Text, TEXT_OVERFLOW),
+            (Token::Special, SPECIAL_OVERFLOW),
+        ] {
+            for idx in [0usize, 1, u32_max, (u64::MAX >> 8) as usize] {
+                let entry = Later::overflow(kind, idx);
+                assert_eq!(entry.flag(), flag);
+                assert_eq!(entry.overflow_index(), idx);
+            }
+        }
+    }
+
+    #[test]
+    fn token_text_direct_slice_handles_edge_tables_and_hostile_ids() {
+        let single_ms = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [],
+            "model": {"type": "WordLevel", "unk_token": "solo", "vocab": {"solo": 0}},
+            "decoder": {"type": "Metaspace", "replacement": "\u{2581}", "prepend_scheme": "always", "split": true}
+        });
+        let edge_wp = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [{"id": 2, "content": "[S]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}],
+            "model": {
+                "type": "WordPiece",
+                "unk_token": "[UNK]",
+                "continuing_subword_prefix": "##",
+                "max_input_chars_per_word": 100,
+                "vocab": {"##": 0, "mid": 1, "[S]": 2, "[UNK]": 3, "end\u{FFFD}": 4, "tail": 6, "": 7}
+            },
+            "decoder": {"type": "WordPiece", "prefix": "##", "cleanup": true}
+        });
+        let edge_ms = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [{"id": 2, "content": "<sp>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}],
+            "model": {
+                "type": "WordLevel",
+                "unk_token": "<unk>",
+                "vocab": {"\u{2581}": 0, "\u{2581}hi": 1, "<sp>": 2, "<unk>": 3, "z\u{FFFD}": 4, "last": 6, "": 7}
+            },
+            "decoder": {"type": "Metaspace", "replacement": "\u{2581}", "prepend_scheme": "always", "split": true}
+        });
+
+        for (label, json, streams) in [
+            (
+                "single-piece metaspace",
+                single_ms,
+                vec![
+                    vec![0u32],
+                    vec![0, 0],
+                    vec![1, 0, u32::MAX, 0],
+                    vec![u32::MAX],
+                ],
+            ),
+            (
+                "edge wordpiece (empty first & last, gap, arena end)",
+                edge_wp,
+                vec![
+                    vec![0, 1, 7],
+                    vec![7, 0, 2, 5, 6, 4, 6, u32::MAX, 7],
+                    vec![2, 0, 3, 6, 0, 7],
+                    vec![4, 0, 7],
+                ],
+            ),
+            (
+                "edge metaspace (empty first & last, gap, arena end)",
+                edge_ms,
+                vec![
+                    vec![0, 1, 7],
+                    vec![7, 0, 2, 5, 6, 4, 6, u32::MAX, 7],
+                    vec![2, 0, 3, 6, 0, 7],
+                    vec![4, 0, 7],
+                ],
+            ),
+        ] {
+            let hf =
+                HfTokenizer::from_bytes(serde_json::to_vec(&json).expect("json")).expect("tok");
+            let table = TokenTextTable::build(&hf).expect("table");
+            let smg: Arc<dyn Tokenizer> =
+                Arc::new(HuggingFaceTokenizer::from_tokenizer(hf.clone()));
+            for skip in [false, true] {
+                for ids in &streams {
+                    let full_table = table.render(ids, skip);
+                    let full_hf = hf.decode(ids, skip).expect("hf decode");
+                    assert_eq!(full_table, full_hf, "{label} full skip={skip} ids={ids:?}");
+                    let (want_steps, want_tail) = window_stream(smg.as_ref(), &[], ids, skip);
+                    let mut stream = TokenTextStream::new(Arc::clone(&table), skip);
+                    let got_steps: Vec<(bool, String)> = ids
+                        .iter()
+                        .map(|&id| {
+                            let mut out = String::new();
+                            (stream.step_into(id, &mut out).expect("step"), out)
+                        })
+                        .collect();
+                    let mut tail = String::new();
+                    let _ = stream.finish_into(&mut tail).expect("finish");
+                    assert_eq!(
+                        got_steps, want_steps,
+                        "{label} step skip={skip} ids={ids:?}"
+                    );
+                    assert_eq!(tail, want_tail, "{label} tail skip={skip} ids={ids:?}");
+                }
+            }
+        }
+        #[cfg(debug_assertions)]
+        {
+            let hf = word_piece(true);
+            let table = TokenTextTable::build(&hf).expect("wp table");
+            for bad in [
+                Later::overflow(Token::Text, 3),
+                Later::overflow(Token::Special, 1),
+                Later::ABSENT,
+            ] {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = table.packed_later_text(bad);
+                }));
+                assert!(
+                    res.is_err(),
+                    "packed_later_text must debug-assert against {bad:?}"
+                );
+            }
+        }
     }
 }

@@ -136,6 +136,14 @@ message EngineLoad {
   // when this rank is a zero-filled placeholder with no engine snapshot yet;
   // absent from servicers that predate the field. Part of the routing core.
   optional uint32 dp_rank_count = 25;
+  // Running prefill token-work and its decay rate, at this sample.
+  optional double estimated_running_prefill_tokens = 26;
+  optional double estimated_prefill_token_rate = 27;
+  // Bitmask of DP ranks managed by the servicer streaming this record (bit r
+  // for global rank r, 0 <= r < 64), the same set on a placeholder record;
+  // absent from older servicers or when any managed rank exceeds 63. Part of
+  // the routing core.
+  optional uint64 dp_rank_mask = 28;
 }
 
 message NamedValue {

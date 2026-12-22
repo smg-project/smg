@@ -4,7 +4,7 @@ End-to-end cells for the policy spec.
 
 A cell starts the real gateway binary in front of mock workers, sends it scripted traffic, and holds every answer against what the cell expects.
 A cell is data: no cell is code.
-It is a folder of two files:
+It is a folder holding `spec.yaml`, `cell.yaml`, and any replacement spec files its `spec` steps name:
 
 | File | What it holds |
 |---|---|
@@ -45,9 +45,10 @@ A name with no folder is read in the folder the run starts in, and never on the 
 | `gateway-e2e run --jobs 2 --out e2e-out` | Runs up to two cells at once, and keeps the run folder at `e2e-out`. |
 | `gateway-e2e run --cells my-cells` | Runs the cells of another folder. The folder may be one cell itself. |
 | `gateway-e2e list` | Lists the cells, each with what it shows. |
+| `gateway-e2e mutants` | Runs each cell under each of its mutants and fails where a cell still passes ([`docs/mutants.md`](docs/mutants.md)). |
 | `gateway-e2e coverage` | Counts the cells that use each path and choice of the policy spec ([`docs/coverage.md`](docs/coverage.md)). |
 
-The exit code is 0 when every cell passed, 1 when a cell failed, and 2 when the run could not be made.
+The exit code is 0 when every cell passed, 1 when a cell failed, 2 when the run could not be made or its report could not be written, 3 when bed cleanup failed after the run (including when a cell also failed), and 130 or 143 when stopped by SIGINT or SIGTERM.
 
 Each cell gets a gateway and mock workers of its own, on free loopback ports.
 No program takes a proxy from the environment, nor a setting by which a gateway asks its callers for a key or a token.
@@ -56,15 +57,21 @@ A gateway that took one would shut its worker list to the harness.
 The harness follows no redirect: a cell reads the answer of the program it asked.
 
 The suite checks every selected cell before creating any cell's run folder or replacing files from an earlier run.
-A cell's run folder holds each program's log, the spec the gateway ran, and `seen.json` with every answer the cell read.
-A run writes `seen.json` once its script has ended and the write succeeds.
-A cell that failed before then leaves the spec's copy and the logs its programs had written.
+A cell's run folder holds each program's log, the spec the gateway ran, and `seen.json` with every answer, per-request receipt, and decision-origin trace the run read.
+A run drains open requests and writes `seen.json` once its script ends, even when a script step fails.
+A cell whose bed never came up leaves the spec's copy and the logs its programs had written.
 A run writes over the files that an earlier run of the same cell left in the run folder, and removes nothing else there.
+On SIGINT or SIGTERM, the harness ends every running program, waits for it to exit, keeps the run folder, and exits with a failure.
+If its final lines block, it still exits with the signal's code after 2 s, or at once on a second signal.
+Each program's process id is written to `<name>.pid` in the cell's run folder as it starts and removed once the harness has reaped it.
+If the harness is killed outright (for example with SIGKILL) or a program cannot be reaped, its `.pid` file remains so any surviving programs can be found and stopped.
+A later run removes stale `.pid` files and refuses a cell's run folder while a `.pid` file there names a live process.
+A pid can name another process once its program has ended, so check its command line (for example `ps -o args= -p <pid>`) before stopping it.
 
 The harness runs on Unix only.
 Every folder and file a run makes is open to its owner alone.
-Without `--out`, the run makes a new run folder under the system's temporary folder, open to its owner alone, and removes it once every cell passed.
-Where a cell failed, the run folder stays and the run's last line names it.
+Without `--out`, the run makes a new run folder under the system's temporary folder, open to its owner alone, and removes it once every cell passed and every bed program was reaped with its `.pid` file removed.
+Where a cell failed, a program could not be reaped or its `.pid` file removed, or a signal stopped the run, the run folder stays and the run's last line names it.
 A run folder named with `--out` is never removed: name one to keep the logs of a passing run.
 The first line names the run folder as the run writes to it, with every link on its path followed.
 A link on that path that leads to nothing refuses the run: the folder such a path will name is not known yet.
@@ -75,7 +82,7 @@ Any other folder there is refused before a file in it is touched, whatever path 
 No cell runs where a link stands on that path of a cell the run names: its files would land somewhere else.
 That holds whether the link leads to a folder or to none yet.
 Nor does a cell run where a cell's file, or a link on the way to it, stands in the run folder.
-Such a way holds a link: on the cell's folder, on its cell file or spec, or on what one of them leads to.
+Such a way holds a link: on the cell's folder, on its cell file or any of its spec files, or on what one of them leads to.
 A run removes its earlier files in the run folder, so it would remove that file, or that link.
 Every cell of the cells folder is read for this before the first one runs, whichever cells the run names.
 A folder is known there by what it is on the file system, not by the spelling of its path.
@@ -149,7 +156,6 @@ Its first request still goes in that band: the idle record can reach the engine 
 
 ## What is not here yet
 
-- A worker speaks HTTP. The gRPC wires follow.
 - A controller runs one replica; a standby follows.
-- A cell uses one plan: a request that one worker answers alone. Pairs follow.
+- A cell runs single workers or prefill/decode pairs; `encode` workers (EPD), disaggregated roles under `controller` and a send `to` a pair worker follow.
 - No check yet holds the cells against the spec's schema, word by word.

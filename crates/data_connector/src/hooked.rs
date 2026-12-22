@@ -1,9 +1,3 @@
-//! Hooked storage wrappers.
-//!
-//! Each wrapper implements the public storage trait by delegating to an inner
-//! backend while running before/after hooks around every operation.  The public
-//! trait signatures are unchanged — callers don't need to know about hooks.
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -22,13 +16,8 @@ use crate::{
     hooks::{BeforeHookResult, ExtraColumns, StorageHook, StorageOperation},
 };
 
-// ────────────────────────────────────────────────────────────────────────────
-// Helper
-// ────────────────────────────────────────────────────────────────────────────
-
-/// Run the before-hook, returning the extra columns on success or mapping
-/// `Reject` to the store's `Rejected` error via `map_err` (a refusal on purpose,
-/// never the store being unavailable); a hook that fails is logged and skipped.
+/// `Reject` maps to the store's `Rejected` error, never to unavailability; a failing hook is logged
+/// and skipped.
 async fn run_before<E>(
     hook: &dyn StorageHook,
     op: StorageOperation,
@@ -46,7 +35,6 @@ async fn run_before<E>(
     }
 }
 
-/// Run the after-hook, logging any errors (non-fatal).
 async fn run_after(
     hook: &dyn StorageHook,
     op: StorageOperation,
@@ -59,10 +47,6 @@ async fn run_after(
         warn!("after hook error for {op:?}: {e}");
     }
 }
-
-// ────────────────────────────────────────────────────────────────────────────
-// HookedConversationStorage
-// ────────────────────────────────────────────────────────────────────────────
 
 pub struct HookedConversationStorage {
     inner: Arc<dyn ConversationStorage>,
@@ -193,10 +177,6 @@ impl ConversationStorage for HookedConversationStorage {
         Ok(result)
     }
 }
-
-// ────────────────────────────────────────────────────────────────────────────
-// HookedConversationItemStorage
-// ────────────────────────────────────────────────────────────────────────────
 
 pub struct HookedConversationItemStorage {
     inner: Arc<dyn ConversationItemStorage>,
@@ -341,8 +321,7 @@ impl ConversationItemStorage for HookedConversationItemStorage {
         conversation_id: &ConversationId,
         params: ListParams,
     ) -> ConversationItemResult<(Vec<ConversationItem>, bool)> {
-        // The hook sees the list read it sees for `list_items`: the caller's count and
-        // the rows of the page, not the flag.
+        // The hook sees the caller's count and the page's rows, not the flag.
         let payload = serde_json::json!({ "conversation_id": conversation_id, "params": params });
         let extra = run_before(
             &*self.hook,
@@ -453,10 +432,6 @@ impl ConversationItemStorage for HookedConversationItemStorage {
     }
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// HookedResponseStorage
-// ────────────────────────────────────────────────────────────────────────────
-
 pub struct HookedResponseStorage {
     inner: Arc<dyn ResponseStorage>,
     hook: Arc<dyn StorageHook>,
@@ -499,11 +474,8 @@ impl ResponseStorage for HookedResponseStorage {
         Ok(result)
     }
 
-    /// A store that may be refused by the record's status: the before-hook
-    /// of [`Self::store_response`] runs for every attempt; the after-hook
-    /// runs only when the record was written, with the response's id as its
-    /// result, as a plain store's does (a hook that mirrors or audits writes
-    /// sees one contract on both paths, and nothing for a refused write).
+    /// The before-hook runs on every attempt; the after-hook runs only when the record was written,
+    /// with the response's id as result.
     async fn store_response_if_open(
         &self,
         response: StoredResponse,
@@ -535,10 +507,7 @@ impl ResponseStorage for HookedResponseStorage {
         Ok(result)
     }
 
-    /// A status transition: the store hooks run as for a store, the
-    /// after-hook only when the object was written, with the id as its
-    /// result; the record's other columns are not rewritten, so a hook that
-    /// supplies none (a transition under no request) resets nothing.
+    /// The record's other columns are not rewritten, so a hook that supplies none resets nothing.
     async fn update_response_object_if_open(
         &self,
         id: &ResponseId,
@@ -663,7 +632,6 @@ impl ResponseStorage for HookedResponseStorage {
         response_id: &ResponseId,
         tenant: Option<&str>,
     ) -> ResponseResult<ResponseChain> {
-        // One chain operation for the hook, as for the walk it stands for.
         let payload = serde_json::json!({ "response_id": response_id, "max_depth": null });
         let extra = run_before(
             &*self.hook,
@@ -691,13 +659,8 @@ impl ResponseStorage for HookedResponseStorage {
         Ok(result)
     }
 
-    /// The lookup by output item id is a read of the response it finds, so the
-    /// `GetResponse` hooks run on the found response's id, the policy of
-    /// [`get_response`](Self::get_response); no hook operation of its own, so a
-    /// hook that never heard of the lookup still sees it as the response read
-    /// it is. The id has to be found before a hook can judge it, so a read the
-    /// hook rejects is answered as a miss: the caller learns no more about an
-    /// item it may not read than about one that does not exist.
+    /// A read the hook rejects is answered as a miss, so the caller learns no more about a
+    /// forbidden item than a missing one.
     async fn find_response_by_output_item(
         &self,
         item_id: &str,
@@ -773,9 +736,7 @@ impl ResponseStorage for HookedResponseStorage {
         self.inner.expire_response(response_id, after).await
     }
 
-    /// Delegated without the hooks: the sweep is the store's own housekeeping
-    /// over records whose clients asked for nothing to be kept, and it names no
-    /// record before the store finds them, so no hook runs for its deletions.
+    /// Delegated without the hooks: the sweep names no record before the store finds them.
     async fn delete_unstored_older_than(&self, cutoff: DateTime<Utc>) -> ResponseResult<usize> {
         self.inner.delete_unstored_older_than(cutoff).await
     }
@@ -812,10 +773,6 @@ impl ResponseStorage for HookedResponseStorage {
         Ok(result)
     }
 }
-
-// ────────────────────────────────────────────────────────────────────────────
-// Tests
-// ────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 #[path = "../tests/unit/hooked/tests.rs"]

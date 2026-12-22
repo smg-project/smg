@@ -37,9 +37,6 @@ async fn priority_mode_applies_capacity_changes_after_startup() {
     );
     registry.register(worker).expect("worker should register");
 
-    // The dispatcher must retain the tracker and apply its update. Once
-    // capacity drops to one, a second System request cannot acquire a
-    // slot while the first is still in flight.
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut attempt = 0;
     loop {

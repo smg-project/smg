@@ -6,7 +6,7 @@ workers:
   - name: c
 
 script:
-  # `b`'s eight waiting reach the default overload threshold.
+  # `b`'s eight waiting reach the spec's load limit.
   - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
   - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 8 } }
   - state_load: { worker: c, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }

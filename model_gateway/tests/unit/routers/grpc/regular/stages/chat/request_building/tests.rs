@@ -14,10 +14,6 @@ use crate::routers::grpc::{
 
 const MODEL: &str = "test-model";
 
-/// The builder's sequence on the fixed request of
-/// [`assert_fixed_request_plan`], asked as a chat request with no worker
-/// selected: the plan and the stamp read as pinned there, with the id
-/// under the chat prefix, and the prompt leaves no thought open.
 #[tokio::test]
 async fn a_fixed_chat_request_builds_the_pinned_plan_and_stamp() {
     let (client, engine) = mock_backend_client(MODEL).await;
@@ -57,11 +53,6 @@ async fn a_fixed_chat_request_builds_the_pinned_plan_and_stamp() {
     assert_fixed_request_plan(&plan, &stamp, "chatcmpl-");
 }
 
-/// The handoff the usage depends on, through the stage's own entry: the
-/// image tokens the expansion wrote sit on the state's intermediate,
-/// request building reads them before the plan's assembly takes the
-/// intermediate, and the chat spec carries them; with no intermediate
-/// the spec carries none.
 #[tokio::test]
 async fn the_spec_carries_the_image_tokens_the_intermediate_holds() {
     for image_tokens in [Some(326_u32), None] {
@@ -112,10 +103,6 @@ async fn the_spec_carries_the_image_tokens_the_intermediate_holds() {
     }
 }
 
-/// The word of the table that reads the response reaches the spec through
-/// the assignment: with no tool declared, the spec holds a tool list under
-/// a kept table that reads a call without tools and none under a table
-/// that does not.
 #[tokio::test]
 async fn the_spec_scans_for_calls_by_the_word_of_the_kept_table() {
     let reads = Arc::new(::symphony::formats::gpt_oss());
@@ -162,10 +149,6 @@ async fn the_spec_scans_for_calls_by_the_word_of_the_kept_table() {
     }
 }
 
-/// The set-aside reaches the builder through the shared sequence: the
-/// mock engine's wire reads a JSON `response_format` as the constraint
-/// when no tag is handed, and the same request builds a plan with no
-/// constraint at all once the stage sets the field aside.
 #[tokio::test]
 async fn a_response_format_set_aside_is_not_read_on_the_way_to_the_engine() {
     let chat: Arc<ChatCompletionRequest> = Arc::new(
@@ -232,11 +215,6 @@ async fn a_response_format_set_aside_is_not_read_on_the_way_to_the_engine() {
     assert_eq!(read[1], (None, None), "set aside: the field is not read");
 }
 
-/// What the stage sets aside follows what the constraint answers: the
-/// `response_format` when Symphony's tag stands in for a JSON answer, both
-/// kinds of field for the whole turn's grammar, and nothing when the
-/// legacy parsers read the response, when the request names no format, or
-/// when the constraint is not a tag.
 #[test]
 fn the_set_aside_follows_what_the_constraint_answers() {
     let tag = ("structural_tag".to_string(), FORCED_CALL_TAG.to_string());

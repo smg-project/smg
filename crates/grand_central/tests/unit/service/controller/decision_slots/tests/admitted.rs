@@ -1,6 +1,3 @@
-//! For requests at held priorities, the controller checks admission and records
-//! the result at decision time. A pair counts at prefill.
-
 use super::*;
 use crate::{
     engine::{
@@ -10,14 +7,11 @@ use crate::{
     service::controller::Controller,
 };
 
-/// `bindings` names `batch`. Its queue covers priority 0 and below.
-/// In count-only mode a request counted as `would-hold` can still be placed.
 pub(crate) fn admitting(role: &str, load_limit: &str, bindings: &str) -> AppliedSpec {
     let document = format!(
         r#"{{
               "apiVersion": "smg.policy/v1",
               "generation": 1,
-              "view": {{ "max_report_age_ms": 60000 }},
               "profiles": {{ "p": {{ "pick": "random" }} }},
               "admissions": {{ "batch": {{
                 "load_limits": {{ "{role}": [{load_limit}] }},
@@ -63,9 +57,29 @@ fn a_controllers_catalog_refuses_a_written_refusal_block() {
             "{refused:?}"
         );
     }
+
+    let capacity_doc = r#"{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "profiles": { "p": {
+            "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true, "refusal": { "status": 529 } } }],
+            "pick": "random"
+          } },
+          "bindings": [{ "profile": "p" }]
+        }"#;
+    let capacity_doc: PolicySpec = serde_json::from_str(capacity_doc).expect("valid spec");
+    let capacity_path = "profiles.p.filter[1].has-capacity.refusal";
+    let said = StageRegistry::builtin().answering_refusal_blocks();
+    for handed in [StageRegistry::builtin(), said] {
+        let catalog = Controller::served_catalog(handed);
+        let refused = capacity_doc.validate_in(&catalog, &[]).err();
+        assert!(
+            matches!(&refused, Some(SpecError::NotInBuild { path: at, .. }) if at == capacity_path),
+            "{refused:?}"
+        );
+    }
 }
 
-/// Priority 0 counts as `[passed, would_hold]`.
 fn judged(bed: &Bed) -> [u64; 2] {
     let mut judged = [0; 2];
     bed.store.deciding(|world| {
@@ -80,7 +94,6 @@ fn judged(bed: &Bed) -> [u64; 2] {
     judged
 }
 
-/// The single load limit counts no workers until the first request for its list.
 fn counted(bed: &Bed) -> u32 {
     let mut workers = 0;
     bed.store.deciding(|world| {
@@ -91,7 +104,6 @@ fn counted(bed: &Bed) -> u32 {
     workers
 }
 
-/// Later asks do not refresh the limit. Without `tell_engine` both count as `would-hold`.
 #[tokio::test]
 async fn an_admissions_load_limits_read_each_publication_of_the_load_monitor() {
     let load_limit =
@@ -104,8 +116,12 @@ async fn an_admissions_load_limits_read_each_publication_of_the_load_monitor() {
     let mut bed = bed(Some(spec), true, (2, 8), []);
     let (stop, stopped) = watch::channel(false);
     let mut task = JoinSet::new();
-    let (store, published) = (Arc::clone(&bed.store), bed.reads.loads.clone());
-    task.spawn(frame_loads::tell_engine(store, published, stopped));
+    let (store, objects, published) = (
+        Arc::clone(&bed.store),
+        Arc::clone(&bed.reads.objects),
+        bed.reads.loads.clone(),
+    );
+    task.spawn(frame_loads::tell_engine(store, objects, published, stopped));
 
     let answer = bed.ask(frame(1, 101)).await;
     assert!(bed.workers.contains(&picked(&answer)), "{answer:?}");
@@ -135,7 +151,6 @@ async fn an_admissions_load_limits_read_each_publication_of_the_load_monitor() {
         .expect("it ended by itself");
 }
 
-/// A limit on prefill sends alone counts the prefill worker even without a load report.
 #[tokio::test]
 async fn a_pair_of_a_held_band_is_judged_at_a_controllers_decider() {
     let load_limit = r#"{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }"#;
@@ -157,7 +172,6 @@ fn limiting_pairs() -> AppliedSpec {
     let document = r#"{
           "apiVersion": "smg.policy/v1",
           "generation": 1,
-          "view": { "max_report_age_ms": 60000 },
           "profiles": { "p": { "pick": "random" } },
           "admissions": { "batch": {
             "rate_limits": [{ "by": "admission", "tokens_per_minute": 60, "mode": "enforce" }]
@@ -175,7 +189,6 @@ fn limiting_pairs() -> AppliedSpec {
         .expect("a controller's catalog takes a rate limit")
 }
 
-/// The release of a withdrawn decode leaves the pair's charge with the chosen side.
 #[tokio::test]
 async fn a_decode_calls_issue_taken_back_leaves_its_pairs_word_chosen_again() {
     let mut bed = bed(Some(limiting_pairs()), true, (1, 8), []);

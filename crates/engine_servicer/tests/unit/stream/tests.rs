@@ -11,13 +11,12 @@ use tonic::Code;
 
 use super::*;
 use crate::{
-    metrics::{Identity, ServicerMetrics},
+    metrics::{Identity, ServicerMetrics, Snapshot},
     requests::RequestRegistry,
 };
 
-/// The observation of a request on a servicer that exposes no metrics.
-fn request_metrics() -> Arc<RequestMetrics> {
-    let identity = Identity {
+fn identity() -> Identity {
+    Identity {
         model: "served".to_string(),
         wire: "test",
         ranks: 1,
@@ -25,19 +24,18 @@ fn request_metrics() -> Arc<RequestMetrics> {
         matches_string_stops: true,
         processes_media: false,
         reports_cache_hits: false,
-    };
-    ServicerMetrics::new(&identity, false)
+    }
+}
+
+fn request_metrics() -> Arc<RequestMetrics> {
+    ServicerMetrics::new(&identity(), false)
         .expect("metrics without a listener")
         .request(Instant::now(), None, 0, None, 1)
 }
 
-/// A choice in the shape of the servicers' own: a scripted engine stream
-/// (`None` once ended), which may hold the engine's parked terminal, and
-/// which stays pending once its script ran out (the engine still
-/// generating).
 struct Scripted {
     inner: Option<Script>,
-    parked: Option<&'static str>,
+    parked: Option<Result<&'static str, Status>>,
     metrics: ChoiceMetrics,
 }
 
@@ -52,7 +50,14 @@ impl Scripted {
 
     fn parked(items: &[&'static str], terminal: &'static str) -> Self {
         Self {
-            parked: Some(terminal),
+            parked: Some(Ok(terminal)),
+            ..Self::open(items)
+        }
+    }
+
+    fn parked_err(items: &[&'static str], status: Status) -> Self {
+        Self {
+            parked: Some(Err(status)),
             ..Self::open(items)
         }
     }
@@ -71,8 +76,6 @@ impl Stream for Scripted {
     }
 }
 
-/// An engine stream: the scripted items, then pending for as long as the
-/// choice is open.
 struct Script(VecDeque<Result<&'static str, Status>>);
 
 impl Stream for Script {
@@ -89,7 +92,7 @@ impl Stream for Script {
 impl HeldTerminal for Scripted {
     type Response = &'static str;
 
-    fn finished(&mut self) -> Option<&'static str> {
+    fn finished(&mut self) -> Option<Result<&'static str, Status>> {
         let terminal = self.parked.take()?;
         self.inner = None;
         Some(terminal)
@@ -101,13 +104,16 @@ impl HeldTerminal for Scripted {
 }
 
 impl Choice for Scripted {
-    fn abort(&mut self) -> Option<&'static str> {
+    fn abort(&mut self) -> Option<Result<&'static str, Status>> {
         self.inner.take()?;
-        Some(self.parked.take().unwrap_or("abort"))
+        Some(self.parked.take().unwrap_or(Ok("abort")))
     }
 }
 
-fn request(choices: Vec<Scripted>) -> (Arc<RequestRegistry>, RequestStream<Scripted>) {
+fn request_with(
+    choices: Vec<Scripted>,
+    metrics: Arc<RequestMetrics>,
+) -> (Arc<RequestRegistry>, RequestStream<Scripted>) {
     let registry = Arc::new(RequestRegistry::default());
     let (registration, cancel) = registry.register("r1").expect("a fresh id");
     let mut all = Choices::new();
@@ -116,12 +122,14 @@ fn request(choices: Vec<Scripted>) -> (Arc<RequestRegistry>, RequestStream<Scrip
     }
     (
         registry,
-        RequestStream::new(all, cancel, registration, request_metrics()),
+        RequestStream::new(all, cancel, registration, metrics),
     )
 }
 
-/// One choice is polled in place and dropped once it ended, as the merge
-/// drops an ended stream; a second choice makes the merge.
+fn request(choices: Vec<Scripted>) -> (Arc<RequestRegistry>, RequestStream<Scripted>) {
+    request_with(choices, request_metrics())
+}
+
 #[test]
 fn one_choice_is_polled_in_place_and_two_are_merged() {
     let waker = futures::task::noop_waker();
@@ -218,8 +226,6 @@ async fn the_choices_items_pass_through_and_the_stream_ends_with_them() {
     let (registry, mut stream) = request(vec![Scripted::open(&["a", "b"])]);
     assert_eq!(stream.next().await.unwrap().unwrap(), "a");
     assert_eq!(stream.next().await.unwrap().unwrap(), "b");
-    // The script ran out with the choice open: the stream waits on the
-    // engine (and on the cancel), as a live request does.
     assert!(
         tokio::time::timeout(Duration::from_millis(20), stream.next())
             .await
@@ -278,6 +284,74 @@ async fn a_shutdown_with_nothing_open_ends_the_stream_without_a_status() {
 }
 
 #[tokio::test]
+async fn an_abort_yields_valid_terminals_before_a_terminal_error() {
+    let (registry, mut stream) = request(vec![
+        Scripted::parked(&[], "length"),
+        Scripted::parked_err(&[], Status::internal("bad handle")),
+        Scripted::parked(&[], "stop"),
+    ]);
+    assert_eq!(registry.abort(&["r1".to_string()]).unwrap(), 1);
+    let mut done = [
+        stream.next().await.unwrap().unwrap(),
+        stream.next().await.unwrap().unwrap(),
+    ];
+    done.sort_unstable();
+    assert_eq!(done, ["length", "stop"]);
+    let status = stream
+        .next()
+        .await
+        .unwrap()
+        .expect_err("terminal error ends the stream");
+    assert_eq!(status.code(), Code::Internal);
+    assert_eq!(status.message(), "bad handle");
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn a_shutdown_yields_valid_terminals_before_a_failing_held_terminal_and_counts_an_open_sibling_as_cut(
+) {
+    let servicer_metrics = ServicerMetrics::new(&identity(), true).expect("metrics recorder");
+    let (registry, mut stream) = request_with(
+        vec![
+            Scripted::parked(&[], "length"),
+            Scripted::parked_err(&[], Status::internal("bad handle")),
+            Scripted::parked(&[], "stop"),
+            Scripted::open(&[]),
+        ],
+        servicer_metrics.request(Instant::now(), Some(0), 0, None, 4),
+    );
+    registry.cancel_all().unwrap();
+    let mut done = [
+        stream.next().await.unwrap().unwrap(),
+        stream.next().await.unwrap().unwrap(),
+    ];
+    done.sort_unstable();
+    assert_eq!(done, ["length", "stop"]);
+    let status = stream
+        .next()
+        .await
+        .unwrap()
+        .expect_err("held terminal error takes precedence over shutdown cut");
+    assert_eq!(status.code(), Code::Internal);
+    assert_eq!(status.message(), "bad handle");
+    assert!(stream.next().await.is_none());
+    drop(stream);
+    let rendered = servicer_metrics.render(Snapshot::default());
+    assert!(
+        rendered.contains(
+            r#"smg_servicer_requests_total{model="served",wire="test",rank="0",finish_reason="cut"} 1"#
+        ),
+        "expected finish_reason=\"cut\" when open sibling was cut: {rendered}"
+    );
+    assert!(
+        rendered.contains(
+            r#"smg_servicer_request_errors_total{model="served",wire="test",code="internal"} 1"#
+        ),
+        "{rendered}"
+    );
+}
+
+#[tokio::test]
 async fn what_the_stream_holds_lives_as_long_as_it_does() {
     struct Held(Arc<AtomicBool>);
     impl Drop for Held {
@@ -292,4 +366,154 @@ async fn what_the_stream_holds_lives_as_long_as_it_does() {
     assert!(!dropped.load(Ordering::SeqCst));
     drop(stream);
     assert!(dropped.load(Ordering::SeqCst));
+}
+
+mod shutdown {
+    use super::*;
+
+    /// A choice as the shutdown sees it, in the shape of the servicers' own:
+    /// a `Complete` queued for the next poll, an engine stream that may hold
+    /// the engine's parked `Complete`, or no engine stream once the
+    /// completion is out (or the choice ended). Never polled here.
+    struct Choice {
+        pending: Option<&'static str>,
+        inner: Option<Inner>,
+    }
+
+    struct Inner {
+        parked: Option<Result<&'static str, Status>>,
+    }
+
+    impl Choice {
+        fn open() -> Self {
+            Self {
+                pending: None,
+                inner: Some(Inner { parked: None }),
+            }
+        }
+
+        fn queued(terminal: &'static str) -> Self {
+            Self {
+                pending: Some(terminal),
+                inner: Some(Inner { parked: None }),
+            }
+        }
+
+        fn parked(terminal: &'static str) -> Self {
+            Self {
+                pending: None,
+                inner: Some(Inner {
+                    parked: Some(Ok(terminal)),
+                }),
+            }
+        }
+
+        fn parked_err(status: Status) -> Self {
+            Self {
+                pending: None,
+                inner: Some(Inner {
+                    parked: Some(Err(status)),
+                }),
+            }
+        }
+
+        /// The completion already went out (or the choice ended).
+        fn done() -> Self {
+            Self {
+                pending: None,
+                inner: None,
+            }
+        }
+    }
+
+    impl Stream for Choice {
+        type Item = &'static str;
+
+        fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Pending
+        }
+    }
+
+    impl HeldTerminal for Choice {
+        type Response = &'static str;
+
+        fn finished(&mut self) -> Option<Result<&'static str, Status>> {
+            if let Some(terminal) = self.pending.take() {
+                self.inner = None;
+                return Some(Ok(terminal));
+            }
+            let parked = self.inner.as_mut()?.parked.take()?;
+            self.inner = None;
+            Some(parked)
+        }
+
+        fn is_open(&self) -> bool {
+            self.pending.is_none() && self.inner.is_some()
+        }
+    }
+
+    fn choices(items: Vec<Choice>) -> Choices<Choice> {
+        let mut all = Choices::new();
+        for item in items {
+            all.push(item);
+        }
+        all
+    }
+
+    #[test]
+    fn a_held_terminal_goes_out_and_an_open_choice_is_cut() {
+        let mut all = choices(vec![Choice::queued("length"), Choice::open()]);
+        let (finished, error, cut) = settle_shutdown(&mut all);
+        assert_eq!(finished, ["length"]);
+        assert!(error.is_none());
+        assert!(cut, "the choice still open is what the shutdown cuts");
+        assert_eq!(all.iter().count(), 0, "the choices are dropped afterwards");
+    }
+
+    #[test]
+    fn a_request_whose_every_choice_had_finished_is_not_cut() {
+        let mut all = choices(vec![Choice::queued("stop"), Choice::parked("length")]);
+        let (finished, error, cut) = settle_shutdown(&mut all);
+        // `SelectAll` has no order of its own; both completions are there.
+        let mut finished: Vec<_> = finished.into_iter().collect();
+        finished.sort_unstable();
+        assert_eq!(finished, ["length", "stop"]);
+        assert!(error.is_none());
+        assert!(
+            !cut,
+            "nothing was open: the stream ends with its completions, no status"
+        );
+    }
+
+    #[test]
+    fn an_ended_choice_neither_yields_nor_cuts() {
+        let mut all = choices(vec![Choice::done()]);
+        let (finished, error, cut) = settle_shutdown(&mut all);
+        assert!(finished.is_empty());
+        assert!(error.is_none());
+        assert!(!cut);
+    }
+
+    /// A choice whose completion already went out next to one still
+    /// generating: only the latter is cut. (That a choice stream drops its
+    /// engine stream as the engine's own `Complete` goes out, so it is
+    /// `done` here and not `open`, is pinned per servicer by
+    /// `a_shutdown_after_the_engines_completion_ends_the_stream_cleanly`.)
+    #[test]
+    fn a_choice_whose_completion_already_went_out_is_not_cut() {
+        let mut mixed = choices(vec![Choice::done(), Choice::open()]);
+        let (finished, error, cut) = settle_shutdown(&mut mixed);
+        assert!(finished.is_empty());
+        assert!(error.is_none());
+        assert!(cut, "the choice still generating is the one cut");
+    }
+
+    #[test]
+    fn a_failing_held_terminal_surfaces_its_error_and_closes_its_choice() {
+        let mut all = choices(vec![Choice::parked_err(Status::internal("missing handle"))]);
+        let (finished, error, cut) = settle_shutdown(&mut all);
+        assert!(finished.is_empty());
+        assert_eq!(error.expect("terminal error").code(), Code::Internal);
+        assert!(!cut);
+    }
 }

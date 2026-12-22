@@ -37,7 +37,11 @@ from smg_grpc_servicer.rust_lifecycle import (
     configuration_exit,
     guarded_exit,
 )
-from smg_grpc_servicer.sglang.compat import get_disaggregation_types
+from smg_grpc_servicer.sglang.compat import (
+    get_disaggregation_types,
+    resolve_auto_parsers,
+    resolve_server_args,
+)
 from smg_grpc_servicer.sglang.config_view import EngineConfigView
 from smg_grpc_servicer.sglang.health_servicer import SGLangHealthServicer
 from smg_grpc_servicer.sglang.model_artifacts import prepare_model_metadata
@@ -51,6 +55,7 @@ from smg_grpc_servicer.sglang.rust import (
     serve_rust,
     servicer_impl_source,
 )
+from smg_grpc_servicer.sglang.rust_encode import refuse_a_frontend_receiver
 from smg_grpc_servicer.sglang.scheduler_launcher import (
     SchedulerStartError,
     launch_scheduler_process_only,
@@ -96,6 +101,7 @@ async def _cleanup_failed_startup(
     health_servicer,
     request_manager: GrpcRequestManager,
     scheduler_procs,
+    encode_dispatch=None,
 ):
     """Release resources retained by an incomplete gRPC startup."""
     if health_servicer is not None:
@@ -116,6 +122,9 @@ async def _cleanup_failed_startup(
         await request_manager.shutdown()
     except Exception:
         logger.exception("Failed to shut down request manager after startup failure")
+
+    if encode_dispatch is not None:
+        encode_dispatch.shutdown()
 
 
 def handshake_model_info(server_args: ServerArgs, scheduler_info: dict, facts: Any) -> dict:
@@ -227,6 +236,8 @@ async def serve_grpc(
         if default_kv_events_config(server_args, exclude=beside, skip_multinode=True) is not None:
             announce_kv_events_default("SGLang", KV_EVENTS_ENV, logger)
         prepare_model_metadata(server_args)
+        if getattr(server_args, "language_only", False):
+            refuse_a_frontend_receiver(server_args, "Python")
     except ServicerConfigError as error:
         # A knob the servicer cannot use: one named ERROR line and exit code
         # 2, before any scheduler or engine work, not a traceback.
@@ -241,7 +252,10 @@ async def serve_grpc(
     # tokenizer role exactly as the upstream engine entry point does; the
     # scheduler subprocesses publish their own role when they start.
     # Re-publish is last-publish-wins upstream, so this is safe if the caller
-    # already published.
+    # already published, provided it resolved any ``auto`` parser first:
+    # SGLang refuses a declaration on a published record.
+    resolve_server_args(server_args)
+    resolve_auto_parsers(server_args)
     publish(server_args, role="tokenizer")
 
     # Tracing, as SGLang's own HTTP frontend initializes it in the process that
@@ -283,6 +297,7 @@ async def serve_grpc(
 
     server = None
     health_servicer = None
+    servicer = None
     try:
         # Load model config to get HF config info (same as TokenizerManager does)
         model_config = ModelConfig.from_server_args(server_args)
@@ -464,6 +479,7 @@ async def serve_grpc(
             health_servicer,
             request_manager,
             scheduler_procs,
+            encode_dispatch=servicer.encode_dispatch if servicer is not None else None,
         )
         raise
 

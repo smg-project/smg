@@ -1,13 +1,9 @@
-//! A gateway process that crashed, and the process that starts again under its name.
-
 use super::*;
 use crate::{
     service::controller::gateways::tests::lease,
     store::{LeaseRecord, LeaseState},
 };
 
-/// The first `Hello` of a process that starts again under the name: it states that it
-/// holds nothing, so it lists no lease, no pin and no veto.
 fn started_again() -> proto::GatewayFrame {
     frame(
         0,
@@ -22,8 +18,6 @@ fn started_again() -> proto::GatewayFrame {
     )
 }
 
-/// A crashed process, dropped with a request sent and a veto said, and the `Welcome` of
-/// the process that starts again under its name.
 async fn crashed_and_started_again(bed: &mut Bed, worker: WorkerId) -> Opened {
     bed.leads(1);
     let gateway = told(GATEWAY).gateway();
@@ -50,7 +44,6 @@ async fn crashed_and_started_again(bed: &mut Bed, worker: WorkerId) -> Opened {
     started
 }
 
-/// what-breaks:222: the old process's request stops counting at the new one's first connection.
 #[tokio::test]
 async fn a_process_started_again_under_the_name_ends_the_old_ones_requests_at_its_welcome() {
     let mut bed = bed(PATIENT).await;
@@ -59,7 +52,6 @@ async fn a_process_started_again_under_the_name_ends_the_old_ones_requests_at_it
     assert_eq!(bed.store.live(told(GATEWAY).gateway()), 0);
 }
 
-/// what-breaks:222 and 226: the old process's breakers go with its requests.
 #[tokio::test]
 async fn a_process_started_again_under_the_name_keeps_no_veto_of_the_old_one() {
     let mut bed = bed(PATIENT).await;

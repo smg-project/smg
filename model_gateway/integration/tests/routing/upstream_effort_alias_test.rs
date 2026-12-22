@@ -1,13 +1,3 @@
-//! What the HTTP routers forward for a reasoning effort the model vendor's
-//! API reads through an alias.
-//!
-//! DeepSeek's API reads `minimal` as `low`, `medium` and `xhigh` as `high`
-//! and `ultra` as `max`. An upstream the HTTP routers proxy to renders the
-//! prompt itself, perhaps with the model's own encoder, which knows only the
-//! levels, so the top-level fields reach it as the level the vendor reads,
-//! while a chat-template kwarg, the client's word to the upstream's template,
-//! goes out as sent.
-
 use std::sync::Arc;
 
 use axum::{
@@ -32,9 +22,6 @@ mod upstream_effort_alias_tests {
     const V41_MODEL: &str = "deepseek-v4.1-flash";
     const V4_MODEL: &str = "deepseek-v4-flash";
 
-    /// Mock workers advertise a generic model card; the started worker is
-    /// re-registered under the DeepSeek model ids so a request for them
-    /// selects the vendor profile and routes to it.
     fn serve_deepseek_models(ctx: &AppTestContext, url: &str) {
         serve_models(
             ctx,
@@ -43,7 +30,6 @@ mod upstream_effort_alias_tests {
         );
     }
 
-    /// Re-register the started worker at `url` under `models`.
     fn serve_models(ctx: &AppTestContext, url: &str, models: Vec<ModelCard>) {
         let registry = &ctx.app_context.worker_registry;
         let worker_id = registry.get_id_by_url(url).unwrap();
@@ -66,7 +52,6 @@ mod upstream_effort_alias_tests {
             .unwrap()
     }
 
-    /// Send one chat request and return the body the worker recorded for it.
     async fn forwarded(app: &axum::Router, recorder: &RequestRecorder, body: Value) -> Value {
         let seen = recorder.bodies().len();
         let response = app.clone().oneshot(chat_request(&body)).await.unwrap();
@@ -84,7 +69,6 @@ mod upstream_effort_alias_tests {
         let app = ctx.create_app();
         serve_deepseek_models(&ctx, ctx.worker_url_for(19870));
 
-        // Both top-level spellings reach the upstream as `high`.
         let body = forwarded(
             &app,
             &recorder,
@@ -120,7 +104,6 @@ mod upstream_effort_alias_tests {
             "{body}"
         );
 
-        // V4: the profile's alias at validation, as before.
         let body = forwarded(
             &app,
             &recorder,
@@ -196,9 +179,6 @@ mod upstream_effort_alias_tests {
         ctx.shutdown().await;
     }
 
-    /// A registered alias of a V4.1 model: the profile reads the request as
-    /// the model the alias resolves to, so what the router forwards under
-    /// the alias is what it forwards under the model's own name.
     #[tokio::test]
     async fn regular_router_forwards_a_v41_alias_like_the_model_itself() {
         const V41_ALIAS: &str = "company-chat-large";
@@ -214,9 +194,6 @@ mod upstream_effort_alias_tests {
         );
 
         for (request, thinking) in [
-            // A template kwarg `medium` is a level (the API's `high`): with no
-            // effort of the request's own, it switches thinking on ahead of
-            // the typed toggle.
             (
                 json!({
                     "messages": [{"role": "user", "content": "Hello"}],
@@ -237,8 +214,6 @@ mod upstream_effort_alias_tests {
                 }),
                 false,
             ),
-            // `thinking.effort` takes the vendor's aliases as the top-level
-            // field does.
             (
                 json!({
                     "messages": [{"role": "user", "content": "Hello"}],

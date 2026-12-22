@@ -1,6 +1,5 @@
-//! The control reply shared by the slim wires: a tagged positional msgpack
-//! array `[tag, call_id, success, message, engine_index]`. **Field order is
-//! the wire contract**: do not reorder.
+//! The reply is a tagged positional msgpack array `[tag, call_id, success, message, engine_index]`;
+//! field order is the wire contract, do not reorder.
 
 use serde::{
     de::{SeqAccess, Visitor},
@@ -15,16 +14,12 @@ use crate::{
 
 /// The msgspec tag for [`ControlReplySlim`] (element 0 on the wire).
 pub const CONTROL_REPLY_SLIM_TAG: &str = "ControlReplySlim";
-/// The reply's field order as this side decodes it (after the tag): what a
-/// scheduler that declares the reply must list, in this order, for the
-/// decoder to read its replies (checked at connect time by
-/// [`check_layouts`](crate::protocol::EngineProtocol::check_layouts)).
+/// A scheduler that declares the reply must list these fields in this order for the decoder to read
+/// its replies.
 pub const CONTROL_REPLY_WIRE_FIELDS: [&str; 4] = ["call_id", "success", "message", "engine_index"];
 
-/// The answer to a control call (`ControlReplySlim`) on a slim wire: the
-/// scheduler's `success`/`message` for the call id SMG issued. The SGLang
-/// plugin sends it; a TokenSpeed scheduler of the control-wire revision
-/// sends the same message and declares it in its handshake.
+/// The answer to a control call (`ControlReplySlim`) on a slim wire: the scheduler's
+/// `success`/`message` for the call id the client issued.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ControlReplySlim {
     pub call_id: i64,
@@ -66,8 +61,6 @@ impl<'de> Deserialize<'de> for ControlReplySlim {
     }
 }
 
-/// The reply's fields after the tag; shared by the struct's own decoder and
-/// the wire enums'.
 pub(crate) fn read_control_reply_after_tag<'de, A: SeqAccess<'de>>(
     seq: &mut A,
 ) -> Result<ControlReplySlim, A::Error> {
@@ -82,8 +75,7 @@ pub(crate) fn read_control_reply_after_tag<'de, A: SeqAccess<'de>>(
 }
 
 impl ControlReplySlim {
-    /// The reply as a utility outcome: a map of `success` and `message`, so
-    /// a refused flush (success false) is a reply, not a transport failure.
+    /// A refused flush (success false) is a reply, not a transport failure.
     pub fn into_outcome(self) -> OpaqueValue {
         OpaqueValue::Map(vec![
             (

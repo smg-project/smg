@@ -35,18 +35,13 @@ fn build_crdt_batches_splits_over_budget() {
     let ops: Vec<Operation> = (0..50)
         .map(|i| Operation::insert(format!("worker:{i}"), vec![0u8; 100], i, replica))
         .collect();
-    // Each op is ~100 bytes of value + overhead; a 300-byte budget forces
-    // several batches.
     let batches = build_crdt_batches(&ops, 300);
     assert!(
         batches.len() > 1,
         "large op-log must split into many batches"
     );
-    // Every op is preserved exactly once across all batches.
     let total: usize = batches.iter().map(|b| b.ops.len()).sum();
     assert_eq!(total, ops.len());
-    // No batch exceeds the budget (except a lone oversized op, which none
-    // of these are).
     for batch in &batches {
         let bytes: usize = batch.ops.iter().map(estimated_op_size).sum();
         assert!(bytes <= 300 || batch.ops.len() == 1);
@@ -87,9 +82,8 @@ fn watermark_round_trips_through_ack() {
 
 #[test]
 fn legacy_ack_without_replica_suppresses_by_timestamp() {
-    // A legacy peer acks without replica_id (proto3 -> ""). The entry maps
-    // to (version, ReplicaId::MAX): ops at or below the acked timestamp
-    // are suppressed (no per-key resend every round), newer ops still send.
+    // A legacy peer acks without replica_id; the entry maps to (version, ReplicaId::MAX), so ops at
+    // or below the acked timestamp are suppressed and newer ops still send.
     let ack = CrdtAck {
         entries: vec![CrdtKeyVersion {
             key: "worker:a".to_string(),

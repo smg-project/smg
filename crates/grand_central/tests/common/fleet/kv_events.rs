@@ -1,6 +1,3 @@
-//! This child module can compare KV events with the controller's tables without exposing
-//! the harness's private fields or those of `Probed`.
-
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -53,18 +50,12 @@ const _: () = {
     }
 };
 
-/// Compare the listener with the controller's KV tables for one data-parallel rank.
-/// Their streams advance independently, so expect agreement only at rest.
 #[derive(Clone, Copy, Debug)]
 pub struct Heard {
     pub rank: u16,
-    /// Last sequence delivered for this rank, or zero if none arrived.
     pub last: u64,
-    /// The blocks the stream's events left the engine holding.
     pub held: usize,
-    /// The blocks the controller's index holds for the row.
     pub indexed: usize,
-    /// The controller's cursor once it has heard from this rank.
     pub cursor: Option<KvCursor>,
 }
 
@@ -79,13 +70,10 @@ pub(super) struct Events {
 struct Stream {
     last: u64,
     held: HashSet<SequenceHash>,
-    /// The first parentless store starts the prompt head. Extend it only when a store's
-    /// parent is the last block in the chain.
     head: Vec<StoredBlock>,
 }
 
 enum KvEvent {
-    /// Blocks stored in order after `parent`; `None` starts a chain.
     Stored {
         parent: Option<SequenceHash>,
         blocks: Vec<StoredBlock>,
@@ -94,8 +82,6 @@ enum KvEvent {
     Cleared,
 }
 
-/// This fleet publishes one cache group in one tier. The collector decides which blocks
-/// reach the index, so this decoder does no group or tier selection.
 fn decode(batch: &KvEventBatch) -> Vec<KvEvent> {
     batch
         .events
@@ -127,9 +113,8 @@ fn decode(batch: &KvEventBatch) -> Vec<KvEvent> {
         .collect()
 }
 
-/// Leave load records to the monitor. Engine streams carry no snapshot chunks. Count
-/// relay chunks without applying them because the collector must signal the start of
-/// a snapshot to all ranks and this listener does not.
+/// Count relay chunks without applying them because the collector must signal the start of a
+/// snapshot to all ranks and this listener does not.
 fn keep(engine: &Probed, events: &Events, batch: &KvEventBatch) {
     if batch.load.as_ref().is_some_and(|load| load.load_only) {
         return;
@@ -164,10 +149,8 @@ fn keep(engine: &Probed, events: &Events, batch: &KvEventBatch) {
     }
 }
 
-/// One stream carries all ranks. Retry after one probe interval. On each open, reset
-/// the listener's rows because sequence zero replays only what the buffer retains.
-/// Reopening after events fall out of the buffer could leave the held set out of step
-/// with the controller's index. Fleet tests avoid this case.
+/// On each open, reset the listener's rows because sequence zero replays only what the buffer
+/// retains.
 async fn subscribe(engine: Probed, events: Arc<Events>, mut stop: watch::Receiver<bool>) {
     loop {
         let opened = tokio::time::timeout(DIAL_TIMEOUT, async {
@@ -223,7 +206,6 @@ impl Harness {
         ));
     }
 
-    /// Rank zero's first chain in prompt order, with each block hashed from its token IDs.
     pub fn head(&self, engine: usize) -> Vec<u64> {
         let streams = self.events.rows.lock();
         self.members
@@ -261,13 +243,10 @@ impl Harness {
         rows
     }
 
-    /// Last dial, subscription or stream error for this engine, including opening timeouts.
-    /// Keep it until the next successful open so a timed-out wait can report why.
     pub fn refused(&self, engine: usize) -> Option<String> {
         self.events.refused.lock().get(&engine).cloned()
     }
 
-    /// Controller resyncs across all engines and reasons.
     pub fn gaps(&self) -> u64 {
         RESYNCS
             .iter()

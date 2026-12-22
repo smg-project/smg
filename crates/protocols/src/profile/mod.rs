@@ -27,8 +27,11 @@ use std::{
 
 use crate::{
     chat::{thinking_from_reasoning_effort, ChatCompletionRequest, ChatMessage},
-    common::{invalid, Tool},
-    ext::retain_if,
+    common::{invalid, Tool, ToolChoice},
+    ext::{
+        kimi::{KimiAssistantExt, KimiDeveloperExt, KimiSystemExt, KimiUserExt},
+        ProviderExt,
+    },
 };
 
 /// What the configured model aliases record for a name. An alias is resolved
@@ -64,10 +67,36 @@ enum Registered {
 }
 
 /// The registered names, recorded once at startup from the configured model
-/// aliases ([`ProviderProfile::register_model_aliases`]).
-fn registry() -> &'static RwLock<HashMap<String, Registered>> {
-    static REGISTRY: OnceLock<RwLock<HashMap<String, Registered>>> = OnceLock::new();
-    REGISTRY.get_or_init(|| RwLock::new(HashMap::new()))
+/// aliases ([`ProviderProfile::register_model_aliases`]). Backed directly by
+/// [`OnceLock`]: `REGISTRY.get()` is a single `Acquire` load returning `None`
+/// until the first non-empty registration, so empty-registry lookups skip the
+/// `RwLock` with zero extra atomic checks on non-empty registries.
+static REGISTRY: OnceLock<RwLock<HashMap<String, Registered>>> = OnceLock::new();
+
+#[inline]
+fn for_model_in(
+    entries: &OnceLock<RwLock<HashMap<String, Registered>>>,
+    model: &str,
+) -> ProviderProfile {
+    match entries.get() {
+        None => ProviderProfile::from_model_segments(model),
+        Some(lock) => for_model_registered(model, lock),
+    }
+}
+
+#[inline(never)]
+fn for_model_registered(
+    model: &str,
+    lock: &RwLock<HashMap<String, Registered>>,
+) -> ProviderProfile {
+    let registered = lock
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(model)
+        .map(|registered| match registered {
+            Registered::Alias { profile, .. } | Registered::Contract { profile, .. } => *profile,
+        });
+    registered.unwrap_or_else(|| ProviderProfile::from_model_segments(model))
 }
 
 /// Whether `model` is served under a name that satisfies `names`. A name
@@ -81,7 +110,18 @@ fn registry() -> &'static RwLock<HashMap<String, Registered>> {
 /// that model, and a served model under one version's names as that version
 /// whichever of its names the request carries.
 fn served_under(model: &str, names: impl Fn(&str) -> bool) -> bool {
-    let registry = registry().read().unwrap_or_else(|e| e.into_inner());
+    served_under_in(&REGISTRY, model, names)
+}
+
+fn served_under_in(
+    entries: &OnceLock<RwLock<HashMap<String, Registered>>>,
+    model: &str,
+    names: impl Fn(&str) -> bool,
+) -> bool {
+    let Some(lock) = entries.get() else {
+        return names(model);
+    };
+    let registry = lock.read().unwrap_or_else(|e| e.into_inner());
     let agree = |vendor_names: &[Arc<str>]| vendor_names.iter().all(|name| names(name));
     match registry.get(model) {
         None
@@ -148,6 +188,27 @@ impl ProviderProfile {
         matches!(self, ProviderProfile::Minimax)
     }
 
+    /// The tools this contract's prompt lists for a request that declares
+    /// `declared` under `choice`, where the contract fixes them: DeepSeek's
+    /// API lists only the tools the choice lets the model call (see
+    /// `deepseek.rs`). `None` where the prompt lists what the gateway renders
+    /// by default, and for a request that declares no tool. Only the prompt
+    /// follows it: the output constraint and the response reader read the
+    /// request's own tools.
+    pub fn prompt_tools(self, declared: &[Tool], choice: Option<&ToolChoice>) -> Option<Vec<Tool>> {
+        if declared.is_empty() {
+            return None;
+        }
+        match self {
+            ProviderProfile::DeepSeek => deepseek::prompt_tools(declared, choice?),
+            ProviderProfile::Kimi
+            | ProviderProfile::Minimax
+            | ProviderProfile::Zai
+            | ProviderProfile::OpenAi
+            | ProviderProfile::Generic => None,
+        }
+    }
+
     /// Select the profile for a model id.
     ///
     /// A registered alias or served model id takes the profile recorded for
@@ -166,17 +227,11 @@ impl ProviderProfile {
     /// narrower: only the calibrated V4 / V4.1 model segments and the
     /// `deepseek-flash` alias select its profile; older versions and
     /// unrecognized suffixes keep the default.
+    #[inline]
     pub fn for_model(model: &str) -> Self {
-        let registered = registry()
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(model)
-            .map(|registered| match registered {
-                Registered::Alias { profile, .. } | Registered::Contract { profile, .. } => {
-                    *profile
-                }
-            });
-        registered.unwrap_or_else(|| Self::from_model_segments(model))
+        #[cfg(all(test, feature = "axum"))]
+        count_for_model_call();
+        for_model_in(&REGISTRY, model)
     }
 
     /// Whether a model id selects the GLM-5.3-Flash Chat Completions
@@ -184,6 +239,19 @@ impl ProviderProfile {
     /// through the registered aliases.
     pub fn supports_chat_tool_references(self, model: &str) -> bool {
         self == Self::Zai && zai::is_glm53_flash(model)
+    }
+
+    /// MiniMax-M3.1-Flash permits small text deltas at the start of a chat stream.
+    /// Opaque names inherit this contract only when their vendor names agree.
+    pub fn allows_small_initial_deltas(self, model: &str) -> bool {
+        const FLASH: &str = "MiniMax-M3.1-Flash";
+        self == Self::Minimax
+            && served_under(model, |name| {
+                name.split('/').any(|segment| {
+                    starts_with_ignore_ascii_case(segment, FLASH)
+                        && !segment[FLASH.len()..].starts_with(|c: char| c.is_ascii_alphanumeric())
+                })
+            })
     }
 
     /// The thinking on/off preference the profile reads from a request's
@@ -282,11 +350,42 @@ impl ProviderProfile {
     /// as it always was, and one vendor's name for another vendor's model
     /// as that model.
     pub fn register_model_aliases<'a>(aliases: impl IntoIterator<Item = (&'a str, &'a str)>) {
+        Self::register_aliases_in(&REGISTRY, aliases);
+    }
+
+    fn register_aliases_in<'a>(
+        entries: &OnceLock<RwLock<HashMap<String, Registered>>>,
+        aliases: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) {
         let aliases: Vec<(&str, &str)> = aliases.into_iter().collect();
-        let mut map = registry().write().unwrap_or_else(|e| e.into_inner());
+        if aliases.is_empty() {
+            return;
+        }
+        if let Some(lock) = entries.get() {
+            let mut map = lock.write().unwrap_or_else(|e| e.into_inner());
+            Self::insert_aliases(&mut map, &aliases);
+            return;
+        }
+        // Populate the first batch inside `get_or_init` so readers never see an
+        // empty `RwLock`; if another thread won the race, apply `first` under write.
+        let mut first = Some(aliases);
+        let lock = entries.get_or_init(|| {
+            let mut map = HashMap::new();
+            if let Some(batch) = first.take() {
+                Self::insert_aliases(&mut map, &batch);
+            }
+            RwLock::new(map)
+        });
+        if let Some(batch) = first {
+            let mut map = lock.write().unwrap_or_else(|e| e.into_inner());
+            Self::insert_aliases(&mut map, &batch);
+        }
+    }
+
+    fn insert_aliases(map: &mut HashMap<String, Registered>, aliases: &[(&str, &str)]) {
         // First the served models' contracts, from their own names or their
         // vendor-named aliases ...
-        for (alias, canonical) in &aliases {
+        for (alias, canonical) in aliases {
             let own = Self::from_model_segments(canonical);
             if own.is_vendor_contract() {
                 continue;
@@ -327,7 +426,7 @@ impl ProviderProfile {
             }
         }
         // ... then every alias resolves to its served model's profile.
-        for (alias, canonical) in &aliases {
+        for (alias, canonical) in aliases {
             let profile = match map.get(*canonical) {
                 Some(Registered::Alias { profile, .. } | Registered::Contract { profile, .. }) => {
                     *profile
@@ -371,122 +470,41 @@ impl ProviderProfile {
     /// letters, so a segment's first byte selects the few tests that can
     /// hold for it, and a segment that starts with none of them (most
     /// segments of a self-hosted id) is passed without a comparison. A chat
-    /// request is read through here several times: once to normalize it,
-    /// once to validate it, once more for the stages. A name added under a
-    /// new first letter needs its arm here: the lists of names kept outside
-    /// this function check their first letters when the crate is built, and
-    /// the tests hold the plain reading, every test on every segment, and
-    /// compare the two.
+    /// request is read through here once in the entry check, and again on the
+    /// serving stages. A name added under a new first letter needs its arm in
+    /// `from_model_segments_scan` (and `is_openai_vendor_model_scan` for
+    /// OpenAI names): external lists check their first letters when the crate
+    /// is built, and the tests compare the plain reading of every test on
+    /// every segment.
     fn from_model_segments(model: &str) -> Self {
-        let mut openai = false;
-        let mut gpt_oss = false;
-        for segment in model.split('/') {
-            match segment.as_bytes().first().map(u8::to_ascii_lowercase) {
-                Some(b'd') => {
-                    if deepseek::matches_model(segment) {
-                        return ProviderProfile::DeepSeek;
-                    }
-                }
-                Some(b'k') => {
-                    if starts_with_ignore_ascii_case(segment, "kimi") {
-                        return ProviderProfile::Kimi;
-                    }
-                }
-                Some(b'm') => {
-                    if starts_with_ignore_ascii_case(segment, "moonshot") {
-                        return ProviderProfile::Kimi;
-                    }
-                    if starts_with_ignore_ascii_case(segment, "minimax") {
-                        return ProviderProfile::Minimax;
-                    }
-                }
-                Some(b'a') => {
-                    if starts_with_ignore_ascii_case(segment, "abab") {
-                        return ProviderProfile::Minimax;
-                    }
-                }
-                Some(b'z') => {
-                    if starts_with_ignore_ascii_case(segment, "zai")
-                        || starts_with_ignore_ascii_case(segment, "z-ai")
-                    {
-                        return ProviderProfile::Zai;
-                    }
-                }
-                Some(b'g') => {
-                    if starts_with_ignore_ascii_case(segment, "glm") {
-                        return ProviderProfile::Zai;
-                    }
-                    gpt_oss = gpt_oss || starts_with_ignore_ascii_case(segment, "gpt-oss");
-                    openai = openai || is_openai_segment(segment);
-                }
-                // The other letters OpenAI's own names start with: `openai`,
-                // `omni-moderation` and the reasoning series; `chatgpt-`,
-                // `codex-` and `computer-use-preview`; `text-embedding-`.
-                Some(b'o' | b'c' | b't') => openai = openai || is_openai_segment(segment),
-                _ => {}
-            }
+        let bytes = model.as_bytes();
+        if bytes.len() < MIN_VENDOR_SEGMENT_LEN {
+            return ProviderProfile::Generic;
         }
-        if openai && !gpt_oss {
-            return ProviderProfile::OpenAi;
-        }
-        ProviderProfile::Generic
+        from_model_segments_scan(bytes)
     }
 
     /// Shape the request for dispatch under this profile: the provider's own
-    /// normalization first (MiniMax merges the root messages into one
-    /// leading root), then every message drops the extension struct that
-    /// belongs to another provider, so a foreign field never reaches a
-    /// backend or a chat template. Runs from `Normalizable::normalize`, so it
-    /// covers every request that enters through `ValidatedJson`; the HTTP
-    /// router's streamed pass-through forwards the raw body and skips it.
-    /// Only message-level extension structs
-    /// are covered; see the module docs. Dropped extensions are logged once
-    /// per request. The profile then applies its contract defaults to fields
-    /// the client omitted.
+    /// normalization first (MiniMax merges the root messages into one leading
+    /// root), then every message drops any foreign extension struct so it never
+    /// reaches a backend or chat template. Runs from `Normalizable::normalize`;
+    /// `ValidatedJson` calls the mirroring `normalize_generic_chat_and_check_root`
+    /// and `normalize_non_generic_chat` helpers, so every buffered request is
+    /// covered while streamed pass-through forwards the raw body and skips it.
+    /// `normalize` migrates deprecated `functions` and `function_call` first,
+    /// so rules read `tools` and `tool_choice` alone; direct callers migrate
+    /// first. Only message-level extension structs are covered (see module
+    /// docs), dropped extensions are logged once per request, and the profile
+    /// applies its contract defaults to fields the client omitted.
     pub fn normalize_chat(self, req: &mut ChatCompletionRequest) {
         match self {
-            ProviderProfile::Minimax => minimax::normalize_chat(req),
-            ProviderProfile::DeepSeek
-            | ProviderProfile::Kimi
-            | ProviderProfile::Zai
-            | ProviderProfile::OpenAi
-            | ProviderProfile::Generic => {}
-        }
-        let mut dropped: Vec<&'static str> = Vec::new();
-        for message in &mut req.messages {
-            let role = match message {
-                ChatMessage::System { ext, .. } => retain_if(ext, self).then_some("system"),
-                ChatMessage::User { ext, .. } => retain_if(ext, self).then_some("user"),
-                ChatMessage::Assistant { ext, .. } => retain_if(ext, self).then_some("assistant"),
-                ChatMessage::Developer { ext, .. } => retain_if(ext, self).then_some("developer"),
-                ChatMessage::Tool { .. }
-                | ChatMessage::Function { .. }
-                | ChatMessage::Root { .. } => None,
-            };
-            dropped.extend(role);
-        }
-        if !dropped.is_empty() {
-            // One line per request rather than per message, and the distinct
-            // roles rather than one entry per message: the path is client
-            // controlled, so both the line count and the line size must be
-            // bounded. The model id is what makes a miss diagnosable.
-            let count = dropped.len();
-            dropped.sort_unstable();
-            dropped.dedup();
-            tracing::warn!(
-                model = %req.model,
-                active = ?self,
-                dropped = count,
-                roles = %dropped.join(","),
-                "dropped message extensions that belong to another provider's profile"
-            );
-        }
-        match self {
-            ProviderProfile::DeepSeek => deepseek::normalize_chat(req),
-            ProviderProfile::Kimi => kimi::normalize_chat(req),
-            ProviderProfile::Minimax => minimax::apply_defaults(req),
-            ProviderProfile::Zai => zai::normalize_chat(req),
-            ProviderProfile::OpenAi | ProviderProfile::Generic => {}
+            ProviderProfile::Generic | ProviderProfile::OpenAi => {
+                strip_foreign_chat_extensions(req, self);
+            }
+            ProviderProfile::Kimi => normalize_kimi_chat(req),
+            ProviderProfile::DeepSeek => normalize_deepseek_chat(req),
+            ProviderProfile::Minimax => normalize_minimax_chat(req),
+            ProviderProfile::Zai => normalize_zai_chat(req),
         }
     }
 
@@ -510,65 +528,75 @@ impl ProviderProfile {
     }
 
     /// The call id of a tool result the assistant turn right before it did
-    /// not issue, under the contracts that refuse such a history (OpenAI's
-    /// and DeepSeek's); `None` otherwise. The rule a history the gateway
-    /// assembles (the Responses conversions build one from input items and
-    /// stored turns) is held to: every tool result answers a call of the
-    /// assistant turn right before it, so a result with no call before it at
-    /// all, whether it opens the history or follows another role, answers
-    /// nothing and is refused as the public API refuses it, not sent to the
-    /// engine as a turn the model never asked for. The gateway's history
-    /// loader keeps a stored turn with its calls and drops a stored result
-    /// whose call did not survive the reload (a chain cut at a depth cap, at
-    /// an expired or deleted record or at another tenant's; a conversation
-    /// window), so a result with no call before it is the client's. The chat
-    /// endpoint's own history gets the full pairing rule, unanswered calls
-    /// included, through [`Self::validate_chat`].
+    /// not issue, or already answered, under the contracts that refuse such a
+    /// history (OpenAI's and DeepSeek's); `None` otherwise. The rule a history
+    /// the gateway assembles (the Responses conversions build one from input
+    /// items and stored turns) is held to: every tool result answers a call of
+    /// the assistant turn right before it at most once, so a result with no
+    /// call before it at all, whether it opens the history or follows another
+    /// role, answers nothing and is refused as the public API refuses it, not
+    /// sent to the engine as a turn the model never asked for. The gateway's
+    /// history loader keeps a stored turn with its calls and drops a stored
+    /// result whose call did not survive the reload (a chain cut at a depth
+    /// cap, at an expired or deleted record or at another tenant's; a
+    /// conversation window), so a result with no call before it is the
+    /// client's. A stored chain that already holds a duplicate result (from
+    /// before this check or from a non-contract profile) is not rewritten on
+    /// reload and is refused here as well. The chat endpoint's own history
+    /// gets the full pairing rule, unanswered calls included, through
+    /// [`Self::validate_chat`].
     pub fn unanswerable_tool_result(self, messages: &[ChatMessage]) -> Option<&str> {
         if !matches!(self, ProviderProfile::OpenAi | ProviderProfile::DeepSeek) {
             return None;
         }
-        // The call ids of the assistant turn right before the current
-        // message: empty when it issued none or another role spoke since.
-        let mut issued: Vec<&str> = Vec::new();
-        // The same ids as a set, for a turn of more than `SCANNED_CALL_IDS`
-        // calls: each of its results costs one probe, not a search of the
-        // list, so a turn of many calls is read in proportion to its size.
+        // Unanswered call ids of the assistant turn right before the current
+        // message, for a turn of up to `SCANNED_CALL_IDS` calls: empty when
+        // it issued none, when another role spoke since, or when `index`
+        // holds them.
+        let mut pending: Vec<&str> = Vec::new();
+        // The unanswered ids as a set instead, for a turn of more than
+        // `SCANNED_CALL_IDS` calls: each of its results costs one probe, not
+        // a search of the list, so a turn of many calls is read in
+        // proportion to its size.
         let mut index: Option<HashSet<&str>> = None;
         for message in messages {
             match message {
                 ChatMessage::Assistant { tool_calls, .. } => {
-                    issued = tool_calls
-                        .iter()
-                        .flatten()
-                        .map(|call| call.id.as_str())
-                        .collect();
-                    index = (issued.len() > SCANNED_CALL_IDS).then(|| {
+                    pending.clear();
+                    let calls = tool_calls.as_deref().unwrap_or_default();
+                    if calls.len() > SCANNED_CALL_IDS {
                         #[cfg(test)]
-                        count_call_ids_read(issued.len());
-                        issued.iter().copied().collect()
-                    });
+                        count_call_ids_read(calls.len());
+                        index = Some(calls.iter().map(|call| call.id.as_str()).collect());
+                    } else {
+                        index = None;
+                        pending.extend(calls.iter().map(|call| call.id.as_str()));
+                    }
                 }
                 ChatMessage::Tool { tool_call_id, .. } => {
                     let id = tool_call_id.as_str();
-                    let issued_it = match &index {
+                    let answered = match &mut index {
                         Some(index) => {
                             #[cfg(test)]
                             count_call_ids_read(1);
-                            index.contains(id)
+                            index.remove(id)
                         }
-                        None => issued.iter().any(|known| {
-                            #[cfg(test)]
-                            count_call_ids_read(1);
-                            *known == id
-                        }),
+                        None => {
+                            let before = pending.len();
+                            pending.retain(|known| {
+                                #[cfg(test)]
+                                count_call_ids_read(1);
+                                *known != id
+                            });
+                            pending.len() != before
+                        }
                     };
-                    if !issued_it {
+                    if !answered {
                         return Some(id);
                     }
                 }
                 _ => {
-                    issued.clear();
+                    pending.clear();
                     index = None;
                 }
             }
@@ -577,37 +605,285 @@ impl ProviderProfile {
     }
 
     /// Contract rules applied on top of core validation.
+    #[inline]
     pub fn validate_chat(
         self,
         req: &ChatCompletionRequest,
     ) -> Result<(), validator::ValidationError> {
         match self {
-            ProviderProfile::Kimi => {
-                reject_root(req)?;
-                kimi::validate_chat(req)
-            }
-            ProviderProfile::Minimax => minimax::validate_chat(req),
-            ProviderProfile::Zai => {
-                reject_root(req)?;
-                zai::validate_chat(req)
-            }
-            ProviderProfile::DeepSeek => {
-                reject_root(req)?;
-                openai::validate_tool_message_pairing(&req.messages)?;
-                deepseek::validate_chat(req)
-            }
-            ProviderProfile::OpenAi => {
-                reject_root(req)?;
-                openai::validate_chat(req)
-            }
             ProviderProfile::Generic => reject_root(req),
+            ProviderProfile::Kimi => validate_kimi_chat(req),
+            ProviderProfile::Minimax => validate_minimax_chat(req),
+            ProviderProfile::Zai => validate_zai_chat(req),
+            ProviderProfile::DeepSeek => validate_deepseek_chat(req),
+            ProviderProfile::OpenAi => validate_openai_chat(req),
+        }
+    }
+
+    #[cfg(feature = "axum")]
+    #[inline(never)]
+    pub(crate) fn normalize_non_generic_chat(self, req: &mut ChatCompletionRequest) {
+        match self {
+            ProviderProfile::Generic | ProviderProfile::OpenAi => {
+                strip_foreign_chat_extensions(req, self);
+            }
+            ProviderProfile::Kimi => normalize_kimi_chat(req),
+            ProviderProfile::DeepSeek => normalize_deepseek_chat(req),
+            ProviderProfile::Minimax => normalize_minimax_chat(req),
+            ProviderProfile::Zai => normalize_zai_chat(req),
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn is_valid_non_generic_chat(self, req: &ChatCompletionRequest) -> bool {
+        match self {
+            ProviderProfile::Generic => reject_root(req).is_ok(),
+            ProviderProfile::Kimi => validate_kimi_chat(req).is_ok(),
+            ProviderProfile::Minimax => validate_minimax_chat(req).is_ok(),
+            ProviderProfile::Zai => validate_zai_chat(req).is_ok(),
+            ProviderProfile::DeepSeek => validate_deepseek_chat(req).is_ok(),
+            ProviderProfile::OpenAi => validate_openai_chat(req).is_ok(),
         }
     }
 }
 
+/// Single-pass on the extension-free `Generic` path: strips any foreign
+/// message extensions and reports whether any message uses the MiniMax-only `root` role.
+#[cfg(feature = "axum")]
+#[inline]
+pub(crate) fn normalize_generic_chat_and_check_root_parts(
+    model: &str,
+    messages: &mut [ChatMessage],
+) -> bool {
+    let () = ALL_CHAT_EXTENSIONS_ARE_KIMI;
+    let mut has_root = false;
+    let mut tail = messages;
+    while let Some((first, rest)) = tail.split_first_mut() {
+        let populated = if let ChatMessage::User { ext, .. } = first {
+            !ext.is_empty()
+        } else if let ChatMessage::System { ext, .. } = first {
+            !ext.is_empty()
+        } else {
+            match first {
+                ChatMessage::Assistant { ext, .. } => !ext.is_empty(),
+                ChatMessage::Developer { ext, .. } => !ext.is_empty(),
+                ChatMessage::Root { .. } => {
+                    has_root = true;
+                    false
+                }
+                ChatMessage::Tool { .. }
+                | ChatMessage::Function { .. }
+                | ChatMessage::User { .. }
+                | ChatMessage::System { .. } => false,
+            }
+        };
+        if populated {
+            drop_foreign_chat_extensions(model, ProviderProfile::Generic, first, rest);
+            if !has_root {
+                has_root = rest.iter().any(|m| matches!(m, ChatMessage::Root { .. }));
+            }
+            return has_root;
+        }
+        tail = rest;
+    }
+    has_root
+}
+
+#[cfg(feature = "axum")]
+#[inline]
+pub(crate) fn normalize_generic_chat_and_check_root(req: &mut ChatCompletionRequest) -> bool {
+    normalize_generic_chat_and_check_root_parts(&req.model, &mut req.messages)
+}
+
+const ALL_CHAT_EXTENSIONS_ARE_KIMI: () = {
+    assert!(matches!(KimiSystemExt::PROFILE, ProviderProfile::Kimi));
+    assert!(matches!(KimiUserExt::PROFILE, ProviderProfile::Kimi));
+    assert!(matches!(KimiAssistantExt::PROFILE, ProviderProfile::Kimi));
+    assert!(matches!(KimiDeveloperExt::PROFILE, ProviderProfile::Kimi));
+};
+
+#[inline]
+pub(crate) fn strip_foreign_chat_extensions_parts(
+    model: &str,
+    messages: &mut [ChatMessage],
+    active: ProviderProfile,
+) {
+    let () = ALL_CHAT_EXTENSIONS_ARE_KIMI;
+    let mut tail = messages;
+    while let Some((first, rest)) = tail.split_first_mut() {
+        let populated = match first {
+            ChatMessage::System { ext, .. } => !ext.is_empty(),
+            ChatMessage::User { ext, .. } => !ext.is_empty(),
+            ChatMessage::Assistant { ext, .. } => !ext.is_empty(),
+            ChatMessage::Developer { ext, .. } => !ext.is_empty(),
+            ChatMessage::Tool { .. } | ChatMessage::Function { .. } | ChatMessage::Root { .. } => {
+                false
+            }
+        };
+        if populated {
+            drop_foreign_chat_extensions(model, active, first, rest);
+            return;
+        }
+        tail = rest;
+    }
+}
+
+#[inline]
+fn strip_foreign_chat_extensions(req: &mut ChatCompletionRequest, active: ProviderProfile) {
+    strip_foreign_chat_extensions_parts(&req.model, &mut req.messages, active);
+}
+
+#[inline]
+fn clear_if_populated<E: ProviderExt>(ext: &mut E) -> bool {
+    if ext.is_empty() {
+        return false;
+    }
+    ext.clear();
+    true
+}
+
+#[inline]
+fn clear_chat_extension_bit(message: &mut ChatMessage) -> u8 {
+    match message {
+        ChatMessage::System { ext, .. } => u8::from(clear_if_populated(ext)) * DROPPED_SYSTEM,
+        ChatMessage::User { ext, .. } => u8::from(clear_if_populated(ext)) * DROPPED_USER,
+        ChatMessage::Assistant { ext, .. } => u8::from(clear_if_populated(ext)) * DROPPED_ASSISTANT,
+        ChatMessage::Developer { ext, .. } => u8::from(clear_if_populated(ext)) * DROPPED_DEVELOPER,
+        ChatMessage::Tool { .. } | ChatMessage::Function { .. } | ChatMessage::Root { .. } => 0,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn drop_foreign_chat_extensions(
+    model: &str,
+    active: ProviderProfile,
+    first: &mut ChatMessage,
+    rest: &mut [ChatMessage],
+) {
+    let () = ALL_CHAT_EXTENSIONS_ARE_KIMI;
+    debug_assert_ne!(active, ProviderProfile::Kimi);
+    let mut dropped_mask = clear_chat_extension_bit(first);
+    let mut dropped_count = usize::from(dropped_mask != 0);
+    for message in rest {
+        let bit = clear_chat_extension_bit(message);
+        dropped_count += usize::from(bit != 0);
+        dropped_mask |= bit;
+    }
+    if dropped_count > 0 {
+        // One line per request with distinct roles so client-controlled message counts stay bounded.
+        tracing::warn!(
+            model = %model,
+            active = ?active,
+            dropped = dropped_count,
+            roles = %DROPPED_ROLES[usize::from(dropped_mask & 0x0f)],
+            "dropped message extensions that belong to another provider's profile"
+        );
+    }
+}
+
+#[inline(never)]
+fn normalize_kimi_chat(req: &mut ChatCompletionRequest) {
+    let () = ALL_CHAT_EXTENSIONS_ARE_KIMI;
+    kimi::normalize_chat(req);
+}
+
+#[inline(never)]
+fn normalize_deepseek_chat(req: &mut ChatCompletionRequest) {
+    deepseek::normalize_chat(req);
+    strip_foreign_chat_extensions(req, ProviderProfile::DeepSeek);
+}
+
+#[inline(never)]
+fn normalize_minimax_chat(req: &mut ChatCompletionRequest) {
+    minimax::normalize_chat(req);
+    minimax::apply_defaults(req);
+    strip_foreign_chat_extensions(req, ProviderProfile::Minimax);
+}
+
+#[inline(never)]
+fn normalize_zai_chat(req: &mut ChatCompletionRequest) {
+    zai::normalize_chat(req);
+    strip_foreign_chat_extensions(req, ProviderProfile::Zai);
+}
+
+#[inline(never)]
+fn validate_kimi_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
+    reject_root(req)?;
+    kimi::validate_chat(req)
+}
+
+#[inline(never)]
+fn validate_minimax_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
+    minimax::validate_chat(req)
+}
+
+#[inline(never)]
+fn validate_zai_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
+    reject_root(req)?;
+    zai::validate_chat(req)
+}
+
+#[inline(never)]
+fn validate_deepseek_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
+    reject_root(req)?;
+    openai::validate_tool_message_pairing(&req.messages)?;
+    deepseek::validate_chat(req)
+}
+
+// Keep in sync with `chat::typed_poll_chat`, which mirrors the two-field OpenAi subset.
+#[inline(never)]
+fn validate_openai_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
+    reject_root(req)?;
+    openai::validate_chat(req)
+}
+
+/// Bitmask entries for message roles whose foreign extensions were stripped by
+/// [`ProviderProfile::normalize_chat`], ordered alphabetically for logging.
+const DROPPED_ASSISTANT: u8 = 1 << 0;
+const DROPPED_DEVELOPER: u8 = 1 << 1;
+const DROPPED_SYSTEM: u8 = 1 << 2;
+const DROPPED_USER: u8 = 1 << 3;
+
+const DROPPED_ROLES: [&str; 16] = [
+    "",
+    "assistant",
+    "developer",
+    "assistant,developer",
+    "system",
+    "assistant,system",
+    "developer,system",
+    "assistant,developer,system",
+    "user",
+    "assistant,user",
+    "developer,user",
+    "assistant,developer,user",
+    "system,user",
+    "assistant,system,user",
+    "developer,system,user",
+    "assistant,developer,system,user",
+];
+
 /// The count of call ids of one assistant turn up to which a tool result
 /// searches their list; a turn of more calls answers its results from a set.
 const SCANNED_CALL_IDS: usize = 128;
+
+#[cfg(all(test, feature = "axum"))]
+thread_local! {
+    /// Count of [`ProviderProfile::for_model`] calls on this thread, used by
+    /// unit tests to assert single-lookup extraction inside `ValidatedJson`.
+    static FOR_MODEL_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, feature = "axum"))]
+fn count_for_model_call() {
+    FOR_MODEL_CALLS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(all(test, feature = "axum"))]
+fn for_model_calls() -> u64 {
+    FOR_MODEL_CALLS.with(std::cell::Cell::get)
+}
 
 #[cfg(test)]
 thread_local! {
@@ -629,10 +905,193 @@ fn call_ids_read() -> u64 {
     CALL_IDS_READ.with(std::cell::Cell::get)
 }
 
+/// Shortest `/`-separated segment that can match a vendor or OpenAI rule (`o1`, `o3`, `o4`).
+const MIN_VENDOR_SEGMENT_LEN: usize = 2;
+
+const OPENAI_G_PREFIX: &str = "gpt-";
+const OPENAI_C_PREFIXES: [&str; 3] = ["chatgpt-", "codex-", "computer-use-preview"];
+const OPENAI_T_PREFIX: &str = "text-embedding-";
+const OPENAI_O_PREFIX: &str = "omni-moderation";
+const OPENAI_O_EXACT: &str = "openai";
+
+const _: () = assert!(
+    every_name_starts_with(&[OPENAI_G_PREFIX], b"g")
+        && every_name_starts_with(&OPENAI_C_PREFIXES, b"c")
+        && every_name_starts_with(&[OPENAI_T_PREFIX], b"t")
+        && every_name_starts_with(&[OPENAI_O_PREFIX, OPENAI_O_EXACT], b"o")
+        && every_name_is_valid_segment(&OPENAI_C_PREFIXES, MIN_VENDOR_SEGMENT_LEN)
+        && every_name_is_valid_segment(
+            &[
+                OPENAI_G_PREFIX,
+                OPENAI_T_PREFIX,
+                OPENAI_O_PREFIX,
+                OPENAI_O_EXACT,
+                "gpt-oss",
+                "kimi",
+                "moonshot",
+                "minimax",
+                "abab",
+                "zai",
+                "z-ai",
+                "glm",
+            ],
+            MIN_VENDOR_SEGMENT_LEN,
+        )
+);
+
 /// Case-insensitive ASCII prefix test that does not allocate.
 fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
-    s.get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+#[inline]
+fn eq_ascii_ci(bytes: &[u8], lower: &[u8]) -> bool {
+    debug_assert!(is_lower_ascii_segment(lower));
+    if bytes.len() != lower.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < lower.len() {
+        let b = bytes[i];
+        let l = lower[i];
+        if l.is_ascii_lowercase() {
+            if (b | 0x20) != l {
+                return false;
+            }
+        } else if b != l {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[inline]
+fn starts_with_ascii_ci(bytes: &[u8], lower: &[u8]) -> bool {
+    bytes.len() >= lower.len() && eq_ascii_ci(&bytes[..lower.len()], lower)
+}
+
+#[inline]
+fn matches_segment_prefix(rem: &[u8], lower: &[u8]) -> bool {
+    starts_with_ascii_ci(rem, lower) && (rem.len() == lower.len() || rem[lower.len()] == b'/')
+}
+
+#[inline]
+fn is_openai_o_prefix(rem: &[u8]) -> bool {
+    is_openai_reasoning_prefix(rem)
+        || matches_segment_prefix(rem, OPENAI_O_EXACT.as_bytes())
+        || starts_with_ascii_ci(rem, OPENAI_O_PREFIX.as_bytes())
+}
+
+#[inline]
+fn is_openai_c_segment(rem: &[u8]) -> bool {
+    OPENAI_C_PREFIXES
+        .iter()
+        .any(|prefix| starts_with_ascii_ci(rem, prefix.as_bytes()))
+}
+
+#[inline]
+fn slash_mask_u64(chunk: [u8; 8]) -> u64 {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const SLASH: u64 = u64::from_le_bytes([b'/'; 8]);
+    let x = u64::from_le_bytes(chunk) ^ SLASH;
+    x.wrapping_sub(LO) & !x & HI
+}
+
+#[inline]
+fn find_slash(bytes: &[u8], start: usize) -> usize {
+    let tail = &bytes[start..];
+    let mut i = start;
+    if tail.len() >= 8 {
+        let (chunks, _) = tail.as_chunks::<8>();
+        let (pairs, rem_chunk) = chunks.as_chunks::<2>();
+        for &[lo, hi] in pairs {
+            let (m0, m1) = (slash_mask_u64(lo), slash_mask_u64(hi));
+            if (m0 | m1) != 0 {
+                return i + if m0 != 0 {
+                    m0.trailing_zeros() >> 3
+                } else {
+                    8 + (m1.trailing_zeros() >> 3)
+                } as usize;
+            }
+            i += 16;
+        }
+        if let Some(&chunk) = rem_chunk.first() {
+            let m = slash_mask_u64(chunk);
+            if m != 0 {
+                return i + (m.trailing_zeros() >> 3) as usize;
+            }
+            i += 8;
+        }
+        if i < bytes.len() {
+            if let Some(&last) = tail.last_chunk::<8>() {
+                let m = slash_mask_u64(last);
+                if m != 0 {
+                    return bytes.len() - 8 + (m.trailing_zeros() >> 3) as usize;
+                }
+            }
+        }
+        return bytes.len();
+    }
+    while i < bytes.len() && bytes[i] != b'/' {
+        i += 1;
+    }
+    i
+}
+
+#[inline(never)]
+fn from_model_segments_scan(bytes: &[u8]) -> ProviderProfile {
+    let len = bytes.len();
+    let mut openai = false;
+    let mut gpt_oss = false;
+    let mut start = 0;
+    while start < len {
+        let rem = &bytes[start..];
+        if rem[0] == b'/' {
+            start += 1;
+            continue;
+        }
+        match rem[0] | 0x20 {
+            b'k' if starts_with_ascii_ci(rem, b"kimi") => return ProviderProfile::Kimi,
+            b'm' if starts_with_ascii_ci(rem, b"moonshot") => return ProviderProfile::Kimi,
+            b'm' if starts_with_ascii_ci(rem, b"minimax") => return ProviderProfile::Minimax,
+            b'a' if starts_with_ascii_ci(rem, b"abab") => return ProviderProfile::Minimax,
+            b'z' if starts_with_ascii_ci(rem, b"zai") || starts_with_ascii_ci(rem, b"z-ai") => {
+                return ProviderProfile::Zai;
+            }
+            b'g' if starts_with_ascii_ci(rem, b"glm") => return ProviderProfile::Zai,
+            b'g' if starts_with_ascii_ci(rem, OPENAI_G_PREFIX.as_bytes()) => {
+                if starts_with_ascii_ci(&rem[OPENAI_G_PREFIX.len()..], b"oss") {
+                    gpt_oss = true;
+                } else {
+                    openai = true;
+                }
+            }
+            b'd' => {
+                let end = find_slash(bytes, start);
+                if deepseek::matches_model_bytes(&bytes[start..end]) {
+                    return ProviderProfile::DeepSeek;
+                }
+                start = end + 1;
+                continue;
+            }
+            b'o' if !openai && is_openai_o_prefix(rem) => openai = true,
+            b'c' if !openai && is_openai_c_segment(rem) => openai = true,
+            b't' if !openai && starts_with_ascii_ci(rem, OPENAI_T_PREFIX.as_bytes()) => {
+                openai = true;
+            }
+            _ => {}
+        }
+        start = find_slash(bytes, start) + 1;
+    }
+    if openai && !gpt_oss {
+        ProviderProfile::OpenAi
+    } else {
+        ProviderProfile::Generic
+    }
 }
 
 /// The effort fields a request has, `reasoning_effort` and
@@ -660,47 +1119,56 @@ fn effort_fields(req: &mut ChatCompletionRequest) -> impl Iterator<Item = &mut S
 /// requests through to the engine, whose grammar compiler decides what it can
 /// constrain, so the gateway does not refuse ahead of it.
 pub fn is_openai_vendor_model(model: &str) -> bool {
+    let bytes = model.as_bytes();
+    if bytes.len() < MIN_VENDOR_SEGMENT_LEN {
+        return false;
+    }
+    is_openai_vendor_model_scan(bytes)
+}
+
+#[inline(never)]
+fn is_openai_vendor_model_scan(bytes: &[u8]) -> bool {
+    let len = bytes.len();
     let mut openai = false;
-    for segment in model.split('/') {
-        // The open-weight gpt-oss models are served locally whatever route
-        // segment precedes or follows them: never the vendor's hosted
-        // contract.
-        if starts_with_ignore_ascii_case(segment, "gpt-oss") {
-            return false;
+    let mut start = 0;
+    while start < len {
+        let rem = &bytes[start..];
+        if rem[0] == b'/' {
+            start += 1;
+            continue;
         }
-        openai = openai || is_openai_segment(segment);
+        match rem[0] | 0x20 {
+            b'g' => {
+                if starts_with_ascii_ci(rem, OPENAI_G_PREFIX.as_bytes()) {
+                    if starts_with_ascii_ci(&rem[OPENAI_G_PREFIX.len()..], b"oss") {
+                        return false;
+                    }
+                    openai = true;
+                }
+            }
+            b'o' => {
+                if !openai && is_openai_o_prefix(rem) {
+                    openai = true;
+                }
+            }
+            b'c' => {
+                if !openai && is_openai_c_segment(rem) {
+                    openai = true;
+                }
+            }
+            b't' if !openai && starts_with_ascii_ci(rem, OPENAI_T_PREFIX.as_bytes()) => {
+                openai = true;
+            }
+            _ => {}
+        }
+        start = find_slash(bytes, start) + 1;
     }
     openai
 }
 
-/// One `/`-separated segment of a model id that is OpenAI's: the `openai`
-/// route segment, one of the hosted families' prefixes, or the reasoning
-/// series. The `gpt-oss` exception is the callers' to apply over the whole
-/// id, so the readers walk it once.
-fn is_openai_segment(segment: &str) -> bool {
-    const PREFIXES: [&str; 6] = [
-        "gpt-",
-        "chatgpt-",
-        "codex-",
-        "computer-use-preview",
-        "text-embedding-",
-        "omni-moderation",
-    ];
-    // A segment reaches this test under one of four first letters in
-    // `ProviderProfile::from_model_segments`: a prefix under another letter
-    // does not build before it has its arm there. `openai` and the reasoning
-    // series start with an `o`.
-    const _: () = assert!(every_name_starts_with(&PREFIXES, b"gcto"));
-    segment.eq_ignore_ascii_case("openai")
-        || PREFIXES
-            .iter()
-            .any(|prefix| starts_with_ignore_ascii_case(segment, prefix))
-        || is_openai_reasoning_series(segment)
-}
-
 /// Whether every name starts with one of `letters`, whatever its case: the
-/// compile-time check that ties a list of names kept outside
-/// [`ProviderProfile::from_model_segments`] to its arm there.
+/// compile-time check that ties external name lists to their arms in
+/// `from_model_segments_scan` and `is_openai_vendor_model_scan`.
 const fn every_name_starts_with(names: &[&str], letters: &[u8]) -> bool {
     let mut name = 0;
     while name < names.len() {
@@ -717,26 +1185,58 @@ const fn every_name_starts_with(names: &[&str], letters: &[u8]) -> bool {
     true
 }
 
+const fn is_lower_ascii_segment(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !b.is_ascii() || b.is_ascii_uppercase() || b == b'/' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn every_name_is_valid_segment(names: &[&str], min_len: usize) -> bool {
+    let mut i = 0;
+    while i < names.len() {
+        let b = names[i].as_bytes();
+        if b.len() < min_len || !is_lower_ascii_segment(b) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// `o1`, `o3`, `o4-mini`, `o3-pro-2025-06-10`: an `o`, the series digit, then
 /// the end of the segment or a dash.
-fn is_openai_reasoning_series(segment: &str) -> bool {
-    let mut chars = segment.chars();
-    matches!(chars.next(), Some('o' | 'O'))
-        && matches!(chars.next(), Some('1' | '3' | '4'))
-        && matches!(chars.next(), None | Some('-'))
+#[inline]
+fn is_openai_reasoning_prefix(rem: &[u8]) -> bool {
+    rem.len() >= 2
+        && (rem[0] | 0x20) == b'o'
+        && matches!(rem[1], b'1' | b'3' | b'4')
+        && (rem.len() == 2 || rem[2] == b'-' || rem[2] == b'/')
 }
 
 /// The `root` role is a MiniMax-only extension; other dialects reject it the
 /// way their reference APIs do.
+#[inline]
 fn reject_root(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
     if req
         .messages
         .iter()
         .any(|m| matches!(m, ChatMessage::Root { .. }))
     {
-        return Err(invalid("invalid_role", "invalid role: root"));
+        return Err(root_role_error());
     }
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn root_role_error() -> validator::ValidationError {
+    invalid("invalid_role", "invalid role: root")
 }
 
 #[cfg(test)]
@@ -903,6 +1403,33 @@ mod tests {
         assert!(served_under("unregistered-model", |name| name == "unregistered-model"));
     }
 
+    /// Only an unambiguous Flash name relaxes MiniMax's packet size contract.
+    #[test]
+    fn small_initial_deltas_follow_the_m31_flash_aliases() {
+        ProviderProfile::register_model_aliases([
+            (
+                "opaque-early-delta",
+                "MiniMaxAI/MiniMax-M3.1-Flash-early-delta",
+            ),
+            ("MiniMax-M3.1-Flash-shared", "shared-early-delta"),
+            ("MiniMax-M3-shared", "shared-early-delta"),
+        ]);
+        for (model, allowed) in [
+            ("minimaxai/minimax-m3.1-flash", true),
+            ("opaque-early-delta", true),
+            ("shared-early-delta", false),
+            ("MiniMax-M3", false),
+            ("MiniMax-M3.1-Flashback", false),
+            ("MiniMax-M3.1-Flash2", false),
+        ] {
+            assert_eq!(
+                ProviderProfile::for_model(model).allows_small_initial_deltas(model),
+                allowed,
+                "{model}"
+            );
+        }
+    }
+
     #[test]
     fn only_the_minimax_profile_parses_tool_calls_without_tools() {
         assert!(ProviderProfile::Minimax.parses_tool_calls_without_tools());
@@ -944,6 +1471,39 @@ mod tests {
         }
     }
 
+    fn plain_starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+        s.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    }
+
+    fn every_test_openai_segment(segment: &str) -> bool {
+        let reasoning = {
+            let mut chars = segment.chars();
+            matches!(chars.next(), Some('o' | 'O'))
+                && matches!(chars.next(), Some('1' | '3' | '4'))
+                && matches!(chars.next(), None | Some('-'))
+        };
+        segment.eq_ignore_ascii_case(OPENAI_O_EXACT)
+            || plain_starts_with_ignore_ascii_case(segment, OPENAI_G_PREFIX)
+            || OPENAI_C_PREFIXES
+                .iter()
+                .any(|prefix| plain_starts_with_ignore_ascii_case(segment, prefix))
+            || plain_starts_with_ignore_ascii_case(segment, OPENAI_T_PREFIX)
+            || plain_starts_with_ignore_ascii_case(segment, OPENAI_O_PREFIX)
+            || reasoning
+    }
+
+    fn every_test_openai_vendor_model(model: &str) -> bool {
+        let mut openai = false;
+        for segment in model.split('/') {
+            if plain_starts_with_ignore_ascii_case(segment, "gpt-oss") {
+                return false;
+            }
+            openai = openai || every_test_openai_segment(segment);
+        }
+        openai
+    }
+
     /// The plain reading of a model id: every test on every segment, in the
     /// order the rule states them. [`ProviderProfile::from_model_segments`]
     /// reaches the same answer through each segment's first byte.
@@ -954,24 +1514,24 @@ mod tests {
             if deepseek::matches_model(segment) {
                 return ProviderProfile::DeepSeek;
             }
-            if starts_with_ignore_ascii_case(segment, "kimi")
-                || starts_with_ignore_ascii_case(segment, "moonshot")
+            if plain_starts_with_ignore_ascii_case(segment, "kimi")
+                || plain_starts_with_ignore_ascii_case(segment, "moonshot")
             {
                 return ProviderProfile::Kimi;
             }
-            if starts_with_ignore_ascii_case(segment, "minimax")
-                || starts_with_ignore_ascii_case(segment, "abab")
+            if plain_starts_with_ignore_ascii_case(segment, "minimax")
+                || plain_starts_with_ignore_ascii_case(segment, "abab")
             {
                 return ProviderProfile::Minimax;
             }
-            if starts_with_ignore_ascii_case(segment, "glm")
-                || starts_with_ignore_ascii_case(segment, "zai")
-                || starts_with_ignore_ascii_case(segment, "z-ai")
+            if plain_starts_with_ignore_ascii_case(segment, "glm")
+                || plain_starts_with_ignore_ascii_case(segment, "zai")
+                || plain_starts_with_ignore_ascii_case(segment, "z-ai")
             {
                 return ProviderProfile::Zai;
             }
-            gpt_oss = gpt_oss || starts_with_ignore_ascii_case(segment, "gpt-oss");
-            openai = openai || is_openai_segment(segment);
+            gpt_oss = gpt_oss || plain_starts_with_ignore_ascii_case(segment, "gpt-oss");
+            openai = openai || every_test_openai_segment(segment);
         }
         if openai && !gpt_oss {
             return ProviderProfile::OpenAi;
@@ -1041,6 +1601,11 @@ mod tests {
                     every_test_on_every_segment(model),
                     "{model}"
                 );
+                assert_eq!(
+                    is_openai_vendor_model(model),
+                    every_test_openai_vendor_model(model),
+                    "{model}"
+                );
                 read += 1;
             }
         }
@@ -1059,8 +1624,149 @@ mod tests {
                 every_test_on_every_segment(model),
                 "{model}"
             );
+            assert_eq!(
+                is_openai_vendor_model(model),
+                every_test_openai_vendor_model(model),
+                "{model}"
+            );
         }
         assert!(read > 6_000, "the corpus is {read} ids");
+    }
+
+    #[test]
+    fn byte_segment_scan_matches_plain_reading_on_adversarial_inputs() {
+        let long_prefix = "segment-".repeat(24);
+        let long_suffix = "-tail".repeat(24);
+        let mut adversarial: Vec<String> = [
+            "",
+            "/",
+            "//",
+            "///",
+            "m",
+            "M",
+            "o",
+            "g",
+            "k",
+            "d",
+            "@",
+            "[",
+            "`",
+            "{",
+            "@1",
+            "[pt-4o",
+            "`imi",
+            "{ai",
+            "é",
+            "o\u{00e9}",
+            "o1\u{00e9}",
+            "g\u{00e9}",
+            "gpt-\u{00e9}",
+            "\u{00f3}1",
+            "模型/gpt-4o",
+            "模型/Kimi-K3",
+            "o1",
+            "O1",
+            "o2",
+            "o3",
+            "O3-",
+            "o4",
+            "O4-MINI",
+            "o5",
+            "o10",
+            "o1a",
+            "o1_mini",
+            "o1:mini",
+            "o1.mini",
+            "gpt",
+            "gpt:",
+            "gpt_4o",
+            "gpt.4o",
+            "gpt-os",
+            "gpt-oss",
+            "GPT-OSS-120B",
+            "openai",
+            "OPENAI",
+            "openai-extra",
+            "openai:gpt-4",
+            "openai_gpt",
+            "kimi_k3",
+            "kimi:k3",
+            "z_ai",
+            "z.ai",
+            "deepseek-v3",
+            "deepseek-flash-extra",
+            "DeepSeek-V4.1-Flash-1017",
+            "computer-use-previe",
+            "computer-use-preview",
+            "omni-moderation",
+            "text-embedding-",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        for marker in [
+            "o1",
+            "gpt-4o",
+            "gpt-oss-20b",
+            "openai",
+            "kimi-k3",
+            "MiniMax-M3",
+            "zai-org",
+            "DeepSeek-V4.1-Flash",
+            "qwen3-8b",
+        ] {
+            adversarial.push(format!("/{marker}"));
+            adversarial.push(format!("{marker}/"));
+            adversarial.push(format!("///{marker}///"));
+            adversarial.push(format!("{long_prefix}/{marker}"));
+            adversarial.push(format!("{marker}/{long_suffix}"));
+            adversarial.push(format!("{long_prefix}/{marker}/{long_suffix}"));
+        }
+        adversarial.push(format!("{long_prefix}/{long_suffix}"));
+
+        let pairs: &[&str] = &[
+            "",
+            "o1",
+            "O3-mini",
+            "o1\u{00e9}",
+            "openai",
+            "gpt-4o",
+            "GPT-OSS-120B",
+            "chatgpt-4o",
+            "codex-mini",
+            "text-embedding-3-small",
+            "omni-moderation-latest",
+            "kimi-k3",
+            "MoonshotAI",
+            "MiniMax-M3",
+            "abab6.5",
+            "z-ai",
+            "GLM-5.3-Flash",
+            "DeepSeek-V4.1-Flash",
+            "deepseek-v3",
+            "qwen3-8b",
+            "@[`{",
+            "é",
+        ];
+        for &a in pairs {
+            for &b in pairs {
+                adversarial.push(format!("{a}/{b}"));
+                adversarial.push(format!("/{a}//{b}/"));
+            }
+        }
+        for model in &adversarial {
+            assert_eq!(
+                ProviderProfile::from_model_segments(model),
+                every_test_on_every_segment(model),
+                "profile mismatch for {model:?}"
+            );
+            assert_eq!(
+                is_openai_vendor_model(model),
+                every_test_openai_vendor_model(model),
+                "openai mismatch for {model:?}"
+            );
+        }
+        assert!(adversarial.len() > 1_000, "cases={}", adversarial.len());
     }
 
     #[test]
@@ -1417,5 +2123,720 @@ mod tests {
             Some("call_00000"),
             "a later turn of one call issued another id"
         );
+    }
+
+    #[test]
+    fn duplicate_tool_results_for_an_answered_call_id_are_refused() {
+        let history = |calls: &[&str], results: &[&str]| -> ChatCompletionRequest {
+            let tool_calls: Vec<serde_json::Value> = calls
+                .iter()
+                .map(|id| {
+                    serde_json::json!({
+                        "id": id, "type": "function",
+                        "function": {"name": "add_integers", "arguments": "{}"}
+                    })
+                })
+                .collect();
+            let mut messages = vec![
+                serde_json::json!({"role": "user", "content": "Run tools."}),
+                serde_json::json!({"role": "assistant", "content": null, "tool_calls": tool_calls}),
+            ];
+            messages.extend(results.iter().map(
+                |id| serde_json::json!({"role": "tool", "tool_call_id": id, "content": "ok"}),
+            ));
+            serde_json::from_value(
+                serde_json::json!({"model": "local-model", "messages": messages}),
+            )
+            .expect("a chat request")
+        };
+
+        let duplicate_with_unanswered = history(&["call_a", "call_b"], &["call_a", "call_a"]);
+        let duplicate_single = history(&["call_a"], &["call_a", "call_a"]);
+        let duplicate_issued_id = history(&["call_a", "call_a"], &["call_a", "call_a"]);
+        let in_order = history(&["call_a", "call_b"], &["call_a", "call_b"]);
+        let out_of_order = history(&["call_a", "call_b"], &["call_b", "call_a"]);
+        let partial = history(&["call_a", "call_b"], &["call_b"]);
+
+        let long_ids: Vec<String> = (0..=SCANNED_CALL_IDS)
+            .map(|index| format!("call_{index:05}"))
+            .collect();
+        let long_refs: Vec<&str> = long_ids.iter().map(String::as_str).collect();
+        let long_duplicate = history(&long_refs, &["call_00000", "call_00000"]);
+        let long_reverse_refs: Vec<&str> = long_refs.iter().copied().rev().collect();
+        let long_out_of_order = history(&long_refs, &long_reverse_refs);
+
+        for profile in [ProviderProfile::OpenAi, ProviderProfile::DeepSeek] {
+            assert_eq!(
+                profile.unanswerable_tool_result(&duplicate_with_unanswered.messages),
+                Some("call_a"),
+                "{profile:?}: duplicate result with another call unanswered"
+            );
+            assert_eq!(
+                profile.unanswerable_tool_result(&duplicate_single.messages),
+                Some("call_a"),
+                "{profile:?}: duplicate result for a single call"
+            );
+            assert_eq!(
+                profile.unanswerable_tool_result(&duplicate_issued_id.messages),
+                Some("call_a"),
+                "{profile:?}: duplicate result when assistant repeated a call id"
+            );
+            assert_eq!(
+                profile.unanswerable_tool_result(&long_duplicate.messages),
+                Some("call_00000"),
+                "{profile:?}: duplicate result above SCANNED_CALL_IDS"
+            );
+            assert_eq!(
+                profile.unanswerable_tool_result(&in_order.messages),
+                None,
+                "{profile:?}: normal pairing"
+            );
+            assert_eq!(
+                profile.unanswerable_tool_result(&out_of_order.messages),
+                None,
+                "{profile:?}: out-of-order pairing"
+            );
+            assert_eq!(
+                profile.unanswerable_tool_result(&partial.messages),
+                None,
+                "{profile:?}: partial result"
+            );
+            assert_eq!(
+                profile.unanswerable_tool_result(&long_out_of_order.messages),
+                None,
+                "{profile:?}: out-of-order pairing above SCANNED_CALL_IDS"
+            );
+        }
+
+        for profile in [
+            ProviderProfile::Kimi,
+            ProviderProfile::Minimax,
+            ProviderProfile::Zai,
+            ProviderProfile::Generic,
+        ] {
+            assert_eq!(
+                profile.unanswerable_tool_result(&duplicate_with_unanswered.messages),
+                None,
+                "{profile:?} leaves tool-result pairing to the engine"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_alias_registry_skips_rwlock_until_an_alias_is_registered() {
+        let local: OnceLock<RwLock<HashMap<String, Registered>>> = OnceLock::new();
+        assert!(local.get().is_none());
+
+        assert_eq!(for_model_in(&local, "m"), ProviderProfile::Generic);
+        assert_eq!(for_model_in(&local, "gpt-4o"), ProviderProfile::OpenAi);
+        assert!(served_under_in(&local, "kimi-k3", |name| name == "kimi-k3"));
+        assert!(
+            local.get().is_none(),
+            "reads on an empty registry must not initialize or lock the RwLock"
+        );
+
+        // An empty startup registration must preserve the lock-free fast path.
+        ProviderProfile::register_aliases_in(&local, std::iter::empty());
+        assert!(local.get().is_none());
+
+        // Concurrent readers and a second writer racing the first non-empty
+        // registration observe only linearizable states and lose no aliases.
+        std::thread::scope(|scope| {
+            let local_ref = &local;
+            let readers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(move || {
+                        for _ in 0..500 {
+                            let seen = for_model_in(local_ref, "served-concurrent");
+                            assert!(
+                                seen == ProviderProfile::Generic || seen == ProviderProfile::Kimi,
+                                "unexpected profile {seen:?}"
+                            );
+                        }
+                    })
+                })
+                .collect();
+            let second_writer = scope.spawn(move || {
+                ProviderProfile::register_aliases_in(
+                    local_ref,
+                    [("glm-5.3-concurrent", "served-glm-concurrent")],
+                );
+            });
+            ProviderProfile::register_aliases_in(
+                local_ref,
+                [("kimi-k3-concurrent", "served-concurrent")],
+            );
+            second_writer.join().expect("second writer joined");
+            for handle in readers {
+                handle.join().expect("reader thread joined");
+            }
+        });
+
+        assert!(local.get().is_some());
+        assert_eq!(
+            for_model_in(&local, "served-concurrent"),
+            ProviderProfile::Kimi
+        );
+        assert_eq!(
+            for_model_in(&local, "kimi-k3-concurrent"),
+            ProviderProfile::Kimi
+        );
+        assert!(served_under_in(&local, "served-concurrent", |name| {
+            name == "kimi-k3-concurrent"
+        }));
+        assert_eq!(
+            for_model_in(&local, "served-glm-concurrent"),
+            ProviderProfile::Zai
+        );
+    }
+
+    #[test]
+    fn standalone_validate_resolves_provider_profile_without_normalize() {
+        use validator::{Validate, ValidateArgs};
+
+        fn assert_validate_args<T: for<'a> ValidateArgs<'a, Args = ()>>() {}
+        assert_validate_args::<ChatCompletionRequest>();
+
+        let openai_both_limits: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 16,
+            "max_completion_tokens": 32
+        }))
+        .expect("deserializes");
+        assert!(
+            openai_both_limits.validate().is_err(),
+            "direct validate() on OpenAI model must still enforce profile rules"
+        );
+        assert!(
+            openai_both_limits.validate_with_args(()).is_err(),
+            "ValidateArgs::validate_with_args(()) on ChatCompletionRequest must hold"
+        );
+        assert!(
+            Some(openai_both_limits).validate_with_args(()).is_err(),
+            "Option<ChatCompletionRequest> must remain ValidateArgs-compatible"
+        );
+
+        let kimi_bad_temp: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "kimi-k3",
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0.3
+        }))
+        .expect("deserializes");
+        assert!(
+            kimi_bad_temp.validate().is_err(),
+            "direct validate() on Kimi K3 model must still enforce profile rules"
+        );
+
+        let zai_disabled: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "glm-5.3-flash",
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "disabled"}
+        }))
+        .expect("deserializes");
+        assert!(
+            zai_disabled.validate().is_err(),
+            "direct validate() on GLM-5.3 model must still enforce profile rules"
+        );
+    }
+
+    #[cfg(feature = "axum")]
+    #[tokio::test]
+    async fn validated_json_resolves_chat_provider_profile_once() {
+        use axum::{body::Body, extract::FromRequest, http::Request};
+
+        use crate::validated::ValidatedJson;
+
+        for (body, expect_ok) in [
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+                true,
+            ),
+            (
+                r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#,
+                true,
+            ),
+            (
+                r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"max_tokens":8,"max_completion_tokens":16}"#,
+                false,
+            ),
+            (
+                r#"{"model":"kimi-k3","messages":[{"role":"user","content":"hi"}]}"#,
+                true,
+            ),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .expect("request builds");
+            let before = for_model_calls();
+            let result = ValidatedJson::<ChatCompletionRequest>::from_request(req, &()).await;
+            let calls = for_model_calls() - before;
+            assert_eq!(result.is_ok(), expect_ok, "{body}");
+            assert_eq!(
+                calls, 1,
+                "ValidatedJson must resolve ProviderProfile::for_model once per chat request, got {calls} for {body}"
+            );
+        }
+    }
+
+    #[cfg(feature = "axum")]
+    #[test]
+    fn reentrant_standalone_validate_during_normalize_chat_resolves_own_profile() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use axum::{body::Body, extract::FromRequest, http::Request};
+        use validator::Validate;
+
+        use crate::validated::{Normalizable, ValidatedJson};
+
+        struct ReentrantSubscriber {
+            fired: Arc<AtomicBool>,
+            standalone_refused: Arc<AtomicBool>,
+        }
+
+        impl tracing::Subscriber for ReentrantSubscriber {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, _event: &tracing::Event<'_>) {
+                if self.fired.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let mut openai_req: ChatCompletionRequest =
+                    serde_json::from_value(serde_json::json!({
+                        "model": "gpt-4o",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 8,
+                        "max_completion_tokens": 16
+                    }))
+                    .expect("deserializes");
+                // Re-entrant standalone normalize() + validate() must neither
+                // inherit the outer Generic profile nor corrupt it.
+                openai_req.normalize();
+                if openai_req.validate().is_err() {
+                    self.standalone_refused.store(true, Ordering::SeqCst);
+                }
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let fired = Arc::new(AtomicBool::new(false));
+        let standalone_refused = Arc::new(AtomicBool::new(false));
+        let subscriber = ReentrantSubscriber {
+            fired: Arc::clone(&fired),
+            standalone_refused: Arc::clone(&standalone_refused),
+        };
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        tracing::callsite::rebuild_interest_cache();
+
+        // Outer Generic request triggers the dropped-extension warning during
+        // `normalize_chat` and carries both token caps (allowed for Generic,
+        // refused for OpenAI).
+        let outer = serde_json::json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "s", "tools": [{"type": "function", "function": {"name": "f"}}]},
+                {"role": "user", "content": "hi"}
+            ],
+            "max_tokens": 8,
+            "max_completion_tokens": 16
+        })
+        .to_string();
+        let req = Request::builder()
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(Body::from(outer))
+            .expect("request builds");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime builds");
+        let outcome = runtime.block_on(ValidatedJson::<ChatCompletionRequest>::from_request(
+            req,
+            &(),
+        ));
+        assert!(
+            fired.load(Ordering::SeqCst),
+            "tracing subscriber must run during normalize_chat"
+        );
+        assert!(
+            standalone_refused.load(Ordering::SeqCst),
+            "re-entrant standalone OpenAI validate() must still refuse both token limits"
+        );
+        assert!(
+            outcome.is_ok(),
+            "outer Generic request must keep its own profile after re-entrant OpenAI normalize()"
+        );
+    }
+
+    #[test]
+    fn normalize_chat_drops_foreign_extensions_with_exact_role_mask() {
+        use std::sync::Mutex;
+
+        type CapturedEvents = Arc<Mutex<Vec<(Option<u64>, Option<String>)>>>;
+
+        struct EventCapture(CapturedEvents);
+
+        struct FieldRecorder {
+            dropped: Option<u64>,
+            roles: Option<String>,
+        }
+
+        impl tracing::field::Visit for FieldRecorder {
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                if field.name() == "dropped" {
+                    self.dropped = Some(value);
+                }
+            }
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "roles" {
+                    self.roles = Some(format!("{value:?}"));
+                }
+            }
+        }
+
+        impl tracing::Subscriber for EventCapture {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut rec = FieldRecorder {
+                    dropped: None,
+                    roles: None,
+                };
+                event.record(&mut rec);
+                if rec.dropped.is_some() || rec.roles.is_some() {
+                    self.0
+                        .lock()
+                        .expect("events lock")
+                        .push((rec.dropped, rec.roles));
+                }
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let _guard = tracing::subscriber::set_default(EventCapture(Arc::clone(&events)));
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        tracing::callsite::rebuild_interest_cache();
+
+        let tool = serde_json::json!([{"type": "function", "function": {"name": "f"}}]);
+        let mut generic: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "qwen3-8b",
+            "messages": [
+                {"role": "system", "content": "s", "tools": tool},
+                {"role": "user", "content": "u", "tools": tool},
+                {"role": "assistant", "content": "a", "tools": tool},
+                {"role": "developer", "content": "d", "tools": tool}
+            ]
+        }))
+        .expect("deserializes");
+        ProviderProfile::Generic.normalize_chat(&mut generic);
+        for message in &generic.messages {
+            match message {
+                ChatMessage::System { ext, .. } => assert!(ext.tools.is_none()),
+                ChatMessage::User { ext, .. } => assert!(ext.tools.is_none()),
+                ChatMessage::Assistant { ext, .. } => assert!(ext.tools.is_none()),
+                ChatMessage::Developer { ext, .. } => assert!(ext.tools.is_none()),
+                _ => {}
+            }
+        }
+
+        let mut user_only: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "qwen3-8b",
+            "messages": [
+                {"role": "system", "content": "s"},
+                {"role": "user", "content": "u", "tools": tool}
+            ]
+        }))
+        .expect("deserializes");
+        ProviderProfile::Generic.normalize_chat(&mut user_only);
+
+        let recorded = events.lock().expect("events lock");
+        assert_eq!(
+            recorded.as_slice(),
+            &[
+                (Some(4), Some("assistant,developer,system,user".to_string())),
+                (Some(1), Some("user".to_string())),
+            ]
+        );
+    }
+
+    #[test]
+    fn normalize_chat_preserves_vendor_rules_and_kimi_extensions() {
+        let tool = serde_json::json!([{"type": "function", "function": {"name": "f"}}]);
+
+        let mut kimi: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "kimi-k3",
+            "stream": true,
+            "messages": [
+                {"role": "system", "content": "", "tools": tool},
+                {"role": "user", "content": "u", "tools": tool},
+                {"role": "assistant", "content": "a", "tools": tool},
+                {"role": "developer", "content": "d", "tools": tool}
+            ]
+        }))
+        .expect("deserializes");
+        ProviderProfile::Kimi.normalize_chat(&mut kimi);
+        for message in &kimi.messages {
+            match message {
+                ChatMessage::System { ext, .. } => assert!(ext.tools.is_some()),
+                ChatMessage::User { ext, .. } => assert!(ext.tools.is_some()),
+                ChatMessage::Assistant { ext, .. } => assert!(ext.tools.is_some()),
+                ChatMessage::Developer { ext, .. } => assert!(ext.tools.is_some()),
+                _ => {}
+            }
+        }
+        assert_eq!(kimi.temperature, Some(1.0));
+        assert_eq!(
+            kimi.stream_options.as_ref().and_then(|o| o.include_usage),
+            Some(true)
+        );
+
+        let mut minimax: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "minimax-m2.5",
+            "stream": true,
+            "messages": [
+                {"role": "user", "content": "u", "tools": tool},
+                {"role": "root", "content": "r1"},
+                {"role": "root", "content": "r2"}
+            ]
+        }))
+        .expect("deserializes");
+        ProviderProfile::Minimax.normalize_chat(&mut minimax);
+        assert!(matches!(
+            minimax.messages.first(),
+            Some(ChatMessage::Root { .. })
+        ));
+        assert_eq!(minimax.messages.len(), 2);
+        assert!(matches!(
+            &minimax.messages[1],
+            ChatMessage::User { ext, .. } if ext.tools.is_none()
+        ));
+        assert_eq!(
+            minimax
+                .stream_options
+                .as_ref()
+                .and_then(|o| o.include_usage),
+            Some(true)
+        );
+
+        let mut deepseek: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "deepseek-v4",
+            "reasoning_effort": "minimal",
+            "thinking": {"type": "adaptive"},
+            "messages": [
+                {"role": "system", "content": "s", "tools": tool},
+                {"role": "user", "content": "u"}
+            ]
+        }))
+        .expect("deserializes");
+        ProviderProfile::DeepSeek.normalize_chat(&mut deepseek);
+        assert!(matches!(
+            &deepseek.messages[0],
+            ChatMessage::System { ext, .. } if ext.tools.is_none()
+        ));
+        assert_eq!(deepseek.reasoning_effort.as_deref(), Some("low"));
+        assert!(deepseek
+            .chat_template_kwargs
+            .as_ref()
+            .and_then(|k| k.get("thinking"))
+            .is_some());
+
+        let mut zai: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "glm-5.3-flash",
+            "tool_stream": true,
+            "thinking": {"type": "enabled", "clear_thinking": false},
+            "messages": [
+                {"role": "developer", "content": "d", "tools": tool},
+                {"role": "user", "content": "u"}
+            ]
+        }))
+        .expect("deserializes");
+        ProviderProfile::Zai.normalize_chat(&mut zai);
+        assert!(matches!(
+            &zai.messages[0],
+            ChatMessage::Developer { ext, .. } if ext.tools.is_none()
+        ));
+        assert!(!zai.other.contains_key("tool_stream"));
+        assert_eq!(
+            zai.chat_template_kwargs
+                .as_ref()
+                .and_then(|k| k.get("clear_thinking")),
+            Some(&serde_json::Value::Bool(false))
+        );
+
+        let mut openai: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "system", "content": "s"},
+                {"role": "user", "content": "u1"},
+                {"role": "assistant", "content": "a", "tools": tool},
+                {"role": "user", "content": "u2", "tools": tool}
+            ]
+        }))
+        .expect("deserializes");
+        ProviderProfile::OpenAi.normalize_chat(&mut openai);
+        assert!(matches!(
+            &openai.messages[2],
+            ChatMessage::Assistant { ext, .. } if ext.tools.is_none()
+        ));
+        assert!(matches!(
+            &openai.messages[3],
+            ChatMessage::User { ext, .. } if ext.tools.is_none()
+        ));
+    }
+
+    #[test]
+    fn chat_completion_request_json_schema_preserves_numeric_range_bounds() {
+        let schema = serde_json::to_value(schemars::schema_for!(ChatCompletionRequest))
+            .expect("schema serializes");
+        let props = &schema["properties"];
+        for (field, min, max) in [
+            ("frequency_penalty", Some(-2.0), Some(2.0)),
+            ("presence_penalty", Some(-2.0), Some(2.0)),
+            ("temperature", Some(0.0), Some(2.0)),
+            ("repetition_penalty", Some(0.0), Some(2.0)),
+            ("min_p", Some(0.0), Some(1.0)),
+            ("n", Some(1.0), Some(128.0)),
+            ("max_tokens", Some(1.0), None),
+            ("max_completion_tokens", Some(1.0), None),
+            ("top_logprobs", Some(0.0), Some(20.0)),
+            ("min_tokens", Some(0.0), None),
+        ] {
+            let prop = &props[field];
+            assert_eq!(
+                prop["minimum"].as_f64(),
+                min,
+                "{field} minimum mismatch: {prop}"
+            );
+            assert_eq!(
+                prop["maximum"].as_f64(),
+                max,
+                "{field} maximum mismatch: {prop}"
+            );
+        }
+    }
+
+    #[cfg(feature = "axum")]
+    #[tokio::test]
+    async fn validated_json_rejects_every_chat_field_validation_rule() {
+        use axum::{
+            body::Body,
+            extract::FromRequest,
+            http::{Request, StatusCode},
+        };
+
+        use crate::validated::ValidatedJson;
+
+        for (body, expected_param, expected_code) in [
+            (r#"{"model":"m","messages":[]}"#, "messages", "empty_array"),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"frequency_penalty":2.5}"#,
+                "frequency_penalty",
+                "decimal_above_max_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"logit_bias":{"1":101.0}}"#,
+                "logit_bias",
+                "integer_above_max_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":0}"#,
+                "max_tokens",
+                "integer_below_min_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"max_completion_tokens":0}"#,
+                "max_completion_tokens",
+                "integer_below_min_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"n":129}"#,
+                "n",
+                "integer_above_max_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"presence_penalty":-2.5}"#,
+                "presence_penalty",
+                "decimal_below_min_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"stop":""}"#,
+                "stop",
+                "invalid_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":2.5}"#,
+                "temperature",
+                "decimal_above_max_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"top_logprobs":21}"#,
+                "top_logprobs",
+                "integer_above_max_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"top_p":0.0}"#,
+                "top_p",
+                "decimal_below_min_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"verbosity":"loud"}"#,
+                "verbosity",
+                "unsupported_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"top_k":0}"#,
+                "top_k",
+                "invalid_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"min_p":1.5}"#,
+                "min_p",
+                "decimal_above_max_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"repetition_penalty":2.5}"#,
+                "repetition_penalty",
+                "decimal_above_max_value",
+            ),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .expect("request builds");
+            let Err(response) =
+                ValidatedJson::<ChatCompletionRequest>::from_request(req, &()).await
+            else {
+                panic!("expected 400 for {expected_param}: {body}");
+            };
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body reads");
+            let envelope: serde_json::Value =
+                serde_json::from_slice(&bytes).expect("json envelope");
+            assert_eq!(envelope["error"]["param"], expected_param, "{envelope}");
+            assert_eq!(envelope["error"]["code"], expected_code, "{envelope}");
+        }
     }
 }

@@ -1,13 +1,7 @@
-//! In the normal pass, `pair_pass` checks the admission bound only for open prefills
-//! with an open partner. If all such candidates are full, the route waits on
-//! `at_capacity` even if a prefill without an open partner has room. With no open
-//! pair, placement fails before checking capacity unless the least-loaded default
-//! finds a pair and checks its chosen prefill.
-//!
-//! ```text
-//! CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> \
-//!   cargo test -p smg --lib classic_pair_select_rows::classic_pair_bound_rows -- --ignored --nocapture
-//! ```
+//! `pair_pass` checks the admission bound only for open prefills with an open partner; if all are
+//! full the route waits even if another prefill has room. Run: `CLASSIC_ROWS_OUT=<dir>
+//! CLASSIC_ROWS_COMMIT=<commit> cargo test -p smg --lib
+//! classic_pair_select_rows::classic_pair_bound_rows -- --ignored --nocapture`.
 
 use super::{fleet, write, Row, State};
 
@@ -43,22 +37,18 @@ fn rows() -> Vec<Row> {
             [(1, Free), (BOUND, Free)],
             [(0, Down), (0, Free), (0, Down)],
         ),
-        // Without shedding, an entirely overloaded decode pool opens by load.
-        // Both prefills have partners but are full, so the route waits.
         bound(
             "bound-every-prefill-at-capacity-and-every-decode-over",
             false,
             at_bound,
             over,
         ),
-        // Shedding rejects the overloaded pool before the bound applies.
         bound(
             "bound-every-prefill-at-capacity-and-every-decode-over-under-shedding",
             true,
             at_bound,
             over,
         ),
-        // With every decode stalled, the least-loaded default applies.
         bound(
             "bound-every-prefill-at-capacity-and-every-decode-stalled",
             false,

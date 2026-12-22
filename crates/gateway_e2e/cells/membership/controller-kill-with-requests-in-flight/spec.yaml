@@ -1,0 +1,27 @@
+# One worker may carry two requests: its reported running requests, and the
+# sends no report shows yet. The profile picks the worker with the fewest
+# requests in flight. One queue holds the bands under 0, for a minute at the
+# most. Under a controller the controller keeps the hold.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy]
+    score: [least-requests]
+    pick: best
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 2
+          metrics: [{ name: load.running }, { name: sent.requests }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - priority: -1
+          size: 4
+          timeout_ms: 60000
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate

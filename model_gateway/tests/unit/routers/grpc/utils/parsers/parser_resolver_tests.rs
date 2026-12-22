@@ -14,10 +14,6 @@ fn registry_with_card(card: ModelCard) -> Arc<WorkerRegistry> {
     registry
 }
 
-/// A request's card names, resolved once in preparation, are what the later reads take: the
-/// names as resolved then with the legacy flags behind them, and no second walk over the
-/// model's workers (a card registered after the resolution does not move them); a read with
-/// nothing resolved walks the cards as before.
 #[test]
 fn names_resolved_once_are_read_in_place_of_the_cards() {
     let registry = registry_with_card(ModelCard::new("m").with_tool_parser("json"));
@@ -81,8 +77,6 @@ fn the_names_among_a_models_workers_are_the_registry_walks() {
         ParserResolver::disabled().names_of(read).labels,
         Names::default()
     );
-    // The slice is the stage's snapshot: a worker registered after it was
-    // taken moves a registry walk's names, not the names read among it.
     let later = BasicWorkerBuilder::new("http://w3:8000")
         .model(ModelCard::new("m").with_tool_parser("aardvark"))
         .worker_type(WorkerType::Regular)
@@ -97,10 +91,6 @@ fn the_names_among_a_models_workers_are_the_registry_walks() {
     assert_eq!(resolver.names("m").labels.tool.as_deref(), Some("aardvark"));
 }
 
-/// The table the cards' facts mark is read in the same walk: by the card of the requested model
-/// where a worker holds one (an architecture, a model type or a part of its id, each alone), by
-/// the worker's own id where it holds none, and by nothing else; the first worker of the walk
-/// that marks a table stands beside workers that mark none.
 #[test]
 fn the_table_the_cards_mark_is_read_by_the_models_card_or_the_workers_own_id() {
     use ::symphony::formats::Table;
@@ -115,7 +105,6 @@ fn the_table_the_cards_mark_is_read_by_the_models_card_or_the_workers_own_id() {
     let marked = |workers: &[Arc<dyn Worker>], model: &str| {
         ParserResolver::card_names_among(workers, model).table
     };
-    // The card of the requested model, by each fact alone.
     for card in [
         ModelCard::new("served").with_architectures(vec!["GptOssForCausalLM".to_string()]),
         ModelCard::new("served").with_hf_model_type("gpt_oss"),
@@ -128,7 +117,6 @@ fn the_table_the_cards_mark_is_read_by_the_models_card_or_the_workers_own_id() {
             "{model}"
         );
     }
-    // A card found by an alias: its own id is read, not the request's spelling.
     assert_eq!(
         marked(
             &[worker(
@@ -139,14 +127,11 @@ fn the_table_the_cards_mark_is_read_by_the_models_card_or_the_workers_own_id() {
         ),
         Some(Table::GptOss)
     );
-    // No card of the requested model: the worker's own id, which is its first card's.
     let by_its_id = worker("http://w1:8000", ModelCard::new("my-gpt-oss-tune"));
     assert_eq!(
         marked(&[Arc::clone(&by_its_id)], "served"),
         Some(Table::GptOss)
     );
-    // A worker of another model whose id holds no mark: what its card says of that other model
-    // marks nothing for the requested one.
     let another = worker(
         "http://w2:8000",
         ModelCard::new("another").with_hf_model_type("gpt_oss"),
@@ -158,9 +143,8 @@ fn the_table_the_cards_mark_is_read_by_the_models_card_or_the_workers_own_id() {
 
 #[test]
 fn conflicting_overrides_resolve_deterministically() {
-    // Two same-model workers with different overrides: resolution must
-    // not depend on registration/iteration order — the lexicographically
-    // smallest name wins either way.
+    // Resolution must not depend on registration or iteration order; the lexicographically smallest
+    // name wins either way.
     for (first, second) in [("zebra", "alpha"), ("alpha", "zebra")] {
         let registry = Arc::new(WorkerRegistry::new());
         for (i, name) in [first, second].iter().enumerate() {

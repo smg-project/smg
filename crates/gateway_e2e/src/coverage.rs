@@ -1,32 +1,24 @@
-//! Which paths and choices of the policy spec's schema the cells use, held
-//! against the known gaps file. A path is written as the schema nests it:
-//! `[]` for a list's items, `{}` for a map's values, `{prefill}` for a map
-//! key the schema names. A choice is a `const`, an enum value or an example,
-//! written after its path: `sessions.{}.recovery = latest`. See `docs/coverage.md`.
+//! Paths nest as the schema does: `[]` for list items, `{}` for map values, `{prefill}` for a named
+//! map key; a choice follows its path, as in `sessions.{}.recovery = latest`.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt, fs,
+    fs,
     path::Path,
 };
 
 use anyhow::{ensure, Context, Result};
-use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
-use serde_json::{Map, Number, Value};
+use serde_json::{Map, Value};
 
-use crate::cell::{Cell, Expectation, Loaded, Step, SPEC_FILE};
+use crate::cell::{read_spec, Cell, Expectation, Loaded, Step, SPEC_FILE};
 
 const SCHEMA: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../grand_central/policyspec.schema.json"
 );
 const KNOWN_GAPS: &str = "coverage-gaps.txt";
-/// What reading a spec may build, at the gateway's figure: 80 bytes a byte of 128 KiB.
-const SPEC_BUILT_BYTES: usize = 80 * 128 * 1024;
 const CELLS_NAMED: usize = 3;
 
-/// The cells that use each path and choice of the spec's schema and each
-/// kind of the cell file, beside the lines of the known gaps file.
 #[derive(Debug)]
 pub struct Coverage {
     cells_by_path: BTreeMap<String, Vec<String>>,
@@ -35,7 +27,6 @@ pub struct Coverage {
 }
 
 impl Coverage {
-    /// What `cells` use, held against the crate's schema and known gaps file.
     pub fn read(cells: &[Loaded]) -> Result<Self> {
         let schema = fs::read(SCHEMA).with_context(|| format!("reading {SCHEMA}"))?;
         let schema =
@@ -59,9 +50,13 @@ impl Coverage {
             .map(|&kind| (kind.to_string(), Vec::new()))
             .collect();
         for cell in cells {
-            let spec = read_spec(cell)
-                .with_context(|| format!("the {SPEC_FILE} of the cell {}", cell.name))?;
-            for path in paths(&schema, Walk::Value(&spec)) {
+            let mut seen = BTreeSet::new();
+            for (file, bytes) in accepted_specs(cell)? {
+                let spec = read_spec(bytes)
+                    .with_context(|| format!("the {file} of the cell {}", cell.name))?;
+                seen.extend(paths(&schema, Walk::Value(&spec)));
+            }
+            for path in seen {
                 cells_by_path
                     .entry(path)
                     .or_default()
@@ -82,8 +77,6 @@ impl Coverage {
         })
     }
 
-    /// Each path and choice, then each cell file kind, with how many cells
-    /// use it and the first of them.
     pub fn tables(&self) -> String {
         let paths = self
             .cells_by_path
@@ -100,8 +93,6 @@ impl Coverage {
         )
     }
 
-    /// Where the known gaps file is not exactly the paths and choices that
-    /// no cell uses, one line each.
     pub fn findings(&self) -> Vec<String> {
         let mut findings = Vec::new();
         let gaps: BTreeSet<&str> = self.known_gaps.iter().map(String::as_str).collect();
@@ -147,103 +138,23 @@ impl Coverage {
     }
 }
 
-fn read_spec(cell: &Loaded) -> Result<Value> {
-    let yaml = serde_yaml::Deserializer::from_slice(&cell.spec_text);
-    let mut left = SPEC_BUILT_BYTES;
-    Ok(SpecValue(&mut left).deserialize(yaml)?)
-}
-
-/// A spec's YAML read into the JSON values it writes, within the bytes left
-/// to build. A key is the text written, so `1` and `0x10` are keys of those
-/// characters. What one JSON value cannot hold, a key written twice or a
-/// number JSON does not write, is refused. The gateway's other refusals, its
-/// bounds and its tags, are not repeated: the cell's run hands the gateway
-/// these bytes, and a refusal fails that run.
-struct SpecValue<'a>(&'a mut usize);
-
-impl SpecValue<'_> {
-    fn hold<E: de::Error>(&mut self, bytes: usize) -> Result<(), E> {
-        *self.0 = self.0.checked_sub(bytes).ok_or_else(|| {
-            E::custom(format_args!(
-                "the spec builds more than {SPEC_BUILT_BYTES} bytes: an alias reads as its anchor's value at each use"
-            ))
+fn accepted_specs(cell: &Loaded) -> Result<Vec<(&str, &[u8])>> {
+    let mut files = vec![(SPEC_FILE, cell.spec_text.as_slice())];
+    let mut seen = BTreeSet::new();
+    for step in &cell.cell.script {
+        let Step::Spec(change) = step else { continue };
+        if change.refused || !seen.insert(change.file.as_str()) {
+            continue;
+        }
+        let bytes = cell.specs.get(&change.file).with_context(|| {
+            format!(
+                "the `{}` of the cell {} was not loaded",
+                change.file, cell.name
+            )
         })?;
-        Ok(())
+        files.push((change.file.as_str(), bytes.as_slice()));
     }
-}
-
-impl<'de> DeserializeSeed<'de> for SpecValue<'_> {
-    type Value = Value;
-
-    fn deserialize<D: Deserializer<'de>>(mut self, deserializer: D) -> Result<Value, D::Error> {
-        self.hold(size_of::<Value>())?;
-        deserializer.deserialize_any(self)
-    }
-}
-
-impl<'de> Visitor<'de> for SpecValue<'_> {
-    type Value = Value;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a value JSON writes")
-    }
-
-    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Value, E> {
-        Ok(Value::from(value))
-    }
-
-    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Value, E> {
-        Ok(Value::from(value))
-    }
-
-    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Value, E> {
-        Ok(Value::from(value))
-    }
-
-    /// A whole number past 64 bits reads as a fraction, as the gateway reads it.
-    fn visit_i128<E: de::Error>(self, value: i128) -> Result<Value, E> {
-        self.visit_f64(value as f64)
-    }
-
-    fn visit_u128<E: de::Error>(self, value: u128) -> Result<Value, E> {
-        self.visit_f64(value as f64)
-    }
-
-    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Value, E> {
-        Number::from_f64(value)
-            .map(Value::Number)
-            .ok_or_else(|| E::custom(format_args!("the number {value} is none JSON writes")))
-    }
-
-    fn visit_str<E: de::Error>(mut self, text: &str) -> Result<Value, E> {
-        self.hold(text.len())?;
-        Ok(Value::from(text))
-    }
-
-    fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
-        Ok(Value::Null)
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
-        let mut items = Vec::new();
-        while let Some(item) = seq.next_element_seed(SpecValue(&mut *self.0))? {
-            items.push(item);
-        }
-        Ok(Value::Array(items))
-    }
-
-    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Value, A::Error> {
-        let mut fields = Map::new();
-        while let Some(key) = map.next_key::<String>()? {
-            self.hold(size_of::<String>() + key.len())?;
-            if fields.contains_key(&key) {
-                let refusal = format_args!("the key `{key}` is written twice");
-                return Err(de::Error::custom(refusal));
-            }
-            fields.insert(key, map.next_value_seed(SpecValue(&mut *self.0))?);
-        }
-        Ok(Value::Object(fields))
-    }
+    Ok(files)
 }
 
 /// A new step or expectation needs a row even before a cell uses it.
@@ -285,6 +196,7 @@ cell_file_kinds! {
         Step::Join(_) => "join",
         Step::Leave(_) => "leave",
         Step::Restart(_) => "restart",
+        Step::Replace(_) => "replace",
         Step::Pause(_) => "pause",
         Step::Resume(_) => "resume",
         Step::Kill(_) => "kill",
@@ -361,8 +273,6 @@ fn inlined(schema: &Value, definitions: &Map<String, Value>, within: &[&str]) ->
     }
 }
 
-/// A walk of the schema: over every path it states, or over the paths that
-/// one value of a spec writes.
 #[derive(Debug, Clone, Copy)]
 enum Walk<'a> {
     Every,
@@ -416,8 +326,6 @@ impl Walk<'_> {
     }
 }
 
-/// The paths and choices that `walk` reaches in `schema`, a schema whose
-/// `$ref`s are inlined.
 fn paths(schema: &Value, walk: Walk<'_>) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     visit(schema, walk, "", &mut found);
@@ -506,8 +414,7 @@ fn retired(property: &Value) -> bool {
     property.get("type").and_then(Value::as_str) == Some("null")
 }
 
-/// Whether `value` has the shape of `schema`. A pattern is not read: no two
-/// branches of the spec's schema differ by a pattern alone.
+/// A pattern is not read: no two branches of the spec's schema differ by a pattern alone.
 fn fits(schema: &Value, value: &Value) -> bool {
     let typed = schema
         .get("type")

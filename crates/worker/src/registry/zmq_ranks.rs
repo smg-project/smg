@@ -1,5 +1,3 @@
-//! Publish the ranks a ZMQ endpoint declared after its registration.
-
 use std::{collections::HashMap, sync::Arc};
 
 use super::{Generation, WorkerId, WorkerOrigin, WorkerRegistry};
@@ -15,10 +13,8 @@ use crate::{
 type RegisteredRank = (WorkerId, Arc<dyn Worker>);
 
 impl<G: Generation> WorkerRegistry<G> {
-    /// Turn a pending endpoint into rank workers on the same connected
-    /// socket set. The label refresh runs behind the registration job, so a
-    /// cancelled registration never expands. The base ID stays as the
-    /// group's reservation, just as for a group registered with a count.
+    /// The label refresh runs behind the registration job, so a cancelled registration never
+    /// expands.
     pub fn expand_connected_zmq_ranks(
         &self,
         id: &WorkerId,
@@ -58,9 +54,8 @@ impl<G: Generation> WorkerRegistry<G> {
             ranks.push(Arc::new(worker) as Arc<dyn Worker>);
         }
 
-        // Hold the original worker's mutation lock from the last identity
-        // check through publication and retirement. Every rank is Pending.
-        // A conflicting registration at a rank URL keeps its own identity.
+        // Hold the original worker's mutation lock from the last identity check through publication
+        // and retirement.
         let mut published = Vec::with_capacity(size);
         let mut conflict = None;
         let mut retire = |held: &Arc<dyn Worker>| {
@@ -97,8 +92,7 @@ impl<G: Generation> WorkerRegistry<G> {
         Ok(published)
     }
 
-    /// The last rank gives up the group's base reservation. Test the ID as
-    /// well as the URL: a removal must leave a newer registration alone.
+    /// Test the ID as well as the URL: a removal must leave a newer registration alone.
     pub(super) fn release_empty_zmq_group(&self, rank: &Arc<dyn Worker>) {
         let Some(basic) = rank.as_any().downcast_ref::<BasicWorker>() else {
             return;
@@ -205,5 +199,46 @@ mod tests {
         assert!(registry.get_by_url(&rank_url(source.url(), 0)).is_none());
         assert!(registry.get(&occupied).is_some());
         assert!(Arc::ptr_eq(&registry.get(&id).unwrap(), &source));
+    }
+
+    #[test]
+    fn discovered_ranks_carry_explicit_card_fields() {
+        use crate::{
+            identity::basic::ExplicitCardFields, model_card::ModelCard,
+            workflow::card_for_worker_labels,
+        };
+
+        let registry: WorkerRegistry<Members> = WorkerRegistry::new();
+        let before = HashMap::from([
+            ("model_type".to_owned(), "llama".to_owned()),
+            ("max_model_len".to_owned(), "4096".to_owned()),
+        ]);
+        let now = HashMap::from([
+            ("model_type".to_owned(), "qwen3".to_owned()),
+            ("max_model_len".to_owned(), "8192".to_owned()),
+        ]);
+        let own = ModelCard::new("m").with_hf_model_type("llama");
+        let mut builder = BasicWorkerBuilder::new("ipc:///tmp/decodes")
+            .connection_mode(ConnectionMode::Zmq)
+            .engine_connection(ScriptedAnswers::reporting_zmq_ranks(2))
+            .model(own.clone().with_context_length(4096))
+            .labels(before.clone())
+            .discovered_labels(before.clone())
+            .zmq_rank_discovery(ZmqRankDiscovery::AwaitingHandshake);
+        builder.explicit_card_fields = ExplicitCardFields::from_operator_card(&own);
+        let source: Arc<dyn Worker> = Arc::new(builder.build());
+        let id = registry.register(Arc::clone(&source)).unwrap();
+
+        let ranks = registry
+            .expand_connected_zmq_ranks(&id, source.revision(), &source)
+            .unwrap();
+        assert_eq!(ranks.len(), 2);
+        for (_, rank) in ranks {
+            let card = rank.models().remove(0);
+            let (next, changed) = card_for_worker_labels(rank.as_ref(), &card, &before, &now);
+            assert_eq!(next.hf_model_type.as_deref(), Some("llama"));
+            assert_eq!(next.context_length, Some(8192));
+            assert_eq!(changed, vec!["context_length"]);
+        }
     }
 }

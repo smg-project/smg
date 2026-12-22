@@ -441,6 +441,9 @@ message SchedulerLoad {
   // True only for a rank the servicer zero-filled before its first snapshot.
   // Older servicers omit this field. An idle reading alone implies nothing.
   bool is_placeholder = 25;
+  // Running prefill token-work and its decay rate, at this sample.
+  optional double estimated_running_prefill_tokens = 26;
+  optional double estimated_prefill_token_rate = 27;
 }
 
 message MemoryMetrics {

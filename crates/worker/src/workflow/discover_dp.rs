@@ -1,6 +1,3 @@
-//! The read of a local worker's data-parallel (DP) shape, as a step of its
-//! registration.
-
 use std::{collections::HashMap, time::Duration};
 
 use async_trait::async_trait;
@@ -27,9 +24,8 @@ use crate::{
     UNKNOWN_MODEL_ID,
 };
 
-/// The DP info the discovered metadata labels hold, as the metadata read
-/// normalized them: none where they name no DP size, an error where they
-/// name one that cannot be used (not a number, zero, a product past `usize`).
+/// The DP info the discovered labels hold: `None` where they name no DP size, an error where the
+/// size they name is not a usable number.
 pub fn dp_info_from_labels(labels: &HashMap<String, String>) -> Result<Option<DpInfo>, String> {
     let dp_size = crate::labels::routing_dp_width_from_labels(labels)?;
 
@@ -39,7 +35,6 @@ pub fn dp_info_from_labels(labels: &HashMap<String, String>) -> Result<Option<Dp
     }))
 }
 
-/// Best-effort model identity from discovered metadata labels.
 fn model_id_from_labels(labels: &HashMap<String, String>) -> String {
     labels
         .get("model_id")
@@ -55,10 +50,6 @@ fn model_id_from_labels(labels: &HashMap<String, String>) -> String {
         .unwrap_or_else(|| UNKNOWN_MODEL_ID.to_string())
 }
 
-/// DP info for a ZMQ worker. There is nothing to read: its engines dial in
-/// later and serve no metadata route, so the spec's own `dp_size` (N engines
-/// dialing one socket set) is the answer. Reporting it lets the creation
-/// register one worker per rank.
 fn zmq_dp_info(config: &WorkerSpec, labels: &HashMap<String, String>) -> DpInfo {
     DpInfo {
         dp_size: config.dp_size.unwrap_or(1).max(1),
@@ -66,8 +57,7 @@ fn zmq_dp_info(config: &WorkerSpec, labels: &HashMap<String, String>) -> DpInfo 
     }
 }
 
-/// Use a configured width only when the engine reports none. A reported width
-/// of one is authoritative, and malformed metadata still registers a plain worker.
+/// A reported width of one is authoritative, and malformed metadata still registers a plain worker.
 fn dp_info_of(
     labels: &HashMap<String, String>,
     url: &str,
@@ -89,9 +79,8 @@ fn dp_info_of(
     }
 }
 
-/// A vLLM servicer may start above rank zero. Confirm ranks `0..count` under
-/// the probe deadline. A policy refusal must stop registration even when
-/// an unconfirmed width would otherwise give a single worker.
+/// A vLLM servicer may start above rank zero. A policy refusal must stop registration even when an
+/// unconfirmed width would give a single worker.
 async fn vllm_fallback_width<H: WorkflowHost>(
     host: &H,
     url: &str,
@@ -131,28 +120,20 @@ async fn vllm_fallback_width<H: WorkflowHost>(
     }
 }
 
-/// What one read of an HTTP engine's load route lacks for rank workers: none
-/// where it holds a row for every one of the `ranks` the engine's server
-/// info counted, else what the read found, as the warning says it. A read
-/// that learned nothing lacks them too: the step has no later read.
+/// A read that learned nothing lacks the rank loads too: the step has no later read.
 fn missing_rank_loads(loads: &NativeLoads, ranks: usize) -> Option<&'static str> {
     match loads {
         NativeLoads::Available(answer) if answer.names_dp_ranks(ranks) => None,
         NativeLoads::Available(_) => Some("does not name every rank"),
         NativeLoads::Absent => Some("is not served"),
         NativeLoads::Unreadable(FetchFailure::Answer) => Some("answered what is no load report"),
-        // A status that is no success (a server error, a refused key) is the engine's answer
-        // too, and so is a success whose body runs past the size the monitor reads.
         NativeLoads::Inconclusive(FetchFailure::Answer) => {
             Some("answered with an error status or a body too large to read")
         }
-        // A send or a body read that failed on the way is no answer of the engine's.
         NativeLoads::Unreadable(_) | NativeLoads::Inconclusive(_) => Some("gave no answer"),
     }
 }
 
-/// The warning for an HTTP engine at `url` that counts `ranks` and registers
-/// as one plain worker: the engine, the route and what one read of it found.
 fn plain_worker_warning(url: &str, ranks: usize, read: &str) -> String {
     format!(
         "{} reports {ranks} DP ranks, but its load route {ENGINE_LOADS_ROUTE} {read}; registering \
@@ -162,23 +143,9 @@ fn plain_worker_warning(url: &str, ranks: usize, read: &str) -> String {
     )
 }
 
-/// Reads a local worker's DP shape when the host exposes ranks for its role.
-/// A grouped role needs no rank pin or rank-specific load probe.
-///
-/// A gRPC worker's shape stands in the labels the metadata read left. An
-/// HTTP worker's stands there too, and counts where its runtime's row of the
-/// runtime table says its server info reports the size: a worker of any
-/// other runtime, or of none detected, is left with no shape whatever its
-/// labels hold, since a host that fronts an engine answers with that
-/// engine's labels and is one worker. A ZMQ worker's shape is its spec's.
-///
-/// An HTTP worker of several ranks keeps its shape only where one read of
-/// its load route holds a row for every rank. Its rank workers read their
-/// loads there alone: without those rows none would report a load or be
-/// held back as overloaded. Any other outcome of that read, a failed one
-/// too, leaves no shape and is logged, and the plain worker reads the
-/// engine's own gauges. The route is not read where the host keeps its own
-/// load source for the worker, which then serves each rank's load.
+/// Unless the host's connector keeps a load source for it, an HTTP worker of several ranks keeps
+/// its shape only if one read of its load route holds a row for every rank; its rank workers read
+/// loads there alone.
 pub struct DiscoverDpInfoStep;
 
 #[async_trait]
@@ -198,9 +165,8 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
             .dp_aware_for(config.worker_type);
         let labels = &context.data.discovered_labels;
         let dp_info = match context.data.connection_mode {
-            // HTTP prefill can still choose a rank for a bootstrap room within
-            // a grouped worker. It needs the reported width, without the load
-            // probe that verifies a set of independently registered workers.
+            // HTTP prefill can still choose a rank for a bootstrap room within a grouped worker, so
+            // it needs the reported width without the load probe.
             Some(ConnectionMode::Http)
                 if !rank_aware && config.worker_type == WorkerType::Prefill =>
             {
@@ -212,10 +178,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
                     .and_then(|_| dp_info_of(labels, &config.url, None))
             }
             _ if !rank_aware => None,
-            // A gRPC worker reports its DP size in its server info, already
-            // flattened into the discovered labels. The vLLM wire accepts rank
-            // pins independently of its width report. Other servicers either
-            // have no pin or advertise a width as their pin capability.
+            // The vLLM wire accepts rank pins independently of its width report.
             Some(ConnectionMode::Grpc) => {
                 let policy_guard = context.data.check_pool_tls_guard(DISCOVER_DP_STEP)?;
                 let fallback = match (
@@ -240,35 +203,21 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
                 };
                 dp_info_of(labels, &config.url, fallback)
             }
-            // An explicitly sized ZMQ endpoint can expose its ranks immediately.
-            // A link whose engines declare the count learns it at the handshake.
             Some(ConnectionMode::Zmq) => Some(zmq_dp_info(config, labels)),
             _ => {
-                // Over HTTP the DP size stands in the server info of the
-                // runtimes whose row of the table says so, which the
-                // metadata read flattened into the labels. No other runtime
-                // reports it there, and a runtime nobody detected has no row.
                 let runtime = context.data.detected_runtime_type.as_deref();
                 if runtime.is_some_and(reports_dp) {
                     match dp_info_of(labels, &config.url, config.dp_size) {
-                        // Rank workers read their loads rank by rank. One
-                        // read says whether the engine's route names them
-                        // all: an outcome, never an error. A host that
-                        // keeps its own load source for the engine reads
-                        // them there, and the route is not asked.
                         Some(info) if info.dp_size > 1 => {
                             let (client, request_base_url) =
                                 context.data.http_target(DISCOVER_DP_STEP)?;
                             let request_url = request_base_url.as_deref().unwrap_or(&config.url);
                             let read = WorkerMonitor::<H::Generation>::read_engine_loads(
                                 host.engine_connector().as_ref(),
-                                // The runtime the creation gives the worker.
                                 runtime
                                     .and_then(|id| id.parse().ok())
                                     .unwrap_or(config.runtime_type),
                                 &client,
-                                // The base the metadata read asked, which a
-                                // poll asks too: a bare address is HTTP.
                                 &http_base_url(request_url),
                                 config.api_key.as_deref(),
                             )

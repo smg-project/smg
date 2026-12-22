@@ -1,17 +1,6 @@
-//! Each side uses its own list's column. With cache-aware routing on both sides and no
-//! session pin or event index here, a sent prompt stays with its pair across draws, even
-//! on lists of different lengths. Fresh prompts can land on different pairs.
-//! A held prefill has already run. Asking again for the decode neither reads the prefill
-//! column nor records a send to the held prefill.
-//! The gateway's sticky map keys pins by role and selects each role once per pair. A valid
-//! pin below the cap bypasses that role's policy, so its separate record misses the prompt.
-//! For a new pin, the map keeps the role's selection whether the map or the policy chose it.
-
 use super::*;
 use crate::engine::decision::Overlap;
 
-/// Only the first pick can state prefill overlap. When the prefill profile reads holders
-/// here, even a miss reports the prompt's block count.
 #[test]
 fn a_pairs_first_pick_states_what_its_prefill_holds() {
     let under = |prefill: &str, decode: &str| {
@@ -43,7 +32,6 @@ fn a_pairs_first_pick_states_what_its_prefill_holds() {
     );
 }
 
-/// The model can have holders even when a particular request reads none.
 #[test]
 fn the_documents_word_of_its_prefills_holders_is_the_lookups() {
     let words = |document: &PolicySpec, model: &str| {
@@ -199,7 +187,6 @@ impl overlap::CacheIndexes for Indexes {
     }
 }
 
-/// The host's index of cache events holds a block of another prompt for every decode.
 pub(super) fn index_decodes(host: &Host) {
     let index = Arc::new(ChainIndex::new());
     for (at, decode) in host.decodes.iter().enumerate() {
@@ -218,8 +205,6 @@ pub(super) fn index_decodes(host: &Host) {
     host.engine.affinity().set_indexes(Arc::new(Indexes(index)));
 }
 
-/// A list caches its record policy per spec. Fixed time rules out the one-second refresh.
-/// With every decode indexed here, switching to the predictor alone enables recording.
 #[test]
 fn a_document_that_turns_a_sides_word_is_read_by_the_next_decision() {
     use crate::document::spec::{AffinitySource, ScoreSpec, ScoreStage};
@@ -268,7 +253,6 @@ fn a_prompt_stays_with_its_pair_over_lists_of_two_sizes() {
     }
 }
 
-/// Hosts that count held decisions use a separate session number per side.
 struct ByNumber<'a>(Asks<'a>);
 
 impl RequestMaker for ByNumber<'_> {
@@ -310,7 +294,6 @@ fn capped_host(prefills: usize, decodes: usize) -> Host {
     ruled_host(2, prefills, decodes)
 }
 
-/// Count names for `TALK` in prefill, decode order.
 fn numbers() -> [String; 2] {
     let facts = RequestFacts {
         session_key: Identity::plain(TALK),
@@ -320,7 +303,6 @@ fn numbers() -> [String; 2] {
     [facts.session(), decode_session(&facts)].map(|side| side.text(&mut digits).to_owned())
 }
 
-/// `count` requests in flight on `worker`, each counted under `name`.
 fn counted_on(worker: &Arc<dyn Worker>, name: &str, count: usize) {
     for _ in 0..count {
         worker.increment_load();
@@ -328,8 +310,6 @@ fn counted_on(worker: &Arc<dyn Worker>, name: &str, count: usize) {
     }
 }
 
-/// At the cap, only the maker's name for this side's key counts on the pinned worker.
-/// By default the host's guard counts both sides under the key text.
 #[test]
 fn a_pairs_sides_read_their_keys_count_under_the_name_the_maker_states() {
     fn next(
@@ -378,11 +358,8 @@ fn a_pairs_sides_read_their_keys_count_under_the_name_the_maker_states() {
     assert_eq!(decided(true, crossed), kept, "the other side's number");
 }
 
-/// On retry, `counted_on_decode` discounts this request from the same key's count on the
-/// original decode. Without that flag the count includes it when counted under that name.
 #[test]
 fn a_decode_asked_again_reads_its_keys_other_requests_on_its_first_decode() {
-    /// The guard counts this request under the key text. Only the others use `name`.
     fn again(by_number: bool, counted: bool, name: &str, others: usize) -> (bool, DecodeVerdict) {
         let (host, classes) = (capped_host(1, 3), every(1, 3));
         let mut asks = host.asks(&classes, true);
@@ -431,8 +408,6 @@ fn a_decode_asked_again_reads_its_keys_other_requests_on_its_first_decode() {
     );
 }
 
-/// A decode call can move the pin from its own pair's first claim only. After idle expiry,
-/// dispatch must preserve another request's new claim on the same worker.
 #[test]
 fn a_decode_asked_again_leaves_the_claim_of_a_later_request_of_its_key() {
     let pair = PolicySpec::pair_presets("manual", "manual");
@@ -440,7 +415,6 @@ fn a_decode_asked_again_leaves_the_claim_of_a_later_request_of_its_key() {
     let stock = PolicySpec::preset("manual").expect("a built-in preset");
     let mut rule = stock.rule(0).cloned();
     let ruled = rule.as_mut().expect("the stock rule");
-    // A key idles out inside the life of a pair's lease.
     (ruled.ttl_s, ruled.sweep_s) = (1, 1);
     ruled.assignment = Assignment::MinLoad;
     document.set_rule(0, rule);
@@ -467,7 +441,6 @@ fn a_decode_asked_again_leaves_the_claim_of_a_later_request_of_its_key() {
     let again = *first.decide_decode_under(&asks, later).expect("a decision");
     assert_eq!(verdict(&again), claimed(1), "the call's claim");
     first.dispatched_decode(later);
-    // Load alone would favor the decode chosen by the call.
     host.decodes[0].set_status(WorkerStatus::Ready);
     for _ in 0..8 {
         host.decodes[0].increment_load();
@@ -480,7 +453,6 @@ fn a_decode_asked_again_leaves_the_claim_of_a_later_request_of_its_key() {
     );
 }
 
-/// When the spec reads session counts, a pair asks the maker once per decision for both sides.
 #[test]
 fn a_pairs_decision_asks_where_a_key_is_counted_under_a_capped_rule_alone() {
     use std::cell::Cell;
@@ -524,13 +496,10 @@ fn a_pairs_decision_asks_where_a_key_is_counted_under_a_capped_rule_alone() {
     assert_eq!(asked(&Host::of(1, 1)), 0, "no rule");
 }
 
-/// For either side, the full column identifies repeat holders past the eight kept rows.
-/// With the record held until thread exit, a pending write would count as left out.
 #[test]
 fn a_pick_of_a_ninth_decode_holder_leaves_nothing_out() {
     let pair = PolicySpec::pair_presets("round_robin", "cache_aware");
     let host = host_of(pair.expect("the pair presets"), 2, 10);
-    // One instant for every decision: the list's table is read once.
     let now = Instant::now();
     let decide_among = |sent: &PromptHashes, decode: u32| {
         let (prefills, class) = (host.prefills.len(), [decode]);
@@ -597,7 +566,6 @@ fn a_pick_of_a_ninth_prefill_holder_leaves_nothing_out() {
     assert_eq!(left_out_behind(&prompt(&host, 2_000), &[9]), 1);
 }
 
-/// Who placed a side, and whether its rule keeps it from the profile.
 type SideWord = (PlacedBy, bool);
 
 fn side_words(decision: &Decision) -> [SideWord; 2] {
@@ -610,20 +578,15 @@ fn side_words(decision: &Decision) -> [SideWord; 2] {
     ]
 }
 
-/// How a pair's host sends its decode.
 #[derive(Clone, Copy, Debug)]
 enum Sent {
-    /// With its prefill.
     Together,
-    /// Behind its prefill, decided again there.
     Again,
-    /// Behind its prefill, with no call.
     Later,
 }
 
 type SideWords = Vec<(&'static str, Side)>;
 
-/// Returns the selected pair, each side's placement after any decode call, and stage events.
 fn served(host: &Host, key: u64, sent: Sent) -> ((usize, usize), [SideWord; 2], SideWords) {
     let classes = every(host.prefills.len(), host.decodes.len() as u32);
     let mut asks = host.asks(&classes, !matches!(sent, Sent::Together));
@@ -645,14 +608,10 @@ fn served(host: &Host, key: u64, sent: Sent) -> ((usize, usize), [SideWord; 2], 
     (places, words, heard.collect())
 }
 
-/// If the call follows the pair's own claim for a decode placed by the stages, it makes
-/// no new placement. The guard keeps the original placement of both sides.
 #[test]
 fn a_guard_tells_each_side_of_a_pair_by_the_sides_own_word() {
     let (prefill, decode) = (Side::Prefill, Side::Decode);
     let stages: SideWord = (PlacedBy::Stages, false);
-    // For subscribed events, `Untold` hides issue and dispatch on sides placed by the rule
-    // alone. Completion still reaches the stage. The default (`Told`) passes all three.
     let heard = |sent: Sent, words: [SideWord; 2]| -> SideWords {
         let told = match sent {
             Sent::Together => [
@@ -712,7 +671,6 @@ fn a_guard_tells_each_side_of_a_pair_by_the_sides_own_word() {
     }
 }
 
-/// Even under `Untold`, dispatch pins the decode actually taken, including a second target.
 #[test]
 fn the_session_table_hears_the_dispatch_of_a_side_kept_from_the_profile() {
     let host = kept_host(Assignment::MinLoad, RulePlaced::Untold);
@@ -741,12 +699,11 @@ fn the_session_table_hears_the_dispatch_of_a_side_kept_from_the_profile() {
     assert_eq!((words, heard), ([ruled; 2], ends.to_vec()));
 }
 
-/// Release after a failed commit must undo the call's claim under the original pair lease.
 #[test]
 fn a_guards_decode_call_claims_under_its_pairs_lease() {
     let mut document = kept_document("round_robin", Assignment::Delegate, RulePlaced::Told);
     let rule = document.rule_mut(0);
-    // The claim made last leads the key's pins while it stands.
+    // Under `Latest` a claim the release left behind would lead the pins and move the next call.
     rule.expect("the pair's rule").recovery = Recovery::Latest;
     let host = host_of(document, 2, 2);
     let classes = every(2, 2);
@@ -771,8 +728,6 @@ fn a_guards_decode_call_claims_under_its_pairs_lease() {
     assert_eq!(next.1, first.1, "the call's claim left with its release");
 }
 
-/// When either decode entry follows a pin from a new session after idle expiry, the table
-/// accepts dispatch at the original pair's lease date but rejects it one microsecond earlier.
 #[test]
 fn a_decode_call_that_follows_a_pin_dates_its_keys_life_through_each_entry() {
     for leased in [true, false] {
@@ -828,7 +783,6 @@ fn decide_prompt(host: &Host, hashes: &PromptHashes, seed: u64, held: Option<&Ta
     decide_prompt_at(host, hashes, seed, held, Instant::now())
 }
 
-/// With `held`, decide only the decode behind that prefill.
 fn decide_prompt_at(
     host: &Host,
     hashes: &PromptHashes,
@@ -857,7 +811,6 @@ fn a_side_that_reads_no_affinity_keeps_its_own_rule() {
     assert_eq!(decodes.len(), 4, "{decodes:?}");
 }
 
-/// Lengths left on this thread by its last pair decision, prefill first.
 pub(super) fn column_lengths() -> [usize; 2] {
     BUFFERS.with(|buffers| {
         let columns = &buffers.borrow().columns;
@@ -865,8 +818,6 @@ pub(super) fn column_lengths() -> [usize; 2] {
     })
 }
 
-/// A side reading affinity gets one row per worker here. A skipped fill must hide old
-/// rows on the same thread, even when both sides draw and neither fills a column.
 #[test]
 fn a_side_that_reads_no_affinity_keeps_an_empty_column() {
     for (prefill, decode, lengths) in [
@@ -900,8 +851,6 @@ fn the_decode_asked_again_is_handed_no_column_of_the_prefills() {
     assert_eq!(column_lengths(), [0, 4]);
 }
 
-/// Prefill writes first to the shared model record. At a one-placement limit, the same
-/// block cannot also claim a place for the decode.
 #[test]
 fn a_pairs_prefill_is_recorded_ahead_of_its_decode() {
     let mut document =
@@ -939,14 +888,11 @@ fn the_decode_stays_and_the_prefills_turn(host: &Host) {
     assert_eq!(prefills.len(), 4, "{prefills:?}");
 }
 
-/// Only the decode writes a sent prefix in this pair.
 #[test]
 fn a_decode_that_reads_alone_keeps_its_prompts_decode() {
     the_decode_stays_and_the_prefills_turn(&host_under("round_robin", "cache_aware"));
 }
 
-/// The stock sessions rule is uncapped. `assignment` places new keys and `kept` controls
-/// whether the profile sees requests the rule places alone.
 pub(super) fn kept_document(policy: &str, assignment: Assignment, kept: RulePlaced) -> PolicySpec {
     let mut document = PolicySpec::pair_presets(policy, policy).expect("the pair presets");
     let stock = PolicySpec::preset("manual").expect("a built-in preset");
@@ -957,7 +903,6 @@ pub(super) fn kept_document(policy: &str, assignment: Assignment, kept: RulePlac
     document
 }
 
-/// The decode picker subscribes to all four lease events via `Lifecycle::hears`.
 fn kept_host(assignment: Assignment, kept: RulePlaced) -> Host {
     let heard = Arc::new(Mutex::new(Vec::new()));
     let words = Arc::clone(&heard);
@@ -973,8 +918,6 @@ fn kept_host(assignment: Assignment, kept: RulePlaced) -> Host {
     Host::under((spec.expect("a valid document"), heard), 2, 2)
 }
 
-/// With or without a claim, a verdict passes the pair's lease date to the session the call
-/// read. Zero leaves the oldest reader's date unchanged. No verdict means no key lookup.
 #[test]
 fn a_decode_calls_verdict_hands_the_table_its_pairs_lease_date() {
     let (id, pinned) = (WorkerId, SessionVerdict::Pinned);
@@ -1008,8 +951,7 @@ fn a_decode_calls_verdict_hands_the_table_its_pairs_lease_date() {
             ..Pick::default()
         })
     };
-    // Times are in microseconds. A dispatch at 10 can update the session begun at 4,000
-    // only if the call at 5,000 passes on the lease date.
+    // Times are in microseconds.
     let rows = [
         (pinned, 10, [id(101), id(102)]),
         (SessionVerdict::Respill, 10, [id(101), id(102)]),
@@ -1037,7 +979,6 @@ fn a_decode_calls_verdict_hands_the_table_its_pairs_lease_date() {
         table.dispatched(key, pinned, id(101), 10);
         assert_eq!(table.pins(key), Some(pins), "{verdict:?} under {lease}");
     }
-    // Dispatch to 101 under the pair's lease must retire the call's claim on 102.
     let facts = RequestFacts {
         now_micros: 5_000,
         ..keyed()
@@ -1053,8 +994,6 @@ fn a_decode_calls_verdict_hands_the_table_its_pairs_lease_date() {
     assert_eq!(table.pins(key), Some([id(101), id(0)]), "with a claim");
 }
 
-/// A keyless repeat isolates the record from the pin. Here a side placed by the rule under
-/// `Untold` records no send, so the repeat may draw a different worker.
 #[test]
 fn each_sides_record_keeps_a_prompt_by_the_sides_own_word() {
     const PROMPTS: u32 = 16;
@@ -1098,7 +1037,6 @@ fn each_sides_record_keeps_a_prompt_by_the_sides_own_word() {
             let stayed = (went.0 == pinned.0, went.1 == pinned.1);
             let stands = (down != Some(Side::Prefill), down != Some(Side::Decode));
             assert_eq!(stayed, stands, "{case}: prompt {at}");
-            // An `Untold` prefill suppresses overlap regardless of who placed the decode.
             let prefill_told = kept == RulePlaced::Told || down == Some(Side::Prefill);
             assert_eq!(stated, prefill_told, "{case}: prompt {at}: stated");
             let (next, _) = decide(&sent, seed + 1, None);
@@ -1115,8 +1053,6 @@ fn each_sides_record_keeps_a_prompt_by_the_sides_own_word() {
     }
 }
 
-/// If the keyless call's stages choose the same decode, the held pair's `Untold` must
-/// still suppress the record write.
 #[test]
 fn the_decode_asked_again_writes_by_the_word_of_the_pair_that_holds_it() {
     let document = kept_document("cache_aware", Assignment::Delegate, RulePlaced::Untold);

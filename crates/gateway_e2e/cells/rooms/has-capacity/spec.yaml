@@ -1,7 +1,16 @@
 # Every request goes to one of two workers in turn, among those the
 # overload verdict leaves open.
 apiVersion: smg.policy/v1
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
 profiles:
   default:
     filter: [has-capacity]
     pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: worker_load

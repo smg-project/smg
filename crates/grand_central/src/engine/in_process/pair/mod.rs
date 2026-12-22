@@ -1,28 +1,5 @@
-//! Decide a prefill/decode pair over the host's two lists, or choose a decode again
-//! behind a held prefill. See [`PairLists::decide`], [`decided`] and [`decided_again`].
-//!
-//! The request guard holds the pick, the issued prefill lease, the target taken and
-//! each side's obligations. The in-process engine keeps no lease file.
-//!
-//! - Each side's lease names its booked worker until dispatch, then the worker it went to.
-//! - Issue both sides together unless the decode is deferred to a later call
-//!   or, without a call, to dispatch. If placement cannot send to any decode
-//!   from that call, it gives up the side by name. The next call or dispatch
-//!   of the original decode issues it again.
-//! - A session rule may place a side alone and keep it from the profile. No stage hears
-//!   that side before its end ([`lease_events::stages_hear`]).
-//!
-//! Read each list cell once per pass. Only worker reads may wait on locks during
-//! row writes (see [`PoolRecords::write`]). Converting reports allocates rows at most once
-//! per list per published snapshot. Try the list's claim without waiting. If both sides
-//! build private signal cells, the second allocates. Stages manage their own state.
-//! A shadow may call the request maker inside the decision. The stock maker stores
-//! up to eight ring places inline and longer lists on the heap.
-//!
-//! See [`side_shadows`] for eligibility. A first decision can compare both sides,
-//! a later decode only its own. The leasing encode entry compares eligible sides
-//! after its pass under the pair's constraints. Its later decode counts separately
-//! as `DecodeAgain`. The encode lists' own decision asks no shadows.
+//! Decide a prefill/decode pair over the host's two lists, or choose a decode again behind a held
+//! prefill.
 
 use std::{
     cell::{Cell, RefCell},
@@ -39,7 +16,7 @@ use super::{
     admitted,
     document::PairBeside,
     hold::{self, Step},
-    made::Made,
+    made::{AskFlags, Made},
     overlap, signals, single, InProcess, Loaded, PoolMembers,
 };
 pub(super) use crate::engine::framework::undecided;
@@ -53,9 +30,9 @@ use crate::{
         decision_engine::{DecideOutcome, HeldDecision, HeldDecode, Leased, Request},
         demands::{Demands, UnmetDemand},
         framework::{
-            admission::LoadLimits, limits::Charged, pair_classes::PartnerClasses, written, Apart,
-            Engine, FollowsBy, Issuing, PairPools, PrefillHolders, Scratch, ShedOver,
-            UNWRITTEN_ROOM,
+            admission::LoadLimits, limits::Charged, pair_classes::PartnerClasses, prefill_row,
+            written, Apart, Engine, FollowsBy, Issuing, PairPools, PairTurns, PrefillHolders,
+            Scratch, ShedOver, UNWRITTEN_ROOM,
         },
         in_process::lists::LentList,
         lease_events,
@@ -66,10 +43,10 @@ use crate::{
             AffinityFacts, Candidate, Constraints, Identity, Phase, PoolFacts, RequestFacts, Role,
             Session, SessionCountedUnder, WireModes, WorkerId,
         },
-        RefusedPlaces, TokenKey,
+        RefusedPlaces,
     },
     stages::Lifecycle,
-    tracking::lease::{Lease, LeaseId, LeaseKind, Side, DISPATCH_TTL},
+    tracking::lease::{Lease, LeaseId, LeaseKind, ReleaseReason, Side, DISPATCH_TTL},
 };
 
 mod partners;
@@ -77,17 +54,13 @@ mod side_shadows;
 
 const HAS_CAPACITY: &str = "has-capacity";
 
-/// True for a `has-capacity` shed. Wait for prefill room and decide again.
-/// On a first decision, this can happen when filtering leaves no prefill and
-/// capacity alone blocked one with an open partner, or when the default picks
-/// a full prefill by load under a hard capacity filter.
+/// True for a `has-capacity` shed: wait for prefill room and decide again.
 #[must_use]
 pub fn prefills_full(decision: &Decision) -> bool {
     matches!(decision, Decision::Shed(shed) if shed.emptied_by == HAS_CAPACITY)
 }
 
-/// Live admission gates by list position. Ask at most once per place per
-/// decision and never reuse an answer in another decision.
+/// Ask at most once per place per decision and never reuse an answer in another decision.
 pub trait PairAdmission: fmt::Debug {
     /// Whether this prefill can take one more request under the host's limit.
     fn has_capacity(&self, prefill: usize) -> bool;
@@ -96,24 +69,19 @@ pub trait PairAdmission: fmt::Debug {
     /// or the request already holds room there.
     fn has_room(&self, decode: usize) -> bool;
 
-    /// Report whether all prefills have capacity and all decodes have room, respectively.
-    /// A true answer must agree with every per-place answer on that side. Report true
-    /// for an ungated side. The default leaves both sides to individual checks.
-    /// A full pass asks once and skips open sides' gates unless reusing draw answers.
+    /// A true answer must agree with every per-place answer on that side; report true for an
+    /// ungated side.
     fn open_sides(&self) -> (bool, bool) {
         (false, false)
     }
 
     /// Borrowed prefill and decode hints from the worker snapshot, in list order.
-    /// A draw uses a hint only for a gate it tests, then checks the live gate.
-    /// `open_sides` requires an authoritative answer independently of these hints.
     fn refused_places(&self) -> (Option<&dyn RefusedPlaces>, Option<&dyn RefusedPlaces>) {
         (None, None)
     }
 }
 
-/// A draw asks only for places whose rows it writes. If it asked any gates,
-/// the whole pass on fallback must reuse those answers and ask for the remaining
+/// If a draw asked any gates, the fallback pass must reuse those answers and ask the remaining
 /// places individually, even if the host could answer a whole side.
 #[derive(Debug, Default)]
 pub(super) struct GatesRead {
@@ -135,7 +103,6 @@ impl GatesRead {
         refused(&self.prefills) || refused(&self.decodes)
     }
 
-    /// A draw asks about few enough places per side for a linear search.
     fn answered(asked: &[(u32, bool)], at: u32) -> Option<bool> {
         let answer = asked.iter().find(|(place, _)| *place == at);
         answer.map(|&(_, has)| has)
@@ -150,6 +117,7 @@ impl GatesRead {
         has
     }
 
+    #[inline(never)]
     fn stamp(
         &self,
         prefills: &mut [Candidate],
@@ -174,42 +142,27 @@ impl GatesRead {
     }
 }
 
-/// Lists lent for one decision. Picks, classes, places and vetoes use positions
-/// in each original list, even when the host restricts just one side.
-/// Supply standing vetoes here if the worker objects lack them. A live or shadow
-/// profile that shows rows to a plugin needs the vetoes in those rows.
-///
-/// Allowed places constrain the request under any spec. There is no fallback
-/// to the full list on a shed. For the gateway selection filter with fallback,
-/// state it as a route rule instead.
+/// Allowed places constrain the request under any spec, with no fallback to the full list on a
+/// shed.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct PairLists<'a> {
     pub prefill: LentList<'a>,
     pub decode: LentList<'a>,
-    /// Each worker's class by list position and the table of compatible classes.
     pub classes: &'a PartnerClasses,
     pub admission: &'a dyn PairAdmission,
     /// Allowed prefill positions in ascending order, without duplicates. `None` allows all.
     pub prefill_places: Option<&'a [u32]>,
-    /// Like [`Self::prefill_places`], independently. A later decode still uses these places
-    /// but looks for the held prefill anywhere in its list.
     pub decode_places: Option<&'a [u32]>,
     /// Prefill vetoes as in [`Constraints::stalled`], ascending and unique. Empty for none.
     pub prefill_stalled: &'a [u32],
-    /// Positions in [`Self::prefill_stalled`] that no rule may unmask.
     pub prefill_held: &'a [u32],
-    /// Like [`Self::prefill_stalled`] for decodes, including a later decode.
-    /// A later call still looks for its held prefill regardless of prefill vetoes.
     pub decode_stalled: &'a [u32],
-    /// The places of [`Self::decode_stalled`] a hold of the host stands on.
     pub decode_held: &'a [u32],
 }
 
 impl<'a> PairLists<'a> {
-    /// Start with all positions allowed (`None`) and no vetoes or holds.
-    /// Set any restrictions per side. This constructor does no validation.
-    /// Use it outside the crate because the struct is non-exhaustive.
+    /// The pair's lists with all positions allowed (`None`) and no vetoes or holds.
     #[inline]
     #[must_use]
     pub const fn of(
@@ -233,22 +186,16 @@ impl<'a> PairLists<'a> {
     }
 }
 
-/// Among these failures, declaration order takes precedence across both sides.
-/// Prefills break ties. [`by_labels`] must preserve this order because
-/// [`decide_records`] checks prefills first.
+/// Declaration order takes precedence across both sides and prefills break ties; [`by_labels`] must
+/// preserve this order because [`decide_records`] checks prefills first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Unmet {
-    /// A numbered decode under labels needs explicit host places to count among.
     Number,
-    /// The binding's labels eliminated the side.
     Labels,
-    /// The demand that eliminated the side's last worker.
     Demand(UnmetDemand),
 }
 
 impl Unmet {
-    /// A number without host places is declined without naming a side.
-    /// Labels and demands name the side they emptied.
     #[cold]
     #[inline(never)]
     fn answer(self, side: PairSide, seed: u64, generation: u64) -> Decision {
@@ -261,9 +208,6 @@ impl Unmet {
     }
 }
 
-/// One list's allowed places, vetoes and holds. Apply binding labels before
-/// role-specific demands. Keep the places a decode number counts separately
-/// (see [`held_to_labels`]) to avoid two extra words per side on every binding.
 #[derive(Clone, Copy, Debug)]
 struct Beside<'a> {
     places: Option<&'a [u32]>,
@@ -277,9 +221,6 @@ impl<'a> Beside<'a> {
         self.places.is_none() && self.stalled.is_empty() && self.held.is_empty()
     }
 
-    /// Intersect the host's places with the precomputed cut for all labels in `mask`.
-    /// An empty list or an explicitly empty selection stays empty for its own
-    /// reason. Only blame labels if they eliminate the last eligible worker.
     fn carrying(self, records: &'a PoolRecords, mask: u64, kept: &'a mut Vec<u32>) -> Self {
         if self.places.is_some_and(<[u32]>::is_empty) || records.is_empty() {
             return self;
@@ -292,9 +233,6 @@ impl<'a> Beside<'a> {
         }
     }
 
-    /// Pass only this role's demands. As in [`single::held_in`], keep the incoming
-    /// selection if all eligible workers qualify. No demand or a list-wide match
-    /// leaves `kept` untouched. Preserve any earlier failure under [`Unmet`].
     #[inline(never)]
     fn meeting(self, records: &PoolRecords, demands: Demands, kept: &'a mut Vec<u32>) -> Self {
         if demands.is_none() || records.all_meet(demands) {
@@ -331,7 +269,6 @@ impl<'a> Beside<'a> {
         }
     }
 
-    /// Clear places and masks for shadows when the live pass supplied no side constraints.
     fn unstated(cx: &Constraints<'a>) -> Constraints<'a> {
         let nothing = Self {
             places: None,
@@ -342,8 +279,6 @@ impl<'a> Beside<'a> {
         nothing.of(cx)
     }
 
-    /// Plugins see row fields. If the live or shadow profile exposes rows to one,
-    /// move vetoes into the rows since the engine declines an external mask there.
     fn written(self, engine: &Engine, model: &str, phase: Phase, rows: &mut [Candidate]) -> Self {
         if self.stalled.is_empty() {
             return self;
@@ -362,10 +297,6 @@ impl<'a> Beside<'a> {
     }
 }
 
-/// Use the nonzero mask from [`Engine::pair_labels_lent`] for the request's binding
-/// or, if none takes it, the model's first pair binding. `asks` means first decision
-/// and numbered decode, respectively. Return whether we supplied places to scratch.
-/// Skip the prefill demand on a decode number or label failure to preserve [`Unmet`] order.
 #[cold]
 #[inline(never)]
 fn by_labels<'a>(
@@ -394,8 +325,6 @@ fn by_labels<'a>(
     ([prefills, decodes], counted.is_some())
 }
 
-/// Decode numbers skip workers that fail decode demands, with or without labels.
-/// If none qualify, keep the original count. The side itself reports the failure.
 fn counting<'a>(
     counted: Option<&'a [u32]>,
     records: &PoolRecords,
@@ -414,11 +343,6 @@ fn counting<'a>(
     held.map_or(counted, |held| held.places)
 }
 
-/// For labelled bindings, count numbered decodes among the host's places before
-/// labels, subject to [`counting`]. The chosen worker must still carry every label.
-/// The pair default for a vetoed pool ignores the number but respects the labels.
-/// Without explicit decode places, reject a number before either label cut.
-/// A later decode skips the prefill cut because that side already ran.
 fn held_to_labels<'a>(
     [prefills, decodes]: [Beside<'a>; 2],
     mask: u64,
@@ -441,8 +365,6 @@ fn held_to_labels<'a>(
 }
 
 impl<'a> PairLists<'a> {
-    /// Prefill then decode. Reject request-level places and masks first (see [`not_decided`]).
-    /// The encode pass can narrow each side to workers admitted for the items.
     pub(super) fn sides_of(&self, cx: &Constraints<'a>) -> [Constraints<'a>; 2] {
         let side = |places, stalled, held| {
             let side = Beside {
@@ -459,9 +381,6 @@ impl<'a> PairLists<'a> {
         ]
     }
 
-    /// Apply the pair's label rule to an encode request. Supply records and buffers
-    /// prefill first. Report the first side emptied by labels, preferring prefill.
-    /// If either list has no workers, return `None` for the pair's no-candidate answer.
     pub(super) fn carrying<'s>(
         &self,
         mask: u64,
@@ -481,7 +400,6 @@ impl<'a> PairLists<'a> {
             unmet: None,
         };
         let sides = [side(self.prefill_places), side(self.decode_places)];
-        // The encode entry itself puts the host's decode places in scratch for numbering.
         let ([prefills, decodes], _) = held_to_labels(sides, mask, records, kept, (true, false));
         let lists = PairLists {
             prefill_places: prefills.places,
@@ -496,10 +414,6 @@ impl<'a> PairLists<'a> {
         Some((lists, left))
     }
 
-    /// Like [`Self::sides_of`] with the same role-specific demands as a pair.
-    /// Supply `kept` in prefill, decode order. An unconstrained role leaves its buffer
-    /// untouched. Errors identify the side and demand that removed its last worker,
-    /// preferring prefill if both fail.
     pub(super) fn sides_meeting<'s>(
         &self,
         cx: &Constraints<'s>,
@@ -520,7 +434,6 @@ impl<'a> PairLists<'a> {
         let prefills = prefills.meeting(prefill, demands.held_by(Role::Prefill), prefill_kept);
         let decodes = side(self.decode_places, self.decode_stalled, self.decode_held);
         let decodes = decodes.meeting(decode, demands.held_by(Role::Decode), decode_kept);
-        // Only demands can set `unmet` on these newly built sides.
         match (prefills.unmet, decodes.unmet) {
             (Some(Unmet::Demand(unmet)), _) => Err((unmet, PairSide::Prefill)),
             (_, Some(Unmet::Demand(unmet))) => Err((unmet, PairSide::Decode)),
@@ -528,25 +441,8 @@ impl<'a> PairLists<'a> {
         }
     }
 
-    /// Pass a prefill request and `now` on the engine's sample clock. An omitted budget
-    /// means unbounded time. For specs that set or read priority, supply the whole band
-    /// in the facts. Its tenant cap applies before admission without reading a priority
-    /// header. A cut counts on a first decision at attempt zero. See [`prefills_full`].
-    ///
-    /// Omit `held` for a first decision. For a later decode, pass the original target.
-    /// A profile that keeps its pick reuses the first decode while it remains a
-    /// partner and passes the profile's filters. A new key, tenant or header cannot
-    /// change the first pick's canary bit. Use the current binding's canary decode
-    /// profile if the bit is set and the binding names one. Otherwise use its own.
-    /// Rebuilding from IDs clears the bit. See `Engine::decide_decode_held` for the first seed.
-    ///
-    /// # Invariants
-    /// - A side reading named signals uses its own list positions in this call's `loads`.
-    ///   Neither side reads signal cells on the request. No snapshot means no signal values.
-    /// - Apply binding labels before hard demands within each side's allowed places.
-    ///   Each role meets its own demands. A later decode applies both rules only to decodes.
-    /// - A demand that eliminates the last worker yields no endpoints under its stage,
-    ///   prefill first on ties. Request-level places are declined even alongside a demand.
+    /// One decision for a pair's prefill `request` at `now` on the engine's sample clock; pass
+    /// `held` only for a later decode.
     pub fn decide(
         &self,
         engine: &InProcess,
@@ -570,8 +466,6 @@ impl<'a> PairLists<'a> {
         decision
     }
 
-    /// Supply the engine's views from both list cells. This entry has no maker
-    /// to supply a token tree and performs no wire check of its own.
     #[expect(
         clippy::too_many_arguments,
         reason = "a pair's own decision over its two lists, and its room"
@@ -613,17 +507,12 @@ impl<'a> PairLists<'a> {
             counted,
             None,
             false,
-            false,
+            AskFlags::NONE,
             NoStep,
             room,
         );
     }
 
-    /// Match [`decided_sizing`] after charging limits. An enforcing limit's refusal
-    /// ends the call. Enforcing load limits take no step here. Under `count-only`,
-    /// take one step at the estimate or, if declined before the columns, afterwards
-    /// at the whole prompt size. Release any booking after the decision since
-    /// there is no lease to end it.
     #[cold]
     #[inline(never)]
     #[expect(
@@ -646,9 +535,9 @@ impl<'a> PairLists<'a> {
         }
         let mut taken = load_limits.hold().enforce.then_some(Step::Go);
         let stepped = StepBy(
-            |facts: &RequestFacts<'_>, prefills: &[AffinityFacts], cx: &Constraints<'_>| {
+            |facts: &RequestFacts<'_>, prefills: &overlap::Column, _: &Constraints<'_>| {
                 hold::once(&mut taken, || {
-                    let left = hold::pair_estimate(engine, load_limits, facts, prefills, cx);
+                    let left = hold::pair_estimate(engine, load_limits, facts, prefills);
                     hold::pair_step(engine, load_limits, facts, None, now, left)
                 })
             },
@@ -666,7 +555,7 @@ impl<'a> PairLists<'a> {
             SessionCountedUnder::default,
             None,
             false,
-            false,
+            AskFlags::NONE,
             stepped,
             room,
         );
@@ -678,11 +567,6 @@ impl<'a> PairLists<'a> {
         drop(taken.unwrap_or_else(behind));
     }
 
-    /// Write the decision into the caller's `room`. For a later decode, pass the target
-    /// and, if available, the first decision with its counted session (see [`counted_as`]).
-    /// `unread` permits skipping the prefill trace's best rows for a placement with
-    /// no trace consumer, sample or issue stage. Decode adds no best row to a pair's
-    /// trace. A request passed by the controller skips worker verdicts.
     #[expect(
         clippy::too_many_arguments,
         reason = "a pair's decision over its two lists, where its caller sends it, its hashes where its making left them out, its shadows' room, its trace's word, its controller's word and its own room"
@@ -695,20 +579,18 @@ impl<'a> PairLists<'a> {
         now: Instant,
         request: &mut Request<'_>,
         (held, decided): (Option<&Target>, Option<&HeldDecision<'_>>),
-        token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+        token_key: impl overlap::SideKeys<'p>,
         hashed: impl FnOnce() -> Option<&'h PromptHashes>,
         sends_to: impl Fn(&Target) -> bool,
         counted: impl FnOnce() -> SessionCountedUnder,
         said: Option<Room<'_, '_>>,
         unread: bool,
-        passed: bool,
+        flags: AskFlags,
         mut stepped: impl PairStep,
         room: &mut Decision,
     ) {
         let (spec, clock) = (&engine.document.spec, &engine.clock);
         let loaded = engine;
-        // Only ask `counted` when the spec reads session counts. Key text is shared,
-        // but session numbers are per side. Without a maker, use the key's text.
         let mut names;
         let [prefill_key, decode_key] = if spec.engine().needs().session_in_flight {
             names = [[0; Session::TEXT_LEN]; 2];
@@ -716,15 +598,22 @@ impl<'a> PairLists<'a> {
         } else {
             [None; 2]
         };
-        let read = || engine.worker_verdicts(&request.facts, &[prefill, decode], loads, now);
-        let verdicts = (!passed).then(read).flatten();
+        let read = || {
+            engine.worker_verdicts(
+                &request.facts,
+                &[prefill, decode],
+                loads,
+                now,
+                held.is_none(),
+            )
+        };
+        let verdicts = (!flags.passed()).then(read).flatten();
         let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key)
             .judged_by(Role::Prefill, verdicts.as_ref())
             .unread(unread);
         request.facts.now_micros = live.now_micros();
         request.facts.budget_micros = super::budget::shown(request.facts.budget_micros);
         let (facts, cx) = (&request.facts, &request.constraints);
-        // See `tried_engines` for retry exclusions by list.
         let tried = if facts.tried.is_empty() {
             None
         } else {
@@ -753,34 +642,34 @@ impl<'a> PairLists<'a> {
             },
         ];
         let decide = |buffers: &mut Buffers, room: &mut Decision| {
-            // Scratch retains the last decision's flag. Set it even when false.
+            // Scratch retains the last decision's flags. Set them even when false.
             buffers.scratch.unread(live.is_unread());
+            buffers.scratch.turnless(flags.turnless());
             let [prefills, decodes] = &mut buffers.rows;
             let (workers, prefill_records) = (prefill.workers(), prefill.records(spec, clock));
             let (decode_workers, decode_records) = (decode.workers(), decode.records(spec, clock));
-            // At rest, fill rows without reading worker objects (see `Live::rested_where`).
-            // A later decode checks only saved prefill availability under the same
-            // published state, since it normally needs just one prefill.
-            let stands = spec.engine().pair_rows_stand(facts);
-            let mut live = live.rested_where(stands, |word| {
-                self.prefill_stalled.is_empty()
-                    && self.decode_stalled.is_empty()
-                    && match held {
-                        Some(_) => prefill_records.stood(word),
-                        None => prefill_records.stands(workers, word),
-                    }
-                    && decode_records.stands(decode_workers, word)
-            });
-            let mut decode_live = live.for_side(Role::Decode, decode_key);
-            // Check `PoolRecords::pair_drawn_now` before asking for sets. Draws require
-            // all prefills to pair with all decodes. Tried workers force a full pass even
-            // without ranks. A gate refusal can pause draws on the prefill list for 100 ms.
+            let mut live = live;
+            let stands = spec.engine().pair_rows_stand(facts)
+                && self.prefill_stalled.is_empty()
+                && self.decode_stalled.is_empty();
             let mut read = None;
             let apart;
             let came = facts.seed;
-            let mut facts = facts;
+            let view = live.decode_kv(spec.engine(), decode_records, facts.model);
+            let measured = view.as_ref().map(|kv| RequestFacts {
+                decode_kv: Some(kv),
+                ..*facts
+            });
+            let mut facts = measured.as_ref().unwrap_or(facts);
             if spec.engine().pairs_drawn()
                 && held.is_none()
+                && {
+                    if stands {
+                        live =
+                            live.rested_where(true, || prefill_records.both_stand(decode_records));
+                    }
+                    true
+                }
                 && PoolRecords::pair_drawn_now(
                     spec.engine(),
                     live.rests(),
@@ -807,6 +696,7 @@ impl<'a> PairLists<'a> {
                 && !spec.engine().needs_for_phase(Phase::Prefill).affinity
                 && !spec.engine().needs_for_phase(Phase::Decode).affinity
             {
+                let decode_live = live.for_side(Role::Decode, decode_key);
                 let (classes, admission) = (self.classes, self.admission);
                 let GatesRead {
                     prefills: asked_prefills,
@@ -841,19 +731,11 @@ impl<'a> PairLists<'a> {
                     [prefills.taken(), decodes.taken()],
                     (&mut buffers.scratch, room),
                 ) else {
-                    // Neither phase reads holders here. Clear both columns and
-                    // record no sent prefixes.
                     buffers.columns.iter_mut().for_each(overlap::Column::rest);
                     return;
                 };
                 if buffers.gates.asked() {
                     read = Some(&buffers.gates);
-                    // Gate calls can change availability on either list.
-                    live = live.rested_where(live.rests(), |word| {
-                        prefill_records.stands(workers, word)
-                            && decode_records.stands(decode_workers, word)
-                    });
-                    decode_live = live.for_side(Role::Decode, decode_key);
                     if buffers.gates.refused() {
                         prefill_records.refused_draw(&fallback, facts.now_micros);
                     }
@@ -866,37 +748,62 @@ impl<'a> PairLists<'a> {
                     facts = &apart;
                 }
             }
-            // At rest, recheck both lists after any intervening host call before
-            // writing rows. Never reuse a single held row or the adjusted decode
-            // rows below for another decision.
+            let counted = held.filter(|_| cx.counted_on_decode).and_then(|h| h.pair);
+            let keep = counted.is_none();
+            let (pk, dk) = (prefill_key.is_some(), decode_key.is_some());
+            let decode_prep =
+                decode_records.prepare_kept((decode_workers, &live), (decodes, dk, keep));
+            let prefill_prep = match held {
+                Some(h) => {
+                    let rows = prefills.taken();
+                    rows.clear();
+                    if let Some(i) = prefill_records.held_place(h.id, h.position) {
+                        rows.extend(prefill_records.fixed().get(i as usize));
+                    }
+                    None
+                }
+                None => Some(prefill_records.prepare_kept((workers, &live), (prefills, pk, true))),
+            };
+            let (p, d) = (prefills.stamp_rows(), decodes.stamp_rows());
+            match read {
+                Some(read) => read.stamp(p, d, self.classes, self.admission),
+                None => stamp(p, d, self.classes, self.admission),
+            }
+            live = live.rested_where(stands, || prefill_records.both_stand(decode_records));
+            let named;
+            let d_live = if verdicts.is_some() || pk || dk {
+                named = live.for_side(Role::Decode, decode_key);
+                &named
+            } else {
+                &live
+            };
+            // Never reuse a single held row or the adjusted decode rows below for another decision.
             let turns = spec.engine().turns_a_set();
-            let (prefills, prefill_facts) = match held {
-                Some(held) => held_prefill(prefill_records, workers, &live, held, prefills.taken()),
-                None => {
-                    let written = prefill_records.write_kept(workers, &live, prefills);
+            let (prefills, prefill_reported) = match prefill_prep {
+                None => (
+                    held_prefill(prefill_records, workers, &live, prefills.taken()),
+                    false,
+                ),
+                Some(prep) => {
+                    let (written, reported) =
+                        prefill_records.finish_kept((workers, &live), prefills, prep);
                     if turns {
                         let scratch = &mut buffers.scratch;
-                        prefill_records.say_whole_side(PairSide::Prefill, written.0, scratch);
+                        prefill_records.say_whole_side(PairSide::Prefill, written, scratch);
                     }
-                    written
+                    (written, reported)
                 }
             };
-            let counted = held
-                .filter(|_| cx.counted_on_decode)
-                .and_then(|held| held.pair);
-            let (decodes, decode_facts) = match counted {
-                Some(_) => decode_records.write(decode_workers, &decode_live, decodes.taken()),
-                None => {
-                    let written = decode_records.write_kept(decode_workers, &decode_live, decodes);
-                    if turns {
-                        let scratch = &mut buffers.scratch;
-                        decode_records.say_whole_side(PairSide::Decode, written.0, scratch);
-                    }
-                    written
-                }
+            let (decodes, decode_reported) =
+                decode_records.finish_kept((decode_workers, d_live), decodes, decode_prep);
+            if keep && turns {
+                decode_records.say_whole_side(PairSide::Decode, decodes, &mut buffers.scratch);
+            }
+            let pool = match held {
+                None => prefill_records.facts(&live, prefill_reported),
+                Some(_) => decode_records.facts(d_live, decode_reported),
             };
-            // Exclude the request from the original decode's in-flight count
-            // if counted there. Its worker may have moved within the list.
+            // The counted decode's worker may have moved within the list.
             if let Some(first) = counted {
                 let is_first = |row: &Candidate| row.id == first.decode_id;
                 let place = Some(first.decode_position as usize)
@@ -904,7 +811,6 @@ impl<'a> PairLists<'a> {
                     .or_else(|| decodes.iter().position(is_first));
                 if let Some(row) = place.and_then(|place| decodes.get_mut(place)) {
                     row.in_flight = row.in_flight.saturating_sub(1);
-                    // With a held decision, subtract only from its counted session.
                     // A changed binding or spec may give this call another key.
                     let counted_under =
                         |lent: &HeldDecision<'_>| lent.decode.session == decode_session(facts);
@@ -913,17 +819,12 @@ impl<'a> PairLists<'a> {
                     }
                 }
             }
-            match read {
-                Some(read) => read.stamp(prefills, decodes, self.classes, self.admission),
-                None => stamp(prefills, decodes, self.classes, self.admission),
-            }
             let (engine, scratch) = (spec.engine(), &mut buffers.scratch);
             let cut;
             let lending;
             let lent = if loaded.document.asks_ahead {
                 let labelled = loaded.document.holds_labels;
                 if labelled && prefill.asks_ahead(spec, facts.model, Phase::Prefill) {
-                    // Lend a binding hit through the decision, even if it has no labels.
                     let mut stated = None;
                     let mask = engine.pair_labels_lent(facts, &mut stated);
                     lending = stated;
@@ -955,13 +856,9 @@ impl<'a> PairLists<'a> {
                     .map(|side| side.as_ref().and_then(HeldCells::cells)),
                 None => [None; 2],
             };
-            // Pass the surviving places with demands cleared. Neither path sets
-            // `PairPools::part`. The gateway also judges the remaining workers when
-            // one worker on the list uses the request's wire.
             let spent;
             let (cx, prefill_side, decode_side) = match cut {
                 Some(([prefill_side, decode_side], counted)) => {
-                    // `counted` tells the decision to read numbering places from scratch.
                     spent = Constraints {
                         demands: Demands::default(),
                         counted,
@@ -1007,8 +904,6 @@ impl<'a> PairLists<'a> {
                 None => prefill_side.written(engine, facts.model, Phase::Prefill, prefills),
                 Some(_) => prefill_side,
             };
-            // Share the live constraints with shadows. A later decode needs only
-            // the decode side's constraints because the prefill already ran.
             let (prefill_own, decode_own);
             let stated = match held {
                 None if prefill_side.states_nothing() && decode_side.states_nothing() => None,
@@ -1024,21 +919,30 @@ impl<'a> PairLists<'a> {
                 }
             };
             let unmet = [prefill_side.unmet, decode_side.unmet];
-            // Read class tables separately for the live decision and shadows
-            // to avoid retaining them across the decision.
             let lists = PairPools {
                 prefills,
                 decodes,
                 prefill_signal_cells,
                 decode_signal_cells,
+                prefill_places: if held.is_none() {
+                    prefill_records.places_by_id()
+                } else {
+                    None
+                },
+                decode_places: decode_records.places_by_id(),
+                classes: Some(self.classes),
                 ..PairPools::default()
             };
+            let p = stated
+                .map_or(cx.places, |s| s[0].places)
+                .filter(|_| stepped.sizes());
+            let places = overlap::Eligible::from_places(p, prefill_records);
             let over_columns = |scratch: &mut Scratch,
-                                prefill_column: &[AffinityFacts],
+                                prefill_column: &overlap::Column,
                                 decode_column: &[AffinityFacts],
                                 room: &mut Decision| {
                 let pools = PairPools {
-                    prefill_affinity: prefill_column,
+                    prefill_affinity: prefill_column.rows(),
                     decode_affinity: decode_column,
                     table: self.classes.table(),
                     first: self.classes.first(),
@@ -1051,7 +955,7 @@ impl<'a> PairLists<'a> {
                             *room = answer;
                             return;
                         }
-                        let (sides, pool) = ((cx, sides), &prefill_facts);
+                        let (sides, pool) = ((cx, sides), &pool);
                         decide_records(engine, facts, sides, unmet, pool, pools, scratch, room);
                         if facts.seed != came {
                             match room {
@@ -1063,9 +967,8 @@ impl<'a> PairLists<'a> {
                     }
                     Some(held) => {
                         let side = (cx, stated.map_or(cx, |[_, decodes]| decodes), unmet[1]);
-                        let pool = &decode_facts;
                         *room =
-                            decide_decode_records(engine, facts, side, pool, pools, held, scratch);
+                            decide_decode_records(engine, facts, side, &pool, pools, held, scratch);
                     }
                 }
             };
@@ -1074,17 +977,13 @@ impl<'a> PairLists<'a> {
             } else {
                 engine.prefill_holders(facts)
             };
-            // When request matching selects a prefill profile that reads no holders,
-            // skip its column and record no prefill send. A later decode reads only
-            // its own column. Only a first pick can state overlap, for prefill alone.
             let mut said = said;
             let turned = |scratch: &mut Scratch,
                           decision: &mut Decision,
                           prefill_column: &[AffinityFacts],
                           decode_column: &[AffinityFacts]| {
-                // Ask eligible shadows on the live inputs before changing scratch
-                // or recording sent prefixes. Borrow the room for callbacks inside
-                // a tree walk. See `ask_sides`.
+                // Ask eligible shadows on the live inputs before changing scratch or recording sent
+                // prefixes.
                 if let Some((said, lends)) = said.as_mut() {
                     if scratch.sides_shadowed() {
                         let pools = PairPools {
@@ -1094,12 +993,8 @@ impl<'a> PairLists<'a> {
                             first: self.classes.first(),
                             ..lists
                         };
-                        let pool = match held {
-                            None => &prefill_facts,
-                            Some(_) => &decode_facts,
-                        };
                         let (request, sides) = ((facts, *lends), (cx, stated));
-                        let read = (pool, &pools);
+                        let read = (&pool, &pools);
                         ask_sides(loaded, request, sides, read, held, decision, scratch, said);
                     }
                 }
@@ -1107,7 +1002,6 @@ impl<'a> PairLists<'a> {
                     let column = Feed::Column(prefill_column);
                     overlap::state(decision, column, facts, spec.block_size());
                 }
-                // If the decode stays put, preserve who placed it before recording the send.
                 if let (Decision::Pick(pick), Some(held)) =
                     (decision, held.and_then(|held| held.pair))
                 {
@@ -1116,8 +1010,6 @@ impl<'a> PairLists<'a> {
             };
             let first =
                 (holders != PrefillHolders::Unnamed).then_some(|| listed(prefill, prefill_records));
-            // Only the tree path may ask `hashed` for the whole list of omitted
-            // block hashes when a side ends up walking no tree.
             if TREES {
                 *room = overlap::decide_in_trees(
                     &loaded.affinity,
@@ -1125,7 +1017,7 @@ impl<'a> PairLists<'a> {
                     facts,
                     first,
                     || listed(decode, decode_records),
-                    &mut buffers.columns,
+                    (&mut buffers.columns, places),
                     scratch,
                     token_key,
                     hashed,
@@ -1141,8 +1033,9 @@ impl<'a> PairLists<'a> {
                 facts,
                 first,
                 || listed(decode, decode_records),
-                &mut buffers.columns,
+                (&mut buffers.columns, places),
                 scratch,
+                token_key,
                 &sends_to,
                 over_columns,
                 turned,
@@ -1152,9 +1045,8 @@ impl<'a> PairLists<'a> {
         BUFFERS.with(|buffers| match buffers.try_borrow_mut() {
             Ok(mut buffers) => {
                 buffers.scratch.no_whole_sides();
+                buffers.scratch.set_decode_turn(None);
                 decide(&mut buffers, room);
-                // Clear `Turnless` before issue. An issue stage may place another request here.
-                buffers.scratch.turnless([false; 2]);
             }
             // A nested decision needs separate buffers and a separate shed result.
             Err(_) => {
@@ -1169,21 +1061,14 @@ impl<'a> PairLists<'a> {
     }
 }
 
-/// When [`hold::pair_inside`] selects sizing by tokens left to prefill,
-/// use the first decision's prefill column and allowed prefill places (`cx`).
-/// Take the step before any stage. A ticket or refusal ends the decision
-/// without running stages. Other pairs use [`NoStep`].
 pub(super) trait PairStep {
     fn take(
         &mut self,
         facts: &RequestFacts<'_>,
-        prefills: &[AffinityFacts],
+        prefills: &overlap::Column,
         cx: &Constraints<'_>,
     ) -> Option<Decision>;
 
-    /// A sizing step implies that the profile reads prefill holders. Encode can
-    /// then call [`overlap::state`] without checking the profile. Other encode
-    /// decisions must check, as pairs do.
     #[inline(always)]
     fn sizes(&self) -> bool {
         false
@@ -1197,7 +1082,7 @@ impl PairStep for NoStep {
     fn take(
         &mut self,
         _: &RequestFacts<'_>,
-        _: &[AffinityFacts],
+        _: &overlap::Column,
         _: &Constraints<'_>,
     ) -> Option<Decision> {
         None
@@ -1208,13 +1093,13 @@ pub(super) struct StepBy<F>(pub(super) F);
 
 impl<F> PairStep for StepBy<F>
 where
-    F: FnMut(&RequestFacts<'_>, &[AffinityFacts], &Constraints<'_>) -> Option<Decision>,
+    F: FnMut(&RequestFacts<'_>, &overlap::Column, &Constraints<'_>) -> Option<Decision>,
 {
     #[inline(always)]
     fn take(
         &mut self,
         facts: &RequestFacts<'_>,
-        prefills: &[AffinityFacts],
+        prefills: &overlap::Column,
         cx: &Constraints<'_>,
     ) -> Option<Decision> {
         (self.0)(facts, prefills, cx)
@@ -1235,10 +1120,6 @@ pub(super) fn listed<'a>(side: &'a PoolMembers, records: &'a PoolRecords) -> ove
     }
 }
 
-/// Keep the host's tried IDs first. Add workers sharing a tried engine within
-/// each list (two for pairs, three for encode). See [`PoolRecords::tried_engines`]
-/// for missing and duplicate IDs. `None` means no list has a multi-worker engine.
-/// Return the vector to [`single::TRIED`] after the decision to reuse its capacity.
 #[cold]
 #[inline(never)]
 pub(super) fn tried_engines(
@@ -1251,35 +1132,27 @@ pub(super) fn tried_engines(
     PoolRecords::tried_engines(records, tried, || single::TRIED.take())
 }
 
-/// Read just the held prefill if possible. Reading another worker can move
-/// its breaker from open to half-open at timeout. If the lookup or read fails
-/// (e.g. a departed worker or duplicate ID), look for it in the full write.
+/// Read only the held prefill in O(1) via [`PoolRecords::held_place`]. Reading another
+/// worker can move its breaker from open to half-open at timeout.
 #[inline(never)]
-fn held_prefill<'a, 'f>(
-    records: &'f PoolRecords,
+fn held_prefill<'a>(
+    records: &PoolRecords,
     workers: &[Arc<dyn Worker>],
-    live: &Live<'f>,
-    held: &Target,
+    live: &Live<'_>,
     rows: &'a mut Vec<Candidate>,
-) -> (&'a mut [Candidate], PoolFacts<'f>) {
-    let place = records.place_of(held.id);
-    match place.and_then(|place| records.read(workers, live, place)) {
-        Some(row) => {
-            rows.clear();
-            rows.push(row);
-            (rows.as_mut_slice(), PoolFacts::default())
+) -> &'a mut [Candidate] {
+    if let Some(row) = rows.first_mut() {
+        let (class, capacity) = (row.pair_class, row.has_capacity);
+        if let Some(mut fresh) = records.read(workers, live, row.position) {
+            (fresh.pair_class, fresh.has_capacity) = (class, capacity);
+            *row = fresh;
         }
-        None => records.write(workers, live, rows),
     }
+    rows.as_mut_slice()
 }
 
-/// Thread-local storage shared by pair and encode decisions, prefill first.
-/// [`KeptRows`] can survive across decisions on the same list. Taking the
-/// underlying rows invalidates that reuse. Place buffers grow to fit each
-/// side. Read only those written for this request, since an unconstrained
-/// side can leave old results in place. The third `carrying` buffer holds
-/// encoder places or, for a labelled pair with a numbered decode, the
-/// numbering places narrowed by decode demands.
+/// Read only place buffers written for this request, since an unconstrained side can leave old
+/// results in place.
 #[derive(Debug, Default)]
 pub(super) struct Buffers {
     pub(super) rows: [KeptRows; 2],
@@ -1295,33 +1168,7 @@ thread_local! {
     pub(super) static BUFFERS: RefCell<Buffers> = RefCell::new(Buffers::default());
 
     static SAID_APART: Cell<Option<ShedOver>> = const { Cell::new(None) };
-}
-
-/// Suppress list turns per side on a first pair or encode placement nobody
-/// can take. Clear the flags before issue and on unwind. A nested call while
-/// the thread's buffers are borrowed uses its own buffers and takes normal turns.
-pub(super) struct Turnless(());
-
-impl Turnless {
-    /// Pass prefill first, as in [`Engine::pair_sides_turn_a_set`].
-    pub(super) fn said(sides: [bool; 2]) -> Self {
-        Self::state(sides);
-        Self(())
-    }
-
-    fn state(sides: [bool; 2]) {
-        BUFFERS.with(|buffers| {
-            if let Ok(mut buffers) = buffers.try_borrow_mut() {
-                buffers.scratch.turnless(sides);
-            }
-        });
-    }
-}
-
-impl Drop for Turnless {
-    fn drop(&mut self) {
-        Self::state([false; 2]);
-    }
+    static SAID_APART_TURN: Cell<PairTurns> = const { Cell::new((None, None)) };
 }
 
 /// Save a nested decision's shed result before its private scratch goes away.
@@ -1329,11 +1176,11 @@ impl Drop for Turnless {
 #[inline(never)]
 pub(super) fn said_apart(scratch: &Scratch) {
     SAID_APART.set(scratch.shed_over());
+    SAID_APART_TURN.set(scratch.pair_turns());
 }
 
-/// Read only after a pair or encode saturation shed or an encode shed under
-/// the places name, before any other call on this thread. An answer before
-/// the decision can leave the previous result. See [`said_apart`] for nested calls.
+/// Read only after a pair or encode saturation shed or an encode shed under the places name, before
+/// any other call on this thread.
 pub(super) fn shed_over() -> Option<ShedOver> {
     BUFFERS.with(|buffers| match buffers.try_borrow() {
         Ok(buffers) => buffers.scratch.shed_over(),
@@ -1341,10 +1188,41 @@ pub(super) fn shed_over() -> Option<ShedOver> {
     })
 }
 
-/// Use original list positions even for a lone held prefill. Missing classes
-/// default to zero, which pairs with nobody. The stock pair spec filters on
-/// `has-capacity` and `has-room`. See [`PairAdmission::open_sides`] for whole sides.
+pub(super) fn pair_turns() -> Option<PairTurns> {
+    Result::ok(BUFFERS.try_with(|buffers| match buffers.try_borrow() {
+        Ok(buffers) => buffers.scratch.pair_turns(),
+        Err(_) => SAID_APART_TURN.get(),
+    }))
+}
+
+fn restore_pair_turns(turns: PairTurns) {
+    let _ = BUFFERS.try_with(|buffers| match buffers.try_borrow_mut() {
+        Ok(mut buffers) => buffers.scratch.set_pair_turns(turns),
+        Err(_) => SAID_APART_TURN.set(turns),
+    });
+}
+
+struct PairTurnsGuard(Option<PairTurns>);
+
+impl Drop for PairTurnsGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if let Some(turns) = self.0 {
+            restore_pair_turns(turns);
+        }
+    }
+}
+
+/// A host callback or a synchronous `Waker` in `run` can place another request on this thread,
+/// and that decision resets the turns the placing call reads once `run` returns.
 #[inline(always)]
+pub(super) fn keeping_turns<T>(engine: &Engine, run: impl FnOnce() -> T) -> T {
+    let _saved = PairTurnsGuard(engine.some_take_turns().then(pair_turns).flatten());
+    run()
+}
+
+/// Missing classes default to zero, which pairs with nobody.
+#[inline(never)]
 pub(super) fn stamp(
     prefills: &mut [Candidate],
     decodes: &mut [Candidate],
@@ -1413,10 +1291,8 @@ fn stamp_with(
     }
 }
 
-/// No stage here takes a subset hint. Records lack demand facts, so pair and
-/// encode passes must resolve demands first. Reject any that reach the records
-/// to avoid placing outside the demand. One set of request places cannot
-/// describe two lists.
+/// Records lack demand facts, so reject any demands that reach them to avoid placing outside the
+/// demand.
 fn not_narrowed_by(cx: &Constraints<'_>) -> Option<(ShedReason, &'static str)> {
     match cx.subset_hint {
         Some(0) => Some((ShedReason::NoEndpoints, SUBSET_HINT)),
@@ -1427,9 +1303,6 @@ fn not_narrowed_by(cx: &Constraints<'_>) -> Option<(ShedReason, &'static str)> {
     }
 }
 
-/// Reject request masks after [`not_narrowed_by`]. Only per-list masks have
-/// unambiguous positions. Apply the same rule to the first encode pass and
-/// its later decode.
 pub(super) fn not_decided(cx: &Constraints<'_>) -> Option<(ShedReason, &'static str)> {
     let masked = !cx.stalled.is_empty() || !cx.held.is_empty();
     let declined = (ShedReason::PolicyDeclined, single::PLACES);
@@ -1444,10 +1317,6 @@ pub(super) fn decode_session(facts: &RequestFacts<'_>) -> Session {
     .session()
 }
 
-/// Override the first decision's decode session with the load guard's key
-/// fingerprint (`0` for none) under the request's model. The guard may count
-/// the route's key when the decision named none. Without an override, lend
-/// the original decision directly.
 pub(super) fn counted_as<'a>(
     held: &HeldDecision<'a>,
     facts: &RequestFacts<'_>,
@@ -1465,10 +1334,6 @@ pub(super) fn counted_as<'a>(
     HeldDecision { decode, ..*held }
 }
 
-/// Supply stamped rows, prefill pool facts and each side's constraints, using
-/// the request's when neither side states places or masks. An empty list means
-/// no pair. If the shed names a side, prefer the empty prefill list over decode.
-/// Check request refusals before [`Unmet`] on nonempty lists.
 #[expect(
     clippy::too_many_arguments,
     reason = "a pair's records, each side's constraints, what keeps a side from them, and the room"
@@ -1504,11 +1369,6 @@ fn decide_records(
     engine.decide_pair_into(facts, pool, pools, prefill_cx, decode_cx, scratch, room);
 }
 
-/// Build both leases before notifying stages under one catch, prefill first.
-/// A stage panic increments [`InProcess::unheard`] and skips the rest of that
-/// notification and any pending decode notification in the same catch.
-/// The guard still reports dispatch and end for issued sides. A decision
-/// panic instead costs the request its decision (see [`InProcess::caught`]).
 #[inline(always)]
 fn issue_caught(
     own: Loaded<'_, '_>,
@@ -1520,12 +1380,12 @@ fn issue_caught(
     let (lease, decode, session) = first_sides(facts, decision, id)?;
     let engine = own.document.spec.engine();
     let told = first_told(decision, later);
-    own.word_caught(|| tell_first(engine, &lease, &decode, decision, told));
+    keeping_turns(engine, || {
+        own.word_caught(|| tell_first(engine, &lease, &decode, decision, told))
+    });
     Some((lease, session))
 }
 
-/// Return the prefill lease for the guard, the decode lease for notification
-/// and the decode session for later events. No pair means no issue.
 #[inline(always)]
 fn first_sides(
     facts: &RequestFacts<'_>,
@@ -1553,8 +1413,6 @@ fn first_sides(
     Some((lease, decode, session))
 }
 
-/// Check session placement independently per side. Defer notification
-/// for a later decode until its own issue.
 #[inline]
 fn first_told(decision: &Decision, later: bool) -> [bool; 2] {
     [
@@ -1586,12 +1444,8 @@ fn tell_first(
     }
 }
 
-/// Request constraints, decode constraints (the same if no decode places
-/// or mask are stated) and any [`Unmet`] on that side.
 type DecodeSide<'c, 'a> = (&'c Constraints<'a>, &'c Constraints<'a>, Option<Unmet>);
 
-/// Supply stamped rows and decode pool facts. Use only the decode mask and
-/// places since the held prefill already ran.
 fn decide_decode_records(
     engine: &Engine,
     facts: &RequestFacts<'_>,
@@ -1612,8 +1466,7 @@ fn decide_decode_records(
     decode_records(engine, &at_decode, side, pool, pools, held, scratch)
 }
 
-/// The lent binding is tied to the facts' address. Lend it to the decode
-/// copy as well and keep the guard until the entry returns.
+/// The lent binding is tied to the facts' address; keep the guard until the entry returns.
 #[cold]
 #[inline(never)]
 fn decode_lent(
@@ -1629,9 +1482,6 @@ fn decode_lent(
     decode_records(engine, facts, side, pool, pools, held, scratch)
 }
 
-/// With decode-phase facts and a resolved profile, `prefill-gone` precedes
-/// constraint and [`Unmet`] failures. Keep a nonempty prefill list even with
-/// no decodes so the engine can distinguish missing partners.
 #[inline(always)]
 fn decode_records(
     engine: &Engine,
@@ -1642,7 +1492,7 @@ fn decode_records(
     held: Held<'_>,
     scratch: &mut Scratch,
 ) -> Decision {
-    let prefill = held.id;
+    let prefill = (held.id, held.position);
     let follows = FollowsBy::Pair(under_canary(held));
     if pools.prefills.is_empty() {
         let none = PoolFacts {
@@ -1652,7 +1502,7 @@ fn decode_records(
         let (no_lists, held) = (PairPools::default(), (prefill, None, follows));
         return engine.decode_again(facts, &none, no_lists, held, cx, scratch);
     }
-    let listed = || pools.prefills.iter().any(|row| row.id == prefill);
+    let listed = || prefill_row(pools.prefills, prefill).is_some();
     if let Some((reason, stage)) = not_decided(cx).filter(|_| listed()) {
         return shed(reason, stage, facts.seed, pool.generation);
     }
@@ -1663,11 +1513,8 @@ fn decode_records(
     engine.decode_again(facts, pool, pools, held, decode_cx, scratch)
 }
 
-/// The target taken from the first pick, including both workers and the
-/// canary choice. See [`PairLists::decide`] for the rule across spec changes.
 pub(super) type Held<'a> = &'a Target;
 
-/// The later decode and its shadow both follow the held choice.
 #[inline]
 pub(super) fn under_canary(held: &Target) -> bool {
     held.pair
@@ -1678,20 +1525,25 @@ fn first_decode(held: &Target) -> Option<(WorkerId, u16)> {
     held.pair.map(|pair| (pair.decode_id, pair.decode_dp_rank))
 }
 
-/// Issue a later decode under the prefill's lease ID and generation.
-/// Use the call time (`now_micros`) for issue notifications and send counts.
-/// The returned lease and later events keep the first decision's time.
-/// If this pick's session rule hides the decode from the profile, still
-/// issue the lease but skip stage notifications and send counts at issue.
-/// Otherwise the current engine counts the send before stages hear it,
-/// even for an older lease. See [`tell_first`] for dispatch accounting.
-/// Return `None` without a pair.
+fn credit_decode(
+    (counts, issued): (&Engine, &Lease),
+    decision: &Decision,
+    booked: Option<lease_events::BookingKey>,
+) {
+    if let Some(target) = lease_events::decode_target(decision) {
+        match booked {
+            Some(key) => counts.decode_issued_booked(issued, &target, || true, key),
+            None => counts.decode_issued(issued, &target, || true),
+        }
+    }
+}
+
 pub(super) fn issue_decode(
     counts: &Engine,
     engine: impl Issuing,
     facts: &RequestFacts<'_>,
     decision: &Decision,
-    prefill: &Lease,
+    (prefill, booked): (&Lease, Option<lease_events::BookingKey>),
     now_micros: u64,
 ) -> Option<Lease> {
     let decode = decode_side(facts, decision, prefill)?;
@@ -1700,9 +1552,7 @@ pub(super) fn issue_decode(
             issued_micros: now_micros,
             ..decode
         };
-        if let Some(target) = lease_events::decode_target(decision) {
-            counts.decode_issued(&issued, &target, || true);
-        }
+        credit_decode((counts, &issued), decision, booked);
         engine.decision_issued(&issued, decision);
     }
     Some(decode)
@@ -1719,22 +1569,33 @@ fn decode_side(facts: &RequestFacts<'_>, decision: &Decision, prefill: &Lease) -
     })
 }
 
-/// As in [`issue_caught`], a stage panic skips later listeners but preserves
-/// the send count, pick and guard obligations. Rebuild the lease in that case.
 fn issue_decode_caught(
     own: Loaded<'_, '_>,
     engine: impl Issuing,
     facts: &RequestFacts<'_>,
     decision: &Decision,
-    prefill: &Lease,
+    prefill: (&Lease, Option<lease_events::BookingKey>),
 ) -> Option<Lease> {
     let (counts, now) = (own.document.spec.engine(), facts.now_micros);
     let told = own.word_caught(|| issue_decode(counts, engine, facts, decision, prefill, now));
-    told.unwrap_or_else(|| decode_side(facts, decision, prefill))
+    told.unwrap_or_else(|| decode_side(facts, decision, prefill.0))
 }
 
-/// Notify only the issuing generation's stages. Use this path for all decode
-/// issues if an admission keeps bookings. For a current lease, end the decode
+fn decode_held(own: Loaded<'_, '_>, first: &Decision, lease: &Lease, current: bool, heard: bool) {
+    let (doc, engine) = (own.document, own.document.spec.engine());
+    if current && doc.settles {
+        hold::decode_taken_charged(own, first, lease, !heard);
+    } else if heard {
+        if current || !engine.admitted().is_some_and(|a| a.reads_sends()) {
+            hold::decode_taken(own, first, lease);
+        }
+    } else {
+        hold::decode_kept(own, first, lease);
+    }
+}
+
+/// Notify only the issuing generation's stages on direct (`DEFER = false`) decode
+/// calls; deferred calls use [`commit_decode`]. In the lease's own document, end the decode
 /// booking if send counts take it at issue. A side hidden from its profile by
 /// a session rule stays booked until send. With token limits, also record the
 /// current generation's issue for settlement.
@@ -1748,36 +1609,100 @@ fn issue_decode_apart(
     lease: &Lease,
 ) -> Option<Lease> {
     let document = own.document;
-    if lease.generation != document.spec.generation() {
+    let current = lease.generation == document.spec.generation();
+    let engine = document.spec.engine();
+    let booked = lease_events::booked(first, lease).map(|key| (lease.generation, key));
+    let issued = if current {
+        issue_decode_caught(own, Apart(engine), facts, decision, (lease, booked))
+    } else {
         let stood = document.stood_at(lease.generation);
-        return issue_decode_caught(own, stood, facts, decision, lease);
-    }
-    let engine = Apart(document.spec.engine());
-    let issued = issue_decode_caught(own, engine, facts, decision, lease);
+        issue_decode_caught(own, stood, facts, decision, (lease, booked))
+    };
     if issued.is_some() {
-        if document.settles {
-            let kept = !lease_events::stages_hear(decision, Side::Decode);
-            hold::decode_taken_charged(own, first, lease, kept);
-        } else if lease_events::stages_hear(decision, Side::Decode) {
-            hold::decode_taken(own, first, lease);
-        } else {
-            hold::decode_kept(own, first, lease);
-        }
+        let heard = lease_events::stages_hear(decision, Side::Decode);
+        decode_held(own, first, lease, current, heard);
+        own.word_caught(|| own.wake_owed(document));
     }
     issued
 }
 
-/// Decide without taking an ID, issuing a lease or notifying stages of issue.
-/// The caller handles admission before a first decision and before any hold.
-/// For a later decode, pass the target the pair holds. If the request restricts
-/// wires, supply compatible lists (see [`decide_with`]). Both use this call's `loads`.
-///
-/// `sends_to` tests whether the caller takes a target. See [`overlap::decide_by_columns`]
-/// for which sides record the first accepted target. A later decode can add a send
-/// without removing the first entry. Both sides share the model's record and bound.
-/// `counted` names the worker's session count (see [`PairLists::decide_sides`]).
-/// Lend `said` for the caller to count shadows via [`Loaded::count_sides`].
-/// Without room no shadows run. For a later decode pass on any room supplied.
+#[cold]
+#[inline(never)]
+fn issue_decode_stages(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    decision: &Decision,
+    prefill: &Lease,
+) -> Option<Lease> {
+    let decode = decode_side(facts, decision, prefill)?;
+    if lease_events::stages_hear(decision, Side::Decode) {
+        let issued = Lease {
+            issued_micros: facts.now_micros,
+            ..decode
+        };
+        let doc = own.document;
+        own.word_caught(|| {
+            if prefill.generation == doc.spec.generation() {
+                doc.spec.engine().decision_issued(&issued, decision);
+            } else {
+                doc.stood_at(prefill.generation)
+                    .decision_issued(&issued, decision);
+            }
+        });
+    }
+    Some(decode)
+}
+
+/// Completes a decode call decided under `DEFER` once its walk accepts; a rejected walk calls
+/// [`release_decode`] instead, under the same document.
+#[cold]
+#[inline(never)]
+pub(super) fn commit_decode(
+    own: Loaded<'_, '_>,
+    answer: &DecideOutcome,
+    (first, lease): (&Decision, &Lease),
+    now_micros: u64,
+) {
+    let Some(leased) = answer.lease else { return };
+    let (doc, engine, decision) = (own.document, own.document.spec.engine(), &answer.decision);
+    let in_line = lease.generation == doc.tells_in_line();
+    let heard = lease_events::stages_hear(decision, Side::Decode);
+    if heard {
+        let issued = Lease {
+            issued_micros: now_micros,
+            ..leased.lease
+        };
+        let booked = (!in_line)
+            .then(|| lease_events::booked(first, lease).map(|key| (lease.generation, key)))
+            .flatten();
+        own.word_caught(|| credit_decode((engine, &issued), decision, booked));
+    }
+    if !in_line {
+        let current = lease.generation == doc.spec.generation();
+        own.word_caught(|| decode_held(own, first, lease, current, heard));
+    }
+    own.word_caught(|| own.decode_listed(answer));
+    if !in_line {
+        own.word_caught(|| own.wake_owed(doc));
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn release_decode(own: Loaded<'_, '_>, unsent: &HeldDecision<'_>) {
+    let Some(decode) = lease_events::decode_lent(unsent) else {
+        return;
+    };
+    let (doc, reason) = (own.document, ReleaseReason::CommitFailed);
+    own.word_caught(|| match unsent.lease.generation == doc.spec.generation() {
+        true if doc.hears_leases() => doc.spec.engine().released(&decode, reason),
+        true => {}
+        false => doc
+            .stood_at(unsent.lease.generation)
+            .released(&decode, reason),
+    });
+}
+
 #[inline]
 #[expect(
     clippy::too_many_arguments,
@@ -1790,19 +1715,19 @@ pub(super) fn decide<'p>(
     target: Option<&Target>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
     said: Option<Room<'_, '_>>,
 ) -> Decision {
-    // The host's maker supplied hashes and the caller may read the trace.
     let hashed = overlap::no_list;
     let held = (target, None);
     let mut decision = undecided();
     let room = &mut decision;
+    let flags = AskFlags::NONE;
     decide_with(
         own, lists, request, held, loads, now, token_key, hashed, sends_to, counted, said, false,
-        false, NoStep, room,
+        flags, NoStep, room,
     );
     debug_assert!(written(&decision), "{UNWRITTEN_ROOM}");
     decision
@@ -1817,14 +1742,6 @@ pub(super) fn unanswered() -> DecideOutcome {
     }
 }
 
-/// For unleased first decisions, return an enforcing limit's refusal in
-/// place of the decision. Pass `WireModes::NONE` if wires cannot cause a refusal.
-/// See [`admitted::pair_unleased`] for charging and judging. No lease end
-/// adjusts token charges. A `count-only` booking uses remaining room and ends
-/// immediately. Entries that hold requests handle those holds separately.
-/// Column sizing uses [`PairLists::decide_sizing_over`] instead.
-/// A controller uses its own admission entry to keep charges for filing.
-/// Its pair sides have no load limit that requires column sizing.
 #[inline(always)]
 pub(super) fn judge_first(
     own: Loaded<'_, '_>,
@@ -1845,27 +1762,25 @@ pub(super) fn judge_first(
     None
 }
 
-/// Reject disallowed wires on either list before the lists' decision.
-/// No profile ran on such a refusal, so there is no shadow.
 #[inline]
 #[expect(
     clippy::too_many_arguments,
     reason = "a pair's decision as its entries ask it, its shadows' room, its trace's word, its controller's word and its own room"
 )]
-fn decide_with<'p, 'h>(
+pub(super) fn decide_with<'p, 'h>(
     own: Loaded<'_, '_>,
     lists: &PairLists<'_>,
     request: &mut Request<'_>,
     held: (Option<&Target>, Option<&HeldDecision<'_>>),
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
     said: Option<Room<'_, '_>>,
     unread: bool,
-    passed: bool,
+    flags: AskFlags,
     stepped: impl PairStep,
     room: &mut Decision,
 ) {
@@ -1876,13 +1791,12 @@ fn decide_with<'p, 'h>(
         *room = single::declined(own, request, WIRES);
         return;
     }
-    // Only token-block hashes can use a tree lent by the host.
     let (prefill, decode) = (sides.0.affinity(), sides.1.affinity());
     let kind = request.facts.hash_kind;
     if overlap::PoolAffinity::sides_may_walk(&own.document.spec, kind, prefill, decode) {
         lists.decide_sides::<true>(
             own, sides, loads, now, request, held, token_key, hashed, sends_to, counted, said,
-            unread, passed, stepped, room,
+            unread, flags, stepped, room,
         );
         return;
     }
@@ -1890,22 +1804,12 @@ fn decide_with<'p, 'h>(
     let hashed = overlap::no_list;
     lists.decide_sides::<false>(
         own, sides, loads, now, request, held, token_key, hashed, sends_to, counted, said, unread,
-        passed, stepped, room,
+        flags, stepped, room,
     );
 }
 
-/// A decode reads its key and may claim at `at` (call time in microseconds).
-/// Dispatch and release use the first lease's `issued_micros`. Tell the table
-/// that date for the read and any current claim, so dispatch can be recorded
-/// and a refused commit or dispatch elsewhere can withdraw the claim.
-/// With `issued_micros` zero, events reach claims by worker without dating them.
-/// Without a verdict, skip the table and key lookup. Use the issued decode
-/// session, or [`decode_session`] from the request for an unleased call.
-/// Only a claiming call asks for `first_claim`, the first decode's session and
-/// claimed worker (`WorkerId(0)` for none). For different workers under the same
-/// key the table can tie the claims to one lease so dispatch selects the final
-/// worker. A fault after claiming but before dating leaves the claim at call
-/// time, beyond the lease's reach, until dispatch there or the key goes idle.
+/// With `issued_micros` zero, events reach claims by worker without dating them; `WorkerId(0)`
+/// means no claimed worker.
 #[inline]
 pub(super) fn date_decode_claim(
     own: Loaded<'_, '_>,
@@ -1939,10 +1843,7 @@ pub(super) fn date_decode_claim(
 }
 
 impl Loaded<'_, '_> {
-    /// For an unleased decision, count shadows once after successfully filing
-    /// the pick's leases, or after a shed. Skip this call if filing fails.
-    /// Count prefill before decode. With `again`, count the later decode separately.
-    /// A side without a result contributes nothing.
+    /// Skip this call if filing fails; count prefill before decode.
     #[cfg_attr(
         not(any(test, feature = "controller")),
         expect(dead_code, reason = "a controller's deciding thread calls it")
@@ -1963,16 +1864,6 @@ fn claimed_decode(decision: &Decision) -> WorkerId {
         .map_or(WorkerId(0), |pair| pair.decode_id)
 }
 
-/// First decision with issue. Use the request's snapshot for this call or
-/// the latest available from the engine's task. Initialize `answer` with
-/// [`unanswered`] so [`issued`] can read the decision in place and add the lease.
-/// See [`decide`] for `sends_to` and `counted`, and [`PairLists::decide_sides`]
-/// for `unread`.
-///
-/// `late` tells admission whether this is the first ask, supplies any returned
-/// ticket and indicates whether the controller passed the request. See
-/// [`judged_first`] for admission. Only shadow runs ask for `lends`.
-/// Use [`decided_again`] for a later decode.
 #[expect(
     clippy::too_many_arguments,
     reason = "a pair's decision as its host takes it, its maker's three words, its trace's word, its call's request and its answer's room"
@@ -1983,7 +1874,7 @@ pub(super) fn decided<'p, 'h>(
     request: &mut Request<'_>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -2023,30 +1914,21 @@ pub(super) fn decided<'p, 'h>(
             }
         }
     };
-    let passed = late.is_some_and(Made::passed);
-    decided_beside(
+    let flags = late.map_or(AskFlags::NONE, Made::flags);
+    decided_beside::<false>(
         own, lists, request, None, loads, now, token_key, hashed, sends_to, counted, lends, unread,
-        passed, shadowed, answer,
+        flags, shadowed, answer,
     );
 }
 
 enum Road<'m> {
-    /// Continue with the ordinary decision.
     On,
-    /// The answer already holds the refusal without a lease.
     Refused,
-    /// Keep the token charge after issue (see [`decided_settling`]).
     Settling(Charged),
-    /// Size inside the decision, carrying any token charge (see [`decided_sizing`]).
     Sizing(&'m Arc<LoadLimits>, Option<Charged>),
-    /// An admission that keeps bookings may hold this band.
     Holding,
 }
 
-/// With admission enabled, wire refusals skip charging and judging. The judge
-/// counts pairs whose admission keeps no booking. Preserve any token charge
-/// even when sizing moves the load step into the decision. Keep this out of
-/// line so the guarded pass can still inline for single requests.
 #[cold]
 #[inline(never)]
 fn judged_first<'m>(
@@ -2083,27 +1965,24 @@ fn judged_first<'m>(
     if let Some(sized) = inside {
         return Road::Sizing(sized, kept);
     }
-    if own.document.holds_band(facts.priority) {
+    if own.document.pair_beside == PairBeside::Holds {
         return Road::Holding;
     }
     Road::On
 }
 
-/// Pass the guard's first decision twice, first as issued and then as counted
-/// by the host (see [`counted_as`]). Reuse the reference without a key override.
-/// See [`issue_decode_apart`] for the booking's lifetime.
 #[expect(
     clippy::too_many_arguments,
     reason = "a pair's decode call as its host takes it, its maker's three words and its trace's word"
 )]
-pub(super) fn decided_again<'p, 'h>(
+pub(super) fn decided_again<'p, 'h, const DEFER: bool>(
     own: Loaded<'_, '_>,
     lists: &PairLists<'_>,
     request: &mut Request<'_>,
     held: (&HeldDecision<'_>, &HeldDecision<'_>),
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -2113,34 +1992,33 @@ pub(super) fn decided_again<'p, 'h>(
     let shadowed = own.document.any_shadow;
     let mut answer = unanswered();
     let (held, into) = (Some(held), &mut answer);
-    decided_beside(
+    let flags = AskFlags::NONE;
+    decided_beside::<DEFER>(
         own, lists, request, held, loads, now, token_key, hashed, sends_to, counted, lends, unread,
-        false, shadowed, into,
+        flags, shadowed, into,
     );
     answer
 }
 
-/// For a later decode, use the original target and issue against the original
-/// decision, but adjust session counts using the second view from [`decided_again`].
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
     reason = "a pair's decision as its host takes it, its maker's three words, its trace's word, its controller's word, its shadows' word and its answer's room"
 )]
-fn decided_beside<'p, 'h>(
+fn decided_beside<'p, 'h, const DEFER: bool>(
     own: Loaded<'_, '_>,
     lists: &PairLists<'_>,
     request: &mut Request<'_>,
     held: Option<(&HeldDecision<'_>, &HeldDecision<'_>)>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
     lends: Lends<'_>,
     unread: bool,
-    passed: bool,
+    flags: AskFlags,
     shadowed: bool,
     answer: &mut DecideOutcome,
 ) {
@@ -2152,19 +2030,16 @@ fn decided_beside<'p, 'h>(
     let into = &mut answer.decision;
     decide_with(
         own, lists, request, pair, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        passed, NoStep, into,
+        flags, NoStep, into,
     );
     if shadowed {
         count_sides(own, &said, held.is_some());
     }
     let keyed = !request.facts.session_key.is_none();
     let owed = request.constraints.decode_later || own.document.hears_leases_of_pair(keyed);
-    issued(own, request, answer, held, now, owed);
+    issued(own, request, answer, held.map(|h| (h, DEFER)), now, owed);
 }
 
-/// If an admission that keeps bookings may hold this band, an enforcing hold
-/// can return a ticket or refusal before the decision, without a lease.
-/// Keep any booking under the issued lease. Without a lease, end it.
 #[cold]
 #[inline(never)]
 #[expect(
@@ -2177,7 +2052,7 @@ fn decided_holding<'p, 'h>(
     request: &mut Request<'_>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -2186,8 +2061,13 @@ fn decided_holding<'p, 'h>(
     late: Option<&Made<'_, '_>>,
     answer: &mut DecideOutcome,
 ) {
-    let sides = [own.members_of(lists.prefill), own.members_of(lists.decode)];
-    let booking = match hold::pair(own, &request.facts, sides, late, None, loads, now) {
+    let step = if own.document.holds_band(request.facts.priority) {
+        let sides = [own.members_of(lists.prefill), own.members_of(lists.decode)];
+        hold::pair(own, &request.facts, sides, late, None, loads, now)
+    } else {
+        Step::Go
+    };
+    let booking = match step {
         Step::Go => None,
         Step::Answer(decision) => {
             answer.decision = decision;
@@ -2196,17 +2076,17 @@ fn decided_holding<'p, 'h>(
         }
         Step::Booked(booked) => Some(booked),
     };
+    let own = booking.as_ref().map_or(own, |booking| booking.loaded(own));
     let shadowed = own.document.any_shadow;
     let mut said: SidesSaid = [None; 2];
     let room = shadowed.then_some((&mut said, lends));
-    // A distinct closure type keeps this decision separate so the common path can inline.
     let counted = move || counted();
     let first = (None, None);
     let into = &mut answer.decision;
-    let passed = late.is_some_and(Made::passed);
+    let flags = late.map_or(AskFlags::NONE, Made::flags);
     decide_with(
         own, lists, request, first, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        passed, NoStep, into,
+        flags, NoStep, into,
     );
     if shadowed {
         count_sides(own, &said, false);
@@ -2218,13 +2098,9 @@ fn decided_holding<'p, 'h>(
         let later = request.constraints.decode_later;
         booking.keep_pair(own, later, answer);
     }
+    own.wake_owed(own.document);
 }
 
-/// Size one request by [`hold::pair_estimate`] in [`PairStep`], without a second
-/// walk. A lent tree may ask again. Reuse the answer to count only once.
-/// If declined before the columns, take the step afterwards at the whole prompt.
-/// A ticket or refusal from the step leaves no shadow count or sent prefix.
-/// Keep any token charge on a pick as in [`decided_settling`].
 #[cold]
 #[inline(never)]
 #[expect(
@@ -2238,7 +2114,7 @@ fn decided_sizing<'p, 'h>(
     load_limits: &Arc<LoadLimits>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -2248,25 +2124,41 @@ fn decided_sizing<'p, 'h>(
     word: Option<Charged>,
     answer: &mut DecideOutcome,
 ) {
+    let own = match hold::prepare_ticket(
+        own,
+        load_limits,
+        &request.facts,
+        hold::PAIR,
+        late,
+        None,
+        now,
+    ) {
+        Ok(own) => own,
+        Err(decision) => {
+            answer.decision = decision;
+            issued(own, request, answer, None, now, false);
+            return;
+        }
+    };
     let shadowed = own.document.any_shadow;
     let mut said: SidesSaid = [None; 2];
     let room = shadowed.then_some((&mut said, lends));
     let counted = move || counted();
     let mut taken = None;
     let stepped = StepBy(
-        |facts: &RequestFacts<'_>, prefills: &[AffinityFacts], cx: &Constraints<'_>| {
+        |facts: &RequestFacts<'_>, prefills: &overlap::Column, _: &Constraints<'_>| {
             hold::once(&mut taken, || {
-                let left = hold::pair_estimate(own, load_limits, facts, prefills, cx);
+                let left = hold::pair_estimate(own, load_limits, facts, prefills);
                 hold::pair_step(own, load_limits, facts, late, now, left)
             })
         },
     );
     let first = (None, None);
     let into = &mut answer.decision;
-    let passed = late.is_some_and(Made::passed);
+    let flags = late.map_or(AskFlags::NONE, Made::flags);
     decide_with(
         own, lists, request, first, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        passed, stepped, into,
+        flags, stepped, into,
     );
     let facts = &request.facts;
     let step = taken.unwrap_or_else(|| {
@@ -2300,12 +2192,9 @@ fn decided_sizing<'p, 'h>(
             hold::keep_pair_charged(own, booking, later, answer, word);
         }
     }
+    own.wake_owed(own.document);
 }
 
-/// The hold works as in [`decided_holding`]. A ticket or refusal here still
-/// incurs the earlier charge. Lease every charged pick. Save its charge
-/// alone or with the booking under one lock for settlement at decode end.
-/// See [`hold::keep_pair_charged`] if a deferred decode never goes.
 #[cold]
 #[inline(never)]
 #[expect(
@@ -2318,7 +2207,7 @@ fn decided_settling<'p, 'h>(
     request: &mut Request<'_>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -2338,16 +2227,17 @@ fn decided_settling<'p, 'h>(
         }
         Step::Booked(booked) => Some(booked),
     };
+    let own = booking.as_ref().map_or(own, |booking| booking.loaded(own));
     let shadowed = own.document.any_shadow;
     let mut said: SidesSaid = [None; 2];
     let room = shadowed.then_some((&mut said, lends));
     let counted = move || counted();
     let first = (None, None);
     let into = &mut answer.decision;
-    let passed = late.is_some_and(Made::passed);
+    let flags = late.map_or(AskFlags::NONE, Made::flags);
     decide_with(
         own, lists, request, first, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        passed, NoStep, into,
+        flags, NoStep, into,
     );
     if shadowed {
         count_sides(own, &said, false);
@@ -2355,26 +2245,15 @@ fn decided_settling<'p, 'h>(
     issued(own, request, answer, None, now, true);
     let later = request.constraints.decode_later;
     hold::keep_pair_charged(own, booking, later, answer, word);
+    own.wake_owed(own.document);
 }
 
-/// Issue the pick in place. Callers count shadows by side first to avoid copying
-/// the outcome. Issue catches stage panics, so either order preserves the counts.
-/// Set `owed` on a first pick for deferred decode, encode, a token charge or a spec
-/// that takes lease events. A session table alone needs a request key. Check the key
-/// to avoid copying the decision to read both verdicts. Without `owed`, a first pick
-/// takes no ID, sends no issue notice and leaves no lease obligation. No pair means no issue.
-///
-/// A later decode uses the held lease (see [`issue_decode_caught`] and
-/// [`issue_decode_apart`]). Dispatch is due as for a single request.
-/// Only the pick records who placed the prefill. Copy that from the first
-/// pick after decode issue. At issue, stages still see the engine's default
-/// attribution to stages for a prefill this call did not place.
 #[inline(always)]
 pub(super) fn issued(
     own: Loaded<'_, '_>,
     request: &Request<'_>,
     outcome: &mut DecideOutcome,
-    held: Option<&HeldDecision<'_>>,
+    held: Option<(&HeldDecision<'_>, bool)>,
     now: Instant,
     owed: bool,
 ) {
@@ -2386,10 +2265,13 @@ pub(super) fn issued(
             let id = LeaseId(own.leases.0.fetch_add(1, Ordering::Relaxed) + 1);
             issue_caught(own, facts, decision, id, later)
         }),
-        Some(held) => {
+        Some((held, true)) => issue_decode_stages(own, facts, decision, held.lease)
+            .map(|decode| (decode, decode.session)),
+        Some((held, false)) => {
             let document = own.document;
             let issued = if held.lease.generation == document.tells_in_line() {
-                issue_decode_caught(own, document.spec.engine(), facts, decision, held.lease)
+                let engine = document.spec.engine();
+                issue_decode_caught(own, engine, facts, decision, (held.lease, None))
             } else {
                 issue_decode_apart(own, facts, decision, held.decision, held.lease)
             };
@@ -2401,12 +2283,11 @@ pub(super) fn issued(
         due: now + DISPATCH_TTL,
     });
     outcome.decode_session = issued.map_or(Session::NONE, |(_, session)| session);
-    let first = held.and_then(|held| held.decision.pick());
+    let first = held.and_then(|(held, _)| held.decision.pick());
     if let (Decision::Pick(pick), Some(first)) = (&mut outcome.decision, first) {
         pick.targets.placed_as(&first.targets);
     }
-    // Reuse the key from issue when dating the claim.
-    if let Some(held) = held {
+    if let Some((held, _)) = held {
         let (key, at) = (outcome.decode_session, facts.now_micros);
         date_decode_claim(
             own,

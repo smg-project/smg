@@ -9,7 +9,6 @@ use super::KvIndex;
 
 const TOKENS: [u32; 4] = [10, 20, 30, 40];
 
-/// A block of these tokens at this hash, as wide as its tokens, the rest default.
 fn block(hash: i64, tokens: &[u32]) -> KvBlock {
     KvBlock {
         block_hash: hash,
@@ -55,8 +54,6 @@ fn remove_event(removed: KvBlocksRemoved) -> KvCacheEvent {
     }
 }
 
-/// A store of `group` of `kind` naming `hashes` without tokens, the way
-/// the relay forwards a group other than main attention.
 fn group_store(
     group: u32,
     kind: Option<&str>,
@@ -83,8 +80,6 @@ fn group_store(
     })
 }
 
-/// The index's overlap for `hashes` on `worker`, after the cache groups'
-/// rule, with the holders the rule shrank.
 fn capped(
     indexer: &KvIndex,
     worker: u32,
@@ -96,10 +91,6 @@ fn capped(
     (overlap.scores.get(&worker).copied(), caps)
 }
 
-/// A hybrid worker: the window group's store precedes the main store of
-/// the same blocks in a batch and is placed through it; a kind-less event
-/// on the learned group follows the group; the main group's chain is the
-/// index's, the window group's blocks the view's.
 #[test]
 fn non_main_attention_groups_are_kept_in_the_worker_view() {
     let indexer = KvIndex::chain();
@@ -132,9 +123,6 @@ fn non_main_attention_groups_are_kept_in_the_worker_view() {
     let hashes = compute_request_content_hashes(&[10, 20, 30, 40, 50, 60, 70, 80], 4);
     assert_eq!(capped(&indexer, w1, &hashes, 4), (Some(2), Vec::new()));
 
-    // A kind-less removal on the learned group takes the block out of the
-    // view, not the index: a window of 5 tokens over 4-token blocks needs
-    // one block ending at the hit; block 2 gone, the hit ends at block 1.
     let mut gone = removed_event(2);
     gone.group_idx = Some(1);
     apply_event(&remove_event(gone), w1, &indexer, &mut wb);
@@ -152,13 +140,11 @@ fn non_main_attention_groups_are_kept_in_the_worker_view() {
             group: 1
         }]
     );
-    // Grand Central's lookup lowers the holder by the same rule.
     let request: Vec<u64> = hashes.iter().map(|hash| hash.0).collect();
     let mut kept = Vec::new();
     indexer.deepest_into(&request, 4, &[1 << w1], 16, &mut |_| 0, &mut kept);
     assert_eq!(kept, [(w1, 1)]);
 
-    // A kind-less store on the learned group follows the group.
     let mut later = stored_event(2, &[]);
     later.group_idx = Some(1);
     later.blocks[0].token_ids.clear();
@@ -166,15 +152,12 @@ fn non_main_attention_groups_are_kept_in_the_worker_view() {
     assert_eq!(view.retained_blocks(), 2);
     assert_eq!(capped(&indexer, w1, &hashes, 4).0, Some(2));
 
-    // A group store naming blocks the index does not hold is counted, not placed.
     apply_event(&group_store(1, None, None, &[77]), w1, &indexer, &mut wb);
     assert_eq!(
         (wb.counters.group_blocks, wb.counters.group_unplaced),
         (3, 1)
     );
 
-    // The main group's removal keeps the window block's name while the
-    // window retains it; a clear empties the view with the index.
     let mut main_gone = removed_event(2);
     main_gone.group_idx = Some(0);
     apply_event(&remove_event(main_gone), w1, &indexer, &mut wb);
@@ -184,15 +167,10 @@ fn non_main_attention_groups_are_kept_in_the_worker_view() {
     assert_eq!((view.retained_blocks(), view.named_blocks()), (0, 0));
     assert!(view.knows(1));
 
-    // The worker's removal drops its view.
     indexer.remove_worker(w1, wb.blocks);
     assert!(indexer.groups().is_empty());
 }
 
-/// The main store first in the batch (an engine that publishes the main
-/// group first), or in a batch of its own after the window group's store
-/// (a relay snapshot replays the group lanes first): the window's blocks
-/// are placed either way, in the batch that names them.
 #[test]
 fn a_group_store_is_placed_whichever_side_of_the_main_store_it_comes() {
     let hashes = compute_request_content_hashes(&[10, 20, 30, 40, 50, 60, 70, 80], 4);
@@ -257,10 +235,6 @@ fn a_group_store_is_placed_whichever_side_of_the_main_store_it_comes() {
     assert_eq!(capped(&indexer, w1, &hashes, 4), (Some(2), Vec::new()));
 }
 
-/// A group a window store names before any main store of its blocks
-/// places nothing when the main store never comes (another rank's cache,
-/// a sub-block entry): the rule then leaves the worker's overlap standing
-/// rather than take it away on a group it cannot read.
 #[test]
 fn a_group_that_never_placed_a_block_leaves_the_overlap_standing() {
     let indexer = KvIndex::chain();
@@ -282,7 +256,6 @@ fn a_group_that_never_placed_a_block_leaves_the_overlap_standing() {
     let hashes = compute_request_content_hashes(&TOKENS, 4);
     assert_eq!(capped(&indexer, w1, &hashes, 4), (Some(1), Vec::new()));
 
-    // An unknown kind places its blocks and is left out of the rule too.
     apply_event(
         &group_store(2, Some("chunked_local"), None, &[1]),
         w1,
@@ -290,7 +263,6 @@ fn a_group_that_never_placed_a_block_leaves_the_overlap_standing() {
         &mut wb,
     );
     assert_eq!(capped(&indexer, w1, &hashes, 4), (Some(1), Vec::new()));
-    // A state group that retains nothing on the path shrinks it to nothing: the holder leaves.
     apply_event(
         &group_store(3, Some("mamba"), None, &[1]),
         w1,
@@ -311,11 +283,6 @@ fn a_group_that_never_placed_a_block_leaves_the_overlap_standing() {
     );
 }
 
-/// A worker whose first batch carried main stores alone gets its view
-/// later, over blocks the view never named: the rule leaves its overlap
-/// standing (never a wrong name, never a shrunk hit on a path it cannot
-/// read) until a clear, after which the view names every block as it is
-/// indexed and reads again.
 #[test]
 fn a_view_created_after_the_first_main_stores_caps_nothing_until_a_clear() {
     let indexer = KvIndex::chain();
@@ -381,8 +348,6 @@ fn a_view_created_after_the_first_main_stores_caps_nothing_until_a_clear() {
     assert_eq!(caps.len(), 1);
 }
 
-/// A store of a kind other than main attention without a group index
-/// names nothing the view can keep; a plain worker never gets a view.
 #[test]
 fn a_nameless_group_store_is_counted_and_a_plain_worker_has_no_view() {
     let indexer = KvIndex::chain();
@@ -405,8 +370,6 @@ fn a_nameless_group_store_is_counted_and_a_plain_worker_has_no_view() {
     assert_eq!(capped(&indexer, w1, &hashes, 4), (Some(1), Vec::new()));
 }
 
-/// A store of a window group that carries tokens, the way the relay
-/// forwards a rank without a main-attention group.
 fn window_only_store(group: u32, hash: i64, parent: Option<i64>, tokens: &[u32]) -> KvCacheEvent {
     store_event(KvBlocksStored {
         blocks: vec![block(hash, tokens)],
@@ -421,12 +384,6 @@ fn window_only_store(group: u32, hash: i64, parent: Option<i64>, tokens: &[u32])
 const SECOND: [u32; 4] = [50, 60, 70, 80];
 const THIRD: [u32; 4] = [90, 91, 92, 93];
 
-/// A hashes-only store of the window group before any main group gives
-/// the worker a view late, over the signal's blocks, incomplete; the main
-/// group's store restarts the worker: the view names its blocks from an
-/// empty index, complete, and the window group's memberships stay for
-/// the names to come, the retained ones and the signal's own, so a path
-/// the engine serves keeps its credit.
 #[test]
 fn a_view_created_late_is_complete_after_the_restart() {
     let indexer = KvIndex::chain();
@@ -454,9 +411,6 @@ fn a_view_created_late_is_complete_after_the_restart() {
     assert!(!view.is_complete(), "created over the signal's block");
     assert_eq!(wb.counters.group_view_late, 1);
 
-    // A second signal block, named by the view and retained by the
-    // window group through it; a third with no hashes-only store of its
-    // own, named only.
     apply_events(
         &[window_only_store(0, 2, None, &SECOND)],
         w1,
@@ -498,8 +452,6 @@ fn a_view_created_late_is_complete_after_the_restart() {
         "the path the engine serves keeps its credit"
     );
 
-    // The third block, the signal's own: the main group's store names it
-    // and the window group's membership is there.
     let mut third = stored_event(3, &THIRD);
     third.group_idx = Some(1);
     third.kv_cache_spec_kind = Some("full_attention".to_string());
@@ -508,11 +460,6 @@ fn a_view_created_late_is_complete_after_the_restart() {
     assert_eq!(capped(&indexer, w1, &three, 4).0, Some(1));
 }
 
-/// The signal's own blocks are the window group's: a worker whose window
-/// stores were its main signal shows a main group, and after the restart
-/// the view holds the window group's membership for every block the
-/// index let go, so a path the engine serves keeps its credit once the
-/// group can be read.
 #[test]
 fn the_signals_blocks_keep_the_window_groups_membership_across_the_restart() {
     let indexer = KvIndex::chain();
@@ -539,8 +486,6 @@ fn the_signals_blocks_keep_the_window_groups_membership_across_the_restart() {
         "the signal's block waited and was placed as the window group's"
     );
 
-    // The window group can be read once a store of its own names its
-    // kind.
     let mut second = stored_event(2, &SECOND);
     second.group_idx = Some(1);
     second.kv_cache_spec_kind = Some("full_attention".to_string());
@@ -561,14 +506,6 @@ fn the_signals_blocks_keep_the_window_groups_membership_across_the_restart() {
     );
 }
 
-/// The restart keeps every membership the view holds, retained or waiting,
-/// not only the signal group's. A state group's hashes-only store of the
-/// signal's first block (the view made late over it) waits for a name; its
-/// store of a second signal block, one the view names, is retained. The
-/// restart moves the retained membership back to waiting beside the
-/// waiting one, and the main group's names place both, each beside the
-/// signal group's seeded bit. A clear in place of the move drops both; the
-/// move dropped alone loses the retained one.
 #[test]
 fn another_groups_memberships_survive_the_restart() {
     let indexer = KvIndex::chain();
@@ -588,9 +525,6 @@ fn another_groups_memberships_survive_the_restart() {
         &indexer,
         &mut wb,
     );
-    // The state group's store of the signal's first block: the view is
-    // made late over the block, which it cannot name, so the membership
-    // waits under the state group's bit.
     apply_events(
         &[group_store(2, Some("mamba"), None, &[1])],
         w1,
@@ -602,8 +536,6 @@ fn another_groups_memberships_survive_the_restart() {
         .clone()
         .expect("the hashes-only store gives a view");
     assert!(!view.is_complete(), "created over the signal's block");
-    // A second signal block, named by the view, and the state group's
-    // store of it: retained.
     apply_events(
         &[window_only_store(0, 2, None, &SECOND)],
         w1,
@@ -627,9 +559,6 @@ fn another_groups_memberships_survive_the_restart() {
     );
     assert_eq!(placed_by(&view, 2), 1);
 
-    // The restart: the main group names block 2 anew. The retained
-    // membership moved back to waiting and is placed with the name, the
-    // waiting one keeps waiting; the signal group's bit is seeded beside.
     let mut main = stored_event(2, &SECOND);
     main.group_idx = Some(1);
     main.kv_cache_spec_kind = Some("full_attention".to_string());
@@ -661,7 +590,6 @@ fn another_groups_memberships_survive_the_restart() {
         "the state group reads block 2: the path keeps its credit"
     );
 
-    // The main group names block 1: the waiting membership is placed too.
     let mut first = stored_event(1, &TOKENS);
     first.group_idx = Some(1);
     first.kv_cache_spec_kind = Some("full_attention".to_string());

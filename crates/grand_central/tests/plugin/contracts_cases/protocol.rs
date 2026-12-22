@@ -1,11 +1,3 @@
-//! The gRPC protocol's side of the wire contracts. Each message of the table
-//! below carries its record's fields in the crate's order, less the host's
-//! fields the table names and with the wire's own among them. The cases pin
-//! the fields, numbers and names they list in the two files. Two cases read
-//! the plugin's file as text: four phrases of the lease id's bounds stand in
-//! it, and so do the values this crate makes for the session's example, the
-//! formula's constants and the example's inputs.
-
 use prost_types::{
     field_descriptor_proto::{Label, Type},
     DescriptorProto, FileDescriptorProto,
@@ -24,29 +16,13 @@ use crate::{
     PLUGIN_PROTO,
 };
 
-/// How a message of the protocol relates to the record it mirrors.
 struct ProtoMirror {
     message: &'static str,
-    /// The record's fields, in the crate's order.
     record: &'static [&'static str],
-    /// Record fields the wire does not carry: a host instant, a host-local
-    /// position, the in-process length of a fixed array, the trace the wire
-    /// hoists into `Decision`, whether a report counts resident tokens, a
-    /// fingerprint the host carries of a name the wire carries, the place
-    /// of a row's engine among the engines of its host's list, the amount
-    /// that a limit's refusal names, the side of a pair a refusal names.
     host_only: &'static [&'static str],
-    /// Wire fields outside the record, in the wire's order: an event's key
-    /// before it, controller facts, a wire-only input, the observability
-    /// record's fields after it, and the fields of a record the crate keeps
-    /// beside this one (a candidate's affinity facts).
     wire_only: &'static [&'static str],
-    /// Every wire field in number order with its scalar kind.
     wire: &'static [(&'static str, Type)],
-    /// The `repeated` fields among them.
     repeated: &'static [&'static str],
-    /// The proto3 `optional` fields among them: explicit presence, the
-    /// crate's `Option`.
     optional: &'static [&'static str],
 }
 
@@ -55,7 +31,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
         ProtoMirror {
             message: "LoadRow",
             record: load_row_record(),
-            host_only: &["resident_counted"],
+            host_only: &["resident_counted", "queue_complete"],
             wire_only: &[],
             wire: &[
                 ("running", Type::Uint32),
@@ -89,7 +65,13 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
         ProtoMirror {
             message: "Candidate",
             record: candidate_record(),
-            host_only: &["position", "load_sampled_at_micros", "engine"],
+            host_only: &[
+                "position",
+                "load_sampled_at_micros",
+                "engine",
+                "decode_slot",
+                "load_publication",
+            ],
             wire_only: affinity_record(),
             wire: &[
                 ("id", Type::Fixed64),
@@ -126,8 +108,6 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
         ProtoMirror {
             message: "RequestFacts",
             record: request_record(),
-            // The affinity column rides the request in the crate; the wire
-            // carries each entry in its candidate.
             host_only: &[
                 "prompt_chars",
                 "prompt_bytes",
@@ -139,7 +119,8 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "signal_cells",
                 "ring",
                 "decode_ring_positions",
-                "held_blocks",
+                "held_tokens",
+                "decode_kv",
             ],
             wire_only: &["prompt_text"],
             wire: &[
@@ -195,7 +176,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
         ProtoMirror {
             message: "PoolFacts",
             record: pool_record(),
-            host_only: &["reach", "reported", "engines", "word"],
+            host_only: &["reach", "reported", "engines", "word", "places"],
             wire_only: &[],
             wire: &[
                 ("pool_size", Type::Uint32),
@@ -281,9 +262,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "shadow_pick",
                 "fallback",
                 "affinity_source",
-                // The record reads it from its count ([`Trace::drew_first`]).
                 "drew_first",
-                // The record marks this in `profile` ([`Trace::made_under`]).
                 "no_profile",
             ],
             wire: &[
@@ -389,8 +368,6 @@ fn least_cost_term_names_match_the_plugin_contract_fields() {
     }
 }
 
-/// The fields of a message in number order: name, number, kind, repeated,
-/// proto3 optional.
 fn fields(message: &DescriptorProto) -> Vec<(String, i32, Type, bool, bool)> {
     let mut fields: Vec<_> = message
         .field
@@ -409,7 +386,6 @@ fn fields(message: &DescriptorProto) -> Vec<(String, i32, Type, bool, bool)> {
     fields
 }
 
-/// The values of a top-level enum (`Role`) or a nested one (`Completed.Class`).
 fn enum_values(file: &FileDescriptorProto, path: &str) -> Option<Vec<(String, i32)>> {
     let found = match path.split_once('.') {
         None => file.enum_type.iter().find(|e| e.name() == path)?,
@@ -427,13 +403,10 @@ fn enum_values(file: &FileDescriptorProto, path: &str) -> Option<Vec<(String, i3
     )
 }
 
-/// `BreakerOpen` to `BREAKER_OPEN`.
 fn screaming_case(camel: &str) -> String {
     kebab_case(camel).replace('-', "_").to_ascii_uppercase()
 }
 
-/// The proto enum a crate enum mirrors: `PREFIX_UNSPECIFIED = 0`, then the
-/// crate's variants in order, numbered from 1.
 fn proto_enum(prefix: &str, cases: &[&str]) -> Vec<(String, i32)> {
     let mut values = vec![(format!("{prefix}_UNSPECIFIED"), 0)];
     for (i, case) in cases.iter().enumerate() {
@@ -459,7 +432,6 @@ fn the_protocol_compiles_and_mirrors_the_engine_record() {
 
     for mirror in proto_mirrors() {
         let message_name = mirror.message;
-        // The wire table is the crate's record, less the host's fields.
         let table: Vec<&str> = mirror
             .wire
             .iter()
@@ -476,8 +448,6 @@ fn the_protocol_compiles_and_mirrors_the_engine_record() {
             table, record,
             "{message_name}: the wire table is not the crate's record"
         );
-        // The wire's own fields are in the table, in the order listed: a
-        // record the wire carries inside this one keeps its field order.
         let outside: Vec<&str> = mirror
             .wire
             .iter()
@@ -488,7 +458,6 @@ fn the_protocol_compiles_and_mirrors_the_engine_record() {
             outside, mirror.wire_only,
             "{message_name}: the wire's own fields are not in the table in their order"
         );
-        // The compiled message is the wire table, numbered 1..=n in order.
         let compiled = message(plugin, message_name)
             .unwrap_or_else(|| panic!("{message_name} is missing from {PLUGIN_PROTO}"));
         let expected: Vec<(String, i32, Type, bool, bool)> = mirror
@@ -520,13 +489,9 @@ fn the_protocol_compiles_and_mirrors_the_engine_record() {
     }
     let found = enum_values(plugin, "ShedReason").expect("ShedReason is an enum");
     assert_eq!(found, proto_enum("SHED_REASON", shed_reasons()));
-    // The amounts of a limit have a proto enum and no WIT counterpart, as
-    // the shed reasons. The enum is marked non-exhaustive, so its list is
-    // the library's.
     let found = enum_values(plugin, "LimitAmount").expect("LimitAmount is an enum");
     assert_eq!(found, proto_enum("LIMIT_AMOUNT", mirrored::limit_amount()));
-    // The lifted veto: the mark's variants in order, numbered from zero.
-    // Its zero is none, a case, on purpose: the enum's comment says why.
+    // The lifted veto's zero is the case none, on purpose, not an unspecified value.
     let found = enum_values(plugin, "LiftedVeto").expect("LiftedVeto is an enum");
     let expected: Vec<(String, i32)> = mirrored::lifted_veto()
         .iter()
@@ -540,7 +505,6 @@ fn the_protocol_compiles_and_mirrors_the_engine_record() {
         found, expected,
         "the lifted vetoes are the mark's, from none"
     );
-    // The health bits: the record's flags in order, one bit each.
     let found = enum_values(plugin, "HealthFlag").expect("HealthFlag is an enum");
     let mut expected = vec![("HEALTH_FLAG_UNSPECIFIED".to_owned(), 0)];
     for (i, flag) in health_record().iter().enumerate() {
@@ -563,10 +527,6 @@ fn the_protocol_compiles_and_mirrors_the_engine_record() {
     );
 }
 
-/// The resume fields a watcher hands back: `WorkerEvent.seq` is the
-/// replication log position and `term` the term it was written under,
-/// `WatchWorkersRequest` carries both back, and `SnapshotRequired` names the
-/// oldest position the log still holds.
 type ResumeField = (&'static str, i32, Type);
 
 const RESUME_FIELDS: &[(&str, &[ResumeField])] = &[
@@ -615,15 +575,11 @@ fn the_watch_workers_resume_fields_are_pinned() {
     }
 }
 
-/// What a gateway says to ask a pair's decode after its prefill, by name
-/// and number: the word on the pair's first request, and the lease whose
-/// decode side a later request asks.
 const DECODE_CALL_FIELDS: &[ResumeField] = &[
     ("decode_later", 5, Type::Bool),
     ("decode_of", 6, Type::Fixed64),
 ];
 
-/// Why a decode call is refused, by name and number.
 const DECODE_CALL_REASONS: &[(&str, i32)] = &[
     ("REASON_DECODE_NO_LEASE", 5),
     ("REASON_DECODE_NOT_CHOSEN", 6),
@@ -647,8 +603,7 @@ fn the_decode_call_fields_and_reasons_are_pinned() {
         .filter(|(name, _, _, _, _)| pinned(name))
         .map(|(name, number, kind, _, optional)| (name, number, kind, optional))
         .collect();
-    // The lease's id is optional: its presence tells a call from a pair's
-    // first request.
+    // The lease id is optional: its presence tells a decode call from a pair's first request.
     let expected: Vec<(String, i32, Type, bool)> = DECODE_CALL_FIELDS
         .iter()
         .map(|(name, number, kind)| ((*name).to_owned(), *number, *kind, *name == "decode_of"))
@@ -662,9 +617,6 @@ fn the_decode_call_fields_and_reasons_are_pinned() {
     }
 }
 
-/// The number a request names its worker by, by name and number. The field
-/// is optional: its absence says the request names no worker, so the frame
-/// of a host older than the field is decided as it was.
 #[test]
 fn the_named_worker_field_is_pinned() {
     let set = compile_protocol().expect("protoc compiles the two protocol files");
@@ -680,11 +632,8 @@ fn the_named_worker_field_is_pinned() {
     assert_eq!(found, [pinned], "the named worker's field moved");
 }
 
-/// The count of gateways a controller's frame states, by name and number.
-/// It stands on the frame's envelope, in no member of the frame, so a
-/// frame with no member states it too. The field is optional: its absence
-/// says the frame's controller states no count, as a build before the
-/// field does, and a stated 0 says that it holds none yet.
+/// `gateways` is optional: absent means the controller states no count, a stated 0 means it holds
+/// none yet.
 #[test]
 fn the_frames_count_of_gateways_is_pinned() {
     let set = compile_protocol().expect("protoc compiles the two protocol files");
@@ -697,8 +646,6 @@ fn the_frames_count_of_gateways_is_pinned() {
         .collect();
     let pinned = ("gateways".to_owned(), 8, Type::Uint32, false, true);
     assert_eq!(found, [pinned], "the count's field moved");
-    // The frame's members stand in the `oneof` of that name. An optional
-    // field's presence is a `oneof` of its own, which holds it alone.
     let members = frame
         .oneof_decl
         .iter()
@@ -711,6 +658,33 @@ fn the_frames_count_of_gateways_is_pinned() {
         field.name() == "gateways" && within == Some(members)
     });
     assert!(!member, "the count stands on the envelope");
+}
+
+/// The member that tells the block sizes of record again, by name and number, and its
+/// message's one field: a list of the entries that a `Welcome` states in `hashing`.
+#[test]
+fn the_frames_block_sizes_told_again_are_pinned() {
+    let set = compile_protocol().expect("protoc compiles the two protocol files");
+    let controller =
+        file(&set, CONTROLLER_PROTO).expect("the controller file is in the descriptor set");
+    let frame = message(controller, "ControllerFrame").expect("the frame is a message");
+    let member = frame.field.iter().find(|field| field.name() == "hashing");
+    let member = member.expect("the frame states the member");
+    assert_eq!(
+        (member.number(), member.type_name()),
+        (9, ".smg.policy.v1.HashingPush"),
+        "the member moved"
+    );
+    let push = message(controller, "HashingPush").expect("the push is a message");
+    let pinned = ("models".to_owned(), 1, Type::Message, true, false);
+    assert_eq!(fields(push), [pinned], "the push's list moved");
+    let listed = message(controller, "Welcome").expect("the welcome is a message");
+    let listed = listed.field.iter().find(|field| field.name() == "hashing");
+    assert_eq!(
+        push.field[0].type_name(),
+        listed.expect("the welcome lists the sizes").type_name(),
+        "a push lists what a welcome lists"
+    );
 }
 
 /// The word by which a gateway says that it reads its counts, by name and
@@ -745,12 +719,6 @@ fn both_hellos_carry_one_settings_digest() {
     }
 }
 
-/// A request's hard demands on its frame, by name and number: the field of
-/// the request, the message whole, and the places a request's media by
-/// reference may be processed. The field and the places are named by their
-/// own types. The field is a message: its absence says the
-/// request demands nothing, so the frame of a host older than the field is
-/// decided as it was.
 #[test]
 fn the_demands_fields_are_pinned() {
     let set = compile_protocol().expect("protoc compiles the two protocol files");
@@ -791,8 +759,6 @@ fn the_demands_fields_are_pinned() {
         .collect();
     assert_eq!(found, parts, "a part of a demand moved");
 
-    // Each of the two by its own type: a field of another message's or
-    // another enum's type would read by other names.
     let typed = |message: &DescriptorProto, name: &str| -> Vec<String> {
         let named = message.field.iter().filter(|field| field.name() == name);
         named.map(|field| field.type_name().to_owned()).collect()
@@ -817,12 +783,6 @@ fn the_demands_fields_are_pinned() {
     assert_eq!(places, pinned, "a place of media by reference moved");
 }
 
-/// What a registration states and its answer tells, by name and number: the
-/// prober's settings (one message for the registration and the row), the
-/// row's rank and engine, the two thresholds a row is judged by, what a
-/// worker states for a request's hard demands (one message for the two),
-/// whether it takes images, and its end of the encode handoff (one message
-/// for the two).
 const MEMBERSHIP_FIELDS: &[(&str, &[ResumeField])] = &[
     (
         "HealthPolicy",
@@ -893,10 +853,6 @@ const MEMBERSHIP_FIELDS: &[(&str, &[ResumeField])] = &[
     ),
 ];
 
-/// A membership change on the plugin wire, by name and number: a plugin
-/// built against protocol 1 reads the first four fields and the kinds to
-/// `KIND_SNAPSHOT` as it did, and protocol 2 added the kind a worker left
-/// with its field `models`.
 #[test]
 fn the_plugin_wires_membership_change_is_pinned() {
     let set = compile_protocol().expect("protoc compiles the two protocol files");
@@ -942,8 +898,6 @@ fn the_membership_fields_are_pinned() {
     for (message_name, expected) in MEMBERSHIP_FIELDS {
         let compiled = message(controller, message_name)
             .unwrap_or_else(|| panic!("{message_name} is missing from {CONTROLLER_PROTO}"));
-        // The four small messages are pinned whole, the two rows by the
-        // fields named here.
         let whole = matches!(
             *message_name,
             "HealthPolicy" | "OverloadThresholds" | "DemandFacts" | "EncodeOffer"
@@ -965,8 +919,6 @@ fn the_membership_fields_are_pinned() {
         assert_eq!(found, expected, "{message_name}: a membership field moved");
     }
 
-    // The offer's form by its own type: a field of another enum's type
-    // would read the same numbers by other names. A form keeps its number.
     let offer = message(controller, "EncodeOffer").expect("EncodeOffer is in the controller file");
     let typed: Vec<&str> = offer
         .field
@@ -983,8 +935,6 @@ fn the_membership_fields_are_pinned() {
         ))
     );
 
-    // The two thresholds no judge read left the message: their numbers and
-    // names stay reserved, so a reader brings one back under a new number.
     let overload = message(controller, "OverloadThresholds")
         .expect("OverloadThresholds is in the controller file");
     let reserved: Vec<i32> = overload
@@ -998,7 +948,6 @@ fn the_membership_fields_are_pinned() {
         strings(&["in_flight_limit", "waiting_tokens_limit"])
     );
 
-    // A status keeps its number; the failed one is the last.
     assert_eq!(
         enum_values(controller, "WorkerStatus"),
         Some(proto_enum(
@@ -1036,13 +985,6 @@ fn the_principals_scopes_keep_the_ingestion_scopes_number_and_name_reserved() {
     assert_eq!(scopes.reserved_name, strings(&["SCOPE_INGESTION"]));
 }
 
-/// A pair's class left the pairing descriptor, and a snapshot's pair rows
-/// left with their message: no writer filled either. Whether a worker takes
-/// images left the descriptor for a field of the registration and of the
-/// row: no build took or told it there. So did a worker's end of the encode
-/// handoff, five numbers, for a message of its own. The numbers and names
-/// stay reserved, so a later field takes none of them, and no message takes
-/// the name of the one that left.
 #[test]
 fn the_pair_class_and_the_pair_rows_keep_their_numbers_and_names_reserved() {
     let set = compile_protocol().expect("protoc compiles the two protocol files");
@@ -1085,8 +1027,6 @@ fn the_pair_class_and_the_pair_rows_keep_their_numbers_and_names_reserved() {
     );
 }
 
-/// The pair rows' slice left the snapshot request behind its rows: its
-/// number and its name stay reserved, so a later slice takes neither.
 #[test]
 fn the_snapshots_slices_keep_the_pair_slices_number_and_name_reserved() {
     let set = compile_protocol().expect("protoc compiles the two protocol files");
@@ -1119,10 +1059,6 @@ fn the_snapshots_slices_keep_the_pair_slices_number_and_name_reserved() {
     assert_eq!(slices.reserved_name, strings(&["SLICE_PAIRS"]));
 }
 
-/// The lease-id layout's bounds as `LeaseOrigin` states them: terms below
-/// 2^31 fit the 31 id bits, the per-term counter starts at 1 and never wraps
-/// into the term bits, so a controller-minted id is never 0 and never repeats
-/// across terms. The sentences are pinned beside the layout they bound.
 #[test]
 fn the_lease_id_layout_states_its_bounds() {
     let proto = std::fs::read_to_string(contracts_dir().join(PLUGIN_PROTO))
@@ -1140,10 +1076,6 @@ fn the_lease_id_layout_states_its_bounds() {
     }
 }
 
-/// The hello version fields: `PluginHello` offers a range on a Decide stream
-/// and one version (`protocol_min` = `protocol_max`) on an Observe stream;
-/// `PluginHelloAck.protocol` is the version a Decide stream settled, the one
-/// every Observe hello of that instance then names.
 type HelloField = (&'static str, i32, Type);
 
 const HELLO_FIELDS: &[(&str, &[HelloField])] = &[
@@ -1184,9 +1116,7 @@ fn the_hello_version_fields_are_pinned() {
     }
 }
 
-/// The decline a plugin answers a stage with: `stage` is Stage bits, `reason`
-/// the enum, `detail` free text; a frame declining a stage and filling that
-/// stage's answer field is invalid.
+/// A frame declining a stage and filling that stage's answer field is invalid.
 type DeclineField = (&'static str, i32, Type);
 
 const DECLINE_FIELDS: &[(&str, &[DeclineField])] = &[(
@@ -1217,9 +1147,6 @@ fn the_decline_fields_are_pinned() {
     }
 }
 
-/// Every lease end names exactly one lifecycle event: a completion, or a
-/// release with its reason. An end with no event is the leak a stateful plugin
-/// cannot see, so a `LeaseEnd` cause without a row here fails the test.
 const LEASE_END_EVENTS: &[(&str, &str)] = &[
     ("CAUSE_COMPLETED", "completed"),
     ("CAUSE_RELEASED", "released(reason)"),
@@ -1302,11 +1229,6 @@ fn the_decide_budget_fields_are_pinned() {
     }
 }
 
-/// The replication rejoin: `ReplicaHello` names its last applied position and
-/// the term it was written under, every batch names the write term of its
-/// events, a snapshot names the write term of the position it is consistent
-/// with. The pin holds names, numbers and types; the mismatch answer is the
-/// conformance suite's to check.
 type ReplicaField = (&'static str, i32, Type);
 
 const REPLICA_FIELDS: &[(&str, &[ReplicaField])] = &[
@@ -1318,6 +1240,8 @@ const REPLICA_FIELDS: &[(&str, &[ReplicaField])] = &[
             ("term_seen", 3, Type::Uint64),
             ("max_backlog", 4, Type::Uint32),
             ("last_applied_term", 5, Type::Uint64),
+            ("settings_digest", 6, Type::Bytes),
+            ("rate_limit_copies", 7, Type::Bool),
         ],
     ),
     (
@@ -1327,6 +1251,11 @@ const REPLICA_FIELDS: &[(&str, &[ReplicaField])] = &[
             ("term", 2, Type::Uint64),
             ("events", 3, Type::Message),
             ("resync_required", 4, Type::Bool),
+            ("snapshot", 5, Type::Message),
+            ("head_seq", 6, Type::Uint64),
+            ("acquired_at_micros", 7, Type::Uint64),
+            ("acquired_by", 8, Type::String),
+            ("acquired_term", 9, Type::Uint64),
         ],
     ),
     (
@@ -1347,26 +1276,86 @@ fn the_replica_rejoin_fields_are_pinned() {
     for (message_name, expected) in REPLICA_FIELDS {
         let compiled = message(controller, message_name)
             .unwrap_or_else(|| panic!("{message_name} is missing from {CONTROLLER_PROTO}"));
-        let found: Vec<(String, i32, Type)> = fields(compiled)
+        let found: Vec<_> = fields(compiled)
             .into_iter()
             .filter(|(name, _, _, _, _)| {
                 expected
                     .iter()
                     .any(|(pinned, _, _)| *pinned == name.as_str())
             })
-            .map(|(name, number, kind, _, _)| (name, number, kind))
             .collect();
-        let expected: Vec<(String, i32, Type)> = expected
+        let expected: Vec<_> = expected
             .iter()
-            .map(|(name, number, kind)| ((*name).to_owned(), *number, *kind))
+            .map(|&(name, number, kind)| (name.to_owned(), number, kind, name == "events", false))
             .collect();
         assert_eq!(found, expected, "{message_name}: a rejoin field moved");
     }
+    for (owner, number) in [("ReplicationEvent", 10), ("ReplicationSnapshot", 7)] {
+        let field = message(controller, owner)
+            .and_then(|m| m.field.iter().find(|field| field.name() == "rate_limits"))
+            .unwrap_or_else(|| panic!("{owner}.rate_limits is missing"));
+        assert_eq!(field.number(), number, "{owner}.rate_limits");
+        assert_eq!(field.r#type(), Type::Message);
+        assert_eq!(field.type_name(), ".smg.policy.v1.RateLimitCopy");
+        assert_eq!(field.label(), Label::Optional);
+    }
 }
 
-/// The session's value is stated once, beside `Identity` in the plugin
-/// protocol, with a worked example: its numbers are what this crate makes,
-/// so the published formula and the one function cannot part unseen.
+#[test]
+fn a_rate_limit_copy_pins_each_amount_and_its_number() {
+    let set = compile_protocol().expect("protoc compiles the two protocol files");
+    let controller =
+        file(&set, CONTROLLER_PROTO).expect("the controller file is in the descriptor set");
+    assert_eq!(
+        enum_values(controller, "RateLimitCopy.By"),
+        Some(proto_enum("BY", &["Tenant", "Admission"]))
+    );
+    let copy = message(controller, "RateLimitCopy").expect("RateLimitCopy is a message");
+    let expected = [
+        ("generation", 1, Type::Uint64),
+        ("digest", 2, Type::String),
+        ("admission", 3, Type::String),
+        ("limit_index", 4, Type::Uint32),
+        ("by", 5, Type::Enum),
+        ("source_seq", 6, Type::Uint64),
+        ("age_micros", 7, Type::Uint64),
+        ("amount_mask", 8, Type::Uint32),
+        ("refund_mask", 9, Type::Uint32),
+        ("page", 10, Type::Uint32),
+        ("last_page", 11, Type::Bool),
+        ("replacement_seq", 12, Type::Uint64),
+        ("tenant_fingerprints", 13, Type::Fixed64),
+        ("spent", 14, Type::Double),
+    ]
+    .map(|(name, number, kind)| {
+        let repeated = matches!(name, "tenant_fingerprints" | "spent");
+        (name.to_owned(), number, kind, repeated, false)
+    });
+    assert_eq!(fields(copy), expected, "the rate limit copy layout moved");
+    for field in &copy.field {
+        if field.label() == Label::Repeated {
+            let packed = field.options.as_ref().and_then(|options| options.packed);
+            assert_eq!(packed, Some(true), "{} must be packed", field.name());
+        }
+        if field.name() == "by" {
+            assert_eq!(field.type_name(), ".smg.policy.v1.RateLimitCopy.By");
+        }
+    }
+    let plugin = file(&set, PLUGIN_PROTO).expect("the plugin file is in the descriptor set");
+    let amounts = [
+        "Requests",
+        "Tokens",
+        "OutputTokens",
+        "UncachedTokens",
+        "CachedTokens",
+        "InputTokens",
+    ];
+    assert_eq!(
+        enum_values(plugin, "LimitAmount"),
+        Some(proto_enum("LIMIT_AMOUNT", &amounts))
+    );
+}
+
 #[test]
 fn the_published_session_example_is_what_the_crate_makes() {
     let text = std::fs::read_to_string(contracts_dir().join(PLUGIN_PROTO))
@@ -1395,7 +1384,6 @@ fn the_published_session_example_is_what_the_crate_makes() {
             "{PLUGIN_PROTO} does not state {literal} ({what})"
         );
     }
-    // The formula's own constants and the example's inputs are in the text.
     for part in [
         "0x9e3779b97f4a7c15",
         "0xbf58476d1ce4e5b9",

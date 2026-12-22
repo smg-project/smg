@@ -5,8 +5,8 @@ workers:
   - name: b
 
 script:
-  # Both run four, over a room of one, and wait past the default overload
-  # threshold of eight. `a`'s longer queue makes `b` the pick.
+  # Both run four, over a room of one, and wait at least the spec's load
+  # limit of eight. `a`'s longer queue makes `b` the pick.
   - state_load: { worker: a, load: { num_running_reqs: 4, num_waiting_reqs: 10 } }
   - state_load: { worker: b, load: { num_running_reqs: 4, num_waiting_reqs: 8 } }
   - until:

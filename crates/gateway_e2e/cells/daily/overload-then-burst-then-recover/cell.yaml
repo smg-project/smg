@@ -5,14 +5,19 @@ workers:
   - name: b
 
 script:
-  # Eight waiting requests put a at the default overload threshold.
+  # Eight waiting requests put a at the spec's load limit.
   - state_load: { worker: a, load: { num_waiting_reqs: 8 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+      report_read: { worker: a, waiting: 8 }
+  # Decisions read a report a moment after the worker list shows it.
+  - wait: { ms: 200 }
   - send: { as: over, count: 10, at_once: true }
   - state_load: { worker: a, load: { num_waiting_reqs: 0 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 0 }
+      report_read: { worker: a, waiting: 0 }
+  # The engine reads the report after the gateway shows it: 0 of 16.
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load, load_limit: "0" }, is: 0 }
   - send: { as: back, count: 10, at_once: true }
 
 expect:

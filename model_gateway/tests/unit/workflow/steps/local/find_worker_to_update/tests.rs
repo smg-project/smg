@@ -45,7 +45,6 @@ async fn find_with_key(mode: ConnectionMode) -> WorkflowResult<StepResult> {
     FindWorkerToUpdateStep.execute(&mut context).await
 }
 
-/// A key queued for a worker that is gRPC by the time the job runs is refused before any rebuild.
 #[tokio::test]
 async fn a_queued_key_is_refused_for_a_worker_that_became_grpc() {
     let error = find_with_key(ConnectionMode::Grpc)
@@ -187,9 +186,6 @@ async fn a_queued_key_must_fit_a_grpc_header_before_any_rank_is_rebuilt() {
     }
 }
 
-/// A handle found before a same-URL replacement shares its revision with the replacement, so
-/// a refresh's write guard for it names no worker: the rebuild of the found handle cannot
-/// overwrite the replacement. The replacement's own handle still guards a write.
 #[test]
 fn a_handle_replaced_since_it_was_found_guards_no_write() {
     let url = "http://worker:8000";
@@ -222,8 +218,6 @@ fn a_handle_replaced_since_it_was_found_guards_no_write() {
     assert!(registry.replace_claiming_local(&current_id, build(), current_revision));
 }
 
-/// An update of two ranks whose second was replaced since it was found fails before either is
-/// rebuilt, so the first rank does not take a key the second never gets.
 #[test]
 fn an_update_fails_whole_when_one_found_rank_was_replaced() {
     let build = |url: &str| -> Arc<dyn Worker> {

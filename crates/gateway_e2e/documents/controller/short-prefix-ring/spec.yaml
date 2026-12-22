@@ -1,0 +1,14 @@
+apiVersion: smg.policy/v1
+view:
+  block_size: 16
+  routing_key:
+    sources: [{ header: x-smg-routing-key }]
+profiles:
+  ring:
+    filter: [healthy]
+    score:
+      - consistent-hash: { prefix_tokens: 8 }
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: ring

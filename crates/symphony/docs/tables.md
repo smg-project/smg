@@ -1,14 +1,14 @@
 # Notes on the tables
 
-Each table under `src/formats/` reads one family's output; its module doc says what the table reads,
-names the recorded group and shows one turn. The notes here are the rest: what the family's template
-writes around the markers, what the table decides beyond the others, what it leaves open, and the
-bellwether issues those decisions wait on. A table whose module doc says everything has no section.
+Each table under `src/formats/` reads one family's output. The notes here say what the table alone
+does not: what the family's template writes around the markers, what the table decides beyond the
+others, what it leaves open, and the bellwether issues those decisions wait on. A table with nothing
+to add has no section.
 
 ## Qwen3 (`qwen3`)
 
-The definition is the table below; the `Engine` runs it, and decides everything the module doc of
-`engine` lists. Two things are Qwen3's own:
+The `Engine` runs the table, and decides everything the [notes on the engine](engine.md) list. Two
+things are Qwen3's own:
 
 - `calls + call_open = calls`: a new `<tool_call>` before the previous block closed ends the
   call that was open and starts the next.

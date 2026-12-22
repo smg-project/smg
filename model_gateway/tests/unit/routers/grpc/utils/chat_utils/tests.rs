@@ -1485,6 +1485,140 @@ fn a_named_tool_choice_renders_every_tool() {
     );
 }
 
+/// A DeepSeek V4 or V4.1 prompt lists only the tools the choice lets the
+/// model call, as DeepSeek's API renders it (`ProviderProfile::prompt_tools`):
+/// a named choice renders its tool alone and `none` renders no tool, while
+/// `auto` and `required` render every tool and the constraint still reads the
+/// named tool. DeepSeek V3.2, outside the DeepSeek profile, and any other
+/// model render every tool as before.
+#[test]
+fn a_deepseek_prompt_lists_only_the_tools_the_choice_lets_the_model_call() {
+    let request = |model: &str, tool_choice: Value| -> ChatCompletionRequest {
+        serde_json::from_value(json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "q"}],
+                "tools": [
+                    {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}}},
+                    {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object", "properties": {}}}}
+                ],
+                "tool_choice": tool_choice,
+            }))
+            .expect("chat request")
+    };
+    let names = |request: &ChatCompletionRequest| -> Vec<String> {
+        request
+            .tools
+            .as_deref()
+            .into_iter()
+            .flatten()
+            .map(|tool| tool.function.name.clone())
+            .collect()
+    };
+    let named = || json!({"type": "function", "function": {"name": "get_time"}});
+
+    for model in [
+        "deepseek-v4-pro",
+        "deepseek-v4.1-flash",
+        "deepseek-ai/DeepSeek-V4-Flash",
+    ] {
+        assert_eq!(
+            names(&request_as_rendered(&request(model, named()))),
+            ["get_time"],
+            "{model}"
+        );
+        assert!(
+            names(&request_as_rendered(&request(model, json!("none")))).is_empty(),
+            "{model}"
+        );
+        for choice in [json!("auto"), json!("required")] {
+            assert_eq!(
+                names(&request_as_rendered(&request(model, choice.clone()))),
+                ["get_weather", "get_time"],
+                "{model} {choice}"
+            );
+        }
+        let callable: Vec<String> = request(model, named())
+            .callable_tools()
+            .iter()
+            .map(|tool| tool.function.name.clone())
+            .collect();
+        assert_eq!(callable, ["get_time"], "{model}");
+    }
+    for model in ["deepseek-ai/DeepSeek-V3.2", "m"] {
+        for choice in [named(), json!("none")] {
+            assert_eq!(
+                names(&request_as_rendered(&request(model, choice.clone()))),
+                ["get_weather", "get_time"],
+                "{model} {choice}"
+            );
+        }
+    }
+}
+
+/// Through the DeepSeek V4 encoder, a DeepSeek prompt under `none` is the
+/// prompt of the same request without tools, and under a named choice the
+/// prompt of the request that declares that tool alone: the pairs DeepSeek's
+/// API counts the same prompt tokens for.
+#[test]
+fn a_deepseek_v4_prompt_under_none_or_a_named_choice_drops_the_other_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+                "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+                "post_processor": null, "decoder": null,
+                "model": {"type": "BPE", "vocab": {"hello": 0}, "merges": []}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV4ForCausalLM"], "model_type": "deepseek_v4"}"#,
+    )
+    .unwrap();
+    let tokenizer = llm_tokenizer::HuggingFaceTokenizer::from_file(
+        dir.path().join("tokenizer.json").to_str().unwrap(),
+    )
+    .unwrap();
+    let weather = json!({"type": "function", "function": {"name": "get_weather",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}});
+    let time = json!({"type": "function", "function": {"name": "get_time",
+        "parameters": {"type": "object", "properties": {"timezone": {"type": "string"}}}}});
+    let render = |tools: Option<Value>, tool_choice: Option<Value>| -> String {
+        let mut body = json!({
+            "model": "deepseek-v4-pro",
+            "messages": [{"role": "user", "content": "Weather in Paris?"}],
+        });
+        if let Some(tools) = tools {
+            body["tools"] = tools;
+        }
+        if let Some(tool_choice) = tool_choice {
+            body["tool_choice"] = tool_choice;
+        }
+        let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        process_chat_messages(&request_as_rendered(&request), &tokenizer, None)
+            .unwrap_or_else(|e| panic!("{request:?}: {e}"))
+            .text
+    };
+    let both = json!([weather, time]);
+
+    let under_auto = render(Some(both.clone()), Some(json!("auto")));
+    assert!(
+        under_auto.contains("get_weather") && under_auto.contains("get_time"),
+        "{under_auto:?}"
+    );
+    assert_eq!(
+        render(Some(both.clone()), Some(json!("none"))),
+        render(None, None)
+    );
+    assert_eq!(
+        render(
+            Some(both),
+            Some(json!({"type": "function", "function": {"name": "get_time"}}))
+        ),
+        render(Some(json!([time])), Some(json!("auto")))
+    );
+}
+
 fn tool_choice_none_request() -> ChatCompletionRequest {
     serde_json::from_value(json!({
             "model": "m",
@@ -3927,8 +4061,10 @@ fn a_thought_beside_calls_takes_the_tables_key_only_where_the_turn_hands_no_cont
             None,
             MediaPartOrder::MediaFirst,
             &key,
+            None,
         )
         .expect("the message as a template value")
+        .0
         .remove(0)
     };
     let thought = "I will look it up.";
@@ -3976,7 +4112,7 @@ fn a_thought_beside_calls_takes_the_tables_key_only_where_the_turn_hands_no_cont
             ..CallTurns::default()
         }
     };
-    let values = process_content_format_keyed(
+    let (values, _) = process_content_format_keyed(
         &[
             turn(Value::Null, Some(thought), true),
             turn(Value::Null, Some(thought), true),
@@ -3985,6 +4121,7 @@ fn a_thought_beside_calls_takes_the_tables_key_only_where_the_turn_hands_no_cont
         None,
         MediaPartOrder::MediaFirst,
         &key,
+        None,
     )
     .expect("the messages as template values");
     assert!(
@@ -4017,8 +4154,16 @@ fn a_turn_of_several_calls_is_handed_one_call_a_message_where_the_table_says_so(
                 one_call_a_message,
             }
         };
-        process_content_format_keyed(messages, format, None, MediaPartOrder::MediaFirst, &table)
-            .expect("the messages as template values")
+        process_content_format_keyed(
+            messages,
+            format,
+            None,
+            MediaPartOrder::MediaFirst,
+            &table,
+            None,
+        )
+        .expect("the messages as template values")
+        .0
     };
     // A message in short: its role, its thought, the ids of its calls, the id a result names.
     let read = |values: &[Value]| -> Vec<String> {
@@ -4151,8 +4296,10 @@ fn a_long_turn_of_calls_is_split_in_one_walk_of_its_results() {
             None,
             MediaPartOrder::MediaFirst,
             &table,
+            None,
         )
         .expect("the messages as template values")
+        .0
     };
 
     // One id named by two calls and by two results.
@@ -4195,6 +4342,42 @@ fn a_long_turn_of_calls_is_split_in_one_walk_of_its_results() {
         assert_eq!(pair[0]["tool_calls"][0]["id"], id(at));
         assert_eq!(pair[1]["tool_call_id"], id(at));
     }
+}
+
+#[test]
+fn one_call_a_message_mapped_carries_index_map_across_splits_and_reordered_results() {
+    let call = |id: &str| {
+        json!({
+            "id": id,
+            "type": "function",
+            "function": {"name": "lookup", "arguments": "{}"}
+        })
+    };
+    let values = vec![
+        json!({"role": "user", "content": "hi"}),
+        json!({"role": "assistant", "content": "", "tool_calls": [call("a"), call("b")]}),
+        json!({"role": "tool", "tool_call_id": "x", "content": "unmatched"}),
+        json!({"role": "tool", "tool_call_id": "b", "content": "res_b"}),
+        json!({"role": "tool", "tool_call_id": "a", "content": "res_a"}),
+        json!({"role": "user", "content": "next"}),
+    ];
+    let orig_map = [Some(0), Some(1), Some(3), Some(4), Some(5), Some(6)];
+    let (split, mapped) =
+        one_call_a_message_mapped(values, ChatTemplateContentFormat::String, Some(&orig_map));
+    let mapped = mapped.expect("split index map");
+    assert_eq!(split.len(), mapped.len());
+    assert_eq!(
+        mapped,
+        vec![
+            Some(0),
+            Some(1),
+            Some(5),
+            Some(1),
+            Some(4),
+            Some(3),
+            Some(6)
+        ]
+    );
 }
 
 /// The arguments of an assistant turn's tool calls are parsed wherever the
@@ -4549,6 +4732,7 @@ fn a_render_takes_the_blocking_pool_from_the_bound_on_and_answers_the_same() {
                 None,
                 MediaPartOrder::MediaFirst,
                 provider,
+                None,
                 &CallTurns::default,
                 &|| false,
                 &|| false,
@@ -4611,6 +4795,7 @@ fn a_narrowed_request_is_lent_to_the_pool_and_handed_back() {
             None,
             MediaPartOrder::MediaFirst,
             provider,
+            None,
             &CallTurns::default,
             &|| false,
             &|| false,
@@ -4683,6 +4868,7 @@ fn a_render_that_panics_unwinds_in_place_and_answers_an_error_on_the_pool() {
                     None,
                     MediaPartOrder::MediaFirst,
                     provider,
+                    None,
                     &CallTurns::default,
                     &|| false,
                     &|| false,
@@ -4751,6 +4937,7 @@ fn a_render_the_pool_never_ran_is_narrowed_again_and_rendered_in_place() {
                 None,
                 MediaPartOrder::MediaFirst,
                 provider,
+                None,
                 &CallTurns::default,
                 &|| false,
                 &|| false,
@@ -4824,6 +5011,7 @@ fn a_render_of_long_tool_call_arguments_takes_the_blocking_pool_from_the_bound_o
                 None,
                 MediaPartOrder::MediaFirst,
                 provider,
+                None,
                 &CallTurns::default,
                 &|| false,
                 &|| false,
@@ -4977,6 +5165,7 @@ fn a_render_on_the_blocking_pool_runs_inside_the_span_of_its_request() {
                     None,
                     MediaPartOrder::MediaFirst,
                     provider,
+                    None,
                     &CallTurns::default,
                     &|| false,
                     &|| false,
@@ -5070,7 +5259,7 @@ fn a_body_read_on_the_blocking_pool_is_normalized_inside_the_span_of_its_request
 /// two cases that take many at once can wait for each other with no end, and
 /// a render of another case takes a permit the moment one comes back, which
 /// hides a permit that came back too early from the case that counts them.
-static PERMIT_CASES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+pub(crate) static PERMIT_CASES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// A render on the blocking pool holds one of the [`encode_permits`] for as
 /// long as it runs: with all but one of them taken, the render reads none
@@ -5101,6 +5290,7 @@ fn a_render_on_the_blocking_pool_holds_a_permit_while_it_runs() {
                 None,
                 MediaPartOrder::MediaFirst,
                 provider,
+                None,
                 &CallTurns::default,
                 &|| false,
                 &|| false,
@@ -5141,6 +5331,7 @@ fn a_render_at_the_bound_waits_while_every_permit_is_taken() {
                 None,
                 MediaPartOrder::MediaFirst,
                 provider,
+                None,
                 &CallTurns::default,
                 &|| false,
                 &|| false,
@@ -5186,6 +5377,7 @@ fn a_request_dropped_while_its_prompt_is_rendered_holds_its_permit_until_the_ren
                 None,
                 MediaPartOrder::MediaFirst,
                 provider,
+                None,
                 &CallTurns::default,
                 &|| false,
                 &|| false,
@@ -5272,6 +5464,7 @@ fn a_request_dropped_while_its_render_waits_for_a_pool_thread_renders_nothing() 
                     None,
                     MediaPartOrder::MediaFirst,
                     provider,
+                    None,
                     &CallTurns::default,
                     &|| false,
                     &|| false,
@@ -5413,6 +5606,7 @@ fn rendered_with_told_askers(
             None,
             MediaPartOrder::MediaFirst,
             ProviderProfile::for_model("m"),
+            None,
             &|| {
                 tell(&told, "borrowed call turns");
                 turns()

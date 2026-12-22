@@ -1,10 +1,18 @@
-# A lone ring keyed by the sessions rule's header, under bare `best`. Such a
-# ring keeps a session key on its overloaded owner unless the word is written
-# `false`. The bindings do not shed, so they steer when the overload filter
-# vetoes a worker.
+# A lone ring keyed by `view.routing_key` (`x-session-id`), under bare `best`.
+# Such a ring keeps a session key on its overloaded owner unless the word is
+# written `false`. The bindings do not shed, so they steer when the overload
+# filter vetoes a worker.
 apiVersion: smg.policy/v1
 view:
   headers: [x-session-id, x-ring]
+  routing_key:
+    sources:
+      - header: x-session-id
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
 profiles:
   ring:
     filter: [healthy, not-overloaded]
@@ -17,12 +25,13 @@ profiles:
       - consistent-hash: { session_key_keeps_overloaded_owner: false }
     pick: best
 sessions:
-  sticky:
-    sticky_header: x-session-id
+  sticky: {}
 bindings:
   - match: { model: "*", header: { name: x-ring, values: [steered] } }
     profile: steered
+    admission: worker_load
     sessions: sticky
   - match: { model: "*" }
     profile: ring
+    admission: worker_load
     sessions: sticky

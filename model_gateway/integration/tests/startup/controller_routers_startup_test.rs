@@ -1,5 +1,3 @@
-//! A controller can supply workers of any family after the gateway starts.
-
 use std::{net::SocketAddr, process::Command};
 
 use anyhow::{anyhow, Result};

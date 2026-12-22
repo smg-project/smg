@@ -1,0 +1,8 @@
+apiVersion: smg.policy/v1
+tenants:
+  acme: {}
+profiles:
+  main: { filter: [healthy], pick: round-robin }
+bindings:
+  - match: { model: "*", tenant: acme }
+    profile: main

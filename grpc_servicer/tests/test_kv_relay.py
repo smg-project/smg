@@ -726,6 +726,78 @@ def test_unknown_keys_and_bigram_cells_decode_and_a_bad_event_costs_itself():
     assert counts.dropped == {"malformed": 1, "unknown_type": 1}
 
 
+def test_out_of_range_multimodal_offsets_stay_opaque_and_unverifiable():
+    max_i64, min_i64 = (1 << 63) - 1, -(1 << 63)
+    assert kv_relay._extra_key(["mm", max_i64]) == ("multimodal", "mm", max_i64)
+    assert kv_relay._extra_key(["mm", min_i64]) == ("multimodal", "mm", min_i64)
+    assert kv_relay._extra_key(["mm", max_i64 + 1]) is None
+    assert kv_relay._extra_key(["mm", min_i64 - 1]) is None
+    assert kv_relay._extra_key(["mm", (1 << 64) - 1]) is None
+
+    max_digest = kv_relay.vllm_block(None, [1, 2, 3, 4], [("mm", "mm-max", max_i64)])
+    max_hash = kv_relay.vllm_event_int(max_digest)
+    normalizer = kv_relay.Normalizer(hash_check="vllm-sha256-cbor")
+    batch = normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [
+                    _store([max_hash], [1, 2, 3, 4], extra_keys=[[["mm-max", max_i64]]]),
+                    _store([max_hash + 1], [1, 2, 3, 4], extra_keys=[[["mm-max", max_i64 + 1]]]),
+                    _store([max_hash + 2], [1, 2, 3, 4], extra_keys=[[["mm-max", (1 << 64) - 1]]]),
+                ]
+            )
+        ),
+        1,
+    )
+    assert len(batch.events) == 3
+    assert [_key_shape(k) for k in batch.events[0].stored.blocks[0].extra_keys] == [
+        {"multimodal": ["mm-max", max_i64]}
+    ]
+    assert list(batch.events[1].stored.blocks[0].extra_keys) == []
+    assert list(batch.events[2].stored.blocks[0].extra_keys) == []
+    assert _checked(normalizer) == (1, 0, 2)
+
+
+def test_invalid_group_idx_is_rejected_and_preserves_main_blocks():
+    max_valid, u32_max = (1 << 32) - 2, (1 << 32) - 1
+    bad_values = [u32_max, -1, 1 << 32, "bad", True]
+    events = [_store([100], [1, 2, 3, 4], group_idx=0, cache_salt="tenant-main")]
+    for index, bad in enumerate(bad_values, start=1):
+        events.append(_store([index], [1, 2, 3, 4], group_idx=bad))
+        events.append(
+            {"type": "BlockRemoved", "block_hashes": [100], "medium": "GPU", "group_idx": bad}
+        )
+        events.append(["BlockRemoved", [100], "GPU", bad, "LOCAL"])
+    events.extend(
+        [
+            {
+                "type": "BlockRemoved",
+                "block_hashes": [100],
+                "medium": "GPU",
+                "group_idx": u32_max,
+                "ownership": "kvcr",
+            },
+            _store([101], [5, 6, 7, 8], parent_block_hash=100, group_idx=0),
+            _store([102], [1, 2, 3, 4], group_idx=max_valid, kv_cache_spec_kind="full_attention"),
+            {
+                "type": "BlockRemoved",
+                "block_hashes": [102],
+                "medium": "GPU",
+                "group_idx": max_valid,
+            },
+            _store([103], [1, 2, 3, 4], group_idx=None),
+        ]
+    )
+    batches, counts = _normalize([_batch(events)])
+    forwarded = batches[0].events
+    assert len(forwarded) == 5
+    assert forwarded[1].stored.cache_salt == "tenant-main"
+    assert forwarded[2].stored.group_idx == max_valid
+    assert forwarded[3].removed.group_idx == max_valid
+    assert not forwarded[4].stored.HasField("group_idx")
+    assert counts.dropped == {"malformed": len(bad_values) * 3, "unsupported_ownership": 1}
+
+
 def test_a_parent_record_outlives_all_but_its_last_copy():
     """vLLM keeps up to two physical copies of a hash and removes them one at
     a time. The record a child inherits its namespace from, and the digest the
@@ -834,6 +906,7 @@ async def bridge(request):
             context,
             topic=config.topic,
             zmq_context=ctx,
+            load_records_before_first_batch=request.load_records_before_first_batch,
             **options,
         ):
             yield batch
@@ -862,8 +935,13 @@ async def bridge(request):
         response_deserializer=common_pb2.KvEventBatch.FromString,
     )
 
-    def subscribe(cursor=0):
-        return rpc(common_pb2.SubscribeKvEventsRequest(start_sequence_number=cursor))
+    def subscribe(cursor=0, *, load_records_before_first_batch=False):
+        return rpc(
+            common_pb2.SubscribeKvEventsRequest(
+                start_sequence_number=cursor,
+                load_records_before_first_batch=load_records_before_first_batch,
+            )
+        )
 
     async def subscribed():
         # XPUB acknowledges each actual subscription; no timing sleeps needed.
@@ -1375,3 +1453,82 @@ async def test_without_a_load_source_the_stream_carries_cache_events_only(bridge
     with pytest.raises(asyncio.TimeoutError):
         await asyncio.wait_for(call.read(), 0.5)  # no heartbeat either
     call.cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridge", [_WITH_LOADS], indirect=True)
+async def test_idle_reconnect_emits_pre_first_batch_load_records_when_requested(bridge):
+    _LOADS.record.running_requests = 2
+    call = bridge.subscribe(load_records_before_first_batch=True)
+    await bridge.subscribed()
+    seen = [await read(call) for _ in range(2)]
+    assert sorted((b.dp_rank, b.sequence_number, list(b.events)) for b in seen) == [
+        (0, 0, []),
+        (1, 0, []),
+    ]
+    assert all(b.load.load_only and b.load.running_requests == 2 for b in seen)
+    assert [b.load.sample for b in seen] == [1, 2]
+    # A subsequent real batch still carries the record and advances the rank's sequence.
+    await bridge.publish(0, 7)
+    real = await read(call)
+    assert (real.dp_rank, real.sequence_number, real.load.load_only) == (0, 7, False)
+    call.cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridge", [_WITH_LOADS], indirect=True)
+async def test_idle_stream_without_records_before_first_batch_waits_for_first_event(bridge):
+    _LOADS.record.running_requests = 1
+    call = bridge.subscribe(load_records_before_first_batch=False)
+    await bridge.subscribed()
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(call.read(), 0.35)
+    call.cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridge", [_WITH_LOADS], indirect=True)
+async def test_a_quiet_rank_keeps_its_own_heartbeat_while_another_publishes(bridge):
+    _LOADS.record.running_requests = 1
+    call = bridge.subscribe()
+    await bridge.subscribed()
+    await bridge.publish(0, 0)
+    await bridge.publish(1, 0)
+    initial = [await read(call) for _ in range(2)]
+    assert sorted((b.dp_rank, b.sequence_number) for b in initial) == [(0, 0), (1, 0)]
+
+    stop = asyncio.Event()
+
+    async def flood_rank_zero():
+        seq = 1
+        while not stop.is_set():
+            await bridge.publish(0, seq)
+            seq += 1
+            await asyncio.sleep(0.005)
+
+    publisher = asyncio.create_task(flood_rank_zero())
+    quiet_beats = []
+    rank_zero_batches = 0
+    try:
+        deadline = asyncio.get_running_loop().time() + 1.5
+        while len(quiet_beats) < 2:
+            remaining = deadline - asyncio.get_running_loop().time()
+            assert remaining > 0, (
+                f"timed out waiting for quiet rank 1 heartbeats after {rank_zero_batches} rank-0 batches"
+            )
+            batch = await asyncio.wait_for(call.read(), remaining)
+            if batch.dp_rank == 1:
+                assert batch.load.load_only
+                assert batch.sequence_number == 0
+                assert list(batch.events) == []
+                quiet_beats.append(batch.load.sample)
+            else:
+                rank_zero_batches += 1
+        assert not publisher.done()
+    finally:
+        stop.set()
+        await publisher
+        call.cancel()
+
+    assert len(quiet_beats) >= 2
+    assert rank_zero_batches >= 20

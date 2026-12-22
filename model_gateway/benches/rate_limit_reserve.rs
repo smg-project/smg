@@ -1,10 +1,3 @@
-//! The tenant rate limiter's per-request cost: one reservation taken and
-//! settled, as the routers do it on every request of a tenant under the
-//! limiter, over the in-memory backend. Two groups: the tenant-global
-//! bucket alone, and with a model rule's bucket beside it. Driven through
-//! a `current_thread` runtime with `block_on`, as `scheduler_admission`
-//! drives `admit_async`, so the runtime's share is the same in both.
-//!
 //! Run: `cargo bench -p smg --bench rate_limit_reserve`.
 
 #![expect(clippy::expect_used, clippy::unwrap_used)]
@@ -20,8 +13,6 @@ use smg::{
 use tokio::runtime::Builder;
 use uuid::Uuid;
 
-/// A manager over the in-memory backend: one tenant budget with a model rule
-/// the `ruled-` models match.
 fn manager(dir: &std::path::Path) -> Arc<RateLimitManager> {
     let path = dir.join("rate_limit.yaml");
     std::fs::write(
@@ -38,8 +29,7 @@ fn manager(dir: &std::path::Path) -> Arc<RateLimitManager> {
     RateLimitManager::from_config(&config).unwrap().unwrap()
 }
 
-/// One reservation taken and settled; a denial comes back with its
-/// retry-after seconds.
+/// A denial comes back with its retry-after seconds.
 async fn reserve_and_settle(
     manager: &RateLimitManager,
     tenant: &TenantKey,

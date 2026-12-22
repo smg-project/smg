@@ -1,5 +1,3 @@
-//! `least-cost` and `has-room` read `signal.<name>` from host-supplied cells.
-
 #![expect(clippy::expect_used, reason = "tests that stop on a broken setup")]
 
 use smg_grand_central::{
@@ -13,10 +11,7 @@ use smg_grand_central::{
     tracking::{Lease, Side},
 };
 
-/// The decisions' instant on the host's clock.
 const NOW: u64 = 10_000_000;
-/// In name order, columns 0–2 are `PENDING` (valid through 500 ms), `CAPACITY` and `USED`.
-/// The last two are the worker report's capacity signals.
 const PENDING: &str = "kv_load_pending_tokens";
 const CAPACITY: &str = "kv_tokens_capacity";
 const USED: &str = "kv_tokens_used";
@@ -130,12 +125,10 @@ fn scores_of(engine: &Engine, facts: &RequestFacts<'_>, rows: &[Candidate]) -> V
         .collect()
 }
 
-/// `has_room` puts the rule immediately after `healthy`.
 fn kept(engine: &Engine, facts: &RequestFacts<'_>, rows: &[Candidate]) -> Vec<u32> {
     kept_at(engine, 1, facts, rows)
 }
 
-/// As in `has_room_rule`, `retain` must agree with per-row `keep` at each filter index.
 fn kept_at(engine: &Engine, at: usize, facts: &RequestFacts<'_>, rows: &[Candidate]) -> Vec<u32> {
     let rule = &engine.profiles()[0].filters[at];
     let cx = Constraints::default();
@@ -180,7 +173,6 @@ fn a_signal_term_closes_the_sum_behind_the_sends() {
     assert!(engine.needs().loads, "the sends need the reports");
 }
 
-/// As in `has_room_rule`, pricing text-only sends by token needs prompt bytes even with signals.
 #[test]
 fn a_stage_that_names_a_signal_asks_for_each_requests_size_where_it_prices_the_sends() {
     let priced = |sent: &str| {
@@ -203,7 +195,6 @@ fn a_stage_that_names_a_signal_asks_for_each_requests_size_where_it_prices_the_s
 fn a_row_with_no_value_for_a_named_signal_is_unreported_for_the_scorer() {
     let rows = [row(0, 0), row(1, 1), row(2, 0)];
     let cells = pending(&[fresh(350.0), SignalCell::NONE, fresh(700.0)]);
-    // `over-least` charges the second row 350 plus 175 for its one request in flight.
     let over_least = least_cost(&format!(
         "terms: {{signal.{PENDING}: 1}}, unreported: {{over-least: {{request_cost: 175}}}}"
     ));
@@ -220,7 +211,6 @@ fn where_every_row_lacks_the_signal_over_least_picks_the_least_requests_in_fligh
         "terms: {{signal.{PENDING}: 1}}, unreported: {{over-least: {{request_cost: 175}}}}"
     ));
     let rows = [row(0, 3), row(1, 1), row(2, 2)];
-    // Without a reported sum, `over-least` uses zero as its base.
     for cells in [
         None,
         Some(pending(&[SignalCell::NONE; 3])),
@@ -258,11 +248,9 @@ fn the_least_reported_cost_is_taken_with_the_signal_terms_in_it() {
     let mut rows = [row(0, 0), row(1, 0), row(2, 5)];
     rows[0].load = report(1);
     rows[1].load = report(4);
-    // The signal shifts the minimum to row two. Row three pays 500 plus 50 per request in flight.
     let turned = [(2, 1.0), (3, 0.5), (1, 0.0)];
     let cells = pending(&[fresh(900.0), fresh(100.0), fresh(0.0)]);
     assert_eq!(scores(&engine, &cells, &rows), turned);
-    // Under `over-least`, a missing signal discards the partial sum even with a report.
     rows[2].load = report(9);
     let cells = pending(&[fresh(900.0), fresh(100.0), SignalCell::NONE]);
     assert_eq!(scores(&engine, &cells, &rows), turned);
@@ -281,7 +269,6 @@ fn a_signals_capacity_keeps_the_rows_under_the_bound() {
         (fresh(2_000.0), fresh(1_400.0)),
         (SignalCell::NONE, fresh(1.0)),
         (fresh(1_000.0), SignalCell::NONE),
-        // A capacity of zero and one under zero hold nothing.
         (fresh(0.0), fresh(0.0)),
         (fresh(-5.0), fresh(-900.0)),
         (fresh(400.0), fresh(199.0)),
@@ -358,7 +345,6 @@ fn the_output_limit_reserves_room_in_a_rule_that_names_a_signal() {
     assert_eq!(kept(&engine, &with_limit(800), &rows), [0]);
 }
 
-/// A signal capacity supplies the worker value a request-only sum lacks.
 #[test]
 fn the_output_limit_alone_under_a_signals_capacity_keeps_the_rows_it_fits() {
     let engine = has_room(&format!(
@@ -461,10 +447,9 @@ fn under_a_capacity_of_zero_no_row_fits_and_the_decision_stands() {
 }
 
 #[test]
-fn the_views_report_age_and_a_signals_age_each_reach_their_own() {
+fn a_signals_age_limit_reaches_the_signal_while_reports_count_at_any_age() {
     let engine = serde_yaml::from_str::<PolicySpec>(&format!(
         "apiVersion: {API_VERSION}
-view: {{ max_report_age_ms: 100 }}
 signals:
   {PENDING}: {{ unit: tokens, max_age_ms: 500 }}
 profiles:
@@ -478,8 +463,7 @@ profiles:
     ))
     .expect("a policy document")
     .validate()
-    .expect("a rule under the view's report age");
-    // Report and signal ages in milliseconds, respectively.
+    .expect("a rule under a signal's age");
     let ages = [(50, 300), (150, 0), (0, 501), (0, 500)];
     let mut rows: Vec<_> = (0..4).map(|position| row(position, 0)).collect();
     for (row, (report, _)) in rows.iter_mut().zip(ages) {
@@ -490,8 +474,7 @@ profiles:
     }
     let cells = ages.map(|(_, signal)| aged(1.0, signal)).to_vec();
     let cells = SignalCells::new(cells, 1);
-    // The first signal is older than the view allows for reports but within its own limit.
-    assert_eq!(kept(&engine, &facts(Some(&cells), 0), &rows), [0, 3]);
+    assert_eq!(kept(&engine, &facts(Some(&cells), 0), &rows), [0, 1, 3]);
 }
 
 #[test]
@@ -526,7 +509,6 @@ bindings:
     };
     let (prefills, decodes) = (side(31), side(41));
     let one = |values: [f64; 2]| SignalCells::new(values.map(fresh).to_vec(), 1);
-    // Neither pool should use the request's cells, which would tie both pairs of rows.
     let (prefill, decode, request) = (one([900.0, 100.0]), one([100.0, 900.0]), one([5.0, 5.0]));
     let mut facts = RequestFacts::default();
     facts.phase = Phase::Prefill;
@@ -667,7 +649,6 @@ fn a_profile_whose_stage_names_a_signal_declares_the_cells_and_no_other_does() {
     assert!(!plain.needs().signal_cells);
 }
 
-/// Neither the signal nor the in-flight count itself requires a load report.
 #[test]
 fn a_scorer_that_names_a_signal_asks_for_the_reports_a_term_beside_it_reads() {
     let beside = |term: &str| {

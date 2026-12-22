@@ -54,9 +54,6 @@ struct Shape {
     side: u8,
 }
 
-/// Every field kind the gateway's spans and events use, from one set of
-/// callsites, so two formats see identical metadata; a record bridged
-/// from the `log` facade among the events.
 fn scenario() {
     let request = info_span!(
         target: "smg::otel-trace",
@@ -99,8 +96,6 @@ fn scenario() {
         info!(parent: &request, "explicit parent while another span is current");
         upstream.record("empty", 7u64);
         info!("the recorded field is on the span now");
-        // A record bridged from the `log` facade: its own target, file
-        // and line, the `log.*` fields flattened into the line.
         let _ = tracing_log::format_trace(
             &tracing_log::log::Record::builder()
                 .level(tracing_log::log::Level::Warn)
@@ -181,9 +176,6 @@ fn a_field_recorded_again_keeps_its_last_value_once() {
     );
 }
 
-/// One span that records two of its fields at every piece of a long stream,
-/// a line behind every hundredth piece: its entries are compacted many
-/// times over.
 fn stream_scenario() {
     let stream = info_span!(
         "stream",
@@ -201,7 +193,6 @@ fn stream_scenario() {
     }
 }
 
-/// The bytes a span keeps of its fields, read from the registry.
 fn stored_bytes(span: &tracing::Span) -> usize {
     tracing::dispatcher::get_default(|dispatch| {
         let registry = dispatch.downcast_ref::<Registry>().expect("the registry");
@@ -246,8 +237,6 @@ fn a_span_recorded_without_end_keeps_a_bounded_text() {
     );
 }
 
-/// A span under `COMPACTED_ABOVE` is never compacted: every record adds its
-/// entry, also where the text outgrows its allocation on the way.
 #[test]
 fn a_span_under_the_bound_keeps_every_entry_it_recorded() {
     fast_lines_of(|| {
@@ -264,9 +253,6 @@ fn a_span_under_the_bound_keeps_every_entry_it_recorded() {
     });
 }
 
-/// A span past `COMPACTED_ABOVE` is compacted where it outgrows its
-/// allocation, not at a record that fits: with one long value kept, twenty
-/// records cut its text once at most.
 #[test]
 fn a_span_past_the_bound_is_cut_only_where_it_outgrows_its_allocation() {
     fast_lines_of(|| {
@@ -303,9 +289,6 @@ fn compacted_entries_write_the_lines_of_the_stock_json_format() {
     assert_eq!(fast, stock);
 }
 
-/// The walk meets `pieces` where it expects `piece` and the other way
-/// round, and meets entries out of the order of the kept ones: each key
-/// keeps its own last entry, in the order those were recorded.
 #[test]
 fn entries_recorded_again_in_another_order_are_cut_to_the_last_of_each_key() {
     let separator = ENTRY_SEPARATOR.to_string();
@@ -341,8 +324,6 @@ fn the_timestamp_is_chronos_pattern() {
     }
 }
 
-/// The text the formatting machinery gives for `time`: the writer the
-/// digit writer replaced, kept to be compared against.
 fn through_the_formatter(time: DateTime<Utc>) -> String {
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
@@ -357,10 +338,6 @@ fn through_the_formatter(time: DateTime<Utc>) -> String {
 
 #[test]
 fn the_timestamp_is_the_formatters_text_at_every_instant() {
-    // Seconds since 1970 and the sub-second part: the turn of a day, of
-    // a year and of a century, a leap day, the last second of a month,
-    // instants before 1970 and before the year 1, the first year of
-    // five digits and a leap second.
     let mut instants: Vec<(i64, u32)> = vec![
         (0, 0),
         (-1, 0),
@@ -383,10 +360,7 @@ fn the_timestamp_is_the_formatters_text_at_every_instant() {
         (-62_167_219_201, 0),
         (1_483_228_799, 1_500_000_000),
     ];
-    // A sub-second part of every width.
     instants.extend((0..9).map(|width| (1_700_000_000, 7 * 10u32.pow(width))));
-    // A day, an hour, a minute and a second further at every step, from
-    // 1969 to 2026: every month, day, hour, minute and second.
     instants.extend((0..20_000).map(|step| (-31_536_000 + step * 90_061, 0)));
     for (seconds, nanoseconds) in instants {
         let time = DateTime::<Utc>::from_timestamp(seconds, nanoseconds).expect("a valid time");
@@ -400,8 +374,6 @@ fn the_timestamp_is_the_formatters_text_at_every_instant() {
     }
 }
 
-/// The cost per access-log line of both formats, for the Numbers table;
-/// run with `--ignored --nocapture`.
 #[test]
 #[ignore = "a timing, not a check"]
 #[expect(clippy::print_stdout, reason = "the timing is the output")]
@@ -451,12 +423,6 @@ fn time_per_line() {
     println!("ns per JSON access-log line: stock {stock:.0}, this format {fast:.0}");
 }
 
-/// Beyond `scenario`: the kinds the text format spells out on its own.
-/// An error with and without a source, a message and a string with the
-/// characters the stock sanitizes or escapes, a span without fields, a
-/// span whose first fields are longer than the stack piece, TRACE and
-/// DEBUG lines, a raw field name, a field recorded with characters the
-/// quick quoted form cannot take.
 fn text_scenario() {
     #[derive(Debug)]
     struct Outer(io::Error);
@@ -580,8 +546,6 @@ fn a_first_field_set_longer_than_the_piece_arrives_whole() {
     assert_eq!(piece.as_str().expect("text"), format!("{long}tail é"));
 }
 
-/// A line break inside a message or a field value is spelled out, as the
-/// other control characters are: the event stays one line.
 #[test]
 fn a_line_break_in_a_message_or_a_field_value_is_spelled_out() {
     fn run() {

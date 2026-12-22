@@ -1,7 +1,3 @@
-//! The sessions rule runs on the pair in the decision entry that issues no lease.
-//! With an in-flight cap, each side reads its own session's count from filed leases.
-//! The rule leaves item placement to the encode profile.
-
 use std::{sync::Arc, time::Instant};
 
 use parking_lot::Mutex;
@@ -48,13 +44,13 @@ fn ruled_encode_plan_in(
         r#"{{
           "apiVersion": "smg.policy/v1",
           "generation": 1,
-          "view": {{ "headers": ["x-session-id"] }},
+          "view": {{ "headers": ["x-session-id"], "routing_key": {{ "sources": [{{ "header": "x-session-id" }}] }} }},
           "profiles": {{
             "encoders": {{ "filter": {filters}, "pick": "random" }},
             "prefills": {{ "filter": {filters}, "pick": "random" }},
             "decodes": {{ "filter": {filters}, "pick": "random" }}
           }},
-          "sessions": {{ "sticky": {{ "sticky_header": "x-session-id", "inflight_cap": 65535 }} }},
+          "sessions": {{ "sticky": {{ "inflight_cap": 65535 }} }},
           "bindings": [
             {{ "plan": "epd",
               "profile": {{ "encode": "encoders", "prefill": "prefills", "decode": "decodes" }},
@@ -76,11 +72,8 @@ fn ruled_encode_plan(assignment: Assignment, cap: u16) -> AppliedSpec {
     })
 }
 
-/// The prefill lease comes first. A decode lease appears only when issued with it.
 type Filed = Option<(Lease, Option<Lease>)>;
 
-/// As on a deciding thread, decision and filing share one store snapshot.
-/// This fixture uses term 1 and an empty load snapshot.
 pub(super) fn leased_encode(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -95,7 +88,7 @@ pub(super) fn leased_encode(
         store.deciding(|world| {
             let decided = decide_encode(store, world, objects, &taken, &mut frames, &loads, &own);
             let (decision, booked) = decided.expect("the engine decides");
-            let filed = issue_pair(store, world, &taken, 1, &decision, booked);
+            let filed = issue_pair(store, world, objects, &taken, 1, &decision, booked);
             (decision, filed.expect("the store's own term"))
         })
     };
@@ -104,7 +97,6 @@ pub(super) fn leased_encode(
     (decision, encoders_of(answer.encode.as_ref()), filed)
 }
 
-/// Dispatch to the first target pins each side's claimed key there.
 fn sent_both(store: &MemoryStore, prefill: &Lease, now: Instant) {
     let hand = open(store, GATEWAY);
     for side in [proto::Side::Prefill, proto::Side::Decode] {
@@ -157,7 +149,6 @@ fn a_served_encode_requests_key_follows_its_pins_with_an_item_and_with_none() {
     }
 }
 
-/// Each row's phase and in-flight request count for the session key.
 type Counts = Arc<Mutex<Vec<(Phase, u16)>>>;
 
 #[derive(Debug)]
@@ -186,7 +177,6 @@ fn a_served_encode_request_hands_each_sides_key_on_at_its_rules_cap() {
         .expect("a free filter name");
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
-    // At the cap, `MinLoad` favors the worker with fewer requests on each side.
     let plan = ruled_encode_plan_in(&catalog, r#"["healthy", "reads-counts"]"#, |rule| {
         (rule.assignment, rule.inflight_cap) = (Assignment::MinLoad, 2);
     });
@@ -232,7 +222,6 @@ fn a_served_encode_request_hands_each_sides_key_on_at_its_rules_cap() {
     let (second, stays, ..) = leased(2);
     assert_eq!((second, stays), (first, pinned));
     assert_eq!(most(), [Some(1), Some(1), Some(0)], "one a side");
-    // The pins move at the decision, before either side dispatches the third request.
     let (third, respills, prefill, decode) = leased(3);
     assert!(
         third.0 != first.0 && third.1 != first.1,
@@ -250,7 +239,6 @@ fn a_served_encode_request_hands_each_sides_key_on_at_its_rules_cap() {
     assert_eq!((fourth, follows), (third, pinned));
 }
 
-/// `MinGroup` favors the worker with the fewest active keys on each side.
 #[test]
 fn a_served_encode_requests_keyed_lease_counts_its_key_on_each_sides_worker() {
     let store = Arc::new(MemoryStore::new());
@@ -304,7 +292,6 @@ fn a_served_encode_requests_keyed_lease_counts_its_key_on_each_sides_worker() {
     assert_eq!(third, first);
 }
 
-/// `encode_frame` puts the item number above the low byte of the key hash.
 #[derive(Debug)]
 struct RefusesTheSecondItem;
 
@@ -318,7 +305,6 @@ impl Filter for RefusesTheSecondItem {
     }
 }
 
-/// If the second item fails after the first was placed, both session claims must unwind.
 #[test]
 fn a_served_encode_request_an_item_turns_away_gives_its_keys_claims_back() {
     let mut catalog = StageRegistry::builtin();
@@ -376,7 +362,6 @@ fn a_served_encode_request_an_item_turns_away_gives_its_keys_claims_back() {
     assert_eq!(claims, claimed, "the key followed a pair it never reached");
 }
 
-/// A chosen decode adds no in-flight request. Its key counts where the later call issues it.
 #[test]
 fn a_decode_call_behind_an_encode_request_hands_its_sides_key_on_at_its_rules_cap() {
     let store = Arc::new(MemoryStore::new());
@@ -404,7 +389,6 @@ fn a_decode_call_behind_an_encode_request_hands_its_sides_key_on_at_its_rules_ca
     let hand = open(&store, GATEWAY);
     let own = sent(&held, proto::Side::Prefill, 0);
     lifecycle::dispatched(&store, &hand, &own, now).expect("the frame reads");
-    // Only the first and third requests count toward the decode cap when the call arrives.
     let (third, _) = leased(3, false);
     assert_eq!(third, first);
     let other = usize::from(first.1 == decodes[0]);

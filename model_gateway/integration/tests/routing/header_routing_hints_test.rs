@@ -1,11 +1,3 @@
-//! Header routing-hint integration tests.
-//!
-//! `x-smg-routing-tokens` and `x-smg-routing-key` let text-needing policies
-//! route without the body content: a valid token hint wins over body-derived
-//! tokens/text, a valid key hint wins over token/text keying, and anything
-//! malformed or over-cap is ignored so the request routes exactly as it
-//! would without the header.
-
 use std::sync::Arc;
 
 use axum::{
@@ -36,7 +28,6 @@ mod header_routing_hints_tests {
 
     const WORKER_COUNT: u16 = 3;
 
-    /// Start `WORKER_COUNT` recorded workers behind a router with `config`.
     async fn setup(
         config: smg::config::RouterConfig,
         worker_port: u16,
@@ -130,11 +121,8 @@ mod header_routing_hints_tests {
         let (ctx, recorders, model_id) = setup(TestRouterConfig::cache_aware(3171), 19453).await;
         let app = ctx.create_app();
 
-        // Prompts share no prefix (distinct first characters), so the string
-        // tree never produces a cache hit and every pick is a miss, broken
-        // among three idle workers by the scorer's fair tie draw. Twelve of
-        // them: the chance that a fair draw lands all on one worker is 3^-11,
-        // so a pile-up reads as a defect, not as a draw.
+        // Prompts share no prefix, so every pick is a miss broken by a fair tie draw among three
+        // idle workers; all twelve on one worker has chance 3^-11.
         for prompt in [
             "alpha wolves hunt at dusk",
             "borrow a cup of sugar",
@@ -230,7 +218,6 @@ mod header_routing_hints_tests {
             "one routing key must pin to a single worker, got {pinned:?}"
         );
 
-        // Distinct keys with the same prompt must spread.
         for i in 0..12 {
             let response = app
                 .clone()
@@ -259,11 +246,6 @@ mod header_routing_hints_tests {
         ctx.shutdown().await;
     }
 
-    /// `x-smg-target-worker` under consistent hashing counts the workers
-    /// available when the request arrives: with the worker behind index 1
-    /// not ready, index 1 lands on the worker that was behind index 2 and
-    /// index 2 is answered 503 with no worker asked. Ready again, the
-    /// indexes read as before.
     #[tokio::test]
     async fn test_target_worker_hint_indexes_the_available_workers() {
         let mut config = TestRouterConfig::round_robin(3174);
@@ -271,7 +253,6 @@ mod header_routing_hints_tests {
         let (ctx, recorders, model_id) = setup(config, 19462).await;
         let app = ctx.create_app();
 
-        // The worker behind each index, learned from a healthy pool.
         let served = || -> Vec<usize> { recorders.iter().map(|r| r.bodies().len()).collect() };
         let mut behind = Vec::new();
         for index in 0..3u8 {
@@ -348,9 +329,6 @@ mod header_routing_hints_tests {
         ctx.shutdown().await;
     }
 
-    /// Policy-layer check: hinted tokens flow through cache_aware's token-tree
-    /// selection with no request text at all, exactly as the router builds
-    /// `SelectWorkerInfo` from a parsed `x-smg-routing-tokens` header.
     #[test]
     fn test_cache_aware_selects_same_worker_for_same_hinted_prefix() {
         let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
@@ -393,12 +371,8 @@ mod header_routing_hints_tests {
             );
         }
 
-        // A different hinted prefix is free to learn its own worker. An
-        // unseen prefix has zero overlap with every worker, and equal-score
-        // ties break RANDOMLY by design (anti-herding), so with all loads
-        // equal this pick would land back on `first` one time in three. Give
-        // the first prefix's worker real load so "goes to min-load" is a
-        // deterministic claim instead of a coin flip.
+        // Unseen prefix ties break randomly by design (anti-herding), so the first prefix's worker
+        // gets load to make "goes to min-load" deterministic.
         workers[first].increment_load();
         let other: Vec<u32> = (500u32..532).collect();
         let other_info = SelectWorkerInfo {

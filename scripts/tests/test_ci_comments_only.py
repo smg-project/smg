@@ -574,7 +574,6 @@ CARD_AREAS = (
     "embeddings",
     "realtime",
     "agentic",
-    "go-bindings",
 )
 BASE_SHA = "b" * 40
 

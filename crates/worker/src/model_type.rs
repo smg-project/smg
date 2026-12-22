@@ -268,7 +268,6 @@ impl<'de> Deserialize<'de> for ModelType {
                     .ok_or_else(|| E::custom(format!("invalid ModelType bits: {bits}")))
             }
 
-            // New format: array of capability name strings
             fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<ModelType, A::Error> {
                 let mut model_type = ModelType::empty();
                 while let Some(name) = seq.next_element::<String>()? {

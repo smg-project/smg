@@ -1,8 +1,3 @@
-//! One live decision followed by its shadow over the same rows. Both
-//! profiles use one preset's stages: the least-load preset's over a pool
-//! read whole, and the hash ring's for a request placed by its client's key
-//! over a pool that lists its engines. The rows are built before timing,
-//! and each iteration gives both decisions the same fresh seed.
 #![expect(clippy::expect_used, reason = "the bench requires a valid binding")]
 
 #[path = "../common/mod.rs"]
@@ -21,10 +16,6 @@ use smg_grand_central::{
 /// iteration's key is the zero of a request with none.
 const CLIENT_MIX: u64 = 0x9e37_79b9_7f4a_7c15;
 
-/// A live decision of `preset` and its shadow, a second profile of the same
-/// stages, for `facts`. Where `listed`, the pool lists its engines, each
-/// worker an engine of one rank. A request with a client key carries one
-/// of its own each iteration.
 fn shadowed(c: &mut Criterion, preset: &str, group: &str, facts: RequestFacts<'_>, listed: bool) {
     let plain = engine_of(preset);
     let mut document = PolicySpec::preset(preset).expect("a preset");
@@ -41,8 +32,6 @@ fn shadowed(c: &mut Criterion, preset: &str, group: &str, facts: RequestFacts<'_
         let places: Vec<u32> = (0..n as u32).collect();
         let ends: Vec<u32> = (1..=n as u32).collect();
         let mut scratch = Scratch::new();
-        // A list goes under a membership epoch, each pool under a number
-        // of its own.
         let (membership_epoch, engines) = if listed {
             (1, Engines::new(n as u32, &places, &ends))
         } else {
@@ -60,8 +49,6 @@ fn shadowed(c: &mut Criterion, preset: &str, group: &str, facts: RequestFacts<'_
             .expect("a shadow decision");
         assert_eq!(live, plain.decide(&facts, &pool, &rows, &cx, &mut scratch));
         assert_eq!(ShadowKind::of(&live, &shadow), ShadowKind::Agreed);
-        // Both decisions walk a listed pool: a walk's trace counts no
-        // survivors. The group would time the whole pass otherwise.
         if listed {
             let walked = [&live, &shadow].iter().all(|decision| {
                 let pick = decision.pick().expect("a pick");

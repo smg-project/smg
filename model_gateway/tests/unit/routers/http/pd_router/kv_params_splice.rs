@@ -1,8 +1,3 @@
-//! The decode side of a connector handoff takes the params the prefill
-//! returned as its last field by a splice. For a side the router serialized,
-//! as it came out of the request or rewritten with the canonical model, the
-//! splice writes the bytes a parse, an insert and a write of that side make.
-
 use bytes::Bytes;
 use serde_json::{json, value::RawValue, Value};
 
@@ -22,8 +17,6 @@ fn parsed_inserted_written(side: &[u8]) -> Vec<u8> {
     body.to_bytes(Some(side.len())).unwrap()
 }
 
-/// The two sides an attempt hands down: the body as serialized, and the
-/// body written again where the model rewrite changed it.
 fn sides(body: &Value) -> [Vec<u8>; 2] {
     let serialized = serde_json::to_vec(body).unwrap();
     let mut rewritten = RawBody::parse(&serialized).unwrap();
@@ -62,9 +55,6 @@ fn the_spliced_params_read_as_the_parsed_side_writes_them() {
     }
 }
 
-/// A side that states the params already, or that holds a byte behind its
-/// closing brace, is parsed instead: the field goes out once, as a parse, an
-/// insert and a write of that side make it.
 #[test]
 fn a_side_the_splice_does_not_fit_is_parsed_and_written() {
     let stated = serde_json::to_vec(&json!({

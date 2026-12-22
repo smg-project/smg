@@ -1,6 +1,3 @@
-//! The model name selects rendering rules even for bindings. Chat and Responses share tool
-//! preparation. For gpt-oss, tools presented as functions include namespace members.
-
 use axum::http::StatusCode;
 use llm_tokenizer::MockTokenizer;
 use openai_protocol::{chat::ChatCompletionRequest, messages::CreateMessageRequest};
@@ -12,8 +9,6 @@ use super::gpt_oss_loop_harness::{
     ANSWER,
 };
 
-/// Like gpt-oss, join every function description as text. Mark `reasoning_content` separately
-/// from `thinking` to show which key reached the template.
 const JOINS: &str = "\
 {%- for tool in tools %}{{ '// ' + tool.function.description + '\\n' }}{{ 'type ' + tool.function.name + '\\n' }}{% endfor %}\
 {%- for message in messages %}{{ '<' + message.role + '>' }}\
@@ -38,7 +33,6 @@ fn turn(text: &str) -> Turn {
     }
 }
 
-/// The prompt the template rendered at `at`, in order; empty where it rendered none there.
 fn prompt(served: &Served, at: usize) -> &str {
     served.prompts.get(at).map_or("", String::as_str)
 }
@@ -130,7 +124,6 @@ async fn another_models_tool_keeps_no_description() {
     );
 }
 
-/// The gpt-oss loop replays the thought with the call but must keep replay out of stored input.
 #[tokio::test]
 async fn the_thought_of_a_turn_reaches_the_next_prompt_beside_its_call() {
     let turns = [turn(&format!("{THOUGHT}{CALL}")), turn(ANSWER)];
@@ -274,7 +267,6 @@ async fn a_client_sent_thought_beside_a_content_keeps_the_common_key() {
     assert!(!first.contains("[thinking"), "{first}");
 }
 
-/// The gpt-oss template rejects channel tags in a thought under `thinking` just as in content.
 #[tokio::test]
 async fn a_thought_that_spells_a_channel_tag_is_refused_as_the_template_refuses_it() {
     let setup = family();
@@ -328,8 +320,6 @@ const FIRST_CALL: &str = "\
 {%- if message.tool_call_id %}{{ '[result ' + message.tool_call_id + ']' }}{% endif %}\
 {{- '\\n' }}{% endfor %}";
 
-/// For gpt-oss, split client calls into separate messages, each followed by its result.
-/// Only the first gets `thinking` when the turn has a thought and no content.
 const ONE_CALL_A_MESSAGE: &str = "<assistant>[thinking CLIENT-THOUGHT][call lookup]\n<tool>[result call_1]\n<assistant>[call fetch]\n<tool>[result call_2]\n";
 
 fn two_calls(model: &str) -> Value {
@@ -589,11 +579,9 @@ fn another_models_whole_prompt_reads_as_before_on_both_routes() {
     );
 }
 
-/// Both renderers must preserve this other model's prompt byte for byte.
 const OTHER_MODEL_PROMPT: &str =
     "<user>\n<assistant>[call lookup]\n<tool>[result call_1]\n<tool>[result call_2]\n";
 
-/// Only client history supplies multi-call turns here. Generation stops at the first call.
 #[tokio::test]
 async fn a_loop_turn_ends_at_its_first_call() {
     let both = format!("{THOUGHT}{CALL}<|start|>assistant{CALL}");
@@ -627,7 +615,6 @@ fn hello(model: &str, ignore_eos: bool) -> Value {
     })
 }
 
-/// Match the family's table order using the scripted tokenizer's IDs.
 fn stops_of_the_format() -> Vec<u32> {
     token_ids(&["<|call|><|return|>"]).concat()
 }
@@ -658,7 +645,6 @@ async fn a_request_of_the_family_under_ignore_eos_sends_no_stop_id() {
     assert_eq!(chat.stop_token_ids, [Vec::<u32>::new()]);
 }
 
-/// Only the gpt-oss table names engine stop tokens.
 #[tokio::test]
 async fn another_models_request_sends_no_stop_id() {
     let setup = Setup {

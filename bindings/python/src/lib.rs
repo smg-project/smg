@@ -3,18 +3,15 @@ use std::collections::HashMap;
 use once_cell::sync::OnceCell;
 use pyo3::prelude::*;
 
-// Jemalloc for all Rust-side allocations in the extension. Prefixed symbols
-// leave CPython's allocators untouched; disable_initial_exec_tls is required
-// for a dlopen'd cdylib.
+// Prefixed symbols leave CPython's allocators untouched; disable_initial_exec_tls is required for a
+// dlopen'd cdylib.
 #[cfg(all(not(target_env = "msvc"), not(target_env = "musl")))]
 #[global_allocator]
 static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-// The gateway's jemalloc options (`SERVER_MALLOC_CONF`). The extension is a
-// final artifact of its own, so it exports them as jemalloc's
-// application-provided `malloc_conf` like the `smg` executable does;
-// without this the router launched from Python ran jemalloc's stock decay
-// and kept a traffic burst's freed pages resident.
+// The extension is a final artifact, so it exports the gateway's jemalloc options
+// (`SERVER_MALLOC_CONF`) as jemalloc's application-provided `malloc_conf`, as the `smg` executable
+// does.
 #[cfg(all(not(target_env = "msvc"), not(target_env = "musl")))]
 #[expect(
     unsafe_code,
@@ -35,7 +32,6 @@ use servicer::{
 mod tokenizer;
 use tokenizer::PyTokenizer;
 
-// Define the enums with PyO3 bindings
 #[pyclass(eq, from_py_object)]
 #[derive(Clone, PartialEq, Debug)]
 pub enum PolicyType {
@@ -235,16 +231,12 @@ impl PyJwtConfig {
         let mut config = auth::JwtConfig::new(&self.issuer, &self.audience);
         config.role_claim.clone_from(&self.role_claim);
 
-        // Conditionally set JWKS URI
         if let Some(ref uri) = self.jwks_uri {
             config = config.with_jwks_uri(uri);
         }
 
-        // A gateway role that is neither admin nor user is refused, as the
-        // CLI refuses it: mapped to user in silence, the operator who meant
-        // admin is locked out of the admin routes with nothing to read. An
-        // empty IdP role is refused with it, as the CLI refuses `=admin`: no
-        // claim ever matches it.
+        // A gateway role that is neither admin nor user, or an empty IdP role, is refused as the
+        // CLI refuses it, not mapped to user in silence.
         for (idp_role, gateway_role) in &self.role_mapping {
             if idp_role.is_empty() {
                 return Err(config::ConfigError::invalid_value(
@@ -607,6 +599,8 @@ struct Router {
     grand_central_address: Option<String>,
     grand_central_answer_wait_ms: i64,
     grand_central_ca_cert_path: Option<String>,
+    grand_central_client_cert_path: Option<String>,
+    grand_central_client_key_path: Option<String>,
     grouped_dp_sticky: String,
     grpc_request_timeout_secs: u64,
     header_read_timeout_secs: u64,
@@ -805,8 +799,6 @@ fn parse_discovery(mapping: &Bound<'_, PyAny>) -> PyResult<Option<config::Discov
 
 impl Router {
     fn determine_connection_mode(worker_urls: &[String]) -> ConnectionMode {
-        // First worker URL that declares ipc:// or grpc:// wins; http:// and bare
-        // host:port fall through to the HTTP default. See ConnectionMode::from_url.
         worker_urls
             .iter()
             .find_map(|url| match ConnectionMode::from_url(url) {
@@ -1212,11 +1204,6 @@ impl Router {
             })
         };
 
-        // The encode side takes the three policies the CLI's `--encode-policy`
-        // takes; the shared validator holds the one list and reads the encode
-        // policy in EPD mode. It is asked here before anything binds, for an
-        // encode policy given outside EPD as well. Converted once: the EPD branch
-        // below takes this value.
         let encode_policy = self
             .encode_policy
             .as_ref()
@@ -1226,8 +1213,6 @@ impl Router {
             config::validate_encode_policy(policy)?;
         }
 
-        // IGW selects routers per request; it does not change which configured
-        // workers are registered at startup, or override backend/disaggregated modes.
         let provider = self
             .backend
             .as_ref()
@@ -1302,11 +1287,9 @@ impl Router {
             self.discovery.clone()
         };
 
-        // `backend` normally only steers the routing mode. Over ZMQ an engine
-        // backend additionally pins the startup workers' runtime. Explicit SGLang
-        // EPD retains it to select the control protocol. Other HTTP/gRPC workers
-        // and ZMQ without a backend keep auto-detection (None). Mirrors
-        // `to_router_config` in model_gateway/src/cli/configure.rs.
+        // Over ZMQ, or for explicit SGLang EPD, an engine backend pins the startup workers'
+        // runtime; otherwise None keeps auto-detection. Mirrors `to_router_config` in
+        // model_gateway/src/cli/configure.rs.
         let startup_worker_runtime_type = if matches!(self.connection_mode, ConnectionMode::Zmq)
             || (self.epd_disaggregation && matches!(self.backend, Some(BackendType::Sglang)))
         {
@@ -1362,9 +1345,6 @@ impl Router {
     pub fn to_router_config(&self) -> config::ConfigResult<config::RouterConfig> {
         use config::MetricsConfig;
 
-        // Validate the transport mode up front. The CLI (value_parser) and the
-        // argparse path (choices) already reject bad values; this covers direct
-        // programmatic `RouterArgs` use, matching the CLI/Rust parsing contract.
         let multimodal_tensor_transport = self
             .multimodal_tensor_transport
             .as_deref()
@@ -1405,7 +1385,6 @@ impl Router {
             })
             .transpose()?;
 
-        // The access-log fields by name, each spelled as the record keys it.
         let access_log_fields = self
             .access_log_fields
             .iter()
@@ -1421,9 +1400,8 @@ impl Router {
             .collect::<config::ConfigResult<Vec<_>>>()?;
 
         let routing = self.routing_part()?;
-        // The metrics listener `start` creates: its port when unset is the
-        // exporter's default, so the validator's port checks (the admin,
-        // probe and data ports against it) see the listener that will bind.
+        // An unset port is the exporter's default, so the validator's port checks see the listener
+        // that will bind.
         let metrics = Some(MetricsConfig {
             port: self.prometheus_port.unwrap_or(29000),
             host: self.metrics_host(),
@@ -1442,7 +1420,6 @@ impl Router {
             HistoryBackendType::Redis => config::HistoryBackend::Redis,
         };
 
-        // Load schema config from YAML file if provided
         let schema = if let Some(ref path) = self.schema_config {
             let content = std::fs::read_to_string(path).map_err(|e| {
                 config::ConfigError::ValidationFailed {
@@ -1610,6 +1587,8 @@ impl Router {
             .grand_central(grand_central)
             .maybe_grand_central_address(self.grand_central_address.as_ref())
             .maybe_grand_central_ca_cert_path(self.grand_central_ca_cert_path.as_ref())
+            .maybe_grand_central_client_cert_path(self.grand_central_client_cert_path.as_ref())
+            .maybe_grand_central_client_key_path(self.grand_central_client_key_path.as_ref())
             .maybe_policy_spec_path(self.policy_spec.as_ref())
             .maybe_storage_hook_wasm_path(self.storage_hook_wasm_path.as_deref())
             .enable_responses_websocket(self.enable_responses_websocket)
@@ -1755,6 +1734,8 @@ impl Router {
         grand_central_address = None,
         grand_central_answer_wait_ms = 5,
         grand_central_ca_cert_path = None,
+        grand_central_client_cert_path = None,
+        grand_central_client_key_path = None,
         grouped_dp_sticky = String::from("off"),
         grpc_request_timeout_secs = 0,
         header_read_timeout_secs = 30,
@@ -2008,6 +1989,8 @@ impl Router {
         grand_central_address: Option<String>,
         #[pyo3(from_py_with = read_answer_wait_ms)] grand_central_answer_wait_ms: i64,
         grand_central_ca_cert_path: Option<String>,
+        grand_central_client_cert_path: Option<String>,
+        grand_central_client_key_path: Option<String>,
         grouped_dp_sticky: String,
         grpc_request_timeout_secs: u64,
         header_read_timeout_secs: u64,
@@ -2181,22 +2164,17 @@ impl Router {
         zmq_engine_count: Option<usize>,
         zmq_startup_timeout_secs: u64,
     ) -> PyResult<Self> {
-        // Two spellings of one choice: refuse both rather than pick one.
         if service_discovery && discovery.is_some() {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "Pass service_discovery=True or a discovery mapping, not both",
             ));
         }
-        // A `discovery` mapping carries its own `check_interval_secs`.
         if discovery_check_interval_secs.is_some() && !service_discovery {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "discovery_check_interval_secs applies to service_discovery=True; \
                  a discovery mapping takes check_interval_secs",
             ));
         }
-        // A key file keyword names a file this binding reads, as the CLI
-        // reads its own: the key, or the refusal, is the file's. The print
-        // reads no key file, as the CLI's print reads none.
         let KeysRead {
             api_key,
             tenant_api_keys,
@@ -2326,6 +2304,8 @@ impl Router {
             grand_central_address,
             grand_central_answer_wait_ms,
             grand_central_ca_cert_path,
+            grand_central_client_cert_path,
+            grand_central_client_key_path,
             grouped_dp_sticky,
             grpc_request_timeout_secs,
             header_read_timeout_secs,
@@ -2509,7 +2489,6 @@ impl Router {
     fn start(&self, py: Python<'_>) -> PyResult<()> {
         use observability::metrics::PrometheusConfig;
 
-        // The CLI checks bucket bounds on both paths. A print reports failures on stderr.
         let buckets = self
             .prometheus_duration_buckets
             .as_deref()
@@ -2539,8 +2518,7 @@ impl Router {
             ));
         }
 
-        // Reject the settings a policy document replaces when they differ from
-        // the constructor defaults. An explicit policy name always differs.
+        // An explicit policy name always differs from the constructor default.
         if self.policy_spec.is_some() {
             let plain: Self = py
                 .get_type::<Self>()
@@ -2562,6 +2540,8 @@ impl Router {
                 balance_token_usage_threshold,
                 overload_token_usage_threshold,
                 worker_overload_protection,
+                worker_overload_waiting_requests,
+                worker_overload_token_usage,
                 worker_overload_shed,
                 overlap_decay,
                 selection_temperature,
@@ -2635,7 +2615,6 @@ impl Router {
             duration_buckets: self.prometheus_duration_buckets.clone(),
         });
 
-        // Refused before the runtime exists, as the CLI refuses it at parse time.
         let webrtc_bind_addr = self
             .webrtc_bind_addr
             .as_deref()
@@ -2648,9 +2627,6 @@ impl Router {
             })
             .transpose()?;
 
-        // The launcher hands over the key files' paths alone; the binding
-        // read them at construction: the record names those files, and
-        // the reload reads them again.
         let secret_files = Self::secret_files(
             self.api_key_file.as_deref(),
             self.tenant_api_keys_file.as_deref(),
@@ -2684,10 +2660,8 @@ impl Router {
                 });
                 let init_peers = Self::parse_mesh_peer_urls(&self.mesh_peer_urls)
                     .map_err(pyo3::exceptions::PyValueError::new_err)?;
-                // Mirrors the CLI check in `cli/configure.rs`: port 0 parses as a
-                // socket address but is undialable once gossiped to peers,
-                // and reaches router discovery as the fallback mesh port
-                // for Pods with no usable annotation.
+                // Mirrors the CLI check in `cli/configure.rs`: port 0 parses as a socket address
+                // but is undialable once gossiped to peers.
                 if self.mesh_port == 0 {
                     return Err(pyo3::exceptions::PyValueError::new_err(
                         "Invalid value for mesh_port='0': mesh port cannot be 0; peers dial \
@@ -2739,17 +2713,13 @@ impl Router {
             secret_files,
             secrets_auto_reload: self.secrets_auto_reload,
         };
-        // The check stands where a start's configuration is whole, so every
-        // refusal ahead of it is a start's own. It needs no runtime: the spec
-        // is checked as the binary's switch checks it, and nothing starts.
+        // The check stands where a start's configuration is whole, so every refusal ahead of it is
+        // a start's own.
         if self.check_policy_spec {
             return check_policy_spec(&server_config, server::Extensions::default())
                 .map_err(pyo3::exceptions::PyRuntimeError::new_err);
         }
 
-        // The runtime's default size unless a thread count is given (the
-        // validation above refused 0), read from the validated config as the
-        // CLI's `serve` reads it.
         let runtime = match server_config.router_config.runtime_worker_threads {
             Some(threads) => tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(threads)
@@ -2759,7 +2729,6 @@ impl Router {
         }
         .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
 
-        // Release the GIL while the server runs so Python threads can make progress.
         py.detach(|| {
             runtime.block_on(async move {
                 Box::pin(server::startup(server_config))
@@ -2816,9 +2785,8 @@ fn get_available_reasoning_parsers() -> Vec<String> {
 
 #[pymodule]
 fn smg_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    // The process-level TLS crypto provider, installed once when the module
-    // is imported: every HTTP client a binding builds takes it, whether or
-    // not a router is started in this process.
+    // Installed once at import: every HTTP client a binding builds takes it, whether or not a
+    // router is started.
     server::install_crypto_provider();
 
     m.add_class::<PolicyType>()?;
@@ -2847,10 +2815,8 @@ fn smg_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-// `cargo test -p smg-python --lib` runs these without an interpreter: the
-// tests reach pure-Rust code only, so the linker drops the module's Python
-// references with the code nothing here calls (the crate's features change
-// nothing about that: pyo3's `extension-module` is on either way).
+// These run without an interpreter: the tests reach pure-Rust code only, so the linker drops the
+// module's Python references.
 #[cfg(test)]
 mod tests {
     use config::RoutingMode;

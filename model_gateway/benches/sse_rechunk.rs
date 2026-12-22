@@ -1,9 +1,4 @@
-//! Per-frame cost of the SSE re-chunk stage with nobody observing it: a
-//! stream of one-token content events (the common shape), one large delta
-//! that is re-sliced, one delta of a megabyte (its cost per byte stays that
-//! of the smaller delta only while a cut moves no waiting text), and a tool
-//! call's arguments in pieces. Every case feeds a whole stream through a
-//! fresh stage and flushes its tail.
+//! Per-frame cost of the SSE re-chunk stage with nobody observing it.
 
 use std::{hint::black_box, time::Duration};
 
@@ -34,7 +29,6 @@ fn arguments_event(text: &str) -> Bytes {
     ))
 }
 
-/// Feeds `frames` through a fresh stage; the bytes it produced.
 fn run(frames: &[Bytes]) -> usize {
     let mut stage = SseRechunker::new(POLICY);
     let mut produced = 0;

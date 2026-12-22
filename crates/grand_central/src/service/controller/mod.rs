@@ -1,33 +1,12 @@
-//! The standalone controller and the gateway's `elected` mode share this run loop.
-//! Call [`Controller::bind`] before [`Controller::serve`]. Port `0` requests an ephemeral
-//! port, subject to the replication restriction on `serve`.
-//!
-//! Gateways open `Session` and `Decide` streams and watch worker rows. Dedicated threads
-//! decide requests. Control calls to register workers check the leader's fence directly.
-//! The worker host feeds cache events. [`Controller::loads`] exposes the snapshots that
-//! deciding threads read. The store holds no load rows.
-//!
-//! Choose at most one spec source before serving.
-//! - [`Controller::spec_file`] supports `GetPolicySpec` and dry runs of `ApplyPolicySpec`.
-//! - [`Controller::spec_store`] supports persistent applies and rollback.
-//! - Without either, an embedding host can call [`MemoryStore::apply`] through
-//!   [`Controller::store`]. There are no spec calls, file watch or spec metrics.
-//!
-//! With a source, the host must apply through that source alone. Direct store applies
-//! check only for stale generation numbers.
-//!
-//! Admission uses the full budget for each limit across all gateways at decision time,
-//! ignoring `share`. Under `enforce`, a request that would wait is shed as at the cap unless
-//! its gateway says it can hold requests. In that case it gets a ticket and learns its
-//! turn on `Session`. This includes `epd`, whose encode frame takes the pair's admission step.
-//! The gateway answers the request. Controller decisions carry no refusal status or
-//! headers, so validation rejects an explicit `refusal` block on an enabled admission.
+//! The standalone controller and the gateway's `elected` mode share this run loop. Call
+//! [`Controller::bind`] before [`Controller::serve`].
 
 pub(crate) mod admin;
 pub(crate) mod config;
 mod decide;
 mod decision_slots;
 mod floor;
+mod frame_block_sizes;
 mod frame_decision;
 mod frame_loads;
 mod frame_request;
@@ -48,6 +27,7 @@ mod settings;
 mod snapshot;
 pub(crate) use crate::document::operator::{spec_store, SpecRejected};
 pub(crate) mod tls;
+mod warm_up;
 pub(crate) mod wire;
 pub(crate) mod workers;
 
@@ -90,7 +70,6 @@ use self::{
     spec_store::SpecStore,
     workers::worker_objects,
 };
-// Keep these paths and doc pages for hosts. Builds without a controller use `service::protocol`.
 #[doc(inline)]
 pub use crate::service::protocol::{PRINCIPAL_ENTRY, PROTOCOL_FLOOR, PROTOCOL_VERSION};
 use crate::{
@@ -119,26 +98,20 @@ pub struct Controller {
     metrics: Arc<metrics::Metrics>,
     elector: Elector,
     fence: Arc<Fence>,
-    /// The election's sight of the lease, written by its thread.
     standing: watch::Sender<ElectionObservation>,
-    /// The drain signals listeners and background tasks once. `Shared::stop` reaches `Decide`.
     stop: watch::Sender<bool>,
-    /// [`tell_role`] takes the sole sender. `Shared::role` receives the term, if any.
     role: watch::Sender<Option<u64>>,
     store: Arc<MemoryStore>,
     shared: Arc<Shared>,
-    /// Only the standby writes lag. Without one, the sender goes unused.
     lag: LagWriter,
     spec_file: Option<SpecFile>,
     listeners: Vec<Bound>,
     admin: AdminSockets,
     admin_addr: SocketAddr,
-    /// One object per row when written through the holder. See [`Self::workers`] for direct writes.
     workers: Arc<worker_objects::WorkerObjects>,
     kv_feed: KvFeed<Members>,
     prober: worker_objects::Prober,
     monitor: worker_objects::LoadMonitor,
-    /// A configured provider runs only while this replica leads.
     #[cfg(feature = "discovery")]
     discovery: Option<Box<discovery::Discovery>>,
 }
@@ -166,14 +139,12 @@ struct Bound {
     listener: TcpIncoming,
     server: Server,
     tls: Option<tls::Material>,
-    /// How the listener's calls come by a principal.
     layer: Layer,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct Addresses {
-    /// The gRPC listeners, in configuration order.
     pub listeners: Vec<ListenerAddress>,
     pub admin: SocketAddr,
 }
@@ -188,7 +159,7 @@ pub struct ListenerAddress {
 }
 
 impl Addresses {
-    /// Where `scope` is served.
+    /// Where `scope` is served; `None` when no listener serves it.
     pub fn of(&self, scope: Scope) -> Option<SocketAddr> {
         self.listeners
             .iter()
@@ -203,7 +174,6 @@ impl Addresses {
 pub enum Error {
     #[error("configuration: {0}")]
     Config(#[from] ConfigError),
-    /// A listener's address could not be bound.
     #[error("listener {name} on {addr}: {source}")]
     Bind {
         name: String,
@@ -211,55 +181,46 @@ pub enum Error {
         #[source]
         source: io::Error,
     },
-    /// A listener's TLS files were refused.
     #[error("listener {name}: {source}")]
     Tls {
         name: String,
         #[source]
         source: TlsError,
     },
-    /// A listener's TLS material did not parse.
     #[error("listener {name} tls: {source}")]
     TlsConfig {
         name: String,
         #[source]
         source: tonic::transport::Error,
     },
-    /// A listener failed while serving.
     #[error("listener {name}: {source}")]
     Serve {
         name: String,
         #[source]
         source: tonic::transport::Error,
     },
-    /// The admin listener could not be bound or failed while serving.
     #[error("admin listener: {0}")]
     Admin(#[source] io::Error),
-    /// The spec file could not be read, or its document does not run.
     #[error("the spec file {}: {source}", .path.display())]
     SpecFile {
         path: PathBuf,
         #[source]
         source: SpecRejected,
     },
-    /// See [`StoreRefused`] for directory, generation and source conflicts.
     #[error("the spec store {}: {source}", .path.display())]
     SpecStore {
         path: PathBuf,
         #[source]
         source: StoreRefused,
     },
-    /// The lease could not be opened or the elector refused its identity.
     #[error("the election's lease: {0}")]
     Lease(#[source] LeaseError),
     #[error("the election thread: {0}")]
     ElectionThread(#[source] io::Error),
     #[error("the deciding threads: {0}")]
     DecisionThreads(#[source] io::Error),
-    /// Without the election thread, this replica stops renewing the lease and shuts down.
     #[error("the election thread ended before the shutdown")]
     ElectionEnded,
-    /// The affected models lose their decision slot, so the controller stops and gives up the lead.
     #[error("a deciding thread ended before the shutdown")]
     DecisionThreadEnded,
     #[error("a listener stopped before the shutdown")]
@@ -274,11 +235,6 @@ impl Controller {
         Self::bind_with(config, StageRegistry::builtin()).await
     }
 
-    /// See [`Self::stage_registry`] and [`StageRegistry::stating_places_by_frames`] for client
-    /// duties, canary rings and uncached estimates. A frame without ring places falls back to
-    /// the stage's block ring, so prefix depths must fit the view's blocks. With request-based
-    /// matches, validation rejects a second profile needing separate holder rows for the same
-    /// model and side. Frames lack the placing calls' support for per-profile `single` rows.
     fn served_catalog(catalog: StageRegistry) -> StageRegistry {
         catalog
             .holding_requests()
@@ -293,37 +249,17 @@ impl Controller {
             .lending_no_rings()
             .answering_no_refusal_blocks()
             .counting_no_worker_load()
+            .asking_no_controller()
             .stating_places_by_frames()
     }
 
-    /// Validate configuration, install the process crypto provider, parse TLS, bind listeners,
-    /// open the lease and build the store. Binding neither serves requests nor takes the lease.
-    /// Built-in and custom stages follow [`crate::stages::Lifecycle`], including its session
-    /// exceptions for singles and each pair side. The store reports membership. Lease events
-    /// include canary leases. Gateways report dispatch, completion and release.
-    /// A dispatch deadline, unsent answer or gateway loss can also end a lease.
-    ///
-    /// A `single` canary uses the frame's key or seed and, for tenant selection, its tenant.
-    /// Pair, encode and repeated decode calls each match bindings by their own frame's facts.
-    /// For `pd-pair` and `epd`, a repeated decode keeps the lease's first canary choice.
-    /// On picks, side shadows count after filing the pair's leases, including for encode.
-    /// A repeated decode can ask its side's shadow again and count it on issue.
+    /// Validates the configuration, installs the process crypto provider, parses TLS, binds the
+    /// listeners, opens the lease and builds the store.
     pub async fn bind_with(config: Config, catalog: StageRegistry) -> Result<Self, Error> {
         Self::bound(config, catalog, None).await
     }
 
     /// Like [`Controller::bind_with`], using `connector` for all gRPC engine connections.
-    /// Health calls must work for probes and runtime identification at registration.
-    /// Discovery also reads labels. The monitor reads reports and accepts pushed records.
-    /// The cache feed reads KV events for indexed workers. Return unimplemented for unsupported
-    /// labels, reports or streams so the replica can proceed without them. HTTP uses the replica's
-    /// clients, calling only [`EngineConnector::http_load_source`] on the connector. The replica
-    /// keeps registration bounds, probe schedules, load intervals and deadlines, rows and leases.
-    /// Only the command line selects discovery. Use [`run_dialing`] with a custom connector.
-    ///
-    /// # Errors
-    ///
-    /// As [`Controller::bind_with`].
     pub async fn bind_dialing(
         config: Config,
         catalog: StageRegistry,
@@ -390,6 +326,11 @@ impl Controller {
                 tls = mode,
                 "listener bound"
             );
+            let layer = if tls.as_ref().is_some_and(tls::Material::mutual) {
+                Layer::Mtls
+            } else {
+                Layer::Off
+            };
             listeners.push(Bound {
                 name,
                 scopes: listener.scopes.clone(),
@@ -397,7 +338,7 @@ impl Controller {
                 listener: TcpIncoming::from(socket).with_nodelay(Some(true)),
                 server,
                 tls,
-                layer: Layer::Off,
+                layer,
             });
         }
         let admin = TcpListener::bind(config.admin)
@@ -406,7 +347,6 @@ impl Controller {
         let admin_addr = admin.local_addr().map_err(Error::Admin)?;
         let admin = admin.tap_io(send_at_once as fn(&mut TcpStream));
         info!(controller_id = %config.controller_id, addr = %admin_addr, "admin listener bound");
-        // Clients dial the leader directly using the gateway address in its identity, if present.
         let gateway = listeners
             .iter()
             .find(|bound| bound.scopes.contains(&Scope::Gateway))
@@ -430,7 +370,6 @@ impl Controller {
         let (standing, stood) = watch::channel(ElectionObservation::default());
         let steps = stood.clone();
         let journal = replication::journaled(&config.election.lease, config.decide_shards);
-        // Use this replica's key and client identity even for rows discovered by another replica.
         #[cfg(feature = "discovery")]
         let found = config
             .discovery
@@ -461,10 +400,8 @@ impl Controller {
             config.load_poll_interval,
         ));
         replication::standby::elect_synced_first(&mut elector, &lag);
-        // The last contact with a leader helps schedule probes at term start (see `Prober::start`).
         let prober =
             worker_objects::Prober::new(Arc::clone(&workers), elector.fence(), Arc::clone(&lag));
-        // Take both handles here. No `Shared` method returns the store or its log.
         let (store, log) = (Arc::clone(&journal.0), Arc::clone(&journal.1));
         // Under a shared lease, install the fence even without a spec source. Source writes
         // and the spec hook's worker status updates require this replica to lead.
@@ -505,7 +442,6 @@ impl Controller {
                 .map(Box::new)
             })
             .transpose()?;
-        // On entry into service, the queue asks the worker's source to register it again.
         #[cfg(feature = "discovery")]
         let prober = match discovery.as_ref().and_then(|discovery| discovery.queue()) {
             Some(queue) => prober.asking(queue),
@@ -581,8 +517,7 @@ impl Controller {
         follows
     }
 
-    /// Standbys dial the leader on their own replication port, so replicas must agree
-    /// on that port. A replica that cannot follow may still configure port `0`.
+    /// Standbys dial the leader on their own replication port, so replicas must agree on that port.
     fn names_its_port(&self) -> Result<(), ConfigError> {
         match unnamed_port(&self.config.listeners) {
             Some(name) if self.follows().is_ok() => {
@@ -592,23 +527,14 @@ impl Controller {
         }
     }
 
-    /// Trust the caller's `x-smg-principal` metadata on every call (`METHOD_AS_TOLD`).
-    /// Anyone who can reach this listener can act as any principal in its scopes.
-    /// Use only within one trust domain, such as loopback or behind a verifying mesh.
-    /// This is off by default. Call between [`Controller::bind`] and [`Controller::serve`].
-    /// Replicas can use mutual TLS instead.
-    ///
-    /// # Errors
-    ///
-    /// No listener has the name, or the listener verifies its callers
-    /// against a client CA: a listener has one credential rule.
+    /// Trusts the caller's `x-smg-principal` metadata: anyone who can reach this listener acts as
+    /// any principal in its scopes. Use only within one trust domain.
     pub fn identity_as_told(&mut self, listener: &str) -> Result<(), ConfigError> {
         let bound = self
             .listeners
             .iter_mut()
             .find(|bound| bound.name == listener)
             .ok_or_else(|| ConfigError::UnknownListener(listener.to_owned()))?;
-        // Use the TLS material read at bind time, without rereading the configuration.
         if bound.tls.as_ref().is_some_and(tls::Material::mutual) {
             return Err(ConfigError::AsToldBesideClientCa(listener.to_owned()));
         }
@@ -623,34 +549,13 @@ impl Controller {
         Ok(())
     }
 
-    /// Binding fixes the stage registry, including [`StageRegistry::holding_labels`].
-    /// A name the engine refuses can appear here but no spec may use it. A host validates
-    /// pushes against its own registry. Unsupported `override: allowed` or `issue_session_id`
-    /// settings fail at their fields. Without [`StageRegistry::keying_by_binding`], conflicting
-    /// session key sources for bindings that can take the same request fail at the later rule.
-    /// A rejected push leaves the running spec intact.
-    ///
-    /// The controller trusts the client's tenant. Omitting it prevents tenant matches. Send
-    /// the uncut priority for the controller to limit. Use the matching binding's key sources
-    /// and send issued IDs as keys ([`StageRegistry::issuing_session_ids`]). The controller
-    /// derives no key and pins nothing without one. On any frame, including decode, an absent
-    /// `DecideRequest.named_profile` (as on older clients) leaves the binding's profile in effect.
+    /// The stage registry fixed at bind, including its [`StageRegistry::holding_labels`].
     pub fn stage_registry(&self) -> &StageRegistry {
         &self.catalog
     }
 
-    /// Validate the file against [`Self::stage_registry`] before serving. This call rejects
-    /// unreadable or invalid files and second sources. See `docs/guarantees.md`, “From a file”.
-    /// With a private lease, apply immediately. [`Self::serve`] watches for changes. Generation
-    /// numbers default to 1, then the next number, unless the file sets `generation`.
-    /// Rejection leaves the running generation intact.
-    ///
-    /// A shared lease defers application regardless of listener order. Until a spec runs,
-    /// `GetPolicySpec` reports none and a leader cannot decide requests. Followers use the
-    /// leader's logged generations and numbers. They show readable files to the spec manager
-    /// without applying them. At first takeover or when that lead opens, apply the startup spec
-    /// only if no generation runs. On promotion, reread unless the contents have run here
-    /// since the file acquired them. This keeps a lagging mount from reverting an update.
+    /// Takes the spec file at `path` as the spec source; refused when unreadable, invalid against
+    /// [`Self::stage_registry`] or a second source.
     pub async fn spec_file(&mut self, path: impl Into<PathBuf>) -> Result<(), Error> {
         let path = path.into();
         let generations = Arc::clone(&self.shared.generations);
@@ -675,17 +580,8 @@ impl Controller {
         Ok(())
     }
 
-    /// Use `dir` for persistent specs (see `docs/guarantees.md`, “From a spec store”).
-    /// Wait up to [`Config::shutdown_grace`] for the exclusive file lock. Read only after
-    /// acquiring it to include the previous holder's last apply. Run the newest usable
-    /// generation under its filename's number and count each newer rejection. An empty
-    /// store starts without a spec until the first apply.
-    ///
-    /// While leading, enforce-mode `ApplyPolicySpec` persists before applying the next
-    /// generation. Rollback reuses a stored spec as the next generation. Reads can request
-    /// a generation by number. A standby cannot inherit a replica's directory on promotion,
-    /// so shared leases are refused. See [`StoreRefused`] for startup refusals, including
-    /// duplicate generation numbers, a directory moved during the wait or a second source.
+    /// Takes `dir` as the store of persistent specs, waiting up to [`Config::shutdown_grace`] for
+    /// its lock; refused beside a shared lease.
     pub async fn spec_store(&mut self, dir: impl Into<PathBuf>) -> Result<(), Error> {
         let path = dir.into();
         let refused = |source| Error::SpecStore {
@@ -704,12 +600,10 @@ impl Controller {
         let controller_id = self.config.controller_id.clone();
         let bound = {
             let path = path.clone();
-            // Use this start's grace period to allow a stopping controller to release its lock.
             let wait = self.config.shutdown_grace;
             // Keep the log and metrics with the bind in case the caller stops waiting.
             tokio::task::spawn_blocking(move || {
                 let store = SpecStore::open_within(path, wait)?;
-                // Use the same resolved path as the lock wait.
                 let held = store.dir().to_owned();
                 generations.bind_store(store)?;
                 info!(
@@ -729,24 +623,20 @@ impl Controller {
         }
     }
 
-    /// The store the serve's tasks and the scopes' calls feed and read.
+    /// With a spec source bound, apply through it alone: a direct [`MemoryStore::apply`] checks
+    /// only for a stale generation number.
     pub fn store(&self) -> Arc<MemoryStore> {
         Arc::clone(&self.store)
     }
 
-    /// Read-only access to the replica's cache-event tables, including row cursors,
-    /// indexed blocks, resync counts and model block sizes.
+    /// Read-only access to the replica's cache-event tables, including row cursors, indexed blocks,
+    /// resync counts and model block sizes.
     pub fn kv_tables(&self) -> Arc<KvTables> {
         self.workers.kv_tables()
     }
 
-    /// To register from the controller process, call [`Objects::upsert`] only while leading
-    /// ([`Self::readiness`]). Host writes through the holder do not check the term. See
-    /// [`Objects`], “A host's write calls”, for the consequences on a follower.
-    ///
-    /// Rows written directly through [`Self::store`] lack a worker object and stay out of
-    /// the first copy until a full cut is installed. A standby also installs such a row
-    /// on the next event carrying it that the store accepts.
+    /// Call [`Objects::upsert`] only while leading ([`Self::readiness`]); host writes through the
+    /// holder do not check the term.
     pub fn workers(&self) -> Arc<Objects<Members>> {
         self.workers.holder()
     }
@@ -762,35 +652,24 @@ impl Controller {
         Arc::clone(&self.fence)
     }
 
-    /// Deciding threads hold this channel from bind through [`Self::serve`]. The monitor starts on
-    /// promotion and publishes snapshots from polls and pushed records. On observing follower
-    /// status it drops pushes and stops polling. Stop publishes an empty snapshot, though a
-    /// group loop retired just before stop may still publish a report.
+    /// The receiver of the load monitor's snapshots, held by the deciding threads from bind
+    /// through [`Self::serve`].
     pub fn loads(&self) -> LoadReceiver {
         self.monitor.loads()
     }
 
-    /// A replica that can follow must configure a nonzero replication port before serving
-    /// ([`ConfigError::ReplicationPortUnnamed`]). Listeners accept immediately. After the first
-    /// lease observation overall health (`""`) tracks readiness. A nonleader running a standby
-    /// is [`State::Syncing`] until synced and ready only while synced. See [`SERVICE_NAME`].
-    /// Loss of the watched term ends even idle worker watches with `ABORTED`. A standby watch
-    /// without a term rechecks sync on lag changes and expiry, ending if it loses sync.
-    ///
-    /// On `shutdown`, enter [`State::Draining`], report `NOT_SERVING` overall and signal the
-    /// election thread to close the fence before attempting release. Listeners keep accepting
-    /// through the settle window. Open `Decide` streams then end with `UNAVAILABLE`. The rest of
-    /// the grace period bounds the drain. Early exit of a listener, the election thread or a
-    /// deciding thread ends the serve with an error and closes the other listeners.
+    /// On `shutdown`, the election thread closes the fence before it tries to release the lease.
     pub async fn serve(self, shutdown: impl Future<Output = ()>) -> Result<(), Error> {
-        self.serve_until(shutdown, std::future::pending()).await
+        let warm = warm_up::executable(self.config.controller_id.clone());
+        Box::pin(self.serve_with(shutdown, std::future::pending(), warm)).await
     }
 
-    /// Tests resolve `fault` to simulate a listener failure.
-    async fn serve_until(
+    /// Tests resolve `fault` for a listener failure and `warm` to gate or skip warm-up.
+    async fn serve_with<W>(
         self,
         shutdown: impl Future<Output = ()>,
         fault: impl Future<Output = Error>,
+        warm: impl Future<Output = W>,
     ) -> Result<(), Error> {
         self.names_its_port()?;
         let dial = self.tell_follows();
@@ -867,6 +746,7 @@ impl Controller {
             Arc::clone(workers.holder().registry()),
             shared.loads.clone(),
         );
+        metrics.worker_kv(workers.holder());
         if let Some((port, tls)) = dial {
             info!(
                 controller_id = %config.controller_id,
@@ -892,13 +772,11 @@ impl Controller {
                 kv_feed.run(kv_stop).await;
                 Ok(())
             });
-            // Only leaders probe worker health. Even a lone replica waits for election.
             let (probes_stop, led) = (stop.subscribe(), shared.role.clone());
             tasks.spawn(async move {
                 prober.run(probes_stop, led).await;
                 Ok(())
             });
-            // See `LoadMonitor::run` for stop ordering and direct transitions between terms.
             let (loads_stop, led) = (stop.subscribe(), shared.role.clone());
             tasks.spawn(async move {
                 monitor.run(loads_stop, led).await;
@@ -914,8 +792,6 @@ impl Controller {
                 Ok(())
             });
         }
-        // The reconnect grace period, departed workers, dispatch deadlines and current
-        // engine's upkeep share the sweep clock (see `Gateways::run`).
         let sweep = shared.presence_task(stop.subscribe());
         tasks.spawn(async move {
             sweep.await;
@@ -923,12 +799,12 @@ impl Controller {
         });
         // The store's engine has no task of its own to update admission load limits.
         let (published, told_stop) = (shared.loads.clone(), stop.subscribe());
-        let told = frame_loads::tell_engine(Arc::clone(&store), published, told_stop);
+        let told =
+            frame_loads::tell_engine(Arc::clone(&store), workers.holder(), published, told_stop);
         tasks.spawn(async move {
             told.await;
             Ok(())
         });
-        // Release a snapshot cut if its stream takes no part for the full timeout.
         let restores = shared.replication.clone();
         let restores_stop = stop.subscribe();
         tasks.spawn(async move {
@@ -943,7 +819,6 @@ impl Controller {
                     .map_err(|join| Error::Task(join.to_string()))
             });
         }
-        // Nothing restarts a deciding thread after it unwinds. See `Error::DecisionThreadEnded`.
         let mut unwound = shared.deciders.ended();
         let mut deciders_stop = stop.subscribe();
         tasks.spawn(async move {
@@ -963,7 +838,6 @@ impl Controller {
             decides: Arc::clone(shared.deciders.counts()),
             store: Arc::clone(&store),
             outside: {
-                // Use the generation current at each render.
                 let (rows, store) = (workers.holder(), Arc::clone(&store));
                 Arc::new(move || store.deciding(|world| rows.outside(world.spec().lists())))
             },
@@ -977,13 +851,39 @@ impl Controller {
                 .await
                 .map_err(Error::Admin)
         });
+        let mut shutdown = pin!(shutdown);
+        let mut fault = pin!(fault);
+        // Warm before election: no lease is taken and nothing reports ready or leader while cold.
+        let early = tokio::select! {
+            biased;
+            joined = tasks.join_next() => Some(Err(match joined {
+                Some(Ok(Err(error))) => error,
+                Some(Err(join)) => Error::Task(join.to_string()),
+                Some(Ok(Ok(()))) | None => Error::Stopped,
+            })),
+            error = &mut fault => Some(Err(error)),
+            () = &mut shutdown => Some(Ok(())),
+            _ = warm => None,
+        };
+        if let Some(result) = early {
+            phase.send_replace(Phase::Draining);
+            let result = drain_early(&mut tasks, result).await;
+            match &result {
+                Ok(()) => info!(controller_id = %config.controller_id, "stopped"),
+                Err(error) => error!(
+                    controller_id = %config.controller_id,
+                    %error,
+                    "the serve ended before the shutdown"
+                ),
+            }
+            return result;
+        }
         let mut looks = shared.steps();
         let mut election = shared
             .elect(elector, standing)
             .map_err(Error::ElectionThread)?;
+        metrics.election(election.failed_steps());
 
-        let mut shutdown = pin!(shutdown);
-        let mut fault = pin!(fault);
         // Keep the rollout blocked until the first successful lease observation.
         let first_look = async { looks.wait_for(|standing| standing.looked).await.is_ok() };
         let starting = tokio::select! {
@@ -1081,8 +981,6 @@ impl Controller {
                 }
             }
         };
-        // On either exit, wait for release up to the deadline. The election thread
-        // spaces release attempts at least one renew period apart, measured from their starts.
         match deadline {
             Some(deadline) => {
                 if tokio::time::timeout_at(deadline, election.ended())
@@ -1104,11 +1002,27 @@ impl Controller {
     }
 }
 
-/// Sole writer of the role and named health. Use [`Readiness::led`] even during startup,
-/// when the fence may admit watches. Publish each new term even if leadership looks
-/// unchanged, since release and takeover can fall between reads. [`Readiness::moved_by`]
-/// wakes us for fence transitions between election steps. Dropping the sender on exit,
-/// even on error, wakes and ends waiting watches.
+async fn drain_early(
+    tasks: &mut JoinSet<Result<(), Error>>,
+    mut result: Result<(), Error>,
+) -> Result<(), Error> {
+    tasks.abort_all();
+    while let Some(joined) = tasks.join_next().await {
+        if result.is_ok() {
+            match joined {
+                Ok(Err(error)) => result = Err(error),
+                Err(join) if !join.is_cancelled() => {
+                    result = Err(Error::Task(join.to_string()));
+                }
+                _ => {}
+            }
+        }
+    }
+    result
+}
+
+/// Sole writer of the role and named health. Publish each new term even if leadership looks
+/// unchanged, since release and takeover can fall between reads.
 async fn tell_role(
     mut role: Readiness,
     mut stop: watch::Receiver<bool>,
@@ -1141,7 +1055,6 @@ async fn tell_role(
         if left {
             return;
         }
-        // On stop or loss of the controller, publish one final `None` before returning.
         tokio::select! {
             _ = stop.wait_for(|stop| *stop) => left = true,
             moved = role.moved_by(turn) => left = moved.is_none(),
@@ -1153,7 +1066,6 @@ async fn tell_role(
 enum NoFollow {
     Lease,
     Listener,
-    /// A replication listener that assigns no principal would refuse every standby.
     Principal,
     ClientCa,
     CertificateName,
@@ -1211,7 +1123,6 @@ fn following(
 }
 
 /// Sole writer of overall health while serving. Pass the initial status in `told`.
-/// Without a standby, readiness holds from the first lease observation until drain.
 async fn tell_readiness(
     mut role: Readiness,
     reporters: &[HealthReporter],

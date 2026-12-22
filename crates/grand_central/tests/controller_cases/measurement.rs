@@ -1,6 +1,3 @@
-//! The resident memory of a serving controller as workers fill its store:
-//! measurements, run by name.
-
 use std::{
     cell::Cell,
     io::Write,
@@ -24,9 +21,6 @@ static MEASURING: Mutex<()> = Mutex::const_new(());
 /// resident, so an absolute row read after it is not the controller's.
 static MEASURED: AtomicBool = AtomicBool::new(false);
 
-/// The registration of worker `i`: the row both measurements here count.
-/// Unprobed, as a probe of its made-up address would put a failing lookup
-/// and connect into the samples.
 fn stated_worker(i: u32) -> WorkerFacts {
     let key = format!("http://worker-{i}.fleet:8000");
     WorkerFacts {
@@ -45,13 +39,10 @@ fn stated_worker(i: u32) -> WorkerFacts {
     }
 }
 
-/// The Numbers table's resident rows: the controller serving idle, then with
-/// a thousand workers in its store. A measurement, run by name with
-/// `--ignored`; it prints and asserts only that the feed landed. It refuses
-/// to run after another measurement in the same process.
 #[tokio::test]
 #[ignore = "a measurement for the Numbers table, run by name"]
 async fn rss_idle_and_with_a_thousand_workers_in_the_store() {
+    const WORKERS: u32 = 1_000;
     let _alone = MEASURING.lock().await;
     assert!(
         !MEASURED.swap(true, Ordering::Relaxed),
@@ -68,42 +59,43 @@ async fn rss_idle_and_with_a_thousand_workers_in_the_store() {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         tokio::time::sleep(Duration::from_millis(200)).await;
         let idle = vm_rss_kib();
-        for i in 0..1_000 {
+        assert_ne!(idle, 0, "no VmRSS in /proc: Linux only");
+        for i in 0..WORKERS {
             let change = holder.upsert(&store, stated_worker(i), Registrant::Control);
             change.expect("the store took the registration");
+            tokio::task::yield_now().await;
         }
-        // A copy of the rows is resident at the sampling: the holder's cut.
-        let cut = holder.checkpoint(&store);
-        assert_eq!(cut.rows.len(), 1_000);
+        tokio::time::sleep(Duration::from_millis(200)).await;
         let fed = vm_rss_kib();
+        assert_ne!(fed, 0, "no VmRSS in /proc: Linux only");
+        // The cut copies every row, so it comes after the sample.
+        let cut = holder.checkpoint(&store);
+        assert_eq!(cut.rows.len(), WORKERS as usize);
         drop(cut);
+        let bytes_a_worker = (fed as i64 - idle as i64) * 1024 / i64::from(WORKERS);
         let mut out = std::io::stdout();
         writeln!(out, "RSS_IDLE_KIB {idle}").expect("stdout");
         writeln!(out, "RSS_1K_WORKERS_KIB {fed}").expect("stdout");
+        writeln!(
+            out,
+            "RESULT metric=gc_controller_bytes_a_worker_at_1k value={bytes_a_worker} unit=bytes"
+        )
+        .expect("stdout");
         stop.send(()).expect("the serve is listening for the stop");
     };
     let (served, ()) = tokio::join!(serve, feed);
     served.expect("a clean stop");
 }
 
-/// The bytes a registered worker row adds to a serving controller, from the
-/// fleet sizes in `FULL_STEPS`; `spread` is the range of the step slopes.
-/// The rows are never polled: their made-up hosts get no connect signal.
-/// Every step is past the replication log's ring, which holds a row's copy
-/// for each of its last 4,096 events and so adds to the early steps only.
-/// `SMG_GC_MEASURE_FAST=1` takes `FAST_STEPS`. Linux only: it refuses where
-/// `/proc` gives no `VmRSS`, past 300 s, or above 4 GiB.
 #[tokio::test]
 #[ignore = "a measurement, run by name"]
 async fn bytes_a_worker_adds_between_five_and_ten_thousand_workers() {
     const FULL_STEPS: [u32; 4] = [5_500, 7_000, 8_500, 10_000];
     const FAST_STEPS: [u32; 4] = [4_500, 5_000, 5_500, 6_000];
-    // Past the ring: `WATCHED_EVENTS`, src/service/controller/replication/mod.rs.
     const { assert!(FAST_STEPS[0] > 4_096 && FULL_STEPS[0] > 4_096) };
     const LIMIT: Duration = Duration::from_secs(300);
     const MOST_KIB: u64 = 4 * 1024 * 1024;
     let _alone = MEASURING.lock().await;
-    // An offset from an earlier case leaves the slopes alone.
     MEASURED.store(true, Ordering::Relaxed);
     let fast = std::env::var("SMG_GC_MEASURE_FAST").is_ok_and(|fast| fast == "1");
     let (steps, mode) = if fast {
@@ -128,8 +120,6 @@ async fn bytes_a_worker_adds_between_five_and_ten_thousand_workers() {
                     let change = holder.upsert(&store, stated_worker(i), Registrant::Control);
                     change.expect("the store took the registration");
                     reached.set(i + 1);
-                    // A turn for the registry's subscribers to read the
-                    // event, and for the limit to end the feed.
                     tokio::task::yield_now().await;
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -144,7 +134,6 @@ async fn bytes_a_worker_adds_between_five_and_ten_thousand_workers() {
         let samples = tokio::time::timeout(LIMIT, fill).await.unwrap_or_else(|_| {
             panic!("the feed ran past {LIMIT:?}, at {} workers", reached.get())
         });
-        // The cut copies every row, so it comes after the last sample.
         let cut = holder.checkpoint(&store);
         assert_eq!(cut.rows.len(), steps[3] as usize, "the feed landed");
         drop(cut);

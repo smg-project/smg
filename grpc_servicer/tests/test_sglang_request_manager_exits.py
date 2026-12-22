@@ -123,6 +123,7 @@ def manager(monkeypatch):
 
     rm.output_adapter = SchedulerOutputAdapter(allow_empty_rows=True)
     rm.rid_to_state = {}
+    rm.asyncio_tasks = set()  # GrpcRequestManager.__init__ sets it; this skips __init__
     rm.metrics_collector = None  # added field from PR; test fixture only
     rm.disaggregation_mode = "null"
     rm.crash_dump_request_list = []

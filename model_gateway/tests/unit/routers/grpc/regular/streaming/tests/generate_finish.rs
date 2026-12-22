@@ -1,7 +1,3 @@
-//! The finish reason of a streamed generate answer is the typed object of
-//! the non-streamed answer (`{"type":"stop"}`, `{"type":"length","length":N}`)
-//! on a plain stream as on one that returns logprobs.
-
 use smg_grpc_client::vllm_engine::proto::generate_response::Response as GenerationEvent;
 
 use super::{
@@ -9,9 +5,6 @@ use super::{
     eof::{chunk, collect_events, complete, scripted_stream, CharacterTokenizer},
 };
 
-/// The finish event of a one-choice generate stream whose engine ends it on
-/// `reason` after `completion_tokens` tokens, driven over the plain loop or,
-/// with `with_logprobs`, the loop that carries logprobs.
 async fn finish_event(reason: &str, completion_tokens: u32, with_logprobs: bool) -> Value {
     let mut terminal = complete(0, reason);
     if let Some(GenerationEvent::Complete(complete)) = &mut terminal.response {
@@ -26,6 +19,7 @@ async fn finish_event(reason: &str, completion_tokens: u32, with_logprobs: bool)
         model: "eof-test".to_string(),
         expected_choices: 1,
         dispatch_wait: None,
+        selection: None,
     };
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
     let (tx, rx) = sse_channel();

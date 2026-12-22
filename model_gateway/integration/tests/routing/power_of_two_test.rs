@@ -1,7 +1,3 @@
-//! Power of Two load balancing integration tests
-//!
-//! Tests for the Power of Two Choices algorithm that selects the less loaded worker.
-
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -22,7 +18,6 @@ use crate::common::{AppTestContext, TestRouterConfig, TestWorkerConfig};
 mod power_of_two_tests {
     use super::*;
 
-    /// Test that power of two distributes requests across workers
     #[tokio::test]
     async fn test_power_of_two_distribution() {
         let config = TestRouterConfig::power_of_two(3600);
@@ -54,7 +49,6 @@ mod power_of_two_tests {
             }
         }
 
-        // All requests should succeed
         assert_eq!(
             success_count, num_requests,
             "All requests should succeed with power of two policy"
@@ -63,7 +57,6 @@ mod power_of_two_tests {
         ctx.shutdown().await;
     }
 
-    /// Test that power of two prefers less loaded workers
     #[expect(clippy::disallowed_methods, reason = "test infrastructure")]
     #[tokio::test]
     async fn test_power_of_two_prefers_less_loaded() {
@@ -80,7 +73,6 @@ mod power_of_two_tests {
 
         let app = ctx.create_app();
 
-        // Send concurrent requests to create load imbalance
         let mut handles = Vec::new();
         let success_count = Arc::new(AtomicUsize::new(0));
 
@@ -114,7 +106,6 @@ mod power_of_two_tests {
             handle.await.unwrap();
         }
 
-        // All requests should succeed
         assert!(
             success_count.load(Ordering::SeqCst) >= 25,
             "Most requests should succeed with power of two"
@@ -123,7 +114,6 @@ mod power_of_two_tests {
         ctx.shutdown().await;
     }
 
-    /// Test power of two with failing worker uses retry/CB to route to healthy worker
     #[tokio::test]
     async fn test_power_of_two_with_failing_worker() {
         use smg::config::{CircuitBreakerConfig, RetryConfig};
@@ -168,7 +158,6 @@ mod power_of_two_tests {
 
         let app = ctx.create_app();
 
-        // Requests should succeed via retry to healthy worker
         for i in 0..10 {
             let payload = json!({
                 "text": format!("Request with failing worker {}", i),

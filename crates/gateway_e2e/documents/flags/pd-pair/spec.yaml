@@ -13,11 +13,27 @@ profiles:
     filter: [healthy, not-overloaded, not-tried]
     score: []
     pick: random
+admissions:
+  worker_load_pd_pair:
+    load_limits:
+      decode:
+        - { limit: 8.0, metrics: [{ name: load.queued }], reopen_at_percent: 100.0 }
+        - { limit: 800.0, metrics: [{ name: load.active_kv_permille }], reopen_at_percent: 100.0 }
+      prefill:
+        - { limit: 8.0, metrics: [{ name: load.queued }], reopen_at_percent: 100.0 }
+        - { limit: 800.0, metrics: [{ name: load.active_kv_permille }], reopen_at_percent: 100.0 }
+  worker_load_single:
+    load_limits:
+      single:
+        - { limit: 8.0, metrics: [{ name: load.queued }], reopen_at_percent: 100.0 }
+        - { limit: 800.0, metrics: [{ name: load.active_kv_permille }], reopen_at_percent: 100.0 }
 plans:
   pd-pair: { pairing: strict, decode: with-prefill }
 bindings:
   - match: { model: "*" }
     plan: pd-pair
     profile: { prefill: prefill, decode: decode }
+    admission: worker_load_pd_pair
   - match: { model: "*" }
     profile: random
+    admission: worker_load_single

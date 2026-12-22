@@ -1,5 +1,3 @@
-//! Dispatch can add a booking for a different serving worker without canceling the issue's booking.
-
 use super::*;
 
 /// For a lease's first dispatch, a served host gives the pick index and worker ID but no position.
@@ -38,12 +36,10 @@ fn a_first_dispatch_on_another_target_books_the_worker_that_serves() {
     book(&scorer, &pool, 0, 300, SECOND);
     dispatch(&scorer, pool[0].id, 0, 300, SECOND, 250);
     assert_eq!(loads(&scorer), (vec![300, 0, 0], 300));
-    // The second target is pool[2]. Its dispatch predates the intervening booking.
     book(&scorer, &pool, 1, 10, SECOND + 400);
     dispatch(&scorer, pool[2].id, 1, 300, SECOND, 250);
     assert_eq!(loads(&scorer), (vec![300, 10, 300], 610));
     assert_eq!(last_booked_at(&scorer), Some(SECOND + 250));
-    // At 6 s plus 1 µs the issue has expired, but the dispatch is still within the window.
     book(&scorer, &pool, 1, 1, 6 * SECOND + 1);
     assert_eq!(loads(&scorer), (vec![0, 11, 300], 311));
     dispatch(&scorer, WorkerId(999), 1, 300, 6 * SECOND, 250);
@@ -55,7 +51,6 @@ fn a_dispatch_s_booking_is_dated_no_later_than_the_newest_on_file() {
     let scorer = scorer(NEVER, 1.5, 5);
     let pool = pool(2);
     led(&scorer, &pool, 0, SECOND);
-    // A partition with no booking on file takes the gateway's date.
     dispatch(&scorer, pool[1].id, 1, 50, SECOND, 250);
     assert_eq!(last_booked_at(&scorer), Some(SECOND + 250));
     // A far-future gateway time could expire the entire window. With bookings on file, cap it
@@ -77,7 +72,6 @@ fn a_dispatch_told_past_its_interval_books_nothing() {
     book(&scorer, &pool, 0, 300, SECOND);
     book(&scorer, &pool, 1, 10, 3 * SECOND);
     assert_eq!(loads(&scorer), (vec![0, 10, 0], 10));
-    // The dispatch was 250 µs after issue but already over a window old when reported.
     dispatch(&scorer, pool[2].id, 1, 300, SECOND, 250);
     assert_eq!(loads(&scorer), (vec![0, 10, 0], 10));
     assert_eq!(last_booked_at(&scorer), Some(3 * SECOND));
@@ -92,11 +86,9 @@ fn a_dispatch_s_booking_ends_no_booking_newer_than_itself() {
     for (tokens, at_micros) in [(1, 100 * tenth), (2, 105 * tenth), (4, 107 * tenth)] {
         book(&scorer, &pool, 0, tokens, at_micros);
     }
-    // Below capacity, a dispatch can precede the front by up to one interval.
     dispatch(&scorer, pool[1].id, 1, 8, 90 * tenth, 0);
     assert_eq!(loads(&scorer), (vec![7, 8, 0], 15));
     assert_eq!(last_booked_at(&scorer), Some(90 * tenth));
-    // The front sets the limit even when the last arrival has an earlier timestamp.
     dispatch(&scorer, pool[2].id, 1, 16, 89 * tenth, 0);
     assert_eq!(loads(&scorer), (vec![7, 8, 0], 15));
 }
@@ -139,7 +131,6 @@ fn a_late_dispatch_is_held_against_the_front_of_a_full_window_too() {
     }
     let full = WINDOW_CAP as u64;
     assert_eq!(loads(&scorer), (vec![1, full - 1, 0], full));
-    // The second booking is older. Passing its check alone would admit 8.5 s.
     dispatch(&scorer, pool[2].id, 1, 8, 85 * tenth, 0);
     assert_eq!(loads(&scorer), (vec![1, full - 1, 0], full));
     assert_eq!(of(&scorer, "m").lock().window.len(), WINDOW_CAP);
@@ -154,7 +145,6 @@ fn a_late_dispatch_ends_no_booking_newer_than_its_date() {
     let pool = pool(3);
     let tenth = SECOND / 10;
     led(&scorer, &pool, 0, 10 * SECOND);
-    // The first issue at 11.2 s expires the 9.6 s booking, leaving 10.5 s ahead of 9 s.
     book(&scorer, &pool, 0, 1, 96 * tenth);
     book(&scorer, &pool, 0, 1, 105 * tenth);
     book(&scorer, &pool, 1, 1, 90 * tenth);
@@ -164,8 +154,6 @@ fn a_late_dispatch_ends_no_booking_newer_than_its_date() {
     let full = WINDOW_CAP as u64;
     assert_eq!(loads(&scorer), (vec![1, full - 1, 0], full));
     assert_eq!(of(&scorer, "m").lock().window.len(), WINDOW_CAP);
-    // The cap evicts the 10.5 s booking and the 9 s booking expires. A late dispatch leaves
-    // the newer bookings at 11.2 s intact because it does not signal a clock rollback.
     dispatch(&scorer, pool[2].id, 1, 8, 101 * tenth, 0);
     assert_eq!(loads(&scorer), (vec![0, full - 2, 8], full + 6));
     assert_eq!(of(&scorer, "m").lock().window.len(), WINDOW_CAP - 1);
@@ -181,12 +169,9 @@ fn a_late_dispatch_ends_no_newer_booking_short_of_the_cap_either() {
     book(&scorer, &pool, 0, 2, 10_120 * hundredth);
     dispatch(&scorer, pool[2].id, 1, 4, 9_920 * hundredth, 100_000);
     assert_eq!(loads(&scorer), (vec![3, 0, 4], 7));
-    // The issue at 101.9 s expires the front. A clock rollback to 100.15 s removes the next,
-    // leaving the 99.3 s dispatch ahead of 101.9 s.
     book(&scorer, &pool, 1, 8, 10_190 * hundredth);
     book(&scorer, &pool, 1, 16, 10_015 * hundredth);
     assert_eq!(loads(&scorer), (vec![0, 24, 4], 28));
-    // At 100.5 s the dispatch expires 99.3 s but leaves 101.9 s more than a window ahead.
     dispatch(&scorer, pool[2].id, 1, 32, 10_050 * hundredth, 0);
     assert_eq!(loads(&scorer), (vec![0, 24, 32], 56));
     assert_eq!(of(&scorer, "m").lock().window.len(), 3);
@@ -199,7 +184,6 @@ fn a_dispatch_books_each_partition_that_lists_its_worker() {
     for (model, pool) in [("a", &pool_a), ("b", &pool_b)] {
         led_by(&scorer, &prefill(model, 0, SECOND), pool, &all(pool));
     }
-    // Both models list the second row, and one alone the fourth.
     dispatch(&scorer, pool_a[1].id, 1, 30, SECOND, 250);
     dispatch(&scorer, pool_b[3].id, 1, 9, SECOND, 250);
     let booked = |model: &str| {
@@ -299,7 +283,6 @@ fn a_pair_pick_s_second_target_books_its_decode_and_not_the_prefill_again() {
     assert_eq!(loads(&scorer), (vec![300, 300, 300], 900));
 }
 
-/// Without a decode call, the store reports issue and then dispatch for the target taken.
 #[test]
 fn a_decode_issued_at_its_dispatch_books_once_and_ends_no_newer_booking() {
     // The store omits pool positions and dates the issue on receipt at 3 s. The gateway's time
@@ -399,7 +382,6 @@ fn a_decode_side_s_dispatch_on_another_rank_of_its_worker_books_nothing() {
     let decode = side.lease(&prefill);
     scorer.on_decision_issued(&decode, &decision);
     assert_eq!(loads(&scorer), (vec![0, 300, 0], 300));
-    // The first dispatch uses the frame's target index on the decode side's lease.
     let told = Lease {
         target_index: 1,
         ..decode

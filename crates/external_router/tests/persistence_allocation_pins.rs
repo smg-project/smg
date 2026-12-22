@@ -1,10 +1,3 @@
-//! What the conversation item records allocate, pinned at today's shape: the
-//! object the Conversations API answers for a stored item moves the item's
-//! content instead of copying it part by part, and the record a turn's item is
-//! stored under moves the item instead of copying it once more, so the next
-//! change that brings a content-sized copy back fails a test rather than
-//! moving a bench inside its noise. A separate executable, so it can declare
-//! the counting allocator the pins need.
 #![expect(
     clippy::print_stderr,
     reason = "the counts a pin reads are printed for the Numbers table"
@@ -30,15 +23,12 @@ use smg_external_router::persistence_utils::{
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// What `work` returns, and the allocation calls and bytes this thread made
-/// during it.
 fn allocations_during<T>(work: impl FnOnce() -> T) -> (T, usize, usize) {
     let (calls_before, bytes_before) = (calls(), bytes());
     let out = work();
     (out, calls() - calls_before, bytes() - bytes_before)
 }
 
-/// A stored assistant message of `parts` text parts, each a short sentence.
 fn message(parts: usize) -> ConversationItem {
     let part = json!({
         "type": "output_text",
@@ -57,8 +47,6 @@ fn message(parts: usize) -> ConversationItem {
     }
 }
 
-/// A stored tool call whose output is `output_len` bytes long (a listed type:
-/// the object carries the listed fields of its content).
 fn tool_call(output_len: usize) -> ConversationItem {
     ConversationItem {
         id: ConversationItemId::from("mcp_0123456789abcdef0123456789abcdef"),
@@ -77,8 +65,6 @@ fn tool_call(output_len: usize) -> ConversationItem {
     }
 }
 
-/// An item stored whole (the shape a replayed structural item is stored in)
-/// whose result is `len` bytes long: the object carries its fields hoisted.
 fn whole_item(len: usize) -> ConversationItem {
     ConversationItem {
         id: ConversationItemId::from("ig_0123456789abcdef0123456789abcdef"),
@@ -98,10 +84,6 @@ fn whole_item(len: usize) -> ConversationItem {
     }
 }
 
-/// The object of a message allocates the same whether its content is one part
-/// or sixty-four: the parts move into the object, nothing of them is copied.
-/// (A copy of the content grew with the parts: a map, two keys and two strings
-/// per part.)
 #[test]
 fn a_message_object_allocates_the_same_whatever_its_content_length() {
     let one = message(1);
@@ -119,8 +101,6 @@ fn a_message_object_allocates_the_same_whatever_its_content_length() {
     );
 }
 
-/// The object of a tool call whose output is 64 KiB long allocates under half
-/// that: the listed fields move out of the content, the output is not copied.
 #[test]
 fn a_tool_call_object_does_not_copy_its_output() {
     let len = 64 * 1024;
@@ -136,8 +116,6 @@ fn a_tool_call_object_does_not_copy_its_output() {
     );
 }
 
-/// The object of an item stored whole, with a 64 KiB result, allocates under
-/// half that: its fields move up into the object, the result is not copied.
 #[test]
 fn a_whole_item_object_does_not_copy_its_fields() {
     let len = 64 * 1024;
@@ -154,8 +132,6 @@ fn a_whole_item_object_does_not_copy_its_fields() {
     );
 }
 
-/// The time a page of a thousand sixty-four-part message objects takes, per
-/// object, printed for the Numbers table (not pinned: a clock, not a count).
 #[test]
 fn a_page_of_message_objects_timed() {
     let page: Vec<ConversationItem> = (0..1000).map(|_| message(64)).collect();
@@ -169,7 +145,6 @@ fn a_page_of_message_objects_timed() {
     );
 }
 
-/// A response of eight messages whose texts are 64 KiB each.
 fn response(id: &str) -> Value {
     let output: Vec<Value> = (0..8)
         .map(|i| {
@@ -191,7 +166,6 @@ fn response(id: &str) -> Value {
     })
 }
 
-/// The three memory stores a persist writes.
 type Stores = (
     Arc<dyn ConversationStorage>,
     Arc<dyn ConversationItemStorage>,
@@ -206,23 +180,8 @@ fn stores() -> Stores {
     )
 }
 
-/// A persist without a conversation copies the items' content once, in the
-/// record it stores, and not in a list nothing links: its bytes stay under one
-/// and a half times the items' content. (With the output list copied for a
-/// linking that never happens: two times the content.)
-///
-/// The same persist handed its response copies none of the items' content:
-/// its bytes stay under half the content. (With the tree copied: once.)
-/// Handed spare room in its `output` and `tools` arrays, it makes one call
-/// more an array: each is moved to its length before the record keeps it.
-///
-/// Linking a turn's items into a conversation copies each item's content
-/// twice more and not a third time: the output list the item records are
-/// built from and the memory store's own copy of the record it keeps. The
-/// bytes a persist with a conversation allocates beyond the same persist
-/// without one stay under two and a half times the items' content. (The
-/// record built from a borrowed item copied the content once more: three
-/// times the content and above.)
+/// Without a conversation a persist copies the content once (under 1.5x); handed its response, none
+/// (under 0.5x); linking copies it twice more (under 2.5x).
 #[test]
 fn linking_a_turns_items_stores_each_once() {
     let runtime = tokio::runtime::Builder::new_current_thread()

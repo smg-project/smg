@@ -1,0 +1,15 @@
+# One shared rate limit of 4 requests a minute over round-robin.
+apiVersion: smg.policy/v1
+profiles:
+  rr:
+    pick: round-robin
+admissions:
+  four:
+    rate_limits:
+      - shared: true
+        requests_per_minute: 4
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: rr
+    admission: four

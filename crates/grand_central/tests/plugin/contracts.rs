@@ -1,27 +1,3 @@
-//! Grand Central's two wire contracts, compiled and parsed at test
-//! time (`contracts/README.md`): the gRPC protocol in package `smg.policy.v1`
-//! and the WebAssembly world `smg:policy@1.3.0`. Nothing at run time reads
-//! the files; the world's `types` interface is rendered from the crate's
-//! types by the `wit` module and held to the committed file by
-//! `tests/plugin/wit.rs`. The tests here hold four things: the
-//! files compile; the view, decision and lifecycle messages and records
-//! mirror this crate's types field for field, in the crate's order; the
-//! versioned names a plugin author builds against (the package, the RPCs and
-//! their streaming shapes, the `oneof` cases, the worlds, the interfaces and
-//! their functions) cannot move without a change to the lists below; and the
-//! packed request block's padding keeps its u64 sections 8-byte aligned, as
-//! the world's comment states.
-//!
-//! The protocol compiles through `protoc` on the path (or named by `PROTOC`),
-//! the compiler the repository's generated gRPC clients already need.
-//!
-//! One module a wire holds that wire's own cases, each a file under
-//! `contracts_cases/`: `protocol.rs` and `world.rs`. This file holds the case
-//! of the header deny-list and the case of the versioned names with what they
-//! alone read, the lists of the crate's records and enums, and what more
-//! than one of the three files reads. The shared `World` type stays whole:
-//! three of its methods serve `world.rs` alone.
-
 use std::{
     io,
     path::{Path, PathBuf},
@@ -52,9 +28,8 @@ const WIT_NAMESPACE: &str = "smg";
 const WIT_PACKAGE: &str = "policy";
 const WIT_VERSION: &str = "1.3.0";
 
-/// The header deny-list (`docs/policy-spec.md`, "The view"): the names no view
-/// may read and no routing-key override may key on, lowercase, in this order,
-/// each once. A name added or moved here is a contract change.
+/// The header deny-list: lowercase names, in this order, each once. A name added or moved is a
+/// contract change.
 const DENIED_HEADER_NAMES: [&str; 7] = [
     "authorization",
     "proxy-authorization",
@@ -73,21 +48,10 @@ fn the_header_deny_list_holds_its_seven_names() {
     }
 }
 
-// A record's field names and an enum's case names are listed by the
-// library's two proof macros (`record!`, `cases!`, its module `mirrored`):
-// a pattern that names every field without `..` and a match without a
-// wildcard arm, so a type cannot gain, lose or rename one without this file
-// failing to compile. No such pattern of a type marked non-exhaustive
-// builds outside the library: the lists of those types are stated there, by
-// the same macros, and read here (`mirrored::outcome` and its like).
-
 fn candidate_record() -> &'static [&'static str] {
     mirrored::candidate()
 }
 
-/// A candidate's affinity facts: a column beside the rows in the crate, five
-/// fields of the candidate's own record on both wires, at the numbers they
-/// were given as fields of the row.
 fn affinity_record() -> &'static [&'static str] {
     mirrored::affinity_facts()
 }
@@ -140,9 +104,7 @@ fn trace_record() -> &'static [&'static str] {
     mirrored::trace()
 }
 
-/// The lease's session crosses under the name both contracts still spell,
-/// `session_key`. A gateway's client reads it under that name. A change that
-/// renames the field renames it in both contracts and takes this pair out.
+/// The lease's session crosses under the name both contracts still spell, `session_key`.
 fn lease_record() -> &'static [&'static str] {
     mirrored::lease()
 }
@@ -151,9 +113,6 @@ fn outcome_record() -> &'static [&'static str] {
     mirrored::outcome()
 }
 
-/// The crate's enums the two contracts spell out, with the proto enum (a
-/// top-level name, or `Message.Nested`) and its value prefix, and the name
-/// of the WIT enum or variant.
 fn enum_mirrors() -> Vec<(
     &'static str,
     &'static str,
@@ -243,8 +202,7 @@ fn enum_mirrors() -> Vec<(
     ]
 }
 
-/// The shed reasons have a proto enum and no WIT counterpart (a guest never
-/// sheds; the host does).
+/// The shed reasons have a proto enum and no WIT counterpart; a guest never sheds.
 fn shed_reasons() -> &'static [&'static str] {
     cases!(
         ShedReason,
@@ -258,15 +216,10 @@ fn shed_reasons() -> &'static [&'static str] {
     )
 }
 
-/// The signal kinds have a WIT variant; the proto spells them as a `oneof`
-/// whose third case names its unit.
 fn signal_cases() -> &'static [&'static str] {
     mirrored::signal()
 }
 
-/// The services, each RPC with its request, its answer and its streaming
-/// shape (client, server). A later version adds a row; it never changes or
-/// removes one.
 type Rpc = (&'static str, &'static str, &'static str, bool, bool);
 
 const PLUGIN_RPCS: &[Rpc] = &[
@@ -334,7 +287,6 @@ const CONTROLLER_RPCS: &[Rpc] = &[
     ("Replicate", "ReplicaFrame", "ReplicationBatch", true, true),
 ];
 
-/// A `oneof` only grows: the cases of every frame and answer, in order.
 const ONEOFS: &[(&str, &str, &str, &[&str])] = &[
     (PLUGIN_PROTO, "Identity", "form", &["hash", "plain"]),
     (
@@ -399,7 +351,14 @@ const ONEOFS: &[(&str, &str, &str, &[&str])] = &[
         CONTROLLER_PROTO,
         "ControllerFrame",
         "frame",
-        &["welcome", "not_leader", "preempt", "spec", "turns"],
+        &[
+            "welcome",
+            "not_leader",
+            "preempt",
+            "spec",
+            "turns",
+            "hashing",
+        ],
     ),
     (
         CONTROLLER_PROTO,
@@ -444,6 +403,7 @@ const ONEOFS: &[(&str, &str, &str, &[&str])] = &[
             "ids",
             "lease_end",
             "term_start",
+            "rate_limits",
         ],
     ),
     (
@@ -460,9 +420,8 @@ const ONEOFS: &[(&str, &str, &str, &[&str])] = &[
     ),
 ];
 
-/// The worlds with their imports and exports, by interface name. Every
-/// import is an interface of this package: a module that needs anything else
-/// (a `wasi:` interface) is refused by the engine.
+/// Every import is an interface of this package: a module that needs anything else (a `wasi:`
+/// interface) is refused by the engine.
 const WORLDS: &[(&str, &[&str], &[&str])] = &[
     ("policy", &["host", "types"], &["plugin"]),
     ("policy-packed", &["host", "types"], &["plugin-packed"]),
@@ -508,7 +467,6 @@ fn service<'a>(file: &'a FileDescriptorProto, name: &str) -> Option<&'a ServiceD
     file.service.iter().find(|service| service.name() == name)
 }
 
-/// The cases of a named `oneof`, in declaration order.
 fn oneof_cases(message: &DescriptorProto, oneof: &str) -> Option<Vec<String>> {
     let index = message
         .oneof_decl
@@ -525,7 +483,6 @@ fn oneof_cases(message: &DescriptorProto, oneof: &str) -> Option<Vec<String>> {
     )
 }
 
-/// `BreakerOpen` to `breaker-open`.
 fn kebab_case(camel: &str) -> String {
     let mut out = String::new();
     for (i, c) in camel.chars().enumerate() {
@@ -573,10 +530,6 @@ impl World {
             .copied()
     }
 
-    /// The interface names behind a world's imports or exports: every item
-    /// is an interface of this package (a function or a type under the same
-    /// key is not), an interface key names the item it carries, and a named
-    /// item is the package's interface of that name.
     fn interface_names<'a>(
         &self,
         items: impl Iterator<Item = (&'a WorldKey, &'a WorldItem)>,
@@ -635,7 +588,6 @@ impl World {
         }
     }
 
-    /// The cases of an enum or a variant, or the flags of a flags type.
     fn cases(&self, name: &str) -> Option<Vec<String>> {
         match self.type_kind(name)? {
             TypeDefKind::Enum(e) => Some(e.cases.iter().map(|case| case.name.clone()).collect()),

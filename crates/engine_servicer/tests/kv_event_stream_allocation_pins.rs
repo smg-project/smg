@@ -1,12 +1,3 @@
-//! What a `SubscribeKvEvents` stream allocates per relayed batch, at one and
-//! at two subscribers of one relay, over a ZMQ publisher of 64-block batches
-//! (the batch `benches/kv_relay_apply.rs` publishes). The relay's own work per
-//! batch (decode, normalize, history, state) is the no-subscriber figure;
-//! every subscriber adds what its stream does with the batch before it goes
-//! out: the last stream to claim a batch takes it as it is, a further stream
-//! copies it. Printed and pinned, so a change in what a subscriber costs per
-//! batch fails a test rather than moving a bench inside its noise. A separate
-//! executable, so it can declare the counting allocator.
 #![expect(
     clippy::expect_used,
     clippy::panic,
@@ -33,18 +24,8 @@ static GLOBAL: Counting = Counting;
 const BLOCKS_PER_BATCH: usize = 64;
 const BLOCK_SIZE: usize = 16;
 const TOKENS_PER_BATCH: usize = BLOCKS_PER_BATCH * BLOCK_SIZE;
-/// Batches counted at each subscriber count.
 const BATCHES: u64 = 64;
-/// The allocation calls the one stream of a relay adds per relayed batch: the
-/// slot the batch rides the live channel in and the stream's own bookkeeping,
-/// nothing of the batch itself (3 measured, plus one for the
-/// window's rounding). Before the relay handed the batch over, every stream
-/// copied it to attach its load record: one call for the event list, one for
-/// the block list, one per block's token ids and one per string the stored
-/// event carries, 70 in all over the relay's own 247.
 const TAKER_CEILING: usize = 4;
-/// What a second stream of the same relay adds: one copy of the batch and its
-/// own bookkeeping (68 measured, plus two).
 const COPIER_CEILING: usize = 70;
 
 fn hashes(chain: u64) -> Vec<i64> {
@@ -62,8 +43,6 @@ fn token(seed: u64) -> u32 {
     (x & 0x7FFF) as u32
 }
 
-/// A vLLM-style publisher batch on rank 0: one `BlockStored` of chain
-/// `chain` (64 blocks, 1,024 tokens, the engine's event keys).
 fn payload(chain: u64) -> Vec<u8> {
     let token_ids: Vec<u32> = (0..TOKENS_PER_BATCH as u64)
         .map(|i| token(chain * 4_096 + i))
@@ -118,6 +97,7 @@ impl Bed {
             history_batches: DEFAULT_HISTORY_BATCHES,
             history_bytes: DEFAULT_HISTORY_BYTES,
             replay_timeout: Duration::from_secs(2),
+            replay_idle: Duration::from_millis(250),
             load_tick: Duration::from_millis(100),
             heartbeat_interval: Duration::from_secs(1),
             heartbeat_backoff: Duration::from_secs(5),
@@ -141,7 +121,6 @@ impl Bed {
         }
     }
 
-    /// Publish the next batch; its sequence.
     async fn publish(&mut self) -> u64 {
         let seq = self.next_seq;
         self.next_seq += 1;
@@ -153,7 +132,6 @@ impl Bed {
         seq
     }
 
-    /// Wait until the relay has taken every batch published so far.
     async fn drained(&self) {
         for _ in 0..2_000 {
             if self.relay.counts().relayed >= self.next_seq {
@@ -172,12 +150,8 @@ impl Bed {
 type Stream =
     futures::stream::BoxStream<'static, Result<common_proto::KvEventBatch, tonic::Status>>;
 
-/// A stream that owes a batch and has not delivered it in this long fails
-/// the test instead of holding it.
 const UNTIL_DEADLINE: Duration = Duration::from_secs(10);
 
-/// Read `stream` until the batch of sequence `seq` arrives (the history and
-/// the heartbeats before it are passed over), within [`UNTIL_DEADLINE`].
 async fn until(stream: &mut Stream, seq: u64) {
     let wait = async {
         loop {
@@ -193,10 +167,7 @@ async fn until(stream: &mut Stream, seq: u64) {
     );
 }
 
-/// Publish [`BATCHES`] batches and hand each to every stream; the allocation
-/// calls of every thread over the window.
 async fn calls_per_window(bed: &mut Bed, streams: &mut [Stream]) -> usize {
-    // A sync batch after the subscribe: the streams are past their history.
     let sync = bed.publish().await;
     for stream in streams.iter_mut() {
         until(stream, sync).await;

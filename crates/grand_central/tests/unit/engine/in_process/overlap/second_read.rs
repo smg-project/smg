@@ -1,18 +1,8 @@
-//! With a pass test, retry once if every holder in a full index sample fails, or if a tree
-//! match exceeds the sample and every drawn holder fails. Read the index again or redraw from
-//! the same tree match, within the request's places and excluding the first draw. Test up to
-//! four more samples' worth without retesting any holder. Keep up to one sample of passing
-//! holders. The first naming stands if any of it passes, the pass cannot answer or none pass.
-//! Classic `holders_at` drops ineligible workers from its deepest draw. If none remain,
-//! `top_group` scans all eligible holders for the deepest ones without the four-sample bound.
-//! Classic `select_matched_candidate` considers every eligible tenant of a tree match.
-
 use std::{cell::Cell, collections::BTreeSet};
 
 use super::*;
 
 impl Bed {
-    /// `kept` tests the holders for the decision's own pass. Shed to observe the naming alone.
     fn decide_kept(
         &self,
         facts: &RequestFacts<'_>,
@@ -48,7 +38,6 @@ impl Bed {
         named.expect("rows named")
     }
 
-    /// The count measures calls to the pass test. One call can examine several holders.
     pub(super) fn refusing(
         &self,
         facts: &RequestFacts<'_>,
@@ -66,7 +55,6 @@ impl Bed {
     }
 }
 
-/// `held` pairs each worker's position with its prefix depth in blocks.
 fn held_by(index: &ChainIndex, asked: &PromptHashes, held: &[(usize, usize)]) {
     let hashes = hashes_of(asked);
     for &(at, depth) in held {
@@ -74,7 +62,6 @@ fn held_by(index: &ChainIndex, asked: &PromptHashes, held: &[(usize, usize)]) {
     }
 }
 
-/// Eight workers and a six-block prompt with prefix depths as in `held_by`.
 pub(super) fn refused_bed(sample: u32, held: &[(usize, usize)]) -> (Bed, PromptHashes) {
     refused_bed_of(8, sample, held)
 }
@@ -127,7 +114,6 @@ fn a_naming_no_holder_of_which_is_refused_stands_as_made() {
     assert!(drawn.len() > 1, "the seed draws the two: {drawn:?}");
 }
 
-/// The pass itself drops refused rows when another holder passes.
 #[test]
 fn a_naming_one_holder_of_which_passes_stands_as_made() {
     let (bed, asked) = refused_bed(2, &[(0, 4), (1, 3), (2, 1)]);
@@ -139,7 +125,6 @@ fn a_naming_one_holder_of_which_passes_stands_as_made() {
     assert_eq!(asked_times, 1, "one ask finds the holder that passes");
 }
 
-/// The pass may still use the original rows if a soft filter steps aside.
 #[test]
 fn where_no_holder_passes_the_first_naming_stands() {
     let (bed, asked) = refused_bed(1, &[(0, 4), (1, 2)]);
@@ -151,7 +136,6 @@ fn where_no_holder_passes_the_first_naming_stands() {
     assert_eq!(named, plain);
 }
 
-/// With a sample of one, the fifth holder is reachable and the sixth is beyond both reads.
 #[test]
 fn a_naming_reads_four_caps_more_and_no_further() {
     let held = [(0, 6), (1, 5), (2, 4), (3, 3), (4, 2), (5, 1)];
@@ -167,7 +151,6 @@ fn a_naming_reads_four_caps_more_and_no_further() {
     assert_eq!(asks, 2, "a read refused whole is asked once");
 }
 
-/// Use the index's deepest-first order regardless of list position.
 #[test]
 fn a_second_read_names_a_deeper_holder_ahead_of_a_shallower_one() {
     let (bed, asked) = refused_bed(1, &[(0, 6), (1, 2), (2, 4), (3, 1)]);
@@ -178,7 +161,6 @@ fn a_second_read_names_a_deeper_holder_ahead_of_a_shallower_one() {
     }
 }
 
-/// Passing holders can fill one sample together even across sample boundaries in the retry.
 #[test]
 fn a_second_read_names_the_holders_that_pass_of_several_caps_together() {
     let held = [(0, 6), (1, 6), (2, 5), (3, 4), (4, 3), (5, 2), (6, 1)];
@@ -192,7 +174,6 @@ fn a_second_read_names_the_holders_that_pass_of_several_caps_together() {
     assert_eq!(named.holders, [(4, 3, 0), (5, 2, 0)], "a cap of them");
 }
 
-/// The second read uses its own seeded draw to break depth ties.
 #[test]
 fn a_second_read_asks_the_holders_of_one_depth_in_a_drawn_order() {
     let (bed, asked) = refused_bed(1, &[(0, 4), (1, 2), (2, 2), (3, 2), (4, 2)]);
@@ -207,7 +188,6 @@ fn a_second_read_asks_the_holders_of_one_depth_in_a_drawn_order() {
     assert!(drawn.len() > 1, "the seed draws the one: {drawn:?}");
 }
 
-/// An index result below the cap hides no further holder here.
 #[test]
 fn a_naming_under_its_cap_asks_no_test() {
     let (bed, asked) = refused_bed(2, &[(0, 4)]);
@@ -217,7 +197,6 @@ fn a_naming_under_its_cap_asks_no_test() {
     assert_eq!(asked_times, 0);
 }
 
-/// `None` leaves the choice to the pass. It does not mean every holder failed.
 #[test]
 fn a_pass_that_answers_no_test_leaves_the_naming_as_made() {
     let (bed, asked) = refused_bed(1, &[(0, 4), (1, 2)]);
@@ -244,7 +223,6 @@ fn a_request_held_to_places_reads_once_more_within_them() {
     assert_eq!(named.holders, [(3, 1, 0)]);
 }
 
-/// The first `tenants` workers share one prompt in the lent token tree.
 pub(super) fn refused_tree(sample: u32, tenants: u32) -> (Bed, Vec<u32>) {
     let (affinity, _tree) = lending(false);
     let bed = Bed::new(affinity, sampled(sample), 20);
@@ -255,7 +233,6 @@ pub(super) fn refused_tree(sample: u32, tenants: u32) -> (Bed, Vec<u32>) {
     (bed, asked)
 }
 
-/// Use the same seed for the untested draw and the draw with `refusing`.
 fn drawn_in_tree(bed: &Bed, asked: &[u32], seed: u64, refused: &[u32]) -> (Named, Named, u32) {
     let hashes = hashed(asked);
     let facts = request(&hashes, seed, NOW);
@@ -265,7 +242,6 @@ fn drawn_in_tree(bed: &Bed, asked: &[u32], seed: u64, refused: &[u32]) -> (Named
     (plain.expect("rows named"), named, asked_times)
 }
 
-/// A redraw may change the workers but must preserve both counts of the tree match.
 #[test]
 fn a_trees_draw_full_of_refused_holders_is_made_again() {
     let (bed, asked) = refused_tree(4, 8);
@@ -286,7 +262,98 @@ fn a_trees_draw_full_of_refused_holders_is_made_again() {
     assert!(again > 0 && as_made > 0, "both kinds: {again}, {as_made}");
 }
 
-/// Even at the exact cap, the tree has named every matching worker, so no test is needed.
+#[test]
+fn a_trees_second_draw_unsets_only_refused_rows_instead_of_zeroing_the_fleet() {
+    let (affinity, _tree) = lending(false);
+    let bed = Bed::new(affinity, sampled(4), 70);
+    let asked = tokens(1_000, 4);
+    for at in 0..8 {
+        bed.keyed(&asked, 0, Some(at));
+    }
+    let refused = [0, 1, 2, 3, 4, 5];
+    let seed = (0..64)
+        .find(|&s| {
+            let (plain, _, _) = drawn_in_tree(&bed, &asked, s, &refused);
+            rows_of(&plain).iter().all(|&row| row < 6)
+        })
+        .expect("a seed whose first draw is all refused");
+
+    BUFFERS.with(|b| {
+        let mut b = b.borrow_mut();
+        b.refused.clear();
+        b.refused.extend_from_slice(&[0, 1]);
+    });
+    let (_, named, _) = drawn_in_tree(&bed, &asked, seed, &refused);
+    assert_eq!(rows_of(&named), [6, 7]);
+    BUFFERS.with(|b| {
+        let b = b.borrow();
+        assert_eq!(
+            b.refused[0], 0,
+            "refused rows must be unset after draw_sent"
+        );
+        assert_eq!(
+            b.refused.get(1).copied(),
+            Some(1),
+            "untouched active fleet words must not be cleared on redraw"
+        );
+    });
+    BUFFERS.with(|b| b.borrow_mut().refused.clear());
+}
+
+#[test]
+fn a_trees_second_draw_clears_refused_bits_on_unwind() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    let (bed, asked) = refused_tree(1, 2);
+    let seed = (0..64)
+        .find(|&s| {
+            let (plain, _, _) = drawn_in_tree(&bed, &asked, s, &[1]);
+            rows_of(&plain) == [1]
+        })
+        .expect("a seed whose first draw picks row 1");
+    let table = bed.pool.table.load_full().expect("table populated");
+    let hashes = hashed(&asked);
+    let facts = request(&hashes, seed, NOW);
+
+    BUFFERS.with(|b| b.borrow_mut().refused.clear());
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        BUFFERS.with(|cell| {
+            let mut buffers = cell.borrow_mut();
+            buffers.holders.clear();
+            buffers.holders.push(AffinityHolder {
+                row: 0,
+                overlap_blocks: 0,
+                predicted_blocks: 4,
+            });
+            let panicking = std::iter::from_fn(|| -> Option<&str> {
+                panic!("unwind during draw_sent");
+            });
+            table.sent_kept(
+                panicking,
+                4,
+                &bed.workers,
+                &facts,
+                None,
+                &mut buffers,
+                &|_, _, _| Some(None),
+                false,
+            );
+        });
+    }));
+    assert!(unwound.is_err(), "expected panic during draw_sent");
+
+    let (_, named, _) = drawn_in_tree(&bed, &asked, seed, &[1]);
+    assert_eq!(
+        rows_of(&named),
+        [0],
+        "stale refusal bit from unwound redraw skipped row 0"
+    );
+    BUFFERS.with(|b| {
+        assert_eq!(b.borrow().refused[0], 0);
+        b.borrow_mut().refused.clear();
+    });
+}
+
 #[test]
 fn a_trees_match_within_the_sample_asks_no_test() {
     let (bed, asked) = refused_tree(4, 4);
@@ -323,7 +390,6 @@ fn a_trees_second_draw_holds_four_caps() {
     assert!(found > 0 && missed > 0, "both kinds: {found}, {missed}");
 }
 
-/// The second draw's own order decides which passing holders fit.
 #[test]
 fn a_trees_second_draw_names_a_cap_of_the_holders_that_pass() {
     let (bed, asked) = refused_tree(2, 10);
@@ -362,7 +428,6 @@ fn a_profile_with_no_sample_asks_no_test() {
     assert_eq!(asked_times, 0);
 }
 
-/// Warming rows bypass the pass test and keep their original draw from the thin workers.
 #[test]
 fn a_second_read_leaves_the_warming_rows_as_they_stood() {
     let (affinity, _, index) = hosted(true);
@@ -392,8 +457,6 @@ fn a_second_read_leaves_the_warming_rows_as_they_stood() {
     assert!(again > 0, "some seed's first naming held neither");
 }
 
-/// In hash mode without a lent placement map or event blocks, a full record sample needs no
-/// index retry or cap signal. Classic hash mode uses the placement map a host can lend.
 #[test]
 fn a_cap_the_record_fills_stands_as_made_and_asks_no_test() {
     use crate::document::spec::{BestParams, IndexKind, IndexSpec, PickStage};
@@ -437,7 +500,6 @@ fn a_cap_the_record_fills_stands_as_made_and_asks_no_test() {
     assert_eq!((named, asked), (plain, 0));
 }
 
-/// Hosts can call `decide` for one side alone. It supplies no pass test to look past a full draw.
 #[test]
 fn the_public_entry_asks_a_full_sample_no_test() {
     let (bed, asked) = refused_bed(1, &[(0, 4), (1, 2)]);
@@ -448,7 +510,6 @@ fn the_public_entry_asks_a_full_sample_no_test() {
     assert_eq!(read_past.holders, [(1, 2, 0)]);
 }
 
-/// `decide_behind` already has the pin's answer. A pinned worker outside the sample reports a miss.
 #[test]
 fn a_pins_answer_handed_through_the_lookup_asks_no_test() {
     let stated = |sample: u32| {
@@ -465,7 +526,7 @@ fn a_pins_answer_handed_through_the_lookup_asks_no_test() {
             |_| true,
             || None,
             Instant::now,
-            bed.affinity.leaves(),
+            bed.affinity.epochs(),
             picked(1, bed.ids[1]),
         );
         let pick = decision.pick().expect("the pin's pick");

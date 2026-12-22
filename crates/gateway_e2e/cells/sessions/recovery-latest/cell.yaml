@@ -1,4 +1,4 @@
-shows: Under recovery latest a key moved off its overloaded worker stays on the worker it moved to after the first one reports under the thresholds.
+shows: Under recovery latest a key moved off its overloaded worker stays on the worker it moved to after the first one reports under the load limit.
 
 workers:
   - name: a
@@ -8,24 +8,26 @@ script:
   # `b` overloaded: the key's first request goes to `a`.
   - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+      report_read: { worker: b, running: 1, waiting: 8 }
   - send: { as: first, headers: { x-session-id: talk-1 } }
-  # `a` overloaded and `b` under the thresholds: the key moves to `b`.
-  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  # `a` overloaded and `b` under the load limit: the key moves to `b`. Nine
+  # waiting, not eight, so the engine's sum tells this phase from the last.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 9 } }
   - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
   - until:
-      report_read: { worker: a, running: 1, waiting: 8 }
+      report_read: { worker: a, running: 1, waiting: 9 }
   - until:
       report_read: { worker: b, running: 0, waiting: 0 }
+  # The engine reads the reports after the gateway shows them: 9 of 16.
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load }, is: 0.5625 }
   - send: { as: moved, headers: { x-session-id: talk-1 } }
-  # Both under the thresholds: the key has two routable pins.
+  # Both under the load limit: the key has two routable pins.
   - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
   - until:
       report_read: { worker: a, running: 0, waiting: 0 }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 0 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load }, is: 0 }
   - send: { as: back, count: 3, headers: { x-session-id: talk-1 } }
 
 expect:

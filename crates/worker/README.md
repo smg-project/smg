@@ -320,10 +320,14 @@ for a host that needs them: one with gRPC or ZMQ workers, one that removes
 failed workers, one whose routing books requests, one that keeps an index of
 the engines' KV caches, one that runs the worker workflows.
 
-The KV event collector keeps one task a worker (`KvEventCollector`). A host
+The KV event collector keeps one task a stream (`KvEventCollector`). A host
 adds a worker with the `SubscriptionKind` it wants and removes it. The
-collector starts the task, restarts it when the worker is registered again
-under its address, and ends it.
+collector starts the worker's stream, restarts it when the worker is
+registered again under its address, and ends it. The rank workers of a
+data-parallel gRPC engine share one stream for both KV events and load
+records, carrying every rank's batches. A rank joins that stream while it
+runs; a leaving non-carrier events rank clears its sink state off-path under
+the removal permit bound so sibling ranks' batches keep landing.
 
 The collector is built over a `KvEventHost`, which says what an events
 subscription feeds: `enroll` when the subscription is added, `open` when its
@@ -393,10 +397,11 @@ commits say: at `0.y.z` the minor number moves. The reason is the dependent
 that builds its messages from the file: its published copy would otherwise
 resolve to the new version and build messages that gained a field.
 
-For any other change under `crates/worker` the step follows the commits: major
-for a breaking one, minor for a `feat`, patch otherwise. The Python package
-`smg-grpc-proto` ships the proto file through a link, so its version moves
-with the file too.
+For any other change under `crates/worker` the step follows the commits: a
+breaking one leaves the caret (major from 1.0 on, the minor at `0.y.z`, the
+patch at `0.0.z`), a `feat` moves the minor, anything else the patch. The
+Python package `smg-grpc-proto` ships the proto file through a link, so its
+version moves with the file too.
 
 ## Where things are
 
@@ -407,7 +412,7 @@ is always there.
 |---|---|---|
 | `health` | | The overload thresholds. With `runtime`: the health manager, liveness, the circuit breaker, the resilience settings and the probe of a bootstrap port. |
 | `identity` | | A worker's address, parsed once and keyed, and the sampling defaults a worker reports. With `runtime`: the `Worker` trait, `BasicWorker`, its builder, its metadata, the worker errors and the door a worker's address passes. |
-| `kv_events` | | The port between the collector of the KV cache events an engine pushes and a host's sink. With `runtime`, the collector keeps one task a worker, the host supplies the sink, and `apply` puts events into an index. |
+| `kv_events` | | The port between the collector of the KV cache events an engine pushes and a host's sink. With `runtime`, the collector keeps one task a stream, the host supplies the sink, and `apply` puts events into an index. |
 | `labels` | | The labels of a worker's spec that the worker's own code and its hosts read, and `flat_labels`, which turns an engine's answer into a flat map of labels. With `runtime`: the rule for the media a worker processes by reference, `accepts_media_refs` and `runs_gateway_pipeline`. |
 | `metrics_labels` | | The metric label values the worker's writers share with a host's. |
 | `model_card` | | The model card a worker serves. |

@@ -1,7 +1,3 @@
-//! A successful single or decode settles its recorded charge once against reported token counts.
-//! Failure or release of the request consumes the record but keeps the charge in these tests.
-//! If the charge key is already occupied, both requests pay but only the first record can settle.
-
 use std::thread;
 
 use super::Admitted;
@@ -23,12 +19,10 @@ use crate::{
     tracking::lease::{Lease, LeaseId, Outcome, Side, TransportClass},
 };
 
-/// A minute on the engine's clock, in microseconds.
 const MINUTE: u64 = 60_000_000;
 
-/// The admission counts tokens per minute without enforcing the limit.
 fn limited(tokens: u32) -> Admitted {
-    let mut admitted = Admitted::new(1, u64::MAX);
+    let mut admitted = Admitted::new(1);
     let limit = Limit::new(RateLimitBy::Admission, None, Some(tokens), 1.0);
     admitted.limit("budget", vec![limit], [0]);
     admitted
@@ -42,12 +36,10 @@ fn charged(admitted: &Admitted, tokens: u32) -> Charged {
     Charged::first(limits, place, passed, 0, tokens)
 }
 
-/// The tokens the binding's limit has spent as it stands.
 fn spent(admitted: &Admitted) -> Option<f64> {
     admitted.limits_of(0)[0].spent(0)
 }
 
-/// Prefill holds the lease for a pair.
 fn leased(side: Side, id: u64) -> Lease {
     Lease {
         id: LeaseId(id),
@@ -86,7 +78,6 @@ fn lent<R>(seed: u64, lease: &Lease, with: impl FnOnce(&HeldDecision<'_>) -> R) 
     })
 }
 
-/// `tokens_in` counts prompt tokens and `tokens_out` counts answer tokens.
 fn good(side: Side, tokens_in: u32, tokens_out: u32) -> Outcome {
     Outcome {
         side,
@@ -96,7 +87,6 @@ fn good(side: Side, tokens_in: u32, tokens_out: u32) -> Outcome {
     }
 }
 
-/// A host keys a single request's charge by seed.
 #[test]
 fn a_charge_stands_under_its_requests_key_until_its_end_takes_it() {
     let admitted = limited(1_000);
@@ -140,7 +130,6 @@ fn a_failed_end_and_a_release_take_the_word_untrued() {
     assert_eq!(spent(&admitted), Some(200.0), "the release took the word");
 }
 
-/// Prefill leaves a dispatched decode's charge under the pair's lease regardless of seed.
 #[test]
 fn a_pairs_charge_is_taken_by_its_decodes_end() {
     let admitted = limited(1_000);
@@ -158,7 +147,6 @@ fn a_pairs_charge_is_taken_by_its_decodes_end() {
     lent(7, &pair, |held| admitted.settled(held, &decode, || MINUTE));
     assert_eq!((spent(&admitted), kept(&admitted)), (Some(150.0), 0));
 
-    // No decode call is pending, so releasing decode drops the record.
     let given_up = leased(Side::Prefill, 42);
     admitted.charged(Key::Lease(42), charged(&admitted, 100));
     lent(7, &given_up, |held| admitted.decode_given_up(held));
@@ -174,7 +162,6 @@ fn a_pairs_charge_is_taken_by_its_decodes_end() {
     assert_eq!((spent(&admitted), kept(&admitted)), (Some(350.0), 0));
 }
 
-/// Releasing both sides drops even a chosen decode's record without adjusting the charge.
 #[test]
 fn a_chosen_decodes_word_leaves_with_its_prefill_unless_the_side_went() {
     let admitted = limited(1_000);
@@ -209,7 +196,6 @@ fn a_chosen_decodes_word_leaves_with_its_prefill_unless_the_side_went() {
     assert_eq!(kept(&admitted), 0);
 }
 
-/// If the next event releases only the issued decode, its charge returns from `asked` to `chosen`.
 #[test]
 fn a_decode_call_that_takes_no_decode_leaves_the_word_chosen_again() {
     let admitted = limited(1_000);
@@ -225,13 +211,11 @@ fn a_decode_call_that_takes_no_decode_leaves_the_word_chosen_again() {
         (1, 1),
         "the word stands chosen again"
     );
-    // The original choice can still go without another decode call.
     admitted.went(Key::Lease(61));
     lent(7, &again, |held| admitted.never_went(held));
     lent(7, &again, |held| admitted.settled(held, &decode, || MINUTE));
     assert_eq!((spent(&admitted), kept(&admitted)), (Some(150.0), 0));
 
-    // Decode can settle directly from `asked` before prefill ends.
     let ahead = leased(Side::Prefill, 62);
     admitted.charged(Key::Lease(62), charged(&admitted, 100));
     admitted.stands_chosen(Key::Lease(62));
@@ -241,7 +225,6 @@ fn a_decode_call_that_takes_no_decode_leaves_the_word_chosen_again() {
     lent(7, &ahead, |held| admitted.never_went(held));
     assert_eq!(kept(&admitted), 0);
 
-    // After prefill's last word the issued decode is out, so release ends its charge record.
     let out = leased(Side::Prefill, 63);
     admitted.charged(Key::Lease(63), charged(&admitted, 100));
     admitted.stands_chosen(Key::Lease(63));
@@ -260,12 +243,10 @@ fn a_decode_call_that_takes_no_decode_leaves_the_word_chosen_again() {
     assert_eq!((spent(&admitted), kept(&admitted)), (Some(500.0), 0));
 }
 
-/// Filing by lease keeps charges separate for singles with the same seed, in either filing order.
 #[cfg(feature = "controller")]
 #[test]
 fn a_filing_keeps_the_word_under_its_leases_number() {
     let admitted = limited(1_000);
-    // Each charge stays with the deciding thread until filing.
     let first = charged(&admitted, 100);
     let second = charged(&admitted, 300);
     admitted.charged(Key::Lease(42), second);
@@ -288,7 +269,6 @@ fn a_filing_keeps_the_word_under_its_leases_number() {
     assert_eq!((spent(&admitted), kept(&admitted)), (Some(300.0), 0));
 }
 
-/// Rekeying a booking leaves the host's seed charge out of reach of the controller's lease.
 #[cfg(feature = "controller")]
 #[test]
 fn a_word_ends_untrued_under_the_key_it_stands_under() {
@@ -325,7 +305,7 @@ fn a_word_ends_untrued_under_the_key_it_stands_under() {
 
 #[test]
 fn an_engine_with_no_limit_of_tokens_keeps_no_word() {
-    let mut admitted = Admitted::new(1, u64::MAX);
+    let mut admitted = Admitted::new(1);
     let requests = Limit::new(RateLimitBy::Admission, Some(10), None, 1.0);
     admitted.limit("budget", vec![requests], [0]);
     assert!(!admitted.trues_up());
@@ -335,7 +315,6 @@ fn an_engine_with_no_limit_of_tokens_keeps_no_word() {
     assert_eq!(kept(&admitted), 0);
 }
 
-/// Distinct keys isolate concurrent settlement from the duplicate-key case.
 #[test]
 fn many_threads_keep_and_settle_each_request_once() {
     const THREADS: u64 = 8;

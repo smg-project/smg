@@ -1,8 +1,3 @@
-//! `GET` and `PUT /rate-limits/tenants` on the production route table: the
-//! tenant rate-limit document is read with its revision and ETag by the
-//! `admin` role alone, replaced only against the ETag read and checked as
-//! the start checks its file, and a dry run applies nothing.
-
 use axum::{
     body::Body,
     extract::Request,
@@ -42,8 +37,6 @@ fn control_plane_auth() -> ControlPlaneAuthState {
     )
 }
 
-/// A gateway with a tenant rate limiter from a file in `dir`: the default
-/// policy and one tenant.
 #[expect(
     clippy::unwrap_used,
     reason = "test helper: the policy file is written by the test"
@@ -109,8 +102,6 @@ fn header(response: &Response, name: &HeaderName) -> Option<String> {
         .map(str::to_string)
 }
 
-/// A document over the start's default policy: team-red at `red_tokens`,
-/// and team-blue beside it when asked.
 fn document(red_tokens: u32, blue: bool) -> Value {
     let mut tenants = vec![json!({
         "tenant_key": "auth:team-red",
@@ -144,8 +135,6 @@ async fn the_document_is_read_and_replaced_against_its_etag() {
         Some(control_plane_auth()),
     );
 
-    // The read: the start's file as revision 1, the ETag in the body and
-    // the headers, the admin role alone.
     assert_eq!(
         call(&app, "GET", PATH, Some(USER_KEY), None, None)
             .await
@@ -166,7 +155,6 @@ async fn the_document_is_read_and_replaced_against_its_etag() {
         "{live}"
     );
 
-    // A write without If-Match, or with `*`, is asked for the ETag.
     for if_match in [None, Some("*")] {
         let refused = call(
             &app,
@@ -186,7 +174,6 @@ async fn the_document_is_read_and_replaced_against_its_etag() {
         assert_eq!(json(refused).await["code"], "PRECONDITION_REQUIRED");
     }
 
-    // A write against another revision is refused with the live one.
     let stale = call(
         &app,
         "PUT",
@@ -201,7 +188,6 @@ async fn the_document_is_read_and_replaced_against_its_etag() {
     assert_eq!(header(&stale, &REVISION), Some("1".to_string()));
     assert_eq!(json(stale).await["code"], "PRECONDITION_FAILED");
 
-    // A document the start would refuse: 400, and nothing moves.
     let twice = json!({
         "default_policy": {"tokens_per_minute": 1000, "requests_per_minute": 60},
         "tenants": [
@@ -219,7 +205,6 @@ async fn the_document_is_read_and_replaced_against_its_etag() {
             .is_some_and(|error| error.contains("duplicate tenant_key")),
         "{invalid}"
     );
-    // A body that is not the document: the control plane's 400 envelope.
     let not_a_document = call(
         &app,
         "PUT",
@@ -232,8 +217,6 @@ async fn the_document_is_read_and_replaced_against_its_etag() {
     assert_eq!(not_a_document.status(), StatusCode::BAD_REQUEST);
     assert_eq!(json(not_a_document).await["code"], "BAD_REQUEST");
 
-    // The dry run: the changes against revision 1, nothing applied, the
-    // revision standing, no resource named for the audit line.
     let dry = call(
         &app,
         "PUT",
@@ -270,8 +253,6 @@ async fn the_document_is_read_and_replaced_against_its_etag() {
     let still = json(call(&app, "GET", PATH, Some(ADMIN_KEY), None, None).await).await;
     assert_eq!(still["revision"], 1, "{still}");
 
-    // The write: the admin role alone; revision 2 under the key's id, the
-    // resource named for the audit line, the new ETag in the headers.
     assert_eq!(
         call(
             &app,
@@ -314,7 +295,6 @@ async fn the_document_is_read_and_replaced_against_its_etag() {
         "no bucket was live: {applied}"
     );
 
-    // The ETag read first is stale now; the read shows the new document.
     assert_eq!(
         call(
             &app,

@@ -1,0 +1,18 @@
+# As spec.yaml, with no healthy filter: no filter refuses a dead worker, so
+# a key pinned to it keeps following its pin. The gateway sends a dead
+# worker nothing, and answers the request 503.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id]
+  routing_key:
+    sources:
+      - header: x-session-id
+profiles:
+  rr:
+    pick: round-robin
+sessions:
+  sticky: {}
+bindings:
+  - match: { model: "*" }
+    profile: rr
+    sessions: sticky

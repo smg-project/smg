@@ -1,18 +1,14 @@
-//! With `--tenant-rate-limit-enabled`, the gateway reads the required `--tenant-rate-limit-config`
-//! file once at startup. The YAML policy stays separate from `RouterConfig`.
-
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::tenant::is_canonical_serving_tenant_key;
 
-/// Per request, tenant-wide limits apply with at most one model rule, even in the default policy.
+/// One tenant's per-minute limits and model rules; a request meets the tenant-wide limits and at
+/// most one model rule, in the default policy too.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TenantPolicySpec {
-    /// Required canonical key (e.g. `auth:team-red`) in [`RateLimitYaml::tenants`].
-    /// [`RateLimitYaml::default_policy`] requires `None` so the wire format omits it per schema.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant_key: Option<String>,
     pub tokens_per_minute: u32,
@@ -24,7 +20,6 @@ pub struct TenantPolicySpec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelRuleSpec {
-    /// Stable identifier, unique within the tenant. `[A-Za-z0-9._-]+`.
     pub rule_id: String,
     pub matcher: ModelMatcherSpec,
     pub tokens_per_minute: u32,
@@ -107,7 +102,6 @@ fn validate_policy(label: &str, spec: &TenantPolicySpec) -> Result<(), RateLimit
     }
 
     let mut seen_rule_ids = HashSet::new();
-    // These validation-only maps own strings to simplify borrowing across matcher arms.
     let mut seen_exact: HashMap<String, String> = HashMap::new();
     let mut seen_prefix: HashMap<String, String> = HashMap::new();
 
@@ -169,8 +163,8 @@ fn validate_policy(label: &str, spec: &TenantPolicySpec) -> Result<(), RateLimit
 }
 
 impl RateLimitYaml {
-    /// Check positive limits and unique tenant keys at load time. Within a policy, rule IDs must
-    /// be valid and unique. Matcher values must be nonempty, unpadded and unique per matcher kind.
+    /// Checks the document at load time: tenant keys present, canonical and unique, no key on the
+    /// default policy, and every policy's limits valid.
     pub fn validate(&self) -> Result<(), RateLimitConfigError> {
         if self.default_policy.tenant_key.is_some() {
             return Err(RateLimitConfigError::DefaultPolicyHasTenantKey);

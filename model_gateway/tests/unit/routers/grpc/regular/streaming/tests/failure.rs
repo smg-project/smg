@@ -1,9 +1,3 @@
-//! A worker stream that fails after the response started reaches the
-//! accounting against the side it came from: the engine's own failure on the
-//! decode side as an `engine_error`, a prefill side lost before its completion
-//! as a `backend_error` of the prefill worker; and a decode side the engine
-//! failed before its first token, with no reason of its own, is read against
-//! the pair's bootstrap port before the client is told.
 use std::{net::TcpListener, time::Instant};
 
 use smg_grpc_client::vllm_engine::proto;
@@ -29,8 +23,6 @@ use crate::{
 const REQUEST_ID: &str = "chatcmpl-failure";
 const PREFILL_URL: &str = "grpc://prefill-1:30000";
 const DECODE_URL: &str = "grpc://decode-1:30000";
-/// A prefill side on the loopback host, whose bootstrap port a test can hold
-/// or leave closed.
 const LOOPBACK_PREFILL_URL: &str = "grpc://127.0.0.1:30000";
 
 fn processor() -> StreamingProcessor {
@@ -43,6 +35,7 @@ fn dispatch() -> context::DispatchMetadata {
         model: "failure-test".to_string(),
         created: 1,
         weight_version: None,
+        selection: None,
     }
 }
 
@@ -54,13 +47,10 @@ fn worker(url: &str) -> Arc<dyn Worker> {
     )
 }
 
-/// The accounting source of a disaggregated dispatch to the two workers.
 fn pd_source() -> StreamSource {
     pd_source_with(worker(PREFILL_URL))
 }
 
-/// The accounting source of a disaggregated dispatch whose prefill side is
-/// `prefill`.
 fn pd_source_with(prefill: Arc<dyn Worker>) -> StreamSource {
     let selection = WorkerSelection::Disaggregated {
         encode_assignments: None,
@@ -72,7 +62,6 @@ fn pd_source_with(prefill: Arc<dyn Worker>) -> StreamSource {
         .with_backend(metrics_labels::BACKEND_PD)
 }
 
-/// The prefill side on the loopback host, registered with `bootstrap_port`.
 fn loopback_prefill(bootstrap_port: u16) -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new(LOOPBACK_PREFILL_URL)
@@ -83,8 +72,6 @@ fn loopback_prefill(bootstrap_port: u16) -> Arc<dyn Worker> {
     )
 }
 
-/// The decode side of a disaggregated chat answer, ended by the engine's own
-/// report before its first token, as the streaming layer reports it.
 fn decode_leg_failed_before_its_first_token(rt: &tokio::runtime::Runtime) -> StreamFailure {
     let failure = rt.block_on(stream_pd(
         vec![complete(0, "stop")],
@@ -105,8 +92,6 @@ fn decode_leg_failed_before_its_first_token(rt: &tokio::runtime::Runtime) -> Str
     failure
 }
 
-/// The error event the client reads when `failure` from `source` ends the
-/// response, as its JSON, and what was counted meanwhile.
 fn client_error_event(
     rt: &tokio::runtime::Runtime,
     failure: &StreamFailure,
@@ -126,15 +111,12 @@ fn client_error_event(
     (event, rendered)
 }
 
-/// The rendered line of `family` whose labels contain every `label`.
 fn series<'a>(rendered: &'a str, family: &str, labels: &[&str]) -> Option<&'a str> {
     rendered.lines().find(|line| {
         line.starts_with(&format!("{family}{{")) && labels.iter().all(|label| line.contains(label))
     })
 }
 
-/// Stream a disaggregated chat answer whose sides are `prefill` and `decode`
-/// and return the failure the streaming layer reports.
 async fn stream_pd(
     prefill: Vec<proto::GenerateResponse>,
     prefill_status: &'static str,
@@ -257,12 +239,6 @@ fn a_decode_side_the_engine_fails_is_an_engine_error_of_the_decode_worker() {
     });
 }
 
-/// A decode side the engine fails before its first token, with no reason of
-/// its own, behind a prefill side whose bootstrap port nothing listens on: the
-/// client's error event keeps its type and names the dead rendezvous after
-/// the engine's report, the WARN names the port, the failure stays the
-/// decode worker's engine error, and the rendezvous family counts it under
-/// the request phase on the prefill side.
 #[test]
 fn a_decode_leg_failed_before_its_first_token_names_the_pairs_dead_bootstrap_port() {
     use crate::observability::logging::test_support::every_line;
@@ -334,9 +310,6 @@ fn a_decode_leg_failed_before_its_first_token_names_the_pairs_dead_bootstrap_por
     });
 }
 
-/// The same failure behind a bootstrap port that accepts a connection is
-/// told as before: the engine's report alone, nothing under the request
-/// phase.
 #[test]
 fn a_decode_leg_failed_behind_a_live_bootstrap_port_keeps_the_engines_report() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -361,7 +334,6 @@ fn a_decode_leg_failed_behind_a_live_bootstrap_port_keeps_the_engines_report() {
 fn a_prefill_side_lost_before_its_completion_is_a_backend_error_of_the_prefill_worker() {
     use crate::observability::logging::test_support::every_line;
     let logs = every_line();
-    // The prefill side's RPC ends with UNAVAILABLE before its Complete.
     let failure = runtime().block_on(stream_pd(
         vec![],
         "14",

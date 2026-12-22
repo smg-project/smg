@@ -1,10 +1,5 @@
-//! The TensorRT-LLM dialect's request: a tagged positional array (the shape of
-//! a `msgspec.Struct(tag=True, array_like=True)` on the engine side) that the
-//! engine-side shim decodes into its own struct and turns into one LLM API
-//! `SamplingParams`. **Field order is the wire contract**: append only, never
-//! reorder. The shim declares both layouts at the handshake
-//! (`positional_layouts`) and the protocol compares the prefixes encoded here
-//! against them once per connection.
+//! The TensorRT-LLM request is a tagged positional array; field order is the wire contract, so
+//! append only and never reorder. The shim declares both layouts at the handshake.
 
 use std::collections::BTreeMap;
 
@@ -22,9 +17,8 @@ pub const GENERATE_REQ_TAG: &str = "TrtllmGenerateReqInput";
 /// The tag of [`TrtllmSamplingParams`] (element 0 of the nested array).
 pub const SAMPLING_PARAMS_TAG: &str = "TrtllmSamplingParams";
 
-/// The field order of [`TrtllmGenerateReqInput`] this encoder fills (the tag,
-/// element 0, is not a field), compared with the shim's declaration at the
-/// handshake.
+/// The field order of [`TrtllmGenerateReqInput`] this encoder fills (the tag, element 0, is not a
+/// field), compared with the shim's declaration at the handshake.
 pub const GENERATE_WIRE_FIELDS: [&str; 10] = [
     "rid",
     "input_ids",
@@ -38,8 +32,7 @@ pub const GENERATE_WIRE_FIELDS: [&str; 10] = [
     "arrival_time",
 ];
 
-/// The field order of [`TrtllmSamplingParams`]: the LLM API's own keyword
-/// names, so the shim builds its `SamplingParams(**fields)` without renaming.
+/// The LLM API's own keyword names, so the shim builds `SamplingParams(**fields)` without renaming.
 pub const SAMPLING_WIRE_FIELDS: [&str; 30] = [
     "max_tokens",
     "temperature",
@@ -73,22 +66,19 @@ pub const SAMPLING_WIRE_FIELDS: [&str; 30] = [
     "guided_decoding",
 ];
 
-/// Request types: a single raw byte sent as its own ZMQ frame ahead of the
-/// msgpack payload, so the shim dispatches without decoding first. The same
-/// bytes as the other msgpack dialects.
+/// A single raw byte sent as its own ZMQ frame ahead of the msgpack payload, so the shim dispatches
+/// without decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum TrtllmRequestType {
     Add = 0,
     Abort = 1,
-    /// Reserved: the shared control triple `(call_id, method, args)`. The
-    /// engine's proto exposes no RPC that would send one, so nothing on this
-    /// side frames it yet.
+    /// Reserved: the engine's proto has no RPC that would send one, so nothing here frames it.
     Control = 2,
 }
 
 impl TrtllmRequestType {
-    /// Decode the single-byte request-type frame. `None` for unrecognized values.
+    /// Decode the single-byte request-type frame.
     pub fn from_frame(frame: &[u8]) -> Option<Self> {
         match frame {
             [0] => Some(Self::Add),
@@ -98,7 +88,6 @@ impl TrtllmRequestType {
         }
     }
 
-    /// Encode as the single-byte frame used on the engine input socket.
     pub fn to_frame(self) -> Bytes {
         Bytes::from_static(match self {
             Self::Add => b"\x00",
@@ -108,10 +97,7 @@ impl TrtllmRequestType {
     }
 }
 
-/// The sampling block of a request, field for field the LLM API's
-/// `SamplingParams` keywords (plus `max_tokens`, which the proto carries at
-/// the request level). `None` leaves the engine's own default; the shim
-/// passes only the fields that are set.
+/// `None` leaves the engine's own default; the shim passes only the fields that are set.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrtllmSamplingParams {
     pub max_tokens: u32,
@@ -132,27 +118,21 @@ pub struct TrtllmSamplingParams {
     pub no_repeat_ngram_size: Option<i32>,
     pub beam_search_diversity_rate: Option<f32>,
     pub prompt_ignore_length: Option<i32>,
-    /// Stop strings: the engine tokenizes and matches them itself and reports
-    /// the matched one back (`stop_reason`).
     pub stop: Vec<String>,
     pub stop_token_ids: Vec<u32>,
     pub include_stop_str_in_output: bool,
     pub bad: Vec<String>,
     pub bad_token_ids: Vec<u32>,
     pub ignore_eos: bool,
-    /// One bias per vocabulary entry when set.
     pub embedding_bias: Option<Vec<f32>>,
     /// `None`: no logprobs; `Some(0)`: the sampled token's; `Some(k)`: the
     /// `k` ranked candidates beside it.
     pub logprobs: Option<i32>,
-    /// The same for the prompt's positions.
     pub prompt_logprobs: Option<i32>,
     pub exclude_input_from_output: bool,
     pub return_perf_metrics: bool,
-    /// `(kind, guide)`: the kind is one of the LLM API's `GuidedDecodingParams`
-    /// field names (`json_object`, `json_schema`, `regex`, `grammar`,
-    /// `structural_tag`); the guide is the schema, pattern, grammar or tag
-    /// text (empty for `json_object`).
+    /// `kind` is a field name of the LLM API's `GuidedDecodingParams`; `guide` is its text (empty
+    /// for `json_object`).
     pub guided_decoding: Option<(String, String)>,
 }
 
@@ -286,12 +266,8 @@ impl<'de> Deserialize<'de> for TrtllmSamplingParams {
     }
 }
 
-/// The disaggregated-serving parameters the proto carries, passed through
-/// to the LLM API's `DisaggregatedParams` as the engine's Python servicer
-/// passes them: the request type by name (`context_and_generation`,
-/// `context_only`, `generation_only`), the context request id, the first
-/// generated token id of the context phase. On the wire: a plain 3-element
-/// array, or nil.
+/// The disaggregated-serving parameters passed through to the LLM API's `DisaggregatedParams`: the
+/// request type by name, the context request id and the context phase's first generated token id.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TrtllmDisaggregated {
     pub request_type: String,
@@ -301,32 +277,21 @@ pub struct TrtllmDisaggregated {
 
 type DisaggregatedTuple = (String, Option<String>, Option<u32>);
 
-/// The request this protocol sends the shim. The array carries `image_frames`,
-/// the number of auxiliary frames that follow the payload (one raw image
-/// each, in order: frame 1 is the first image); `images` holds those frames
-/// and is not part of the array.
+/// `image_frames` counts the auxiliary frames after the payload, one raw image each in order;
+/// `images` holds those frames and is not part of the array.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TrtllmGenerateReqInput {
-    /// Request id (the routing/registry key).
     pub rid: String,
-    /// Pre-tokenized prompt token ids.
     pub input_ids: Vec<u32>,
     pub sampling: TrtllmSamplingParams,
-    /// Whether the shim streams each iteration's output or the finish alone.
     pub streaming: bool,
-    /// A LoRA adapter's task id, when the request carries one (the shim
-    /// builds `LoRARequest(lora_name=f"lora_{task_id}", lora_int_id=task_id)`).
     pub lora_task_id: Option<i64>,
     pub disaggregated: Option<TrtllmDisaggregated>,
-    /// How many auxiliary image frames follow the payload.
     pub image_frames: u32,
     pub cache_salt: Option<String>,
-    /// The caller's W3C trace context, for the engine's own spans.
     pub trace_headers: Option<BTreeMap<String, String>>,
     /// The request's arrival time (Unix seconds), for the engine's metrics.
     pub arrival_time: Option<f64>,
-    /// The raw images, one auxiliary frame each after the payload. Not part
-    /// of the positional array; `image_frames` says how many there are.
     pub images: Vec<Bytes>,
 }
 
@@ -398,8 +363,6 @@ impl<'de> Deserialize<'de> for TrtllmGenerateReqInput {
                     cache_salt,
                     trace_headers,
                     arrival_time,
-                    // The frames themselves travel beside the payload; a
-                    // decoder of the array alone sees their count.
                     images: Vec::new(),
                 })
             }
@@ -416,9 +379,6 @@ mod tests {
     use super::*;
     use crate::codec::{decode_msgpack, decode_value, encode_msgpack, hex};
 
-    /// A request with every field set, as the translation builds one (the
-    /// floats exactly representable, so the shim's float64 and this side's
-    /// float32 name the same value).
     pub(crate) fn full_request() -> TrtllmGenerateReqInput {
         TrtllmGenerateReqInput {
             rid: "vec-1".to_string(),
@@ -454,9 +414,7 @@ mod tests {
         }
     }
 
-    /// `msgspec.msgpack.encode` of the shim's struct for [`full_request`]
-    /// (the shim's wire module builds the same request in its own test;
-    /// msgspec writes every float as float64).
+    /// msgspec writes every float as float64.
     const PYTHON_REQUEST_VECTOR: &str =
         "9bb65472746c6c6d47656e6572617465526571496e707574a57665632d3193010203dc001fb4\
          5472746c6c6d53616d706c696e67506172616d7308cb3fe0000000000000cb3fe80000000000\
@@ -465,8 +423,7 @@ mod tests {
          2d31c001a473616c7481ab7472616365706172656e74ad30302d6162632d6465662d3031cb3f\
          f8000000000000";
 
-    /// What this side's encoder writes for [`full_request`]: the bytes the
-    /// shim's test decodes (this side writes its `f32` fields as float32).
+    /// What this side's encoder writes for [`full_request`]: the bytes the shim's test decodes.
     const RUST_REQUEST_VECTOR: &str =
         "9bb65472746c6c6d47656e6572617465526571496e707574a57665632d3193010203dc001fb4\
          5472746c6c6d53616d706c696e67506172616d7308ca3f000000ca3f40000028c0c0c0c02ac0\
@@ -474,8 +431,6 @@ mod tests {
          6d61a27b7dc30793ac636f6e746578745f6f6e6c79a56374782d31c001a473616c7481ab7472\
          616365706172656e74ad30302d6162632d6465662d3031cb3ff8000000000000";
 
-    /// The array is the declared layout: the tag, then the ten fields; the
-    /// nested sampling block the tag and its thirty.
     #[test]
     fn the_request_serializes_as_the_declared_positional_arrays() {
         let encoded = encode_msgpack(&full_request()).unwrap();
@@ -502,9 +457,6 @@ mod tests {
         );
     }
 
-    /// The bytes the shim's msgspec encoder produces for the same request
-    /// decode here to the same request (the images ride apart), and this
-    /// side's own bytes are pinned for the shim's test.
     #[test]
     fn the_shims_bytes_decode_and_this_sides_bytes_are_pinned() {
         let request = full_request();
@@ -528,8 +480,6 @@ mod tests {
         );
     }
 
-    /// A defaulted request is the shortest honest form: nils for what is
-    /// unset, empty lists, the LLM API's own defaults for the flags.
     #[test]
     fn a_default_request_round_trips_with_nils() {
         let request = TrtllmGenerateReqInput {
@@ -548,7 +498,6 @@ mod tests {
         assert!(decoded.sampling.guided_decoding.is_none());
     }
 
-    /// A newer shim-side struct with appended fields still decodes here.
     #[test]
     fn appended_fields_are_skipped_on_decode() {
         let mut with_extra = match decode_value(&encode_msgpack(&full_request()).unwrap()).unwrap()

@@ -1,16 +1,9 @@
-//! A draw taken up: told that a naming fills its cap by a host that may be
-//! asked again, a draw whose filters keep no holder named makes no
-//! decision, and the host's next ask takes that draw up where it stopped.
-//! The decision behind the two asks is the one that a single ask makes over
-//! the rows of the second. No other ask takes a draw up.
-
 use super::*;
 use crate::{
     document::spec::{BestParams, PickStage},
     engine::view::Cap,
 };
 
-/// One holder of `blocks` blocks at `row`.
 fn holder(row: u32, blocks: u32) -> AffinityHolder {
     AffinityHolder {
         row,
@@ -19,20 +12,18 @@ fn holder(row: u32, blocks: u32) -> AffinityHolder {
     }
 }
 
-/// The rows a host names: `holders` and no warming row, with its word of
-/// their cap.
 fn named(holders: &[AffinityHolder], cap: Cap) -> AffinityRows<'_> {
     AffinityRows {
         holders,
         warming: &[],
         thin: false,
         mean_in_flight: None,
+        drawn_idle_peer: false,
         tree: None,
         cap,
     }
 }
 
-/// The preset's document under a sample of two, applied.
 fn sample_of_two() -> AppliedSpec {
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
     let profile = document.profiles.get_mut("cache_aware");
@@ -41,15 +32,6 @@ fn sample_of_two() -> AppliedSpec {
     applied_of(document)
 }
 
-/// A draw that made no decision is taken up by its host's next ask, and no
-/// value of the seed is drawn twice. Twenty-four workers under a sample of
-/// two, whose two named holders are over their thresholds: the draw keeps
-/// rows, its filters refuse both holders, and it answers that they were
-/// asked. Then every worker is over its thresholds: the draw keeps
-/// nobody, the filters are asked about both holders behind it, and the
-/// answer is the same. Either way the host names a holder behind them and
-/// asks once more. At every seed that decision is the one a single ask
-/// makes over the second naming, target for target and in its trace.
 #[test]
 fn a_draw_that_made_no_decision_is_taken_up_by_the_next_ask() {
     let (spec, clock) = (sample_of_two(), DecisionClock::new());
@@ -68,7 +50,7 @@ fn a_draw_that_made_no_decision_is_taken_up_by_the_next_ask() {
         let unsaid = pool.facts(&live, false);
         let mut write = |fixed: &Candidate, row: &mut Candidate| {
             *row = *fixed;
-            live.write::<false>(workers[fixed.position as usize].as_ref(), row);
+            live.write::<false>(&workers[fixed.position as usize], row);
         };
         for seed in 0..32 {
             let mut facts = single();
@@ -120,11 +102,6 @@ fn a_draw_that_made_no_decision_is_taken_up_by_the_next_ask() {
     }
 }
 
-/// A draw that kept nobody asks the filters about the holders named, and
-/// the pass decides at once where one passes. Every worker but the second
-/// holder is over its thresholds. At every seed the decision is the one
-/// that the plain decision makes over the same naming, whether the draw
-/// kept the holder or kept nobody: no answer asks again.
 #[test]
 fn a_draw_that_kept_nobody_asks_the_filters_about_the_holders_named() {
     let (spec, clock) = (sample_of_two(), DecisionClock::new());
@@ -142,7 +119,7 @@ fn a_draw_that_kept_nobody_asks_the_filters_about_the_holders_named() {
     let unsaid = pool.facts(&live, false);
     let mut write = |fixed: &Candidate, row: &mut Candidate| {
         *row = *fixed;
-        live.write::<false>(workers[fixed.position as usize].as_ref(), row);
+        live.write::<false>(&workers[fixed.position as usize], row);
     };
     for seed in 0..32 {
         let mut facts = single();
@@ -179,16 +156,6 @@ fn a_draw_that_kept_nobody_asks_the_filters_about_the_holders_named() {
     }
 }
 
-/// A draw is taken up by the ask behind its answer and by no other. One
-/// that another request's seed left is dropped: the first request's host
-/// never asked again, and a request of another seed decides as it does
-/// over buffers that hold nothing. One that the same seed left is dropped
-/// too by an ask that says nothing of following an answer. A decision of
-/// another seed ran on the buffers in between, so the rows that the draw
-/// kept are gone: the ask draws for itself, and decides as over buffers
-/// that hold nothing. The ask behind it finds no draw to take. One that the
-/// same seed left over another list is dropped as well: the rows it kept
-/// are that list's.
 #[test]
 fn a_draw_is_taken_up_by_no_other_ask() {
     let (spec, clock) = (sample_of_two(), DecisionClock::new());
@@ -203,7 +170,7 @@ fn a_draw_is_taken_up_by_no_other_ask() {
     let unsaid = pool.facts(&live, false);
     let mut write = |fixed: &Candidate, row: &mut Candidate| {
         *row = *fixed;
-        live.write::<false>(workers[fixed.position as usize].as_ref(), row);
+        live.write::<false>(&workers[fixed.position as usize], row);
     };
     let (full, behind) = ([holder(0, 4), holder(1, 4)], [holder(5, 2)]);
     let mut facts = single();
@@ -212,8 +179,6 @@ fn a_draw_is_taken_up_by_no_other_ask() {
     let drawn = engine.drawn_for(&facts, &unsaid, pool.len());
     let drawn = drawn.expect("a request that names rows is its draw's");
     let mut rows = vec![Candidate::default(); pool.len()];
-    // One ask: by the decision that may answer to ask again (`again`), or
-    // by the plain one.
     let mut ask = |again: bool, facts: &RequestFacts<'_>, scratch: &mut Scratch| {
         let (fixed, rows) = (pool.fixed(), &mut rows[..]);
         if again {
@@ -224,7 +189,6 @@ fn a_draw_is_taken_up_by_no_other_ask() {
                 .decide_drawn::<false>(drawn, facts, &unsaid, fixed, rows, &mut write, &cx, scratch)
         }
     };
-    // Another seed's ask behind an answer.
     let mut scratch = Scratch::default();
     assert_eq!(ask(true, &facts, &mut scratch).asks_again(), Some(true));
     let mut other = facts;
@@ -232,9 +196,6 @@ fn a_draw_is_taken_up_by_no_other_ask() {
     other.named = Some(named(&behind, Cap::ReadPast));
     let behind_another = ask(true, &other, &mut scratch);
     assert_eq!(behind_another, ask(true, &other, &mut Scratch::default()));
-    // The same seed's ask that says nothing of an answer, behind a plain
-    // decision of the other seed on the same buffers. Then the ask behind
-    // an answer: the draw was dropped, so it finds none.
     let mut plain = facts;
     plain.named = Some(named(&behind, Cap::Unsaid));
     let alone = ask(true, &plain, &mut Scratch::default());
@@ -247,15 +208,13 @@ fn a_draw_is_taken_up_by_no_other_ask() {
     let mut again = facts;
     again.named = Some(named(&behind, Cap::ReadPast));
     assert_eq!(ask(true, &again, &mut scratch), alone, "no draw to take");
-    // The same seed's ask behind an answer, over another list: the draw
-    // that stands is the first list's, and the ask draws for itself.
     assert_eq!(ask(true, &facts, &mut scratch).asks_again(), Some(true));
     let apart = fleet(16);
     let short = PoolRecords::new(&apart, &spec, &clock);
     let unsaid = short.facts(&live, false);
     let mut write = |fixed: &Candidate, row: &mut Candidate| {
         *row = *fixed;
-        live.write::<false>(apart[fixed.position as usize].as_ref(), row);
+        live.write::<false>(&apart[fixed.position as usize], row);
     };
     let drawn = engine.drawn_for(&again, &unsaid, short.len());
     let drawn = drawn.expect("a request that names rows is its draw's");

@@ -10,9 +10,6 @@ use crate::routers::grpc::{
     utils::{chat_utils, message_utils},
 };
 
-/// The worker's constrained-decoding policy comes off its spec first, then
-/// its `constrained_decoding` label; the decode worker's under PD; a
-/// missing or unreadable value, and no selection, are `requested`.
 #[test]
 fn constrained_decoding_follows_the_spec_then_the_label_of_the_decode_worker() {
     assert_eq!(
@@ -66,12 +63,6 @@ fn constrained_decoding_follows_the_spec_then_the_label_of_the_decode_worker() {
     );
 }
 
-/// A retry takes only workers that decide a request's constraint as the
-/// first attempt's did: under `requested` whatever the start or the
-/// vocabulary, under `always` the whole turn's grammar on both or on
-/// neither, and where it is on both, in the same vocabulary (its tag is
-/// spelled once, for the first worker's compiler); and any prefill
-/// worker, which generates no token a grammar constrains.
 #[test]
 fn a_retry_takes_only_workers_that_decide_the_constraint_alike() {
     let always = ("constrained_decoding", "always");
@@ -87,10 +78,9 @@ fn a_retry_takes_only_workers_that_decide_the_constraint_alike() {
         &[older],
         &[always, older],
     ];
-    // The workers alike: the `requested` ones, whatever their vocabulary;
-    // the whole turn's in the current vocabulary; the `always` ones that
-    // start the grammar later or do not say, whatever their vocabulary;
-    // the whole turn's in the older vocabulary, alone.
+    // Each worker's group of alike ones: 0 `requested`, any vocabulary; 1 whole turn, current
+    // vocabulary; 2 `always` starting the grammar later or unsaid, any vocabulary; 3 whole turn,
+    // older vocabulary.
     let alike = [0, 0, 1, 2, 2, 3, 0, 2];
     let engine = |labels: &[(&str, &str)]| match worker(labels) {
         WorkerSelection::Single { worker } => worker,
@@ -112,10 +102,6 @@ fn a_retry_takes_only_workers_that_decide_the_constraint_alike() {
     }
 }
 
-/// The worker's `structural_tag_vocabulary` label names the vocabulary of
-/// structural-tag nodes its grammar compiler takes: the older one on
-/// `older`, the current one otherwise, the label's absence and any other
-/// word included; under PD the decode worker's label.
 #[test]
 fn the_structural_tag_vocabulary_follows_the_label_of_the_decode_worker() {
     assert_eq!(WorkerDecoding::of(None).vocabulary, TagVocabulary::Current);
@@ -154,8 +140,6 @@ fn the_structural_tag_vocabulary_follows_the_label_of_the_decode_worker() {
     );
 }
 
-/// The worker's `constrained_decoding_start` label names where its engine
-/// starts the grammar; no selection, no label or another value is unknown.
 #[test]
 fn grammar_start_comes_from_the_workers_label() {
     assert_eq!(WorkerDecoding::of(None).start, GrammarStart::Unknown);
@@ -199,8 +183,6 @@ fn template_without_a_switch_starts_in_reasoning_when_its_prompt_opens_the_think
             "{user_thinking:?}"
         );
     }
-    // A non-thinking template without a switch writes an empty, closed
-    // think block: the tag is in the prefill, nothing is open.
     let closed_block = MockTokenizer::new()
         .with_thinking_toggle(ThinkingToggle::None)
         .with_think_in_prefill(true)
@@ -211,8 +193,6 @@ fn template_without_a_switch_starts_in_reasoning_when_its_prompt_opens_the_think
             "{user_thinking:?}"
         );
     }
-    // A template without a switch that leaves the think block to the model
-    // starts in content mode, as before.
     let never_prefills = MockTokenizer::new().with_thinking_toggle(ThinkingToggle::None);
     for user_thinking in [None, Some(true), Some(false)] {
         assert!(!should_mark_reasoning_started(
@@ -224,8 +204,6 @@ fn template_without_a_switch_starts_in_reasoning_when_its_prompt_opens_the_think
 
 #[test]
 fn resolve_thinking_pref_precedence() {
-    // Explicit toggle > native template effort > typed toggle > the profile's
-    // reading of reasoning_effort (here the OpenAI one: none off, high none).
     let effort = |value: &str| ProviderProfile::Generic.thinking_from_reasoning_effort(Some(value));
     assert_eq!(
         resolve_thinking_pref(Some(false), Some(true), Some(true), effort("high")),
@@ -254,9 +232,6 @@ fn resolve_thinking_pref_precedence() {
     assert_eq!(resolve_thinking_pref(None, None, None, None), None);
 }
 
-/// A kwargs `reasoning_effort` of `"none"` renders chat mode for native
-/// renderers, so it must disarm the parser too — even when the top-level
-/// field names a native level (the kwargs entry wins in the merge).
 #[test]
 fn kwargs_none_disarms_like_the_renderer() {
     let tok = T(llm_tokenizer::MockTokenizer::new());
@@ -276,8 +251,7 @@ fn kwargs_none_disarms_like_the_renderer() {
         resolve_user_thinking(None, Some("none"), None, &tok, ProviderProfile::Generic),
         Some(false)
     );
-    // The request-level field is written over the kwargs entry, as the
-    // engine renders it: a top-level `high` arms against a kwargs `none`.
+    // The request-level field is written over the kwargs entry, as the engine renders it.
     assert_eq!(
         extract_template_effort_thinking(Some(&none_kw), Some("high"), &tok),
         Some(true)
@@ -292,7 +266,6 @@ fn kwargs_none_disarms_like_the_renderer() {
         ),
         Some(true)
     );
-    // `minimal` is the switch's other spelling and disarms the same way.
     let minimal_kw = std::collections::HashMap::from([(
         "reasoning_effort".to_string(),
         Value::String("minimal".to_string()),
@@ -365,10 +338,6 @@ fn v41_like() -> llm_tokenizer::MockTokenizer {
         })
 }
 
-/// The gateway arms the reasoning parser exactly the way the V4.1
-/// renderer picks the mode: `thinking` or its `enable_thinking` alias
-/// first, then the effective `reasoning_effort` (`"none"` off, a native
-/// name on), then the OpenAI mapping of the top-level field.
 #[test]
 fn v41_alias_and_kwargs_none_arm_like_the_renderer() {
     let tok = v41_like();
@@ -388,7 +357,6 @@ fn v41_alias_and_kwargs_none_arm_like_the_renderer() {
         ),
         Some(false)
     );
-    // `thinking` wins when both keys are present.
     let both = std::collections::HashMap::from([
         ("thinking".to_string(), Value::Bool(true)),
         ("enable_thinking".to_string(), Value::Bool(false)),
@@ -397,15 +365,12 @@ fn v41_alias_and_kwargs_none_arm_like_the_renderer() {
         extract_thinking_from_kwargs(Some(&both), None, &tok),
         Some(true)
     );
-    // Tokenizers that do not declare the alias keep reading their own key only.
     let other = T(llm_tokenizer::MockTokenizer::new());
     assert_eq!(
         extract_thinking_from_kwargs(Some(&alias_off), None, &other),
         None
     );
 
-    // A kwargs `"none"` disarms; a top-level native level is written over
-    // it, as the engine renders the request-level field.
     let none_kw = std::collections::HashMap::from([(
         "reasoning_effort".to_string(),
         Value::String("none".to_string()),
@@ -428,7 +393,6 @@ fn v41_alias_and_kwargs_none_arm_like_the_renderer() {
         ),
         Some(true)
     );
-    // Native names arm; a top-level "none" disarms; an explicit toggle beats "none".
     assert_eq!(
         resolve_user_thinking(None, Some("xhigh"), None, &tok, ProviderProfile::Generic),
         Some(true)
@@ -465,9 +429,6 @@ fn v41_alias_and_kwargs_none_arm_like_the_renderer() {
         &tok
     ));
 
-    // A native continuation renders the trailing assistant message past
-    // its `</think>`, so the parser is not armed for that request even
-    // though thinking is on; any other trailing role arms as usual.
     let request = |continue_final: bool, last_role: &str| -> ChatCompletionRequest {
         serde_json::from_value(serde_json::json!({
             "model": "m",
@@ -479,36 +440,45 @@ fn v41_alias_and_kwargs_none_arm_like_the_renderer() {
         }))
         .expect("chat request")
     };
-    assert!(chat_reasoning_starts_in_prefill(
+    assert!(chat_reasoning_starts_in_rendered_prefill(
         &request(false, "assistant"),
+        true,
+        false,
         &tok
     ));
-    assert!(!chat_reasoning_starts_in_prefill(
+    assert!(!chat_reasoning_starts_in_rendered_prefill(
         &request(true, "assistant"),
+        true,
+        true,
         &tok
     ));
-    assert!(chat_reasoning_starts_in_prefill(
+    assert!(chat_reasoning_starts_in_rendered_prefill(
         &request(true, "user"),
+        true,
+        false,
         &tok
     ));
-    // Without a generation header nothing opens a `<think>`: a request
-    // with `add_generation_prompt: false` and no continued message is not
-    // armed; a continued message keeps the rule above.
     let closed = |continue_final: bool, last_role: &str| -> ChatCompletionRequest {
         let mut body = serde_json::to_value(request(continue_final, last_role)).expect("value");
         body["add_generation_prompt"] = Value::Bool(false);
         serde_json::from_value(body).expect("chat request")
     };
-    assert!(!chat_reasoning_starts_in_prefill(
+    assert!(!chat_reasoning_starts_in_rendered_prefill(
         &closed(false, "user"),
+        false,
+        false,
         &tok
     ));
-    assert!(!chat_reasoning_starts_in_prefill(
+    assert!(!chat_reasoning_starts_in_rendered_prefill(
         &closed(false, "assistant"),
+        false,
+        false,
         &tok
     ));
-    assert!(!chat_reasoning_starts_in_prefill(
+    assert!(!chat_reasoning_starts_in_rendered_prefill(
         &closed(true, "assistant"),
+        true,
+        true,
         &tok
     ));
     // The gateway decides from the rendered prompt, not the request: a
@@ -535,7 +505,6 @@ fn v41_alias_and_kwargs_none_arm_like_the_renderer() {
         true,
         &tok
     ));
-    // The request-level `high` is written over the kwargs `none`.
     assert!(should_mark_reasoning_started(
         resolve_user_thinking(
             Some(&none_kw),
@@ -548,10 +517,6 @@ fn v41_alias_and_kwargs_none_arm_like_the_renderer() {
     ));
 }
 
-/// A Messages prefill (trailing assistant text) continued natively is
-/// rendered past the turn's reasoning, so the parser is not armed; a
-/// trailing tool call, with or without text, opens a new turn and a
-/// popped prefill follows the generation prompt, and both arm as before.
 #[test]
 fn messages_prefill_continued_natively_does_not_arm() {
     let request = |last: Value| -> openai_protocol::messages::CreateMessageRequest {
@@ -577,7 +542,6 @@ fn messages_prefill_continued_natively_does_not_arm() {
             native_assistant_continuation: true,
             ..Default::default()
         });
-    // Armed from the rendered prompt, as request building arms it.
     let armed = |request: &openai_protocol::messages::CreateMessageRequest,
                  tokenizer: &dyn Tokenizer| {
         let (processed, _) = message_utils::process_messages(
@@ -603,9 +567,6 @@ fn messages_prefill_continued_natively_does_not_arm() {
     assert!(armed(&prefill, &thinking_on()));
 }
 
-/// A generation prompt that opens `<think>` (thinking on by default) and
-/// no rendered assistant turn: a continued final message cannot be cut
-/// from the template's own rendering, so its text follows that prompt.
 const THINKING_PROMPT_NO_ASSISTANT_TURNS: &str = r"
 {%- for m in messages -%}
 {%- if m.role != 'assistant' -%}{{- '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n' -}}{%- endif -%}
@@ -614,7 +575,6 @@ const THINKING_PROMPT_NO_ASSISTANT_TURNS: &str = r"
 {%- if enable_thinking is not defined or enable_thinking -%}{{- '<think>\n' -}}{%- endif -%}
 {%- endif -%}";
 
-/// The prompt both APIs render for a `Let me` prefill on that template.
 const PREFILL_AFTER_THINKING_PROMPT: &str =
     "<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think>\nLet me";
 
@@ -628,8 +588,6 @@ fn thinking_prompt_tokenizer() -> llm_tokenizer::TiktokenTokenizer {
     tokenizer
 }
 
-/// The reasoning and the answer a fresh qwen3 parser, armed or not, finds
-/// in a completion that closes its reasoning and then answers.
 fn reasoning_and_answer(armed: bool) -> (String, String) {
     use symphony::{
         adapt::chat, CallSyntax, Declared, Engine, EngineFinish, Events, Input, Parser as _,
@@ -686,10 +644,6 @@ fn reasoning_and_answer(armed: bool) -> (String, String) {
     )
 }
 
-/// Where the template cannot continue a Messages prefill, the prompt ends
-/// inside the `<think>` its generation prompt opens. The parser is armed
-/// from the rendered prompt, not from the request asking to continue, so
-/// the completion's reasoning is parsed as reasoning.
 #[test]
 fn messages_continuation_after_a_thinking_generation_prompt_arms() {
     let tokenizer = thinking_prompt_tokenizer();
@@ -726,7 +680,6 @@ fn messages_continuation_after_a_thinking_generation_prompt_arms() {
     );
 }
 
-/// The same for a chat `continue_final_message`.
 #[test]
 fn chat_continuation_after_a_thinking_generation_prompt_arms() {
     let tokenizer = thinking_prompt_tokenizer();
@@ -761,14 +714,12 @@ fn chat_continuation_after_a_thinking_generation_prompt_arms() {
     );
 }
 
-/// Typed toggle: below an explicit kwargs toggle and a native effort, above the OpenAI mapping.
 #[test]
 fn typed_thinking_toggle_ranks_between_kwargs_and_effort() {
     let k3 = llm_tokenizer::MockTokenizer::new()
         .with_thinking_toggle(ThinkingToggle::DefaultOn)
         .with_thinking_key_name(ThinkingKeyName::Thinking);
 
-    // KVV `thinking:{type:"disabled"}`: chat mode, parser not armed.
     assert_eq!(
         resolve_user_thinking(
             None,
@@ -789,12 +740,10 @@ fn typed_thinking_toggle_ranks_between_kwargs_and_effort() {
         ),
         &k3
     ));
-    // Absent `thinking`, K3 stays thinking-on by default.
     assert!(should_mark_reasoning_started(
         resolve_user_thinking(None, None, None, &k3, ProviderProfile::Generic),
         &k3
     ));
-    // An explicit kwargs toggle outranks the typed one.
     let kw_on = std::collections::HashMap::from([("thinking".to_string(), Value::Bool(true))]);
     assert_eq!(
         resolve_user_thinking(
@@ -806,7 +755,6 @@ fn typed_thinking_toggle_ranks_between_kwargs_and_effort() {
         ),
         Some(true)
     );
-    // The typed toggle outranks the OpenAI mapping; absent it, the mapping applies.
     assert_eq!(
         resolve_user_thinking(
             None,
@@ -822,7 +770,6 @@ fn typed_thinking_toggle_ranks_between_kwargs_and_effort() {
         Some(false)
     );
 
-    // A native template effort outranks the typed toggle (DeepSeek-V4.1).
     let v41 = v41_like();
     assert_eq!(
         resolve_user_thinking(
@@ -834,9 +781,7 @@ fn typed_thinking_toggle_ranks_between_kwargs_and_effort() {
         ),
         Some(true)
     );
-    // Every name V4.1's renderer takes thinks, as DeepSeek's API reads it:
-    // `medium` and `minimal` (its compatibility names) alike; only `none`
-    // switches thinking off.
+    // DeepSeek's API reads `medium` and `minimal` as thinking on; only `none` switches it off.
     for effort in ["medium", "minimal"] {
         assert_eq!(
             resolve_user_thinking(
@@ -861,7 +806,6 @@ fn typed_thinking_toggle_ranks_between_kwargs_and_effort() {
         Some(false)
     );
 
-    // End to end through the chat request: `thinking.effort` is the effective effort.
     let request = |thinking: Value| -> ChatCompletionRequest {
         serde_json::from_value(serde_json::json!({
             "model": "kimi-k3",
@@ -871,26 +815,26 @@ fn typed_thinking_toggle_ranks_between_kwargs_and_effort() {
         }))
         .expect("chat request")
     };
-    assert!(chat_reasoning_starts_in_prefill(
+    assert!(chat_reasoning_starts_in_rendered_prefill(
         &request(serde_json::json!({"type": "enabled"})),
+        true,
+        false,
         &k3
     ));
-    assert!(!chat_reasoning_starts_in_prefill(
+    assert!(!chat_reasoning_starts_in_rendered_prefill(
         &request(serde_json::json!({"type": "disabled"})),
+        true,
+        false,
         &k3
     ));
-    assert!(chat_reasoning_starts_in_prefill(
+    assert!(chat_reasoning_starts_in_rendered_prefill(
         &request(serde_json::json!({"effort": "high"})),
+        true,
+        false,
         &v41
     ));
 }
 
-/// DeepSeek-V4.1's parser is armed from the decision the prompt was
-/// rendered with, under a served name that selects no DeepSeek profile:
-/// `none` switches thinking off, every name the renderer takes (the API's
-/// compatibility names included) switches it on ahead of the typed toggle,
-/// and an explicit template toggle wins. An integer, which DeepSeek's API
-/// refuses, renders no prompt to arm.
 #[test]
 fn v41_parser_is_armed_the_way_the_prompt_was_rendered() {
     use crate::routers::grpc::utils::process_chat_messages;
@@ -925,7 +869,12 @@ fn v41_parser_is_armed_the_way_the_prompt_was_rendered() {
         let opens_think = prompt.ends_with("<think>");
         assert!(opens_think || prompt.ends_with("</think>"), "{prompt}");
         assert_eq!(
-            chat_reasoning_starts_in_prefill(&request, &tokenizer),
+            chat_reasoning_starts_in_rendered_prefill(
+                &request,
+                request.adds_generation_prompt() || request.continues_final_assistant(),
+                request.continues_final_assistant(),
+                &tokenizer
+            ),
             opens_think,
             "{fields}: prompt {prompt:?}"
         );
@@ -949,9 +898,6 @@ fn v41_parser_is_armed_the_way_the_prompt_was_rendered() {
     assert!(!armed_like_the_prompt(serde_json::json!({
         "chat_template_kwargs": {"thinking": false}, "reasoning_effort": "max"
     })));
-    // An integer is refused wherever it arrives: the top-level field (the
-    // gateway makes the string "42" of a number there) and a template kwarg,
-    // which keeps its JSON number through the merge.
     for fields in [
         serde_json::json!({"reasoning_effort": 42}),
         serde_json::json!({"reasoning_effort": "42"}),
@@ -975,9 +921,6 @@ fn v41_parser_is_armed_the_way_the_prompt_was_rendered() {
         );
     }
 
-    // Under a DeepSeek name the profile writes the thinking decision into the
-    // kwargs: a kwarg level beside a top-level `none` leaves non-thinking mode
-    // on, and the parser unarmed, as the prompt renders.
     for kwarg in ["minimal", "high"] {
         let mut request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
             "model": "deepseek-v4.1-flash",
@@ -992,17 +935,18 @@ fn v41_parser_is_armed_the_way_the_prompt_was_rendered() {
             .text;
         assert!(prompt.ends_with("</think>"), "{kwarg}: {prompt}");
         assert!(
-            !chat_reasoning_starts_in_prefill(&request, &tokenizer),
+            !chat_reasoning_starts_in_rendered_prefill(
+                &request,
+                request.adds_generation_prompt() || request.continues_final_assistant(),
+                request.continues_final_assistant(),
+                &tokenizer
+            ),
             "{kwarg}"
         );
     }
     assert!(armed_like_the_prompt(serde_json::json!({})));
 }
 
-/// A Jinja-rendered tokenizer over a chat template of
-/// DeepSeek-V4.1-Flash-1214's shape: it checks `thinking` first, then
-/// `enable_thinking`, then `reasoning_effort`, and sets its `"thinking"` /
-/// `"chat"` mode from the one given.
 fn v41_1214_shaped_template() -> (tempfile::TempDir, llm_tokenizer::HuggingFaceTokenizer) {
     let template = r#"{%- if thinking_mode is not defined -%}
     {%- if thinking is defined and thinking is not none -%}
@@ -1032,12 +976,6 @@ fn v41_1214_shaped_template() -> (tempfile::TempDir, llm_tokenizer::HuggingFaceT
     (dir, tokenizer)
 }
 
-/// A chat template of DeepSeek-V4.1-Flash-1214's shape renders through
-/// Jinja: it checks `thinking` first, then `enable_thinking`, and sets its
-/// `"thinking"` / `"chat"` mode from the one given. The gateway reads either
-/// kwarg as the template does: `thinking: false` and `enable_thinking:
-/// false` each render chat mode and leave the parser unarmed, and no kwarg
-/// renders the template's default, thinking.
 #[test]
 fn a_template_checking_thinking_then_enable_thinking_is_read_as_it_renders() {
     use crate::routers::grpc::utils::process_chat_messages;
@@ -1073,19 +1011,18 @@ fn a_template_checking_thinking_then_enable_thinking_is_read_as_it_renders() {
         let tail = if thinks { "<A><think>" } else { "<A></think>" };
         assert!(prompt.ends_with(tail), "{kwargs}: {prompt}");
         assert_eq!(
-            chat_reasoning_starts_in_prefill(&request, &tokenizer),
+            chat_reasoning_starts_in_rendered_prefill(
+                &request,
+                request.adds_generation_prompt() || request.continues_final_assistant(),
+                request.continues_final_assistant(),
+                &tokenizer
+            ),
             thinks,
             "{kwargs}: prompt {prompt:?}"
         );
     }
 }
 
-/// On that template an explicit `enable_thinking` is the client's switch
-/// over the request-level ones (`reasoning_effort`, the typed `thinking`):
-/// the gateway reads it as the alias of the template's `thinking`, and the
-/// render does not hand the template a `thinking` value against it, so the
-/// prompt and the parser agree. Without it the request-level switch decides
-/// both.
 #[test]
 fn an_explicit_enable_thinking_is_read_over_the_request_level_switch() {
     use crate::routers::grpc::utils::process_chat_messages;
@@ -1129,18 +1066,18 @@ fn an_explicit_enable_thinking_is_read_over_the_request_level_switch() {
         let tail = if thinks { "<A><think>" } else { "<A></think>" };
         assert!(prompt.ends_with(tail), "{fields}: {prompt}");
         assert_eq!(
-            chat_reasoning_starts_in_prefill(&request, &tokenizer),
+            chat_reasoning_starts_in_rendered_prefill(
+                &request,
+                request.adds_generation_prompt() || request.continues_final_assistant(),
+                request.continues_final_assistant(),
+                &tokenizer
+            ),
             thinks,
             "{fields}: prompt {prompt:?}"
         );
     }
 }
 
-/// On that template a `thinking_mode` of `"chat"` or `"thinking"` decides
-/// the mode ahead of the booleans, and the gateway reads it first as well:
-/// `chat` with `thinking: true` renders chat mode and leaves the parser
-/// unarmed, `thinking` with `thinking: false` opens the think block and
-/// arms it.
 #[test]
 fn a_thinking_mode_word_is_read_ahead_of_the_boolean_on_that_template() {
     use crate::routers::grpc::utils::process_chat_messages;
@@ -1173,19 +1110,18 @@ fn a_thinking_mode_word_is_read_ahead_of_the_boolean_on_that_template() {
         let tail = if thinks { "<A><think>" } else { "<A></think>" };
         assert!(prompt.ends_with(tail), "{kwargs}: {prompt}");
         assert_eq!(
-            chat_reasoning_starts_in_prefill(&request, &tokenizer),
+            chat_reasoning_starts_in_rendered_prefill(
+                &request,
+                request.adds_generation_prompt() || request.continues_final_assistant(),
+                request.continues_final_assistant(),
+                &tokenizer
+            ),
             thinks,
             "{kwargs}: prompt {prompt:?}"
         );
     }
 }
 
-/// A request that declares tools renders through a checkpoint's named
-/// `tool_use` template, but is prepared by the default template's answers:
-/// with a default template keyed on `thinking` alone, `enable_thinking: true`
-/// beside `reasoning_effort: "none"` is not read, and the `tool_use`
-/// template, which would read it, is handed the resolved `thinking: false`.
-/// The prompt and the parser agree.
 #[test]
 fn a_tool_use_template_renders_the_switch_the_parser_is_armed_from() {
     use crate::routers::grpc::utils::process_chat_messages;
@@ -1236,15 +1172,17 @@ fn a_tool_use_template_renders_the_switch_the_parser_is_armed_from() {
     assert!(prompt.starts_with("tools:"), "{prompt}");
     assert_eq!(
         prompt.ends_with("<A><think>"),
-        chat_reasoning_starts_in_prefill(&request, &tokenizer),
+        chat_reasoning_starts_in_rendered_prefill(
+            &request,
+            request.adds_generation_prompt() || request.continues_final_assistant(),
+            request.continues_final_assistant(),
+            &tokenizer
+        ),
         "{prompt}"
     );
     assert!(prompt.ends_with("<A></think>"), "{prompt}");
 }
 
-/// A K3 directory with a byte-complete stub vocabulary (every byte one
-/// token, no merges) and the real renderer: prompts render and encode
-/// without the checkpoint's files.
 fn k3_stub() -> (tempfile::TempDir, llm_tokenizer::TiktokenTokenizer) {
     use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
     let dir = tempfile::TempDir::new().unwrap();
@@ -1261,11 +1199,6 @@ fn k3_stub() -> (tempfile::TempDir, llm_tokenizer::TiktokenTokenizer) {
     (dir, tokenizer)
 }
 
-/// The K3 parser is armed from the decision the prompt was rendered
-/// with, whatever the request's mix of typed toggle, top-level effort and
-/// kwargs: the renderer's own rule decides both (an effort word other
-/// than `none` leaves the mode to the typed toggle, `none` switches it
-/// off, a kwargs `minimal` keeps the default on).
 #[test]
 fn k3_parser_is_armed_the_way_the_prompt_was_rendered() {
     use crate::routers::grpc::utils::process_chat_messages;
@@ -1292,13 +1225,17 @@ fn k3_parser_is_armed_the_way_the_prompt_was_rendered() {
             "{prompt}"
         );
         assert_eq!(
-            chat_reasoning_starts_in_prefill(&request, &tokenizer),
+            chat_reasoning_starts_in_rendered_prefill(
+                &request,
+                request.adds_generation_prompt() || request.continues_final_assistant(),
+                request.continues_final_assistant(),
+                &tokenizer
+            ),
             opens_think,
             "{fields}: prompt {prompt:?}"
         );
         opens_think
     };
-    // Typed disabled plus an effort word: chat mode on both sides.
     assert!(!armed_like_the_prompt(serde_json::json!({
         "thinking": {"type": "disabled"}, "reasoning_effort": "high"
     })));
@@ -1306,7 +1243,6 @@ fn k3_parser_is_armed_the_way_the_prompt_was_rendered() {
     assert!(armed_like_the_prompt(serde_json::json!({
         "chat_template_kwargs": {"reasoning_effort": "minimal"}
     })));
-    // `none` switches thinking off, even against a typed enabled.
     assert!(!armed_like_the_prompt(serde_json::json!({
         "chat_template_kwargs": {"reasoning_effort": "none"}, "thinking": {"type": "enabled"}
     })));
@@ -1323,9 +1259,6 @@ fn k3_parser_is_armed_the_way_the_prompt_was_rendered() {
     assert!(!armed_like_the_prompt(serde_json::json!({
         "chat_template_kwargs": {"thinking": false, "reasoning_effort": "high"}
     })));
-    // The request-level effort is written over a kwargs entry of any type
-    // (the render's merge does the same): the top-level `none` replaces
-    // the null entry, so the response channel opens on both sides.
     assert!(!armed_like_the_prompt(serde_json::json!({
         "thinking": {"type": "enabled"}, "reasoning_effort": "none",
         "chat_template_kwargs": {"reasoning_effort": null}
@@ -1337,17 +1270,14 @@ fn k3_parser_is_armed_the_way_the_prompt_was_rendered() {
 fn template_effort_thinking_covers_kwargs_and_top_level_field() {
     let tok = T(llm_tokenizer::MockTokenizer::new());
 
-    // Top-level field arms thinking when the renderer would interpret it.
     assert_eq!(
         extract_template_effort_thinking(None, Some("high"), &tok),
         Some(true)
     );
-    // Unrecognized values never arm (the renderer ignores them too).
     assert_eq!(
         extract_template_effort_thinking(None, Some("medium"), &tok),
         None
     );
-    // The top-level field wins over a kwargs entry, matching the merge.
     let kwargs = std::collections::HashMap::from([(
         "reasoning_effort".to_string(),
         Value::String("max".to_string()),
@@ -1360,7 +1290,6 @@ fn template_effort_thinking_covers_kwargs_and_top_level_field() {
         extract_template_effort_thinking(Some(&kwargs), None, &tok),
         Some(true)
     );
-    // Renderers without native efforts never arm.
     assert_eq!(
         extract_template_effort_thinking(
             Some(&kwargs),
@@ -1371,15 +1300,8 @@ fn template_effort_thinking_covers_kwargs_and_top_level_field() {
     );
 }
 
-/// The MiniMax profile reads `reasoning_effort` by its contract: `none`
-/// switches thinking off, so the parser is not armed, as the render
-/// writes the template's off mode; `minimal` is the lowest level and a
-/// level leaves the template's default. The OpenAI reading stays for
-/// every other profile.
 #[test]
 fn minimax_effort_none_disarms_the_parser_as_everywhere() {
-    // A tokenizer like the MiniMax M3 template's: the tri-state key, off by
-    // default, and no native `reasoning_effort` words of its own.
     let tok = llm_tokenizer::MockTokenizer::new()
         .with_thinking_toggle(ThinkingToggle::DefaultOff)
         .with_thinking_key_name(ThinkingKeyName::ThinkingMode);
@@ -1403,7 +1325,6 @@ fn minimax_effort_none_disarms_the_parser_as_everywhere() {
         resolve_user_thinking(None, Some("none"), None, &tok, ProviderProfile::Kimi),
         Some(false)
     );
-    // The typed toggle still ranks above the profile's reading of the effort.
     assert_eq!(
         resolve_user_thinking(
             None,
@@ -1414,8 +1335,6 @@ fn minimax_effort_none_disarms_the_parser_as_everywhere() {
         ),
         Some(true)
     );
-    // A typed `disabled` next to an explicit effort is honoured under
-    // MiniMax as everywhere else: the parser is not armed.
     assert_eq!(
         resolve_user_thinking(
             None,
@@ -1442,11 +1361,6 @@ fn minimax_effort_none_disarms_the_parser_as_everywhere() {
     );
 }
 
-/// An explicit `thinking.type: disabled` wins over `reasoning_effort` at
-/// any level, through the request: the prompt renders thinking off and
-/// the parser is not armed. The effort alone leaves the template's
-/// default; `enabled` arms. (A template with the tri-state toggle, off by
-/// default, under the MiniMax profile.)
 #[test]
 fn thinking_disabled_wins_over_reasoning_effort() {
     let tok = llm_tokenizer::MockTokenizer::new()
@@ -1494,7 +1408,12 @@ fn thinking_disabled_wins_over_reasoning_effort() {
         let request = request(fields.clone());
         assert_eq!(request.template_thinking(), rendered, "{fields}");
         assert_eq!(
-            chat_reasoning_starts_in_prefill(&request, &tok),
+            chat_reasoning_starts_in_rendered_prefill(
+                &request,
+                request.adds_generation_prompt() || request.continues_final_assistant(),
+                request.continues_final_assistant(),
+                &tok
+            ),
             armed,
             "{fields}"
         );
@@ -1518,7 +1437,6 @@ fn thinking_mode_kwargs_map_to_tristate_pref() {
         extract_thinking_from_kwargs(Some(&kw(Value::String("adaptive".to_string()))), None, &tok),
         None
     );
-    // Non-string values are not a preference for the tri-state key.
     assert_eq!(
         extract_thinking_from_kwargs(Some(&kw(Value::Bool(true))), None, &tok),
         None

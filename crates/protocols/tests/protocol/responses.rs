@@ -1,5 +1,3 @@
-//! Protocol-surface roundtrip tests for the OpenAI Responses API types.
-
 use openai_protocol::{
     common::{
         to_value_exact, ContextManagementType, Detail, GenerationRequest, PromptCacheRetention,
@@ -193,7 +191,6 @@ fn web_search_external_access_round_trips_explicit_false() {
 
 #[test]
 fn summary_text_content_round_trips_spec_shape() {
-    // Spec: `summary: array of SummaryTextContent { text, type: "summary_text" }`.
     let item: ResponseOutputItem = serde_json::from_value(json!({
         "type": "reasoning",
         "id": "r_1",
@@ -247,9 +244,6 @@ fn reasoning_items_preserve_empty_summary_arrays() {
     assert_eq!(serialized, input_payload);
 }
 
-/// A Response's `conversation` is the public API's object, `{"id": ...}`: a
-/// Response carrying it parses and writes it back, and one carrying the bare
-/// id the crate wrote before still parses and writes the object.
 #[test]
 fn a_response_reads_its_conversation_as_an_object_or_a_bare_id() {
     for conversation in [json!({"id": "conv_1"}), json!("conv_1")] {
@@ -286,10 +280,6 @@ fn a_response_reads_its_conversation_as_an_object_or_a_bare_id() {
     }
 }
 
-/// The public API writes a reasoning item as `{id, type, summary,
-/// encrypted_content}`, often with no `content`, which it does not require:
-/// such an item parses with no content, alone and in a Response's output, and
-/// is written back with an empty `content`, as the gateway writes its own.
 #[test]
 fn a_reasoning_output_item_without_content_parses() {
     let hosted = json!({
@@ -344,10 +334,6 @@ fn legacy_vec_string_summary_fails_to_deserialize() {
     );
 }
 
-/// The public API's reasoning config takes `mode`, `context` and the
-/// deprecated `generate_summary` beside `effort` and `summary`: a request
-/// carrying them writes them back for the upstream as sent, a mode the spec
-/// does not list included, since its `mode` is an open string.
 #[test]
 fn a_responses_reasoning_config_keeps_its_mode_context_and_generate_summary() {
     for mode in ["pro", "a-mode-the-spec-does-not-list"] {
@@ -408,12 +394,6 @@ fn test_responses_request_explicit_top_p_preserved() {
     assert_eq!(request.top_p, Some(0.9));
 }
 
-/// The public API's function tool takes `async`, `defer_loading`,
-/// `output_schema` and `allowed_callers` beside the function object's own
-/// keys: a request declaring them parses and writes them back for the upstream
-/// as sent, the chat template's copy leaves them out, and a key outside the
-/// spec is still refused. A custom tool takes `async` and `allowed_callers`
-/// too.
 #[test]
 fn a_function_tool_keeps_the_public_apis_tool_keys() {
     let tool = json!({
@@ -534,9 +514,6 @@ fn test_include_field_web_search_call_variants_round_trip() {
 
 #[test]
 fn test_file_search_tool_round_trip() {
-    // Spec fixture (openai-responses-api-spec.md §tools): `file_search` with
-    // vector_store_ids, compound filter, and ranking_options incl. hybrid_search,
-    // ranker enum, and score_threshold.
     let payload = json!({
         "type": "file_search",
         "vector_store_ids": ["vs_1234567890"],
@@ -565,9 +542,6 @@ fn test_file_search_tool_round_trip() {
 
 #[test]
 fn test_file_search_tool_round_trip_hybrid_weights_omitted() {
-    // Spec (openai-responses-api-spec.md §tools): `embedding_weight` and
-    // `text_weight` are optional. When omitted they must deserialize to
-    // `None` and be absent again on re-serialization (absent→None→absent).
     let payload = json!({
         "type": "file_search",
         "vector_store_ids": ["vs_1234567890"],
@@ -598,10 +572,6 @@ fn test_file_search_tool_round_trip_hybrid_weights_omitted() {
     assert_eq!(serialized, payload);
 }
 
-/// The preview web search tool as the public API declares it: the dated
-/// `web_search_preview_2025_03_11` type reads as the preview tool and is
-/// written under the canonical `web_search_preview`, and the tool's
-/// `search_content_types` is kept.
 #[test]
 fn the_web_search_preview_tool_takes_its_dated_type_and_content_types() {
     for tool_type in ["web_search_preview", "web_search_preview_2025_03_11"] {
@@ -628,14 +598,6 @@ fn the_web_search_preview_tool_takes_its_dated_type_and_content_types() {
     }
 }
 
-// ------------------------------------------------------------------
-// T3: non-preview web_search tool + WebSearchCall.results
-// ------------------------------------------------------------------
-
-/// Spec fixture (openai-responses-api-spec.md §tools line 439):
-/// `{ type: "web_search" | "web_search_2025_08_26", filters? { allowed_domains? },
-/// return_token_budget?: "default"|"unlimited", search_context_size?: "low"|"medium"|"high",
-/// user_location? }`. Covers the canonical tag, the versioned alias, and full-field nested shape.
 #[test]
 fn test_web_search_tool_round_trip() {
     let payload = json!({
@@ -659,7 +621,6 @@ fn test_web_search_tool_round_trip() {
         payload
     );
 
-    // Versioned alias deserializes into the same variant (canonical serialization re-tested above).
     let alias: ResponseTool = serde_json::from_value(json!({"type": "web_search_2025_08_26"}))
         .expect("web_search_2025_08_26 alias should deserialize");
     assert!(matches!(alias, ResponseTool::WebSearch(_)));
@@ -713,11 +674,6 @@ fn test_web_search_response_tool_echo_accepts_return_token_budget() {
     );
 }
 
-/// A web search call as the public API writes it: a `find_in_page` action,
-/// an `open_page` action without a URL or with a null one, and the
-/// `incomplete` status parse and are written back as the public API writes
-/// them. The `find` action this crate wrote before still reads, and is
-/// written as `find_in_page`.
 #[test]
 fn a_web_search_call_reads_the_public_apis_actions_and_statuses() {
     let find = json!({"type": "find_in_page", "url": "https://example.com", "pattern": "price"});
@@ -751,10 +707,6 @@ fn a_web_search_call_reads_the_public_apis_actions_and_statuses() {
     }
 }
 
-/// Acceptance: `web_search_call` output item carries an optional typed
-/// `results` field populated when callers request `web_search_call.results`
-/// via the top-level `include[]` array. When absent, the default wire shape
-/// `{id, action, status, type}` must stay spec-byte-identical.
 #[test]
 fn test_web_search_call_results_round_trip() {
     let with_results = json!({
@@ -781,7 +733,6 @@ fn test_web_search_call_results_round_trip() {
         with_results
     );
 
-    // Absent results: deserializes to None and re-serializes without the key.
     let no_results = json!({
         "type": "web_search_call",
         "id": "ws_no",
@@ -799,13 +750,6 @@ fn test_web_search_call_results_round_trip() {
     assert!(serialized.get("results").is_none());
 }
 
-// ------------------------------------------------------------------
-// P2: new top-level ResponsesRequest fields
-// ------------------------------------------------------------------
-
-/// Acceptance: the six new top-level fields deserialize and re-serialize
-/// without loss (`prompt`, `prompt_cache_key`, `prompt_cache_retention`,
-/// `safety_identifier`, `stream_options`, `context_management`).
 #[test]
 fn test_responses_request_new_top_level_fields_round_trip() {
     let payload = json!({
@@ -866,7 +810,6 @@ fn test_responses_request_new_top_level_fields_round_trip() {
     assert_eq!(ctx[0].r#type, ContextManagementType::Compaction);
     assert_eq!(ctx[0].compact_threshold, Some(4096));
 
-    // Re-serialize and confirm the wire form matches the inputs.
     let reserialized = serde_json::to_value(&request).expect("should serialize");
     assert_eq!(reserialized["prompt"]["id"], "pmpt_abc");
     assert_eq!(reserialized["prompt_cache_key"], "pck-123");
@@ -880,8 +823,6 @@ fn test_responses_request_new_top_level_fields_round_trip() {
     );
 }
 
-/// `prompt_cache_retention` reads the public API's `in_memory`, and the
-/// hyphenated `in-memory` this crate wrote before, and writes `in_memory`.
 #[test]
 fn test_prompt_cache_retention_in_memory_round_trip() {
     for spelling in ["in_memory", "in-memory"] {
@@ -906,8 +847,6 @@ fn test_prompt_cache_retention_in_memory_round_trip() {
     }
 }
 
-/// Absent fields must stay absent on the wire (no `"prompt": null` etc.),
-/// matching every other `Option<_>` field on `ResponsesRequest`.
 #[test]
 fn test_responses_request_new_fields_omitted_when_absent() {
     let request: ResponsesRequest = serde_json::from_value(json!({
@@ -939,12 +878,8 @@ fn test_responses_request_new_fields_omitted_when_absent() {
     }
 }
 
-// ---- P1: rich content parts + typed annotations ----
-
 #[test]
 fn content_part_input_image_roundtrip() {
-    // `original` is the spec-new detail level; exercising it here
-    // also covers the rest of the variant shape.
     let raw = json!({
         "type": "input_image",
         "detail": "original",
@@ -998,9 +933,6 @@ fn content_part_input_file_roundtrip() {
     assert_eq!(roundtripped, raw);
 }
 
-/// `auto` is the public API's default file detail (`FileInputDetail`): an
-/// input file part carrying it parses and writes it back, and so does a
-/// request whose message holds such a part.
 #[test]
 fn an_input_file_with_detail_auto_round_trips() {
     let raw = json!({"type": "input_file", "detail": "auto", "file_id": "file_1"});
@@ -1027,8 +959,6 @@ fn an_input_file_with_detail_auto_round_trips() {
     assert_eq!(written["input"][0]["content"][0], raw);
 }
 
-/// A prompt's file variable keeps its detail level when the request is
-/// written back for an upstream, as an input file part does.
 #[test]
 fn a_prompt_file_variable_keeps_its_detail() {
     let variable = json!({"type": "input_file", "file_id": "file_1", "detail": "high"});
@@ -1210,23 +1140,8 @@ fn content_part_unknown_type_fails_fast() {
     );
 }
 
-// ------------------------------------------------------------------
-// P5: ResponseInputOutputItem fail-fast on unknown `type` discriminator
-//
-// `ResponseInputOutputItem` is `#[serde(tag = "type")]` with a single
-// `#[serde(untagged)] SimpleInputMessage` fallback. Before P5, that
-// fallback accepted any `{role, content, type: "<anything>"}` payload
-// because `type` was `Option<String>`. The spec (EasyInputMessage.type)
-// constrains `type` to absent or `"message"`, so P5 replaces the loose
-// `Option<String>` with `Option<SimpleInputMessageTypeTag>` — unknown
-// discriminators must now return a deserialize error (→ 400).
-// ------------------------------------------------------------------
-
 #[test]
 fn input_item_unknown_type_fails_fast() {
-    // Spec-invalid discriminator must NOT silently fall into
-    // SimpleInputMessage. Previously `type: "totally_made_up"` deserialized
-    // cleanly because `r#type` was `Option<String>`.
     let raw = json!({
         "type": "totally_made_up",
         "role": "user",
@@ -1243,8 +1158,6 @@ fn input_item_unknown_type_fails_fast() {
 
 #[test]
 fn simple_input_message_without_type_still_deserializes() {
-    // Per spec, `EasyInputMessage.type` is optional. Omitting it must
-    // continue to route to the untagged SimpleInputMessage variant.
     let raw = json!({
         "role": "user",
         "content": "hello"
@@ -1268,8 +1181,6 @@ fn simple_input_message_without_type_still_deserializes() {
 
 #[test]
 fn simple_input_message_with_type_message_deserializes() {
-    // Per spec, `type: "message"` is the only non-null value permitted on
-    // EasyInputMessage. Round-trip it intact.
     let raw = json!({
         "type": "message",
         "role": "user",
@@ -1283,17 +1194,10 @@ fn simple_input_message_with_type_message_deserializes() {
         }
         other => panic!("expected SimpleInputMessage, got {other:?}"),
     }
-    // Serializes back to the same wire bytes (canonical shape).
     let roundtripped = serde_json::to_value(&item).expect("serialize");
     assert_eq!(roundtripped, raw);
 }
 
-// ------------------------------------------------------------------
-// P7: ResponsesToolChoice round-trip tests (all 8 spec variants)
-// ------------------------------------------------------------------
-
-/// Options: `"none"` | `"auto"` | `"required"` deserialize as bare strings
-/// and re-serialize identically.
 #[test]
 fn responses_tool_choice_options_round_trip() {
     for (payload, expected) in [
@@ -1312,7 +1216,6 @@ fn responses_tool_choice_options_round_trip() {
     }
 }
 
-/// Types: `{"type": "<built-in>"}` for every hosted tool the spec enumerates.
 #[test]
 fn responses_tool_choice_types_round_trip() {
     for (payload, expected) in [
@@ -1361,8 +1264,6 @@ fn responses_tool_choice_types_round_trip() {
     }
 }
 
-/// Function: `{"type": "function", "name": "..."}` — spec-canonical flat
-/// shape round-trips unchanged.
 #[test]
 fn responses_tool_choice_function_round_trip() {
     let payload = json!({"type": "function", "name": "get_weather"});
@@ -1377,11 +1278,6 @@ fn responses_tool_choice_function_round_trip() {
     assert_eq!(reserialized, payload);
 }
 
-/// Backward compat: the Chat-style nested `{"function": {"name": ...}}`
-/// wire shape was accepted on the Responses endpoint before the P7
-/// split and existing smg clients + e2e tests rely on it. We accept it
-/// on deserialize (Postel: liberal on input) but always emit the
-/// canonical flat shape on serialize (conservative on output).
 #[test]
 fn responses_tool_choice_function_accepts_legacy_nested() {
     let legacy_nested = json!({
@@ -1391,8 +1287,6 @@ fn responses_tool_choice_function_accepts_legacy_nested() {
     let choice: ResponsesToolChoice = serde_json::from_value(legacy_nested)
         .expect("legacy nested function shape must deserialize for backward compat");
 
-    // Internal state is normalized to the flat `name` field regardless of
-    // which wire shape we read.
     match &choice {
         ResponsesToolChoice::Function(payload) => {
             assert_eq!(payload.name, "search_web");
@@ -1402,8 +1296,6 @@ fn responses_tool_choice_function_accepts_legacy_nested() {
     }
     assert_eq!(choice.function_name(), Some("search_web"));
 
-    // Serialize MUST emit the canonical flat shape, not the nested legacy
-    // shape that came in on the wire.
     let reserialized = serde_json::to_value(&choice).expect("serialize");
     assert_eq!(
         reserialized,
@@ -1417,11 +1309,6 @@ fn responses_tool_choice_function_accepts_legacy_nested() {
     );
 }
 
-/// Payloads without either `name` or `function.name` must fail —
-/// we accept both wire shapes, but at least one of them must carry the
-/// function name. (The exact error string comes from serde's untagged
-/// enum routing which swallows inner errors, so we assert only that
-/// deserialization fails.)
 #[test]
 fn responses_tool_choice_function_rejects_missing_name() {
     let payload = json!({"type": "function"});
@@ -1431,8 +1318,6 @@ fn responses_tool_choice_function_rejects_missing_name() {
     );
 }
 
-/// AllowedTools: `{"type": "allowed_tools", "mode", "tools"}` with Function
-/// references; validates ToolReference interop.
 #[test]
 fn responses_tool_choice_allowed_tools_round_trip() {
     let payload = json!({
@@ -1457,11 +1342,8 @@ fn responses_tool_choice_allowed_tools_round_trip() {
     assert_eq!(reserialized, payload);
 }
 
-/// Mcp: `{"type": "mcp", "server_label", "name"?}` with and without the
-/// optional `name`.
 #[test]
 fn responses_tool_choice_mcp_round_trip() {
-    // With `name`
     let payload_with_name = json!({
         "type": "mcp",
         "server_label": "my_server",
@@ -1481,7 +1363,6 @@ fn responses_tool_choice_mcp_round_trip() {
     let reserialized = serde_json::to_value(&choice).expect("serialize");
     assert_eq!(reserialized, payload_with_name);
 
-    // Without `name`
     let payload_no_name = json!({
         "type": "mcp",
         "server_label": "my_server"
@@ -1501,7 +1382,6 @@ fn responses_tool_choice_mcp_round_trip() {
     assert_eq!(reserialized, payload_no_name);
 }
 
-/// Custom: `{"type": "custom", "name": "..."}` — user-registered tool by name.
 #[test]
 fn responses_tool_choice_custom_round_trip() {
     let payload = json!({"type": "custom", "name": "my_custom_tool"});
@@ -1515,7 +1395,6 @@ fn responses_tool_choice_custom_round_trip() {
     assert_eq!(reserialized, payload);
 }
 
-/// ApplyPatch: `{"type": "apply_patch"}`.
 #[test]
 fn responses_tool_choice_apply_patch_round_trip() {
     let payload = json!({"type": "apply_patch"});
@@ -1526,7 +1405,6 @@ fn responses_tool_choice_apply_patch_round_trip() {
     assert_eq!(reserialized, payload);
 }
 
-/// Shell: `{"type": "shell"}`.
 #[test]
 fn responses_tool_choice_shell_round_trip() {
     let payload = json!({"type": "shell"});
@@ -1537,12 +1415,6 @@ fn responses_tool_choice_shell_round_trip() {
     assert_eq!(reserialized, payload);
 }
 
-/// Projection onto Chat Completions' ToolChoice enum.
-/// - Options map to the same Value variants.
-/// - Function flattens to Chat's nested `{function: {name}}` wire form.
-/// - AllowedTools preserves mode and tool list.
-/// - Hosted / custom / apply_patch / shell / mcp have no Chat equivalent
-///   and fall back to `auto`.
 #[test]
 fn responses_tool_choice_to_chat_projection() {
     assert!(matches!(
@@ -1594,8 +1466,6 @@ fn responses_tool_choice_to_chat_projection() {
         other => panic!("expected AllowedTools, got {other:?}"),
     }
 
-    // Responses-only variants collapse onto Chat's `auto` — there is no
-    // spec-valid Chat projection for hosted / mcp / apply_patch / shell.
     for variant in [
         ResponsesToolChoice::Types {
             tool_type: BuiltInToolChoiceType::FileSearch,
@@ -1618,8 +1488,6 @@ fn responses_tool_choice_to_chat_projection() {
         ));
     }
 
-    // The regular router downgrades custom tools to function tools, so the
-    // chat projection pins the choice by name to keep the forcing semantics.
     assert!(matches!(
         ResponsesToolChoice::Custom {
             tool_type: CustomToolChoiceTag::Custom,
@@ -1630,7 +1498,6 @@ fn responses_tool_choice_to_chat_projection() {
     ));
 }
 
-/// The Default impl is `Options(Auto)`.
 #[test]
 fn responses_tool_choice_default_is_auto() {
     assert!(matches!(
@@ -1639,15 +1506,8 @@ fn responses_tool_choice_default_is_auto() {
     ));
 }
 
-// ------------------------------------------------------------------
-// T4: image_generation tool + image_generation_call item round-trips
-// ------------------------------------------------------------------
-
-/// `ResponseTool::ImageGeneration` — bare `{type}` and full spec payload
-/// round-trip with every optional field preserved byte-for-byte.
 #[test]
 fn image_generation_tool_round_trips_spec_shape() {
-    // Minimal spec shape: just the discriminator, no config.
     let minimal = json!({"type": "image_generation"});
     let tool: ResponseTool =
         serde_json::from_value(minimal.clone()).expect("minimal image_generation deserialize");
@@ -1669,7 +1529,6 @@ fn image_generation_tool_round_trips_spec_shape() {
     }
     assert_eq!(serde_json::to_value(&tool).expect("serialize"), minimal);
 
-    // Full spec shape: every optional field populated.
     let full = json!({
         "type": "image_generation",
         "action": "edit",
@@ -1713,10 +1572,6 @@ fn image_generation_tool_round_trips_spec_shape() {
     assert_eq!(serde_json::to_value(&tool).expect("serialize"), full);
 }
 
-/// `ResponseOutputItem::ImageGenerationCall` — `{id, result, status, type}`
-/// round-trips with every spec-listed status variant. Absent
-/// `revised_prompt` deserializes to `None` and is omitted on serialize, so
-/// the default wire shape stays byte-identical to the spec example.
 #[test]
 fn image_generation_call_output_item_round_trips_spec_shape() {
     for (status_json, expected) in [
@@ -1752,11 +1607,6 @@ fn image_generation_call_output_item_round_trips_spec_shape() {
     }
 }
 
-/// `ResponseOutputItem::ImageGenerationCall` preserves `revised_prompt`
-/// through a full (de)serialization cycle. OpenAI populates this when
-/// the mainline model rewrites the user prompt before dispatching the
-/// image-generation call; dropping it here would silently lose prompt
-/// provenance during storage/replay.
 #[test]
 fn image_generation_call_output_item_round_trips_with_revised_prompt() {
     let payload = json!({
@@ -1820,12 +1670,6 @@ fn image_generation_call_input_item_round_trips_spec_shape() {
     assert_eq!(serde_json::to_value(&item).expect("serialize"), payload);
 }
 
-/// `ResponseInputOutputItem::ImageGenerationCall` accepts the documented
-/// multi-turn id-only reference form: clients resubmitting
-/// `{ "type": "image_generation_call", "id": ... }` to continue an
-/// image-edit conversation must deserialize and round-trip without
-/// forcing the full `result` / `status` payload. (See OpenAI
-/// Responses API image-generation tool guide.)
 #[test]
 fn image_generation_call_input_item_accepts_id_only_reference() {
     let payload = json!({
@@ -1849,15 +1693,9 @@ fn image_generation_call_input_item_accepts_id_only_reference() {
         }
         other => panic!("expected ImageGenerationCall, got {other:?}"),
     }
-    // Serialized form must stay minimal — no `"result": null` or
-    // `"status": null` leaks through `skip_serializing_if`.
     assert_eq!(serde_json::to_value(&item).expect("serialize"), payload);
 }
 
-/// `ResponseInputOutputItem::ImageGenerationCall` preserves
-/// `revised_prompt` on replay — the stateless client path must carry the
-/// rewritten prompt forward to match what the output variant emitted on
-/// the originating turn.
 #[test]
 fn image_generation_call_input_item_round_trips_with_revised_prompt() {
     let payload = json!({
@@ -1890,13 +1728,6 @@ fn image_generation_call_input_item_round_trips_with_revised_prompt() {
     assert_eq!(serde_json::to_value(&item).expect("serialize"), payload);
 }
 
-/// Real OpenAI production responses carry additional metadata on
-/// `image_generation_call` output items (`action`, `background`,
-/// `output_format`, `quality`, `size`) that the OpenAI Rust SDK v2.8.1 omits.
-/// This roundtrip pins the full OpenAI-shaped output item and verifies every
-/// metadata field is preserved through (de)serialization — silently dropping
-/// any of these would break cloud-passthrough fidelity and integration
-/// test assertions.
 #[test]
 fn image_generation_call_output_item_round_trips_with_full_metadata() {
     let payload = json!({
@@ -1943,11 +1774,6 @@ fn image_generation_call_output_item_round_trips_with_full_metadata() {
     assert_eq!(serde_json::to_value(&item).expect("serialize"), payload);
 }
 
-/// A minimal `image_generation_call` output item (only `id`, `result`,
-/// `status`) must round-trip without introducing `null` entries for the
-/// absent metadata fields — `skip_serializing_if = "Option::is_none"` keeps
-/// the wire shape spec-minimal. Guards against an accidental
-/// `Option::default()` that would materialize `"action": null` etc. on emit.
 #[test]
 fn image_generation_call_output_item_round_trips_minimal_without_metadata() {
     let payload = json!({
@@ -1982,15 +1808,9 @@ fn image_generation_call_output_item_round_trips_minimal_without_metadata() {
         }
         other => panic!("expected ImageGenerationCall, got {other:?}"),
     }
-    // Must be byte-for-byte equal — no `"action": null`, `"size": null` etc.
     assert_eq!(serde_json::to_value(&item).expect("serialize"), payload);
 }
 
-/// Symmetry with the output-side variant — the input-side
-/// `ImageGenerationCall` also carries the five metadata fields so a client
-/// resubmitting a prior-turn image generation item gets byte-identical
-/// round-tripping. Without this, stateless multi-turn replay strips metadata
-/// that the output item emitted.
 #[test]
 fn image_generation_call_input_item_round_trips_with_full_metadata() {
     let payload = json!({
@@ -2038,9 +1858,6 @@ fn image_generation_call_input_item_round_trips_with_full_metadata() {
     assert_eq!(serde_json::to_value(&item).expect("serialize"), payload);
 }
 
-/// Minimal id-only input-side image_generation_call must keep serializing
-/// without any `null` metadata fields — the documented multi-turn reference
-/// form stays byte-identical after the metadata-field additions.
 #[test]
 fn image_generation_call_input_item_round_trips_minimal_without_metadata() {
     let payload = json!({
@@ -2204,9 +2021,6 @@ fn computer_action_variants_round_trip() {
 
 #[test]
 fn test_custom_tool_text_format_round_trip() {
-    // Spec (openai-responses-api-spec.md §tools, L471-474):
-    // `Custom { name, type: "custom", defer_loading?, description?, format? }`
-    // with `format: CustomToolInputFormat = Text { type: "text" }`.
     let payload = json!({
         "type": "custom",
         "name": "run_sql",
@@ -2232,8 +2046,6 @@ fn test_custom_tool_text_format_round_trip() {
 
 #[test]
 fn test_custom_tool_grammar_format_round_trip() {
-    // Spec (openai-responses-api-spec.md §tools, L472-474):
-    // `Grammar { definition, syntax: "lark" | "regex", type: "grammar" }`.
     for syntax in ["lark", "regex"] {
         let payload = json!({
             "type": "custom",
@@ -2268,9 +2080,6 @@ fn test_custom_tool_grammar_format_round_trip() {
     }
 }
 
-/// A function tool keeps rejecting keys outside its schema (alone and inside
-/// a namespace), as before the function object learned to carry them for the
-/// chat API.
 #[test]
 fn test_function_tool_rejects_unknown_fields() {
     let function =
@@ -2287,10 +2096,6 @@ fn test_function_tool_rejects_unknown_fields() {
 
 #[test]
 fn test_namespace_tool_with_function_round_trip() {
-    // Spec (openai-responses-api-spec.md §tools L475):
-    // `Namespace { description, name, tools: array of Function | Custom,
-    // type: "namespace" }`. Inner elements reuse the top-level Function
-    // shape but are restricted by the spec to Function or Custom.
     let payload = json!({
         "type": "namespace",
         "name": "sql",
@@ -2338,9 +2143,6 @@ fn test_namespace_tool_with_function_round_trip() {
 
 #[test]
 fn test_namespace_tool_with_custom_text_format_round_trip() {
-    // Spec (openai-responses-api-spec.md §tools L471-475): namespace elements
-    // may be Custom tools. `Custom { name, type: "custom", defer_loading?,
-    // description?, format? }` with `format: Text { type: "text" }`.
     let payload = json!({
         "type": "namespace",
         "name": "shell",
@@ -2379,9 +2181,6 @@ fn test_namespace_tool_with_custom_text_format_round_trip() {
 
 #[test]
 fn test_namespace_tool_with_custom_grammar_format_round_trip() {
-    // Spec (openai-responses-api-spec.md §tools L472-475): namespace elements
-    // may be Custom tools whose `format: Grammar { definition, syntax: "lark"
-    // | "regex", type: "grammar" }` constrains free-form input at decode time.
     for syntax in ["lark", "regex"] {
         let payload = json!({
             "type": "namespace",
@@ -2430,8 +2229,6 @@ fn test_namespace_tool_with_custom_grammar_format_round_trip() {
 
 #[test]
 fn test_namespace_tool_mixed_elements_round_trip() {
-    // Spec (openai-responses-api-spec.md §tools L475): a single namespace may
-    // mix Function and Custom elements in any order.
     let payload = json!({
         "type": "namespace",
         "name": "fs",
@@ -2475,10 +2272,6 @@ fn test_namespace_tool_mixed_elements_round_trip() {
 
 #[test]
 fn test_namespace_tool_rejects_nested_namespace_element() {
-    // Spec (openai-responses-api-spec.md §tools L475): a Namespace's `tools`
-    // may contain only Function or Custom — nested Namespace elements are
-    // forbidden. The dedicated NamespaceTool enum (without a Namespace arm)
-    // is what enforces this at the protocol layer.
     let payload = json!({
         "type": "namespace",
         "name": "outer",
@@ -2501,10 +2294,6 @@ fn test_namespace_tool_rejects_nested_namespace_element() {
 
 #[test]
 fn test_namespace_tool_rejects_hosted_tool_element() {
-    // Spec (openai-responses-api-spec.md §tools L475): hosted / built-in tool
-    // types (e.g. `file_search`, `web_search_preview`, `code_interpreter`)
-    // may appear as top-level ResponseTool entries but MUST NOT appear as
-    // namespace elements.
     let payload = json!({
         "type": "namespace",
         "name": "ns",
@@ -2552,10 +2341,6 @@ fn computer_call_output_input_item_round_trips_spec_shape() {
     assert_eq!(serde_json::to_value(&item).expect("serialize"), payload);
 }
 
-/// A replayed `computer_call_output` may carry `acknowledged_safety_checks:
-/// null`, which the public API's input item allows: it parses as none
-/// acknowledged and is written back without the key, as an item without it
-/// is.
 #[test]
 fn a_computer_call_output_with_null_safety_checks_parses() {
     let request: ResponsesRequest = serde_json::from_value(json!({
@@ -2579,8 +2364,6 @@ fn a_computer_call_output_with_null_safety_checks_parses() {
     );
 }
 
-/// A populated `acknowledged_safety_checks` reaches its value through the
-/// null-tolerant reader: the item round-trips unchanged.
 #[test]
 fn a_computer_call_output_keeps_its_acknowledged_safety_checks() {
     let payload = json!({
@@ -2628,10 +2411,6 @@ fn computer_call_output_output_item_round_trips_spec_shape() {
 
 #[test]
 fn computer_safety_check_accepts_optional_code_and_message() {
-    // Per SDK v2.8.1 (types/responses/response_computer_tool_call.py::PendingSafetyCheck),
-    // both `code` and `message` are `Optional[str] = None`. Payloads that omit
-    // either field must deserialize, and the serialization round-trip must
-    // preserve the missing fields (not invent empty strings).
     let payload = json!({
         "type": "computer_call",
         "id": "cc_1",
@@ -2671,9 +2450,6 @@ fn computer_safety_check_accepts_optional_code_and_message() {
 
 #[test]
 fn test_custom_tool_call_input_item_round_trip() {
-    // Spec (openai-responses-api-spec.md L272-273):
-    // `CustomToolCall object { call_id, input, name, type, id, namespace }`
-    // `type: "custom_tool_call"`.
     let payload = json!({
         "type": "custom_tool_call",
         "call_id": "call_abc123",
@@ -2709,10 +2485,6 @@ fn test_custom_tool_call_input_item_round_trip() {
 
 #[test]
 fn test_custom_tool_call_output_string_round_trip() {
-    // Spec (openai-responses-api-spec.md L268-270):
-    // `CustomToolCallOutput object { call_id, output, type, id }` where
-    // `output: string or array of ResponseInputText | ResponseInputImage |
-    // ResponseInputFile`. No `status` field per spec.
     let payload = json!({
         "type": "custom_tool_call_output",
         "call_id": "call_abc123",
@@ -2745,8 +2517,6 @@ fn test_custom_tool_call_output_string_round_trip() {
 
 #[test]
 fn test_custom_tool_call_output_array_round_trip() {
-    // Spec (openai-responses-api-spec.md L269): array of
-    // ResponseInputText | ResponseInputImage | ResponseInputFile.
     let payload = json!({
         "type": "custom_tool_call_output",
         "call_id": "call_abc123",
@@ -2782,10 +2552,6 @@ fn test_custom_tool_call_output_array_round_trip() {
 
 #[test]
 fn test_custom_tool_call_output_parts_reject_output_text() {
-    // Spec (openai-responses-api-spec.md L269): the `output` array only
-    // accepts input-typed parts. Assistant-facing shapes such as
-    // `output_text` and `refusal` must be rejected at the type boundary
-    // rather than silently coerced.
     let payload_output_text = json!({
         "type": "custom_tool_call_output",
         "call_id": "call_abc123",
@@ -2813,7 +2579,6 @@ fn test_custom_tool_call_output_parts_reject_output_text() {
         "refusal must not be accepted inside custom_tool_call_output parts"
     );
 
-    // Sanity: an input-typed part still deserializes cleanly.
     let payload_ok = json!({
         "type": "custom_tool_call_output",
         "call_id": "call_abc123",
@@ -2842,12 +2607,8 @@ fn test_custom_tool_call_output_parts_reject_output_text() {
 fn test_custom_tool_call_output_validation_rejects_empty_text_and_parts() {
     use validator::Validate;
 
-    // Pair the tool output with a message to exercise content validation
-    // within a mixed-item request.
     let user_msg = json!({"role": "user", "content": "hi"});
 
-    // Empty string output — validate_input_item's
-    // `CustomToolCallOutputContent::Text(s) if s.is_empty()` branch.
     let empty_text: ResponsesRequest = serde_json::from_value(json!({
         "model": "gpt-5.4",
         "input": [
@@ -2865,8 +2626,6 @@ fn test_custom_tool_call_output_validation_rejects_empty_text_and_parts() {
         "empty CustomToolCallOutput text must be rejected"
     );
 
-    // Empty parts array output — validate_input_item's
-    // `CustomToolCallOutputContent::Parts(parts) if parts.is_empty()` branch.
     let empty_parts: ResponsesRequest = serde_json::from_value(json!({
         "model": "gpt-5.4",
         "input": [
@@ -2884,7 +2643,6 @@ fn test_custom_tool_call_output_validation_rejects_empty_text_and_parts() {
         "empty CustomToolCallOutput parts array must be rejected"
     );
 
-    // Sanity: a non-empty string output passes the same validator.
     let ok_text: ResponsesRequest = serde_json::from_value(json!({
         "model": "gpt-5.4",
         "input": [
@@ -2903,14 +2661,8 @@ fn test_custom_tool_call_output_validation_rejects_empty_text_and_parts() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// T6 — containerized `shell` tool + call/output items
-// ---------------------------------------------------------------------------
-
 #[test]
 fn shell_tool_no_environment_round_trip() {
-    // Spec (openai-responses-api-spec.md §tools, L463-464):
-    // `Shell { type: "shell", environment? }`. Environment is optional.
     let payload = json!({
         "type": "shell",
     });
@@ -2925,9 +2677,6 @@ fn shell_tool_no_environment_round_trip() {
 
 #[test]
 fn shell_tool_container_auto_environment_round_trip() {
-    // Spec (openai-responses-api-spec.md §tools, L465-468):
-    // `ContainerAuto { type: "container_auto", file_ids?, memory_limit?,
-    //  network_policy? }`.
     let payload = json!({
         "type": "shell",
         "environment": {
@@ -2982,8 +2731,6 @@ fn shell_tool_container_auto_environment_round_trip() {
 
 #[test]
 fn shell_tool_container_auto_disabled_network_policy_round_trip() {
-    // Spec (openai-responses-api-spec.md §tools, L448):
-    // `ContainerNetworkPolicyDisabled { type: "disabled" }` carries no fields.
     let payload = json!({
         "type": "shell",
         "environment": {
@@ -3010,8 +2757,6 @@ fn shell_tool_container_auto_disabled_network_policy_round_trip() {
 
 #[test]
 fn shell_tool_local_environment_round_trip() {
-    // Spec (openai-responses-api-spec.md §tools, L469):
-    // `LocalEnvironment { type: "local" }`.
     let payload = json!({
         "type": "shell",
         "environment": {
@@ -3034,8 +2779,6 @@ fn shell_tool_local_environment_round_trip() {
 
 #[test]
 fn shell_tool_container_reference_environment_round_trip() {
-    // Spec (openai-responses-api-spec.md §tools, L470):
-    // `ContainerReference { container_id, type: "container_reference" }`.
     let payload = json!({
         "type": "shell",
         "environment": {
@@ -3061,11 +2804,6 @@ fn shell_tool_container_reference_environment_round_trip() {
 
 #[test]
 fn shell_call_input_item_round_trips_spec_shape() {
-    // Spec (openai-responses-api-spec.md §ShellCall, L228-231):
-    // `{ action, call_id, type, id, environment, status }` with
-    // `action: { commands: array of string, max_output_length?, timeout_ms? }`
-    // and `environment: optional LocalEnvironment | ContainerReference`
-    // (no `container_auto` on the call form per L512-513).
     let payload = json!({
         "type": "shell_call",
         "id": "sc_01",
@@ -3113,9 +2851,6 @@ fn shell_call_input_item_round_trips_spec_shape() {
 
 #[test]
 fn item_reference_input_item_round_trips_with_type() {
-    // Spec (openai-responses-api-spec.md L275-276):
-    // `ItemReference { id, type }` where `type` is `optional "item_reference"`.
-    // The tagged form carries the discriminator explicitly.
     let payload = json!({
         "type": "item_reference",
         "id": "msg_abc123",
@@ -3134,9 +2869,6 @@ fn item_reference_input_item_round_trips_with_type() {
 
 #[test]
 fn shell_call_minimal_shape_round_trips() {
-    // Spec: `id`, `environment`, `status` are all acceptable as absent on
-    // the input side; `action` and `call_id` are the only required fields
-    // per the audit's Desired shape (§T6 L528).
     let payload = json!({
         "type": "shell_call",
         "call_id": "call_shell_2",
@@ -3171,9 +2903,6 @@ fn shell_call_minimal_shape_round_trips() {
 
 #[test]
 fn item_reference_input_item_accepts_missing_type() {
-    // Spec L276: `type: optional "item_reference"` — the discriminator can
-    // be omitted on the wire. Bare `{id}` must still land in the
-    // `ItemReference` variant and not in any other catch-all shape.
     let payload = json!({
         "id": "msg_abc123",
     });
@@ -3186,17 +2915,11 @@ fn item_reference_input_item_accepts_missing_type() {
         }
         other => panic!("expected ItemReference, got {other:?}"),
     }
-    // `r#type: None` is `skip_serializing_if = Option::is_none`, so the
-    // serialized shape round-trips exactly to the id-only payload.
     assert_eq!(serde_json::to_value(&item).expect("serialize"), payload);
 }
 
 #[test]
 fn shell_call_output_input_item_round_trips_spec_shape() {
-    // Spec (openai-responses-api-spec.md §ShellCallOutput, L233-238):
-    // `{ call_id, output, type, id, max_output_length, status }` with
-    // `output: array of { outcome, stderr, stdout }` where
-    // `outcome: Timeout { type: "timeout" } | Exit { exit_code, type: "exit" }`.
     let payload = json!({
         "type": "shell_call_output",
         "id": "sco_01",
@@ -3254,10 +2977,6 @@ fn shell_call_output_input_item_round_trips_spec_shape() {
 
 #[test]
 fn shell_call_output_item_round_trips_on_response_side() {
-    // Spec (openai-responses-api-spec.md §returns `output: array of
-    // ResponseOutputItem`, L512-514): ShellCall / ShellCallOutput are
-    // listed as legal output items. Mirrors the input-side variant
-    // byte-for-byte.
     let payload = json!({
         "type": "shell_call",
         "id": "sc_10",
@@ -3292,13 +3011,6 @@ fn shell_call_output_item_round_trips_on_response_side() {
     assert_eq!(serde_json::to_value(&item).expect("serialize"), payload);
 }
 
-// ============================================================================
-// T5: local_shell tool + local_shell_call / local_shell_call_output round-trips
-// ============================================================================
-
-/// `ResponseTool::LocalShell` is a unit tool whose on-wire shape is just
-/// `{ "type": "local_shell" }`. Spec (openai-responses-api-spec.md §tools
-/// L462): `LocalShell { type: "local_shell" }`.
 #[test]
 fn local_shell_tool_round_trips_spec_shape() {
     let payload = json!({ "type": "local_shell" });
@@ -3308,9 +3020,6 @@ fn local_shell_tool_round_trips_spec_shape() {
     assert_eq!(serde_json::to_value(&tool).expect("serialize"), payload);
 }
 
-/// `ResponseInputOutputItem::LocalShellCall` carries the minimum spec shape:
-/// `{ id, action: { command, env, type: "exec" }, call_id, status, type }`.
-/// Spec (openai-responses-api-spec.md §LocalShellCall L219-222).
 #[test]
 fn local_shell_call_input_item_round_trips_spec_shape() {
     let payload = json!({
@@ -3359,14 +3068,6 @@ fn local_shell_call_input_item_round_trips_spec_shape() {
 
 #[test]
 fn shell_call_container_reference_on_response_side_round_trip() {
-    // Spec (openai-responses-api-spec.md §returns L512-513): the
-    // response-side shell_call environment covers both `local` and
-    // `container_reference`. The sibling
-    // `shell_call_output_item_round_trips_on_response_side` test only
-    // exercises the `Local` arm; this fixture closes coverage for
-    // [`ResponseShellCallEnvironment::ContainerReference`] so a broken
-    // container_reference arm can't slip through the suite even though
-    // the input- and response-side enums are intentionally distinct.
     let payload = json!({
         "type": "shell_call",
         "id": "sc_20",
@@ -3406,9 +3107,6 @@ fn shell_call_container_reference_on_response_side_round_trip() {
     assert_eq!(serde_json::to_value(&item).expect("serialize"), payload);
 }
 
-/// All optional `LocalShellExec::Exec` fields (`timeout_ms`, `user`,
-/// `working_directory`) plus populated `env` round-trip through a full
-/// (de)serialize cycle.
 #[test]
 fn local_shell_call_input_item_round_trips_with_all_optionals() {
     let payload = json!({
@@ -3454,10 +3152,6 @@ fn local_shell_call_input_item_round_trips_with_all_optionals() {
 
 #[test]
 fn shell_call_output_response_side_round_trip() {
-    // Mirror of shell_call_output_input_item_round_trips_spec_shape but
-    // deserialized into [`ResponseOutputItem`] to prove the output union
-    // accepts the same wire shape. The response-side variant requires `id`,
-    // `max_output_length`, and `status` per spec L233.
     let payload = json!({
         "type": "shell_call_output",
         "id": "sco_10",
@@ -3502,12 +3196,6 @@ fn shell_call_output_response_side_round_trip() {
 
 #[test]
 fn shell_call_with_created_by_round_trip() {
-    // OpenAI SDK v2.8.1 `ResponseFunctionShellToolCall` carries an optional
-    // `created_by: Optional[str]` provenance tag (see
-    // `response_function_shell_tool_call.py`). Items returned by the
-    // platform populate it; client-authored calls omit it. This fixture
-    // locks both the deserialize-with-value and serialize-preserves-value
-    // paths on the input side.
     let payload = json!({
         "type": "shell_call",
         "id": "sc_cb",
@@ -3529,12 +3217,6 @@ fn shell_call_with_created_by_round_trip() {
 
 #[test]
 fn shell_call_output_with_created_by_round_trip() {
-    // OpenAI SDK v2.8.1 `ResponseFunctionShellToolCallOutput` carries an
-    // optional `created_by: Optional[str]` (see
-    // `response_function_shell_tool_call_output.py`). Mirror of the
-    // `shell_call_with_created_by_round_trip` fixture for the
-    // `shell_call_output` variant — different SDK type, same
-    // `Optional[str]` contract.
     let payload = json!({
         "type": "shell_call_output",
         "id": "sco_cb",
@@ -3556,12 +3238,6 @@ fn shell_call_output_with_created_by_round_trip() {
 
 #[test]
 fn shell_call_output_without_max_output_length_round_trips_on_response_side() {
-    // OpenAI SDK v2.8.1 `ResponseFunctionShellToolCallOutput.max_output_length`
-    // is typed `Optional[int]`, so the platform may emit `shell_call_output`
-    // items where the originating `shell_call.action.max_output_length` was
-    // not set. This fixture proves the response-side union deserializes the
-    // SDK-optional shape without requiring `max_output_length` to be
-    // present on the wire.
     let payload = json!({
         "type": "shell_call_output",
         "id": "sco_no_max",
@@ -3587,11 +3263,6 @@ fn shell_call_output_without_max_output_length_round_trips_on_response_side() {
 
 #[test]
 fn shell_call_environment_rejects_container_auto() {
-    // Spec (openai-responses-api-spec.md §returns, L512-513): the call-side
-    // environment union only carries `local` / `container_reference` —
-    // `container_auto` is request-only. A payload that tries to sneak it
-    // onto a call form must fail to deserialize rather than silently
-    // succeed, preserving the response-form restriction.
     let payload = json!({
         "type": "shell_call",
         "call_id": "call_shell_3",
@@ -3601,11 +3272,6 @@ fn shell_call_environment_rejects_container_auto() {
             "file_ids": []
         }
     });
-    // Rejection must happen — the exact message varies depending on which
-    // internal serde branch fires first (outer `type`-tagged arm vs. the
-    // untagged SimpleInputMessage fallback), but no variant of
-    // [`ResponseInputOutputItem`] accepts `container_auto` on a
-    // `shell_call.environment` payload, so deserialization must fail.
     assert!(
         serde_json::from_value::<ResponseInputOutputItem>(payload).is_err(),
         "container_auto must be rejected on shell_call.environment"
@@ -3614,13 +3280,6 @@ fn shell_call_environment_rejects_container_auto() {
 
 #[test]
 fn shell_call_environment_rejects_container_auto_on_response_side() {
-    // Mirror of `shell_call_environment_rejects_container_auto` targeting
-    // the response-side union. [`ResponseShellCallEnvironment`] is a
-    // separate enum from the input-side [`ShellCallEnvironment`], so the
-    // input-side rejection test doesn't prove the response-side variant
-    // also refuses `container_auto`. Spec §returns L512-513 constrains
-    // the response-side shell_call environment to `local` /
-    // `container_reference` only.
     let payload = json!({
         "type": "shell_call",
         "id": "sc_bad",
@@ -3640,10 +3299,6 @@ fn shell_call_environment_rejects_container_auto_on_response_side() {
 
 #[test]
 fn shell_call_environment_local_round_trips_on_input_side() {
-    // Spec (openai-responses-api-spec.md §ShellCall L228-230): the
-    // input-side `shell_call.environment.local` arm accepts the tool-side
-    // `LocalEnvironment { type: "local" }` shape verbatim, round-tripping
-    // losslessly through [`ResponseInputOutputItem`].
     let payload = json!({
         "type": "shell_call",
         "call_id": "call_shell_local",
@@ -3670,14 +3325,6 @@ fn shell_call_environment_local_round_trips_on_input_side() {
 
 #[test]
 fn shell_call_output_validation_accepts_empty_output_for_replay() {
-    // Spec (openai-responses-api-spec.md §ShellCallOutput L233-238):
-    // `output: array of ResponseFunctionShellCallOutputContent`. The array
-    // is legitimately empty on replay-only fixtures where the platform
-    // surfaced an outcome without per-chunk stdout/stderr — request-level
-    // validation (`validate_input_item`) keeps empty arrays valid. This
-    // regression fixture locks that relaxed shape in so it cannot be
-    // accidentally tightened, matching the pattern used for apply_patch
-    // replay acceptance elsewhere in this file.
     let request: ResponsesRequest = serde_json::from_value(json!({
         "model": "gpt-5.4",
         "input": [
@@ -3698,10 +3345,6 @@ fn shell_call_output_validation_accepts_empty_output_for_replay() {
 
 #[test]
 fn item_reference_input_item_rejects_unknown_type_tag() {
-    // Spec L276 constrains `type` to exactly `"item_reference"` when
-    // present. A payload carrying a different `type` must not silently land
-    // in the `ItemReference` variant — the untagged catch-all is pinned to
-    // [`ItemReferenceTypeTag::ItemReference`] for this reason (P5 fail-fast).
     let payload = json!({
         "type": "totally_made_up",
         "id": "msg_abc123",
@@ -3713,14 +3356,8 @@ fn item_reference_input_item_rejects_unknown_type_tag() {
     );
 }
 
-// ============================================================================
-// T7 — apply_patch tool + call/output items
-// ============================================================================
-
 #[test]
 fn test_apply_patch_tool_round_trip() {
-    // Spec (openai-responses-api-spec.md §tools L478):
-    // `ApplyPatch { type: "apply_patch" }`. Unit variant with no payload.
     let payload = json!({"type": "apply_patch"});
 
     let tool: ResponseTool =
@@ -3733,8 +3370,6 @@ fn test_apply_patch_tool_round_trip() {
 
 #[test]
 fn test_apply_patch_operation_create_file_round_trip() {
-    // Spec (openai-responses-api-spec.md §ApplyPatchCall L242):
-    // `CreateFile { diff, path, type: "create_file" }`.
     let payload = json!({
         "type": "create_file",
         "diff": "+ hello world\n",
@@ -3757,10 +3392,6 @@ fn test_apply_patch_operation_create_file_round_trip() {
 
 #[test]
 fn test_apply_patch_operation_delete_file_round_trip() {
-    // Spec (openai-responses-api-spec.md §ApplyPatchCall L243):
-    // `DeleteFile { path, type: "delete_file" }`. No `diff` — whole file is
-    // removed, so the payload must deserialize cleanly without one and
-    // serialize back without a spurious diff field.
     let payload = json!({
         "type": "delete_file",
         "path": "src/obsolete.rs",
@@ -3777,7 +3408,6 @@ fn test_apply_patch_operation_delete_file_round_trip() {
 
     let serialized = serde_json::to_value(&op).expect("serialize");
     assert_eq!(serialized, payload);
-    // Ensure no stray `diff` key is emitted for delete_file operations.
     assert!(
         serialized.get("diff").is_none(),
         "delete_file must not emit a diff field"
@@ -3786,12 +3416,6 @@ fn test_apply_patch_operation_delete_file_round_trip() {
 
 #[test]
 fn simple_input_message_with_id_does_not_match_item_reference() {
-    // Regression: `ItemReference` is declared after `SimpleInputMessage` in
-    // the untagged fallback chain, so a `{id, role, content}` payload — the
-    // id-carrying shape of [`ResponseInputOutputItem::SimpleInputMessage`] —
-    // lands in `SimpleInputMessage` first and does NOT silently drop
-    // `role` / `content` by matching the bare-`id` `ItemReference` arm
-    // behind it.
     let payload = json!({
         "id": "msg_abc123",
         "role": "user",
@@ -3810,8 +3434,6 @@ fn simple_input_message_with_id_does_not_match_item_reference() {
 
 #[test]
 fn test_apply_patch_operation_update_file_round_trip() {
-    // Spec (openai-responses-api-spec.md §ApplyPatchCall L244):
-    // `UpdateFile { diff, path, type: "update_file" }`.
     let payload = json!({
         "type": "update_file",
         "diff": "@@ -1,1 +1,1 @@\n-old\n+new\n",
@@ -3834,9 +3456,6 @@ fn test_apply_patch_operation_update_file_round_trip() {
 
 #[test]
 fn test_apply_patch_call_input_item_round_trip() {
-    // Spec (openai-responses-api-spec.md §ApplyPatchCall L240-L246):
-    // `{ call_id, operation, status, type, id }` with
-    // `status: "in_progress" | "completed"` and `type: "apply_patch_call"`.
     let payload = json!({
         "type": "apply_patch_call",
         "call_id": "call_patch_001",
@@ -3879,9 +3498,6 @@ fn test_apply_patch_call_input_item_round_trip() {
 
 #[test]
 fn test_apply_patch_call_input_item_in_progress_status_and_omitted_id() {
-    // Spec (L245): status `"in_progress"` is also legal. `id` is
-    // `Option<String>` on the input side, so a newly-minted client-side call
-    // may omit it; `skip_serializing_if` keeps it off the wire.
     let payload = json!({
         "type": "apply_patch_call",
         "call_id": "call_patch_002",
@@ -3917,9 +3533,6 @@ fn test_apply_patch_call_input_item_in_progress_status_and_omitted_id() {
 
 #[test]
 fn test_apply_patch_call_output_input_item_completed_round_trip() {
-    // Spec (openai-responses-api-spec.md §ApplyPatchCallOutput L248-L251):
-    // `{ call_id, status, type, id, output }` with
-    // `status: "completed" | "failed"` and `output: optional string`.
     let payload = json!({
         "type": "apply_patch_call_output",
         "call_id": "call_patch_001",
@@ -3952,8 +3565,6 @@ fn test_apply_patch_call_output_input_item_completed_round_trip() {
 
 #[test]
 fn test_apply_patch_call_output_input_item_failed_without_output() {
-    // Spec (L251): `output` is optional — a `failed` output with no log text
-    // must round-trip without emitting an explicit `null`.
     let payload = json!({
         "type": "apply_patch_call_output",
         "call_id": "call_patch_003",
@@ -3986,8 +3597,6 @@ fn test_apply_patch_call_output_input_item_failed_without_output() {
 
 #[test]
 fn test_apply_patch_call_output_item_round_trip() {
-    // Spec: output-side mirror of the input variant. `id` is always populated
-    // by the server on emit, so it appears unconditionally on the wire.
     let payload = json!({
         "type": "apply_patch_call",
         "id": "apc_out_01",
@@ -4023,8 +3632,6 @@ fn test_apply_patch_call_output_item_round_trip() {
 
 #[test]
 fn test_apply_patch_call_output_response_item_round_trip() {
-    // Spec: output-side mirror of `ApplyPatchCallOutput`. `id` is required on
-    // the output wire.
     let payload = json!({
         "type": "apply_patch_call_output",
         "id": "apco_out_01",
@@ -4056,14 +3663,6 @@ fn test_apply_patch_call_output_response_item_round_trip() {
 
 #[test]
 fn test_apply_patch_operation_rejects_unknown_fields() {
-    // P5 fail-fast contract: extra fields on an operation variant must be
-    // rejected rather than silently dropped. `deny_unknown_fields` on the
-    // `ApplyPatchOperation` enum enforces this per-variant.
-    //
-    // Regression for CodeRabbit feedback on PR #1339: a `delete_file`
-    // operation carrying a stray `diff` key would otherwise deserialize
-    // successfully and lose the foreign field, masking client bugs that
-    // send the wrong operation shape.
     let stray_diff_on_delete = json!({
         "type": "delete_file",
         "path": "src/obsolete.rs",
@@ -4074,9 +3673,6 @@ fn test_apply_patch_operation_rejects_unknown_fields() {
         "delete_file must reject a stray `diff` field per deny_unknown_fields"
     );
 
-    // A stray foreign key on a variant that does carry `diff` / `path` must
-    // also be rejected — deny_unknown_fields is not relaxed for the
-    // create_file / update_file shapes.
     let foreign_key_on_create = json!({
         "type": "create_file",
         "diff": "+ hi\n",
@@ -4099,8 +3695,6 @@ fn test_apply_patch_operation_rejects_unknown_fields() {
         "update_file must reject foreign keys per deny_unknown_fields"
     );
 
-    // Sanity: the spec-canonical shapes still deserialize cleanly after
-    // the tightening.
     for payload in [
         json!({"type": "create_file", "diff": "+ hi\n", "path": "src/new.rs"}),
         json!({"type": "delete_file", "path": "src/old.rs"}),
@@ -4115,9 +3709,6 @@ fn test_apply_patch_operation_rejects_unknown_fields() {
 
 #[test]
 fn test_apply_patch_tool_choice_round_trip() {
-    // Spec (openai-responses-api-spec.md §tool_choice L424):
-    // `ToolChoiceApplyPatch { type: "apply_patch" }`. Pairs with the
-    // `ResponseTool::ApplyPatch` declaration so callers can force usage.
     let payload = json!({"type": "apply_patch"});
     let choice: ResponsesToolChoice = serde_json::from_value(payload.clone())
         .expect("apply_patch tool_choice should deserialize");
@@ -4134,25 +3725,10 @@ fn test_apply_patch_tool_choice_round_trip() {
 
 #[test]
 fn test_apply_patch_request_validate_accepts_relaxed_shapes() {
-    // Regression for CodeRabbit feedback on PR #1339: the `validate_input_item`
-    // arms for `ApplyPatchCall` and `ApplyPatchCallOutput` intentionally do
-    // no content checking — the spec permits empty/absent `output` on the
-    // call-output side (L251), and the `ApplyPatchOperation` enum
-    // structurally enforces the `diff` / `path` shape so an empty `diff`
-    // string on `create_file` / `update_file` is spec-legal. This test
-    // locks those relaxed branches in so they cannot regress back to a
-    // stricter non-empty check.
-    //
-    // Pair each apply_patch item with a message to exercise these relaxed
-    // shapes within a mixed-item request.
     use validator::Validate;
 
     let user_msg = json!({"role": "user", "content": "hi"});
 
-    // (a) apply_patch_call_output with `output: ""` — empty-string log
-    // must validate cleanly because the output-empty path was intentionally
-    // omitted (cf. the `custom_tool_call_output_empty` check we did NOT
-    // mirror here).
     let empty_output: ResponsesRequest = serde_json::from_value(json!({
         "model": "gpt-5.4",
         "input": [
@@ -4171,9 +3747,6 @@ fn test_apply_patch_request_validate_accepts_relaxed_shapes() {
         "empty ApplyPatchCallOutput.output string must pass validation"
     );
 
-    // (b) apply_patch_call_output with `output` omitted entirely — spec
-    // L251 marks `output` as optional, so a no-log `failed` output must
-    // validate without raising.
     let omitted_output: ResponsesRequest = serde_json::from_value(json!({
         "model": "gpt-5.4",
         "input": [
@@ -4191,10 +3764,6 @@ fn test_apply_patch_request_validate_accepts_relaxed_shapes() {
         "omitted ApplyPatchCallOutput.output must pass validation"
     );
 
-    // (c) apply_patch_call UpdateFile with `diff: ""` — an empty-diff
-    // update is structurally legal (the `ApplyPatchOperation` enum only
-    // enforces presence of the fields, not their contents) and the
-    // validator intentionally does not content-check the operation.
     let empty_update_diff: ResponsesRequest = serde_json::from_value(json!({
         "model": "gpt-5.4",
         "input": [
@@ -4218,13 +3787,8 @@ fn test_apply_patch_request_validate_accepts_relaxed_shapes() {
     );
 }
 
-/// `ResponseInputOutputItem::LocalShellCallOutput` carries a string
-/// `output` + optional `status`. Spec
-/// (openai-responses-api-spec.md §LocalShellCallOutput L224-226):
-/// `{ id, output, type, status }`.
 #[test]
 fn local_shell_call_output_input_item_round_trips_spec_shape() {
-    // With status present.
     let payload_with_status = json!({
         "type": "local_shell_call_output",
         "id": "lso_1",
@@ -4246,7 +3810,6 @@ fn local_shell_call_output_input_item_round_trips_spec_shape() {
         payload_with_status,
     );
 
-    // Without status — SDK v2.8.1 types the field as Optional.
     let payload_no_status = json!({
         "type": "local_shell_call_output",
         "id": "lso_2",
@@ -4262,17 +3825,12 @@ fn local_shell_call_output_input_item_round_trips_spec_shape() {
         }
         other => panic!("expected LocalShellCallOutput, got {other:?}"),
     }
-    // No `"status": null` should leak via skip_serializing_if.
     assert_eq!(
         serde_json::to_value(&item).expect("serialize"),
         payload_no_status,
     );
 }
 
-/// Output-side mirror: `ResponseOutputItem::LocalShellCall` +
-/// `LocalShellCallOutput` round-trip the same on-wire shape the input-side
-/// variants carry. Spec (openai-responses-api-spec.md L507-516) lists both
-/// under `output: array of ResponseOutputItem`.
 #[test]
 fn local_shell_output_item_variants_round_trip_spec_shape() {
     let call_payload = json!({
@@ -4333,20 +3891,6 @@ fn local_shell_output_item_variants_round_trip_spec_shape() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// T11: hosted-MCP protocol-surface coverage
-//
-// Spec refs:
-//   .claude/_audit/openai-responses-api-spec.md L441-445 (McpTool: allowed_tools
-//   union, connector_id, defer_loading), L253-255 (McpListTools), L264-266
-//   (McpCall). SDK reference: openai==2.8.1 `types/responses/tool.py::Mcp`
-//   (connector_id literal set, allowed_tools union) and
-//   `types/responses/response_input_item.py::{McpCall, McpListTools}`.
-// ---------------------------------------------------------------------------
-
-/// Backward compat: pre-T11 `allowed_tools: ["foo","bar"]` wire shape still
-/// deserializes via the untagged `McpAllowedTools::List` variant. Verifies the
-/// Postel-style union migration is wire-compatible with existing callers.
 #[test]
 fn test_mcp_tool_allowed_tools_list_backward_compat() {
     let tool: McpTool = serde_json::from_value(json!({
@@ -4375,8 +3919,6 @@ fn test_mcp_tool_allowed_tools_list_backward_compat() {
     );
 }
 
-/// `allowed_tools` object filter with only `read_only` set round-trips into
-/// `McpAllowedTools::Filter`.
 #[test]
 fn test_mcp_tool_allowed_tools_filter_read_only_round_trip() {
     let payload = json!({
@@ -4398,14 +3940,6 @@ fn test_mcp_tool_allowed_tools_filter_read_only_round_trip() {
     assert_eq!(serialized["allowed_tools"], json!({ "read_only": true }));
 }
 
-/// Typoed keys on the `McpToolFilter` branch fail fast rather than silently
-/// collapsing to an empty filter (which would broaden tool exposure downstream).
-///
-/// `McpAllowedTools` is `#[serde(untagged)]`, so a typoed object fails the
-/// `Filter` arm (via `deny_unknown_fields`) and the `List` arm (wrong type),
-/// surfacing serde's generic "did not match any variant" rejection. The
-/// important guarantee is that the payload is rejected rather than silently
-/// deserialized into an empty filter.
 #[test]
 fn test_mcp_tool_allowed_tools_filter_rejects_unknown_fields() {
     let err = serde_json::from_value::<McpTool>(json!({
@@ -4413,9 +3947,6 @@ fn test_mcp_tool_allowed_tools_filter_rejects_unknown_fields() {
         "allowed_tools": { "tool_namse": ["x"] }, // typo
     }))
     .expect_err("typoed filter key must not deserialize");
-    // Regression guard: under the pre-T11 `Option<Vec<String>>` wire shape the
-    // same payload was also rejected (wrong type). The union migration MUST
-    // preserve that rejection — empty filters would broaden MCP tool exposure.
     let msg = err.to_string();
     assert!(
         !msg.is_empty(),
@@ -4423,8 +3954,6 @@ fn test_mcp_tool_allowed_tools_filter_rejects_unknown_fields() {
     );
 }
 
-/// `allowed_tools` object filter with only `tool_names` set round-trips into
-/// `McpAllowedTools::Filter`.
 #[test]
 fn test_mcp_tool_allowed_tools_filter_tool_names_round_trip() {
     let payload = json!({
@@ -4452,12 +3981,8 @@ fn test_mcp_tool_allowed_tools_filter_tool_names_round_trip() {
     );
 }
 
-/// `connector_id` deserializes into the [`McpConnectorId`] enum; all eight spec
-/// literal variants map correctly and round-trip back to the same wire string.
 #[test]
 fn test_mcp_tool_connector_id_round_trip() {
-    // Map wire value -> enum variant for every connector in SDK 2.8.1
-    // `types/responses/tool.py::Mcp.connector_id`.
     let cases: &[(&str, McpConnectorId)] = &[
         ("connector_dropbox", McpConnectorId::Dropbox),
         ("connector_gmail", McpConnectorId::Gmail),
@@ -4482,8 +4007,6 @@ fn test_mcp_tool_connector_id_round_trip() {
     }
 }
 
-/// `defer_loading` optional bool round-trips; unknown `connector_id` values are
-/// rejected by the enum parser (no silent `Unknown` catch-all).
 #[test]
 fn test_mcp_tool_defer_loading_round_trip_and_unknown_connector_rejected() {
     let tool: McpTool = serde_json::from_value(json!({
@@ -4495,7 +4018,6 @@ fn test_mcp_tool_defer_loading_round_trip_and_unknown_connector_rejected() {
     let serialized = serde_json::to_value(&tool).expect("serialize");
     assert_eq!(serialized["defer_loading"], json!(true));
 
-    // Unknown connector_id must fail-fast (no Unknown silent fallback).
     let err = serde_json::from_value::<McpTool>(json!({
         "server_label": "deepwiki",
         "connector_id": "connector_totally_made_up",
@@ -4508,8 +4030,6 @@ fn test_mcp_tool_defer_loading_round_trip_and_unknown_connector_rejected() {
     );
 }
 
-/// Legacy McpTool payloads (no `connector_id`, `defer_loading`, or
-/// `allowed_tools`) still deserialize cleanly with all new fields as `None`.
 #[test]
 fn test_mcp_tool_legacy_payload_still_deserializes() {
     let tool: McpTool = serde_json::from_value(json!({
@@ -4521,16 +4041,12 @@ fn test_mcp_tool_legacy_payload_still_deserializes() {
     assert_eq!(tool.connector_id, None);
     assert_eq!(tool.defer_loading, None);
 
-    // Serialization should not emit the absent optional fields.
     let serialized = serde_json::to_value(&tool).expect("serialize");
     assert!(serialized.get("allowed_tools").is_none());
     assert!(serialized.get("connector_id").is_none());
     assert!(serialized.get("defer_loading").is_none());
 }
 
-/// Spec contract (openai-responses-api-spec.md L445): `server_url` XOR
-/// `connector_id` is required. A payload that sets both MUST be rejected by
-/// validation so downstream target resolution is unambiguous.
 #[test]
 fn test_validate_tools_mcp_server_url_and_connector_id_conflict() {
     let request: ResponsesRequest = serde_json::from_value(json!({
@@ -4553,9 +4069,6 @@ fn test_validate_tools_mcp_server_url_and_connector_id_conflict() {
     );
 }
 
-/// Input-item `mcp_call` minimal payload (required-only) round-trips cleanly.
-/// Required fields per SDK 2.8.1 `response_input_item.py::McpCall`: `id`,
-/// `arguments`, `name`, `server_label`, `type`.
 #[test]
 fn test_mcp_call_input_item_minimal_round_trip() {
     let payload = json!({
@@ -4594,8 +4107,6 @@ fn test_mcp_call_input_item_minimal_round_trip() {
     assert_eq!(serde_json::to_value(&item).expect("serialize"), payload);
 }
 
-/// Input-item `mcp_call` full payload including all optional fields round-trips
-/// byte-for-byte.
 #[test]
 fn test_mcp_call_input_item_full_round_trip() {
     let payload = json!({
@@ -4626,8 +4137,6 @@ fn test_mcp_call_input_item_full_round_trip() {
         other => panic!("expected McpCall, got {other:?}"),
     }
 
-    // The `error: null` field skips serializing, so compare against the
-    // absent-error shape on re-serialization.
     let expected_serialized = json!({
         "type": "mcp_call",
         "id": "mcp_call_2",
@@ -4644,8 +4153,6 @@ fn test_mcp_call_input_item_full_round_trip() {
     );
 }
 
-/// Structured `mcp_call.error` variants round-trip byte-for-byte on both the
-/// input and output item shapes.
 #[test]
 fn test_mcp_call_structured_error_round_trips() {
     let errors = [
@@ -4689,9 +4196,6 @@ fn test_mcp_call_structured_error_round_trips() {
     }
 }
 
-/// Legacy plain-string `mcp_call.error` (pre-union wire shape, still present in
-/// stored history) coerces to the tool-execution variant so replay serializes
-/// the object form OpenAI now requires.
 #[test]
 fn test_mcp_call_legacy_string_error_coerces_to_structured() {
     let item: ResponseInputOutputItem = serde_json::from_value(json!({
@@ -4738,8 +4242,6 @@ fn test_mcp_call_legacy_string_error_coerces_to_structured() {
     );
 }
 
-/// Input-item `mcp_list_tools` round-trips with a non-empty `tools` array; the
-/// optional `error` field is omitted on serialize when absent.
 #[test]
 fn test_mcp_list_tools_input_item_round_trip() {
     let payload = json!({
@@ -4786,9 +4288,6 @@ fn test_mcp_list_tools_input_item_round_trip() {
     assert_eq!(serde_json::to_value(&item).expect("serialize"), payload);
 }
 
-/// Symmetry check: `ResponseOutputItem::McpListTools` carries the same
-/// optional `error` field as its input-side counterpart so a failing list-tools
-/// item can round-trip emit → replay losslessly.
 #[test]
 fn test_mcp_list_tools_output_item_error_round_trip() {
     let payload = json!({
@@ -4809,7 +4308,6 @@ fn test_mcp_list_tools_output_item_error_round_trip() {
     }
     assert_eq!(serde_json::to_value(&item).expect("serialize"), payload);
 
-    // error absent: field is omitted rather than emitted as null.
     let payload_no_error = json!({
         "type": "mcp_list_tools",
         "id": "mcplist_out_2",
@@ -4828,7 +4326,6 @@ fn test_mcp_list_tools_output_item_error_round_trip() {
     );
 }
 
-/// Input-item `mcp_list_tools` with a populated `error` field round-trips.
 #[test]
 fn test_mcp_list_tools_input_item_with_error_round_trip() {
     let payload = json!({
@@ -4852,17 +4349,10 @@ fn test_mcp_list_tools_input_item_with_error_round_trip() {
     assert_eq!(serde_json::to_value(&item).expect("serialize"), payload);
 }
 
-// ============================================================================
-// Request shapes the public API rejects with 400 (smg-lab #134)
-// ============================================================================
-
 fn plain_request(body: serde_json::Value) -> Result<ResponsesRequest, serde_json::Error> {
     serde_json::from_value(body)
 }
 
-/// The validator's verdict in its debug form (codes and messages): the tests
-/// assert the expected code is in it, which an accepted request (`Ok(())`)
-/// never satisfies.
 fn validation_code(request: &ResponsesRequest) -> String {
     format!("{:?}", request.validate())
 }
@@ -4886,9 +4376,6 @@ fn background_and_the_sampling_extensions_stay_accepted() {
     assert!(request.validate().is_ok());
 }
 
-/// `background: true` with `store: false` is accepted as the public API
-/// accepts it (the response is kept for its polling window), like every other
-/// pairing of the two parameters.
 #[test]
 fn background_without_storage_is_accepted() {
     for body in [
@@ -4903,9 +4390,6 @@ fn background_without_storage_is_accepted() {
     }
 }
 
-/// `top_p` above 1, more than four `stop` sequences and a `stop` sequence
-/// longer than its bound (an extension of the Responses request) name the
-/// bound crossed, as on Chat Completions.
 #[test]
 fn bounds_crossed_are_named_as_the_public_api_names_them() {
     for (field, value, code) in [
@@ -4961,13 +4445,8 @@ fn unknown_input_message_role_is_rejected() {
     }
 }
 
-/// `max_output_tokens` takes any count from 1, as `max_tokens` does on the
-/// chat endpoint; the vendors' Responses contracts accept the small values
-/// their conformance cases send (8 for a one-word answer).
 #[test]
 fn max_output_tokens_below_one_is_rejected_and_small_values_pass() {
-    // The range rule's own code; the public API's `integer_below_min_value`
-    // is what the body extractor makes of a `range` error with a `min`.
     let request =
         plain_request(json!({"model": "m", "input": "hi", "max_output_tokens": 0})).unwrap();
     assert!(validation_code(&request).contains("range"));
@@ -5001,9 +4480,6 @@ fn metadata_limits_are_enforced() {
     );
 }
 
-/// A Response reads as the public API writes one: its `metadata` may be
-/// `null`, which reads as the empty map, and `incomplete_details.reason` may be
-/// any of the four reasons the public API lists.
 #[test]
 fn a_response_with_null_metadata_or_any_listed_incomplete_reason_parses() {
     let mut response = json!({
@@ -5046,7 +4522,6 @@ fn a_response_with_null_metadata_or_any_listed_incomplete_reason_parses() {
         assert_eq!(written["metadata"], json!({}));
     }
 
-    // A populated map still reads as sent.
     response["metadata"] = json!({"k": "v"});
     let parsed: ResponsesResponse = serde_json::from_value(response).unwrap();
     assert_eq!(parsed.metadata.get("k"), Some(&json!("v")));
@@ -5066,10 +4541,6 @@ fn function_tool_parameters_must_be_an_object() {
     );
 }
 
-/// The public API's function-tool keys are checked for shape as the custom
-/// tool's typed fields are: `async` and `defer_loading` a boolean,
-/// `allowed_callers` an array of strings, `output_schema` an object, each also
-/// `null`, on a function tool alone or in a namespace.
 #[test]
 fn function_tool_keys_must_have_the_spec_shapes() {
     use serde_json::Value;
@@ -5149,8 +4620,6 @@ fn function_tool(name: &str) -> serde_json::Value {
     json!({"type": "function", "name": name, "parameters": {"type": "object"}})
 }
 
-/// The refusal of the tool named nothing at `field`, read in the validator's
-/// verdict.
 fn names_the_unnamed_tool(code: &str, field: &str) -> bool {
     code.contains("empty_string")
         && code.contains(&format!(
@@ -5158,10 +4627,6 @@ fn names_the_unnamed_tool(code: &str, field: &str) -> bool {
         ))
 }
 
-/// A function declared with an empty name is refused with its place in
-/// `tools`: no client can dispatch a call that names nothing. The place counts
-/// every tool, a built-in one ahead of the function too. A named function
-/// passes.
 #[test]
 fn a_function_tool_has_a_name() {
     for ahead in [function_tool("f"), json!({"type": "web_search_preview"})] {
@@ -5180,9 +4645,6 @@ fn a_function_tool_has_a_name() {
     assert!(request.validate().is_ok(), "a named function passes");
 }
 
-/// A custom tool, a namespace and a namespace's members are called by name as
-/// a function is: an empty name is refused at its place, a member's inside its
-/// namespace, the two places told apart. Named ones pass.
 #[test]
 fn a_custom_tool_a_namespace_and_its_members_have_names() {
     let custom = |name: &str| json!({"type": "custom", "name": name});
@@ -5218,12 +4680,6 @@ fn a_custom_tool_a_namespace_and_its_members_have_names() {
     assert!(named.validate().is_ok(), "named tools pass");
 }
 
-/// A namespace's function member is handed to the model as a function of its
-/// own, so its `parameters` are held to the rule a top-level function's are: a
-/// JSON Schema object, refused at the member's place inside its namespace. The
-/// name's rule stands ahead, as it does for a top-level function. A member
-/// with an object, with `null` or with no `parameters` passes, and so does a
-/// custom member, which has none.
 #[test]
 fn a_namespace_members_parameters_must_be_an_object() {
     let namespace = |name: &str, tools: serde_json::Value| json!({"type": "namespace", "name": name, "description": "d", "tools": tools});
@@ -5252,7 +4708,6 @@ fn a_namespace_members_parameters_must_be_an_object() {
         );
     }
 
-    // The first member of a second namespace: the namespace's place, then the member's.
     let request = plain_request(json!({
         "model": "m", "input": "hi",
         "tools": [
@@ -5264,7 +4719,6 @@ fn a_namespace_members_parameters_must_be_an_object() {
     let code = validation_code(&request);
     assert!(code.contains("'tools[1].tools[0].parameters'"), "{code}");
 
-    // An unnamed member with such parameters is refused for its name.
     let request = plain_request(json!({
         "model": "m", "input": "hi",
         "tools": [namespace("ns", json!([member("", json!("x"))]))]
@@ -5290,6 +4744,64 @@ fn a_namespace_members_parameters_must_be_an_object() {
         accepted.validate().is_ok(),
         "{}",
         validation_code(&accepted)
+    );
+}
+
+/// An unnamed top-level function with invalid parameters or invalid tool keys
+/// is refused for its empty name first, matching a namespace member.
+#[test]
+fn a_top_level_function_tools_empty_name_is_refused_before_its_parameters_or_tool_keys() {
+    for tool in [
+        json!({"type": "function", "name": "", "parameters": "not-an-object"}),
+        json!({"type": "function", "name": "", "parameters": {"type": "object"}, "async": "yes"}),
+    ] {
+        let request = plain_request(json!({
+            "model": "m", "input": "hi", "tools": [tool.clone()]
+        }))
+        .unwrap();
+        let errors = request.validate().unwrap_err();
+        let error = &errors.field_errors()["tools"][0];
+        assert_eq!(error.code, "empty_string", "{tool}");
+        assert_eq!(
+            error.message.as_deref(),
+            Some(
+                "Invalid 'tools[0].name': empty string. Expected a string with minimum length 1, \
+                 but got an empty string instead."
+            ),
+            "{tool}"
+        );
+    }
+}
+
+/// An unnamed namespace function member with invalid tool keys is refused for
+/// its empty name first, matching its precedence over invalid parameters.
+#[test]
+fn a_namespace_members_empty_name_is_refused_before_its_tool_keys() {
+    let request = plain_request(json!({
+        "model": "m",
+        "input": "hi",
+        "tools": [{
+            "type": "namespace",
+            "name": "ns",
+            "description": "d",
+            "tools": [{
+                "type": "function",
+                "name": "",
+                "parameters": {"type": "object"},
+                "async": "yes"
+            }]
+        }]
+    }))
+    .unwrap();
+    let errors = request.validate().unwrap_err();
+    let error = &errors.field_errors()["tools"][0];
+    assert_eq!(error.code, "empty_string");
+    assert_eq!(
+        error.message.as_deref(),
+        Some(
+            "Invalid 'tools[0].tools[0].name': empty string. Expected a string with minimum \
+             length 1, but got an empty string instead."
+        )
     );
 }
 
@@ -5320,7 +4832,6 @@ fn strict_function_schema_needs_additional_properties_false_for_openai_models() 
     .unwrap();
     assert!(request.validate().is_ok());
 
-    // Not strict: the pin is not required.
     let request = plain_request(json!({
         "model": OPENAI_MODEL, "input": "hi",
         "tools": [{"type": "function", "name": "f", "parameters": {"type": "object", "properties": {}}}]
@@ -5382,7 +4893,6 @@ fn strict_namespace_member_schema_needs_additional_properties_false_for_openai_m
     .unwrap();
     assert!(request.validate().is_ok(), "a pinned member passes");
 
-    // Not strict: the pin is not required.
     let request = plain_request(json!({
         "model": OPENAI_MODEL, "input": "hi",
         "tools": [namespace(json!([{"type": "function", "name": "f", "parameters": loose}]))]
@@ -5401,6 +4911,147 @@ fn strict_namespace_member_schema_needs_additional_properties_false_for_openai_m
     assert!(
         request.validate().is_ok(),
         "the engine's grammar compiler decides a self-hosted model's strict schema"
+    );
+}
+
+/// Inline (`additional_tools`) and discovered (`tool_search_output`) strict
+/// function and namespace-member schemas are held to the same
+/// `additionalProperties: false` rule as top-level `tools` for OpenAI's own
+/// models, and pass through for self-hosted models.
+#[test]
+fn inline_and_discovered_strict_schemas_need_additional_properties_false_for_openai_models() {
+    let loose = json!({"type": "object", "properties": {"x": {"type": "string"}}});
+    let open = json!({
+        "type": "object", "properties": {"x": {"type": "string"}}, "additionalProperties": true
+    });
+    let pinned = json!({
+        "type": "object", "properties": {"x": {"type": "string"}}, "additionalProperties": false
+    });
+    let strict = |name: &str, parameters: &serde_json::Value| json!({"type": "function", "name": name, "strict": true, "parameters": parameters});
+    let namespace = |tools: serde_json::Value| json!({"type": "namespace", "name": "ns", "description": "d", "tools": tools});
+
+    for (item, expected_fn) in [
+        (
+            json!({
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [strict("f", &loose)]
+            }),
+            "f",
+        ),
+        (
+            json!({
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [namespace(json!([strict("g", &loose)]))]
+            }),
+            "g",
+        ),
+        (
+            json!({
+                "type": "tool_search_output",
+                "call_id": "ts_1",
+                "execution": "client",
+                "tools": [strict("h", &loose)]
+            }),
+            "h",
+        ),
+        (
+            json!({
+                "type": "tool_search_output",
+                "call_id": "ts_1",
+                "execution": "client",
+                "tools": [namespace(json!([strict("i", &loose)]))]
+            }),
+            "i",
+        ),
+        (
+            json!({
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [strict("j", &open)]
+            }),
+            "j",
+        ),
+    ] {
+        let request = plain_request(json!({
+            "model": OPENAI_MODEL,
+            "input": [item.clone()]
+        }))
+        .unwrap();
+        let Err(errors) = request.validate() else {
+            panic!("{item} is accepted");
+        };
+        let error = &errors.field_errors()["__all__"][0];
+        assert_eq!(error.code, "invalid_function_parameters", "{item}");
+        assert!(!error.params.contains_key("field"), "{item}");
+        assert_eq!(
+            error.message.as_deref(),
+            Some(
+                format!(
+                    "Invalid schema for function '{expected_fn}': In context=(), \
+                     'additionalProperties' is required to be supplied and to be false."
+                )
+                .as_str()
+            ),
+            "{item}"
+        );
+    }
+
+    let pinned_tools = plain_request(json!({
+        "model": OPENAI_MODEL,
+        "input": [
+            {
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [
+                    strict("f", &pinned),
+                    namespace(json!([strict("g", &pinned)]))
+                ]
+            },
+            {
+                "type": "tool_search_output",
+                "call_id": "ts_1",
+                "execution": "client",
+                "tools": [
+                    strict("h", &pinned),
+                    namespace(json!([strict("i", &pinned)]))
+                ]
+            }
+        ]
+    }))
+    .unwrap();
+    assert!(
+        pinned_tools.validate().is_ok(),
+        "pinned inline and discovered strict schemas pass"
+    );
+
+    let self_hosted = plain_request(json!({
+        "model": SELF_HOSTED_MODEL,
+        "input": [
+            {
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [
+                    strict("f", &loose),
+                    namespace(json!([strict("g", &loose)]))
+                ]
+            },
+            {
+                "type": "tool_search_output",
+                "call_id": "ts_1",
+                "execution": "client",
+                "tools": [
+                    strict("h", &loose),
+                    namespace(json!([strict("i", &loose)]))
+                ]
+            }
+        ]
+    }))
+    .unwrap();
+    assert!(
+        self_hosted.validate().is_ok(),
+        "the engine's grammar compiler decides a self-hosted model's inline and discovered strict schemas"
     );
 }
 
@@ -5463,17 +5114,67 @@ fn local_shell_tool_is_rejected() {
     assert!(validation_code(&request).contains("tool_not_supported"));
 }
 
+/// An MCP tool with an empty `server_label` is refused with
+/// `missing_required_parameter` naming its place in `tools` or in inline
+/// `additional_tools`, rather than falling through to `invalid_server_label`.
+#[test]
+fn an_mcp_tool_requires_a_non_empty_server_label() {
+    let empty_mcp = json!({
+        "type": "mcp",
+        "server_label": "",
+        "server_url": "https://mcp.deepwiki.example"
+    });
+
+    let top_level = plain_request(json!({
+        "model": "m",
+        "input": "hi",
+        "tools": [function_tool("f"), empty_mcp.clone()]
+    }))
+    .unwrap();
+    let errors = top_level.validate().unwrap_err();
+    let error = &errors.field_errors()["tools"][0];
+    assert_eq!(error.code, "missing_required_parameter");
+    assert_eq!(
+        error.message.as_deref(),
+        Some("Missing required parameter: 'tools[1].server_label'.")
+    );
+
+    let inline = plain_request(json!({
+        "model": "m",
+        "input": [{
+            "type": "additional_tools",
+            "role": "developer",
+            "tools": [empty_mcp]
+        }]
+    }))
+    .unwrap();
+    let errors = inline.validate().unwrap_err();
+    let error = &errors.field_errors()["input"][0];
+    assert_eq!(error.code, "missing_required_parameter");
+    assert_eq!(
+        error.message.as_deref(),
+        Some("Missing required parameter: 'input[0].tools[0].server_label'.")
+    );
+
+    let valid = plain_request(json!({
+        "model": "m",
+        "input": "hi",
+        "tools": [{
+            "type": "mcp",
+            "server_label": "deepwiki",
+            "server_url": "https://mcp.deepwiki.example"
+        }]
+    }))
+    .unwrap();
+    assert!(valid.validate().is_ok());
+}
+
 #[test]
 fn top_logprobs_without_include_is_accepted() {
     let request = plain_request(json!({"model": "m", "input": "hi", "top_logprobs": 5})).unwrap();
     assert!(request.validate().is_ok());
 }
 
-/// The Response object echoes `tool_choice` as the request sent it, as the
-/// public API does: the object forms stay objects (`{"type": "function",
-/// "name": ...}`, not a string containing that JSON), the bare strings stay
-/// bare strings (`"required"`, not `"\"required\""`), and a request without a
-/// `tool_choice` echoes `"auto"`.
 #[test]
 fn responses_response_echoes_tool_choice_as_sent() {
     let echo = |request: serde_json::Value| {
@@ -5516,8 +5217,6 @@ fn responses_response_echoes_tool_choice_as_sent() {
         );
     }
 
-    // No tool_choice on the request: the public API's default, with and
-    // without tools (normalisation fills `"auto"` when tools are present).
     assert_eq!(
         echo(json!({"model": "m", "input": "hi", "tools": tools})),
         json!("auto")
@@ -5527,10 +5226,6 @@ fn responses_response_echoes_tool_choice_as_sent() {
 
 #[test]
 fn function_tool_round_trips_a_missing_schema_as_null() {
-    // The Responses API reference lists a function tool's `parameters` as
-    // required and nullable: a re-serialized body keeps the key and writes
-    // `null` for a schema the client did not give (absent or `null`), and the
-    // client's own `{}` as given.
     let request: ResponsesRequest = serde_json::from_value(json!({
         "model":"test-model", "input":"hi", "store":false,
         "tools":[
@@ -5694,8 +5389,6 @@ fn additional_tools_normalizes_tool_choice_and_reports_input_item_error_path() {
         {"role": "user", "content": "hi"}
     ]);
 
-    // Empty top-level `tools: []` with inline `additional_tools` defaults to
-    // `"auto"`, while an explicit `"none"` is preserved.
     let mut implicit_choice: ResponsesRequest = serde_json::from_value(json!({
         "model": "test-model",
         "tools": [],
@@ -5739,7 +5432,6 @@ fn additional_tools_normalizes_tool_choice_and_reports_input_item_error_path() {
             .unwrap_or_else(|e| panic!("choice {choice} should validate: {e}"));
     }
 
-    // Validation errors inside inline additional_tools point at `input[i].tools[j]`.
     let bad_inline_tool: ResponsesRequest = serde_json::from_value(json!({
         "model": "test-model",
         "input": [
@@ -5798,9 +5490,6 @@ fn agent_message_rejects_unknown_content_part() {
 
 #[test]
 fn reasoning_input_accepts_null_content_and_optional_id() {
-    // Matches cross-model continuation history (reasoning with explicit
-    // `content: null`, omitted `content`, empty `[]`, and non-empty content)
-    // and Codex tool-output follow-ups where `reasoning.id` is omitted or null.
     let req: ResponsesRequest = serde_json::from_value(json!({
         "model": "test-model",
         "input": [
@@ -5862,8 +5551,6 @@ fn reasoning_input_accepts_null_content_and_optional_id() {
 
 #[test]
 fn function_call_output_accepts_optional_call_id_name_namespace_and_caller() {
-    // Real Codex payload: function_call_output without call_id, identified by
-    // namespace + name, alongside programmatic-tool-calling caller metadata.
     let payload = json!({
         "model": "test-model",
         "input": [
@@ -5932,4 +5619,1670 @@ fn responses_schema_passthrough_for_ptc_tool_search_web_search_and_optional_ids(
     assert_eq!(wire["tools"], payload["tools"]);
     assert_eq!(wire["tool_choice"], payload["tool_choice"]);
     assert_eq!(wire["input"], payload["input"]);
+}
+
+#[test]
+fn responses_normalize_and_vendor_rules_parity_across_tool_and_text_shapes() {
+    let mut plain: ResponsesRequest = serde_json::from_value(json!({
+        "model": "gpt-5.4",
+        "input": "Hello!"
+    }))
+    .unwrap();
+    plain.normalize();
+    assert!(plain.tool_choice.is_none());
+    assert_eq!(plain.parallel_tool_calls, None);
+    assert_eq!(plain.store, Some(true));
+    assert!(plain.validate().is_ok());
+
+    let mut empty_tools: ResponsesRequest = serde_json::from_value(json!({
+        "model": "gpt-5.4",
+        "input": "Hello!",
+        "tools": []
+    }))
+    .unwrap();
+    empty_tools.normalize();
+    assert!(matches!(
+        empty_tools.tool_choice,
+        Some(ResponsesToolChoice::Options(ToolChoiceOptions::None))
+    ));
+    assert_eq!(empty_tools.parallel_tool_calls, Some(true));
+    assert!(empty_tools.validate().is_ok());
+
+    let mut invalid_discovered: ResponsesRequest = serde_json::from_value(json!({
+        "model": "gpt-5.4",
+        "input": [
+            {"type": "tool_search_output", "call_id": "ts_1", "tools": [{"not_a_tool": true}]}
+        ]
+    }))
+    .unwrap();
+    invalid_discovered.normalize();
+    assert!(invalid_discovered.tool_choice.is_none());
+    assert_eq!(invalid_discovered.parallel_tool_calls, None);
+
+    let mut valid_discovered: ResponsesRequest = serde_json::from_value(json!({
+        "model": "gpt-5.4",
+        "input": [
+            {"type": "tool_search_output", "call_id": "ts_1", "tools": [
+                {"type": "function", "name": "f", "strict": true, "parameters": {"type": "object"}}
+            ]}
+        ]
+    }))
+    .unwrap();
+    valid_discovered.normalize();
+    assert!(matches!(
+        valid_discovered.tool_choice,
+        Some(ResponsesToolChoice::Options(ToolChoiceOptions::Auto))
+    ));
+    assert_eq!(valid_discovered.parallel_tool_calls, Some(true));
+    assert_eq!(
+        valid_discovered.validate().unwrap_err().field_errors()["__all__"][0].code,
+        "invalid_function_parameters"
+    );
+
+    let mut inline_tools: ResponsesRequest = serde_json::from_value(json!({
+        "model": "gpt-5.4",
+        "input": [
+            {"type": "additional_tools", "tools": [
+                {"type": "function", "name": "f", "strict": true, "parameters": {"type": "object"}}
+            ]}
+        ]
+    }))
+    .unwrap();
+    inline_tools.normalize();
+    assert!(matches!(
+        inline_tools.tool_choice,
+        Some(ResponsesToolChoice::Options(ToolChoiceOptions::Auto))
+    ));
+    assert_eq!(
+        inline_tools.validate().unwrap_err().field_errors()["__all__"][0].code,
+        "invalid_function_parameters"
+    );
+
+    let non_openai_strict: ResponsesRequest = serde_json::from_value(json!({
+        "model": "qwen3",
+        "input": "Hello!",
+        "tools": [
+            {"type": "function", "name": "f", "strict": true, "parameters": {"type": "object"}}
+        ],
+        "text": {"format": {"type": "json_object"}}
+    }))
+    .unwrap();
+    assert!(non_openai_strict.validate().is_ok());
+
+    let openai_json_object: ResponsesRequest = serde_json::from_value(json!({
+        "model": "gpt-5.4",
+        "input": "Hello!",
+        "text": {"format": {"type": "json_object"}}
+    }))
+    .unwrap();
+    assert_eq!(
+        openai_json_object.validate().unwrap_err().field_errors()["__all__"][0].code,
+        "json_object_requires_json_in_input"
+    );
+
+    let openai_strict_schema: ResponsesRequest = serde_json::from_value(json!({
+        "model": "gpt-5.4",
+        "input": "Hello!",
+        "text": {"format": {"type": "json_schema", "name": "out", "strict": true, "schema": {"type": "object"}}}
+    }))
+    .unwrap();
+    assert_eq!(
+        openai_strict_schema.validate().unwrap_err().field_errors()["__all__"][0].code,
+        "invalid_json_schema"
+    );
+}
+
+#[test]
+fn responses_request_custom_deserialize_decodes_all_43_fields_and_preserves_defaults_and_errors() {
+    let full = r#"{
+        "include": ["reasoning.encrypted_content"],
+        "background": true,
+        "instructions": "be concise",
+        "max_output_tokens": 128,
+        "max_tool_calls": 4,
+        "metadata": {"k": "v"},
+        "conversation": "conv_123",
+        "parallel_tool_calls": false,
+        "previous_response_id": null,
+        "reasoning": {"effort": "medium"},
+        "service_tier": "auto",
+        "store": true,
+        "stream": false,
+        "temperature": 0.6,
+        "tool_choice": "auto",
+        "tools": [{"type": "function", "name": "f", "parameters": {"type": "object"}}],
+        "top_logprobs": 2,
+        "top_p": 0.9,
+        "truncation": "auto",
+        "text": {"format": {"type": "text"}},
+        "user": "u1",
+        "request_id": "req_1",
+        "priority": 5,
+        "frequency_penalty": 0.1,
+        "presence_penalty": -0.1,
+        "stop": ["END"],
+        "prompt": {"id": "pmpt_1"},
+        "prompt_cache_key": "pck_1",
+        "prompt_cache_retention": "24h",
+        "safety_identifier": "sid_1",
+        "stream_options": {"include_obfuscation": true},
+        "context_management": [{"type": "compaction"}],
+        "prompt_cache_options": {"mode": "fast"},
+        "background_options": {"completion_window": "1h"},
+        "moderation": {"model": "omni"},
+        "image": {"context_compression": true},
+        "access_programs": {"cyber": false},
+        "client_metadata": {"trace": "abc"},
+        "top_k": 40,
+        "min_p": 0.05,
+        "repetition_penalty": 1.1,
+        "input": "hello all fields",
+        "model": "gpt-test"
+    }"#;
+    let req: ResponsesRequest = serde_json::from_str(full).expect("all 43 fields parse");
+    assert_eq!(req.model, "gpt-test");
+    assert!(matches!(&req.input, ResponseInput::Text(t) if t == "hello all fields"));
+    assert_eq!(req.include.as_ref().map(Vec::len), Some(1));
+    assert_eq!(req.background, Some(true));
+    assert_eq!(req.instructions.as_deref(), Some("be concise"));
+    assert_eq!(req.max_output_tokens, Some(128));
+    assert_eq!(req.max_tool_calls, Some(4));
+    assert_eq!(
+        req.metadata.as_ref().and_then(|m| m.get("k")),
+        Some(&json!("v"))
+    );
+    assert_eq!(
+        req.conversation.as_ref().map(|c| c.as_id()),
+        Some("conv_123")
+    );
+    assert_eq!(req.parallel_tool_calls, Some(false));
+    assert!(req.previous_response_id.is_none());
+    assert!(req.reasoning.is_some());
+    assert!(req.service_tier.is_some());
+    assert_eq!(req.store, Some(true));
+    assert_eq!(req.stream, Some(false));
+    assert_eq!(req.temperature, Some(0.6));
+    assert!(req.tool_choice.is_some());
+    assert_eq!(req.tools.as_ref().map(Vec::len), Some(1));
+    assert_eq!(req.top_logprobs, Some(2));
+    assert_eq!(req.top_p, Some(0.9));
+    assert!(req.truncation.is_some());
+    assert!(req.text.is_some());
+    assert_eq!(req.user.as_deref(), Some("u1"));
+    assert_eq!(req.request_id.as_deref(), Some("req_1"));
+    assert_eq!(req.priority, 5);
+    assert_eq!(req.frequency_penalty, Some(0.1));
+    assert_eq!(req.presence_penalty, Some(-0.1));
+    assert!(req.stop.is_some());
+    assert!(req.prompt.is_some());
+    assert_eq!(req.prompt_cache_key.as_deref(), Some("pck_1"));
+    assert_eq!(
+        req.prompt_cache_retention,
+        Some(PromptCacheRetention::Duration24h)
+    );
+    assert_eq!(req.safety_identifier.as_deref(), Some("sid_1"));
+    assert!(req.stream_options.is_some());
+    assert_eq!(req.context_management.as_ref().map(Vec::len), Some(1));
+    assert_eq!(req.prompt_cache_options, Some(json!({"mode": "fast"})));
+    assert_eq!(
+        req.background_options,
+        Some(json!({"completion_window": "1h"}))
+    );
+    assert_eq!(req.moderation, Some(json!({"model": "omni"})));
+    assert_eq!(req.image, Some(json!({"context_compression": true})));
+    assert_eq!(req.access_programs, Some(json!({"cyber": false})));
+    assert_eq!(
+        req.client_metadata.as_ref().and_then(|m| m.get("trace")),
+        Some(&json!("abc"))
+    );
+    assert_eq!(req.top_k, 40);
+    assert_eq!(req.min_p, 0.05);
+    assert_eq!(req.repetition_penalty, 1.1);
+    assert!(req.validate().is_ok());
+
+    let min: ResponsesRequest =
+        serde_json::from_str(r#"{"model":"m","input":"hi"}"#).expect("minimal");
+    assert_eq!(min.temperature, Some(1.0));
+    assert_eq!(min.priority, 0);
+    assert_eq!(min.top_k, -1);
+    assert_eq!(min.min_p, 0.0);
+    assert_eq!(min.repetition_penalty, 1.0);
+
+    let null_temp: ResponsesRequest =
+        serde_json::from_str(r#"{"model":"m","input":"hi","temperature":null}"#)
+            .expect("explicit null temperature");
+    assert_eq!(null_temp.temperature, None);
+
+    let opt_first: ResponsesRequest =
+        serde_json::from_str(r#"{"stream":true,"instructions":"sys","input":"hi","model":"m"}"#)
+            .expect("optional before required");
+    assert_eq!(opt_first.model, "m");
+    assert_eq!(opt_first.stream, Some(true));
+    assert_eq!(opt_first.instructions.as_deref(), Some("sys"));
+
+    for bad in [
+        r"{}",
+        r#"{"model":"m"}"#,
+        r#"{"input":"hi"}"#,
+        r#"{"model":"m","input":"hi","unknown_key":1}"#,
+        r#"{"model":"a","model":"b","input":"hi"}"#,
+        r#"{"model":"m","input":"hi","instructions":null,"instructions":"x"}"#,
+        r#"{"model":"m","input":"hi","priority":null}"#,
+        r#"{"model":"m","input":"hi","top_k":null}"#,
+        r#"{"model":"m","input":"hi","min_p":null}"#,
+        r#"{"model":"m","input":"hi","repetition_penalty":null}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<ResponsesRequest>(bad).is_err(),
+            "{bad}"
+        );
+    }
+
+    #[cfg(feature = "axum")]
+    {
+        use axum::{
+            body::{to_bytes, Body},
+            extract::FromRequest,
+            http::{Request, StatusCode},
+        };
+        use openai_protocol::validated::ValidatedJson;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        for (body, expected_param, expected_code) in [
+            (
+                r#"{"model":"m","input":"hi","bogus":1}"#,
+                "bogus",
+                "unknown_parameter",
+            ),
+            (
+                r#"{"model":"m","input":"hi","priority":"high"}"#,
+                "priority",
+                "invalid_type",
+            ),
+            (r"{}", "input", "missing_required_parameter"),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .expect("request");
+            let Err(resp) = rt.block_on(ValidatedJson::<ResponsesRequest>::from_request(req, &()))
+            else {
+                panic!("expected refusal for {body}");
+            };
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let bytes = rt
+                .block_on(to_bytes(resp.into_body(), usize::MAX))
+                .expect("body");
+            let env: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+            assert_eq!(env["error"]["param"], expected_param, "{env}");
+            assert_eq!(env["error"]["code"], expected_code, "{env}");
+        }
+    }
+}
+
+#[test]
+fn responses_response_direct_serialize_wire_order_and_nulls() {
+    use std::collections::HashMap;
+
+    use openai_protocol::responses::{
+        IncompleteDetails, IncompleteReason, InputTokensDetails, OutputTokensDetails,
+        ReasoningInfo, ResponseStatus, ResponseUsage, ResponsesResponse, ResponsesUsage,
+        ServiceTier, TextConfig, TextFormat, Verbosity,
+    };
+
+    let minimal: ResponsesResponse =
+        serde_json::from_str(r#"{"id":"resp_min","created_at":1,"status":"queued","model":"m"}"#)
+            .unwrap();
+    let wire = serde_json::to_string(&minimal).unwrap();
+    let expected = concat!(
+        r#"{"id":"resp_min","object":"response","created_at":1,"completed_at":null,"#,
+        r#""background":null,"status":"queued","error":null,"incomplete_details":null,"#,
+        r#""instructions":null,"max_output_tokens":null,"max_tool_calls":null,"model":"m","#,
+        r#""output":[],"parallel_tool_calls":true,"previous_response_id":null,"#,
+        r#""prompt_cache_key":null,"prompt_cache_retention":null,"reasoning":null,"#,
+        r#""service_tier":null,"store":true,"temperature":null,"text":null,"#,
+        r#""tool_choice":"auto","tools":[],"top_logprobs":null,"top_p":null,"#,
+        r#""truncation":null,"usage":null,"user":null,"safety_identifier":null,"#,
+        r#""frequency_penalty":null,"presence_penalty":null,"metadata":{}}"#
+    );
+    assert_eq!(wire, expected);
+    assert_eq!(serde_json::to_vec(&minimal).unwrap(), expected.as_bytes());
+    let val = serde_json::to_value(&minimal).unwrap();
+    assert_eq!(serde_json::to_string(&val).unwrap(), expected);
+    assert_eq!(
+        serde_json::to_string_pretty(&minimal).unwrap(),
+        serde_json::to_string_pretty(&val).unwrap()
+    );
+
+    let mut full = minimal.clone();
+    full.completed_at = Some(2);
+    full.background = Some(true);
+    full.conversation = Some("conv_1".to_string());
+    full.status = ResponseStatus::Incomplete;
+    full.error = Some(json!({"code": "err"}));
+    full.incomplete_details = Some(IncompleteDetails {
+        reason: IncompleteReason::MaxOutputTokens,
+    });
+    full.instructions = Some("inst".to_string());
+    full.max_output_tokens = Some(100);
+    full.max_tool_calls = Some(4);
+    full.parallel_tool_calls = false;
+    full.previous_response_id = Some("prev".to_string());
+    full.prompt_cache_key = Some("ck".to_string());
+    full.prompt_cache_retention = Some(PromptCacheRetention::InMemory);
+    full.reasoning = Some(ReasoningInfo {
+        effort: Some("high".to_string()),
+        summary: Some("auto".to_string()),
+        mode: Some("m".to_string()),
+        context: Some("c".to_string()),
+        generate_summary: Some("g".to_string()),
+    });
+    full.service_tier = Some(ServiceTier::Priority);
+    full.store = false;
+    full.temperature = Some(0.5);
+    full.text = Some(TextConfig {
+        format: Some(TextFormat::JsonSchema {
+            name: "s".to_string(),
+            schema: json!({"type": "object"}),
+            description: Some("d".to_string()),
+            strict: Some(true),
+        }),
+        verbosity: Some(Verbosity::High),
+    });
+    full.tool_choice =
+        serde_json::from_str(r#"{"type":"function","name":"f","namespace":"ns"}"#).unwrap();
+    full.top_logprobs = Some(3);
+    full.top_p = Some(0.75);
+    full.truncation = Some("auto".to_string());
+    full.usage = Some(ResponsesUsage::Modern(ResponseUsage {
+        input_tokens: 10,
+        output_tokens: 5,
+        total_tokens: 15,
+        input_tokens_details: InputTokensDetails { cached_tokens: 2 },
+        output_tokens_details: OutputTokensDetails {
+            reasoning_tokens: 1,
+        },
+    }));
+    full.user = Some("u".to_string());
+    full.safety_identifier = Some("sid".to_string());
+    full.frequency_penalty = Some(0.25);
+    full.presence_penalty = Some(-0.25);
+    full.metadata = HashMap::from([("k".to_string(), json!("v"))]);
+
+    let full_val = serde_json::to_value(&full).unwrap();
+    let full_keys: Vec<&str> = full_val
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(full_keys.len(), 34);
+    assert_eq!(full_keys[5], "conversation");
+    assert_eq!(full_val["conversation"], json!({"id": "conv_1"}));
+    assert_eq!(
+        serde_json::to_string(&full).unwrap(),
+        serde_json::to_string(&full_val).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_string_pretty(&full).unwrap(),
+        serde_json::to_string_pretty(&full_val).unwrap()
+    );
+    let roundtrip: ResponsesResponse =
+        serde_json::from_str(&serde_json::to_string(&full).unwrap()).unwrap();
+    assert_eq!(
+        serde_json::to_string(&roundtrip).unwrap(),
+        serde_json::to_string(&full).unwrap()
+    );
+}
+
+#[test]
+fn response_output_item_and_tool_direct_serialize_all_variants_and_bitmasks() {
+    use openai_protocol::{
+        common::Function,
+        responses::{
+            FunctionTool, ReasoningInfo, ResponseContentPart, ResponseOutputItem, ResponseTool,
+            SummaryTextContent, TextConfig, TextFormat, Verbosity,
+        },
+    };
+
+    let output_items: &[&str] = &[
+        r#"{"type":"message","id":"m1","role":"assistant","content":[{"type":"output_text","text":"hi","annotations":[]}],"status":"completed"}"#,
+        r#"{"type":"message","id":"m2","role":"assistant","content":[{"type":"output_text","text":"hi","annotations":[{"type":"url_citation","url":"https://e","title":"E","start_index":0,"end_index":2}],"logprobs":{"content":[{"token":"a","logprob":-0.5,"bytes":[97],"top_logprobs":[]}],"refusal":null}}],"status":"completed","phase":"commentary"}"#,
+        r#"{"type":"reasoning","id":"r1","summary":[],"content":[]}"#,
+        r#"{"type":"reasoning","id":"r2","summary":[{"type":"summary_text","text":"s"}],"content":[{"type":"reasoning_text","text":"c"}],"encrypted_content":"e","status":"completed"}"#,
+        r#"{"type":"function_call","call_id":"c1","name":"f","arguments":"{}","status":"completed"}"#,
+        r#"{"type":"function_call","id":"i1","call_id":"c1","name":"f","namespace":"ns","arguments":"{}","output":"o","status":"completed"}"#,
+        r#"{"type":"custom_tool_call","call_id":"c","input":"i","name":"n"}"#,
+        r#"{"type":"custom_tool_call","call_id":"c","input":"i","name":"n","id":"id","namespace":"ns"}"#,
+        r#"{"type":"mcp_list_tools","id":"ml","server_label":"s","tools":[]}"#,
+        r#"{"type":"mcp_list_tools","id":"ml","server_label":"s","tools":[{"name":"t","input_schema":{}}],"error":"e"}"#,
+        r#"{"type":"mcp_call","id":"mc","status":"completed","arguments":"{}","name":"n","output":"o","server_label":"s"}"#,
+        r#"{"type":"mcp_call","id":"mc","status":"failed","approval_request_id":"a","arguments":"{}","error":{"type":"mcp_protocol_error","code":1,"message":"m"},"name":"n","output":"","server_label":"s"}"#,
+        r#"{"type":"mcp_approval_request","id":"ma","server_label":"s","name":"n","arguments":"{}"}"#,
+        r#"{"type":"web_search_call","id":"w","status":"completed","action":{"type":"search","query":"q"}}"#,
+        r#"{"type":"web_search_call","id":"w","status":"completed","action":{"type":"open_page","url":"https://e"},"results":[{"url":"https://e"}]}"#,
+        r#"{"type":"code_interpreter_call","id":"ci","status":"completed","container_id":"c"}"#,
+        r#"{"type":"code_interpreter_call","id":"ci","status":"completed","container_id":"c","code":"1","outputs":[{"type":"logs","logs":"1"}]}"#,
+        r#"{"type":"file_search_call","id":"fs","status":"completed","queries":["q"]}"#,
+        r#"{"type":"file_search_call","id":"fs","status":"completed","queries":["q"],"results":[{"file_id":"f","filename":"a"}]}"#,
+        r#"{"type":"image_generation_call","id":"ig","result":"AA","status":"completed"}"#,
+        r#"{"type":"image_generation_call","id":"ig","action":"generate","background":"opaque","output_format":"png","quality":"high","result":"AA","revised_prompt":"p","size":"1024x1024","status":"completed"}"#,
+        r#"{"type":"compaction","id":"cm","encrypted_content":"ec"}"#,
+        r#"{"type":"computer_call","id":"cc","call_id":"c","status":"completed","pending_safety_checks":[]}"#,
+        r#"{"type":"computer_call","id":"cc","call_id":"c","action":{"type":"screenshot"},"actions":[{"type":"wait"}],"status":"completed","pending_safety_checks":[{"id":"s","code":"c","message":"m"}]}"#,
+        r#"{"type":"computer_call_output","call_id":"c","output":{"type":"computer_screenshot","image_url":"https://e"}}"#,
+        r#"{"type":"computer_call_output","id":"co","call_id":"c","output":{"type":"computer_screenshot","file_id":"f"},"acknowledged_safety_checks":[{"id":"s","code":"c","message":"m"}],"status":"completed"}"#,
+        r#"{"type":"shell_call","id":"sc","call_id":"c","action":{"commands":["ls"]},"status":"completed"}"#,
+        r#"{"type":"shell_call","id":"sc","call_id":"c","action":{"commands":["ls"]},"environment":{"type":"local"},"status":"completed","created_by":"p"}"#,
+        r#"{"type":"shell_call_output","id":"so","call_id":"c","output":[],"status":"completed"}"#,
+        r#"{"type":"shell_call_output","id":"so","call_id":"c","output":[{"outcome":{"type":"exit","exit_code":0},"stderr":"","stdout":"o"}],"max_output_length":64,"status":"completed","created_by":"p"}"#,
+        r#"{"type":"apply_patch_call","id":"ap","call_id":"c","operation":{"type":"delete_file","path":"a"},"status":"completed"}"#,
+        r#"{"type":"apply_patch_call_output","id":"ao","call_id":"c","status":"completed"}"#,
+        r#"{"type":"apply_patch_call_output","id":"ao","call_id":"c","status":"failed","output":"err"}"#,
+        r#"{"type":"local_shell_call","id":"ls","call_id":"c","action":{"type":"exec","command":["ls"],"env":{}},"status":"completed"}"#,
+        r#"{"type":"local_shell_call_output","id":"lo","output":"ok"}"#,
+        r#"{"type":"local_shell_call_output","id":"lo","output":"ok","status":"completed"}"#,
+    ];
+    for &raw in output_items {
+        let item: ResponseOutputItem = serde_json::from_str(raw).unwrap();
+        let compact = serde_json::to_string(&item).unwrap();
+        assert_eq!(compact, raw);
+        let val = serde_json::to_value(&item).unwrap();
+        assert_eq!(serde_json::to_string(&val).unwrap(), raw);
+        assert_eq!(
+            serde_json::to_string_pretty(&item).unwrap(),
+            serde_json::to_string_pretty(&val).unwrap()
+        );
+    }
+
+    for mask in 0u8..16 {
+        let mut extra = serde_json::Map::new();
+        if (mask & 8) != 0 {
+            extra.insert("defer_loading".to_string(), json!(true));
+        }
+        let tool = ResponseTool::Function(FunctionTool {
+            function: Function {
+                name: format!("fn_{mask}"),
+                description: ((mask & 1) != 0).then(|| "desc".to_string()),
+                parameters: ((mask & 2) != 0).then(|| json!({"type": "object"})),
+                strict: ((mask & 4) != 0).then_some(true),
+                extra,
+            },
+        });
+        let compact = serde_json::to_string(&tool).unwrap();
+        let val = serde_json::to_value(&tool).unwrap();
+        assert_eq!(val["type"], "function");
+        assert!(val.as_object().unwrap().contains_key("parameters"));
+        assert_eq!(serde_json::to_string(&val).unwrap(), compact);
+        let rt: ResponseTool = serde_json::from_str(&compact).unwrap();
+        assert_eq!(serde_json::to_string(&rt).unwrap(), compact);
+    }
+
+    let cold_tools: &[&str] = &[
+        r#"{"type":"web_search_preview","search_context_size":"high"}"#,
+        r#"{"type":"web_search","search_context_size":"medium"}"#,
+        r#"{"type":"code_interpreter","container":{"type":"auto"}}"#,
+        r#"{"type":"mcp","server_url":"https://e","server_label":"s"}"#,
+        r#"{"type":"file_search","vector_store_ids":["v"]}"#,
+        r#"{"type":"image_generation","quality":"high"}"#,
+        r#"{"type":"computer"}"#,
+        r#"{"type":"computer_use_preview","display_height":720,"display_width":1280,"environment":"browser"}"#,
+        r#"{"type":"custom","name":"c"}"#,
+        r#"{"type":"namespace","description":"d","name":"n","tools":[{"type":"function","name":"f","parameters":null}]}"#,
+        r#"{"type":"shell"}"#,
+        r#"{"type":"apply_patch","allowed_callers":["direct"]}"#,
+        r#"{"type":"local_shell"}"#,
+        r#"{"type":"tool_search","execution":"server"}"#,
+        r#"{"type":"programmatic_tool_calling"}"#,
+    ];
+    for &raw in cold_tools {
+        let tool: ResponseTool = serde_json::from_str(raw).unwrap();
+        let compact = serde_json::to_string(&tool).unwrap();
+        assert_eq!(compact, raw);
+        let val = serde_json::to_value(&tool).unwrap();
+        assert_eq!(serde_json::to_string(&val).unwrap(), raw);
+    }
+
+    for &raw in &[
+        r#"{"type":"input_text","text":"t"}"#,
+        r#"{"type":"input_image","detail":"high","file_id":"f","image_url":"u"}"#,
+        r#"{"type":"input_file","detail":"low","file_data":"d","file_id":"f","file_url":"u","filename":"n"}"#,
+        r#"{"type":"refusal","refusal":"no"}"#,
+    ] {
+        let part: ResponseContentPart = serde_json::from_str(raw).unwrap();
+        assert_eq!(serde_json::to_string(&part).unwrap(), raw);
+    }
+    assert_eq!(
+        serde_json::to_string(&SummaryTextContent::SummaryText {
+            text: "sum".to_string()
+        })
+        .unwrap(),
+        r#"{"type":"summary_text","text":"sum"}"#
+    );
+
+    for mask in 0u8..32 {
+        let ri = ReasoningInfo {
+            effort: ((mask & 1) != 0).then(|| "high".to_string()),
+            summary: ((mask & 2) != 0).then(|| "auto".to_string()),
+            mode: ((mask & 4) != 0).then(|| "m".to_string()),
+            context: ((mask & 8) != 0).then(|| "c".to_string()),
+            generate_summary: ((mask & 16) != 0).then(|| "g".to_string()),
+        };
+        let val = serde_json::to_value(&ri).unwrap();
+        assert!(val.as_object().unwrap().contains_key("effort"));
+        assert!(val.as_object().unwrap().contains_key("summary"));
+        assert_eq!(
+            serde_json::to_string(&ri).unwrap(),
+            serde_json::to_string(&val).unwrap()
+        );
+    }
+
+    for fmt in [
+        None,
+        Some(TextFormat::Text),
+        Some(TextFormat::JsonObject),
+        Some(TextFormat::JsonSchema {
+            name: "n".to_string(),
+            schema: json!({"type": "object"}),
+            description: Some("d".to_string()),
+            strict: Some(false),
+        }),
+    ] {
+        for verbosity in [None, Some(Verbosity::Medium)] {
+            let cfg = TextConfig {
+                format: fmt.clone(),
+                verbosity,
+            };
+            let val = serde_json::to_value(&cfg).unwrap();
+            assert_eq!(
+                serde_json::to_string(&cfg).unwrap(),
+                serde_json::to_string(&val).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn responses_direct_serialize_preserves_serde_data_model_events() {
+    use std::fmt;
+
+    use openai_protocol::{
+        common::{Detail, Function},
+        responses::{
+            FunctionTool, InputTokensDetails, MessagePhase, OutputTokensDetails, ReasoningInfo,
+            ResponseContentPart, ResponseOutputItem, ResponseTool, ResponseUsage,
+            ResponsesResponse, SummaryTextContent, TextConfig, TextFormat, Verbosity,
+        },
+    };
+    use serde::{ser, Serialize, Serializer};
+
+    #[derive(Debug)]
+    struct RecErr(String);
+    impl fmt::Display for RecErr {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+    impl std::error::Error for RecErr {}
+    impl ser::Error for RecErr {
+        fn custom<T: fmt::Display>(msg: T) -> Self {
+            Self(msg.to_string())
+        }
+    }
+
+    struct Rec(Vec<String>);
+    struct RecSeq<'a>(&'a mut Vec<String>, bool);
+    struct RecMap<'a>(&'a mut Vec<String>, bool);
+    struct RecStruct<'a>(&'a mut Vec<String>, bool);
+
+    impl ser::SerializeSeq for RecSeq<'_> {
+        type Ok = ();
+        type Error = RecErr;
+        fn serialize_element<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), RecErr> {
+            v.serialize(&mut RecRef(self.0, self.1))
+        }
+        fn end(self) -> Result<(), RecErr> {
+            self.0.push("end_seq".into());
+            Ok(())
+        }
+    }
+    impl ser::SerializeTuple for RecSeq<'_> {
+        type Ok = ();
+        type Error = RecErr;
+        fn serialize_element<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), RecErr> {
+            v.serialize(&mut RecRef(self.0, self.1))
+        }
+        fn end(self) -> Result<(), RecErr> {
+            self.0.push("end_tuple".into());
+            Ok(())
+        }
+    }
+    impl ser::SerializeTupleStruct for RecSeq<'_> {
+        type Ok = ();
+        type Error = RecErr;
+        fn serialize_field<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), RecErr> {
+            v.serialize(&mut RecRef(self.0, self.1))
+        }
+        fn end(self) -> Result<(), RecErr> {
+            self.0.push("end_tuple_struct".into());
+            Ok(())
+        }
+    }
+    impl ser::SerializeTupleVariant for RecSeq<'_> {
+        type Ok = ();
+        type Error = RecErr;
+        fn serialize_field<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), RecErr> {
+            v.serialize(&mut RecRef(self.0, self.1))
+        }
+        fn end(self) -> Result<(), RecErr> {
+            self.0.push("end_tuple_var".into());
+            Ok(())
+        }
+    }
+    impl ser::SerializeMap for RecMap<'_> {
+        type Ok = ();
+        type Error = RecErr;
+        fn serialize_key<T: ?Sized + Serialize>(&mut self, k: &T) -> Result<(), RecErr> {
+            self.0.push("mk:".into());
+            k.serialize(&mut RecRef(self.0, self.1))
+        }
+        fn serialize_value<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), RecErr> {
+            self.0.push("mv:".into());
+            v.serialize(&mut RecRef(self.0, self.1))
+        }
+        fn end(self) -> Result<(), RecErr> {
+            self.0.push("end_map".into());
+            Ok(())
+        }
+    }
+    impl ser::SerializeStruct for RecStruct<'_> {
+        type Ok = ();
+        type Error = RecErr;
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            key: &'static str,
+            v: &T,
+        ) -> Result<(), RecErr> {
+            self.0.push(format!("f({key})="));
+            v.serialize(&mut RecRef(self.0, self.1))
+        }
+        fn skip_field(&mut self, key: &'static str) -> Result<(), RecErr> {
+            self.0.push(format!("skip({key})"));
+            Ok(())
+        }
+        fn end(self) -> Result<(), RecErr> {
+            self.0.push("end_struct".into());
+            Ok(())
+        }
+    }
+    impl ser::SerializeStructVariant for RecStruct<'_> {
+        type Ok = ();
+        type Error = RecErr;
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            key: &'static str,
+            v: &T,
+        ) -> Result<(), RecErr> {
+            self.0.push(format!("f({key})="));
+            v.serialize(&mut RecRef(self.0, self.1))
+        }
+        fn skip_field(&mut self, key: &'static str) -> Result<(), RecErr> {
+            self.0.push(format!("skip({key})"));
+            Ok(())
+        }
+        fn end(self) -> Result<(), RecErr> {
+            self.0.push("end_struct_var".into());
+            Ok(())
+        }
+    }
+
+    struct RecRef<'a>(&'a mut Vec<String>, bool);
+    impl<'a> Serializer for &'a mut RecRef<'_> {
+        type Ok = ();
+        type Error = RecErr;
+        type SerializeSeq = RecSeq<'a>;
+        type SerializeTuple = RecSeq<'a>;
+        type SerializeTupleStruct = RecSeq<'a>;
+        type SerializeTupleVariant = RecSeq<'a>;
+        type SerializeMap = RecMap<'a>;
+        type SerializeStruct = RecStruct<'a>;
+        type SerializeStructVariant = RecStruct<'a>;
+
+        fn serialize_bool(self, v: bool) -> Result<(), RecErr> {
+            self.0.push(format!("bool({v})"));
+            Ok(())
+        }
+        fn serialize_i8(self, v: i8) -> Result<(), RecErr> {
+            self.0.push(format!("i8({v})"));
+            Ok(())
+        }
+        fn serialize_i16(self, v: i16) -> Result<(), RecErr> {
+            self.0.push(format!("i16({v})"));
+            Ok(())
+        }
+        fn serialize_i32(self, v: i32) -> Result<(), RecErr> {
+            self.0.push(format!("i32({v})"));
+            Ok(())
+        }
+        fn serialize_i64(self, v: i64) -> Result<(), RecErr> {
+            self.0.push(format!("i64({v})"));
+            Ok(())
+        }
+        fn serialize_u8(self, v: u8) -> Result<(), RecErr> {
+            self.0.push(format!("u8({v})"));
+            Ok(())
+        }
+        fn serialize_u16(self, v: u16) -> Result<(), RecErr> {
+            self.0.push(format!("u16({v})"));
+            Ok(())
+        }
+        fn serialize_u32(self, v: u32) -> Result<(), RecErr> {
+            self.0.push(format!("u32({v})"));
+            Ok(())
+        }
+        fn serialize_u64(self, v: u64) -> Result<(), RecErr> {
+            self.0.push(format!("u64({v})"));
+            Ok(())
+        }
+        fn serialize_f32(self, v: f32) -> Result<(), RecErr> {
+            self.0.push(format!("f32({v})"));
+            Ok(())
+        }
+        fn serialize_f64(self, v: f64) -> Result<(), RecErr> {
+            self.0.push(format!("f64({v})"));
+            Ok(())
+        }
+        fn serialize_char(self, v: char) -> Result<(), RecErr> {
+            self.0.push(format!("char({v})"));
+            Ok(())
+        }
+        fn serialize_str(self, v: &str) -> Result<(), RecErr> {
+            self.0.push(format!("str({v:?})"));
+            Ok(())
+        }
+        fn serialize_bytes(self, v: &[u8]) -> Result<(), RecErr> {
+            self.0.push(format!("bytes({})", v.len()));
+            Ok(())
+        }
+        fn serialize_none(self) -> Result<(), RecErr> {
+            self.0.push("None".into());
+            Ok(())
+        }
+        fn serialize_some<T: ?Sized + Serialize>(self, v: &T) -> Result<(), RecErr> {
+            self.0.push("Some(".into());
+            v.serialize(&mut RecRef(self.0, self.1))?;
+            self.0.push(")".into());
+            Ok(())
+        }
+        fn serialize_unit(self) -> Result<(), RecErr> {
+            self.0.push("unit".into());
+            Ok(())
+        }
+        fn serialize_unit_struct(self, n: &'static str) -> Result<(), RecErr> {
+            self.0.push(format!("unit_struct({n})"));
+            Ok(())
+        }
+        fn serialize_unit_variant(
+            self,
+            n: &'static str,
+            i: u32,
+            v: &'static str,
+        ) -> Result<(), RecErr> {
+            self.0.push(format!("unit_var({n}::{v}#{i})"));
+            Ok(())
+        }
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(
+            self,
+            n: &'static str,
+            v: &T,
+        ) -> Result<(), RecErr> {
+            self.0.push(format!("nt({n})"));
+            v.serialize(&mut RecRef(self.0, self.1))
+        }
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            n: &'static str,
+            i: u32,
+            var: &'static str,
+            v: &T,
+        ) -> Result<(), RecErr> {
+            self.0.push(format!("nt_var({n}::{var}#{i})"));
+            v.serialize(&mut RecRef(self.0, self.1))
+        }
+        fn serialize_seq(self, len: Option<usize>) -> Result<RecSeq<'a>, RecErr> {
+            self.0.push(format!("seq({len:?})"));
+            Ok(RecSeq(self.0, self.1))
+        }
+        fn serialize_tuple(self, len: usize) -> Result<RecSeq<'a>, RecErr> {
+            self.0.push(format!("tuple({len})"));
+            Ok(RecSeq(self.0, self.1))
+        }
+        fn serialize_tuple_struct(self, n: &'static str, len: usize) -> Result<RecSeq<'a>, RecErr> {
+            self.0.push(format!("tuple_struct({n},{len})"));
+            Ok(RecSeq(self.0, self.1))
+        }
+        fn serialize_tuple_variant(
+            self,
+            n: &'static str,
+            i: u32,
+            v: &'static str,
+            len: usize,
+        ) -> Result<RecSeq<'a>, RecErr> {
+            self.0.push(format!("tuple_var({n}::{v}#{i},{len})"));
+            Ok(RecSeq(self.0, self.1))
+        }
+        fn serialize_map(self, len: Option<usize>) -> Result<RecMap<'a>, RecErr> {
+            self.0.push(format!("map({len:?})"));
+            Ok(RecMap(self.0, self.1))
+        }
+        fn serialize_struct(self, n: &'static str, len: usize) -> Result<RecStruct<'a>, RecErr> {
+            self.0.push(format!("struct({n},{len})"));
+            Ok(RecStruct(self.0, self.1))
+        }
+        fn serialize_struct_variant(
+            self,
+            n: &'static str,
+            i: u32,
+            v: &'static str,
+            len: usize,
+        ) -> Result<RecStruct<'a>, RecErr> {
+            self.0.push(format!("struct_var({n}::{v}#{i},{len})"));
+            Ok(RecStruct(self.0, self.1))
+        }
+        fn is_human_readable(&self) -> bool {
+            self.1
+        }
+    }
+
+    fn events<T: Serialize>(v: &T) -> String {
+        let mut hr = Rec(Vec::new());
+        v.serialize(&mut RecRef(&mut hr.0, true)).unwrap();
+        let mut bin = Rec(Vec::new());
+        v.serialize(&mut RecRef(&mut bin.0, false)).unwrap();
+        let hr_str = hr.0.join(" | ");
+        assert_eq!(hr_str, bin.0.join(" | "), "hr vs bin Serde events diverged");
+        hr_str
+    }
+
+    assert_eq!(
+        events(&ReasoningInfo {
+            effort: Some("high".into()),
+            summary: Some("auto".into()),
+            mode: Some("m".into()),
+            context: Some("c".into()),
+            generate_summary: Some("g".into()),
+        }),
+        r#"struct(ReasoningInfo,5) | f(effort)= | Some( | str("high") | ) | f(summary)= | Some( | str("auto") | ) | f(mode)= | Some( | str("m") | ) | f(context)= | Some( | str("c") | ) | f(generate_summary)= | Some( | str("g") | ) | end_struct"#
+    );
+    assert_eq!(
+        events(&ReasoningInfo::default()),
+        "struct(ReasoningInfo,2) | f(effort)= | None | f(summary)= | None | skip(mode) | skip(context) | skip(generate_summary) | end_struct"
+    );
+    assert_eq!(
+        events(&TextConfig {
+            format: Some(TextFormat::JsonSchema {
+                name: "s".into(),
+                schema: json!({}),
+                description: Some("d".into()),
+                strict: Some(true),
+            }),
+            verbosity: Some(Verbosity::High),
+        }),
+        r#"struct(TextConfig,2) | f(format)= | Some( | struct(TextFormat,5) | f(type)= | str("json_schema") | f(name)= | str("s") | f(schema)= | map(Some(0)) | end_map | f(description)= | Some( | str("d") | ) | f(strict)= | Some( | bool(true) | ) | end_struct | ) | f(verbosity)= | Some( | unit_var(Verbosity::high#2) | ) | end_struct"#
+    );
+    assert_eq!(
+        events(&TextConfig::default()),
+        "struct(TextConfig,0) | skip(format) | skip(verbosity) | end_struct"
+    );
+    assert_eq!(
+        events(&TextFormat::Text),
+        r#"struct(TextFormat,1) | f(type)= | str("text") | end_struct"#
+    );
+    assert_eq!(
+        events(&ResponseUsage {
+            input_tokens: 10,
+            output_tokens: 5,
+            total_tokens: 15,
+            input_tokens_details: InputTokensDetails { cached_tokens: 2 },
+            output_tokens_details: OutputTokensDetails {
+                reasoning_tokens: 1,
+            },
+        }),
+        "struct(ResponseUsage,5) | f(input_tokens)= | u32(10) | f(output_tokens)= | u32(5) | f(total_tokens)= | u32(15) | f(input_tokens_details)= | struct(InputTokensDetails,1) | f(cached_tokens)= | u32(2) | end_struct | f(output_tokens_details)= | struct(OutputTokensDetails,1) | f(reasoning_tokens)= | u32(1) | end_struct | end_struct"
+    );
+    assert_eq!(
+        events(&SummaryTextContent::SummaryText { text: "s".into() }),
+        r#"struct(SummaryTextContent,2) | f(type)= | str("summary_text") | f(text)= | str("s") | end_struct"#
+    );
+    let part_out: ResponseContentPart = serde_json::from_str(
+        r#"{"type":"output_text","text":"hi","annotations":[],"logprobs":{"content":[],"refusal":null}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        events(&part_out),
+        r#"struct(ResponseContentPart,4) | f(type)= | str("output_text") | f(text)= | str("hi") | f(annotations)= | seq(Some(0)) | end_seq | f(logprobs)= | Some( | struct(ChatLogProbs,2) | f(content)= | Some( | seq(Some(0)) | end_seq | ) | f(refusal)= | None | end_struct | ) | end_struct"#
+    );
+    assert_eq!(
+        events(&ResponseContentPart::InputImage {
+            detail: Some(Detail::High),
+            file_id: Some("f".into()),
+            image_url: None,
+        }),
+        r#"struct(ResponseContentPart,3) | f(type)= | str("input_image") | f(detail)= | Some( | unit_var(Detail::high#1) | ) | f(file_id)= | Some( | str("f") | ) | skip(image_url) | end_struct"#
+    );
+    assert_eq!(
+        events(&ResponseOutputItem::Message {
+            id: "m1".into(),
+            role: "assistant".into(),
+            content: vec![],
+            status: "completed".into(),
+            phase: Some(MessagePhase::Commentary),
+        }),
+        r#"struct(ResponseOutputItem,6) | f(type)= | str("message") | f(id)= | str("m1") | f(role)= | str("assistant") | f(content)= | seq(Some(0)) | end_seq | f(status)= | str("completed") | f(phase)= | Some( | unit_var(MessagePhase::commentary#0) | ) | end_struct"#
+    );
+    assert_eq!(
+        events(&ResponseOutputItem::FunctionToolCall {
+            id: Some("i1".into()),
+            call_id: "c1".into(),
+            name: "f".into(),
+            namespace: Some("ns".into()),
+            arguments: "{}".into(),
+            output: Some("o".into()),
+            status: "completed".into(),
+        }),
+        r#"struct(ResponseOutputItem,8) | f(type)= | str("function_call") | f(id)= | Some( | str("i1") | ) | f(call_id)= | str("c1") | f(name)= | str("f") | f(namespace)= | Some( | str("ns") | ) | f(arguments)= | str("{}") | f(output)= | Some( | str("o") | ) | f(status)= | str("completed") | end_struct"#
+    );
+    let comp_empty: ResponseOutputItem = serde_json::from_str(
+        r#"{"type":"computer_call_output","call_id":"c","output":{"type":"computer_screenshot","image_url":"https://e"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        events(&comp_empty),
+        r#"struct(ResponseOutputItem,3) | f(type)= | str("computer_call_output") | skip(id) | f(call_id)= | str("c") | f(output)= | struct(ComputerCallOutputContent,2) | f(type)= | str("computer_screenshot") | skip(file_id) | f(image_url)= | Some( | str("https://e") | ) | end_struct | skip(acknowledged_safety_checks) | skip(status) | end_struct"#
+    );
+    assert_eq!(
+        events(&ResponseTool::Function(FunctionTool {
+            function: Function {
+                name: "f".into(),
+                description: Some("d".into()),
+                parameters: Some(json!({})),
+                strict: Some(true),
+                extra: serde_json::Map::new(),
+            },
+        })),
+        r#"map(Some(5)) | mk: | str("type") | mv: | str("function") | mk: | str("name") | mv: | str("f") | mk: | str("description") | mv: | str("d") | mk: | str("parameters") | mv: | Some( | map(Some(0)) | end_map | ) | mk: | str("strict") | mv: | bool(true) | end_map"#
+    );
+    assert_eq!(
+        events(&ResponseTool::Computer),
+        r#"struct(ResponseTool,1) | f(type)= | str("computer") | end_struct"#
+    );
+    let resp_min: ResponsesResponse =
+        serde_json::from_str(r#"{"id":"r1","created_at":1,"status":"completed","model":"m"}"#)
+            .unwrap();
+    assert!(events(&resp_min).contains("f(background)= | None | skip(conversation) | f(status)= | unit_var(ResponseStatus::completed#2)"));
+    let mut resp_conv = resp_min;
+    resp_conv.conversation = Some("conv_1".into());
+    assert!(events(&resp_conv).contains(
+        r#"f(background)= | None | f(conversation)= | struct(ResponseConversation,1) | f(id)= | str("conv_1") | end_struct | f(status)="#
+    ));
+
+    let msg_single: ResponseOutputItem = serde_json::from_str(
+        r#"{"type":"message","id":"m1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hi","annotations":[]}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        events(&msg_single),
+        r#"struct(ResponseOutputItem,5) | f(type)= | str("message") | f(id)= | str("m1") | f(role)= | str("assistant") | f(content)= | seq(Some(1)) | struct(ResponseContentPart,3) | f(type)= | str("output_text") | f(text)= | str("hi") | f(annotations)= | seq(Some(0)) | end_seq | skip(logprobs) | end_struct | end_seq | f(status)= | str("completed") | skip(phase) | end_struct"#
+    );
+    let msg_multi: ResponseOutputItem = serde_json::from_str(
+        r#"{"type":"message","id":"m2","role":"assistant","status":"completed","phase":"final_answer","content":[{"type":"output_text","text":"a","annotations":[]},{"type":"output_text","text":"b","annotations":[]}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        events(&msg_multi),
+        r#"struct(ResponseOutputItem,6) | f(type)= | str("message") | f(id)= | str("m2") | f(role)= | str("assistant") | f(content)= | seq(Some(2)) | struct(ResponseContentPart,3) | f(type)= | str("output_text") | f(text)= | str("a") | f(annotations)= | seq(Some(0)) | end_seq | skip(logprobs) | end_struct | struct(ResponseContentPart,3) | f(type)= | str("output_text") | f(text)= | str("b") | f(annotations)= | seq(Some(0)) | end_seq | skip(logprobs) | end_struct | end_seq | f(status)= | str("completed") | f(phase)= | Some( | unit_var(MessagePhase::final_answer#1) | ) | end_struct"#
+    );
+    let msg_slow: ResponseOutputItem = serde_json::from_str(
+        r#"{"type":"message","id":"m3","role":"assistant","status":"completed","content":[{"type":"refusal","refusal":"no"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        events(&msg_slow),
+        r#"struct(ResponseOutputItem,5) | f(type)= | str("message") | f(id)= | str("m3") | f(role)= | str("assistant") | f(content)= | seq(Some(1)) | struct(ResponseContentPart,2) | f(type)= | str("refusal") | f(refusal)= | str("no") | end_struct | end_seq | f(status)= | str("completed") | skip(phase) | end_struct"#
+    );
+    let reason_single: ResponseOutputItem = serde_json::from_str(
+        r#"{"type":"reasoning","id":"r1","summary":[{"type":"summary_text","text":"think"}],"status":"completed"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        events(&reason_single),
+        r#"struct(ResponseOutputItem,5) | f(type)= | str("reasoning") | f(id)= | str("r1") | f(summary)= | seq(Some(1)) | struct(SummaryTextContent,2) | f(type)= | str("summary_text") | f(text)= | str("think") | end_struct | end_seq | f(content)= | seq(Some(0)) | end_seq | skip(encrypted_content) | f(status)= | Some( | str("completed") | ) | end_struct"#
+    );
+    let reason_multi: ResponseOutputItem = serde_json::from_str(
+        r#"{"type":"reasoning","id":"r2","summary":[{"type":"summary_text","text":"s1"},{"type":"summary_text","text":"s2"}],"encrypted_content":"enc"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        events(&reason_multi),
+        r#"struct(ResponseOutputItem,5) | f(type)= | str("reasoning") | f(id)= | str("r2") | f(summary)= | seq(Some(2)) | struct(SummaryTextContent,2) | f(type)= | str("summary_text") | f(text)= | str("s1") | end_struct | struct(SummaryTextContent,2) | f(type)= | str("summary_text") | f(text)= | str("s2") | end_struct | end_seq | f(content)= | seq(Some(0)) | end_seq | f(encrypted_content)= | Some( | str("enc") | ) | skip(status) | end_struct"#
+    );
+    let reason_slow: ResponseOutputItem = serde_json::from_str(
+        r#"{"type":"reasoning","id":"r3","summary":[],"content":[{"type":"reasoning_text","text":"raw"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        events(&reason_slow),
+        r#"struct(ResponseOutputItem,4) | f(type)= | str("reasoning") | f(id)= | str("r3") | f(summary)= | seq(Some(0)) | end_seq | f(content)= | seq(Some(1)) | struct(ResponseReasoningContent,2) | f(type)= | str("reasoning_text") | f(text)= | str("raw") | end_struct | end_seq | skip(encrypted_content) | skip(status) | end_struct"#
+    );
+    assert_eq!(
+        events(&TextFormat::JsonObject),
+        r#"struct(TextFormat,1) | f(type)= | str("json_object") | end_struct"#
+    );
+    let incomplete = IncompleteDetails {
+        reason: IncompleteReason::MaxOutputTokens,
+    };
+    assert_eq!(
+        events(&incomplete),
+        "struct(IncompleteDetails,1) | f(reason)= | unit_var(IncompleteReason::max_output_tokens#0) | end_struct"
+    );
+    let fn_tool_extra: ResponseTool = serde_json::from_str(
+        r#"{"type":"function","name":"lookup","parameters":null,"defer_loading":true}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        events(&fn_tool_extra),
+        r#"map(Some(4)) | mk: | str("type") | mv: | str("function") | mk: | str("name") | mv: | str("lookup") | mk: | str("parameters") | mv: | None | mk: | str("defer_loading") | mv: | bool(true) | end_map"#
+    );
+    let msg_empty: ResponseOutputItem = serde_json::from_str(
+        r#"{"type":"message","id":"m0","role":"assistant","status":"completed","content":[]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        events(&msg_empty),
+        r#"struct(ResponseOutputItem,5) | f(type)= | str("message") | f(id)= | str("m0") | f(role)= | str("assistant") | f(content)= | seq(Some(0)) | end_seq | f(status)= | str("completed") | skip(phase) | end_struct"#
+    );
+    let msg_mixed: ResponseOutputItem = serde_json::from_str(
+        r#"{"type":"message","id":"m4","role":"assistant","status":"completed","content":[{"type":"output_text","text":"a","annotations":[]},{"type":"refusal","refusal":"no"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        events(&msg_mixed),
+        r#"struct(ResponseOutputItem,5) | f(type)= | str("message") | f(id)= | str("m4") | f(role)= | str("assistant") | f(content)= | seq(Some(2)) | struct(ResponseContentPart,3) | f(type)= | str("output_text") | f(text)= | str("a") | f(annotations)= | seq(Some(0)) | end_seq | skip(logprobs) | end_struct | struct(ResponseContentPart,2) | f(type)= | str("refusal") | f(refusal)= | str("no") | end_struct | end_seq | f(status)= | str("completed") | skip(phase) | end_struct"#
+    );
+
+    thread_local! {
+        static ZST_LOG: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    struct ZstRec<const HR: bool>;
+    struct ZstStruct<const HR: bool>;
+    impl<const HR: bool> ser::SerializeStruct for ZstStruct<HR> {
+        type Ok = ();
+        type Error = RecErr;
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            k: &'static str,
+            v: &T,
+        ) -> Result<(), RecErr> {
+            ZST_LOG.with_borrow_mut(|log| {
+                log.push(format!("f({k})="));
+                v.serialize(&mut RecRef(log, HR))
+            })
+        }
+        fn skip_field(&mut self, k: &'static str) -> Result<(), RecErr> {
+            ZST_LOG.with_borrow_mut(|log| log.push(format!("skip({k})")));
+            Ok(())
+        }
+        fn end(self) -> Result<(), RecErr> {
+            ZST_LOG.with_borrow_mut(|log| log.push("end_struct".into()));
+            Ok(())
+        }
+    }
+    impl<const HR: bool> Serializer for ZstRec<HR> {
+        type Ok = ();
+        type Error = RecErr;
+        type SerializeSeq = ser::Impossible<(), RecErr>;
+        type SerializeTuple = ser::Impossible<(), RecErr>;
+        type SerializeTupleStruct = ser::Impossible<(), RecErr>;
+        type SerializeTupleVariant = ser::Impossible<(), RecErr>;
+        type SerializeMap = ser::Impossible<(), RecErr>;
+        type SerializeStruct = ZstStruct<HR>;
+        type SerializeStructVariant = ser::Impossible<(), RecErr>;
+        fn serialize_bool(self, _: bool) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_i8(self, _: i8) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_i16(self, _: i16) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_i32(self, _: i32) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_i64(self, _: i64) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_u8(self, _: u8) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_u16(self, _: u16) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_u32(self, _: u32) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_u64(self, _: u64) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_f32(self, _: f32) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_f64(self, _: f64) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_char(self, _: char) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_str(self, _: &str) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_bytes(self, _: &[u8]) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_none(self) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_unit(self) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_unit_struct(self, _: &'static str) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_unit_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+        ) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: &T,
+        ) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: &T,
+        ) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_tuple_struct(
+            self,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeTupleStruct, RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_tuple_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeTupleVariant, RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_struct(self, n: &'static str, len: usize) -> Result<ZstStruct<HR>, RecErr> {
+            ZST_LOG.with_borrow_mut(|log| log.push(format!("struct({n},{len})")));
+            Ok(ZstStruct)
+        }
+        fn serialize_struct_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeStructVariant, RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn is_human_readable(&self) -> bool {
+            HR
+        }
+    }
+    assert_eq!(size_of::<ZstRec<true>>(), 0);
+    let zst_events = |r: &ResponsesResponse| -> String {
+        ZST_LOG.with_borrow_mut(Vec::clear);
+        r.serialize(ZstRec::<true>).unwrap();
+        let hr = ZST_LOG.with_borrow(|log| log.join(" | "));
+        ZST_LOG.with_borrow_mut(Vec::clear);
+        r.serialize(ZstRec::<false>).unwrap();
+        let bin = ZST_LOG.with_borrow(|log| log.join(" | "));
+        assert_eq!(hr, bin, "zst hr vs bin Serde events diverged");
+        hr
+    };
+
+    let response_cases = [
+        r#"{"id":"r0","created_at":1,"status":"queued","model":"m"}"#,
+        r#"{"id":"r1","created_at":1,"status":"in_progress","model":"m","tool_choice":"none"}"#,
+        r#"{"id":"r2","created_at":1,"completed_at":2,"background":true,"conversation":{"id":"conv_9"},"status":"completed","error":{"code":"server_error","message":"boom"},"incomplete_details":{"reason":"max_output_tokens"},"instructions":"Be concise","max_output_tokens":512,"max_tool_calls":3,"model":"m","output":[{"type":"message","id":"m1","role":"assistant","status":"completed","phase":"final_answer","content":[{"type":"output_text","text":"one","annotations":[]}]},{"type":"message","id":"m2","role":"assistant","status":"completed","content":[{"type":"output_text","text":"a","annotations":[]},{"type":"output_text","text":"b","annotations":[]}]},{"type":"reasoning","id":"rs1","summary":[{"type":"summary_text","text":"s1"}],"encrypted_content":"enc","status":"completed"},{"type":"reasoning","id":"rs2","summary":[{"type":"summary_text","text":"x"},{"type":"summary_text","text":"y"}]},{"type":"function_call","id":"fc1","call_id":"c1","name":"lookup","namespace":"ns","arguments":"{}","output":"ok","status":"completed"}],"parallel_tool_calls":false,"previous_response_id":"r_prev","prompt_cache_key":"pk","prompt_cache_retention":"24h","reasoning":{"effort":"high","summary":"auto","mode":"m","context":"c","generate_summary":"g"},"service_tier":"default","store":false,"temperature":0.5,"text":{"format":{"type":"json_schema","name":"out","description":"d","strict":true,"schema":{"a":{"b":{"c":{"d":{"e":[1,true,null,"z"]}}}}}},"verbosity":"high"},"tool_choice":"required","tools":[{"type":"function","name":"f1","description":"desc","parameters":{"type":"object","properties":{"x":{"type":"integer"}}},"strict":true},{"type":"function","name":"f2","parameters":null}],"top_logprobs":2,"top_p":0.75,"truncation":"auto","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15,"input_tokens_details":{"cached_tokens":3},"output_tokens_details":{"reasoning_tokens":2}},"user":"u1","safety_identifier":"sid","frequency_penalty":0.25,"presence_penalty":0.125,"metadata":{"k1":"v1","k2":42}}"#,
+        r#"{"id":"r3","created_at":1,"status":"incomplete","model":"m","text":{"format":{"type":"text"}},"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"prompt_tokens_details":{"cached_tokens":2},"completion_tokens_details":{"reasoning_tokens":1}}}"#,
+        r#"{"id":"r4","created_at":1,"status":"failed","model":"m","text":{"format":{"type":"json_object"}},"reasoning":{}}"#,
+        r#"{"id":"r5","created_at":1,"status":"cancelled","model":"m","text":{"format":{"type":"json_schema","name":"bare","schema":{}}}}"#,
+        r#"{"id":"r6","created_at":1,"status":"completed","model":"m","tool_choice":{"type":"function","name":"f1"},"tools":[{"type":"function","name":"f1","parameters":null,"defer_loading":true},{"type":"computer"}]}"#,
+        r#"{"id":"r7","created_at":1,"status":"completed","model":"m","output":[{"type":"message","id":"m1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hi","annotations":[{"type":"url_citation","url":"https://e","title":"E","start_index":0,"end_index":2}]}]},{"type":"reasoning","id":"rs3","summary":[],"content":[{"type":"reasoning_text","text":"raw"}]},{"type":"computer_call_output","call_id":"c1","output":{"type":"computer_screenshot","image_url":"https://e"}}]}"#,
+    ];
+    for raw in response_cases {
+        let resp: ResponsesResponse = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            events(&resp),
+            zst_events(&resp),
+            "staged vs zst Serde events diverged for {raw}"
+        );
+        let s = serde_json::to_string(&resp).unwrap();
+        assert_eq!(s.as_bytes(), serde_json::to_vec(&resp).unwrap().as_slice());
+        let val = serde_json::to_value(&resp).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&s).unwrap(), val);
+        let mut pretty = Vec::new();
+        serde_json::to_writer_pretty(&mut pretty, &resp).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&pretty).unwrap(),
+            val
+        );
+    }
+}
+
+#[test]
+fn response_input_deserialize_covers_strings_items_size_hint_cap_and_error_paths() {
+    use serde::{
+        de::{
+            value::Error as DeValueError, DeserializeSeed, Deserializer, Error as DeError,
+            SeqAccess, Visitor,
+        },
+        Deserialize,
+    };
+
+    let borrowed: ResponseInput =
+        serde_json::from_str(r#""plain text""#).expect("borrowed string deserializes");
+    assert!(matches!(borrowed, ResponseInput::Text(ref s) if s == "plain text"));
+
+    let escaped: ResponseInput =
+        serde_json::from_str(r#""line1\n\"line2\"""#).expect("escaped string deserializes");
+    assert!(matches!(escaped, ResponseInput::Text(ref s) if s == "line1\n\"line2\""));
+
+    let owned: ResponseInput =
+        serde_json::from_value(json!("owned text")).expect("owned Value string deserializes");
+    assert!(matches!(owned, ResponseInput::Text(ref s) if s == "owned text"));
+
+    let empty: ResponseInput = serde_json::from_str("[]").expect("empty array deserializes");
+    match empty {
+        ResponseInput::Items(items) => {
+            assert!(items.is_empty());
+            assert_eq!(items.capacity(), 0);
+        }
+        ResponseInput::Text(_) => panic!("expected empty items"),
+    }
+
+    let multi: ResponseInput = serde_json::from_str(
+        r#"[
+            {"role":"user","content":"hi"},
+            {"type":"item_reference","id":"item_1"},
+            {"type":"function_call","call_id":"c1","name":"f","arguments":"{}"},
+            {"type":"function_call_output","call_id":"c1","output":"ok"}
+        ]"#,
+    )
+    .expect("multi-item array deserializes");
+    assert!(matches!(multi, ResponseInput::Items(ref items) if items.len() == 4));
+
+    for bad in ["null", "true", "42", "-7", "1.5", "{}"] {
+        let err = serde_json::from_str::<ResponseInput>(bad)
+            .expect_err("non-string non-array input must fail")
+            .to_string();
+        assert!(
+            err.contains("expected a string or an array of input items"),
+            "unexpected error for {bad}: {err}"
+        );
+    }
+
+    for malformed in [
+        r#"[{"role":"user","content":1e400}]"#,
+        r#"[{"role":"user","content":"\udc00"}]"#,
+        r#"[{"role":"user","content":"ok"}, 1e400]"#,
+    ] {
+        assert!(
+            serde_json::from_str::<ResponseInput>(malformed).is_err(),
+            "malformed JSON must fail: {malformed}"
+        );
+    }
+
+    #[cfg(feature = "axum")]
+    {
+        use axum::{
+            body::{to_bytes, Body},
+            extract::FromRequest,
+            http::{Request, StatusCode},
+        };
+        use openai_protocol::validated::ValidatedJson;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime builds");
+        let req = Request::builder()
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"model":"m","input":[{"role":"user","content":"ok"},{"type":"message","role":"user","content":[{"type":"unknown_part","text":"x"}]}]}"#,
+            ))
+            .expect("request builds");
+        let resp = rt
+            .block_on(ValidatedJson::<ResponsesRequest>::from_request(req, &()))
+            .err()
+            .expect("invalid second item must return 400");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = rt
+            .block_on(to_bytes(resp.into_body(), usize::MAX))
+            .expect("body reads");
+        let err_json: serde_json::Value = serde_json::from_slice(&body).expect("error JSON parses");
+        assert_eq!(
+            err_json["error"]["param"].as_str(),
+            Some("input[1].content[0].type")
+        );
+    }
+
+    struct HugeHintSeq {
+        remaining: usize,
+        hint: usize,
+    }
+
+    impl<'de> SeqAccess<'de> for HugeHintSeq {
+        type Error = DeValueError;
+
+        fn next_element_seed<T: DeserializeSeed<'de>>(
+            &mut self,
+            seed: T,
+        ) -> Result<Option<T::Value>, Self::Error> {
+            if self.remaining == 0 {
+                return Ok(None);
+            }
+            self.remaining -= 1;
+            let item = json!({"role": "user", "content": "hi"});
+            seed.deserialize(item).map(Some).map_err(DeError::custom)
+        }
+
+        fn size_hint(&self) -> Option<usize> {
+            Some(self.hint)
+        }
+    }
+
+    struct HugeHintSeqDe(HugeHintSeq);
+
+    impl<'de> Deserializer<'de> for HugeHintSeqDe {
+        type Error = DeValueError;
+
+        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            visitor.visit_seq(self.0)
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map struct enum identifier ignored_any
+        }
+    }
+
+    let cap_limit = 4096 / size_of::<ResponseInputOutputItem>();
+    for (count, hint) in [(0, usize::MAX), (1, usize::MAX), (1, 1_000_000)] {
+        let parsed = ResponseInput::deserialize(HugeHintSeqDe(HugeHintSeq {
+            remaining: count,
+            hint,
+        }))
+        .expect("huge size_hint sequence deserializes safely");
+        match parsed {
+            ResponseInput::Items(items) => {
+                assert_eq!(items.len(), count);
+                if count == 0 {
+                    assert_eq!(items.capacity(), 0);
+                } else {
+                    assert!(
+                        items.capacity() <= cap_limit,
+                        "capacity {} exceeded 4096 B cap ({cap_limit} items)",
+                        items.capacity()
+                    );
+                }
+            }
+            ResponseInput::Text(_) => panic!("expected items"),
+        }
+    }
+}
+
+#[test]
+fn responses_input_item_validation_preserves_role_content_and_additional_tools_errors() {
+    for role in ["user", "assistant", "system", "developer"] {
+        validate_input_message_role(role).expect("valid role accepted");
+    }
+    for bad in ["", "USER", "tool", "root", "user "] {
+        let err = validate_input_message_role(bad).unwrap_err();
+        assert_eq!(err.code, "invalid_value");
+        assert_eq!(
+            err.message.as_deref(),
+            Some(
+                format!(
+                    "Invalid value: '{bad}'. Supported values are: 'assistant', 'system', 'developer', and 'user'."
+                )
+                .as_str()
+            )
+        );
+    }
+
+    let bad_role_empty: ResponsesRequest = serde_json::from_value(json!({
+        "model": "m",
+        "input": [{"type": "message", "role": "bad", "content": ""}]
+    }))
+    .unwrap();
+    let errs = bad_role_empty.validate().unwrap_err();
+    assert_eq!(errs.field_errors()["input"][0].code, "invalid_value");
+
+    let empty_content: ResponsesRequest = serde_json::from_value(json!({
+        "model": "m",
+        "input": [
+            {"type": "message", "role": "user", "content": "ok"},
+            {"type": "message", "role": "developer", "content": []}
+        ]
+    }))
+    .unwrap();
+    let errs = empty_content.validate().unwrap_err();
+    assert_eq!(
+        errs.field_errors()["input"][0].code,
+        "message_content_empty"
+    );
+    assert_eq!(
+        errs.field_errors()["input"][0].message.as_deref(),
+        Some("Message content parts cannot be empty")
+    );
+
+    let typed_empty_msg: ResponsesRequest = serde_json::from_value(json!({
+        "model": "m",
+        "input": [
+            {"type": "message", "id": "msg_1", "role": "user", "content": []}
+        ]
+    }))
+    .unwrap();
+    let errs = typed_empty_msg.validate().unwrap_err();
+    assert_eq!(
+        errs.field_errors()["input"][0].code,
+        "message_content_empty"
+    );
+    assert_eq!(
+        errs.field_errors()["input"][0].message.as_deref(),
+        Some("Message content cannot be empty")
+    );
+
+    let ok_tool: ResponseTool = serde_json::from_value(json!({
+        "type": "function",
+        "name": "f",
+        "parameters": {"type": "object"}
+    }))
+    .unwrap();
+    let bad_tool: ResponseTool = serde_json::from_value(json!({
+        "type": "function",
+        "name": "f",
+        "parameters": 123
+    }))
+    .unwrap();
+    let msg_item: ResponseInputOutputItem =
+        serde_json::from_value(json!({"type": "message", "role": "user", "content": "ok"}))
+            .unwrap();
+
+    let mut req: ResponsesRequest = serde_json::from_str(r#"{"model":"m","input":"x"}"#).unwrap();
+    req.input = ResponseInput::Items(vec![
+        msg_item.clone(),
+        ResponseInputOutputItem::AdditionalTools {
+            id: None,
+            role: Some("user".to_string()),
+            tools: vec![ok_tool.clone()],
+        },
+    ]);
+    req.validate()
+        .expect("valid AdditionalTools item validates");
+
+    req.input = ResponseInput::Items(vec![
+        msg_item.clone(),
+        ResponseInputOutputItem::AdditionalTools {
+            id: None,
+            role: Some("user".to_string()),
+            tools: vec![bad_tool.clone()],
+        },
+    ]);
+    let errs = req.validate().unwrap_err();
+    assert_eq!(
+        errs.field_errors()["input"][0].message.as_deref(),
+        Some("Invalid type for 'input[1].tools[0].parameters': expected an object, but got a number instead.")
+    );
+
+    req.input = ResponseInput::Items(vec![
+        msg_item,
+        ResponseInputOutputItem::AdditionalTools {
+            id: None,
+            role: Some("user".to_string()),
+            tools: vec![ok_tool],
+        },
+        ResponseInputOutputItem::AdditionalTools {
+            id: None,
+            role: Some("user".to_string()),
+            tools: vec![bad_tool],
+        },
+    ]);
+    let errs = req.validate().unwrap_err();
+    assert_eq!(
+        errs.field_errors()["input"][0].message.as_deref(),
+        Some("Invalid type for 'input[2].tools[0].parameters': expected an object, but got a number instead.")
+    );
+}
+
+#[test]
+fn responses_request_in_place_visitor_preserves_defaults_cross_loop_duplicates_and_seq_form() {
+    // Minimal wire defaults (matching temperature: Some(1.0) vs Default::default() None).
+    let minimal: ResponsesRequest = serde_json::from_str(r#"{"model":"m","input":"hi"}"#).unwrap();
+    assert_eq!(minimal.model, "m");
+    assert!(matches!(minimal.input, ResponseInput::Text(ref t) if t == "hi"));
+    assert_eq!(minimal.temperature, Some(1.0));
+    assert_eq!(minimal.top_k, -1);
+    assert_eq!(minimal.min_p, 0.0);
+    assert_eq!(minimal.repetition_penalty, 1.0);
+    assert_eq!(minimal.priority, 0);
+    assert_eq!(ResponsesRequest::default().temperature, None);
+
+    // Explicit null overrides wire default temperature, and escaped hot keys parse via visit_str.
+    let explicit_null: ResponsesRequest =
+        serde_json::from_str(r#"{"\u006dodel":"m","\u0069nput":"hi","temperature":null}"#).unwrap();
+    assert_eq!(explicit_null.temperature, None);
+    let from_val: ResponsesRequest =
+        serde_json::from_value(json!({"input": "hi", "model": "m", "temperature": 0.25})).unwrap();
+    assert_eq!(from_val.temperature, Some(0.25));
+
+    // Cross-loop duplicate refusals across fast visit_map -> finish_responses_request_with_optional_fields handoff.
+    for (body, expected_field) in [
+        (
+            r#"{"model":"m","temperature":0.5,"model":"m2","input":"hi"}"#,
+            "model",
+        ),
+        (
+            r#"{"input":"a","temperature":0.5,"input":"b","model":"m"}"#,
+            "input",
+        ),
+        (
+            r#"{"temperature":0.5,"model":"m","temperature":0.6,"input":"hi"}"#,
+            "temperature",
+        ),
+        (r#"{"model":"m","model":"m2","input":"hi"}"#, "model"),
+        (r#"{"input":"a","input":"b","model":"m"}"#, "input"),
+    ] {
+        let err = serde_json::from_str::<ResponsesRequest>(body)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("duplicate field `{expected_field}`")),
+            "{body}: got {err}"
+        );
+    }
+
+    // Missing required fields both before and after optional fields, and unknown field denial.
+    for (body, needle) in [
+        (r#"{"model":"m"}"#, "missing field `input`"),
+        (r#"{"input":"hi"}"#, "missing field `model`"),
+        (
+            r#"{"model":"m","temperature":0.5}"#,
+            "missing field `input`",
+        ),
+        (
+            r#"{"input":"hi","temperature":0.5}"#,
+            "missing field `model`",
+        ),
+        (
+            r#"{"model":"m","input":"hi","bogus":1}"#,
+            "unknown field `bogus`",
+        ),
+        (
+            r#"{"bogus":1,"model":"m","input":"hi"}"#,
+            "unknown field `bogus`",
+        ),
+    ] {
+        let err = serde_json::from_str::<ResponsesRequest>(body)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(needle), "{body}: expected {needle}, got {err}");
+    }
+
+    // Sequence form writes directly in place with default tail fields omitted.
+    let seq_arr = json!([
+        null, null, "hello", null, null, null, null, "m", null, null, null, null, null, null, null,
+        0.5, null, null, null, null, null, null, null, null, 0, null, null, null, null, null, null,
+        null, null, null
+    ]);
+    let from_seq: ResponsesRequest = serde_json::from_value(seq_arr).unwrap();
+    assert_eq!(from_seq.model, "m");
+    assert!(matches!(from_seq.input, ResponseInput::Text(ref t) if t == "hello"));
+    assert_eq!(from_seq.temperature, Some(0.5));
+    assert_eq!(from_seq.top_k, -1);
+    assert_eq!(from_seq.repetition_penalty, 1.0);
 }

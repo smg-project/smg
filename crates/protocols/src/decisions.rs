@@ -5,18 +5,24 @@
 //!
 //! Reference: <https://developers.openai.com/api/reference/resources/decisions/methods/create>
 
-use serde::{Deserialize, Deserializer, Serialize};
+use std::fmt;
+
+use serde::{de, ser::SerializeStruct, Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 use validator::{Validate, ValidationError, ValidationErrors};
 
 use crate::{
-    common::{invalid, validate_batch_len, GenerationRequest},
+    common::{
+        insert_other, invalid, read_direct, read_once, req_field, validate_batch_len, DirectSeq,
+        FastUnion, GenerationRequest, TaggedFields, MAX_BATCH_PROMPTS,
+    },
+    kind_read::KEY as Key,
     validated::Normalizable,
 };
 
 /// A non-streaming request to classify or score shared text/image evidence.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct DecisionsRequest {
     pub model: String,
     pub input: DecisionInput,
@@ -24,6 +30,41 @@ pub struct DecisionsRequest {
     pub safety_identifier: Option<String>,
     #[serde(flatten)]
     pub other: Map<String, Value>,
+}
+
+impl<'de> Deserialize<'de> for DecisionsRequest {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> de::Visitor<'de> for V {
+            type Value = DecisionsRequest;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("struct DecisionsRequest")
+            }
+            fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> {
+                let (mut model, mut input, mut qs) = (None, None, None);
+                let (mut sid, mut other) = (None::<Option<String>>, Map::new());
+                while let Some(key) = m.next_key_seed(Key)? {
+                    let inp = FastUnion(DecisionInput::Text, DecisionInput::Messages, None);
+                    let qs_seed = DirectSeq::<QFields>::default();
+                    match key.as_ref() {
+                        "model" => read_once(&mut model, "model", &mut m)?,
+                        "input" => read_direct(&mut input, "input", &mut m, inp)?,
+                        "questions" => read_direct(&mut qs, "questions", &mut m, qs_seed)?,
+                        "safety_identifier" => read_once(&mut sid, "safety_identifier", &mut m)?,
+                        _ => insert_other(&mut other, key, &mut m)?,
+                    }
+                }
+                Ok(DecisionsRequest {
+                    model: req_field(model, "model")?,
+                    input: req_field(input, "input")?,
+                    questions: req_field(qs, "questions")?,
+                    safety_identifier: sid.flatten(),
+                    other,
+                })
+            }
+        }
+        d.deserialize_map(V)
+    }
 }
 
 impl Normalizable for DecisionsRequest {}
@@ -163,11 +204,21 @@ pub enum DecisionImageDetail {
 }
 
 /// Typed choice values: boolean `true` differs from the string `"true"`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum DecisionValue {
     String(String),
     Boolean(bool),
+}
+
+impl Serialize for DecisionValue {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::String(value) => serializer.serialize_str(value),
+            Self::Boolean(value) => serializer.serialize_bool(*value),
+        }
+    }
 }
 
 #[serde_with::skip_serializing_none]
@@ -200,6 +251,66 @@ pub enum DecisionQuestion {
         #[serde(flatten)]
         other: Map<String, Value>,
     },
+}
+
+#[derive(Default)]
+struct QFields {
+    instructions: Option<String>,
+    name: Option<String>,
+    choices: Option<Vec<DecisionChoice>>,
+    levels: Option<Vec<DecisionScoreLevel>>,
+    other: Map<String, Value>,
+}
+
+impl TaggedFields for QFields {
+    type Output = DecisionQuestion;
+    const VARIANTS: &'static [&'static str] = &["predicate", "choice", "score"];
+
+    fn should_defer(key: &str, d: bool) -> bool {
+        matches!(key, "choices" | "levels") || (d && !matches!(key, "instructions" | "name"))
+    }
+
+    fn apply<'de, A: de::MapAccess<'de>>(
+        &mut self,
+        kind: Option<usize>,
+        key: std::borrow::Cow<'de, str>,
+        map: &mut A,
+    ) -> Result<(), A::Error> {
+        match (kind, key.as_ref()) {
+            (_, "instructions") => read_once(&mut self.instructions, "instructions", map)?,
+            (_, "name") => read_once(&mut self.name, "name", map)?,
+            (Some(1), "choices") => read_once(&mut self.choices, "choices", map)?,
+            (Some(2), "levels") => read_once(&mut self.levels, "levels", map)?,
+            _ => insert_other(&mut self.other, key, map)?,
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn finish<E: de::Error>(self, kind: usize) -> Result<DecisionQuestion, E> {
+        use DecisionQuestion::{Choice, Predicate, Score};
+        let instructions = req_field(self.instructions, "instructions")?;
+        let (name, other) = (self.name, self.other);
+        Ok(match kind {
+            0 => Predicate {
+                instructions,
+                name,
+                other,
+            },
+            1 => Choice {
+                instructions,
+                name,
+                choices: req_field(self.choices, "choices")?,
+                other,
+            },
+            _ => Score {
+                instructions,
+                name,
+                levels: req_field(self.levels, "levels")?,
+                other,
+            },
+        })
+    }
 }
 
 impl DecisionQuestion {
@@ -251,65 +362,128 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
+const MAX_MODEL_CHARS: usize = 1_048_576;
+const MAX_SAFETY_IDENTIFIER_CHARS: usize = 128;
+const MAX_INPUT_TEXT_CHARS: usize = 10_485_760;
+const MAX_IMAGE_URL_CHARS: usize = 1_073_741_824;
+const MAX_IMAGES_PER_REQUEST: usize = 128;
+
 impl Validate for DecisionsRequest {
+    #[inline]
     fn validate(&self) -> Result<(), ValidationErrors> {
-        let mut errors = ValidationErrors::new();
-        if let Err(error) = check_length(&self.model, 1_048_576) {
-            errors.add("model", error);
+        let mut errors = None;
+        if !is_length_ok(&self.model, MAX_MODEL_CHARS) {
+            record_length_error(&mut errors, "model", MAX_MODEL_CHARS);
         }
         if let Some(identifier) = &self.safety_identifier {
-            if let Err(error) = check_length(identifier, 128) {
-                errors.add("safety_identifier", error);
+            if !is_length_ok(identifier, MAX_SAFETY_IDENTIFIER_CHARS) {
+                record_length_error(
+                    &mut errors,
+                    "safety_identifier",
+                    MAX_SAFETY_IDENTIFIER_CHARS,
+                );
             }
         }
-        if let Err(error) = validate_input(&self.input) {
-            errors.add("input", error);
-        }
-        if let Err(error) = validate_questions(&self.questions) {
-            errors.add("questions", error);
-        }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors)
+        validate_input(&self.input, &mut errors);
+        validate_questions(&self.questions, &mut errors);
+        match errors {
+            None => Ok(()),
+            Some(errors) => Err(errors),
         }
     }
 }
 
-fn check_length(value: &str, max: usize) -> Result<(), ValidationError> {
-    if value.len() > max && value.chars().take(max + 1).count() > max {
-        return Err(invalid(
-            "length",
-            format!("must be at most {max} characters"),
-        ));
-    }
-    Ok(())
+#[cold]
+#[inline(never)]
+fn record_error(
+    errors: &mut Option<ValidationErrors>,
+    field: &'static str,
+    error: ValidationError,
+) {
+    errors
+        .get_or_insert_with(ValidationErrors::new)
+        .add(field, error);
 }
 
-fn validate_input(input: &DecisionInput) -> Result<(), ValidationError> {
-    let messages = match input {
-        DecisionInput::Text(text) => return check_length(text, 10_485_760),
-        DecisionInput::Messages(messages) => messages,
-    };
+#[cold]
+#[inline(never)]
+fn record_length_error(errors: &mut Option<ValidationErrors>, field: &'static str, max: usize) {
+    record_error(
+        errors,
+        field,
+        invalid("length", format!("must be at most {max} characters")),
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn record_batch_len_error(errors: &mut Option<ValidationErrors>, len: usize) {
+    if let Err(error) = validate_batch_len("questions", len) {
+        record_error(errors, "questions", error);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn is_length_ok_slow(value: &str, max: usize) -> bool {
+    value.chars().take(max + 1).count() <= max
+}
+
+#[inline(always)]
+fn is_length_ok(value: &str, max: usize) -> bool {
+    value.len() <= max || is_length_ok_slow(value, max)
+}
+
+#[inline]
+fn validate_input(input: &DecisionInput, errors: &mut Option<ValidationErrors>) {
+    match input {
+        DecisionInput::Text(text) => {
+            if !is_length_ok(text, MAX_INPUT_TEXT_CHARS) {
+                record_length_error(errors, "input", MAX_INPUT_TEXT_CHARS);
+            }
+        }
+        DecisionInput::Messages(messages) => validate_input_messages(messages, errors),
+    }
+}
+
+#[inline(never)]
+fn validate_input_messages(
+    messages: &[DecisionInputMessage],
+    errors: &mut Option<ValidationErrors>,
+) {
     let mut image_count = 0;
     for message in messages {
         if let DecisionInputContent::Text(text) = &message.content {
-            check_length(text, 10_485_760)?;
+            if !is_length_ok(text, MAX_INPUT_TEXT_CHARS) {
+                record_length_error(errors, "input", MAX_INPUT_TEXT_CHARS);
+                return;
+            }
         } else if let DecisionInputContent::Parts(parts) = &message.content {
             for part in parts {
                 match part {
                     DecisionInputPart::InputText { text, .. } => {
-                        check_length(text, 10_485_760)?;
+                        if !is_length_ok(text, MAX_INPUT_TEXT_CHARS) {
+                            record_length_error(errors, "input", MAX_INPUT_TEXT_CHARS);
+                            return;
+                        }
                     }
                     DecisionInputPart::InputImage { image_url, .. } => {
                         image_count += 1;
-                        if image_count > 128 {
-                            return Err(invalid(
-                                "too_many_images",
-                                "at most 128 images are allowed per request",
-                            ));
+                        if image_count > MAX_IMAGES_PER_REQUEST {
+                            record_error(
+                                errors,
+                                "input",
+                                invalid(
+                                    "too_many_images",
+                                    "at most 128 images are allowed per request",
+                                ),
+                            );
+                            return;
                         }
-                        check_length(image_url, 1_073_741_824)?;
+                        if !is_length_ok(image_url, MAX_IMAGE_URL_CHARS) {
+                            record_length_error(errors, "input", MAX_IMAGE_URL_CHARS);
+                            return;
+                        }
                         let valid = image_url.split_once(',').is_some_and(|(header, data)| {
                             !data.is_empty()
                                 && header.strip_prefix("data:image/").is_some_and(|format| {
@@ -319,52 +493,73 @@ fn validate_input(input: &DecisionInput) -> Result<(), ValidationError> {
                                 })
                         });
                         if !valid {
-                            return Err(invalid(
-                                "invalid_image_url",
-                                "images must be inline base64 image data URLs",
-                            ));
+                            record_error(
+                                errors,
+                                "input",
+                                invalid(
+                                    "invalid_image_url",
+                                    "images must be inline base64 image data URLs",
+                                ),
+                            );
+                            return;
                         }
                     }
                 }
             }
         }
     }
-    Ok(())
 }
 
 /// Each question is scored as a prompt of its own, so the questions of one
 /// request are held to the bound of a batch of prompts.
-fn validate_questions(questions: &[DecisionQuestion]) -> Result<(), ValidationError> {
-    validate_batch_len("questions", questions.len())?;
+#[inline]
+fn validate_questions(questions: &[DecisionQuestion], errors: &mut Option<ValidationErrors>) {
+    if questions.len() > MAX_BATCH_PROMPTS {
+        record_batch_len_error(errors, questions.len());
+        return;
+    }
     for question in questions {
-        check_length(question.instructions(), 1_048_576)?;
-        if let Some(name) = question.name() {
-            check_length(name, 1_048_576)?;
+        if !is_length_ok(question.instructions(), MAX_MODEL_CHARS)
+            || question
+                .name()
+                .is_some_and(|name| !is_length_ok(name, MAX_MODEL_CHARS))
+        {
+            record_length_error(errors, "questions", MAX_MODEL_CHARS);
+            return;
         }
         match question {
             DecisionQuestion::Predicate { .. } => {}
             DecisionQuestion::Choice { choices, .. } => {
                 for choice in choices {
-                    if let Some(description) = &choice.description {
-                        check_length(description, 1_048_576)?;
+                    if choice
+                        .description
+                        .as_deref()
+                        .is_some_and(|d| !is_length_ok(d, MAX_MODEL_CHARS))
+                    {
+                        record_length_error(errors, "questions", MAX_MODEL_CHARS);
+                        return;
                     }
                 }
             }
             DecisionQuestion::Score { levels, .. } => {
                 for level in levels {
-                    check_length(&level.label, 1_048_576)?;
-                    if let Some(description) = &level.description {
-                        check_length(description, 1_048_576)?;
+                    if !is_length_ok(&level.label, MAX_MODEL_CHARS)
+                        || level
+                            .description
+                            .as_deref()
+                            .is_some_and(|d| !is_length_ok(d, MAX_MODEL_CHARS))
+                    {
+                        record_length_error(errors, "questions", MAX_MODEL_CHARS);
+                        return;
                     }
                 }
             }
         }
     }
-    Ok(())
 }
 
 /// Ordered answers and usage returned by the Decisions endpoint.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct DecisionResponse {
     pub model: String,
     pub answers: Vec<DecisionAnswer>,
@@ -372,7 +567,7 @@ pub struct DecisionResponse {
 }
 
 /// An answer's name is always serialized, including `null` for unnamed questions.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DecisionAnswer {
     Predicate {
@@ -409,13 +604,13 @@ fn nullable_name_schema(generator: &mut schemars::SchemaGenerator) -> schemars::
     generator.subschema_for::<Option<String>>()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct DecisionChoiceProbability {
     pub value: DecisionValue,
     pub probability: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct DecisionScoreProbability {
     pub value: i64,
     pub label: String,
@@ -423,7 +618,7 @@ pub struct DecisionScoreProbability {
 }
 
 /// Decisions usage includes cache writes, unlike the Responses usage schema.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct DecisionUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -432,13 +627,173 @@ pub struct DecisionUsage {
     pub output_tokens_details: DecisionOutputTokensDetails,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct DecisionInputTokensDetails {
     pub cached_tokens: u64,
     pub cache_write_tokens: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct DecisionOutputTokensDetails {
     pub reasoning_tokens: u64,
+}
+
+#[repr(transparent)]
+struct SerSlot<'a, const SLOT: u8, T: ?Sized>(&'a T);
+
+impl<const SLOT: u8, T: Serialize + ?Sized> Serialize for SerSlot<'_, SLOT, T> {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl Serialize for DecisionResponse {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            model,
+            answers,
+            usage,
+        } = self;
+        let mut state = serializer.serialize_struct("DecisionResponse", 3)?;
+        state.serialize_field("model", &SerSlot::<0, str>(model.as_str()))?;
+        state.serialize_field(
+            "answers",
+            &SerSlot::<1, [DecisionAnswer]>(answers.as_slice()),
+        )?;
+        state.serialize_field("usage", &SerSlot::<2, _>(usage))?;
+        state.end()
+    }
+}
+
+impl Serialize for DecisionAnswer {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Predicate { name, probability } => {
+                let mut state = serializer.serialize_struct("DecisionAnswer", 3)?;
+                state.serialize_field("type", &SerSlot::<10, str>("predicate"))?;
+                state.serialize_field("name", &SerSlot::<11, _>(name))?;
+                state.serialize_field("probability", &SerSlot::<12, _>(probability))?;
+                state.end()
+            }
+            Self::Choice {
+                name,
+                choice,
+                confidence,
+                probabilities,
+            } => {
+                let mut state = serializer.serialize_struct("DecisionAnswer", 5)?;
+                state.serialize_field("type", &SerSlot::<13, str>("choice"))?;
+                state.serialize_field("name", &SerSlot::<14, _>(name))?;
+                state.serialize_field("choice", &SerSlot::<15, _>(choice))?;
+                state.serialize_field("confidence", &SerSlot::<16, _>(confidence))?;
+                state.serialize_field(
+                    "probabilities",
+                    &SerSlot::<17, [DecisionChoiceProbability]>(probabilities.as_slice()),
+                )?;
+                state.end()
+            }
+            Self::Score {
+                name,
+                score,
+                confidence,
+                probabilities,
+            } => {
+                let mut state = serializer.serialize_struct("DecisionAnswer", 5)?;
+                state.serialize_field("type", &SerSlot::<18, str>("score"))?;
+                state.serialize_field("name", &SerSlot::<19, _>(name))?;
+                state.serialize_field("score", &SerSlot::<20, _>(score))?;
+                state.serialize_field("confidence", &SerSlot::<21, _>(confidence))?;
+                state.serialize_field(
+                    "probabilities",
+                    &SerSlot::<22, [DecisionScoreProbability]>(probabilities.as_slice()),
+                )?;
+                state.end()
+            }
+            Self::Refusal { name } => {
+                let mut state = serializer.serialize_struct("DecisionAnswer", 2)?;
+                state.serialize_field("type", &SerSlot::<23, str>("refusal"))?;
+                state.serialize_field("name", &SerSlot::<24, _>(name))?;
+                state.end()
+            }
+        }
+    }
+}
+
+impl Serialize for DecisionChoiceProbability {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self { value, probability } = self;
+        let mut state = serializer.serialize_struct("DecisionChoiceProbability", 2)?;
+        state.serialize_field("value", &SerSlot::<30, _>(value))?;
+        state.serialize_field("probability", &SerSlot::<31, _>(probability))?;
+        state.end()
+    }
+}
+
+impl Serialize for DecisionScoreProbability {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            value,
+            label,
+            probability,
+        } = self;
+        let mut state = serializer.serialize_struct("DecisionScoreProbability", 3)?;
+        state.serialize_field("value", &SerSlot::<32, _>(value))?;
+        state.serialize_field("label", &SerSlot::<33, str>(label.as_str()))?;
+        state.serialize_field("probability", &SerSlot::<34, _>(probability))?;
+        state.end()
+    }
+}
+
+impl Serialize for DecisionUsage {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            input_tokens,
+            output_tokens,
+            total_tokens,
+            input_tokens_details,
+            output_tokens_details,
+        } = self;
+        let mut state = serializer.serialize_struct("DecisionUsage", 5)?;
+        state.serialize_field("input_tokens", &SerSlot::<40, _>(input_tokens))?;
+        state.serialize_field("output_tokens", &SerSlot::<41, _>(output_tokens))?;
+        state.serialize_field("total_tokens", &SerSlot::<42, _>(total_tokens))?;
+        state.serialize_field(
+            "input_tokens_details",
+            &SerSlot::<43, _>(input_tokens_details),
+        )?;
+        state.serialize_field(
+            "output_tokens_details",
+            &SerSlot::<44, _>(output_tokens_details),
+        )?;
+        state.end()
+    }
+}
+
+impl Serialize for DecisionInputTokensDetails {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            cached_tokens,
+            cache_write_tokens,
+        } = self;
+        let mut state = serializer.serialize_struct("DecisionInputTokensDetails", 2)?;
+        state.serialize_field("cached_tokens", &SerSlot::<45, _>(cached_tokens))?;
+        state.serialize_field("cache_write_tokens", &SerSlot::<46, _>(cache_write_tokens))?;
+        state.end()
+    }
+}
+
+impl Serialize for DecisionOutputTokensDetails {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self { reasoning_tokens } = self;
+        let mut state = serializer.serialize_struct("DecisionOutputTokensDetails", 1)?;
+        state.serialize_field("reasoning_tokens", &SerSlot::<47, _>(reasoning_tokens))?;
+        state.end()
+    }
 }

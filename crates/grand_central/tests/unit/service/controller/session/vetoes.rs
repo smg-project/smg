@@ -1,11 +1,7 @@
-//! A gateway's vetoes: those a frame sets or lifts, those its hello lists, and their ceilings.
-
 use super::*;
 
 const NO_KIND: &str = "GatewayVeto names no kind: KIND_UNSPECIFIED is not a veto";
 
-/// The frame's arm: a duration sets its kind's veto, `clear` or a zero
-/// duration lifts it, and a veto of no kind ends the session by name.
 #[tokio::test]
 async fn a_veto_frame_sets_its_kinds_veto_and_a_clear_or_a_zero_duration_lifts_it() {
     let mut bed = bed(PATIENT).await;
@@ -18,7 +14,6 @@ async fn a_veto_frame_sets_its_kinds_veto_and_a_clear_or_a_zero_duration_lifts_i
     shows(&bed, w, true).await;
     session.send(veto(w, 1, MINUTE, true)).await;
     shows(&bed, w, false).await;
-    // A kind this build has no name for, lifted by a zero duration.
     session.send(veto(w, 9, MINUTE, false)).await;
     shows(&bed, w, true).await;
     session.send(veto(w, 9, 0, false)).await;
@@ -32,8 +27,6 @@ async fn a_veto_frame_sets_its_kinds_veto_and_a_clear_or_a_zero_duration_lifts_i
     assert!(!vetoed(&bed, w), "a veto of no kind is not kept");
 }
 
-/// A frame that meets a closed fence is not applied: the session ends
-/// with its `NotLeader` and the store shows no veto.
 #[tokio::test]
 async fn a_veto_that_meets_a_closed_fence_is_not_applied() {
     let mut bed = bed(PATIENT).await;
@@ -42,8 +35,6 @@ async fn a_veto_that_meets_a_closed_fence_is_not_applied() {
     let mut session = open(bed.addr).await;
     session.welcomed(1).await;
 
-    // The lease is given up and no step is published: the frame itself
-    // meets the fence.
     assert!(bed.elector.release().expect("the release"));
     session.send(veto(w, 1, MINUTE, false)).await;
     assert_eq!(session.frame().await, not_leader(2, 1, ""));
@@ -51,9 +42,6 @@ async fn a_veto_that_meets_a_closed_fence_is_not_applied() {
     assert!(!vetoed(&bed, w));
 }
 
-/// A gateway's vetoes ride its `Hello` and are held before the
-/// `Welcome` leaves. A list that miscounts, or holds a veto of no kind,
-/// refuses the `Hello` whole.
 #[tokio::test]
 async fn a_hellos_vetoes_are_held_before_the_welcome_and_a_malformed_list_refuses_it() {
     let mut bed = bed(PATIENT).await;
@@ -78,8 +66,6 @@ async fn a_hellos_vetoes_are_held_before_the_welcome_and_a_malformed_list_refuse
         )
     };
 
-    // One veto more than a list holds, and one kind more than a worker
-    // holds: each is one more than a ceiling of the controller's.
     let over = u32::try_from(LISTED_MAX + 1).expect("a small number");
     let long = (0..u64::from(over))
         .map(|n| assertion(WorkerId(1_000 + n), 1, MINUTE))
@@ -116,8 +102,6 @@ async fn a_hellos_vetoes_are_held_before_the_welcome_and_a_malformed_list_refuse
         assert!(!bed.present(Instant::now()), "and no presence is made");
     }
 
-    // One veto the controller holds, one on a worker it holds no row
-    // for, one with nothing remaining.
     let mut session = open(bed.addr).await;
     let list = vec![
         assertion(w, 1, MINUTE),
@@ -130,11 +114,9 @@ async fn a_hellos_vetoes_are_held_before_the_welcome_and_a_malformed_list_refuse
         other => panic!("a Welcome answers a Hello: {other:?}"),
     };
     assert_eq!(welcome.vetoes_restored, 1);
-    // No wait: the veto was held before the Welcome left.
     assert!(vetoed(&bed, w));
 }
 
-/// A `Hello` of [`GATEWAY`] that lists `vetoes`, counted right.
 fn hello_listing(vetoes: Vec<proto::VetoAssertion>) -> proto::GatewayFrame {
     frame(
         0,
@@ -149,9 +131,6 @@ fn hello_listing(vetoes: Vec<proto::VetoAssertion>) -> proto::GatewayFrame {
     )
 }
 
-/// An entry with nothing remaining is no veto: it takes no place among
-/// a worker's kinds. A ceiling of kinds that stand and one more that
-/// ran out are a list the controller holds.
 #[tokio::test]
 async fn a_hellos_entry_with_nothing_remaining_takes_no_place_among_a_workers_kinds() {
     let mut bed = bed(PATIENT).await;
@@ -182,9 +161,6 @@ async fn a_hellos_entry_with_nothing_remaining_takes_no_place_among_a_workers_ki
     );
 }
 
-/// A gateway holds a ceiling of vetoes, what its `Hello` lists whole:
-/// the frame that would set one more ends the session by name, and
-/// nothing of it is written.
 #[tokio::test]
 async fn a_veto_of_one_more_than_a_gateway_holds_ends_the_session_by_name() {
     let mut bed = bed(PATIENT).await;
@@ -223,8 +199,6 @@ async fn a_veto_of_one_more_than_a_gateway_holds_ends_the_session_by_name() {
     assert!(!vetoed(&bed, one_more), "the refused veto is not written");
 }
 
-/// A worker holds a ceiling of kinds for one gateway: the frame that
-/// would set one more ends the session by name, and what stands stays.
 #[tokio::test]
 async fn a_veto_of_one_kind_more_than_a_worker_holds_ends_the_session_by_name() {
     let mut bed = bed(PATIENT).await;

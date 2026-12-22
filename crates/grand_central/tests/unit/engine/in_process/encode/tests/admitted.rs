@@ -1,9 +1,5 @@
-//! Admission uses model and phase regardless of plan. It runs once on the first decision,
-//! before a binding mismatch can decline the request. Early wire and deferred decode declines
-//! at the engine entries skip admission and leave placement to the host.
-//! When the model's limits may read encoders, the encode entry consults their list even for
-//! itemless requests and requests left to the pair. In both cases the pair checks its two
-//! lists and encoder counts use the snapshot the request reads.
+//! Admission uses model and phase regardless of plan. It runs once on the first decision, before a
+//! binding mismatch can decline the request.
 
 use serde_json::{json, Value};
 use smg_worker::load::state::one_rank_load_reqs_only;
@@ -18,12 +14,10 @@ use crate::{
     },
 };
 
-/// The stock host has two workers per role. These cases stay below the prefill limit.
 fn admitting(requests: u32) -> Host {
     admitting_at(requests, 100, 1.0)
 }
 
-/// `capacity` is measured in sends per prefill.
 fn admitting_at(requests: u32, capacity: u32, share: f64) -> Host {
     admitting_under(stock(), requests, capacity, share)
 }
@@ -39,21 +33,16 @@ fn admitting_under(document: PolicySpec, requests: u32, capacity: u32, share: f6
     )
 }
 
-/// The prefill limit stays open here so the encoder queue limit can be tested independently.
 fn admitting_by_its_encoders(encoders: usize) -> Host {
-    let mut document = stock();
-    document.view.max_report_age_ms = Some(15_000);
     let load_limits = json!({
         "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
         "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
     });
-    admitting_over(document, load_limits, (100, 1.0), encoders)
+    admitting_over(stock(), load_limits, (100, 1.0), encoders)
 }
 
-/// Only `model-b` names the admission. The stock model shares the lists but has no encoder limit.
 fn admitting_another_model_by_its_encoders() -> Host {
     let mut document = stock();
-    document.view.max_report_age_ms = Some(15_000);
     let mut other = document.bindings[0].clone();
     "model-b".clone_into(&mut other.matcher.model);
     let Some(ProfileNames::Sides(sides)) = &mut other.profile else {
@@ -88,7 +77,6 @@ fn admitting_over(
     Host::under(applied(document, load_limits, limit, 1), 2, 2, encoders)
 }
 
-/// The `batch` scheduler defaults to `count-only` while the rate limit is enforced.
 fn applied(
     mut document: PolicySpec,
     load_limits: Value,
@@ -114,7 +102,6 @@ fn applied(
     applied.expect("the document validates")
 }
 
-/// [`Asks`] in the band -100, which the cases' admission holds.
 struct Banded<'a>(Asks<'a>);
 
 impl RequestMaker for Banded<'_> {
@@ -139,7 +126,6 @@ impl LendsLists for Banded<'_> {
     }
 }
 
-/// Returns (passed, would hold) for `batch` load limits in band -100.
 fn judged(engine: &InProcess) -> (u64, u64) {
     let mut counts = (0, 0);
     engine.admission_counts(|row| {
@@ -157,7 +143,6 @@ fn judged(engine: &InProcess) -> (u64, u64) {
     counts
 }
 
-/// Returns (passed, refused) for the sole rate limit.
 fn charged(engine: &InProcess) -> (u64, u64) {
     let document = engine.in_force();
     let admitted = document.spec.engine().admitted();
@@ -172,8 +157,7 @@ fn shed_by_its_limit(decision: &Decision) -> bool {
     matches!(decision, Decision::Shed(shed) if shed.emptied_by == ADMISSION_LIMIT)
 }
 
-/// Neither lease-free entry signals a retry here. An enforced rate refusal skips the load
-/// check and key placement at all three entries.
+/// An enforced rate refusal skips the load check and key placement at all three entries.
 #[test]
 fn an_encode_request_is_asked_once_at_each_entry_of_its_decision() {
     let host = admitting(3);
@@ -225,7 +209,6 @@ fn an_encode_request_is_asked_once_at_each_entry_of_its_decision() {
     assert_eq!(asked(), ((3, 0), (3, 3)), "refused, and not judged");
 }
 
-/// The tenant cap changes the host's request in place before admission.
 #[test]
 fn an_encode_request_handed_made_is_asked_in_its_band_as_cut() {
     let mut document = stock();
@@ -266,7 +249,6 @@ fn an_encode_request_handed_made_is_asked_in_its_band_as_cut() {
 
 #[test]
 fn an_encode_request_under_a_share_books_under_its_lease_alone() {
-    // At half share this host can book one send per prefill.
     let host = admitting_at(100, 2, 0.5);
     let said = (&[of(1), of(1)][..], &[1, 1][..]);
     let keys = [Identity::plain("item")];
@@ -308,8 +290,6 @@ fn an_encode_request_under_a_share_books_under_its_lease_alone() {
     }
     assert_eq!(judged(entry), (8, 0), "a deciding thread's entry");
     assert_eq!(booked(), [0.0], "no part stays booked");
-    // The second finds a prefill with room whichever prefill took the
-    // first.
     let mut leases = Vec::new();
     for _ in 0..2 {
         let leased = entry.decide_encode_at(&asks, items, &mut placed, || now);
@@ -321,11 +301,9 @@ fn an_encode_request_under_a_share_books_under_its_lease_alone() {
     assert_eq!(booked(), [2.0], "both parts stay booked under a lease");
 }
 
-/// At the leased and unleased engine entries, these declines skip both rate and load checks.
 #[test]
 fn an_encode_request_declined_ahead_of_its_pass_is_asked_nothing() {
     let mut host = admitting(1);
-    // The encoders are dialed over gRPC, and the pair's lists over HTTP.
     let encoders: Arc<[Arc<dyn Worker>]> = Arc::new([over_grpc(2, 0), over_grpc(2, 1)]);
     host.lists[2] = PublishedList::new(encoders);
     let said = (&[of(1), of(1)][..], &[1, 1][..]);
@@ -371,7 +349,6 @@ fn an_encode_request_declined_ahead_of_its_pass_is_asked_nothing() {
     assert_eq!(asked(), ((1, 0), (1, 0)), "asked where it is decided");
 }
 
-/// An enforced rate refusal takes precedence over the binding decline at all three entries.
 #[test]
 fn an_encode_request_of_a_pairs_binding_is_asked_ahead_of_its_decline() {
     let pair = PolicySpec::pair_presets("power_of_two", "power_of_two");
@@ -423,7 +400,6 @@ fn an_encode_request_of_a_pairs_binding_is_asked_ahead_of_its_decline() {
     assert!(shed_by_its_limit(&leased.decision) && leased.lease.is_none());
     assert_eq!(asked(), ((3, 0), (3, 3)), "refused, and not judged");
 
-    // At half share the decline releases the booking immediately, so three pass with room for two.
     let pair = PolicySpec::pair_presets("power_of_two", "power_of_two");
     let shared = admitting_under(pair.expect("the presets"), 100, 2, 0.5);
     let (entry, asks) = (&shared.engine, Banded(shared.asks(said)));
@@ -438,8 +414,6 @@ fn an_encode_request_of_a_pairs_binding_is_asked_ahead_of_its_decline() {
     assert_eq!(used, [0.0], "no part stays booked");
 }
 
-/// This item has no uncached-token estimate under the single binding. At full share `count-only`
-/// writes no sum. Below full share the decline immediately returns the amount booked.
 #[test]
 fn an_encode_request_of_a_singles_binding_counts_at_its_whole_prompt() {
     let said = (&[of(1), of(1)][..], &[1, 1][..]);
@@ -519,8 +493,6 @@ fn a_request_left_to_its_pair_has_its_encoders_list_asked() {
     );
 }
 
-/// With no encoder, a request with an item passes admission here and fails selection.
-/// Without items, only the pair's limits apply, as in the placing call.
 #[test]
 fn a_model_with_no_encoder_holds_no_request_at_an_entry() {
     let host = admitting_by_its_encoders(0);
@@ -644,7 +616,6 @@ fn a_request_whose_load_limits_read_the_encoders_has_each_new_list_of_theirs_ask
     assert!(encoders_asked(&host), "a request left to its pair");
 }
 
-/// Each load judgment consults the prefill list.
 fn prefills_asked(host: &Host) -> bool {
     let own = host.engine.loaded();
     let prefills = own.members_of(host.lists[0].lent());
@@ -706,7 +677,6 @@ fn an_encode_request_whose_model_names_no_admission_is_asked_at_no_entry() {
     assert_eq!(asked(), ((1, 0), (1, 0)), "the model that names it");
 }
 
-/// Cached admission information belongs to the spec that produced it, even on reused lists.
 #[test]
 fn a_pushed_document_that_names_an_admission_asks_the_next_request() {
     let host = admitting_another_model_by_its_encoders();
@@ -726,15 +696,12 @@ fn a_pushed_document_that_names_an_admission_asks_the_next_request() {
     assert_eq!(asked(), ((1, 0), (1, 0)), "asked under the pushed document");
 }
 
-/// Sides 0, 1 and 2 are prefill, decode and encode. The first signal lookup caches cells
-/// on that side. Admission also populates the prefill cache.
 fn kept_ahead(host: &Host, side: usize) -> bool {
     let own = host.engine.loaded();
     let members = own.members_of(host.lists[side].lent());
     members.ahead.get().is_some()
 }
 
-/// Without named signals, only admission needs the prefill cache here.
 #[test]
 fn an_encode_request_under_a_document_with_no_signal_asks_no_side_for_its_cells() {
     let mut host = admitting_another_model_by_its_encoders();
@@ -749,12 +716,8 @@ fn an_encode_request_under_a_document_with_no_signal_asks_no_side_for_its_cells(
     assert!(kept_ahead(&host, 0), "the prefills' list, by the admission");
 }
 
-/// An encode request of one item over one prefill and one decode whose queues are over their
-/// limits, decided as its gateway decides one behind a pick it gave up; `passed` says its
-/// controller admitted it. The answer, and the encoders its item was placed on.
 fn decided_behind_a_pick(passed: bool) -> (Decision, usize) {
     let mut document = stock();
-    document.view.max_report_age_ms = Some(15_000);
     let queued = json!([{ "limit": 4, "metrics": [{ "name": "load.queued" }] }]);
     let written = json!({ "load_limits": { "prefill": queued, "decode": queued } });
     let admission = serde_json::from_value(written).expect("an admission");
@@ -812,4 +775,106 @@ fn an_encode_request_its_controller_did_not_admit_is_shed_over_full_local_limits
         matches!(&decision, Decision::Shed(shed) if shed.reason == ShedReason::Saturated);
     assert!(saturated, "shed: {decision:?}");
     assert_eq!(encoders, 0, "a shed places no key");
+}
+
+#[test]
+fn a_ticket_filed_under_an_unheld_encode_pairs_late_mark_has_its_turn_behind_it() {
+    use std::{cell::Cell, rc::Rc};
+
+    use crate::{
+        document::spec::DecodePick,
+        engine::{
+            framework::admission::booked::{
+                tests::{at_the_crossing, at_the_rejudge, released},
+                DECODES, FIRST,
+            },
+            Unplaced,
+        },
+    };
+
+    let load_limits = json!({
+        "prefill": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [
+            { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
+            { "limit": 1000, "metrics": [{ "name": "sent.tokens" }] },
+        ],
+    });
+    let mut document =
+        PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").expect("presets");
+    let admission: Admission = serde_json::from_value(json!({
+        "load_limits": load_limits,
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+        },
+    }))
+    .expect("admission");
+    document.generation = 1;
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin().holding_requests();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates");
+    let host: &'static Host = Box::leak(Box::new(Host::under(spec, 1, 1, 1)));
+    let encoders: &'static [EncoderFacts] = Box::leak(Box::new([of(1)]));
+    let classes: &'static [u32] = &[1];
+    let keys: &'static [Identity<'static>] = Box::leak(Box::new([Identity::plain("item")]));
+    let epd_req = move |priority: i32| PlaceRequest {
+        priority,
+        media: MediaCounts {
+            images: 1,
+            ..MediaCounts::NONE
+        },
+        encode: Some(EncodeItems {
+            keys,
+            ..EncodeItems::default()
+        }),
+        ..PlaceRequest::of(
+            "model-a",
+            WorkerLists::Encode(host.lists((encoders, classes))),
+        )
+    };
+    let pair_req = move |priority: i32, ticket| PlaceRequest {
+        priority,
+        decode_again: true,
+        ticket,
+        ..PlaceRequest::of(
+            "model-a",
+            WorkerLists::Pair(host.lists((encoders, classes)).pair),
+        )
+    };
+    let engine = &host.engine;
+    std::mem::forget(engine.place(&pair_req(-100, None)).expect("room"));
+    let release = move || {
+        let document = engine.in_force();
+        released(document.spec.engine().admitted().expect("an admission"), 1);
+    };
+    at_the_crossing(move || at_the_crossing(release));
+    let ticket = Rc::new(Cell::new(None));
+    let filed = Rc::clone(&ticket);
+    at_the_rejudge(move || {
+        let held = match engine.place(&pair_req(-100, None)) {
+            Err(Unplaced::Held(ticket)) => Some(ticket),
+            _ => None,
+        };
+        filed.set(held);
+    });
+    let pair = engine.place(&epd_req(0)).expect("unheld epd");
+    assert_eq!(
+        pair.encoders.workers().len(),
+        1,
+        "went through encode::decision"
+    );
+    let ticket = ticket.take().expect("the mark stood: no decode had room");
+    assert!(
+        engine
+            .tickets
+            .turned_for(ticket.id, "model-a", FIRST | DECODES),
+        "one request of two: the ticket has its turn behind the unheld encode pair"
+    );
+    let third = engine
+        .place(&pair_req(-100, Some(ticket)))
+        .expect("its turn came");
+    drop((pair, third));
 }

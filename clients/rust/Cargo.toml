@@ -1,6 +1,6 @@
 [package]
 name = "smg-client"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Rust HTTP client for SMG (Shepherd Model Gateway)"
 license = "Apache-2.0"

@@ -1,15 +1,9 @@
-//! Cases of a prefix ring whose depth holds no block of the default size:
-//! the size the settings name for the view where no policy names one, and
-//! the settings that stand as they stood.
-
 use super::{
     ring_depths::{ring, sized},
     *,
 };
 use crate::engine::view::HashKind;
 
-/// The encode mode with one policy on its prefill and its decode side, or
-/// the main policy on both.
 fn encode_mode(sides: Option<PolicySettings>) -> ModeSettings {
     ModeSettings::EncodePrefillDecode {
         encode_policy: None,
@@ -18,10 +12,6 @@ fn encode_mode(sides: Option<PolicySettings>) -> ModeSettings {
     }
 }
 
-/// Stock settings whose prefix rings hold `depth` tokens each, as the one
-/// flag gives every ring its depth, with the bindings a gateway of each
-/// serves: the ring as the main policy and on the sides, of one router and
-/// of many, in each mode. No policy of them names a block size.
 fn rings_of(depth: usize) -> Vec<(&'static str, RoutingSettings, usize)> {
     let ring = || ring(depth, &[]);
     let pair = |sides: PolicySettings, main| RoutingSettings {
@@ -66,9 +56,6 @@ fn rings_of(depth: usize) -> Vec<(&'static str, RoutingSettings, usize)> {
     ]
 }
 
-/// A prefix ring of fewer tokens than one block of the default size has no key
-/// in that size. The gateway's own policy keys a prompt by that many tokens, so
-/// where no policy names a size the settings name one: the ring's depth.
 #[test]
 fn the_settings_name_the_size_a_ring_under_one_block_counts_in() {
     for depth in [8, 12, 4] {
@@ -111,9 +98,6 @@ fn a_ring_of_a_whole_block_names_no_size() {
     }
 }
 
-/// Rings of unlike depths count in the largest size each depth ends on a whole
-/// block of (8 and 12 tokens: blocks of 4). A cache boundary is a depth the key
-/// ends at too, and counts the same way.
 #[test]
 fn rings_of_unlike_depths_count_in_the_largest_size_they_share() {
     let unlike = RoutingSettings {
@@ -146,23 +130,18 @@ fn rings_of_unlike_depths_count_in_the_largest_size_they_share() {
     }
 }
 
-/// The settings name a size only where the check takes each depth in it: one
-/// whole block at least, and at most 256 blocks of any size, the most a request
-/// carries. So a small depth never makes a request carry more blocks than it
-/// carries at most in the default size. Over a boundary of 4,096 a ring of 8
-/// tokens would count 512: no size is named, and the check refuses its stage.
+/// The settings name a size only if each depth holds at least one block and at most 4,096 blocks,
+/// the most a request carries.
 #[test]
 fn a_size_past_the_blocks_a_request_carries_is_not_named() {
-    /// A ring's depth and its boundaries, then the size the settings name
-    /// with the blocks a request carries, or none where they name no size.
     type Row = (usize, &'static [usize], Option<(u32, usize)>);
     let rows: [Row; 7] = [
-        (8, &[2048], Some((8, 256))),
-        (8, &[4096], None),
+        (8, &[32_768], Some((8, 4_096))),
+        (8, &[65_536], None),
         (1, &[], Some((1, 1))),
-        (1, &[256], Some((1, 256))),
-        (1, &[512], None),
-        (2, &[512], Some((2, 256))),
+        (1, &[4_096], Some((1, 4_096))),
+        (1, &[8_192], None),
+        (2, &[8_192], Some((2, 4_096))),
         (12, &[16], Some((4, 4))),
     ];
     for (depth, boundaries, taken) in rows {
@@ -194,11 +173,6 @@ fn a_size_past_the_blocks_a_request_carries_is_not_named() {
     }
 }
 
-/// A size a policy names is never turned. Beside `cache_aware` a ring of 8
-/// tokens: under that policy's default size the document of both families is
-/// said and the check refuses the ring's stage; under a size a flag gives it,
-/// 32, the ring's family is left out with that refusal; under blocks of 8 the
-/// ring counts in them.
 #[test]
 fn a_ring_under_one_block_beside_a_named_size_stands_as_it_did() {
     let beside = |blocks: usize| RoutingSettings {
@@ -223,9 +197,6 @@ fn a_ring_under_one_block_beside_a_named_size_stands_as_it_did() {
     );
     assert_eq!(validated(&counted).err(), None);
 
-    // The ring is the pair's, and the mode's own family names no size
-    // where the main policy does: a gateway of one router that places no
-    // single request plans the pair alone, and its rings count in 8.
     let unread = RoutingSettings {
         mode: pair_mode(Some(ring(8, &[])), Some(ring(8, &[]))),
         connection_mode: ConnectionModeSetting::Grpc,
@@ -236,12 +207,6 @@ fn a_ring_under_one_block_beside_a_named_size_stands_as_it_did() {
     assert_eq!(validated(&pairs).err(), None);
 }
 
-/// The settings name their size ahead of every label, and a label turns
-/// none of it. A label's ring holds the depth its policy has by its name
-/// alone, 256 tokens: it counts in blocks of 8 beside a pair's rings of 8
-/// tokens, and its model's binding stands behind the pair's. Beside a size
-/// its depth does not end on, 12, the label is refused by its name, and so
-/// is a label of `cache_aware`, which names another size.
 #[test]
 fn a_label_turns_no_size_the_settings_named() {
     let ringed = |depth: usize| RoutingSettings {

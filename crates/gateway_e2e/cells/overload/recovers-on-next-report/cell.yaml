@@ -7,17 +7,17 @@ workers:
 script:
   - state_load: { worker: a, load: { num_waiting_reqs: 8 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+      report_read: { worker: a, waiting: 8 }
   - send: { as: over, count: 4 }
-  # Seven waiting requests, one under the default threshold of eight: the
+  # Seven waiting requests, one under the spec's load limit of eight: the
   # veto is judged again at each report, so it lifts with this one.
   - state_load: { worker: a, load: { num_waiting_reqs: 7 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 0 }
+      report_read: { worker: a, waiting: 7 }
   - send: { as: back, count: 4 }
   - state_load: { worker: b, load: { num_waiting_reqs: 8 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+      report_read: { worker: b, waiting: 8 }
   - send: { as: swapped, count: 4 }
 
 expect:

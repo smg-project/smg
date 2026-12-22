@@ -144,7 +144,6 @@ fn test_get_total_memory_bytes() {
         max_memory_pages: 1024,
         ..Default::default()
     };
-    // 1024 pages * 64KB = 64MB
     assert_eq!(config.get_total_memory_bytes(), 64 * 1024 * 1024);
 }
 

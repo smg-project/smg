@@ -158,6 +158,7 @@ The standalone service settles them for each request that it decides, at the end
 A pair's is its decode's end, and so is an `epd` request's.
 A limit may state a budget for each kind of token: a host's own process runs it, and the standalone service runs it for each request that it decides.
 A limit's `burst_s` bounds its burst: a counter holds that many seconds of each amount, and 60 where the word is left out.
+A limit's `tenants` gives named tenants amounts of their own: a host's own process runs it, and the standalone service runs it and copies its spending to standbys.
 
 A document lists an admission's limits under `rate_limits`, and each is checked for its shape.
 Each tenant has its own budget unless the limit sets `shared: true` for one budget across the admission.
@@ -196,10 +197,9 @@ Each refusal that prints "is not in this build" has an item here.
   They are a provider's request, and a call that the gateway sends to every worker or to the first healthy one.
   Where the gateway serves more than one model, its regular HTTP router states a request that names none under the wildcard `unknown`: a labelled binding that names a model does not take it.
 
-- A match by a request's estimated uncached tokens (`match.uncached_tokens`) under a host that states no estimate, on a `pd-pair` or an `epd` binding under the standalone service, and beside the things below.
+- A match by a request's estimated uncached tokens (`match.uncached_tokens`) under a host that states no estimate, and beside the things below.
   The engine's placing calls take the estimate, so a host that asks by them takes the field on a binding of any plan: `StageRegistry::asking_by_placing_calls`.
-  The standalone service takes the field on a `single` binding alone: no frame carries an estimate, so the service takes one where it decides the frame, by its own index of cache events.
-  It refuses the field on a `pd-pair` and on an `epd` binding: no frame of theirs is estimated.
+  The standalone service takes the field on a binding of any plan too: no frame carries an estimate, so the service takes one where it decides the frame, by its own index of cache events.
   Every other host refuses the field.
   In a host's own process the field stands beside `override: allowed`: a request that names its profile is estimated once, where the binding that takes it is looked up.
   The standalone service refuses `override: allowed` on a binding that matches by the estimate, and on a later binding that can take the same request.
@@ -306,7 +306,7 @@ Each refusal that prints "is not in this build" has an item here.
   Every build refuses a load limit of the encoders' pool that names a `sent.` term.
   A load limit of the `single` side reads `sent.uncached_tokens`, in a host's own process and in the standalone service.
   The standalone service takes a request's size there from its own index of cache events: the prompt's tokens less what the deepest holder holds.
-  A load limit of the `prefill` or `decode` side reads it in a host's own process alone, where `pd-pair` and `epd` bindings alone name its admission.
+  A load limit of the `prefill` or `decode` side reads it too, in a host's own process and in the standalone service, where `pd-pair` and `epd` bindings alone name its admission.
   Every other load limit refuses the name.
   What an admission runs stands under [Admissions](#admissions).
 
@@ -393,8 +393,8 @@ Each refusal that prints "is not in this build" has an item here.
 - A worker's count of failed probes kept across a change of leader.
   A new leader counts from nothing, and no word on a standby's stream carries the count yet.
 
-- A rate limit's counts kept across a change of leader.
-  A new leader does not have the old leader's counts.
+- An exact rate limit across a change of leader.
+  A standby keeps the sampled spending and can miss charges made since the last sample.
 
 - A spec store with more than one controller.
   A standby gets its documents from a file only.
@@ -448,12 +448,8 @@ Each refusal that prints "is not in this build" has an item here.
 - These things of a followed worker's dial, on an SMG gateway under a controller.
   The gateway presents no client certificate to a followed worker, so `--client-cert-path` and `--client-key-path` reach none.
   It gives a followed worker no key: `--api-key` is no such worker's key.
-  And a followed worker that discovery did not find by an `http://` address is dialed over HTTP/1.1 on a clear-text URL, also under `--upstream-http2`: its row states no HTTP/2.
+  And a followed worker registered by a control call is dialed over HTTP/1.1 on a clear-text URL, also under `--upstream-http2`: its row states no HTTP/2.
   The gateway's request timeout, the idle timeout of its pooled connections and its private CAs do reach a followed HTTP worker.
-
-- A certificate of its own on an SMG gateway's dial of its controller.
-  Under `--grand-central-ca-cert-path` the gateway dials under TLS and proves the controller's certificate by that root.
-  It presents none, so the controller takes the gateway's name as told (`--identity-as-told`).
 
 - A session id that the engine issues (`issue_session_id`), sent back under `x-request-id`, at an SMG gateway: the gateway writes its own id of each request under that header.
   The refusal prints "issuing a session id under `x-request-id`" at `sessions.<name>.issue_session_id`, and tells the way out: name another header ahead of that one.
@@ -477,6 +473,7 @@ Each refusal that prints "is not in this build" has an item here.
 
 - A rate limit in `enforce` whose amount times its admission's `share`, written as a number, is under 1, in an admission that a binding names.
   The refusal prints "a rate limit in `enforce` whose amount times `share` is under 1" at `admissions.NAME.rate_limits[N].mode`.
+  An amount that an entry of the limit's `tenants` states counts as the limit's own.
 
 - A count of hosts for an SMG gateway's own spec under a controller's address (`--grand-central-address`): that spec follows none there.
   An admission's `share: auto` in it, written or left out, reads the whole for the requests such a gateway decides alone.

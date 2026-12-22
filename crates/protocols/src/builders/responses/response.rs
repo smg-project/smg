@@ -1,16 +1,9 @@
-//! Builder for ResponsesResponse
-//!
-//! Provides an ergonomic fluent API for constructing ResponsesResponse instances.
-
 use std::collections::HashMap;
 
 use serde_json::Value;
 
 use crate::{common::PromptCacheRetention, responses::*};
 
-/// Builder for ResponsesResponse
-///
-/// Provides a fluent interface for constructing responses with sensible defaults.
 #[must_use = "Builder does nothing until .build() is called"]
 #[derive(Clone, Debug)]
 pub struct ResponsesResponseBuilder {
@@ -51,11 +44,6 @@ pub struct ResponsesResponseBuilder {
 }
 
 impl ResponsesResponseBuilder {
-    /// Create a new builder with required fields
-    ///
-    /// # Arguments
-    /// - `id`: Response ID (e.g., "resp_abc123")
-    /// - `model`: Model name used for generation
     pub fn new(id: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
             id: id.into(),
@@ -95,13 +83,8 @@ impl ResponsesResponseBuilder {
         }
     }
 
-    /// Copy common fields from a ResponsesRequest
-    ///
-    /// This populates fields like instructions, max_output_tokens, temperature, etc.
-    /// from the original request, making it easy to construct a response that mirrors
-    /// the request parameters: the public API echoes every request parameter on
-    /// the Response object (`null` when unset), so the echoes are copied here and
-    /// the spec defaults are filled in by [`Self::build`].
+    /// The public API echoes every request parameter on the Response object (`null` when unset);
+    /// the echoes are copied here and [`Self::build`] fills in the spec defaults.
     pub fn copy_from_request(mut self, request: &ResponsesRequest) -> Self {
         self.instructions.clone_from(&request.instructions);
         self.max_output_tokens = request.max_output_tokens;
@@ -122,9 +105,8 @@ impl ResponsesResponseBuilder {
         self.presence_penalty = request.presence_penalty;
         self.store = request.store.unwrap_or(true);
         self.background = request.background;
-        // ResponsesResponse keeps `conversation` as the id alone and writes it
-        // as the public API's `{ "id": ... }` object; flatten the request's
-        // union-typed reference down to that id.
+        // The public API writes `conversation` as `{ "id": ... }`, so the request's union-typed
+        // reference is flattened to that id.
         self.conversation = request.conversation.as_ref().map(|c| c.as_id().to_string());
         self.temperature = request.temperature;
         // Echoed as sent: the object form stays an object, a bare string stays
@@ -137,104 +119,86 @@ impl ResponsesResponseBuilder {
         self
     }
 
-    /// Set the object type (default: "response")
     pub fn object(mut self, object: impl Into<String>) -> Self {
         self.object = object.into();
         self
     }
 
-    /// Set the creation timestamp (default: current time)
     pub fn created_at(mut self, timestamp: i64) -> Self {
         self.created_at = timestamp;
         self
     }
 
-    /// Set the completion timestamp. Populate when the response reaches a
-    /// terminal status (`completed`, `incomplete`, `failed`, `cancelled`).
     pub fn completed_at(mut self, timestamp: i64) -> Self {
         self.completed_at = Some(timestamp);
         self
     }
 
-    /// Set the linked conversation ID.
     pub fn conversation(mut self, conversation: impl Into<String>) -> Self {
         self.conversation = Some(conversation.into());
         self
     }
 
-    /// Set the response status
     pub fn status(mut self, status: ResponseStatus) -> Self {
         self.status = status;
         self
     }
 
-    /// Set error information (if status is failed)
     pub fn error(mut self, error: Value) -> Self {
         self.error = Some(error);
         self
     }
 
-    /// Set incomplete details (if the response reached `incomplete` status)
     pub fn incomplete_details(mut self, details: IncompleteDetails) -> Self {
         self.incomplete_details = Some(details);
         self
     }
 
-    /// Set system instructions
     pub fn instructions(mut self, instructions: impl Into<String>) -> Self {
         self.instructions = Some(instructions.into());
         self
     }
 
-    /// Set max output tokens
     pub fn max_output_tokens(mut self, tokens: u32) -> Self {
         self.max_output_tokens = Some(tokens);
         self
     }
 
-    /// Set output items
     pub fn output(mut self, output: Vec<ResponseOutputItem>) -> Self {
         self.output = output;
         self
     }
 
-    /// Add a single output item
     pub fn add_output(mut self, item: ResponseOutputItem) -> Self {
         self.output.push(item);
         self
     }
 
-    /// Set whether parallel tool calls are enabled
     pub fn parallel_tool_calls(mut self, enabled: bool) -> Self {
         self.parallel_tool_calls = enabled;
         self
     }
 
-    /// Set previous response ID (if continuation)
     pub fn previous_response_id(mut self, id: impl Into<String>) -> Self {
         self.previous_response_id = Some(id.into());
         self
     }
 
-    /// Set reasoning information
     pub fn reasoning(mut self, reasoning: ReasoningInfo) -> Self {
         self.reasoning = Some(reasoning);
         self
     }
 
-    /// Set whether the response is stored
     pub fn store(mut self, store: bool) -> Self {
         self.store = store;
         self
     }
 
-    /// Set temperature setting
     pub fn temperature(mut self, temperature: f32) -> Self {
         self.temperature = Some(temperature);
         self
     }
 
-    /// Set text format settings if provided (handles Option)
     pub fn maybe_text(mut self, text: Option<TextConfig>) -> Self {
         if let Some(t) = text {
             self.text = Some(t);
@@ -242,37 +206,31 @@ impl ResponsesResponseBuilder {
         self
     }
 
-    /// Set tool choice setting
     pub fn tool_choice(mut self, tool_choice: ResponsesToolChoice) -> Self {
         self.tool_choice = tool_choice;
         self
     }
 
-    /// Set available tools
     pub fn tools(mut self, tools: Vec<ResponseTool>) -> Self {
         self.tools = tools;
         self
     }
 
-    /// Set top-p setting
     pub fn top_p(mut self, top_p: f32) -> Self {
         self.top_p = Some(top_p);
         self
     }
 
-    /// Set truncation strategy
     pub fn truncation(mut self, truncation: impl Into<String>) -> Self {
         self.truncation = Some(truncation.into());
         self
     }
 
-    /// Set usage information
     pub fn usage(mut self, usage: ResponsesUsage) -> Self {
         self.usage = Some(usage);
         self
     }
 
-    /// Set usage if provided (handles Option)
     pub fn maybe_usage(mut self, usage: Option<ResponsesUsage>) -> Self {
         if let Some(u) = usage {
             self.usage = Some(u);
@@ -280,7 +238,6 @@ impl ResponsesResponseBuilder {
         self
     }
 
-    /// Copy from request if provided (handles Option)
     pub fn maybe_copy_from_request(mut self, request: Option<&ResponsesRequest>) -> Self {
         if let Some(req) = request {
             self = self.copy_from_request(req);
@@ -288,44 +245,31 @@ impl ResponsesResponseBuilder {
         self
     }
 
-    /// Set user identifier
     pub fn user(mut self, user: impl Into<String>) -> Self {
         self.user = Some(user.into());
         self
     }
 
-    /// Set safety identifier
     pub fn safety_identifier(mut self, identifier: impl Into<String>) -> Self {
         self.safety_identifier = Some(identifier.into());
         self
     }
 
-    /// Set metadata
     pub fn metadata(mut self, metadata: HashMap<String, Value>) -> Self {
         self.metadata = metadata;
         self
     }
 
-    /// Add a single metadata entry
     pub fn add_metadata(mut self, key: impl Into<String>, value: Value) -> Self {
         self.metadata.insert(key.into(), value);
         self
     }
 
-    /// Set whether the response runs in background mode
     pub fn background(mut self, background: bool) -> Self {
         self.background = Some(background);
         self
     }
 
-    /// Build the ResponsesResponse.
-    ///
-    /// Fields the public API always reports take their spec defaults when
-    /// nothing set them: `temperature`/`top_p` 1.0, `truncation` "disabled",
-    /// `service_tier` "default", `top_logprobs` 0, the penalties 0.0,
-    /// `background` false, `reasoning` with both keys null, `text` with the
-    /// plain text format and medium verbosity, and `completed_at` stamped the
-    /// moment a terminal status is built.
     pub fn build(self) -> ResponsesResponse {
         let terminal = matches!(
             self.status,
@@ -378,10 +322,6 @@ impl ResponsesResponseBuilder {
         }
     }
 }
-
-// ============================================================================
-// Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -495,9 +435,6 @@ mod tests {
         assert_eq!(response.metadata.get("key2").unwrap(), 42);
     }
 
-    /// Every field the public API returns on every Response object is on the
-    /// wire even when nothing set it: the spec-required ones as `null`, the
-    /// rest with the spec defaults.
     #[test]
     fn minimal_response_carries_every_always_present_field() {
         let response = ResponsesResponse::builder("resp_min", "m")
@@ -548,9 +485,6 @@ mod tests {
         );
     }
 
-    /// A response linked to a conversation writes it as the public API does,
-    /// an object with its id, whether the request named the conversation by
-    /// a bare id or by that object.
     #[test]
     fn a_linked_response_writes_its_conversation_as_an_object() {
         for conversation in [
@@ -647,8 +581,6 @@ mod tests {
                 "generate_summary": "detailed"
             })
         );
-        // Without the three, the echo is the two keys the public API always
-        // writes, `null` when unset.
         let bare = ReasoningInfo::from(&ResponseReasoningParam {
             effort: Some(ReasoningEffort::High),
             summary: None,

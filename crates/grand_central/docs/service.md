@@ -43,7 +43,7 @@ Then use the service:
 
 - A registration's `spec.health_policy` sets its probes, and one left unset takes the controller's defaults: see [Probes](worker-rows.md#probes).
 
-- Under the default policy a registered worker is ready about a minute after it registers: its first probe runs at once and its second 60 s later.
+- A registered worker whose checks are on is probed at once and is ready as soon as that first check passes, whatever its `success_threshold`.
   One whose checks are off (`disabled`) is ready at its registration.
 
 - Use `Session` and `Decide` on the gateway listener to ask for a worker.
@@ -100,9 +100,9 @@ Choose exactly one of `--spec-file` and `--spec-store`.
 | `--gateway-client-ca`, `--control-client-ca`, `--replication-client-ca` | none | A PEM client CA for one scope. A standby also uses the replication CA to verify the leader. |
 
 - A listener with a client CA requires mutual TLS and refuses `--identity-as-told`.
-- Only `Replicate` uses the certificate to identify the caller.
-- Other calls requiring a principal use a listener configured with `--identity-as-told`.
-- A stated subject is a visible ASCII token of at most 253 bytes without commas.
+- It admits every principal-gated call under the certificate subject (`METHOD_MTLS`: sole URI SAN, else sole non-wildcard DNS SAN, else sole CN).
+- `Replicate` matches the peer certificate against the replica id; a listener without a client CA requires `--identity-as-told` for principal-gated calls.
+- A stated or certificate-derived subject is a visible ASCII token of at most 253 bytes without commas.
 - The service checks the scope before the principal.
 
 ### Leader election
@@ -413,15 +413,19 @@ The stock image holds neither command, so the provider cannot start there: run i
   A gateway takes such a value under the same flag: the controller differs from it there.
   The timeout keeps its range.
 
-- A registration finds the HTTP version of a worker whose address states `http://`.
-  It probes HTTP/2 by prior knowledge beside HTTP/1.1, and the worker's row states what answered.
-  No flag turns that probe off.
+- A registration still running 30 seconds past its timeout and delay is cancelled, where a gateway's discovery lets its run finish.
+  A short timeout can therefore end ahead of three attempts.
+  Where a returning instance still stands, the source's next pass asks again.
 
-- At a bare address the controller probes HTTP/1.1 and gRPC.
-  It skips HTTP/2 because a gRPC server can answer that probe with a success status.
+- A registration probes clear-text HTTP workers (`http://` or bare) over HTTP/2 by prior knowledge beside HTTP/1.1.
+  The row states HTTP/2 where both answered; no flag turns this probe off.
+  It refuses an HTTP/2-only worker: controller health checks and gateways without `--upstream-http2` dial HTTP/1.1.
+
+- At a bare address the controller probes HTTP/2, HTTP/1.1 and gRPC.
+  A gRPC server's answer is refused on the HTTP probes by its gRPC headers.
 
 - A registration's own reads of a worker follow the version its probe found.
-  The object that stands for the worker's row is dialed over HTTP/1.1.
+  The object that stands for a clear-text row is dialed over HTTP/1.1, and an HTTPS row negotiates its version at the TLS handshake.
 
 - A found worker's row states the worker crate's default health checks.
 
@@ -575,7 +579,6 @@ A gateway you host can call the standalone service.
 Use the generated client or the crate's `service::client::Client` or `service::client::blocking::Client`.
 The crate's clients need the `follower` feature.
 It builds the protocol and the clients, and no part of the controller.
-The `client` feature turns on `follower` and `controller` together.
 
 **The stock gateway.**
 
@@ -596,12 +599,14 @@ The `client` feature turns on `follower` and `controller` together.
 
 - It opens no cache-event stream and no load stream to a followed worker: that data goes to the service alone.
 
-- So it hashes a prompt by the spec's `view.block_size`, or by 16 tokens where the spec states none.
-  Set that field to the size of your workers' cache blocks.
-  With another size no block of a prompt matches the service's index of cache events, for any stage.
+- When `view.block_size` is unset, it hashes by the model's size as the service told it last, or by 16 tokens where the service told none.
+  An explicit `view.block_size` still wins.
 
-- The service's leader writes one warning for each model whose block size of record is not the spec's, with both sizes.
-  It writes one more where either size moves, and none under a spec that reads no block of a prompt.
+- The service tells the sizes in `Welcome.hashing`, and again within a tenth of the grace period of a size it learns, corrects or drops.
+  A gateway of an earlier release reads neither, and hashes by `view.block_size` or by 16 tokens.
+
+- When `view.block_size` is set explicitly, the service's leader warns once per model whose block size of record differs, naming both sizes.
+  It warns again when either size moves, and not when `view.block_size` is unset or the spec reads no block.
 
 - A model's size of record is the widest that its workers' stored blocks stated.
   It is dropped when the model's last cache-event stream at the service ends.
@@ -864,13 +869,15 @@ The `client` feature turns on `follower` and `controller` together.
   The flag names the PEM file of the root that proves the service's certificate.
   The gateway trusts that root alone and holds the certificate to the address's host.
 
-- For such a gateway start the service with `--tls-cert` and `--tls-key`, and name the gateway listener in `--identity-as-told` still: the gateway presents no certificate of its own.
+- For server-only TLS, start the service with `--tls-cert` and `--tls-key`, and list the gateway listener in `--identity-as-told`.
+  For mutual TLS, add `--gateway-client-ca` on the controller and `--grand-central-client-cert-path` and `--grand-central-client-key-path` on the gateway, omitting `gateway` from `--identity-as-told`.
 
 - The gateway's start reads the root file as its dial does.
   A file it cannot read, one with a block that does not decode, or one that holds no certificate refuses the start.
   A certificate that does not parse is passed over beside one that does.
 
-- A gRPC worker of the list gets its tokenizer from its row's `tokenizer_path` or `model_path` label, else from the gateway's `--tokenizer-path` or `--model-path`.
+- A gRPC worker of the list gets each advertised model's tokenizer from its `tokenizer_path` or `model_path` label, else `--tokenizer-path` or `--model-path`, else its `model_id` label or that model's ID.
+  If loading that source fails, the gateway fetches the worker's bundle via `GetTokenizer`.
 
 - An HTTP worker of the list is dialed with the gateway's own client settings, as a worker it registers is: `--request-timeout-secs`, `--upstream-pool-idle-timeout-secs` and `--ca-cert-paths`.
   A request such a worker does not answer inside the request timeout ends in 504.
@@ -886,11 +893,10 @@ The `client` feature turns on `follower` and `controller` together.
 
 - Under `--upstream-http2`, a worker of the list on a clear-text URL is dialed over HTTP/2 where its row states that it answered HTTP/2.
   The gateway probes none.
-  A row that states no HTTP/2 is dialed over HTTP/1.1: a control call's row, and one found by an address with no scheme.
+  A control call's row states no HTTP/2 and is dialed over HTTP/1.1.
 
-- It states its name as `<HOSTNAME>-<port>`, with its own listen port.
-  Its start logs that name in the line `Grand Central: gateway <name> follows the workers of the controller at <address>`, which ends `, under TLS` for a TLS dial.
-  With no `HOSTNAME`, or under port 0, the name is random.
+- Without mutual TLS, it states `<HOSTNAME>-<port>` (or a random name with no `HOSTNAME` or port 0); under mutual TLS, it states its certificate subject.
+  Its start logs `Grand Central: gateway <name> follows the workers of the controller at <address>`, ending `, under TLS` or `, under mutual TLS`.
 
 - Two gateways that state one name end each other's session in turn: `ABORTED`, "a newer session of this gateway took this one's place".
   Each gateway's retry warning then says that another gateway states its name, with the name as `gateway_id`.
@@ -900,7 +906,7 @@ The `client` feature turns on `follower` and `controller` together.
 - It dials and asks `Leader`, opens a session and sends one decision at a time.
 
 - It reads the session's frames at each report: a pushed spec leaves the stream's window then.
-  Its `Hello` says no `reads_counts`, so a controller sends it no count frame.
+  Its `Hello` says no `reads_counts`, so a controller sends it no count frame and no `HashingPush`.
   A client that reports nothing reads none.
   A gateway that stays holds a `Link`, which reads every frame.
 
@@ -971,8 +977,11 @@ The call takes no principal.
 
 - Start with `Hello` naming the caller and a protocol range containing 2 or 3.
 
-- `Welcome` returns identity, limits and the spec generation in force, 0 where the controller runs none.
-  It leaves needs and hashing unset.
+- `Welcome` returns identity, limits, the spec generation in force (0 where the controller runs none) and each model's block size of record in `hashing`.
+  It leaves `needs` unset.
+
+- A size of record that moves behind the `Welcome` is told again in a `HashingPush` (`ControllerFrame.hashing`), the list whole, within a tenth of the grace period.
+  It goes to a session whose `Hello` sets `reads_counts`, and a reader that knows no such frame reads past it.
 
 - A new session replaces the earlier one for that gateway.
   Hello can restore vetoes.
@@ -1085,10 +1094,10 @@ The call takes no principal.
   Every catalog takes `match.priority`.
 
 - No frame states a request's estimated uncached tokens.
-  The controller takes the estimate itself, where it decides a single request's frame.
-  It is the frame's prompt less the blocks that the deepest holder of its own list holds, by its own index of cache events.
+  The controller estimates them when deciding a single, pair or encode frame.
+  It subtracts the deepest cached prefix in its cache-event index (for pairs and `epd`, over the prefill list).
 
-- So the controller takes a [`match.uncached_tokens`](policy-spec.md#the-estimated-uncached-tokens) on a `single` binding, and refuses it on a `pd-pair` or an `epd` binding by the field's path.
+- So the controller takes a [`match.uncached_tokens`](policy-spec.md#the-estimated-uncached-tokens) on `single`, `pd-pair` and `epd` bindings, and still refuses `override: allowed` beside it.
   The same section says what else it refuses there, and what a gateway that decides by itself estimates.
 
 - The controller pushes such a spec too.
@@ -1155,11 +1164,11 @@ The controller also records it on the served worker's circuit breaker, under a l
 - The side must be live when the frame arrives.
   A second completion of a side records nothing, and neither does one behind its release.
 
-- Five failures in a row open the breaker for 30 seconds.
-  Each must come within 60 seconds of the one before, and any gateway's success starts the count again.
+- Ten failures in a row open the breaker for 60 seconds.
+  Each must come within 120 seconds of the one before, and any gateway's success starts the count again.
 
-- After the 30 seconds every request passes.
-  Two successes in a row close the breaker, and one failure opens it again.
+- After the 60 seconds every request passes.
+  Three successes in a row close the breaker, and one failure opens it again.
 
 - A failure is a status the worker's rule retries: 408, 500, 502, 503 or 504 by default.
   A 429 records nothing.
@@ -1176,7 +1185,7 @@ The controller also records it on the served worker's circuit breaker, under a l
   A frame that fails either records nothing and is not refused.
   The encode side records nothing, as under a lease.
 
-- One session's failed ends under own ids are recorded one short of what opens the worker's breaker: four in a row under the default of five.
+- One session's failed ends under own ids are recorded one short of what opens the worker's breaker: nine in a row under the default of ten.
   Its next is recorded nowhere, until its own good end for that worker starts the count again.
 
 - So one session's own ends alone open no breaker.
@@ -1185,7 +1194,7 @@ The controller also records it on the served worker's circuit breaker, under a l
   A frame sent twice is counted twice, inside the bound.
 
 - The count is of what the session recorded.
-  A good end under a lease does not start it again, and it keeps no 60-second window.
+  A good end under a lease does not start it again, and it keeps no 120-second window.
   Both err to recording less.
 
 - An end under an own id moves no breaker that is not closed.
@@ -1207,8 +1216,9 @@ The controller also records it on the served worker's circuit breaker, under a l
 
 - An open breaker holds a worker back only under a filter that reads it, such as `healthy`.
 
-- A standby's breakers start closed when it takes the lead.
-  A worker the old leader held back is tried again, and five failed ends in a row hold it back again.
+- A standby that has not led before takes the lead with its breakers closed.
+  A worker the old leader held back is tried again, and ten failed ends in a row hold it back again.
+  A standby that led before keeps its own breakers.
 
 - A leader doubts a worker by the worker crate's liveness check, on the worker's own object, and every decision reads it.
   A replica runs that check while it leads, so a new leader doubts a worker again once its own check sees it.
@@ -1220,10 +1230,14 @@ The controller also records it on the served worker's circuit breaker, under a l
 - Resume from a term and sequence.
   A position outside the retained history can require a new snapshot.
 
+- On a held resume with no pending event to send, the response carries `x-smg-watch-caught-up`.
+  A watcher may then treat its held rows as current.
+  Older controllers never send it, so quiet reconnects keep copied vetoes lowered until an event or snapshot lands.
+
 - The service refuses `with_needs`.
 
-- A replica whose first take of the lead finds no row in its store leads an unproven worker list.
-  A controller that starts again is one, and so is a standby that followed no row.
+- A replica whose first take finds no row leads an unproven worker list.
+  An unsynced standby does too, even over rows it already holds.
   Its registrations are still to come, and a row may wait for its probes.
 
 - That leader holds a watch that resumes from a position of another run, one its log never held.
@@ -1251,8 +1265,8 @@ The controller also records it on the served worker's circuit breaker, under a l
 
 - A watch that asks for a snapshot is never held: it gets the list as it stands, proven or not.
 
-- A replica whose first take of the lead is over a row leads a proven list and holds no watch.
-  A standby that holds its leader's rows is one, and it tells a row that still waits for its probes as pending.
+- A synced standby that takes the lead over a row leads a proven list and holds no watch.
+  It tells a row that still waits for its probes as pending.
 
 - A leader that gives its lead up and takes it again keeps what its first take found.
   A gateway's term floor above the leader's term makes a leader do so.
@@ -1561,7 +1575,7 @@ The standby leaves after 3 s without a frame.
 A request to restore, a rejected event, an unread value or a lease that names another take ends sync immediately.
 A stream that only breaks keeps the last frame until the sync bound lapses, and the next stream resumes from the standby's place.
 After a request to restore, the standby regains sync once it has restored the whole snapshot and applied the log through the leader's head.
-[Replication](guarantees.md#replication) gives the failover bounds.
+[Replication](guarantees.md#replication) explains which rate-limit counts cross a takeover and gives the failover bounds.
 
 ### A pushed policy spec
 

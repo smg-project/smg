@@ -1,8 +1,5 @@
-//! SGLang per-step batched output on SMG's wire — `BatchTokenIDSlimOutput`,
-//! declared by the SMG plugin that runs inside the scheduler
-//! (`smg_grpc_servicer.sglang.zmq_msgpack`): a tagged positional msgpack array
-//! of parallel per-request columns. **Field order is the wire contract** — do
-//! not reorder; the plugin appends only.
+//! SGLang per-step batched output declared by the SMG plugin in the scheduler; field order is the
+//! wire contract, so do not reorder: the plugin appends only.
 
 use bytes::Bytes;
 use serde::{
@@ -11,8 +8,6 @@ use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
 };
 
-// The control reply is the same message on every slim wire; it keeps its
-// place in this module's API.
 pub use crate::protocol::control::{ControlReplySlim, CONTROL_REPLY_SLIM_TAG};
 use crate::{
     codec::{decode_msgpack, tensor::decode_within_frame, FrameStr},
@@ -30,8 +25,8 @@ pub const BATCH_TOKEN_ID_SLIM_OUTPUT_TAG: &str = "BatchTokenIDSlimOutput";
 /// The msgspec tag for [`BatchEmbeddingSlimOutput`] (element 0 on the wire).
 pub const BATCH_EMBEDDING_SLIM_OUTPUT_TAG: &str = "BatchEmbeddingSlimOutput";
 
-/// What a request stopped on: the scheduler reports the matched stop token id
-/// or stop string in its finish reason, and the plugin forwards it.
+/// What a request stopped on: the scheduler reports the matched stop token id or stop string in its
+/// finish reason, and the plugin forwards it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum MatchedStop {
@@ -40,77 +35,41 @@ pub enum MatchedStop {
 }
 
 /// A batch of per-request token outputs from one scheduler step.
-///
-/// Every field is a column indexed in parallel by request: `rids[i]` owns
-/// `output_ids[i]`, `finished_reasons[i]`, and so on. The logprob columns are
-/// always present (length == `rids.len()`); the inner `Vec` is empty for a
-/// request that did not ask for logprobs.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BatchTokenIDSlimOutput {
-    /// The request ids, views of the frame they were decoded within.
     pub rids: Vec<FrameStr>,
-    /// Newly generated token ids per request this step.
     pub output_ids: Vec<Vec<u32>>,
     /// `""` while generating, else `stop` | `length` | `abort`.
     pub finished_reasons: Vec<String>,
-    /// The abort message, when the finish was an abort.
     pub finished_messages: Vec<Option<String>>,
-    /// The matched stop, when the finish was a stop on a token or string.
     pub finished_matched: Vec<Option<MatchedStop>>,
     pub prompt_tokens: Vec<u32>,
-    /// Completion token count so far, per request.
     pub completion_tokens: Vec<u32>,
     pub cached_tokens: Vec<u32>,
-    /// Sampled-token logprob per newly decoded token, per request.
     pub output_token_logprobs_val: Vec<Vec<f64>>,
-    /// The token id each logprob belongs to, parallel to the values.
     pub output_token_logprobs_idx: Vec<Vec<u32>>,
     /// Producing rank's engine index (the PULL socket carries no identity).
     pub engine_index: u32,
-    /// Scheduler load sampled at send time, so the output batch is the one
-    /// in-band load channel. `kv_total_tokens == 0` means no snapshot.
+    /// Scheduler load sampled at send time; `kv_total_tokens == 0` means no snapshot.
     pub num_running: u64,
     pub num_waiting: u64,
     pub kv_used_tokens: u64,
     pub kv_total_tokens: u64,
-    /// HTTP status carried by an `abort` finish (SGLang stamps 400 on a
-    /// request it refuses, as does the plugin's own validation); `None` for
-    /// other finishes. Empty from a plugin that predates the column.
+    /// HTTP status of an `abort` finish; empty from a plugin that predates the column.
     pub finished_status: Vec<Option<u16>>,
-    /// Ranked candidates per newly decoded token (`top_logprobs_num` of them)
-    /// per request, parallel to the sampled-token logprob columns; empty when
-    /// not requested or from a plugin that predates the columns.
     pub output_top_logprobs_val: Vec<Vec<Vec<f64>>>,
     pub output_top_logprobs_idx: Vec<Vec<Vec<u32>>>,
-    /// Reasoning tokens counted so far (hybrid-reasoning models); appended.
     pub reasoning_tokens: Vec<u32>,
-    /// Prompt logprobs when `logprob_start_len >= 0`: the sampled prompt
-    /// token's logprob per position (`None` for the first, which has no
-    /// predecessor), its id, and the ranked candidates per position when
-    /// `top_logprobs_num > 0`; empty per request otherwise. Appended.
+    /// `None` for the first prompt position, which has no predecessor.
     pub input_token_logprobs_val: Vec<Vec<Option<f64>>>,
     pub input_token_logprobs_idx: Vec<Vec<u32>>,
     pub input_top_logprobs_val: Vec<Vec<Vec<f64>>>,
     pub input_top_logprobs_idx: Vec<Vec<Vec<u32>>>,
-    /// Requested candidate logprobs per output position, per request. A
-    /// prefill-only score carries one row even with no generated tokens.
-    /// Appended; absent from older plugins.
     pub output_token_ids_logprobs_val: Vec<Vec<Vec<f64>>>,
     pub output_token_ids_logprobs_idx: Vec<Vec<Vec<u32>>>,
-    /// The scheduler's `err_type` of an `abort` finish (the name it gives
-    /// the failure next to the message and the status; the plugin stamps
-    /// the grammar's rejection of a sampled token with its own, see the
-    /// adapter); `None` for other finishes. Appended; empty from a plugin
-    /// that predates the column.
     pub finished_err_types: Vec<Option<String>>,
-    /// The final hidden layer's vectors a request that asked for them
-    /// (`return_hidden_states`) gained with this step: the rows new since the
-    /// plugin's last output for it (the prompt positions the prefill
-    /// computed, flattened from the engine's block, then one row per decode
-    /// step; the engine keeps the list cumulative, the plugin sends what is
-    /// new), `None` for a request that did not ask. Appended; empty from a
-    /// plugin that predates the column. Kept as `f32`, the proto's `float`,
-    /// as the embedding vectors are.
+    /// Rows new since the plugin's last output for the request (the engine keeps the list
+    /// cumulative); `None` for a request that did not ask.
     pub output_hidden_states: Vec<Option<Vec<Vec<f32>>>>,
 }
 
@@ -193,7 +152,6 @@ impl<'de> Deserialize<'de> for BatchTokenIDSlimOutput {
     }
 }
 
-/// An optional appended column: absent, or `None`, from an older plugin.
 fn appended_column<'de, A: SeqAccess<'de>, T: Deserialize<'de>>(
     seq: &mut A,
 ) -> std::result::Result<Vec<T>, A::Error> {
@@ -203,8 +161,6 @@ fn appended_column<'de, A: SeqAccess<'de>, T: Deserialize<'de>>(
         .unwrap_or_default())
 }
 
-/// The token batch's columns after the tag; shared by the struct's own
-/// decoder and the wire enum's.
 fn read_token_batch_after_tag<'de, A: SeqAccess<'de>>(
     seq: &mut A,
 ) -> std::result::Result<BatchTokenIDSlimOutput, A::Error> {
@@ -255,16 +211,11 @@ fn read_token_batch_after_tag<'de, A: SeqAccess<'de>>(
 /// One request's slice of a [`BatchTokenIDSlimOutput`].
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SglangOutput {
-    /// The request's id, a view of the frame it was decoded within.
     pub request_id: FrameStr,
     pub output_ids: Vec<u32>,
-    /// `None` while the request is still generating.
     pub finish_reason: Option<String>,
-    /// The abort message, when the finish was an abort.
     pub finish_message: Option<String>,
-    /// The HTTP status an abort carried, when the scheduler reported one.
     pub finish_status: Option<u16>,
-    /// The scheduler's `err_type` of an abort, when it named one.
     pub finish_err_type: Option<String>,
     pub matched_stop: Option<MatchedStop>,
     pub prompt_tokens: u32,
@@ -272,30 +223,19 @@ pub struct SglangOutput {
     pub cached_tokens: u32,
     pub output_logprobs_val: Vec<f64>,
     pub output_logprobs_idx: Vec<u32>,
-    /// Ranked candidates per newly decoded token, when requested.
     pub output_top_logprobs_val: Vec<Vec<f64>>,
     pub output_top_logprobs_idx: Vec<Vec<u32>>,
-    /// Reasoning tokens counted so far (0 when the model has no such phase).
     pub reasoning_tokens: u32,
-    /// Prompt logprobs, delivered once with the prefill tick (empty otherwise).
     pub input_logprobs_val: Vec<Option<f64>>,
     pub input_logprobs_idx: Vec<u32>,
     pub input_top_logprobs_val: Vec<Vec<f64>>,
     pub input_top_logprobs_idx: Vec<Vec<u32>>,
-    /// Raw full-vocabulary logprobs for the requested candidates. Independent
-    /// of sampled-token/top-k output, including prefill-only scoring.
     pub output_token_ids_logprobs_val: Vec<Vec<f64>>,
     pub output_token_ids_logprobs_idx: Vec<Vec<u32>>,
-    /// A selected-score shape error belongs to this request. Keeping it on
-    /// the routed output prevents isolated malformed batches being dropped
-    /// by the connector and leaving their requests waiting indefinitely.
+    /// Keeping the error on the routed output stops the connector dropping the batch and leaving
+    /// its requests waiting indefinitely.
     pub selected_logprobs_error: Option<String>,
-    /// The final hidden layer's vectors this step added (the prompt positions
-    /// the prefill computed first, then a decode step's rows), when the
-    /// request asked for them; empty otherwise. The plugin sends each step's
-    /// new rows; the adapter accumulates them.
     pub output_hidden_states: Vec<Vec<f32>>,
-    /// The pooled vector of an embedding request (its one, finished, output).
     pub embedding: Option<Vec<f32>>,
 }
 
@@ -326,8 +266,7 @@ impl EngineOutput for SglangOutput {
 }
 
 impl BatchTokenIDSlimOutput {
-    /// Split the parallel columns into one [`SglangOutput`] per request.
-    /// Errors if the columns are ragged (a length mismatch is a protocol bug).
+    /// Splits the batch into one [`SglangOutput`] per request; errors if the columns are ragged.
     pub fn into_outputs(self) -> Result<Vec<SglangOutput>> {
         let n = self.rids.len();
         let columns = [
@@ -453,9 +392,8 @@ impl BatchTokenIDSlimOutput {
     }
 }
 
-/// The plugin's per-step batch for embedding requests: each request's pooled
-/// vector with its counts and finish (`stop`, or `abort` with the message and
-/// status when the scheduler could not serve it), plus the load tail.
+/// The plugin's per-step batch for embedding requests: each request's pooled vector, counts and
+/// finish (`stop` or `abort`), plus the scheduler's load.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BatchEmbeddingSlimOutput {
     pub rids: Vec<String>,
@@ -568,7 +506,6 @@ impl BatchEmbeddingSlimOutput {
                 let embedding = embeddings.next().unwrap_or_default();
                 SglangOutput {
                     request_id: request_id.into(),
-                    // An embedding output is terminal by construction.
                     finish_reason: Some(if reason.is_empty() {
                         "stop".to_string()
                     } else {
@@ -586,8 +523,7 @@ impl BatchEmbeddingSlimOutput {
     }
 }
 
-/// One output message on the wire, told apart by its tag. The token batch is
-/// boxed: it is by far the largest and the common case.
+/// One output message on the wire, told apart by its tag.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SglangWireOutput {
     Tokens(Box<BatchTokenIDSlimOutput>),
@@ -631,11 +567,6 @@ impl<'de> Deserialize<'de> for SglangWireOutput {
     }
 }
 
-/// Decode one output message of the slim wire (frame 0; aux frames are
-/// ignored, the slim records carry no tensor fields) into a batch: a token or
-/// embedding record becomes the per-request outputs plus the load tail, a
-/// control reply the batch's utility reply. Shared by every protocol whose
-/// engine side answers with these records.
 pub(crate) fn decode_slim_batch(frames: &[Bytes]) -> Result<EngineBatch<SglangOutput>> {
     if frames.len() > 1 {
         tracing::debug!(
@@ -679,7 +610,6 @@ pub(crate) fn decode_slim_batch(frames: &[Bytes]) -> Result<EngineBatch<SglangOu
             });
         }
     };
-    // Each finish's id shared with its output, the list sized once.
     let finished_request_ids = finished_request_ids(&outputs);
     Ok(EngineBatch {
         engine_index,
@@ -693,9 +623,8 @@ pub(crate) fn decode_slim_batch(frames: &[Bytes]) -> Result<EngineBatch<SglangOu
     })
 }
 
-/// The load tail as a signal. A zero capacity marks a batch sent before the
-/// load probe was wired (or a probe that failed): report no load rather than
-/// an empty scheduler that least-loaded selection would trust.
+/// A zero capacity reports no load rather than an empty scheduler that least-loaded selection would
+/// trust.
 fn load_of(
     num_running: u64,
     num_waiting: u64,
@@ -715,38 +644,15 @@ mod tests {
     use super::*;
     use crate::codec::{decode_msgpack, encode_msgpack, hex};
 
-    /// `msgspec.msgpack.encode` of the plugin's slim batch for rids a/b with
-    /// b finished on token 42 with logprobs and two ranked candidates on its
-    /// last token, load 2/3/40/400 on engine 1, no abort status.
     const PYTHON_SLIM: &str = "dc0013b64261746368546f6b656e4944536c696d4f757470757492a161a16292910a92141592a0a473746f7092c0c092c02a920304920102920001929092cbbfe0000000000000cbbfd0000000000000929092141501020328cd019092c0c092909192cbbfe0000000000000cbbff0000000000000929091921516";
-    /// The same batch from the earlier 24-element plugin: `b` with 4
-    /// reasoning tokens and prompt logprobs for its three prompt tokens (no
-    /// value for the first), one ranked candidate per later position.
     const PYTHON_SLIM24: &str = "dc0018b64261746368546f6b656e4944536c696d4f757470757492a161a16292910a92141592a0a473746f7092c0c092c02a920304920102920001929092cbbfe0000000000000cbbfd00000000000009290921415000000000092c0c092909192cbbfe0000000000000cbbff0000000000000929091921516920004929093c0cbbfe6666666666666cbbff199999999999a9290930102039290939091cbbfe666666666666691cbbff199999999999a9290939091029103";
-    /// Python plugin's 26-element score-only result: no generated tokens,
-    /// candidate IDs 42 and 5 with raw logprobs -0.25 and -12.0.
     const PYTHON_SCORE26: &str = "dc001ab64261746368546f6b656e4944536c696d4f757470757491a573636f7265919091a66c656e67746891c091c091039100910091909190000000000091c09190919091009190919091909190919192cbbfd0000000000000cbc0280000000000009191922a05";
-    /// The plugin's embedding batch for rid `e1`: vector `[0.25, -0.5]`, 3
-    /// prompt tokens, finished `stop`, engine 1, no load tail.
     const PYTHON_EMBED: &str = "9db84261746368456d62656464696e67536c696d4f757470757491a265319192cb3fd0000000000000cbbfe00000000000009103910091a473746f7091c091c00100000000";
-    /// The plugin's control reply for call 7: success, no message, engine 1.
     const PYTHON_CONTROL: &str = "95b0436f6e74726f6c5265706c79536c696d07c3c001";
-    /// The plugin's 27-element batch for rids a/b, both aborted: `a` with the
-    /// scheduler's bare `Aborted`, `b` with the grammar's rejection of a
-    /// sampled token named in the last column (`GrammarRejectedToken`), no
-    /// status on either, engine 1.
     const PYTHON_SLIM27: &str = "dc001bb64261746368546f6b656e4944536c696d4f757470757492a161a16292910a92141592a561626f7274a561626f727492a741626f72746564d924746865206772616d6d61722072656a656374656420612073616d706c656420746f6b656e92c0c0920304920102920001929092cbbfe0000000000000cbbfd00000000000009290921415010000000092c0c092909192cbbfe0000000000000cbbff000000000000092909192151692000092909092909092909092909092909092909092c0b44772616d6d617252656a6563746564546f6b656e";
-    /// The plugin's 28-element batch for rids a/b: `a` asked for nothing,
-    /// `b` (finished on token 42) asked for hidden states and carries the
-    /// prefill's three prompt rows and its one decoded token's row (hidden
-    /// size 2); engine 1, load 2/0/40/400, no abort status or name.
     const PYTHON_SLIM28: &str = "dc001cb64261746368546f6b656e4944536c696d4f757470757492a161a16292910a911492a0a473746f7092c0c092c02a92030392010192000092909092909001020028cd019092c0c092909092909092000092909092909092909092909092909092909092c0c092c09492cb3fe0000000000000cbbfe000000000000092cb3fd0000000000000cb3fe800000000000092cb3ff0000000000000cb000000000000000092cbbff0000000000000cb4000000000000000";
-    /// The plugin's terminal abort for rid `x`: its `n=2` rejection, status 400.
     const PYTHON_ABORT: &str = "dc0013b64261746368546f6b656e4944536c696d4f757470757491a178919091a561626f727491d9396e3d32206973206e6f7420736572766564206f6e207468697320776972653b20534d472066616e73206f7574206e203e203120697473656c6691c091009100910091909190000000000091cd019091909190";
 
-    /// The 19-element pin predates the appended prompt-logprob and reasoning
-    /// columns: it decodes with them empty, and re-encoding (24 elements)
-    /// round-trips to the same value.
     #[test]
     fn python_pinned_batch_decodes_and_re_encodes_identically() {
         let batch: BatchTokenIDSlimOutput = decode_msgpack(&hex(PYTHON_SLIM)).unwrap();
@@ -808,17 +714,12 @@ mod tests {
         assert_eq!(outputs[1].input_logprobs_idx, vec![1, 2, 3]);
         assert_eq!(outputs[1].input_top_logprobs_idx[1], vec![2]);
         assert!(outputs[0].input_logprobs_val.is_empty() && outputs[0].embedding.is_none());
-        // The wire enum reads the same bytes by tag.
         assert!(matches!(
             decode_msgpack::<SglangWireOutput>(&hex(PYTHON_SLIM24)).unwrap(),
             SglangWireOutput::Tokens(_)
         ));
     }
 
-    /// The scheduler's `err_type` of an abort rides the last appended column:
-    /// a batch that carries it encodes 27 elements and reads back the name
-    /// per request; the 24- and 26-element batches of earlier plugins decode
-    /// with no name, and re-encode as they came.
     #[test]
     fn the_abort_err_type_column_is_appended_and_optional() {
         let mut batch: BatchTokenIDSlimOutput = decode_msgpack(&hex(PYTHON_SLIM24)).unwrap();
@@ -844,13 +745,10 @@ mod tests {
             Some("GrammarRejectedToken")
         );
         assert_eq!(outputs[1].finish_reason.as_deref(), Some("abort"));
-        // A ragged column is a protocol bug, as for every other column.
         let mut ragged = batch;
         ragged.finished_err_types.pop();
         let error = ragged.into_outputs().unwrap_err().to_string();
         assert!(error.contains("finished_err_types"), "{error}");
-        // The plugin's own bytes for the two aborts: the name per request,
-        // and the re-encoding byte for byte.
         let pinned: BatchTokenIDSlimOutput = decode_msgpack(&hex(PYTHON_SLIM27)).unwrap();
         assert_eq!(
             pinned.finished_err_types,
@@ -871,12 +769,6 @@ mod tests {
         );
     }
 
-    /// Hidden states ride the last appended column as the rows an output
-    /// added per request: the plugin's 28-element batch reads back the rows
-    /// for the request that asked and none for the other, the value
-    /// round-trips (Python writes float64, this side keeps the proto's
-    /// float32), the 27-element batches of earlier plugins decode with no
-    /// rows, and a ragged column is a protocol bug.
     #[test]
     fn the_hidden_states_column_is_appended_and_optional() {
         let batch: BatchTokenIDSlimOutput = decode_msgpack(&hex(PYTHON_SLIM28)).unwrap();
@@ -966,7 +858,6 @@ mod tests {
         assert_eq!(outputs[0].finish_reason.as_deref(), Some("stop"));
         assert_eq!(outputs[0].embedding, Some(vec![0.25, -0.5]));
         assert!(outputs[0].finished());
-        // An aborted embedding carries no vector.
         let aborted = BatchEmbeddingSlimOutput {
             rids: vec!["e2".into()],
             embeddings: vec![vec![]],

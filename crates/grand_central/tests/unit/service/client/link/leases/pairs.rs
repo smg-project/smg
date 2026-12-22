@@ -1,13 +1,6 @@
-//! A paged hello counts prefill and decode separately under one lease ID. The link
-//! tracks them once the asker takes the answer. Each issued side waits on its first
-//! target until its own dispatch names a target. A release without a side ends both.
-//! When prefill ends, an issued decode with no reported dispatch starts its own
-//! expiry period. A dispatched decode keeps its original date.
-
 use super::*;
 use crate::service::proto::Pair;
 
-/// `picked_of` supplies rank 1 and session key 9. The paired decode has rank 2.
 fn paired(lease: u64, side: Side, prefills: &[u64], decodes: &[u64]) -> Decision {
     let mut decision = picked_of(lease, side, prefills);
     if let Some(decision::Outcome::Pick(pick)) = &mut decision.outcome {
@@ -112,7 +105,6 @@ async fn a_pairs_sides_are_listed_each_to_the_report_of_its_own_end() {
     took(&mut peer, 1, pair(7, &[70, 71], &[80, 81], true)).await;
     let both = vec![waits(7, 1, PREFILL, 70), waits(7, 1, DECODE, 80)];
     assert_eq!(said(&link, PAGED), (2, both.clone()));
-    // Neither decode target 2 nor an encode side exists for this pair.
     link.queue_frame(sent_of(7, Side::Decode, 2));
     link.queue_frame(sent_of(7, Side::Encode, 0));
     link.queue_frame(ended_of(7, Side::Encode));
@@ -137,7 +129,6 @@ async fn a_pairs_sides_are_listed_each_to_the_report_of_its_own_end() {
     assert_eq!(said(&link, PAGED), (1, vec![waits(8, 2, PREFILL, 70)]));
 }
 
-/// Queuing a retry of a decode call restores the initial targets if dispatch is still unreported.
 #[tokio::test]
 async fn a_decode_no_call_issued_is_listed_chosen_and_a_calls_answer_takes_its_place() {
     let mut peer = Peer::speaking(8, PAGED);
@@ -182,7 +173,6 @@ async fn a_decode_no_call_issued_is_listed_chosen_and_a_calls_answer_takes_its_p
     assert_eq!(said(&link, PAGED).1, listed);
 }
 
-/// The controller needs the side in the next hello to match the end report that follows.
 #[tokio::test]
 async fn a_sides_end_that_waits_in_the_line_leaves_the_side_listed_for_the_next_hello() {
     let mut peer = paged_session(&Link::idle());
@@ -209,7 +199,6 @@ async fn a_sides_end_that_waits_in_the_line_leaves_the_side_listed_for_the_next_
     assert_eq!(said(&link, PAGED), (1, vec![went(7, 1, DECODE, 80)]));
 }
 
-/// An end waiting in the line cancels the pair's wait even while both sides remain listed.
 #[tokio::test]
 async fn a_pairs_wait_ends_with_its_last_side() {
     let mut peer = Peer::speaking(8, PAGED);
@@ -238,7 +227,28 @@ async fn a_pairs_wait_ends_with_its_last_side() {
     assert!(!taken_behind(&link, 12, &one), "its end waits in the line");
 }
 
-/// At the limit a paged hello lists every side. One extra pair leaves the list empty.
+#[test]
+fn a_decodes_byte_behind_its_prefills_end_in_the_line_keeps_its_first_token() {
+    let link = Link::idle();
+    held_pairs(&link, 1);
+    let wait = link.waits_put_out(1).expect("the pair stands");
+    link.queue_frame(ended_of(1, Side::Prefill));
+    assert!(wait.first_byte(), "the ended wait lets the byte go");
+    link.queue_frame(gateway_frame::Frame::Completed(Completed {
+        lease_id: 1,
+        side: Side::Decode.into(),
+        class: completed::Class::Cancelled.into(),
+        ttft_micros: 1500,
+        ..Completed::default()
+    }));
+    let state = link.shared.state();
+    let decode_end = state.line.back().map(|(_, frame, _)| frame);
+    let Some(gateway_frame::Frame::Completed(ended)) = decode_end else {
+        panic!("the decode's end waits in the line");
+    };
+    assert_eq!(ended.ttft_micros, 1500);
+}
+
 #[test]
 fn a_hello_counts_a_pairs_lease_a_side_at_a_time_against_its_bound() {
     let link = Link::idle();
@@ -253,7 +263,6 @@ fn a_hello_counts_a_pairs_lease_a_side_at_a_time_against_its_bound() {
     assert_eq!(said(&link, PAGED), (0, Vec::new()));
 }
 
-/// The controller holds the unsent decode while prefill runs, regardless of the decode's age.
 #[test]
 fn a_decode_never_dispatched_stays_while_its_prefill_is_listed() {
     let link = Link::idle();
@@ -287,7 +296,6 @@ fn a_decode_never_dispatched_stays_while_its_prefill_is_listed() {
     assert_eq!(sides(&link), stays);
 }
 
-/// A still-chosen decode needs no separate end. The controller drops the pair when prefill ends.
 #[tokio::test]
 async fn a_decode_still_chosen_leaves_the_table_with_its_prefill() {
     let mut peer = Peer::speaking(8, PAGED);
@@ -359,4 +367,55 @@ async fn a_keyed_sides_dispatch_pins_its_own_key_where_the_side_went() {
     took(&mut peer, 2, pair(8, &[72], &[82], false)).await;
     link.queue_frame(sent_of(8, Side::Decode, 0));
     assert_eq!(pinned(&link, PAGED), (2, pins));
+}
+
+#[tokio::test]
+async fn a_pairs_sides_ends_unread_at_its_sessions_end_are_not_handed_back() {
+    let mut peer = paged_session(&Link::idle());
+    let link = peer.link.clone();
+    took(&mut peer, 1, pair(7, &[70], &[80], true)).await;
+    let _ = taken(&mut peer, 2, picked(9, &[70])).await;
+    link.queue_frame(ended_of(7, Side::Prefill));
+    link.queue_frame(ended_of(7, Side::Decode));
+    link.queue_frame(completed(9));
+    peer.end_session().await;
+    drop(peer);
+
+    let mut next = paged_session(&link);
+    assert_eq!(opened_with(&mut next).await, (0, 0));
+    let said = within(next.reports.next()).await.expect("a report");
+    assert_eq!(said.frame, Some(completed(9)));
+    assert!(poll(pin!(next.reports.next())).is_pending());
+}
+
+/// An expired ticket's queued release never suppresses `Hello.resume`, so lost pairs are freed.
+#[tokio::test]
+async fn an_expired_tickets_release_in_the_line_holds_the_word_back_from_no_hello() {
+    let expired = || {
+        gateway_frame::Frame::Released(Released {
+            what: Some(released::What::Ticket(9)),
+            reason: released::Reason::Expired.into(),
+            side: Side::Unspecified.into(),
+        })
+    };
+    let mut peer = paged_session(&Link::idle());
+    let link = peer.link.clone();
+    assert_eq!(opened_with(&mut peer).await, (0, 0));
+    took(&mut peer, 1, pair(7, &[70], &[80], true)).await;
+    for side in [Side::Prefill, Side::Decode] {
+        link.queue_frame(sent_of(7, side, 0));
+        let heard = within(peer.reports.next()).await.expect("the dispatch");
+        assert_eq!(heard.frame, Some(sent_of(7, side, 0)));
+    }
+    link.queue_frame(ended_of(7, Side::Prefill));
+    link.queue_frame(ended_of(7, Side::Decode));
+    peer.end_session().await;
+    drop(peer);
+    link.queue_frame(expired());
+    assert_eq!(paged(&link, PAGED).0, (0, 2), "two pins, no side");
+    assert!(states_all(&link, PAGED), "beside its pins' page");
+
+    let bare = Link::idle();
+    bare.queue_frame(expired());
+    assert!(states_all(&bare, PAGED), "with no page");
 }

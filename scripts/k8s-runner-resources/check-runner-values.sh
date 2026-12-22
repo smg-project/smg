@@ -13,12 +13,15 @@ version=${CHART_VERSION:-0.14.2}
 against=""
 if [ "${1:-}" = "--against" ]; then against=$2; shift 2; fi
 sets=("$@")
-if [ ${#sets[@]} -eq 0 ]; then  # every overlay beside the base: the values files that are not the base, the CPU, the review or the recording set
+if [ ${#sets[@]} -eq 0 ]; then  # every overlay beside the base: not the base, the CPU, review, recording or organization files
   for f in "$here"/runner-values-*.yaml; do
-    case "$f" in *-gpu-base.yaml|*-cpu.yaml|*-review.yaml|*-bellwether-record.yaml) continue ;; esac
+    case "$f" in *-gpu-base.yaml|*-cpu.yaml|*-review.yaml|*-bellwether-record.yaml|*/runner-values-smg-org-*) continue ;; esac
     f=${f##*/runner-values-}; sets+=("${f%.yaml}")
   done
 fi
+for set in "${sets[@]}"; do  # organization sets install over a live repository release
+  case "$set" in smg-org-*) echo "$set: an organization set has no render of its own" >&2; exit 2 ;; esac
+done
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 version_flag=(); case "$chart" in oci://*) version_flag=(--version "$version");; esac
 render() { helm template "$1" "$chart" ${version_flag[@]+"${version_flag[@]}"} --namespace actions-runner-system "${@:2}"; }

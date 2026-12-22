@@ -1,13 +1,3 @@
-//! As in classic placement, a pair call gets at most one retry. The gateway retries its
-//! own engine only if `asked_again` is false and the `NoEndpoints` shed is neither a
-//! decline nor a refusal. A fresh read must find an available worker on each side that
-//! the wire and request filter allow. The engine's `Keeps` filter may still reject every prefill.
-//!
-//! The engine retracts the first shed before retrying. Only the final answer contributes
-//! to the selection trace and worker selection counts. See [`charged_once`] for the
-//! single rate-limit charge on a successful retry and [`under_controller`] for a
-//! controller that gave no answer.
-
 use std::{cell::Cell, time::Duration};
 
 use smg_grand_central::engine::{DecisionRefused, ADMISSION_LIMIT};
@@ -22,7 +12,6 @@ mod charged_once;
 mod under_controller;
 
 thread_local! {
-    /// The calls of [`Keeps`] on this thread since the last read ([`kept`]).
     static KEPT: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -31,8 +20,6 @@ fn kept() -> u32 {
     KEPT.take()
 }
 
-/// This prefill filter can lift a veto after the engine reads its workers but before the
-/// gateway checks again, all within one placement call.
 #[derive(Debug)]
 struct Keeps {
     place: Option<u32>,
@@ -59,7 +46,6 @@ fn under_keeps(first: Stands, place: Option<u32>, lifts: bool) -> (WorkerRegistr
     limited_under_keeps(first, place, lifts, None)
 }
 
-/// `place: None` keeps nobody. With `lifts`, each `Keeps::keep` call still makes `FIRST` ready.
 fn limited_under_keeps(
     first: Stands,
     place: Option<u32>,
@@ -108,7 +94,6 @@ fn ask(
     )
 }
 
-/// Sums all names and reasons. A call ending in a shed counts once, even after two asks.
 pub(super) fn sheds(policies: &PolicyRegistry) -> u64 {
     let mut page = String::new();
     let engine = policies.engine().expect("the gateway's engine");
@@ -121,7 +106,6 @@ pub(super) fn sheds(policies: &PolicyRegistry) -> u64 {
     rows.sum()
 }
 
-/// The first read vetoes the only prefill `Keeps` accepts. The retry sees it ready.
 #[test]
 fn a_prefill_whose_veto_lifts_inside_the_call_is_placed() {
     let (registry, policies) = under_keeps(Stands::Down, Some(0), true);
@@ -134,7 +118,6 @@ fn a_prefill_whose_veto_lifts_inside_the_call_is_placed() {
     assert_eq!(sheds(&policies), 0, "a placed call counts no shed");
 }
 
-/// As on a second classic pass, `PrefillAtCapacity` tells the route to wait for a slot and retry.
 #[test]
 fn a_prefill_whose_veto_lifts_at_its_limit_makes_the_pair_wait() {
     let (registry, policies) = under_keeps(Stands::Down, Some(0), true);
@@ -156,7 +139,6 @@ fn a_prefill_whose_veto_lifts_at_its_limit_makes_the_pair_wait() {
     assert_eq!(sheds(&policies), 0, "a wait counts no shed");
 }
 
-/// `asked_again` gives the filter count for one ask even though both sides are available.
 #[test]
 fn a_pair_is_asked_once_more_and_no_third_time() {
     let (registry, policies) = under_keeps(Stands::Open, None, false);
@@ -176,7 +158,6 @@ fn a_pair_is_asked_once_more_and_no_third_time() {
     assert_eq!(sheds(&policies), before + 1, "one refused call, one shed");
 }
 
-/// `pair_came_free` ignores which side the shed names.
 pub(super) fn shed(reason: ShedReason, emptied_by: &'static str) -> Unplaced {
     Unplaced::Shed {
         reason,
@@ -218,7 +199,6 @@ fn a_rule_that_takes_no_worker_is_asked_once() {
     assert_eq!(sheds(&policies), 1, "one refused call, one shed");
 }
 
-/// Both sides are available here. Target 2 is out of range for the two prefills.
 #[test]
 fn a_decline_is_asked_once() {
     let registry = pd_registry(&[

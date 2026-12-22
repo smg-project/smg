@@ -1,18 +1,3 @@
-//! The TokenSpeed scheduler service of the mock gRPC worker: this proto's
-//! `Generate` read into the core's input and the core's frames shaped into
-//! its chunks and completions, with the worker's `weight_version` stamped on
-//! each as the engine stamps them; its info, loads and KV-event subscription.
-//! `--capture` records this wire's requests (the capture file's keys are its
-//! field names).
-//! An encode worker also serves the engine's encoder service beside it
-//! ([`TokenSpeedEncoder`]): its `Encode` takes a request's one media item
-//! with its rendezvous room, and its `Generate` is refused as the wrong pool.
-//! A prefill worker checks the rooms a request's `encode_bootstrap_info`
-//! hands it against the request's media items, and under
-//! `--encode-ms-per-item` answers behind the encode of each room.
-//! The admin fan-out's flush and profile RPCs are answered by the core, the
-//! same on every wire.
-
 use std::{collections::BTreeMap, pin::Pin};
 
 use enc::token_speed_encoder_server::{TokenSpeedEncoder, TokenSpeedEncoderServer};
@@ -42,13 +27,10 @@ use crate::{
     script::{self, MatchedStop},
 };
 
-/// The gRPC paths of this wire's two info calls, as a recorder writes them
-/// beside a record file ([`script::recorded_info`]).
 const MODEL_INFO_CALL: &str = "/tokenspeed.grpc.scheduler.TokenSpeedScheduler/GetModelInfo";
 const SERVER_INFO_CALL: &str = "/tokenspeed.grpc.scheduler.TokenSpeedScheduler/GetServerInfo";
 const TOKENIZER_CALL: &str = "/tokenspeed.grpc.scheduler.TokenSpeedScheduler/GetTokenizer";
 
-/// The model of a record file made on this wire ([`super::recorded_model`]).
 pub(super) fn recorded_model() -> Option<super::RecordedModel> {
     let recorded = script::recorded_info(MODEL_INFO_CALL)?;
     let info = ts::GetModelInfoResponse::decode(recorded).ok()?;
@@ -66,10 +48,6 @@ pub(super) fn recorded_model() -> Option<super::RecordedModel> {
     })
 }
 
-/// What a `Generate` request asks beyond its prompt, under the names every
-/// wire's recorded lines use (`recorded.asked`): the recorder writes it and a
-/// replay keys on it ([`script::ask_fold`]). A media item reads as its
-/// content hash in hex ([`media_id`]).
 pub(super) fn asked(request: &ts::GenerateRequest) -> serde_json::Value {
     use ts::sampling_params::Constraint;
     let media: Vec<String> = request
@@ -123,7 +101,6 @@ pub(super) fn asked(request: &ts::GenerateRequest) -> serde_json::Value {
 }
 
 pub(super) type Server = TokenSpeedSchedulerServer<MockScheduler>;
-/// The encoder service an encode worker mounts beside [`Server`].
 pub(super) type EncoderServer = TokenSpeedEncoderServer<MockScheduler>;
 type GenStream = Pin<Box<dyn Stream<Item = Result<ts::GenerateResponse, Status>> + Send>>;
 
@@ -137,8 +114,6 @@ impl TokenSpeedScheduler for MockScheduler {
         &self,
         request: Request<ts::GenerateRequest>,
     ) -> Result<Response<Self::GenerateStream>, Status> {
-        // An encode worker on this wire takes its requests on the encoder
-        // service: a `Generate` here went to the wrong pool.
         if self.cfg.role == Some(Role::Encode) {
             return Err(Status::failed_precondition(
                 "mock-worker: an encode worker on this wire takes Encode, not Generate",
@@ -156,9 +131,8 @@ impl TokenSpeedScheduler for MockScheduler {
         }
         check_encode_bootstrap(&req)?;
         check_mm_inputs(&req, self.cfg.role)?;
-        // Received here, ahead of a prefill request's wait for its encode
-        // side, so that its receipt stands in the order of arrival. It is
-        // counted behind the wait, where every wire counts a request.
+        // Received before a prefill request waits for its encode side so receipt keeps arrival
+        // order; it is counted only after the wait.
         self.receive(&req.request_id);
         if self.cfg.role == Some(Role::Prefill) {
             if let Some(info) = &req.encode_bootstrap_info {
@@ -173,8 +147,6 @@ impl TokenSpeedScheduler for MockScheduler {
             }
         }
         let asked = script::recorded().then(|| asked(&req));
-        // An item's content hash, with its modality, keys each of the item's
-        // placeholder spans.
         let media: Vec<MediaSpan> = req
             .mm_inputs
             .iter()
@@ -261,9 +233,8 @@ impl TokenSpeedScheduler for MockScheduler {
         _request: Request<ts::GetModelInfoRequest>,
     ) -> Result<Response<ts::GetModelInfoResponse>, Status> {
         self.overrides.model_info().refusal("model info")?;
-        // A replay of a record file made on this wire answers what the
-        // recorded engine did; a tokenizer stated on the command line is the
-        // one of this host, so its path goes in place of the engine's own.
+        // A tokenizer stated on the command line is this host's, so its path replaces the recorded
+        // engine's.
         if let Some(recorded) = script::recorded_info(MODEL_INFO_CALL) {
             let mut info = ts::GetModelInfoResponse::decode(recorded)
                 .map_err(|e| Status::internal(format!("the recorded model info: {e}")))?;
@@ -312,8 +283,6 @@ impl TokenSpeedScheduler for MockScheduler {
         if let Some(recorded) = script::recorded_info(SERVER_INFO_CALL) {
             let mut info = ts::GetServerInfoResponse::decode(recorded)
                 .map_err(|e| Status::internal(format!("the recorded server info: {e}")))?;
-            // A gateway publishes this entry beside the tokenizer path of
-            // the model info.
             super::state_tokenizer(&self.cfg, info.server_args.as_mut(), "tokenizer");
             return Ok(Response::new(info));
         }
@@ -355,6 +324,8 @@ impl TokenSpeedScheduler for MockScheduler {
                 token_usage: s.token_usage,
                 gen_throughput: s.gen_throughput,
                 prefill_throughput: s.prefill_throughput,
+                estimated_running_prefill_tokens: None,
+                estimated_prefill_token_rate: None,
                 cache_hit_rate: s.cache_hit_rate,
                 utilization: s.token_usage,
                 memory: None,
@@ -408,9 +379,7 @@ impl TokenSpeedScheduler for MockScheduler {
         &self,
         _request: Request<common::GetTokenizerRequest>,
     ) -> Result<Response<Self::GetTokenizerStream>, Status> {
-        // A replay hands back the fetch its record holds. The mock has no
-        // tokenizer artifacts of its own to serve; the gateway's
-        // remote-tokenizer fallback treats Unimplemented as "not supported".
+        // The gateway's remote-tokenizer fallback treats Unimplemented as "not supported".
         match super::recorded_tokenizer(&self.cfg, TOKENIZER_CALL)? {
             Some(chunks) => Ok(Response::new(chunks)),
             None => Err(Status::unimplemented("mock-worker")),
@@ -418,12 +387,6 @@ impl TokenSpeedScheduler for MockScheduler {
     }
 }
 
-/// The scheduler map of a server info: the stated `shm_namespace_id` and
-/// `cache_trace_epochs`, each in its kind, as an engine servicer answers
-/// them. A gateway reads the two there and not in the server args, where
-/// each stays too; a worker that states neither answers no map. Epochs are
-/// a list there: a text of them that spells a JSON array of strings, as a
-/// configured server arg states them, enters the map as that list.
 fn stated_scheduler_info(args: Option<&prost_types::Struct>) -> Option<prost_types::Struct> {
     let fields: BTreeMap<_, _> = ["shm_namespace_id", "cache_trace_epochs"]
         .into_iter()
@@ -439,9 +402,6 @@ fn stated_scheduler_info(args: Option<&prost_types::Struct>) -> Option<prost_typ
     (!fields.is_empty()).then_some(prost_types::Struct { fields })
 }
 
-/// The list a text of epochs spells: the members of a JSON array of strings,
-/// each a string value, as an engine servicer answers its epochs. A value
-/// that is no text, and a text that spells anything else, spells no list.
 fn listed_epochs(value: &prost_types::Value) -> Option<prost_types::Value> {
     use prost_types::value::Kind;
 
@@ -460,10 +420,6 @@ fn listed_epochs(value: &prost_types::Value) -> Option<prost_types::Value> {
     })
 }
 
-/// The constrained decoding policy of a server info: a stated
-/// `constrained_decoding` text, which a gateway reads in the field of that
-/// name and not in the server args, where it stays too. A worker that states
-/// no such text answers the empty policy of an engine that does not say.
 fn stated_constrained_decoding(args: Option<&prost_types::Struct>) -> String {
     match args.and_then(|args| args.fields.get("constrained_decoding")?.kind.as_ref()) {
         Some(prost_types::value::Kind::StringValue(policy)) => policy.clone(),
@@ -471,14 +427,6 @@ fn stated_constrained_decoding(args: Option<&prost_types::Struct>) -> String {
     }
 }
 
-/// The rendezvous a prefill side receives for an encode-prefill-decode
-/// request: one entry per media item, each naming the item, the encode
-/// worker's bootstrap server and the room the embedding travels under. The
-/// engine's prefill waits on that room and fails without it, so a request
-/// whose entries do not cover each of its items once is refused; a request
-/// without entries has no encoder (a prefill alone processes its own media).
-/// An info with entries and no media is refused too: with no item, its first
-/// entry's index is out of range (the refusal names that index of 0 items).
 fn check_encode_bootstrap(req: &ts::GenerateRequest) -> Result<(), Status> {
     let Some(info) = &req.encode_bootstrap_info else {
         return Ok(());
@@ -520,9 +468,8 @@ fn check_encode_bootstrap(req: &ts::GenerateRequest) -> Result<(), Status> {
     Ok(())
 }
 
-/// Wait for each item's `bootstrap_room` on the mock encode worker's bootstrap
-/// server so mock prefill does not complete before the concurrent `Encode` RPC
-/// reaches the encode worker.
+/// Waits so mock prefill does not complete before the concurrent `Encode` RPC reaches the encode
+/// worker.
 async fn await_encode_bootstrap(info: &ts::EncodeBootstrapInfo) -> Result<(), Status> {
     try_join_all(info.items.iter().map(|entry| async move {
         let Ok(port) = u16::try_from(entry.bootstrap_port) else {
@@ -536,19 +483,6 @@ async fn await_encode_bootstrap(info: &ts::EncodeBootstrapInfo) -> Result<(), St
     .map(|_| ())
 }
 
-/// A request's media items against the shape the engine requires before it
-/// places an embedding; the gateway builds them per wire, so a wrong item is
-/// a gateway regression the canned answer would otherwise hide. The list
-/// holds at least one item (the adapter refuses the empty container). Each
-/// item: a specified modality, a content hash (the engine's pad value derives
-/// from it), its tensors read as the wire reads them, placeholder spans
-/// inside the prompt, and, when the item names its placeholder token id, that
-/// the prompt's tokens of that id are exactly the items' spans. The encoder
-/// input is the prefill and regular roles' to require, inline or through a
-/// room of the request's `encode_bootstrap_info` (an encode worker ran the
-/// tower); the decode role takes the gateway's pixel-free clone of the
-/// request, every item's encoder input taken out and the rooms dropped, the
-/// metadata kept so decode pads the placeholders as prefill did.
 fn check_mm_inputs(req: &ts::GenerateRequest, role: Option<Role>) -> Result<(), Status> {
     let Some(mm) = &req.mm_inputs else {
         return Ok(());
@@ -580,11 +514,6 @@ fn check_mm_inputs(req: &ts::GenerateRequest, role: Option<Role>) -> Result<(), 
     )
 }
 
-/// Whether an item carries its feature, read as the engine reads a tensor (an
-/// inline payload whose bytes match the dtype and shape, an SHM handle with
-/// the servicer's checks, a remote handle as it came): a malformed one is
-/// refused on every role, as the engine refuses it. `feature` is what the
-/// RPC's servicer makes of the feature.
 fn check_encoder_input(
     item: &ts::MultimodalItem,
     what: &str,
@@ -597,34 +526,13 @@ fn check_encoder_input(
     Ok(true)
 }
 
-/// What a tensor is to the engine servicer, which decides its checks. The
-/// scheduler reads a request's feature through `_feature_from_proto`
-/// (tokenspeed/servicer.py, a dtype rule of its own) and pulls a remote one
-/// through `feature_from_remote`; the encoder servicer reads its feature
-/// through the generic `_tensor_from_proto` (tokenspeed/encoder_servicer.py)
-/// and pulls a remote one the same way; a side tensor goes through the
-/// generic reader on both servicers, whose `tensor_payload_bytes` (mm_shm.py)
-/// refuses a remote payload.
 #[derive(Clone, Copy)]
 enum TensorRole {
-    /// The feature of a `Generate` request's item.
     SchedulerFeature,
-    /// The feature of an `Encode` request's item.
     EncoderFeature,
-    /// A side tensor of an item (`model_specific_tensors`), on either RPC.
     Side,
 }
 
-/// An item's tensor read as the engine reads it: an inline payload through
-/// the wire's own reader, so the mock refuses the tensors the engine's adapter
-/// refuses; an SHM handle with the servicer's checks (the gateway hands the
-/// gRPC wire SHM handles under its shm transport); a remote handle on a
-/// feature as it came, since both servicers pull it over their remote
-/// transport (`feature_from_remote` in tokenspeed/servicer.py and in
-/// tokenspeed/encoder_servicer.py), which the mock cannot reach; a remote
-/// handle on a side tensor refused, as the generic reader's
-/// `tensor_payload_bytes` (mm_shm.py) refuses it on both. `name` is the field
-/// in the refusal.
 fn read_tensor(
     tensor: &ts::TensorData,
     role: TensorRole,
@@ -644,21 +552,8 @@ fn read_tensor(
     read.map_err(|error| Status::invalid_argument(format!("mock-worker: {what}'s {name}: {error}")))
 }
 
-/// The dtypes the scheduler's feature path takes for an SHM handle
-/// (`_torch_dtype_from_proto` in tokenspeed/servicer.py); any other is
-/// refused there before the handle is read.
 const SHM_FEATURE_DTYPES: [&str; 3] = ["bfloat16", "float16", "float32"];
 
-/// The engine servicer's checks on an SHM handle, the segment itself never
-/// opened. On the scheduler's feature the dtype is one of
-/// [`SHM_FEATURE_DTYPES`]; the encoder's feature and a side tensor keep their
-/// wire dtype, one the wire does not know passing as the inline reader passes
-/// it. On every role the byte length is the dtype's width over the shape
-/// (`_feature_from_proto` and `_tensor_from_proto` in tokenspeed/servicer.py)
-/// and the name is a bare segment name once a leading slash is stripped, no
-/// slash, dot entry or NUL inside (`validated_shm_name` in mm_shm.py). The
-/// offset is free: the servicer reads a handle with one through its generic
-/// path.
 fn read_shm_handle(
     tensor: &ts::TensorData,
     role: TensorRole,
@@ -697,22 +592,12 @@ fn read_shm_handle(
     Ok(())
 }
 
-/// What a role asks of a media item's encoder input.
 #[derive(Clone, Copy)]
 enum EncoderInput<'a> {
-    /// The role runs the tower on the item: the feature rides inline unless
-    /// one of the request's encode rooms (by item index) hands it over.
     Required { roomed: &'a [u32] },
-    /// The gateway's decode side is the request's pixel-free clone: no feature
-    /// and no rooms, the item's metadata alone.
     Detached,
 }
 
-/// The item checks shared by `Generate` (with its prompt and the role's
-/// expectation of the encoder input) and `Encode` (no prompt, and the feature
-/// required on every item: the encoder runs the tower on it). `feature` is
-/// what the RPC's servicer makes of the encoder input: the scheduler's
-/// feature for `Generate`, the encoder's for `Encode`.
 fn check_media_items(
     items: &[ts::MultimodalItem],
     prompt_ids: Option<&[u32]>,
@@ -769,11 +654,6 @@ fn check_media_items(
     Ok(())
 }
 
-/// The engine's encoder service, served by an encode worker beside the
-/// scheduler: the gateway hands it a request's media with one rendezvous
-/// room per item and reads its acceptance. The embedding would travel to the
-/// prefill side out of band; the mock moves nothing and counts the request
-/// in the admin API's `encodes`.
 #[tonic::async_trait]
 impl TokenSpeedEncoder for MockScheduler {
     async fn encode(
@@ -781,12 +661,8 @@ impl TokenSpeedEncoder for MockScheduler {
         request: Request<enc::EncodeRequest>,
     ) -> Result<Response<enc::EncodeResponse>, Status> {
         let req = request.into_inner();
-        // The request's own checks come first, as the prefill role checks its
-        // input before the hooks: a malformed request spends no armed fault.
-        // The engine's encoder takes exactly one media item under one room per
-        // request, named by a request id (its adapter refuses the rest), so a
-        // gateway that batched two items into one `Encode` or dropped the id
-        // would pass a looser mock and fail the worker.
+        // The engine's encoder takes exactly one media item under one room per request, named by a
+        // request id; a looser mock would pass a gateway that batches items or drops the id.
         if req.request_id.is_empty() {
             return Err(Status::invalid_argument(
                 "mock-worker: an encode request names its request id, got an empty one",
@@ -813,9 +689,7 @@ impl TokenSpeedEncoder for MockScheduler {
                 TensorRole::EncoderFeature,
             )?;
         }
-        // The realistic engine's fault and admission hooks apply as to the
-        // prefill role, and the request counts in flight until its answer; an
-        // armed `finish=error` is the engine refusing the request.
+        // After the request's own checks, so a malformed request spends no armed fault.
         let _in_flight = InFlight::enter_on(&self.in_flight);
         let (finish_error, rank) = self.admit_without_tokens(&req.request_id, None).await?;
         self.ops.record_encode();
@@ -830,7 +704,6 @@ impl TokenSpeedEncoder for MockScheduler {
                 "accepted"
             }
         );
-        // An accepted request's one item is the media the encoder takes.
         let item = req.mm_inputs.as_ref().and_then(|mm| mm.items.first());
         if let Some(item) = item.filter(|_| !finish_error) {
             self.encode_media(rank, &[(media_of(item.modality()), 1)])
@@ -849,9 +722,6 @@ impl TokenSpeedEncoder for MockScheduler {
     }
 }
 
-/// A frame in this wire's shape, under the request's id, the worker's
-/// `weight_version` on it (`None` leaves the field unset, like an engine
-/// that predates it).
 fn response(
     request_id: &str,
     weight_version: Option<String>,
@@ -889,7 +759,6 @@ fn response(
     }
 }
 
-/// The frame's logprobs in this wire's shape, one top entry per position.
 fn logprobs(logprobs: LogProbs) -> ts::OutputLogProbs {
     ts::OutputLogProbs {
         token_logprobs: logprobs.token_logprobs,
@@ -924,7 +793,6 @@ mod tests {
         )
     }
 
-    /// A mock of this wire whose configured server args are `stated`.
     fn configured(port: u16, stated: &[(&str, &str)]) -> (MockScheduler, watch::Sender<bool>) {
         MockScheduler::for_tests(
             Config {
@@ -955,8 +823,6 @@ mod tests {
         }
     }
 
-    /// An image item as the gateway builds it: placeholder token 9 under one
-    /// span, an eight-byte content hash, an inline feature.
     fn image_item(offset: u32, length: u32) -> ts::MultimodalItem {
         ts::MultimodalItem {
             modality: common::Modality::Image as i32,
@@ -987,12 +853,6 @@ mod tests {
         }
     }
 
-    /// A call on this wire that takes a scripted answer leaves what it asked
-    /// under its worker ([`script::asked`]): a request that names no `n`
-    /// reads 0 there, the top logprobs come from `return_logprob` with
-    /// `top_logprobs_num` as the request names it (-1 here, where the worker
-    /// serves no alternative), and the ids to score are kept though an
-    /// answer of this wire has no scores row.
     #[tokio::test]
     async fn a_scripted_call_leaves_what_it_asked() {
         let (service, _stop) = service(65_475);
@@ -1031,7 +891,6 @@ mod tests {
         );
     }
 
-    /// A scripted call keeps the `traceparent` its metadata carries.
     #[tokio::test]
     async fn a_scripted_call_keeps_its_trace_context() {
         let (service, _stop) = service(65_480);
@@ -1053,7 +912,6 @@ mod tests {
         assert_eq!(asked[0]["traceparent"], traceparent, "TokenSpeed");
     }
 
-    /// The prompt `[1, 9, 9, 2]`: one image under tokens 1..=2.
     const PROMPT: [u32; 4] = [1, 9, 9, 2];
 
     #[tokio::test]
@@ -1127,7 +985,6 @@ mod tests {
     #[tokio::test]
     async fn a_placeholder_that_does_not_cover_its_token_is_refused() {
         let (service, _stop) = service(65_344);
-        // The span sits on token 1, not on the placeholder token 9.
         let status = refused(
             &service,
             with_items(request("ts-mm-cover", &PROMPT), vec![image_item(0, 2)]),
@@ -1138,7 +995,6 @@ mod tests {
             status.message().contains("not its placeholder token 9"),
             "{status:?}"
         );
-        // One placeholder token the spans leave out: an item the gateway dropped.
         let status = refused(
             &service,
             with_items(
@@ -1192,9 +1048,6 @@ mod tests {
         );
     }
 
-    /// Without an encoder input the item is refused, as the engine refuses a
-    /// tower run on nothing; a prefill whose `encode_bootstrap_info` hands the
-    /// item a room takes it without one (the encode worker ran the tower).
     #[tokio::test]
     async fn a_media_item_without_an_encoder_input_needs_an_encode_room() {
         let (service, _stop) = service(65_346);
@@ -1236,11 +1089,6 @@ mod tests {
             .expect("the roomed item is accepted without its feature");
     }
 
-    /// A prefill request whose `encode_bootstrap_info` names a room waits for
-    /// the encode side ahead of its frames. Its receipt is filed as it
-    /// arrives, in front of a request that arrives during the wait, and it
-    /// is counted behind the wait, where `requests` counts every request: a
-    /// request that the wait ends has a receipt and no count.
     #[tokio::test]
     async fn a_prefill_request_is_received_ahead_of_its_wait_for_the_encode_side() {
         use tokio::{
@@ -1284,7 +1132,6 @@ mod tests {
             });
             req
         };
-        // The encode side takes the question for the room and holds its answer.
         let asked = || async {
             let (mut conn, _) = encoder.accept().await.expect("the prefill side asks");
             let mut header = [0u8; 24];
@@ -1315,7 +1162,6 @@ mod tests {
         assert_eq!(received(), ["ts-waits"]);
         assert_eq!(prefill.ops.requests(), counted, "counted behind the wait");
 
-        // A request that arrives during the wait is received behind it.
         prefill
             .generate(Request::new(paired("ts-later")))
             .await
@@ -1323,12 +1169,10 @@ mod tests {
         assert_eq!(received(), ["ts-waits", "ts-later"]);
         assert_eq!(prefill.ops.requests(), counted + 1);
 
-        // The room arrives: the request goes on and is counted.
         room.write_all(b"K").await.expect("the room");
         waits.await.expect("accepted behind its room");
         assert_eq!(prefill.ops.requests(), counted + 2);
 
-        // A wait that the encode side ends leaves the receipt and no count.
         let fails = prefill.generate(Request::new(roomed("ts-fails")));
         tokio::pin!(fails);
         let room = tokio::select! {
@@ -1343,19 +1187,11 @@ mod tests {
         assert_eq!(prefill.ops.requests(), counted + 2);
     }
 
-    /// A prefill worker given `--encode-ms-per-item` holds a request whose
-    /// `encode_bootstrap_info` names a room that long before it answers, as
-    /// the engine's prefill waits on the embedding the room brings, the
-    /// request counted on its rank meanwhile; a request with no room answers
-    /// at once.
     #[tokio::test]
     async fn a_prefill_answers_behind_the_encode_of_its_room() {
         prefill_behind_the_encode_of_its_room(false, 65_477, "ts-enc-wait").await;
     }
 
-    /// The same on a prefill worker that runs its engine: the request waits
-    /// after its admission and before its engine takes it, counted once on
-    /// its rank.
     #[tokio::test]
     async fn a_prefill_on_its_engine_answers_behind_the_encode_of_its_room() {
         prefill_behind_the_encode_of_its_room(true, 65_479, "ts-enc-wait-engine").await;
@@ -1431,10 +1267,6 @@ mod tests {
         assert_eq!(held(&prefill), 0, "a dropped request leaves its rank");
     }
 
-    /// The gateway's decode side is the request's pixel-free clone (every
-    /// item's encoder input taken out, the encode rooms dropped, the
-    /// metadata kept): a decode worker takes it, and a prefill worker
-    /// refuses the same form as the engine refuses a tower run on nothing.
     #[tokio::test]
     async fn a_decode_worker_takes_the_pixel_free_clone_a_prefill_worker_refuses_it() {
         let mut item = image_item(1, 2);
@@ -1476,7 +1308,6 @@ mod tests {
         assert!(status.message().contains("no encoder input"), "{status:?}");
     }
 
-    /// The adapter refuses the empty container before any translation.
     #[tokio::test]
     async fn an_empty_items_list_is_refused() {
         let (service, _stop) = service(65_366);
@@ -1485,11 +1316,6 @@ mod tests {
         assert!(status.message().contains("no items"), "{status:?}");
     }
 
-    /// An item's tensors are read as the engine reads them: an inline payload
-    /// whose bytes match the dtype and shape, an SHM handle with that byte
-    /// length, a bare name and, for the scheduler's feature, one of the
-    /// servicer's three dtypes (an offset is free), or a remote handle as it
-    /// came, the encoder input and the model-specific tensors alike.
     #[tokio::test]
     async fn a_tensor_is_read_as_the_wire_reads_it() {
         let (service, _stop) = service(65_367);
@@ -1626,9 +1452,6 @@ mod tests {
         );
     }
 
-    /// The realistic engine keys a media item's tokens by the item's content
-    /// hash: the same item is served from the cache, another item under the
-    /// same placeholder id parts the prompt at the item's first token.
     #[tokio::test]
     async fn a_media_items_tokens_are_cached_by_the_item() {
         let (service, _stop) = MockScheduler::for_tests(
@@ -1642,11 +1465,8 @@ mod tests {
             },
             65_262,
         );
-        // A block of text, two blocks under the placeholder id, text again.
         let ids: Vec<u32> = (100..116).chain([9; 32]).chain(200..219).collect();
         let mut cached = Vec::new();
-        // The last request carries the hash of the one before it under
-        // another modality: another item.
         for (id, hash, modality) in [
             ("tw-media-a1", 1, common::Modality::Image),
             ("tw-media-a2", 1, common::Modality::Image),
@@ -1672,9 +1492,6 @@ mod tests {
         assert_eq!(cached, [Some(0), Some(64), Some(16), Some(16)]);
     }
 
-    /// A prefill worker under `--prefill-engine true` keys a media item's
-    /// tokens by the item as a regular worker does: the same item is served
-    /// from the cache, another item parts the prompt at its first token.
     #[tokio::test]
     async fn a_prefill_worker_on_its_engine_caches_a_media_items_tokens_by_the_item() {
         let (service, _stop) = MockScheduler::for_tests(
@@ -1690,11 +1507,8 @@ mod tests {
             },
             65_264,
         );
-        // A block of text, two blocks under the placeholder id, text again.
         let ids: Vec<u32> = (100..116).chain([9; 32]).chain(200..219).collect();
         let mut cached = Vec::new();
-        // The last request carries the hash of the one before it under
-        // another modality: another item.
         for (id, hash, modality) in [
             ("tw-prefill-media-a1", 1, common::Modality::Image),
             ("tw-prefill-media-a2", 1, common::Modality::Image),
@@ -1726,8 +1540,6 @@ mod tests {
         assert_eq!(cached, [Some(0), Some(64), Some(16), Some(16)]);
     }
 
-    /// A list and an object an info patch sets reach a client of this wire
-    /// as a list and a struct in the server args, as an engine servicer's do.
     #[tokio::test]
     async fn a_patched_list_and_object_reach_the_server_args_in_their_kinds() {
         use prost_types::value::Kind;
@@ -1760,10 +1572,6 @@ mod tests {
         );
     }
 
-    /// A worker that states its shared memory namespace, its cache trace
-    /// epochs and its constrained decoding policy answers each where a
-    /// gateway reads it on this wire, so the labels a gateway makes of the
-    /// answer hold all three; each entry stays in the server args.
     #[tokio::test]
     async fn a_stated_namespace_epochs_and_policy_reach_the_labels_a_gateway_reads() {
         use smg_grpc_client::engine_labels::ServerInfo;
@@ -1795,9 +1603,6 @@ mod tests {
         assert_eq!(label("constrained_decoding"), Some("always"));
     }
 
-    /// A worker that states none of the three answers no scheduler map and
-    /// the empty policy, whatever else its info holds. A policy that is no
-    /// text is no policy: it stays in the server args alone.
     #[tokio::test]
     async fn a_worker_that_states_none_of_them_answers_no_scheduler_map_and_no_policy() {
         let (service, _stop) = service(65_384);
@@ -1816,8 +1621,6 @@ mod tests {
         }
     }
 
-    /// A stated policy is answered as the patch spells it: the mock corrects
-    /// no spelling, so a gateway judges the text a worker declares.
     #[tokio::test]
     async fn a_stated_policy_is_answered_as_the_patch_spells_it() {
         let (service, _stop) = service(65_385);
@@ -1831,11 +1634,6 @@ mod tests {
         assert_eq!(info.constrained_decoding, "Always");
     }
 
-    /// A worker whose configured server args state the three reaches the
-    /// same labels. A configured arg is a text, so its epochs are the text
-    /// of a JSON array of strings: they enter the scheduler map as that
-    /// list, where a gateway reads a list alone, and stay the text in the
-    /// server args.
     #[tokio::test]
     async fn configured_namespace_epochs_and_policy_reach_the_labels_a_gateway_reads() {
         use prost_types::value::Kind;
@@ -1870,10 +1668,6 @@ mod tests {
         assert_eq!(label("constrained_decoding"), Some("always"));
     }
 
-    /// Only a text of epochs that spells a list of strings becomes one. A
-    /// configured text of epochs that spells another thing enters the
-    /// scheduler map as the text it is, of which a gateway makes no label,
-    /// and a namespace stays a text whatever it spells.
     #[tokio::test]
     async fn a_configured_text_that_spells_no_list_of_epochs_stays_a_text() {
         use prost_types::value::Kind;
@@ -1903,12 +1697,6 @@ mod tests {
         assert_eq!(label("cache_trace_epochs"), None);
     }
 
-    /// The encode role's `Encode` counts its one media item by modality in
-    /// the admin answer and, under `encode_ms_per_item`, waits for it before
-    /// it answers: the answer is still pending at its first poll, the item
-    /// counted, its wait the cost per item times the items counted, and then
-    /// it comes. At the default 0 it answers at its first poll. The wait is
-    /// the cost per item times the items, saturating.
     #[tokio::test]
     async fn an_encode_worker_takes_its_item_at_the_cost_per_item() {
         use std::time::Duration;

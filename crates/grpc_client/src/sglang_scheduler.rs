@@ -16,7 +16,6 @@ use crate::{
     BoxedTraceInjector,
 };
 
-// Include the generated protobuf code
 #[expect(
     clippy::allow_attributes,
     reason = "the generator decides which lints fire, so these allows cannot be expects"
@@ -26,8 +25,7 @@ pub mod proto {
     tonic::include_proto!("sglang.grpc.scheduler");
 }
 
-/// Streaming `generate()` response that auto-aborts on drop. Concrete
-/// alias for the generic `crate::AbortOnDropStream`.
+/// Streaming `generate()` response that auto-aborts on drop.
 pub type AbortOnDropStream =
     crate::AbortOnDropStream<Box<proto::GenerateResponse>, SglangSchedulerClient>;
 
@@ -35,12 +33,11 @@ pub type AbortOnDropStream =
 /// `GenerateResponse.prepared_input` and can exceed tonic's 4 MiB default limit.
 const GENERATE_MAX_DECODING_MESSAGE_SIZE: usize = 36 * 1024 * 1024;
 
-/// gRPC client for SGLang scheduler
+/// gRPC client for SGLang scheduler.
 #[derive(Clone)]
 pub struct SglangSchedulerClient {
     client: proto::sglang_scheduler_client::SglangSchedulerClient<Channel>,
     trace_injector: BoxedTraceInjector,
-    /// The client's own channel, the one its generated stub rides.
     channel: Channel,
 }
 
@@ -57,8 +54,7 @@ pub struct SglangGenerateRequestOptions {
 
 crate::impl_abort_for_drop_with_reason!(SglangSchedulerClient);
 
-/// The worker resolves a preloaded adapter's name or internal ID. Never turn
-/// an explicitly empty or conflicting selection into base-model inference.
+/// Never turn an explicitly empty or conflicting selection into base-model inference.
 fn lora_selector(path: Option<&str>, id: Option<&str>) -> Result<String, String> {
     if path.is_some_and(|value| value.trim().is_empty())
         || id.is_some_and(|value| value.trim().is_empty())
@@ -83,7 +79,8 @@ impl SglangSchedulerClient {
 
     crate::impl_embed!(proto);
 
-    /// Reuse the registered encoder's connection for native SGLang control.
+    /// Sends an SGLang `Encode` request over this client's channel, failing with `DeadlineExceeded`
+    /// once `timeout` passes.
     pub async fn encode_native(
         &self,
         request: crate::sglang_encoder_proto::EncodeRequest,
@@ -99,7 +96,6 @@ impl SglangSchedulerClient {
         Ok(())
     }
 
-    /// Abort a request
     pub async fn abort_request(
         &self,
         request_id: String,
@@ -125,7 +121,7 @@ impl SglangSchedulerClient {
         Ok(())
     }
 
-    /// Get load metrics from the scheduler
+    /// Get load metrics from the scheduler.
     pub async fn get_loads(
         &self,
         include: Vec<String>,
@@ -146,7 +142,7 @@ impl SglangSchedulerClient {
     crate::impl_subscribe_kv_events!();
     crate::impl_admin_ops!();
 
-    /// Build a single SGLang EmbedRequest
+    /// Build a single SGLang EmbedRequest.
     #[expect(
         clippy::unused_self,
         reason = "method receiver kept for consistent public API"
@@ -197,7 +193,7 @@ impl SglangSchedulerClient {
         }
     }
 
-    /// Build a single SGLang GenerateRequest from OpenAI ChatCompletionRequest
+    /// Build a single SGLang GenerateRequest from OpenAI ChatCompletionRequest.
     #[expect(
         clippy::unused_self,
         reason = "method receiver kept for consistent public API"
@@ -219,8 +215,8 @@ impl SglangSchedulerClient {
         )
     }
 
-    /// [`Self::build_generate_request_from_chat`] without a receiver, for
-    /// callers that hold no client (the ZMQ lane builds the same proto).
+    /// [`Self::build_generate_request_from_chat`] without a receiver, for callers that hold no
+    /// client.
     pub fn build_generate_request_from_chat_parts(
         request_id: String,
         body: &ChatCompletionRequest,
@@ -228,7 +224,6 @@ impl SglangSchedulerClient {
         token_ids: Vec<u32>,
         options: SglangGenerateRequestOptions,
     ) -> Result<proto::GenerateRequest, String> {
-        // Build sampling params
         let sampling_params = Self::build_grpc_sampling_params_from_chat(
             body,
             OutputConstraint {
@@ -258,7 +253,7 @@ impl SglangSchedulerClient {
         Ok(grpc_request)
     }
 
-    /// Build a basic GenerateRequest from the SGLang spec GenerateRequest
+    /// Build a basic GenerateRequest from the SGLang spec GenerateRequest.
     #[expect(
         clippy::unused_self,
         reason = "method receiver kept for consistent public API"
@@ -310,7 +305,6 @@ impl SglangSchedulerClient {
         Ok(grpc_request)
     }
 
-    /// Build gRPC SamplingParams from ChatCompletionRequest
     fn build_grpc_sampling_params_from_chat(
         request: &ChatCompletionRequest,
         constraint: OutputConstraint,
@@ -346,7 +340,6 @@ impl SglangSchedulerClient {
         })
     }
 
-    /// Build constraint for structured generation
     fn build_constraint_for_chat(
         request: &ChatCompletionRequest,
         OutputConstraint { tool, set_aside }: OutputConstraint,
@@ -368,9 +361,8 @@ impl SglangSchedulerClient {
             constraints.push(proto::sampling_params::Constraint::Regex(regex.to_string()));
         }
 
-        // Handle tool call constraint from preparation stage.
-        // If response_format already set a constraint, drop the tool constraint
-        // (matches SGLang HTTP behavior where response_format takes priority).
+        // If response_format already set a constraint, drop the tool constraint (matches SGLang
+        // HTTP behavior where response_format takes priority).
         if let Some((constraint_type, constraint_value)) = tool {
             if constraints.is_empty() {
                 let tool_constraint = match constraint_type.as_str() {
@@ -397,19 +389,12 @@ impl SglangSchedulerClient {
         }
     }
 
-    /// Build the constraint of a Messages request
-    ///
-    /// Handles the constraint its preparation hands over as a kind and a value (a structural
-    /// tag, a JSON schema, a grammar or a regex).
-    ///
-    /// Note: Regular gRPC models use Chat API path with response_format, not this function.
     fn build_constraint_for_responses(
         constraint: Option<(String, String)>,
     ) -> Result<Option<proto::sampling_params::Constraint>, String> {
         if let Some((constraint_type, constraint_value)) = constraint {
             let parsed_constraint = match constraint_type.as_str() {
                 "structural_tag" => {
-                    // A structural tag from the preparation stage
                     proto::sampling_params::Constraint::StructuralTag(constraint_value)
                 }
                 "json_schema" => proto::sampling_params::Constraint::JsonSchema(constraint_value),
@@ -476,14 +461,12 @@ impl SglangSchedulerClient {
         Ok(grpc_request)
     }
 
-    /// Build gRPC SamplingParams from CreateMessageRequest
     fn build_grpc_sampling_params_from_messages(
         request: &CreateMessageRequest,
         tool_call_constraint: Option<(String, String)>,
     ) -> Result<proto::SamplingParams, String> {
         let stop_sequences = request.stop_sequences.clone().unwrap_or_default();
 
-        // Hardcode to true: gRPC backends return raw token IDs, not decoded text.
         let skip_special_tokens = true;
 
         Ok(proto::SamplingParams {
@@ -507,7 +490,6 @@ impl SglangSchedulerClient {
         })
     }
 
-    /// Build a GenerateRequest from CompletionRequest (`/v1/completions`)
     #[expect(
         clippy::unused_self,
         reason = "method receiver kept for consistent public API"
@@ -587,7 +569,6 @@ impl SglangSchedulerClient {
         })
     }
 
-    /// The engine's variant for the structured constraint a request names.
     fn constraint_of(
         constraint: Option<(ConstraintKind, String)>,
     ) -> Option<proto::sampling_params::Constraint> {
@@ -631,15 +612,10 @@ impl SglangSchedulerClient {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Proto → protocol type conversions
-// ---------------------------------------------------------------------------
-
 impl From<proto::SchedulerLoad> for openai_protocol::worker::SchedulerLoadSnapshot {
     fn from(load: proto::SchedulerLoad) -> Self {
-        // Disaggregation queue depths roll the per-stage SGLang counters into
-        // the two canonical totals: prefill = prealloc + inflight, decode =
-        // prealloc + transfer + retracted.
+        // Disaggregation queue depths: prefill = prealloc + inflight, decode = prealloc + transfer
+        // + retracted.
         let disagg = load.disaggregation;
         let memory =
             load.memory.map(
@@ -673,8 +649,10 @@ impl From<proto::SchedulerLoad> for openai_protocol::worker::SchedulerLoadSnapsh
             num_used_tokens: load.num_used_tokens,
             max_total_num_tokens: load.max_total_num_tokens,
             token_usage: load.token_usage,
-            active_token_usage: None,
+            active_token_usage: load.active_token_usage,
             num_resident_tokens: None,
+            estimated_running_prefill_tokens: None,
+            estimated_prefill_token_rate: None,
             gen_throughput: load.gen_throughput,
             prefill_throughput: load.prefill_throughput,
             cache_hit_rate: load.cache_hit_rate,
@@ -695,12 +673,11 @@ impl From<proto::SchedulerLoad> for openai_protocol::worker::SchedulerLoadSnapsh
             }),
             disagg_mode: disagg.map(|d| d.mode),
             values: crate::stated_values(&load.values),
-            // A polled answer states its own figures: none is kept from an
-            // older record.
             kept: Default::default(),
             kept_used_tokens_age_ms: None,
             kept_total_tokens_age_ms: None,
             sampled_at: None,
+            verdict_excluded: false,
         }
     }
 }
@@ -725,18 +702,14 @@ impl From<proto::GetLoadsResponse> for openai_protocol::worker::WorkerLoadRespon
             aggregate,
             sampled_at: None,
             dp_rank_count_unverified: !resp.dp_rank_count_verified,
+            source: openai_protocol::worker::LoadReportSource::Poll,
         }
     }
 }
 
 impl SglangSchedulerClient {
-    /// `generate` with the request's large inline tensors as body frames of
-    /// their own (the crate's private `framed` module): no encode buffer of
-    /// the message's size, the same message on the wire. A plain fn like
-    /// `generate`, for the same reason: the request becomes its frames before
-    /// the future exists, so the boxed future holds the frame list and the
-    /// request id, not the request; the trace context is injected at the
-    /// first poll, as there.
+    /// The request becomes its frames before the future exists, so the future holds the frame list,
+    /// not the request; the trace context is injected at the first poll.
     pub fn generate_framed(
         &self,
         req: proto::GenerateRequest,
@@ -770,9 +743,8 @@ mod tests {
     use super::*;
     use crate::channel::testing::refused_endpoint;
 
-    /// The future of each generate call holds a request, inside jemalloc's
-    /// 640-byte size class. A field that needs more room goes in a box (see
-    /// `build.rs`).
+    /// The future of each generate call holds a request, inside jemalloc's 640-byte size class; a
+    /// field that needs more room is boxed in `build.rs`.
     #[test]
     fn the_request_stays_in_the_640_byte_allocator_class() {
         let bytes = size_of::<proto::GenerateRequest>();
@@ -879,8 +851,6 @@ mod tests {
         .is_empty());
     }
 
-    /// A chat or completion request's `logit_bias` reaches the proto keyed by
-    /// the token id's text; a request without one sends an empty map.
     #[test]
     fn chat_and_completion_sampling_params_carry_logit_bias() {
         let bias = json!({"1": -100, "2": 100});
@@ -911,9 +881,6 @@ mod tests {
         assert!(params.logit_bias.is_empty());
     }
 
-    /// A chat request's `min_tokens` reaches the proto as `min_new_tokens`, as
-    /// a completion request's does; a request without one sends the proto's
-    /// zero, which the engine reads as no minimum.
     #[test]
     fn chat_and_completion_sampling_params_carry_min_tokens() {
         let chat: ChatCompletionRequest = serde_json::from_value(json!({
@@ -945,9 +912,7 @@ mod tests {
         assert_eq!(params.min_new_tokens, 0);
     }
 
-    /// A completions `max_tokens` of zero reaches the proto as `Some(0)`, a
-    /// prefill-only turn (the prompt-scoring request, `echo` with `logprobs`),
-    /// not as an unset limit.
+    /// An explicit zero is a prefill-only turn, not an unset limit.
     #[test]
     fn completion_max_tokens_zero_reaches_the_proto_as_zero() {
         let scoring: CompletionRequest = serde_json::from_value(json!({
@@ -1053,21 +1018,17 @@ mod tests {
     #[test]
     fn test_sampling_params_defaults() {
         let params = proto::SamplingParams::default();
-        // Numeric fields have proto defaults (0)
         assert_eq!(params.temperature, 0.0);
         assert_eq!(params.top_p, 0.0);
         assert_eq!(params.top_k, 0);
         assert_eq!(params.repetition_penalty, 0.0);
         assert_eq!(params.n, 0);
-        // Bool fields have proto defaults (false)
         assert!(!params.skip_special_tokens);
         assert!(!params.spaces_between_special_tokens);
         assert!(!params.ignore_eos);
         assert!(!params.no_stop_trim);
-        // Optional int fields should be None
         assert_eq!(params.max_new_tokens, None);
         assert_eq!(params.stream_interval, None);
-        // Other non-optional fields
         assert_eq!(params.min_p, 0.0);
         assert_eq!(params.frequency_penalty, 0.0);
         assert_eq!(params.presence_penalty, 0.0);
@@ -1091,8 +1052,6 @@ mod tests {
         assert_eq!(mm_inputs.image_urls[0], "http://example.com/image.jpg");
         assert_eq!(mm_inputs.modalities[0], "image");
     }
-
-    // TODO: SessionParams not in current proto - skip test
 
     #[test]
     fn test_plain_generate_request_forwards_require_reasoning_bool_only() {
@@ -1247,11 +1206,6 @@ mod tests {
         assert_eq!(chunk.cached_tokens, 3);
     }
 
-    // TODO: ModelInfo not in current proto - skip test
-
-    /// A `response_format` set aside for the builder reads as absent: the tag
-    /// stays the one constraint, where the body's schema wins when nothing is
-    /// set aside.
     #[test]
     fn a_response_format_set_aside_leaves_the_tag_as_the_one_constraint() {
         let request: ChatCompletionRequest = serde_json::from_value(json!({
@@ -1275,7 +1229,6 @@ mod tests {
             .constraint
         };
 
-        // The body's own format wins over a tool constraint on this engine.
         assert_eq!(
             constraint_of(SglangGenerateRequestOptions {
                 tool_call_constraint: tag.clone(),
@@ -1285,7 +1238,6 @@ mod tests {
                 r#"{"type":"object"}"#.to_string()
             ))
         );
-        // Set aside, it is not read, and the tag that answers it is the constraint.
         assert_eq!(
             constraint_of(SglangGenerateRequestOptions {
                 tool_call_constraint: tag,
@@ -1301,7 +1253,6 @@ mod tests {
         );
     }
 
-    /// Each constraint kind reaches the engine as its own variant; none stays none.
     #[test]
     fn constraint_of_maps_each_kind_to_the_engines_variant() {
         use crate::request_fields::ConstraintKind;

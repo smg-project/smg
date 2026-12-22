@@ -4,15 +4,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{canary_names, own_names, BuildFor, Engine, StageRegistry};
-#[cfg(feature = "in-process")]
-use crate::document::{Build, NamedBuilds};
 use crate::{
     document::spec::{
-        BindingSpec, FilterSpec, OverloadSpec, Override, PlanName, PolicySpec, ProfileNames,
+        sheds, BindingSpec, FilterSpec, OverloadSpec, Override, PlanName, PolicySpec, ProfileNames,
         ProfileSpec, ShadowSpec, SpecError, AUDIT_PREFIX,
     },
     engine::framework::Filter as _,
     stages::filters::NotOverloaded,
+};
+#[cfg(feature = "in-process")]
+use crate::{
+    document::{Build, NamedBuilds},
+    stages::filters::HasCapacity,
 };
 
 fn refusals(profile: &ProfileSpec) -> impl Iterator<Item = (usize, bool)> + '_ {
@@ -28,22 +31,104 @@ fn refusals(profile: &ProfileSpec) -> impl Iterator<Item = (usize, bool)> + '_ {
         })
 }
 
-/// Whether `binding`'s overload block switches the veto on or sheds.
 fn asks_veto(binding: &BindingSpec) -> bool {
     let asks = |block: &OverloadSpec| block.enabled || block.shed_when_all_vetoed;
     binding.overload.as_ref().is_some_and(asks)
 }
 
-/// Whether the profile `name` lists `not-overloaded`; a name the document
-/// does not list was refused by its own path.
+/// A name the document does not list counts as vetoing: it was refused by its own path.
 fn vetoes(profiles: &BTreeMap<String, ProfileSpec>, name: &str) -> bool {
-    profiles.get(name).is_none_or(|profile| {
-        let mut filters = profile.filter.iter();
-        filters.any(|filter| filter.name() == NotOverloaded.name())
-    })
+    profiles.get(name).is_none_or(has_overload_veto)
+}
+
+fn has_overload_veto(profile: &ProfileSpec) -> bool {
+    profile
+        .filter
+        .iter()
+        .any(|filter| filter.name() == NotOverloaded.name())
+}
+
+#[cfg(feature = "in-process")]
+fn needs_load_limit(profile: &ProfileSpec, steers: bool, sheds: bool) -> bool {
+    let capacity = |filter: &FilterSpec| filter.name() == HasCapacity.name();
+    ((steers || sheds) && has_overload_veto(profile))
+        || (sheds && profile.filter.iter().any(capacity))
 }
 
 impl PolicySpec {
+    /// A supplied spec owns its limits and controller switch. The shed setting must agree.
+    pub(in crate::document) fn match_overload_defaults(&mut self, given: &Self) {
+        if given.admissions.is_empty() {
+            self.admissions.clear();
+            for binding in &mut self.bindings {
+                binding.admission = None;
+            }
+        }
+        for (binding, supplied) in self.bindings.iter_mut().zip(&given.bindings) {
+            if let Some(block) = &supplied.overload {
+                binding.overload.get_or_insert_default().enabled = block.enabled;
+            } else if !sheds(Some(binding)) {
+                binding.overload = None;
+            }
+        }
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(in crate::document) fn overload_without_load_limits<'a, Names>(
+        &self,
+        engine: &Engine,
+        overrides: impl Fn(usize) -> Names,
+    ) -> Vec<(String, &'static str)>
+    where
+        Names: Iterator<Item = &'a str>,
+    {
+        if self.bindings.is_empty() {
+            let [refuses, _] = engine.overload_refusals(0);
+            return self
+                .profiles
+                .iter()
+                .filter(|(_, profile)| needs_load_limit(profile, true, refuses))
+                .map(|(name, _)| (format!("profiles.{name}"), "single"))
+                .collect();
+        }
+        let mut missing = Vec::new();
+        for (at, binding) in self.bindings.iter().enumerate() {
+            let [live, shadow] = engine.overload_refusals(at);
+            let steers = binding.overload.is_none() || asks_veto(binding);
+            let needs = |name: &str, refuses| {
+                self.profiles
+                    .get(name)
+                    .is_some_and(|profile| needs_load_limit(profile, steers, refuses))
+            };
+            let admission = binding
+                .admission
+                .as_ref()
+                .and_then(|name| self.admissions.get(name));
+            for &role in binding.plan.unwrap_or_default().sides() {
+                if admission.is_some_and(|admission| admission.load_limits.contains_key(role)) {
+                    continue;
+                }
+                let profile = binding.profile.as_ref().and_then(|names| names.of(role));
+                let canary = binding.canary.as_ref().and_then(|c| c.profile.of(role));
+                let replacement = match &binding.shadow {
+                    Some(ShadowSpec::Profile(name)) => Some(name.as_str()),
+                    Some(ShadowSpec::Sides(sides)) => sides.get(role).map(String::as_str),
+                    None => None,
+                };
+                let uses_live_profile = replacement.is_none();
+                let handles = |name: &str| needs(name, live || (shadow && uses_live_profile));
+                if profile.is_some_and(handles)
+                    || canary.is_some_and(|name| needs(name, live || shadow))
+                    || replacement.is_some_and(|name| needs(name, shadow))
+                    || (role != "encode" && overrides(at).any(handles))
+                {
+                    missing.push((format!("bindings[{at}]"), role));
+                }
+            }
+        }
+        missing
+    }
+
     /// Only explicit settings must agree. A bare filter inherits the binding's rule.
     fn refusal_of<'a>(
         &self,
@@ -171,9 +256,8 @@ impl PolicySpec {
         Ok(())
     }
 
-    /// An ordinary shadow replaces one binding. An audit replaces all its
-    /// bindings together, each side running the definition the audited
-    /// revision gives it, and carries its override-only profiles under `audit/`.
+    /// An ordinary shadow replaces one binding; an audit replaces all its bindings together and
+    /// carries its override-only profiles under `audit/`.
     fn promoted(&self, ordinary: Option<usize>) -> Self {
         let mut promoted = self.clone();
         if let Some(at) = ordinary {
@@ -204,7 +288,6 @@ impl PolicySpec {
             promoted
                 .profiles
                 .retain(|name, _| bound.contains(name.as_str()));
-            // An audit shadows every side it names or defines otherwise; no other reads a copy.
             for (name, profile) in &self.profiles {
                 if let Some(original) = name.strip_prefix(AUDIT_PREFIX) {
                     promoted
@@ -223,10 +306,8 @@ impl PolicySpec {
         promoted
     }
 
-    /// This document with the binding at `at` turned to the profile `name`,
-    /// as a request that names it under `override: allowed` is decided: on
-    /// both sides of a pair, the encode side of `epd` kept, and no canary.
-    /// None where `name` is already the binding's one profile, or a shadow.
+    /// This document as a request naming `name` under `override: allowed` at binding `at` is
+    /// decided; None where `name` is already the binding's one profile, or a shadow.
     fn naming_on(&self, at: usize, name: &str) -> Option<Self> {
         let binding = self.bindings.get(at)?;
         let shadow = self.bindings.iter().any(|binding| shadows(binding, name));
@@ -248,8 +329,7 @@ impl PolicySpec {
         Some(turned)
     }
 
-    /// Whether `name` is the one profile of the binding at `at`: a pair's
-    /// where both its sides hold it.
+    /// A pair's own profile is one both its sides hold.
     pub(in crate::document) fn is_own_profile(&self, at: usize, name: &str) -> bool {
         let Some(binding) = self.bindings.get(at) else {
             return false;
@@ -282,8 +362,7 @@ impl PolicySpec {
         })
     }
 
-    /// A named variant shares the submitted binding's rules. Reuse any
-    /// judgment already made while resolving them.
+    /// Reuses any judgment already made while resolving the submitted binding's rules.
     #[cfg(feature = "in-process")]
     pub(in crate::document) fn named_build(
         &self,
@@ -331,7 +410,6 @@ fn is_audit(shadow: &ShadowSpec) -> bool {
     }
 }
 
-/// Whether `binding` names the profile `name` as its shadow, on any side.
 fn shadows(binding: &BindingSpec, name: &str) -> bool {
     match &binding.shadow {
         Some(ShadowSpec::Profile(shadow)) => shadow == name,

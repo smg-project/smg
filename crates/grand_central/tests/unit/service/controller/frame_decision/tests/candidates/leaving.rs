@@ -1,6 +1,3 @@
-//! During removal, `taken_of_members` excludes workers absent from both the decision's world and
-//! the store's current world. This must cover alternates because dispatch can use one directly.
-
 use std::{
     cell::RefCell,
     rc::Rc,
@@ -61,7 +58,6 @@ fn named(decision: &Decision) -> Vec<WorkerId> {
     targets.map(|target| target.id).collect()
 }
 
-/// The published removal also drops the veto, so membership alone must exclude the worker here.
 #[test]
 fn a_single_decision_inside_a_removal_names_the_leaving_worker_on_no_target() {
     let replica = Rc::new(JournaledReplica::new());
@@ -103,7 +99,6 @@ fn a_decision_inside_the_removal_of_its_models_one_worker_is_shed_as_under_a_vet
     assert_eq!(asked(store, objects), behind, "over no worker");
 }
 
-/// The old world still lists the leaver under its vetoes. The current world lists the joiner.
 #[test]
 fn a_decision_inside_a_removal_takes_a_member_that_joined_behind_its_world() {
     let replica = Rc::new(JournaledReplica::new());
@@ -145,7 +140,6 @@ fn a_decision_inside_a_removal_takes_a_member_that_joined_behind_its_world() {
     assert_eq!(inside, both, "the member is held back");
 }
 
-/// Even with `decode_later`, dispatch can use the chosen decode without a decode call.
 #[test]
 fn a_pairs_decision_inside_a_removal_names_the_leaving_decode_on_no_target() {
     let replica = Rc::new(JournaledReplica::new());

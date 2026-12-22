@@ -4,6 +4,11 @@
 apiVersion: smg.policy/v1
 view:
   headers: [x-pin]
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
 profiles:
   guarded:
     filter: [healthy, not-overloaded]
@@ -13,5 +18,7 @@ profiles:
 bindings:
   - match: { model: "*", header: { name: x-pin, values: [guarded] } }
     profile: guarded
+    admission: worker_load
   - match: { model: "*" }
     profile: plain
+    admission: worker_load

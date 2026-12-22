@@ -1,5 +1,9 @@
 shows: Under a least-requests profile the gateway sends each request to the worker on which it has the fewest requests in flight, even when that worker holds the session and reports the heavier load.
 
+not_under:
+  - file: not-under-fewest-sessions.yaml
+    why: Fewest-sessions sends the first six probes to a, which holds no session.
+
 workers:
   # One decode pass every 100 ms: a request of N output tokens runs N passes.
   # Each serves its own context length: the label a binding pins `x-pin` requests by.

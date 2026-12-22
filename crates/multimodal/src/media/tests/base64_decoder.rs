@@ -1,13 +1,7 @@
-//! The engine a data URL's payload is decoded with, against the `STANDARD`
-//! engine: the same bytes, the same error (its variant and its offset) and the
-//! same capacity on every input, on whichever side of its detection the core
-//! falls.
-
 use base64::{alphabet, engine::general_purpose::STANDARD, DecodeError};
 
 use super::super::*;
 
-/// A deterministic byte stream: `len` bytes from `seed`.
 fn bytes(len: usize, seed: u64) -> Vec<u8> {
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     (0..len)
@@ -20,8 +14,6 @@ fn bytes(len: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
-/// `BASE64_DECODER`'s decode of `input` is `STANDARD`'s: the same bytes and
-/// the same capacity, or the same error (variant and offset).
 fn same_as_engine(input: &[u8], label: &str) {
     let ours = BASE64_DECODER.decode(input);
     let engine = STANDARD.decode(input);
@@ -35,8 +27,6 @@ fn same_as_engine(input: &[u8], label: &str) {
     }
 }
 
-/// Every length from 0 to 300 of a valid text, with each padding the engine
-/// writes, and with its padding dropped (which the engine refuses).
 #[test]
 fn every_length_decodes_as_the_engine_does() {
     for raw in 0..=225 {
@@ -54,12 +44,6 @@ fn every_length_decodes_as_the_engine_does() {
     }
 }
 
-/// Each of the 256 byte values at each position of a 96-character text (the
-/// SIMD step runs only where 64 characters stand before the last group, so a
-/// shorter text is decoded by the scalar code alone), and at the first,
-/// middle and last positions, around the last group and on both sides of
-/// every 32-character border of a 1,536-character text: the same bytes or
-/// the same error, with the engine's offset.
 #[test]
 fn every_byte_at_every_position_decodes_as_the_engine_does() {
     let short = STANDARD.encode(bytes(72, 1));
@@ -89,11 +73,6 @@ fn every_byte_at_every_position_decodes_as_the_engine_does() {
     }
 }
 
-/// The last group and the groups before it: texts whose last group is each
-/// kind (four characters, two and three with their padding), a corruption in
-/// the group before the last and in the first character of the last group
-/// (with its offset), `=` at every position, set trailing bits and a length of
-/// one more than a multiple of four.
 #[test]
 fn the_last_group_and_the_groups_before_it_decode_as_the_engine_does() {
     for raw in [30, 31, 32, 33, 300, 301, 302] {
@@ -127,8 +106,6 @@ fn the_last_group_and_the_groups_before_it_decode_as_the_engine_does() {
     }
 }
 
-/// Whitespace, line breaks and the URL-safe alphabet's two characters: refused
-/// as the engine refuses them.
 #[test]
 fn bytes_outside_the_alphabet_are_refused_as_the_engine_refuses_them() {
     let text = STANDARD.encode(bytes(600, 3));
@@ -149,7 +126,6 @@ fn bytes_outside_the_alphabet_are_refused_as_the_engine_refuses_them() {
     }
 }
 
-/// Random texts, valid and corrupted, of lengths 0 to 4,096.
 #[test]
 fn random_texts_decode_as_the_engine_does() {
     for seed in 0..20_000u64 {
@@ -168,8 +144,6 @@ fn random_texts_decode_as_the_engine_does() {
     }
 }
 
-/// The limit refuses a text one character past what `limit` bytes need, before
-/// any decode, and decodes a text at it.
 #[test]
 fn the_limit_refuses_before_the_decode_at_its_border() {
     let limit = 3000;
@@ -211,9 +185,6 @@ fn the_limit_refuses_before_the_decode_at_its_border() {
     );
 }
 
-/// The decoder takes the crate's AVX2 decode where the core has AVX2 and its
-/// scalar decode, `STANDARD`'s own, where it has not: the tests above run the
-/// side this core detects.
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn the_decoder_runs_the_side_the_core_detects() {
