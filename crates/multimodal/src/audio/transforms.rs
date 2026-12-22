@@ -1981,6 +1981,17 @@ fn convolve_exact_phase_general_avx2(
     b
 }
 
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[inline]
+fn exact_phase_remainder_blocks(phase_blocks: usize, done: usize) -> usize {
+    let rem = phase_blocks - done;
+    assert!(
+        rem <= 3,
+        "phase kernel left rem={rem} blocks (done={done}, phase_blocks={phase_blocks})"
+    );
+    rem
+}
+
 /// Exact AVX2 `4x2` `vpmuldq` limb convolution emitting 4 outputs per AVX2 vector epilogue.
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 #[target_feature(enable = "avx2")]
@@ -2065,11 +2076,7 @@ fn convolve_exact_strip_limbs_avx2(
             )
         };
 
-        let rem = phase_blocks - b;
-        assert!(
-            rem <= 3,
-            "phase kernel left rem={rem} blocks (b={b}, phase_blocks={phase_blocks})"
-        );
+        let rem = exact_phase_remainder_blocks(phase_blocks, b);
         if rem > 0 {
             #[cfg(test)]
             EXACT_LIMBS_REM_ENTRIES.with(|c| c.set(c.get() + 1));
@@ -5743,6 +5750,30 @@ mod tests {
                     }
                 }
             }
+        }
+
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        #[test]
+        fn exact_phase_remainder_blocks_accepts_zero_to_three() {
+            for rem in 0_usize..=3 {
+                assert_eq!(
+                    super::super::exact_phase_remainder_blocks(rem, 0),
+                    rem,
+                    "done=0 rem={rem}"
+                );
+                assert_eq!(
+                    super::super::exact_phase_remainder_blocks(4 + rem, 4),
+                    rem,
+                    "done=4 rem={rem}"
+                );
+            }
+        }
+
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        #[test]
+        #[should_panic(expected = "phase kernel left rem=4 blocks")]
+        fn exact_phase_remainder_blocks_rejects_four_remaining() {
+            let _ = super::super::exact_phase_remainder_blocks(8, 4);
         }
     }
 
