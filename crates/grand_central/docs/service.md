@@ -1097,8 +1097,8 @@ The call takes no principal.
   The controller estimates them when deciding a single, pair or encode frame.
   It subtracts the deepest cached prefix in its cache-event index (for pairs and `epd`, over the prefill list).
 
-- So the controller takes a [`match.uncached_tokens`](policy-spec.md#the-estimated-uncached-tokens) on `single`, `pd-pair` and `epd` bindings, and still refuses `override: allowed` beside it.
-  The same section says what else it refuses there, and what a gateway that decides by itself estimates.
+- So the controller takes [`match.uncached_tokens`](policy-spec.md#the-estimated-uncached-tokens) on `single`, `pd-pair` and `epd` bindings, beside `override: allowed` too.
+  The same section says what it refuses there, and what a gateway that decides by itself estimates.
 
 - The controller pushes such a spec too.
   A host whose catalog does not say `asking_by_placing_calls` refuses the push by the field's path, and its own engine keeps the spec it ran before.
