@@ -172,84 +172,62 @@ pub fn deepest_within_groups(
     keep_within_groups(Some(groups), block_hashes, block_size, cap, below, kept);
 }
 
-#[derive(Default)]
-struct Cut {
-    depth: u32,
-    count: u32,
-    mask: u16,
-    words: [u64; 16],
+#[cfg(feature = "controller")]
+thread_local! {
+    static SHARD_BUF: Cell<Vec<(u32, u32)>> = const { Cell::new(Vec::new()) };
+    static SHARD_RANKS: Cell<Vec<(u8, u32, usize)>> = const { Cell::new(Vec::new()) };
 }
 
-impl Cut {
-    #[inline]
-    fn add(&mut self, worker: u32) {
-        let (i, bit) = (worker as usize / 64, 1u64 << (worker % 64));
-        if self.mask & (1u16 << i) == 0 {
-            self.words[i] = 0;
-            self.mask |= 1u16 << i;
-        }
-        self.count += u32::from(self.words[i] & bit == 0);
-        self.words[i] |= bit;
-    }
-
-    #[cfg(feature = "controller")]
-    #[inline]
-    fn record(&mut self, bounded: bool, kept: &mut Vec<(u32, u32)>, cap: usize, w: u32, d: u32) {
-        if !bounded {
-            kept.push((w, d));
-        } else if d > self.depth {
-            kept.push((w, d));
-            if kept.len() == cap {
-                let min = kept.iter().map(|&(_, d)| d).min().unwrap_or(0);
-                (self.mask, self.count, self.depth) = (0, 0, min);
-                kept.retain(|&(id, d)| {
-                    if d == min {
-                        self.add(id);
-                    }
-                    d != min
-                });
-            }
-        } else if d == self.depth && d != 0 {
-            self.add(w);
-        }
-    }
-
-    fn finish(mut self, kept: &mut Vec<(u32, u32)>, cap: usize, below: &mut dyn FnMut(u32) -> u32) {
-        let room = cap.saturating_sub(kept.len());
-        let draw = self.count as usize > room;
-        for _ in 0..room.min(self.count as usize) {
-            let mut nth = 0;
-            if draw {
-                nth = below(self.count).min(self.count - 1);
-            }
-            let mut mask = self.mask;
-            while mask != 0 {
-                let i = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let (word, ones) = (self.words[i], self.words[i].count_ones());
-                if nth >= ones {
-                    nth -= ones;
-                    continue;
-                }
-                let bit = (0..nth).fold(word, |w, _| w & (w - 1)).trailing_zeros();
-                self.words[i] = word & !(1u64 << bit);
-                self.mask &= !(u16::from(self.words[i] == 0) << i);
-                self.count -= 1;
-                kept.push(((i * 64) as u32 + bit, self.depth));
-                break;
+#[cfg(feature = "controller")]
+fn probe_shard(
+    shard: &ChainIndex,
+    (hashes, slice, base, cap): (&[u64], &[u64], u32, usize),
+    buf: &mut Vec<(u32, u32)>,
+    kept: &mut Vec<(u32, u32)>,
+) -> (u32, u32, u32) {
+    let (mut draws, mut first, mut prev, mut max_u, mut step) = (0usize, 0u32, 0u32, 0u32, true);
+    let mut track = |n: u32| {
+        step &= draws == 0 || n + 1 == prev;
+        first = if draws == 0 { n } else { first };
+        (prev, max_u, draws) = (n, max_u.max(n), draws + 1);
+        0
+    };
+    shard.deepest_into(hashes, |h| *h, slice, cap, &mut track, buf);
+    let mut tie = (0, 0, 0);
+    if draws > 0 {
+        let d = buf.iter().map(|x| x.1).min().unwrap_or(0);
+        let above = buf.iter().filter(|x| x.1 > d).count();
+        if draws == cap.saturating_sub(above) && step && first as usize > cap.saturating_add(1) {
+            tie = (d, first, above as u32);
+        } else {
+            let cap2 = (above + max_u as usize + 1).max(cap).min(slice.len() * 64);
+            shard.deepest_into(hashes, |h| *h, slice, cap2, |_| 0, buf);
+            if buf.iter().filter(|x| x.1 >= d).count() >= cap {
+                buf.retain(|x| x.1 >= d);
             }
         }
     }
+    kept.extend(buf.iter().map(|&(w, d)| (base + w, d)));
+    tie
 }
+
+#[cfg(all(test, feature = "controller"))]
+type ProbeHook = Box<dyn FnOnce(usize)>;
 
 #[cfg(all(test, feature = "controller"))]
 thread_local! {
     static SHARDED_SCAN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static SHARD_PROBE_HOOK: RefCell<Option<ProbeHook>> = const { RefCell::new(None) };
 }
 
 #[cfg(all(test, feature = "controller"))]
 pub(crate) fn on_sharded_scan(hook: impl FnOnce() + 'static) {
     SHARDED_SCAN_HOOK.with(|held| *held.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(all(test, feature = "controller"))]
+pub(crate) fn on_after_shard_probe(hook: impl FnOnce(usize) + 'static) {
+    SHARD_PROBE_HOOK.with(|held| *held.borrow_mut() = Some(Box::new(hook)));
 }
 
 #[cfg(feature = "controller")]
@@ -297,36 +275,43 @@ pub(crate) fn deepest_sharded_within_groups(
         kept.clear();
         return;
     }
-    let multi = !within_mask.is_power_of_two();
-    let mut gens = [0u64; 64];
-    if multi {
+    let (multi, mut gens) = (!within_mask.is_power_of_two(), [0u64; 64]);
+    let (mut can_prune, mut attempt, mut ties) = (groups.is_empty(), 0usize, [(0, 0, 0); 64]);
+    if multi || can_prune {
         load_gens(&mut gens, within_mask, &mut shard_gen);
     }
-    let (mut cut, mut can_prune, mut attempt) = (Cut::default(), within.len() <= 16, 0usize);
-    let mut use_top;
+    let mut buf = SHARD_BUF.try_with(Cell::take).unwrap_or_default();
     loop {
-        use_top = can_prune && attempt < 15 && groups.is_empty();
+        let use_top = can_prune && attempt < 15 && groups.is_empty();
         #[cfg(test)]
         if let Some(hook) = SHARDED_SCAN_HOOK.with(|held| held.borrow_mut().take()) {
             hook();
         }
         kept.clear();
-        (cut.depth, cut.count, cut.mask) = (0, 0, 0);
         let mut mask = within_mask;
         while mask != 0 {
             let s = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             let (shard, base) = (index.shard(s), s * words_per_shard);
-            if shard.is_empty() {
-                continue;
-            }
-            let slice = &within[base..(base + words_per_shard).min(within.len())];
-            let mut hit = |local, d| {
-                if is_set(slice, local as usize) {
-                    cut.record(use_top, kept, cap, (base * 64) as u32 + local, d);
+            ties[s] = (0, 0, 0);
+            if !shard.is_empty() {
+                let slice = &within[base..(base + words_per_shard).min(within.len())];
+                let base_id = (base * 64) as u32;
+                if use_top {
+                    ties[s] = probe_shard(shard, (hashes, slice, base_id, cap), &mut buf, kept);
+                } else {
+                    let mut hit = |l, d| {
+                        if is_set(slice, l as usize) {
+                            kept.push((base_id + l, d));
+                        }
+                    };
+                    shard.score_into(hashes, |h| *h, false, &mut hit);
                 }
-            };
-            shard.score_into(hashes, |h| *h, false, &mut hit);
+            }
+            #[cfg(test)]
+            if let Some(hook) = SHARD_PROBE_HOOK.with(|held| held.borrow_mut().take()) {
+                hook(s);
+            }
         }
         attempt += 1;
         if !groups.is_empty() {
@@ -344,11 +329,74 @@ pub(crate) fn deepest_sharded_within_groups(
             break;
         }
     }
-    if use_top {
-        cut.finish(kept, cap, below);
-    } else {
+    let d_star = ties.iter().map(|t| t.0).max().unwrap_or(0);
+    let above_g = kept.iter().filter(|x| x.1 > d_star).count();
+    if d_star == 0 || above_g >= cap {
         keep_deepest(kept, cap, below);
+    } else {
+        buf.clear();
+        buf.extend(kept.iter().copied().filter(|x| x.1 == d_star));
+        kept.retain(|x| x.1 > d_star);
+        buf.sort_unstable_by_key(|x| x.0);
+        let (mut pos, mut avail, mut total, mut cur) = ([0usize; 64], [0u32; 64], 0u32, 0usize);
+        let mut m = within_mask;
+        while m != 0 {
+            let s = m.trailing_zeros() as usize;
+            m &= m - 1;
+            pos[s] = cur;
+            let hi = (s as u32 + 1).saturating_mul((words_per_shard * 64) as u32);
+            cur += buf[cur..].partition_point(|x| x.0 < hi);
+            avail[s] = (cur - pos[s]) as u32;
+            if ties[s].0 == d_star {
+                avail[s] = ties[s].1;
+            }
+            total += avail[s];
+        }
+        let (mut ranks, mut nonzero) = (SHARD_RANKS.try_with(Cell::take).unwrap_or_default(), 0u64);
+        ranks.clear();
+        for _ in 0..cap - above_g {
+            let (mut pick, mut m) = (below(total).min(total - 1), within_mask);
+            total -= 1;
+            while m != 0 {
+                let s = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if pick >= avail[s] {
+                    pick -= avail[s];
+                    continue;
+                }
+                avail[s] -= 1;
+                if ties[s].0 == d_star {
+                    ranks.push((s as u8, pick, kept.len()));
+                    nonzero |= u64::from(pick != 0) << s;
+                    kept.push(buf[pos[s] + (ties[s].1 - 1 - avail[s]) as usize]);
+                } else {
+                    let p = pos[s] + pick as usize;
+                    kept.push(buf[p]);
+                    buf.copy_within(p + 1..pos[s] + avail[s] as usize + 1, p);
+                }
+                break;
+            }
+        }
+        while nonzero != 0 {
+            let s = nonzero.trailing_zeros() as usize;
+            nonzero &= nonzero - 1;
+            let (base, above, sh) = (s * words_per_shard, ties[s].2 as usize, index.shard(s));
+            let slice = &within[base..(base + words_per_shard).min(within.len())];
+            let mut it = ranks.iter().filter(|r| r.0 as usize == s).map(|r| r.1);
+            let mut f = |_| it.next().unwrap_or(0);
+            sh.deepest_into(hashes, |h| *h, slice, cap, &mut f, &mut buf);
+            let ok = !load_gens(&mut gens, 1u64 << s, &mut shard_gen);
+            let end = above + (ties[s].1 - avail[s]) as usize;
+            let same = |b: &[(u32, u32)]| b.iter().all(|x| x.1 == d_star);
+            if ok && buf.get(above..end).is_some_and(same) {
+                for (k, &(_, _, slot)) in ranks.iter().filter(|r| r.0 as usize == s).enumerate() {
+                    kept[slot] = ((base * 64) as u32 + buf[above + k].0, d_star);
+                }
+            }
+        }
+        let _ = SHARD_RANKS.try_with(|cell| cell.set(ranks));
     }
+    let _ = SHARD_BUF.try_with(|cell| cell.set(buf));
 }
 
 /// [`deepest_within_groups`] over `holders` a host scored by an index of its own, each a worker's
@@ -415,36 +463,22 @@ fn keep_deepest(kept: &mut Vec<(u32, u32)>, cap: usize, below: &mut dyn FnMut(u3
     if kept.len() <= cap {
         return;
     }
-    let (from, until) = if kept.iter().all(|&(_, depth)| depth == kept[0].1) {
-        (0, kept.len())
-    } else {
-        let (_, &mut (_, cut), _) = kept.select_nth_unstable_by(cap, |a, b| b.1.cmp(&a.1));
-        let (mut from, mut until) = (0usize, 0usize);
-        for at in 0..kept.len() {
-            let depth = kept[at].1;
-            if depth >= cut {
-                kept.swap(at, until);
-                if depth > cut {
-                    kept.swap(until, from);
-                    from += 1;
-                }
-                until += 1;
-            }
-        }
-        (from, until)
+    kept.sort_unstable_by_key(|&(_, depth)| std::cmp::Reverse(depth));
+    let Some(&(_, cut)) = kept.get(cap) else {
+        return;
     };
+    let from = kept.partition_point(|&(_, depth)| depth > cut);
+    let until = kept.partition_point(|&(_, depth)| depth >= cut);
     let room = cap.saturating_sub(from);
-    if room > 0 && kept[from..until].iter().all(|&(w, _)| w < 1024) {
-        let (mut cut, depth) = (Cut::default(), kept[from].1);
-        cut.depth = depth;
-        kept[from..until].iter().for_each(|&(w, _)| cut.add(w));
-        kept.truncate(from);
-        return cut.finish(kept, cap, below);
-    }
+    kept[from..until].sort_unstable_by_key(|&(worker, _)| worker);
     for taken in 0..room {
-        let left = u32::try_from(until - from - taken).unwrap_or(u32::MAX);
+        let left = until - from - taken;
+        if left < 2 {
+            break;
+        }
+        let left = u32::try_from(left).unwrap_or(u32::MAX);
         let drawn = below(left).min(left - 1) as usize;
-        kept.swap(from + taken, from + taken + drawn);
+        kept[from + taken..=from + taken + drawn].rotate_right(1);
     }
     kept.truncate(cap);
 }
