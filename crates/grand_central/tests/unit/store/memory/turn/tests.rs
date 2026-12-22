@@ -223,7 +223,7 @@ mod cross_retry_tests {
         gateway: GatewayId,
         request: u64,
         max_gen: u64,
-    ) -> Result<Option<bool>, ()> {
+    ) -> Result<Option<bool>, Option<bool>> {
         store.asked_again((gateway, request, max_gen))
     }
 
@@ -280,7 +280,7 @@ mod cross_retry_tests {
         let held2 = hold_shard(&store, 2);
         assert_eq!(
             ask(&store, other, 401, 1),
-            Err(()),
+            Err(None),
             "exact waiter match on busy shard defers cleanup"
         );
         release_handle(held2);
@@ -315,7 +315,7 @@ mod cross_retry_tests {
         );
         assert_eq!(
             ask(&store, other, 555, 1),
-            Err(()),
+            Err(None),
             "remembered waiting decode is tracked in FileWaiters before Prefill dispatch replay"
         );
         release_handle(held2);
@@ -400,7 +400,7 @@ mod cross_retry_tests {
 
         assert!(store.released(gateway, dummy_lease, None, ReleaseReason::ClientGone));
         assert!(store.dispatched(gateway, dispatched_lease, Dispatch::default(), now));
-        assert_eq!(ask(&store, gateway, req_fp(107), 1), Err(()));
+        assert_eq!(ask(&store, gateway, req_fp(107), 1), Err(Some(false)));
         assert!(MemoryStore::get(&store, gateway, newer_own_lease).is_some());
         assert_eq!(
             [
@@ -437,16 +437,16 @@ mod cross_retry_tests {
         for _ in 0..MemoryStore::HANDOVER {
             store.hand(&Hand::new(other_gateway), dummy_lease, CLIENT_GONE);
         }
-        assert_eq!(ask(&store, gateway, req_fp(104), u64::MAX), Err(()));
+        assert_eq!(ask(&store, gateway, req_fp(104), u64::MAX), Err(None));
         assert!(store.abandon_pending(gateway, &id_bytes(104)));
         assert_eq!(deferred_counts(), [0, 0]);
         wait_at_gate((release_shard1, in_tell_rx));
         assert_eq!(
             ask(&store, gateway, req_fp(104), u64::MAX),
-            Err(()),
+            Err(Some(false)),
             "re-ask during in-flight tell_abandoned stays deferred"
         );
-        assert_eq!(ask(&store, gateway, req_fp(202), u64::MAX), Err(()));
+        assert_eq!(ask(&store, gateway, req_fp(202), u64::MAX), Err(None));
         assert_eq!(
             (
                 store.abandon_pending(gateway, &id_bytes(104)),
@@ -481,7 +481,7 @@ mod cross_retry_tests {
                 ask(&store, gateway, req_fp(105), u64::MAX),
                 deferred_counts(),
             ),
-            (Err(()), Ok(Some(false)), [0, 3])
+            (Err(None), Ok(Some(false)), [0, 3])
         );
         assert!(MemoryStore::get(&store, gateway, locked_id).is_none());
         assert_eq!(notified.lock().last().copied(), Some((locked_id, slot(2))));
@@ -493,7 +493,7 @@ mod cross_retry_tests {
             let lease_id = issue(2, req, generation);
             let shard1 = hold_shard(&store, 1);
             let shard2 = hold_shard(&store, 2);
-            assert_eq!(ask(&store, gateway, req, 1), Err(()));
+            assert_eq!(ask(&store, gateway, req, 1), Err(None));
             if idx % 2 == 0 {
                 release_handle(shard2);
                 release_handle(shard1);
@@ -512,7 +512,7 @@ mod cross_retry_tests {
                 generation > 1
             );
         }
-        assert_eq!(deferred_counts(), [0, 11]);
+        assert_eq!(deferred_counts(), [0, 12]);
     }
 
     #[test]
@@ -556,12 +556,12 @@ mod cross_retry_tests {
         reached_rx
             .recv_timeout(PATIENCE)
             .expect("shard 1 entered at_work");
-        assert_eq!(ask(&store, gateway, req_fp(10), 1), Err(()));
+        assert_eq!(ask(&store, gateway, req_fp(10), 1), Err(None));
         wait_at_gate((release_shard1, in_tell_rx));
 
         let hand = Hand::new(gateway);
         store.hand(&hand, lease_b, Said::Dispatched(Dispatch::default(), now));
-        assert_eq!(ask(&store, gateway, req_fp(20), 1), Err(()));
+        assert_eq!(ask(&store, gateway, req_fp(20), 1), Err(None));
 
         release_handle((leave_tell_tx, shard1_handle));
         assert!(MemoryStore::get(&store, gateway, lease_a).is_none());
@@ -571,76 +571,96 @@ mod cross_retry_tests {
     }
 
     #[test]
-    fn asked_again_coalesces_and_bounds_pending_with_overflow_watermark() {
+    fn asked_again_coalesces_and_refuses_overflow_without_abandoning_unrelated_waiters() {
         let store = Arc::new(MemoryStore::new().with_decision_slots(4));
         MemoryStore::set_term(&store, 1);
         let now = store.clock_now();
         let gateway = GatewayId(10);
-        let issue = |req: u64, gen: u64| {
+        let other_gateway = GatewayId(11);
+        let issue_for = |gw: GatewayId, req: u64, gen: u64| {
             let _acting = DecisionSlot::new(1).enter();
             store
-                .issue_decided(waiting_record(gateway, req_fp(req), now, gen), |_| {})
+                .issue_decided(waiting_record(gw, req_fp(req), now, gen), |_| {})
                 .expect("issue on shard 1")
                 .id
         };
 
-        let mut leases = Vec::new();
-        for i in 0_u64..258 {
-            leases.push((i, issue(i, 1)));
+        let unrelated_other_gw = issue_for(other_gateway, 9001, 1);
+        let unrelated_same_gw = issue_for(gateway, 9002, 1);
+        let mut queued_leases = Vec::new();
+        for i in 0_u64..256 {
+            queued_leases.push((i, issue_for(gateway, i, 1)));
         }
-        let newer_gen = issue(258, 2);
-        let post_overflow = issue(259, 1);
+        let overflow_a = issue_for(gateway, 256, 1);
+        let overflow_b = issue_for(gateway, 257, 1);
+        let newer_gen = issue_for(gateway, 258, 2);
 
         let _acting = DecisionSlot::new(0).enter();
         let held = hold_shard(&store, 1);
 
-        assert_eq!(ask(&store, gateway, req_fp(0), 1), Err(()));
-        assert_eq!(ask(&store, gateway, req_fp(0), 3), Err(()));
+        assert_eq!(ask(&store, gateway, req_fp(0), 1), Err(None));
+        assert_eq!(ask(&store, gateway, req_fp(0), 3), Err(Some(false)));
         assert_eq!(
-            store.files[1].abandons.0.load(Ordering::Acquire),
+            store.files[1].abandons.pending.load(Ordering::Acquire),
             1,
             "duplicate keys coalesce without growing pending count"
         );
         for i in 1_u64..256 {
-            assert_eq!(ask(&store, gateway, req_fp(i), 1), Err(()));
+            assert_eq!(ask(&store, gateway, req_fp(i), 1), Err(None));
         }
-        assert_eq!(store.files[1].abandons.0.load(Ordering::Acquire), 256);
+        assert_eq!(store.files[1].abandons.pending.load(Ordering::Acquire), 256);
 
-        assert_eq!(ask(&store, gateway, req_fp(256), 1), Err(()));
-        assert_eq!(ask(&store, gateway, req_fp(257), 1), Err(()));
+        assert_eq!(ask(&store, gateway, req_fp(256), 1), Err(Some(false)));
+        assert_eq!(ask(&store, gateway, req_fp(257), 1), Err(Some(false)));
         assert_eq!(
-            store.files[1].abandons.0.load(Ordering::Acquire),
-            257,
-            "overflow merges into one O(1) watermark"
+            store.files[1].abandons.pending.load(Ordering::Acquire),
+            256,
+            "overflow refuses without exceeding the queue cap"
         );
         assert_eq!(
             (
                 store.abandon_pending(gateway, &id_bytes(0)),
                 store.abandon_pending(gateway, &id_bytes(256)),
-                store.abandon_pending(gateway, &id_bytes(259)),
-                store.abandon_pending(gateway, &id_bytes(9999)),
+                store.abandon_pending(other_gateway, &id_bytes(9001)),
+                store.abandon_pending(gateway, &id_bytes(9002)),
             ),
-            (true, true, false, false),
-            "overflow blocks pre-overflow waiters without blocking post-overflow or unrelated asks"
+            (true, false, false, false),
+            "only queued keys report pending"
         );
 
         release_handle(held);
-        for (i, id) in leases {
+        for (i, id) in queued_leases {
             assert!(
                 MemoryStore::get(&store, gateway, id).is_none(),
-                "pre-overflow gen-1 lease {i} must be abandoned"
+                "queued gen-1 lease {i} must be abandoned"
             );
         }
         assert!(
-            MemoryStore::get(&store, gateway, newer_gen).is_some(),
-            "newer-gen lease survives overflow sweep"
+            MemoryStore::get(&store, other_gateway, unrelated_other_gw).is_some(),
+            "unrelated waiting lease from another gateway must survive overflow"
         );
         assert!(
-            MemoryStore::get(&store, gateway, post_overflow).is_some(),
-            "post-overflow seq lease survives overflow sweep"
+            MemoryStore::get(&store, gateway, unrelated_same_gw).is_some(),
+            "unrelated waiting lease from the same gateway must survive overflow"
         );
-        assert_eq!(store.files[1].abandons.0.load(Ordering::Acquire), 0);
-        assert_eq!(store.files.cross.0.load(Ordering::Acquire), 0);
+        assert!(
+            MemoryStore::get(&store, gateway, overflow_a).is_some(),
+            "overflow-refused lease stays booked until retried after drain"
+        );
+        assert!(
+            MemoryStore::get(&store, gateway, overflow_b).is_some(),
+            "overflow-refused lease stays booked until retried after drain"
+        );
+        assert!(MemoryStore::get(&store, gateway, newer_gen).is_some());
+        assert_eq!(store.files[1].abandons.pending.load(Ordering::Acquire), 0);
+        assert_eq!(store.files.cross.pending.load(Ordering::Acquire), 0);
+
+        assert_eq!(ask(&store, gateway, req_fp(256), 1), Ok(Some(true)));
+        assert_eq!(ask(&store, gateway, req_fp(257), 1), Ok(Some(true)));
+        assert!(MemoryStore::get(&store, gateway, overflow_a).is_none());
+        assert!(MemoryStore::get(&store, gateway, overflow_b).is_none());
+        assert!(MemoryStore::get(&store, other_gateway, unrelated_other_gw).is_some());
+        assert!(MemoryStore::get(&store, gateway, unrelated_same_gw).is_some());
     }
 
     #[test]
@@ -667,21 +687,28 @@ mod cross_retry_tests {
 
         let _old_own = issue(0, 501, 1);
         let newer_idle = issue(2, 501, 2);
-        assert_eq!(ask(&store, gateway, 501, 1), Err(()));
+        assert_eq!(ask(&store, gateway, 501, 1), Err(Some(true)));
         assert!(MemoryStore::get(&store, gateway, newer_idle).is_some());
 
         let _old_cross = issue(1, 502, 1);
         let newer_idle2 = issue(2, 502, 2);
-        assert_eq!(ask(&store, gateway, 502, 1), Err(()));
+        assert_eq!(ask(&store, gateway, 502, 1), Err(Some(true)));
         assert!(MemoryStore::get(&store, gateway, newer_idle2).is_some());
 
         let _old_own_busy = issue(0, 503, 1);
         let newer_busy = issue(2, 503, 2);
         let shard2 = hold_shard(&store, 2);
-        assert_eq!(ask(&store, gateway, 503, 1), Err(()));
+        assert_eq!(ask(&store, gateway, 503, 1), Err(None));
         release_handle(shard2);
         assert!(MemoryStore::get(&store, gateway, newer_busy).is_some());
-        assert_eq!(deferred_counts(), [0, 0]);
+        assert_eq!(deferred_counts(), [0, 1]);
+
+        let newer_only_busy = issue(2, 505, 2);
+        let shard2 = hold_shard(&store, 2);
+        assert_eq!(ask(&store, gateway, 505, 1), Err(None));
+        release_handle(shard2);
+        assert!(MemoryStore::get(&store, gateway, newer_only_busy).is_some());
+        assert_eq!(deferred_counts(), [1, 1]);
 
         let old_cross_busy = issue(1, 504, 1);
         let shard2 = hold_shard(&store, 2);
@@ -692,7 +719,7 @@ mod cross_retry_tests {
         );
         release_handle(shard2);
         assert!(MemoryStore::get(&store, gateway, old_cross_busy).is_none());
-        assert_eq!(deferred_counts(), [0, 0]);
+        assert_eq!(deferred_counts(), [1, 1]);
     }
 
     #[test]
@@ -700,7 +727,7 @@ mod cross_retry_tests {
         const PRODUCERS: usize = 3;
         const ROUNDS: usize = 400;
         const PRE_ISSUED: usize = 320;
-        let max_count = MemoryStore::MAX_PENDING_ABANDONS + 1;
+        let max_count = MemoryStore::MAX_PENDING_ABANDONS;
 
         let store = Arc::new(MemoryStore::new().with_decision_slots(4));
         MemoryStore::set_term(&store, 1);
@@ -729,8 +756,8 @@ mod cross_retry_tests {
                 start.wait();
                 while !done.load(Ordering::Acquire) {
                     working.apply();
-                    let count = store.files[1].abandons.0.load(Ordering::Acquire);
-                    assert!(count <= max_count * 2, "underflowed count={count}");
+                    let count = store.files[1].abandons.pending.load(Ordering::Acquire);
+                    assert!(count <= max_count + 1, "underflowed count={count}");
                 }
             })
         };
@@ -740,8 +767,8 @@ mod cross_retry_tests {
             thread::spawn(move || {
                 start.wait();
                 while !done.load(Ordering::Acquire) {
-                    let count = store.files[1].abandons.0.load(Ordering::Acquire);
-                    assert!(count <= max_count * 2, "underflowed count={count}");
+                    let count = store.files[1].abandons.pending.load(Ordering::Acquire);
+                    assert!(count <= max_count + 1, "underflowed count={count}");
                 }
             })
         };
@@ -774,9 +801,16 @@ mod cross_retry_tests {
             drop(store.at_work());
         }
         for shard in 0..4 {
-            assert_eq!(store.files[shard].abandons.0.load(Ordering::Acquire), 0);
+            assert_eq!(
+                store.files[shard].abandons.pending.load(Ordering::Acquire),
+                0
+            );
         }
-        assert_eq!(store.files.cross.0.load(Ordering::Acquire), 0);
+        assert_eq!(store.files.cross.pending.load(Ordering::Acquire), 0);
+        let _acting = DecisionSlot::new(0).enter();
+        for offset in 0..PRE_ISSUED {
+            assert!(ask(&store, gateway, offset as u64, u64::MAX).is_ok());
+        }
         for lease_id in pre_issued {
             assert!(MemoryStore::get(&store, gateway, lease_id).is_none());
         }
@@ -807,36 +841,40 @@ mod cross_retry_tests {
         let _acting = DecisionSlot::new(0).enter();
 
         let locked = lock_file_during_issue(&store, 2, gateway, req_fp(700), now);
-        assert_eq!(ask(&store, gateway, req_fp(700), 1), Err(()));
+        assert_eq!(ask(&store, gateway, req_fp(700), 1), Err(None));
         let lease_id = release_handle(locked);
 
         let hand = Hand::new(gateway);
         store.hand(&hand, lease_id, CLIENT_GONE);
         let mut marks = Vec::new();
         assert!(store.applied_through(&mut marks));
-        assert!(MemoryStore::oldest(&store.files[2], (gateway, req_fp(700))).is_none());
-        assert_eq!(store.files[2].abandons.0.load(Ordering::Acquire), 1);
+        assert!(!MemoryStore::has_waiter(
+            &store.files[2],
+            (gateway, req_fp(700))
+        ));
+        assert_eq!(store.files[2].abandons.pending.load(Ordering::Acquire), 1);
 
         assert_eq!(
             ask(&store, gateway, req_fp(700), 1),
             Ok(Some(false)),
             "retry drains stranded pending abandon on idle shard instead of livelocking"
         );
-        assert_eq!(store.files[2].abandons.0.load(Ordering::Acquire), 0);
-        assert_eq!(store.files.cross.0.load(Ordering::Acquire), 0);
+        assert_eq!(store.files[2].abandons.pending.load(Ordering::Acquire), 0);
+        assert_eq!(store.files.cross.pending.load(Ordering::Acquire), 0);
         assert_eq!(deferred_counts(), [1, 0]);
         watcher.rest();
     }
 
     #[test]
-    fn overflow_sweep_blocks_concurrent_request_and_retry_during_in_flight_tell_abandoned() {
+    fn drain_abandons_is_unwind_safe_and_drains_remaining_items_without_looping() {
         let store = Arc::new(MemoryStore::new().with_decision_slots(4));
-        let pause_on: Arc<Mutex<Option<(LeaseId, Gate)>>> = Arc::default();
-        let pause_cb = Arc::clone(&pause_on);
+        let panic_next = Arc::new(AtomicBool::new(true));
+        let panicked_id: Arc<Mutex<Option<LeaseId>>> = Arc::default();
+        let (panic_cb, panicked_cb) = (Arc::clone(&panic_next), Arc::clone(&panicked_id));
         store.tell_through(move |_, _, sides, _, _| {
-            let id = sides.record.lease.id;
-            if let Some((_, gate)) = pause_cb.lock().take_if(|entry| entry.0 == id) {
-                wait_at_gate(gate);
+            if panic_cb.swap(false, Ordering::AcqRel) {
+                *panicked_cb.lock() = Some(sides.record.lease.id);
+                panic!("simulated notifier unwind during drain_abandons");
             }
         });
         MemoryStore::set_term(&store, 1);
@@ -849,138 +887,73 @@ mod cross_retry_tests {
                 .expect("issue on shard 1")
                 .id
         };
-        for i in 0_u64..256 {
-            let _ = issue(i);
-        }
-        let overflow_lease = issue(256);
-
-        let (in_tell_tx, in_tell_rx) = channel_gate();
-        let (leave_tell_tx, leave_tell_rx) = channel_gate();
-        *pause_on.lock() = Some((overflow_lease, (in_tell_tx, leave_tell_rx)));
-
-        let _acting = DecisionSlot::new(0).enter();
-        let (release_shard1, shard1_handle) = hold_shard(&store, 1);
-        for i in 0_u64..256 {
-            assert_eq!(ask(&store, gateway, req_fp(i), 1), Err(()));
-        }
-        assert_eq!(ask(&store, gateway, req_fp(256), 1), Err(()));
-        wait_at_gate((release_shard1, in_tell_rx));
-
-        assert!(MemoryStore::oldest(&store.files[1], (gateway, req_fp(256))).is_none());
-        assert!(
-            store.abandon_pending(gateway, &id_bytes(256)),
-            "concurrent request must see in-flight overflow tell_abandoned"
-        );
-        assert_eq!(
-            ask(&store, gateway, req_fp(256), 1),
-            Err(()),
-            "concurrent retry must see in-flight overflow tell_abandoned"
-        );
-        assert!(!store.abandon_pending(gateway, &id_bytes(9999)));
-
-        release_handle((leave_tell_tx, shard1_handle));
-        assert!(MemoryStore::get(&store, gateway, overflow_lease).is_none());
-        assert!(!store.abandon_pending(gateway, &id_bytes(256)));
-        assert_eq!(ask(&store, gateway, req_fp(256), 1), Ok(Some(false)));
-        assert_eq!(store.files[1].abandons.0.load(Ordering::Acquire), 0);
-        assert_eq!(store.files.cross.0.load(Ordering::Acquire), 0);
-    }
-
-    #[test]
-    fn overflow_epoch_preserves_re_overflow_with_same_watermark_during_sweep() {
-        let store = Arc::new(MemoryStore::new().with_decision_slots(4));
-        let pause_on: Arc<Mutex<Option<(LeaseId, Gate)>>> = Arc::default();
-        let pause_cb = Arc::clone(&pause_on);
-        store.tell_through(move |_, _, sides, _, _| {
-            let id = sides.record.lease.id;
-            if let Some((_, gate)) = pause_cb.lock().take_if(|entry| entry.0 == id) {
-                wait_at_gate(gate);
-            }
-        });
-        MemoryStore::set_term(&store, 1);
-        let now = store.clock_now();
-        let gateway = GatewayId(15);
-
-        let r_id = {
-            let _slot1 = DecisionSlot::new(1).enter();
-            let id = store
-                .issue_decided(waiting_record(gateway, req_fp(4999), now, 1), |_| {})
-                .expect("claim slot 1 id")
-                .id;
-            assert!(store.released(gateway, id, None, ReleaseReason::ClientGone));
-            id
-        };
-        let mut r_rec = waiting_record(gateway, req_fp(5000), now, 1);
-        r_rec.lease.id = r_id;
-        r_rec.decode = Some(DecodeMark);
-        let r_sides = Sides {
-            record: r_rec,
-            decode: Some(waiting_decode_side()),
-        };
-        assert_eq!(
-            store.remember(r_sides, [true, false], now),
-            Listed::Sent([Some(0), None])
-        );
-
-        let issue = |req: u64| {
-            let _acting = DecisionSlot::new(1).enter();
-            store
-                .issue_decided(waiting_record(gateway, req_fp(req), now, 1), |_| {})
-                .expect("issue on shard 1")
-                .id
-        };
-        for i in 0_u64..256 {
-            let _ = issue(i);
-        }
-        let overflow_lease = issue(256);
-        for i in 1000_u64..1256 {
-            let _ = issue(i);
-        }
-
-        let (in_tell_tx, in_tell_rx) = channel_gate();
-        let (leave_tell_tx, leave_tell_rx) = channel_gate();
-        *pause_on.lock() = Some((overflow_lease, (in_tell_tx, leave_tell_rx)));
+        let lease_a = issue(800);
+        let lease_b = issue(801);
 
         let _acting = DecisionSlot::new(0).enter();
         let (reached_tx, reached_rx) = channel_gate();
-        let (release_shard1, resume_rx) = channel_gate();
+        let (resume_tx, resume_rx) = channel_gate();
         let store1 = Arc::clone(&store);
+        let panicked_check = Arc::clone(&panicked_id);
         let shard1_handle = thread::spawn(move || {
             let _acting = DecisionSlot::new(1).enter();
             let working = store1.at_work();
             wait_at_gate((reached_tx, resume_rx));
+            let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                working.apply();
+            }));
+            assert!(first.is_err(), "notifier panic unwinds out of first apply");
+            assert_eq!(store1.files[1].abandons.pending.load(Ordering::Acquire), 1);
+            assert_eq!(store1.files.cross.pending.load(Ordering::Acquire), 1);
+            let panicked_req = if *panicked_check.lock() == Some(lease_a) {
+                800
+            } else {
+                801
+            };
+            assert!(!store1.abandon_pending(gateway, &id_bytes(panicked_req)));
             working.apply();
         });
         reached_rx
             .recv_timeout(PATIENCE)
             .expect("shard 1 entered at_work");
-        for i in 0_u64..256 {
-            assert_eq!(ask(&store, gateway, req_fp(i), 2), Err(()));
-        }
-        assert_eq!(ask(&store, gateway, req_fp(256), 2), Err(()));
-        wait_at_gate((release_shard1, in_tell_rx));
 
-        let prefill_dispatch = Dispatch {
-            side: Side::Prefill,
-            target_index: 0,
-            ..Dispatch::default()
-        };
-        let hand = Hand::new(gateway);
-        store.hand(&hand, r_id, Said::Dispatched(prefill_dispatch, now));
-        for i in 1000_u64..1256 {
-            assert_eq!(ask(&store, gateway, req_fp(i), 1), Err(()));
-        }
-        assert_eq!(ask(&store, gateway, req_fp(5000), 1), Err(()));
+        assert_eq!(ask(&store, gateway, req_fp(800), 1), Err(None));
+        assert_eq!(ask(&store, gateway, req_fp(801), 1), Err(None));
+        assert_eq!(store.files[1].abandons.pending.load(Ordering::Acquire), 2);
+        assert_eq!(store.files.cross.pending.load(Ordering::Acquire), 2);
 
-        release_handle((leave_tell_tx, shard1_handle));
-        let sides = store
-            .sides(gateway, r_id)
-            .expect("dispatched prefill remains");
-        assert!(
-            !sides.decode.expect("decode side").state.is_issued(),
-            "re-overflow with unchanged watermark must trigger another sweep after ring apply"
-        );
-        assert_eq!(store.files[1].abandons.0.load(Ordering::Acquire), 0);
-        assert_eq!(store.files.cross.0.load(Ordering::Acquire), 0);
+        release_handle((resume_tx, shard1_handle));
+        assert_eq!(store.files[1].abandons.pending.load(Ordering::Acquire), 0);
+        assert_eq!(store.files.cross.pending.load(Ordering::Acquire), 0);
+        assert!(!store.abandon_pending(gateway, &id_bytes(800)));
+        assert!(!store.abandon_pending(gateway, &id_bytes(801)));
+        assert!(MemoryStore::get(&store, gateway, lease_a).is_none());
+        assert!(MemoryStore::get(&store, gateway, lease_b).is_none());
+
+        let solo = issue(802);
+        panic_next.store(true, Ordering::Release);
+        let (reached_tx, reached_rx) = channel_gate();
+        let (resume_tx, resume_rx) = channel_gate();
+        let store1 = Arc::clone(&store);
+        let shard1_handle = thread::spawn(move || {
+            let _acting = DecisionSlot::new(1).enter();
+            let working = store1.at_work();
+            wait_at_gate((reached_tx, resume_rx));
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                working.apply();
+            }));
+            assert!(unwound.is_err());
+            assert_eq!(store1.files[1].abandons.pending.load(Ordering::Acquire), 0);
+            assert_eq!(store1.files.cross.pending.load(Ordering::Acquire), 0);
+            working.apply();
+        });
+        reached_rx
+            .recv_timeout(PATIENCE)
+            .expect("shard 1 entered at_work");
+        assert_eq!(ask(&store, gateway, req_fp(802), 1), Err(None));
+        release_handle((resume_tx, shard1_handle));
+        assert_eq!(store.files[1].abandons.pending.load(Ordering::Acquire), 0);
+        assert_eq!(store.files.cross.pending.load(Ordering::Acquire), 0);
+        assert!(MemoryStore::get(&store, gateway, solo).is_none());
     }
 }

@@ -491,6 +491,8 @@ pub(crate) struct Reads {
     pub(crate) counts: Arc<DecideStats>,
 }
 
+const ABANDON_RETRY_AFTER_MICROS: u32 = 2_000;
+
 impl Reads {
     pub(crate) fn busy(&self, id: Vec<u8>, reason: Reason) -> proto::DecideAnswer {
         self.counts.record_busy(reason);
@@ -555,6 +557,7 @@ impl DecisionSlots {
                     caught: false,
                     index,
                     submitted_gen: 0,
+                    retry_after: Default::default(),
                     marked: None,
                     shared: Arc::clone(&shared),
                     working: None,
@@ -660,6 +663,7 @@ struct Deciding {
     caught: bool,
     index: usize,
     submitted_gen: u64,
+    retry_after: std::cell::Cell<u32>,
     marked: Option<u64>,
     shared: Arc<Shared>,
     working: Option<AtWork>,
@@ -818,6 +822,7 @@ impl Deciding {
         // here.
         let would_refuse = in_process::take_would_refuse();
         let caught = mem::take(&mut self.caught);
+        let retry_after = self.retry_after.take();
         let faulted = decided.is_err() || caught;
         let mut overlap = Overlap::NONE;
         let answer = match decided {
@@ -848,7 +853,11 @@ impl Deciding {
                 if caught {
                     self.fault_said();
                 }
-                wire::Decided::Frame(self.reads.busy(request.into_id(), reason))
+                let mut frame = self.reads.busy(request.into_id(), reason);
+                if let Some(proto::decide_answer::Answer::Busy(busy)) = &mut frame.answer {
+                    busy.retry_after_micros = retry_after;
+                }
+                wire::Decided::Frame(frame)
             }
             Err(payload) => {
                 // A payload's own drop can panic and would unwind this thread with the request
@@ -920,17 +929,18 @@ impl Deciding {
         }
         let taken = DecisionCall::at(request, gateway, term, received, now);
         let answer = (term, taken.ok_or(Reason::BudgetGoneOnArrival)?);
-        retry_refused.map(|()| answer)
+        retry_refused.inspect_err(|_| self.retry_after.set(ABANDON_RETRY_AFTER_MICROS))?;
+        Ok(answer)
     }
 
     #[cold]
     fn asked_again(&self, request: &Checked, gateway: GatewayId) -> Result<(), Reason> {
         let Reads { store, counts, .. } = &self.reads;
         let got = store.asked_again((gateway, fingerprint(request.id()), self.submitted_gen));
-        if let Some(ended) = got.map_err(|()| Reason::Unspecified)? {
+        if let Some(ended) = got.unwrap_or_else(|ended| ended) {
             counts.again[usize::from(ended)].fetch_add(1, Ordering::Relaxed);
         }
-        Ok(())
+        got.map(|_| ()).map_err(|_| Reason::Unspecified)
     }
 
     #[cold]
@@ -985,6 +995,7 @@ impl Deciding {
         let loads = self.loads.newest();
         let mut order = |world: &StoreSnapshot| {
             if request.decode_of().is_none() && store.abandon_pending(gateway, request.id()) {
+                self.retry_after.set(ABANDON_RETRY_AFTER_MICROS);
                 return Err(Reason::Unspecified);
             }
             // The lease is filed and the stages notified before the read that lets the answer

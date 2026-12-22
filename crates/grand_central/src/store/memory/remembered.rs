@@ -43,17 +43,17 @@ struct Tables {
     order: VecDeque<(Instant, Key)>,
 }
 
-fn unwait(w: Option<&FileWaiters>, k: Option<Box<Kept>>) {
-    if let Some(k) = k {
-        FileWaiters::note(w, &k.sides.record, k.waiting, false);
+fn unwait(waiters: Option<&FileWaiters>, kept: Option<Box<Kept>>) {
+    if let Some(kept) = kept {
+        FileWaiters::note(waiters, &kept.sides.record, kept.waiting, false);
     }
 }
 
 impl Drop for Tables {
     fn drop(&mut self) {
-        let w = self.waiters.as_deref();
-        for k in self.leases.values() {
-            FileWaiters::note(w, &k.sides.record, k.waiting, false);
+        let waiters = self.waiters.as_deref();
+        for kept in self.leases.values() {
+            FileWaiters::note(waiters, &kept.sides.record, kept.waiting, false);
         }
     }
 }
@@ -116,14 +116,13 @@ impl Remembered {
         held: Instant,
         waiters: Option<Arc<FileWaiters>>,
     ) {
-        let waiting = waiters.is_some();
         let (canary, prefill_row, held_tokens, named) = said;
         let kept = Kept {
             sides,
             keyed,
             canary,
             named,
-            waiting,
+            waiting: waiters.is_some(),
             prefill_row,
             held_tokens,
             ended: held,
@@ -196,10 +195,10 @@ impl Remembered {
     pub(super) fn forget_gateways(&mut self, gone: &[GatewayId]) {
         if let Some(tables) = &mut self.0 {
             let leases = &mut tables.leases;
-            let w = tables.waiters.as_deref();
-            leases.retain(|(g, _), k| {
-                let keep = gone.binary_search(g).is_err();
-                FileWaiters::note(w, &k.sides.record, !keep && k.waiting, false);
+            let waiters = tables.waiters.as_deref();
+            leases.retain(|(gateway, _), kept| {
+                let keep = gone.binary_search(gateway).is_err();
+                FileWaiters::note(waiters, &kept.sides.record, !keep && kept.waiting, false);
                 keep
             });
         }

@@ -54,8 +54,6 @@ use blocks::{Blocks, Minted};
 #[cfg(feature = "controller")]
 pub(crate) use on_file::SideOnFile;
 use remembered::Remembered;
-#[cfg(feature = "controller")]
-use turn::Ask;
 use turn::FileWaiters;
 pub use turn::{AtWork, Hand, LookOutcome};
 
@@ -1910,16 +1908,16 @@ fn keyed_decode(counts: bool, decode: &DecodeSide) -> Session {
     }
 }
 
-fn is_waiting(r: &LeaseRecord, d: Option<&DecodeSide>) -> bool {
-    r.state.is_issued() || d.is_some_and(|s| s.state.is_issued())
+fn is_waiting(record: &LeaseRecord, decode: Option<&DecodeSide>) -> bool {
+    record.state.is_issued() || decode.is_some_and(|side| side.state.is_issued())
 }
 
-fn wait_is(w: Option<&FileWaiters>, r: &LeaseRecord, d: Option<&DecodeSide>, was: bool) {
-    FileWaiters::note(w, r, was, is_waiting(r, d));
+fn wait_is(w: Option<&FileWaiters>, record: &LeaseRecord, decode: Option<&DecodeSide>, was: bool) {
+    FileWaiters::note(w, record, was, is_waiting(record, decode));
 }
 
-fn wait_d(w: Option<&FileWaiters>, h: &Held, d: &FiledDecode, was: bool) {
-    wait_is(w, &h.record, Some(&d.side), was);
+fn wait_d(w: Option<&FileWaiters>, held: &Held, decode: &FiledDecode, was: bool) {
+    wait_is(w, &held.record, Some(&decode.side), was);
 }
 
 impl Leases {
@@ -2010,7 +2008,7 @@ impl Leases {
         self.queue_laid(key, &record, side.as_ref().map(|side| &side.side));
         let decoding = side.as_ref().is_some_and(|side| side.side.state.is_live());
         let flies = record.state.is_live() || decoding;
-        let dec = side.as_ref().map(|s| &s.side);
+        let dec = side.as_ref().map(|side| &side.side);
         wait_is(self.waiters.as_deref(), &record, dec, false);
         let decode = side.map_or(0, |side| self.decodes.put(key, side));
         let held = Held {
@@ -2305,8 +2303,8 @@ impl Leases {
         let booked = counts.of(record.target);
         let said = kept.said();
         self.file_as(*key, record, booked, pair, kept.keyed, said);
-        let w = self.waiters.as_deref();
-        FileWaiters::note(w, &kept.sides.record, kept.waiting, false);
+        let waiters = self.waiters.as_deref();
+        FileWaiters::note(waiters, &kept.sides.record, kept.waiting, false);
         self.dispatched(counts, key, dispatch, at)?;
         Some(left_whole(found))
     }
@@ -2644,8 +2642,8 @@ impl Leases {
     }
 
     #[cfg(feature = "controller")]
-    pub(super) fn end_asked_again(&mut self, ask: Ask) -> Result<Option<Sides>, ()> {
-        let (gateway, request, g) = ask;
+    pub(super) fn end_asked_again(&mut self, ask: turn::Ask) -> Result<Option<Sides>, ()> {
+        let (gateway, request, gen) = ask;
         let waits = |key: &Key| {
             key.0 == gateway
                 && self
@@ -2653,12 +2651,12 @@ impl Leases {
                     .get(key)
                     .is_some_and(|held| held.record.request == request && self.waits(key, held))
         };
-        let newer = |&(_, k): &(_, Key)| waits(&k) && self.records[&k].record.lease.generation > g;
+        let newer = |(_, k): &(_, Key)| waits(k) && self.records[k].record.lease.generation > gen;
         if self.due.iter().any(newer) {
             return Err(());
         }
-        let key = self.due.iter().map(|&(_, key)| key).find(waits);
-        Ok(key.and_then(|key| self.abandon(&key)))
+        let key = self.due.iter().map(|&(_, k)| k).find(waits);
+        Ok(key.and_then(|k| self.abandon(&k)))
     }
 }
 
@@ -2898,17 +2896,18 @@ impl MemoryStore {
 
     #[cfg(feature = "controller")]
     #[cold]
-    pub(crate) fn asked_again(&self, ask: Ask) -> Result<Option<bool>, ()> {
+    pub(crate) fn asked_again(&self, ask: turn::Ask) -> turn::AskOutcome {
         let at = self.acting();
         let mut leases = self.files[at].take();
         if !self.applied(at, &mut leases) {
-            return Err(());
+            return Err(Some(false));
         }
         let out = self.end_retry(at, &mut leases, ask);
         drop(leases);
-        (out != Self::ABANDON_NEWER)
-            .then(|| self.scan(at, ask, out != 0))
-            .ok_or(())?
+        if out == Self::ABANDON_NEWER {
+            return Err(Some(false));
+        }
+        self.scan(at, ask, out != 0)
     }
 
     pub(super) fn tell_abandoned(&self, at: usize, world: &StoreSnapshot, found: &Sides) {
@@ -3308,8 +3307,8 @@ impl MemoryStore {
                 .settle(&key, Side::Prefill, page.record.state);
         }
         if sent_own || sent_decode {
-            let d = sent_own && !sent_decode && found.decode.is_some_and(|s| s.state.is_issued());
-            let w = leases.waiters.clone().filter(|_| d);
+            let dec = sent_own && !sent_decode && found.decode.is_some_and(|s| s.state.is_issued());
+            let w = leases.waiters.clone().filter(|_| dec);
             leases.remembered.hold(key, found, keyed, said, now, w);
             let owed = [own.filter(|_| sent_own), decode.filter(|_| sent_decode)];
             return Listed::Sent(owed);

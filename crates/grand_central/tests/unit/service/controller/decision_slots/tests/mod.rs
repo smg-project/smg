@@ -537,6 +537,7 @@ fn deciding(bed: &Bed) -> Deciding {
         name: None,
         index: 0,
         submitted_gen: bed.store.deciding(|world| world.spec().generation()),
+        retry_after: Default::default(),
         marked: None,
         shared: Arc::default(),
     }

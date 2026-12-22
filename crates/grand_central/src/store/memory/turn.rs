@@ -6,8 +6,6 @@
 
 #[cfg(feature = "controller")]
 use std::sync::atomic::Ordering::{AcqRel, Acquire};
-#[cfg(feature = "controller")]
-use std::sync::OnceLock;
 use std::{
     fmt,
     ops::{Deref, DerefMut},
@@ -27,6 +25,8 @@ use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use rustc_hash::FxHashMap;
 
 use super::{takes_dispatch, Key, Leases, MemoryStore};
+#[cfg(feature = "controller")]
+use crate::tracking::lease;
 use crate::{
     engine::decision_slot::DecisionSlot,
     store::{
@@ -36,8 +36,6 @@ use crate::{
     },
     tracking::lease::{LeaseId, Said},
 };
-#[cfg(feature = "controller")]
-use crate::{engine::view::fingerprint, tracking::lease};
 
 pub(super) type Notifier<Store, World> =
     Box<dyn Fn(&Store, &World, &Sides, Said, Option<DecisionSlot>) + Send + Sync>;
@@ -61,25 +59,29 @@ enum Entry {
 const _: () = assert!(size_of::<Entry>() == size_of::<Said>());
 
 pub(super) type WaiterKey = (GatewayId, u64);
-type WaiterMap = FxHashMap<WaiterKey, (u32, u64)>;
 
-/// Per-file waiting-lease index (`File::turn -> File::waiters` leaf lock order).
+/// Per-file waiting-lease index, shared by `Leases::waiters` and `FileAbandons::waiters`.
+/// Leaf lock: may be locked with or without a file's turn, never while holding `FileAbandons::queues`.
 #[derive(Default)]
-pub(super) struct FileWaiters(AtomicUsize, Mutex<(u64, WaiterMap)>);
+pub(super) struct FileWaiters {
+    count: AtomicUsize,
+    counts: Mutex<FxHashMap<WaiterKey, u32>>,
+}
 
 impl FileWaiters {
     #[inline(always)]
-    pub(super) fn note(w: Option<&Self>, r: &LeaseRecord, was: bool, is: bool) {
-        if let Some(w) = w.filter(|_| was != is) {
-            let (key, (seq, map)) = ((r.gateway, r.request), &mut *w.1.lock());
+    pub(super) fn note(waiters: Option<&Self>, record: &LeaseRecord, was: bool, is: bool) {
+        if let Some(waiters) = waiters.filter(|_| was != is) {
+            let (key, mut counts) = ((record.gateway, record.request), waiters.counts.lock());
             if is {
-                *seq = seq.wrapping_add(1);
-                map.entry(key).and_modify(|e| e.0 += 1).or_insert((1, *seq));
-                w.0.fetch_add(1, Release);
-            } else if let Some(e) = map.get_mut(&key) {
-                e.0 -= 1;
-                (e.0 == 0).then(|| map.remove(&key));
-                w.0.fetch_sub(1, Release);
+                *counts.entry(key).or_insert(0) += 1;
+                waiters.count.fetch_add(1, Release);
+            } else if let Some(entry) = counts.get_mut(&key) {
+                *entry -= 1;
+                if *entry == 0 {
+                    counts.remove(&key);
+                }
+                waiters.count.fetch_sub(1, Release);
             }
         }
     }
@@ -87,28 +89,40 @@ impl FileWaiters {
 
 #[cfg(feature = "controller")]
 pub(super) type Ask = (GatewayId, u64, u64);
+#[cfg(feature = "controller")]
+pub(super) type AskOutcome = Result<Option<bool>, Option<bool>>;
 
 #[cfg(feature = "controller")]
-struct Abandon(WaiterKey, AtomicU64, AtomicUsize, AtomicUsize);
-
-#[cfg(feature = "controller")]
-type AbandonMap = FxHashMap<WaiterKey, Arc<Abandon>>;
-
-#[cfg(feature = "controller")]
-type AbandonQueues = (
-    AbandonMap,
-    AbandonMap,
-    (u64, Option<(u64, u64)>),
-    Option<WaiterKey>,
-);
+struct Abandon {
+    max_gen: AtomicU64,
+    remaining: AtomicUsize,
+    flags: AtomicUsize,
+}
 
 #[cfg(feature = "controller")]
 #[derive(Default)]
-struct FileAbandons(AtomicUsize, Mutex<AbandonQueues>, Option<Arc<FileWaiters>>);
+struct AbandonQueue {
+    queued: FxHashMap<WaiterKey, Arc<Abandon>>,
+    draining: Option<WaiterKey>,
+}
 
+/// Per-file deferred retry-abandon queue (`pending == queued.len() + draining.is_some()`).
+/// Leaf lock: never held while locking a turn or `FileWaiters::counts`.
 #[cfg(feature = "controller")]
 #[derive(Default)]
-pub(super) struct Cross(AtomicUsize, OnceLock<Box<dyn Fn(bool) + Send + Sync>>);
+struct FileAbandons {
+    pending: AtomicUsize,
+    queues: Mutex<AbandonQueue>,
+    waiters: Option<Arc<FileWaiters>>,
+}
+
+/// Cross-file abandon state (`pending` equals the sum of every file's `FileAbandons::pending`).
+#[cfg(feature = "controller")]
+#[derive(Default)]
+pub(super) struct Cross {
+    pending: AtomicUsize,
+    on_again: std::sync::OnceLock<Box<dyn Fn(bool) + Send + Sync>>,
+}
 
 type Handed = (GatewayId, LeaseId, Entry);
 
@@ -195,7 +209,10 @@ impl File {
         let next_due = Arc::clone(&leases.next_due);
         Self {
             #[cfg(feature = "controller")]
-            abandons: FileAbandons(0.into(), Mutex::default(), leases.waiters.clone()),
+            abandons: FileAbandons {
+                waiters: leases.waiters.clone(),
+                ..FileAbandons::default()
+            },
             turn: Mutex::new(Behind { leases, ring }),
             next_due,
             shown: Shown {
@@ -506,9 +523,9 @@ impl Files {
         let files = names
             .take(deciders.max(1))
             .map(|number| {
-                let mut l = leases();
-                l.waiters = (deciders > 1).then(Arc::default);
-                File::new(l, Some(DecisionSlot::new(number)))
+                let mut file_leases = leases();
+                file_leases.waiters = (deciders > 1).then(Arc::default);
+                File::new(file_leases, Some(DecisionSlot::new(number)))
             })
             .collect();
         Self {
@@ -764,7 +781,7 @@ impl MemoryStore {
     pub(super) fn applied(&self, at: usize, turn: &mut Turn<'_>) -> bool {
         let ok = self.apply_frames(at, turn, |_| false);
         #[cfg(feature = "controller")]
-        if ok && self.files[at].abandons.0.load(Acquire) != 0 {
+        if ok && self.files[at].abandons.pending.load(Acquire) != 0 {
             return self.drain_abandons(at, turn);
         }
         ok
@@ -949,166 +966,151 @@ impl MemoryStore {
     const ABANDON_DONE: usize = 1 << 2;
     const MAX_PENDING_ABANDONS: usize = 256;
 
-    fn oldest(f: &File, key: WaiterKey) -> Option<u64> {
-        let w = f.abandons.2.as_deref()?;
-        (w.0.load(Acquire) != 0).then(|| w.1.lock().1.get(&key).map(|e| e.1))?
+    fn has_waiter(file: &File, key: WaiterKey) -> bool {
+        file.abandons.waiters.as_deref().is_some_and(|waiters| {
+            waiters.count.load(Acquire) != 0 && waiters.counts.lock().contains_key(&key)
+        })
     }
 
-    fn pending_in(fa: &FileAbandons, k: WaiterKey) -> (bool, Option<u64>) {
-        let (q, d, (_, ov), cur) = &*fa.1.lock();
-        let hit = q.contains_key(&k) || d.contains_key(&k) || *cur == Some(k);
-        (hit, ov.map(|o| o.1))
+    fn pending_in(&self, at: usize, key: WaiterKey) -> bool {
+        let abandons = &self.files[at].abandons;
+        abandons.pending.load(Acquire) != 0 && {
+            drop(self.take_idle(at));
+            let queues = abandons.queues.lock();
+            queues.queued.contains_key(&key) || queues.draining == Some(key)
+        }
     }
 
-    fn finish_abandon(&self, a: &Abandon) {
-        if a.2.fetch_sub(1, AcqRel) == 1 {
-            let f = a.3.load(Acquire);
-            if let (0, Some(c)) = (f & Self::ABANDON_NEWER, self.files.cross.1.get()) {
-                c(f & Self::ABANDON_ENDED != 0);
+    fn finish_abandon(&self, abandon: &Abandon) {
+        if abandon.remaining.fetch_sub(1, AcqRel) == 1 {
+            if let Some(count) = self.files.cross.on_again.get() {
+                count(abandon.flags.load(Acquire) & Self::ABANDON_ENDED != 0);
             }
-            a.3.fetch_or(Self::ABANDON_DONE, Release);
+            abandon.flags.fetch_or(Self::ABANDON_DONE, Release);
         }
     }
 
     #[cold]
     fn drain_abandons(&self, at: usize, turn: &mut Turn<'_>) -> bool {
-        let (file, fa) = (&self.files[at], &self.files[at].abandons);
-        while fa.0.load(Acquire) != 0 {
-            let mut q = fa.1.lock();
+        struct DrainGuard<'a>(&'a FileAbandons, &'a Cross);
+        impl Drop for DrainGuard<'_> {
+            fn drop(&mut self) {
+                let mut queues = self.0.queues.lock();
+                queues.draining = None;
+                self.0.pending.fetch_sub(1, Release);
+                self.1.pending.fetch_sub(1, Release);
+            }
+        }
+        let abandons = &self.files[at].abandons;
+        while abandons.pending.load(Acquire) != 0 {
+            let mut queues = abandons.queues.lock();
             if turn.behind.ring.waits() {
-                drop(q);
+                drop(queues);
                 if !self.apply_frames(at, turn, |_| false) {
                     return false;
                 }
                 continue;
             }
-            q.1 = std::mem::take(&mut q.0);
-            let (items, (ov_ep, ov)): (Vec<_>, _) = (q.1.values().cloned().collect(), q.2);
-            drop(q);
-            let l = &mut turn.behind.leases;
-            for a in &items {
-                let out = self.end_retry(at, l, (a.0 .0, a.0 .1, a.1.load(Acquire)));
-                (out != 0).then(|| a.3.fetch_or(out, Release));
-                self.finish_abandon(a);
+            let Some(key) = queues.queued.keys().next().copied() else {
+                break;
+            };
+            if let Some(abandon) = queues.queued.remove(&key) {
+                queues.draining = Some(key);
+                drop(queues);
+                let guard = DrainGuard(abandons, &self.files.cross);
+                let ask = (key.0, key.1, abandon.max_gen.load(Acquire));
+                let out = self.end_retry(at, &mut turn.behind.leases, ask);
+                abandon.flags.fetch_or(out, Release);
+                drop(guard);
+                self.finish_abandon(&abandon);
             }
-            if let Some((g, s)) = ov {
-                for i in 0..l.due.len() {
-                    let k = l.due[i].1;
-                    if let Some(wk) = l.records.get(&k).and_then(|h| {
-                        let wk = (k.0, h.record.request);
-                        (h.record.lease.generation <= g
-                            && l.waits(&k, h)
-                            && Self::oldest(file, wk).is_some_and(|o| o <= s))
-                        .then_some(wk)
-                    }) {
-                        fa.1.lock().3 = Some(wk);
-                        if let Some(f) = l.abandon(&k) {
-                            self.tell_abandoned(at, &self.world.load(), &f);
-                        }
-                        fa.1.lock().3 = None;
-                    }
-                }
-            }
-            let (_, d, (ep, slot), _) = &mut *fa.1.lock();
-            d.clear();
-            let drained = items.len() + usize::from(slot.take_if(|_| *ep == ov_ep).is_some());
-            fa.0.fetch_sub(drained, Release);
-            self.files.cross.0.fetch_sub(drained, Release);
         }
         true
     }
 
-    fn try_apply(&self, at: usize) {
-        let f = &self.files[at];
-        if let Some(mut turn) = f.may_act().then(|| f.try_take()).flatten() {
-            self.applied(at, &mut turn);
+    fn take_idle(&self, at: usize) -> Option<Turn<'_>> {
+        let file = &self.files[at];
+        if !file.may_act() {
+            return None;
         }
+        let mut turn = file.try_take()?;
+        self.applied(at, &mut turn).then_some(turn)
     }
 
-    pub(super) fn end_retry(&self, at: usize, l: &mut Leases, ask: Ask) -> usize {
-        let Ok(f) = l.end_asked_again(ask) else {
+    pub(super) fn end_retry(&self, at: usize, leases: &mut Leases, ask: Ask) -> usize {
+        let Ok(found) = leases.end_asked_again(ask) else {
             return Self::ABANDON_NEWER;
         };
-        if let Some(s) = &f {
-            self.tell_abandoned(at, &self.world.load(), s);
+        if let Some(sides) = &found {
+            self.tell_abandoned(at, &self.world.load(), sides);
         }
-        usize::from(f.is_some())
+        usize::from(found.is_some())
     }
 
     pub(crate) fn count_asked_again(&self, count: impl Fn(bool) + Send + Sync + 'static) {
-        let _ = self.files.cross.1.set(Box::new(count));
+        let _ = self.files.cross.on_again.set(Box::new(count));
     }
 
     #[cold]
-    pub(super) fn scan(&self, me: usize, ask: Ask, mut hit: bool) -> Result<Option<bool>, ()> {
+    pub(super) fn scan(&self, me: usize, ask: Ask, mut hit: bool) -> AskOutcome {
         let (key, mut busy) = ((ask.0, ask.1), Vec::new());
         for at in (0..self.files.len()).filter(|&at| at != me) {
-            let f = &self.files[at];
-            let Some(seq) = Self::oldest(f, key) else {
-                if f.abandons.0.load(Acquire) != 0 {
-                    self.try_apply(at);
-                    if Self::pending_in(&f.abandons, key).0 {
-                        return Err(());
-                    }
+            if !Self::has_waiter(&self.files[at], key) {
+                if self.pending_in(at, key) {
+                    return Err(Some(hit));
                 }
-                continue;
-            };
-            let got = f.may_act().then(|| f.try_take()).flatten();
-            match got.and_then(|mut t| {
-                self.applied(at, &mut t)
-                    .then(|| self.end_retry(at, &mut t, ask))
-            }) {
-                Some(0) => {}
-                Some(Self::ABANDON_ENDED) => hit = true,
-                Some(_) => return Err(()),
-                None => busy.push((at, seq)),
+            } else if let Some(mut turn) = self.take_idle(at) {
+                match self.end_retry(at, &mut turn, ask) {
+                    0 => {}
+                    Self::ABANDON_ENDED => hit = true,
+                    _ => return Err(Some(hit)),
+                }
+            } else {
+                busy.push(at);
             }
         }
         if busy.is_empty() {
             return Ok(Some(hit));
         }
-        let (g, h) = (ask.2.into(), usize::from(hit).into());
-        let a = Arc::new(Abandon(key, g, 1.into(), h));
+        let abandon = Arc::new(Abandon {
+            max_gen: AtomicU64::new(ask.2),
+            remaining: AtomicUsize::new(1),
+            flags: AtomicUsize::new(usize::from(hit)),
+        });
         let mut added = 0_usize;
-        for &(at, seq) in &busy {
-            let fa = &self.files[at].abandons;
-            let (q, _, (ep, ov), _) = &mut *fa.1.lock();
-            let before = q.len() + usize::from(ov.is_some());
-            if let Some(p) = q.get(&key) {
-                p.1.fetch_max(ask.2, AcqRel);
-                hit.then(|| p.3.fetch_or(Self::ABANDON_ENDED, Release));
-            } else if q.len() < Self::MAX_PENDING_ABANDONS {
-                a.2.fetch_add(1, Relaxed);
-                q.insert(key, Arc::clone(&a));
+        for &at in &busy {
+            let abandons = &self.files[at].abandons;
+            let mut queues = abandons.queues.lock();
+            if let Some(existing) = queues.queued.get(&key) {
+                existing.max_gen.fetch_max(ask.2, AcqRel);
+            } else if queues.queued.len() < Self::MAX_PENDING_ABANDONS {
+                abandon.remaining.fetch_add(1, Relaxed);
+                queues.queued.insert(key, Arc::clone(&abandon));
+                self.files.cross.pending.fetch_add(1, SeqCst);
+                abandons.pending.fetch_add(1, SeqCst);
                 added += 1;
-            } else {
-                *ep = ep.wrapping_add(1);
-                *ov = Some(ov.map_or((ask.2, seq), |(g, s)| (g.max(ask.2), s.max(seq))));
-            }
-            if q.len() + usize::from(ov.is_some()) != before {
-                self.files.cross.0.fetch_add(1, SeqCst);
-                fa.0.fetch_add(1, SeqCst);
             }
         }
-        (added != 0).then(|| self.finish_abandon(&a));
+        if added != 0 {
+            self.finish_abandon(&abandon);
+        }
+        // Pairs with `leave` (`at_work.store(0, SeqCst)` + `fence(SeqCst)`) before `settle`/`looked`
+        // reads `abandons.pending`: either the worker drains what we queued or `may_act` sees it idle.
         fence(SeqCst);
-        busy.iter().for_each(|&(at, _)| self.try_apply(at));
-        let done = a.3.load(Acquire) & (Self::ABANDON_DONE | Self::ABANDON_NEWER);
-        let ok = added == busy.len() && done == Self::ABANDON_DONE;
-        ok.then_some(None).ok_or(())
+        busy.iter().for_each(|&at| drop(self.take_idle(at)));
+        let done = abandon.flags.load(Acquire) & (Self::ABANDON_DONE | Self::ABANDON_NEWER);
+        match (added, added == busy.len() && done == Self::ABANDON_DONE) {
+            (0, _) => Err(Some(hit)),
+            (_, true) => Ok(None),
+            (_, false) => Err(None),
+        }
     }
 
     pub(crate) fn abandon_pending(&self, gateway: GatewayId, request_id: &[u8]) -> bool {
-        self.files.cross.0.load(Acquire) != 0 && {
+        use crate::engine::view::fingerprint;
+        self.files.cross.pending.load(Acquire) != 0 && {
             let key = (gateway, fingerprint(request_id));
-            self.files.iter().enumerate().any(|(at, f)| {
-                f.abandons.0.load(Acquire) != 0 && {
-                    self.try_apply(at);
-                    let o = Self::oldest(f, key);
-                    let (hit, ov) = Self::pending_in(&f.abandons, key);
-                    hit || ov.is_some_and(|s| o.is_some_and(|o| o <= s))
-                }
-            })
+            (0..self.files.len()).any(|at| self.pending_in(at, key))
         }
     }
 }
