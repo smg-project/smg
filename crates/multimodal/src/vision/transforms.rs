@@ -11449,9 +11449,46 @@ mod tests {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn resize_lanczos_torch_aa_rgb_into_matches_bytes_and_rejects_bad_dest() {
+        let valid_src = vec![0x33_u8; 4 * 4 * 3];
+        let short_src = vec![0x33_u8; 4 * 4 * 3 - 1];
+        let long_src = vec![0x33_u8; 4 * 4 * 3 + 1];
+        let invalid_cases: [(&str, &[u8], [u32; 4]); 7] = [
+            ("short source", &short_src, [4, 4, 2, 2]),
+            ("long source", &long_src, [4, 4, 2, 2]),
+            ("zero width", &[], [0, 4, 2, 2]),
+            ("zero height", &[], [4, 0, 2, 2]),
+            ("zero out_w", &valid_src, [4, 4, 0, 2]),
+            ("zero out_h", &valid_src, [4, 4, 2, 0]),
+            ("overflowing output", &valid_src, [4, 4, u32::MAX, u32::MAX]),
+        ];
+        for (label, src, [in_w, in_h, out_w, out_h]) in invalid_cases {
+            let bytes_err =
+                resize_lanczos_torch_aa_rgb_bytes(src, in_w, in_h, out_w, out_h).expect_err(label);
+            assert!(
+                matches!(bytes_err, TransformError::ShapeError(_)),
+                "{label}: expected ShapeError, got {bytes_err:?}"
+            );
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut dest = vec![0xa5_u8; 2 * 2 * 3];
+                let into_err =
+                    resize_lanczos_torch_aa_rgb_into(src, in_w, in_h, out_w, out_h, &mut dest)
+                        .expect_err(label);
+                assert_eq!(
+                    std::mem::discriminant(&into_err),
+                    std::mem::discriminant(&bytes_err),
+                    "{label}: _into error variant must match _bytes (into={into_err:?}, bytes={bytes_err:?})"
+                );
+                assert!(
+                    dest.iter().all(|&b| b == 0xa5),
+                    "{label}: destination must remain untouched on error"
+                );
+            }
+        }
+
+        #[cfg(target_arch = "x86_64")]
         for (in_w, in_h, out_w, out_h) in [(64_u32, 48, 28, 28), (28, 28, 56, 42), (28, 28, 28, 28)]
         {
             let src: Vec<u8> = (0..(in_w * in_h * 3) as usize)
