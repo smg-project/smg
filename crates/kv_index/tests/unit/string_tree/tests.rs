@@ -3459,3 +3459,182 @@ fn node_parent_is_and_stale_parent_ptr_retries_probe() {
         4
     );
 }
+
+#[test]
+fn maybe_touch_match_samples_one_in_eight_and_never_reinserts_missing_tenant() {
+    let empty = Tree::new();
+    for _ in 0..64 {
+        assert_eq!(empty.match_prefix_with_counts("x").tenant.as_ref(), "empty");
+    }
+    assert!(empty.root.tenant_last_access_time.is_empty());
+
+    let tree = Tree::new();
+    let w1 = intern_tenant("w1");
+    tree.insert_text("alpha", "w1");
+    let leaf = path_nodes(&tree, "alpha").pop().expect("leaf");
+
+    for _ in 0..2 {
+        let mut last = *leaf.tenant_last_access_time.get(&w1).expect("w1 stamp");
+        let mut updates = 0usize;
+        for _ in 0..128 {
+            tree.match_prefix_with_counts("alpha");
+            let now = *leaf.tenant_last_access_time.get(&w1).expect("w1 stamp");
+            if now != last {
+                updates += 1;
+                last = now;
+            }
+        }
+        assert!(
+            (1..=64).contains(&updates),
+            "expected ~1-in-8 sampled touches in 128 calls, got {updates}"
+        );
+    }
+
+    let before_ext = *leaf.tenant_last_access_time.get(&w1).expect("w1 stamp");
+    for k in 0..128u32 {
+        let suffix = char::from_u32(0x0100 + k).expect("valid scalar");
+        tree.match_and_insert(&format!("alpha{suffix}"), "w1");
+        let _ = get_epoch();
+    }
+    assert!(
+        *leaf.tenant_last_access_time.get(&w1).expect("w1 stamp") > before_ext,
+        "same-tenant non-empty remainder must still sample-touch the matched node"
+    );
+
+    let other_tree = Tree::new();
+    other_tree.insert_text("bravo", "w1");
+    let bravo = path_nodes(&other_tree, "bravo").pop().expect("leaf");
+    let before_other = *bravo.tenant_last_access_time.get(&w1).expect("w1 stamp");
+    for _ in 0..128 {
+        other_tree.match_and_insert("bravo", "w2");
+        let _ = get_epoch();
+    }
+    assert!(
+        *bravo.tenant_last_access_time.get(&w1).expect("w1 stamp") > before_other,
+        "hit_other must still sample-touch the matched tenant"
+    );
+
+    other_tree.evict_tenant_by_size(0);
+    assert!(bravo.tenant_last_access_time.is_empty());
+    for _ in 0..32 {
+        Tree::maybe_touch_match(&bravo, &w1);
+    }
+    assert!(bravo.tenant_last_access_time.is_empty());
+}
+
+#[test]
+fn attach_under_edge_and_attach_counted_at_handle_live_detached_and_racing_leaf() {
+    let tree = Tree::new();
+    let w2 = intern_tenant("w2");
+    tree.insert_text("hello", "w1");
+    let leaf = path_nodes(&tree, "hello").pop().expect("leaf");
+    ensure_root_rows(
+        &tree.root_tenants,
+        &tree.root.tenant_last_access_time,
+        &tree.tenant_char_count,
+        &w2,
+    );
+
+    assert!(tree.attach_under_edge(&tree.root, 'h', &leaf, &w2, Some(999)));
+    assert_eq!(*leaf.tenant_last_access_time.get(&w2).expect("w2"), 999);
+    let expected = "hello".len() + NODE_WEIGHT;
+    assert_eq!(tree.tenant_char_size(&w2), expected);
+
+    tree.attach_counted_at(&leaf, &w2, expected, Some(1234));
+    assert_eq!(*leaf.tenant_last_access_time.get(&w2).expect("w2"), 1234);
+    assert_eq!(tree.tenant_char_size(&w2), expected);
+
+    tree.attach_counted_at(&leaf, &w2, expected, None);
+    assert_eq!(*leaf.tenant_last_access_time.get(&w2).expect("w2"), 1234);
+    assert_eq!(tree.tenant_char_size(&w2), expected);
+
+    tree.evict_tenant_by_size(0);
+    assert!(tree.root.children.is_empty());
+    assert!(!tree.attach_under_edge(&tree.root, 'h', &leaf, &w2, Some(2000)));
+    assert!(leaf.tenant_last_access_time.is_empty());
+    assert_eq!(tree.tenant_char_size(&w2), 0);
+}
+
+#[test]
+fn attach_under_edge_rejects_reparented_node_before_parent_edge_updates() {
+    let tree = Tree::new();
+    let w2 = intern_tenant("w2");
+    tree.insert_text("hello", "w1");
+    let leaf = path_nodes(&tree, "hello").pop().expect("leaf");
+    ensure_root_rows(
+        &tree.root_tenants,
+        &tree.root.tenant_last_access_time,
+        &tree.tenant_char_count,
+        &w2,
+    );
+
+    let split_node = Arc::new(Node {
+        children: new_children_map(),
+        text: RwLock::new(NodeText::new("hel".to_string())),
+        tenant_last_access_time: new_tenant_map(),
+        parent: RwLock::new(Some(Arc::downgrade(&tree.root))),
+        parent_ptr: AtomicUsize::new(Arc::as_ptr(&tree.root) as usize),
+        last_tenant: RwLock::new(None),
+        path_hash: AtomicU64::new(0),
+    });
+    let mut text_guard = leaf.text.write();
+    *leaf.parent.write() = Some(Arc::downgrade(&split_node));
+    leaf.parent_ptr
+        .store(Arc::as_ptr(&split_node) as usize, Ordering::Release);
+    *text_guard = NodeText::new("lo".to_string());
+    drop(text_guard);
+
+    assert!(tree
+        .root
+        .children
+        .get(&'h')
+        .is_some_and(|e| Arc::ptr_eq(e.value(), &leaf)));
+    assert!(!node_parent_is(&leaf, &tree.root));
+    assert!(!tree.attach_under_edge(&tree.root, 'h', &leaf, &w2, Some(2000)));
+    assert!(!leaf.tenant_last_access_time.contains_key(&w2));
+    assert_eq!(tree.tenant_char_size(&w2), 0);
+}
+
+#[test]
+fn full_match_restarts_when_ancestor_is_evicted_and_split_during_select() {
+    let tree = Tree::new();
+    let w1 = intern_tenant("w1");
+    tree.insert_text("hello world", "w1");
+    tree.insert_text("hello there", "w2");
+    tree.insert_text("hello world", "w1");
+
+    tree.match_and_insert_with("hello world", |_| {
+        tree.evict_by_tenant(&w1, "world".len() + NODE_WEIGHT);
+        tree.insert_text("hel", "w3");
+        Some("w1")
+    });
+
+    assert_eq!(tree.prefix_match_tenant("hello world", "w1"), "hello world");
+    for node in path_nodes(&tree, "hello world") {
+        assert!(node.tenant_last_access_time.contains_key(&w1));
+    }
+    assert_eq!(tree.tenant_char_size(&w1), reachable_chars(&tree, "w1"));
+    assert_eq!(
+        tree.total_char_size(),
+        tree.get_tenant_char_count().values().sum::<usize>()
+    );
+
+    let hash_tree = Tree::new();
+    let hash = crate::hash_node_path("alpha");
+    hash_tree.insert_text("alpha", "w1");
+    let old_leaf = path_nodes(&hash_tree, "alpha").pop().expect("leaf");
+    hash_tree.match_and_insert_with_hash("alpha", Some(hash), |_| {
+        hash_tree.evict_tenant_by_size(0);
+        Some("w1")
+    });
+    let new_leaf = path_nodes(&hash_tree, "alpha").pop().expect("live leaf");
+    assert!(!Arc::ptr_eq(&old_leaf, &new_leaf));
+    assert_eq!(
+        hash_tree.entry_by_hash(hash).map(|(p, _)| p).as_deref(),
+        Some("alpha")
+    );
+    assert_eq!(
+        hash_tree.tenant_char_size(&w1),
+        reachable_chars(&hash_tree, "w1")
+    );
+}
