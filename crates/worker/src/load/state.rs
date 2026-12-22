@@ -39,13 +39,51 @@ use crate::{
 
 /// Scored `(publication, published_at, complete_ranks)` for O(1) completion-credit checks.
 pub type ScoredCoverage = (u64, Instant, Option<(usize, Instant)>);
+/// Live worker report with sample anchor, local baseline, and optional per-rank freshness instants.
+pub type FreshLoadReport<'a> = (
+    &'a WorkerLoadResponse,
+    Instant,
+    Option<usize>,
+    Option<&'a [Option<Instant>]>,
+);
+/// Live worker report with sample anchor, monotonic revision, and optional per-rank freshness.
+pub type RevisionedReport<'a> = (
+    &'a WorkerLoadResponse,
+    Instant,
+    u64,
+    Option<&'a [Option<Instant>]>,
+);
+/// Worker load update with monotonic revision and optional per-rank freshness.
+pub type RevisionedUpdate<'a> = (LoadUpdate<'a>, u64, Option<&'a [Option<Instant>]>);
+/// Live or kept-for-scoring report with sample anchor and optional per-rank freshness.
+pub type KeptFreshReport<'a> = (
+    &'a WorkerLoadResponse,
+    Instant,
+    Option<&'a [Option<Instant>]>,
+);
 /// The watch guard must not be held across a scan.
 pub type LoadReceiver = watch::Receiver<Arc<LoadSnapshot>>;
+
+#[cfg_attr(test, derive(Clone, Copy, Debug))]
+#[derive(Default)]
+enum DecodeWindow {
+    #[default]
+    Unbuffered,
+    Constant(u32),
+    Changed,
+}
+
+#[cfg_attr(test, derive(Clone, Debug))]
+#[derive(Default)]
+pub(super) struct ReadBaselines {
+    baseline: Option<LocalBaseline>,
+    decode_window: DecodeWindow,
+}
 
 #[cfg_attr(test, derive(Clone, Debug))]
 pub(super) enum LoadOutcome {
     Start,
-    Report(Reading, Option<LocalBaseline>),
+    Report(Reading, ReadBaselines),
     Empty,
     Failed,
 }
@@ -63,8 +101,22 @@ impl LoadOutcome {
         let sampled_at = load.sampled_at.unwrap_or_else(Instant::now);
         Self::Report(
             Reading::with_observe(load, sampled_at, SampleState::Live, placeholder_observe),
-            None,
+            ReadBaselines::default(),
         )
+    }
+
+    pub(super) fn with_push_report(
+        mut self,
+        revision: u64,
+        rank_fresh_at: Option<Arc<[Option<Instant>]>>,
+        report_fresh_at: Option<Instant>,
+    ) -> Self {
+        if let Self::Report(sample, _) = &mut self {
+            sample.revision = revision;
+            sample.rank_fresh_at = rank_fresh_at;
+            sample.update_retention(report_fresh_at);
+        }
+        self
     }
 
     pub(super) fn replayed(mut self) -> Self {
@@ -92,7 +144,7 @@ impl LoadOutcome {
                     acc.push(rank.max_running_requests);
                 }
                 if let StatedWindow::Known(window) = acc.finish() {
-                    sample.running_window = Some(window);
+                    sample.running_window = NonZeroU32::new(window);
                     sample.window_incomplete = false;
                 }
             }
@@ -115,8 +167,7 @@ enum SampleState {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct DecodeContribution {
     active_tokens: u32,
-    reported_requests: u64,
-    effective_requests: u64,
+    denom: u64,
     clean: bool,
 }
 
@@ -150,11 +201,7 @@ impl DecodeSlot {
             Some(c) => Self {
                 active_tokens,
                 clean: c.clean,
-                denom: if c.clean {
-                    c.reported_requests
-                } else {
-                    c.effective_requests
-                },
+                denom: c.denom,
             },
             None => Self {
                 active_tokens,
@@ -200,8 +247,7 @@ impl DecodeActiveKvMean {
         }
         self.0.add_contrib(DecodeContribution {
             active_tokens: slot.active_tokens,
-            reported_requests: if slot.clean { slot.denom } else { 0 },
-            effective_requests: slot.denom,
+            denom: slot.denom,
             clean: slot.clean,
         });
     }
@@ -226,24 +272,26 @@ struct DecodeMeanSample {
 pub(super) struct Reading {
     load: Arc<WorkerLoadResponse>,
     sampled_at: Instant,
+    rank_fresh_at: Option<Arc<[Option<Instant>]>>,
+    revision: u64,
     baseline_slot: Option<NonZeroU32>,
-    running_window: Option<u32>,
+    running_window: Option<NonZeroU32>,
     /// The window later reports inherit; a remap union keeps the one from before it.
-    retained_window: Option<u32>,
+    retained_window: Option<NonZeroU32>,
     window_incomplete: bool,
     window_transient: bool,
     state: SampleState,
-    /// Newest sample instant of a current rank with running or waiting work, read at ingestion;
-    /// `None` when all are idle or the reading was not built `Live`. Retention ages the older of
-    /// this and `sampled_at`, since a mixed poll stamps its own rows after the report's instant.
-    busy_sampled_at: Option<Instant>,
+    /// Effective retention timestamp: the older of the report's and newest busy rank's freshness
+    /// instants (`None` when all current ranks are idle or the reading was not built `Live`).
+    retention_at: Option<Instant>,
     placeholder_waiting: bool,
     replayed: bool,
     decode_slot: Option<NonZeroU32>,
     decode_mean: Option<DecodeMeanSample>,
     unmeasured_decode: bool,
     overlap: Option<Box<[OverlapRank]>>,
-    complete: Option<(usize, Instant)>,
+    complete_at: Option<Instant>,
+    complete_ranks: u32,
 }
 
 impl Reading {
@@ -280,14 +328,23 @@ impl Reading {
                 )
             },
         );
-        let busy_sampled_at = busy_at.filter(|_| state == SampleState::Live);
-        let complete = (load.lists_every_rank() && n == load.loads.len())
-            .then(|| (n, lo.unwrap_or(sampled_at)));
+        let retention_at = busy_at
+            .filter(|_| state == SampleState::Live)
+            .map(|busy| sampled_at.min(busy));
+        let complete = load.lists_every_rank() && n == load.loads.len();
+        let (complete_ranks, complete_at) = if complete {
+            (
+                u32::try_from(n).unwrap_or(u32::MAX),
+                Some(lo.unwrap_or(sampled_at)),
+            )
+        } else {
+            (0, None)
+        };
         let (running_window, window_incomplete) = if state == SampleState::Starting {
             (None, false)
-        } else if complete.is_some() {
+        } else if complete {
             match window.finish() {
-                StatedWindow::Known(w) => (Some(w), false),
+                StatedWindow::Known(w) => (NonZeroU32::new(w), false),
                 StatedWindow::None => (None, false),
                 StatedWindow::Incomplete => (None, true),
             }
@@ -322,21 +379,29 @@ impl Reading {
         Self {
             load,
             sampled_at,
+            rank_fresh_at: None,
+            revision: 0,
             baseline_slot: None,
             running_window,
             retained_window: running_window,
             window_incomplete,
             window_transient: false,
             state,
-            busy_sampled_at,
+            retention_at,
             placeholder_waiting,
             replayed: false,
             decode_slot: None,
             decode_mean: None,
             unmeasured_decode: false,
             overlap,
-            complete,
+            complete_at,
+            complete_ranks,
         }
+    }
+
+    fn complete(&self) -> Option<(usize, Instant)> {
+        self.complete_at
+            .map(|at| (self.complete_ranks as usize, at))
     }
 
     fn decode_sampled_at(&self) -> Instant {
@@ -346,6 +411,19 @@ impl Reading {
             }
             _ => self.sampled_at,
         }
+    }
+
+    fn decode_sample_window(&self) -> (Instant, Instant) {
+        let start = self.decode_sampled_at();
+        let end = match (self.load.loads.as_slice(), self.rank_fresh_at.as_deref()) {
+            ([rank], Some([Some(fresh)]))
+                if rank.worker.is_none() && !rank.is_placeholder && !rank.verdict_excluded =>
+            {
+                (*fresh).max(start)
+            }
+            _ => start,
+        };
+        (start, end)
     }
 
     fn baseline_at(&self, worker: &dyn Worker) -> Instant {
@@ -377,8 +455,7 @@ impl Reading {
                     let clean = known_baseline && reported > 0 && local <= reported;
                     (effective > 0).then_some(DecodeContribution {
                         active_tokens: tokens,
-                        reported_requests: reported,
-                        effective_requests: effective,
+                        denom: effective,
                         clean,
                     })
                 } else {
@@ -428,7 +505,7 @@ impl Reading {
         self.measure_decode_with_models(worker, counts, Arc::from(models), local_at_sample);
     }
 
-    fn inherit_window(&mut self, earlier: Option<u32>) {
+    fn inherit_window(&mut self, earlier: Option<NonZeroU32>) {
         if self.window_incomplete {
             self.running_window = earlier;
             self.retained_window = earlier;
@@ -441,15 +518,35 @@ impl Reading {
         matches!(self.state, SampleState::Live | SampleState::KeptForScoring)
     }
 
+    fn update_retention(&mut self, report_fresh_at: Option<Instant>) {
+        let Some(fresh) = self.rank_fresh_at.as_deref() else {
+            return;
+        };
+        if self.retention_at.is_none() {
+            return;
+        }
+        let mut busy_fresh: Option<Instant> = None;
+        for (i, r) in self.load.loads.iter().enumerate() {
+            if r.verdict_excluded {
+                continue;
+            }
+            if r.num_running_reqs > 0 || r.num_waiting_reqs > 0 {
+                let at = fresh.get(i).copied().flatten();
+                let row_at = r.sampled_at.max(at).unwrap_or(self.sampled_at);
+                busy_fresh = Some(busy_fresh.map_or(row_at, |p| p.max(row_at)));
+            }
+        }
+        let report_at = report_fresh_at.unwrap_or(self.sampled_at);
+        self.retention_at = busy_fresh.map(|busy| report_at.min(busy));
+    }
+
     fn retained_state(&self, failed_at: Option<Instant>) -> Option<SampleState> {
         if !self.scored() {
             return None;
         }
         let recent = failed_at
-            .zip(self.busy_sampled_at)
-            .is_some_and(|(now, busy_at)| {
-                now.saturating_duration_since(self.sampled_at.min(busy_at)) < KEPT_REPORT_LIFE
-            });
+            .zip(self.retention_at)
+            .is_some_and(|(now, at)| now.saturating_duration_since(at) < KEPT_REPORT_LIFE);
         let next = if recent {
             SampleState::KeptForScoring
         } else {
@@ -501,7 +598,7 @@ impl LoadEntry {
             sampled_at: sample.sampled_at,
             publication: self.publication,
             starting: sample.state == SampleState::Starting,
-            running_window: sample.running_window,
+            running_window: sample.running_window.map(NonZeroU32::get),
             overlap: sample.overlap.as_deref(),
         })
     }
@@ -620,10 +717,10 @@ impl DecodeModelTotals {
     fn add_contrib(&mut self, c: DecodeContribution) {
         if c.clean {
             self.clean_active_tokens += u128::from(c.active_tokens);
-            self.clean_requests += c.reported_requests;
+            self.clean_requests += c.denom;
         }
         self.all_active_tokens += u128::from(c.active_tokens);
-        self.all_requests += c.effective_requests;
+        self.all_requests += c.denom;
     }
 
     fn add_member(&mut self, c: DecodeContribution, member_tag: u64) {
@@ -638,12 +735,12 @@ impl DecodeModelTotals {
             self.clean_active_tokens = self
                 .clean_active_tokens
                 .saturating_sub(u128::from(c.active_tokens));
-            self.clean_requests = self.clean_requests.saturating_sub(c.reported_requests);
+            self.clean_requests = self.clean_requests.saturating_sub(c.denom);
         }
         self.all_active_tokens = self
             .all_active_tokens
             .saturating_sub(u128::from(c.active_tokens));
-        self.all_requests = self.all_requests.saturating_sub(c.effective_requests);
+        self.all_requests = self.all_requests.saturating_sub(c.denom);
         self.workers = self.workers.saturating_sub(1);
         self.member_xor ^= member_tag;
         self.member_sum = self.member_sum.wrapping_sub(member_tag);
@@ -653,8 +750,9 @@ impl DecodeModelTotals {
         self.workers == count && self.member_xor == xor && self.member_sum == sum
     }
 
-    /// Prefers clean workers (`local_at_sample <= reported`) so pre-enqueue transfers cannot skew
-    /// the mean; falls back to `reported.max(local_at_sample)` across all reporting decode workers.
+    /// Prefers clean workers (local load constant over the sample window and `<= reported`, see
+    /// `Reading::decode_sample_window`); otherwise divides by `reported.max(local)`, where an
+    /// unknown window reads the current load.
     fn mean_active_tokens(&self) -> u32 {
         let (tokens, reqs) = if self.clean_requests > 0 {
             (self.clean_active_tokens, self.clean_requests)
@@ -1042,6 +1140,65 @@ impl LoadSnapshot {
         Some((sample.load.as_ref(), sample.sampled_at))
     }
 
+    /// Live report of `url` with sample instant, monotonic revision, and per-rank freshness.
+    pub fn report_with_revision(&self, url: &str) -> Option<RevisionedReport<'_>> {
+        let s = self.entries.get(url)?.live()?;
+        Some((
+            &s.load,
+            s.sampled_at,
+            s.revision,
+            s.rank_fresh_at.as_deref(),
+        ))
+    }
+
+    /// Like [`Self::update_for`], returning revision and per-rank freshness in the same lookup.
+    pub fn update_with_revision_for(&self, w: &Arc<dyn Worker>) -> Option<RevisionedUpdate<'_>> {
+        let e = self
+            .entries
+            .get(w.url())
+            .filter(|e| e.matches_worker(&**w))?;
+        let (rev, fresh) = e
+            .sample
+            .as_ref()
+            .map_or((0, None), |s| (s.revision, s.rank_fresh_at.as_deref()));
+        Some((e.update(), rev, fresh))
+    }
+
+    /// Like [`Self::report_or_kept_for_worker`], with per-rank receipt freshness when buffered.
+    #[inline]
+    pub fn report_or_kept_fresh_for_worker(
+        &self,
+        w: &Arc<dyn Worker>,
+    ) -> Option<KeptFreshReport<'_>> {
+        let e = self
+            .entries
+            .get(w.url())
+            .filter(|e| e.matches_worker(&**w))?;
+        let s = e.sample.as_ref()?;
+        s.scored()
+            .then_some((&s.load, s.sampled_at, s.rank_fresh_at.as_deref()))
+    }
+
+    /// Like [`Self::report_for_worker`], with per-rank receipt freshness when newer than `sampled_at`.
+    #[inline]
+    pub fn report_fresh_for_worker(&self, w: &Arc<dyn Worker>) -> Option<FreshLoadReport<'_>> {
+        let e = self
+            .entries
+            .get(w.url())
+            .filter(|e| e.matches_worker(&**w))?;
+        let s = e.live()?;
+        let local_at_sample = s
+            .baseline_slot
+            .and_then(|slot| self.baselines.get(slot))
+            .map(|b| b.local_at_sample as usize);
+        Some((
+            &s.load,
+            s.sampled_at,
+            local_at_sample,
+            s.rank_fresh_at.as_deref(),
+        ))
+    }
+
     /// The live or retained report of `worker`, only if `worker` produced it; a failed poll retains
     /// any report, idle or not.
     pub fn report_for(&self, worker: &Arc<dyn Worker>) -> Option<(&WorkerLoadResponse, Instant)> {
@@ -1250,7 +1407,7 @@ impl LoadSnapshot {
         let e = self.entries.get(worker.url())?;
         let s = e.matches_worker(worker).then_some(e.sample.as_ref()?)?;
         s.scored()
-            .then_some((e.publication, e.published_at, s.complete))
+            .then_some((e.publication, e.published_at, s.complete()))
     }
 
     /// [`Self::report_for`] with the report's publication number and whether
@@ -1354,7 +1511,7 @@ impl LoadSnapshot {
     }
 
     #[cfg(any(test, feature = "test-util"))]
-    fn prior_window(&self, url: &str) -> Option<u32> {
+    fn prior_window(&self, url: &str) -> Option<NonZeroU32> {
         self.entries
             .get(url)
             .and_then(|entry| entry.sample.as_ref())
@@ -1711,10 +1868,22 @@ impl<G: Generation> LoadState<G> {
     /// Runs outside the writer lock.
     fn read_baselines(outcomes: &mut [(Arc<dyn Worker>, LoadOutcome)]) {
         for (worker, outcome) in outcomes {
-            if let LoadOutcome::Report(report, baseline) = outcome {
+            if let LoadOutcome::Report(report, read) = outcome {
                 worker.enable_load_timeline();
                 let baseline_at = report.baseline_at(worker.as_ref());
-                *baseline = reconcile_local_at_sample(worker.as_ref(), &report.load, baseline_at);
+                read.baseline =
+                    reconcile_local_at_sample(worker.as_ref(), &report.load, baseline_at);
+                if worker.worker_type() == &WorkerType::Decode {
+                    let (start, end) = report.decode_sample_window();
+                    if end > start {
+                        read.decode_window = match worker.load_at_window(start, end) {
+                            Some(local) => {
+                                DecodeWindow::Constant(u32::try_from(local).unwrap_or(u32::MAX))
+                            }
+                            None => DecodeWindow::Changed,
+                        };
+                    }
+                }
             }
         }
     }
@@ -1743,7 +1912,7 @@ impl<G: Generation> LoadState<G> {
                     let idle = Arc::new(idle_load(worker.as_ref()));
                     Some(Reading::new(idle, now, SampleState::Starting))
                 }
-                LoadOutcome::Report(mut report, fresh) => {
+                LoadOutcome::Report(mut report, read) => {
                     // Read after `is_current_incarnation`: a replace or removal in between forgets
                     // the set, and measuring without it would leave the named buckets short.
                     let registered_models = if worker.worker_type() == &WorkerType::Decode {
@@ -1775,23 +1944,30 @@ impl<G: Generation> LoadState<G> {
                         report.inherit_window(old.retained_window);
                     }
                     let prev_slot = earlier.and_then(|old| old.baseline_slot);
-                    let resolved = earlier.map_or(fresh, |old| {
+                    let resolved = earlier.map_or(read.baseline, |old| {
                         resolve_local_at_sample(
                             worker.as_ref(),
                             old,
                             &snapshot.baselines,
                             &report,
-                            fresh,
+                            read.baseline,
                         )
                     });
                     report.baseline_slot = resolved
                         .and_then(|baseline| snapshot.baselines.update(prev_slot, baseline));
                     if let Some(models) = registered_models {
+                        let decode_local = match read.decode_window {
+                            DecodeWindow::Unbuffered => {
+                                resolved.map(|b| b.local_at_sample as usize)
+                            }
+                            DecodeWindow::Constant(local) => Some(local as usize),
+                            DecodeWindow::Changed => None,
+                        };
                         report.measure_decode_with_models(
                             worker.as_ref(),
                             &mut snapshot.counts,
                             models,
-                            resolved.map(|b| b.local_at_sample as usize),
+                            decode_local,
                         );
                     }
                     Some(report)
@@ -2064,7 +2240,7 @@ impl<G: Generation> LoadState<G> {
                 return;
             };
             sample.sampled_at -= by;
-            sample.busy_sampled_at = sample.busy_sampled_at.map(|at| at - by);
+            sample.retention_at = sample.retention_at.map(|at| at - by);
             changed.record(key);
         });
     }
@@ -5775,6 +5951,295 @@ mod tests {
             snap.decode_active_kv_mean("fixture-unstamped"),
             150_000,
             "decode slot and baseline column must agree on the synthetic fallback baseline"
+        );
+    }
+
+    #[test]
+    fn retained_state_uses_receipt_freshness_when_burst_anchor_exceeds_kept_life() {
+        let now = Instant::now();
+        let old_anchor = now
+            .checked_sub(KEPT_REPORT_LIFE + std::time::Duration::from_secs(5))
+            .expect("monotonic clock past KEPT_REPORT_LIFE + 5s");
+        let load = Arc::new(WorkerLoadResponse {
+            dp_rank_count: 1,
+            sampled_at: Some(old_anchor),
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 2,
+                sampled_at: Some(old_anchor),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let LoadOutcome::Report(buffered, _) = LoadOutcome::report(Arc::clone(&load))
+            .with_push_report(1, Some(Arc::from([Some(now)])), Some(now))
+        else {
+            panic!("expected report outcome");
+        };
+        assert_eq!(
+            buffered.retained_state(Some(now)),
+            Some(SampleState::KeptForScoring),
+            "freshly received busy burst report must stay KeptForScoring despite old burst anchor"
+        );
+        let LoadOutcome::Report(genuinely_old, _) = LoadOutcome::report(load) else {
+            panic!("expected report outcome");
+        };
+        assert_eq!(
+            genuinely_old.retained_state(Some(now)),
+            Some(SampleState::AdmissionOnly),
+            "genuinely stale report without newer receipt freshness must still demote"
+        );
+    }
+
+    #[test]
+    fn excluded_rank_freshness_does_not_retain_stale_busy_rank_past_kept_life() {
+        let now = Instant::now();
+        let stale = now
+            .checked_sub(KEPT_REPORT_LIFE + std::time::Duration::from_secs(5))
+            .expect("monotonic clock past KEPT_REPORT_LIFE + 5s");
+        let load = Arc::new(WorkerLoadResponse {
+            dp_rank_count: 2,
+            sampled_at: Some(stale),
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 1,
+                    sampled_at: Some(now - std::time::Duration::from_secs(5)),
+                    verdict_excluded: true,
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    num_running_reqs: 2,
+                    sampled_at: Some(stale),
+                    verdict_excluded: false,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let LoadOutcome::Report(reading, _) = LoadOutcome::report(load).with_push_report(
+            1,
+            Some(Arc::from([Some(now), None])),
+            Some(now),
+        ) else {
+            panic!("expected report outcome");
+        };
+        assert_eq!(
+            reading.retained_state(Some(now)),
+            Some(SampleState::AdmissionOnly),
+            "excluded rank must not keep stale contributing work eligible for scoring"
+        );
+    }
+
+    #[test]
+    fn buffered_push_decode_active_kv_mean_treats_changed_local_load_window_as_unknown() {
+        use crate::model_card::ModelCard;
+
+        let (registry, state) = setup();
+        let make_decode = |url: &str, model: &str| -> Arc<dyn Worker> {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .models(vec![ModelCard::new(model)])
+                    .worker_type(WorkerType::Decode)
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            w.enable_load_timeline();
+            registry.register(Arc::clone(&w)).expect("registered");
+            w
+        };
+        let report_at = |running: i32, active: f64, at: Instant| {
+            Arc::new(WorkerLoadResponse {
+                dp_rank_count: 1,
+                dp_rank_count_unverified: false,
+                sampled_at: Some(at),
+                loads: vec![SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: running,
+                    max_total_num_tokens: 1_000_000,
+                    token_usage: 0.9,
+                    active_token_usage: Some(active),
+                    sampled_at: Some(at),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+
+        let d0 = make_decode("grpc://buf-d0:50051", "long-model");
+        let d1 = make_decode("grpc://buf-d1:50051", "long-model");
+        d0.increment_load();
+        for _ in 0..4 {
+            d1.increment_load();
+        }
+        let t_anchor = tick();
+        let _ = tick();
+        // Local load grows 1 -> 4 during the stall before the buffered report arrives.
+        for _ in 0..3 {
+            d0.increment_load();
+        }
+        let t_fresh = tick();
+
+        state.publish(vec![
+            (
+                Arc::clone(&d0),
+                LoadOutcome::report(report_at(1, 0.60, t_anchor)).with_push_report(
+                    1,
+                    Some(Arc::from([Some(t_fresh)])),
+                    Some(t_fresh),
+                ),
+            ),
+            (
+                Arc::clone(&d1),
+                LoadOutcome::report(report_at(4, 0.60, t_anchor)).with_push_report(
+                    2,
+                    Some(Arc::from([Some(t_fresh)])),
+                    Some(t_fresh),
+                ),
+            ),
+        ]);
+        let snap = state.snapshot();
+        assert_eq!(
+            snap.decode_active_kv_mean("long-model"),
+            150_000,
+            "buffered decoder whose local load grew 1 -> 4 before rank_fresh_at must not enter the clean pool"
+        );
+        let d0_slot = snap
+            .decode_report(d0.as_ref())
+            .and_then(|(_, _, slot)| slot)
+            .expect("d0 decode slot");
+        let d1_slot = snap
+            .decode_report(d1.as_ref())
+            .and_then(|(_, _, slot)| slot)
+            .expect("d1 decode slot");
+        assert_eq!(
+            snap.decode_active_kv_mean_for_slots([d0_slot, d1_slot]),
+            150_000,
+            "slot-scoped mean must prefer clean buffered peer d1 over changed-window d0"
+        );
+        assert_eq!(
+            snap.decode_active_kv_mean_for_slots([d0_slot]),
+            150_000,
+            "unclean fallback for d0 must divide 600k by effective 4, not reported 1"
+        );
+        let (_, sampled_at, local_at_sample, fresh) =
+            snap.report_fresh_for_worker(&d0).expect("d0 live report");
+        assert_eq!(sampled_at, t_anchor);
+        assert_eq!(
+            local_at_sample,
+            Some(1),
+            "conservative dispatch baseline must stay at anchor load 1"
+        );
+        assert_eq!(fresh, Some([Some(t_fresh)].as_slice()));
+
+        // A 1 -> 4 -> 1 window returns to endpoint 1 on d0 while d1 stays clean at 4.
+        adjust_load(&d0, -3);
+        let t_roundtrip_anchor = tick();
+        let _ = tick();
+        adjust_load(&d0, 3);
+        let _ = tick();
+        adjust_load(&d0, -3);
+        let t_roundtrip_fresh = tick();
+        state.publish(vec![
+            (
+                Arc::clone(&d0),
+                LoadOutcome::report(report_at(1, 0.60, t_roundtrip_anchor)).with_push_report(
+                    3,
+                    Some(Arc::from([Some(t_roundtrip_fresh)])),
+                    Some(t_roundtrip_fresh),
+                ),
+            ),
+            (
+                Arc::clone(&d1),
+                LoadOutcome::report(report_at(4, 0.60, t_roundtrip_anchor)).with_push_report(
+                    4,
+                    Some(Arc::from([Some(t_roundtrip_fresh)])),
+                    Some(t_roundtrip_fresh),
+                ),
+            ),
+        ]);
+        let roundtrip_snap = state.snapshot();
+        assert_eq!(
+            roundtrip_snap.decode_active_kv_mean("long-model"),
+            150_000,
+            "1 -> 4 -> 1 window on d0 must keep clean buffered peer d1 at 150k instead of 240k"
+        );
+        let d0_roundtrip_slot = roundtrip_snap
+            .decode_report(d0.as_ref())
+            .and_then(|(_, _, slot)| slot)
+            .expect("d0 roundtrip decode slot");
+        let d1_roundtrip_slot = roundtrip_snap
+            .decode_report(d1.as_ref())
+            .and_then(|(_, _, slot)| slot)
+            .expect("d1 roundtrip decode slot");
+        assert_eq!(
+            roundtrip_snap.decode_active_kv_mean_for_slots([d0_roundtrip_slot, d1_roundtrip_slot]),
+            150_000,
+            "slot-scoped mean must prefer clean buffered peer d1 over 1 -> 4 -> 1 d0"
+        );
+        assert_eq!(
+            roundtrip_snap.decode_active_kv_mean_for_slots([d0_roundtrip_slot]),
+            600_000,
+            "unclean fallback for d0 after 1 -> 4 -> 1 uses current load 1"
+        );
+
+        // A second push in the same burst keeps the same sampled_at anchor as an earlier clean push.
+        let d2 = make_decode("grpc://buf-d2:50051", "burst-model");
+        let d3 = make_decode("grpc://buf-d3:50051", "burst-model");
+        d2.increment_load();
+        for _ in 0..4 {
+            d3.increment_load();
+        }
+        let t_burst = tick();
+        state.publish(vec![
+            (
+                Arc::clone(&d2),
+                LoadOutcome::report(report_at(1, 0.30, t_burst)),
+            ),
+            (
+                Arc::clone(&d3),
+                LoadOutcome::report(report_at(4, 0.60, t_burst)),
+            ),
+        ]);
+        assert_eq!(
+            state.snapshot().decode_active_kv_mean("burst-model"),
+            180_000,
+            "initial clean burst must average d2 (300k/1) and d3 (600k/4) to 180k"
+        );
+        let _ = tick();
+        for _ in 0..3 {
+            d2.increment_load();
+        }
+        let t_burst_fresh = tick();
+        state.publish(vec![(
+            Arc::clone(&d2),
+            LoadOutcome::report(report_at(1, 0.60, t_burst)).with_push_report(
+                5,
+                Some(Arc::from([Some(t_burst_fresh)])),
+                Some(t_burst_fresh),
+            ),
+        )]);
+        let burst_snap = state.snapshot();
+        assert_eq!(
+            burst_snap.decode_active_kv_mean("burst-model"),
+            150_000,
+            "same-burst follow-up must shift mean from 180k to 150k without inheriting clean baseline"
+        );
+        let (_, burst_sampled_at, burst_local_at_sample, burst_fresh) = burst_snap
+            .report_fresh_for_worker(&d2)
+            .expect("d2 live report");
+        assert_eq!(burst_sampled_at, t_burst);
+        assert_eq!(
+            burst_local_at_sample,
+            Some(1),
+            "same-burst follow-up still preserves anchor dispatch baseline"
+        );
+        assert_eq!(
+            burst_fresh,
+            Some([Some(t_burst_fresh)].as_slice()),
+            "same-burst follow-up must publish the second report's freshness"
         );
     }
 }

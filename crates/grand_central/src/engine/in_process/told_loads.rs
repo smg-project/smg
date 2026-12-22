@@ -121,8 +121,9 @@ impl InProcess {
         newest: &LoadSnapshot,
         cells: &'c mut SignalCells,
     ) -> Option<Signal<'c>> {
-        let (report, sampled_at) = newest.report(&worker.address)?;
-        if !report_samples(report, sampled_at, &mut worker.told.borrow_mut()) {
+        let (report, sampled_at, revision, rank_fresh_at) =
+            newest.report_with_revision(&worker.address)?;
+        if !report_samples(report, sampled_at, revision, &mut worker.told.borrow_mut()) {
             return None;
         }
         self.held(move || {
@@ -130,7 +131,14 @@ impl InProcess {
             let (row, sampled_at_micros) = stated_report(report, sampled_at, worker.role, clock);
             let signals = if document.keepers_read_signals {
                 let columns = document.spec.signal_columns();
-                stated_signals(report, sampled_at, worker.ranks, columns, clock, cells)
+                stated_signals(
+                    report,
+                    (sampled_at, rank_fresh_at),
+                    worker.ranks,
+                    columns,
+                    clock,
+                    cells,
+                )
             } else {
                 ReportSignals::NONE
             };

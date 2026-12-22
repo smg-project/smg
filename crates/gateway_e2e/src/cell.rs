@@ -32,17 +32,20 @@ pub use self::{
     mutants::Mutant,
     spec_change::SpecChange,
     step::{
-        AtOnce, Cancel, Condition, Ending, Health, Kill, KillAtLease, LoadRate, LoadRead, LoadStep,
-        Renewal, ReportRead, Reports, SendStep, StateLoad, Step, TogetherSend, Until, UntilCount,
-        Wait,
+        AtOnce, Cancel, Condition, Ending, FaultStep, Health, Kill, KillAtLease, LoadRate,
+        LoadRead, LoadStep, Renewal, ReportRead, Reports, SendStep, StateLoad, Step, TogetherSend,
+        Until, UntilCount, Wait, WorkerCount,
     },
     topology::{Controller, Gateway},
     worker::{Joins, Provider, Role, TokenizerSource, Wire, Worker},
 };
 pub(crate) use self::{spec_yaml::read_spec, worker::is_plain_name};
 use crate::{
-    bed, files,
+    bed,
+    expect::strip_route,
+    files,
     metrics::{COUNTED_AT_DECISION, EACH_GATEWAY},
+    script::{open::LAST_EVENTS, CHAT},
     suite,
     written::{key_written, Written},
 };
@@ -316,6 +319,96 @@ fn is_cell(dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
+fn normalized_path(path: Option<&str>) -> Option<String> {
+    let raw = path.unwrap_or(CHAT);
+    raw.starts_with('/')
+        .then(|| reqwest::Url::parse(&format!("http://localhost{raw}")).ok())
+        .flatten()
+        .map(|url| url.path().to_owned())
+}
+
+pub(crate) fn media_item_count(path: Option<&str>, body: Option<&Value>) -> usize {
+    // A block inside a tool result may name its kind by variant index, and
+    // `ToolResultContentBlock::Image` is 1; a top-level block's tag must be a string.
+    fn is_nested_image(tag: &Value) -> bool {
+        tag.as_str() == Some("image") || tag.as_u64() == Some(1)
+    }
+    fn count_tool_result(parts: &[Value]) -> usize {
+        parts
+            .iter()
+            .filter(|p| match p.as_array() {
+                Some(arr) => arr.first().is_some_and(is_nested_image),
+                None => is_nested_image(&p["type"]),
+            })
+            .count()
+    }
+    fn count_messages_blocks(parts: &[Value]) -> usize {
+        parts
+            .iter()
+            .map(|p| match p.as_array() {
+                Some(arr) => match arr.first().and_then(Value::as_str) {
+                    Some("image") => 1,
+                    Some("tool_result") => arr
+                        .get(2)
+                        .and_then(Value::as_array)
+                        .map_or(0, |c| count_tool_result(c)),
+                    _ => 0,
+                },
+                None => match p["type"].as_str() {
+                    Some("image") => 1,
+                    Some("tool_result") => {
+                        p["content"].as_array().map_or(0, |c| count_tool_result(c))
+                    }
+                    _ => 0,
+                },
+            })
+            .sum()
+    }
+    fn count_chat_parts(parts: &[Value]) -> usize {
+        parts
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p["type"].as_str(),
+                    Some("image_url" | "audio_url" | "input_audio" | "video_url")
+                )
+            })
+            .count()
+    }
+    let Some(msgs) = body.and_then(|b| b["messages"].as_array()) else {
+        return 0;
+    };
+    let is_messages = match normalized_path(path).as_deref() {
+        Some(CHAT) => false,
+        Some("/v1/messages") => true,
+        _ => return 0,
+    };
+    msgs.iter()
+        .filter_map(|m| {
+            let (role, content) = match m.as_array() {
+                Some(arr) => (arr.first()?, arr.get(1)?),
+                None => (&m["role"], &m["content"]),
+            };
+            let include = if is_messages {
+                role.as_str() == Some("user")
+                    || role
+                        .as_object()
+                        .is_some_and(|m| m.len() == 1 && m.get("user") == Some(&Value::Null))
+            } else {
+                !matches!(role.as_str(), Some("assistant" | "function"))
+            };
+            include.then(|| content.as_array()).flatten()
+        })
+        .map(|p| {
+            if is_messages {
+                count_messages_blocks(p)
+            } else {
+                count_chat_parts(p)
+            }
+        })
+        .sum()
+}
+
 pub fn placeholders(text: &str) -> Vec<&str> {
     let mut names = Vec::new();
     let mut rest = text;
@@ -515,9 +608,6 @@ impl Cell {
                 );
             }
         }
-        if let Some(word) = first_named(&self.gateway.args, ["--epd-disaggregation", "--encode"]) {
-            return Err(not_supported_yet(&format!("`gateway.args` `{word}`")));
-        }
         ensure!(!self.workers.is_empty(), "`workers` names no worker");
         let mut workers = BTreeSet::new();
         for worker in &self.workers {
@@ -580,7 +670,7 @@ impl Cell {
                     }
                     send.check(&known, &filled).with_context(at)?;
                     // A pair worker asks a rendezvous of every request: the harness writes none.
-                    if send.to.is_some() && self.workers.iter().any(Worker::is_pair_side) {
+                    if send.to.is_some() && self.workers.iter().any(Worker::is_disaggregated) {
                         return Err(not_supported_yet("a send `to` a prefill or decode worker"))
                             .with_context(at);
                     }
@@ -673,6 +763,14 @@ impl Cell {
                         "{}: no gateway is named `{of}`",
                         at()
                     ),
+                    Condition::Aborts(aborts) => {
+                        known(&aborts.worker).with_context(at)?;
+                        ensure!(
+                            !aborts.count.holds_of_all(),
+                            "{}: `until.aborts.count` holds of every number",
+                            at()
+                        );
+                    }
                     unbuilt => {
                         let word = format!("`{}`", unbuilt.word());
                         return Err(not_supported_yet(&word)).with_context(at);
@@ -680,6 +778,12 @@ impl Cell {
                 },
                 Step::StateLoad(state) => state.check(&known).with_context(at)?,
                 Step::Health(health) => known(&health.worker).with_context(at)?,
+                Step::Fault(fault) => {
+                    let worker = self.workers.iter().find(|w| w.name == fault.worker);
+                    let real = worker.is_some_and(Worker::is_realistic);
+                    let role = worker.map_or(Role::Single, Worker::role);
+                    fault.check(&known, real, role).with_context(at)?;
+                }
                 Step::Reports(reports) => known(&reports.worker).with_context(at)?,
                 Step::Spec(spec) => {
                     if gateways.len() > 1 {
@@ -757,10 +861,20 @@ impl Cell {
             membership.check_step(step).with_context(at)?;
         }
         membership.finish()?;
+        let has_encode = self.workers.iter().any(|w| w.role() == Role::Encode);
         for (index, step) in self.script.iter().enumerate() {
             if let Step::Send(send) = step {
                 if send.open && !send.held && send.to.is_none() && send.ends.is_some() {
                     let at = || format!("step {} of the script", index + 1);
+                    if has_encode
+                        && normalized_path(send.path.as_deref()).as_deref() == Some(CHAT)
+                        && media_item_count(send.path.as_deref(), send.body.as_ref()) > 0
+                    {
+                        return Err(not_supported_yet(
+                            "`send.ends` on a non-held EPD media send",
+                        ))
+                        .with_context(at);
+                    }
                     self.check_receipt_ids(&send.name, "send.ends", &at)?;
                 }
             }
@@ -796,7 +910,7 @@ impl Cell {
                          for `in_turn`",
                         at()
                     );
-                    let answer_workers = if self.workers.iter().any(Worker::is_pair_side) {
+                    let answer_workers = if self.workers.iter().any(Worker::is_disaggregated) {
                         self.workers
                             .iter()
                             .filter(|worker| worker.role() == Role::Decode)
@@ -830,11 +944,46 @@ impl Cell {
                             at()
                         );
                     }
+                    let mut names_encode = false;
                     for (worker, count) in &answers.worker {
                         known(worker).with_context(at)?;
                         ensure!(
                             !count.holds_of_all(),
                             "{}: the count of `{worker}` holds of every number",
+                            at()
+                        );
+                        if self
+                            .workers
+                            .iter()
+                            .any(|w| w.name == *worker && w.role() == Role::Encode)
+                        {
+                            names_encode = true;
+                            ensure!(
+                                !send.at_once.together(),
+                                "{}: the send `{of}` goes at once, so per-request encode counts for `{worker}` cannot be read",
+                                at()
+                            );
+                        }
+                    }
+                    let turn = has_encode && answers.in_turn == Some(Some(true));
+                    let non_ts = has_encode && self.workers.iter().any(Worker::non_tokenspeed_wire);
+                    if let Some(word) = first_written([
+                        (
+                            non_ts && (turn || names_encode),
+                            "EPD per-request encode checks on a non-tokenspeed `--grpc-wire`",
+                        ),
+                        (
+                            turn && media_item_count(send.path.as_deref(), send.body.as_ref()) > 1,
+                            "`in_turn: true` on an EPD send with more than one media item",
+                        ),
+                    ]) {
+                        return Err(not_supported_yet(word)).with_context(at);
+                    }
+                    if let Some(held) = held_at.filter(|&held| send_at[of] >= held) {
+                        ensure!(
+                            !(turn || names_encode),
+                            "{}: the send `{of}` reads each encoder's count around its requests, \
+                             and the held requests of step {held} may reach an encoder at any time",
                             at()
                         );
                     }
@@ -848,10 +997,32 @@ impl Cell {
                         "{}: `attempts` holds of every count",
                         at()
                     );
+                    if let Some(stream) = answers.stream {
+                        let s = stream
+                            .with_context(|| format!("{}: `answers.stream` is null", at()))?;
+                        let any = s.events.is_some()
+                            || s.done.is_some()
+                            || s.usage.is_some()
+                            || s.error.is_some();
+                        ensure!(any, "{}: `answers.stream` names no field", at());
+                        let ok = !s.events.is_some_and(|b| b.holds_of_all());
+                        ensure!(ok, "{}: `answers.stream.events` holds of all", at());
+                        ensure!(
+                            send.body.as_ref().is_some_and(|b| b["stream"] == true),
+                            "{}: `answers.stream` asks for a stream (`body.stream: true`)",
+                            at()
+                        );
+                        let route = strip_route(send.path.as_deref().unwrap_or(CHAT));
+                        ensure!(
+                            LAST_EVENTS.iter().any(|&(r, _)| r == route),
+                            "{}: `answers.stream` does not support route `{route}`",
+                            at()
+                        );
+                    }
                     if answers.attempts.is_some() {
                         self.check_receipt_ids(of, "attempts", &at)?;
                     } else if answers.in_turn == Some(Some(true))
-                        && self.workers.iter().any(Worker::is_pair_side)
+                        && self.workers.iter().any(Worker::is_disaggregated)
                     {
                         self.check_receipt_ids(of, "in_turn", &at)?;
                     }

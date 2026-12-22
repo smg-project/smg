@@ -36,6 +36,7 @@ pub struct Worker {
     pub(super) listed: bool,
     pub(super) alive: bool,
     pub(super) prior_received: u64,
+    pub(super) prior_aborts: u64,
     pub(super) prior_received_at_replace: u64,
     pub(super) replaced_at: Option<Instant>,
     pub(super) prior_receipts: Vec<Receipt>,
@@ -65,6 +66,22 @@ impl Worker {
         match dp_size {
             Some(n) => (0..n).map(|r| format!("{}@{r}", self.url)).collect(),
             None => vec![self.url.clone()],
+        }
+    }
+
+    pub(crate) fn expected_engines(&self) -> Vec<String> {
+        if !self.place.spec.is_realistic() {
+            return Vec::new();
+        }
+        let dp_size = self
+            .place
+            .spec
+            .mock_flag_value("--grpc-dp-size")
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|&n| n > 1 && self.place.spec.speaks_grpc());
+        match dp_size {
+            Some(n) => (0..n).map(|r| format!("{}:r{r}", self.listener)).collect(),
+            None => vec![self.listener.clone()],
         }
     }
 
@@ -121,6 +138,7 @@ impl Bed {
                 listed: true,
                 alive: true,
                 prior_received: 0,
+                prior_aborts: 0,
                 prior_received_at_replace: 0,
                 replaced_at: None,
                 prior_receipts: Vec::new(),
@@ -139,7 +157,14 @@ impl Bed {
         // A mock worker lists a listener only once it has bound the worker's port.
         let ops = format!("{}/admin/ops/all", worker.admin);
         let own = |ops: &str| lists(ops, &worker.listener);
-        self.until_ready(&client, &ops, deadline, own).await
+        self.until_ready(&client, &ops, deadline, own).await?;
+        let engines = worker.expected_engines();
+        if !engines.is_empty() {
+            let fault = format!("{}/admin/fault/{}", worker.admin, worker.listener);
+            self.until_ready(&client, &fault, deadline, |body| lists_all(body, &engines))
+                .await?;
+        }
+        Ok(())
     }
 
     pub fn worker(&self, name: &str) -> Result<&Worker> {
@@ -198,8 +223,16 @@ impl Bed {
         Ok(())
     }
 
-    /// How many generation requests a worker says it received, whoever sent
-    /// them, across any restarts or kills in this bed.
+    /// Arms or clears the worker's `/admin/fault/{listener}/fail` hook.
+    pub async fn set_fault(&self, client: &Client, worker: &Worker, query: &str) -> Result<()> {
+        let (a, l) = (&worker.admin, &worker.listener);
+        http::post_empty(client, &format!("{a}/admin/fault/{l}/fail?{query}")).await?;
+        Ok(())
+    }
+
+    /// How many generation requests (or encode calls, for an encode worker) a
+    /// worker says it received, whoever sent them, across any restarts or kills
+    /// in this bed.
     pub async fn received(&self, client: &Client, worker: &Worker) -> Result<u64> {
         Ok(self.ops_counts(client, worker).await?.0)
     }
@@ -214,23 +247,63 @@ impl Bed {
         if !worker.alive {
             return Ok((worker.prior_received, worker.prior_calls.clone()));
         }
+        let field = if worker.role() == cell::Role::Encode {
+            "encodes"
+        } else {
+            "requests"
+        };
         let url = format!("{}/admin/ops/all", worker.admin);
         let ops = http::get_json(client, &url).await?;
         let row = rows(&ops)
             .find(|row| row["worker"] == worker.listener.as_str())
             .ok_or_else(|| anyhow!("{url} states no count of {}", worker.listener))?;
-        let current = row["requests"]
+        let current = row[field]
             .as_u64()
             .ok_or_else(|| anyhow!("{url} states no count of {}", worker.listener))?;
-        let mut calls = worker.prior_calls.clone();
-        if let Some(methods) = row["calls"].as_object() {
-            for (method, count) in methods {
-                if let Some(count) = count.as_u64() {
-                    *calls.entry(method.clone()).or_default() += count;
-                }
-            }
+        Ok((
+            worker.prior_received + current,
+            merge_calls(&worker.prior_calls, row),
+        ))
+    }
+
+    pub(super) async fn counters(
+        &self,
+        client: &Client,
+        worker: &Worker,
+    ) -> Result<(u64, u64, BTreeMap<String, u64>)> {
+        if !worker.alive {
+            return Ok((
+                worker.prior_received,
+                worker.prior_aborts,
+                worker.prior_calls.clone(),
+            ));
         }
-        Ok((worker.prior_received + current, calls))
+        let field = if worker.role() == cell::Role::Encode {
+            "encodes"
+        } else {
+            "requests"
+        };
+        let url = format!("{}/admin/ops/all", worker.admin);
+        let ops = http::get_json(client, &url).await?;
+        let row = rows(&ops)
+            .find(|r| r["worker"] == worker.listener.as_str())
+            .ok_or_else(|| anyhow!("{url} states no count of {}", worker.listener))?;
+        let reqs = row[field]
+            .as_u64()
+            .ok_or_else(|| anyhow!("{url} states no count of {}", worker.listener))?;
+        let aborts = row["aborts"]["count"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("{url} states no abort count of {}", worker.listener))?;
+        Ok((
+            worker.prior_received + reqs,
+            worker.prior_aborts + aborts,
+            merge_calls(&worker.prior_calls, row),
+        ))
+    }
+
+    /// How many aborted requests a worker says it observed across any restarts or kills.
+    pub async fn aborts(&self, client: &Client, worker: &Worker) -> Result<u64> {
+        self.counters(client, worker).await.map(|(_, a, _)| a)
     }
 
     pub async fn receipts(&self, client: &Client, worker: &Worker) -> Result<Vec<Receipt>> {
@@ -313,6 +386,14 @@ pub(crate) fn lists(ops: &str, listener: &str) -> bool {
         .is_ok_and(|ops| rows(&ops).any(|row| row["worker"] == listener))
 }
 
+pub(crate) fn lists_all(body: &str, expected: &[String]) -> bool {
+    serde_json::from_str::<Value>(body).is_ok_and(|body| {
+        expected
+            .iter()
+            .all(|name| rows(&body).any(|row| row["worker"] == name.as_str()))
+    })
+}
+
 fn scheme(worker: &cell::Worker) -> &'static str {
     if worker.speaks_grpc() {
         "grpc"
@@ -351,7 +432,7 @@ pub(super) fn mock_worker(
     } else {
         command.args(["--http-base-port", &port, "--http-count", "1"]);
     }
-    if worker.is_pair_side() {
+    if worker.is_disaggregated() {
         command.args(["--worker-type", worker.role().as_str()]);
     }
     if let Some(bootstrap) = bootstrap_port {
@@ -361,6 +442,18 @@ pub(super) fn mock_worker(
         .args(["--admin-port", &ports.1.to_string()])
         .args(&worker.args);
     command
+}
+
+fn merge_calls(prior: &BTreeMap<String, u64>, row: &Value) -> BTreeMap<String, u64> {
+    let mut calls = prior.clone();
+    if let Some(methods) = row["calls"].as_object() {
+        for (method, count) in methods {
+            if let Some(count) = count.as_u64() {
+                *calls.entry(method.clone()).or_default() += count;
+            }
+        }
+    }
+    calls
 }
 
 #[cfg(test)]
