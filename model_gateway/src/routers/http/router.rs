@@ -3585,7 +3585,7 @@ async fn watch_handed_back<W: Future<Output = Response>>(
         return work.await;
     };
     let mut work = std::pin::pin!(work);
-    std::future::poll_fn(|cx| {
+    let (response, wait) = std::future::poll_fn(|cx| {
         let polled = work.as_mut().poll(cx);
         let wait = state.lock().preemptible.take();
         let put_out = wait
@@ -3603,22 +3603,25 @@ async fn watch_handed_back<W: Future<Output = Response>>(
                     let outcome = guard.outcome.take();
                     drop(guard);
                     drop((outcome, wait));
-                    Poll::Ready(answer)
+                    Poll::Ready((answer, None))
                 }
             }
             (Some(answer), Poll::Ready(response)) => {
                 let outcome = state.lock().outcome.take();
                 let provisional = matches!(outcome, Some(HandedBackOutcome::Placed(_)));
                 drop((outcome, wait));
-                Poll::Ready(if provisional { response } else { answer })
+                Poll::Ready((if provisional { response } else { answer }, None))
             }
-            (None, Poll::Ready(mut response)) => {
+            (None, Poll::Ready(response)) => {
                 let outcome = state.lock().outcome.take();
-                match (outcome, wait) {
-                    (None, Some(wait)) => placement::attach_preemptible(&mut response, wait),
-                    other => drop(other),
-                }
-                Poll::Ready(response)
+                let wait = match (outcome, wait) {
+                    (None, Some(wait)) => Some(wait),
+                    other => {
+                        drop(other);
+                        None
+                    }
+                };
+                Poll::Ready((response, wait))
             }
             (None, Poll::Pending) => {
                 if let Some(wait) = wait {
@@ -3628,7 +3631,11 @@ async fn watch_handed_back<W: Future<Output = Response>>(
             }
         }
     })
-    .await
+    .await;
+    match wait {
+        Some(wait) => placement::await_first_frame(response, wait).await,
+        None => response,
+    }
 }
 
 async fn route_request<S>(mut route: S, req: Request<Body>) -> Response

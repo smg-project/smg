@@ -1369,3 +1369,221 @@ async fn a_non_igw_http_gateway_streams_to_an_external_worker_without_double_cha
         [r#"smg_router_request_body_path_total{path="streamed",reason="pure_forward"} 1"#]
     );
 }
+
+#[tokio::test]
+async fn an_sse_stream_preempted_after_upstream_200_head_and_before_first_byte_answers_503() {
+    use axum::http::header::CONTENT_TYPE;
+    use tokio::{net::TcpListener, sync::mpsc};
+    use tokio_stream::wrappers::ReceiverStream;
+
+    use crate::{
+        app_context::testing::app_context_for_tests,
+        config::{RetryConfig, RoutingMode},
+        middleware::HttpMetricsLayer,
+        observability::inflight_tracker::InFlightRequestTracker,
+        routers::{common::placement::hold::until, gateway::Gateway},
+        server::ServerConfig,
+    };
+
+    let taken = Arc::new(AtomicUsize::new(0));
+    let (let_go_tx, let_go_rx) = watch::channel(false);
+    let worker_taken = Arc::clone(&taken);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let stub = axum::Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let taken = Arc::clone(&worker_taken);
+            let mut let_go = let_go_rx.clone();
+            async move {
+                taken.fetch_add(1, Ordering::SeqCst);
+                let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "test worker emits SSE chunks only after let_go"
+                )]
+                tokio::spawn(async move {
+                    if let_go.wait_for(|&go| go).await.is_ok() {
+                        let _ = tx.send(Ok(Bytes::from_static(b"data: 1\n\n"))).await;
+                        let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+                    }
+                });
+                (
+                    [(CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(ReceiverStream::new(rx)),
+                )
+            }
+        }),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test worker server task scoped to this unit test"
+    )]
+    let _server = tokio::spawn(async move {
+        let _ = axum::serve(listener, stub).await;
+    });
+    let url = format!("http://{addr}");
+
+    let mut router_config = RouterConfig::builder()
+        .mode(RoutingMode::Regular {
+            worker_urls: vec![],
+        })
+        .policy(PolicyConfig::RoundRobin)
+        .igw(true)
+        .worker_startup_timeout_secs(1)
+        .build_unchecked();
+    router_config.retry = RetryConfig {
+        max_retries: 1,
+        ..RetryConfig::default()
+    };
+    let registry = Arc::new(WorkerRegistry::new());
+    registry
+        .register(Arc::new(worker_of(&url, "m")))
+        .expect("register http worker");
+    let ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+    let document: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "tenants": { "*": { "max_priority": 100 } },
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": {
+            "gate": {
+                "load_limits": {
+                    "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 1 },
+                    "queues": [
+                        { "priority": 0, "size": 4, "timeout_ms": 2000, "preemptible": "before_first_byte" },
+                        { "size": 4, "timeout_ms": 2000, "can_preempt": true }
+                    ]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "gate" }]
+    }))
+    .expect("preemption spec");
+    ctx.policy_registry
+        .set_engine(engine_under(&registry, &document));
+
+    let gateway = Gateway::from_config(&ServerConfig::minimal(router_config), &ctx)
+        .await
+        .expect("igw gateway");
+    let app = axum::Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(|req: Request| async move {
+                let _ = to_bytes(req.into_body(), 1024 * 1024).await;
+                StatusCode::IM_A_TEAPOT
+            }),
+        )
+        .route_layer(StreamBodyState::new(gateway, Arc::clone(&ctx)).layer())
+        .layer(HttpMetricsLayer::new(InFlightRequestTracker::new()));
+
+    let sse_chat = || {
+        let mut req = streamed(&asking("hello", true));
+        req.extensions_mut()
+            .insert(TenantRequestMeta::new(TenantKey::new("test-tenant")));
+        req
+    };
+
+    let low_req = sse_chat();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "concurrent request driven by this test"
+    )]
+    let low = tokio::spawn({
+        let app = app.clone();
+        async move { app.oneshot(low_req).await.expect("low response") }
+    });
+
+    until(
+        "low-priority SSE request reaches worker and receives 200 head",
+        || taken.load(Ordering::SeqCst) == 1,
+    )
+    .await;
+    // Give reqwest time to receive the upstream 200 OK SSE head while prefill holds the first byte.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut high_req = sse_chat();
+    high_req
+        .headers_mut()
+        .insert("x-smg-priority", HeaderValue::from_static("interactive"));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "concurrent request driven by this test"
+    )]
+    let high = tokio::spawn({
+        let app = app.clone();
+        async move { app.oneshot(high_req).await.expect("high response") }
+    });
+
+    let low_answer = tokio::time::timeout(Duration::from_secs(5), low)
+        .await
+        .expect("low-priority SSE request must resolve on preemption")
+        .expect("low task");
+    assert_eq!(
+        low_answer.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "preempted SSE stream must answer 503, not 200 with 0 bytes"
+    );
+    assert_eq!(
+        low_answer.headers().get("x-smg-preempted"),
+        Some(&HeaderValue::from_static("true"))
+    );
+    assert_eq!(
+        low_answer.headers().get(RETRY_AFTER),
+        Some(&HeaderValue::from_static("1"))
+    );
+    let low_body = low_answer
+        .into_body()
+        .collect()
+        .await
+        .expect("503 body")
+        .to_bytes();
+    let parsed: serde_json::Value = serde_json::from_slice(&low_body).expect("json error body");
+    assert_eq!(parsed["error"]["code"], placement::PREEMPTED_CODE);
+
+    until("high-priority SSE request reaches the worker", || {
+        taken.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    let_go_tx.send_replace(true);
+
+    let high_answer = tokio::time::timeout(Duration::from_secs(5), high)
+        .await
+        .expect("high-priority SSE request must complete")
+        .expect("high task");
+    assert_eq!(high_answer.status(), StatusCode::OK);
+    let high_body = high_answer
+        .into_body()
+        .collect()
+        .await
+        .expect("200 SSE body")
+        .to_bytes();
+    assert_eq!(
+        &high_body[..],
+        b"data: 1\n\ndata: [DONE]\n\n",
+        "high-priority SSE stream must complete cleanly"
+    );
+
+    // A non-preempted request on the preemptible queue streams first + remaining chunks intact.
+    let ok_low = app
+        .clone()
+        .oneshot(sse_chat())
+        .await
+        .expect("non-preempted low SSE response");
+    assert_eq!(ok_low.status(), StatusCode::OK);
+    let ok_low_body = ok_low
+        .into_body()
+        .collect()
+        .await
+        .expect("non-preempted low SSE body")
+        .to_bytes();
+    assert_eq!(
+        &ok_low_body[..],
+        b"data: 1\n\ndata: [DONE]\n\n",
+        "non-preempted preemptible SSE stream must deliver first and subsequent chunks intact"
+    );
+}

@@ -1,7 +1,8 @@
-//! Preemption before the response head goes out yields a 503. Once the head is out, preemption
-//! leaves it intact and ends the body.
+//! Preemption before a response's first byte yields a 503 under `policy_preempted`, even on a
+//! streaming response whose head is ready before its first data frame.
 
 use std::{
+    cell::RefCell,
     convert::Infallible,
     pin::pin,
     sync::atomic::{AtomicBool, Ordering},
@@ -421,110 +422,159 @@ fn stream_over(placed: Placed) -> (mpsc::Sender<Result<Bytes, Infallible>>, Resp
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_stream_put_out_behind_its_head_ends_with_no_frame() {
+async fn a_stream_put_out_before_its_first_byte_answers_503() {
     let (registry, policies) = with_the_right();
-    let mut worker = None;
+    let worker = RefCell::new(None);
     let work = async {
         let hold = RequestHold::default();
         let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
         let (frames, head) = stream_over(placed.expect("the load limit has room"));
-        worker = Some(frames);
+        *worker.borrow_mut() = Some(frames);
         head
     };
-    let head = watched(&policies, work).await;
-    assert_eq!(head.status(), StatusCode::OK);
-    let mut body = at_the_edge(head).into_body();
-    let mut frame = pin!(body.frame());
-    let (parked, wake) = poll_noting(frame.as_mut());
-    assert!(parked.is_pending(), "the worker sent no frame");
+    let mut victim = pin!(watched(&policies, work));
+    let (parked, wake) = poll_noting(victim.as_mut());
+    assert!(
+        parked.is_pending(),
+        "the watch holds the 200 head until the first frame arrives"
+    );
     let began = tokio::time::Instant::now();
     let turning = arrival(&registry, &policies);
     until("the put-out's own wake", || wake.woken()).await;
-    let (ended, _) = poll_noting(frame.as_mut());
-    assert!(
-        matches!(ended, Poll::Ready(None)),
-        "the body ends with no frame"
-    );
+    let (answer, _) = poll_noting(victim.as_mut());
+    let Poll::Ready(refusal) = answer else {
+        panic!("the watch answers a preempted stream with 503");
+    };
     let waited = began.elapsed();
     assert!(
         waited < Duration::from_secs(1),
         "inside a second: {waited:?}"
     );
-    assert!(worker.is_some(), "the worker's end stood open throughout");
+    assert_put_out(&refusal);
+    assert!(
+        worker.borrow().as_ref().expect("the work ran").is_closed(),
+        "preemption drops the backend stream"
+    );
+    let counted = format!(r#"{PUT_OUT_ROWS}admission="batch",band="other",by_band="{OVER}"}} 1"#);
+    assert_eq!(put_out_rows(&policies), [counted]);
     placed_at_its_turn(turning, &registry, &policies).await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_stream_put_out_behind_the_head_of_a_fallible_path_ends_with_no_frame() {
+async fn a_stream_put_out_before_its_first_byte_on_a_fallible_path_answers_503() {
     let (registry, policies) = with_the_right();
-    let mut worker = None;
+    let worker = RefCell::new(None);
     let work = async {
         let hold = RequestHold::default();
         let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
         let (frames, head) = stream_over(placed.expect("the load limit has room"));
-        worker = Some(frames);
+        *worker.borrow_mut() = Some(frames);
         Ok::<Response, &'static str>(head)
     };
-    let head = watched_result(&policies, work)
-        .await
-        .expect("the path answers");
-    assert_eq!(head.status(), StatusCode::OK);
-    let mut body = at_the_edge(head).into_body();
-    let mut frame = pin!(body.frame());
-    let (parked, wake) = poll_noting(frame.as_mut());
-    assert!(parked.is_pending(), "the worker sent no frame");
+    let mut victim = pin!(watched_result(&policies, work));
+    let (parked, wake) = poll_noting(victim.as_mut());
+    assert!(
+        parked.is_pending(),
+        "the fallible watch holds the 200 head until the first frame arrives"
+    );
     let turning = arrival(&registry, &policies);
     until("the put-out's own wake", || wake.woken()).await;
-    let (ended, _) = poll_noting(frame.as_mut());
+    let (answer, _) = poll_noting(victim.as_mut());
+    let Poll::Ready(Ok(refusal)) = answer else {
+        panic!("the fallible watch answers a preempted stream with Ok(503)");
+    };
+    assert_put_out(&refusal);
     assert!(
-        matches!(ended, Poll::Ready(None)),
-        "the body ends with no frame"
+        worker.borrow().as_ref().expect("the work ran").is_closed(),
+        "preemption drops the backend stream"
     );
-    assert!(worker.is_some(), "the worker's end stood open throughout");
     placed_at_its_turn(turning, &registry, &policies).await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_stream_put_out_ahead_of_a_ready_first_frame_sends_no_frame() {
+async fn a_stream_put_out_ahead_of_a_ready_first_frame_answers_503() {
     let (registry, policies) = under_always();
-    let mut worker = None;
+    let worker = RefCell::new(None);
     let work = async {
         let hold = RequestHold::default();
         let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
         let (frames, head) = stream_over(placed.expect("the load limit has room"));
-        worker = Some(frames);
+        *worker.borrow_mut() = Some(frames);
         head
     };
-    let head = watched(&policies, work).await;
-    let worker = worker.expect("the work ran");
-    let mut body = at_the_edge(head).into_body();
+    let mut victim = pin!(watched(&policies, work));
+    let (parked, _) = poll_noting(victim.as_mut());
+    assert!(parked.is_pending(), "the worker sent no frame yet");
+    let worker = worker.borrow_mut().take().expect("the work ran");
     let turning = arrival(&registry, &policies);
     let first = Bytes::from_static(b"data: 1\n\n");
     worker.send(Ok(first)).await.expect("the body's end stands");
-    let read = body.frame().await;
-    assert!(read.is_none(), "the body ends with no frame");
+    let (answer, _) = poll_noting(victim.as_mut());
+    let Poll::Ready(refusal) = answer else {
+        panic!("a stream preempted ahead of a ready first frame must answer 503");
+    };
+    assert_put_out(&refusal);
+    assert!(worker.is_closed(), "preemption drops the backend stream");
+    placed_at_its_turn(turning, &registry, &policies).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_skipping_an_empty_frame_still_preempts_with_503_before_real_bytes() {
+    let (registry, policies) = with_the_right();
+    let worker = RefCell::new(None);
+    let work = async {
+        let hold = RequestHold::default();
+        let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
+        let (frames, head) = stream_over(placed.expect("the load limit has room"));
+        *worker.borrow_mut() = Some(frames);
+        head
+    };
+    let mut victim = pin!(watched(&policies, work));
+    let (parked, _) = poll_noting(victim.as_mut());
+    assert!(parked.is_pending(), "the worker sent no frame yet");
+    let worker = worker.borrow_mut().take().expect("the work ran");
+    worker
+        .send(Ok(Bytes::new()))
+        .await
+        .expect("empty data frame sent");
+    let (parked, wake) = poll_noting(victim.as_mut());
+    assert!(
+        parked.is_pending(),
+        "an empty 0-byte frame must not commit the 200 head"
+    );
+    let turning = arrival(&registry, &policies);
+    until("the put-out's own wake", || wake.woken()).await;
+    let (answer, _) = poll_noting(victim.as_mut());
+    let Poll::Ready(refusal) = answer else {
+        panic!("a stream preempted after only empty frames must answer 503");
+    };
+    assert_put_out(&refusal);
     placed_at_its_turn(turning, &registry, &policies).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_stream_whose_first_frame_went_is_not_put_out() {
     let (registry, policies) = under_always();
-    let mut worker = None;
+    let worker = RefCell::new(None);
     let work = async {
         let hold = RequestHold::default();
         let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
         let (frames, head) = stream_over(placed.expect("the load limit has room"));
-        worker = Some(frames);
+        *worker.borrow_mut() = Some(frames);
         head
     };
-    let head = watched(&policies, work).await;
-    let worker = worker.expect("the work ran");
-    let mut body = at_the_edge(head).into_body();
+    let mut victim = pin!(watched(&policies, work));
+    let (parked, _) = poll_noting(victim.as_mut());
+    assert!(parked.is_pending(), "the worker sent no frame yet");
+    let worker = worker.borrow_mut().take().expect("the work ran");
     let first = Bytes::from_static(b"data: 1\n\n");
     worker
         .send(Ok(first.clone()))
         .await
         .expect("the body reads");
+    let head = victim.await;
+    assert_eq!(head.status(), StatusCode::OK);
+    let mut body = at_the_edge(head).into_body();
     let read = body.frame().await.expect("a frame").expect("no error");
     assert_eq!(read.into_data().ok(), Some(first));
     let mut turning = arrival(&registry, &policies);
@@ -541,6 +591,49 @@ async fn a_stream_whose_first_frame_went_is_not_put_out() {
     assert!(put_out_rows(&policies).is_empty(), "nobody is put out");
     drop(body);
     placed_at_its_turn(turning, &registry, &policies).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_ends_empty_or_errors_without_preemption_keeps_its_outcome() {
+    let (registry, policies) = with_the_right();
+    let worker = RefCell::new(None);
+    let work = async {
+        let hold = RequestHold::default();
+        let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
+        let (frames, head) = stream_over(placed.expect("the load limit has room"));
+        *worker.borrow_mut() = Some(frames);
+        head
+    };
+    let mut empty_stream = pin!(watched(&policies, work));
+    assert!(poll_noting(empty_stream.as_mut()).0.is_pending());
+    drop(worker.borrow_mut().take());
+    let head = empty_stream.await;
+    assert_eq!(head.status(), StatusCode::OK);
+    let mut body = at_the_edge(head).into_body();
+    assert!(
+        body.frame().await.is_none(),
+        "clean empty stream stays 200 empty"
+    );
+
+    let err_work = async {
+        let hold = RequestHold::default();
+        let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
+        let placed = placed.expect("the load limit has room");
+        let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+        tx.send(Err(std::io::Error::other("upstream reset")))
+            .await
+            .expect("send error frame");
+        let frames = ReceiverStream::new(rx).map(move |frame| {
+            let _kept: &Placed = &placed;
+            frame
+        });
+        Response::new(Body::from_stream(frames))
+    };
+    let head = watched(&policies, err_work).await;
+    assert_eq!(head.status(), StatusCode::OK);
+    let mut body = at_the_edge(head).into_body();
+    let frame = body.frame().await.expect("error frame surfaces");
+    assert!(frame.is_err(), "first-frame body error propagates");
 }
 
 #[tokio::test]

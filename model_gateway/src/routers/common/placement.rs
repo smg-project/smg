@@ -14,9 +14,11 @@ use std::{
 };
 
 use axum::{
+    body::{Body, Bytes},
     http::{header::RETRY_AFTER, HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::Response,
 };
+use http_body::{Body as HttpBody, Frame, SizeHint};
 use rand::RngExt;
 pub(crate) use smg_external_router::error::{
     HOLD_FULL_CODE, HOLD_TIMEOUT_CODE, POLICY_RATE_LIMIT_CODE,
@@ -53,8 +55,7 @@ use tracing::{debug, warn};
 pub(crate) use super::place_request::stating;
 use crate::{
     middleware::{
-        edge_body::BodyDuties, scheduler::HEADER_X_SMG_PREEMPTED, shutdown_notice::shutting_down,
-        ReportedRefusal,
+        scheduler::HEADER_X_SMG_PREEMPTED, shutdown_notice::shutting_down, ReportedRefusal,
     },
     observability::{
         cache_trace,
@@ -1817,9 +1818,9 @@ pub(crate) fn watched_result<T>(
     Either::Right(watch(work))
 }
 
-trait Watched {
+trait Watched: Sized {
     fn from_answer(answer: Response) -> Self;
-    fn answer_mut(&mut self) -> Option<&mut Response>;
+    fn into_answer(self) -> Result<Response, Self>;
 }
 
 impl Watched for Response {
@@ -1827,8 +1828,8 @@ impl Watched for Response {
         answer
     }
 
-    fn answer_mut(&mut self) -> Option<&mut Response> {
-        Some(self)
+    fn into_answer(self) -> Result<Response, Self> {
+        Ok(self)
     }
 }
 
@@ -1837,9 +1838,154 @@ impl<T> Watched for Result<Response, T> {
         Ok(answer)
     }
 
-    fn answer_mut(&mut self) -> Option<&mut Response> {
-        self.as_mut().ok()
+    fn into_answer(self) -> Result<Response, Self> {
+        match self {
+            Ok(answer) => Ok(answer),
+            Err(other) => Err(Err(other)),
+        }
     }
+}
+
+struct PrependedBody {
+    first: Option<Result<Frame<Bytes>, axum::Error>>,
+    inner: Body,
+}
+
+impl HttpBody for PrependedBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if let Some(first) = this.first.take() {
+            return std::task::Poll::Ready(Some(first));
+        }
+        Pin::new(&mut this.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.first.is_none() && self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let mut hint = self.inner.size_hint();
+        if let Some(Ok(frame)) = &self.first {
+            if let Some(data) = frame.data_ref() {
+                let len = data.len() as u64;
+                hint.set_lower(hint.lower().saturating_add(len));
+                if let Some(upper) = hint.upper() {
+                    hint.set_upper(upper.saturating_add(len));
+                }
+            }
+        }
+        hint
+    }
+}
+
+struct PendingFirstFrame {
+    response: Option<Response>,
+    wait: Option<Preemptible>,
+}
+
+impl PendingFirstFrame {
+    fn new(response: Response, wait: Preemptible) -> Self {
+        Self {
+            response: Some(response),
+            wait: Some(wait),
+        }
+    }
+
+    fn finish_commit(
+        response: Response,
+        wait: Preemptible,
+        cx: &mut std::task::Context<'_>,
+    ) -> Response {
+        if wait.commit() {
+            return response;
+        }
+        drop(response);
+        poll_preemptible(&wait, cx).unwrap_or_else(|| preempted(Some(NonZeroU16::MIN)))
+    }
+
+    /// Races a streaming body's first non-empty frame against preemption before the 200 head
+    /// leaves, so a preempted stream returns 503 instead of closing an empty 200 response.
+    fn poll(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Response> {
+        use std::task::Poll;
+
+        let Some(wait) = self.wait.as_ref() else {
+            return Poll::Ready(preempted(Some(NonZeroU16::MIN)));
+        };
+        if let Some(refusal) = poll_preemptible(wait, cx) {
+            self.response = None;
+            self.wait = None;
+            return Poll::Ready(refusal);
+        }
+        let Some(response) = self.response.as_mut() else {
+            return Poll::Ready(preempted(Some(NonZeroU16::MIN)));
+        };
+        if !response.status().is_success()
+            || response.body().is_end_stream()
+            || response.body().size_hint().exact().is_some()
+        {
+            let response = self.response.take();
+            let wait = self.wait.take();
+            return Poll::Ready(match (response, wait) {
+                (Some(response), Some(wait)) => Self::finish_commit(response, wait, cx),
+                _ => preempted(Some(NonZeroU16::MIN)),
+            });
+        }
+        loop {
+            match Pin::new(response.body_mut()).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) if frame.data_ref().is_some_and(Bytes::is_empty) => {}
+                Poll::Ready(first) => {
+                    let wait = self.wait.take();
+                    if !wait.as_ref().is_some_and(Preemptible::commit) {
+                        drop(first);
+                        self.response = None;
+                        let refusal = wait
+                            .as_ref()
+                            .and_then(|wait| poll_preemptible(wait, cx))
+                            .unwrap_or_else(|| preempted(Some(NonZeroU16::MIN)));
+                        return Poll::Ready(refusal);
+                    }
+                    drop(wait);
+                    let Some(response) = self.response.take() else {
+                        return Poll::Ready(preempted(Some(NonZeroU16::MIN)));
+                    };
+                    let response = match first {
+                        Some(first) => response.map(|inner| {
+                            Body::new(PrependedBody {
+                                first: Some(first),
+                                inner,
+                            })
+                        }),
+                        None => response.map(|_| Body::empty()),
+                    };
+                    return Poll::Ready(response);
+                }
+                Poll::Pending => {
+                    if let Some(refusal) = self
+                        .wait
+                        .as_ref()
+                        .and_then(|wait| poll_preemptible(wait, cx))
+                    {
+                        self.response = None;
+                        self.wait = None;
+                        return Poll::Ready(refusal);
+                    }
+                    return Poll::Pending;
+                }
+            }
+        }
+    }
+}
+
+pub(crate) async fn await_first_frame(response: Response, wait: Preemptible) -> Response {
+    let mut pending = PendingFirstFrame::new(response, wait);
+    std::future::poll_fn(|cx| pending.poll(cx)).await
 }
 
 /// Holds the work once and polls it in place: an async block would keep the work beside the copy it
@@ -1851,43 +1997,79 @@ fn watch<W: Future<Output: Watched>>(work: W) -> impl Future<Output = W::Output>
     };
 
     pin_project_lite::pin_project! {
-        struct Watch<W> {
-            #[pin]
-            work: W,
+        #[project = WatchProj]
+        enum Watch<W> {
+            Work {
+                #[pin]
+                work: W,
+            },
+            FirstFrame {
+                pending: Box<PendingFirstFrame>,
+            },
+            Done,
         }
     }
 
     impl<W: Future<Output: Watched>> Future for Watch<W> {
         type Output = W::Output;
 
-        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-            let polled = self.project().work.poll(cx);
-            let wait = PUT_OUT.try_with(|(_, kept)| kept.take()).ok().flatten();
-            let put_out = match &wait {
-                Some(wait) => std::pin::pin!(wait.preempted()).poll(cx),
-                None => Poll::Pending,
-            };
-            match (put_out, polled) {
-                (Poll::Ready(put_out), _) => {
-                    Poll::Ready(Watched::from_answer(preemption_answer(put_out)))
-                }
-                (Poll::Pending, Poll::Ready(mut ended)) => {
-                    if let (Some(wait), Some(answer)) = (wait, ended.answer_mut()) {
-                        attach_preemptible(answer, wait);
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            match self.as_mut().project() {
+                WatchProj::Work { work } => {
+                    let polled = work.poll(cx);
+                    let wait = PUT_OUT.try_with(|(_, kept)| kept.take()).ok().flatten();
+                    let put_out = match &wait {
+                        Some(wait) => std::pin::pin!(wait.preempted()).poll(cx),
+                        None => Poll::Pending,
+                    };
+                    match (put_out, polled) {
+                        (Poll::Ready(put_out), _) => {
+                            self.set(Watch::Done);
+                            Poll::Ready(Watched::from_answer(preemption_answer(put_out)))
+                        }
+                        (Poll::Pending, Poll::Ready(ended)) => {
+                            self.set(Watch::Done);
+                            let Some(wait) = wait else {
+                                return Poll::Ready(ended);
+                            };
+                            let answer = match ended.into_answer() {
+                                Ok(answer) => answer,
+                                Err(other) => return Poll::Ready(other),
+                            };
+                            let mut pending = PendingFirstFrame::new(answer, wait);
+                            match pending.poll(cx) {
+                                Poll::Ready(answer) => Poll::Ready(Watched::from_answer(answer)),
+                                Poll::Pending => {
+                                    self.set(Watch::FirstFrame {
+                                        pending: Box::new(pending),
+                                    });
+                                    Poll::Pending
+                                }
+                            }
+                        }
+                        (Poll::Pending, Poll::Pending) => {
+                            PUT_OUT
+                                .try_with(|(_, kept)| kept.set(wait))
+                                .unwrap_or_default();
+                            Poll::Pending
+                        }
                     }
-                    Poll::Ready(ended)
                 }
-                (Poll::Pending, Poll::Pending) => {
-                    PUT_OUT
-                        .try_with(|(_, kept)| kept.set(wait))
-                        .unwrap_or_default();
-                    Poll::Pending
+                WatchProj::FirstFrame { pending } => match pending.poll(cx) {
+                    Poll::Ready(answer) => {
+                        self.set(Watch::Done);
+                        Poll::Ready(Watched::from_answer(answer))
+                    }
+                    Poll::Pending => Poll::Pending,
+                },
+                WatchProj::Done => {
+                    Poll::Ready(Watched::from_answer(preempted(Some(NonZeroU16::MIN))))
                 }
             }
         }
     }
 
-    PUT_OUT.scope((Cell::new(false), Cell::new(None)), Watch { work })
+    PUT_OUT.scope((Cell::new(false), Cell::new(None)), Watch::Work { work })
 }
 
 pub(crate) fn preemption_answer(put_out: Unplaced) -> Response {
@@ -1907,10 +2089,6 @@ pub(crate) fn restore_preemptible(wait: Preemptible) -> Result<(), Preemptible> 
         kept.set(slot.take());
     });
     slot.map_or(Ok(()), Err)
-}
-
-pub(crate) fn attach_preemptible(answer: &mut Response, wait: Preemptible) {
-    BodyDuties::hand(answer, |duties| duties.placed = Some(wait));
 }
 
 pub(crate) fn poll_preemptible(
