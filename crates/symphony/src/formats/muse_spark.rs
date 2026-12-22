@@ -915,7 +915,7 @@ mod tests {
                 let mut engine = Engine::new(muse_spark(), declared())
                     .reads_json_answer()
                     .past_the_end()
-                    .with_stop_token_ids([EOT]);
+                    .with_explicit_stop_ranges();
                 let mut out = Events::new();
                 engine
                     .feed(
@@ -927,7 +927,8 @@ mod tests {
                     )
                     .expect("prompt");
 
-                let feed =
+                let mut offset = 0usize;
+                let mut feed =
                     |engine: &mut Engine, slice: &[(u32, &str)], out: &mut Events<'static>| {
                         if slice.is_empty() {
                             return;
@@ -938,14 +939,19 @@ mod tests {
                         for &(id, piece) in slice {
                             let start = text.len();
                             text.push_str(piece);
+                            let end = text.len();
+                            if id == EOT {
+                                engine.note_stop_range(offset + start..offset + end);
+                            }
                             spans.push(TokenSpan {
                                 token_id: id,
                                 start,
-                                end: text.len(),
+                                end,
                                 continued: false,
                             });
                             ids.push(id);
                         }
+                        offset += text.len();
                         let mut local = Events::new();
                         engine
                             .feed(
@@ -988,5 +994,65 @@ mod tests {
                 assert_eq!(content(&events), want, "split={split}, trailing={trailing}");
             }
         }
+    }
+
+    #[test]
+    fn past_the_end_rejects_malformed_explicit_stop_range_in_json_without_panicking() {
+        use crate::{
+            event::Events,
+            input::{Input, TokenSpan},
+            parser::Parser,
+        };
+
+        let mut engine = Engine::new(crate::formats::plain(), Declared::default())
+            .reads_json_answer()
+            .past_the_end()
+            .with_explicit_stop_ranges();
+        let mut out = Events::new();
+        engine
+            .feed(
+                Input::Prompt {
+                    token_ids: &[],
+                    text: "",
+                },
+                &mut out,
+            )
+            .expect("prompt");
+        engine.note_stop_range(3..4);
+        let text = "{\"é\":0}";
+        let spans = [TokenSpan {
+            token_id: 1,
+            start: 0,
+            end: text.len(),
+            continued: false,
+        }];
+        let mut local = Events::new();
+        engine
+            .feed(
+                Input::Delta {
+                    token_ids: &[1],
+                    text,
+                    spans: &spans,
+                },
+                &mut local,
+            )
+            .expect("malformed explicit range must not panic");
+        for event in local.consume() {
+            out.push(event.into_owned());
+        }
+        let mut end = Events::new();
+        engine
+            .feed(
+                Input::End {
+                    finish: EngineFinish::Length,
+                },
+                &mut end,
+            )
+            .expect("end");
+        for event in end.consume() {
+            out.push(event.into_owned());
+        }
+        let events = out.into_owned().drain();
+        assert_eq!(content(&events), text);
     }
 }

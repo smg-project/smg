@@ -621,7 +621,7 @@ impl Format {
     /// Records the model's end-of-sequence and stop tokens in the order given: terminal stops
     /// feed [`Self::is_stop_token`] for grammar constraints, and all declared stops mark the
     /// text-mode end-of-turn boundary when [`Engine::past_the_end`](crate::Engine::past_the_end)
-    /// runs without [`Engine::with_stop_token_ids`](crate::Engine::with_stop_token_ids).
+    /// runs without [`Engine::with_explicit_stop_ranges`](crate::Engine::with_explicit_stop_ranges).
     #[must_use]
     pub fn stop_tokens<'t>(mut self, stops: impl IntoIterator<Item = &'t str>) -> Self {
         for stop in stops {

@@ -3691,4 +3691,68 @@ async fn symphony_streams_post_eot_text_under_ignore_eos_on_framing_tables() {
     assert!(ns_res.is_ok(), "{ns_res:?}");
     assert_eq!(chat_text(&ns_events, 0, "reasoning_content"), "<|return|>");
     assert_eq!(chat_text(&ns_events, 0, "content"), "OK");
+
+    for trailing in ["", "tail"] {
+        let mut deferred_spec = assigned(
+            chat_spec(true),
+            (*Table::GptOss.shared()).clone(),
+            "<|start|>assistant",
+        );
+        deferred_spec.ignore_eos = true;
+        deferred_spec.symphony.past_the_end = true;
+        let deferred_tokenizer: Arc<dyn Tokenizer> =
+            Arc::new(CharacterTokenizer::with_eos(vec![0xfffd]));
+        let mut ids: Vec<u32> = "<|channel|>final<|message|>OK<|end|>"
+            .chars()
+            .map(u32::from)
+            .collect();
+        ids.push(0xfffd);
+        ids.extend(trailing.chars().map(u32::from));
+        let (def_res, def_events) = stream_events_through(
+            deferred_tokenizer,
+            vec![chunk_of_ids(0, ids), complete(0, "length")],
+            deferred_spec,
+        )
+        .await;
+        assert!(def_res.is_ok(), "{def_res:?}");
+        assert_eq!(
+            chat_text(&def_events, 0, "content"),
+            format!("OK{trailing}"),
+            "deferred 0xfffd trailing={trailing:?}"
+        );
+    }
+
+    let mut count_spec = assigned(
+        chat_spec(true),
+        (*Table::MuseSpark.shared()).clone(),
+        "<|start|>assistant",
+    );
+    count_spec.ignore_eos = true;
+    count_spec.symphony.past_the_end = true;
+    count_spec.stop = Some(openai_protocol::common::StringOrArray::String(
+        "pX".to_string(),
+    ));
+    count_spec.stream_options = Some(openai_protocol::common::StreamOptions {
+        include_usage: Some(true),
+        ..Default::default()
+    });
+    let count_tokenizer: Arc<dyn Tokenizer> =
+        Arc::new(StopTokenTokenizer::new(vec![StopTokenTokenizer::EOT]));
+    let mut ids = StopTokenTokenizer::ids_for(" to=self<|message|>p");
+    ids.push(StopTokenTokenizer::EOT);
+    ids.extend(StopTokenTokenizer::ids_for("tail"));
+    let (cnt_res, cnt_events) = stream_events_through(
+        count_tokenizer,
+        vec![chunk_of_ids(0, ids), complete(0, "length")],
+        count_spec,
+    )
+    .await;
+    assert!(cnt_res.is_ok(), "{cnt_res:?}");
+    assert_eq!(chat_text(&cnt_events, 0, "reasoning_content"), "p");
+    assert_eq!(chat_text(&cnt_events, 0, "content"), "tail");
+    let reasoning_tokens = cnt_events
+        .iter()
+        .find_map(|event| event["usage"]["completion_tokens_details"]["reasoning_tokens"].as_u64())
+        .expect("usage reasoning_tokens");
+    assert_eq!(reasoning_tokens, 1);
 }

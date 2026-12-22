@@ -322,7 +322,7 @@ mod tests {
         let prompt = "<|start|>user<|message|>Hi<|end|><|start|>assistant";
         let mut engine = Engine::new(beam(), Declared::default())
             .past_the_end()
-            .with_stop_token_ids([105, 106]);
+            .with_explicit_stop_ranges();
         let mut out = Events::new();
         engine
             .feed(
@@ -342,10 +342,14 @@ mod tests {
                 for &(id, piece) in tokens {
                     let start = text.len();
                     text.push_str(piece);
+                    let end = text.len();
+                    if id == 105 || id == 106 {
+                        engine.note_stop_range(start..end);
+                    }
                     spans.push(TokenSpan {
                         token_id: id,
                         start,
-                        end: text.len(),
+                        end,
                         continued: false,
                     });
                     ids.push(id);
@@ -416,7 +420,7 @@ mod tests {
         let prompt = "<|start|>user<|message|>Hi<|end|><|start|>assistant";
         let mut engine = Engine::new(beam(), Declared::default())
             .past_the_end()
-            .with_stop_token_ids([1]);
+            .with_explicit_stop_ranges();
         let mut out = Events::new();
         engine
             .feed(
@@ -427,6 +431,7 @@ mod tests {
                 &mut out,
             )
             .expect("prompt");
+        engine.note_stop_range(0..1);
         let bad = [TokenSpan {
             token_id: 1,
             start: 0,
@@ -456,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn past_the_end_continued_stop_span_drops_released_stop_bytes() {
+    fn past_the_end_explicit_stop_range_handles_adjacent_and_fragmented_stops() {
         use crate::{
             event::Events,
             input::{EngineFinish, Input, TokenSpan},
@@ -464,9 +469,12 @@ mod tests {
         };
 
         let prompt = "<|start|>user<|message|>Hi<|end|><|start|>assistant";
+        let prefix = "<|channel|>final<|message|>OK<|end|>";
+        let r1 = prefix.len()..prefix.len() + 10;
+        let r2 = r1.end..r1.end + 10;
         let mut engine = Engine::new(beam(), Declared::default())
             .past_the_end()
-            .with_stop_token_ids([105]);
+            .with_explicit_stop_ranges();
         let mut out = Events::new();
         engine
             .feed(
@@ -477,8 +485,11 @@ mod tests {
                 &mut out,
             )
             .expect("prompt");
-
-        let mut feed_raw = |ids: &[u32], text: &str, spans: &[TokenSpan]| {
+        let feed_raw = |engine: &mut Engine,
+                        out: &mut Events<'static>,
+                        ids: &[u32],
+                        text: &str,
+                        spans: &[TokenSpan]| {
             let mut local = Events::new();
             engine
                 .feed(
@@ -494,9 +505,9 @@ mod tests {
                 out.push(event.into_owned());
             }
         };
-
-        let prefix = "<|channel|>final<|message|>OK<|end|>";
         feed_raw(
+            &mut engine,
+            &mut out,
             &[1],
             prefix,
             &[TokenSpan {
@@ -506,7 +517,11 @@ mod tests {
                 continued: false,
             }],
         );
+        engine.note_stop_range(r1);
+        engine.note_stop_range(r2);
         feed_raw(
+            &mut engine,
+            &mut out,
             &[105],
             "",
             &[TokenSpan {
@@ -517,19 +532,21 @@ mod tests {
             }],
         );
         feed_raw(
+            &mut engine,
+            &mut out,
             &[206],
-            "<|return|>tail",
+            "<|return|><|return|>tail",
             &[
                 TokenSpan {
                     token_id: 105,
                     start: 0,
-                    end: 10,
+                    end: 20,
                     continued: true,
                 },
                 TokenSpan {
                     token_id: 206,
-                    start: 10,
-                    end: 14,
+                    start: 20,
+                    end: 24,
                     continued: false,
                 },
             ],
@@ -548,7 +565,7 @@ mod tests {
         }
         let events = out.into_owned().drain();
         let message = adapt::chat::message(0, &events).message;
-        assert_eq!(message.content.as_deref(), Some("OKtail"));
+        assert_eq!(message.content.as_deref(), Some("OK<|return|>tail"));
     }
 
     #[test]
@@ -571,7 +588,7 @@ mod tests {
         ] {
             let mut engine = Engine::new(beam(), Declared::default())
                 .past_the_end()
-                .with_stop_token_ids([105]);
+                .with_explicit_stop_ranges();
             let mut out = Events::new();
             engine
                 .feed(
@@ -585,6 +602,7 @@ mod tests {
             let first = "<|channel|>final<|message|>OK<|end|>";
             let stop = "<|return|>";
             let first_text = format!("{first}{stop}");
+            engine.note_stop_range(first.len()..first_text.len());
             let spans = [
                 TokenSpan {
                     token_id: 1,
@@ -650,7 +668,7 @@ mod tests {
     }
 
     #[test]
-    fn past_the_end_empty_stop_ids_keeps_valid_spans_out_of_text_mode() {
+    fn past_the_end_empty_explicit_stops_keeps_valid_spans_out_of_text_mode() {
         use crate::{
             event::Events,
             input::{EngineFinish, Input, TokenSpan},
@@ -660,7 +678,7 @@ mod tests {
         let prompt = "<|start|>user<|message|>Hi<|end|><|start|>assistant";
         let mut engine = Engine::new(beam(), Declared::default())
             .past_the_end()
-            .with_stop_token_ids([]);
+            .with_explicit_stop_ranges();
         let mut out = Events::new();
         engine
             .feed(

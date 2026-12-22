@@ -1151,6 +1151,53 @@ fn stop_tokenizer_resolution_verifies_vocab_rejects_unk_and_uses_model_fallback(
         .collect();
     assert_eq!(text, "OKtail");
 
+    let held_tok: Arc<dyn Tokenizer> = Arc::new(VocabOnlyTokenizer {
+        chunks: vec![
+            "<|channel|>final<|message|>OK<|end|>".to_string(),
+            "<|return|>".to_string(),
+            "t".to_string(),
+            "a".to_string(),
+            "i".to_string(),
+            "l".to_string(),
+        ],
+        eos: vec![],
+        special: SpecialTokens::default(),
+    });
+    let mut events = Events::new();
+    let mut held_reader = Reader::new(&assignment, tools().into(), &mut events)
+        .expect("reader")
+        .with_stop_tokenizer(held_tok.as_ref(), false);
+    let mut held_decoder = StopSequenceDecoder::new(
+        held_tok,
+        llm_tokenizer::stop::StopSequenceConfig::default().with_stop_sequence("<|return|>X"),
+        false,
+    );
+    let mut held_all: Vec<Event<'static>> = Vec::new();
+    for &id in &[100, 101, 102, 103, 104, 105] {
+        let mut d = Delta::default();
+        let mut ev = Events::new();
+        held_reader
+            .read(&mut held_decoder, &[id], &mut d, &mut ev)
+            .expect("read");
+        held_all.extend(ev.into_owned().drain());
+    }
+    let mut ev = Events::new();
+    held_reader
+        .end(EngineFinish::Length, who(), &mut ev)
+        .expect("end");
+    held_all.extend(ev.into_owned().drain());
+    let (held_text, tail_tokens) = held_all.iter().fold((String::new(), 0u32), |mut acc, e| {
+        if let Event::Content(t) = e {
+            if acc.0.len() >= 2 {
+                acc.1 += t.tokens.unwrap_or(0);
+            }
+            acc.0.push_str(&t.text);
+        }
+        acc
+    });
+    assert_eq!(held_text, "OKtail");
+    assert_eq!(tail_tokens, 4, "held <|return|> must not steal 't' token");
+
     let mut vocab = serde_json::Map::new();
     vocab.insert("[UNK]".into(), serde_json::json!(0));
     vocab.insert("hello".into(), serde_json::json!(1));
@@ -1172,7 +1219,7 @@ fn stop_tokenizer_resolution_verifies_vocab_rejects_unk_and_uses_model_fallback(
     let verified = Reader::new(&assignment, tools().into(), &mut events)
         .expect("reader")
         .with_stop_tokenizer(word_level.as_ref(), true);
-    let ids: Vec<u32> = verified.stop_atoms.iter().map(|(id, _)| *id).collect();
+    let ids: Vec<u32> = verified.stop_atoms.iter().map(|entry| entry.id).collect();
     assert!(ids.contains(&200_002) && ids.contains(&200_012), "{ids:?}");
 
     struct ConflictingFallbackTokenizer {

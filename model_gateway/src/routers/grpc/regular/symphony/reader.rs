@@ -418,6 +418,12 @@ struct Undecided {
     held: Delta,
 }
 
+struct StopAtom {
+    id: u32,
+    atom: Option<String>,
+    skipped_empty: bool,
+}
+
 pub(crate) struct Reader {
     engine: Engine,
     format: Arc<Format>,
@@ -425,8 +431,9 @@ pub(crate) struct Reader {
     table: &'static str,
     tally: Tally,
     last_token: Option<u32>,
-    stop_atoms: Vec<(u32, Option<String>)>,
+    stop_atoms: Vec<StopAtom>,
     pending_stop_ranges: Vec<Range<usize>>,
+    deferred_stops: Vec<(usize, usize)>,
     read: usize,
     ended: bool,
     first_call_only: bool,
@@ -471,6 +478,7 @@ impl Reader {
             last_token: None,
             stop_atoms: Vec::new(),
             pending_stop_ranges: Vec::new(),
+            deferred_stops: Vec::new(),
             read: 0,
             ended: false,
             first_call_only: false,
@@ -570,7 +578,7 @@ impl Reader {
         if !self.past_the_end {
             return self;
         }
-        let mut atoms: Vec<(u32, Option<String>)> = Vec::new();
+        let mut atoms: Vec<StopAtom> = Vec::new();
         for stop in self.format.all_stop_tokens() {
             let resolved = resolve_stop_token_id(tokenizer, self.table, stop).or_else(|| {
                 marked_by_the_model
@@ -585,7 +593,7 @@ impl Reader {
                     .flatten()
             });
             if let Some(id) = resolved {
-                push_stop_atom(&mut atoms, id, Some(stop.to_string()));
+                push_stop_atom(&mut atoms, tokenizer, id, Some(stop.to_string()));
             }
         }
         if marked_by_the_model {
@@ -597,12 +605,12 @@ impl Reader {
                     (!fallback_id_conflicts(tokenizer, *own_id, text)).then_some(*own_id)
                 });
                 if let Some(id) = resolved {
-                    push_stop_atom(&mut atoms, id, Some(text.clone()));
+                    push_stop_atom(&mut atoms, tokenizer, id, Some(text.clone()));
                 }
             }
         }
         for &id in tokenizer.eos_token_ids() {
-            if atoms.iter().any(|(known, _)| *known == id) {
+            if atoms.iter().any(|known| known.id == id) {
                 continue;
             }
             let atom = match tokenizer.decode(&[id], false) {
@@ -618,22 +626,15 @@ impl Reader {
                     tokenizer.id_to_token(id).filter(|s| !s.is_empty())
                 }
             };
-            push_stop_atom(&mut atoms, id, atom);
+            push_stop_atom(&mut atoms, tokenizer, id, atom);
         }
         self.engine = self.engine.with_explicit_stop_ranges();
         self.stop_atoms = atoms;
         self
     }
 
-    fn stop_atom(&self, token_id: u32) -> Option<&str> {
-        self.stop_atoms
-            .iter()
-            .find(|(id, _)| *id == token_id)
-            .and_then(|(_, atom)| atom.as_deref())
-    }
-
-    fn is_stop_token_id(&self, token_id: u32) -> bool {
-        self.stop_atoms.iter().any(|(id, _)| *id == token_id)
+    fn stop_entry(&self, token_id: u32) -> Option<&StopAtom> {
+        self.stop_atoms.iter().find(|entry| entry.id == token_id)
     }
 
     /// Not applied under a choice that drops calls or first-call-only: a call ending before its
@@ -680,12 +681,16 @@ impl Reader {
         delta: &mut Delta,
     ) -> Result<bool, SymphonyError> {
         let mut stopped = false;
+        let base = self.read;
         let track_origins = !self.stop_atoms.is_empty();
         for &token_id in token_ids {
             let start = delta.text.len();
-            if track_origins {
-                let decoded_before = decoder.decoded_bytes();
-                let atom = self.stop_atom(token_id);
+            let released_before = base + start;
+            let decoded_before = decoder.decoded_bytes();
+            let origin = if track_origins {
+                let atom = self
+                    .stop_entry(token_id)
+                    .and_then(|entry| entry.atom.as_deref());
                 let (step, origin) = decoder
                     .process_token_into_with_origin(token_id, &mut delta.text, atom)
                     .map_err(|e| {
@@ -694,11 +699,7 @@ impl Reader {
                         ))
                     })?;
                 stopped = step.stopped();
-                if self.is_stop_token_id(token_id) {
-                    let decoded_after = decoder.decoded_bytes();
-                    self.pending_stop_ranges
-                        .push(origin.unwrap_or(decoded_before..decoded_after));
-                }
+                origin
             } else {
                 stopped = decoder
                     .process_token_into(token_id, &mut delta.text)
@@ -708,11 +709,71 @@ impl Reader {
                         ))
                     })?
                     .stopped();
+                None
+            };
+            let end = delta.text.len();
+            let released_after = base + end;
+            let decoded_after = decoder.decoded_bytes();
+            if track_origins {
+                let mut deferred_end = decoded_before;
+                if decoded_after > decoded_before && !self.deferred_stops.is_empty() {
+                    let mut remaining = Vec::new();
+                    for (at, len) in self.deferred_stops.drain(..) {
+                        if at + len <= decoded_after {
+                            self.pending_stop_ranges.push(at..at + len);
+                            deferred_end = deferred_end.max(at + len);
+                        } else {
+                            remaining.push((at, len));
+                        }
+                    }
+                    self.deferred_stops = remaining;
+                }
+                if let Some(entry) = self.stop_entry(token_id) {
+                    if let Some(range) = origin {
+                        self.pending_stop_ranges.push(range);
+                    } else if decoded_after > decoded_before {
+                        self.pending_stop_ranges.push(deferred_end..decoded_after);
+                    } else {
+                        let expected_len = entry
+                            .atom
+                            .as_deref()
+                            .filter(|_| !(decoder.skip_special_tokens() && entry.skipped_empty))
+                            .map_or(0, str::len);
+                        if expected_len > 0 {
+                            let start_at = self
+                                .deferred_stops
+                                .last()
+                                .map_or(decoded_before, |&(s, l)| s + l)
+                                .max(decoded_before);
+                            self.deferred_stops.push((start_at, expected_len));
+                        } else {
+                            self.pending_stop_ranges
+                                .push(decoded_before..decoded_before);
+                        }
+                    }
+                }
+            }
+            let mut span_start = start;
+            let prior_end_abs = decoded_before.min(released_after);
+            if prior_end_abs > released_before {
+                let prior_end = prior_end_abs - base;
+                if let Some(prev) = self
+                    .last_token
+                    .filter(|_| delta.text.is_char_boundary(prior_end))
+                {
+                    delta.spans.push(TokenSpan {
+                        token_id: prev,
+                        start,
+                        end: prior_end,
+                        continued: true,
+                    });
+                    span_start = prior_end;
+                }
             }
             delta.spans.push(TokenSpan {
                 token_id,
-                start,
-                end: delta.text.len(),
+                start: span_start,
+                end,
                 continued: false,
             });
             delta.tokens.push(token_id);
@@ -763,7 +824,16 @@ impl Reader {
                 continued: true,
             }));
         delta.text = text;
-        self.read += delta.text.len();
+        let tail_end = self.read + delta.text.len();
+        if !self.deferred_stops.is_empty() {
+            for (at, len) in self.deferred_stops.drain(..) {
+                let end = (at + len).min(tail_end);
+                if at <= end {
+                    self.pending_stop_ranges.push(at..end);
+                }
+            }
+        }
+        self.read = tail_end;
         if self.undecided.is_some() && !self.decide(delta, out)? {
             return Ok(());
         }
@@ -816,6 +886,8 @@ impl Reader {
     }
 
     fn feed<'d>(&mut self, input: Input<'d>, out: &mut Events<'d>) -> Result<(), SymphonyError> {
+        // Decoder `decoded_bytes` aligns with Engine output bytes because every released byte is
+        // fed in order and the reader never calls `StopSequenceDecoder::resume`.
         if matches!(input, Input::Delta { .. }) {
             for range in self.pending_stop_ranges.drain(..) {
                 self.engine.note_stop_range(range);
@@ -1108,13 +1180,25 @@ fn fallback_id_conflicts(tokenizer: &dyn Tokenizer, id: u32, stop: &str) -> bool
     false
 }
 
-fn push_stop_atom(atoms: &mut Vec<(u32, Option<String>)>, id: u32, atom: Option<String>) {
-    if let Some((_, existing)) = atoms.iter_mut().find(|(known, _)| *known == id) {
-        if existing.is_none() {
-            *existing = atom;
+fn push_stop_atom(
+    atoms: &mut Vec<StopAtom>,
+    tokenizer: &dyn Tokenizer,
+    id: u32,
+    atom: Option<String>,
+) {
+    if let Some(existing) = atoms.iter_mut().find(|known| known.id == id) {
+        if existing.atom.is_none() {
+            existing.atom = atom;
         }
     } else {
-        atoms.push((id, atom));
+        let skipped_empty = tokenizer
+            .decode(&[id], true)
+            .is_ok_and(|decoded| decoded.is_empty());
+        atoms.push(StopAtom {
+            id,
+            atom,
+            skipped_empty,
+        });
     }
 }
 
