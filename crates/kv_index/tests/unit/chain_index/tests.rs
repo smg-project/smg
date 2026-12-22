@@ -1081,14 +1081,14 @@ fn a_placement_recorded_before_a_split_is_not_a_move() {
             offset: 0,
             start: 0,
             count: 2,
-            already_held: 2,
+            already_held: true,
         },
         Placed {
             run: suffix.run,
             offset: 0,
             start: 2,
             count: 6,
-            already_held: 6,
+            already_held: true,
         },
     ];
     index.apply_removed(b, &[blocks[4].seq_hash], &mut mb);
@@ -1605,21 +1605,136 @@ fn match_run_handles_chunk_boundaries_and_twin_overlap_extensions() {
         .expect("b prefix");
     let mut mixed = twins_of(&blocks[..4]);
     mixed.extend_from_slice(&blocks[4..8]);
-    index
-        .apply_stored(b, &mixed, None, &mut mb)
-        .expect("b twin overlap plus extension");
+    let run_id = ma.get(blocks[0].seq_hash).expect("run").run;
+    let mut pending = PendingRuns::Empty;
+    assert!(matches!(
+        index.store_walk_locked(b, &mixed, None, &mut mb, &mut pending),
+        Walk::Done
+    ));
+    let parts: Vec<_> = pending
+        .as_slice()
+        .iter()
+        .map(|p| (p.run, p.offset, p.start, p.count, p.already_held))
+        .collect();
+    assert_eq!(
+        parts,
+        vec![(run_id, 0, 0, 4, true), (run_id, 4, 4, 4, false)]
+    );
+    assert!(!index.write_placements(b, &mixed, pending.as_slice(), &mut mb));
     assert_eq!(index.stats().engine_conflicts, 4);
     assert_eq!(scores(&index, &chain), vec![(a, 10), (b, 8)]);
-    index
-        .apply_stored(b, &blocks[6..10], Some(blocks[5].seq_hash), &mut mb)
-        .expect("b mid-run extend");
-    assert_eq!(index.stats().engine_conflicts, 4);
+
+    let mut mid_mixed = twins_of(&blocks[6..8]);
+    mid_mixed.extend_from_slice(&blocks[8..10]);
+    let parent_ref = mb.get(blocks[5].seq_hash).expect("parent");
+    let mut mid_pending = PendingRuns::Empty;
+    assert!(matches!(
+        index.store_walk_locked(
+            b,
+            &mid_mixed,
+            Some((blocks[5].seq_hash, parent_ref)),
+            &mut mb,
+            &mut mid_pending,
+        ),
+        Walk::Done
+    ));
+    let mid_parts: Vec<_> = mid_pending
+        .as_slice()
+        .iter()
+        .map(|p| (p.run, p.offset, p.start, p.count, p.already_held))
+        .collect();
+    assert_eq!(
+        mid_parts,
+        vec![(run_id, 6, 0, 2, true), (run_id, 8, 2, 2, false)]
+    );
+    assert!(!index.write_placements(b, &mid_mixed, mid_pending.as_slice(), &mut mb));
+    assert_eq!(index.stats().engine_conflicts, 6);
     assert_eq!(scores(&index, &chain), vec![(a, 10), (b, 10)]);
     index.apply_removed(a, &[blocks[2].seq_hash], &mut ma);
     index
         .apply_stored(b, &blocks[..8], None, &mut mb)
         .expect("non-twin restore after split");
-    assert_eq!(index.stats().engine_conflicts, 4);
+    assert_eq!(index.stats().engine_conflicts, 6);
+}
+
+#[test]
+fn moving_a_hash_onto_a_position_refilled_in_the_same_store_keeps_replacement() {
+    let x = content(95, 0);
+    let blk = |h: u64, c: ContentHash| StoredBlock {
+        seq_hash: SequenceHash(h),
+        content_hash: c,
+    };
+
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("w");
+    let mut map = ChainBlockMap::default();
+    let mut reference = ReferenceIndexer::new();
+    let first = [blk(10, x), blk(11, x)];
+    index
+        .apply_stored(w, &first, None, &mut map)
+        .expect("first");
+    reference.apply_stored(w, &first, None).expect("ref first");
+    index.apply_removed(w, &[SequenceHash(10)], &mut map);
+    reference.apply_removed(w, &[SequenceHash(10)]);
+    let second = [blk(11, x), blk(12, x)];
+    index
+        .apply_stored(w, &second, None, &mut map)
+        .expect("second");
+    reference
+        .apply_stored(w, &second, None)
+        .expect("ref second");
+    assert_eq!(scores(&index, &[x, x]), vec![(w, 2)]);
+    assert_eq!(index.worker_block_count(w), 2);
+    assert_eq!(index.stats().moved_hashes, 1);
+    assert_eq!(index.debug_blocks(), reference.blocks());
+
+    let index3 = ChainIndex::with_max_workers(8);
+    let w3 = index3.intern_worker("w3").expect("w3");
+    let mut map3 = ChainBlockMap::default();
+    let mut ref3 = ReferenceIndexer::new();
+    let init3 = [blk(20, x), blk(21, x), blk(22, x)];
+    index3
+        .apply_stored(w3, &init3, None, &mut map3)
+        .expect("init3");
+    ref3.apply_stored(w3, &init3, None).expect("ref init3");
+    index3.apply_removed(w3, &[SequenceHash(20)], &mut map3);
+    ref3.apply_removed(w3, &[SequenceHash(20)]);
+    let shift3 = [blk(21, x), blk(22, x), blk(23, x)];
+    index3
+        .apply_stored(w3, &shift3, None, &mut map3)
+        .expect("shift3");
+    ref3.apply_stored(w3, &shift3, None).expect("ref shift3");
+    assert_eq!(scores(&index3, &[x, x, x]), vec![(w3, 3)]);
+    assert_eq!(index3.worker_block_count(w3), 3);
+    assert_eq!(index3.debug_blocks(), ref3.blocks());
+
+    let a0 = content(96, 0);
+    let a1 = content(96, 1);
+    let swap_init = [blk(30, a0), blk(31, a1), blk(32, x), blk(33, x)];
+    index3
+        .apply_stored(w3, &swap_init, None, &mut map3)
+        .expect("swap init");
+    ref3.apply_stored(w3, &swap_init, None)
+        .expect("ref swap init");
+    let swap = [blk(33, x), blk(32, x)];
+    index3
+        .apply_stored(w3, &swap, Some(SequenceHash(31)), &mut map3)
+        .expect("mid-run swap");
+    ref3.apply_stored(w3, &swap, Some(SequenceHash(31)))
+        .expect("ref mid-run swap");
+    assert_eq!(scores(&index3, &[a0, a1, x, x]), vec![(w3, 4)]);
+    assert_eq!(index3.debug_blocks(), ref3.blocks());
+
+    let dup_w = index3.intern_worker("dup").expect("dup");
+    let mut dup_map = ChainBlockMap::default();
+    let dup = [blk(40, x), blk(40, x)];
+    index3
+        .apply_stored(dup_w, &dup, None, &mut dup_map)
+        .expect("dup");
+    ref3.apply_stored(dup_w, &dup, None).expect("ref dup");
+    assert_eq!(scores(&index3, &[x, x]), vec![(w3, 2)]);
+    assert_eq!(index3.worker_block_count(dup_w), 1);
+    assert_eq!(index3.debug_blocks(), ref3.blocks());
 }
 
 #[test]

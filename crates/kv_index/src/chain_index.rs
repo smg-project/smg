@@ -259,7 +259,7 @@ struct Placed {
     offset: u32,
     start: usize,
     count: usize,
-    already_held: usize,
+    already_held: bool,
 }
 
 enum InlineTwo<T: Copy> {
@@ -1241,22 +1241,37 @@ impl ChainIndex {
         }
     }
 
-    fn insert_range(
+    fn refilled_in_batch(
         &self,
-        range: &[StoredBlock],
-        first: BlockRef,
-        map: &mut ChainBlockMap,
-        moved: &mut Vec<BlockRef>,
-    ) {
-        map.insert_run(
-            range.iter().map(|stored| stored.seq_hash),
-            first,
-            |old, new| {
-                if !self.forwards_to(old, new) {
-                    moved.push(old);
+        old: BlockRef,
+        blocks: &[StoredBlock],
+        pending: &[Placed],
+        map: &ChainBlockMap,
+    ) -> bool {
+        let mut at = old;
+        let mut expected = None;
+        loop {
+            for placed in pending {
+                if at.run != placed.run {
+                    continue;
                 }
-            },
-        );
+                if let Some(delta) = at
+                    .offset
+                    .checked_sub(placed.offset)
+                    .map(|d| d as usize)
+                    .filter(|&d| d < placed.count)
+                {
+                    return map.get(blocks[placed.start + delta].seq_hash) == Some(at);
+                }
+            }
+            match self.hop(at, expected) {
+                Hop::Next(next, generation) => {
+                    at = next;
+                    expected = Some(generation);
+                }
+                Hop::Here(_) | Hop::Gone => return false,
+            }
+        }
     }
 
     /// An unmoved block's new place is on the forwarding chain from its old one; comparing the two
@@ -1269,36 +1284,35 @@ impl ChainIndex {
         map: &mut ChainBlockMap,
     ) -> bool {
         let mut moved: Vec<BlockRef> = Vec::new();
+        let mut conflicts = 0usize;
         for placed in pending {
             let first = BlockRef {
                 run: placed.run,
                 offset: placed.offset,
             };
             let range = &blocks[placed.start..placed.start + placed.count];
-            let held = placed.already_held;
-            if held == 0 {
-                self.insert_range(range, first, map, &mut moved);
-                continue;
-            }
-            let (held_part, new_part) = range.split_at(held);
             let before_len = map.len();
             let before_moved = moved.len();
-            self.insert_range(held_part, first, map, &mut moved);
-            let conflicts = (map.len() - before_len) + (moved.len() - before_moved);
-            if conflicts != 0 {
-                self.engine_conflicts
-                    .fetch_add(conflicts, Ordering::Relaxed);
+            map.insert_run(
+                range.iter().map(|stored| stored.seq_hash),
+                first,
+                |old, new| {
+                    if !self.forwards_to(old, new) {
+                        moved.push(old);
+                    }
+                },
+            );
+            if placed.already_held {
+                conflicts += (map.len() - before_len) + (moved.len() - before_moved);
             }
-            if !new_part.is_empty() {
-                let next = BlockRef {
-                    run: placed.run,
-                    offset: placed.offset + held as u32,
-                };
-                self.insert_range(new_part, next, map, &mut moved);
-            }
+        }
+        if conflicts != 0 {
+            self.engine_conflicts
+                .fetch_add(conflicts, Ordering::Relaxed);
         }
         if !moved.is_empty() {
             self.moved_hashes.fetch_add(moved.len(), Ordering::Relaxed);
+            moved.retain(|&old| !self.refilled_in_batch(old, blocks, pending, map));
             if self.apply_removals(worker, moved) {
                 self.apply_cleared(worker, map);
                 return true;
@@ -1349,20 +1363,9 @@ impl ChainIndex {
                 let held = self.held_in(run_id, &window, worker);
                 if held < offset {
                     Plan::Lock
-                } else if held == offset {
-                    let data = window.block + window.base + offset as u32;
-                    if offset > 0
-                        && remaining[0].content_hash.0
-                            != self.arena.word(data).load(Ordering::Relaxed)
-                    {
-                        self.plan_child(&window, offset, remaining[0].content_hash.0)
-                    } else {
-                        Plan::Lock
-                    }
                 } else {
                     let data = window.block + window.base + offset as u32;
-                    let scan = (held - offset).saturating_add(1).min(len - offset);
-                    let hashes = self.arena.words(data, scan);
+                    let hashes = self.arena.words(data, (held.min(len) - offset).max(1));
                     let matched = Self::match_run(hashes, remaining);
                     if matched > 0 && offset + matched <= held {
                         Plan::Skip(matched)
@@ -1415,7 +1418,7 @@ impl ChainIndex {
                                 offset: 0,
                                 start: block_start,
                                 count: remaining.len(),
-                                already_held: 0,
+                                already_held: false,
                             });
                             self.credit(worker, remaining.len());
                             self.distinct_add(worker, remaining.len());
@@ -1443,7 +1446,7 @@ impl ChainIndex {
                         offset: offset as u32,
                         start: block_start,
                         count: matched,
-                        already_held: matched,
+                        already_held: true,
                     });
                     if matched == remaining.len() {
                         return Walk::Done;
@@ -1616,7 +1619,7 @@ impl ChainIndex {
             offset: offset as u32,
             start: block_start,
             count: matched,
-            already_held: (held - offset).min(matched),
+            already_held: false,
         });
         if matched == remaining.len() {
             self.cap_prefix_holders(run_id, meta);
@@ -1706,7 +1709,7 @@ impl ChainIndex {
             offset: first as u32,
             start: block_start,
             count: remaining.len(),
-            already_held: 0,
+            already_held: false,
         });
         self.credit(worker, remaining.len());
         self.distinct_add(worker, remaining.len());
