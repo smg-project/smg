@@ -636,13 +636,8 @@ impl VisionPreProcessor for MuseSparkVisionProcessor {
             let dst = &mut out[written * features..][..item_rows * features];
             let reused = match run.shared.as_ref() {
                 Some(kernels) => {
-                    let frame_bytes = frame_byte_len(*plan)?;
-                    if run.reuse_buf.len() != frame_bytes {
-                        run.reuse_buf.clear();
-                        run.reuse_buf
-                            .try_reserve_exact(frame_bytes)
-                            .map_err(refused_frame)?;
-                        run.reuse_buf.resize(frame_bytes, 0);
+                    if run.reuse_buf.len() != frame_byte_len(*plan)? {
+                        run.reuse_buf = frame_buffer(*plan)?;
                     }
                     let resized = run.resize_scratch.resize_into(
                         kernels,
