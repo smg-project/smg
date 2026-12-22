@@ -750,6 +750,49 @@ fn sizing_share_change_does_not_traverse_clean_slots_on_ticket_lookup() {
 }
 
 #[test]
+fn sizing_share_change_request_dependent_does_not_traverse_clean_slots_on_ticket_lookup() {
+    let room = room_holding(
+        Hold {
+            enforce: true,
+            share: Hold::FOLLOWS,
+            ..sizing(COUNT_ONLY)
+        },
+        |_| {
+            vec![LoadLimitRule {
+                request_terms: super::super::RequestTerms {
+                    prompt: 0.0,
+                    output: 1.0,
+                },
+                ..load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, None)
+            }]
+        },
+        2,
+    );
+    let now = Instant::now();
+    room.admitted.turn(|| 2, &room.clock, now);
+    restated(&room);
+    assert_eq!(room.load_limits.measure(0).room, 100.0);
+    assert!(sizing_tests::dirty_slots(&room.load_limits, 0).is_empty());
+
+    let member1 = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[1], 0))
+        .expect("worker 1");
+    room.admitted.turn(|| 1, &room.clock, now);
+    member1.load.restating.store(1, SeqCst);
+    member1.load.rejudge.store(false, SeqCst);
+
+    assert!(room.load_limits.fits(of(10), FIRST));
+    assert!(room.load_limits.fits(of(200), FIRST));
+    assert!(
+        !member1.load.rejudge.load(SeqCst)
+            && sizing_tests::dirty_slots(&room.load_limits, 0).is_empty(),
+        "request-dependent share change must refresh slots in turn rather than dirtying clean slots"
+    );
+    member1.load.restating.store(2, SeqCst);
+}
+
+#[test]
 fn sizing_dense_slots_track_max_room_reserves_splits_and_concurrency() {
     for workers in [8_usize, 64, 512] {
         let room = limited(COUNT_ONLY, TOKENS, workers);
@@ -1865,5 +1908,200 @@ fn sizing_unobservable_measure_tree_growth_with_unbounded_worker_omits_rule() {
         limits.measure(0),
         Measure::NONE,
         "unbounded worker joining across unlock must omit rule rather than mixing old root with INF"
+    );
+}
+
+#[test]
+fn sizing_share_change_lookup_observes_one_consistent_generation() {
+    use parking_lot::Mutex;
+
+    let room = room_holding(
+        Hold {
+            enforce: true,
+            share: Hold::FOLLOWS,
+            ..sizing(COUNT_ONLY)
+        },
+        |_| {
+            vec![LoadLimitRule {
+                capacity: Some(OwnLimit::RunningWindow),
+                rest: 100,
+                reopen: 50,
+                ..load_limit(
+                    &[(CostTerm::SentTokens, 1.0), (CostTerm::InFlight, 1.0)],
+                    10.0,
+                    None,
+                )
+            }]
+        },
+        2,
+    );
+    room.load_limits.waits(true);
+    let now = Instant::now();
+    room.admitted.turn(|| 2, &room.clock, now);
+    let reports = [100_i32, 80].into_iter().enumerate().map(|(w, win)| {
+        let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+        report.sampled_at = Some(now);
+        report.loads[0].max_running_requests = win;
+        (room.workers[w].url().to_owned(), report)
+    });
+    room.staffed(&LoadSnapshot::from_loads_for_test(reports.collect()), now);
+    for w in 0..2 {
+        for _ in 0..30 {
+            room.workers[w].increment_load();
+        }
+    }
+    assert!(!room.load_limits.fits(of(100), FIRST));
+    assert!(!room.load_limits.fits(of(80), FIRST));
+
+    let observed: Arc<Mutex<Option<(bool, bool)>>> = Arc::new(Mutex::new(None));
+    let lim_cb = Arc::clone(&room.load_limits);
+    let obs_cb = Arc::clone(&observed);
+    at_the_in_flight_read(move || {
+        let f101 = lim_cb.fits(of(100), FIRST);
+        let f81 = lim_cb.fits(of(80), FIRST);
+        *obs_cb.lock() = Some((f101, f81));
+    });
+
+    room.admitted.turn(|| 1, &room.clock, now);
+    if let Some((f101, f81)) = *observed.lock() {
+        assert_eq!(
+            f101, f81,
+            "host-share change must never expose partially rebuilt bounds (cost 101={f101}, cost 81={f81})"
+        );
+    }
+    assert!(room.load_limits.fits(of(100), FIRST));
+    assert!(room.load_limits.fits(of(80), FIRST));
+
+    room.admitted.turn(|| 2, &room.clock, now);
+    assert!(!room.load_limits.fits(of(100), FIRST));
+    assert!(!room.load_limits.fits(of(80), FIRST));
+    room.workers[0].increment_load();
+    room.workers[0].decrement_load();
+    assert_eq!(sizing_tests::dirty_slots(&room.load_limits, 0), vec![0]);
+
+    let dirty_obs: Arc<Mutex<Option<(bool, bool)>>> = Arc::new(Mutex::new(None));
+    let lim_cb2 = Arc::clone(&room.load_limits);
+    let obs_cb2 = Arc::clone(&dirty_obs);
+    at_the_in_flight_read(move || {
+        let f101 = lim_cb2.fits(of(100), FIRST);
+        let f81 = lim_cb2.fits(of(80), FIRST);
+        *obs_cb2.lock() = Some((f101, f81));
+    });
+
+    room.admitted.turn(|| 1, &room.clock, now);
+    assert_eq!(
+        *dirty_obs.lock(),
+        Some((false, false)),
+        "lookup during first unlocked refresh before commit must observe old generation"
+    );
+    assert!(room.load_limits.fits(of(100), FIRST));
+    assert!(room.load_limits.fits(of(80), FIRST));
+}
+
+#[test]
+fn sizing_unrelated_credit_release_causes_zero_worker_reads() {
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::engine::view::{Candidate, LoadRow, RequestFacts};
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    tally.count_ended();
+    let tally_rule = Arc::clone(&tally);
+    let room = room_holding(
+        sizing(COUNT_ONLY),
+        move |_| {
+            vec![load_limit(
+                &[(CostTerm::SentTokens, 1.0), (CostTerm::InFlight, 10.0)],
+                100.0,
+                Some(&tally_rule),
+            )]
+        },
+        4,
+    );
+    room.load_limits.waits(true);
+    restated(&room);
+
+    let send_at = Instant::now();
+    let sent_micros = room.clock.micros(send_at);
+    for w in 0..4 {
+        let lease = Lease {
+            issued_micros: sent_micros,
+            tokens: 40,
+            ..Lease::default()
+        };
+        let target = Target {
+            id: room.ids[w],
+            ..Target::default()
+        };
+        assert!(room.pick(w as u64 + 1, w, of(40)));
+        tally.dispatched(&lease, &target, Side::Single, 0, || true);
+        assert!(room.admitted.sent_booked(
+            (0, Key::Seed(w as u64 + 1)),
+            FIRST,
+            (room.ids[w], 0),
+            (of(40), None)
+        ));
+    }
+    assert_eq!(room.load_limits.measure(0).room, 60.0);
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reads_cb = Arc::clone(&reads);
+    let _hook = load_panics::on_worker_load(move |_| {
+        reads_cb.fetch_add(1, SeqCst);
+    });
+
+    let other_tally = DispatchCredit::new(SentSettings::default());
+    let other_id = worker_id(&*list(10, 1)[0]);
+    let other_lease = Lease {
+        issued_micros: sent_micros,
+        tokens: 50,
+        ..Lease::default()
+    };
+    let other_target = Target {
+        id: other_id,
+        ..Target::default()
+    };
+    other_tally.dispatched(&other_lease, &other_target, Side::Single, 0, || true);
+    let other_cand = Candidate {
+        id: other_id,
+        load: Some(LoadRow::default()),
+        load_sampled_at_micros: sent_micros + 1_000,
+        ..Candidate::default()
+    };
+    let _ = other_tally
+        .pass(&RequestFacts::default())
+        .counts(&other_cand);
+
+    assert_eq!(room.load_limits.measure(0).room, 60.0);
+    assert!(!room.load_limits.fits(of(70), FIRST));
+    assert_eq!(
+        reads.swap(0, SeqCst),
+        0,
+        "credit release on unrelated DispatchCredit must trigger 0 worker reads"
+    );
+
+    tally.dispatched(&other_lease, &other_target, Side::Single, 0, || true);
+    let _ = tally.pass(&RequestFacts::default()).counts(&other_cand);
+    assert_eq!(room.load_limits.measure(0).room, 60.0);
+    assert!(!room.load_limits.fits(of(70), FIRST));
+    assert_eq!(
+        reads.swap(0, SeqCst),
+        0,
+        "credit release for unrelated worker on shared DispatchCredit must trigger 0 worker reads"
+    );
+
+    let own_cand = Candidate {
+        id: room.ids[0],
+        load: Some(LoadRow::default()),
+        load_sampled_at_micros: sent_micros + 1_000,
+        ..Candidate::default()
+    };
+    let _ = tally.pass(&RequestFacts::default()).counts(&own_cand);
+    assert!(room.load_limits.fits(of(70), FIRST));
+    assert_eq!(room.load_limits.measure(0).room, 100.0);
+    let own_reads = reads.swap(0, SeqCst);
+    assert!(
+        own_reads <= 2,
+        "credit release on worker 0 must refresh only worker 0 (got {own_reads} reads)"
     );
 }

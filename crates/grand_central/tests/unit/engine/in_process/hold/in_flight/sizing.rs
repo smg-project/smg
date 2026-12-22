@@ -821,6 +821,16 @@ fn sized_queue_query_refresh_panic_closes_worker_for_starved_ticket() {
         Measure::FULL,
         "query-time load panic must rebuild all rules' leaves as full"
     );
+    assert_eq!(
+        sizing_tests::root_room(&room, 0, 0),
+        f64::NEG_INFINITY,
+        "rule 0 tree root must be empty after injected panic"
+    );
+    assert_eq!(
+        sizing_tests::root_room(&room, 0, 1),
+        f64::NEG_INFINITY,
+        "rule 1 tree root must be empty after injected panic"
+    );
     drop((ext, p0));
 }
 
@@ -975,4 +985,145 @@ fn sized_queue_concurrent_query_during_unlocked_refresh_sees_fresh_leaf() {
         "concurrent fits() while another query unlocked refresh must see fresh room 50"
     );
     drop(ext);
+}
+
+#[tokio::test(start_paused = true)]
+async fn sized_queue_unobservable_inline_wake_reads_bounded() {
+    use std::sync::atomic::AtomicUsize;
+
+    let load_limits = json!({
+        "single": [{
+            "limit": 100,
+            "metrics": [
+                { "name": "sent.tokens", "multiplier": 1.0 },
+                { "name": AdmissionLoadLimit::IN_FLIGHT, "multiplier": 10.0 }
+            ]
+        }]
+    });
+    let queues = json!([{
+        "priority": -1,
+        "size": 8,
+        "timeout_ms": 600_000,
+        "starvation_threshold_ms": 599_999,
+        "order": "first-fit",
+    }]);
+    let spec = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
+    let workers = 64_usize;
+    let raw = pool(workers);
+    let list: Arc<[Arc<dyn Worker>]> = raw
+        .iter()
+        .map(|w| smg_worker::test_support::without_runtime_state(Arc::clone(w)))
+        .collect();
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens90 = [7_u32; 90];
+    let tokens40 = [7_u32; 40];
+
+    let engine = counting_hosted(&spec);
+    let mut base = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        base.push(
+            engine
+                .place(&PlaceRequest {
+                    prompt: Prompt {
+                        tokens: Some(&tokens90),
+                        ..Prompt::NONE
+                    },
+                    ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+                })
+                .map(Placement::kept)
+                .expect("base 100/100 fits"),
+        );
+    }
+    let Err(Unplaced::Held(t1)) = engine.place(&PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&tokens40),
+            ..Prompt::NONE
+        },
+        ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+    }) else {
+        panic!("cost-50 ticket must queue while all 64 workers are full");
+    };
+    let mut turn1 = pin!(engine.turn(t1));
+    let (woke1, waker1) = recording_waker();
+    let mut cx1 = Context::from_waker(&waker1);
+    assert!(turn1.as_mut().poll(&mut cx1).is_pending());
+
+    let room = engine
+        .document
+        .load()
+        .room("batch", MODEL, FIRST)
+        .expect("sized pool room");
+    let _ = room.measure(0);
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reads_cb = Arc::clone(&reads);
+    let _hook = on_worker_load(move |_| {
+        reads_cb.fetch_add(1, Ordering::SeqCst);
+    });
+
+    drop(base.remove(0));
+    let wake_reads = reads.swap(0, Ordering::SeqCst);
+    assert!(
+        woke1.0.load(Ordering::SeqCst) && turn1.as_mut().poll(&mut cx1) == Poll::Ready(Turn::Now),
+        "dropping worker 0 placement must wake queued cost-50 ticket"
+    );
+    assert!(
+        wake_reads <= 8,
+        "inline wake on 64 unobservable workers scanned {wake_reads} loads (expected <= 8)"
+    );
+    drop((_hook, base));
+
+    let engine2 = counting_hosted(&spec);
+    let mut guards = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let p = engine2
+            .place(&PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(&tokens90),
+                    ..Prompt::NONE
+                },
+                ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+            })
+            .map(Placement::kept)
+            .expect("base 100/100 fits");
+        guards.push(placed_guard(p));
+    }
+    let Err(Unplaced::Held(t2)) = engine2.place(&PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&tokens40),
+            ..Prompt::NONE
+        },
+        ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+    }) else {
+        panic!("cost-50 ticket must queue while all 64 dispatched workers are full");
+    };
+    let mut turn2 = pin!(engine2.turn(t2));
+    let (woke2, waker2) = recording_waker();
+    let mut cx2 = Context::from_waker(&waker2);
+    assert!(turn2.as_mut().poll(&mut cx2).is_pending());
+
+    let room2 = engine2
+        .document
+        .load()
+        .room("batch", MODEL, FIRST)
+        .expect("sized pool room");
+    let _ = room2.measure(0);
+
+    let reads2 = Arc::new(AtomicUsize::new(0));
+    let reads2_cb = Arc::clone(&reads2);
+    let _hook2 = on_worker_load(move |_| {
+        reads2_cb.fetch_add(1, Ordering::SeqCst);
+    });
+
+    drop(guards.remove(0));
+    let guard_wake_reads = reads2.swap(0, Ordering::SeqCst);
+    assert!(
+        woke2.0.load(Ordering::SeqCst) && turn2.as_mut().poll(&mut cx2) == Poll::Ready(Turn::Now),
+        "dropping worker 0 guard must wake queued cost-50 ticket"
+    );
+    assert!(
+        guard_wake_reads <= 8,
+        "inline guard-drop wake on 64 unobservable workers scanned {guard_wake_reads} loads (expected <= 8)"
+    );
+    drop((_hook2, guards));
 }

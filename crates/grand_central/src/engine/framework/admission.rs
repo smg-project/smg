@@ -892,13 +892,7 @@ impl LoadLimits {
     }
 
     fn share_among(&self, among: u64) {
-        self.share.store(among, SeqCst);
-        if among != Hold::FOLLOWS.to_bits() {
-            self.latch.fetch_and(!BEFORE_COUNT, SeqCst);
-        }
-        self.pools
-            .iter()
-            .for_each(|r| _ = r.sizing.as_deref().map(|s| s.refresh_all(self)));
+        sizing::publish_share(self, among);
     }
 
     fn publish_levels(&self, before: u64, closed: u64) -> Result<u64, u64> {
@@ -1067,7 +1061,7 @@ impl Drop for LoadLimits {
 /// A member, its sender tables and its bookings can all keep writing the same state.
 /// Departure waits for none of them.
 #[derive(Debug)]
-pub(super) struct Since {
+pub(crate) struct Since {
     load_limits: Arc<LoadLimits>,
     pool: usize,
     worker: (WorkerId, u16, u16),
@@ -2226,7 +2220,9 @@ impl Held {
                 sizing_slot,
                 last_unobservable_in_flight: AtomicI64::new(0),
             });
-            let _ = sizing.map(|s| s.attach(sizing_slot, &since));
+            if let Some(s) = sizing {
+                s.attach(sizing_slot, &since);
+            }
             let observer = runtime.map(|runtime| {
                 let obs: Arc<dyn WorkerLoadObserver> = Arc::new(InFlightMemberObserver {
                     since: Arc::downgrade(&since),
@@ -3282,6 +3278,9 @@ impl Admitted {
             for m in kept.workers.values().flat_map(|w| &w.of) {
                 if m.load_limits.reads_request() && m.load_limits.hold.follows() {
                     m.since.publish_request_room();
+                    if let Some(s) = m.load_limits.sizing(m.pool) {
+                        let _ = s.refresh_slot(&m.load_limits, m.since.sizing_slot);
+                    }
                 }
             }
         }

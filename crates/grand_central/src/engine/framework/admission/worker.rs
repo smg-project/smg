@@ -680,7 +680,7 @@ impl Since {
     }
 
     #[inline(always)]
-    pub(super) fn mark_sizing_dirty(&self) {
+    pub(crate) fn mark_sizing_dirty(&self) {
         if self.sizing_slot != super::sizing::NO_SLOT {
             if let Some(sizing) = self.load_limits.sizing(self.pool) {
                 sizing.mark_dirty(self.sizing_slot);

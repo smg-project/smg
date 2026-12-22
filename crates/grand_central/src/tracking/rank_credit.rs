@@ -1,7 +1,7 @@
 //! The credit of the sends to one rank since its last report.
 
 #[cfg(feature = "in-process")]
-use std::sync::atomic::fence;
+use std::sync::{atomic::fence, LazyLock, Weak};
 use std::{
     cell::Cell,
     collections::VecDeque,
@@ -9,7 +9,11 @@ use std::{
 };
 
 use parking_lot::{Mutex, MutexGuard};
+#[cfg(feature = "in-process")]
+use rustc_hash::FxHashMap;
 
+#[cfg(feature = "in-process")]
+use crate::engine::framework::admission::Since;
 use crate::{
     engine::view::{tokens_or_text, WorkerId},
     tracking::lease::Lease,
@@ -300,7 +304,6 @@ thread_local! {
 }
 
 static NEXT_LANE: AtomicUsize = AtomicUsize::new(0);
-pub(crate) static CREDIT_RELEASES: AtomicU64 = AtomicU64::new(0);
 
 fn lane_of_this_thread() -> usize {
     LANE.with(|lane| {
@@ -324,6 +327,19 @@ impl Default for RankCredit {
             folded: AtomicU32::new(0),
             folds: Mutex::default(),
             lanes: Default::default(),
+        }
+    }
+}
+
+#[cfg(feature = "in-process")]
+static WATCHERS: LazyLock<Mutex<FxHashMap<usize, Vec<Weak<Since>>>>> =
+    LazyLock::new(Mutex::default);
+
+#[cfg(feature = "in-process")]
+impl Drop for RankCredit {
+    fn drop(&mut self) {
+        if *self.lanes[7].ended.since.get_mut() != 0 {
+            WATCHERS.lock().remove(&std::ptr::from_ref(self).addr());
         }
     }
 }
@@ -877,7 +893,7 @@ impl RankCredit {
         ended.sends[0].store(i64::from(counts.requests), Ordering::SeqCst);
         let tokens = i64::try_from(counts.tokens).unwrap_or(i64::MAX);
         ended.sends[1].store(tokens, Ordering::SeqCst);
-        CREDIT_RELEASES.fetch_add(1, Ordering::SeqCst);
+        self.notify_watchers();
     }
 
     fn newest_held(&self) -> u64 {
@@ -969,6 +985,39 @@ impl RankCredit {
         let toks = (i128::from(c.tokens) - i128::from(a_tok.min(b_tok))).max(0);
         (self.released_through().load(Ordering::SeqCst) <= max_since)
             .then_some((reqs.min(i128::from(u32::MAX)) as u32, toks as u64))
+    }
+    #[cfg(feature = "in-process")]
+    pub(crate) fn watch(&self, s: &Weak<Since>) {
+        if s.strong_count() == 0 {
+            return;
+        }
+        let mut map = WATCHERS.lock();
+        let w = map.entry(std::ptr::from_ref(self).addr()).or_default();
+        w.retain(|e| e.strong_count() > 0 && !e.ptr_eq(s));
+        w.push(s.clone());
+        self.lanes[7].ended.since.store(1, Ordering::SeqCst);
+        drop(map);
+        fence(Ordering::SeqCst);
+    }
+    #[cfg(feature = "in-process")]
+    fn notify_watchers(&self) {
+        fence(Ordering::SeqCst);
+        if self.lanes[7].ended.since.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let mut map = WATCHERS.lock();
+        let addr = std::ptr::from_ref(self).addr();
+        if let Some(w) = map.get_mut(&addr) {
+            w.retain(|e| {
+                let Some(s) = e.upgrade() else { return false };
+                s.mark_sizing_dirty();
+                true
+            });
+            if w.is_empty() {
+                map.remove(&addr);
+                self.lanes[7].ended.since.store(0, Ordering::SeqCst);
+            }
+        }
     }
     #[cold]
     #[inline(never)]
@@ -1102,7 +1151,8 @@ impl RankCredit {
         let read_from = if counts { READ_CALLED_FOR } else { u64::MAX };
         self.oldest_micros
             .store(oldest.min(read_from), Ordering::Release);
-        CREDIT_RELEASES.fetch_add(1, Ordering::SeqCst);
+        #[cfg(feature = "in-process")]
+        self.notify_watchers();
     }
 
     #[cold]

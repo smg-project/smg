@@ -253,7 +253,7 @@ impl BandEntries {
             )
     }
 
-    pub(crate) fn sizes_tickets(&self) -> bool {
+    pub(super) fn sizes_tickets(&self) -> bool {
         self.entries
             .iter()
             .take(usize::from(self.listed))
