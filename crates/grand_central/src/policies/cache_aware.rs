@@ -1120,6 +1120,10 @@ impl<const TEMPERED: bool> Scorer for PrefixAffinity<TEMPERED> {
         true
     }
 
+    fn match_threshold(&self) -> Option<f32> {
+        Some(self.threshold)
+    }
+
     /// The row's match by the stage's source, of the request's blocks (`Overlap::of` halves both
     /// while the request's is too large), and whether the held prefix's price kept it in front
     /// (never under the fleet's KV gate): a deepest holder of the deciding pass, over the swing's

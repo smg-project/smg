@@ -1428,7 +1428,7 @@ async fn a_pair_in_flight_keeps_both_sides_at_the_standby_that_takes_the_lead() 
         .expect("the case ends inside its outer bound");
 }
 
-const KEYED: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-smg-routing-key]\nprofiles:\n  manual:\n    filter: [healthy, not-overloaded, not-tried]\n    pick: manual\nsessions:\n  sticky:\n    sticky_header: x-smg-routing-key\n    assignment: random\n    ttl_s: 14400\n    sweep_s: 60\n    inflight_cap: 65535\nbindings:\n  - match: { model: \"*\" }\n    profile: manual\n    sessions: sticky\n";
+const KEYED: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-smg-routing-key]\n  routing_key:\n    sources:\n      - header: x-smg-routing-key\nprofiles:\n  manual:\n    filter: [healthy, not-overloaded, not-tried]\n    pick: manual\nsessions:\n  sticky:\n    assignment: random\n    ttl_s: 14400\n    sweep_s: 60\n    inflight_cap: 65535\nbindings:\n  - match: { model: \"*\" }\n    profile: manual\n    sessions: sticky\n";
 
 const SESSIONS: u64 = 8;
 
@@ -1614,4 +1614,266 @@ fn a_case_skips_only_where_its_address_is_missing_and_never_on_linux_loopback() 
             "on Linux: {on_linux}, {ip}, refused with {refused:?}"
         );
     }
+}
+
+const ADMISSION_DOCUMENT: &str = "apiVersion: smg.policy/v1
+generation: 1
+profiles:
+  default:
+    filter: [healthy]
+    pick: round-robin
+    sent_report_delay_ms: 300000
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: sent.requests }]
+          reopen_at_percent: 100
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 2 }
+      size: 4
+      queues:
+        - size: 4
+          timeout_ms: 60000
+bindings:
+  - match: { model: fleet-model }
+    profile: default
+    admission: gate
+";
+
+async fn queue_ticket(link: &Link, id: &[u8], ticket: Option<u64>) -> u64 {
+    let mut ask = DecideRequest::default();
+    ask.request_id = id.to_vec();
+    ask.holds_requests = true;
+    ask.ticket = ticket;
+    ask.facts = Some({
+        let mut request_facts = RequestFacts::default();
+        MODEL.clone_into(&mut request_facts.model);
+        request_facts.budget_micros = 5_000_000;
+        request_facts
+    });
+    let (decision, _) = link.ask(ask, ROOM).await.expect("the leader answers");
+    assert!(
+        matches!(decision.outcome, Some(Outcome::Queue(_))),
+        "expected queued ticket, got {decision:?}"
+    );
+    match decision.outcome {
+        Some(Outcome::Queue(queue)) => Some(queue.ticket),
+        _ => None,
+    }
+    .expect("queued outcome checked above")
+}
+
+async fn reads_within(
+    replica: &Replica,
+    name: &str,
+    value: f64,
+    limit: Duration,
+) -> Result<(), f64> {
+    let asked = Instant::now();
+    loop {
+        if let Ok(read) = series(replica, name).await {
+            if read == value {
+                return Ok(());
+            }
+            if asked.elapsed() >= limit {
+                return Err(read);
+            }
+        } else if asked.elapsed() >= limit {
+            return Err(f64::NAN);
+        }
+        tokio::time::sleep(PACE).await;
+    }
+}
+
+fn signal_pid(pid: u32, signal: &str) {
+    let status = std::process::Command::new("kill")
+        .args([signal, &pid.to_string()])
+        .status()
+        .expect("send signal");
+    assert!(status.success(), "kill {signal} failed: {status}");
+}
+
+async fn pause_replica(replica: &Replica, lease: &Path) {
+    let lease = lease.to_path_buf();
+    let pid = replica.pid();
+    tokio::task::spawn_blocking(move || {
+        let lock_file = |path: std::path::PathBuf| {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+                .expect("open lease lock");
+            file.lock().expect("acquire lease lock");
+            file
+        };
+        let lease_lock = lock_file(lease.with_added_extension("lock"));
+        let term_lock = lock_file(
+            lease
+                .with_added_extension("term")
+                .with_added_extension("lock"),
+        );
+        signal_pid(pid, "-STOP");
+        let pid_arg = pid.to_string();
+        let deadline = Instant::now() + ROOM;
+        let mut stopped = false;
+        while Instant::now() < deadline {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "state=", "-p", &pid_arg])
+                .output()
+                .expect("read replica process state");
+            if String::from_utf8_lossy(&out.stdout).trim().starts_with('T') {
+                stopped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop((term_lock, lease_lock));
+        assert!(stopped, "replica {pid} did not enter stopped state");
+    })
+    .await
+    .expect("pause replica task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_demoted_leader_drops_held_tickets_on_step_down_and_lease_loss() {
+    if !loopback_alias::answers_or_skip(
+        STANDBY,
+        "a_demoted_leader_drops_held_tickets_on_step_down_and_lease_loss",
+    ) {
+        return;
+    }
+    let case = async {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let folder = replicas::lease_dir();
+        let lease = folder.path().join("lease");
+        let spec = dir.path().join("policy.yaml");
+        std::fs::write(&spec, ADMISSION_DOCUMENT).expect("the leader's file");
+        let flags = flags(&spec);
+        let own = dir.path().join("standby.yaml");
+        std::fs::write(&own, ADMISSION_DOCUMENT).expect("the standby's file");
+        let following = self::flags(&own);
+
+        let (mut leader, port) = first_of_the_pair(&lease, &flags);
+        wait_for_lead(&leader, 0).await;
+        let link = Link::connect(dialed(&leader), GATEWAY)
+            .await
+            .expect("the gateway connects to the first leader");
+        let led = link.term_floor();
+        let leader_id = link.welcome().controller_id.clone();
+        let standby_id = "fleet-standby";
+        let mut standby = Replica::start_on(
+            standby_id,
+            (STANDBY, port),
+            Lease::File(&lease),
+            ElectionSettings::default(),
+            &following,
+        )
+        .expect("the standby starts");
+        assert!(
+            standby.logs(|replica| replica.logged(FOLLOWING)).await,
+            "the standby follows its leader's log: {}",
+            standby.log()
+        );
+
+        let (engine, _served) = mock_engine(1).await.expect("a mock engine");
+        let channel = Channel::from_shared(format!("http://{}", leader.control))
+            .expect("a uri")
+            .connect()
+            .await
+            .expect("the control listener accepts");
+        let mut door = GrandCentralClient::new(channel);
+        through_the_door(&mut door, engine)
+            .await
+            .expect("the door takes a worker");
+        first_document(&mut door)
+            .await
+            .expect("the first leader applied its policy");
+
+        let held_metric = "smg_policy_admission_held";
+        let fill = dispatch(&link, b"fill").await;
+        wait_for_leases(&mut door, 1).await;
+        let t1 = queue_ticket(&link, b"wait-1", None).await;
+        let t2 = queue_ticket(&link, b"wait-2", None).await;
+        assert!(reads(&leader, held_metric, 2.0).await);
+
+        // Part 1: graceful StepDown -> failback -> verify demoted followers drop held tickets.
+        step_down(&mut door, standby_id).await;
+        wait_for_lead(&standby, led).await;
+        assert_eq!(
+            reads_within(&leader, held_metric, 0.0, Duration::from_secs(5)).await,
+            Ok(()),
+            "demoted leader retained held tickets after StepDown"
+        );
+
+        link.redial(dialed(&standby), GATEWAY)
+            .await
+            .expect("gateway connects to standby");
+        let term_b = link.term_floor();
+        assert_eq!(link.welcome().leases_restored, 1);
+        assert_eq!(queue_ticket(&link, b"wait-1-b", Some(t1)).await, t1);
+        assert_eq!(queue_ticket(&link, b"wait-2-b", Some(t2)).await, t2);
+        assert!(reads(&standby, held_metric, 2.0).await);
+
+        let channel = Channel::from_shared(format!("http://{}", standby.control))
+            .expect("a uri")
+            .connect()
+            .await
+            .expect("standby control accepts");
+        let mut promoted = GrandCentralClient::new(channel);
+        step_down(&mut promoted, &leader_id).await;
+        wait_for_lead(&leader, term_b).await;
+        assert_eq!(
+            reads_within(&standby, held_metric, 0.0, Duration::from_secs(5)).await,
+            Ok(()),
+            "demoted standby retained held tickets after StepDown"
+        );
+
+        link.redial(dialed(&leader), GATEWAY)
+            .await
+            .expect("gateway fails back to first leader");
+        let term_c = link.term_floor();
+        assert!(term_c > term_b);
+        assert_eq!(link.welcome().leases_restored, 1);
+        assert_eq!(queue_ticket(&link, b"wait-1-c", Some(t1)).await, t1);
+        assert_eq!(queue_ticket(&link, b"wait-2-c", Some(t2)).await, t2);
+        assert!(reads(&leader, held_metric, 2.0).await);
+
+        // Part 2: abrupt lease loss via SIGSTOP -> standby takes over -> SIGCONT.
+        pause_replica(&leader, &lease).await;
+        wait_for_lead(&standby, term_c).await;
+        signal_pid(leader.pid(), "-CONT");
+        assert_eq!(
+            reads_within(&leader, held_metric, 0.0, Duration::from_secs(5)).await,
+            Ok(()),
+            "demoted leader retained held tickets after SIGSTOP/SIGCONT"
+        );
+
+        link.redial(dialed(&standby), GATEWAY)
+            .await
+            .expect("gateway connects after SIGSTOP takeover");
+        link.queue_frame(gateway_frame::Frame::Completed({
+            let mut built = proto::Completed::default();
+            built.lease_id = fill.id;
+            built.side = fill.side;
+            built.class = proto::completed::Class::Ok.into();
+            built
+        }));
+        wait_for_leases(&mut promoted, 0).await;
+        assert!(reads(&leader, held_metric, 0.0).await);
+        assert!(reads(&standby, held_metric, 0.0).await);
+
+        drop(link);
+        for replica in [&mut leader, &mut standby] {
+            replica.terminate().expect("stop signal");
+            let stopped = replica.exited().expect("clean exit");
+            assert!(stopped.success(), "a clean stop: {stopped}");
+        }
+    };
+    tokio::time::timeout(CASE, Box::pin(case))
+        .await
+        .expect("the case ends inside its outer bound");
 }

@@ -296,7 +296,7 @@ impl Records {
 /// change to the table changes these numbers and the test that pins them.
 pub(crate) mod layout {
     /// One candidate row, with the five affinity facts in it. The fields of
-    /// the engine's own row take 111 bytes WITHOUT them: the two numbers
+    /// the engine's own row take 119 bytes WITHOUT them: the two numbers
     /// are near by accident, each pinned in its own file, and nothing ties
     /// one to the other.
     pub(crate) const ROW: usize = 104;

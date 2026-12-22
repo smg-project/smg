@@ -44,7 +44,9 @@ from smg_grpc_servicer.kv_relay import Engine, relay
 from smg_grpc_servicer.load_record import (
     LoadSource,
     SnapshotLoadSource,
+    dp_rank_mask,
     engine_load_from,
+    stamp_dp_ranks,
     stream_load_records,
 )
 from smg_grpc_servicer.tokenizer_bundle import tokenizer_bundle, tokenizer_chunks
@@ -100,6 +102,7 @@ from smg_grpc_servicer.vllm.model_info import (
     model_facts,
     server_facts,
 )
+from smg_grpc_servicer.vllm.ready_capacity import install_ready_capacity_hook
 from smg_grpc_servicer.vllm.scheduler_loads import (
     build_loads_response,
     load_record_lookup,
@@ -119,6 +122,7 @@ from .mm_keys import (
 )
 
 install_launcher_switch()
+install_ready_capacity_hook()
 
 logger = init_logger(__name__)
 attach_vllm_logging()
@@ -1224,8 +1228,7 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
         if not response.loads:
             return None
         record = engine_load_from(response.loads[0], queued_token_work=self._loads is not None)
-        if "dp_rank_count" in record.DESCRIPTOR.fields_by_name:
-            record.dp_rank_count = len(ranks)
+        stamp_dp_ranks(record, ranks, dp_rank_mask(ranks))
         return record
 
     def _load_snapshot(self) -> LoadSource:

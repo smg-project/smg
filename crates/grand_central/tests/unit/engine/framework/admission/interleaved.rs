@@ -29,6 +29,10 @@ pub(crate) fn run_the_crossing_step() {
     }
 }
 
+pub(super) fn at_the_crossing(step: impl FnMut() + 'static) {
+    AT_THE_CROSSING.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
+
 /// One worker under `rules`, its list asked, leaked for a step that reads it.
 fn leaked(rules: Vec<LoadLimitRule>) -> (&'static Room, Instant) {
     let room: &'static Room = Box::leak(Box::new(room(rules, 1)));
@@ -58,13 +62,31 @@ fn a_send_of_another_size_than_its_pick_moves_the_tally_by_the_difference() {
     });
     let moved = room
         .admitted
-        .sent_booked(Key::Seed(1), FIRST, named, (of(61), None));
+        .sent_booked((0, Key::Seed(1)), FIRST, named, (of(61), None));
     drop(BETWEEN.with(RefCell::take));
     assert!(moved, "the part stood on the worker it went to");
     let most = seen.borrow().iter().copied().max();
     assert!(most.is_some_and(|most| most <= 61), "read inside: {seen:?}");
-    assert_eq!(member.load.on.read(), (1, 61, 0));
+    assert_eq!(member.load.on.read(), (1, 61, 61));
     assert!(room.load_limits.open(), "61 of 100");
+}
+
+#[test]
+fn unsized_booking_and_send_record_full_prompt_as_left_on_first_pool() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 500.0, Some(&tally));
+    let (room, _) = leaked(vec![rule]);
+    let of = |tokens| Part {
+        tokens,
+        uncached: 0,
+    };
+    assert!(room.pick(1, 0, of(200)));
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("member");
+    assert_eq!(member.load.on.read(), (1, 200, 200));
+    assert_eq!(member.left_of(of(150), Some(50)), 150);
 }
 
 #[test]

@@ -60,12 +60,12 @@ fn a_shadow_beside_a_request_match_decides_behind_the_requests_its_canary_leaves
 #[test]
 fn a_canary_draws_a_session_by_its_key_where_another_binding_names_a_shadow() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{"headers":["x-talk"]},
+        "view":{"headers":["x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},
         "profiles":{
           "next":{"filter":["healthy"],"pick":"random"},
           "turns":{"filter":["healthy"],"pick":"round-robin"},
           "twin":{"filter":["healthy"],"pick":"round-robin"}},
-        "sessions":{"sticky":{"sticky_header":"x-talk"}},
+        "sessions":{"sticky":{}},
         "bindings":[
           {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"turns",
            "sessions":"sticky",
@@ -162,11 +162,11 @@ fn a_request_beside_a_shadowed_binding_is_named_its_holders_by_its_own_word() {
 #[test]
 fn a_shadow_beside_a_key_and_a_rule_is_counted_for_each_request_of_its_binding() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
-        "view":{"headers":["x-talk"]},
+        "view":{"headers":["x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},
         "profiles":{
           "turns":{"filter":["healthy"],"pick":"round-robin"},
           "twin":{"filter":["healthy"],"pick":"round-robin"}},
-        "sessions":{"sticky":{"sticky_header":"x-talk","ttl_s":600}},
+        "sessions":{"sticky":{"ttl_s":600}},
         "bindings":[
           {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"turns",
            "sessions":"sticky",
@@ -187,7 +187,7 @@ fn a_shadow_beside_a_key_and_a_rule_is_counted_for_each_request_of_its_binding()
     let short = host.four(7, &talk);
     assert!(moved(&short), "{short:?}");
     for (_, key, at) in short {
-        assert_eq!((key, at), (None, Some(1)));
+        assert_eq!((key.as_deref(), at), (Some("t-1"), Some(1)));
     }
     assert_eq!(shadowed(), 5);
     assert_eq!(engine.shadow_kinds(1), [0; 4]);

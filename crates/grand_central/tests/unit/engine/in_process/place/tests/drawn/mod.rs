@@ -14,6 +14,7 @@ use crate::{
         in_process::{document::SingleFirst, single::tests::engines},
     },
     tracking::lease::TransportClass,
+    Draw,
 };
 
 mod by_request;
@@ -517,4 +518,129 @@ fn a_stage_that_panics_in_the_draw_costs_its_request_alone() {
         "{refused:?}"
     );
     assert_eq!(engine.faults(), 1);
+}
+
+#[derive(Debug)]
+struct Seeded;
+
+impl Lifecycle for Seeded {}
+
+impl Scorer for Seeded {
+    fn name(&self) -> &'static str {
+        "seeded"
+    }
+
+    fn score(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        out: &mut [f32],
+    ) -> TieBand {
+        let mut draw = Draw::for_stage(facts.seed, self.name());
+        let pick = draw.below(3);
+        for (&row, slot) in kept.iter().zip(out.iter_mut()) {
+            let even = candidates[row as usize].position.is_multiple_of(2);
+            *slot = match pick {
+                0 => f32::from(u8::from(even)),
+                1 => f32::from(u8::from(!even)),
+                _ => 0.5,
+            };
+        }
+        TieBand::NORMALIZED
+    }
+
+    fn row_wise(&self) -> bool {
+        true
+    }
+
+    fn reads_request(&self) -> bool {
+        false
+    }
+}
+
+fn seeded_engine(two_scorers: bool) -> &'static InProcess {
+    let mut stages = StageRegistry::builtin();
+    stages
+        .scorer("seeded", || Box::new(Seeded))
+        .expect("a free name");
+    let mut document = stock();
+    let profile = document
+        .profiles
+        .get_mut("power_of_two")
+        .expect("the preset's profile");
+    profile.score = if two_scorers {
+        vec!["seeded".into(), "least-load".into()]
+    } else {
+        vec!["seeded".into()]
+    };
+    let applied = AppliedSpec::validate_in(&document, &stages, &[]).expect("validates");
+    hosted(InProcess::new(applied))
+}
+
+#[test]
+fn a_seed_reading_scorer_matches_the_ordinary_draw_across_pool_sizes() {
+    use crate::engine::{
+        decision::LiftedVeto,
+        records::{pick_drawn, Live},
+    };
+
+    for two_scorers in [false, true] {
+        let engine = seeded_engine(two_scorers);
+        if two_scorers {
+            assert_eq!(first_under(engine), SingleFirst::Drawn);
+        }
+        for size in [2usize, 8, 16, 64] {
+            let list = pool(size);
+            let members = PublishedList::with_summary(
+                Arc::clone(&list),
+                smg_worker::runtime::PoolRoutingSummary::from_workers(&list),
+            );
+            let loaded = engine.loaded();
+            let spec = &loaded.document.spec;
+            let own = loaded.members_of(members.lent());
+            let (profile, _) = own.alone(spec, MODEL).expect("the list's word");
+            let records = own.records(spec, &loaded.clock);
+            let request = stated(&members, Prompt::NONE);
+            let call = Call::default();
+            let made = Made::asked(loaded, &request, &call);
+            let plain = made.plain().expect("a plain request");
+            for seed in 0..128u64 {
+                let now = Instant::now();
+                let mut direct = made.bare(plain, seed).facts;
+                let live = Live::of_front(spec.engine(), &loaded.clock, now, None, None)
+                    .turning(&own.rotation.0);
+                direct.now_micros = live.now_micros();
+                let fast = pick_drawn(
+                    spec.engine(),
+                    records,
+                    profile,
+                    own.workers(),
+                    &live,
+                    &mut direct,
+                )
+                .expect("fast draw succeeds");
+                assert_eq!(direct.seed, seed, "entry seed restored by pick_drawn");
+                let mut facts = made.bare(plain, seed).facts;
+                let drawn = loaded.place_drawn(own, profile, &mut facts, now);
+                assert_eq!(facts.seed, seed, "entry seed restored");
+                assert_eq!(
+                    drawn,
+                    Ok((fast, LiftedVeto::None)),
+                    "two_scorers={two_scorers} size={size} seed={seed}"
+                );
+                let mut whole = None;
+                loaded.decide_bare_at(&made, plain, own, seed, now, &mut whole);
+                let (bare, _) = whole.expect("the decision");
+                let ordinary = picked(&bare.decision).and_then(|pick| {
+                    let first = pick.targets.first().ok_or(Unplaced::NoWorkers)?;
+                    Ok((*first, pick.trace.lifted))
+                });
+                assert_eq!(
+                    drawn, ordinary,
+                    "two_scorers={two_scorers} size={size} seed={seed}"
+                );
+            }
+        }
+    }
 }

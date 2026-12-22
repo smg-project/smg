@@ -12,12 +12,15 @@ use std::{
 
 use smg_worker::load::state::LoadSnapshot;
 
+#[cfg(feature = "follower")]
+use super::overlap::ToldBlockSizes;
 use super::{
     document::InForce,
     hold,
     made::{first_ask, Made},
-    pair::PairLists,
+    pair::{self, PairLists},
     request::PlaceRequest,
+    short_eq::eq as str_eq,
     tickets::{Rooms, TRUED_UP},
     Asker, InProcess, Loaded, PoolMembers,
 };
@@ -35,7 +38,7 @@ use crate::{
         view::{Phase, RequestFacts, WireModes},
         HeldDecision,
     },
-    tracking::lease::{Said, Side},
+    tracking::lease::Said,
 };
 
 /// `None` where no binding of the model names an admission that is on.
@@ -115,7 +118,7 @@ impl PoolMembers {
             Some(found) => found,
             None => self.load_limits_first(own, (model, phase), pool, loads, now)?,
         };
-        let (load_limits, every) = word.as_ref().filter(|_| **named == *model)?;
+        let (load_limits, every) = word.as_ref().filter(|_| str_eq(named, model))?;
         Some((load_limits, *every))
     }
 
@@ -166,7 +169,7 @@ impl PoolMembers {
         let Some(admitted) = engine.admitted() else {
             return (None, false);
         };
-        let Some((admission, every, labels)) = engine.admission_for(model, phase) else {
+        let Some((admission, every, catches, labels)) = engine.admission_for(model, phase) else {
             return (None, false);
         };
         // An empty pool has no verdicts. Only a scheduler needs its membership.
@@ -180,7 +183,7 @@ impl PoolMembers {
         let cut = records.carrying(labels);
         let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
         let woke = admitted.staffed_into(&load_limits, pool, list, loads, (&own.clock, now), drops);
-        (Some((load_limits, every)), woke)
+        (Some((load_limits, every && catches)), woke)
     }
 
     /// The byte is of the list's first model: a gateway's list is one model's.
@@ -276,6 +279,7 @@ impl<'d> Loaded<'_, 'd> {
         pools: &[&'m PoolMembers],
         loads: Option<&Arc<LoadSnapshot>>,
         now: Instant,
+        first: bool,
     ) -> Option<Verdicts<'m>> {
         let spec = &self.document.spec;
         if spec.engine().seat_flags() & ADMISSIONS == 0
@@ -286,7 +290,12 @@ impl<'d> Loaded<'_, 'd> {
         let (admitted, limits) = self.worker_limits(facts, pools, loads, now)?;
         let reserved = facts.attempt == 0 && self.reserved(limits.number());
         let band = (!reserved).then_some(facts.priority);
-        Some(admitted.verdicts(limits, band))
+        let shut = first
+            && facts.attempt == 0
+            && !limits.scheduled()
+            && limits.before_count()
+            && !limits.open();
+        Some(admitted.verdicts(limits, band).shut(shut))
     }
 
     fn worker_limits<'m>(
@@ -774,7 +783,7 @@ pub(super) fn pair_unleased_keeping(
 }
 
 #[inline(always)]
-fn pair_sides<'m>(
+pub(super) fn pair_sides<'m>(
     own: Loaded<'_, '_>,
     lists: &PairLists<'m>,
     wires: WireModes,
@@ -951,6 +960,35 @@ impl InProcess {
         self.hosts.store(hosts.get(), Release);
     }
 
+    // Serializes hashing-cell binding, generation checks, and `hosts` stores with claim and retire.
+    #[cfg(feature = "follower")]
+    pub(crate) fn claim_hosts_writer(&self, told: Arc<ToldBlockSizes>) -> u64 {
+        let mut generation = self.hosts_generation.lock();
+        self.affinity.set_told_block_sizes(told);
+        *generation += 1;
+        *generation
+    }
+
+    #[cfg(feature = "follower")]
+    pub(crate) fn retire_hosts_writer(&self, generation: u64) {
+        let mut current = self.hosts_generation.lock();
+        if *current == generation {
+            *current += 1;
+        }
+    }
+
+    #[cfg(feature = "follower")]
+    pub(crate) fn set_hosts_for(&self, generation: u64, hosts: Option<NonZeroU32>) -> bool {
+        let current = self.hosts_generation.lock();
+        if *current != generation {
+            return false;
+        }
+        if let Some(hosts) = hosts {
+            self.set_hosts(hosts);
+        }
+        true
+    }
+
     /// The answer turns `false` at the engine's next upkeep after the first count, not at the call.
     #[must_use]
     pub fn awaits_hosts(&self) -> bool {
@@ -978,6 +1016,15 @@ impl InProcess {
         if admitted.is_some_and(|admitted| admitted.takes_owed()) {
             self.woken(document);
         }
+        if admitted.is_some() && document.applied != self.applied.load(Acquire) {
+            self.wake_in_force();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wake_in_force(&self) {
+        (self.in_flight_wake.0)();
     }
 
     /// A release, a prefill ending before decode, or a dispatch that revises a
@@ -988,8 +1035,9 @@ impl InProcess {
         self.told_of(sends, sends, held, said);
         let frees = match said {
             Said::Released(..) => true,
-            Said::Completed(ended) => ended.side == Side::Prefill,
-            Said::Dispatched(..) => sends.admitted().is_some_and(|admitted| admitted.holds()),
+            Said::Completed(_) | Said::Dispatched(..) => {
+                sends.admitted().is_some_and(|admitted| admitted.holds())
+            }
         };
         if frees {
             self.wake_owed(document);
@@ -1002,14 +1050,15 @@ impl InProcess {
     #[inline(never)]
     fn woken(&self, document: &InForce) {
         let now = tokio::time::Instant::now().into_std();
-        self.tickets.reported(document, now);
+        pair::keeping_turns(document.spec.engine(), || self.tickets.woken(document, now));
     }
 
     #[cold]
     #[inline(never)]
     pub(super) fn wake_one(&self, document: &InForce, room: &Arc<LoadLimits>, model: &str) {
         let now = tokio::time::Instant::now().into_std();
-        self.tickets.wake_one((room, model), document, now);
+        let wake = || self.tickets.wake_one((room, model), document, now);
+        pair::keeping_turns(document.spec.engine(), wake);
     }
 }
 

@@ -30,7 +30,7 @@ const SAMPLED_ZERO_AT_REST: [&str; 2] = ["smg_scheduler_inflight", "smg_schedule
 /// Equals `Class::ALL` in `model_gateway/src/middleware/scheduler/class.rs`.
 const SCHEDULER_CLASSES: [&str; 4] = ["bulk", "default", "interactive", "system"];
 const LOAD_LIMIT_USE: &str = "smg_policy_admission_load_limit_use_ratio";
-/// Workers counted by a load limit: zero means stale reports, where use ratio reads 1.
+/// Workers counted by a load limit: where it counts none, the use ratio reads 1.
 const LOAD_LIMIT_WORKERS: &str = "smg_policy_admission_load_limit_workers";
 const ANSWERED: &str = "smg_http_responses_total";
 const CHAT: &str = "/v1/chat/completions";
@@ -362,10 +362,11 @@ pub struct Series {
 impl Series {
     fn is(&self, sample: &Sample) -> bool {
         sample.name == self.gauge
-            && sample
-                .labels
-                .get(self.label)
-                .is_some_and(|value| value.trim_end_matches('/') == self.value)
+            && sample.labels.get(self.label).is_some_and(|value| {
+                let value = value.trim_end_matches('/');
+                value == self.value
+                    || (self.label == "worker" && crate::bed::strip_dp_rank(value) == self.value)
+            })
     }
 }
 
@@ -383,7 +384,78 @@ fn placed_since_registration(seen: &Seen, worker: &Worker, counted: u64) -> bool
         .copied()
         .unwrap_or(0)
         .saturating_sub(own_before);
-    since > own_since
+    if seen.stopped_gateways.is_empty() {
+        return since > own_since;
+    }
+    let (after, replace_at) = seen
+        .replaced_at
+        .get(&worker.name)
+        .copied()
+        .unwrap_or((0, Duration::ZERO));
+    let default_gw = seen.gateways.first().map_or("gateway", String::as_str);
+    let booked_row = Series {
+        gauge: BOOKED,
+        label: "worker",
+        value: worker.url.clone(),
+    };
+    let has_booked = |page: &[Sample]| page.iter().any(|s| booked_row.is(s));
+    let include_send = |idx: usize, entry: &crate::receipts::Sent| {
+        if entry.to.as_deref().is_some_and(|to| to != worker.name) {
+            return false;
+        }
+        idx >= after
+            || (entry.open
+                && !seen
+                    .open_ended
+                    .get(&entry.send)
+                    .and_then(|slots| slots.get(entry.number as usize))
+                    .copied()
+                    .flatten()
+                    .is_some_and(|at| at <= replace_at))
+    };
+    let stopped_owned = |idx: usize| -> bool {
+        let Some(sent) = seen.receipts.sent.get(idx) else {
+            return false;
+        };
+        if sent.to.is_some() {
+            return false;
+        }
+        let gw = sent.via.as_deref().unwrap_or(default_gw);
+        seen.stopped_gateways
+            .iter()
+            .find(|sg| sg.name == gw && idx < sg.sent_end)
+            .is_some_and(|sg| has_booked(&sg.page))
+    };
+    let mut pre = std::collections::HashMap::<&crate::receipts::Receipt, usize>::new();
+    for r in worker.prior_receipts_before_registration() {
+        *pre.entry(r).or_insert(0) += 1;
+    }
+    let mut take_pre = |r: &crate::receipts::Receipt| {
+        let Some(n) = pre.get_mut(r) else {
+            return false;
+        };
+        *n -= 1;
+        if *n == 0 {
+            pre.remove(r);
+        }
+        true
+    };
+    let mut stopped = 0_u64;
+    for (idx, entry) in seen.receipts.sent.iter().enumerate() {
+        let owned = include_send(idx, entry) && stopped_owned(idx);
+        for r in seen.receipts.receipts_of_sent(idx) {
+            if r.worker == worker.name && !take_pre(r) && owned {
+                stopped = stopped.saturating_add(1);
+            }
+        }
+    }
+    stopped = stopped.saturating_add(seen.receipts.count_unmatched_where(
+        &worker.name,
+        include_send,
+        |r| !take_pre(r),
+        stopped_owned,
+    ));
+    since > own_since.saturating_add(stopped)
 }
 
 fn holding(spec: &Value) -> impl Iterator<Item = Series> + '_ {
@@ -473,7 +545,7 @@ pub fn credits_at_rest(credits: &[CreditLimit], page: &[Sample]) -> Vec<String> 
                 "nothing held at rest: the page shows no `{LOAD_LIMIT_WORKERS}` for {:?}",
                 row.labels
             )),
-            // With zero counted workers (stale reports), Grand Central writes use_ratio = 1.
+            // With zero counted workers, Grand Central writes use_ratio = 1.
             Some(workers) if workers.value == 0.0 => {}
             Some(_) if row.value != 0.0 => findings.push(format!(
                 "nothing held at rest: `{LOAD_LIMIT_USE}` {:?} reads {} once every request ended",
@@ -548,6 +620,15 @@ fn sent_by_gateway(cell: &Cell) -> BTreeMap<String, u64> {
     let mut counts: BTreeMap<String, u64> = gateways.iter().map(|name| (name.clone(), 0)).collect();
     let default = gateways.first().map(String::as_str);
     for step in &cell.script {
+        if let Step::Kill(crate::cell::Kill::Process(name))
+        | Step::Restart(name)
+        | Step::Replace(name) = step
+        {
+            if let Some(count) = counts.get_mut(name) {
+                *count = 0;
+            }
+            continue;
+        }
         let Step::Send(send) = step else { continue };
         if send.to.is_some() || !counted(send.path.as_deref().unwrap_or(CHAT)) {
             continue;

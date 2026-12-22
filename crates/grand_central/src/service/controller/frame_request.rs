@@ -27,6 +27,7 @@ pub(crate) struct FrameRequest<'a, const UNKEYED: bool = false, const NAMES_DECO
     stalled: &'a [u32],
     held: &'a [u32],
     ring: Option<&'a dyn LentRing>,
+    held_tokens: u32,
 }
 
 impl<'a> FrameRequest<'a> {
@@ -49,6 +50,7 @@ impl<'a> FrameRequest<'a> {
             stalled: &[],
             held: &[],
             ring: None,
+            held_tokens: 0,
         }
     }
 
@@ -100,6 +102,14 @@ impl<'a> FrameRequest<'a> {
     }
 
     #[must_use]
+    pub(crate) fn estimated(self, held_tokens: u32) -> Self {
+        Self {
+            held_tokens,
+            ..self
+        }
+    }
+
+    #[must_use]
     pub(crate) fn naming_entry(self, depth: usize, block: u32) -> EntryRequest<'a> {
         EntryRequest {
             request: self,
@@ -120,6 +130,7 @@ impl<'a> FrameRequest<'a> {
             stalled,
             held,
             ring,
+            held_tokens,
         } = self;
         FrameRequest {
             frame,
@@ -131,6 +142,7 @@ impl<'a> FrameRequest<'a> {
             stalled,
             held,
             ring,
+            held_tokens,
         }
     }
 }
@@ -143,7 +155,9 @@ impl<const UNKEYED: bool, const NAMES_DECODE: bool> RequestMaker
     }
 
     fn make<'w>(&'w self, spec: &'w AppliedSpec) -> Request<'w> {
-        self.made(self.frame.hashes_read(spec))
+        let mut made = self.made(self.frame.hashes_read(spec));
+        made.facts.held_tokens = self.held_tokens;
+        made
     }
 
     fn loads(&self) -> Option<&Arc<LoadSnapshot>> {

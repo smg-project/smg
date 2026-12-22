@@ -292,6 +292,7 @@ fn passing_probe(worker_id: WorkerId, worker: &Arc<dyn Worker>) -> ProbeCompleti
         expected_revision: worker.revision(),
         launched_status: WorkerStatus::NotReady,
         probe_result: Ok(()),
+        http2_downgraded: false,
     }
 }
 
@@ -647,6 +648,7 @@ async fn a_worker_that_fails_under_a_removal_scope_is_handed_over_by_id_and_revi
             url: worker.url().to_string(),
             reason: "refused".to_string(),
         }),
+        http2_downgraded: false,
     };
 
     for _ in 1..10 {
@@ -972,6 +974,7 @@ async fn a_failed_mesh_import_under_removal_keeps_its_probe_slot() {
     let mut probes: ProbeFutures = FuturesUnordered::new();
     let removals = queue_due_probes(
         &registry,
+        None,
         &config,
         &mut next_check,
         &mut in_flight,
@@ -2432,6 +2435,7 @@ async fn test_removal_candidate_strips_dp_rank_suffix() {
 
     let removals = queue_due_probes(
         &registry,
+        None,
         &config_removing(UnhealthyRemovalScope::AllLocal),
         &mut next_check,
         &mut in_flight,
@@ -2464,6 +2468,7 @@ async fn a_worker_left_out_of_a_full_probe_round_is_probed_in_the_next() {
     let first_round = start + Duration::from_secs(1);
     let removals = queue_due_probes(
         &registry,
+        None,
         &config,
         &mut next_check,
         &mut in_flight,
@@ -2477,6 +2482,7 @@ async fn a_worker_left_out_of_a_full_probe_round_is_probed_in_the_next() {
     let second_round = first_round + Duration::from_secs(60);
     let removals = queue_due_probes(
         &registry,
+        None,
         &config,
         &mut next_check,
         &mut in_flight,
@@ -2515,6 +2521,7 @@ async fn the_discovery_default_removes_only_the_discovered_failed_worker() {
     let mut probes: ProbeFutures = FuturesUnordered::new();
     let removals = queue_due_probes(
         &registry,
+        None,
         &config_removing(UnhealthyRemovalScope::DiscoveryOwned),
         &mut next_check,
         &mut in_flight,
@@ -2919,6 +2926,7 @@ async fn a_pending_worker_that_never_passes_fails_at_the_cap_through_its_probes_
             url: worker.url().to_string(),
             reason: "refused".to_string(),
         }),
+        http2_downgraded: false,
     };
 
     for probe in 1..10 {
@@ -2958,6 +2966,7 @@ async fn test_apply_probe_completion_discards_stale_probe_after_replace() {
             url: worker.url().to_string(),
             reason: "stale probe".to_string(),
         }),
+        http2_downgraded: false,
     };
 
     let replacement = make_worker("http://w:1", 1, 1);
@@ -3112,6 +3121,7 @@ async fn a_replacement_during_probe_queue_is_not_admitted_by_the_replaced_worker
     let mut probes: ProbeFutures = FuturesUnordered::new();
     let removals = queue_due_probes(
         &registry,
+        None,
         &test_config(),
         &mut next_check,
         &mut in_flight,
@@ -3191,6 +3201,7 @@ async fn a_failed_mesh_import_claimed_during_probe_queue_is_not_queued_for_stale
     let mut probes: ProbeFutures = FuturesUnordered::new();
     let removals = queue_due_probes(
         &registry,
+        None,
         &config,
         &mut next_check,
         &mut in_flight,
@@ -3980,6 +3991,27 @@ struct FlushGate {
     release: watch::Receiver<bool>,
 }
 
+impl FlushGate {
+    async fn pass(&self) {
+        self.pass_counting(None).await;
+    }
+
+    async fn pass_counting(&self, transport_in_flight: Option<&AtomicUsize>) {
+        if let Some(counter) = transport_in_flight {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+        let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(now, Ordering::SeqCst);
+        self.entered.send_modify(|n| *n += 1);
+        let mut release = self.release.clone();
+        let _ = release.wait_for(|&go| go).await;
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        if let Some(counter) = transport_in_flight {
+            counter.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
 /// An engine connection that carries the admin calls and counts the cache flushes it is
 /// asked for. Each flush fails with `status` when it is set; otherwise the first
 /// `timed_out` of them time out, and each later one passes.
@@ -4028,12 +4060,7 @@ impl EngineConnection for FlushedEngine {
 
     async fn flush_cache(&self, _timeout_s: f32) -> Result<AdminAnswer, tonic::Status> {
         if let Some(gate) = &self.gate {
-            let now = gate.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-            gate.peak.fetch_max(now, Ordering::SeqCst);
-            gate.entered.send_modify(|n| *n += 1);
-            let mut release = gate.release.clone();
-            let _ = release.wait_for(|&go| go).await;
-            gate.in_flight.fetch_sub(1, Ordering::SeqCst);
+            gate.pass().await;
         }
         let n = self.flushes.fetch_add(1, Ordering::SeqCst);
         if let Some(status) = &self.status {
@@ -4076,7 +4103,7 @@ impl EngineConnection for FlushedEngine {
     }
 }
 
-fn shared_zmq_slot(engine: &FlushedEngine) -> Arc<EngineConnectionCache> {
+fn shared_zmq_slot<E: EngineConnection + Clone>(engine: &E) -> Arc<EngineConnectionCache> {
     let connection: Arc<dyn EngineConnection> = Arc::new(engine.clone());
     Arc::new(EngineConnectionCache::new(tokio::sync::OnceCell::from(
         connection,
@@ -4097,7 +4124,7 @@ fn zmq_rank_workers_on(base: &str, shared: &Arc<EngineConnectionCache>) -> [Arc<
 
 /// The two rank workers of the ZMQ engine at `base`, with the one connection `engine`
 /// between them, as a registration builds them.
-fn zmq_rank_workers(base: &str, engine: &FlushedEngine) -> [Arc<dyn Worker>; 2] {
+fn zmq_rank_workers<E: EngineConnection + Clone>(base: &str, engine: &E) -> [Arc<dyn Worker>; 2] {
     zmq_rank_workers_on(base, &shared_zmq_slot(engine))
 }
 
@@ -5460,6 +5487,129 @@ fn fleet_loads_omits_verdict_excluded_ranks_across_json_round_trip() {
     assert_eq!(decoded.loads[0].num_waiting_reqs, 0);
 }
 
+#[test]
+fn fleet_loads_rebases_prefill_work_to_now() {
+    let registry = WorkerRegistry::new();
+    registry.register(make_worker("http://w:1", 1, 1)).unwrap();
+
+    let now = std::time::Instant::now();
+    let report_sampled_at = now - Duration::from_secs(6);
+    let row0_sampled_at = now - Duration::from_secs(1);
+    let mut report = load_report(&[(0, 1, 0, 0.2), (1, 1, 0, 0.3)]);
+    report.sampled_at = Some(report_sampled_at);
+    report.loads[0].sampled_at = Some(row0_sampled_at);
+    report.loads[0].estimated_running_prefill_tokens = Some(1_000.0);
+    report.loads[0].estimated_prefill_token_rate = Some(200.0);
+    report.loads[1].sampled_at = None;
+    report.loads[1].estimated_running_prefill_tokens = Some(400.0);
+    report.loads[1].estimated_prefill_token_rate = Some(200.0);
+
+    let snapshot = LoadSnapshot::from_loads_for_test(vec![("http://w:1".to_string(), report)]);
+    let body = WorkerManager::fleet_loads(&registry, &snapshot, None, "smg-1.2.3");
+
+    let common_now = body
+        .sampled_at
+        .expect("fleet response stamped at rebase time");
+    let json = serde_json::to_string(&body).expect("serialize");
+    let decoded: WorkerLoadResponse = serde_json::from_str(&json).expect("deserialize");
+    let rank0 = decoded.loads[0]
+        .estimated_running_prefill_tokens
+        .expect("rank 0 prefill work");
+    let expected_rank0 =
+        (1_000.0 - 200.0 * common_now.duration_since(row0_sampled_at).as_secs_f64()).max(0.0);
+    assert!(
+        rank0 > 0.0 && (rank0 - expected_rank0).abs() < 1e-6,
+        "rank 0 prefill work must decay from row.sampled_at to now (got {rank0}, expected {expected_rank0})"
+    );
+    assert_eq!(
+        decoded.loads[1].estimated_running_prefill_tokens,
+        Some(0.0),
+        "rank 1 prefill work must decay from report.sampled_at to 0"
+    );
+
+    assert_eq!(body.loads[0].sampled_at, Some(common_now));
+    assert_eq!(body.loads[1].sampled_at, Some(common_now));
+}
+
+#[test]
+fn fleet_loads_advances_kept_token_ages_when_restamping() {
+    let registry = WorkerRegistry::new();
+    registry.register(make_worker("http://w:1", 1, 1)).unwrap();
+
+    let now = std::time::Instant::now();
+    let report_sampled_at = now - Duration::from_millis(2_500);
+    let row0_sampled_at = now - Duration::from_millis(1_250);
+    let mut report = load_report(&[(0, 1, 0, 0.2), (1, 1, 0, 0.3)]);
+    report.sampled_at = Some(report_sampled_at);
+    report.loads[0].sampled_at = Some(row0_sampled_at);
+    report.loads[0].kept_used_tokens_age_ms = Some(150);
+    report.loads[0].kept_total_tokens_age_ms = Some(u32::MAX - 50);
+    report.loads[0].values = vec![
+        crate::worker::NamedValue {
+            name: Arc::from("kv_hit_rate"),
+            unit: Arc::from("ratio"),
+            value: 0.75,
+            age_ms: Some(30),
+        },
+        crate::worker::NamedValue {
+            name: Arc::from("queue_depth"),
+            unit: Arc::from("requests"),
+            value: 2.0,
+            age_ms: None,
+        },
+    ];
+    report.loads[1].sampled_at = None;
+    report.loads[1].kept_used_tokens_age_ms = None;
+    report.loads[1].kept_total_tokens_age_ms = Some(25);
+
+    let snapshot = LoadSnapshot::from_loads_for_test(vec![("http://w:1".to_string(), report)]);
+    let body = WorkerManager::fleet_loads(&registry, &snapshot, None, "smg-1.2.3");
+
+    let common_now = body
+        .sampled_at
+        .expect("fleet response stamped at rebase time");
+    let ceil_ms = |from| {
+        u32::try_from(
+            common_now
+                .saturating_duration_since(from)
+                .as_nanos()
+                .div_ceil(1_000_000),
+        )
+        .unwrap_or(u32::MAX)
+    };
+    let elapsed0 = ceil_ms(row0_sampled_at);
+    let elapsed1 = ceil_ms(report_sampled_at);
+
+    assert_eq!(
+        body.loads[0].kept_used_tokens_age_ms,
+        Some(150 + elapsed0),
+        "rank 0 kept used age must advance from row.sampled_at"
+    );
+    assert_eq!(
+        body.loads[0].kept_total_tokens_age_ms,
+        Some(u32::MAX),
+        "rank 0 kept total age must saturate at u32::MAX"
+    );
+    assert_eq!(
+        body.loads[0].values[0].age_ms,
+        Some(30 + elapsed0),
+        "rank 0 named value age_ms must advance from row.sampled_at"
+    );
+    assert_eq!(
+        body.loads[0].values[1].age_ms, None,
+        "absent named value age_ms must stay None"
+    );
+    assert_eq!(
+        body.loads[1].kept_used_tokens_age_ms, None,
+        "absent kept age must stay None"
+    );
+    assert_eq!(
+        body.loads[1].kept_total_tokens_age_ms,
+        Some(25 + elapsed1),
+        "rank 1 kept total age must advance from report.sampled_at"
+    );
+}
+
 #[tokio::test]
 async fn test_profile_all_over_a_mixed_fleet_counts_the_failed() {
     let url_ok = spawn_admin_stub(StatusCode::OK).await;
@@ -5775,6 +5925,572 @@ async fn test_profile_all_url_filter_without_match() {
     assert!(result.message.contains("No worker matching"));
 }
 
+#[derive(Clone, Debug, Default)]
+struct ProfiledEngine {
+    starts: Arc<AtomicUsize>,
+    stops: Arc<AtomicUsize>,
+    last_options: Arc<parking_lot::Mutex<Option<ProfileOptions>>>,
+    fail_first_start: bool,
+    fail_first_stop_answer: bool,
+    gate: Option<Arc<FlushGate>>,
+    transport_in_flight: Option<Arc<AtomicUsize>>,
+}
+
+impl ProfiledEngine {
+    fn starts(&self) -> usize {
+        self.starts.load(Ordering::SeqCst)
+    }
+
+    fn stops(&self) -> usize {
+        self.stops.load(Ordering::SeqCst)
+    }
+
+    async fn pass_gate(&self) {
+        if let Some(gate) = &self.gate {
+            gate.pass_counting(self.transport_in_flight.as_deref())
+                .await;
+        }
+    }
+}
+
+#[async_trait]
+impl EngineConnection for ProfiledEngine {
+    fn carries_admin_calls(&self) -> bool {
+        true
+    }
+
+    fn is_alive(&self) -> bool {
+        true
+    }
+
+    async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+        unasked()
+    }
+
+    async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+        unasked()
+    }
+
+    async fn flush_cache(&self, _timeout_s: f32) -> Result<AdminAnswer, tonic::Status> {
+        unasked()
+    }
+
+    async fn start_profile(&self, options: &ProfileOptions) -> Result<AdminAnswer, tonic::Status> {
+        self.pass_gate().await;
+        *self.last_options.lock() = Some(options.clone());
+        let n = self.starts.fetch_add(1, Ordering::SeqCst);
+        if self.fail_first_start && n == 0 {
+            return Err(tonic::Status::deadline_exceeded("profile start timed out"));
+        }
+        Ok(AdminAnswer {
+            success: true,
+            message: String::new(),
+        })
+    }
+
+    async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
+        self.pass_gate().await;
+        let n = self.stops.fetch_add(1, Ordering::SeqCst);
+        if self.fail_first_stop_answer && n == 0 {
+            return Ok(AdminAnswer {
+                success: false,
+                message: "profiler is not running".to_string(),
+            });
+        }
+        Ok(AdminAnswer {
+            success: true,
+            message: String::new(),
+        })
+    }
+
+    async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+        unasked()
+    }
+
+    async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+        unasked()
+    }
+
+    async fn subscribe_kv_events(
+        &self,
+        _start_seq: u64,
+    ) -> Result<tonic::Streaming<crate::common_proto::KvEventBatch>, tonic::Status> {
+        unasked()
+    }
+
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
+        unasked()
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test stub server lives for the duration of the test process"
+)]
+async fn a_fleet_profile_asks_a_shared_zmq_connection_once_and_names_each_rank_worker() {
+    let http_starts = Arc::new(AtomicUsize::new(0));
+    let http_stops = Arc::new(AtomicUsize::new(0));
+    let (hs, ht) = (Arc::clone(&http_starts), Arc::clone(&http_stops));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = listener.local_addr().unwrap();
+    let app = axum::Router::new()
+        .route(
+            "/start_profile",
+            axum::routing::post(move || {
+                let c = Arc::clone(&hs);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }),
+        )
+        .route(
+            "/stop_profile",
+            axum::routing::post(move || {
+                let c = Arc::clone(&ht);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }),
+        );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let http_url = format!("http://{http_addr}");
+
+    let shared = [ProfiledEngine::default(), ProfiledEngine::default()];
+    let grpc_own = [ProfiledEngine::default(), ProfiledEngine::default()];
+    let cred_base = "tcp://user:profsecret@10.0.0.1:5555?token=qprof";
+    let registry = WorkerRegistry::new();
+    for (engine, base) in shared.iter().zip(["ipc:///tmp/prof-a", cred_base]) {
+        for worker in zmq_rank_workers(base, engine) {
+            registry.register(worker).unwrap();
+        }
+    }
+    for (idx, engine) in grpc_own.iter().enumerate() {
+        let worker = BasicWorkerBuilder::new(format!("grpc://engine-{idx}:9000"))
+            .connection_mode(ConnectionMode::Grpc)
+            .engine_connection(engine.clone())
+            .build();
+        registry.register(Arc::new(worker)).unwrap();
+    }
+    registry.register(make_worker(&http_url, 1, 1)).unwrap();
+
+    let options = ProfileOptions {
+        output_dir: Some("/tmp/trace".to_string()),
+        num_steps: Some(4),
+        profile_by_stage: true,
+        ..Default::default()
+    };
+    let mut expected = vec![
+        "ipc:///tmp/prof-a@0".to_string(),
+        "ipc:///tmp/prof-a@1".to_string(),
+        "tcp://***@10.0.0.1:5555@0".to_string(),
+        "tcp://***@10.0.0.1:5555@1".to_string(),
+        "grpc://engine-0:9000".to_string(),
+        "grpc://engine-1:9000".to_string(),
+        http_url,
+    ];
+    expected.sort();
+
+    let started = WorkerManager::start_profile_all(&registry, &options, None).await;
+    assert_eq!(
+        (
+            [shared[0].starts(), shared[1].starts()],
+            [grpc_own[0].starts(), grpc_own[1].starts()],
+            http_starts.load(Ordering::SeqCst),
+        ),
+        ([1, 1], [1, 1], 1),
+        "each shared ZMQ connection must receive one start_profile call"
+    );
+    for engine in &shared {
+        let seen = engine
+            .last_options
+            .lock()
+            .clone()
+            .expect("options recorded");
+        assert_eq!(seen.output_dir.as_deref(), Some("/tmp/trace"));
+        assert_eq!(seen.num_steps, Some(4));
+        assert!(seen.profile_by_stage);
+    }
+    let mut ok = started.successful;
+    ok.sort();
+    assert_eq!(ok, expected);
+    assert!(started.failed.is_empty(), "{:?}", started.failed);
+    assert_eq!(started.total_workers, 7);
+
+    let stopped = WorkerManager::stop_profile_all(&registry, None).await;
+    assert_eq!(
+        (
+            [shared[0].stops(), shared[1].stops()],
+            [grpc_own[0].stops(), grpc_own[1].stops()],
+            http_stops.load(Ordering::SeqCst),
+        ),
+        ([1, 1], [1, 1], 1),
+        "each shared ZMQ connection must receive one stop_profile call"
+    );
+    let mut ok = stopped.successful;
+    ok.sort();
+    assert_eq!(ok, expected);
+    assert!(stopped.failed.is_empty(), "{:?}", stopped.failed);
+    assert_eq!(stopped.total_workers, 7);
+}
+
+#[tokio::test]
+async fn a_failed_profile_of_a_shared_zmq_connection_fails_each_rank_worker_once_with_redacted_urls(
+) {
+    let shared_fail = ProfiledEngine {
+        fail_first_start: true,
+        fail_first_stop_answer: true,
+        ..Default::default()
+    };
+    let shared_ok = ProfiledEngine::default();
+    let digit_fail = ProfiledEngine {
+        fail_first_start: true,
+        fail_first_stop_answer: true,
+        ..Default::default()
+    };
+    let registry = WorkerRegistry::new();
+    for worker in zmq_rank_workers(
+        "tcp://user:failsecret@10.0.0.2:5555?token=qfail",
+        &shared_fail,
+    ) {
+        registry.register(worker).unwrap();
+    }
+    for worker in zmq_rank_workers("tcp://okuser:oksecret@10.0.0.6:5555?token=qok", &shared_ok) {
+        registry.register(worker).unwrap();
+    }
+    registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("tcp://pebble@2130706433")
+                .connection_mode(ConnectionMode::Zmq)
+                .engine_connection(digit_fail.clone())
+                .build(),
+        ))
+        .unwrap();
+    registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("tcp://badpass@2130706432")
+                .connection_mode(ConnectionMode::Zmq)
+                .engine_connection(NoEngine)
+                .build(),
+        ))
+        .unwrap();
+    registry
+        .register(Arc::new(
+            <builder::BasicWorkerBuilder>::new("tcp://noconn:secret2@10.0.0.4:5555?k=v2")
+                .connection_mode(ConnectionMode::Zmq)
+                .build(),
+        ))
+        .unwrap();
+
+    let secrets = [
+        "failsecret",
+        "qfail",
+        "oksecret",
+        "qok",
+        "pebble",
+        "badpass",
+        "secret2",
+        "v2",
+    ];
+    let expected_ok = ["tcp://***@10.0.0.6:5555@0", "tcp://***@10.0.0.6:5555@1"];
+
+    let options = ProfileOptions::default();
+    let started = WorkerManager::start_profile_all(&registry, &options, None).await;
+    assert_eq!(
+        (
+            shared_fail.starts(),
+            shared_ok.starts(),
+            digit_fail.starts()
+        ),
+        (1, 1, 1),
+        "each shared ZMQ connection must be called once"
+    );
+    assert_eq!(
+        (
+            started.total_workers,
+            started.successful.len(),
+            started.failed.len()
+        ),
+        (7, 2, 5)
+    );
+    assert_eq!(started.message, "Profile start: 2 succeeded, 5 failed");
+    let mut ok = started.successful;
+    ok.sort();
+    assert_eq!(ok, expected_ok);
+    let mut failed = started.failed;
+    failed.sort();
+    assert_eq!(failed[0].0, "tcp://***@10.0.0.2:5555@0");
+    assert_eq!(failed[1].0, "tcp://***@10.0.0.2:5555@1");
+    assert_eq!(failed[2].0, "tcp://***@10.0.0.4:5555");
+    assert_eq!(failed[3].0, "tcp://***@2130706432");
+    assert_eq!(failed[4].0, "tcp://***@2130706433");
+    for (worker, err) in [&failed[0], &failed[1], &failed[4]] {
+        assert!(
+            err.starts_with(&format!("start_profile failed for worker {worker}: ")),
+            "{err}"
+        );
+        assert!(err.contains("profile start timed out"), "{err}");
+    }
+    assert!(failed[2].1.contains(NO_ENGINE_CONNECTOR), "{}", failed[2].1);
+    assert!(
+        failed[3]
+            .1
+            .starts_with("start_profile failed for worker tcp://***@2130706432: ")
+            && failed[3]
+                .1
+                .contains("start_profile is not supported over this engine's ZMQ wire"),
+        "{}",
+        failed[3].1
+    );
+    for (worker, err) in &failed {
+        for secret in secrets {
+            assert!(
+                !worker.contains(secret) && !err.contains(secret),
+                "leaked `{secret}` in ({worker}, {err})"
+            );
+        }
+    }
+
+    let stopped = WorkerManager::stop_profile_all(&registry, None).await;
+    assert_eq!(
+        (shared_fail.stops(), shared_ok.stops(), digit_fail.stops()),
+        (1, 1, 1),
+        "each shared ZMQ connection must be stopped once"
+    );
+    assert_eq!(
+        (
+            stopped.total_workers,
+            stopped.successful.len(),
+            stopped.failed.len()
+        ),
+        (7, 2, 5)
+    );
+    assert_eq!(stopped.message, "Profile stop: 2 succeeded, 5 failed");
+    let mut ok = stopped.successful;
+    ok.sort();
+    assert_eq!(ok, expected_ok);
+    let mut failed = stopped.failed;
+    failed.sort();
+    assert_eq!(failed[3].0, "tcp://***@2130706432");
+    assert_eq!(failed[4].0, "tcp://***@2130706433");
+    for (worker, err) in [&failed[0], &failed[1], &failed[4]] {
+        assert!(
+            err.starts_with(&format!("stop_profile failed for worker {worker}: ")),
+            "{err}"
+        );
+        assert!(err.contains("profiler is not running"), "{err}");
+    }
+    assert!(
+        failed[3]
+            .1
+            .starts_with("stop_profile failed for worker tcp://***@2130706432: ")
+            && failed[3]
+                .1
+                .contains("stop_profile is not supported over this engine's ZMQ wire"),
+        "{}",
+        failed[3].1
+    );
+    for (worker, err) in &failed {
+        for secret in secrets {
+            assert!(
+                !worker.contains(secret) && !err.contains(secret),
+                "leaked `{secret}` in ({worker}, {err})"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_fleet_profile_during_zmq_rank_expansion_and_removal_calls_once_and_redacts() {
+    let base = "tcp://expand:expsecret@10.0.0.3:5555?token=qexp";
+    let expected = [
+        "tcp://***@10.0.0.3:5555",
+        "tcp://***@10.0.0.3:5555@0",
+        "tcp://***@10.0.0.3:5555@1",
+    ];
+    let options = ProfileOptions::default();
+
+    for is_start in [true, false] {
+        let (entered_tx, mut entered_rx) = watch::channel(0usize);
+        let (release_tx, release_rx) = watch::channel(false);
+        let gate = Arc::new(FlushGate {
+            in_flight: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            entered: entered_tx,
+            release: release_rx,
+        });
+        let engine = ProfiledEngine {
+            gate: Some(gate),
+            ..Default::default()
+        };
+        let shared = shared_zmq_slot(&engine);
+        let registry = Arc::new(WorkerRegistry::new());
+        let source = Arc::new(
+            BasicWorkerBuilder::new(base)
+                .connection_mode(ConnectionMode::Zmq)
+                .shared_engine_connection(Arc::clone(&shared))
+                .build(),
+        );
+        registry.register(source).unwrap();
+        let rank_workers = zmq_rank_workers_on(base, &shared);
+        let raw_urls: Vec<String> = std::iter::once(base.to_string())
+            .chain(rank_workers.iter().map(|w| w.url().to_string()))
+            .collect();
+        for worker in rank_workers {
+            registry.register(worker).unwrap();
+        }
+
+        let reg_for_call = Arc::clone(&registry);
+        let call = async {
+            if is_start {
+                WorkerManager::start_profile_all(&reg_for_call, &options, None).await
+            } else {
+                WorkerManager::stop_profile_all(&reg_for_call, None).await
+            }
+        };
+        let driver = async {
+            let reached =
+                tokio::time::timeout(Duration::from_secs(5), entered_rx.wait_for(|&n| n >= 1))
+                    .await
+                    .is_ok_and(|res| res.is_ok());
+            let mut removed = 0usize;
+            for url in &raw_urls {
+                if registry.remove_by_url(url).is_some() {
+                    removed += 1;
+                }
+            }
+            let _ = release_tx.send(true);
+            (reached, removed)
+        };
+        let (result, (reached, removed)) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(call, driver)
+        })
+        .await
+        .expect("profile fan-out must not stall");
+
+        assert!(reached, "engine call must enter before release");
+        assert_eq!(removed, 3, "all three workers removed during fan-out");
+        assert_eq!(
+            if is_start {
+                engine.starts()
+            } else {
+                engine.stops()
+            },
+            1,
+            "source and expanded ranks share one connection"
+        );
+        assert_eq!(result.total_workers, 3);
+        let mut ok = result.successful;
+        ok.sort();
+        assert_eq!(ok, expected);
+        assert!(result.failed.is_empty(), "{:?}", result.failed);
+    }
+}
+
+#[tokio::test]
+async fn a_mixed_fleet_profile_holds_one_concurrency_cap_across_grpc_and_zmq() {
+    let options = ProfileOptions::default();
+    let grpc_count = MAX_CONCURRENT / 2;
+    let zmq_count = MAX_CONCURRENT + 2;
+    for is_start in [true, false] {
+        let (entered_tx, mut entered_rx) = watch::channel(0usize);
+        let (release_tx, release_rx) = watch::channel(false);
+        let gate = Arc::new(FlushGate {
+            in_flight: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            entered: entered_tx,
+            release: release_rx,
+        });
+        let grpc_in_flight = Arc::new(AtomicUsize::new(0));
+        let zmq_in_flight = Arc::new(AtomicUsize::new(0));
+        let registry = WorkerRegistry::new();
+        for i in 0..grpc_count {
+            let grpc_engine = ProfiledEngine {
+                gate: Some(Arc::clone(&gate)),
+                transport_in_flight: Some(Arc::clone(&grpc_in_flight)),
+                ..Default::default()
+            };
+            let grpc = BasicWorkerBuilder::new(format!("grpc://prof-{i}:9000"))
+                .connection_mode(ConnectionMode::Grpc)
+                .engine_connection(grpc_engine)
+                .build();
+            registry.register(Arc::new(grpc)).unwrap();
+        }
+        let mut zmq_engines = Vec::with_capacity(zmq_count);
+        for i in 0..zmq_count {
+            let zmq_engine = ProfiledEngine {
+                gate: Some(Arc::clone(&gate)),
+                transport_in_flight: Some(Arc::clone(&zmq_in_flight)),
+                ..Default::default()
+            };
+            for worker in zmq_rank_workers(&format!("ipc:///tmp/prof-{i}"), &zmq_engine) {
+                registry.register(worker).unwrap();
+            }
+            zmq_engines.push(zmq_engine);
+        }
+
+        let call = async {
+            if is_start {
+                WorkerManager::start_profile_all(&registry, &options, None).await
+            } else {
+                WorkerManager::stop_profile_all(&registry, None).await
+            }
+        };
+        let driver = async {
+            let reached = tokio::time::timeout(
+                Duration::from_secs(2),
+                entered_rx.wait_for(|&n| n >= MAX_CONCURRENT),
+            )
+            .await
+            .is_ok_and(|res| res.is_ok());
+            if reached {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let held = gate.in_flight.load(Ordering::SeqCst);
+            let grpc_held = grpc_in_flight.load(Ordering::SeqCst);
+            let zmq_held = zmq_in_flight.load(Ordering::SeqCst);
+            let _ = release_tx.send(true);
+            (reached, held, grpc_held, zmq_held)
+        };
+        let (result, (reached, held, grpc_held, zmq_held)) =
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(call, driver)
+            })
+            .await
+            .expect("mixed profile fan-out must not stall");
+
+        assert!(
+            reached,
+            "timed out waiting for {MAX_CONCURRENT} concurrent profile calls; peak {}",
+            gate.peak.load(Ordering::SeqCst)
+        );
+        assert_eq!(held, MAX_CONCURRENT);
+        assert_eq!(grpc_held, grpc_count, "gRPC calls held at gate");
+        assert_eq!(
+            zmq_held,
+            MAX_CONCURRENT - grpc_count,
+            "ZMQ calls held concurrently with gRPC at gate"
+        );
+        assert!(gate.peak.load(Ordering::SeqCst) <= MAX_CONCURRENT);
+        assert_eq!(result.successful.len(), grpc_count + 2 * zmq_count);
+        assert!(result.failed.is_empty(), "{:?}", result.failed);
+        for engine in &zmq_engines {
+            assert_eq!(
+                if is_start {
+                    engine.starts()
+                } else {
+                    engine.stops()
+                },
+                1
+            );
+        }
+    }
+}
+
 struct RecordingSink {
     answer: ProbeAnswer,
     probes: parking_lot::Mutex<Vec<(WorkerId, bool, u64, WorkerStatus)>>,
@@ -5956,6 +6672,7 @@ async fn the_collectors_facts_cross_the_port_and_it_writes_no_status_itself() {
             url: probed.url().to_string(),
             reason: "refused".to_string(),
         }),
+        http2_downgraded: false,
     };
     let answer = apply_probe_completion(&registry, &sink, completion, None, None).await;
     assert_eq!(answer, ProbeAnswer::Stood(WorkerStatus::NotReady));
@@ -6675,6 +7392,7 @@ async fn health_schedule_due_and_sleep_do_not_scan_whole_fleet() {
         let (_, join_due_visits) = count_schedule_visits(|| {
             queue_due_probes(
                 &registry,
+                None,
                 &config,
                 &mut next_check,
                 &mut in_flight,
@@ -6709,6 +7427,7 @@ async fn health_schedule_due_and_sleep_do_not_scan_whole_fleet() {
         let (_, leave_due_visits) = count_schedule_visits(|| {
             queue_due_probes(
                 &registry,
+                None,
                 &config,
                 &mut next_check,
                 &mut in_flight,
@@ -6842,4 +7561,614 @@ async fn lagged_registry_event_clears_stale_schedule_and_rebuilds() {
         next_check,
         DeadlineSchedule::from([(pending, now), (ready, now + Duration::from_secs(7))])
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_default_health_config_not_ready_worker_recovers_after_five_seconds() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://recovering:1")
+            .connection_mode(ConnectionMode::Grpc)
+            .engine_connection(ScriptedAnswers::answering_health(Ok(HealthAnswer {
+                healthy: true,
+                message: String::new(),
+            })))
+            .health_config(HealthCheckConfig::default())
+            .build(),
+    );
+    worker.set_status(WorkerStatus::NotReady);
+    registry.register(worker.clone()).unwrap();
+    let mut manager = WorkerManager::start(registry, test_config(), None);
+
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    assert_eq!(
+        worker.status(),
+        WorkerStatus::NotReady,
+        "first passing probe is short of success_threshold"
+    );
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        worker.status(),
+        WorkerStatus::NotReady,
+        "second probe has not fired before the 5 s default timeout"
+    );
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        worker.status(),
+        WorkerStatus::Ready,
+        "second recovery probe promotes the worker after the 5 s default timeout"
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn ready_http_worker_http2_downgrade_without_not_ready_triggers_label_refresh() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use axum::{
+        extract::Request,
+        http::{header::AUTHORIZATION, StatusCode, Version},
+        response::IntoResponse,
+        Router,
+    };
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpListener,
+        task::JoinSet,
+    };
+
+    use crate::{
+        connection::http_client::{WorkerHttpClientCache, WorkerHttpClientSettings},
+        worker::HttpPoolConfig,
+    };
+
+    struct Http2RevalidatingSink {
+        registry: Arc<WorkerRegistry>,
+        clients: Arc<WorkerHttpClientCache>,
+    }
+
+    impl HealthSink for Http2RevalidatingSink {
+        fn probe_outcome(
+            &self,
+            worker_id: &WorkerId,
+            passed: bool,
+            revision: u64,
+            launched: WorkerStatus,
+        ) -> ProbeAnswer {
+            self.registry
+                .probe_outcome(worker_id, passed, revision, launched)
+        }
+
+        fn connected(
+            &self,
+            worker_id: &WorkerId,
+            revision: u64,
+        ) -> Option<(WorkerStatus, WorkerStatus)> {
+            self.registry.connected(worker_id, revision)
+        }
+
+        fn http2_probe_client(&self, _worker_id: &WorkerId) -> Option<Arc<LazyHttpClient>> {
+            self.clients
+                .slot(&HttpPoolConfig::default(), true)
+                .ok()
+                .map(Arc::new)
+        }
+    }
+
+    const KEY: &str = "probe-bearer-key";
+    let accept_http2 = Arc::new(AtomicBool::new(true));
+    let saw_h2_auth = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    let mut servers = JoinSet::new();
+    servers.spawn({
+        let accept_http2 = Arc::clone(&accept_http2);
+        let saw_h2_auth = Arc::clone(&saw_h2_auth);
+        async move {
+            let expected = format!("Bearer {KEY}");
+            let routes = Router::new().fallback(move |request: Request| {
+                let accept_http2 = Arc::clone(&accept_http2);
+                let saw_h2_auth = Arc::clone(&saw_h2_auth);
+                let expected = expected.clone();
+                async move {
+                    let authorized = request
+                        .headers()
+                        .get(AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        == Some(expected.as_str());
+                    if !authorized {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    if request.version() == Version::HTTP_2 {
+                        saw_h2_auth.store(true, Ordering::Release);
+                        if !accept_http2.load(Ordering::Acquire) {
+                            return StatusCode::HTTP_VERSION_NOT_SUPPORTED.into_response();
+                        }
+                    }
+                    StatusCode::OK.into_response()
+                }
+            });
+            let _ = axum::serve(listener, routes).await;
+        }
+    });
+
+    let clients = Arc::new(WorkerHttpClientCache::new(WorkerHttpClientSettings {
+        client_identity: None,
+        ca_certificates: Vec::new(),
+        upstream_http2: false,
+        request_timeout_secs: 5,
+        pool_idle_timeout_secs: 30,
+    }));
+    let h1_slot = Arc::new(clients.slot(&HttpPoolConfig::default(), false).expect("h1"));
+    let registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .api_key(KEY)
+            .http_client_slot(h1_slot)
+            .http2(false)
+            .health_config(HealthCheckConfig {
+                timeout_secs: 2,
+                check_interval_secs: 1,
+                success_threshold: 1,
+                failure_threshold: 3,
+                disable_health_check: false,
+                ..HealthCheckConfig::default()
+            })
+            .build(),
+    );
+    worker.set_status(WorkerStatus::Ready);
+    let worker_id = registry.register(Arc::clone(&worker)).expect("register");
+
+    let sink: Arc<dyn HealthSink> = Arc::new(Http2RevalidatingSink {
+        registry: Arc::clone(&registry),
+        clients: Arc::clone(&clients),
+    });
+    let queue = RecordedQueue::default();
+    let run_one_probe = |worker_id: &WorkerId| {
+        let registry = Arc::clone(&registry);
+        let sink = Arc::clone(&sink);
+        let worker_id = worker_id.clone();
+        async move {
+            let now = tokio::time::Instant::now();
+            let mut next_check = DeadlineSchedule::from([(worker_id, now)]);
+            let mut in_flight = HashSet::new();
+            let mut probes: ProbeFutures = FuturesUnordered::new();
+            let removals = queue_due_probes(
+                &registry,
+                Some(&sink),
+                &test_config(),
+                &mut next_check,
+                &mut in_flight,
+                &mut probes,
+                now,
+            );
+            assert!(removals.is_empty());
+            probes.next().await.expect("probe completion")
+        }
+    };
+
+    let completion = run_one_probe(&worker_id).await;
+    assert!(completion.probe_result.is_ok());
+    assert!(!completion.http2_downgraded);
+    assert!(saw_h2_auth.load(Ordering::Acquire));
+    let answer =
+        apply_probe_completion(&registry, sink.as_ref(), completion, None, Some(&queue)).await;
+    assert_eq!(answer, ProbeAnswer::Stood(WorkerStatus::Ready));
+    assert!(queue.get_status(&url).is_none());
+
+    accept_http2.store(false, Ordering::Release);
+    let completion = run_one_probe(&worker_id).await;
+    assert!(completion.probe_result.is_ok());
+    assert!(completion.http2_downgraded);
+    let answer =
+        apply_probe_completion(&registry, sink.as_ref(), completion, None, Some(&queue)).await;
+    assert_eq!(answer, ProbeAnswer::Stood(WorkerStatus::Ready));
+    assert_eq!(worker.status(), WorkerStatus::Ready);
+    assert!(matches!(
+        queue.get_status(&url),
+        Some(HeldJob {
+            job_type: "RefreshWorkerLabels",
+            asker: Some(WorkerJobAsker::Health),
+        })
+    ));
+
+    let eof_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind eof");
+    let eof_url = format!("http://{}", eof_listener.local_addr().expect("eof addr"));
+    servers.spawn(async move {
+        let mut callers = JoinSet::new();
+        while let Ok((mut stream, _)) = eof_listener.accept().await {
+            callers.spawn(async move {
+                let mut head = [0_u8; 256];
+                let Ok(read) = stream.read(&mut head).await else {
+                    return;
+                };
+                if read == 0 || head[..read].starts_with(b"PRI ") {
+                    return;
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+    let eof_slot = Arc::new(clients.slot(&HttpPoolConfig::default(), false).expect("h1"));
+    let eof_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&eof_url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .http_client_slot(eof_slot)
+            .http2(false)
+            .health_config(HealthCheckConfig {
+                timeout_secs: 2,
+                check_interval_secs: 1,
+                success_threshold: 1,
+                failure_threshold: 3,
+                disable_health_check: false,
+                ..HealthCheckConfig::default()
+            })
+            .build(),
+    );
+    eof_worker.set_status(WorkerStatus::Ready);
+    let eof_id = registry
+        .register(Arc::clone(&eof_worker))
+        .expect("register eof");
+
+    let completion = run_one_probe(&eof_id).await;
+    assert!(completion.probe_result.is_ok());
+    assert!(completion.http2_downgraded);
+    let answer =
+        apply_probe_completion(&registry, sink.as_ref(), completion, None, Some(&queue)).await;
+    assert_eq!(answer, ProbeAnswer::Stood(WorkerStatus::Ready));
+    assert_eq!(eof_worker.status(), WorkerStatus::Ready);
+    assert!(matches!(
+        queue.get_status(&eof_url),
+        Some(HeldJob {
+            job_type: "RefreshWorkerLabels",
+            asker: Some(WorkerJobAsker::Health),
+        })
+    ));
+
+    servers.abort_all();
+}
+
+#[tokio::test]
+async fn ready_http_worker_http2_grpc_refusal_triggers_label_refresh() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use axum::{
+        extract::Request,
+        http::{header::CONTENT_TYPE, HeaderValue, StatusCode, Version},
+        response::IntoResponse,
+        Router,
+    };
+    use tokio::{net::TcpListener, sync::mpsc, task::JoinSet};
+
+    use crate::{
+        connection::http_client::{answers_grpc, WorkerHttpClientCache, WorkerHttpClientSettings},
+        worker::HttpPoolConfig,
+    };
+
+    struct Http2ProbeSink {
+        registry: Arc<WorkerRegistry>,
+        clients: Arc<WorkerHttpClientCache>,
+    }
+
+    impl HealthSink for Http2ProbeSink {
+        fn probe_outcome(
+            &self,
+            worker_id: &WorkerId,
+            passed: bool,
+            revision: u64,
+            launched: WorkerStatus,
+        ) -> ProbeAnswer {
+            self.registry
+                .probe_outcome(worker_id, passed, revision, launched)
+        }
+
+        fn connected(
+            &self,
+            worker_id: &WorkerId,
+            revision: u64,
+        ) -> Option<(WorkerStatus, WorkerStatus)> {
+            self.registry.connected(worker_id, revision)
+        }
+
+        fn http2_probe_client(&self, _worker_id: &WorkerId) -> Option<Arc<LazyHttpClient>> {
+            self.clients
+                .slot(&HttpPoolConfig::default(), true)
+                .ok()
+                .map(Arc::new)
+        }
+    }
+
+    let mode = Arc::new(AtomicU8::new(0));
+    let (h2_resp_tx, mut h2_resp_rx) = mpsc::unbounded_channel();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    let mut servers = JoinSet::new();
+    servers.spawn({
+        let mode = Arc::clone(&mode);
+        async move {
+            let routes = Router::new().fallback(move |request: Request| {
+                let mode = Arc::clone(&mode);
+                let h2_resp_tx = h2_resp_tx.clone();
+                async move {
+                    let mut resp = StatusCode::OK.into_response();
+                    if request.version() == Version::HTTP_2 {
+                        match mode.load(Ordering::Acquire) {
+                            0 => {
+                                resp.headers_mut()
+                                    .insert("grpc-status", HeaderValue::from_static("12"));
+                            }
+                            1 => {
+                                resp.headers_mut().insert(
+                                    CONTENT_TYPE,
+                                    HeaderValue::from_static("application/grpc"),
+                                );
+                            }
+                            _ => {
+                                resp = StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+                            }
+                        }
+                        let _ = h2_resp_tx.send((resp.status(), answers_grpc(resp.headers())));
+                    }
+                    resp
+                }
+            });
+            let _ = axum::serve(listener, routes).await;
+        }
+    });
+
+    let clients = Arc::new(WorkerHttpClientCache::new(WorkerHttpClientSettings {
+        client_identity: None,
+        ca_certificates: Vec::new(),
+        upstream_http2: false,
+        request_timeout_secs: 5,
+        pool_idle_timeout_secs: 30,
+    }));
+    let h1_slot = Arc::new(clients.slot(&HttpPoolConfig::default(), false).expect("h1"));
+    let registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .http_client_slot(h1_slot)
+            .http2(false)
+            .health_config(HealthCheckConfig {
+                timeout_secs: 2,
+                check_interval_secs: 1,
+                success_threshold: 1,
+                failure_threshold: 3,
+                disable_health_check: false,
+                ..HealthCheckConfig::default()
+            })
+            .build(),
+    );
+    worker.set_status(WorkerStatus::Ready);
+    let worker_id = registry.register(Arc::clone(&worker)).expect("register");
+    let sink: Arc<dyn HealthSink> = Arc::new(Http2ProbeSink {
+        registry: Arc::clone(&registry),
+        clients: Arc::clone(&clients),
+    });
+
+    for (variant, label, expected_status, expected_grpc_headers) in [
+        (0_u8, "200 with grpc-status: 12", StatusCode::OK, true),
+        (1_u8, "200 with application/grpc", StatusCode::OK, true),
+        (
+            2_u8,
+            "headerless 415",
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            false,
+        ),
+    ] {
+        mode.store(variant, Ordering::Release);
+        let queue = RecordedQueue::default();
+        let now = tokio::time::Instant::now();
+        let mut next_check = DeadlineSchedule::from([(worker_id.clone(), now)]);
+        let mut in_flight = HashSet::new();
+        let mut probes: ProbeFutures = FuturesUnordered::new();
+        let removals = queue_due_probes(
+            &registry,
+            Some(&sink),
+            &test_config(),
+            &mut next_check,
+            &mut in_flight,
+            &mut probes,
+            now,
+        );
+        assert!(removals.is_empty());
+        let completion = probes.next().await.expect("probe completion");
+        let (status, has_grpc_headers) = h2_resp_rx
+            .try_recv()
+            .unwrap_or_else(|err| panic!("{label} must hit the HTTP/2 handler: {err}"));
+        assert_eq!(status, expected_status, "{label} HTTP/2 response status");
+        assert_eq!(
+            has_grpc_headers, expected_grpc_headers,
+            "{label} HTTP/2 gRPC header classification"
+        );
+        assert!(
+            h2_resp_rx.try_recv().is_err(),
+            "{label} must issue exactly one HTTP/2 probe"
+        );
+        assert!(completion.probe_result.is_ok(), "{label}");
+        assert!(
+            completion.http2_downgraded,
+            "HTTP/2 {label} must fail HTTP/2 revalidation"
+        );
+        let answer =
+            apply_probe_completion(&registry, sink.as_ref(), completion, None, Some(&queue)).await;
+        assert_eq!(answer, ProbeAnswer::Stood(WorkerStatus::Ready));
+        assert_eq!(worker.status(), WorkerStatus::Ready);
+        assert!(
+            matches!(
+                queue.get_status(&url),
+                Some(HeldJob {
+                    job_type: "RefreshWorkerLabels",
+                    asker: Some(WorkerJobAsker::Health),
+                })
+            ),
+            "{label} must queue RefreshWorkerLabels"
+        );
+    }
+
+    servers.abort_all();
+}
+
+#[tokio::test]
+async fn ready_http_worker_http2_503_and_timeout_do_not_trigger_label_refresh() {
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+    use axum::{
+        extract::Request,
+        http::{StatusCode, Version},
+        response::IntoResponse,
+        Router,
+    };
+    use tokio::{net::TcpListener, task::JoinSet};
+
+    use crate::{
+        connection::http_client::{WorkerHttpClientCache, WorkerHttpClientSettings},
+        worker::HttpPoolConfig,
+    };
+
+    struct Http2ProbeSink {
+        registry: Arc<WorkerRegistry>,
+        clients: Arc<WorkerHttpClientCache>,
+    }
+
+    impl HealthSink for Http2ProbeSink {
+        fn probe_outcome(
+            &self,
+            worker_id: &WorkerId,
+            passed: bool,
+            revision: u64,
+            launched: WorkerStatus,
+        ) -> ProbeAnswer {
+            self.registry
+                .probe_outcome(worker_id, passed, revision, launched)
+        }
+
+        fn connected(
+            &self,
+            worker_id: &WorkerId,
+            revision: u64,
+        ) -> Option<(WorkerStatus, WorkerStatus)> {
+            self.registry.connected(worker_id, revision)
+        }
+
+        fn http2_probe_client(&self, _worker_id: &WorkerId) -> Option<Arc<LazyHttpClient>> {
+            self.clients
+                .slot(&HttpPoolConfig::default(), true)
+                .ok()
+                .map(Arc::new)
+        }
+    }
+
+    let mode = Arc::new(AtomicU8::new(0));
+    let h2_hits = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    let mut servers = JoinSet::new();
+    servers.spawn({
+        let mode = Arc::clone(&mode);
+        let h2_hits = Arc::clone(&h2_hits);
+        async move {
+            let routes = Router::new().fallback(move |request: Request| {
+                let mode = Arc::clone(&mode);
+                let h2_hits = Arc::clone(&h2_hits);
+                async move {
+                    if request.version() == Version::HTTP_2 {
+                        h2_hits.fetch_add(1, Ordering::AcqRel);
+                        match mode.load(Ordering::Acquire) {
+                            0 => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                            _ => {
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                return StatusCode::HTTP_VERSION_NOT_SUPPORTED.into_response();
+                            }
+                        }
+                    }
+                    StatusCode::OK.into_response()
+                }
+            });
+            let _ = axum::serve(listener, routes).await;
+        }
+    });
+
+    let clients = Arc::new(WorkerHttpClientCache::new(WorkerHttpClientSettings {
+        client_identity: None,
+        ca_certificates: Vec::new(),
+        upstream_http2: false,
+        request_timeout_secs: 5,
+        pool_idle_timeout_secs: 30,
+    }));
+    let h1_slot = Arc::new(clients.slot(&HttpPoolConfig::default(), false).expect("h1"));
+    let registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .http_client_slot(h1_slot)
+            .http2(false)
+            .health_config(HealthCheckConfig {
+                timeout_secs: 1,
+                check_interval_secs: 1,
+                success_threshold: 1,
+                failure_threshold: 3,
+                disable_health_check: false,
+                ..HealthCheckConfig::default()
+            })
+            .build(),
+    );
+    worker.set_status(WorkerStatus::Ready);
+    let worker_id = registry.register(Arc::clone(&worker)).expect("register");
+    let sink: Arc<dyn HealthSink> = Arc::new(Http2ProbeSink {
+        registry: Arc::clone(&registry),
+        clients: Arc::clone(&clients),
+    });
+
+    for (idx, (variant, label)) in [(0_u8, "HTTP/2 503"), (1_u8, "HTTP/2 timeout")]
+        .into_iter()
+        .enumerate()
+    {
+        mode.store(variant, Ordering::Release);
+        let queue = RecordedQueue::default();
+        let now = tokio::time::Instant::now();
+        let mut next_check = DeadlineSchedule::from([(worker_id.clone(), now)]);
+        let mut in_flight = HashSet::new();
+        let mut probes: ProbeFutures = FuturesUnordered::new();
+        let removals = queue_due_probes(
+            &registry,
+            Some(&sink),
+            &test_config(),
+            &mut next_check,
+            &mut in_flight,
+            &mut probes,
+            now,
+        );
+        assert!(removals.is_empty());
+        let completion = probes.next().await.expect("probe completion");
+        assert_eq!(
+            h2_hits.load(Ordering::Acquire),
+            idx + 1,
+            "{label} must hit the HTTP/2 handler"
+        );
+        assert!(completion.probe_result.is_ok(), "{label}");
+        assert!(
+            !completion.http2_downgraded,
+            "{label} must be inconclusive and not trigger a downgrade"
+        );
+        let answer =
+            apply_probe_completion(&registry, sink.as_ref(), completion, None, Some(&queue)).await;
+        assert_eq!(answer, ProbeAnswer::Stood(WorkerStatus::Ready));
+        assert!(
+            queue.get_status(&url).is_none(),
+            "{label} must queue no label refresh"
+        );
+    }
+
+    servers.abort_all();
 }

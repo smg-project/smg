@@ -21,12 +21,12 @@ mod gateway_tests;
 mod index_sink;
 mod recovery;
 
-use index_sink::{IndexSink, OpenRow};
+use index_sink::{IndexSink, OpenRow, PendingEngine};
 // Kept at this path for the submodules' `event_monitor::port` imports.
 use smg_worker::kv_events::port;
 pub use smg_worker::kv_events::SubscriptionKind;
 use smg_worker::kv_events::{
-    port::KvEventSink, KvEventCollector, KvEventFeed, KvEventHost, KvEventOpen,
+    port::KvEventSink, KvEventCollector, KvEventFeed, KvEventHost, KvEventOpen, MemberEnroll,
 };
 
 const STATS_INTERVAL_SECS: u64 = 30;
@@ -39,7 +39,7 @@ pub(crate) struct KvBlockSize {
     pub(crate) from_events: bool,
 }
 
-/// Manages per-worker KV cache event subscriptions: one tokio task per gRPC worker feeds the
+/// Manages KV cache event subscriptions: one tokio task per gRPC engine feeds the
 /// backend's KV cache event stream into a [`KvIndex`] shared by the workers of a `model_id`.
 pub struct KvEventMonitor {
     /// `Arc` so the stats task shares the map without the monitor: `PeriodicTask` joins its thread
@@ -54,22 +54,14 @@ struct IndexHost {
     indexers: Arc<DashMap<String, Arc<KvIndex>>>,
     block_sizes: Arc<DashMap<String, KvBlockSize>>,
     sink: Arc<IndexSink>,
+    shared_engines: bool,
 }
 
 /// What `enroll` hands a task: the model's index as the enroll found or made it, the one
 /// the task feeds. Dropped unopened, it takes back the engine's pending entry.
 struct Enrolled {
     index: Arc<KvIndex>,
-    sink: Arc<IndexSink>,
-    pending_engine: Option<String>,
-}
-
-impl Drop for Enrolled {
-    fn drop(&mut self) {
-        if let Some(engine) = self.pending_engine.take() {
-            self.sink.take_pending(&engine);
-        }
-    }
+    pending: Option<PendingEngine>,
 }
 
 impl KvEventHost for IndexHost {
@@ -99,24 +91,22 @@ impl KvEventHost for IndexHost {
                 );
             }
         }
-        self.sink.prepare_engine(worker.base_url());
         Enrolled {
             index: indexer,
-            sink: Arc::clone(&self.sink),
-            pending_engine: Some(worker.base_url().to_string()),
+            pending: (self.shared_engines && worker.dp_rank().is_some())
+                .then(|| self.sink.prepare_engine(worker.base_url())),
         }
     }
 
     fn open(
         &self,
-        mut ticket: Enrolled,
+        ticket: Enrolled,
         worker: &Arc<dyn Worker>,
         model: &str,
     ) -> Option<KvEventFeed<OpenRow>> {
-        let (engine, url, rank) = (worker.base_url(), worker.url(), worker.dp_rank());
-        ticket.pending_engine = None;
-        let index = Arc::clone(&ticket.index);
-        match self.sink.open(index, model, engine, url, rank, false) {
+        let (url, rank) = (worker.url(), worker.dp_rank());
+        let Enrolled { index, pending } = ticket;
+        match self.sink.open(index, model, url, rank, pending) {
             Ok(row) => Some(row.into_feed()),
             Err(e) => {
                 warn!(
@@ -143,16 +133,33 @@ impl KvEventHost for IndexHost {
     }
 
     fn enroll_member(&self, engine: &str, worker: &Arc<dyn Worker>, model: &str) -> bool {
+        self.enroll_member_checked(engine, worker, model) == MemberEnroll::Resync
+    }
+
+    fn enroll_member_checked(
+        &self,
+        engine: &str,
+        worker: &Arc<dyn Worker>,
+        model: &str,
+    ) -> MemberEnroll {
         if let Some(bs) = worker.metadata().spec.kv_block_size.filter(|&bs| bs > 0) {
             self.sink
                 .set_block_size(model, u32::try_from(bs).unwrap_or(u32::MAX));
         }
         self.sink
-            .enroll_member(engine, worker.url(), worker.dp_rank())
+            .enroll_member_checked(engine, worker.url(), worker.dp_rank())
+    }
+
+    fn take_refused_members(&self, engine: &str) -> Vec<String> {
+        self.sink.take_refused_members(engine)
     }
 
     fn remove_member(&self, engine: &str, worker_url: &str) {
-        self.sink.remove_member(engine, worker_url);
+        let _ = self.remove_member_count(engine, worker_url);
+    }
+
+    fn remove_member_count(&self, engine: &str, worker_url: &str) -> usize {
+        self.sink.remove_member_count(engine, worker_url)
     }
 
     fn model_left(&self, model: &str) {
@@ -171,6 +178,7 @@ impl KvEventMonitor {
             indexers: Arc::clone(&indexers),
             sink: Arc::new(IndexSink::new(Arc::clone(&block_sizes))),
             block_sizes: Arc::clone(&block_sizes),
+            shared_engines: true,
         });
         Self {
             indexers,
@@ -245,6 +253,11 @@ impl KvEventMonitor {
         self.collector.on_worker_added(worker, kind).await;
     }
 
+    /// Start or restart a worker's stream from a retryable step; caller retires stalls on terminal failure.
+    pub async fn on_worker_added_retrying(&self, worker: &Arc<dyn Worker>, kind: SubscriptionKind) {
+        self.collector.on_worker_added_retrying(worker, kind).await;
+    }
+
     /// Ends the KV event stream under `worker_url`, unless that stream belongs to the worker the
     /// registry now holds under the URL.
     pub async fn on_worker_removed(&self, worker_url: &str) {
@@ -254,6 +267,16 @@ impl KvEventMonitor {
     /// For a worker that streams nothing, ends the stream an earlier worker left under its URL.
     pub async fn on_worker_added_without_stream(&self, worker: &Arc<dyn Worker>) {
         self.collector.on_worker_added_without_stream(worker).await;
+    }
+
+    /// Retire inherited engine-reported stalls for registered workers that have not joined a slot.
+    pub fn retire_unstarted_stalls(&self, workers: &[Arc<dyn Worker>]) {
+        self.collector.retire_unstarted_stalls(workers);
+    }
+
+    /// Retire inherited engine-reported stalls for registered unjoined workers under the slot lock.
+    pub async fn retire_unstarted_stalls_async(&self, workers: &[Arc<dyn Worker>]) {
+        self.collector.retire_unstarted_stalls_async(workers).await;
     }
 
     /// Ends every worker's stream and drops every model's index and block size.

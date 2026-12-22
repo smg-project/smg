@@ -28,7 +28,7 @@ use smg_worker::{
 use super::{
     contained,
     limits::{self, Limit, SLACK},
-    Engine, ADMISSIONS, PUTS_OUT,
+    slot, Engine, ADMISSIONS, PHASES, PUTS_OUT,
 };
 use crate::{
     document::spec::{RateLimitBy, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN},
@@ -54,18 +54,20 @@ mod bands;
 pub(crate) mod booked;
 pub(crate) mod edges;
 pub(crate) mod put_out;
+pub(crate) mod sizing;
+mod table;
 mod worker;
 
 pub(crate) use bands::{BandEntries, BandTerms, Hold};
 pub(crate) use booked::{FirstPass, DECODES, ENCODERS, FIRST};
+use sizing::Sizing;
 pub(crate) use worker::Verdicts;
 
-/// Highest level (full mark). Bands under a reserve use their own bit in [`crossed_for`].
+/// Highest level (full mark). Queues with `limit_percent < 100` use their own bit in [`crossed_for`].
 const CROSSED: u64 = 1;
 /// Held bands seeing this bit must enter the queue without passing any waiting ticket.
 const WAITS: u64 = 1 << BandEntries::LEVELS;
-/// A reserve or a right to evict keeps this bit set for the limits' lifetime, so bands are checked
-/// even when every level is open.
+/// A lowered `limit_percent` or eviction right keeps this bit set so bands are checked even when open.
 const BANDED: u64 = WAITS << 1;
 const BEFORE_COUNT: u64 = BANDED << 1;
 /// Each publication advances the high bits, even a close over an already closed level.
@@ -100,8 +102,10 @@ const UNCOUNTED: u64 =
 /// The engine holds no load record of the worker: the overload veto leaves
 /// out the load limits that read one ([`LoadLimits::report_rules`]).
 const UNREPORTED: u64 = uncounted_bit(put_out::RULES + 1);
+const OVER_MASK: u64 = (1 << (put_out::RULES * BandEntries::LEVELS)) - 1;
+const RETIRED: u64 = 1 << 63;
 
-const _: () = assert!(put_out::RULES * (BandEntries::LEVELS + 1) + 1 < 64);
+const _: () = assert!(put_out::RULES * (BandEntries::LEVELS + 1) + 1 < 63);
 
 const fn has_room(word: u64, level: usize) -> bool {
     word & (UNCOUNTED | OVER << level) == 0
@@ -176,11 +180,10 @@ pub(crate) enum OwnLimit {
     RunningWindow,
 }
 
-/// A fresh nonzero `load.max_running` takes precedence over ageless registration labels.
-/// `Worker::max_running_requests` can retain a window from a stale report.
+/// A nonzero `load.max_running` takes precedence over registration labels.
 #[inline(never)]
-fn running_window(worker: &dyn Worker, fresh: Option<&(LoadRow, u64)>) -> Option<u32> {
-    fresh
+fn running_window(worker: &dyn Worker, report: Option<&(LoadRow, u64)>) -> Option<u32> {
+    report
         .map(|(row, _)| row.max_running)
         .filter(|&window| window != 0)
         .or_else(|| worker.metadata().running_window.map(u32::from))
@@ -217,7 +220,7 @@ impl LoadLimitRule {
 
     /// Returns use, ceiling and the host's sends in that use for share accounting. Supply the
     /// worker's rank range and signal row. Only a running-window limit reads `window`.
-    /// `None` means a required fresh field or signal is missing or signal capacity is nonpositive.
+    /// `None` means a required field or fresh signal is missing or signal capacity is nonpositive.
     /// Under a running-window limit, a worker with no running window counts with no ceiling.
     ///
     /// # Invariants
@@ -237,15 +240,12 @@ impl LoadLimitRule {
         ranks: (u16, u16),
         (window, report): (Option<u32>, Option<&(LoadRow, u64)>),
         cells: &[SignalCell],
-        (now_micros, max_age_micros): (u64, u64),
-        before_end: Option<&put_out::Restated>,
+        now_micros: u64,
+        stated_out: &Stated,
     ) -> Option<(f64, f64, f64)> {
         let mut used = 0.0;
         if self.loads {
-            let (row, sampled_at_micros) = report?;
-            if now_micros.saturating_sub(*sampled_at_micros) > max_age_micros {
-                return None;
-            }
+            let (row, _) = report?;
             used = self.terms.report_sum(row)?;
         }
         let reported = used;
@@ -301,7 +301,8 @@ impl LoadLimitRule {
         } else {
             (used, self.bound, reported)
         };
-        if let Some(before_end) = before_end {
+        stated_out.reported.store(reported.to_bits(), SeqCst);
+        if let Some(before_end) = stated_out.before_end.as_deref() {
             before_end.state(reported, units);
         }
         Some((used, bound, sends))
@@ -350,7 +351,7 @@ impl LoadLimitRule {
         (over, percent_of(over, self.reopen))
     }
 
-    pub(super) fn reads_sends(&self) -> bool {
+    pub(crate) fn reads_sends(&self) -> bool {
         self.terms.sent_requests != 0.0
             || self.terms.sent_tokens != 0.0
             || self.terms.in_flight != 0.0
@@ -380,6 +381,50 @@ impl LoadLimitRule {
             live_count(load.read_in_flight(mode))
         };
         self.weighed_units([requests as f64, tokens as f64, left as f64, in_flight])
+    }
+
+    fn live_units(&self, load: &WorkerLoad, turn: u32, sends: f64) -> Option<[f64; 3]> {
+        if turn & 1 != 0 || (self.sent.is_none() && self.left.is_none() && self.untold.is_none()) {
+            return None;
+        }
+        let (sent, on) = (load.sent.read(), load.on.read());
+        if sends == 0.0 && sent == (0, 0, 0) {
+            return None;
+        }
+        let at = self.loads.then(|| load.report_at.load(SeqCst));
+        let read = |c: &Option<Arc<DispatchCredit>>| match c {
+            None => Some((0.0, 0.0, false)),
+            Some(c) => c.takes_ends().then(|| c.flying_live(load.worker, at))?,
+        };
+        let (s, l, u) = (read(&self.sent)?, read(&self.left)?, read(&self.untold)?);
+        if (!(s.2 || l.2 || u.2) && sent != (0, 0, 0)) || load.restating.load(SeqCst) != turn {
+            return None;
+        }
+        let rem = l.1 + if self.uncached == 0.0 { 0.0 } else { u.1 };
+        Some([
+            s.0 + u.0 + (on.0 - sent.0).max(0) as f64,
+            s.1 + u.1 + (on.1 - sent.1).max(0) as f64,
+            rem + (on.2 - sent.2).max(0) as f64,
+        ])
+    }
+
+    fn live(
+        &self,
+        load: &WorkerLoad,
+        turn: u32,
+        held: (f64, f64),
+        stated: &Stated,
+    ) -> ((f64, f64), f64) {
+        let Some([r, t, l]) = self.live_units(load, turn, held.1) else {
+            return (held, self.added_on(load));
+        };
+        let in_f = if self.terms.in_flight == 0.0 {
+            0.0
+        } else {
+            live_count(load.in_flight())
+        };
+        let added = self.weighed_units([r, t, l, in_f]);
+        ((stated.reported(), 0.0), added)
     }
 
     /// Eviction lookahead weighs in-flight requests separately from sent requests.
@@ -418,8 +463,7 @@ struct PoolRoom {
     /// A waiting ticket reserves room from its turn until pick or cancellation. Arrivals
     /// reserve none. Room requires more free workers at the band's level than turns out.
     turns_out: AtomicU32,
-    /// Only sized ticket orders consult the members. Weak links let a pool
-    /// and its workers go together when their document leaves.
+    /// Only sized ticket orders consult the members; `Since::gone` or `Member::drop` unregisters.
     sizing: Option<Box<Sizing>>,
 }
 
@@ -427,6 +471,7 @@ struct PoolRoom {
 struct Stated {
     load: AtomicU64,
     sends: AtomicU64,
+    reported: AtomicU64,
     /// Highest mark. Infinity prevents sends crossing a mark while the worker is uncounted.
     cap: AtomicU64,
     before_end: Option<Box<put_out::Restated>>,
@@ -540,8 +585,10 @@ pub(crate) struct LoadLimits {
     queue_rules: u64,
     report_rules: u64,
     counted: Box<[AtomicU32]>,
-    owes: Arc<AtomicBool>,
-    /// One plus all listed workers per pool, including uncounted ones. Zero before first use.
+    owes: Arc<(AtomicBool, AtomicI32)>,
+    takes_ends: bool,
+    sized_ends: bool,
+    /// Pool state: 0 before first use, 1 listed empty, 2 staffed; [`UNLISTED`] bit when dropped.
     members: [AtomicU32; POOLS],
     floor: u32,
     hold: Hold,
@@ -569,7 +616,7 @@ impl LoadLimits {
         bands: (i32, i32),
         rules: &Arc<[LoadLimitRule]>,
         hold: Hold,
-        (counts, owes, first): (&Arc<Counts>, &Arc<AtomicBool>, &FirstPass),
+        (counts, owes, first): (&Arc<Counts>, &Arc<(AtomicBool, AtomicI32)>, &FirstPass),
         of: (&str, &Weak<Self>),
     ) -> Self {
         let every = hold.entries.every_level();
@@ -593,11 +640,19 @@ impl LoadLimits {
             queue_pools |= pool;
             queue_rules |= NOT_READY | uncounted_bit(at) | (every * over_bit(at, 0));
             if hold.entries.sizes_tickets() {
-                pools[rule.pool].sizing.get_or_insert_with(Box::default);
+                let slot = &mut pools[rule.pool].sizing;
+                slot.get_or_insert_with(Sizing::new);
             }
         }
         let left = rules.iter().find_map(|rule| rule.left.as_ref());
         let floor = left.map_or(0, |count| count.floor());
+        let takes_ends = rules
+            .iter()
+            .any(|r| r.reads_dispatch_credits() && r.counts_take_ends());
+        let sized_ends = takes_ends && pools.iter().any(|p| p.sizing.is_some());
+        if sized_ends {
+            owes.1.fetch_add(1, SeqCst);
+        }
         Self {
             latch: AtomicU64::new(every | banded | waiting),
             first: first.clone(),
@@ -611,6 +666,8 @@ impl LoadLimits {
             report_rules,
             counted: rules.iter().map(|_| AtomicU32::new(0)).collect(),
             owes: Arc::clone(owes),
+            takes_ends,
+            sized_ends,
             members: Default::default(),
             floor,
             hold,
@@ -712,6 +769,10 @@ impl LoadLimits {
         left(tokens, held, self.floor)
     }
 
+    pub(crate) const fn scheduled(&self) -> bool {
+        self.bands.0 <= self.bands.1
+    }
+
     pub(crate) const fn holds(&self, priority: i32) -> bool {
         self.bands.0 <= priority && priority <= self.bands.1
     }
@@ -724,7 +785,7 @@ impl LoadLimits {
         self.local_pools == 0
     }
 
-    fn enforced_queue_pools(&self) -> u8 {
+    pub(crate) fn enforced_queue_pools(&self) -> u8 {
         if self.hears_no_report() && !self.needs_reports_to_hold() {
             self.local_pools
         } else {
@@ -857,7 +918,7 @@ impl LoadLimits {
 
     fn owe(&self) {
         if self.latch.load(SeqCst) & WAITS != 0 {
-            self.owes.store(true, SeqCst);
+            self.owes.0.store(true, SeqCst);
         }
     }
 
@@ -872,19 +933,8 @@ impl LoadLimits {
         self.rules.iter().zip(&*load.stated)
     }
 
-    fn size_on(&self, pool: usize, key: Key, load: Option<&Arc<WorkerLoad>>) {
-        let Some(sizing) = self.pools.get(pool).and_then(|room| room.sizing.as_deref()) else {
-            return;
-        };
-        let mut members = sizing.lock();
-        match load {
-            Some(load) => {
-                members.insert(key, Arc::downgrade(load));
-            }
-            None => {
-                members.remove(&key);
-            }
-        }
+    fn sizing(&self, pool: usize) -> Option<&Sizing> {
+        self.pools.get(pool).and_then(|room| room.sizing.as_deref())
     }
 
     fn sized_pool(&self, pool: usize) -> bool {
@@ -895,7 +945,7 @@ impl LoadLimits {
 
     fn resized(&self, pool: usize) -> bool {
         if self.sized_pool(pool) && self.latch.load(SeqCst) & WAITS != 0 {
-            self.owes.store(true, SeqCst);
+            self.owes.0.store(true, SeqCst);
             return true;
         }
         false
@@ -905,6 +955,7 @@ impl LoadLimits {
         let unstated = |rule: &LoadLimitRule| Stated {
             load: AtomicU64::new(0.0_f64.to_bits()),
             sends: AtomicU64::new(0.0_f64.to_bits()),
+            reported: AtomicU64::new(0.0_f64.to_bits()),
             cap: AtomicU64::new(f64::INFINITY.to_bits()),
             before_end: (self.outs.is_some() && rule.reads_sends()).then(Box::default),
         };
@@ -933,8 +984,15 @@ impl LoadLimits {
             }
             return;
         };
-        let stand = u32::try_from(stand).unwrap_or(u32::MAX);
-        members.store(stand.min(UNLISTED - 2) + 1, Relaxed);
+        members.store(1 + u32::from(stand != 0), Relaxed);
+    }
+}
+
+impl Drop for LoadLimits {
+    fn drop(&mut self) {
+        if self.sized_ends {
+            self.owes.1.fetch_sub(1, SeqCst);
+        }
     }
 }
 
@@ -949,6 +1007,7 @@ pub(super) struct Since {
     memberships: AtomicUsize,
     load: Arc<WorkerLoad>,
     unobservable: bool,
+    sizing_slot: u32,
     /// Last unobservable count under `Admitted::kept`. Sized rechecks can skip a wake
     /// pass if load did not fall.
     last_unobservable_in_flight: AtomicI64,
@@ -970,8 +1029,7 @@ struct WorkerLoad {
     /// Below all thresholds, additions cannot reach the lowest mark (see [`LoadLimitRule::nears`]).
     /// Thresholds start above all counts because the member is uncounted until first restate.
     near: Tally,
-    /// Odd while the worker's restate holds its sends in neither [`Self::on`]
-    /// nor what it states: a look for a request to put out says no there.
+    /// Odd while a restate holds sends in neither [`Self::on`] nor what it states.
     restating: AtomicU32,
     /// First-pool `sent.in_flight` only. A booking can outlive the worker without retaining it.
     live_worker: Option<Weak<dyn Worker>>,
@@ -979,9 +1037,10 @@ struct WorkerLoad {
     unsent_in_flight: AtomicI64,
     tx_active: AtomicU32,
     tx_epoch: AtomicU64,
-    /// Set by a recheck that met a restate under way and left the worker
-    /// to it ([`Since::rejudged`]): the restate rechecks it at its end.
+    /// Set when a recheck or sized fit meets a restate under way; rechecked at its end.
     rejudge: AtomicBool,
+    worker: (WorkerId, u16, u16),
+    report_at: AtomicU64,
     /// Set when an admission or restate read of `worker.load()` panics; a usage scrape's panic
     /// leaves it unset. Only `Held::restate` retries and clears it.
     load_panicked: AtomicBool,
@@ -1091,6 +1150,7 @@ fn run_observer_event(since: &Weak<Since>, wake: Option<&InFlightWake>, incremen
         return;
     }
     if wake.is_some_and(|w| in_flight_decrement_suppressed(w.id)) {
+        since.mark_sizing_dirty();
         return;
     }
     let _ = since.rejudged();
@@ -1232,6 +1292,13 @@ impl WorkerLoad {
     #[inline(always)]
     pub(super) fn in_flight_past_near(&self) -> bool {
         self.live_worker.is_some() && self.in_flight() >= self.near.requests.load(SeqCst)
+    }
+
+    /// Returns true while `turn` is still under way and will recheck on exit: the ask is stored
+    /// before rereading `restating`, which the restate bumps before taking the ask.
+    pub(super) fn leave_to_restate(&self, turn: u32) -> bool {
+        self.rejudge.store(true, SeqCst);
+        self.restating.load(SeqCst) == turn
     }
 }
 
@@ -1445,6 +1512,9 @@ impl WorkerLoadObserver for InFlightMemberObserver {
             .as_ref()
             .is_some_and(|w| in_flight_decrement_suppressed(w.id))
         {
+            if let Some(since) = self.since.upgrade() {
+                since.mark_sizing_dirty();
+            }
             return;
         }
         if observer_deferred() {
@@ -1469,6 +1539,9 @@ struct Member {
 
 impl Drop for Member {
     fn drop(&mut self) {
+        if let Some(sizing) = self.load_limits.sizing(self.pool) {
+            sizing.unregister(self.since.sizing_slot, &self.since.load);
+        }
         if self.unobservable {
             self.load_limits.unobservable_left();
         }
@@ -1476,7 +1549,6 @@ impl Drop for Member {
 }
 
 type Key = (WorkerId, u16);
-type Sizing = Mutex<FxHashMap<Key, Weak<WorkerLoad>>>;
 
 fn object(worker: &Arc<dyn Worker>) -> *const () {
     Arc::as_ptr(worker).cast()
@@ -1490,6 +1562,9 @@ struct Held {
     role: Role,
     /// How many ranks the object stands for, from its first.
     ranks: u16,
+    /// On a wide `(id, 0)` binding, how many of ranks `1..ranks` a live pinned binding shares.
+    /// `sync_senders` keeps it from the published table, so every change to `of` must mark dirty.
+    overlapped: u16,
     /// The summed row and its oldest rank's sample on the engine's clock.
     report: Option<(LoadRow, u64)>,
     publication: u64,
@@ -1511,6 +1586,7 @@ impl Held {
             filed: Box::from(filed),
             role: stated_role(spec),
             ranks: u16::try_from(stated_ranks(spec)).unwrap_or(u16::MAX),
+            overlapped: 0,
             report: None,
             publication: 0,
             samples: Vec::new(),
@@ -1568,18 +1644,10 @@ impl Held {
     /// and the part read can count twice until the next restate, but cannot slip between them.
     /// Workers unroutable before the overload veto have no room. For missing inputs see
     /// [`LoadLimitRule::part`] and the controller exception in [`LoadLimits::counts_nothing`].
-    fn restate(
-        &mut self,
-        (id, first): Key,
-        now_micros: u64,
-        max_age_micros: u64,
-        wake_sized: bool,
-    ) -> bool {
+    fn restate(&mut self, (id, first): Key, now_micros: u64, wake_sized: bool) -> bool {
         let worker = &self.worker;
         let ready = object_stated(&**worker).0.routable_ignoring_overload();
         let (ranks, report) = ((first, self.ranks), self.report);
-        let fresh_report =
-            report.filter(|(_, at)| now_micros.saturating_sub(*at) <= max_age_micros);
         let cells = self.cells.row(0).unwrap_or_default();
         let mut reopened_for_waiters = false;
         for member in &mut self.of {
@@ -1591,13 +1659,17 @@ impl Held {
             let needs_window = load_limits.limits().any(|(rule, _)| {
                 rule.pool == pool
                     && matches!(rule.capacity, Some(OwnLimit::RunningWindow))
-                    && (!rule.loads || fresh_report.is_some())
+                    && (!rule.loads || report.is_some())
             });
             let window = needs_window
-                .then(|| running_window(&**worker, fresh_report.as_ref()))
+                .then(|| running_window(&**worker, report.as_ref()))
                 .flatten();
             let was = load.over.load(SeqCst);
             let turn = worker::Turn::begin(&load.restating);
+            let at = report
+                .filter(|(r, _)| r.source != SignalSource::None)
+                .map_or(0, |(_, a)| a);
+            load.report_at.store(at, SeqCst);
             let mut try_live = true;
             let prev_on = load.on.read();
             let prev_in_flight = if sized_pool && load.live_worker.is_some() {
@@ -1637,8 +1709,8 @@ impl Held {
                     ranks,
                     (window, report.as_ref()),
                     cells,
-                    (now_micros, max_age_micros),
-                    stated.before_end.as_deref(),
+                    now_micros,
+                    stated,
                 );
                 let Some((used, cap, sends)) = *part else {
                     stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
@@ -1740,10 +1812,22 @@ impl Held {
             }
             let mut cleared = since.restated(was, is);
             drop(turn);
-            if load.rejudge.swap(false, SeqCst) {
+            let recheck = load.rejudge.swap(false, SeqCst);
+            let wake_recheck = recheck && sized_pool;
+            if recheck
+                || (is & !was & OVER_MASK != 0 && load_limits.takes_ends && since.has_sends())
+            {
+                let panicked = load.load_panicked.load(SeqCst);
                 cleared |= since.rejudged();
+                if !panicked && load.load_panicked.load(SeqCst) {
+                    // Rejudge once so rules read before the latched panic see the worker as full.
+                    cleared |= since.rejudged();
+                }
             }
-            if (cleared || (sized_pool && (wake_sized || freed_sized_room)))
+            if let Some(sizing) = load_limits.sizing(pool) {
+                sizing.refresh_slot(since.sizing_slot, load);
+            }
+            if (cleared || (sized_pool && (wake_sized || wake_recheck || freed_sized_room)))
                 && load_limits.latch.load(SeqCst) & WAITS != 0
             {
                 reopened_for_waiters = true;
@@ -1791,7 +1875,7 @@ impl Held {
         pool: usize,
         (id, first): Key,
         wake: Option<&InFlightWake>,
-    ) {
+    ) -> bool {
         let stands =
             |member: &Member| member.pool == pool && Arc::ptr_eq(&member.load_limits, load_limits);
         if !self.of.iter().any(stands) {
@@ -1808,13 +1892,18 @@ impl Held {
                 tx_active: AtomicU32::new(0),
                 tx_epoch: AtomicU64::new(0),
                 rejudge: AtomicBool::new(false),
+                worker: (id, first, self.ranks),
+                report_at: AtomicU64::new(0),
                 load_panicked: AtomicBool::new(false),
             });
             load.near.state((i64::MAX, i64::MAX, i64::MAX));
-            load_limits.size_on(pool, (id, first), Some(&load));
             let reads_if = pool == 0 && load_limits.reads_in_flight();
+            #[cfg(test)]
+            tests::run_the_join_step(reads_if, &*self.worker);
             let runtime = reads_if.then(|| self.worker.runtime_state()).flatten();
             let unobservable = reads_if && runtime.is_none();
+            let sizing = load_limits.sizing(pool);
+            let sizing_slot = sizing.map_or(sizing::NO_SLOT, |s| s.register(&load, unobservable));
             let since = Arc::new(Since {
                 load_limits: Arc::clone(load_limits),
                 pool,
@@ -1822,6 +1911,7 @@ impl Held {
                 memberships: AtomicUsize::new(1),
                 load,
                 unobservable,
+                sizing_slot,
                 last_unobservable_in_flight: AtomicI64::new(0),
             });
             let observer = runtime.map(|runtime| {
@@ -1844,7 +1934,9 @@ impl Held {
                 unobservable,
                 _observer: observer,
             });
+            return true;
         }
+        false
     }
 
     fn leaving(&mut self, stands: impl FnMut(&Member) -> bool) -> Vec<Member> {
@@ -1890,20 +1982,13 @@ impl Held {
         !self.of.is_empty()
     }
 
-    fn senders(
-        &self,
-        (id, first): Key,
-    ) -> impl Iterator<Item = ((WorkerId, u16), Arc<[Arc<Since>]>)> {
-        let pools = self.of.iter().map(|member| {
+    fn set_memberships(&self, count: usize) {
+        for member in &self.of {
             let memberships = &member.since.memberships;
-            if memberships.load(Relaxed) != self.of.len() {
-                memberships.store(self.of.len(), SeqCst);
+            if memberships.load(Relaxed) != count {
+                memberships.store(count, SeqCst);
             }
-            Arc::clone(&member.since)
-        });
-        let pools: Arc<[_]> = pools.collect();
-        let ranks = first..first.saturating_add(self.ranks);
-        ranks.map(move |rank| ((id, rank), Arc::clone(&pools)))
+        }
     }
 }
 
@@ -1926,9 +2011,16 @@ struct Kept {
     latest: Option<Arc<LoadSnapshot>>,
     last_cursor: LoadCursor,
     known: Vec<Known>,
+    known_by_number: FxHashMap<u64, usize>,
+    known_by_model: Vec<FxHashMap<Box<str>, usize>>,
     workers: FxHashMap<Key, Held>,
+    /// Keys whose senders entries the next whole pass republishes, with the widest rank span each
+    /// stood for; kept across an unwind so that pass catches up.
+    dirty: FxHashMap<Key, u16>,
     /// Bound keys grouped by each binding's `filed` address; kept in lockstep with `workers`.
     by_url: FxHashMap<Box<str>, FxHashSet<Key>>,
+    /// Pool-0 `Since::unobservable` members keyed by `LoadLimits::number`; kept in lockstep with `workers`.
+    unobservable: Unobservable,
     expiries: BTreeSet<(u64, Key)>,
     share_changed: bool,
 }
@@ -1979,6 +2071,29 @@ fn unindex_url(by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>, url: &str, key:
     debug_assert!(removed, "{key:?} was not filed under {url}");
 }
 
+type Unobservable = FxHashMap<u64, FxHashMap<Key, Arc<Since>>>;
+
+fn unindex_unobservable(map: &mut Unobservable, room: u64, key: Key) {
+    let empty = map
+        .get_mut(&room)
+        .is_some_and(|m| m.remove(&key).is_some() && m.is_empty());
+    if empty {
+        map.remove(&room);
+    }
+}
+
+fn sync_unobservable(map: &mut Unobservable, key: Key, held: &Held) {
+    for m in held.of.iter().filter(|m| m.pool == 0) {
+        let room = m.load_limits.number();
+        if m.unobservable {
+            let members = map.entry(room).or_default();
+            members.insert(key, Arc::clone(&m.since));
+        } else {
+            unindex_unobservable(map, room, key);
+        }
+    }
+}
+
 /// Registrations a whole pass replaced or retired. Declare it before the `kept` guard and drop
 /// it after ticket wakes so destructors run unlocked and cannot skip wakes.
 #[derive(Default)]
@@ -2022,6 +2137,8 @@ fn rebind_held(
 ) -> Arc<dyn Worker> {
     let old_valid = held.valid_through;
     // Build incoming before touching the index so a panicking read leaves both unchanged.
+    #[cfg(test)]
+    tests::run_the_rebind_step(worker);
     let mut incoming = Held::of(worker);
     incoming.valid_through = 0;
     if held.filed != incoming.filed {
@@ -2032,15 +2149,99 @@ fn rebind_held(
     held.stand_as(incoming, key, wake)
 }
 
+fn mark_dirty(dirty: &mut FxHashMap<Key, u16>, key: Key, ranks: u16) {
+    let span = dirty.entry(key).or_insert(0);
+    *span = (*span).max(ranks);
+}
+
+/// Pinned `(id, r)` members precede the wide `(id, 0)` members covering `r`, so lookups prefer
+/// them. A member sharing any rank gets `memberships > 1`, so its booked sends reach the others.
+fn sync_senders(
+    workers: &mut FxHashMap<Key, Held>,
+    senders: &ArcSwap<Senders>,
+    dirty: &FxHashMap<Key, u16>,
+) {
+    fn live(ws: &FxHashMap<Key, Held>, k: Key) -> Option<&Held> {
+        #[cfg(test)]
+        tests::count_sender_probe();
+        ws.get(&k).filter(|h| h.in_a_pool())
+    }
+    let pack = |h: &Held| -> Arc<[_]> { h.of.iter().map(|m| Arc::clone(&m.since)).collect() };
+    let prev = senders.load();
+    let mut next = Senders::clone(&prev);
+    for (&(id, first), &old_span) in dirty {
+        let wide = live(workers, (id, 0));
+        let w_ranks = wide.map_or(0, |h| h.ranks);
+        if first != 0 && dirty.get(&(id, 0)).is_some_and(|&s| first < s.max(w_ranks)) {
+            continue;
+        }
+        let entry = if first == 0 {
+            wide
+        } else {
+            live(workers, (id, first))
+        };
+        let span = old_span.max(entry.map_or(0, |h| h.ranks));
+        debug_assert!(first == 0 || span <= 1);
+        let pools = wide.filter(|_| first == 0).map(pack);
+        let (mut overlaps, mut delta) = (0u16, 0i16);
+        for rank in first..first.saturating_add(span) {
+            let pinned = match rank {
+                0 => None,
+                r if r == first => entry,
+                r => live(workers, (id, r)),
+            };
+            let covering = wide.filter(|h| rank < h.ranks);
+            if let Some(w) = covering.filter(|_| first != 0) {
+                let was = prev.get(&(id, rank)).is_some_and(|m| m.len() > w.of.len());
+                delta += i16::from(pinned.is_some()) - i16::from(was);
+            }
+            match (pinned, covering) {
+                (Some(p), Some(w)) => {
+                    overlaps += 1;
+                    let both = p.of.iter().chain(&w.of);
+                    let both: Arc<[_]> = both.map(|m| Arc::clone(&m.since)).collect();
+                    p.set_memberships(both.len());
+                    next.insert((id, rank), both);
+                }
+                (Some(p), None) => {
+                    p.set_memberships(p.of.len());
+                    next.insert((id, rank), pack(p));
+                }
+                (None, Some(w)) => {
+                    let packed = pools.as_ref().or_else(|| prev.get(&(id, 0)));
+                    next.insert((id, rank), packed.map_or_else(|| pack(w), Arc::clone));
+                }
+                (None, None) => next.remove(&(id, rank)),
+            }
+        }
+        if wide.is_none_or(|w| first >= w.ranks) || (first != 0 && delta == 0) {
+            continue;
+        }
+        #[cfg(test)]
+        tests::count_sender_probe();
+        if let Some(w) = workers.get_mut(&(id, 0)) {
+            debug_assert!(first == 0 || delta >= 0 || w.overlapped >= delta.unsigned_abs());
+            w.overlapped = if first == 0 {
+                overlaps
+            } else {
+                w.overlapped.saturating_add_signed(delta)
+            };
+            w.set_memberships(w.of.len() + usize::from(w.of.len() == 1 && w.overlapped > 0));
+        }
+    }
+    senders.store(Arc::new(next));
+}
+
 enum Update<'a> {
     Join(Option<&'a LoadSnapshot>),
     Publication,
-    /// A report or a named value aged out: restate those workers alone.
+    /// A named value aged out: restate those workers alone.
     Refresh,
     Sweep,
 }
 
-type Senders = FxHashMap<Key, Arc<[Arc<Since>]>>;
+type Senders = table::PersistentMap<Key, Arc<[Arc<Since>]>>;
+type ListedSet = table::PersistentMap<WorkerId, ()>;
 
 #[derive(Debug)]
 struct Admission {
@@ -2050,6 +2251,16 @@ struct Admission {
     hold: Hold,
     part: AtomicU64,
     counts: ArcSwap<Counts>,
+}
+
+impl Admission {
+    fn sizes_prompts(&self) -> bool {
+        (self.hold.enforce && self.hold.entries.by_size())
+            || self
+                .rules
+                .iter()
+                .any(|rule| rule.terms.sizes_sends() || rule.left.is_some())
+    }
 }
 
 #[derive(Debug)]
@@ -2069,19 +2280,21 @@ pub(crate) struct Admitted {
     limited: Vec<Limited>,
     limited_of_binding: Vec<Option<usize>>,
     trues: bool,
-    max_age_micros: u64,
     valid_through: AtomicU64,
     senders: ArcSwap<Senders>,
     kept: Mutex<Kept>,
+    generation: u64,
+    active: OnceLock<Arc<booked::ActiveBookings>>,
     /// By request key until lease end, keep the booked part and the amount charged.
     bookings: booked::LazyBookings,
     columns: Box<[SignalColumn]>,
     untold: Vec<(usize, Arc<DispatchCredit>)>,
     sized: bool,
     reads_sends: bool,
+    takes_ends: bool,
     reads_in_flight: bool,
     reads_window: bool,
-    listed: ArcSwap<FxHashSet<WorkerId>>,
+    listed: ArcSwap<ListedSet>,
     /// Publish additions before advancing this generation and both before reading send counts.
     /// A reader of the previous generation placed before entry. Removals leave it unchanged.
     listed_born: AtomicU64,
@@ -2095,7 +2308,7 @@ pub(crate) struct Admitted {
     first: OnceLock<FirstPass>,
     waits: (AtomicU64, AtomicU64),
     turning: Mutex<()>,
-    owes: Arc<AtomicBool>,
+    owes: Arc<(AtomicBool, AtomicI32)>,
     in_flight_wake: OnceLock<InFlightWake>,
 }
 
@@ -2108,22 +2321,24 @@ impl Drop for Admitted {
 }
 
 impl Admitted {
-    pub(crate) fn new(bindings: usize, max_age_micros: u64) -> Self {
+    pub(crate) fn new(bindings: usize) -> Self {
         Self {
             admissions: Vec::new(),
             of_binding: vec![None; bindings],
             limited: Vec::new(),
             limited_of_binding: vec![None; bindings],
             trues: false,
-            max_age_micros,
             valid_through: AtomicU64::new(u64::MAX),
             senders: ArcSwap::default(),
             kept: Mutex::default(),
+            generation: 0,
+            active: OnceLock::new(),
             bookings: booked::LazyBookings::default(),
             columns: Box::default(),
             untold: Vec::new(),
             sized: false,
             reads_sends: false,
+            takes_ends: false,
             reads_in_flight: false,
             reads_window: false,
             listed: ArcSwap::default(),
@@ -2139,6 +2354,14 @@ impl Admitted {
             owes: Arc::default(),
             in_flight_wake: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn set_generation(&mut self, generation: u64) {
+        self.generation = generation;
+    }
+    pub(crate) fn share_active(&self, active: Arc<booked::ActiveBookings>) {
+        let shared = self.active.set(active).is_ok();
+        debug_assert!(shared, "shared once");
     }
 
     pub(crate) fn bookings(&self) -> &booked::Bookings {
@@ -2184,12 +2407,12 @@ impl Admitted {
         if new.is_empty() {
             return;
         }
-        let mut next = FxHashSet::clone(&listed);
-        next.extend(new);
+        let mut next = ListedSet::clone(&listed);
+        new.into_iter().for_each(|id| next.insert(id, ()));
         self.relist(next);
     }
 
-    fn relist(&self, next: FxHashSet<WorkerId>) {
+    fn relist(&self, next: ListedSet) {
         self.listed.store(Arc::new(next));
         self.listed_born.fetch_add(1, SeqCst);
     }
@@ -2351,11 +2574,14 @@ impl Admitted {
         }
         self.sized |= rules.iter().any(|rule| rule.left.is_some());
         self.reads_sends |= rules.iter().any(LoadLimitRule::reads_sends);
+        self.takes_ends |= rules
+            .iter()
+            .any(|r| r.reads_dispatch_credits() && r.counts_take_ends());
         self.reads_in_flight |= rules.iter().any(|rule| rule.terms.in_flight != 0.0);
         self.reads_window |= rules
             .iter()
             .any(|rule| matches!(rule.capacity, Some(OwnLimit::RunningWindow)));
-        self.keeps |= hold.keeps();
+        self.keeps |= bands.0 <= bands.1 && hold.keeps();
         self.follows |= hold.follows();
         self.admissions.push(Admission {
             name: name.into(),
@@ -2376,13 +2602,16 @@ impl Admitted {
     }
 
     pub(crate) fn needs(&self) -> (bool, bool) {
-        let mut rules = self.admissions.iter().flat_map(|a| a.rules.iter());
-        let sizes = rules.any(|rule| rule.terms.sizes_sends() || rule.left.is_some());
-        let mut limits = self.limited.iter().flat_map(|limited| &*limited.limits);
-        (
-            self.has_load_limits(),
-            sizes || limits.any(Limit::counts_tokens),
-        )
+        let sizes = self.admissions.iter().any(Admission::sizes_prompts);
+        (self.has_load_limits(), sizes || self.trues)
+    }
+
+    pub(crate) fn sizes_prompts_at(&self, at: u32) -> bool {
+        let load = self
+            .of_binding(at)
+            .and_then(|admission| self.admissions.get(admission))
+            .is_some_and(Admission::sizes_prompts);
+        load || self.trues_at(at)
     }
 
     #[cfg(feature = "follower")]
@@ -2443,8 +2672,17 @@ impl Admitted {
     pub(crate) fn load_limits(&self, admission: usize, model: &str) -> Option<Arc<LoadLimits>> {
         let of = self.admissions.get(admission)?;
         let mut kept = self.kept.lock();
-        let named = |known: &&Known| known.admission == admission && *known.model == *model;
-        if let Some(known) = kept.known.iter().find(named) {
+        let found = if kept.known.len() > 8 {
+            let idx = kept
+                .known_by_model
+                .get(admission)
+                .and_then(|m| m.get(model));
+            idx.map(|&idx| &kept.known[idx])
+        } else {
+            let named = |known: &&Known| known.admission == admission && *known.model == *model;
+            kept.known.iter().find(named)
+        };
+        if let Some(known) = found {
             return Some(Arc::clone(&known.load_limits));
         }
         let counts = of.counts.load_full();
@@ -2471,6 +2709,11 @@ impl Admitted {
         if of.hold.follows() {
             load_limits.share_among(of.part.load(Relaxed));
         }
+        let idx = kept.known.len();
+        kept.known_by_number.insert(load_limits.number(), idx);
+        let len = kept.known_by_model.len().max(admission + 1);
+        kept.known_by_model.resize_with(len, FxHashMap::default);
+        kept.known_by_model[admission].insert(model.into(), idx);
         kept.known.push(Known {
             admission,
             model: model.into(),
@@ -2497,15 +2740,15 @@ impl Admitted {
         let mut kept = self.kept.lock();
         let Kept {
             known,
+            known_by_number,
             workers: held,
+            dirty,
             by_url,
+            unobservable,
             expiries,
             ..
         } = &mut *kept;
-        let Some(known) = known
-            .iter_mut()
-            .find(|known| Arc::ptr_eq(&known.load_limits, load_limits))
-        else {
+        let Some(&known_idx) = known_by_number.get(&load_limits.number()) else {
             return false;
         };
         let ranks = workers
@@ -2525,7 +2768,9 @@ impl Admitted {
                         // The last list asked wins, even an older registration; unready, it does
                         // not count. After its list drops, a whole pass can restore the current
                         // object. A sweep reads no report: a later snapshot must supply it.
+                        mark_dirty(dirty, key, held.ranks);
                         let old = rebind_held(held, worker, key, wake, by_url, expiries);
+                        sync_unobservable(unobservable, key, held);
                         deferred.0.push(old);
                     }
                     held
@@ -2536,12 +2781,17 @@ impl Admitted {
                     entry.insert(incoming)
                 }
             };
-            held.join(load_limits, pool, key, wake);
+            if held.join(load_limits, pool, key, wake) {
+                mark_dirty(dirty, key, held.ranks);
+            }
+            if held.of.last().is_some_and(|m| m.unobservable) {
+                sync_unobservable(unobservable, key, held);
+            }
         }
         // From the new generation on, placements whose lists include these IDs owe sends.
         self.list(keys.iter().map(|(_, (id, _))| *id));
         let listed = Arc::downgrade(workers);
-        let standing = &mut known.lists[pool];
+        let standing = &mut known[known_idx].lists[pool];
         if !keys.is_empty() || !standing.iter().any(|(list, _)| list.ptr_eq(&listed)) {
             standing.push((listed, keys));
         }
@@ -2553,18 +2803,19 @@ impl Admitted {
     pub(crate) fn recheck_unobservable_in_flight(&self, load_limits: &LoadLimits) -> bool {
         #[cfg(test)]
         run_the_unobservable_recheck_step(self.kept.is_locked());
-        let _kept = self.kept.lock();
+        let kept = self.kept.lock();
         let stale_gen = load_limits.unobservable_stale_gen();
         let mut reopened = false;
-        for members in self.senders.load().values() {
-            for since in &**members {
-                if !std::ptr::eq(&*since.load_limits, load_limits) {
-                    continue;
-                }
-                if since.unobservable {
-                    reopened |= since.recheck_unobservable();
-                } else if stale_gen != 0 {
-                    reopened |= since.rejudged();
+        if let Some(members) = kept.unobservable.get(&load_limits.number()) {
+            for since in members.values() {
+                reopened |= since.recheck_unobservable();
+            }
+        }
+        if stale_gen != 0 {
+            let stale = |m: &&Member| !m.unobservable && std::ptr::eq(&*m.load_limits, load_limits);
+            for held in kept.workers.values() {
+                for m in held.of.iter().filter(stale) {
+                    reopened |= m.since.rejudged();
                 }
             }
         }
@@ -2580,7 +2831,7 @@ impl Admitted {
         let _ = self.restated(&mut kept, Update::Publication, None, clock, now);
     }
 
-    /// Once a second, refresh health, report age and list membership. Sweep ended eviction
+    /// Once a second, refresh health and list membership. Sweep ended eviction
     /// entries after restating, even for lists nobody visits. Outside the restate lock,
     /// drop refilled rate counters and report once why a request passed uncounted.
     pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) -> DeferredDrops {
@@ -2705,8 +2956,12 @@ impl Admitted {
             latest,
             last_cursor,
             known,
+            known_by_number,
+            known_by_model: _,
             workers,
+            dirty,
             by_url,
+            unobservable,
             expiries,
             share_changed,
         } = kept;
@@ -2736,10 +2991,7 @@ impl Admitted {
                     known.load_limits.staff(pool, stand, unasked);
                 }
             }
-            let at_of = |load_limits: &Arc<LoadLimits>| {
-                let mut known = known.iter();
-                known.position(|known| Arc::ptr_eq(&known.load_limits, load_limits))
-            };
+            let at_of = |l: &Arc<LoadLimits>| known_by_number.get(&l.number()).copied();
             let lists = known.iter().flat_map(|known| known.lists.iter().flatten());
             let alive: Vec<_> = lists
                 .filter_map(|(list, keys)| Some((list.upgrade()?, keys)))
@@ -2755,6 +3007,15 @@ impl Admitted {
                     at.is_some_and(|at| standing.contains(&(at, member.pool, *key)))
                 };
                 let leave = held.leaving(stands);
+                if !leave.is_empty() {
+                    mark_dirty(dirty, *key, held.ranks);
+                }
+                for member in leave {
+                    if member.unobservable {
+                        unindex_unobservable(unobservable, member.load_limits.number(), *key);
+                    }
+                    member.since.gone();
+                }
                 if !named.contains(&held.object()) {
                     // A surviving list may name another registration at this address.
                     let stands = alive.iter().find_map(|(list, keys)| {
@@ -2762,6 +3023,7 @@ impl Admitted {
                         list.get(*at as usize)
                     });
                     if let Some(stands) = stands {
+                        mark_dirty(dirty, *key, held.ranks);
                         deferred.0.push(rebind_held(
                             held,
                             stands,
@@ -2770,16 +3032,15 @@ impl Admitted {
                             by_url,
                             expiries,
                         ));
+                        sync_unobservable(unobservable, *key, held);
                         if published.is_none() {
                             *last_cursor = LoadCursor::default();
                         }
                     }
                 }
-                for member in leave {
-                    member.since.gone();
-                }
             }
             for (key, held) in workers.extract_if(|_, held| !held.in_a_pool()) {
+                mark_dirty(dirty, key, held.ranks);
                 unindex_url(by_url, &held.filed, key);
                 deferred.0.push(held.worker);
             }
@@ -2787,14 +3048,13 @@ impl Admitted {
                 expiries
                     .retain(|&(at, key)| workers.get(&key).is_some_and(|h| h.valid_through == at));
             }
-            let mut senders = Senders::default();
-            for (key, held) in workers.iter() {
-                senders.extend(held.senders(*key));
-            }
             // Publish before reading credit: a send writes credit before reading this table, and
             // sequential consistency lets a send missed by the first restate see the joining
             // member.
-            self.senders.store(Arc::new(senders));
+            if !dirty.is_empty() {
+                sync_senders(workers, &self.senders, dirty);
+                dirty.clear();
+            }
         }
         let (given, published) = if self.hears_no_report.load(Relaxed) {
             (None, None)
@@ -2826,13 +3086,8 @@ impl Admitted {
                         if let Some(held) = workers.get_mut(&key) {
                             let old = held.valid_through;
                             let new = held.read(None, published, clock, &self.columns);
-                            let (until, woke) = held.refresh_until(
-                                key,
-                                now_micros,
-                                self.max_age_micros,
-                                &self.columns,
-                                new,
-                            );
+                            let (until, woke) =
+                                held.refresh_until(key, now_micros, &self.columns, new);
                             update_expiry(expiries, key, old, until);
                             reopened |= woke;
                         }
@@ -2862,13 +3117,7 @@ impl Admitted {
                 let old = held.valid_through;
                 let new = held.read(given, published, clock, &self.columns);
                 let changed = new || force_all || (is_sweep && held.readiness_changed());
-                let (until, woke) = held.refresh_until(
-                    key,
-                    now_micros,
-                    self.max_age_micros,
-                    &self.columns,
-                    changed,
-                );
+                let (until, woke) = held.refresh_until(key, now_micros, &self.columns, changed);
                 if whole || published.is_some() {
                     update_expiry(expiries, key, old, until);
                     if is_sweep && old == until && until != u64::MAX {
@@ -2909,8 +3158,7 @@ impl Admitted {
             }
             expiries.pop_first();
             if let Some(held) = workers.get_mut(&key) {
-                let (until, woke) =
-                    held.refresh_until(key, now_micros, self.max_age_micros, &self.columns, false);
+                let (until, woke) = held.refresh_until(key, now_micros, &self.columns, false);
                 if until == 0 {
                     reinsert_zero.push(key);
                 } else if until != u64::MAX {
@@ -2980,8 +3228,7 @@ impl Admitted {
                 let key = (id, first);
                 let covers = |held: &&mut Held| rank - first < held.ranks;
                 if let Some(held) = workers.get_mut(&key).filter(covers) {
-                    reopened_for_waiters |=
-                        held.restate(key, now_micros, self.max_age_micros, wake_sized);
+                    reopened_for_waiters |= held.restate(key, now_micros, wake_sized);
                 }
             }
         }
@@ -3066,6 +3313,36 @@ impl Admitted {
         for (_, count) in self.untold.iter().filter(|(of, _)| *of == pool) {
             count.send_ended(0, went, lease, side, 0);
         }
+        self.ended_on(went);
+    }
+
+    #[inline(always)]
+    pub(crate) fn ended_on(&self, rank: (WorkerId, u16)) {
+        if self.takes_ends && self.owes.1.load(SeqCst) != 0 {
+            self.rejudge_ended(rank);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rejudge_ended(&self, rank: (WorkerId, u16)) {
+        if let Some(members) = self.senders.load().get(&rank) {
+            for since in &**members {
+                if !since.load_limits.takes_ends {
+                    continue;
+                }
+                let over = since.load.over.load(SeqCst);
+                if over & OVER_MASK != 0
+                    || since.load.restating.load(SeqCst) & 1 != 0
+                    || since.load.load_panicked.load(SeqCst)
+                {
+                    since.rejudged();
+                } else if over & ((UNCOUNTED & since.load_limits.queue_rules) | RETIRED) == 0 {
+                    since.mark_sizing_dirty();
+                    since.load_limits.resized(since.pool);
+                }
+            }
+        }
     }
 
     pub(crate) fn membership(&self, change: &crate::tracking::Membership<'_>) {
@@ -3085,7 +3362,7 @@ impl Admitted {
                 let _kept = self.kept.lock();
                 let listed = self.listed.load_full();
                 if listed.contains(gone) {
-                    let mut left = FxHashSet::clone(&listed);
+                    let mut left = ListedSet::clone(&listed);
                     left.remove(gone);
                     self.listed.store(Arc::new(left));
                 }
@@ -3099,8 +3376,14 @@ impl Admitted {
                 let stays = |id: &WorkerId| sorted.binary_search(&id.0).is_ok();
                 let _kept = self.kept.lock();
                 let listed = self.listed.load_full();
-                if !listed.iter().all(stays) {
-                    let left: FxHashSet<WorkerId> = listed.iter().copied().filter(stays).collect();
+                let (mut left, mut changed) = (ListedSet::clone(&listed), false);
+                listed.for_each(&mut |id, &()| {
+                    if !stays(id) {
+                        left.remove(id);
+                        changed = true;
+                    }
+                });
+                if changed {
                     self.listed.store(Arc::new(left));
                 }
             }
@@ -3132,7 +3415,7 @@ impl Admitted {
         let stood = standing.listed.load_full();
         if !stood.is_empty() {
             let _kept = self.kept.lock();
-            self.relist(FxHashSet::clone(&stood));
+            self.relist(ListedSet::clone(&stood));
         }
     }
 
@@ -3331,7 +3614,7 @@ impl Admitted {
     /// wake its ticket orders.
     #[inline(always)]
     pub(crate) fn takes_owed(&self) -> bool {
-        self.owes.load(Relaxed) && self.owes.swap(false, SeqCst)
+        self.owes.0.load(Relaxed) && self.owes.0.swap(false, SeqCst)
     }
 
     #[cfg(test)]
@@ -3381,6 +3664,24 @@ impl Engine {
         }
         if admitted.puts_out() {
             self.seat_flags |= PUTS_OUT;
+        }
+        let (loads, sizes) = admitted.needs();
+        self.needs.loads |= loads;
+        self.needs.prompt_size |= sizes;
+        if sizes {
+            for phase in PHASES {
+                for (at, entry) in (0_u32..).zip(&self.bindings) {
+                    if !entry.covers(phase) {
+                        continue;
+                    }
+                    if admitted.sizes_prompts_at(at) {
+                        self.phase_needs[slot(phase)].prompt_size = true;
+                    }
+                    if entry.binding.model == "*" && !self.asks_at(at) {
+                        break;
+                    }
+                }
+            }
         }
         self.admitted = Some(Arc::new(admitted));
         self.count_sends();
@@ -3444,7 +3745,13 @@ impl Engine {
         admissions.any(|of| of.hold.entries.by_tenant())
     }
 
-    pub(crate) fn admission_for(&self, model: &str, phase: Phase) -> Option<(usize, bool, u64)> {
+    /// `every`: each binding that can take the model's requests names an admission.
+    /// `catches`: one of them asks nothing of the request, so every request finds a binding.
+    pub(crate) fn admission_for(
+        &self,
+        model: &str,
+        phase: Phase,
+    ) -> Option<(usize, bool, bool, u64)> {
         let admitted = self.admitted.as_ref()?;
         let named = |at: usize| admitted.of_binding(u32::try_from(at).ok()?);
         let at_of = |taker: &super::Entry| {
@@ -3452,10 +3759,11 @@ impl Engine {
             bindings.position(|entry| std::ptr::eq(entry, taker))
         };
         let takers = self.takers(model, phase);
-        let (mut admission, mut every, mut any) = (None, true, false);
-        for (taker, _) in takers {
+        let (mut admission, mut every, mut any, mut catches) = (None, true, false, false);
+        for (taker, asks) in takers {
             let name = at_of(taker).and_then(named);
             let held = name.map(|name| (name, taker.labels));
+            catches |= asks.is_none();
             (admission, every, any) = (admission.or(held), every && name.is_some(), true);
         }
         if !any {
@@ -3463,7 +3771,7 @@ impl Engine {
             admission = named(at as usize).map(|name| (name, self.labels_at(at)));
         }
         let (admission, labels) = admission?;
-        Some((admission, every, labels))
+        Some((admission, every, !any || catches, labels))
     }
 }
 
@@ -3521,7 +3829,7 @@ pub struct AdmissionLoadLimitUse<'a> {
 }
 
 #[cfg(test)]
-pub(crate) use tests::load_panics::on_worker_load;
+pub(crate) use tests::{clear_set_step, load_panics::on_worker_load, on_set_step};
 
 #[cfg(test)]
 #[path = "../../../tests/unit/engine/framework/admission/tests.rs"]

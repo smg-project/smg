@@ -22,7 +22,6 @@ fn load_limit(pool: &str) -> Value {
 }
 
 fn limited(mut document: PolicySpec, limits: Value) -> PolicySpec {
-    document.view.max_report_age_ms = Some(15_000);
     let admission = json!({
         "load_limits": limits,
         "scheduler": {

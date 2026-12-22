@@ -11,13 +11,17 @@ use std::{
 
 use arc_swap::{ArcSwap, ArcSwapOption, Guard};
 use async_trait::async_trait;
+use rustc_hash::FxHashMap;
 use tokio::{
     sync::{mpsc, watch, Notify, OnceCell},
     task::AbortHandle,
     time,
 };
 
-use super::{metadata::http_route_url, running_window::ReportedWindow};
+use super::{
+    metadata::http_route_url,
+    running_window::{ReportedWindow, WindowSource},
+};
 pub use super::{
     metadata::WorkerMetadata,
     running_window::{running_window, WINDOW_LABELS},
@@ -374,16 +378,35 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// estimate otherwise. The PD admission gate uses it as the decode
     /// side's admission bound.
     fn max_running_requests(&self) -> Option<u16> {
-        self.metadata().running_window
+        self.metadata()
+            .running_window
+            .or_else(|| self.reported_window().and_then(WindowSource::get))
     }
 
     /// Keep the running window `load` states, for [`Self::max_running_requests`].
-    fn record_running_window(&self, _load: &WorkerLoadResponse) {}
+    fn record_running_window(&self, load: &WorkerLoadResponse) {
+        if self.metadata().running_window.is_none() {
+            if let Some(source) = self.reported_window() {
+                source.record(load);
+            }
+        }
+    }
+
+    /// Live running-window source for workers without a fixed label; [`Self::running_window_moves`]
+    /// and `RoutingSnapshot` both subscribe through it. While it is `Some` and no fixed label is
+    /// set, [`Self::max_running_requests`] must answer its [`WindowSource::get`].
+    fn reported_window(&self) -> Option<WindowSource<'_>> {
+        None
+    }
 
     /// Told of each move a load record makes to [`Self::max_running_requests`], which no registry
-    /// event says.
+    /// event says. Override [`Self::reported_window`] instead: `RoutingSnapshot` cannot track a
+    /// window it learns of only here, so it leaves that decode's buckets unbounded.
     fn running_window_moves(&self) -> Option<watch::Receiver<u16>> {
-        None
+        if self.metadata().running_window.is_some() {
+            return None;
+        }
+        self.reported_window().map(WindowSource::moves)
     }
 
     /// Whether this worker can serve the Realtime API (WS/WebRTC/REST relay).
@@ -535,9 +558,10 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         }
     }
 
-    /// An implementation that answers `true` moves the process's word
-    /// ([`published_word`](crate::runtime::published_word)) at every change of this answer: a
-    /// caller keeps a `true` for as long as the word stands.
+    /// Returns `false` by default for a worker that publishes no routing state. Pool-level
+    /// availability checks read [`PoolRoutingSummary`](crate::runtime::PoolRoutingSummary), which
+    /// tracks [`BasicWorker`] lists only; overriding this method on a custom `Worker` does not
+    /// make its pool stand.
     fn published_available(&self) -> bool {
         false
     }
@@ -925,30 +949,56 @@ pub(crate) enum ZmqRankDiscovery {
     },
 }
 
-pub(crate) struct CardProviders {
-    spec: HashMap<String, Option<ProviderType>>,
-    active: ArcSwap<HashMap<String, Option<ProviderType>>>,
+struct ActiveCards {
+    models: Arc<WorkerModels>,
+    index: FxHashMap<String, usize>,
+}
+
+pub(crate) struct CardIndex {
+    spec_index: FxHashMap<String, usize>,
+    active: ArcSwap<ActiveCards>,
     single_spec: Option<ProviderType>,
 }
 
-impl CardProviders {
+impl CardIndex {
     pub(crate) fn from_spec(cards: &[ModelCard]) -> Self {
         Self {
-            spec: index_card_providers(cards),
-            active: ArcSwap::from_pointee(HashMap::new()),
+            spec_index: index_card_names(cards),
+            active: ArcSwap::from_pointee(ActiveCards {
+                models: Arc::new(WorkerModels::Wildcard),
+                index: FxHashMap::default(),
+            }),
             single_spec: shared_card_provider(cards).cloned(),
         }
     }
 }
 
-fn index_card_providers(cards: &[ModelCard]) -> HashMap<String, Option<ProviderType>> {
-    let mut out: HashMap<String, Option<ProviderType>> = HashMap::with_capacity(cards.len());
-    for card in cards {
-        for name in std::iter::once(&card.id).chain(&card.aliases) {
-            let slot = out.entry(name.clone()).or_default();
-            if slot.is_none() {
-                slot.clone_from(&card.provider);
-            }
+fn card_by_name<'a>(
+    models: &'a WorkerModels,
+    index: &FxHashMap<String, usize>,
+    id: &str,
+) -> Option<&'a ModelCard> {
+    match models.all() {
+        [] => None,
+        [card] if card.aliases.is_empty() => (card.id == id).then_some(card),
+        cards => index.get(id).and_then(|&i| cards.get(i)),
+    }
+}
+
+fn index_card_names(cards: &[ModelCard]) -> FxHashMap<String, usize> {
+    match cards {
+        [] => return FxHashMap::default(),
+        [card] if card.aliases.is_empty() => return FxHashMap::default(),
+        _ => {}
+    }
+    let capacity = cards.iter().map(|c| 1 + c.aliases.len()).sum();
+    let mut out = FxHashMap::with_capacity_and_hasher(capacity, Default::default());
+    for (idx, card) in cards.iter().enumerate() {
+        out.entry(card.id.clone()).or_insert(idx);
+    }
+    for (idx, card) in cards.iter().enumerate() {
+        for alias in &card.aliases {
+            out.entry(alias.clone()).or_insert(idx);
         }
     }
     out
@@ -991,8 +1041,7 @@ pub struct BasicWorker {
     /// for a worker built for a registry; `None` elsewhere (tests), where
     /// promotion stays poll-driven and no sink is told of the veto.
     pub connect_signal_tx: Option<mpsc::UnboundedSender<WorkerSignal>>,
-    pub models_override: Arc<ArcSwap<WorkerModels>>,
-    pub(crate) card_providers: Arc<CardProviders>,
+    pub(crate) card_index: Arc<CardIndex>,
     pub kv_engine_id: Arc<ArcSwapOption<String>>,
     pub kv_engine_id_unconfirmed: Arc<AtomicBool>,
     pub http_client: Arc<LazyHttpClient>,
@@ -1025,8 +1074,7 @@ impl Clone for BasicWorker {
             zmq_connect_started: Arc::clone(&self.zmq_connect_started),
             zmq_connect_abort: Arc::clone(&self.zmq_connect_abort),
             connect_signal_tx: self.connect_signal_tx.clone(),
-            models_override: Arc::clone(&self.models_override),
-            card_providers: Arc::clone(&self.card_providers),
+            card_index: Arc::clone(&self.card_index),
             kv_engine_id: Arc::new(ArcSwapOption::new(self.kv_engine_id.load_full())),
             kv_engine_id_unconfirmed: Arc::new(AtomicBool::new(
                 self.kv_engine_id_unconfirmed.load(Ordering::Relaxed),
@@ -1170,14 +1218,15 @@ impl BasicWorker {
     }
 
     #[inline]
-    fn breaker_state(&self, rt: &WorkerRuntime) -> CircuitState {
+    fn breaker_state(&self, rt: &Arc<WorkerRuntime>) -> CircuitState {
         let breaker = self.circuit_breaker.load();
         let state = breaker.peek_state();
         if state == CircuitState::Open {
             return self.breaker_state_when_open(rt, breaker);
         }
         drop(breaker);
-        if rt.published_state() & BREAKER_OPEN_BIT != 0 {
+        if rt.published_state() & BREAKER_OPEN_BIT != 0 && !self.superseded.load(Ordering::Acquire)
+        {
             self.publish_state_under(rt, false);
         }
         state
@@ -1189,13 +1238,15 @@ impl BasicWorker {
     #[inline(never)]
     fn breaker_state_when_open(
         &self,
-        rt: &WorkerRuntime,
+        rt: &Arc<WorkerRuntime>,
         breaker: Guard<Arc<CircuitBreaker>>,
     ) -> CircuitState {
         let (state, transitioned) = breaker.state_with_transition();
         drop(breaker);
         if transitioned
-            || (state != CircuitState::Open && rt.published_state() & BREAKER_OPEN_BIT != 0)
+            || (state != CircuitState::Open
+                && rt.published_state() & BREAKER_OPEN_BIT != 0
+                && !self.superseded.load(Ordering::Acquire))
         {
             self.publish_state_under(rt, false);
         }
@@ -1205,33 +1256,40 @@ impl BasicWorker {
     // Kept out of line so `routing_state` and `is_available` do not spill registers on the
     // `AVAILABLE_CODE` fast path.
     #[inline(never)]
-    fn breaker_allows(&self, rt: &WorkerRuntime) -> bool {
+    fn breaker_allows(&self, rt: &Arc<WorkerRuntime>) -> bool {
         self.breaker_state(rt) != CircuitState::Open
     }
 
     /// Every fact is stored before its publish is called, so the last publish in lock order reads
     /// every fact that moved.
-    fn publish_state_under(&self, rt: &WorkerRuntime, forget_previous: bool) {
-        let _publish = rt.publish_lock();
+    fn publish_state_under(&self, rt: &Arc<WorkerRuntime>, forget_previous: bool) {
+        let notify = {
+            let _publish = rt.publish_lock();
+            self.publish_state_locked(rt, forget_previous)
+        };
+        rt.notify_or_defer_readiness(usize::from(notify));
+    }
+
+    fn publish_state_locked(&self, rt: &WorkerRuntime, forget_previous: bool) -> bool {
         if self.superseded.load(Ordering::Acquire) {
-            rt.mark_published_stale();
-            return;
+            return rt
+                .update_published_state_raw(|p| (p & STALE_BIT == 0).then_some(p | STALE_BIT), None)
+                .1;
         }
         if forget_previous {
-            rt.swap_published_state(0);
+            let _ = rt.update_published_state_raw(|p| (p != 0).then_some(0), None);
         }
+        let (status, stall) = (rt.status(), rt.stall_reason());
         let circuit_open = self.circuit_breaker.load().peek_state() == CircuitState::Open;
-        let index = routing_state_series(
-            rt.status(),
-            rt.is_overloaded(),
-            rt.stall_reason(),
-            circuit_open,
-        );
+        let index = routing_state_series(status, rt.is_overloaded(), stall, circuit_open);
         let series = index as u8 + 1;
         let code = series | (u8::from(circuit_open) * BREAKER_OPEN_BIT);
-        let previous = rt.swap_published_state(code) & SERIES_MASK;
+        let ready = status == WorkerStatus::Ready && !circuit_open && stall.is_none();
+        let (prev, notify) =
+            rt.update_published_state_raw(|p| (p != code).then_some(code), Some(ready));
+        let previous = prev & SERIES_MASK;
         if previous == series {
-            return;
+            return notify;
         }
         let (state, reason) = ROUTING_STATE_SERIES[index];
         Metrics::set_worker_state(self.url(), state, reason, true);
@@ -1239,6 +1297,7 @@ impl BasicWorker {
             let (state, reason) = ROUTING_STATE_SERIES[left];
             Metrics::set_worker_state(self.url(), state, reason, false);
         }
+        notify
     }
 
     fn install_shared_state_from_basic(&self, other: &BasicWorker) {
@@ -1267,13 +1326,20 @@ impl BasicWorker {
     /// URL alone does not say so: a host may key a worker by a URL of its own
     /// and state the engine's address beside it, and a replacement under that
     /// key whose address moved reads another engine. A gRPC channel also
-    /// retains its key and live policy, which can belong to another registry.
+    /// retains its key, live policy, and TLS connector (adopted only from the same `Arc`).
     ///
     /// `zmq_connect_started` is deliberately left cleared rather than copied:
     /// the shared cell already dedupes a handshake in flight, and a cleared
     /// guard lets the replacement retry (and signal under its own revision) if
     /// that handshake fails.
     fn adopt_backend_client_from(&self, other: &BasicWorker) {
+        let different_tls = match (&self.engine_connector, &other.engine_connector) {
+            // A channel keeps the CA, client identity and SNI it was dialled
+            // with, so only the same connector hands it on.
+            (Some(a), Some(b)) if a.supports_tls() || b.supports_tls() => !Arc::ptr_eq(a, b),
+            (Some(c), None) | (None, Some(c)) => c.supports_tls(),
+            _ => false,
+        };
         if self.key_check.result().is_err()
             || self.metadata.spec.connection_mode != other.metadata.spec.connection_mode
             || self.metadata.spec.runtime_type != other.metadata.spec.runtime_type
@@ -1281,6 +1347,7 @@ impl BasicWorker {
             || (self.metadata.spec.connection_mode == ConnectionMode::Grpc
                 && (self.api_key() != other.api_key()
                     || self.http_client_policy_guard().is_some()
+                    || different_tls
                     || other.http_client_policy_guard().is_some()))
             || self.engine_connection.load_full().get().is_some()
         {
@@ -1307,13 +1374,18 @@ impl BasicWorker {
         None
     }
 
+    /// Active model-card override set by [`Worker::set_models`], or [`WorkerModels::Wildcard`] when
+    /// unset.
+    pub fn models_override(&self) -> Arc<WorkerModels> {
+        Arc::clone(&self.card_index.active.load().models)
+    }
+
     fn with_model_cards<R>(&self, read: impl FnOnce(&[ModelCard]) -> R) -> R {
-        let overridden = self.models_override.load();
-        if overridden.is_wildcard() {
-            read(self.metadata.spec.models.all())
-        } else {
-            read(overridden.all())
+        let active = self.card_index.active.load();
+        if !active.models.is_wildcard() {
+            return read(active.models.all());
         }
+        read(self.metadata.spec.models.all())
     }
 
     fn publish_state(&self) {
@@ -1595,19 +1667,11 @@ impl Worker for BasicWorker {
         self.runtime.load().enable_load_timeline();
     }
 
-    fn max_running_requests(&self) -> Option<u16> {
+    fn reported_window(&self) -> Option<WindowSource<'_>> {
         self.metadata
             .running_window
-            .or_else(|| self.reported_window.get())
-    }
-
-    fn record_running_window(&self, load: &WorkerLoadResponse) {
-        self.reported_window.record(load);
-    }
-
-    fn running_window_moves(&self) -> Option<watch::Receiver<u16>> {
-        let labelled = self.metadata.running_window.is_some();
-        (!labelled).then(|| self.reported_window.moves())
+            .is_none()
+            .then(|| self.reported_window.source())
     }
 
     fn load_at_window(&self, start: Instant, end: Instant) -> Option<usize> {
@@ -1767,7 +1831,8 @@ impl Worker for BasicWorker {
         }
         breaker.clear_failure_streak();
         let rt = self.runtime.load();
-        if rt.published_state() & BREAKER_OPEN_BIT != 0 {
+        if rt.published_state() & BREAKER_OPEN_BIT != 0 && !self.superseded.load(Ordering::Acquire)
+        {
             self.publish_state_under(&rt, false);
         }
         false
@@ -1931,12 +1996,28 @@ impl Worker for BasicWorker {
         self.engine_connector.clone()
     }
 
+    fn provider_for_model(&self, model_id: &str) -> Option<&ProviderType> {
+        card_by_name(
+            &self.metadata.spec.models,
+            &self.card_index.spec_index,
+            model_id,
+        )
+        .and_then(|c| c.provider.as_ref())
+        .or(self.metadata.spec.provider.as_ref())
+    }
+
     fn supports_model(&self, model_id: &str) -> bool {
-        let overridden = self.models_override.load();
-        if !overridden.is_wildcard() {
-            return overridden.supports(model_id);
+        let active = self.card_index.active.load();
+        if !active.models.is_wildcard() {
+            return card_by_name(&active.models, &active.index, model_id).is_some();
         }
-        self.metadata.supports_model(model_id)
+        self.metadata.spec.models.is_wildcard()
+            || card_by_name(
+                &self.metadata.spec.models,
+                &self.card_index.spec_index,
+                model_id,
+            )
+            .is_some()
     }
 
     fn models(&self) -> Vec<ModelCard> {
@@ -1948,24 +2029,35 @@ impl Worker for BasicWorker {
     }
 
     fn known_card_provider(&self, model_id: &str) -> Option<Option<ProviderType>> {
-        let active = self.card_providers.active.load();
-        match (active.get(model_id), self.card_providers.spec.get(model_id)) {
-            (Some(a), Some(s)) => Some(a.clone().or_else(|| s.clone())),
-            (a, s) => a.or(s).cloned(),
+        let active = self.card_index.active.load();
+        let active_provider =
+            card_by_name(&active.models, &active.index, model_id).map(|c| c.provider.clone());
+        let spec_provider = card_by_name(
+            &self.metadata.spec.models,
+            &self.card_index.spec_index,
+            model_id,
+        )
+        .map(|c| c.provider.clone());
+        match (active_provider, spec_provider) {
+            (Some(a), Some(s)) => Some(a.or(s)),
+            (a, s) => a.or(s),
         }
     }
 
     fn single_spec_provider(&self) -> Option<&ProviderType> {
-        self.card_providers.single_spec.as_ref()
+        self.card_index.single_spec.as_ref()
     }
 
     fn context_length(&self, model_id: &str) -> Option<u32> {
-        let overridden = self.models_override.load();
-        if overridden.is_wildcard() {
-            context_length_from(&self.metadata.spec.models, model_id)
+        let active = self.card_index.active.load();
+        let (models, index) = if active.models.is_wildcard() {
+            (&self.metadata.spec.models, &self.card_index.spec_index)
         } else {
-            context_length_from(&overridden, model_id)
-        }
+            (active.models.as_ref(), &active.index)
+        };
+        card_by_name(models, index, model_id)
+            .or_else(|| models.primary())
+            .and_then(|c| c.context_length)
     }
 
     fn set_models(&self, models: Vec<ModelCard>) {
@@ -1974,11 +2066,10 @@ impl Worker for BasicWorker {
             models.len(),
             self.metadata.redacted_url
         );
-        self.card_providers
-            .active
-            .store(Arc::new(index_card_providers(&models)));
-        self.models_override
-            .store(Arc::new(WorkerModels::from(models)));
+        self.card_index.active.store(Arc::new(ActiveCards {
+            index: index_card_names(&models),
+            models: Arc::new(WorkerModels::from(models)),
+        }));
     }
 
     async fn load_source(&self) -> Option<Arc<dyn LoadSource>> {

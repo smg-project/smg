@@ -170,6 +170,55 @@ fn a_band_is_listed_under_an_entry_with_the_right_alone() {
 }
 
 #[test]
+fn a_queue_with_a_ceiling_of_its_own_keeps_its_class() {
+    let reach = QueuePreemptible::BeforeFirstByte;
+    let entries = BandEntries::of([
+        BandTerms {
+            limit_percent: 100,
+            ..entry(100, i32::MAX)
+        },
+        BandTerms {
+            limit_percent: 75,
+            ..entry(0, 99)
+        },
+        BandTerms {
+            limit_percent: 50,
+            ..entry(-100, -1)
+        },
+    ])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (false, reach),
+        (false, reach),
+    ]);
+    let (ranges, stated) = entries.ranges();
+    assert_eq!(stated, 3);
+    assert_eq!(
+        ranges[..3],
+        [
+            (-100, -1, reach),
+            (0, 99, reach),
+            (100, i32::MAX, QueuePreemptible::Never),
+        ]
+    );
+    let list = List::of(&entries, "model").expect("an entry states the right");
+    let large = Part {
+        tokens: 40,
+        uncached: 0,
+    };
+    let only = list
+        .list(large, 1, -50, Carried::default())
+        .expect("listed");
+    for _ in 0..32 {
+        list.list(PART, 1, 50, Carried::default()).expect("listed");
+    }
+    let out = list
+        .put_out(100, 100, |listed| listed.part.tokens >= 22)
+        .expect("put out");
+    assert!(Arc::ptr_eq(&out, &only), "the band {}", out.band);
+}
+
+#[test]
 fn an_arrival_puts_out_a_band_under_its_own_entry_alone() {
     let list = list();
     let own = list.list(PART, 1, 50, Carried::default()).expect("listed");
@@ -219,7 +268,7 @@ fn a_request_whose_part_does_not_serve_stays() {
     };
     let large = list.list(large, 1, 50, Carried::default()).expect("listed");
     let out = list
-        .put_out(100, 0, |listed| listed.part_on(0).tokens >= 20)
+        .put_out(100, 0, |listed| listed.first_part().tokens >= 20)
         .expect("put out");
     assert!(Arc::ptr_eq(&out, &large));
     assert!(!list.ended(&small), "the small one was never put out");
@@ -372,4 +421,279 @@ fn a_lease_that_one_arrival_named_is_put_out_by_no_other() {
     assert!(listed.take(PUT_OUT), "the first arrival's swap");
     assert!(list.ended(&listed), "the request was put out");
     assert_eq!(listed.named_by(), Some(150), "by the arrival that named it");
+}
+
+#[test]
+fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
+    use std::{
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Barrier,
+        },
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use smg_worker::{
+        identity::basic::Worker,
+        load::state::{one_rank_load_reqs_only, LoadSnapshot},
+        test_support::ready_worker,
+        worker::WorkerStatus,
+    };
+
+    use super::super::Hold;
+    use crate::{
+        engine::{
+            decision::{Pair, Target},
+            records::{worker_id, DecisionClock},
+        },
+        stages::cost_terms::{Coefficients, CostTerm},
+        tracking::{
+            dispatch_credit::{DispatchCredit, SentSettings},
+            lease::Lease,
+        },
+    };
+
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    const MODEL: &str = "model-a";
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = LoadLimitRule {
+        role: "decode",
+        index: 0,
+        pool: 1,
+        terms: Coefficients::of(&[(CostTerm::SentTokens, 1.0)]),
+        loads: false,
+        bound: 100.0,
+        rest: 100,
+        reopen: 50,
+        sent: Some(Arc::clone(&tally)),
+        untold: None,
+        uncached: 0.0,
+        left: None,
+        signals: Box::default(),
+        capacity: None,
+    };
+    let hold = Hold {
+        enforce: true,
+        entries: BandEntries::of([entry(0, 99), entry(-100, -1)]).putting_out([
+            (true, QueuePreemptible::Never),
+            (false, QueuePreemptible::BeforeFirstByte),
+        ]),
+        ..Hold::NONE
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], hold, [0]);
+    let limits = admitted.load_limits(0, MODEL).expect("load limits");
+    let workers: Arc<[Arc<dyn Worker>]> = [
+        ready_worker("http://worker-0:8000", MODEL),
+        ready_worker("http://worker-1:8000", MODEL),
+    ]
+    .into();
+    let ids: Vec<_> = workers.iter().map(|w| worker_id(&**w)).collect();
+    let clock = DecisionClock::new();
+    let start = Instant::now();
+    let loads = LoadSnapshot::from_loads_for_test(
+        workers
+            .iter()
+            .map(|worker| {
+                let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+                report.sampled_at = Some(start);
+                (worker.url().to_owned(), report)
+            })
+            .collect(),
+    );
+    admitted.staffed(
+        &limits,
+        1,
+        (&workers, &ids, None),
+        Some(&loads),
+        &clock,
+        start,
+    );
+
+    let decode_target = |id| Target {
+        pair: Some(Pair {
+            decode_id: id,
+            ..Pair::default()
+        }),
+        ..Target::default()
+    };
+    let target_a = decode_target(ids[0]);
+    let target_b = decode_target(ids[1]);
+    let sent = start + Duration::from_secs(1);
+    let lease = Lease {
+        issued_micros: clock.micros(sent),
+        tokens: 105,
+        ..Lease::default()
+    };
+    let b_target = Target {
+        id: ids[1],
+        ..Target::default()
+    };
+    tally.dispatched(&lease, &b_target, Side::Single, 0, || true);
+    admitted.sent(
+        ids[1],
+        0,
+        Part {
+            tokens: 105,
+            uncached: 0,
+        },
+    );
+    workers[0].set_status(WorkerStatus::NotReady);
+    admitted.swept(&clock, sent);
+
+    let listed = admitted
+        .list_placed(
+            &limits,
+            (
+                Part {
+                    tokens: 90,
+                    uncached: 0,
+                },
+                DECODES,
+                -50,
+            ),
+            &target_a,
+            Carried::default(),
+        )
+        .expect("listed");
+    let level = limits.hold.entries.level_of(0);
+    assert!(
+        !limits.gives(&listed, (DECODES, 0), level, None),
+        "initial (A, 90) listing cannot reopen B"
+    );
+
+    let [_, on_a] = admitted.members_of(&limits, DECODES, &target_a);
+    let [_, on_b] = admitted.members_of(&limits, DECODES, &target_b);
+    let worker_a = on_a.as_ref().and_then(Weak::upgrade).expect("worker A");
+    let worker_b = on_b.as_ref().and_then(Weak::upgrade).expect("worker B");
+    let assert_decode = |item: &Listed, expected: &Arc<WorkerLoad>, tokens: i64, msg: &str| {
+        let (frees, on) = limits.frees_on(item, 1);
+        assert_eq!(frees, [1, tokens, 0], "{msg}");
+        assert!(
+            on.as_ref().is_some_and(|on| Arc::ptr_eq(on, expected)),
+            "{msg}"
+        );
+    };
+    *listed.decode.lock() = DecodeState {
+        on: on_b,
+        tokens: Some(90),
+    };
+    assert!(
+        limits.gives(&listed, (DECODES, 0), level, None),
+        "mismatched (B, 90) state must reopen B at the 50-token mark"
+    );
+    listed.set_decode(Some(&admitted), &limits, &target_a, 90);
+    assert!(!limits.gives(&listed, (DECODES, 0), level, None));
+    assert_decode(&listed, &worker_a, 90, "set_decode returns to (A, 90)");
+
+    listed.set_decode(Some(&admitted), &limits, &target_b, 20);
+    assert_decode(
+        &listed,
+        &worker_b,
+        20,
+        "set_decode moves listing to worker B with 20-token credit",
+    );
+    assert!(
+        !limits.gives(&listed, (DECODES, 0), level, None),
+        "consistent (B, 20) leaves 85 > 50 tokens on B"
+    );
+    listed.set_decode(Some(&admitted), &limits, &target_a, 90);
+    assert_decode(&listed, &worker_a, 90, "set_decode restores (A, 90)");
+
+    let mirror = admitted
+        .list_placed(
+            &limits,
+            (
+                Part {
+                    tokens: 20,
+                    uncached: 0,
+                },
+                DECODES,
+                -50,
+            ),
+            &target_b,
+            Carried::default(),
+        )
+        .expect("mirror listed");
+    assert!(
+        !limits.gives(&mirror, (DECODES, 0), level, None),
+        "initial (B, 20) listing leaves 85 > 50 tokens on B"
+    );
+    mirror.set_decode(Some(&admitted), &limits, &target_a, 90);
+    assert_decode(
+        &mirror,
+        &worker_a,
+        90,
+        "mirror set_decode moves listing to worker A with 90-token credit",
+    );
+    assert!(
+        !limits.gives(&mirror, (DECODES, 0), level, None),
+        "moved (A, 90) listing cannot reopen B"
+    );
+    mirror.set_decode(Some(&admitted), &limits, &target_b, 20);
+    assert_decode(&mirror, &worker_b, 20, "mirror set_decode restores (B, 20)");
+
+    let stop = AtomicBool::new(false);
+    let saw_bad = AtomicBool::new(false);
+    let reads = AtomicUsize::new(0);
+    let started = Barrier::new(2);
+    thread::scope(|scope| {
+        let _stop = Stop(&stop);
+        scope.spawn(|| {
+            started.wait();
+            while !stop.load(Acquire) {
+                if limits.gives(&listed, (DECODES, 0), level, None)
+                    || limits.gives(&mirror, (DECODES, 0), level, None)
+                {
+                    saw_bad.store(true, Ordering::Release);
+                    break;
+                }
+                reads.fetch_add(1, Ordering::Release);
+            }
+        });
+        started.wait();
+        for round in 0..20_000 {
+            if saw_bad.load(Acquire) {
+                break;
+            }
+            listed.set_decode(Some(&admitted), &limits, &target_b, 20);
+            listed.set_decode(Some(&admitted), &limits, &target_a, 90);
+            mirror.set_decode(Some(&admitted), &limits, &target_a, 90);
+            mirror.set_decode(Some(&admitted), &limits, &target_b, 20);
+            if round == 0 || round == 10_000 {
+                let seen = reads.load(Acquire);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while reads.load(Acquire) < seen + 2 && !saw_bad.load(Acquire) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "reader must complete a gives check between writer iterations"
+                    );
+                    thread::yield_now();
+                }
+            }
+        }
+    });
+    assert!(
+        !saw_bad.load(Acquire),
+        "single gives reads never observe (B, 90) across concurrent set_decode updates"
+    );
+    assert_decode(
+        &listed,
+        &worker_a,
+        90,
+        "set_decode keeps original (A, 90) state",
+    );
+    assert_decode(
+        &mirror,
+        &worker_b,
+        20,
+        "mirror set_decode keeps original (B, 20) state",
+    );
 }

@@ -1056,10 +1056,12 @@ async fn an_answer_given_up_beside_a_decider_at_work_is_left_to_that_decider() {
 async fn a_decode_call_is_decided_by_its_leases_decider_whatever_model_it_names() {
     let (mut bed, _, prefill) = later_bed_of(4);
     let (id, [chosen, other], _) = held(&mut bed).await;
-    let home = format!("decide-{}", bed.deciders.of(MODEL));
+    let lease_file = bed.store.file_of(LeaseId(id));
+    let home = format!("decide-{lease_file}");
+    let deciders = bed.store.decision_slots() as u64;
     let elsewhere = (0..64)
         .map(|index| format!("model-{index}"))
-        .find(|model| bed.deciders.of(model) != bed.deciders.of(MODEL))
+        .find(|model| fingerprint(model.as_bytes()) % deciders != lease_file as u64)
         .expect("some model of sixty-four has another decider");
     let answer = bed.ask(call(1, id)).await;
     assert_eq!(sides_of(&answer), [(id, proto::Side::Decode, 0)]);

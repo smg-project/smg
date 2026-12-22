@@ -1,8 +1,6 @@
 # As spec.yaml, but the scheduler only counts: it holds no request and
 # puts none out.
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 5000
 tenants:
   "*": { max_priority: 100 }
 profiles:

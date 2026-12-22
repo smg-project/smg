@@ -40,7 +40,7 @@ use crate::{
         },
         elector::{ElectionSettings, Elector},
     },
-    store::{HttpVersion, MemoryStore, Registrant, WorkerFacts, WorkerStatus},
+    store::{HealthPolicy, HttpVersion, MemoryStore, Registrant, WorkerFacts, WorkerStatus},
 };
 
 const TERM: u64 = 3;
@@ -593,13 +593,13 @@ async fn an_update_is_refused_and_a_labels_refresh_owes_a_found_workers_address(
         assert!(taken.is_ok(), "a refresh is taken: {taken:?}");
     }
     assert!(
-        jobs.owed.take_free(|_| false).is_empty(),
+        jobs.owed.take_free(|_| false, |_| true).is_empty(),
         "no row of the discovery stands there"
     );
     let taken = queue.submit_and_wait(refresh(&url), WAIT).await;
     assert!(taken.is_ok(), "a refresh is taken: {taken:?}");
     assert_eq!(
-        jobs.owed.take_free(|_| false).len(),
+        jobs.owed.take_free(|_| false, |_| true).len(),
         1,
         "the found worker's address is owed"
     );
@@ -885,7 +885,11 @@ async fn a_registration_again_whose_engine_fails_an_info_call_leaves_the_standin
     let mut events = jobs.registry.subscribe_events();
     let written = store.epoch();
     assert!(jobs.owed.owe(&url));
-    assert_eq!(jobs.owed.take_free(|_| false).len(), 1, "one pass");
+    assert_eq!(
+        jobs.owed.take_free(|_| false, |_| true).len(),
+        1,
+        "one pass"
+    );
 
     let port = url.rsplit(':').next().and_then(|port| port.parse().ok());
     let engine = mock_worker::overrides::for_port(port.expect("the engine's port"));
@@ -970,7 +974,11 @@ async fn an_engine_with_no_info_call_takes_a_changed_spec_and_keeps_its_row_behi
     let written = store.epoch();
 
     assert!(jobs.owed.owe(&url));
-    assert_eq!(jobs.owed.take_free(|_| false).len(), 1, "one pass");
+    assert_eq!(
+        jobs.owed.take_free(|_| false, |_| true).len(),
+        1,
+        "one pass"
+    );
     let again = queue.submit_and_wait(found(&url), WAIT).await;
     let ended = matches!(
         &again,
@@ -1375,4 +1383,214 @@ async fn a_registration_dials_through_the_connector_its_rows_object_dials_throug
     });
     let jobs = jobs_over(&objects, writer);
     assert!(Arc::ptr_eq(&jobs.engine_connector(), &handed));
+}
+
+#[tokio::test]
+async fn a_discovered_worker_row_takes_the_controllers_default_health_policy() {
+    let (url, _engine_stop, _engine) = grpc_engine("served").await;
+    let (store, jobs, queue) = queue(true);
+
+    queue
+        .submit_and_wait(found(&url), WAIT)
+        .await
+        .expect("the registration");
+
+    let row = jobs
+        .objects
+        .told_row_under(&store, &url)
+        .expect("the discovered row");
+    assert_eq!(
+        row.facts.health,
+        HealthPolicy::default(),
+        "discovered worker row health policy must match HealthPolicy::default()"
+    );
+    assert_eq!(jobs.settings.health_check_timeout_secs, 5);
+    assert_eq!(jobs.settings.health.timeout_secs, 5);
+}
+
+#[tokio::test]
+async fn an_owed_reregistration_downgrades_to_http11_while_the_caches_pooled_http2_client_stays_open(
+) {
+    use std::sync::atomic::{
+        AtomicBool,
+        Ordering::{AcqRel, Acquire, Release},
+    };
+
+    use axum::{extract::Request, http::StatusCode, response::IntoResponse, Json, Router};
+    use smg_worker::worker::HttpPoolConfig;
+    use tokio::{
+        io::{copy_bidirectional, AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpStream,
+    };
+
+    let h2_listener = TcpListener::bind("127.0.0.1:0").await.expect("h2 bind");
+    let h2_addr = h2_listener.local_addr().expect("h2 addr");
+    let front_listener = TcpListener::bind("127.0.0.1:0").await.expect("front bind");
+    let front_addr = front_listener.local_addr().expect("front addr");
+    let url = format!("http://{front_addr}");
+
+    let accept_http2 = Arc::new(AtomicBool::new(true));
+    let accepted_conns = Arc::new(AtomicUsize::new(0));
+    let h2_rejects = Arc::new(AtomicUsize::new(0));
+    let mut tasks = JoinSet::new();
+    tasks.spawn(async move {
+        let routes = Router::new().fallback(move |request: Request| async move {
+            match request.uri().path() {
+                "/health" => StatusCode::OK.into_response(),
+                "/v1/models" => Json(models_of("served")).into_response(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        });
+        let _ = axum::serve(h2_listener, routes).await;
+    });
+    tasks.spawn({
+        let accept_http2 = Arc::clone(&accept_http2);
+        let accepted_conns = Arc::clone(&accepted_conns);
+        let h2_rejects = Arc::clone(&h2_rejects);
+        async move {
+            let mut conns = JoinSet::new();
+            while let Ok((mut client_stream, _)) = front_listener.accept().await {
+                accepted_conns.fetch_add(1, AcqRel);
+                let allow_h2 = accept_http2.load(Acquire);
+                let h2_rejects = Arc::clone(&h2_rejects);
+                conns.spawn(async move {
+                    if allow_h2 {
+                        if let Ok(mut upstream) = TcpStream::connect(h2_addr).await {
+                            let _ = copy_bidirectional(&mut client_stream, &mut upstream).await;
+                        }
+                        return;
+                    }
+                    let mut head = Vec::new();
+                    let mut chunk = [0_u8; 1024];
+                    while head.len() < 4 {
+                        match client_stream.read(&mut chunk).await {
+                            Ok(n) if n > 0 => head.extend_from_slice(&chunk[..n]),
+                            _ => return,
+                        }
+                    }
+                    if head.starts_with(b"PRI ") {
+                        h2_rejects.fetch_add(1, AcqRel);
+                        let _ = client_stream
+                            .write_all(
+                                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    } else {
+                        while !head.windows(4).any(|end| end == b"\r\n\r\n") {
+                            match client_stream.read(&mut chunk).await {
+                                Ok(n) if n > 0 => head.extend_from_slice(&chunk[..n]),
+                                _ => return,
+                            }
+                        }
+                        let head = String::from_utf8_lossy(&head);
+                        let body = match head.split(' ').nth(1) {
+                            Some("/health") => Some(String::new()),
+                            Some("/v1/models") => Some(models_of("served").to_string()),
+                            _ => None,
+                        };
+                        let (status, body) = match body {
+                            Some(body) => ("200 OK", body),
+                            None => ("404 Not Found", String::new()),
+                        };
+                        let answer = format!(
+                            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                             connection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = client_stream.write_all(answer.as_bytes()).await;
+                    }
+                    let _ = client_stream.shutdown().await;
+                });
+            }
+        }
+    });
+
+    let (store, jobs, queue) = queue(true);
+    queue
+        .submit_and_wait(found(&url), WAIT)
+        .await
+        .expect("initial registration");
+    let initial = jobs
+        .objects
+        .told_row_under(&store, &url)
+        .expect("initial row");
+    assert_eq!(initial.facts.http_version, HttpVersion::Http2);
+    assert_eq!(initial.facts.models, ["served"]);
+
+    let pooled_h2 = jobs
+        .clients
+        .get(&HttpPoolConfig::default(), true)
+        .expect("shared pooled h2 client");
+    let health_url = format!("{url}/health");
+    let before = pooled_h2
+        .get(&health_url)
+        .send()
+        .await
+        .expect("pooled h2 before cutover");
+    assert_eq!(before.status().as_u16(), 200);
+    let _ = before.bytes().await;
+
+    accept_http2.store(false, Release);
+
+    let conns_before_reuse = accepted_conns.load(Acquire);
+    let after = pooled_h2
+        .get(&health_url)
+        .send()
+        .await
+        .expect("pooled h2 connection stays open across cutover");
+    assert_eq!(after.status().as_u16(), 200);
+    let _ = after.bytes().await;
+    assert_eq!(
+        accepted_conns.load(Acquire),
+        conns_before_reuse,
+        "held pooled HTTP/2 client must reuse its established connection"
+    );
+
+    queue
+        .submit_and_wait(
+            WorkerJob::RefreshLabels {
+                url: url.clone(),
+                asker: WorkerJobAsker::Health,
+            },
+            WAIT,
+        )
+        .await
+        .expect("refresh labels marks worker owed");
+    assert_eq!(jobs.owed.take_free(|_| false, |_| true).len(), 1);
+
+    queue
+        .submit_and_wait(found(&url), WAIT)
+        .await
+        .expect("owed re-registration");
+    let conns_after_rereg = accepted_conns.load(Acquire);
+
+    let downgraded = jobs
+        .objects
+        .told_row_under(&store, &url)
+        .expect("re-registered row");
+    assert_eq!(
+        downgraded.facts.http_version,
+        HttpVersion::Http11,
+        "owed re-registration must downgrade to HTTP/1.1 even while the cache's pooled HTTP/2 client stays open"
+    );
+    assert!(
+        h2_rejects.load(Acquire) >= 1,
+        "owed re-registration must dial a fresh HTTP/2 connection instead of reusing the pooled stream"
+    );
+    assert_eq!(downgraded.facts.models, ["served"]);
+
+    let still_open = pooled_h2
+        .get(&health_url)
+        .send()
+        .await
+        .expect("pooled h2 client remained open across owed re-registration");
+    assert_eq!(still_open.status().as_u16(), 200);
+    let _ = still_open.bytes().await;
+    assert_eq!(
+        accepted_conns.load(Acquire),
+        conns_after_rereg,
+        "pooled HTTP/2 client stayed open on its established connection"
+    );
+
+    tasks.abort_all();
 }

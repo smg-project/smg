@@ -10,6 +10,8 @@
 use std::sync::atomic::AtomicU64;
 
 use rustc_hash::FxHashMap;
+#[cfg(feature = "in-process")]
+use smg_worker::load::state::DecodeSlot;
 
 use super::demands::DemandFacts;
 use crate::{load::signals, policies::consistent_hashing::LentRing};
@@ -133,6 +135,11 @@ impl Phase {
             Self::Decode => Role::Decode,
             Self::Encode => Role::Encode,
         }
+    }
+
+    /// Whether this phase reads the KV-event index for `match.uncached_tokens`.
+    pub(crate) const fn takes_estimate(self) -> bool {
+        matches!(self, Self::Single | Self::Prefill)
     }
 }
 
@@ -862,7 +869,7 @@ impl AffinityHolder {
 }
 
 /// One candidate row: a worker, or one DP rank of a data-parallel worker:
-/// what every decision reads. Its fields take 111 bytes, and the row is
+/// what every decision reads. Its fields take 119 bytes, and the row is
 /// aligned to a 64-byte cache line: 128 bytes in memory, every row on a
 /// line's start.
 ///
@@ -938,6 +945,8 @@ pub struct Candidate {
     pub load_sampled_at_micros: u64,
     /// Position in the worker snapshot borrowed by this decision.
     pub(crate) decode_slot: Option<std::num::NonZeroU32>,
+    /// Publication number of `load` in the worker snapshot; zero for none.
+    pub(crate) load_publication: u64,
     /// The session key of the request is pinned to this worker. A host
     /// writes it into a row it copies for the decision.
     pub session_hit: bool,
@@ -1103,26 +1112,6 @@ pub(crate) const LOAD_REPORT_CLOCK_HISTORY_MS: u32 = 3_600_000;
 /// A sample clipped to the clock's origin must already be past the limit.
 pub(crate) const MAX_LOAD_REPORT_AGE_MS: u32 = LOAD_REPORT_CLOCK_HISTORY_MS - 1;
 
-/// The oldest sample a decision can use under a report age limit.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct LoadReportCutoff(u64);
-
-impl LoadReportCutoff {
-    /// The cutoff of a view that sets no limit: no sample is older than
-    /// the clock's origin, so every report is read.
-    pub(crate) const ANY_AGE: Self = Self(0);
-
-    pub(crate) fn new(now_micros: u64, max_age_ms: u64) -> Self {
-        Self(now_micros.saturating_sub(max_age_ms * 1_000))
-    }
-
-    pub(crate) fn load(self, row: &Candidate) -> Option<&LoadRow> {
-        row.load
-            .as_ref()
-            .filter(|_| row.load_sampled_at_micros >= self.0)
-    }
-}
-
 /// Media on the request: counts and bytes, for workers that take media.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1256,10 +1245,41 @@ pub(crate) const DECODE_PAGE: usize = 256;
 
 /// Worker-owned pages borrowed once for the decision. The slot on each
 /// candidate is already joined to its report, including after narrowing.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct DecodeKv<'a> {
+    #[cfg(feature = "in-process")]
+    pub pages: &'a [std::sync::Arc<[DecodeSlot; DECODE_PAGE]>],
+    #[cfg(not(feature = "in-process"))]
     pub pages: &'a [std::sync::Arc<[u32; DECODE_PAGE]>],
     pub covered: bool,
+    pub mean_active_tokens: u32,
+    /// Non-zero when `mean_active_tokens` matches the exact decode pool of this many rows.
+    /// Comparisons whose row count equals `pool_rows` use `mean_active_tokens` directly without
+    /// folding slot denominators.
+    #[cfg(feature = "in-process")]
+    pub pool_rows: u32,
+}
+
+impl DecodeKv<'_> {
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn slot(&self, slot: std::num::NonZeroU32) -> Option<DecodeSlot> {
+        let i = (slot.get() - 1) as usize;
+        Some(self.pages.get(i / DECODE_PAGE)?[i % DECODE_PAGE])
+    }
+
+    #[inline(always)]
+    pub(crate) fn slot_tokens(&self, slot: std::num::NonZeroU32) -> Option<u32> {
+        #[cfg(feature = "in-process")]
+        {
+            self.slot(slot).map(DecodeSlot::active_tokens)
+        }
+        #[cfg(not(feature = "in-process"))]
+        {
+            let i = (slot.get() - 1) as usize;
+            Some(self.pages.get(i / DECODE_PAGE)?[i % DECODE_PAGE])
+        }
+    }
 }
 
 /// One request as a decision sees it. Borrowed from the host for the
