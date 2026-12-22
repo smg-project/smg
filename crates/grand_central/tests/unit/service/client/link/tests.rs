@@ -39,6 +39,7 @@ mod asked_again;
 mod breaker_tells;
 mod channel_sends;
 mod counts;
+mod detached_open;
 mod documents;
 mod sessions;
 mod tells;

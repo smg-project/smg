@@ -1090,6 +1090,14 @@ impl Open {
     /// resuming the first. A waker panic still stops Tokio from waking later slots on the same
     /// `watch`, so containment prevents an abort rather than waking every waiter.
     pub(super) fn drop_contained(self) {
+        let mut first = None;
+        self.drop_into(&mut first);
+        if let Some(panic) = first {
+            resume_unwind(panic);
+        }
+    }
+
+    pub(super) fn drop_into(self, first: &mut Option<Box<dyn Any + Send>>) {
         let Self {
             stub,
             reports,
@@ -1100,16 +1108,25 @@ impl Open {
             _stop: stop,
             mut retired,
         } = self;
-        let mut first = None;
-        catching(&mut first, move || drop(stub));
-        catching(&mut first, move || drop(reports));
-        catching(&mut first, move || drop(unread));
-        catching(&mut first, move || drop(requests));
+        catching(first, move || drop(stub));
+        catching(first, move || drop(reports));
+        catching(first, move || drop(unread));
+        catching(first, move || drop(requests));
         for (_, waiting) in pending {
-            catching(&mut first, move || drop(waiting));
+            catching(first, move || drop(waiting));
         }
-        catching(&mut first, move || drop(stop));
-        retired.drop_into(&mut first);
+        catching(first, move || drop(stop));
+        retired.drop_into(first);
+    }
+
+    pub(super) fn drop_pair(both: (Option<Self>, Option<Self>)) {
+        let mut first = None;
+        if let Some(open) = both.0 {
+            open.drop_into(&mut first);
+        }
+        if let Some(open) = both.1 {
+            open.drop_into(&mut first);
+        }
         if let Some(panic) = first {
             resume_unwind(panic);
         }
