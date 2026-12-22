@@ -107,6 +107,7 @@ pub(super) struct Reading {
     /// `None` when unknown or built from synthetic test fixtures without live workers.
     local_at_sample: Option<usize>,
     running_window: Option<u32>,
+    /// The window later reports inherit; a remap union keeps the one from before it.
     retained_window: Option<u32>,
     window_incomplete: bool,
     window_transient: bool,
@@ -295,8 +296,10 @@ pub struct LoadSample<'a> {
     pub publication: u64,
     /// A starting record says the worker is idle, but not which sends its engine has seen.
     pub starting: bool,
-    /// Complete running window for this sample (or the last complete
-    /// window across incomplete reports and failed polls).
+    /// The window admission holds this sample to: the last complete report's, kept across
+    /// incomplete reports and failed polls. A report that lists a remapped worker's old and new
+    /// rank IDs together states its current ranks' sum when each states a window, and later
+    /// reports keep the window from before it.
     pub running_window: Option<u32>,
 }
 

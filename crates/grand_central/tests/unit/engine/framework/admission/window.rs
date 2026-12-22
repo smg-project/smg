@@ -8,7 +8,7 @@ use smg_worker::{
     load::state::{LoadReceiver, TestFeed},
     model_card::ModelCard,
     test_support::{LoadReaders, WorkerMonitor, WorkerRegistry},
-    worker::{SchedulerLoadSnapshot, WorkerLoadResponse, WorkerType},
+    worker::{RuntimeType, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerType},
 };
 
 use super::*;
@@ -799,6 +799,77 @@ async fn a_coalesced_complete_report_before_a_partial_report_updates_the_window(
         room.first().1,
         128.0,
         "missed complete shrink must still be observed through the snapshot"
+    );
+    monitor.stop().await;
+}
+
+#[tokio::test]
+async fn a_mixed_window_push_after_a_remap_union_does_not_falsely_overload() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let built = <BasicWorkerBuilder>::new("grpc://remap-mixed-window:8000")
+        .model(ModelCard::new(MODEL))
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Vllm)
+        .health_config(no_health_check())
+        .build();
+    let worker: Arc<dyn Worker> = Arc::new(built);
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        3600,
+        false,
+        false,
+    ));
+    monitor.start_event_loop();
+    let (_, t0) = monitor.load_snapshot().report_for(&worker).expect("start");
+    let rule = LoadLimitRule {
+        capacity: Some(OwnLimit::RunningWindow),
+        rest: 100,
+        ..load_limit(&[(RUNNING, 1.0)], 1.0, None)
+    };
+    let mut room = room(vec![rule], 0);
+    room.workers = [Arc::clone(&worker)].into();
+    room.ids.push(worker_id(worker.as_ref()));
+
+    let pushed = |running, window| EngineLoad {
+        running_requests: running,
+        max_running_requests: window,
+        dp_rank_count: Some(2),
+        ..EngineLoad::default()
+    };
+    for rank in [2, 3] {
+        monitor.apply_pushed_load(&worker, rank, &pushed(40, 64), t0);
+    }
+    monitor.flush_pushed_for_test();
+    room.staffed(&monitor.load_snapshot(), t0);
+    assert_eq!(room.first(), (80.0, 128.0, 1));
+    assert_eq!(judged(&room), Some(Judged::Passed));
+
+    let t1 = t0 + Duration::from_secs(1);
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&worker, rank, &pushed(40, 64), t1);
+    }
+    monitor.flush_pushed_for_test();
+    room.admitted
+        .reported(&monitor.load_snapshot(), &room.clock, t1);
+    assert_eq!(room.first(), (160.0, 256.0, 1));
+    assert_eq!(judged(&room), Some(Judged::Passed));
+
+    let t2 = t0 + Duration::from_secs(2);
+    monitor.apply_pushed_load(&worker, 0, &pushed(40, 0), t2);
+    monitor.flush_pushed_for_test();
+    room.admitted
+        .reported(&monitor.load_snapshot(), &room.clock, t2);
+    assert_eq!(
+        room.first(),
+        (80.0, 128.0, 1),
+        "mixed-window remap union must exclude superseded ranks when using pre-remap 128 window"
+    );
+    assert_eq!(
+        judged(&room),
+        Some(Judged::Passed),
+        "replacement ranks' 80 running requests must not trigger overload against 128 slots"
     );
     monitor.stop().await;
 }

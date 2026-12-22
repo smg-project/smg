@@ -178,14 +178,14 @@ pub(crate) enum OwnLimit {
     RunningWindow,
 }
 
-/// Current `LoadSample` row and retained complete running window.
+/// Current `LoadSample` row and the running window admission holds it to.
 #[derive(Clone, Copy, Debug)]
 struct StatedReport {
     row: LoadRow,
     running_window: Option<u32>,
 }
 
-/// The worker snapshot's last complete running window takes precedence over registration labels.
+/// The snapshot's `LoadSample::running_window` takes precedence over registration labels.
 #[inline(never)]
 fn running_window(worker: &dyn Worker, report: Option<&(StatedReport, u64)>) -> Option<u32> {
     report
@@ -1558,7 +1558,7 @@ struct Held {
     /// On a wide `(id, 0)` binding, how many of ranks `1..ranks` a live pinned binding shares.
     /// `sync_senders` keeps it from the published table, so every change to `of` must mark dirty.
     overlapped: u16,
-    /// The summed row, retained complete window, and oldest rank's sample on the engine's clock.
+    /// The summed row, sample running window, and oldest rank's sample on the engine's clock.
     report: Option<(StatedReport, u64)>,
     publication: u64,
     /// The report and rank samples at full precision for detecting repeats.
