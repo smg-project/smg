@@ -991,6 +991,27 @@ def test_oversized_block_size_preserves_non_main_group_classification():
                 kv_cache_spec_kind="sliding_window",
                 locality="REMOTE",
             ),
+            _store(
+                [42],
+                [1, 2, 3, 4],
+                block_size=1 << 63,
+                group_idx=(1 << 32) - 1,
+                kv_cache_spec_kind="sliding_window",
+            ),
+            _store(
+                [42],
+                [1, 2, 3, 4],
+                block_size=1 << 63,
+                group_idx=-1,
+                kv_cache_spec_kind="sliding_window",
+            ),
+            _store(
+                [42],
+                [1, 2, 3, 4],
+                block_size=1 << 63,
+                group_idx="bad",
+                kv_cache_spec_kind="sliding_window",
+            ),
         ]
     )
     normalizer.normalize_batch(kv_relay.decode_batch(gated_malformed), 4, 0)
@@ -999,6 +1020,7 @@ def test_oversized_block_size_preserves_non_main_group_classification():
     assert 4 not in normalizer.ranks[0].groups
     assert 5 not in normalizer.ranks[0].groups
     assert 6 not in normalizer.ranks[0].groups
+    assert kv_relay._INVALID_GROUP_IDX not in normalizer.ranks[0].groups
 
 
 @pytest.mark.parametrize("discovery", ["malformed", "valid"])
@@ -1553,6 +1575,243 @@ def test_groupless_removal_bounds_candidate_groups_per_hash():
     assert state.kindless_layers == {}
 
 
+def test_groupless_replacement_store_preserves_older_kindless_removal_credit():
+    # A groupless replacement store belongs to an unknown holder (not necessarily confirmed main),
+    # so an explicit removal of group 0 consumes the newer anonymous copy instead of wiping group 1.
+    normalizer = kv_relay.Normalizer()
+    setup = _batch(
+        [
+            _store([42], [1, 2, 3, 4], group_idx=0, kv_cache_spec_kind=None),
+            _store([42], [1, 2, 3, 4], group_idx=1, kv_cache_spec_kind=None),
+            {"type": "BlockRemoved", "block_hashes": [42], "medium": "GPU"},
+            _store([42], [1, 2, 3, 4], group_idx=None, kv_cache_spec_kind=None),
+            _store([42], [1, 2, 3, 4], group_idx=2, kv_cache_spec_kind=None),
+            {"type": "BlockRemoved", "block_hashes": [42], "medium": "GPU", "group_idx": 0},
+            _store([99], [1, 2, 3, 4], group_idx=1, kv_cache_spec_kind="sliding_window"),
+        ]
+    )
+    normalizer.normalize_batch(kv_relay.decode_batch(setup), 1, 0)
+    assert normalizer.ranks[0].tiers[TIERS["device"]][42][2] == 2
+
+    rem1 = normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [{"type": "BlockRemoved", "block_hashes": [42], "medium": "GPU", "group_idx": 1}]
+            )
+        ),
+        2,
+        0,
+    )
+    rem2 = normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [{"type": "BlockRemoved", "block_hashes": [42], "medium": "GPU", "group_idx": 2}]
+            )
+        ),
+        3,
+        0,
+    )
+    assert len(rem1.events) == 1
+    assert len(rem2.events) == 1
+    assert 42 not in normalizer.ranks[0].tiers[TIERS["device"]]
+    assert normalizer.ranks[0].kindless_by_group == {}
+    assert normalizer.ranks[0].kindless_layers == {}
+
+    # A known non-main group must not consume an anonymous store to over-evict beyond its own credit.
+    normalizer2 = kv_relay.Normalizer()
+    guarded = _batch(
+        [
+            _store([42], [1, 2, 3, 4], group_idx=1, kv_cache_spec_kind=None),
+            _store([99], [1, 2, 3, 4], group_idx=1, kv_cache_spec_kind="sliding_window"),
+            _store([42], [1, 2, 3, 4], group_idx=None, kv_cache_spec_kind=None),
+        ]
+    )
+    normalizer2.normalize_batch(kv_relay.decode_batch(guarded), 1, 0)
+    g1_rem1 = normalizer2.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [{"type": "BlockRemoved", "block_hashes": [42], "medium": "GPU", "group_idx": 1}]
+            )
+        ),
+        2,
+        0,
+    )
+    g1_rem2 = normalizer2.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [{"type": "BlockRemoved", "block_hashes": [42], "medium": "GPU", "group_idx": 1}]
+            )
+        ),
+        3,
+        0,
+    )
+    assert len(g1_rem1.events) == 1
+    assert list(g1_rem2.events) == []
+    assert normalizer2.ranks[0].tiers[TIERS["device"]][42][2] == 1
+
+    # An explicit confirmed-main replacement still stays separate from group 0's removal.
+    normalizer3 = kv_relay.Normalizer()
+    explicit_main = _batch(
+        [
+            _store([42], [1, 2, 3, 4], group_idx=0, kv_cache_spec_kind=None),
+            _store([42], [1, 2, 3, 4], group_idx=1, kv_cache_spec_kind=None),
+            {"type": "BlockRemoved", "block_hashes": [42], "medium": "GPU"},
+            _store([42], [1, 2, 3, 4], group_idx=9, kv_cache_spec_kind="full_attention"),
+            {"type": "BlockRemoved", "block_hashes": [42], "medium": "GPU", "group_idx": 0},
+            _store([42], [1, 2, 3, 4], group_idx=1, kv_cache_spec_kind="sliding_window"),
+        ]
+    )
+    normalizer3.normalize_batch(kv_relay.decode_batch(explicit_main), 1, 0)
+    g1_after_main = normalizer3.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [{"type": "BlockRemoved", "block_hashes": [42], "medium": "GPU", "group_idx": 1}]
+            )
+        ),
+        2,
+        0,
+    )
+    assert list(g1_after_main.events) == []
+    assert normalizer3.ranks[0].tiers[TIERS["device"]][42][2] == 1
+
+
+def test_overflow_protects_learned_non_main_holder_and_resyncs_when_saturated():
+    # Overflow eviction must skip learned non-main holders when unclassified victims exist.
+    normalizer = kv_relay.Normalizer()
+    events: list[dict] = [
+        _store([42], [1, 2, 3, 4], group_idx=0, kv_cache_spec_kind=None),
+        _store([99], [1, 2, 3, 4], group_idx=0, kv_cache_spec_kind="sliding_window"),
+    ]
+    for g in range(1, kv_relay.KINDLESS_GROUPS_CAP + 1):
+        events.append(_store([42], [1, 2, 3, 4], group_idx=g, kv_cache_spec_kind=None))
+        events.append({"type": "BlockRemoved", "block_hashes": [42], "medium": "GPU"})
+    normalizer.normalize_batch(kv_relay.decode_batch(_batch(events)), 1, 0)
+    assert normalizer.ranks[0].tiers[TIERS["device"]][42][2] == 1
+
+    final_rem = normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [{"type": "BlockRemoved", "block_hashes": [42], "medium": "GPU", "group_idx": 0}]
+            )
+        ),
+        2,
+        0,
+    )
+    assert len(final_rem.events) == 1
+    assert list(final_rem.events[0].removed.block_hashes) == [42]
+    assert 42 not in normalizer.ranks[0].tiers[TIERS["device"]]
+    assert normalizer.ranks[0].kindless_by_group == {}
+    assert normalizer.ranks[0].kindless_layers == {}
+
+    # When every ambiguous candidate is already learned non-main, overflow triggers resynchronization.
+    normalizer2 = kv_relay.Normalizer()
+    saturated: list[dict] = [
+        _store([42], [1, 2, 3, 4], group_idx=0, kv_cache_spec_kind=None),
+        _store([90], [1, 2, 3, 4], group_idx=0, kv_cache_spec_kind="sliding_window"),
+    ]
+    for g in range(1, kv_relay.KINDLESS_GROUPS_CAP):
+        saturated.append(_store([42], [1, 2, 3, 4], group_idx=g, kv_cache_spec_kind=None))
+        saturated.append(
+            _store([90 + g], [1, 2, 3, 4], group_idx=g, kv_cache_spec_kind="sliding_window")
+        )
+        saturated.append({"type": "BlockRemoved", "block_hashes": [42], "medium": "GPU"})
+    normalizer2.normalize_batch(kv_relay.decode_batch(_batch(saturated)), 1, 0)
+    with pytest.raises(kv_relay.RelayFailure):
+        normalizer2.normalize_batch(
+            kv_relay.decode_batch(
+                _batch(
+                    [
+                        _store(
+                            [42],
+                            [1, 2, 3, 4],
+                            group_idx=kv_relay.KINDLESS_GROUPS_CAP,
+                            kv_cache_spec_kind=None,
+                        )
+                    ]
+                )
+            ),
+            2,
+            0,
+        )
+
+
+def test_explicit_removal_of_evicted_candidate_protects_newer_main_copy():
+    # Evicting group 0 preserves overflow attribution in layer 0, so explicitly removing group 0
+    # clears layer 0 instead of merging its candidates with group 9's newer main copy.
+    normalizer = kv_relay.Normalizer()
+    events: list[dict] = [_store([42], [1, 2, 3, 4], group_idx=0, kv_cache_spec_kind=None)]
+    for g in range(1, kv_relay.KINDLESS_GROUPS_CAP + 1):
+        events.append(_store([42], [1, 2, 3, 4], group_idx=g, kv_cache_spec_kind=None))
+        events.append({"type": "BlockRemoved", "block_hashes": [42], "medium": "GPU"})
+    events.extend(
+        [
+            _store([42], [1, 2, 3, 4], group_idx=9, kv_cache_spec_kind="full_attention"),
+            {"type": "BlockRemoved", "block_hashes": [42], "medium": "GPU", "group_idx": 0},
+            _store([42], [1, 2, 3, 4], group_idx=8, kv_cache_spec_kind="sliding_window"),
+        ]
+    )
+    normalizer.normalize_batch(kv_relay.decode_batch(_batch(events)), 1, 0)
+    assert normalizer.ranks[0].tiers[TIERS["device"]][42][2] == 1
+
+    g8_rem = normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [{"type": "BlockRemoved", "block_hashes": [42], "medium": "GPU", "group_idx": 8}]
+            )
+        ),
+        2,
+        0,
+    )
+    assert list(g8_rem.events) == []
+    assert normalizer.ranks[0].tiers[TIERS["device"]][42][2] == 1
+    assert normalizer.ranks[0].kindless_by_group == {}
+    assert normalizer.ranks[0].kindless_layers == {}
+
+    # Multi-copy overflow (cap=2) preserves attribution for two evicted candidates before clearing layer 0.
+    normalizer2 = kv_relay.Normalizer()
+    multi: list[dict] = [
+        _store([42], [1, 2, 3, 4], group_idx=0, kv_cache_spec_kind=None),
+        _store([42], [1, 2, 3, 4], group_idx=1, kv_cache_spec_kind=None),
+    ]
+    for g in range(2, kv_relay.KINDLESS_GROUPS_CAP + 2):
+        multi.append(_store([42], [1, 2, 3, 4], group_idx=g, kv_cache_spec_kind=None))
+        multi.append({"type": "BlockRemoved", "block_hashes": [42], "medium": "GPU"})
+    multi.extend(
+        [
+            _store([42], [1, 2, 3, 4], group_idx=20, kv_cache_spec_kind="full_attention"),
+            {"type": "BlockRemoved", "block_hashes": [42], "medium": "GPU", "group_idx": 0},
+            {"type": "BlockRemoved", "block_hashes": [42], "medium": "GPU", "group_idx": 1},
+            _store(
+                [42],
+                [1, 2, 3, 4],
+                group_idx=kv_relay.KINDLESS_GROUPS_CAP + 1,
+                kv_cache_spec_kind="sliding_window",
+            ),
+        ]
+    )
+    normalizer2.normalize_batch(kv_relay.decode_batch(_batch(multi)), 1, 0)
+    last_rem = normalizer2.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [
+                    {
+                        "type": "BlockRemoved",
+                        "block_hashes": [42],
+                        "medium": "GPU",
+                        "group_idx": kv_relay.KINDLESS_GROUPS_CAP + 1,
+                    }
+                ]
+            )
+        ),
+        2,
+        0,
+    )
+    assert list(last_rem.events) == []
+    assert normalizer2.ranks[0].tiers[TIERS["device"]][42][2] == 1
+    assert normalizer2.ranks[0].kindless_by_group == {}
+    assert normalizer2.ranks[0].kindless_layers == {}
+
+
 def test_kindless_cleanup_keeps_state_empty_for_followup_main_removal():
     # Clearing fallback tracking via explicit removal must leave no stale entries before a main removal.
     normalizer = kv_relay.Normalizer()
@@ -1719,45 +1978,24 @@ def test_overflowing_lora_id_marks_vllm_hash_check_unverifiable():
     assert normalizer.ranks[0].tiers[TIERS["device"]][12][1] is None
 
 
-def test_out_of_range_multimodal_offset_clamps_proto_and_guards_cbor_hash_check():
-    i64_max = (1 << 63) - 1
+def test_out_of_range_multimodal_offset_beyond_int64_stays_opaque_and_unverifiable():
     i64_min = -(1 << 63)
-    i64_overflow = 1 << 63
-    i64_underflow = i64_min - 1
-
-    # Wire msgpack carries 2**63; verify exact hash preservation and proto clamping.
-    overflow_digest = kv_relay.vllm_block(None, [1, 2, 3, 4], [("mm", "img", i64_overflow)])
-    overflow_hash = kv_relay.vllm_event_int(overflow_digest)
-    payload = _batch(
-        [
-            _store([1], [1, 2, 3, 4], extra_keys=[[["img", i64_max]]]),
-            _store([2], [1, 2, 3, 4], extra_keys=[[["img", i64_min]]]),
-            _store([overflow_hash], [1, 2, 3, 4], extra_keys=[[["img", i64_overflow]]]),
-        ]
-    )
     normalizer = kv_relay.Normalizer(hash_check="vllm-sha256-cbor")
-    proto = normalizer.normalize_batch(kv_relay.decode_batch(payload), 1, 0)
-    offsets = [event.stored.blocks[0].extra_keys[0].multimodal.offset for event in proto.events]
-    assert offsets == [i64_max, i64_min, i64_max]
-    # All three blocks hashed; the third matched vllm_block with the unclamped 2**63 offset.
-    assert normalizer.counts.hash_checked == 3
-    assert normalizer.counts.hash_mismatch == 2
-    assert normalizer.counts.hash_unverifiable == 0
-
-    # Underflow and outside-CBOR-64-bit offsets clamp in proto and mark unverifiable for CBOR.
     extra_events = [
-        kv_relay.parse_event(_store([3], [1, 2, 3, 4], extra_keys=[[["img", i64_underflow]]])),
+        kv_relay.parse_event(_store([3], [1, 2, 3, 4], extra_keys=[[["img", i64_min - 1]]])),
         kv_relay.parse_event(_store([4], [1, 2, 3, 4], extra_keys=[[["img", 1 << 64]]])),
         kv_relay.parse_event(_store([5], [1, 2, 3, 4], extra_keys=[[["img", -(1 << 64) - 1]]])),
     ]
     extra_proto = normalizer.normalize_batch(
-        kv_relay.WireBatch(ts=1.5, events=extra_events, dp_rank=0), 2, 0
+        kv_relay.WireBatch(ts=1.5, events=extra_events, dp_rank=0), 1, 0
     )
-    extra_offsets = [
-        event.stored.blocks[0].extra_keys[0].multimodal.offset for event in extra_proto.events
+    assert [list(event.stored.blocks[0].extra_keys) for event in extra_proto.events] == [
+        [],
+        [],
+        [],
     ]
-    assert extra_offsets == [i64_min, i64_max, i64_min]
-    assert normalizer.counts.hash_unverifiable == 2
+    assert normalizer.counts.hash_checked == 0
+    assert normalizer.counts.hash_unverifiable == 3
 
 
 def test_out_of_range_dp_rank_in_batch_decodes_as_none_without_raising():
@@ -2169,10 +2407,43 @@ async def test_out_of_range_integer_fields_keep_subscribe_kv_events_stream_alive
     assert seen[0].events[0].stored.blocks[0].lora_id == i64_max
     assert [event.stored.blocks[0].block_hash for event in seen[1].events] == [11, 13]
     assert not seen[1].events[0].stored.blocks[0].HasField("lora_id")
-    assert seen[1].events[1].stored.blocks[0].extra_keys[0].multimodal.offset == i64_max
+    assert list(seen[1].events[1].stored.blocks[0].extra_keys) == []
     assert seen[2].events[0].stored.blocks[0].block_hash == 14
     assert seen[2].events[0].stored.blocks[0].lora_id == i64_min
     call.cancel()
+
+
+@pytest.mark.asyncio
+async def test_saturated_non_main_overflow_aborts_stream_with_data_loss(bridge):
+    call = bridge.subscribe()
+    await bridge.subscribed()
+    saturated: list[dict] = [
+        _store([42], [1, 2, 3, 4], group_idx=0, kv_cache_spec_kind=None),
+        _store([90], [1, 2, 3, 4], group_idx=0, kv_cache_spec_kind="sliding_window"),
+    ]
+    for g in range(1, kv_relay.KINDLESS_GROUPS_CAP):
+        saturated.append(_store([42], [1, 2, 3, 4], group_idx=g, kv_cache_spec_kind=None))
+        saturated.append(
+            _store([90 + g], [1, 2, 3, 4], group_idx=g, kv_cache_spec_kind="sliding_window")
+        )
+        saturated.append({"type": "BlockRemoved", "block_hashes": [42], "medium": "GPU"})
+    await bridge.publish(0, 0, _batch(saturated))
+    assert (await read(call)).sequence_number == 0
+    await bridge.publish(
+        0,
+        1,
+        _batch(
+            [
+                _store(
+                    [42],
+                    [1, 2, 3, 4],
+                    group_idx=kv_relay.KINDLESS_GROUPS_CAP,
+                    kv_cache_spec_kind=None,
+                )
+            ]
+        ),
+    )
+    assert await read_error(call) == grpc.StatusCode.DATA_LOSS
 
 
 @pytest.mark.asyncio

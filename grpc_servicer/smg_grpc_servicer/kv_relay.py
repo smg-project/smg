@@ -128,9 +128,13 @@ _END_SEQ = _U64_MASK.to_bytes(8, "big")  # (-1) signed and 2**64-1 unsigned are 
 MAIN_ATTENTION_KINDS = ("full_attention", "mla_attention", "sink_full_attention")
 # The most physical copies of one block counted per record: the gateway's cap.
 COPIES_CAP = 8
-# Cap candidate groups tracked per (tier, block_hash) across groupless removals.
+# Cap candidate groups tracked per (tier, block_hash) across groupless removals;
+# overflow moves the oldest ambiguous unclassified group into _OVERFLOW_GROUP
+# (dropping its later non-main removal) or raises RelayFailure if none is safe.
 KINDLESS_GROUPS_CAP = COPIES_CAP
 _MAIN_GROUP = object()
+_ANON_GROUP = object()
+_OVERFLOW_GROUP = object()
 _RESIDENCY_AGENT = "kvcr"
 
 _TIER_BY_MEDIUM = {
@@ -507,6 +511,11 @@ def _extra_key_proto(key: tuple) -> common_pb2.KvBlockExtraKey | None:
 
 @dataclass(slots=True)
 class _KindlessLayer:
+    """Copies of one (tier, hash) recorded together; layers run oldest first. At most
+    ``cap`` copies of this layer and below remain live, with caps rising strictly.
+    ``counts`` bounds each holder's copies: ``int`` group_idx, ``_MAIN_GROUP`` (main),
+    ``_ANON_GROUP`` (groupless stores), or ``_OVERFLOW_GROUP`` (evicted groups)."""
+
     cap: int
     counts: dict[object, int]
 
@@ -530,10 +539,7 @@ class _RankState:
         self.kindless_layers: dict[tuple[int, int], list[_KindlessLayer]] = {}
 
     def _drop_group_key(self, group_idx: object, key: tuple[int, int]) -> None:
-        if not isinstance(group_idx, int):
-            return
-        bucket = self.kindless_by_group.get(group_idx)
-        if bucket is not None:
+        if type(group_idx) is int and (bucket := self.kindless_by_group.get(group_idx)) is not None:
             bucket.discard(key)
             if not bucket:
                 del self.kindless_by_group[group_idx]
@@ -551,10 +557,8 @@ class _RankState:
         prev_cap = 0
         for layer in layers:
             if layer.cap <= 0:
-                for old in out:
-                    dropped.update(old.counts)
+                dropped.update(layer.counts, *(old.counts for old in out))
                 out.clear()
-                dropped.update(layer.counts)
                 prev_cap = 0
                 continue
             if not layer.counts:
@@ -571,18 +575,15 @@ class _RankState:
             for g, c in cur.counts.items():
                 if c > cap:
                     cur.counts[g] = cap
-            cur.cap = cap
+            cur.cap = prev_cap = cap
             out.append(cur)
-            prev_cap = cap
-        if out and any(g is not _MAIN_GROUP for layer in out for g in layer.counts):
+        if out and any(type(g) is int for layer in out for g in layer.counts):
             self.kindless_layers[key] = out
-        else:
             for layer in out:
-                dropped.update(layer.counts)
+                dropped.difference_update(layer.counts)
+        else:
+            dropped.update(*(layer.counts for layer in out))
             self.kindless_layers.pop(key, None)
-            out.clear()
-        for layer in out:
-            dropped.difference_update(layer.counts)
         for g in dropped:
             self._drop_group_key(g, key)
 
@@ -603,17 +604,24 @@ class _RankState:
             return
 
     def _evict_overflow_group(self, key: tuple[int, int], layers: list[_KindlessLayer]) -> None:
-        protected: set[object] = {_MAIN_GROUP}
-        prev_cap = 0
+        protected: set[object] = {_MAIN_GROUP, _ANON_GROUP, _OVERFLOW_GROUP}
+        prev_cap, top_cap = 0, layers[-1].cap
+        rem_sum = sum(sum(layer.counts.values()) for layer in layers)
         for layer in layers:
-            if len(layer.counts) <= layer.cap - prev_cap:
-                protected.update(layer.counts)
+            missing = prev_cap + rem_sum - top_cap
+            for g, count in layer.counts.items():
+                if count > missing or (type(g) is int and self.groups.get(g) is False):
+                    protected.add(g)
+            rem_sum -= sum(layer.counts.values())
             prev_cap = layer.cap
         victim = next((g for layer in layers for g in layer.counts if g not in protected), None)
         if victim is None:
-            return
+            raise RelayFailure("KV event fallback candidate groups saturated by non-main holders")
         for layer in layers:
-            layer.counts.pop(victim, None)
+            if evicted := layer.counts.pop(victim, 0):
+                layer.counts[_OVERFLOW_GROUP] = min(
+                    layer.counts.get(_OVERFLOW_GROUP, 0) + evicted, layer.cap
+                )
         self._drop_group_key(victim, key)
 
     @staticmethod
@@ -626,31 +634,26 @@ class _RankState:
         else:
             layers.append(_KindlessLayer(top.cap + 1, {member: 1}))
 
-    def record_main(self, tier: int, block_hash: int) -> None:
-        layers = self.kindless_layers.get((tier, block_hash))
-        if layers:
-            self._append_copy(layers, _MAIN_GROUP)
+    def record_main(self, tier: int, block_hash: int, *, anonymous: bool = False) -> None:
+        if layers := self.kindless_layers.get((tier, block_hash)):
+            self._append_copy(layers, _ANON_GROUP if anonymous else _MAIN_GROUP)
 
     def record_kindless(
         self, group_idx: int, tier: int, block_hash: int, prior_copies: int
     ) -> None:
         key = (tier, block_hash)
-        layers = self.kindless_layers.get(key)
-        if not layers:
+        if not (layers := self.kindless_layers.get(key)):
             init: dict[object, int] = (
-                {_MAIN_GROUP: prior_copies, group_idx: 1} if prior_copies > 0 else {group_idx: 1}
+                {_ANON_GROUP: prior_copies, group_idx: 1} if prior_copies > 0 else {group_idx: 1}
             )
             self.kindless_layers[key] = [_KindlessLayer(prior_copies + 1, init)]
         else:
-            bucket = self.kindless_by_group.get(group_idx)
-            if bucket is None or key not in bucket:
-                if len(layers) == 1:
-                    counts = layers[0].counts
-                    n_groups = len(counts) - (_MAIN_GROUP in counts)
-                else:
-                    n_groups = len(
-                        {g for layer in layers for g in layer.counts if g is not _MAIN_GROUP}
-                    )
+            if key not in self.kindless_by_group.get(group_idx, ()):
+                n_groups = (
+                    sum(type(g) is int for g in layers[0].counts)
+                    if len(layers) == 1
+                    else len({g for layer in layers for g in layer.counts if type(g) is int})
+                )
                 if n_groups >= KINDLESS_GROUPS_CAP:
                     self._evict_overflow_group(key, layers)
             self._append_copy(layers, group_idx)
@@ -664,12 +667,10 @@ class _RankState:
 
     def clear_kindless_group(self, group_idx: int) -> None:
         for key in self.kindless_by_group.pop(group_idx, ()):
-            layers = self.kindless_layers.get(key)
-            if not layers:
+            if not (layers := self.kindless_layers.get(key)):
                 continue
             for layer in layers:
-                count = layer.counts.pop(group_idx, 0)
-                if count:
+                if count := layer.counts.pop(group_idx, 0):
                     layer.counts[_MAIN_GROUP] = min(
                         layer.counts.get(_MAIN_GROUP, 0) + count, layer.cap
                     )
@@ -679,32 +680,59 @@ class _RankState:
         self, group_idx: int | None, tier: int, block_hash: int, remaining_copies: int
     ) -> None:
         key = (tier, block_hash)
-        layers = self.kindless_layers.get(key)
-        if not layers:
+        if not (layers := self.kindless_layers.get(key)):
             return
         if remaining_copies <= 0:
             self._purge_kindless_key(key)
             return
-        member: object | None = (
-            _MAIN_GROUP
-            if group_idx is not None and self.groups.get(group_idx) is True
-            else group_idx
-        )
-        if member is not None:
-            for idx in range(len(layers) - 1, -1, -1):
-                counts = layers[idx].counts
-                if member in counts:
-                    if counts[member] > 1:
-                        counts[member] -= 1
+        if group_idx is not None:
+            group_kind = self.groups.get(group_idx)
+            primary: object = _MAIN_GROUP if group_kind is True else group_idx
+            allow_fallback = group_kind is not False
+            direct_idx = anon_idx = ovf_idx = ambig_idx = -1
+            suffix = direct_suffix = 0
+            for i in range(len(layers) - 1, -1, -1):
+                counts = layers[i].counts
+                layer_sum = sum(counts.values())
+                suffix += layer_sum
+                if direct_idx < 0 and primary in counts:
+                    direct_idx, direct_suffix = i, suffix
+                if allow_fallback and anon_idx < 0 and _ANON_GROUP in counts:
+                    anon_idx = i
+                if allow_fallback and ovf_idx < 0 and _OVERFLOW_GROUP in counts:
+                    ovf_idx = i
+                if (
+                    ambig_idx < 0
+                    and (layers[i - 1].cap if i > 0 else 0) + layer_sum > layers[i].cap
+                ):
+                    ambig_idx = i
+            idx, chosen = -1, None
+            if direct_idx >= 0:
+                prev_cap = layers[direct_idx - 1].cap if direct_idx > 0 else 0
+                use_anon = (
+                    anon_idx > direct_idx
+                    and layers[direct_idx].counts[primary]
+                    <= prev_cap + direct_suffix - layers[-1].cap
+                )
+                idx, chosen = (anon_idx, _ANON_GROUP) if use_anon else (direct_idx, primary)
+            elif anon_idx >= 0 or ovf_idx >= 0:
+                idx, chosen = (
+                    (anon_idx, _ANON_GROUP) if anon_idx >= ovf_idx else (ovf_idx, _OVERFLOW_GROUP)
+                )
+            elif group_kind is None:
+                idx = ambig_idx
+            if idx >= 0:
+                if chosen is not None:
+                    counts = layers[idx].counts
+                    if counts[chosen] > 1:
+                        counts[chosen] -= 1
                     else:
-                        del counts[member]
-                    for j in range(idx, len(layers)):
-                        layers[j].cap -= 1
-                    self._normalize_layers(key, layers, removed=member)
-                    layers = self.kindless_layers.get(key)
-                    if not layers:
-                        return
-                    break
+                        del counts[chosen]
+                for j in range(idx, len(layers)):
+                    layers[j].cap -= 1
+                self._normalize_layers(key, layers, removed=chosen)
+                if not (layers := self.kindless_layers.get(key)):
+                    return
         if layers[-1].cap > remaining_copies:
             self._shrink_layers(layers, remaining_copies)
 
@@ -753,7 +781,8 @@ class Normalizer:
         if event.kind == "malformed":
             # Learn non-main groups from malformed stores (Rust kv_wire drops the tail).
             if (
-                event.group_idx is not None
+                type(event.group_idx) is int
+                and 0 <= event.group_idx < _INVALID_GROUP_IDX
                 and event.kv_cache_spec_kind is not None
                 and event.kv_cache_spec_kind not in MAIN_ATTENTION_KINDS
                 and not _is_residency_agent(event.ownership)
@@ -821,22 +850,19 @@ class Normalizer:
             if not main:
                 # Forward removals of unknown-group fallback copies (Rust kv_wire does not track).
                 matched: list[int] = []
-                if not learn_group:
-                    bucket = state.kindless_by_group.get(event.group_idx)
-                    if bucket:
-                        remaining: dict[tuple[int, int], int] = {}
-                        for block_hash in event.block_hashes:
-                            key = (tier, block_hash)
-                            avail = remaining.get(key)
-                            if avail is None:
-                                avail = (
-                                    state.available_kindless(event.group_idx, key)
-                                    if key in bucket
-                                    else 0
-                                )
-                            if avail > 0:
-                                matched.append(block_hash)
-                                remaining[key] = avail - 1
+                if not learn_group and (bucket := state.kindless_by_group.get(event.group_idx)):
+                    remaining: dict[tuple[int, int], int] = {}
+                    for block_hash in event.block_hashes:
+                        key = (tier, block_hash)
+                        if (avail := remaining.get(key)) is None:
+                            avail = (
+                                state.available_kindless(event.group_idx, key)
+                                if key in bucket
+                                else 0
+                            )
+                        if avail > 0:
+                            matched.append(block_hash)
+                            remaining[key] = avail - 1
                 if not matched:
                     self._drop("non_main_attention_group", event_id)
                     return None
@@ -926,20 +952,18 @@ class Normalizer:
             record = blocks_state.get(block_hash)
             if record is None:
                 all_seen = False
-                prior_copies = 0
+                prior_copies, new_copies = 0, 1
                 blocks_state[block_hash] = (namespace, None, 1)
-                increased = True
             else:
                 # A second physical copy: the digest stays, one more copy counted.
                 prior_copies = record[2]
                 new_copies = min(prior_copies + 1, COPIES_CAP)
-                increased = new_copies > prior_copies
                 blocks_state[block_hash] = (namespace, record[1], new_copies)
-            if increased:
+            if new_copies > prior_copies:
                 if kindless_fallback and event.group_idx is not None:
                     state.record_kindless(event.group_idx, tier, block_hash, prior_copies)
                 elif state.kindless_layers:
-                    state.record_main(tier, block_hash)
+                    state.record_main(tier, block_hash, anonymous=event.group_idx is None)
         if all_seen:
             self.counts.duplicate_stores += 1
         if event.bigrams:
@@ -1188,9 +1212,6 @@ def _vllm_hash_keys(keys, index: int):
         if key[0] == "text" and index == 0:
             tagged.append(("cache_salt", key[1]))
         elif key[0] == "multimodal":
-            if not -(2**64) <= key[2] < 2**64:
-                return _UNVERIFIABLE
-            # Raw wire offset like vLLM cbor2; Rust kv_wire clamps [2**63, 2**64) to i64::MAX.
             tagged.append(("mm", key[1], key[2]))
         elif key[0] == "blob":
             tagged.append(("prompt_embeds", key[1]))
