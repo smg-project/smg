@@ -258,7 +258,7 @@ fn scan_quote_run(
     let (mut end, mut ok, mut last_at) = (text.len(), true, None);
     for (offset, ch) in text[from..].char_indices() {
         let i = from + offset;
-        if !in_q
+        if (stop_on_delim || !in_q)
             && (ch.is_whitespace()
                 || ch.is_control()
                 || (stop_on_delim && matches!(ch, '/' | '?' | '#')))
@@ -320,12 +320,11 @@ impl ScanCache {
         let Some(idx) = quote_idx(close) else {
             return self.has_authority_at(text, from);
         };
-        let run = scan_quote_run(&mut self.auth_runs[idx], text, from, close, true);
-        if run.ok {
-            run.last_at.is_some_and(|pos| pos >= from)
-        } else {
-            self.has_authority_at(text, from)
+        if !self.suffix_quotes_valid(text, from, close) {
+            return self.has_authority_at(text, from);
         }
+        let run = scan_quote_run(&mut self.auth_runs[idx], text, from, close, true);
+        run.last_at.is_some_and(|pos| pos >= from)
     }
 }
 
@@ -422,18 +421,24 @@ fn is_closing_delim(
         b'>' => b'<',
         quote => quote,
     };
-    let reopened = text.as_bytes()[text.len() - after_open.len() - 1] == open;
+    let next_open = text.as_bytes()[text.len() - after_open.len() - 1];
     let is_scheme = (had_punct || after_open.len() != after_punct.len())
         && next_is_url
         && (!state.in_query
-            || (reopened
-                && (cache.suffix_quotes_valid(text, at + 1, close)
+            || if next_open == open {
+                cache.suffix_quotes_valid(text, at + 1, close)
                     || (close == b'`' && {
                         let end = after_open
                             .find(|c: char| c == '`' || c.is_whitespace() || c.is_control())
                             .unwrap_or(after_open.len());
                         after_open[..end].contains(['?', '#'])
-                    }))));
+                    })
+            } else {
+                quote_idx(close).is_some()
+                    && quote_idx(next_open).is_some()
+                    && cache.suffix_quotes_valid(text, at + 1, close)
+                    && cache.suffix_quotes_valid(text, at + 1, next_open)
+            });
     let is_field = allow_bare_http
         && starts_with_named_field(rest)
         && if state.in_query {
@@ -476,17 +481,18 @@ fn url_span_end(
         Some(b'\'') if allow_bare_http => Some((None, b'\'')),
         _ => None,
     };
-    let is_named_url_field = scheme_start >= 3
-        && text[..scheme_start - 1]
-            .trim_end_matches([' ', '\t'])
-            .as_bytes()
-            .split_last()
-            .is_some_and(|(&sep, before)| {
-                matches!(sep, b'=' | b':')
-                    && before.last().is_some_and(|&b| {
-                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'"' | b'\'')
-                    })
-            });
+    let is_named_url_field = scheme_start >= 3 && prev.is_some_and(|b| quote_idx(b).is_some()) && {
+        let mut head = &bytes[..scheme_start - 1];
+        while let [rest @ .., b' ' | b'\t'] = head {
+            head = rest;
+        }
+        head.split_last().is_some_and(|(&sep, before)| {
+            matches!(sep, b'=' | b':')
+                && before
+                    .last()
+                    .is_some_and(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'"' | b'\''))
+        })
+    };
     let authority_start = after_prefix
         + bytes[after_prefix..]
             .iter()
@@ -496,6 +502,7 @@ fn url_span_end(
     let (mut query_nested, mut inner_quote_open, mut skip) = ([0usize; 3], false, (0usize, 0usize));
     let (mut in_brackets, mut in_port, mut invalid_host, mut query_param_state) =
         (false, false, false, 0u8);
+    let (mut port, mut port_digits, mut has_host) = (0u16, false, false);
     for (offset, ch) in text[after_prefix..].char_indices() {
         let at = after_prefix + offset;
         in_query |= matches!(ch, '?' | '#');
@@ -520,7 +527,7 @@ fn url_span_end(
                             in_query,
                             in_path,
                             nested,
-                            invalid_host,
+                            invalid_host: invalid_host || in_brackets || (in_port && !port_digits),
                             eq_close_allowed: query_param_state == 2 || is_named_url_field,
                         },
                         &mut skip,
@@ -574,16 +581,49 @@ fn url_span_end(
                 '@' => {
                     in_brackets = false;
                     in_port = false;
+                    port = 0;
+                    port_digits = false;
+                    has_host = false;
                     invalid_host = false;
                 }
                 '[' => {
+                    if has_host || in_brackets {
+                        invalid_host = true;
+                    }
                     in_brackets = true;
+                    has_host = true;
                     in_port = false;
+                    port = 0;
+                    port_digits = false;
                 }
-                ']' => in_brackets = false,
-                ':' if !in_brackets && !in_port => in_port = true,
-                _ if in_port && !ch.is_ascii_digit() => invalid_host = true,
-                _ => {}
+                ']' => {
+                    if !in_brackets {
+                        invalid_host = true;
+                    }
+                    in_brackets = false;
+                }
+                '\\' => invalid_host = true,
+                ':' if !in_brackets && !in_port => {
+                    if !has_host {
+                        invalid_host = true;
+                    }
+                    in_port = true;
+                }
+                _ if in_port => {
+                    if ch.is_ascii_digit() {
+                        port_digits = true;
+                        match port
+                            .checked_mul(10)
+                            .and_then(|p| p.checked_add(u16::from(ch as u8 - b'0')))
+                        {
+                            Some(p) => port = p,
+                            None => invalid_host = true,
+                        }
+                    } else {
+                        invalid_host = true;
+                    }
+                }
+                _ => has_host = true,
             }
         }
         if !in_query {

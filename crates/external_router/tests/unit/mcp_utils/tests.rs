@@ -2225,6 +2225,32 @@ fn adjacent_quoted_urls_keep_later_spaced_annotations() {
             "`https://host/mcp?q=a`,https://x&api_key=secret,`prod west`",
             "`https://host/mcp west`",
         ),
+        ("MCP：https://one/mcp", "MCP：https://one/mcp"),
+        (
+            "MCP：https://user:secret@one/mcp?api_key=k",
+            "MCP：https://***@one/mcp",
+        ),
+        (
+            "“https://user:pw@host/mcp”",
+            "“https://***@host/mcp%E2%80%9D",
+        ),
+        (
+            "x «https://user:pw@host/mcp?api_key=k»",
+            "x «https://***@host/mcp",
+        ),
+        ("连接https://host/mcp", "连接https://host/mcp"),
+        (
+            "\"https://alice:99999\",owner=\"team@host/mcp\"",
+            "\"https://***@host/mcp\"",
+        ),
+        (
+            "url=\"https://token@one:8443\",env=\"prod west\",owner=ops@example.org",
+            "url=\"https://***@one:8443\",env=\"prod west\",owner=ops@example.org",
+        ),
+        (
+            "\"https://one/mcp?v=1\",'https://two/mcp'",
+            "\"https://one/mcp\",'https://two/mcp'",
+        ),
     ] {
         assert_eq!(redact_label(raw), expected, "{raw}");
     }
