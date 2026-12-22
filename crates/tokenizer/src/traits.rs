@@ -841,6 +841,34 @@ pub trait Decoder: Send + Sync {
     fn sequence_decoder(&self, skip_special_tokens: bool) -> Option<Box<dyn IncrementalDecoder>> {
         self.incremental_decoder(skip_special_tokens)
     }
+
+    /// Raw byte value of a ByteFallback byte token (`<0xHH>`), if this tokenizer uses ByteFallback.
+    fn byte_fallback_byte(&self, _token_id: TokenIdType) -> Option<u8> {
+        None
+    }
+
+    /// Whether `token_id` participates in a ByteFallback byte run (a `<0xHH>` byte token, or a
+    /// skipped special token that does not break an open run).
+    fn is_byte_fallback_piece(&self, token_id: TokenIdType, _skip_special_tokens: bool) -> bool {
+        self.byte_fallback_byte(token_id).is_some()
+    }
+
+    /// Decodes `ids` (whose first `prefix_index` tokens already emitted `prefix`) and returns only
+    /// the remainder after `prefix`, matching `decode_step_into`'s prefix-recovery rules.
+    fn window_remainder(
+        &self,
+        ids: &[TokenIdType],
+        _prefix_index: usize,
+        prefix: &str,
+        skip_special_tokens: bool,
+    ) -> Result<String> {
+        let decoded = self.decode(ids, skip_special_tokens)?;
+        let mut split_at = prefix.len().min(decoded.len());
+        while !decoded.is_char_boundary(split_at) && split_at > 0 {
+            split_at -= 1;
+        }
+        Ok(decoded[split_at..].to_string())
+    }
 }
 
 /// A model's encoder and decoder together, with its vocabulary, special tokens and chat template.

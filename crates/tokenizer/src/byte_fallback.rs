@@ -550,6 +550,9 @@ struct BfWindow {
     token_ids: Vec<TokenIdType>,
     cached_prefix: String,
     prefix_index: usize,
+    saved_ids: Vec<TokenIdType>,
+    saved_prefix: String,
+    saved_prefix_index: usize,
 }
 
 impl BfWindow {
@@ -557,6 +560,30 @@ impl BfWindow {
         self.token_ids.clear();
         self.cached_prefix.clear();
         self.prefix_index = 0;
+        self.clear_saved();
+    }
+
+    fn clear_saved(&mut self) {
+        self.saved_ids.clear();
+        self.saved_prefix.clear();
+        self.saved_prefix_index = 0;
+    }
+
+    fn snapshot_pending(&mut self) {
+        self.saved_ids.clear();
+        self.saved_ids.extend_from_slice(&self.token_ids);
+        self.saved_prefix.clear();
+        self.saved_prefix.push_str(&self.cached_prefix);
+        self.saved_prefix_index = self.prefix_index;
+    }
+
+    #[inline]
+    fn pending_len(&self) -> usize {
+        if self.saved_ids.is_empty() {
+            self.token_ids.len().saturating_sub(self.prefix_index)
+        } else {
+            self.saved_ids.len().saturating_sub(self.saved_prefix_index)
+        }
     }
 }
 
@@ -624,9 +651,7 @@ impl ByteFallbackStream {
         if self.state != STREAM_WINDOW {
             return 0;
         }
-        self.window
-            .as_ref()
-            .map_or(0, |w| w.token_ids.len().saturating_sub(w.prefix_index))
+        self.window.as_ref().map_or(0, |w| w.pending_len())
     }
 
     pub(crate) fn step_with_marks_into(
@@ -651,6 +676,12 @@ impl ByteFallbackStream {
                 for _ in marks.drain(..) {
                     resolved.push(0..0);
                 }
+            } else if self.state == STREAM_WINDOW {
+                if let Some(w) = self.window.as_mut() {
+                    if w.token_ids.len() > w.prefix_index {
+                        w.snapshot_pending();
+                    }
+                }
             }
             return Ok((appended, 0));
         }
@@ -668,12 +699,25 @@ impl ByteFallbackStream {
     ) -> Result<(bool, usize)> {
         let skip = self.skip_special_tokens;
         let w = self.window.get_or_insert_with(Box::default);
-        let pending_before = w.token_ids.len().saturating_sub(w.prefix_index);
+        let had_saved = !w.saved_ids.is_empty();
+        let pending_before = w.pending_len();
         if pending_before == 0 && marks.is_empty() {
-            return Ok((self.step_slow_into(token_id, out)?, 0));
+            let appended = self.step_slow_into(token_id, out)?;
+            if !appended && self.state == STREAM_WINDOW {
+                if let Some(w) = self.window.as_mut() {
+                    if w.token_ids.len() > w.prefix_index {
+                        w.snapshot_pending();
+                    }
+                }
+            }
+            return Ok((appended, 0));
         }
-        let anchor: Vec<TokenIdType> = w.token_ids[..w.prefix_index].to_vec();
-        let old_prefix_len = w.cached_prefix.len();
+        if had_saved {
+            w.saved_ids.push(token_id);
+        } else {
+            w.snapshot_pending();
+            w.saved_ids.push(token_id);
+        }
         let before = out.len();
         let (ids, pfx, idx) = (&mut w.token_ids, &mut w.cached_prefix, &mut w.prefix_index);
         let eager = self.eager_stop_matching;
@@ -684,9 +728,9 @@ impl ByteFallbackStream {
         let mut prior = 0;
         if step.appended {
             let flush = crate::sequence::WindowFlush {
-                anchor: &anchor,
-                old_prefix_len,
-                flushed_tokens: &w.token_ids,
+                anchor: &w.saved_ids[..w.saved_prefix_index],
+                old_prefix: &w.saved_prefix,
+                flushed_tokens: &w.saved_ids[w.saved_prefix_index..],
                 emitted: &out[before..],
                 skip_special_tokens: skip,
             };
@@ -708,6 +752,12 @@ impl ByteFallbackStream {
                         .max(start);
                 resolved.push(start..end);
             }
+            w.clear_saved();
+        } else if w.prefix_index == w.token_ids.len() {
+            for _ in marks.drain(..) {
+                resolved.push(0..0);
+            }
+            w.clear_saved();
         }
         if w.prefix_index == w.token_ids.len()
             && !w.cached_prefix.is_empty()
@@ -746,13 +796,9 @@ impl ByteFallbackStream {
             }
             return Ok(false);
         };
-        let saved = (!marks.is_empty()).then(|| {
-            (
-                w.token_ids[..w.prefix_index].to_vec(),
-                w.token_ids[w.prefix_index..].to_vec(),
-                w.cached_prefix.len(),
-            )
-        });
+        if !marks.is_empty() && w.saved_ids.is_empty() {
+            w.snapshot_pending();
+        }
         let (ids, pfx, idx) = (&mut w.token_ids, &mut w.cached_prefix, &mut w.prefix_index);
         let skip = self.skip_special_tokens;
         let step = if seeded {
@@ -764,11 +810,11 @@ impl ByteFallbackStream {
             self.mismatches += 1;
         }
         let text = step.into_text();
-        if let Some((anchor, pending_ids, old_prefix_len)) = saved {
+        if !marks.is_empty() {
             let flush = crate::sequence::WindowFlush {
-                anchor: &anchor,
-                old_prefix_len,
-                flushed_tokens: &pending_ids,
+                anchor: &w.saved_ids[..w.saved_prefix_index],
+                old_prefix: &w.saved_prefix,
+                flushed_tokens: &w.saved_ids[w.saved_prefix_index..],
                 emitted: &text,
                 skip_special_tokens: skip,
             };
@@ -785,6 +831,7 @@ impl ByteFallbackStream {
                 resolved.push(start..end);
             }
         }
+        w.clear_saved();
         let non_empty = !text.is_empty();
         out.push_str(&text);
         Ok(non_empty)

@@ -1525,7 +1525,7 @@ impl ByteLevelIncremental {
 /// Output UTF-8 byte offset in `String::from_utf8_lossy(raw)` corresponding to raw byte offset
 /// `raw_mark`. When `raw_mark` falls strictly inside a multi-byte character, `inclusive` rounds up
 /// to the end of that character while `!inclusive` rounds down to its start.
-fn lossy_output_offset_at_raw(raw: &[u8], raw_mark: usize, inclusive: bool) -> usize {
+pub(crate) fn lossy_output_offset_at_raw(raw: &[u8], raw_mark: usize, inclusive: bool) -> usize {
     let target = raw_mark.min(raw.len());
     let mut raw_pos = 0;
     let mut out_pos = 0;

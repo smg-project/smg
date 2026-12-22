@@ -1061,6 +1061,7 @@ fn a_framing_table_streams_post_eot_text_when_past_the_end() {
 fn stop_tokenizer_resolution_verifies_vocab_rejects_unk_and_uses_model_fallback() {
     use llm_tokenizer::{
         stop::{SequenceDecoderOutput, StopSequenceConfig},
+        traits::{AppendedStep, DecodeStep, IncrementalDecoder},
         Decoder, Encoder, Encoding, HuggingFaceTokenizer, SpecialTokens,
     };
 
@@ -1344,6 +1345,56 @@ fn stop_tokenizer_resolution_verifies_vocab_rejects_unk_and_uses_model_fallback(
         "token releasing deferred EOS must still count toward tail content"
     );
 
+    let leading_empty_eos_tok: Arc<dyn Tokenizer> = Arc::new(VocabOnlyTokenizer {
+        chunks: vec![
+            String::new(),
+            String::new(),
+            "t".to_string(),
+            "a".to_string(),
+            "i".to_string(),
+            "l".to_string(),
+        ],
+        eos: vec![200_012],
+        special: SpecialTokens::default(),
+    });
+    let beam_assignment = Assignment {
+        format: Table::Beam.shared(),
+        prompt: "<|start|>assistant".to_string(),
+        past_the_end: true,
+        ..Assignment::plain()
+    };
+    let mut events = Events::new();
+    let mut leading_reader = Reader::new(&beam_assignment, tools().into(), &mut events)
+        .expect("reader")
+        .with_stop_tokenizer(leading_empty_eos_tok.as_ref(), false);
+    let mut leading_decoder =
+        StopSequenceDecoder::new(leading_empty_eos_tok, StopSequenceConfig::default(), false);
+    let mut leading_all: Vec<Event<'static>> = Vec::new();
+    for &id in &[200_012u32, 102, 103, 104, 105] {
+        let mut d = Delta::default();
+        let mut ev = Events::new();
+        leading_reader
+            .read(&mut leading_decoder, &[id], &mut d, &mut ev)
+            .expect("read");
+        leading_all.extend(ev.into_owned().drain());
+    }
+    let mut ev = Events::new();
+    leading_reader
+        .end(EngineFinish::Length, who(), &mut ev)
+        .expect("end");
+    leading_all.extend(ev.into_owned().drain());
+    let leading_text: String = leading_all
+        .iter()
+        .filter_map(|e| match e {
+            Event::Content(t) => Some(t.text.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        leading_text, "tail",
+        "leading empty EOS must not consume the first non-empty post-EOS token"
+    );
+
     struct WithEos {
         inner: HuggingFaceTokenizer,
         eos: Vec<u32>,
@@ -1364,10 +1415,88 @@ fn stop_tokenizer_resolution_verifies_vocab_rejects_unk_and_uses_model_fallback(
         fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> anyhow::Result<String> {
             self.inner.decode(ids, skip_special_tokens)
         }
+        fn uses_byte_fallback(&self) -> bool {
+            self.inner.uses_byte_fallback()
+        }
+        fn byte_fallback_byte(&self, token_id: u32) -> Option<u8> {
+            self.inner.byte_fallback_byte(token_id)
+        }
+        fn is_byte_fallback_piece(&self, token_id: u32, skip_special_tokens: bool) -> bool {
+            self.inner
+                .is_byte_fallback_piece(token_id, skip_special_tokens)
+        }
+        fn window_remainder(
+            &self,
+            ids: &[u32],
+            prefix_index: usize,
+            prefix: &str,
+            skip_special_tokens: bool,
+        ) -> anyhow::Result<String> {
+            self.inner
+                .window_remainder(ids, prefix_index, prefix, skip_special_tokens)
+        }
+        fn decode_step_reporting(
+            &self,
+            token_id: u32,
+            ids: &mut Vec<u32>,
+            prefix: &mut String,
+            prefix_index: &mut usize,
+            skip_special_tokens: bool,
+            eager: bool,
+        ) -> anyhow::Result<DecodeStep> {
+            self.inner.decode_step_reporting(
+                token_id,
+                ids,
+                prefix,
+                prefix_index,
+                skip_special_tokens,
+                eager,
+            )
+        }
+        fn decode_step_into(
+            &self,
+            token_id: u32,
+            ids: &mut Vec<u32>,
+            prefix: &mut String,
+            prefix_index: &mut usize,
+            skip_special_tokens: bool,
+            eager: bool,
+            out: &mut String,
+        ) -> anyhow::Result<AppendedStep> {
+            self.inner.decode_step_into(
+                token_id,
+                ids,
+                prefix,
+                prefix_index,
+                skip_special_tokens,
+                eager,
+                out,
+            )
+        }
+        fn finish_decode(
+            &self,
+            ids: &mut Vec<u32>,
+            prefix: &mut String,
+            prefix_index: &mut usize,
+            skip_special_tokens: bool,
+        ) -> anyhow::Result<DecodeStep> {
+            self.inner
+                .finish_decode(ids, prefix, prefix_index, skip_special_tokens)
+        }
+        fn finish_unseeded_decode(
+            &self,
+            ids: &mut Vec<u32>,
+            prefix: &mut String,
+            prefix_index: &mut usize,
+            skip_special_tokens: bool,
+        ) -> anyhow::Result<DecodeStep> {
+            self.inner
+                .finish_unseeded_decode(ids, prefix, prefix_index, skip_special_tokens)
+        }
         fn sequence_decoder(
             &self,
             skip_special_tokens: bool,
-        ) -> Option<Box<dyn llm_tokenizer::traits::IncrementalDecoder>> {
+        ) -> Option<Box<dyn IncrementalDecoder>> {
             self.inner.sequence_decoder(skip_special_tokens)
         }
     }
@@ -1391,13 +1520,6 @@ fn stop_tokenizer_resolution_verifies_vocab_rejects_unk_and_uses_model_fallback(
             self
         }
     }
-
-    let beam_assignment = Assignment {
-        format: Table::Beam.shared(),
-        prompt: "<|start|>assistant".to_string(),
-        past_the_end: true,
-        ..Assignment::plain()
-    };
 
     let ms_def = serde_json::json!({
         "version": "1.0",
@@ -1578,6 +1700,55 @@ fn stop_tokenizer_resolution_verifies_vocab_rejects_unk_and_uses_model_fallback(
         })
         .collect();
     assert_eq!(bf_text, "\u{FFFD}");
+
+    for (eos_id, ids, expected) in [
+        (130u32, vec![129u32, 129, 130, 129], "\u{FFFD}"),
+        (257, vec![98, 196, 257, 260], "de"),
+        (192, vec![240, 192, 190, 258], "<think>"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let tok_path = dir.path().join("tokenizer.json");
+        std::fs::write(&tok_path, serde_json::to_vec(&bf_def).unwrap()).unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_vec(&serde_json::json!({ "eos_token_id": eos_id })).unwrap(),
+        )
+        .unwrap();
+        let native_tok: Arc<dyn Tokenizer> =
+            Arc::new(HuggingFaceTokenizer::from_file(tok_path.to_str().unwrap()).unwrap());
+        assert_eq!(native_tok.eos_token_ids(), &[eos_id]);
+        let mut events = Events::new();
+        let mut native_reader = Reader::new(&beam_assignment, tools().into(), &mut events)
+            .expect("reader")
+            .with_stop_tokenizer(native_tok.as_ref(), false);
+        let mut native_decoder =
+            StopSequenceDecoder::new(native_tok, StopSequenceConfig::default(), false);
+        let mut native_all: Vec<Event<'static>> = Vec::new();
+        for &id in &ids {
+            let mut d = Delta::default();
+            let mut ev = Events::new();
+            native_reader
+                .read(&mut native_decoder, &[id], &mut d, &mut ev)
+                .expect("read");
+            native_all.extend(ev.into_owned().drain());
+        }
+        let mut ev = Events::new();
+        native_reader
+            .end(EngineFinish::Length, who(), &mut ev)
+            .expect("end");
+        native_all.extend(ev.into_owned().drain());
+        let native_text: String = native_all
+            .iter()
+            .filter_map(|e| match e {
+                Event::Content(t) => Some(t.text.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            native_text, expected,
+            "native ByteFallback EOS={eos_id} ids={ids:?}"
+        );
+    }
 
     let qwen_assignment = Assignment {
         format: Table::Qwen3.shared(),

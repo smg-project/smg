@@ -4094,6 +4094,30 @@ impl Decoder for HuggingFaceTokenizer {
         (self.sequence_stream)(self, skip_special_tokens)
     }
 
+    fn byte_fallback_byte(&self, token_id: TokenIdType) -> Option<u8> {
+        self.byte_fallback_value(token_id)
+    }
+
+    fn is_byte_fallback_piece(&self, token_id: TokenIdType, skip_special_tokens: bool) -> bool {
+        self.byte_fallback_piece(token_id, skip_special_tokens)
+    }
+
+    fn window_remainder(
+        &self,
+        ids: &[TokenIdType],
+        prefix_index: usize,
+        prefix: &str,
+        skip_special_tokens: bool,
+    ) -> Result<String> {
+        let decoded = self.decode(ids, skip_special_tokens)?;
+        if let Some(rest) = decoded.strip_prefix(prefix) {
+            return Ok(rest.to_string());
+        }
+        let run_start = self.streamed_run_start(ids, prefix_index, skip_special_tokens, prefix)?;
+        let (rest, _) = remainder_after_rewrite(&decoded, prefix, run_start);
+        Ok(rest)
+    }
+
     fn finish_decode(
         &self,
         ids: &mut Vec<TokenIdType>,
