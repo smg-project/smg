@@ -964,6 +964,10 @@ impl LoadLimits {
             .is_some_and(|room| room.sizing.is_some())
     }
 
+    pub(super) fn counts_for_release(&self, over: u64) -> bool {
+        over & ((UNCOUNTED & self.queue_rules) | RETIRED) == 0
+    }
+
     fn resized(&self, pool: usize) -> bool {
         if self.sized_pool(pool) && self.latch.load(SeqCst) & WAITS != 0 {
             self.released.store(true, SeqCst);
@@ -2097,10 +2101,13 @@ impl Held {
             if let Some(sizing) = load_limits.sizing(pool) {
                 sizing.refresh_slot(since.sizing_slot, load);
             }
-            if (cleared || (sized_pool && (wake_sized || wake_recheck || freed_sized_room)))
+            let freed_sized_room = sized_pool
+                && freed_sized_room
+                && load_limits.counts_for_release(load.over.load(SeqCst));
+            if (cleared || freed_sized_room || (sized_pool && (wake_sized || wake_recheck)))
                 && load_limits.latch.load(SeqCst) & WAITS != 0
             {
-                if cleared || (sized_pool && freed_sized_room) {
+                if cleared || freed_sized_room {
                     load_limits.owe();
                 }
                 reopened_for_waiters = true;
@@ -2137,6 +2144,7 @@ impl Held {
     fn ready(&mut self, payloads: &mut DeferredPayloads) -> Option<bool> {
         let state = caught(|| self.worker.routing_state(), payloads)?;
         let ready = state.eligible_ignoring_overload();
+        // Kept solely so a `status()` panic on an unhealthy worker still records an upkeep fault.
         if !state.healthy && caught(|| self.worker.status(), payloads).is_none() {
             self.mark_not_ready();
             return None;

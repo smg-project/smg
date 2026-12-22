@@ -726,7 +726,11 @@ impl Since {
         if cleared {
             return true;
         }
-        if after < prev {
+        if after < prev
+            && self
+                .load_limits
+                .counts_for_release(self.load.over.load(SeqCst))
+        {
             return self.load_limits.resized(self.pool);
         }
         false
@@ -780,9 +784,9 @@ impl Since {
         }
         if flushed
             || (net_cleared != 0
-                && self.load.over.load(SeqCst)
-                    & ((UNCOUNTED & self.load_limits.queue_rules) | RETIRED)
-                    == 0)
+                && self
+                    .load_limits
+                    .counts_for_release(self.load.over.load(SeqCst)))
         {
             self.load_limits.latched();
             self.load_limits.owe();
@@ -864,7 +868,7 @@ impl Since {
                 }
                 // A smaller part can let a ticket fit without clearing a mark.
                 self.mark_sizing_dirty();
-                if notify_resized && was & ((UNCOUNTED & load_limits.queue_rules) | RETIRED) == 0 {
+                if notify_resized && load_limits.counts_for_release(was) {
                     let _ = load_limits.resized(self.pool);
                 }
                 return RecheckStep {
@@ -919,10 +923,11 @@ impl Since {
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
                     self.load_limits.moved_over(was, next);
-                    let mut cleared = was & !next & queue_over != 0;
+                    let cleared_over = was & !next & queue_over != 0;
+                    let mut cleared = cleared_over && l.counts_for_release(next);
                     if was != next {
                         self.load_limits.moved(self.pool, was, next);
-                        if cleared {
+                        if cleared_over {
                             // A send may have seen a mark that the restate just cleared.
                             self.judged();
                         }

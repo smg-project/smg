@@ -18,12 +18,18 @@ use super::*;
 use crate::{
     engine::{
         framework::{
-            admission::{edges::tests::logged, put_out::Carried, Part},
+            admission::{
+                booked::Measure,
+                edges::tests::logged,
+                put_out::{Carried, PutOut},
+                BandEntries, LoadLimits, Part, TicketEnd,
+            },
             Filter,
         },
         in_process::{
             task::tests::reports,
-            tickets::{until_taken, Back, PutBack, Rooms},
+            tickets::{self, until_taken, Back, PutBack, Rooms, Terms},
+            InForce,
         },
         view::Constraints,
         Preemptible, Refusal, WorkerId,
@@ -4878,138 +4884,130 @@ fn pd_booking_rollback_during_routine_wake_retries_in_flight_eviction_without_re
     drop((victim2, wait2));
 }
 
+struct CountingRoom {
+    inner: Arc<LoadLimits>,
+    looks: Arc<Mutex<Vec<(i32, PutOut)>>>,
+}
+
+impl tickets::Room for CountingRoom {
+    fn holds(&self, band: i32) -> bool {
+        tickets::Room::holds(&self.inner, band)
+    }
+    fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+        tickets::Room::book(&self.inner, part, pools, band)
+    }
+    fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+        tickets::Room::candidate(&self.inner, part, pools, band)
+    }
+    fn measure(&self, band: i32) -> Measure {
+        tickets::Room::measure(&self.inner, band)
+    }
+    fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+        tickets::Room::arrives(&self.inner, part, pools, band)
+    }
+    fn unbook(&self, part: Part, pools: u8) {
+        tickets::Room::unbook(&self.inner, part, pools);
+    }
+    fn begin_unbook_hold(&self) -> bool {
+        tickets::Room::begin_unbook_hold(&self.inner)
+    }
+    fn end_unbook_hold(&self) {
+        tickets::Room::end_unbook_hold(&self.inner);
+    }
+    fn mark_unobservable_stale(&self) {
+        tickets::Room::mark_unobservable_stale(&self.inner);
+    }
+    fn unbooking_closed(&self) -> bool {
+        tickets::Room::unbooking_closed(&self.inner)
+    }
+    fn has_turns_out(&self) -> bool {
+        tickets::Room::has_turns_out(&self.inner)
+    }
+    fn take_released(&self) -> bool {
+        tickets::Room::take_released(&self.inner)
+    }
+    fn unstaffed(&self) -> bool {
+        tickets::Room::unstaffed(&self.inner)
+    }
+    fn unlisted(&self) -> bool {
+        tickets::Room::unlisted(&self.inner)
+    }
+    fn number(&self) -> u64 {
+        tickets::Room::number(&self.inner)
+    }
+    fn waits(&self, any: bool) {
+        tickets::Room::waits(&self.inner, any);
+    }
+    fn terms(&self) -> Terms {
+        tickets::Room::terms(&self.inner)
+    }
+    fn entries(&self) -> &BandEntries {
+        tickets::Room::entries(&self.inner)
+    }
+    fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+        tickets::Room::ended(&self.inner, band, end, waited);
+    }
+    fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
+        tickets::Room::put_out(&self.inner, part, pools, band)
+    }
+    fn put_out_checked(&self, part: Part, pools: u8, band: i32, aged: bool) -> PutOut {
+        let res = tickets::Room::put_out_checked(&self.inner, part, pools, band, aged);
+        self.looks.lock().push((band, res));
+        res
+    }
+    fn sought(&self, band: i32) -> (bool, bool) {
+        tickets::Room::sought(&self.inner, band)
+    }
+    fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
+        tickets::Room::took_turn(&self.inner, part, pools, band, carried);
+    }
+    fn owing(&self) -> Option<&LoadLimits> {
+        tickets::Room::owing(&self.inner)
+    }
+}
+
+struct CountingRooms<'a> {
+    inner: &'a InForce,
+    looks: Arc<Mutex<Vec<(i32, PutOut)>>>,
+}
+
+impl Rooms for CountingRooms<'_> {
+    type Room<'a>
+        = CountingRoom
+    where
+        Self: 'a;
+
+    fn room<'a>(&'a self, admission: &str, model: &str, pools: u8) -> Option<Self::Room<'a>> {
+        self.inner
+            .room(admission, model, pools)
+            .map(|inner| CountingRoom {
+                inner,
+                looks: Arc::clone(&self.looks),
+            })
+    }
+    fn needs_unobservable_refresh(&self, room: &CountingRoom) -> bool {
+        self.inner.needs_unobservable_refresh(&room.inner)
+    }
+    fn refresh_unobservable(&self, room: &CountingRoom) {
+        self.inner.refresh_unobservable(&room.inner);
+    }
+    fn refresh_unobservable_limits(&self, room: &LoadLimits) {
+        self.inner.refresh_unobservable_limits(room);
+    }
+    fn take_owed(&self) -> bool {
+        self.inner.take_owed()
+    }
+    fn number(&self) -> u64 {
+        self.inner.number()
+    }
+    fn unheld(&self, admission: &str, band: i32, end: TicketEnd, waited: Duration) {
+        self.inner.unheld(admission, band, end, waited);
+    }
+}
+
 #[test]
 fn sweep_expiring_booked_ticket_coalesces_release_into_single_preemption_check() {
-    use crate::engine::{
-        framework::admission::{
-            booked::Measure, put_out::PutOut, BandEntries, LoadLimits, TicketEnd,
-        },
-        in_process::{
-            tickets::{self, tests::at_the_file, Terms},
-            InForce,
-        },
-    };
-
-    struct CountingRoom {
-        inner: Arc<LoadLimits>,
-        looks: Arc<Mutex<Vec<(i32, PutOut)>>>,
-    }
-
-    impl tickets::Room for CountingRoom {
-        fn holds(&self, band: i32) -> bool {
-            tickets::Room::holds(&self.inner, band)
-        }
-        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
-            tickets::Room::book(&self.inner, part, pools, band)
-        }
-        fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
-            tickets::Room::candidate(&self.inner, part, pools, band)
-        }
-        fn measure(&self, band: i32) -> Measure {
-            tickets::Room::measure(&self.inner, band)
-        }
-        fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
-            tickets::Room::arrives(&self.inner, part, pools, band)
-        }
-        fn unbook(&self, part: Part, pools: u8) {
-            tickets::Room::unbook(&self.inner, part, pools);
-        }
-        fn begin_unbook_hold(&self) -> bool {
-            tickets::Room::begin_unbook_hold(&self.inner)
-        }
-        fn end_unbook_hold(&self) {
-            tickets::Room::end_unbook_hold(&self.inner);
-        }
-        fn mark_unobservable_stale(&self) {
-            tickets::Room::mark_unobservable_stale(&self.inner);
-        }
-        fn unbooking_closed(&self) -> bool {
-            tickets::Room::unbooking_closed(&self.inner)
-        }
-        fn has_turns_out(&self) -> bool {
-            tickets::Room::has_turns_out(&self.inner)
-        }
-        fn take_released(&self) -> bool {
-            tickets::Room::take_released(&self.inner)
-        }
-        fn unstaffed(&self) -> bool {
-            tickets::Room::unstaffed(&self.inner)
-        }
-        fn unlisted(&self) -> bool {
-            tickets::Room::unlisted(&self.inner)
-        }
-        fn number(&self) -> u64 {
-            tickets::Room::number(&self.inner)
-        }
-        fn waits(&self, any: bool) {
-            tickets::Room::waits(&self.inner, any);
-        }
-        fn terms(&self) -> Terms {
-            tickets::Room::terms(&self.inner)
-        }
-        fn entries(&self) -> &BandEntries {
-            tickets::Room::entries(&self.inner)
-        }
-        fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
-            tickets::Room::ended(&self.inner, band, end, waited);
-        }
-        fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
-            tickets::Room::put_out(&self.inner, part, pools, band)
-        }
-        fn put_out_checked(&self, part: Part, pools: u8, band: i32, aged: bool) -> PutOut {
-            let res = tickets::Room::put_out_checked(&self.inner, part, pools, band, aged);
-            self.looks.lock().push((band, res));
-            res
-        }
-        fn sought(&self, band: i32) -> (bool, bool) {
-            tickets::Room::sought(&self.inner, band)
-        }
-        fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
-            tickets::Room::took_turn(&self.inner, part, pools, band, carried);
-        }
-        fn owing(&self) -> Option<&LoadLimits> {
-            tickets::Room::owing(&self.inner)
-        }
-    }
-
-    struct CountingRooms<'a> {
-        inner: &'a InForce,
-        looks: Arc<Mutex<Vec<(i32, PutOut)>>>,
-    }
-
-    impl Rooms for CountingRooms<'_> {
-        type Room<'a>
-            = CountingRoom
-        where
-            Self: 'a;
-
-        fn room<'a>(&'a self, admission: &str, model: &str, pools: u8) -> Option<Self::Room<'a>> {
-            self.inner
-                .room(admission, model, pools)
-                .map(|inner| CountingRoom {
-                    inner,
-                    looks: Arc::clone(&self.looks),
-                })
-        }
-        fn needs_unobservable_refresh(&self, room: &CountingRoom) -> bool {
-            self.inner.needs_unobservable_refresh(&room.inner)
-        }
-        fn refresh_unobservable(&self, room: &CountingRoom) {
-            self.inner.refresh_unobservable(&room.inner);
-        }
-        fn refresh_unobservable_limits(&self, room: &LoadLimits) {
-            self.inner.refresh_unobservable_limits(room);
-        }
-        fn take_owed(&self) -> bool {
-            self.inner.take_owed()
-        }
-        fn number(&self) -> u64 {
-            self.inner.number()
-        }
-        fn unheld(&self, admission: &str, band: i32, end: TicketEnd, waited: Duration) {
-            self.inner.unheld(admission, band, end, waited);
-        }
-    }
+    use crate::engine::in_process::tickets::tests::at_the_file;
 
     #[derive(Clone, Copy)]
     enum SweepPath {
@@ -7132,4 +7130,269 @@ fn listed_primary_guard_drop_on_not_ready_worker_with_status_panic_does_not_evic
     room.unbook(FIRST);
     let _ = engine.tickets.give_up(h.id, &*doc, Instant::now());
     drop((stay, p_drop, g_v0, v0, wait_v0));
+}
+
+fn first_fit_reopen_half_spec() -> PolicySpec {
+    serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "single": { "filter": ["healthy"], "pick": "round-robin" }
+        },
+        "admissions": {
+            "adm": {
+                "load_limits": {
+                    "single": [{
+                        "limit": 3,
+                        "reopen_at_percent": 50,
+                        "metrics": [{ "name": "candidate.in_flight" }]
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [
+                        {
+                            "priority": -1,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "starvation_threshold_ms": 5000,
+                            "order": "first-fit"
+                        },
+                        {
+                            "priority": -4,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "starvation_threshold_ms": 5000,
+                            "order": "first-fit",
+                            "can_preempt": true
+                        },
+                        {
+                            "priority": -11,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "preemptible": "before_first_byte"
+                        }
+                    ]
+                }
+            }
+        },
+        "bindings": [
+            { "match": { "model": "model-a" }, "profile": "single", "admission": "adm" }
+        ]
+    }))
+    .expect("first-fit candidate.in_flight spec with 50% reopen")
+}
+
+#[test]
+fn uncounted_member_restated_and_rejudged_never_owe_put_out_looks() {
+    use std::sync::atomic::AtomicU8;
+
+    use smg_worker::{
+        test_support::{panicking_reads, without_runtime_state, PANIC_STATUS},
+        worker::WorkerStatus,
+    };
+
+    use crate::{
+        engine::{records::worker_id, Target},
+        tracking::Placed,
+    };
+
+    let spec = first_fit_reopen_half_spec();
+    let run_case = |panic_status: bool| {
+        let engine = in_flight::counting_hosted(&spec);
+        let name = if panic_status {
+            "single-gate-panic"
+        } else {
+            "single-gate-clean"
+        };
+        let raw = side(name, WorkerType::Regular, 2);
+        let mask = Arc::new(AtomicU8::new(0));
+        let w0 = panicking_reads(
+            without_runtime_state(Arc::clone(&raw[0])),
+            Arc::clone(&mask),
+        );
+        let single = PublishedList::new(Arc::from([w0, Arc::clone(&raw[1])]));
+        let place = |at: Option<usize>, priority: i32| {
+            let url_filter = at.map(|idx| single.workers()[idx].url().to_owned());
+            let rule = |candidate: &dyn Worker| {
+                url_filter
+                    .as_deref()
+                    .is_none_or(|wanted| candidate.url() == wanted)
+            };
+            let ask = PlaceRequest {
+                priority,
+                admits: Some(&rule),
+                ..PlaceRequest::of("model-a", WorkerLists::Single(single.lent()))
+            };
+            engine.place(&ask).map(Placement::kept)
+        };
+
+        let (v0, wait_v0) = engine.preemptible(|| place(Some(0), -100));
+        let (mut v0, wait_v0) = (v0.expect("victim v0"), wait_v0.expect("v0 listed"));
+        let g_v0 = v0.guard(None);
+        let c1 = Placed::from(Arc::clone(&single.workers()[0])).guard(None);
+        let c2 = Placed::from(Arc::clone(&single.workers()[0])).guard(None);
+        assert_eq!(single.workers()[0].load(), 3);
+
+        let doc = engine.in_force();
+        let admitted = doc.spec.engine().admitted().expect("admitted");
+        let target = Target {
+            id: worker_id(single.workers()[0].as_ref()),
+            dp_rank: 0,
+            ..Target::default()
+        };
+        // Restate while Ready at load 3 so w0's overload bit is set before h parks.
+        let _ = admitted.restated_of(&target, &engine.clock, Instant::now());
+        let room = doc.room("adm", "model-a", FIRST).expect("room");
+        assert!(LoadLimits::book(&room, Part::default(), FIRST));
+        let Err(Unplaced::Held(h)) = place(None, -5).map(|_| ()) else {
+            panic!("preempting head h must queue and park in TurnsOut");
+        };
+        assert!(put_out(&wait_v0).is_none());
+
+        let looks = Arc::new(Mutex::new(Vec::new()));
+        let wrapped = CountingRooms {
+            inner: &doc,
+            looks: Arc::clone(&looks),
+        };
+        // Baseline: without any new release, parked h does not look again.
+        engine.tickets.reported(&wrapped, Instant::now());
+        assert!(looks.lock().is_empty(), "baseline must record zero looks");
+        assert!(room.has_waiters(), "h must remain waiting on TurnsOut");
+
+        single.workers()[0].set_status(WorkerStatus::NotReady);
+        if panic_status {
+            mask.store(PANIC_STATUS, Ordering::SeqCst);
+            drop(c1);
+            assert_eq!(single.workers()[0].load(), 2);
+            let (reopened, faults) = admitted.restated_of(&target, &engine.clock, Instant::now());
+            assert!(!reopened);
+            assert_eq!(faults, 1);
+            admitted.rejudge_in_flight_after_restate((target.id, 0), None, None);
+            assert!(!admitted.takes_owed());
+            engine.tickets.reported(&wrapped, Instant::now());
+            assert!(
+                looks.lock().is_empty(),
+                "rejudged_step must not owe a release or put_out look for a NotReady member"
+            );
+            assert!(room.has_waiters());
+
+            drop(c2);
+            assert_eq!(single.workers()[0].load(), 1);
+            admitted.rejudge_in_flight((target.id, 0), None, None);
+            assert!(!admitted.takes_owed());
+            engine.tickets.reported(&wrapped, Instant::now());
+            assert!(
+                looks.lock().is_empty(),
+                "stabilize must not owe a release or put_out look for a NotReady member"
+            );
+            assert!(room.has_waiters());
+            mask.store(0, Ordering::SeqCst);
+        } else {
+            drop((c1, c2));
+            assert_eq!(single.workers()[0].load(), 1);
+            let (_, faults) = admitted.restated_of(&target, &engine.clock, Instant::now());
+            assert_eq!(faults, 0);
+            let owed = admitted.takes_owed();
+            engine.tickets.reported(&wrapped, Instant::now());
+            assert!(
+                looks.lock().is_empty(),
+                "restated clearing an over bit on a NotReady member must not owe a put_out look"
+            );
+            assert!(
+                !owed,
+                "restated clearing an over bit on a NotReady member must not owe a wake"
+            );
+            assert!(room.has_waiters());
+        }
+
+        room.unbook(FIRST);
+        let _ = engine.tickets.give_up(h.id, &*doc, Instant::now());
+        drop((g_v0, v0, wait_v0));
+    };
+
+    run_case(true);
+    run_case(false);
+}
+
+#[test]
+fn uncounted_unobservable_member_recheck_never_owes_put_out_look() {
+    use smg_worker::{test_support::without_runtime_state, worker::WorkerStatus};
+
+    use crate::tracking::Placed;
+
+    let spec = first_fit_reopen_half_spec();
+    let engine = in_flight::counting_hosted(&spec);
+    let raw = side("single-gate-unobs", WorkerType::Regular, 2);
+    let w0 = without_runtime_state(Arc::clone(&raw[0]));
+    assert!(w0.runtime_state().is_none());
+    let single = PublishedList::new(Arc::from([w0, Arc::clone(&raw[1])]));
+    let place = |at: Option<usize>, priority: i32| {
+        let url_filter = at.map(|idx| single.workers()[idx].url().to_owned());
+        let rule = |candidate: &dyn Worker| {
+            url_filter
+                .as_deref()
+                .is_none_or(|wanted| candidate.url() == wanted)
+        };
+        let ask = PlaceRequest {
+            priority,
+            admits: Some(&rule),
+            ..PlaceRequest::of("model-a", WorkerLists::Single(single.lent()))
+        };
+        engine.place(&ask).map(Placement::kept)
+    };
+
+    let (v0, wait_v0) = engine.preemptible(|| place(Some(0), -100));
+    let (mut v0, wait_v0) = (v0.expect("victim v0"), wait_v0.expect("v0 listed"));
+    let g_v0 = v0.guard(None);
+    let c1 = Placed::from(Arc::clone(&single.workers()[0])).guard(None);
+    let c2 = Placed::from(Arc::clone(&single.workers()[0])).guard(None);
+    assert_eq!(single.workers()[0].load(), 3);
+    let _ = engine.admitted_swept(Instant::now());
+
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted");
+    let room = doc.room("adm", "model-a", FIRST).expect("room");
+    assert!(LoadLimits::book(&room, Part::default(), FIRST));
+    let Err(Unplaced::Held(h)) = place(None, -5).map(|_| ()) else {
+        panic!("preempting head h must queue and park in TurnsOut");
+    };
+    assert!(put_out(&wait_v0).is_none());
+
+    single.workers()[0].set_status(WorkerStatus::NotReady);
+    let _ = engine.admitted_swept(Instant::now());
+    let _ = admitted.takes_owed();
+
+    let looks = Arc::new(Mutex::new(Vec::new()));
+    let wrapped = CountingRooms {
+        inner: &doc,
+        looks: Arc::clone(&looks),
+    };
+    engine.tickets.reported(&wrapped, Instant::now());
+    assert!(looks.lock().is_empty(), "baseline must record zero looks");
+
+    // Load drops 3 -> 2 (still above 50% reopen = 1.5): recheck_unobservable takes `after < prev`.
+    drop(c1);
+    assert_eq!(single.workers()[0].load(), 2);
+    engine.tickets.reported(&wrapped, Instant::now());
+    assert!(
+        looks.lock().is_empty(),
+        "recheck_unobservable after < prev must not owe a release or put_out look for a NotReady member"
+    );
+    assert!(!admitted.takes_owed());
+
+    // Load drops 2 -> 1 (<= 1.5): stabilize clears the over bit, still NotReady.
+    drop(c2);
+    assert_eq!(single.workers()[0].load(), 1);
+    engine.tickets.reported(&wrapped, Instant::now());
+    assert!(
+        looks.lock().is_empty(),
+        "recheck_unobservable clear on a NotReady member must not owe a put_out look"
+    );
+    assert!(!admitted.takes_owed());
+
+    room.unbook(FIRST);
+    let _ = engine.tickets.give_up(h.id, &*doc, Instant::now());
+    drop((g_v0, v0, wait_v0));
 }
