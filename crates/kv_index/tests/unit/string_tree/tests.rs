@@ -5860,15 +5860,15 @@ fn paused_iter_entries_drops_evicted_subtrees() {
     assert_eq!(tail, vec!["beta"]);
 }
 
+struct SetOnDrop<'a>(&'a AtomicBool);
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 #[test]
 fn snapshot_concurrent_split_purge_evict_and_child_insert_preserve_invariants() {
-    struct SetOnDrop<'a>(&'a AtomicBool);
-    impl Drop for SetOnDrop<'_> {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
-        }
-    }
-
     // Subcase 1: concurrent split never emits a truncated root edge (`"de"`).
     let tree = Tree::new();
     tree.insert_text("0lpha", "t_a");
@@ -6008,8 +6008,12 @@ fn snapshot_concurrent_split_purge_evict_and_child_insert_preserve_invariants() 
     churn_tree.insert_text("a", "A");
     churn_tree.insert_text("ab", "A");
     let stop = AtomicBool::new(false);
+    let writer_done = AtomicBool::new(false);
+    let rounds = AtomicU64::new(0);
     let snaps: Vec<TreeSnapshot> = thread::scope(|scope| {
+        let _stop = SetOnDrop(&stop);
         let writer = scope.spawn(|| {
+            let _done = SetOnDrop(&writer_done);
             let mut round = 0u64;
             while !stop.load(Ordering::Acquire) {
                 let name = format!("T{}", round % 4);
@@ -6017,28 +6021,57 @@ fn snapshot_concurrent_split_purge_evict_and_child_insert_preserve_invariants() 
                 churn_tree.remove_tenant_all(&tenant(&name));
                 churn_tree.insert_text("abdsz", &name);
                 round += 1;
+                rounds.store(round, Ordering::Release);
             }
         });
+        assert!(
+            wait_until(|| {
+                rounds.load(Ordering::Acquire) >= 1 || writer_done.load(Ordering::Acquire)
+            }),
+            "churn writer did not start"
+        );
+        assert!(
+            !writer_done.load(Ordering::Acquire),
+            "churn writer exited prematurely"
+        );
         let mut out = Vec::with_capacity(8);
         for _ in 0..8 {
+            let before = rounds.load(Ordering::Acquire);
             out.push(churn_tree.snapshot());
+            assert!(
+                wait_until(|| {
+                    rounds.load(Ordering::Acquire) > before || writer_done.load(Ordering::Acquire)
+                }),
+                "churn writer made no progress during snapshot collection"
+            );
+            assert!(
+                !writer_done.load(Ordering::Acquire),
+                "churn writer exited during snapshot collection"
+            );
         }
-        stop.store(true, Ordering::Release);
+        drop(_stop);
         writer.join().unwrap();
         out
     });
     for s in &snaps {
         let r = Tree::from_snapshot(s);
         assert_eq!(r.prefix_match_tenant("ab", "A"), "ab");
+        let mut present = 0usize;
         for i in 0..4 {
             let name = format!("T{i}");
             let sz = r.tenant_char_size(&tenant(&name));
             let matched = r.prefix_match_tenant("abdsz", &name);
-            assert!(
-                (sz == 0 && matched.is_empty()) || matched == "abdsz",
-                "tenant {name} broke prefix closure: size={sz}, matched={matched:?}"
-            );
+            if matched == "abdsz" {
+                assert!(sz > 0, "tenant {name} matched with zero size");
+                present += 1;
+            } else {
+                assert!(
+                    sz == 0 && matched.is_empty(),
+                    "tenant {name} broke prefix closure: size={sz}, matched={matched:?}"
+                );
+            }
         }
+        assert!(present > 0, "snapshot missed all active churn tenants");
         assert_tenant_counts_match(&r);
     }
 
@@ -6071,13 +6104,6 @@ fn snapshot_concurrent_split_purge_evict_and_child_insert_preserve_invariants() 
 
 #[test]
 fn prefix_match_tenant_retries_stale_child_after_split_and_evict() {
-    struct SetOnDrop<'a>(&'a AtomicBool);
-    impl Drop for SetOnDrop<'_> {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
-        }
-    }
-
     let tree = Tree::new();
     tree.insert_text("abcd", "T");
     let t = intern_tenant("T");
@@ -6140,13 +6166,6 @@ fn prefix_match_tenant_retries_stale_child_after_split_and_evict() {
 
 #[test]
 fn snapshot_concurrent_lookup_touches_preserve_lru_eviction_order() {
-    struct SetOnDrop<'a>(&'a AtomicBool);
-    impl Drop for SetOnDrop<'_> {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
-        }
-    }
-
     enum TouchMode {
         TenantMatch,
         SampledMatch,
@@ -6285,14 +6304,46 @@ fn snapshot_concurrent_lookup_touches_preserve_lru_eviction_order() {
 }
 
 #[test]
-fn capture_remote_tree_aborts_early_when_mutations_started_moves() {
-    struct SetOnDrop<'a>(&'a AtomicBool);
-    impl Drop for SetOnDrop<'_> {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
+fn delayed_sampled_touch_preserves_newer_lru_timestamp() {
+    let tree = Tree::new();
+    tree.insert_text("a", "T");
+    tree.insert_text("b", "T");
+    let na = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+    let nb = Arc::clone(tree.root.children.get(&'b').unwrap().value());
+    let t_key = intern_tenant("T");
+
+    let mut entered = false;
+    let mut ts_after_update = 0;
+    for _ in 0..1_024 {
+        Tree::touch_sampled(&na, &t_key, || {
+            entered = true;
+            tree.insert_text("b", "T");
+            tree.insert_text("a", "T");
+            ts_after_update = *na.tenant_last_access_time.get("T").unwrap();
+            Some(tree.enter_mutation())
+        });
+        if entered {
+            break;
         }
     }
+    assert!(entered, "touch_sampled did not sample within 1024 epochs");
 
+    let ts_a = *na.tenant_last_access_time.get("T").unwrap();
+    let ts_b = *nb.tenant_last_access_time.get("T").unwrap();
+    assert_eq!(ts_a, ts_after_update);
+    assert!(
+        ts_a > ts_b,
+        "delayed sampled touch regressed a ({ts_a}) below b ({ts_b})"
+    );
+
+    tree.evict_by_tenant(&tenant("T"), 1 + NODE_WEIGHT);
+    assert_eq!(tree.prefix_match_tenant("a", "T"), "a");
+    assert_eq!(tree.prefix_match_tenant("b", "T"), "");
+    assert_tenant_counts_match(&tree);
+}
+
+#[test]
+fn capture_remote_tree_aborts_early_when_mutations_started_moves() {
     let tree = Tree::new();
     tree.insert_text("0", "t");
     tree.insert_text("0x", "t");
@@ -6309,33 +6360,38 @@ fn capture_remote_tree_aborts_early_when_mutations_started_moves() {
             .expect("uncontended capture succeeds");
     assert_eq!(captured.len(), 5);
 
-    {
-        let _hold = n1y.text.write();
-        assert!(Tree::capture_remote_tree(
-            &tree.root,
-            Some((&*tree.quiesce.mutations_started, s0.wrapping_sub(1))),
-        )
-        .is_none());
-    }
+    assert!(Tree::capture_remote_tree(
+        &tree.root,
+        Some((&*tree.quiesce.mutations_started, s0.wrapping_sub(1))),
+    )
+    .is_none());
 
     let done = AtomicBool::new(false);
-    let aborted = thread::scope(|scope| {
+    let (parked, still_running, completed_before_release, aborted) = thread::scope(|scope| {
         let hold_0x = n0x.text.write();
-        let _hold_1y = n1y.text.write();
+        let hold_1y = n1y.text.write();
         let handle = scope.spawn(|| {
             let _done = SetOnDrop(&done);
             Tree::capture_remote_tree(&tree.root, Some((&*tree.quiesce.mutations_started, s0)))
         });
-        assert!(
-            wait_until(|| {
-                n0.children.try_get_mut(&'x').is_locked() || done.load(Ordering::Acquire)
-            }),
-            "capture did not park on '0'/'x' text lock"
-        );
-        assert!(!done.load(Ordering::Acquire));
-        tree.insert_text("z", "t");
+        let parked = wait_until(|| {
+            n0.children.try_get_mut(&'x').is_locked() || done.load(Ordering::Acquire)
+        });
+        let still_running = !done.load(Ordering::Acquire);
+        if parked && still_running {
+            tree.insert_text("z", "t");
+        }
         drop(hold_0x);
-        handle.join().unwrap()
+        let completed_before_release = wait_until(|| done.load(Ordering::Acquire));
+        drop(hold_1y);
+        let aborted = handle.join().unwrap();
+        (parked, still_running, completed_before_release, aborted)
     });
+    assert!(parked, "capture did not park on '0'/'x' text lock");
+    assert!(still_running, "capture finished before mutation");
+    assert!(
+        completed_before_release,
+        "capture did not abort before reaching '1'/'y'"
+    );
     assert!(aborted.is_none());
 }

@@ -1163,7 +1163,7 @@ impl Tree {
         if epoch & 0x7 == 0 && tenant.as_ref() != "empty" {
             let _mutation = enter();
             if let Some(mut entry) = node.tenant_last_access_time.get_mut(tenant) {
-                *entry = epoch;
+                *entry = (*entry).max(epoch);
             }
         }
     }
