@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 
 use axum::{body::Body, http::Request};
 use http_body_util::BodyExt;
@@ -8,7 +11,7 @@ use tower::ServiceExt;
 
 use super::*;
 use crate::{
-    calls::{CallFailure, RankReply},
+    calls::{CallFailure, RankReply, RankedOutcome},
     config::RlConfig,
     router,
     testing::{test_client, worker, zmq_worker, FakeCalls, FakeEngine, FakeView},
@@ -1418,7 +1421,6 @@ async fn needs_clear_is_skipped_for_non_flushing_requests_and_checked_once_per_f
             "/workers/zmq1/engine/update_weights_from_disk",
             r#"{"flush_cache":false}"#,
         ),
-        ("/workers/zmq_fail/engine/flush_cache", "{}"),
     ] {
         let resp = app
             .clone()
@@ -1431,7 +1433,7 @@ async fn needs_clear_is_skipped_for_non_flushing_requests_and_checked_once_per_f
             .await
             .unwrap();
         assert!(
-            resp.status().is_success() || path.contains("zmq_fail"),
+            resp.status().is_success(),
             "unexpected status for {path}: {}",
             resp.status()
         );
@@ -1445,6 +1447,7 @@ async fn needs_clear_is_skipped_for_non_flushing_requests_and_checked_once_per_f
     for path in [
         "/workers/http1/engine/flush_cache",
         "/workers/zmq1/engine/flush_cache",
+        "/workers/zmq_fail/engine/flush_cache",
     ] {
         let resp = app
             .clone()
@@ -1456,7 +1459,11 @@ async fn needs_clear_is_skipped_for_non_flushing_requests_and_checked_once_per_f
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            resp.status().is_success() || path.contains("zmq_fail"),
+            "unexpected status for {path}: {}",
+            resp.status()
+        );
         assert_eq!(
             hook.take_needs_clear_calls(),
             1,
@@ -1531,47 +1538,45 @@ async fn duplicate_flush_cache_keys_follow_forwarded_last_value() {
     );
 }
 
+#[derive(Debug, Default)]
+struct FailFastSpy {
+    unranked: AtomicUsize,
+    ranked: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl RlControlCalls for FailFastSpy {
+    async fn call(
+        &self,
+        _method: &str,
+        _body: Option<Value>,
+        _timeout: Duration,
+    ) -> Result<Vec<RankReply>, CallFailure> {
+        self.unranked.fetch_add(1, Ordering::SeqCst);
+        Err(CallFailure::Failed("rank 1 input blocked".to_string()))
+    }
+
+    async fn call_ranked(
+        &self,
+        _method: &str,
+        _body: Option<Value>,
+        _timeout: Duration,
+        _on_rank_ok: &(dyn Fn(Option<usize>) + Send + Sync),
+    ) -> Result<Vec<RankedOutcome>, CallFailure> {
+        self.ranked.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![
+            (Some(0), Err(CallFailure::Timeout)),
+            (
+                Some(1),
+                Err(CallFailure::Failed("rank 1 input blocked".to_string())),
+            ),
+        ])
+    }
+}
+
 #[tokio::test]
 async fn non_flushing_engine_connection_call_uses_unranked_fail_fast_path() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use crate::{calls::RankedOutcome, testing::FakeCacheClear};
-
-    #[derive(Debug, Default)]
-    struct FailFastSpy {
-        unranked: AtomicUsize,
-        ranked: AtomicUsize,
-    }
-
-    #[async_trait::async_trait]
-    impl RlControlCalls for FailFastSpy {
-        async fn call(
-            &self,
-            _method: &str,
-            _body: Option<Value>,
-            _timeout: Duration,
-        ) -> Result<Vec<RankReply>, CallFailure> {
-            self.unranked.fetch_add(1, Ordering::SeqCst);
-            Err(CallFailure::Failed("rank 1 input blocked".to_string()))
-        }
-
-        async fn call_ranked(
-            &self,
-            _method: &str,
-            _body: Option<Value>,
-            _timeout: Duration,
-            _on_rank_ok: &(dyn Fn(Option<usize>) + Send + Sync),
-        ) -> Result<Vec<RankedOutcome>, CallFailure> {
-            self.ranked.fetch_add(1, Ordering::SeqCst);
-            Ok(vec![
-                (Some(0), Err(CallFailure::Timeout)),
-                (
-                    Some(1),
-                    Err(CallFailure::Failed("rank 1 input blocked".to_string())),
-                ),
-            ])
-        }
-    }
+    use crate::testing::FakeCacheClear;
 
     let spy = Arc::new(FailFastSpy::default());
     let mut z1 = worker("z1", "ipc:///tmp/smg-zmq/z1", RuntimeType::TokenSpeed);
@@ -1614,6 +1619,55 @@ async fn non_flushing_engine_connection_call_uses_unranked_fail_fast_path() {
     }
     assert_eq!(spy.unranked.load(Ordering::SeqCst), 2);
     assert_eq!(spy.ranked.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn flushing_engine_connection_call_uses_unranked_fail_fast_path_when_cache_clear_inactive() {
+    use crate::testing::FakeCacheClear;
+
+    let spy = Arc::new(FailFastSpy::default());
+    let mut z1 = worker("z1", "ipc:///tmp/smg-zmq/z1", RuntimeType::TokenSpeed);
+    z1.connection_mode = ConnectionMode::Zmq;
+    z1.control_url = None;
+    z1.control_dial_url = None;
+    z1.control_calls = Some(Arc::clone(&spy) as Arc<dyn RlControlCalls>);
+
+    let hook = FakeCacheClear::inactive();
+    let app = router::<()>(state_with_cache_clear(vec![z1], 5, Arc::clone(&hook)));
+
+    for (path, body) in [
+        ("/workers/z1/engine/flush_cache", "{}"),
+        (
+            "/workers/z1/engine/update_weights_from_disk",
+            r#"{"model_path":"/ckpt"}"#,
+        ),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_GATEWAY,
+            "{path} must fail fast via unranked call when needs_clear() is false"
+        );
+        let body = json_body(resp).await;
+        assert_eq!(body["error"], "upstream_unreachable");
+        assert!(body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("rank 1 input blocked"));
+    }
+    assert_eq!(spy.unranked.load(Ordering::SeqCst), 2);
+    assert_eq!(spy.ranked.load(Ordering::SeqCst), 0);
+    assert_eq!(hook.take_needs_clear_calls(), 2);
+    assert!(hook.flattened().is_empty());
 }
 
 #[tokio::test]

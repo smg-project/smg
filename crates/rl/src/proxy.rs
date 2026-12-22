@@ -225,7 +225,6 @@ async fn clear_cache(
 
 struct IncrementalCacheClear {
     hook: Arc<dyn RlCacheClear>,
-    active: Option<bool>,
     seen_ranks: HashSet<usize>,
     seen_urls: HashSet<String>,
     tx: Option<mpsc::UnboundedSender<String>>,
@@ -236,16 +235,11 @@ impl IncrementalCacheClear {
     fn new(hook: Arc<dyn RlCacheClear>) -> Self {
         Self {
             hook,
-            active: None,
             seen_ranks: HashSet::new(),
             seen_urls: HashSet::new(),
             tx: None,
             task: None,
         }
-    }
-
-    fn is_active(&mut self) -> bool {
-        *self.active.get_or_insert_with(|| self.hook.needs_clear())
     }
 
     fn enqueue(&mut self, url: String) {
@@ -293,9 +287,6 @@ impl IncrementalCacheClear {
         target_rank: Option<usize>,
         rank: Option<usize>,
     ) {
-        if !self.is_active() {
-            return;
-        }
         if !worker.is_dp_aware {
             self.enqueue(worker.url.clone());
         } else if let Some(r) = rank.filter(|r| self.seen_ranks.insert(*r)) {
@@ -590,7 +581,7 @@ async fn call_ranked_with_cleanup(
     let any_ok = replies
         .iter()
         .any(|(_, res)| matches!(res, Ok(r) if r.success));
-    let cleanup_error = if any_ok && pending.is_active() {
+    let cleanup_error = if any_ok {
         let all_ok = !replies.is_empty()
             && replies
                 .iter()
@@ -666,12 +657,16 @@ async fn call_over_engine_connection(
     let op = op_label(&req.path);
     let timeout = Duration::from_secs(state.config.control_timeout_secs);
     let flushes = request_flushes_cache(req, Some(body.as_ref()));
-    let (plain, cleanup_error, elapsed) = match (flushes, state.cache_clear.as_ref()) {
-        (true, Some(hook)) => {
+    let hook = state
+        .cache_clear
+        .as_ref()
+        .filter(|h| flushes && h.needs_clear());
+    let (plain, cleanup_error, elapsed) = match hook {
+        Some(hook) => {
             call_ranked_with_cleanup(state, worker, calls, Arc::clone(hook), &req.path, body)
                 .await?
         }
-        _ => {
+        None => {
             let started = Instant::now();
             let replies = calls.call(&req.path, body, timeout).await;
             let elapsed = started.elapsed();
