@@ -1,7 +1,7 @@
 //! AST-verified, fail-closed load-time materialization of loop-indexed
 //! slices of `messages`.
 
-use std::{borrow::Cow, collections::HashSet};
+use std::collections::HashSet;
 
 use minijinja::{
     machinery::{
@@ -389,15 +389,13 @@ pub(super) fn materialize_indexed_slices_from_ast(
 }
 
 /// Parses `template` (when it may slice `messages`) and materializes verified
-/// loop-indexed constant slices of `messages`.
-pub(super) fn materialize_indexed_slices(template: &str) -> Cow<'_, str> {
+/// loop-indexed constant slices of `messages`, returning `None` if untouched.
+pub(super) fn materialize_indexed_slices(template: &str) -> Option<String> {
     if !may_slice_messages(template) {
-        return Cow::Borrowed(template);
+        return None;
     }
-    let Ok(ast) = parse(template, "chat", SyntaxConfig, WhitespaceConfig::default()) else {
-        return Cow::Borrowed(template);
-    };
-    materialize_indexed_slices_from_ast(template, &ast).map_or(Cow::Borrowed(template), Cow::Owned)
+    let ast = parse(template, "chat", SyntaxConfig, WhitespaceConfig::default()).ok()?;
+    materialize_indexed_slices_from_ast(template, &ast)
 }
 
 #[cfg(test)]
@@ -632,7 +630,9 @@ mod tests {
         chain.push_str(" }}");
         let lowered = materialize_indexed_slices(&chain);
         assert!(
-            matches!(lowered, Cow::Owned(ref s) if s.contains("(messages[1:] | list)")),
+            lowered
+                .as_deref()
+                .is_some_and(|s| s.contains("(messages[1:] | list)")),
             "2000-term concat chain must lower cleanly"
         );
 
@@ -643,7 +643,7 @@ mod tests {
         }
         dbg_chain.push_str(" }}");
         assert!(
-            matches!(materialize_indexed_slices(&dbg_chain), Cow::Borrowed(_)),
+            materialize_indexed_slices(&dbg_chain).is_none(),
             "deep left-leaf debug must abort lowering"
         );
     }

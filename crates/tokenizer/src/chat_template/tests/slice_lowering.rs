@@ -94,8 +94,7 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
     let (mut rewritten_ok, mut untouched_ok) = (0usize, 0usize);
     for &(name, tmpl, expect_rewritten) in cases {
         assert_parses(name, tmpl);
-        let lowered = materialize_indexed_slices(tmpl);
-        let did_rewrite = matches!(lowered, Cow::Owned(_));
+        let did_rewrite = materialize_indexed_slices(tmpl).is_some();
         assert_eq!(
             did_rewrite, expect_rewritten,
             "rewrite expectation on {name}"
@@ -165,7 +164,7 @@ fn all_2016_slice_template_combinations_match_unlowered() {
                     buf.push_str(loop_body);
                     buf.push_str(tail);
                     assert_parses(&format!("slice_grid#{total}"), &buf);
-                    if matches!(materialize_indexed_slices(&buf), Cow::Owned(_)) {
+                    if materialize_indexed_slices(&buf).is_some() {
                         rewritten += 1;
                     }
                     assert_eq!(
@@ -191,7 +190,7 @@ fn parse_errors_and_think_block_probes_match_unlowered() {
         "{{ unclosed",
     ] {
         assert!(
-            matches!(materialize_indexed_slices(bad), Cow::Borrowed(_)),
+            materialize_indexed_slices(bad).is_none(),
             "parse-error template must stay untouched: {bad}"
         );
         let got = build_environment(bad.to_owned()).unwrap_err().to_string();
@@ -585,8 +584,7 @@ fn ast_kinds_and_binding_targets_fail_closed() {
     let (mut rewritten, mut untouched) = (0usize, 0usize);
     for (name, tmpl, expect_rewritten) in cases {
         assert_parses(name, tmpl);
-        let lowered = materialize_indexed_slices(tmpl);
-        let did_rewrite = matches!(lowered, Cow::Owned(_));
+        let did_rewrite = materialize_indexed_slices(tmpl).is_some();
         assert_eq!(
             did_rewrite, *expect_rewritten,
             "rewrite expectation on {name}"
