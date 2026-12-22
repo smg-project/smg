@@ -602,12 +602,15 @@ fn charge_at(
             // No refund under a later term: a copy may have replaced the counters that charged it.
             Some((under, filed_under == asker.minted_under))
         }),
-        None => {
-            let carried = late.and_then(Made::ticket);
-            let turned = carried
-                .and_then(|ticket| own.tickets.turned_charged(ticket.id, facts.model, pools));
-            turned.map(|(under, _, charged_here)| (under, charged_here))
-        }
+        None => late.and_then(|made| {
+            let ticket = made.ticket()?;
+            let (under, _, charged_here) =
+                own.tickets.turned_charged(ticket.id, facts.model, pools)?;
+            if !charged_here {
+                made.mark_uncharged();
+            }
+            Some((under, charged_here))
+        }),
     };
     if let Some((under, this_term)) = issued {
         let again = |gives| again(gives && this_term);
@@ -704,10 +707,15 @@ pub(super) fn charge_looking<'d>(
     let tenant = facts.tenant.hash;
     // The part is read ahead of the profile's word: a spec pushed since may have turned the
     // profile, and the part still stands in the cached budget.
-    let turn = sized.zip(late.and_then(Made::ticket)).filter(|_| first());
-    let turn = turn.and_then(|(place, ticket)| {
+    let turn = sized
+        .zip(late.and_then(|made| Some((made, made.ticket()?))))
+        .filter(|_| first());
+    let turn = turn.and_then(|(place, (made, ticket))| {
         let (under, cached, charged_here) =
             own.tickets.turned_charged(ticket.id, facts.model, pools)?;
+        if !charged_here {
+            made.mark_uncharged();
+        }
         let again = |gives| Charged::again(list, place, tenant, body_tokens, gives && charged_here);
         Some(turned(under, Rooms::number(own.document), again).holding(cached))
     });

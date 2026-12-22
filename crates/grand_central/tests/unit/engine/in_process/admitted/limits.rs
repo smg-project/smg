@@ -21,6 +21,7 @@ use super::{admitting, counted, pool, side, stock, Open};
 use crate::{
     document::spec::{Admission, AppliedSpec, FilterSpec, PolicySpec},
     engine::{
+        decision::LimitAmount,
         framework::{AloneAsks, InTheWay, Place, ADMISSIONS},
         in_process::{
             document::SingleFirst, lists::PublishedList, task::tests::MODEL, InProcess, WorkerLists,
@@ -1728,5 +1729,323 @@ fn queued_paid_handback_does_not_refund_unreserved_tokens_after_policy_update() 
     assert!(
         output_after >= 4.0,
         "charge_looking queued paid handback must still settle output tokens, got {output_after}"
+    );
+}
+
+fn assert_swept_turn_replacement_preserves_uncharged(
+    preset: &str,
+    rate_limits: Value,
+    tenant: &'static str,
+    checked_amount: LimitAmount,
+) {
+    use std::sync::atomic::AtomicBool;
+
+    use crate::{
+        engine::{
+            decision_engine::DecisionEngine, in_process::tickets::tests::at_the_file,
+            view::fingerprint,
+        },
+        tracking::lease::{Outcome, TransportClass, DISPATCH_TTL},
+    };
+
+    let catalog = StageRegistry::builtin()
+        .stating_tenants()
+        .holding_requests();
+    let validate = |spec: &PolicySpec| {
+        AppliedSpec::validate_in(spec, &catalog, &[]).expect("a valid policy spec")
+    };
+    let list_of = |model: &str, url: &str| {
+        let worker: Arc<dyn Worker> = Arc::new(
+            <BasicWorkerBuilder>::new(url)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .health_config(no_health_check())
+                .models(vec![ModelCard::new(model)])
+                .build(),
+        );
+        PublishedList::new(Arc::new([worker]))
+    };
+    let good = |tokens_in: u32, tokens_out: u32| Outcome {
+        tokens_in,
+        tokens_out,
+        ..Outcome::reported(200, TransportClass::Ok)
+    };
+    let queued_spec = |generation: u64, limits: Value| -> PolicySpec {
+        let mut document = stock(preset);
+        let admission: Admission = serde_json::from_value(json!({
+            "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
+            "rate_limits": limits,
+            "scheduler": {
+                "mode": "enforce",
+                "retry_after_s": { "min": 1, "max": 1 },
+                "queues": [{ "priority": 0, "size": 4, "timeout_ms": 60_000 }],
+            },
+        }))
+        .expect("queued admission");
+        document.generation = generation;
+        document.admissions.insert("batch".to_owned(), admission);
+        document.bindings[0].admission = Some("batch".to_owned());
+        document
+    };
+
+    let list_a = list_of(MODEL, "http://127.0.0.1:40311");
+    let list_b = list_of("other", "http://127.0.0.1:40312");
+    let rpm_only = queued_spec(
+        1,
+        json!([{ "by": "tenant", "requests_per_minute": 10, "mode": "enforce" }]),
+    );
+    let engine = hosted_as(validate(&rpm_only));
+
+    let paid = Cell::new(None);
+    let mut req_a = PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()));
+    req_a.tenant = Some(tenant);
+    req_a.paid_admission = Some(&paid);
+    drop(engine.place(&req_a).expect("A pays RPM-only admission"));
+    assert_eq!(paid.take().as_deref(), Some("batch"));
+    paid.set(Some(Arc::from("batch")));
+
+    let with_tokens = queued_spec(2, rate_limits);
+    engine
+        .apply(validate(&with_tokens))
+        .expect("reload adds token limit");
+
+    let mut unrelated = PlaceRequest::of("other", WorkerLists::Single(list_b.lent()));
+    unrelated.tenant = Some(tenant);
+    unrelated.body_tokens = 50;
+    let mut pu = engine.place(&unrelated).expect("unrelated spend places");
+    pu.sent(Side::Single);
+    pu.ended(Side::Single, good(50, 0));
+    drop(pu);
+
+    let spent_of = || {
+        let doc = engine.in_force();
+        let admitted = doc.spec.engine().admitted().expect("admission active");
+        admitted.limits_of(0)[0]
+            .spent_of(fingerprint(tenant.as_bytes()), checked_amount)
+            .expect("tenant spend recorded")
+    };
+    let spent_before = spent_of();
+    assert!(
+        (45.0..=50.5).contains(&spent_before),
+        "expected unrelated spend around 50, got {spent_before}"
+    );
+
+    let mut ahead_req = PlaceRequest::of("other", WorkerLists::Single(list_b.lent()));
+    ahead_req.tenant = Some("t-ahead");
+    let ahead = engine.place(&ahead_req).expect("ahead holds slot");
+
+    let mut req_b = PlaceRequest::of("other", WorkerLists::Single(list_b.lent()));
+    req_b.tenant = Some(tenant);
+    req_b.body_tokens = 40;
+    req_b.paid_admission = Some(&paid);
+    let first_ticket = match engine.place(&req_b) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("expected queued ticket for B, got {other:?}"),
+    };
+
+    let mut req_c = PlaceRequest::of("other", WorkerLists::Single(list_b.lent()));
+    req_c.tenant = Some("t-behind");
+    let c_ticket = match engine.place(&req_c) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("expected queued ticket for C, got {other:?}"),
+    };
+
+    drop(ahead);
+    assert!(engine.tickets.turned_for(first_ticket.id, "other", 1));
+
+    let swept = Arc::new(AtomicBool::new(false));
+    let swept_cb = Arc::clone(&swept);
+    at_the_file(move || {
+        swept_cb.store(true, Ordering::SeqCst);
+        engine.sweep(Instant::now() + DISPATCH_TTL + Duration::from_secs(1));
+    });
+    req_b.ticket = Some(first_ticket);
+    let replacement = match engine.place(&req_b) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("expected replacement ticket after sweep, got {other:?}"),
+    };
+    assert!(swept.load(Ordering::SeqCst));
+    assert_ne!(replacement.id, first_ticket.id);
+    assert!(engine.tickets.turned_for(c_ticket.id, "other", 1));
+
+    req_c.ticket = Some(c_ticket);
+    let placed_c = engine.place(&req_c).expect("C takes woken turn");
+    drop(placed_c);
+    assert!(engine.tickets.turned_for(replacement.id, "other", 1));
+
+    req_b.ticket = Some(replacement);
+    let mut placed_b = engine.place(&req_b).expect("replacement ticket wakes");
+    let spent_before_end = spent_of();
+    assert!(
+        (35.0..=50.5).contains(&spent_before_end),
+        "expected unrefunded spend before B ends, got {spent_before_end}"
+    );
+    placed_b.sent(Side::Single);
+    placed_b.ended(Side::Single, good(10, 5));
+    drop(placed_b);
+
+    let spent_after = spent_of();
+    assert!(
+        spent_after >= spent_before_end - 1.0,
+        "{preset}: replacement ticket must preserve uncharged flag: before={spent_before_end}, after={spent_after}"
+    );
+}
+
+#[test]
+fn swept_turn_replacement_ticket_preserves_uncharged_in_charge_at() {
+    assert_swept_turn_replacement_preserves_uncharged(
+        "round_robin",
+        json!([{
+            "by": "tenant",
+            "requests_per_minute": 10,
+            "tokens_per_minute": 100,
+            "mode": "enforce"
+        }]),
+        "t-swept-at",
+        LimitAmount::Tokens,
+    );
+}
+
+#[test]
+fn swept_turn_replacement_ticket_preserves_uncharged_in_charge_looking() {
+    assert_swept_turn_replacement_preserves_uncharged(
+        "cache_aware",
+        json!([{
+            "by": "tenant",
+            "requests_per_minute": 10,
+            "uncached_tokens_per_minute": 100,
+            "cached_tokens_per_minute": 1000,
+            "output_tokens_per_minute": 100,
+            "mode": "enforce"
+        }]),
+        "t-swept-looking",
+        LimitAmount::UncachedTokens,
+    );
+}
+
+#[test]
+fn put_out_paid_handback_does_not_refund_unreserved_tokens() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    use crate::{
+        engine::view::fingerprint,
+        tracking::lease::{Outcome, TransportClass},
+    };
+
+    let catalog = StageRegistry::builtin()
+        .stating_tenants()
+        .holding_requests();
+    let validate = |spec: &PolicySpec| {
+        AppliedSpec::validate_in(spec, &catalog, &[]).expect("a valid policy spec")
+    };
+    let worker: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new("http://127.0.0.1:40321")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .health_config(no_health_check())
+            .models(vec![ModelCard::new(MODEL)])
+            .build(),
+    );
+    let list = PublishedList::new(Arc::new([worker]));
+    let good = |tokens_in: u32, tokens_out: u32| Outcome {
+        tokens_in,
+        tokens_out,
+        ..Outcome::reported(200, TransportClass::Ok)
+    };
+
+    let mut document = stock("round_robin");
+    let admission: Admission = serde_json::from_value(json!({
+        "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
+        "rate_limits": [{
+            "by": "tenant",
+            "requests_per_minute": 10,
+            "tokens_per_minute": 100,
+            "mode": "enforce"
+        }],
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 1 },
+            "queues": [
+                { "priority": -1, "size": 4, "timeout_ms": 60_000, "can_preempt": true },
+                { "priority": -11, "size": 4, "timeout_ms": 60_000, "preemptible": "before_first_byte" }
+            ],
+        },
+    }))
+    .expect("preemptible admission");
+    document.generation = 1;
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let engine = hosted_as(validate(&document));
+
+    let mut unrelated = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+    unrelated.tenant = Some("t-put-out");
+    unrelated.priority = -5;
+    unrelated.body_tokens = 50;
+    let mut pu = engine.place(&unrelated).expect("unrelated spend places");
+    pu.sent(Side::Single);
+    pu.ended(Side::Single, good(50, 0));
+    drop(pu);
+
+    let spent_of = || {
+        let doc = engine.in_force();
+        let admitted = doc.spec.engine().admitted().expect("admission active");
+        admitted.limits_of(0)[0]
+            .spent_of(fingerprint(b"t-put-out"), LimitAmount::Tokens)
+            .expect("tenant spend recorded")
+    };
+    let spent_before = spent_of();
+    assert!(
+        (45.0..=50.5).contains(&spent_before),
+        "expected unrelated spend around 50, got {spent_before}"
+    );
+
+    let paid = Cell::new(Some(Arc::from("batch")));
+    let mut req_b = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+    req_b.tenant = Some("t-put-out");
+    req_b.priority = -100;
+    req_b.body_tokens = 40;
+    req_b.paid_admission = Some(&paid);
+    let (placed_b, preemptible_b) = engine.preemptible(|| engine.place(&req_b));
+    let placed_b = placed_b.expect("paid handback places at once");
+    let preemptible_b = preemptible_b.expect("lower-band placement is preemptible");
+
+    let mut req_high = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+    req_high.tenant = Some("t-high");
+    req_high.priority = -5;
+    let high_ticket = match engine.place(&req_high) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("expected higher-band arrival to hold while preempting B, got {other:?}"),
+    };
+
+    let put_back = {
+        let mut ended = pin!(preemptible_b.preempted());
+        let mut cx = Context::from_waker(Waker::noop());
+        match ended.as_mut().poll(&mut cx) {
+            Poll::Ready(Unplaced::Held(ticket)) => ticket,
+            other => panic!("expected put-back ticket for B, got {other:?}"),
+        }
+    };
+    drop(placed_b);
+    assert!(engine.tickets.turned_for(high_ticket.id, MODEL, 1));
+
+    req_high.ticket = Some(high_ticket);
+    let placed_high = engine.place(&req_high).expect("higher-band turn places");
+    drop(placed_high);
+    assert!(engine.tickets.turned_for(put_back.id, MODEL, 1));
+
+    req_b.ticket = Some(put_back);
+    let mut placed_b2 = engine.place(&req_b).expect("put-back turn places");
+    placed_b2.sent(Side::Single);
+    placed_b2.ended(Side::Single, good(10, 5));
+    drop((placed_b2, preemptible_b));
+
+    let spent_after = spent_of();
+    assert!(
+        spent_after >= spent_before - 1.0,
+        "put-out paid handback must not refund unreserved tokens: before={spent_before}, after={spent_after}"
     );
 }

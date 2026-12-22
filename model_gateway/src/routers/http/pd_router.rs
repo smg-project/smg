@@ -7913,9 +7913,18 @@ mod tests {
         }
 
         let body: CompletionRequest = serde_json::from_str(raw).expect("completion request");
-        let response = pd_router
-            .route_completion(None, &caller, body.clone(), "pd-model")
-            .await;
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let response = {
+            let mut served =
+                std::pin::pin!(pd_router.route_completion(None, &caller, body.clone(), "pd-model"));
+            std::future::poll_fn(|cx| {
+                metrics::with_local_recorder(&recorder, || {
+                    std::future::Future::poll(served.as_mut(), cx)
+                })
+            })
+            .await
+        };
         assert_eq!(
             response.status(),
             StatusCode::SERVICE_UNAVAILABLE,
@@ -7925,6 +7934,13 @@ mod tests {
         assert_eq!(error_code(&response), Some("moriio_pair_misconfigured"));
         assert!(taken_ranked(&prefill_seen).is_empty());
         assert!(taken_ranked(&decode_seen).is_empty());
+        let rendered = handle.render();
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line == "smg_pd_kv_transfer_failures_total 2"),
+            "expected two failed selection attempts before second request:\n{rendered}"
+        );
 
         let second_caller = TenantRequestMeta::new(TenantKey::new("auth:pd-retry"));
         let second = pd_router
