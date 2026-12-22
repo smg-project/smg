@@ -621,6 +621,7 @@ impl Engine {
         room: &mut Decision,
     ) {
         placed.clear();
+        let _fence = self.arm_fence();
         // The shed-over word is this decision's: one an earlier decision left goes here.
         scratch.shed_over = None;
         // The encode side's buffers leave the scratch: the pair entry takes the scratch whole while

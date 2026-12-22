@@ -1,5 +1,7 @@
 //! The words an engine hears, and how it tells them to its session table and stages.
 
+use std::time::Instant;
+
 #[cfg(feature = "in-process")]
 use super::admission::booked::{pool_of, BookingKey};
 use super::{Engine, StagePlace, Tells};
@@ -830,6 +832,9 @@ impl Engine {
     }
 
     pub(crate) fn membership_stages_at(&self, change: &Membership<'_>, now: &dyn Fn() -> u64) {
+        if let Some(fence) = &self.retired {
+            fence.apply(change, Instant::now());
+        }
         for credit in &self.sent_credits {
             credit.membership_at(change, now);
         }

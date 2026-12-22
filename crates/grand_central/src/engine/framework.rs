@@ -41,13 +41,16 @@ use crate::{
     },
     load::signals::SignalCells,
     policies::{
-        consistent_hashing::LentRing, prefix_hash::HeadRule, random::Random,
+        consistent_hashing::{LentRing, Ring},
+        prefix_hash::HeadRule,
+        random::Random,
         round_robin::RoundRobin,
     },
     stages::{
         filters::{NotTried, RowTests},
         lifecycle::Lifecycle,
         pickers::{draw_four_alike, push_drawn, push_turn, target_of, Best},
+        retired_workers::{FenceGuard, RetirementFence},
         scorers::{FewestSessions, LeastRequests},
     },
     tracking::{
@@ -321,6 +324,22 @@ pub trait Scorer: Lifecycle + Debug {
     ) -> usize {
         let _ = most;
         self.own_by_place(facts, rows, place_of, keep)
+    }
+
+    /// Walk `ring` by place when the request lends none; defaults to [`Self::own_by_place_most`].
+    fn own_by_place_in(
+        &self,
+        facts: &RequestFacts<'_>,
+        _ring: Option<&Ring>,
+        rows: usize,
+        most: usize,
+        place_of: &dyn Fn(WorkerId) -> Option<u32>,
+        keep: &mut dyn FnMut(u32) -> bool,
+    ) -> usize {
+        if facts.ring.is_none() || facts.ring_positions.is_empty() {
+            return 0;
+        }
+        self.own_by_place_most(facts, rows, most, place_of, keep)
     }
 
     /// How this scorer's values lie ([`ScoreSpread`]), asked once when the engine is built.
@@ -5756,6 +5775,7 @@ pub struct Engine {
     hears: EventSet,
     stages_hear: EventSet,
     plans: Vec<StagePlan>,
+    retired: Option<Arc<RetirementFence>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7144,6 +7164,7 @@ impl Engine {
             phase_needs,
             keyed,
             sessions,
+            retired: needs.ring.then(Arc::default),
             assignment: AssignmentStages::default(),
             marks,
             #[cfg(feature = "in-process")]
@@ -7253,6 +7274,9 @@ impl Engine {
     /// Called under the store's workers and load locks before this engine takes a decision or a
     /// dispatch: what this engine's counts held until then is let go.
     pub fn succeed(&self, standing: &Engine) {
+        if let (Some(own), Some(stood)) = (&self.retired, &standing.retired) {
+            own.succeed(stood);
+        }
         self.succeed_counts(standing);
         #[cfg(feature = "in-process")]
         if let (Some(own), Some(stood)) = (&self.admitted, &standing.admitted) {
@@ -7344,6 +7368,9 @@ impl Engine {
     /// held until then is let go.
     #[cfg(feature = "in-process")]
     pub(crate) fn keep_from(&mut self, standing: &Engine, same: impl Fn(&str) -> bool) {
+        if standing.retired.is_some() {
+            self.retired.clone_from(&standing.retired);
+        }
         if self.stage_table.is_none() {
             return;
         }
@@ -7612,6 +7639,22 @@ impl Engine {
         );
         table.set_times(self.sessions.sweep_micros(), self.sessions.absence_micros());
         self.sessions = table;
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn init_retired(&mut self) {
+        self.retired.get_or_insert_with(Arc::default);
+    }
+
+    #[inline]
+    pub(super) fn fenced(&self) -> Option<&Arc<RetirementFence>> {
+        self.retired.as_ref().filter(|f| f.is_fenced())
+    }
+
+    #[inline(always)]
+    pub(super) fn arm_fence(&self) -> Option<FenceGuard> {
+        self.needs.ring.then_some(())?;
+        Some(self.fenced()?.enter())
     }
 
     #[cfg(feature = "in-process")]
@@ -9454,6 +9497,7 @@ impl Engine {
         {
             scratch.kept_last = KEEPS;
         }
+        let _fence = self.arm_fence();
         scratch.single.reset_exclusions();
         let bare = Trace {
             seed: facts.seed,
@@ -9673,6 +9717,7 @@ impl Engine {
         scratch: &mut Scratch,
     ) -> Option<Decision> {
         let (model, phase) = (facts.model, facts.phase);
+        let _fence = self.arm_fence();
         if !OPEN {
             scratch.single.reset_exclusions();
         }

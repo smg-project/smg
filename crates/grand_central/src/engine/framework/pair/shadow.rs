@@ -87,6 +87,7 @@ impl Engine {
         if self.side_apart(at, side) {
             return None;
         }
+        let _fence = self.arm_fence();
         scratch.single.reset_exclusions();
         scratch.decode.reset_exclusions();
         let profile = self.planned(index)?;
@@ -350,6 +351,7 @@ impl Engine {
         if self.side_apart(at, side) {
             return None;
         }
+        let _fence = self.arm_fence();
         scratch.decode.reset_exclusions();
         let entry = self.bindings.get(at as usize)?;
         let lives = live_sides(&entry.binding);
