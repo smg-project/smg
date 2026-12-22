@@ -160,6 +160,8 @@ impl RelayConfig {
     }
 
     /// Build a relay config from a base publisher endpoint and contiguous rank count.
+    /// `history_batches` and `history_bytes` default from `SMG_KV_EVENT_HISTORY_BATCHES` and
+    /// `SMG_KV_EVENT_HISTORY_BYTES`.
     #[cfg(feature = "test-util")]
     pub fn for_publisher(endpoint: &str, replay: Option<&str>, topic: &str, ranks: u32) -> Self {
         Self::from_sources(rank_sources(endpoint, replay, ranks), topic)
@@ -185,6 +187,8 @@ impl RelayConfig {
     }
 
     /// Build a relay config from explicit per-rank publisher and replay sources.
+    /// `history_batches` and `history_bytes` default from `SMG_KV_EVENT_HISTORY_BATCHES` and
+    /// `SMG_KV_EVENT_HISTORY_BYTES`.
     #[cfg(feature = "test-util")]
     pub fn from_sources(sources: Vec<RankSource>, topic: &str) -> Self {
         Self::build_from_sources(sources, topic)
@@ -626,8 +630,10 @@ impl LoadSample {
         }
     }
 
-    /// Build an unmeasured placeholder load sample that accrues no queue age.
-    pub fn unmeasured(record: common::EngineLoad) -> Self {
+    /// Build an unmeasured placeholder load sample (`dp_rank_count = Some(0)`) that accrues no queue
+    /// age.
+    pub fn unmeasured(mut record: common::EngineLoad) -> Self {
+        record.dp_rank_count = Some(0);
         Self::new(record, None, None)
     }
 
@@ -1417,7 +1423,7 @@ impl LiveBatch {
 }
 
 /// Subscribers must take a `watch::Receiver` via `subscribe` before their first `installed_at`
-/// check so a concurrent `set` wakes them; `set` ignores a send error (no open subscriber).
+/// check so a concurrent `set` wakes them.
 struct LoadSourceSlot {
     source: OnceLock<(Arc<dyn LoadSource>, tokio::time::Instant)>,
     installed: watch::Sender<()>,
@@ -1447,7 +1453,7 @@ impl LoadSourceSlot {
         let at = tokio::time::Instant::now();
         let ok = self.source.set((source, at)).is_ok();
         if ok {
-            let _ = self.installed.send(());
+            self.installed.send_replace(());
         }
         ok
     }

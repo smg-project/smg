@@ -237,3 +237,129 @@ fn the_start_hands_the_connect_the_configurations_inputs_once_bound() {
         .stop(&state.0, Duration::from_secs(5))
         .expect("the server stops");
 }
+
+#[test]
+fn store_kv_relay_replaces_and_returns_previous_relay() {
+    let shared = shared();
+    let cfg = || crate::kv_events::RelayConfig::for_publisher("ipc:///tmp/unused", None, "kv", 1);
+    let first = KvEventRelay::new(cfg());
+    let second = KvEventRelay::new(cfg());
+    assert!(matches!(
+        shared.store_kv_relay(Arc::clone(&first)),
+        KvRelayState::Disabled
+    ));
+    assert!(Arc::ptr_eq(&shared.kv_relay().expect("first"), &first));
+    assert!(matches!(
+        shared.store_kv_relay(Arc::clone(&second)),
+        KvRelayState::Ready(replaced) if Arc::ptr_eq(&replaced, &first)
+    ));
+    assert!(Arc::ptr_eq(&shared.kv_relay().expect("second"), &second));
+}
+
+#[tokio::test]
+async fn tcp_incoming_sets_nodelay_on_accepted_connections() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let mut incoming = std::pin::pin!(tcp_incoming(listener));
+    let (client, accepted) = tokio::join!(tokio::net::TcpStream::connect(addr), incoming.next());
+    let _client = client.expect("connect");
+    let stream = accepted
+        .expect("stream yielded")
+        .expect("accepted connection");
+    assert!(stream.nodelay().expect("read TCP_NODELAY"));
+}
+
+#[tokio::test]
+async fn grpc_server_builder_advertises_16_mib_stream_window() {
+    use smg_grpc_client::h2;
+    use tokio::sync::{mpsc, oneshot};
+    use tokio_stream::wrappers::UnboundedReceiverStream;
+    use tonic::codegen::http;
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    incoming_tx
+        .send(Ok::<_, std::io::Error>(server_io))
+        .expect("send io");
+    let health = HealthReporter::new(&[""], Arc::new(|| true));
+    #[expect(clippy::disallowed_methods, reason = "awaited at the end of the test")]
+    let server = tokio::spawn(
+        grpc_server_builder()
+            .add_service(HealthServer::new(health))
+            .serve_with_incoming_shutdown(UnboundedReceiverStream::new(incoming_rx), async move {
+                let _ = shutdown_rx.await;
+            }),
+    );
+
+    let (send, conn) = h2::client::Builder::new()
+        .max_send_buffer_size(16_777_216)
+        .handshake::<_, bytes::Bytes>(client_io)
+        .await
+        .expect("h2 handshake");
+    #[expect(clippy::disallowed_methods, reason = "aborted on client drop")]
+    let driver = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut ready = send.clone().ready().await.expect("h2 ready");
+    let probe = http::Request::builder()
+        .method(http::Method::POST)
+        .uri("http://inproc.test/probe")
+        .header("content-type", "application/grpc")
+        .body(())
+        .expect("probe request");
+    let (resp, _) = ready.send_request(probe, true).expect("send probe");
+    let _ = resp.await.expect("probe response");
+
+    let mut ready = send.clone().ready().await.expect("h2 ready");
+    let check = http::Request::builder()
+        .method(http::Method::POST)
+        .uri("http://inproc.test/grpc.health.v1.Health/Check")
+        .header("content-type", "application/grpc")
+        .body(())
+        .expect("window request");
+    let (resp, mut body) = ready.send_request(check, false).expect("send check");
+    body.reserve_capacity(16_777_216);
+    let granted = std::future::poll_fn(|cx| body.poll_capacity(cx))
+        .await
+        .expect("stream open")
+        .expect("capacity");
+    assert_eq!(granted, 16_777_216);
+
+    drop(resp);
+    drop(body);
+    drop(send);
+    driver.abort();
+    let _ = driver.await;
+    drop(incoming_tx);
+    let _ = shutdown_tx.send(());
+    server.await.expect("server join").expect("clean exit");
+}
+
+#[tokio::test(start_paused = true)]
+async fn await_handshake_release_waits_for_endpoint_removal_up_to_bound() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("handshake");
+    let path_str = path.display().to_string();
+    std::fs::write(&path, b"").expect("create endpoint file");
+
+    let remove_path = path.clone();
+    #[expect(clippy::disallowed_methods, reason = "awaited at the end of the test")]
+    let remover = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        std::fs::remove_file(&remove_path).expect("remove endpoint file");
+    });
+    let started = tokio::time::Instant::now();
+    await_handshake_release(&path_str, HANDSHAKE_RELEASE_BOUND).await;
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert!(std::fs::metadata(&path).is_err());
+    remover.await.expect("remover join");
+
+    std::fs::write(&path, b"").expect("recreate persistent file");
+    let started = tokio::time::Instant::now();
+    await_handshake_release(&path_str, Duration::from_millis(20)).await;
+    assert!(started.elapsed() >= Duration::from_millis(20));
+    assert!(std::fs::metadata(&path).is_ok());
+}

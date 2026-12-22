@@ -15,7 +15,7 @@ pub use engine_zmq_adapter::ProcessedMedia as MediaFeatures;
 use smg_grpc_client::{
     common_proto as common, stamp_media_code, vllm_proto as vllm, MediaItemHints, WorkerMediaFault,
 };
-use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tonic::Status;
 
 use super::State;
@@ -130,6 +130,38 @@ pub(crate) struct MediaGate {
     inflight: Arc<Semaphore>,
     waiting: AtomicUsize,
     limit: usize,
+    tasks: watch::Sender<(bool, usize)>,
+}
+
+impl Drop for MediaGate {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+struct ActiveMediaTask(watch::Sender<(bool, usize)>);
+
+impl Drop for ActiveMediaTask {
+    fn drop(&mut self) {
+        self.0.send_modify(|s| s.1 -= 1);
+    }
+}
+
+struct MediaTaskRun(ActiveMediaTask, watch::Receiver<(bool, usize)>);
+
+#[cfg(any(test, feature = "test-util"))]
+pub(super) struct MediaTasksWatch(watch::Receiver<(bool, usize)>);
+
+#[cfg(any(test, feature = "test-util"))]
+impl MediaTasksWatch {
+    pub(super) async fn wait_idle(&mut self) {
+        let _ = self.0.wait_for(|&(_, active)| active == 0).await;
+    }
+
+    #[cfg(test)]
+    pub(super) fn active(&self) -> usize {
+        self.0.borrow().1
+    }
 }
 
 impl MediaGate {
@@ -140,7 +172,31 @@ impl MediaGate {
             inflight: Arc::new(Semaphore::new(limit)),
             waiting: AtomicUsize::new(0),
             limit,
+            tasks: watch::channel((false, 0)).0,
         }
+    }
+
+    pub(super) fn cancel(&self) {
+        self.tasks.send_modify(|s| s.0 = true);
+        self.inflight.close();
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub(super) fn tasks_watch(&self) -> MediaTasksWatch {
+        MediaTasksWatch(self.tasks.subscribe())
+    }
+
+    fn enter_task(&self) -> MediaTaskRun {
+        self.tasks.send_modify(|s| s.1 += 1);
+        MediaTaskRun(ActiveMediaTask(self.tasks.clone()), self.tasks.subscribe())
+    }
+
+    fn cancelled_status(&self, metrics: &crate::metrics::ServicerMetrics) -> Status {
+        if self.tasks.borrow().0 {
+            return Status::unavailable("media processing is shutting down");
+        }
+        metrics.media_outcome(MediaOutcome::Internal);
+        Status::internal("media processing ended without a result")
     }
 
     /// The waiter count is checked and taken in one step and given back on every exit, a cancelled
@@ -338,14 +394,20 @@ pub(super) async fn process_media_refs(
     // The task records stage time and outcome itself before it answers, so a caller that gave up
     // still counts, or the histogram would miss the slow runs.
     let task_metrics = Arc::clone(metrics);
+    let MediaTaskRun(active, mut shutdown) = gate.enter_task();
     let (tx, rx) = oneshot::channel();
     #[expect(
         clippy::disallowed_methods,
-        reason = "the slot must outlive a caller that gives up; the task ends when the processor answers"
+        reason = "the slot must outlive a caller that gives up; servicer shutdown cancels the task"
     )]
     tokio::spawn(async move {
+        let (_active, permit, tx) = (active, permit, tx);
         let started = Instant::now();
-        let outcome = processor.process(request).await;
+        let outcome = tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|&(closed, _)| closed) => return,
+            outcome = processor.process(request) => outcome,
+        };
         let took = started.elapsed();
         drop(permit);
         task_metrics.media_stage(MediaStage::Process, took);
@@ -357,10 +419,7 @@ pub(super) async fn process_media_refs(
     });
     let processed = rx
         .await
-        .map_err(|_| {
-            metrics.media_outcome(MediaOutcome::Internal);
-            Status::internal("media processing ended without a result")
-        })?
+        .map_err(|_| gate.cancelled_status(metrics))?
         .map_err(|error| error.into_status())?;
     if let Some(vllm::generate_request::Input::Tokenized(tokenized)) = req.input.as_mut() {
         tokenized.input_ids = processed.prompt_token_ids;

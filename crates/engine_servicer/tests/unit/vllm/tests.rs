@@ -7795,3 +7795,122 @@ async fn get_loads_returns_unavailable_when_engine_disconnects_mid_collection() 
 
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
+
+#[tokio::test]
+async fn media_gate_cancel_and_drop_cancel_in_flight_tasks() {
+    struct DropGuard(Arc<AtomicBool>);
+    impl Drop for DropGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    struct BlockingProcessor {
+        started: Arc<tokio::sync::Notify>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl MediaProcessor for BlockingProcessor {
+        fn name(&self) -> &str {
+            "blocking"
+        }
+
+        fn schemes(&self) -> String {
+            "https".to_string()
+        }
+
+        fn source(&self) -> &str {
+            "test"
+        }
+
+        fn max_inflight(&self) -> usize {
+            1
+        }
+
+        fn modalities(&self) -> &'static [&'static str] {
+            PIXEL_MODALITIES
+        }
+
+        fn applies_item_hints(&self) -> bool {
+            false
+        }
+
+        fn probe(&self) -> BoxFuture<bool> {
+            Box::pin(async { true })
+        }
+
+        fn process(&self, _request: MediaRequest) -> BoxFuture<Result<ProcessedMedia, MediaError>> {
+            let started = Arc::clone(&self.started);
+            let dropped = Arc::clone(&self.dropped);
+            Box::pin(async move {
+                let _guard = DropGuard(dropped);
+                started.notify_one();
+                std::future::pending().await
+            })
+        }
+    }
+
+    let make_state = |processor: Arc<dyn MediaProcessor>| {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let handshake = handshake_address(dir.path());
+        let mut cfg = config(dir.path(), &handshake, model_info());
+        cfg.media_processor = Some(processor);
+        let (state, _routes, _servicer) =
+            VllmServicerServer::build_parts(cfg, None).expect("build parts");
+        (dir, state)
+    };
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let dropped = Arc::new(AtomicBool::new(false));
+    let (_dir, state) = make_state(Arc::new(BlockingProcessor {
+        started: Arc::clone(&started),
+        dropped: Arc::clone(&dropped),
+    }));
+    let mut watch = state.media.as_ref().expect("media gate").tasks_watch();
+    let mut req = media_request("mc-cancel");
+    let call_state = Arc::clone(&state);
+    #[expect(clippy::disallowed_methods, reason = "awaited below")]
+    let call = tokio::spawn(async move { media::process_media_refs(&call_state, &mut req).await });
+    started.notified().bounded().await;
+    assert_eq!(watch.active(), 1);
+
+    state.media.as_ref().expect("media gate").cancel();
+    let err = call
+        .bounded()
+        .await
+        .expect("call join")
+        .expect_err("cancelled by gate");
+    assert_eq!(err.code(), Code::Unavailable);
+    assert!(err.message().contains("shutting down"), "{err}");
+    watch.wait_idle().bounded().await;
+    assert_eq!(watch.active(), 0);
+    assert!(dropped.load(Ordering::Acquire));
+
+    let mut rejected = media_request("mc-after");
+    let err = media::process_media_refs(&state, &mut rejected)
+        .await
+        .expect_err("refused after cancel");
+    assert_eq!(err.code(), Code::Unavailable);
+
+    let started2 = Arc::new(tokio::sync::Notify::new());
+    let dropped2 = Arc::new(AtomicBool::new(false));
+    let (_dir2, state2) = make_state(Arc::new(BlockingProcessor {
+        started: Arc::clone(&started2),
+        dropped: Arc::clone(&dropped2),
+    }));
+    let mut watch2 = state2.media.as_ref().expect("media gate").tasks_watch();
+    let mut req2 = media_request("mc-drop");
+    let call_state2 = Arc::clone(&state2);
+    #[expect(clippy::disallowed_methods, reason = "aborted below")]
+    let call2 =
+        tokio::spawn(async move { media::process_media_refs(&call_state2, &mut req2).await });
+    started2.notified().bounded().await;
+    assert_eq!(watch2.active(), 1);
+    call2.abort();
+    let _ = call2.await;
+    assert_eq!(watch2.active(), 1);
+    drop(state2);
+    watch2.wait_idle().bounded().await;
+    assert_eq!(watch2.active(), 0);
+    assert!(dropped2.load(Ordering::Acquire));
+}
