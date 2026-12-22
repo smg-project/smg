@@ -661,12 +661,20 @@ fn card_from_labels(
     }
 
     if !card.id2label.is_empty() {
-        card.num_labels = card
-            .num_labels
-            .max(u32::try_from(card.id2label.len()).unwrap_or(u32::MAX));
+        if card.num_labels == 0 {
+            card.num_labels = u32::try_from(card.id2label.len()).unwrap_or(u32::MAX);
+        }
     } else if card.num_labels > 0 {
         if let Some(id2label) = compatible_id2label(labels, card.num_labels) {
             card.id2label = id2label;
+        } else if let Some(worker) =
+            worker.filter(|_| labels.get("id2label_json").is_some_and(|s| !s.is_empty()))
+        {
+            warn!(
+                %worker,
+                num_labels = card.num_labels,
+                "skipped an id2label_json label that does not name classes 0..num_labels"
+            );
         }
     } else if let Some(json) = labels.get("id2label_json").filter(|s| !s.is_empty()) {
         if let Some(id2label) = parse_id2label_json(json) {

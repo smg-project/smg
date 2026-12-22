@@ -1905,6 +1905,113 @@ async fn explicit_id2label_without_num_labels_derives_count_and_stays_pinned() {
 }
 
 #[tokio::test]
+async fn explicit_id2label_and_num_labels_both_stand_without_overwriting_count() {
+    let host = ordinary_host();
+    let three_map = HashMap::from([
+        (0, "neg".to_string()),
+        (1, "neu".to_string()),
+        (2, "pos".to_string()),
+    ]);
+    let fewer_count = ModelCard::new("clf")
+        .with_id2label(three_map.clone())
+        .with_num_labels(2);
+    assert_eq!(fewer_count.num_labels, 2);
+    assert_eq!(fewer_count.id2label.len(), 3);
+
+    let worker = registered_local(Some(fewer_count.clone()), &[], &host).await;
+    let card = worker.models().remove(0);
+    assert_eq!(card.num_labels, 2);
+    assert_eq!(card.id2label, three_map);
+
+    for target in [
+        &[("num_labels", "5")][..],
+        &[("id2label_json", r#"{"0":"a","1":"b"}"#)][..],
+        &[][..],
+    ] {
+        let (next, changed) =
+            card_for_worker_labels(worker.as_ref(), &card, &HashMap::new(), &labels_of(target));
+        assert_eq!(next.num_labels, 2, "target={target:?}");
+        assert_eq!(next.id2label, three_map, "target={target:?}");
+        assert!(changed.is_empty(), "target={target:?} changed={changed:?}");
+    }
+
+    let conflict_worker = registered_local(
+        Some(fewer_count),
+        &[("id2label_json", r#"{"0":"a","1":"b"}"#)],
+        &host,
+    )
+    .await;
+    let conflict_card = conflict_worker.models().remove(0);
+    assert_eq!(conflict_card.num_labels, 2);
+    assert_eq!(conflict_card.id2label, three_map);
+
+    let two_map = HashMap::from([(0, "neg".to_string()), (1, "pos".to_string())]);
+    let larger_count = ModelCard::new("clf5")
+        .with_id2label(two_map.clone())
+        .with_num_labels(5);
+    let larger_worker = registered_local(Some(larger_count), &[], &host).await;
+    let larger_card = larger_worker.models().remove(0);
+    assert_eq!(larger_card.num_labels, 5);
+    assert_eq!(larger_card.id2label, two_map);
+}
+
+#[tracing_test::traced_test]
+#[test]
+fn num_labels_only_card_warns_at_registration_when_id2label_json_is_incompatible() {
+    let mut spec = WorkerSpec::new("http://user:secret@worker-clf:8000");
+    spec.models = WorkerModels::Single(Box::new(ModelCard::new("clf").with_num_labels(2)));
+    let aliases = HashMap::new();
+
+    let mismatched = build_model_card(
+        "clf",
+        &spec,
+        &labels_of(&[("id2label_json", r#"{"0":"neg","1":"neu","2":"pos"}"#)]),
+        &aliases,
+    );
+    assert!(mismatched.id2label.is_empty());
+    assert_eq!(mismatched.num_labels, 2);
+    assert!(logs_contain(
+        "skipped an id2label_json label that does not name classes 0..num_labels worker=http://***@worker-clf:8000 num_labels=2"
+    ));
+    assert!(!logs_contain("secret"));
+
+    let (updated, changed) = card_for_labels(
+        &mismatched,
+        &labels_of(&[("id2label_json", r#"{"0":"neg","1":"neu","2":"pos"}"#)]),
+        &labels_of(&[("id2label_json", r#"{"0":"a","5":"b"}"#)]),
+        ExplicitCardFields::NUM_LABELS,
+    );
+    assert!(updated.id2label.is_empty());
+    assert!(changed.is_empty());
+
+    let compatible = build_model_card(
+        "clf",
+        &spec,
+        &labels_of(&[("id2label_json", r#"{"0":"neg","1":"pos"}"#)]),
+        &aliases,
+    );
+    assert_eq!(compatible.id2label.len(), 2);
+
+    for empty_case in [&[][..], &[("id2label_json", "")][..]] {
+        let card = build_model_card("clf", &spec, &labels_of(empty_case), &aliases);
+        assert!(card.id2label.is_empty());
+        assert_eq!(card.num_labels, 2);
+    }
+
+    logs_assert(|lines: &[&str]| {
+        let logged = lines
+            .iter()
+            .filter(|line| line.contains("skipped an id2label_json label"))
+            .count();
+        if logged == 1 {
+            Ok(())
+        } else {
+            Err(format!("logged {logged} times"))
+        }
+    });
+}
+
+#[tokio::test]
 async fn hand_set_model_type_stands_while_label_derived_vision_follows() {
     let host = ordinary_host();
     let (emb, emb_changed) = updated_registered(
