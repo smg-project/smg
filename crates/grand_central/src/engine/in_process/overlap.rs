@@ -498,13 +498,22 @@ impl Affinity {
     /// Clears sent prefixes for each worker in `workers` after a cache flush without invalidating
     /// queued writes of other workers.
     pub fn forget_prefixes(&self, workers: &[WorkerId]) {
+        self.forget_prefixes_for_model(None, workers);
+    }
+
+    /// Like [`Self::forget_prefixes`], scoped to `model` when `Some`.
+    pub(crate) fn forget_prefixes_for_model(&self, model: Option<&str>, workers: &[WorkerId]) {
         if workers.is_empty() {
             return;
         }
         let _updating = self.flushes.updating.lock();
         let epoch = self.flushes.advance(workers);
-        for record in self.records.lock().values() {
-            record.forget_many(workers, Some(epoch));
+        for (recorded, record) in self.records.lock().iter() {
+            if model.is_none_or(|name| recorded.as_ref() == name) {
+                record.forget_many(workers, Some(epoch));
+            } else {
+                record.flushed_at.fetch_max(epoch, Ordering::Release);
+            }
         }
     }
 

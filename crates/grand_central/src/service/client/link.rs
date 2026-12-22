@@ -34,8 +34,9 @@ use crate::{
     },
     service::{
         proto::{
-            gateway_frame, gateway_veto, Busy, DecideRequest, Decision, Demands, EncodePlaced, Pin,
-            Side, SpecPush, WatchWorkersRequest, Welcome,
+            gateway_frame, gateway_veto, Busy, DecideRequest, Decision, Demands, EncodePlaced,
+            FlushWorkerCacheRequest, FlushWorkerCacheResponse, Pin, Side, SpecPush,
+            WatchWorkersRequest, Welcome,
         },
         protocol::{
             frame_ranges::{self, Refusal, HELLO_LEASES, MAX_FRAME, MAX_REQUEST_ID},
@@ -279,6 +280,17 @@ impl Link {
     pub async fn watch_workers(&self, request: WatchWorkersRequest) -> Result<Watch, Error> {
         let mut stub = self.shared.watch_stub()?;
         Watch::open(&mut stub, request, ANSWER_WAIT).await
+    }
+
+    /// Purges controller-side sent-prefix trees and predictor records for `request`'s workers on
+    /// the link's channel, within `wait`.
+    pub async fn flush_worker_cache(
+        &self,
+        request: FlushWorkerCacheRequest,
+        wait: Duration,
+    ) -> Result<FlushWorkerCacheResponse, Error> {
+        let mut stub = self.shared.watch_stub()?;
+        super::flush_worker_cache(&mut stub, request, wait).await
     }
 
     /// The highest term an answer carried.

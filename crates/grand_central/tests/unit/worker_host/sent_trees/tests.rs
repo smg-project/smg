@@ -158,3 +158,25 @@ fn a_tick_that_finds_a_pass_running_starts_none_and_keeps_who_left() {
     trees.left(A);
     assert!(trees.due(&spec, now).is_some());
 }
+
+#[test]
+fn forget_workers_and_forget_all_purge_synchronously_with_optional_model_scope() {
+    let trees = SentTrees::default();
+    let (m, n) = (trees.token_tree("m"), trees.token_tree("n"));
+    filled(&m);
+    filled(&n);
+
+    trees.forget_workers(&[A], Some("m"));
+    assert_eq!((held(&m, A), held(&m, B)), (0, 4));
+    assert_eq!((held(&n, A), held(&n, B)), (4, 4));
+
+    trees.forget_workers(&[A], None);
+    assert_eq!((held(&n, A), held(&n, B)), (0, 4));
+
+    trees.forget_all(Some("m"));
+    assert_eq!(m.total_token_size(), 0);
+    assert_eq!(held(&n, B), 4);
+
+    trees.forget_all(None);
+    assert_eq!(n.total_token_size(), 0);
+}

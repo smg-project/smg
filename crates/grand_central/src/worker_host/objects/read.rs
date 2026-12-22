@@ -124,6 +124,55 @@ impl<G: Generation> Objects<G> {
         }
     }
 
+    /// Resolves `urls` (or every standing worker when empty), optionally filtered to workers that
+    /// list `model`, returning `(urls_to_purge, worker_ids, matched_count)`.
+    #[cfg(feature = "controller")]
+    pub(crate) fn flush_targets(
+        &self,
+        urls: &[String],
+        model: Option<&str>,
+    ) -> (Vec<String>, Vec<WorkerId>, u32) {
+        let serves = |worker: &dyn Worker| {
+            model.is_none_or(|wanted| worker.any_model(&mut |card| card.id == wanted))
+        };
+        if urls.is_empty() {
+            let held = self.held.read();
+            let mut target_urls = Vec::new();
+            let mut ids = Vec::new();
+            for (&id, (_, laid)) in &held.objects {
+                if serves(laid.object.as_ref()) {
+                    target_urls.push(laid.object.url().to_owned());
+                    ids.push(id);
+                }
+            }
+            let matched = u32::try_from(ids.len()).unwrap_or(u32::MAX);
+            return (target_urls, ids, matched);
+        }
+        let mut seen = rustc_hash::FxHashSet::default();
+        let looked_up: Vec<(&str, Option<smg_worker::registry::WorkerId>)> = urls
+            .iter()
+            .map(String::as_str)
+            .filter(|url| seen.insert(*url))
+            .map(|url| (url, self.registry.get_id_by_url(url)))
+            .collect();
+        let held = self.held.read();
+        let mut target_urls = Vec::with_capacity(looked_up.len());
+        let mut ids = Vec::with_capacity(looked_up.len());
+        let mut matched = 0u32;
+        for (url, object_id) in looked_up {
+            match object_id.and_then(|id| held.rows.get(&id)) {
+                Some(laid) if serves(laid.object.as_ref()) => {
+                    ids.push(laid.remainder.standing.row);
+                    target_urls.push(url.to_owned());
+                    matched = matched.saturating_add(1);
+                }
+                Some(_) => {}
+                None => target_urls.push(url.to_owned()),
+            }
+        }
+        (target_urls, ids, matched)
+    }
+
     /// Runs `after` under the holder's turn with `acc` populated from standing discovery rows
     /// (under each canonical key of `endpoints`, ranks included) after dropping `held`.
     /// Neither `visit` nor `after` may call the holder: both run inside its turn.

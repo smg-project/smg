@@ -775,36 +775,87 @@ async fn flush_cache(State(state): State<Arc<AppState>>, _req: Request) -> Respo
         WorkerManager::flush_cache_all_with_keys(&state.context.worker_registry).await;
     let cleanup = (!flushed.is_empty()).then(|| {
         let policies = Arc::clone(&state.context.policy_registry);
-        tokio::task::spawn_blocking(move || policies.clear_cache_for_workers(&flushed))
+        let urls = flushed.clone();
+        tokio::task::spawn_blocking(move || policies.clear_cache_for_workers(&urls))
     });
-    finish_flush_cache(result, cleanup).await
+    let err = match cleanup {
+        Some(handle) => handle.await.err().map(|e| e.to_string()),
+        None => None,
+    };
+    let err = match err {
+        Some(err) => Some(err),
+        None if !flushed.is_empty() => flush_controller_cache(&state, &flushed).await.err(),
+        None => None,
+    };
+    finish_flush_cache_with_error(result, err)
 }
 
+async fn flush_controller_cache(state: &AppState, flushed: &[String]) -> Result<(), String> {
+    use smg_grand_central::service::{
+        client::{Error as ClientError, ANSWER_WAIT, MAX_FLUSH_WORKERS},
+        proto::FlushWorkerCacheRequest,
+    };
+
+    let Some(under) = state.context.policy_registry.controller() else {
+        if state.context.router_config.grand_central_address.is_some() {
+            return Err("remote Grand Central controller link is unavailable".to_owned());
+        }
+        return Ok(());
+    };
+    for chunk in flushed.chunks(MAX_FLUSH_WORKERS) {
+        let mut request = FlushWorkerCacheRequest::default();
+        request.worker_urls = chunk.to_vec();
+        match under.link.flush_worker_cache(request, ANSWER_WAIT).await {
+            Ok(_) => {}
+            Err(ClientError::Status(status)) if status.code() == tonic::Code::Unimplemented => {
+                warn!(
+                    status = %status,
+                    "Remote Grand Central controller does not implement FlushWorkerCache; \
+                     controller prefix caches may remain stale"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(format!("controller cache flush failed: {error}")),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(test, feature = "test-util"))]
 async fn finish_flush_cache(
     result: smg_worker::worker::FlushCacheResult,
     cleanup: Option<tokio::task::JoinHandle<()>>,
 ) -> Response {
-    if let Some(handle) = cleanup {
-        if let Err(error) = handle.await {
-            error!(%error, "Failed to clear policy caches after flush_cache");
-            let body = serde_json::json!({
-                "status": "error",
-                "message": format!("{}; gateway cache cleanup failed: {error}", result.message),
-                "cache_cleanup_error": error.to_string(),
-                "workers_flushed": result.successful.len(),
-                "total_http_workers": result.http_workers,
-                "total_grpc_workers": result.grpc_workers,
-                "total_zmq_workers_skipped": result.zmq_workers,
-                "total_workers": result.total_workers,
-                "successful": result.successful,
-                "failed": result
-                    .failed
-                    .into_iter()
-                    .map(|(worker, err)| serde_json::json!({"worker": worker, "error": err}))
-                    .collect::<Vec<_>>(),
-            });
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response();
-        }
+    let err = match cleanup {
+        Some(handle) => handle.await.err().map(|e| e.to_string()),
+        None => None,
+    };
+    finish_flush_cache_with_error(result, err)
+}
+
+fn finish_flush_cache_with_error(
+    result: smg_worker::worker::FlushCacheResult,
+    cleanup_error: Option<String>,
+) -> Response {
+    if let Some(error) = cleanup_error {
+        error!(%error, "Failed to clear policy caches after flush_cache");
+        let body = serde_json::json!({
+            "status": "error",
+            "message": format!("{}; gateway cache cleanup failed: {error}", result.message),
+            "cache_cleanup_error": error,
+            "workers_flushed": result.successful.len(),
+            "total_http_workers": result.http_workers,
+            "total_grpc_workers": result.grpc_workers,
+            "total_zmq_workers_skipped": result.zmq_workers,
+            "total_workers": result.total_workers,
+            "successful": result.successful,
+            "failed": result
+                .failed
+                .into_iter()
+                .map(|(worker, err)| serde_json::json!({"worker": worker, "error": err}))
+                .collect::<Vec<_>>(),
+        });
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response();
     }
     result.into_response()
 }
