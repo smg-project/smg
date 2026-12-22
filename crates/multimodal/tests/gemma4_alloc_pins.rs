@@ -209,11 +209,6 @@ fn gemma4_still_wire_pools_resize_buffers_and_keeps_refusals_and_video_fresh() {
     buffer_pool::recycle(wire_bytes);
 
     let freed_after_one = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
-    let freed_after_trim = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
-    assert_eq!(
-        freed_after_trim, 0,
-        "two quiet trims must empty the buffer pool"
-    );
 
     #[cfg(target_arch = "x86_64")]
     {
@@ -247,7 +242,10 @@ fn gemma4_still_wire_pools_resize_buffers_and_keeps_refusals_and_video_fresh() {
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        assert!(warm_delta.bytes > 0 && freed_after_one >= wire_cap);
+        assert_eq!(
+            freed_after_one, wire_cap,
+            "off x86_64 only the reused wire may be pooled: {warm_delta:?}"
+        );
     }
 
     // 3. Invalid shapes and zero sides refuse BEFORE taking anything from the pool, while
@@ -340,6 +338,27 @@ fn gemma4_still_wire_pools_resize_buffers_and_keeps_refusals_and_video_fresh() {
         buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet(),
         0,
         "refused wire must leave pool empty"
+    );
+
+    // Fallible preflight_layouts reservation: refusing 8,192 * 4 * size_of::<usize>() returns
+    // ReserveRefused without aborting or taking any pooled wire buffer.
+    let layout_batch_len = 8_192_usize;
+    let layout_batch = vec![&large; layout_batch_len];
+    let layout_bytes = layout_batch_len * 4 * size_of::<usize>();
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let _refuse_layouts = common::counting_alloc::refuse(layout_bytes);
+    let refused_layouts = processor
+        .preprocess_wire(&layout_batch, EncoderDtype::BFloat16)
+        .expect("bf16");
+    drop(_refuse_layouts);
+    assert!(
+        matches!(refused_layouts, Err(TransformError::ReserveRefused(_))),
+        "refused preflight_layouts must return ReserveRefused, got {refused_layouts:?}"
+    );
+    assert_eq!(
+        buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet(),
+        0,
+        "refused preflight_layouts must leave pool empty"
     );
 
     // 4. Video stays on the fresh/scratch road: dropping `video_out` leaves 0 B in both

@@ -2171,34 +2171,28 @@ mod tests {
 
     #[test]
     fn pooled_frame_recycles_on_drop_and_releases_on_take() {
+        static MINE: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
         let cap = 1_usize << 19;
-        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
-        {
-            let guard = PooledFrame(Vec::with_capacity(cap));
-            drop(guard);
-        }
-        let freed = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
-        assert!(
-            freed >= cap,
-            "drop must return pooled buffer: freed={freed}"
-        );
-
-        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
-        let taken = {
-            let mut guard = PooledFrame(Vec::with_capacity(cap));
-            guard.take()
-        };
-        assert_eq!(taken.capacity(), cap);
-        assert_eq!(
-            buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet(),
-            0,
-            "take must transfer ownership without recycling on drop"
-        );
-        drop(taken);
+        buffer_pool::with_pool(&MINE, || {
+            let _ = MINE.trim_if_quiet() + MINE.trim_if_quiet();
+            assert_eq!(MINE.held(), 0);
+            drop(PooledFrame(Vec::with_capacity(cap)));
+            assert_eq!(MINE.held(), cap, "drop must return the pooled buffer");
+            let taken = PooledFrame(buffer_pool::take(cap)).take();
+            assert_eq!(taken.capacity(), cap);
+            assert_eq!(
+                MINE.held(),
+                0,
+                "take must transfer ownership without recycling on drop"
+            );
+            drop(taken);
+        });
     }
 
     #[test]
     fn preprocess_into_wire_recycles_wire_and_frame_on_writer_panic() {
+        use crate::vision::execution::on_caller;
+
         static UNWIND_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
         static FRESH_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
         struct PanickingWriter;
@@ -2234,8 +2228,7 @@ mod tests {
 
         let fresh_bytes = buffer_pool::with_pool(&FRESH_POOL, || {
             let _ = FRESH_POOL.trim_if_quiet() + FRESH_POOL.trim_if_quiet();
-            let res = processor
-                .preprocess_wire(&[&img], EncoderDtype::BFloat16)
+            let res = on_caller(|| processor.preprocess_wire(&[&img], EncoderDtype::BFloat16))
                 .expect("bf16 wire road")
                 .expect("fresh preprocess_wire");
             let bytes = res.encoder_input.write_as(EncoderDtype::BFloat16);
@@ -2247,11 +2240,13 @@ mod tests {
             let _ = UNWIND_POOL.trim_if_quiet() + UNWIND_POOL.trim_if_quiet();
             assert_eq!(UNWIND_POOL.held(), 0);
             let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = processor.preprocess_into_wire(
-                    &[&img],
-                    EncoderDtype::BFloat16,
-                    &PanickingWriter,
-                );
+                let _ = on_caller(|| {
+                    processor.preprocess_into_wire(
+                        &[&img],
+                        EncoderDtype::BFloat16,
+                        &PanickingWriter,
+                    )
+                });
             }));
             assert!(unwound.is_err(), "PanickingWriter must unwind");
 
@@ -2285,10 +2280,10 @@ mod tests {
             }
             buffer_pool::recycle(took_wire);
 
-            let recovered = processor
-                .preprocess_wire(&[&img], EncoderDtype::BFloat16)
-                .expect("bf16 wire road")
-                .expect("good request after unwind");
+            let recovered =
+                on_caller(|| processor.preprocess_wire(&[&img], EncoderDtype::BFloat16))
+                    .expect("bf16 wire road")
+                    .expect("good request after unwind");
             assert_eq!(
                 recovered.encoder_input.write_as(EncoderDtype::BFloat16),
                 fresh_bytes,
@@ -2296,6 +2291,74 @@ mod tests {
             );
             let _ = UNWIND_POOL.trim_if_quiet() + UNWIND_POOL.trim_if_quiet();
             assert_eq!(UNWIND_POOL.held(), 0);
+        });
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    #[test]
+    fn non_x86_oversized_frame_does_not_decrement_pool_over_counter() {
+        static OVER_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        struct DummyWriter;
+        impl StripWriter for DummyWriter {
+            fn element_size(&self) -> usize {
+                2
+            }
+            fn write_run(&self, _dst: &mut [u8], _src: &[u8], _channel: usize) {
+                panic!("short band must panic before write_run");
+            }
+        }
+
+        let processor = Gemma4Processor::from_config_for(&image_config(), Modality::Image)
+            .expect("image processor");
+        let params = Params {
+            patch: 16,
+            pool: 1,
+            max_soft_tokens: 174_763,
+        };
+        // 16 * 2_796_208 * 3 = 134,217,984 B > buffer_pool::LARGEST (128 MiB).
+        let layout = Layout {
+            width: 16,
+            height: 2_796_208,
+            grid_w: 1,
+            grid_h: 174_763,
+        };
+        let img =
+            DynamicImage::ImageRgb8(RgbImage::from_raw(1, 1, vec![10, 20, 30]).expect("1x1 rgb"));
+        let over_len = buffer_pool::LARGEST + 4096;
+        buffer_pool::with_pool(&OVER_POOL, || {
+            let _ = OVER_POOL.trim_if_quiet() + OVER_POOL.trim_if_quiet();
+            let first = buffer_pool::try_take(over_len).expect("first over");
+            let second = buffer_pool::try_take(over_len).expect("second over");
+            let over_cap = first.capacity();
+            buffer_pool::recycle(first);
+            assert_eq!(
+                OVER_POOL.held(),
+                over_cap,
+                "waiting over buffer must stay held"
+            );
+
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut empty_band = [];
+                let mut positions = [];
+                let _ = encode_wire(
+                    &img,
+                    &layout,
+                    params,
+                    &processor.pixels,
+                    &DummyWriter,
+                    &mut empty_band,
+                    &mut positions,
+                );
+            }));
+            assert!(unwound.is_err());
+            assert_eq!(
+                OVER_POOL.held(),
+                over_cap,
+                "non-x86 oversized frame must not recycle into pool or evict waiting over buffer"
+            );
+            buffer_pool::recycle(second);
+            let _ = OVER_POOL.trim_if_quiet() + OVER_POOL.trim_if_quiet();
+            assert_eq!(OVER_POOL.held(), 0);
         });
     }
 }
