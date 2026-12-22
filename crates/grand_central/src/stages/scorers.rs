@@ -951,6 +951,9 @@ fn write_cost_scores(
 }
 
 const FEEDBACK_MAX_WORKERS: usize = 4_096;
+const PREFILL_FIXED_OVERHEAD_TOKENS: f64 = 512.0;
+const MIN_PREFILL_SAMPLE_TOKENS: u32 = 128;
+const PREFILL_TO_DECODE_TOKENS: f64 = 256.0;
 const RELAXED: Ordering = Ordering::Relaxed;
 type FeedbackMap = FxHashMap<WorkerId, Arc<FeedbackSlot>>;
 type FeedbackScratch = (Vec<(f64, f64, f64, f64)>, Vec<f64>, Vec<f64>);
@@ -964,8 +967,7 @@ struct FeedbackSlot {
     fail_at: AtomicU64,
 }
 
-#[inline]
-fn update_ewma(cell: &AtomicU64, sample: f64, alpha: f64) -> bool {
+fn update_ewma(cell: &AtomicU64, sample: f64, alpha: f64) {
     let s = sample.max(0.1);
     let _ = cell.try_update(RELAXED, RELAXED, |b| {
         let p = f64::from_bits(b);
@@ -976,7 +978,6 @@ fn update_ewma(cell: &AtomicU64, sample: f64, alpha: f64) -> bool {
         };
         Some(n.to_bits())
     });
-    true
 }
 
 impl FeedbackSlot {
@@ -993,23 +994,33 @@ impl FeedbackSlot {
             0 => lease.prompt_size(),
             n => n,
         };
-        let uncached = f64::from(tin.saturating_sub(o.tokens_cached).max(1));
+        let uncached = tin.saturating_sub(o.tokens_cached);
         let p_side = matches!(o.side, Side::Single | Side::Prefill);
         let d_side = matches!(o.side, Side::Single | Side::Decode);
         let (ttft, dur, out) = (o.ttft_micros, o.duration_micros, o.tokens_out);
+        let p_units = f64::from(if p_side { uncached } else { 0 }) + PREFILL_FIXED_OVERHEAD_TOKENS;
         let p_us = match (ttft > 0 && p_side, ttft == 0 && !(out > 0 && d_side)) {
             (true, _) => ttft,
             (false, true) => dur,
             _ => 0,
         };
-        let mut hit = p_us > 0 && update_ewma(&self.prefill, f64::from(p_us) / uncached, alpha);
-        if out > 0 && d_side && dur > 0 {
-            let tpot = if ttft > 0 && dur > ttft {
-                Some(f64::from(dur - ttft) / f64::from(out.saturating_sub(1).max(1)))
-            } else {
-                (ttft == 0 || o.side == Side::Decode).then(|| f64::from(dur) / f64::from(out))
-            };
-            hit |= tpot.is_some_and(|s| update_ewma(&self.tpot, s, alpha));
+        let mut hit = false;
+        if p_us > 0 && (o.tokens_cached == 0 || uncached >= MIN_PREFILL_SAMPLE_TOKENS) {
+            update_ewma(&self.prefill, f64::from(p_us) / p_units, alpha);
+            hit = true;
+        }
+        let tpot = if !(out > 0 && d_side && dur > 0) {
+            None
+        } else if ttft > 0 && dur > ttft && out > 1 {
+            Some(f64::from(dur - ttft) / f64::from(out - 1))
+        } else if ttft == 0 || o.side == Side::Decode {
+            Some(f64::from(dur) / (f64::from(out) + p_units / PREFILL_TO_DECODE_TOKENS))
+        } else {
+            None
+        };
+        if let Some(s) = tpot {
+            update_ewma(&self.tpot, s, alpha);
+            hit = true;
         }
         if hit {
             self.sample_at.fetch_max(at, RELAXED);
@@ -1032,7 +1043,11 @@ pub struct LatencyFeedback {
 
 impl Default for LatencyFeedback {
     fn default() -> Self {
-        Self::new(0.25, 3_000, 30_000)
+        Self::new(
+            Self::DEFAULT_ALPHA,
+            Self::DEFAULT_FAILURE_PENALTY_MS,
+            Self::DEFAULT_DECAY_MS,
+        )
     }
 }
 
@@ -1093,14 +1108,10 @@ impl LatencyFeedback {
 
 impl Lifecycle for LatencyFeedback {
     fn on_completed(&self, lease: &Lease, o: &Outcome) {
-        let failed = o.status >= 500
-            || matches!(
-                o.class,
-                TransportClass::ConnectFailed
-                    | TransportClass::ServerError
-                    | TransportClass::Timeout
-            );
-        if o.served == WorkerId(0) || (!failed && o.class != TransportClass::Ok) {
+        use TransportClass as Tc;
+        let failed =
+            o.status >= 500 || matches!(o.class, Tc::ConnectFailed | Tc::ServerError | Tc::Timeout);
+        if o.served == WorkerId(0) || (!failed && o.class != Tc::Ok) {
             return;
         }
         let at = lease
@@ -1194,10 +1205,8 @@ impl Scorer for LatencyFeedback {
             } else {
                 1.0
             };
-            let (p, t) = (
-                f64::from_bits(s.prefill.load(RELAXED)),
-                f64::from_bits(s.tpot.load(RELAXED)),
-            );
+            let p = f64::from_bits(s.prefill.load(RELAXED));
+            let t = f64::from_bits(s.tpot.load(RELAXED));
             rows.push((p, t, keep, fail));
             if keep > 0.0 && fail >= 1.0 {
                 prefill.extend((p > 0.0).then_some(p));
@@ -1205,10 +1214,9 @@ impl Scorer for LatencyFeedback {
             }
         }
         let med = |v: &mut Vec<f64>| {
-            let Some(k) = v.len().checked_sub(1) else {
-                return 0.0;
-            };
-            *v.select_nth_unstable_by(k / 2, f64::total_cmp).1
+            v.len()
+                .checked_sub(1)
+                .map_or(0.0, |k| *v.select_nth_unstable_by(k / 2, f64::total_cmp).1)
         };
         let (bp, bt) = (med(&mut prefill), med(&mut tpot));
         let ratio = |v: f64, b: f64| if v > 0.0 && b > 0.0 { v / b } else { 1.0 };

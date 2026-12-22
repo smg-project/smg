@@ -366,3 +366,148 @@ fn spec_validation_accepts_valid_params_and_refuses_invalid() {
     );
     assert!(unknown.is_err());
 }
+
+#[test]
+fn prefix_cache_hits_and_short_prompts_keep_fast_worker_at_one() {
+    let scorer = LatencyFeedback::default();
+    let pool = [candidate(0), candidate(1), candidate(2), candidate(3)];
+    let kept = [0, 1, 2, 3];
+    let mut out = [0.0f32; 4];
+
+    let lease = lease_at(1_000_000, 1_000);
+    for c in &pool {
+        let warm = ok_outcome(c.id, Side::Single, 30_000, 120_000, 1_000, 10);
+        for _ in 0..3 {
+            scorer.on_completed(&lease, &warm);
+        }
+    }
+
+    let facts = RequestFacts {
+        now_micros: 1_200_000,
+        ..RequestFacts::default()
+    };
+    scorer.score(&facts, &pool, &kept, &mut out);
+    assert_eq!(out, [1.0; 4]);
+
+    let mut partial_hit = ok_outcome(pool[0].id, Side::Single, 15_000, 105_000, 1_000, 10);
+    partial_hit.tokens_cached = 990;
+    for _ in 0..10 {
+        scorer.on_completed(&lease, &partial_hit);
+        scorer.score(&facts, &pool, &kept, &mut out);
+        assert_eq!(out, [1.0; 4], "990/1000 cache hit penalized fast worker");
+    }
+
+    let mut full_hit = ok_outcome(pool[0].id, Side::Single, 10_000, 100_000, 1_000, 10);
+    full_hit.tokens_cached = 1_000;
+    for _ in 0..10 {
+        scorer.on_completed(&lease, &full_hit);
+        scorer.score(&facts, &pool, &kept, &mut out);
+        assert_eq!(out, [1.0; 4], "1000/1000 cache hit penalized fast worker");
+    }
+
+    let short = ok_outcome(pool[0].id, Side::Single, 15_000, 105_000, 50, 10);
+    scorer.on_completed(&lease, &short);
+    scorer.score(&facts, &pool, &kept, &mut out);
+    assert_eq!(out, [1.0; 4], "short prompt penalized fast worker");
+}
+
+#[test]
+fn mixed_prompt_lengths_on_identical_workers_tie_at_one() {
+    let scorer = LatencyFeedback::default();
+    let pool: [Candidate; 16] = std::array::from_fn(|i| candidate(i as u32));
+    let kept: [u32; 16] = std::array::from_fn(|i| i as u32);
+    let mut out = [0.0f32; 16];
+
+    let mut rng: u64 = 0x5EED_CAFE_1234_5678;
+    let mut next_unit = || {
+        rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        ((rng >> 11) as f64) / ((1u64 << 53) as f64)
+    };
+    let (log_min, log_max) = (50.0f64.ln(), 5_000.0f64.ln());
+
+    for step in 0..400usize {
+        let idx = step % pool.len();
+        let u = next_unit();
+        let tokens_in = (log_min + u * (log_max - log_min)).exp().round() as u32;
+        let ttft = 15_000 + 30 * tokens_in;
+        let rec = ok_outcome(
+            pool[idx].id,
+            Side::Single,
+            ttft,
+            ttft + 90_000,
+            tokens_in,
+            10,
+        );
+        scorer.on_completed(&lease_at(1_000_000, tokens_in), &rec);
+
+        if step >= 64 {
+            let facts = RequestFacts {
+                now_micros: 1_500_000,
+                ..RequestFacts::default()
+            };
+            scorer.score(&facts, &pool, &kept, &mut out);
+            assert_eq!(out, [1.0; 16], "step {step} broke healthy 1.0 tie");
+        }
+    }
+}
+
+#[test]
+fn short_output_duration_fallback_does_not_penalize_healthy_worker() {
+    let pool = [candidate(0), candidate(1), candidate(2), candidate(3)];
+    let kept = [0, 1, 2, 3];
+    let mut out = [0.0f32; 4];
+    let facts = RequestFacts {
+        now_micros: 1_500_000,
+        ..RequestFacts::default()
+    };
+
+    // Mixed streaming warm-up followed by short-output ttft == 0 fallbacks.
+    let mixed = LatencyFeedback::default();
+    for c in &pool {
+        let stream = ok_outcome(c.id, Side::Single, 45_000, 135_000, 1_000, 10);
+        for _ in 0..3 {
+            mixed.on_completed(&lease_at(1_000_000, 1_000), &stream);
+        }
+    }
+    for (tokens_in, tokens_out, dur) in
+        [(1_000, 4, 75_000), (2_000, 4, 105_000), (1_000, 1, 45_000)]
+    {
+        let fallback = ok_outcome(pool[0].id, Side::Single, 0, dur, tokens_in, tokens_out);
+        for _ in 0..5 {
+            mixed.on_completed(&lease_at(1_000_000, tokens_in), &fallback);
+            mixed.score(&facts, &pool, &kept, &mut out);
+            assert_eq!(
+                out, [1.0; 4],
+                "fallback (in={tokens_in}, out={tokens_out}, dur={dur}) penalized healthy worker"
+            );
+        }
+    }
+
+    // Pure non-streaming HTTP fleet: long output warm-up + short output (tokens_out == 4).
+    let http_only = LatencyFeedback::default();
+    for c in &pool {
+        let long_http = ok_outcome(c.id, Side::Single, 0, 675_000, 1_000, 64);
+        for _ in 0..3 {
+            http_only.on_completed(&lease_at(1_000_000, 1_000), &long_http);
+        }
+    }
+    let short_http = ok_outcome(pool[0].id, Side::Single, 0, 75_000, 1_000, 4);
+    for _ in 0..5 {
+        http_only.on_completed(&lease_at(1_000_000, 1_000), &short_http);
+        http_only.score(&facts, &pool, &kept, &mut out);
+        assert_eq!(out, [1.0; 4], "short HTTP output penalized healthy worker");
+    }
+}
+
+#[test]
+fn default_matches_associated_constants() {
+    let from_default = LatencyFeedback::default();
+    let from_consts = LatencyFeedback::new(
+        LatencyFeedback::DEFAULT_ALPHA,
+        LatencyFeedback::DEFAULT_FAILURE_PENALTY_MS,
+        LatencyFeedback::DEFAULT_DECAY_MS,
+    );
+    assert_eq!(from_default.alpha.to_bits(), from_consts.alpha.to_bits());
+    assert_eq!(from_default.fail_us, from_consts.fail_us);
+    assert_eq!(from_default.decay_us, from_consts.decay_us);
+}
