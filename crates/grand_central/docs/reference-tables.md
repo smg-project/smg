@@ -98,7 +98,7 @@ The leader holds the election's *lease* and renews it.
 | `--worker-overload-token-usage` | 0.8 | The default overload threshold for the share of a worker's KV cache in use. |
 | `--shutdown-settle-secs` | 5 | The seconds the listeners keep accepting calls after readiness fails, so that probes see the change first. |
 | `--shutdown-grace-period-secs` | 30 | The seconds a whole shutdown may take; the listeners and their streams close when it runs out. |
-| `--decide-shards` | The available CPUs, at most 8 | From 1 to 256 deciding threads; requests shard by gateway and request ID, or by model under a report-sensitive stage or lease-dependent admission, and decode calls follow their lease. |
+| `--decide-shards` | The available CPUs, at most 8 | From 1 to 256 deciding threads; requests shard by gateway and request ID, or by model under report-sensitive stages, lease-dependent admissions, or sessions rules; decodes follow their lease. |
 | `--runtime-worker-threads` | The async runtime's default | The number of the async runtime's worker threads, from 1 to 4096. |
 | `--log-level` | `info` | The log level: `debug`, `info`, `warn` or `error`. |
 | `--log-json` | Off | Writes logs as JSON. |

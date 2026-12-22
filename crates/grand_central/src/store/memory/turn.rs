@@ -5,7 +5,7 @@
 //! then locks a turn.
 
 #[cfg(feature = "controller")]
-use std::{collections::hash_map::Entry as MapEntry, sync::atomic::Ordering::Acquire};
+use std::sync::atomic::Ordering::{AcqRel, Acquire};
 use std::{
     fmt,
     ops::{Deref, DerefMut},
@@ -22,8 +22,6 @@ use std::{
 
 use arc_swap::Guard;
 use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
-#[cfg(feature = "controller")]
-use rustc_hash::FxHashMap;
 
 use super::{takes_dispatch, Key, Leases, MemoryStore};
 #[cfg(feature = "controller")]
@@ -55,71 +53,60 @@ enum Entry {
     Said(Said),
     #[cfg(feature = "controller")]
     TakenBack(super::DecodeIssue, lease::ReleaseReason),
-    #[cfg(feature = "controller")]
-    AbandonWaiting,
 }
 
 const _: () = assert!(size_of::<Entry>() == size_of::<Said>());
 
 #[cfg(feature = "controller")]
+type Abandon = Arc<(Ask, AtomicUsize, AtomicUsize)>;
+
+#[cfg(feature = "controller")]
 #[derive(Default)]
-pub(super) struct Waiting {
-    count: AtomicUsize,
-    primary: Mutex<FxHashMap<(GatewayId, u64), (LeaseId, bool)>>,
-    extra: Mutex<Vec<((GatewayId, u64), LeaseId)>>,
+pub(super) struct Shared {
+    pub(super) off_min_gen: AtomicU64,
+    has_abandons: AtomicUsize,
+    abandons: Mutex<[Vec<Abandon>; 2]>,
 }
 
 #[cfg(feature = "controller")]
-impl Waiting {
-    pub(super) fn insert(&self, key: (GatewayId, u64), lease: LeaseId) {
-        let mut primary = self.primary.lock();
-        let added = match primary.entry(key) {
-            MapEntry::Vacant(slot) => {
-                slot.insert((lease, false));
-                true
-            }
-            MapEntry::Occupied(slot) if slot.get().0 == lease => false,
-            MapEntry::Occupied(_) => {
-                let mut extra = self.extra.lock();
-                let seen = extra.contains(&(key, lease));
-                if !seen {
-                    extra.push((key, lease));
-                }
-                !seen
-            }
-        };
-        self.count.fetch_add(usize::from(added), Release);
+#[derive(Default)]
+pub(super) struct OffOwner(pub(super) Arc<Shared>, u64, usize, usize);
+
+#[cfg(feature = "controller")]
+impl OffOwner {
+    pub(super) fn sync(&self, up: bool) {
+        let &Self(ref s, g, cur, old) = self;
+        let t = u64::from(old > 0) + u64::from(old == 0 && cur > 0) * g.saturating_add(1);
+        let p = s.off_min_gen.load(Relaxed);
+        (t != p && (up || p == 0 || t < p)).then(|| s.off_min_gen.store(t, Release));
     }
 
-    pub(super) fn remove(&self, key: (GatewayId, u64), lease: LeaseId) {
-        if self.count.load(Relaxed) == 0 {
-            return;
-        }
-        let (mut primary, mut extra) = (self.primary.lock(), self.extra.lock());
-        let removed = if primary.get(&key).is_some_and(|&(id, _)| id == lease) {
-            match extra.iter().position(|&(k, _)| k == key) {
-                Some(at) => primary.insert(key, (extra.swap_remove(at).1, false)),
-                None => primary.remove(&key),
-            };
-            true
-        } else {
-            let pos = extra.iter().position(|&item| item == (key, lease));
-            pos.map(|at| extra.swap_remove(at)).is_some()
-        };
-        self.count.fetch_sub(usize::from(removed), Release);
+    pub(super) fn add(&mut self, gen: u64) {
+        let Self(_, g, cur, old) = self;
+        (gen > *g).then(|| (*old, *g, *cur) = (*old + *cur, gen, 0));
+        (*cur, *old) = (*cur + usize::from(gen == *g), *old + usize::from(gen != *g));
+        self.sync(false);
     }
 
-    pub(super) fn find(&self, key: (GatewayId, u64)) -> Option<LeaseId> {
-        (self.count.load(Acquire) != 0)
-            .then(|| self.primary.lock().get(&key).map(|&(id, _)| id))
-            .flatten()
+    pub(super) fn del(&mut self, off: u8, gen: u64) {
+        let (n, g) = (usize::from(off != 0), gen * u64::from(off == 1));
+        let Self(_, top, cur, old) = self;
+        (*cur, *old) = (
+            *cur - n * usize::from(g == *top),
+            *old - n * usize::from(g != *top),
+        );
     }
+}
 
-    fn set_queued(&self, key: (GatewayId, u64), lease: LeaseId, queued: bool) -> Option<bool> {
-        let mut primary = self.primary.lock();
-        let slot = primary.get_mut(&key).filter(|(id, _)| *id == lease)?;
-        Some(std::mem::replace(&mut slot.1, queued) != queued)
-    }
+#[cfg(feature = "controller")]
+pub(super) type Ask = (GatewayId, u64, u64);
+
+#[cfg(feature = "controller")]
+#[derive(Default)]
+pub(super) struct Cross {
+    pub(super) active: AtomicBool,
+    pending_abandons: AtomicUsize,
+    deferred_again: std::sync::OnceLock<Box<dyn Fn(bool) + Send + Sync>>,
 }
 
 type Handed = (GatewayId, LeaseId, Entry);
@@ -192,7 +179,7 @@ pub(super) struct File {
     turn: Mutex<Behind>,
     next_due: Arc<super::NextDue>,
     #[cfg(feature = "controller")]
-    pub(super) waiting: Option<Arc<Waiting>>,
+    pub(super) shared: Arc<Shared>,
     shown: Shown,
     working: Working,
     progress: Progress,
@@ -206,10 +193,10 @@ impl File {
         let (hands, ring) = ring::ends();
         let next_due = Arc::clone(&leases.next_due);
         Self {
+            #[cfg(feature = "controller")]
+            shared: Arc::clone(&leases.off.0),
             turn: Mutex::new(Behind { leases, ring }),
             next_due,
-            #[cfg(feature = "controller")]
-            waiting: None,
             shown: Shown {
                 hands,
                 watched: AtomicBool::new(false),
@@ -271,7 +258,7 @@ impl File {
     }
 
     #[inline(always)]
-    pub(super) fn may_act(&self) -> bool {
+    fn may_act(&self) -> bool {
         let worker = self.working.at_work.load(SeqCst);
         worker == 0 || worker == me()
     }
@@ -300,9 +287,12 @@ pub(super) struct Turn<'a> {
     file: &'a File,
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, feature = "controller"))]
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
+        #[cfg(feature = "controller")]
+        self.behind.leases.off.sync(true);
+        #[cfg(debug_assertions)]
         self.file.holder.store(0, SeqCst);
     }
 }
@@ -361,6 +351,25 @@ impl AtWork {
                 drop(self.store.turn_of(at));
             }
         }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn apply_pinned(&self, watched: bool, gen: u64) -> bool {
+        drop(self.store.turn_of(self.file));
+        let mut ok = true;
+        for at in (0..self.store.files.len()).filter(|&at| at != self.file) {
+            let f = &self.store.files[at];
+            let (h, p, o) = (&f.shown.hands, &f.progress, &f.shared.off_min_gen);
+            let pend = || h.waits() || p.applied.load(Acquire) < p.taken.load(SeqCst);
+            let pre = || (1..=gen).contains(&o.load(Acquire)) && pend();
+            if pre() {
+                self.store.try_apply(at);
+                ok &= !pre();
+            } else if watched && f.shown.watched.load(SeqCst) {
+                drop(self.store.turn_of(at));
+            }
+        }
+        ok
     }
 
     /// With no watch the mark comes first; with one the turn does, and the mark is written under
@@ -493,6 +502,8 @@ pub(super) struct Files {
     files: Box<[File]>,
     restores: RwLock<()>,
     faults: AtomicU64,
+    #[cfg(feature = "controller")]
+    pub(super) cross: Cross,
 }
 
 impl Files {
@@ -501,6 +512,8 @@ impl Files {
             files: Box::new([File::new(leases, None)]),
             restores: RwLock::new(()),
             faults: AtomicU64::new(0),
+            #[cfg(feature = "controller")]
+            cross: Cross::default(),
         }
     }
 
@@ -511,24 +524,16 @@ impl Files {
             DecisionSlot::COUNT
         );
         let names = 0..=u8::MAX;
-        let files: Box<[File]> = names
+        let files = names
             .take(deciders.max(1))
-            .map(|number| {
-                let mut file = File::new(leases(), Some(DecisionSlot::new(number)));
-                #[cfg(feature = "controller")]
-                if deciders > 1 {
-                    let waiting = Arc::new(Waiting::default());
-                    file.turn.get_mut().leases.waiting = Some(Arc::clone(&waiting));
-                    file.waiting = Some(waiting);
-                }
-                let _ = &mut file;
-                file
-            })
+            .map(|number| File::new(leases(), Some(DecisionSlot::new(number))))
             .collect();
         Self {
             files,
             restores: RwLock::new(()),
             faults: AtomicU64::new(before.faults.load(Relaxed)),
+            #[cfg(feature = "controller")]
+            cross: Cross::default(),
         }
     }
 }
@@ -708,7 +713,7 @@ impl MemoryStore {
             }
             if file.may_act() {
                 if let Some(mut turn) = file.try_take().filter(|_| !reached(limit)) {
-                    self.apply_frames(at, &mut turn, |taken| taken >= limit, None);
+                    self.apply_frames(at, &mut turn, |taken| taken >= limit);
                 }
             }
             through &= reached(capture());
@@ -774,25 +779,22 @@ impl MemoryStore {
 
     /// `false` where another thread is at work: what waits is that thread's to apply.
     pub(super) fn applied(&self, at: usize, turn: &mut Turn<'_>) -> bool {
-        self.apply_frames(at, turn, |_| false, None).0
+        self.apply_frames(at, turn, |_| false)
     }
 
     #[inline(always)]
-    pub(super) fn apply_frames(
+    fn apply_frames(
         &self,
         at: usize,
         turn: &mut Turn<'_>,
         reached_mark: impl Fn(u64) -> bool,
-        target: Option<(GatewayId, u64)>,
-    ) -> (bool, bool) {
+    ) -> bool {
         if !self.files[at].may_act() {
-            return (false, false);
+            return false;
         }
         let Behind { leases, ring } = &mut *turn.behind;
         let progress = &self.files[at].progress;
         let mut one = OneLoad::default();
-        let mut ended = false;
-        let _ = (target, &mut ended);
         while ring.waits() {
             // Counted before the pop: a frame out of the ring is never missing from the count.
             let taken = progress.taken.load(Relaxed) + 1;
@@ -808,58 +810,38 @@ impl MemoryStore {
                 Entry::TakenBack(issue, reason) => {
                     self.apply_taken_back(at, leases, key, issue, reason, &mut one);
                 }
-                #[cfg(feature = "controller")]
-                Entry::AbandonWaiting => {
-                    let waits = leases
-                        .records
-                        .get(&key)
-                        .is_some_and(|held| leases.waits(&key, held));
-                    if let Some(found) = waits.then(|| leases.abandon(&key)).flatten() {
-                        self.tell_abandoned(at, one.world(self), &found);
-                        ended |= target == Some((found.record.gateway, found.record.request));
-                    }
-                }
             }
             progress.applied.store(taken, Release);
+            #[cfg(feature = "controller")]
+            leases.off.sync(true);
             if reached_mark(taken) {
                 break;
             }
         }
-        (true, ended)
-    }
-
-    #[cfg(feature = "controller")]
-    #[cold]
-    pub(super) fn hand_abandon_waiting(
-        &self,
-        at: usize,
-        key: (GatewayId, u64),
-        lease: LeaseId,
-    ) -> super::AskedAgain {
-        use super::AskedAgain::{Missing, Pending};
-        let file = &self.files[at];
-        let Some(waiting) = file.waiting.as_deref() else {
-            return Missing;
-        };
-        let frame = (key.0, lease, Entry::AbandonWaiting);
-        if waiting.set_queued(key, lease, true) == Some(true)
-            && file.shown.hands.write(frame).is_err()
-        {
-            waiting.set_queued(key, lease, false);
-            return Pending;
-        }
-        fence(SeqCst);
-        if let Some(turn) = file.may_act().then(|| file.try_take()).flatten() {
-            let outcome = self.asked_again_in(at, turn, key);
-            if outcome != Pending {
-                return outcome;
+        #[cfg(feature = "controller")]
+        while !ring.waits() && self.files[at].shared.has_abandons.load(Acquire) != 0 {
+            let (s, c) = (&self.files[at].shared, &self.files.cross);
+            let mut q = s.abandons.lock();
+            if q[0].is_empty() {
+                break;
             }
+            q[1] = std::mem::take(&mut q[0]);
+            let items = q[1].clone();
+            drop(q);
+            for r in &items {
+                r.2.fetch_or(self.end_retry(at, leases, r.0, &mut one), Release);
+                if r.1.fetch_sub(1, AcqRel) == 1 {
+                    let f = r.2.load(Acquire);
+                    (f & 2 == 0).then(|| c.deferred_again.get().inspect(|cb| cb(f & 1 != 0)));
+                    r.2.fetch_or(4, Release);
+                }
+            }
+            let mut q = s.abandons.lock();
+            q[1].clear();
+            s.has_abandons.fetch_sub(items.len(), Release);
+            c.pending_abandons.fetch_sub(items.len(), Release);
         }
-        if waiting.find(key).is_some() {
-            Pending
-        } else {
-            Missing
-        }
+        true
     }
 
     /// A hand pushes, fences and reads the mark; a leaver clears it, fences and reads the ring
@@ -994,6 +976,80 @@ impl MemoryStore {
             }
             Said::Completed(_) | Said::Released(..) => leases.forgotten(&key),
         }
+    }
+}
+
+#[cfg(feature = "controller")]
+impl MemoryStore {
+    fn try_apply(&self, at: usize) {
+        let f = &self.files[at];
+        if let Some(mut t) = f.may_act().then(|| f.try_take()).flatten() {
+            self.applied(at, &mut t);
+        }
+    }
+
+    fn end_retry(&self, at: usize, l: &mut Leases, a: Ask, o: &mut OneLoad) -> usize {
+        let tell = |f: &Sides| self.tell_abandoned(at, o.world(self), f);
+        l.end_asked_again(a)
+            .map_or(2, |f| usize::from(f.inspect(tell).is_some()))
+    }
+
+    pub(crate) fn count_asked_again(&self, count: impl Fn(bool) + Send + Sync + 'static) {
+        let _ = self.files.cross.deferred_again.set(Box::new(count));
+    }
+
+    #[cold]
+    pub(crate) fn asked_again(&self, ask: Ask) -> Result<Option<bool>, ()> {
+        let check = |at, mut t: Turn<'_>, lim| {
+            self.applied(at, &mut t)
+                .then(|| self.end_retry(at, &mut t, (ask.0, ask.1, lim), &mut OneLoad::default()))
+        };
+        let own = self.acting();
+        if check(own, self.files[own].take(), u64::MAX) == Some(1) {
+            return Ok(Some(true));
+        }
+        let mut busy = Vec::new();
+        let c = &self.files.cross;
+        if ask.2 == u64::MAX || c.active.load(Acquire) {
+            for at in (0..self.files.len()).filter(|&at| at != own) {
+                let f = &self.files[at];
+                let got = f.may_act().then(|| f.try_take()).flatten();
+                match got.and_then(|t| check(at, t, ask.2)) {
+                    Some(0) => {}
+                    Some(1) => return Ok(Some(true)),
+                    Some(_) => return Err(()),
+                    None => busy.push(at),
+                }
+            }
+        }
+        if busy.is_empty() {
+            return Ok(Some(false));
+        }
+        let r = Arc::new((ask, AtomicUsize::new(busy.len()), AtomicUsize::new(0)));
+        c.pending_abandons.fetch_add(busy.len(), SeqCst);
+        for &at in &busy {
+            let s = &self.files[at].shared;
+            let mut q = s.abandons.lock();
+            q[0].push(Arc::clone(&r));
+            s.has_abandons.fetch_add(1, SeqCst);
+        }
+        fence(SeqCst);
+        busy.into_iter().for_each(|at| self.try_apply(at));
+        (r.2.load(Acquire) & 6 == 4).then_some(None).ok_or(())
+    }
+
+    pub(crate) fn abandon_pending(&self, gw: GatewayId, req: u64) -> bool {
+        self.files.cross.pending_abandons.load(Acquire) != 0
+            && (0..self.files.len()).any(|at| {
+                let s = &self.files[at].shared;
+                s.has_abandons.load(Acquire) != 0 && {
+                    self.try_apply(at);
+                    let (q, k) = (s.abandons.lock(), (gw, req));
+                    q.iter()
+                        .flatten()
+                        .any(|r| (r.0 .0, r.0 .1) == k && r.2.load(Acquire) & 4 == 0)
+                }
+            })
     }
 }
 

@@ -1,6 +1,6 @@
 //! The decision slots: the threads the controller's decisions run on, each behind one bounded
-//! queue; requests shard by gateway and request ID, or by model under a report-sensitive stage
-//! or lease-dependent admission, and decode calls follow their lease's file.
+//! queue; requests shard by gateway and request ID, or by model under a report-sensitive stage,
+//! lease-dependent admission, or sessions rule, and decode calls follow their lease's file.
 
 use std::{
     array, io, mem,
@@ -40,7 +40,7 @@ use crate::{
         decision_engine::{DecisionRefused, DecodeRefused},
         decision_slot::DecisionSlot,
         explain::{DecisionRecord, SampleCount, Samples},
-        framework::{release, Engine},
+        framework::{release, Binding, Engine},
         in_process::{self, Asker},
         view::{fingerprint, Phase},
     },
@@ -49,8 +49,7 @@ use crate::{
         proto::{self, busy::Reason},
     },
     store::{
-        memory::AskedAgain, AtWork, DecodeIssue, GatewayId, Hand, LeaseRefused, LookOutcome,
-        MemoryStore, StoreSnapshot,
+        AtWork, DecodeIssue, GatewayId, Hand, LeaseRefused, LookOutcome, MemoryStore, StoreSnapshot,
     },
     tracking::lease::{Lease, LeaseId, ReleaseReason, DISPATCH_TTL},
     worker_host::{Members, Objects},
@@ -283,28 +282,30 @@ pub(crate) fn shard_of(gateway: GatewayId, request_id: &[u8], deciders: usize) -
     Draw::new(fingerprint(request_id) ^ gateway.0).below(deciders)
 }
 
-fn affinity(engine: &Engine, request: &Checked) -> (bool, bool) {
-    let model = request.model();
-    let admitted = engine.admitted();
-    let cap = engine.needs().session_in_flight;
-    let check = |phase| {
-        let admits = admitted.is_some_and(|on| {
-            (on.has_load_limits() && engine.admission_for(model, phase).is_some())
-                || (on.trues_up() && engine.admits_for(model, phase))
-        }) || (cap && engine.needs_for(model, phase).session_in_flight);
-        (engine.refuses_by_reports(model, phase), admits)
-    };
-    let (mut r, mut a) = check(request.phase());
-    if request.phase() == Phase::Prefill {
-        for phase in [Phase::Decode, Phase::Encode] {
-            if phase == Phase::Encode && !request.carries_items() {
-                continue;
-            }
-            let (pr, pa) = check(phase);
-            (r, a) = (r || pr, a || pa);
+fn route_slot(e: &Engine, req: &Checked, gw: GatewayId, n: usize) -> (bool, bool, usize) {
+    let (m, adm, needs, ph) = (req.model(), e.admitted(), e.needs(), req.phase());
+    let sc = needs.session_in_flight || needs.active_sessions;
+    let (lim, tr) = adm.map_or((false, false), |o| (o.has_load_limits(), o.trues_up()));
+    let has_s = |b: &Binding| b.sessions.is_some();
+    let u = |i| u32::try_from(i).unwrap_or(u32::MAX);
+    let at = |i| e.binding_at(u(i)).is_some_and(has_s);
+    let (mut r, mut a) = (false, false);
+    for p in [ph, Phase::Decode, Phase::Encode] {
+        if p != ph && (ph != Phase::Prefill || (p == Phase::Encode && !req.carries_items())) {
+            continue;
         }
+        let t = || e.matches_requests() && e.taker_places(m, p).any(at);
+        let k = sc.then(|| e.needs_for(m, p));
+        r |= e.refuses_by_reports(m, p);
+        a |= (e.needs_for_phase(p).headers && e.binding(m, p).map_or_else(t, has_s))
+            || (lim && e.admission_for(m, p).is_some())
+            || (tr && e.admits_for(m, p))
+            || k.is_some_and(|k| k.session_in_flight || k.active_sessions);
     }
-    (r, a)
+    if r || a {
+        return (r, a, decider_of(m, n));
+    }
+    (r, a, shard_of(gw, req.id(), n))
 }
 
 #[derive(Debug, Default)]
@@ -543,7 +544,7 @@ pub(crate) enum Refused {
 }
 
 pub(crate) struct DecisionSlots {
-    queues: Box<[SyncSender<Job>]>,
+    queues: Box<[SyncSender<(Job, u64)>]>,
     told: Arc<watch::Sender<bool>>,
     reads: Reads,
     shared: Arc<Shared>,
@@ -585,6 +586,7 @@ impl DecisionSlots {
                     faulted: false,
                     caught: false,
                     index,
+                    submitted_gen: u64::MAX,
                     marked: None,
                     shared: Arc::clone(&shared),
                     working: None,
@@ -593,6 +595,10 @@ impl DecisionSlots {
                 watched(index, &told, move || decider.run(&jobs)).map(|_running| queue)
             })
             .collect::<io::Result<_>>()?;
+        let counts = Arc::clone(&reads.counts);
+        reads.store.count_asked_again(move |ended| {
+            counts.again[usize::from(ended)].fetch_add(1, Ordering::Relaxed);
+        });
         Ok(Self {
             queues,
             told,
@@ -625,12 +631,9 @@ impl DecisionSlots {
             .max_by_key(|record| record.at)
     }
 
+    #[cfg(test)]
     pub(crate) fn of(&self, model: &str) -> usize {
         decider_of(model, self.queues.len())
-    }
-
-    pub(crate) fn shard_of(&self, gateway: GatewayId, request_id: &[u8]) -> usize {
-        shard_of(gateway, request_id, self.queues.len())
     }
 
     pub(crate) fn now(&self) -> Instant {
@@ -649,29 +652,26 @@ impl DecisionSlots {
         &self.reads.counts
     }
 
-    /// A decode call goes to its lease's file, a report-sensitive stage or lease-dependent admission
-    /// to its model's decider, else the `(gateway, request_id)` shard; `Some` is the request back.
+    /// A decode call goes to its lease's file, a report-sensitive stage, lease-dependent admission,
+    /// or sessions rule to its model's decider, else `(gateway, request_id)`; `Some` is the job back.
     pub(crate) fn submit(&self, job: Job) -> Option<(Refused, Job)> {
         let home = job.request.decode_of().and_then(|lease| {
             let file = self.reads.store.file_of(lease);
             self.queues.get(file)
         });
-        let queue = home.unwrap_or_else(|| {
-            let pinned = self.queues.len() > 1
-                && self.reads.store.deciding(|world| {
-                    affinity(world.spec().engine(), &job.request) != (false, false)
-                });
-            let slot = if pinned {
-                self.of(job.request.model())
-            } else {
-                self.shard_of(job.gateway, job.request.id())
-            };
-            &self.queues[slot]
-        });
-        match queue.try_send(job) {
+        let n = self.queues.len();
+        let (queue, gen) = match home {
+            Some(q) => (q, u64::MAX),
+            None if n > 1 => self.reads.store.deciding(|w| {
+                let s = route_slot(w.spec().engine(), &job.request, job.gateway, n).2;
+                (&self.queues[s], w.spec().generation())
+            }),
+            None => (&self.queues[0], u64::MAX),
+        };
+        match queue.try_send((job, gen)) {
             Ok(()) => None,
-            Err(TrySendError::Full(job)) => Some((Refused::Full, job)),
-            Err(TrySendError::Disconnected(job)) => Some((Refused::Gone, job)),
+            Err(TrySendError::Full((job, _))) => Some((Refused::Full, job)),
+            Err(TrySendError::Disconnected((job, _))) => Some((Refused::Gone, job)),
         }
     }
 }
@@ -699,6 +699,7 @@ struct Deciding {
     faulted: bool,
     caught: bool,
     index: usize,
+    submitted_gen: u64,
     marked: Option<u64>,
     shared: Arc<Shared>,
     working: Option<AtWork>,
@@ -706,9 +707,9 @@ struct Deciding {
 }
 
 impl Deciding {
-    fn run(mut self, jobs: &Receiver<Job>) {
+    fn run(mut self, jobs: &Receiver<(Job, u64)>) {
         loop {
-            let job = match jobs.try_recv() {
+            let (job, submitted_gen) = match jobs.try_recv() {
                 Ok(job) => job,
                 Err(TryRecvError::Disconnected) => break,
                 Err(TryRecvError::Empty) => {
@@ -729,6 +730,7 @@ impl Deciding {
                 received,
                 answers,
             } = job;
+            self.submitted_gen = submitted_gen;
             let answer = self.answer(request, gateway, received);
             if let Err(refused) = answers.try_send(answer) {
                 self.reads.counts.record_unsent(&refused);
@@ -741,16 +743,22 @@ impl Deciding {
         self.rest();
     }
 
-    fn wait(&mut self, jobs: &Receiver<Job>) -> Option<Job> {
+    fn wait(&mut self, jobs: &Receiver<(Job, u64)>) -> Option<(Job, u64)> {
         // A store's files are laid where it is built, so this count never changes under a decider.
         if self.reads.store.decision_slots() == 1 {
             self.rest();
             return jobs.recv().ok();
         }
-        self.wait_by(|within| match within {
-            Some(period) => jobs.recv_timeout(period),
-            None => jobs.recv().map_err(RecvTimeoutError::from),
+        let mut gen = u64::MAX;
+        self.wait_by(|within| {
+            let (job, g) = match within {
+                Some(period) => jobs.recv_timeout(period),
+                None => jobs.recv().map_err(RecvTimeoutError::from),
+            }?;
+            gen = g;
+            Ok(job)
         })
+        .map(|job| (job, gen))
     }
 
     fn wait_by(
@@ -960,14 +968,16 @@ impl Deciding {
     }
 
     #[cold]
-    fn asked_again(&self, request: &Checked, gateway: GatewayId) -> Result<(), Reason> {
+    fn asked_again(&self, req: &Checked, gw: GatewayId) -> Result<(), Reason> {
         let Reads { store, counts, .. } = &self.reads;
-        let ended = match store.asked_again(gateway, fingerprint(request.id())) {
-            AskedAgain::Ended => 1,
-            AskedAgain::Missing => 0,
-            AskedAgain::Pending => return Err(Reason::Unspecified),
-        };
-        counts.again[ended].fetch_add(1, Ordering::Relaxed);
+        let n = store.decision_slots();
+        if n > 1 && store.deciding(|w| route_slot(w.spec().engine(), req, gw, n).2 != self.index) {
+            return Err(Reason::Unspecified);
+        }
+        let res = store.asked_again((gw, fingerprint(req.id()), self.submitted_gen));
+        if let Some(ended) = res.map_err(|()| Reason::Unspecified)? {
+            counts.again[usize::from(ended)].fetch_add(1, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -1021,25 +1031,20 @@ impl Deciding {
         let (frames, own) = (&mut self.frames, counts.part(self.index));
         let caught = &mut self.caught;
         let loads = self.loads.newest();
-        let slot = self.index;
+        let (slot, n) = (self.index, store.decision_slots());
+        let non_dec = request.decode_of().is_none();
         let mut order = |world: &StoreSnapshot| {
-            let stages = world.spec().engine();
-            let (reports, admits) = affinity(stages, request);
-            let deciders = store.decision_slots();
-            if deciders > 1
-                && request.decode_of().is_none()
-                && (reports || admits)
-                && decider_of(request.model(), deciders) != slot
+            let (stages, gen) = (world.spec().engine(), world.spec().generation());
+            let (r, a, expected) = route_slot(stages, request, gateway, n);
+            if (n > 1 && non_dec && expected != slot)
+                || ((r || a) && taken.place.is_some_and(|w| !w.apply_pinned(!r, gen)))
+                || (non_dec && store.abandon_pending(gateway, fingerprint(request.id())))
             {
                 return Err(Reason::Unspecified);
             }
-            if let Some(at_work) = taken.place.filter(|_| !reports && admits) {
-                at_work.apply_waiting();
-            }
-            let _pending = (!matches!(entry, Entry::Decode(_)))
-                .then(|| stages.admitted())
-                .flatten()
-                .map(|admitted| admitted.pending_booking());
+            let _off = (n > 1 && non_dec && decider_of(request.model(), n) != slot)
+                .then(|| store.off_owner_scope());
+            let _pending = non_dec.then(|| stages.admitted().map(|a| a.pending_booking()));
             // The lease is filed and the stages notified before the read that lets the answer
             // leave, so that read judges both.
             let engine = match entry {
@@ -1065,7 +1070,7 @@ impl Deciding {
                     decode_alone(store, world, objects, &taken, term, theirs, caught)
                 }
             };
-            drop(_pending);
+            drop((_pending, _off));
             // The answer leaves under the term it was made under, or `Busy` does. Read before
             // propagating an engine refusal so its time includes the engine.
             let handed = clock();

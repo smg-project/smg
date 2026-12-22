@@ -263,8 +263,8 @@ struct Cli {
 
     /// Deciding threads, from 1 to 256, each behind a queue of 128
     /// requests, sharded by gateway and request ID (or by model under a
-    /// report-sensitive stage or lease-dependent admission). Default: one
-    /// a CPU, eight at most
+    /// report-sensitive stage, lease-dependent admission, or sessions rule).
+    /// Default: one a CPU, eight at most
     #[arg(long, default_value_t = default_decide_shards(), value_parser = clap::value_parser!(u16).range(1..=256), help_heading = "Runtime")]
     decide_shards: u16,
 

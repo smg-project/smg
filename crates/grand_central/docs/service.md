@@ -177,7 +177,7 @@ Choose exactly one of `--spec-file` and `--spec-store`.
 |---|---|---|
 | `--shutdown-settle-secs` | 5 | The settle window, in seconds. At most half of the grace period. |
 | `--shutdown-grace-period-secs` | 30 | The grace period, in seconds. It is positive and includes the settle window. |
-| `--decide-shards` | available parallelism, at most 8 | From 1 to 256, each with room for 128 jobs. Requests shard by gateway and request ID, or by model under report-sensitive stages or lease-dependent admissions; decodes follow leases. |
+| `--decide-shards` | available parallelism, at most 8 | From 1 to 256, each holding 128 jobs. Requests shard by gateway and request ID, or by model under report-sensitive stages, lease-dependent admissions, or sessions rules; decodes follow leases. |
 | `--runtime-worker-threads` | the async runtime's default | From 1 to 4096 when set. |
 | `--log-level` | `info` | Also accepts `debug`, `warn` and `error`. |
 | `--log-json` | off | Write logs as JSON. Text output is the default. |

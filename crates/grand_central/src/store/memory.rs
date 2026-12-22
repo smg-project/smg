@@ -1,3 +1,5 @@
+#[cfg(feature = "controller")]
+use std::sync::atomic::Ordering::Release;
 use std::{
     collections::{HashMap, VecDeque},
     mem,
@@ -672,6 +674,8 @@ impl MemoryStore {
             let (world, before) = writer.apply(spec)?;
             #[cfg(test)]
             seam::turned();
+            #[cfg(feature = "controller")]
+            (standing > 0).then(|| self.files.cross.active.store(true, Release));
             writer.replaced(self.world.swap(world));
             drop(loads);
             let shown = self.world.load();
@@ -1549,7 +1553,7 @@ struct Leases {
     #[cfg(feature = "controller")]
     in_flight: FxHashMap<GatewayId, u32>,
     #[cfg(feature = "controller")]
-    waiting: Option<Arc<turn::Waiting>>,
+    off: turn::OffOwner,
 }
 
 #[cfg(feature = "controller")]
@@ -1602,6 +1606,8 @@ struct Held {
     booked: Option<Count>,
     decode: u32,
     keyed: bool,
+    #[cfg(feature = "controller")]
+    off_owner: u8,
 }
 
 struct FiledDecode {
@@ -1915,7 +1921,7 @@ impl Leases {
             #[cfg(feature = "controller")]
             in_flight: FxHashMap::with_capacity_and_hasher(GATEWAYS_LAID, Default::default()),
             #[cfg(feature = "controller")]
-            waiting: None,
+            off: turn::OffOwner::default(),
         }
     }
 
@@ -1992,11 +1998,15 @@ impl Leases {
         let decoding = side.as_ref().is_some_and(|side| side.side.state.is_live());
         let flies = record.state.is_live() || decoding;
         let decode = side.map_or(0, |side| self.decodes.put(key, side));
+        #[cfg(feature = "controller")]
+        self.off.add(0);
         let held = Held {
             record,
             booked,
             decode,
             keyed,
+            #[cfg(feature = "controller")]
+            off_owner: 2,
         };
         self.records.insert(key, held);
         self.flown(key.0, false, flies);
@@ -2006,10 +2016,6 @@ impl Leases {
         let issued = record.state.is_issued() || decode.is_some_and(|side| side.state.is_issued());
         if issued {
             self.queue(record.dispatch_deadline, key);
-            #[cfg(feature = "controller")]
-            if let Some(waiting) = &self.waiting {
-                waiting.insert((key.0, record.request), key.1);
-            }
         }
     }
 
@@ -2066,7 +2072,6 @@ impl Leases {
         if let Some(booked) = decode.booked.take() {
             free(booked.as_ref(), side_key);
         }
-        unwait_pair(self.waiting.as_deref(), *key, &found, held, decode);
         if !flies {
             let held = entry.remove();
             self.gone(held, key, |_, _| ());
@@ -2150,11 +2155,7 @@ impl Leases {
             None
         };
         #[cfg(feature = "controller")]
-        if let Some(w) = self.waiting.as_deref().filter(|_| {
-            held.record.state.is_issued() || decode.as_ref().is_some_and(|s| s.state.is_issued())
-        }) {
-            w.remove((key.0, held.record.request), key.1);
-        }
+        self.off.del(held.off_owner, held.record.lease.generation);
         let decoding = decode.as_ref().is_some_and(|side| side.state.is_live());
         self.flown(key.0, held.record.state.is_live() || decoding, false);
         shape(held, decode)
@@ -2217,8 +2218,6 @@ impl Leases {
                     was,
                     held.record.state.is_live() || decode.side.state.is_live(),
                 );
-                #[cfg(feature = "controller")]
-                unwait_pair(self.waiting.as_deref(), *key, &found, held, decode);
             }
             self.flown(key.0, flight.0, flight.1);
             return Some(found);
@@ -2227,10 +2226,6 @@ impl Leases {
             return Some(found);
         }
         held.record.state = LeaseState::Dispatched { at };
-        #[cfg(feature = "controller")]
-        if let Some(w) = &self.waiting {
-            w.remove((key.0, held.record.request), key.1);
-        }
         let Some((target, _)) = held.record.target_at(dispatch.target_index) else {
             #[cfg(feature = "controller")]
             held.record.untaken_at(dispatch.target_index);
@@ -2473,8 +2468,6 @@ impl Leases {
             free(booked.as_ref(), side_key);
         }
         let flies = held.record.state.is_live() || decode.side.state.is_live();
-        #[cfg(feature = "controller")]
-        unwait_pair(self.waiting.as_deref(), *key, &found, held, decode);
         if !flies {
             // The pass's mark, read before the side's slot leaves: what the
             // file remembers of the lease takes this end.
@@ -2616,7 +2609,8 @@ impl Leases {
     }
 
     #[cfg(feature = "controller")]
-    fn end_asked_again(&mut self, gateway: GatewayId, request: u64) -> Option<Sides> {
+    pub(super) fn end_asked_again(&mut self, a: turn::Ask) -> Result<Option<Sides>, ()> {
+        let (gateway, request, max) = a;
         let waits = |key: &Key| {
             key.0 == gateway
                 && self
@@ -2624,35 +2618,30 @@ impl Leases {
                     .get(key)
                     .is_some_and(|held| held.record.request == request && self.waits(key, held))
         };
-        let key = self.due.iter().map(|&(_, key)| key).find(waits)?;
-        self.abandon(&key)
-    }
-}
-
-#[cfg(feature = "controller")]
-#[inline(always)]
-fn unwait_pair(
-    waiting: Option<&turn::Waiting>,
-    (gateway, lease): Key,
-    before: &Sides,
-    held: &Held,
-    decode: &FiledDecode,
-) {
-    let was = before.record.state.is_issued() || before.decode.is_some_and(|s| s.state.is_issued());
-    let now = held.record.state.is_issued() || decode.side.state.is_issued();
-    if was && !now {
-        if let Some(waiting) = waiting {
-            waiting.remove((gateway, before.record.request), lease);
+        let (d, r) = (&self.due, &self.records);
+        if d.iter()
+            .any(|&(_, k)| waits(&k) && r[&k].record.lease.generation > max)
+        {
+            return Err(());
         }
+        let key = self.due.iter().map(|&(_, key)| key).find(waits);
+        Ok(key.and_then(|key| self.abandon(&key)))
     }
 }
 
 #[cfg(feature = "controller")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AskedAgain {
-    Ended,
-    Missing,
-    Pending,
+thread_local! {
+    static OFF_OWNER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "controller")]
+pub(crate) struct OffOwnerGuard(usize);
+
+#[cfg(feature = "controller")]
+impl Drop for OffOwnerGuard {
+    fn drop(&mut self) {
+        OFF_OWNER.set(self.0);
+    }
 }
 
 fn marked(record: &mut LeaseRecord, booked: Option<Count>, pair: &Paired) -> Option<Count> {
@@ -2849,6 +2838,8 @@ impl MemoryStore {
         }
         let booked = marked(&mut record, booked, &pair);
         let side = pair.map(|(side, booked)| FiledDecode::laid(side, booked, said));
+        #[cfg(feature = "controller")]
+        let off_owner = u8::from(OFF_OWNER.get() == std::ptr::from_ref(self).addr());
         let on_file = &mut *leases;
         let key = loop {
             record.lease.id = on_file.mint(&self.blocks, file).ok_or(unminted)?;
@@ -2857,11 +2848,15 @@ impl MemoryStore {
             if let Entry::Vacant(entry) = on_file.records.entry(key) {
                 book_laid(&record, booked.as_deref(), side.as_ref(), keyed);
                 let decode = side.map_or(0, |side| on_file.decodes.lay(key, side));
+                #[cfg(feature = "controller")]
+                (off_owner != 0).then(|| on_file.off.add(record.lease.generation));
                 entry.insert(Held {
                     record,
                     booked,
                     decode,
                     keyed,
+                    #[cfg(feature = "controller")]
+                    off_owner,
                 });
                 break key;
             }
@@ -2887,54 +2882,11 @@ impl MemoryStore {
     }
 
     #[cfg(feature = "controller")]
-    #[cold]
-    pub(crate) fn asked_again(&self, gateway: GatewayId, request: u64) -> AskedAgain {
-        let (own, key) = (self.acting(), (gateway, request));
-        if self.asked_again_in(own, self.files[own].take(), key) == AskedAgain::Ended {
-            return AskedAgain::Ended;
-        }
-        for at in (0..self.files.len()).filter(|&at| at != own) {
-            let Some(lease) = self.files[at].waiting.as_deref().and_then(|w| w.find(key)) else {
-                continue;
-            };
-            let outcome = match self.files[at]
-                .may_act()
-                .then(|| self.files[at].try_take())
-                .flatten()
-                .map_or(AskedAgain::Pending, |t| self.asked_again_in(at, t, key))
-            {
-                AskedAgain::Pending => self.hand_abandon_waiting(at, key, lease),
-                other => other,
-            };
-            if outcome != AskedAgain::Missing {
-                return outcome;
-            }
-        }
-        AskedAgain::Missing
+    pub(crate) fn off_owner_scope(&self) -> OffOwnerGuard {
+        OffOwnerGuard(OFF_OWNER.replace(std::ptr::from_ref(self).addr()))
     }
 
-    #[cfg(feature = "controller")]
-    #[cold]
-    fn asked_again_in(
-        &self,
-        at: usize,
-        mut leases: turn::Turn<'_>,
-        key: (GatewayId, u64),
-    ) -> AskedAgain {
-        match self.apply_frames(at, &mut leases, |_| false, Some(key)) {
-            (false, _) => return AskedAgain::Pending,
-            (true, true) => return AskedAgain::Ended,
-            (true, false) => {}
-        }
-        let Some(found) = leases.end_asked_again(key.0, key.1) else {
-            return AskedAgain::Missing;
-        };
-        let mut one = turn::OneLoad::default();
-        self.tell_abandoned(at, one.world(self), &found);
-        AskedAgain::Ended
-    }
-
-    fn tell_abandoned(&self, at: usize, world: &StoreSnapshot, found: &Sides) {
+    pub(super) fn tell_abandoned(&self, at: usize, world: &StoreSnapshot, found: &Sides) {
         let abandoned = |side| Said::Released(side, ReleaseReason::Abandoned);
         if found.decode.is_none() {
             let (record, decode) = (left(found.record), None);
@@ -3264,11 +3216,14 @@ impl MemoryStore {
             }
             held += leases.of(gateway).len();
         }
+        #[cfg(feature = "controller")]
+        self.files.cross.active.store(true, Release);
         held
     }
 
     #[cfg(feature = "controller")]
     pub(crate) fn remember(&self, page: Sides, sent: [bool; 2], now: Instant) -> Listed {
+        self.files.cross.active.store(true, Release);
         let (record, [sent_own, sent_decode]) = (page.record, sent);
         let (id, files) = (record.lease.id, self.files.len());
         let mut at = self.file_of(id);
