@@ -212,13 +212,9 @@ impl<'a> Live<'a> {
     }
 
     #[must_use]
-    pub(crate) fn judged_by(
-        mut self,
-        role: Role,
-        verdicts: Option<&'a impl WorkerVerdict>,
-    ) -> Self {
+    pub(crate) fn judged_by(mut self, role: Role, verdicts: Option<&'a dyn WorkerVerdict>) -> Self {
         self.role = role;
-        self.verdicts = verdicts.map(|v| v as &dyn WorkerVerdict);
+        self.verdicts = verdicts;
         self
     }
 

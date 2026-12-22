@@ -120,7 +120,16 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         let default = WorkerKeyCheck::default();
         let previous = worker.as_any().downcast_ref::<BasicWorker>();
         let policy = previous.map_or(&default, |worker| &worker.key_check);
-        policy.check(&worker.metadata().spec, *worker.connection_mode(), key)
+        let supports_tls = worker
+            .engine_connector()
+            .or_else(D::default_connector)
+            .is_some_and(|connector| connector.supports_tls());
+        policy.check_with_tls(
+            &worker.metadata().spec,
+            *worker.connection_mode(),
+            key,
+            supports_tls,
+        )
     }
 
     /// A builder holding a live worker's spec, resolved settings, HTTP client and current status,
@@ -431,7 +440,12 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
 
         use tokio::sync::OnceCell;
 
-        self.key_check.validate(&mut self.spec);
+        let candidate_connector = self.engine_connector.or_else(D::default_connector);
+        let supports_tls = candidate_connector
+            .as_deref()
+            .is_some_and(EngineConnector::supports_tls);
+        self.key_check
+            .validate_with_tls(&mut self.spec, supports_tls);
 
         // An ipc:// ZMQ worker has no host, so bootstrap_host is not derived for it; host:port
         // parsing would warn and default to localhost.
@@ -463,7 +477,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         };
 
         let engine_connector = if self.key_check.result().is_ok() {
-            self.engine_connector.or_else(D::default_connector)
+            candidate_connector
         } else {
             self.engine_connection = None;
             self.shared_engine_connection = None;
@@ -506,6 +520,9 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         let metric_handles = Arc::new(WorkerHandles::new(metadata.spec.url.as_str()));
         let card_index = Arc::new(CardIndex::from_spec(metadata.spec.models.all()));
 
+        let runtime = Arc::new(WorkerRuntime::new(&metadata.spec.url, initial_status));
+        let engine_activity = ArcSwap::from(runtime.engine_activity());
+
         BasicWorker {
             grpc_dial: Default::default(),
             key_check: self.key_check,
@@ -514,7 +531,8 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
                 metadata.spec.kv_engine_id.clone().map(Arc::new),
             )),
             kv_engine_id_unconfirmed: Arc::new(AtomicBool::new(false)),
-            runtime: ArcSwap::from_pointee(WorkerRuntime::new(&metadata.spec.url, initial_status)),
+            runtime: ArcSwap::from(runtime),
+            engine_activity,
             circuit_breaker: ArcSwap::from_pointee(CircuitBreaker::with_config_and_label(
                 self.circuit_breaker_config,
                 metadata.spec.url.clone(),
@@ -527,6 +545,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             zmq_connect_started: Arc::new(AtomicBool::new(false)),
             zmq_connect_abort: Arc::new(ArcSwapOption::empty()),
             superseded: AtomicBool::new(false),
+            liveness_retired: Arc::new(AtomicBool::new(false)),
             reported_window: Default::default(),
             connect_signal_tx: self.connect_signal_tx,
             card_index,

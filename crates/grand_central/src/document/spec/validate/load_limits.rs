@@ -39,7 +39,7 @@ use crate::{
         framework::{
             admission::{
                 percent_of, put_out, Admitted, BandEntries, BandTerms, Hold, LoadLimitRule,
-                OwnLimit,
+                OwnLimit, RequestTerms,
             },
             limits::Limit,
         },
@@ -116,6 +116,7 @@ pub(super) fn admitted_of(
             let mut terms = Vec::with_capacity(load_limit.metrics.len());
             let mut signal_terms = Vec::new();
             let mut uncached = 0.0;
+            let mut request_terms = RequestTerms::default();
             for (place, metric) in load_limit.metrics.iter().enumerate() {
                 let (written, multiplier) = (metric.name.as_str(), metric.multiplier);
                 if written == AdmissionLoadLimit::UNCACHED_TOKENS {
@@ -124,6 +125,14 @@ pub(super) fn admitted_of(
                 }
                 if written == AdmissionLoadLimit::IN_FLIGHT {
                     terms.push((CostTerm::InFlight, multiplier));
+                    continue;
+                }
+                if written == AdmissionLoadLimit::REQUEST_PROMPT_TOKENS {
+                    request_terms.prompt = multiplier;
+                    continue;
+                }
+                if written == AdmissionLoadLimit::REQUEST_MAX_OUTPUT_TOKENS {
+                    request_terms.output = multiplier;
                     continue;
                 }
                 let at = At::new(format!("{}.metrics[{place}]", at.0));
@@ -212,6 +221,7 @@ pub(super) fn admitted_of(
                     .map(|(_, signal, multiplier)| (signal, multiplier))
                     .collect(),
                 capacity: own,
+                request_terms,
             });
         }
         let places = || named.iter().map(|(place, _)| *place);

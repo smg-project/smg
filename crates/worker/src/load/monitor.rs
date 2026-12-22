@@ -626,6 +626,8 @@ struct MergedPoll {
     added_pushed: bool,
     dropped_from_verdict: bool,
     replayed_push: bool,
+    pushed_ranks: Vec<i32>,
+    placeholder_observe: Vec<(i32, Instant)>,
 }
 
 #[derive(Clone, Default)]
@@ -635,6 +637,7 @@ struct PollMerge {
     revision: u64,
     freshness: Option<Arc<[Option<Instant>]>>,
     transient_window: bool,
+    placeholder_observe: Vec<(i32, Instant)>,
 }
 
 struct PolledWidth {
@@ -959,9 +962,19 @@ impl PushedFile {
         let transient = self.is_conflicting_remap_union(&load);
         if transient {
             self.exclude_superseded_remap_ranks(&mut load, None);
+            if let Some(at) = NewestSample::of(load.current_ranks()) {
+                load.sampled_at = Some(at);
+            }
         }
         let freshness = self.freshness_for(&load);
-        let outcome = LoadOutcome::report(Arc::new(load)).with_push(self.revision, freshness);
+        let mut observe = Vec::new();
+        for (row, sample) in load.loads.iter().zip(&self.samples) {
+            if !row.verdict_excluded && row.is_placeholder {
+                observe.extend(sample.observe_at.map(|obs| (row.dp_rank, obs)));
+            }
+        }
+        let outcome = LoadOutcome::report_with_observe(Arc::new(load), &observe)
+            .with_push(self.revision, freshness);
         Some(if transient {
             outcome.transient_window()
         } else {
@@ -1043,6 +1056,48 @@ impl PushedFile {
             ..Default::default()
         })
     }
+
+    fn sync_sampled_at(&mut self, fallback: Instant) {
+        let mut newest = NewestSample::default();
+        for (row, s) in self.report.loads.iter().zip(&self.samples) {
+            if !s.is_excluded() {
+                newest.note(row);
+            }
+        }
+        self.report.sampled_at = newest.get().or(Some(fallback));
+    }
+}
+
+/// Newest sample instant among current rows: reported ranks', else placeholders'.
+#[derive(Default)]
+struct NewestSample {
+    reported: Option<Instant>,
+    placeholder: Option<Instant>,
+}
+
+impl NewestSample {
+    fn note(&mut self, row: &SchedulerLoadSnapshot) {
+        if let Some(at) = row.sampled_at {
+            let slot = if row.is_placeholder {
+                &mut self.placeholder
+            } else {
+                &mut self.reported
+            };
+            *slot = Some(slot.map_or(at, |prev| prev.max(at)));
+        }
+    }
+
+    fn get(&self) -> Option<Instant> {
+        self.reported.or(self.placeholder)
+    }
+
+    fn of<'a>(rows: impl IntoIterator<Item = &'a SchedulerLoadSnapshot>) -> Option<Instant> {
+        let mut newest = Self::default();
+        for row in rows {
+            newest.note(row);
+        }
+        newest.get()
+    }
 }
 
 /// Width verification of one rank on the current load stream: `Unattested`
@@ -1110,6 +1165,7 @@ struct RankSample {
     unpublished: bool,
     used: Option<Instant>,
     total: Option<Instant>,
+    observe_at: Option<Instant>,
     excluded: Option<PollStamp>,
     pushed_width: usize,
     verification: RankVerification,
@@ -1162,6 +1218,7 @@ impl RankSample {
             unpublished: false,
             used: Some(at),
             total: Some(at),
+            observe_at: None,
             excluded: None,
             pushed_width,
             verification,
@@ -1409,9 +1466,14 @@ impl<G: Generation> WorkerMonitor<G> {
         } else {
             PUSHED_ONE_WAY_MARGIN
         };
-        let offset = record.age().saturating_add(margin);
+        let age = record.age();
+        let offset = age.saturating_add(margin);
         let sub = |base: Instant| base.checked_sub(offset).unwrap_or(base);
         let (sampled_at, fresh_at) = (sub(received_at.min(sent_by)), sub(received_at));
+        let observe_at = received_at
+            .checked_sub(age)
+            .unwrap_or(received_at)
+            .max(sampled_at);
         let url = worker.url();
         let runtime = worker.runtime_state();
         if let Some(state) = &runtime {
@@ -1512,6 +1574,10 @@ impl<G: Generation> WorkerMonitor<G> {
             if let Some(width) = advertised {
                 report.loads[at].is_placeholder = width == 0;
             }
+            stated.observe_at = report.loads[at]
+                .is_placeholder
+                .then_some(observe_at)
+                .filter(|&obs| obs != sampled_at);
             stated.verification = RankVerification::from_push(advertised);
             if file.pusher.dp_rank().is_none() {
                 file.coverage.observed |= rank_bit(dp_rank);
@@ -1533,8 +1599,8 @@ impl<G: Generation> WorkerMonitor<G> {
             }
         }
         file.sync_rank_count();
+        file.sync_sampled_at(sampled_at);
         let report = &mut file.report;
-        report.sampled_at = Some(sampled_at);
         report.timestamp.clear();
         file.next_completion = NEXT_POLL_COMPLETION.load(Ordering::Relaxed);
         file.revision = NEXT_PUSH_REVISION.fetch_add(1, Ordering::Relaxed);
@@ -1796,6 +1862,9 @@ impl<G: Generation> WorkerMonitor<G> {
         let mut pushed = 0;
         let mut replayed_push = true;
         let mut excluded = false;
+        let mut cutoff = NewestSample::default();
+        let mut pushed_ranks = Vec::new();
+        let mut placeholder_observe = Vec::new();
         file.retain_rows(|row, sample| {
             let rank = &row.dp_rank;
             let (newer, leaving) = match host {
@@ -1844,6 +1913,13 @@ impl<G: Generation> WorkerMonitor<G> {
             replayed_push &= sample.received.is_some() && !sample.unpublished;
             sample.unpublished = false;
             row.verdict_excluded = sample.is_excluded();
+            if !row.verdict_excluded {
+                cutoff.note(row);
+                pushed_ranks.push(row.dp_rank);
+                if row.is_placeholder {
+                    placeholder_observe.extend(sample.observe_at.map(|obs| (row.dp_rank, obs)));
+                }
+            }
             if let Some(i) = slot {
                 load.loads[i].clone_from(row);
             } else {
@@ -1912,6 +1988,7 @@ impl<G: Generation> WorkerMonitor<G> {
             );
         }
         file.sync_rank_count();
+        file.sync_sampled_at(received);
         let keep = file.rank_set().unwrap_or(0);
         let report = &mut file.report;
         if departed || authoritative {
@@ -1921,7 +1998,7 @@ impl<G: Generation> WorkerMonitor<G> {
         }
         if pushed > 0 {
             load.dp_rank_count_unverified = true;
-            load.sampled_at = Some(report.sampled_at.map_or(received, |at| at.min(received)));
+            load.sampled_at = Some(cutoff.get().map_or(received, |at| at.min(received)));
             for row in &mut load.loads {
                 row.sampled_at.get_or_insert(received);
             }
@@ -1938,6 +2015,8 @@ impl<G: Generation> WorkerMonitor<G> {
             added_pushed: !same_members,
             dropped_from_verdict: excluded || departed,
             replayed_push,
+            pushed_ranks,
+            placeholder_observe,
         }
     }
 
@@ -2069,8 +2148,9 @@ impl<G: Generation> WorkerMonitor<G> {
                     continue;
                 }
                 let load = Arc::new(load);
-                let mut report = LoadOutcome::report(Arc::clone(&load))
-                    .with_push(merge.revision, merge.freshness);
+                let mut report =
+                    LoadOutcome::report_with_observe(Arc::clone(&load), &merge.placeholder_observe)
+                        .with_push(merge.revision, merge.freshness);
                 if merge.transient_window {
                     report = report.transient_window();
                 }
@@ -2219,8 +2299,8 @@ impl<G: Generation> WorkerMonitor<G> {
                         {
                             load.dp_rank_count_unverified = false;
                         }
-                        let union_push = merged.added_pushed
-                            || (merged.pushed > 0 && merged.pushed == load.loads.len());
+                        let all_pushed = merged.pushed > 0 && merged.pushed == load.loads.len();
+                        let union_push = merged.added_pushed || all_pushed;
                         transient_window = union_push
                             && load.dp_rank_count_unverified
                             && file
@@ -2229,6 +2309,26 @@ impl<G: Generation> WorkerMonitor<G> {
                         if transient_window {
                             if let Some(file) = file.as_deref() {
                                 file.exclude_superseded_remap_ranks(load, Some((version, asked)));
+                                if all_pushed {
+                                    if let Some(at) = NewestSample::of(load.current_ranks()) {
+                                        load.sampled_at = Some(at);
+                                    }
+                                } else {
+                                    let mut cutoff = NewestSample::default();
+                                    let mut polled = false;
+                                    for row in load.current_ranks() {
+                                        if merged.pushed_ranks.contains(&row.dp_rank) {
+                                            cutoff.note(row);
+                                        } else {
+                                            polled = true;
+                                        }
+                                    }
+                                    load.sampled_at = Some(match cutoff.get() {
+                                        Some(at) if polled => at.min(sampled_at),
+                                        Some(at) => at,
+                                        None => sampled_at,
+                                    });
+                                }
                             }
                         }
                     }
@@ -2249,6 +2349,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 revision,
                 freshness,
                 transient_window,
+                placeholder_observe: std::mem::take(&mut merged.placeholder_observe),
             });
             let Some(load) = response.as_ref().filter(|load| !load.loads.is_empty()) else {
                 if let Some(classic) = &self.classic {
@@ -3464,6 +3565,12 @@ const LOAD_POLL_DEADLINE: Duration = Duration::from_secs(3);
 pub(super) const KEPT_REPORT_LIFE: Duration =
     Duration::from_secs(10 * LOAD_POLL_DEADLINE.as_secs());
 
+fn sweep_liveness_once<G: Generation>(registry: &WorkerRegistry<G>) {
+    for worker in registry.global_generation().members().iter() {
+        registry.with_current_worker(worker, || liveness::sweep(worker));
+    }
+}
+
 async fn liveness_sweep_loop<G: Generation>(monitor: Weak<WorkerMonitor<G>>) {
     let mut ticker = tokio::time::interval(liveness::SWEEP_INTERVAL);
     loop {
@@ -3471,9 +3578,7 @@ async fn liveness_sweep_loop<G: Generation>(monitor: Weak<WorkerMonitor<G>>) {
         let Some(monitor) = monitor.upgrade() else {
             return;
         };
-        for worker in monitor.worker_registry.global_generation().members().iter() {
-            liveness::sweep(worker);
-        }
+        sweep_liveness_once(&monitor.worker_registry);
     }
 }
 
@@ -9883,12 +9988,16 @@ mod native_loads_tests {
                 t0 + Duration::from_secs(1),
             );
             mon.flush_pushed();
-            let after_ph = mon.load_state.snapshot().get(w.url()).unwrap().clone();
+            let snap = mon.load_state.snapshot();
+            let (after_ph, ph_at) = snap.report(w.url()).unwrap();
+            let expected_ph = t0 + Duration::from_secs(1) - PUSHED_ONE_WAY_MARGIN;
+            assert_eq!(after_ph.sampled_at, Some(expected_ph), "{url}");
+            assert_eq!(ph_at, expected_ph, "{url}");
             assert!(!after_ph.lists_every_rank(), "{url}");
             assert_eq!(w.max_running_requests(), Some(128), "{url}");
             if old_mask.is_some() {
-                assert_eq!(rank_ids_of(&after_ph), [0], "{url}");
-                assert_eq!(shape(&after_ph), (1, 2, false), "{url}");
+                assert_eq!(rank_ids_of(after_ph), [0], "{url}");
+                assert_eq!(shape(after_ph), (1, 2, false), "{url}");
             } else {
                 let current_ids: Vec<i32> = after_ph.current_ranks().map(|r| r.dp_rank).collect();
                 let current_running: i32 =
