@@ -120,7 +120,9 @@ fn invalid_group_idx_is_rejected_without_dropping_ownership_or_main_blocks() {
 
     let mut live = crate::kv_state::LiveState::new();
     live.apply(&batches[0]);
-    assert_eq!(live.blocks(), 2);
+    // Hash 300 was removed on lane `max_valid + 1`, hash 302 is a nameless non-main store
+    // (skipped to match `Admission::GroupNameless`), leaving only main-lane hash 301.
+    assert_eq!(live.blocks(), 1);
 
     let main_store = with(
         with(store(&[400], None, &[1, 2, 3, 4]), "group_idx", json!(0)),
@@ -364,8 +366,9 @@ fn counts_debug_formats_nonzero_drop_reasons_by_name() {
     assert!(
         rendered_all.ends_with(
             "dropped: {\"unknown_type\": 1, \"unsupported_ownership\": 2, \
-             \"non_local_locality\": 3, \"unknown_medium\": 4, \"unaligned_blocks\": 5, \
-             \"self_referencing_hashes\": 6, \"placeholder\": 7, \"malformed\": 8} }"
+             \"non_local_locality\": 3, \"unknown_medium\": 4, \"non_main_attention_group\": 5, \
+             \"unaligned_blocks\": 6, \"self_referencing_hashes\": 7, \"placeholder\": 8, \
+             \"malformed\": 9} }"
         ),
         "{rendered_all}"
     );
