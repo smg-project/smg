@@ -229,6 +229,16 @@ impl QueueJob for Job {
             _ => None,
         }
     }
+
+    fn registers_fresh_identity(&self) -> bool {
+        matches!(
+            self,
+            Self::AddWorker {
+                registration_mode: WorkerRegistrationMode::CreateOnly,
+                ..
+            }
+        )
+    }
 }
 
 impl From<WorkerJob> for Job {
@@ -665,6 +675,12 @@ impl JobHost for AppContext {
                 // a live worker sends it. A startup or discovery registration
                 // is its own pass's to reconcile.
                 match outcome {
+                    Ok(_) => {
+                        if state.context.data.host_notes.registered_fresh_id {
+                            run.registered_fresh_id.store(true, Ordering::Relaxed);
+                        }
+                        outcome
+                    }
                     Err(failure) if create_only => {
                         if state.status == WorkflowStatus::Cancelled {
                             run.ended_by_delete.store(true, Ordering::Relaxed);

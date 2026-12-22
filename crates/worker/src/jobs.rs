@@ -209,6 +209,16 @@ impl QueueJob for WorkerJob {
             _ => None,
         }
     }
+
+    fn registers_fresh_identity(&self) -> bool {
+        matches!(
+            self,
+            Self::Add {
+                mode: WorkerRegistrationMode::CreateOnly,
+                ..
+            }
+        )
+    }
 }
 
 /// For a worker both pin, a pin that accepts any revision wins, then the later revision: a revision

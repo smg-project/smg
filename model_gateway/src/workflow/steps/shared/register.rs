@@ -126,16 +126,28 @@ fn check_batch(
     }
 }
 
+#[cfg(test)]
 fn register_worker(
     registry: &WorkerRegistry,
     worker: Arc<dyn Worker>,
     registration_mode: &WorkerRegistrationMode,
 ) -> WorkflowResult<WorkerId> {
+    register_worker_with_freshness(registry, worker, registration_mode).map(|(id, _)| id)
+}
+
+fn register_worker_with_freshness(
+    registry: &WorkerRegistry,
+    worker: Arc<dyn Worker>,
+    registration_mode: &WorkerRegistrationMode,
+) -> WorkflowResult<(WorkerId, bool)> {
     match registration_mode {
         WorkerRegistrationMode::CreateOnly => registry
             .register(worker.clone())
+            .map(|id| (id, true))
             .ok_or_else(|| step_failed(format!("Worker {} already exists", worker.redacted_url()))),
-        WorkerRegistrationMode::Upsert => Ok(registry.register_or_replace_clearing_drain(worker)),
+        WorkerRegistrationMode::Upsert => {
+            Ok(registry.register_or_replace_clearing_drain_with_freshness(worker))
+        }
         WorkerRegistrationMode::ReplaceById {
             worker_id,
             expected_revision,
@@ -147,7 +159,7 @@ fn register_worker(
                 worker,
                 *expected_revision,
             ) {
-                Ok(worker_id)
+                Ok((worker_id, false))
             } else {
                 Err(step_failed(format!(
                     "Worker {} at {address} is no longer at revision {expected_revision} or \
@@ -173,7 +185,7 @@ fn write_batch(
     registration_mode: &WorkerRegistrationMode,
     expected_pool_tls_digest: Option<[u8; 32]>,
     symphony_table: Option<&'static str>,
-) -> WorkflowResult<()> {
+) -> WorkflowResult<bool> {
     let registry = &app_context.worker_registry;
     check_batch(
         registry,
@@ -183,9 +195,12 @@ fn write_batch(
     )?;
 
     let mut worker_ids = Vec::with_capacity(workers.len());
+    let mut all_fresh = !workers.is_empty();
     registry.batch_membership(workers.len(), || -> WorkflowResult<()> {
         for worker in workers {
-            let worker_id = register_worker(registry, Arc::clone(worker), registration_mode)?;
+            let (worker_id, fresh) =
+                register_worker_with_freshness(registry, Arc::clone(worker), registration_mode)?;
+            all_fresh &= fresh;
             debug!(
                 "Registered worker {} (model: {}) with ID {:?}",
                 worker.redacted_url(),
@@ -205,7 +220,7 @@ fn write_batch(
         worker_ids.len(),
         worker_ids
     );
-    Ok(())
+    Ok(all_fresh)
 }
 
 fn after_write(workers: &[Arc<dyn Worker>], symphony_table: Option<&'static str>) {
@@ -246,13 +261,14 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
         // Read before the write: only the registry as it is now knows the replaced workers.
         let left_models = models_left(&app_context.worker_registry, workers);
 
-        write_batch(
+        let registered_fresh_id = write_batch(
             &app_context,
             workers,
             &registration_mode,
             context.data.expected_pool_tls_digest(),
             context.data.symphony_table(),
         )?;
+        context.data.set_registered_fresh_id(registered_fresh_id);
 
         for model_id in &left_models {
             if !app_context.worker_registry.serves_model_locally(model_id) {

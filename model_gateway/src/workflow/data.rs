@@ -49,12 +49,15 @@ pub trait WorkerRegistrationData: WorkflowData {
     fn expected_pool_tls_digest(&self) -> Option<[u8; 32]> {
         None
     }
+
+    fn set_registered_fresh_id(&mut self, _fresh: bool) {}
 }
 
 /// What the gateway's own steps keep on a registration between them.
 #[derive(Debug, Clone, Default)]
 pub struct RegistrationNotes {
     pub symphony_table: Option<&'static str>,
+    pub registered_fresh_id: bool,
 }
 
 /// `ClassifyWorkerTypeStep` runs first and sets `worker_kind`; branch-specific steps return
@@ -84,6 +87,10 @@ impl WorkerRegistrationData for WorkerWorkflowData {
 
     fn expected_pool_tls_digest(&self) -> Option<[u8; 32]> {
         self.expected_pool_tls_digest
+    }
+
+    fn set_registered_fresh_id(&mut self, fresh: bool) {
+        self.host_notes.registered_fresh_id = fresh;
     }
 }
 

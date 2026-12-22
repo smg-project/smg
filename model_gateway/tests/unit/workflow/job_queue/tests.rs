@@ -32,6 +32,7 @@ async fn execute_job(
                 cancelled_before_start,
                 own_id,
                 ended_by_delete: &AtomicBool::new(false),
+                registered_fresh_id: &AtomicBool::new(false),
             },
         )
         .await
@@ -3552,4 +3553,427 @@ async fn a_failed_create_does_not_release_a_retrys_newer_reservation() {
         Some(retry_id),
         "a failed create must not erase a retry's newer reservation"
     );
+}
+
+#[tokio::test]
+async fn same_id_upsert_preserves_failed_delete_in_worker_status() {
+    use smg_worker::workflow::single_attempt;
+    use wfaas::{
+        FailureAction, FunctionStep, StepDefinition, StepId, StepResult, WorkflowContext,
+        WorkflowDefinition, WorkflowError,
+    };
+
+    use crate::{
+        routers::grpc::backend_client::BasicWorkerBuilder,
+        workflow::{
+            data::{WorkerRemovalWorkflowData, WorkerWorkflowData},
+            RegisterWorkersStep,
+        },
+    };
+
+    let context = create_test_app_context();
+    let (reg_tx, mut reg_rx) = mpsc::unbounded_channel::<(String, oneshot::Sender<()>)>();
+    let (rem_tx, mut rem_rx) =
+        mpsc::unbounded_channel::<(String, oneshot::Sender<Result<(), String>>)>();
+
+    let prep_step = FunctionStep::new(move |ctx: &mut WorkflowContext<WorkerWorkflowData>| {
+        let reg_tx = reg_tx.clone();
+        let url = ctx.data.config.url.clone();
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new(&url).build());
+        ctx.data.actual_workers = Some(vec![worker]);
+        Box::pin(async move {
+            let (tx, rx) = oneshot::channel();
+            reg_tx.send((url, tx)).unwrap();
+            let _ = rx.await;
+            Ok(StepResult::Success)
+        })
+    });
+    let rem_step = FunctionStep::new(
+        move |ctx: &mut WorkflowContext<WorkerRemovalWorkflowData>| {
+            let rem_tx = rem_tx.clone();
+            let url = ctx.data.config.url.clone();
+            Box::pin(async move {
+                let (tx, rx) = oneshot::channel();
+                rem_tx.send((url, tx)).unwrap();
+                match rx.await {
+                    Ok(Ok(())) => Ok(StepResult::Success),
+                    Ok(Err(message)) => Err(WorkflowError::StepFailed {
+                        step_id: StepId::new("gated_removal"),
+                        message,
+                    }),
+                    Err(_) => Err(WorkflowError::StepFailed {
+                        step_id: StepId::new("gated_removal"),
+                        message: "gate closed".to_string(),
+                    }),
+                }
+            })
+        },
+    );
+
+    let engines = WorkflowEngines::new(&context.router_config);
+    let reg_workflow = WorkflowDefinition::new("worker_registration", "gated upsert")
+        .add_step(
+            StepDefinition::new("prepare_worker", "Prepare worker", Arc::new(prep_step))
+                .with_retry(single_attempt())
+                .with_failure_action(FailureAction::FailWorkflow),
+        )
+        .add_step(
+            StepDefinition::new(
+                "register_workers",
+                "Register workers",
+                Arc::new(RegisterWorkersStep),
+            )
+            .with_retry(single_attempt())
+            .with_failure_action(FailureAction::FailWorkflow)
+            .depends_on(&["prepare_worker"]),
+        );
+    let rem_workflow = WorkflowDefinition::new("worker_removal", "gated removal").add_step(
+        StepDefinition::new("gated_removal", "Gated removal", Arc::new(rem_step))
+            .with_retry(single_attempt())
+            .with_failure_action(FailureAction::FailWorkflow),
+    );
+    engines
+        .worker_registration
+        .register_workflow(reg_workflow)
+        .unwrap();
+    engines
+        .worker_removal
+        .register_workflow(rem_workflow)
+        .unwrap();
+    context.workflow_engines.set(engines).unwrap();
+
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&context));
+
+    let url1 = "http://same-id-upsert-order1:8000";
+    let id1 = context
+        .worker_registry
+        .register(Arc::new(BasicWorkerBuilder::new(url1).build()))
+        .expect("worker registered");
+    assert_eq!(
+        queue
+            .submit_or_defer(Job::RemoveWorker {
+                url: url1.to_string(),
+                expected_revisions: Some(HashMap::from([(id1.as_str().to_string(), None)])),
+                asker: WorkerJobAsker::Api,
+            })
+            .await,
+        Ok(true)
+    );
+    let (rem_url1, del1_done) = rem_rx.recv().await.unwrap();
+    assert_eq!(rem_url1, url1);
+
+    assert_eq!(
+        queue
+            .add_worker(
+                WorkerSpec::new(url1),
+                WorkerRegistrationMode::Upsert,
+                WorkerJobAsker::Discovery,
+            )
+            .await,
+        Ok(true)
+    );
+    let (reg_url1, reg1_release) = reg_rx.recv().await.unwrap();
+    assert_eq!(reg_url1, url1);
+    reg1_release.send(()).unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while queue.get_status(url1).is_some() {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        context.worker_registry.get_id_by_url(url1),
+        Some(id1.clone()),
+        "in-place Upsert must retain standing worker id"
+    );
+
+    del1_done.send(Err("drain timed out".to_string())).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while queue.job_in_flight(url1) {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::task::yield_now().await;
+    }
+
+    let status1 = queue
+        .get_worker_status(url1, id1.as_str())
+        .expect("in-place same-ID Upsert must not hide later DELETE drain timeout");
+    assert_eq!(status1.job_type, WorkerJob::REMOVAL_TYPE);
+    assert_eq!(status1.status, "failed");
+    assert!(
+        status1
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("drain timed out")),
+        "unexpected removal failure message: {:?}",
+        status1.message
+    );
+
+    let url2 = "http://same-id-upsert-order2:8000";
+    let id2 = context
+        .worker_registry
+        .register(Arc::new(BasicWorkerBuilder::new(url2).build()))
+        .expect("worker registered");
+    let (del2_outcome, reg2_release) = tokio::join!(
+        queue.submit_and_wait(
+            Job::RemoveWorker {
+                url: url2.to_string(),
+                expected_revisions: Some(HashMap::from([(id2.as_str().to_string(), None)])),
+                asker: WorkerJobAsker::Api,
+            },
+            Duration::from_secs(5),
+        ),
+        async {
+            let (rem_url2, del2_done) = rem_rx.recv().await.unwrap();
+            assert_eq!(rem_url2, url2);
+
+            assert_eq!(
+                queue
+                    .add_worker(
+                        WorkerSpec::new(url2),
+                        WorkerRegistrationMode::Upsert,
+                        WorkerJobAsker::Discovery,
+                    )
+                    .await,
+                Ok(true)
+            );
+            let (reg_url2, reg2_release) = reg_rx.recv().await.unwrap();
+            assert_eq!(reg_url2, url2);
+
+            del2_done.send(Err("drain timed out".to_string())).unwrap();
+            reg2_release
+        },
+    );
+    assert!(matches!(del2_outcome, Err(JobOutcomeError::Failed(_))));
+
+    reg2_release.send(()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while queue.job_in_flight(url2) {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        context.worker_registry.get_id_by_url(url2),
+        Some(id2.clone())
+    );
+
+    let status2 = queue.get_worker_status(url2, id2.as_str()).expect(
+        "in-place same-ID Upsert finishing after DELETE failed must restore DELETE failure",
+    );
+    assert_eq!(status2.job_type, WorkerJob::REMOVAL_TYPE);
+    assert_eq!(status2.status, "failed");
+    assert!(
+        status2
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("drain timed out")),
+        "unexpected removal failure message: {:?}",
+        status2.message
+    );
+}
+
+#[tokio::test]
+async fn fresh_id_upsert_retires_failed_delete_in_worker_status() {
+    use smg_worker::workflow::single_attempt;
+    use wfaas::{
+        FailureAction, FunctionStep, StepDefinition, StepId, StepResult, WorkflowContext,
+        WorkflowDefinition, WorkflowError,
+    };
+
+    use crate::{
+        routers::grpc::backend_client::BasicWorkerBuilder,
+        workflow::{
+            data::{WorkerRemovalWorkflowData, WorkerWorkflowData},
+            RegisterWorkersStep,
+        },
+    };
+
+    let context = create_test_app_context();
+    let (reg_tx, mut reg_rx) = mpsc::unbounded_channel::<(String, oneshot::Sender<()>)>();
+    let (rem_tx, mut rem_rx) =
+        mpsc::unbounded_channel::<(String, oneshot::Sender<Result<(), String>>)>();
+
+    let prep_step = FunctionStep::new(move |ctx: &mut WorkflowContext<WorkerWorkflowData>| {
+        let reg_tx = reg_tx.clone();
+        let url = ctx.data.config.url.clone();
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new(&url).build());
+        ctx.data.actual_workers = Some(vec![worker]);
+        Box::pin(async move {
+            let (tx, rx) = oneshot::channel();
+            reg_tx.send((url, tx)).unwrap();
+            let _ = rx.await;
+            Ok(StepResult::Success)
+        })
+    });
+    let rem_step = FunctionStep::new(
+        move |ctx: &mut WorkflowContext<WorkerRemovalWorkflowData>| {
+            let rem_tx = rem_tx.clone();
+            let url = ctx.data.config.url.clone();
+            Box::pin(async move {
+                let (tx, rx) = oneshot::channel();
+                rem_tx.send((url, tx)).unwrap();
+                match rx.await {
+                    Ok(Ok(())) => Ok(StepResult::Success),
+                    Ok(Err(message)) => Err(WorkflowError::StepFailed {
+                        step_id: StepId::new("gated_removal"),
+                        message,
+                    }),
+                    Err(_) => Err(WorkflowError::StepFailed {
+                        step_id: StepId::new("gated_removal"),
+                        message: "gate closed".to_string(),
+                    }),
+                }
+            })
+        },
+    );
+
+    let engines = WorkflowEngines::new(&context.router_config);
+    let reg_workflow = WorkflowDefinition::new("worker_registration", "gated upsert")
+        .add_step(
+            StepDefinition::new("prepare_worker", "Prepare worker", Arc::new(prep_step))
+                .with_retry(single_attempt())
+                .with_failure_action(FailureAction::FailWorkflow),
+        )
+        .add_step(
+            StepDefinition::new(
+                "register_workers",
+                "Register workers",
+                Arc::new(RegisterWorkersStep),
+            )
+            .with_retry(single_attempt())
+            .with_failure_action(FailureAction::FailWorkflow)
+            .depends_on(&["prepare_worker"]),
+        );
+    let rem_workflow = WorkflowDefinition::new("worker_removal", "gated removal").add_step(
+        StepDefinition::new("gated_removal", "Gated removal", Arc::new(rem_step))
+            .with_retry(single_attempt())
+            .with_failure_action(FailureAction::FailWorkflow),
+    );
+    engines
+        .worker_registration
+        .register_workflow(reg_workflow)
+        .unwrap();
+    engines
+        .worker_removal
+        .register_workflow(rem_workflow)
+        .unwrap();
+    context.workflow_engines.set(engines).unwrap();
+
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&context));
+
+    let url1 = "http://fresh-id-upsert-order1:8000";
+    let old_id1 = context
+        .worker_registry
+        .register(Arc::new(BasicWorkerBuilder::new(url1).build()))
+        .expect("old worker registered");
+    assert_eq!(
+        queue
+            .submit_or_defer(Job::RemoveWorker {
+                url: url1.to_string(),
+                expected_revisions: Some(HashMap::from([(old_id1.as_str().to_string(), None)])),
+                asker: WorkerJobAsker::Api,
+            })
+            .await,
+        Ok(true)
+    );
+    let (rem_url1, del1_done) = rem_rx.recv().await.unwrap();
+    assert_eq!(rem_url1, url1);
+    assert!(context.worker_registry.remove(&old_id1).is_some());
+
+    assert_eq!(
+        queue
+            .add_worker(
+                WorkerSpec::new(url1),
+                WorkerRegistrationMode::Upsert,
+                WorkerJobAsker::Discovery,
+            )
+            .await,
+        Ok(true)
+    );
+    let (reg_url1, reg1_release) = reg_rx.recv().await.unwrap();
+    assert_eq!(reg_url1, url1);
+    reg1_release.send(()).unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while queue.get_status(url1).is_some() {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::task::yield_now().await;
+    }
+    let new_id1 = context
+        .worker_registry
+        .get_id_by_url(url1)
+        .expect("fresh worker registered");
+    assert_ne!(new_id1, old_id1, "fresh Upsert must assign a new worker id");
+
+    del1_done
+        .send(Err("policy cleanup timed out".to_string()))
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while queue.job_in_flight(url1) {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::task::yield_now().await;
+    }
+
+    assert!(
+        queue.get_worker_status(url1, new_id1.as_str()).is_none(),
+        "fresh-ID Upsert must retire late DELETE failure for predecessor"
+    );
+    assert!(queue.get_status(url1).is_none());
+
+    let url2 = "http://fresh-id-upsert-order2:8000";
+    let old_id2 = context
+        .worker_registry
+        .register(Arc::new(BasicWorkerBuilder::new(url2).build()))
+        .expect("old worker registered");
+    let (del2_outcome, reg2_release) = tokio::join!(
+        queue.submit_and_wait(
+            Job::RemoveWorker {
+                url: url2.to_string(),
+                expected_revisions: Some(HashMap::from([(old_id2.as_str().to_string(), None)])),
+                asker: WorkerJobAsker::Api,
+            },
+            Duration::from_secs(5),
+        ),
+        async {
+            let (rem_url2, del2_done) = rem_rx.recv().await.unwrap();
+            assert_eq!(rem_url2, url2);
+            assert!(context.worker_registry.remove(&old_id2).is_some());
+
+            assert_eq!(
+                queue
+                    .add_worker(
+                        WorkerSpec::new(url2),
+                        WorkerRegistrationMode::Upsert,
+                        WorkerJobAsker::Discovery,
+                    )
+                    .await,
+                Ok(true)
+            );
+            let (reg_url2, reg2_release) = reg_rx.recv().await.unwrap();
+            assert_eq!(reg_url2, url2);
+
+            del2_done
+                .send(Err("policy cleanup timed out".to_string()))
+                .unwrap();
+            reg2_release
+        },
+    );
+    assert!(matches!(del2_outcome, Err(JobOutcomeError::Failed(_))));
+
+    reg2_release.send(()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while queue.job_in_flight(url2) {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::task::yield_now().await;
+    }
+    let new_id2 = context
+        .worker_registry
+        .get_id_by_url(url2)
+        .expect("fresh worker registered");
+    assert_ne!(new_id2, old_id2);
+
+    assert!(
+        queue.get_worker_status(url2, new_id2.as_str()).is_none(),
+        "fresh-ID Upsert finishing after predecessor DELETE failed must clear deferred failure"
+    );
+    assert!(queue.get_status(url2).is_none());
 }

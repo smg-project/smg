@@ -105,6 +105,10 @@ pub trait QueueJob: Clone + Send + Sync + 'static {
     fn target_worker_id(&self) -> Option<&str> {
         None
     }
+    /// Whether a successful unscoped completion always registers a fresh worker identity.
+    fn registers_fresh_identity(&self) -> bool {
+        false
+    }
 }
 
 #[async_trait]
@@ -136,6 +140,7 @@ pub struct JobRun<'a> {
     pub cancelled_before_start: &'a DashSet<WorkerId>,
     pub own_id: Option<&'a WorkerId>,
     pub ended_by_delete: &'a AtomicBool,
+    pub registered_fresh_id: &'a AtomicBool,
 }
 
 /// The queue capacity and the number of dispatcher permits.
@@ -673,9 +678,11 @@ mod slots {
             slot: &InFlightSlot,
             result: Option<&Result<String, String>>,
             retire_only: bool,
+            registered_fresh_id: bool,
         ) {
             let (seq, is_removal) = (slot.seq, slot.is_removal);
-            let advances_removal = is_removal || (job_type == reg_type && !retire_only);
+            let advances_removal =
+                is_removal || (job_type == reg_type && !retire_only && registered_fresh_id);
             let entry = self.status.entry(key.to_string());
             let mut meta = self.urls.entry(key.to_string()).or_default();
             let status_absent = match result {
@@ -732,10 +739,7 @@ mod slots {
                         && seq > watermark
                         && matches!(
                             &entry,
-                            Entry::Occupied(e)
-                                if is_active(e.get())
-                                    && !meta.owner_is_removal
-                                    && e.get().job_type != reg_type
+                            Entry::Occupied(e) if is_active(e.get()) && !meta.owner_is_removal
                         )
                         && meta
                             .deferred_removal_err
@@ -804,6 +808,7 @@ mod slots {
             job_type: &'static str,
             reg_type: &'static str,
             result: &Result<String, String>,
+            registered_fresh_id: bool,
             slot: &mut InFlightSlot,
         ) {
             if let Some(sk) = &slot.status_key {
@@ -815,10 +820,29 @@ mod slots {
                     slot,
                     result.is_ok().then_some(result),
                     true,
+                    false,
                 );
-                self.finish_key(sk, url, job_type, reg_type, slot, Some(result), false);
+                self.finish_key(
+                    sk,
+                    url,
+                    job_type,
+                    reg_type,
+                    slot,
+                    Some(result),
+                    false,
+                    false,
+                );
             } else {
-                self.finish_key(url, url, job_type, reg_type, slot, Some(result), false);
+                self.finish_key(
+                    url,
+                    url,
+                    job_type,
+                    reg_type,
+                    slot,
+                    Some(result),
+                    false,
+                    registered_fresh_id,
+                );
             }
             slot.armed = false;
             if slot.status_key.is_none() && result.is_ok() {
@@ -1238,10 +1262,12 @@ impl<H: JobHost> JobQueue<H> {
             track.start(worker_url, job_type, &slot);
             let own_id = host.mark_id(&job);
             let ended_by_delete = AtomicBool::new(false);
+            let registered_fresh_id = AtomicBool::new(job.registers_fresh_identity());
             let run = JobRun {
                 cancelled_before_start,
                 own_id: own_id.as_ref(),
                 ended_by_delete: &ended_by_delete,
+                registered_fresh_id: &registered_fresh_id,
             };
             let result = host.execute(&job, &run).await;
             if let (Some(id), Err(error)) = (&own_id, &result) {
@@ -1263,6 +1289,7 @@ impl<H: JobHost> JobQueue<H> {
                 job_type,
                 H::Job::REGISTRATION_TYPE,
                 &result,
+                registered_fresh_id.load(Ordering::Relaxed),
                 &mut slot,
             );
             Self::log_completion(job_type, worker_url, &result);
@@ -1501,10 +1528,12 @@ impl<H: JobHost> JobQueue<H> {
                 // Read the id first. The host can release it when the job fails.
                 let own_id = host.mark_id(&job);
                 let ended_by_delete = AtomicBool::new(false);
+                let registered_fresh_id = AtomicBool::new(job.registers_fresh_identity());
                 let run = JobRun {
                     cancelled_before_start: &cancelled_before_start,
                     own_id: own_id.as_ref(),
                     ended_by_delete: &ended_by_delete,
+                    registered_fresh_id: &registered_fresh_id,
                 };
                 let result = host.execute(&job, &run).await;
                 if let (Some(id), Err(error)) = (&own_id, &result) {
@@ -1526,6 +1555,7 @@ impl<H: JobHost> JobQueue<H> {
                     job_type,
                     H::Job::REGISTRATION_TYPE,
                     &result,
+                    registered_fresh_id.load(Ordering::Relaxed),
                     &mut slot,
                 );
                 Self::log_completion(job_type, &worker_url, &result);
@@ -1544,6 +1574,7 @@ impl<H: JobHost> JobQueue<H> {
                     job_type,
                     H::Job::REGISTRATION_TYPE,
                     &failed,
+                    false,
                     &mut slot,
                 );
                 drop(slot);

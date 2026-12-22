@@ -1425,12 +1425,25 @@ impl<G: Generation> WorkerRegistry<G> {
 
     /// Register or replace a worker (upsert).
     pub fn register_or_replace(&self, worker: Arc<dyn Worker>) -> WorkerId {
-        self.upsert(worker, ReplacementStatus::Inherit)
+        self.upsert(worker, ReplacementStatus::Inherit).0
     }
 
     /// [`Self::register_or_replace`] that lifts a drain: a `Draining` worker it replaces reads
     /// `Pending`, a `Failed` one starts its probes anew.
     pub fn register_or_replace_clearing_drain(&self, worker: Arc<dyn Worker>) -> WorkerId {
+        self.upsert(
+            worker,
+            ReplacementStatus::AdmitRegistration { clear_drain: true },
+        )
+        .0
+    }
+
+    /// [`Self::register_or_replace_clearing_drain`], also returning `true` when a fresh
+    /// [`WorkerId`] was assigned instead of retaining an existing worker's or reservation's id.
+    pub fn register_or_replace_clearing_drain_with_freshness(
+        &self,
+        worker: Arc<dyn Worker>,
+    ) -> (WorkerId, bool) {
         self.upsert(
             worker,
             ReplacementStatus::AdmitRegistration { clear_drain: true },
@@ -1445,11 +1458,18 @@ impl<G: Generation> WorkerRegistry<G> {
         clear_drain: bool,
     ) -> WorkerId {
         self.upsert(worker, ReplacementStatus::StartAnew { clear_drain })
+            .0
     }
 
-    fn upsert(&self, worker: Arc<dyn Worker>, status_policy: ReplacementStatus) -> WorkerId {
-        if let Some(id) = self.register(worker.clone()) {
-            return id;
+    fn upsert(
+        &self,
+        worker: Arc<dyn Worker>,
+        status_policy: ReplacementStatus,
+    ) -> (WorkerId, bool) {
+        if let Some(registered) =
+            self.register_inner_with_freshness(worker.clone(), WorkerOrigin::Local, true)
+        {
+            return registered;
         }
         #[cfg(any(test, feature = "test-util"))]
         self.pause_upsert();
@@ -1482,7 +1502,7 @@ impl<G: Generation> WorkerRegistry<G> {
                     return self.upsert(worker, status_policy);
                 }
             }
-            return existing_id;
+            return (existing_id, false);
         }
 
         #[cfg(any(test, feature = "test-util"))]
@@ -2494,13 +2514,23 @@ impl<G: Generation> WorkerRegistry<G> {
         origin: WorkerOrigin,
         use_reservation: bool,
     ) -> Option<WorkerId> {
-        let worker_id = match self.url_to_id.entry(worker.url().to_string()) {
+        self.register_inner_with_freshness(worker, origin, use_reservation)
+            .map(|(id, _)| id)
+    }
+
+    fn register_inner_with_freshness(
+        &self,
+        worker: Arc<dyn Worker>,
+        origin: WorkerOrigin,
+        use_reservation: bool,
+    ) -> Option<(WorkerId, bool)> {
+        let (worker_id, fresh_id) = match self.url_to_id.entry(worker.url().to_string()) {
             Entry::Occupied(_) if !use_reservation => return None,
-            Entry::Occupied(entry) => entry.get().clone(),
+            Entry::Occupied(entry) => (entry.get().clone(), false),
             Entry::Vacant(entry) => {
                 let new_id = WorkerId::new();
                 entry.insert(new_id.clone());
-                new_id
+                (new_id, true)
             }
         };
 
@@ -2536,7 +2566,7 @@ impl<G: Generation> WorkerRegistry<G> {
             drop(_guard);
             drop(_defer);
             self.forget_lock_of_missing(&worker_id, lock);
-            return self.register_inner(worker, origin, use_reservation);
+            return self.register_inner_with_freshness(worker, origin, use_reservation);
         }
 
         // Checking under `global_routing_update` also serializes against a mesh reimport that
@@ -2603,7 +2633,7 @@ impl<G: Generation> WorkerRegistry<G> {
             worker: worker.clone(),
         });
 
-        Some(worker_id)
+        Some((worker_id, fresh_id))
     }
 
     fn add_worker_to_model_index(
