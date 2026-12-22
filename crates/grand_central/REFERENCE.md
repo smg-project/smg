@@ -443,7 +443,7 @@ Each refusal that prints "is not in this build" has an item here.
 - These things of a followed worker's dial, on an SMG gateway under a controller.
   The gateway presents no client certificate to a followed worker, so `--client-cert-path` and `--client-key-path` reach none.
   It gives a followed worker no key: `--api-key` is no such worker's key.
-  And a followed worker that discovery did not find by an `http://` address is dialed over HTTP/1.1 on a clear-text URL, also under `--upstream-http2`: its row states no HTTP/2.
+  And a followed worker registered by a control call is dialed over HTTP/1.1 on a clear-text URL, also under `--upstream-http2`: its row states no HTTP/2.
   The gateway's request timeout, the idle timeout of its pooled connections and its private CAs do reach a followed HTTP worker.
 
 - A session id that the engine issues (`issue_session_id`), sent back under `x-request-id`, at an SMG gateway: the gateway writes its own id of each request under that header.
