@@ -106,7 +106,7 @@ impl ChainIndex {
         let (meta, v) = (w.meta.lock(), run.version.load(Relaxed));
         if !meta.dead && !is_root(id) && v & HOT_MASK == 0 && (v >> 32) as u32 == exp {
             let m = &self.hot_misses[id as usize & 63];
-            let (tag, cur) = ((v >> 32 << 36) + (id as u64) * 16, m.load(Relaxed));
+            let (tag, cur) = ((v & !0xFFFF_FFFF) + ((id as u64) << 4), m.load(Relaxed));
             let hits = u64::from(cur & !0xF == tag) * (cur & 0xF) + 1;
             m.store(u64::from(hits < PROMOTE_MISSES) * (tag + hits), Relaxed);
             let mk = || Box::new(HotPool([const { OnceLock::new() }; 64], AtomicU64::new(!0)));
@@ -154,6 +154,8 @@ impl ChainIndex {
         let n = (v & HOT_MASK != 0).then(|| self.interned.load(SeqCst));
         for s in &self.active_runs[..n.unwrap_or(0)] {
             while s.load(SeqCst) == id {
+                #[cfg(test)]
+                notify_drain_busy(id);
                 spin_loop();
             }
         }
@@ -234,4 +236,36 @@ pub(super) fn covers_whole_run(off: &mut [u32], len: u32) -> bool {
     off.sort_unstable();
     let f = |k, &o| (o <= k).then_some(k + u32::from(o == k));
     off.iter().try_fold(0u32, f) == Some(len)
+}
+
+#[cfg(test)]
+thread_local! {
+    static DRAIN_BUSY: std::cell::RefCell<Option<(u32, Arc<AtomicUsize>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn notify_drain_busy(id: u32) {
+    DRAIN_BUSY.with(|slot| {
+        let slot = slot.borrow();
+        if let Some((_, hits)) = slot
+            .as_ref()
+            .filter(|(target, hits)| *target == id && hits.load(Relaxed) < 2)
+        {
+            hits.fetch_add(1, Release);
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn with_drain_busy_hook<T>(id: u32, hits: Arc<AtomicUsize>, f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DRAIN_BUSY.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    DRAIN_BUSY.with(|slot| *slot.borrow_mut() = Some((id, hits)));
+    let _reset = Reset;
+    f()
 }

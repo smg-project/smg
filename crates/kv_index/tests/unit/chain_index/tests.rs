@@ -3774,6 +3774,52 @@ fn direct_hinted(index: &ChainIndex, v: u64) -> bool {
     v & HOT_DIRECT != 0 && index.slab.hot_get(v).is_some_and(HotCoverage::hinted)
 }
 
+fn assert_blocks_in_drain(pin: &AtomicU32, run_id: u32, op: impl FnOnce() + Send) {
+    use std::sync::atomic::AtomicBool;
+    struct ClearPin<'a>(&'a AtomicU32);
+    impl Drop for ClearPin<'_> {
+        fn drop(&mut self) {
+            self.0.store(GONE, Ordering::SeqCst);
+        }
+    }
+    struct MarkDone<'a>(&'a AtomicBool);
+    impl Drop for MarkDone<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let hits = Arc::new(AtomicUsize::new(0));
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let guard = ClearPin(pin);
+        pin.store(run_id, Ordering::SeqCst);
+        let child_hits = Arc::clone(&hits);
+        let done_ref = &done;
+        scope.spawn(move || {
+            let _done = MarkDone(done_ref);
+            with_drain_busy_hook(run_id, child_hits, op);
+        });
+        let mut observed = false;
+        for _ in 0..2_000_000 {
+            if hits.load(Ordering::Acquire) >= 2 {
+                observed = true;
+                break;
+            }
+            if done.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(observed, "drain_hot did not observe busy slot for {run_id}");
+        for _ in 0..64 {
+            assert!(!done.load(Ordering::Acquire));
+            std::thread::yield_now();
+        }
+        drop(guard);
+    });
+    assert!(done.load(Ordering::Acquire));
+}
+
 #[test]
 fn hot_run_covers_whole_run_edge_cases() {
     let mut asc: Vec<u32> = (0..8).collect();
@@ -4422,7 +4468,6 @@ fn hot_run_lock_slow_guards_and_version_wrapping() {
 
 #[test]
 fn hot_run_drain_hot_blocks_and_debug_sync_direct() {
-    use std::sync::atomic::AtomicBool;
     let index = ChainIndex::with_max_workers(64);
     let w0 = index.intern_worker("w0").expect("w0");
     let w1 = index.intern_worker("w1").expect("w1");
@@ -4439,24 +4484,9 @@ fn hot_run_drain_hot_blocks_and_debug_sync_direct() {
     for &w in &[w0, w1] {
         index.active_runs[w as usize].store(run_id, Ordering::SeqCst);
         index.drain_hot(run_id, 0);
-        let entered = AtomicBool::new(false);
-        let done = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                entered.store(true, Ordering::Release);
-                index.drain_hot(run_id, hot_v);
-                done.store(true, Ordering::Release);
-            });
-            while !entered.load(Ordering::Acquire) {
-                std::hint::spin_loop();
-            }
-            for _ in 0..64 {
-                assert!(!done.load(Ordering::Acquire));
-                std::thread::yield_now();
-            }
-            index.active_runs[w as usize].store(GONE, Ordering::SeqCst);
+        assert_blocks_in_drain(&index.active_runs[w as usize], run_id, || {
+            index.drain_hot(run_id, hot_v);
         });
-        assert!(done.load(Ordering::Acquire));
     }
 
     index.apply_stored(w1, &blocks, None, &mut m1).expect("s1");
@@ -4804,7 +4834,6 @@ fn hot_run_lock_free_paths_bypass_writer_mutex() {
 
 #[test]
 fn hot_run_write_locked_version_witness_and_clear_all() {
-    use std::sync::atomic::AtomicBool;
     let index = ChainIndex::with_max_workers(64);
     let w0 = index.intern_worker("w0").expect("w0");
     let w1 = index.intern_worker("w1").expect("w1");
@@ -4832,25 +4861,9 @@ fn hot_run_write_locked_version_witness_and_clear_all() {
         assert_ne!(run.version.load(Ordering::Relaxed) & HOT_DIRECT, 0);
         run.end_update();
 
-        index.active_runs[w2 as usize].store(run_id, Ordering::SeqCst);
-        let entered = AtomicBool::new(false);
-        let done = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                entered.store(true, Ordering::Release);
-                index.apply_hot(run_id, cov, Some((w1, false)), false);
-                done.store(true, Ordering::Release);
-            });
-            while !entered.load(Ordering::Acquire) {
-                std::hint::spin_loop();
-            }
-            for _ in 0..64 {
-                assert!(!done.load(Ordering::Acquire));
-                std::thread::yield_now();
-            }
-            index.active_runs[w2 as usize].store(GONE, Ordering::SeqCst);
+        assert_blocks_in_drain(&index.active_runs[w2 as usize], run_id, || {
+            index.apply_hot(run_id, cov, Some((w1, false)), false);
         });
-        assert!(done.load(Ordering::Acquire));
         assert_eq!(run.version.load(Ordering::Relaxed) & HOT_DIRECT, 0);
         assert_eq!(hot.witness.0.load(Ordering::Acquire), w0);
         assert_ne!(cov.word(0), 0);
@@ -6371,4 +6384,67 @@ fn seqlock_wrap_in_one_index_keeps_other_index_snapshots_valid() {
         scores(&idx_b, &ch_b_child),
         vec![(wb0, 5), (wb1, 4), (wb2, 4)]
     );
+}
+
+#[test]
+fn hot_run_contention_tag_distinguishes_high_generation_bits() {
+    let index = ChainIndex::with_max_workers(64);
+    let w0 = index.intern_worker("w0").expect("w0");
+    let chain: Vec<ContentHash> = (0..4).map(|p| content(4610, p)).collect();
+    let blocks = blocks_of(&chain);
+    let mut map = ChainBlockMap::default();
+    index.apply_stored(w0, &blocks, None, &mut map).expect("s0");
+    let run_id = map.get(blocks[0].seq_hash).expect("run").run;
+    let run = index.slab.run(run_id);
+    let low = run.version.load(Ordering::Relaxed) & 0xFFFF_FFFF;
+    let gen0 = run.generation();
+    assert_eq!(gen0, 0);
+
+    for _ in 0..(PROMOTE_MISSES - 1) {
+        drop(index.lock_slow(run_id, gen0));
+        assert!(hot_slot(run.version.load(Ordering::Relaxed)).is_none());
+        assert!(index.slab.hot.get().is_none());
+    }
+    let slot = run_id as usize & 63;
+    assert_eq!(
+        index.hot_misses[slot].load(Ordering::Relaxed),
+        (u64::from(run_id) << 4) | (PROMOTE_MISSES - 1)
+    );
+
+    let gen_b28 = 1u32 << 28;
+    run.version
+        .store((u64::from(gen_b28) << 32) | low, Ordering::Relaxed);
+    for _ in 0..(PROMOTE_MISSES - 1) {
+        drop(index.lock_slow(run_id, gen_b28));
+        assert!(hot_slot(run.version.load(Ordering::Relaxed)).is_none());
+        assert!(index.slab.hot.get().is_none());
+    }
+    assert_eq!(
+        index.hot_misses[slot].load(Ordering::Relaxed),
+        (u64::from(gen_b28) << 32) | (u64::from(run_id) << 4) | (PROMOTE_MISSES - 1)
+    );
+
+    let gen_b31 = gen_b28 | (1u32 << 31);
+    run.version
+        .store((u64::from(gen_b31) << 32) | low, Ordering::Relaxed);
+    for _ in 0..(PROMOTE_MISSES - 1) {
+        drop(index.lock_slow(run_id, gen_b31));
+        assert!(hot_slot(run.version.load(Ordering::Relaxed)).is_none());
+        assert!(index.slab.hot.get().is_none());
+    }
+    assert_eq!(
+        index.hot_misses[slot].load(Ordering::Relaxed),
+        (u64::from(gen_b31) << 32) | (u64::from(run_id) << 4) | (PROMOTE_MISSES - 1)
+    );
+
+    drop(index.lock_slow(run_id, gen_b31));
+    let v = run.version.load(Ordering::Relaxed);
+    assert_eq!(index.hot_misses[slot].load(Ordering::Relaxed), 0);
+    assert!(hot_slot(v).is_some());
+    assert_eq!(v & HOT_DIRECT, HOT_DIRECT);
+    assert_eq!(run.generation(), gen_b31);
+    let mut dst = [0u64; 1];
+    index.or_hot(run_id, v, &mut dst);
+    assert_eq!(dst, [1u64 << w0]);
+    assert!(index.slab.hot_get(v).expect("hot").hinted());
 }
