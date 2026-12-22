@@ -103,13 +103,14 @@ const UNCOUNTED: u64 =
 /// The engine holds no load record of the worker: the overload veto leaves
 /// out the load limits that read one ([`LoadLimits::report_rules`]).
 const UNREPORTED: u64 = uncounted_bit(put_out::RULES + 1);
+const SHARE_ISOLATED: u64 = uncounted_bit(put_out::RULES + 2);
 const OVER_MASK: u64 = (1 << (put_out::RULES * BandEntries::LEVELS)) - 1;
 const RETIRED: u64 = 1 << 63;
 
-const _: () = assert!(put_out::RULES * (BandEntries::LEVELS + 1) + 1 < 63);
+const _: () = assert!(put_out::RULES * (BandEntries::LEVELS + 1) + 2 < 63);
 
 const fn has_room(word: u64, level: usize) -> bool {
-    word & (UNCOUNTED | OVER << level) == 0
+    word & (UNCOUNTED | SHARE_ISOLATED | OVER << level) == 0
 }
 
 static MADE: AtomicU64 = AtomicU64::new(0);
@@ -693,7 +694,8 @@ impl LoadLimits {
                 local_pools |= pool;
             }
             queue_pools |= pool;
-            queue_rules |= NOT_READY | uncounted_bit(at) | (every * over_bit(at, 0));
+            queue_rules |=
+                NOT_READY | SHARE_ISOLATED | uncounted_bit(at) | (every * over_bit(at, 0));
             if hold.entries.sizes_tickets() {
                 let slot = &mut pools[rule.pool].sizing;
                 slot.get_or_insert_with(Sizing::new);
@@ -2148,7 +2150,7 @@ impl Held {
             if !ready {
                 member.parts.fill(None);
             }
-            let mut cleared = since.restated(was, is);
+            let mut cleared = since.restated(was, is, owed);
             drop(turn);
             let recheck = load.rejudge.swap(false, SeqCst);
             let wake_recheck = recheck && sized_pool;
@@ -2193,7 +2195,7 @@ impl Held {
         for m in &mut self.of {
             m.parts.fill(None);
             let was = m.since.load.over.fetch_or(NOT_READY, SeqCst);
-            if was & NOT_READY == 0 && m.since.load_limits.moved(m.pool, was, was | NOT_READY) {
+            if was & NOT_READY == 0 && m.since.load_limits.moved(m.pool, was, was | NOT_READY).0 {
                 m.since.load_limits.close_only();
             }
         }
@@ -2203,24 +2205,21 @@ impl Held {
     fn mark_share_unreconciled(&mut self) {
         for m in &mut self.of {
             let load_limits = &*m.since.load_limits;
-            if !load_limits.hold.follows() {
-                continue;
-            }
-            let mut marks = 0;
-            for (at, rule) in load_limits.rules.iter().enumerate() {
-                if rule.pool == m.pool && rule.reads_sends() {
-                    marks |= NOT_READY | uncounted_bit(at);
-                }
-            }
-            if marks == 0 {
+            if !load_limits.hold.follows()
+                || !load_limits
+                    .rules
+                    .iter()
+                    .any(|rule| rule.pool == m.pool && rule.reads_sends())
+            {
                 continue;
             }
             m.parts.fill(None);
-            let was = m.since.load.over.fetch_or(marks, SeqCst);
-            let is = was | marks;
+            let was = m.since.load.over.fetch_or(SHARE_ISOLATED, SeqCst);
+            let is = was | SHARE_ISOLATED;
             if is != was {
                 m.since.load.caps.fetch_add(1, SeqCst);
-                if load_limits.moved(m.pool, was, is) {
+                m.since.mark_sizing_dirty();
+                if load_limits.moved(m.pool, was, is).0 {
                     load_limits.close_only();
                 }
             }
@@ -3904,7 +3903,9 @@ impl Admitted {
                 if since.load_limits.reads_request() {
                     since.publish_request_room();
                 }
-                if over & ((UNCOUNTED & since.load_limits.queue_rules) | RETIRED) == 0 {
+                if over & (((UNCOUNTED | SHARE_ISOLATED) & since.load_limits.queue_rules) | RETIRED)
+                    == 0
+                {
                     since.mark_sizing_dirty();
                     since.load_limits.resized(since.pool);
                 }

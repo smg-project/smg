@@ -21,7 +21,8 @@ use super::{
     defer_contained, defer_or_release, fits, has_room, member_among, over_bit, reaches,
     uncounted_bit, under, Admitted, BandEntries, DeferredPayloads, Held, Key, LoadDefer,
     LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, Update, NOT_READY,
-    OVER_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED, USAGE_WARNED,
+    OVER_MASK, RETIRED, SHARE_ISOLATED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED,
+    USAGE_WARNED,
 };
 use crate::{
     engine::{
@@ -392,9 +393,10 @@ impl LoadLimits {
     }
 
     /// Apply the transition that actually won the exchange, even if another writer followed.
-    /// Returns whether any enforced queue level lost room.
-    pub(super) fn moved(&self, pool: usize, was: u64, is: u64) -> bool {
+    /// Returns `(took, gave)`: whether any enforced queue level lost or regained room.
+    pub(super) fn moved(&self, pool: usize, was: u64, is: u64) -> (bool, bool) {
         let mut took = false;
+        let mut gave = false;
         if self.enforced_queue_pools() & (1 << pool) != 0 && (was ^ is) & self.queue_rules != 0 {
             let free = self.pools[pool].free.iter().enumerate();
             for (level, free) in free.take(self.hold.entries.levels()) {
@@ -403,11 +405,12 @@ impl LoadLimits {
                 if had != has {
                     free.fetch_add(i32::from(has) - i32::from(had), SeqCst);
                     took |= had && !has;
+                    gave |= !had && has;
                 }
             }
         }
         self.moved_counted(pool, was, is);
-        took
+        (took, gave)
     }
 
     pub(super) fn moved_over(&self, was: u64, is: u64) {
@@ -434,7 +437,7 @@ impl LoadLimits {
         };
         for (at, (rule, counted)) in self.limits().enumerate() {
             if rule.pool == pool {
-                let bit = NOT_READY | uncounted_bit(at);
+                let bit = NOT_READY | SHARE_ISOLATED | uncounted_bit(at);
                 turned(was & bit == 0, is & bit == 0, counted);
             }
         }
@@ -721,15 +724,15 @@ impl Since {
     /// owes a wake.
     #[inline(always)]
     pub(super) fn judged(&self) -> bool {
-        self.judged_with(true)
+        self.judged_with(true, None)
     }
 
     #[inline(always)]
-    fn judged_with(&self, publish: bool) -> bool {
+    fn judged_with(&self, publish: bool, owed: Option<&mut bool>) -> bool {
         if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
             let newly_set = self.crossed();
             if newly_set != 0 && (self.load.live_worker.is_some() || self.has_sends()) {
-                return self.stabilize(false, None);
+                return self.stabilize(false, owed);
             }
         }
         if publish && self.load.room_lock.is_some() {
@@ -800,7 +803,9 @@ impl Since {
             if self.load.restating.load(SeqCst) == turn {
                 let raised = self.store_rooms(&rooms);
                 self.mark_sizing_dirty();
-                return raised && over & (NOT_READY | RETIRED) == 0 && limits.resized(self.pool);
+                return raised
+                    && over & (NOT_READY | SHARE_ISOLATED | RETIRED) == 0
+                    && limits.resized(self.pool);
             }
         }
     }
@@ -1020,7 +1025,7 @@ impl Since {
                 continue;
             }
             if let Some(_guard) = room_guard {
-                if self.store_rooms(&rooms) && was & (NOT_READY | RETIRED) == 0 {
+                if self.store_rooms(&rooms) && was & (NOT_READY | SHARE_ISOLATED | RETIRED) == 0 {
                     self.mark_sizing_dirty();
                     pending.resized();
                 }
@@ -1074,9 +1079,9 @@ impl Since {
     }
 
     /// Keep marks set or cleared since this restate began, then check any mark
-    /// we cleared. Answers whether this restate cleared an overload or
-    /// not-ready mark.
-    pub(super) fn restated(&self, read: u64, is: u64) -> bool {
+    /// we cleared. Answers whether this restate cleared an overload mark or
+    /// restored capacity on an enforced queue level.
+    pub(super) fn restated(&self, read: u64, is: u64, owed: &mut bool) -> bool {
         let mut was = read;
         loop {
             let moved = was ^ read;
@@ -1084,19 +1089,21 @@ impl Since {
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
                     self.load_limits.moved_over(was, next);
-                    let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
+                    let mut cleared = was & !next & OVER_MASK != 0;
                     if was != next {
-                        if self.load_limits.moved(self.pool, was, next) {
+                        let (took, gave) = self.load_limits.moved(self.pool, was, next);
+                        if took {
                             self.load_limits.close_only();
                         }
                         if cleared {
                             // A send may have seen a mark that the restate just cleared.
-                            self.judged_with(false);
+                            self.judged_with(false, Some(owed));
                         }
+                        cleared |= gave;
                     }
                     if was != read {
                         // The judgment read the tally before a pick or a clear that ran since.
-                        cleared |= self.rejudged();
+                        cleared |= self.rejudged_quiet(owed);
                     }
                     return cleared;
                 }
@@ -1113,7 +1120,7 @@ impl Since {
         }
         let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
         self.load_limits.moved_over(was, was | RETIRED);
-        if self.load_limits.moved(self.pool, was, was | UNCOUNTED) {
+        if self.load_limits.moved(self.pool, was, was | UNCOUNTED).0 {
             self.load_limits.close_only();
         }
     }
@@ -1136,7 +1143,7 @@ impl Since {
         }
         let was = self.load.over.fetch_or(marks, SeqCst);
         let is = was | marks;
-        if is != was && load_limits.moved(self.pool, was, is) {
+        if is != was && load_limits.moved(self.pool, was, is).0 {
             load_limits.close_only();
         }
         self.load.caps.fetch_add(1, SeqCst);

@@ -2789,3 +2789,380 @@ async fn persistent_readiness_panic_after_host_share_tightening_keeps_healthy_pe
         drop(active_a);
     }
 }
+
+#[tokio::test]
+async fn mixed_report_and_send_rule_keeps_share_isolated_worker_vetoed_while_unreported() {
+    let (url_a, serve_empty_a, mut server) = start_loads_server(12).await;
+    let panic_rs = Arc::new(AtomicBool::new(false));
+    let panic_st = Arc::new(AtomicBool::new(false));
+    let worker_a = panicking_readiness(
+        ready_worker(&url_a, "poll-mixed-a"),
+        Some(Arc::clone(&panic_rs)),
+        Some(Arc::clone(&panic_st)),
+    );
+    let worker_b = ready_worker("http://mixed-iso-b:8000", MODEL);
+    let registry = Arc::new(WorkerRegistry::new());
+    assert!(registry.register(Arc::clone(&worker_a)).is_some());
+    assert!(registry.register(Arc::clone(&worker_b)).is_some());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        3600,
+        false,
+        false,
+    ));
+    let group_a = WorkerGroupKey {
+        model_id: "poll-mixed-a".into(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Http,
+    };
+    let interval = Duration::from_secs(15);
+    let poll_at = Instant::now();
+
+    monitor.apply_pushed_load(&worker_a, 0, &PlainQueuedSample(0), poll_at);
+    monitor.apply_pushed_load(&worker_b, 0, &PlainQueuedSample(0), poll_at);
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+
+    serve_empty_a.store(true, SeqCst);
+    poll_group_once_for_test(&monitor, &group_a, interval, poll_at + interval).await;
+    let s1 = monitor.load_snapshot();
+    assert!(matches!(
+        s1.update_for(&worker_a),
+        Some(LoadUpdate::Withdrawn(_))
+    ));
+
+    serve_empty_a.store(false, SeqCst);
+    poll_group_once_for_test(&monitor, &group_a, interval, poll_at + 2 * interval).await;
+    let s2 = monitor.load_snapshot();
+    assert!(s2
+        .report_for(&worker_a)
+        .is_some_and(|(r, _)| r.total_waiting_reqs() == 12));
+
+    monitor.apply_pushed_load(&worker_a, 0, &PlainQueuedSample(0), poll_at + 3 * interval);
+    monitor.flush_pushed_for_test();
+    let s3 = monitor.load_snapshot();
+    server.abort_all();
+
+    let mut spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "p": { "filter": ["healthy", "not-overloaded"], "pick": "round-robin" }
+        },
+        "bindings": [
+            { "match": { "model": MODEL }, "profile": "p", "admission": "batch" }
+        ]
+    }))
+    .expect("mixed policy spec");
+    let adm: Admission = serde_json::from_value(json!({
+        "share": "auto",
+        "load_limits": {
+            "single": [{
+                "limit": 10,
+                "metrics": [
+                    { "name": "load.queued" },
+                    { "name": "sent.requests" }
+                ]
+            }]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": 0, "size": 4, "timeout_ms": 60_000 }]
+        }
+    }))
+    .expect("mixed auto-share admission");
+    spec.admissions.insert("batch".to_owned(), adm);
+
+    let catalog = StageRegistry::builtin().holding_requests().stating_hosts();
+    for panic_flag in [&panic_rs, &panic_st] {
+        let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("spec validates");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+        let list_ab = PublishedList::new(Arc::from([Arc::clone(&worker_a), Arc::clone(&worker_b)]));
+        let t0 = Instant::now();
+        engine.set_hosts(NonZeroU32::new(1).expect("one host"));
+        engine.upkeep(t0);
+        assert!(!engine.awaits_hosts());
+
+        engine.reported(&s0, t0);
+        drop(
+            engine
+                .place(&PlaceRequest::of(
+                    MODEL,
+                    WorkerLists::Single(list_ab.lent()),
+                ))
+                .expect("initial join succeeds"),
+        );
+
+        engine.reported(&s1, t0 + Duration::from_secs(1));
+        assert_eq!(engine.upkeep_faults(), 0);
+
+        panic_flag.store(true, SeqCst);
+        engine.reported(&s2, t0 + Duration::from_secs(2));
+        assert_eq!(engine.upkeep_faults(), 1);
+
+        engine.set_hosts(NonZeroU32::new(2).expect("two hosts"));
+        engine.upkeep(t0 + Duration::from_secs(3));
+        assert_eq!(engine.upkeep_faults(), 2);
+
+        panic_flag.store(false, SeqCst);
+        for step in 0..4 {
+            let picked = engine
+                .place(&PlaceRequest::of(
+                    MODEL,
+                    WorkerLists::Single(list_ab.lent()),
+                ))
+                .expect("healthy worker_b keeps pool open");
+            assert_eq!(
+                picked.worker.url(),
+                worker_b.url(),
+                "unreconciled worker_a must stay vetoed through not-overloaded on pick {step}"
+            );
+            drop(picked);
+        }
+
+        engine.upkeep(t0 + Duration::from_secs(4));
+        assert_eq!(engine.upkeep_faults(), 2);
+        for _ in 0..2 {
+            let picked = engine
+                .place(&PlaceRequest::of(
+                    MODEL,
+                    WorkerLists::Single(list_ab.lent()),
+                ))
+                .expect("worker_b serves while reconciled worker_a stays overloaded at queued=12");
+            assert_eq!(picked.worker.url(), worker_b.url());
+            drop(picked);
+        }
+
+        engine.reported(&s3, t0 + Duration::from_secs(5));
+        let mut saw_a = false;
+        for _ in 0..4 {
+            let picked = engine
+                .place(&PlaceRequest::of(
+                    MODEL,
+                    WorkerLists::Single(list_ab.lent()),
+                ))
+                .expect("both workers serve after low-load reconciliation");
+            saw_a |= picked.worker.url() == worker_a.url();
+            drop(picked);
+        }
+        assert!(
+            saw_a,
+            "worker_a must resume serving once reconciled under limit"
+        );
+    }
+}
+
+#[tokio::test]
+async fn share_isolation_preserves_live_in_flight_hysteresis_clearing_before_recovery() {
+    let panic_rs = Arc::new(AtomicBool::new(false));
+    let panic_st = Arc::new(AtomicBool::new(false));
+    let worker_a = panicking_readiness(
+        ready_worker("http://if-iso-a:8000", MODEL),
+        Some(Arc::clone(&panic_rs)),
+        Some(Arc::clone(&panic_st)),
+    );
+
+    let mut spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "p": { "filter": ["healthy", "not-overloaded"], "pick": "round-robin" }
+        },
+        "bindings": [
+            { "match": { "model": MODEL }, "profile": "p", "admission": "batch" }
+        ]
+    }))
+    .expect("in-flight policy spec");
+    let adm: Admission = serde_json::from_value(json!({
+        "share": "auto",
+        "load_limits": {
+            "single": [{
+                "limit": 10,
+                "reopen_at_percent": 50,
+                "metrics": [{ "name": "candidate.in_flight" }]
+            }]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": 0, "size": 4, "timeout_ms": 60_000 }]
+        }
+    }))
+    .expect("auto-share in-flight admission");
+    spec.admissions.insert("batch".to_owned(), adm);
+
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load()
+        .stating_hosts();
+    for panic_flag in [&panic_rs, &panic_st] {
+        let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("spec validates");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+        let list_a = PublishedList::new(Arc::from([Arc::clone(&worker_a)]));
+        let t0 = Instant::now();
+        engine.set_hosts(NonZeroU32::new(1).expect("one host"));
+        engine.upkeep(t0);
+        assert!(!engine.awaits_hosts());
+
+        drop(
+            engine
+                .place(&PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent())))
+                .expect("worker_a joins under 1 host"),
+        );
+
+        engine.set_hosts(NonZeroU32::new(2).expect("two hosts"));
+        panic_flag.store(true, SeqCst);
+        engine.upkeep(t0 + Duration::from_secs(1));
+        assert_eq!(engine.upkeep_faults(), 1);
+
+        let guards_5: Vec<_> = (0..5)
+            .map(|_| WorkerLoadGuard::with_key(Arc::clone(&worker_a), None))
+            .collect();
+        assert_eq!(worker_a.load(), 5);
+        drop(guards_5);
+        assert_eq!(worker_a.load(), 0);
+        let guards_4: Vec<_> = (0..4)
+            .map(|_| WorkerLoadGuard::with_key(Arc::clone(&worker_a), None))
+            .collect();
+        assert_eq!(worker_a.load(), 4);
+
+        panic_flag.store(false, SeqCst);
+        engine.upkeep(t0 + Duration::from_secs(2));
+        assert_eq!(engine.upkeep_faults(), 1);
+
+        let placed = engine
+            .place(&PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent())))
+            .unwrap_or_else(|err| {
+                panic!(
+                    "worker_a at 4/5 after dropping 5 -> 0 -> 4 during share isolation must admit after recovery: {err:?}"
+                )
+            });
+        assert_eq!(placed.worker.url(), worker_a.url());
+        drop(placed);
+        drop(guards_4);
+        assert_eq!(worker_a.load(), 0);
+
+        // Converse: 0 -> 5 -> 4 during isolation (never dropping below 50% reopen) stays overloaded.
+        engine.set_hosts(NonZeroU32::new(1).expect("reset to one host"));
+        engine.upkeep(t0 + Duration::from_secs(3));
+        engine.set_hosts(NonZeroU32::new(2).expect("tighten back to two hosts"));
+        panic_flag.store(true, SeqCst);
+        engine.upkeep(t0 + Duration::from_secs(4));
+        assert_eq!(engine.upkeep_faults(), 2);
+
+        let mut guards_5b: Vec<_> = (0..5)
+            .map(|_| WorkerLoadGuard::with_key(Arc::clone(&worker_a), None))
+            .collect();
+        guards_5b.pop();
+        assert_eq!(worker_a.load(), 4);
+
+        panic_flag.store(false, SeqCst);
+        engine.upkeep(t0 + Duration::from_secs(5));
+        assert_eq!(engine.upkeep_faults(), 2);
+        let held = engine.place(&PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent())));
+        let Err(Unplaced::Held(ticket)) = held else {
+            panic!("worker_a at 4/5 without dropping to reopen mark must stay held: {held:?}");
+        };
+        engine.give_up(ticket, ReleaseReason::ClientGone);
+        drop(guards_5b);
+    }
+}
+
+#[tokio::test]
+async fn fifo_ticket_wakes_immediately_when_other_model_list_join_restates_share_isolated_worker() {
+    let panic_rs = Arc::new(AtomicBool::new(false));
+    let panic_st = Arc::new(AtomicBool::new(false));
+    let worker_a = panicking_readiness(
+        ready_worker("http://fifo-iso-a:8000", MODEL),
+        Some(Arc::clone(&panic_rs)),
+        Some(Arc::clone(&panic_st)),
+    );
+    let worker_b = ready_worker("http://fifo-iso-b:8000", "model-b");
+
+    let mut spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "p": { "filter": ["healthy", "not-overloaded"], "pick": "round-robin" }
+        },
+        "bindings": [
+            { "match": { "model": MODEL }, "profile": "p", "admission": "batch" },
+            { "match": { "model": "model-b" }, "profile": "p", "admission": "batch" }
+        ]
+    }))
+    .expect("two-model policy spec");
+    let adm: Admission = serde_json::from_value(json!({
+        "share": "auto",
+        "load_limits": {
+            "single": [{ "limit": 10, "metrics": [{ "name": "sent.requests" }] }]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": 0, "size": 4, "timeout_ms": 60_000 }]
+        }
+    }))
+    .expect("fifo auto-share admission");
+    spec.admissions.insert("batch".to_owned(), adm);
+
+    let catalog = StageRegistry::builtin().holding_requests().stating_hosts();
+    for panic_flag in [&panic_rs, &panic_st] {
+        let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("spec validates");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+        let list_a = PublishedList::new(Arc::from([Arc::clone(&worker_a)]));
+        let list_b = PublishedList::new(Arc::from([Arc::clone(&worker_b)]));
+        let t0 = Instant::now();
+        engine.set_hosts(NonZeroU32::new(1).expect("one host"));
+        engine.upkeep(t0);
+        assert!(!engine.awaits_hosts());
+
+        drop(
+            engine
+                .place(&PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent())))
+                .expect("idle worker_a joins MODEL pool"),
+        );
+
+        engine.set_hosts(NonZeroU32::new(2).expect("two hosts"));
+        panic_flag.store(true, SeqCst);
+        engine.upkeep(t0 + Duration::from_secs(1));
+        assert_eq!(engine.upkeep_faults(), 1);
+
+        let Err(Unplaced::Held(fifo_ticket)) =
+            engine.place(&PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent())))
+        else {
+            panic!("FIFO ticket must queue while sole worker_a is share-isolated");
+        };
+        let mut turn = pin!(engine.turn(fifo_ticket));
+        let (woke, waker) = recording_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(turn.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(!woke.0.load(SeqCst));
+
+        // Disarm panic and join another model's list (no upkeep sweep) so Update::Join restates A.
+        panic_flag.store(false, SeqCst);
+        drop(
+            engine
+                .place(&PlaceRequest::of(
+                    "model-b",
+                    WorkerLists::Single(list_b.lent()),
+                ))
+                .expect("other model list join succeeds and restates recovered worker_a"),
+        );
+
+        assert!(
+            woke.0.load(SeqCst),
+            "FIFO ticket must wake immediately when another model's list join restates recovered worker_a"
+        );
+        assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+        let placed = engine
+            .place(&PlaceRequest {
+                ticket: Some(fifo_ticket),
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()))
+            })
+            .expect("woken FIFO ticket places on recovered worker_a");
+        assert_eq!(placed.worker.url(), worker_a.url());
+        drop(placed);
+    }
+}
