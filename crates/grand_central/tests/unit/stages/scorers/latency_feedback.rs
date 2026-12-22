@@ -697,10 +697,32 @@ fn one_token_pd_decode_with_measured_ttft_skips_tpot_fallback() {
         &kept,
         &mut out,
     );
+    assert_eq!(
+        out,
+        [1.0, 1.0],
+        "ttft==0 PD decode skips unmeasured-TTFT TPOT fallback"
+    );
+
+    let streaming_pd = LatencyFeedback::default();
+    let slow_stream = ok_outcome(pool[0].id, Side::Decode, 30_000, 300_000, 1_000, 10);
+    let fast_stream = ok_outcome(pool[1].id, Side::Decode, 30_000, 120_000, 1_000, 10);
+    for _ in 0..3 {
+        streaming_pd.on_completed(&warm_lease, &slow_stream);
+        streaming_pd.on_completed(&warm_lease, &fast_stream);
+    }
+    streaming_pd.score(
+        &RequestFacts {
+            now_micros: 1_500_000,
+            ..RequestFacts::default()
+        },
+        &pool,
+        &kept,
+        &mut out,
+    );
     assert_eq!(out[1], 1.0);
     assert!(
-        out[0] < 0.2,
-        "ttft==0 decode straggler should still be penalized via fallback, got {}",
+        out[0] < 0.5,
+        "streaming PD decode straggler with measured TTFT should be penalized, got {}",
         out[0]
     );
 }
@@ -821,5 +843,93 @@ fn parallel_pd_decode_fallback_mixed_prompts_and_long_prompt_tie_at_one() {
                 "step {step} (in={tokens_in}, out={tokens_out}, dur={dur}) broke PD decode 1.0 tie"
             );
         }
+    }
+}
+
+#[test]
+fn sequential_pd_decode_without_ttft_does_not_prefer_slower_decoder() {
+    let scorer = LatencyFeedback::new(LatencyFeedback::DEFAULT_ALPHA, 3_000, 0);
+    let pool = [candidate(0), candidate(1)];
+    let kept = [0, 1];
+    let mut out = [0.0f32; 2];
+
+    let mut fast_hits = ok_outcome(pool[0].id, Side::Decode, 0, 50_000, 4_096, 4);
+    fast_hits.tokens_cached = 3_840;
+    let slow_cold = ok_outcome(pool[1].id, Side::Decode, 0, 100_000, 4_096, 4);
+    let lease = lease_at(1_000_000, 4_096);
+    scorer.on_completed(&lease, &fast_hits);
+    scorer.on_completed(&lease, &slow_cold);
+
+    scorer.score(
+        &RequestFacts {
+            now_micros: 1_200_000,
+            ..RequestFacts::default()
+        },
+        &pool,
+        &kept,
+        &mut out,
+    );
+    assert_eq!(
+        out,
+        [1.0, 1.0],
+        "non-streaming sequential PD decode must not prefer the slower 100ms decoder over 50ms with prefill hits"
+    );
+}
+
+#[test]
+fn http_pd_decode_with_unavailable_cached_counts_ties_at_one() {
+    let scorer = LatencyFeedback::default();
+    let pool = [candidate(0), candidate(1)];
+    let kept = [0, 1];
+    let mut out = [0.0f32; 2];
+
+    let cold = ok_outcome(pool[0].id, Side::Decode, 0, 65_000, 1_024, 3);
+    let unread_hits = ok_outcome(pool[1].id, Side::Decode, 0, 65_000, 4_096, 3);
+    scorer.on_completed(&lease_at(1_000_000, 1_024), &cold);
+    scorer.on_completed(&lease_at(1_000_000, 4_096), &unread_hits);
+
+    scorer.score(
+        &RequestFacts {
+            now_micros: 1_200_000,
+            ..RequestFacts::default()
+        },
+        &pool,
+        &kept,
+        &mut out,
+    );
+    assert_eq!(
+        out,
+        [1.0, 1.0],
+        "HTTP PD decodes with unavailable cached counts must tie at 1.0"
+    );
+}
+
+#[test]
+fn reordered_indexed_generate_batch_with_zero_tokens_in_ties_at_one() {
+    let pool = [candidate(0), candidate(1)];
+    let kept = [0, 1];
+    let mut out = [0.0f32; 2];
+
+    for side in [Side::Decode, Side::Single] {
+        let scorer = LatencyFeedback::default();
+        let first_short = ok_outcome(pool[0].id, side, 0, 100_000, 0, 4);
+        let first_long = ok_outcome(pool[1].id, side, 0, 100_000, 0, 4);
+        scorer.on_completed(&lease_at(1_000_000, 256), &first_short);
+        scorer.on_completed(&lease_at(1_000_000, 4_096), &first_long);
+
+        scorer.score(
+            &RequestFacts {
+                now_micros: 1_200_000,
+                ..RequestFacts::default()
+            },
+            &pool,
+            &kept,
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            [1.0, 1.0],
+            "side={side:?}: reordered indexed /generate batch with tokens_in==0 broke 1.0 tie"
+        );
     }
 }

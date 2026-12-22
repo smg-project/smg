@@ -1011,9 +1011,8 @@ impl FeedbackSlot {
         }
         let tpot = match (d_side && dur > 0, ttft, out) {
             (true, 1.., 2..) if dur > ttft => Some(f64::from(dur - ttft) / f64::from(out - 1)),
-            (true, 0, 1..) => {
-                let units = f64::from(uncached) + PREFILL_FIXED_OVERHEAD_TOKENS;
-                Some(f64::from(dur) / (f64::from(out - 1) + units / PREFILL_TO_DECODE_TOKENS))
+            (true, 0, 1..) if o.side == Side::Single && o.tokens_in > 0 => {
+                Some(f64::from(dur) / (f64::from(out - 1) + p_units / PREFILL_TO_DECODE_TOKENS))
             }
             _ => None,
         };
