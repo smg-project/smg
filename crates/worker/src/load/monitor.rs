@@ -8994,7 +8994,10 @@ mod native_loads_tests {
         for (worker, expected) in decode_ranks.iter().zip([83_200, 3_840, 32_000, 0]) {
             let (_, _, slot) = snapshot.decode_report(worker.as_ref()).unwrap();
             let idx = (slot.expect("pushed pinned decode rank measured").get() - 1) as usize;
-            assert_eq!(snapshot.decode_pages()[idx / 256][idx % 256], expected);
+            assert_eq!(
+                snapshot.decode_pages()[idx / 256][idx % 256].active_tokens(),
+                expected
+            );
         }
     }
 

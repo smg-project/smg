@@ -1421,10 +1421,10 @@ where
         if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
             return poll_offload(this, bytes, typed::<T>, cx);
         }
-        if std::any::TypeId::of::<T>()
-            == std::any::TypeId::of::<crate::chat::ChatCompletionRequest>()
-            || std::any::TypeId::of::<T>()
-                == std::any::TypeId::of::<crate::generate::GenerateRequest>()
+        if let Some(poll_fn) = direct_poll_chat_fn::<T>() {
+            return poll_fn(bytes);
+        }
+        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<crate::generate::GenerateRequest>()
         {
             return typed_poll_direct(bytes);
         }
@@ -1905,36 +1905,49 @@ where
     Err(bytes)
 }
 
+#[cfg(all(feature = "axum", test))]
+thread_local! {
+    static STOCK_FALLBACK_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(feature = "axum")]
 #[cold]
 #[inline(never)]
-fn poll_stock_ready<T: DeserializeOwned + Validate + Normalizable + 'static>(
+pub(crate) fn poll_stock_ready<T: DeserializeOwned + Validate + Normalizable + 'static>(
     bytes: Bytes,
 ) -> std::task::Poll<Result<ValidatedJson<T>, Response>> {
+    #[cfg(test)]
+    STOCK_FALLBACK_CALLS.with(|calls| calls.set(calls.get() + 1));
     std::task::Poll::Ready(stock(bytes))
 }
 
-/// In-place `Poll::Ready` fill path for request types exposing `wire_default` and
-/// `deserialize_into`, eliminating intermediate `Result<T, serde_json::Error>` struct copies.
+#[cfg(feature = "axum")]
+type DirectPollFn<T> = fn(Bytes) -> std::task::Poll<Result<ValidatedJson<T>, Response>>;
+
+#[cfg(feature = "axum")]
+#[inline(always)]
+fn direct_poll_chat_fn<T: DeserializeOwned + Validate + Normalizable + 'static>(
+) -> Option<DirectPollFn<T>> {
+    let mut out: Option<DirectPollFn<T>> = None;
+    if let Some(slot) = (&mut out as &mut dyn std::any::Any)
+        .downcast_mut::<Option<DirectPollFn<crate::chat::ChatCompletionRequest>>>()
+    {
+        *slot = Some(crate::chat::typed_poll_chat::<Bytes>);
+    }
+    out
+}
+
+/// Direct `Poll::Ready` fill path for `ChatCompletionRequest` (via `typed_poll_chat`) and
+/// `GenerateRequest` (in-place `wire_default` + `deserialize_into`).
 #[cfg(feature = "axum")]
 #[inline(always)]
 fn typed_poll_direct<T: DeserializeOwned + Validate + Normalizable + 'static>(
     bytes: Bytes,
 ) -> std::task::Poll<Result<ValidatedJson<T>, Response>> {
-    let mut out: std::task::Poll<Result<ValidatedJson<T>, Response>> = std::task::Poll::Pending;
-    if let Some(chat_out) = (&mut out as &mut dyn std::any::Any).downcast_mut::<std::task::Poll<
-        Result<ValidatedJson<crate::chat::ChatCompletionRequest>, Response>,
-    >>() {
-        return match try_fill_poll_in_place(
-            bytes,
-            chat_out,
-            crate::chat::ChatCompletionRequest::wire_default,
-            |req, de| req.deserialize_into(de),
-        ) {
-            Ok(()) => out,
-            Err(bytes) => poll_stock_ready(bytes),
-        };
+    if let Some(poll_fn) = direct_poll_chat_fn::<T>() {
+        return poll_fn(bytes);
     }
+    let mut out: std::task::Poll<Result<ValidatedJson<T>, Response>> = std::task::Poll::Pending;
     if let Some(gen_out) = (&mut out as &mut dyn std::any::Any)
         .downcast_mut::<std::task::Poll<Result<ValidatedJson<crate::generate::GenerateRequest>, Response>>>(
         )
@@ -2052,7 +2065,7 @@ fn stock<T: DeserializeOwned + Validate + Normalizable + 'static>(
 
 #[cfg(feature = "axum")]
 #[cold]
-fn validation_rejection(validation_errors: &ValidationErrors) -> Response {
+pub(crate) fn validation_rejection(validation_errors: &ValidationErrors) -> Response {
     let (param, code) = first_violation(validation_errors);
     rejection(
         StatusCode::BAD_REQUEST,
@@ -2064,7 +2077,7 @@ fn validation_rejection(validation_errors: &ValidationErrors) -> Response {
 
 #[cfg(feature = "axum")]
 #[inline]
-fn check<T: Validate + Normalizable + 'static>(data: &mut T) -> Result<(), Response> {
+pub(crate) fn check<T: Validate + Normalizable + 'static>(data: &mut T) -> Result<(), Response> {
     let validated = if let Some(chat) =
         (data as &mut dyn std::any::Any).downcast_mut::<crate::chat::ChatCompletionRequest>()
     {
@@ -6065,5 +6078,215 @@ mod pool_tests {
                 .unwrap_or_default();
             assert_eq!(db, sb);
         }
+    }
+
+    #[tokio::test]
+    async fn typed_poll_chat_hot_and_cold_spill_matches_stock_parity() {
+        use crate::chat::ChatCompletionRequest;
+
+        let run_chat = |body: &'static [u8]| async move {
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .expect("request builds");
+            ValidatedJson::<ChatCompletionRequest>::from_request(req, &()).await
+        };
+
+        let accepted: &[&[u8]] = &[
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":0.7,"top_p":0.9,"max_tokens":16,"max_completion_tokens":32,"stream":true}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"Return JSON."}],"response_format":{"type":"json_object"}}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"n":1,"stop":["END"],"seed":42,"user":"u1","frequency_penalty":0.1}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":0.5,"lora_path":"a","rid":"r1","extra_b":2}"#,
+            br#"{"extra_a":1,"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":0.5,"extra_b":2}"#,
+            br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#,
+            br#"{"model":"deepseek-v4-pro","messages":[{"role":"user","content":"hi"}]}"#,
+            br#"{"model":"kimi-k2","messages":[{"role":"user","content":"hi"}]}"#,
+        ];
+        for body in accepted {
+            let Ok(ValidatedJson(direct)) = run_chat(body).await else {
+                panic!(
+                    "direct chat read failed for {}",
+                    String::from_utf8_lossy(body)
+                );
+            };
+            let Ok(ValidatedJson(stock_req)) =
+                stock::<ChatCompletionRequest>(Bytes::from_static(body))
+            else {
+                panic!(
+                    "stock chat read failed for {}",
+                    String::from_utf8_lossy(body)
+                );
+            };
+            if direct.model == "deepseek-v4-pro" {
+                assert_eq!(
+                    direct
+                        .chat_template_kwargs
+                        .as_ref()
+                        .and_then(|kw| kw.get("thinking")),
+                    Some(&Value::Bool(true))
+                );
+            }
+            assert_eq!(
+                serde_json::to_value(&direct).expect("serialize direct"),
+                serde_json::to_value(&stock_req).expect("serialize stock"),
+                "accepted body mismatch for {}",
+                String::from_utf8_lossy(body)
+            );
+        }
+
+        let rejected: &[&[u8]] = &[
+            br#"{"model":"m","messages":[]}"#,
+            br#"{"model":"m","messages":[{"role":"root","content":"hi"}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"messages":[{"role":"user","content":"hi"}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":2.5}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"stream_options":{"include_usage":true}}"#,
+            br#"{"extra_a":1,"model":"m","messages":[{"role":"user","content":"hi"}],"model":"dup"}"#,
+            br#"{"model":"m","lora_path":"a","messages":[{"role":"user","content":"hi"}],"temperature":0.5,"temperature":0.6}"#,
+            br#"{"model":"m","lora_path":"a"}"#,
+            br#"{"extra_a":1,"messages":[{"role":"user","content":"hi"}]}"#,
+            br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"max_tokens":10,"max_completion_tokens":20}"#,
+            br#"{"model":"gpt-4o","messages":[{"role":"tool","tool_call_id":"call_1","content":"ok"}]}"#,
+        ];
+        for body in rejected {
+            let Err(direct_err) = run_chat(body).await else {
+                panic!(
+                    "direct chat read must fail for {}",
+                    String::from_utf8_lossy(body)
+                );
+            };
+            let Err(stock_err) = stock::<ChatCompletionRequest>(Bytes::from_static(body)) else {
+                panic!(
+                    "stock chat read must fail for {}",
+                    String::from_utf8_lossy(body)
+                );
+            };
+            assert_eq!(direct_err.status(), stock_err.status());
+            let db = axum::body::to_bytes(direct_err.into_body(), usize::MAX)
+                .await
+                .unwrap_or_default();
+            let sb = axum::body::to_bytes(stock_err.into_body(), usize::MAX)
+                .await
+                .unwrap_or_default();
+            assert_eq!(
+                db,
+                sb,
+                "rejection body mismatch for {}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_and_multiframe_chat_bodies_use_direct_poll_path() {
+        use crate::chat::ChatCompletionRequest;
+
+        struct PendingFrames(std::collections::VecDeque<Option<Bytes>>);
+
+        impl http_body::Body for PendingFrames {
+            type Data = Bytes;
+            type Error = std::io::Error;
+
+            fn poll_frame(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>>
+            {
+                match self.0.pop_front() {
+                    Some(None) => {
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                    Some(Some(data)) => {
+                        std::task::Poll::Ready(Some(Ok(http_body::Frame::data(data))))
+                    }
+                    None => std::task::Poll::Ready(None),
+                }
+            }
+        }
+
+        let run_frames = |frames: &[Option<&'static [u8]>]| {
+            let queued: std::collections::VecDeque<Option<Bytes>> = frames
+                .iter()
+                .map(|frame| frame.map(Bytes::from_static))
+                .collect();
+            async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::new(PendingFrames(queued)))
+                    .expect("request builds");
+                ValidatedJson::<ChatCompletionRequest>::from_request(req, &()).await
+            }
+        };
+
+        type FrameCase<'a> = (&'static [u8], &'a [Option<&'static [u8]>]);
+        const PLAIN: &[u8] = br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
+        const COLD: &[u8] =
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":0.5}"#;
+        let cases: &[FrameCase<'_>] = &[
+            (PLAIN, &[Some(&PLAIN[..16]), None, Some(&PLAIN[16..])]),
+            (COLD, &[Some(&COLD[..16]), None, Some(&COLD[16..])]),
+            (
+                PLAIN,
+                &[
+                    Some(&PLAIN[..12]),
+                    Some(&PLAIN[12..28]),
+                    None,
+                    Some(&PLAIN[28..]),
+                ],
+            ),
+            (
+                COLD,
+                &[
+                    Some(&COLD[..12]),
+                    Some(&COLD[12..32]),
+                    None,
+                    Some(&COLD[32..]),
+                ],
+            ),
+        ];
+
+        for (full, frames) in cases {
+            STOCK_FALLBACK_CALLS.with(|calls| calls.set(0));
+            let Ok(ValidatedJson(direct)) = run_frames(frames).await else {
+                panic!("pending/multi-frame chat read must succeed");
+            };
+            assert_eq!(
+                STOCK_FALLBACK_CALLS.with(std::cell::Cell::get),
+                0,
+                "valid plain-JSON chat body must not fall through to poll_stock_ready"
+            );
+            let Ok(ValidatedJson(stock_req)) =
+                stock::<ChatCompletionRequest>(Bytes::from_static(full))
+            else {
+                panic!("stock chat read must succeed");
+            };
+            assert_eq!(
+                serde_json::to_value(&direct).expect("serialize direct"),
+                serde_json::to_value(&stock_req).expect("serialize stock")
+            );
+        }
+
+        const BAD: &[u8] = br#"{"model":"m","messages":[{"role":"user","content":]}"#;
+        STOCK_FALLBACK_CALLS.with(|calls| calls.set(0));
+        let Err(direct_err) = run_frames(&[Some(&BAD[..16]), None, Some(&BAD[16..])]).await else {
+            panic!("invalid pending-frame chat body must fail");
+        };
+        assert_eq!(STOCK_FALLBACK_CALLS.with(std::cell::Cell::get), 1);
+        let Err(stock_err) = stock::<ChatCompletionRequest>(Bytes::from_static(BAD)) else {
+            panic!("stock read of invalid chat body must fail");
+        };
+        assert_eq!(direct_err.status(), stock_err.status());
+        let db = axum::body::to_bytes(direct_err.into_body(), usize::MAX)
+            .await
+            .unwrap_or_default();
+        let sb = axum::body::to_bytes(stock_err.into_body(), usize::MAX)
+            .await
+            .unwrap_or_default();
+        assert_eq!(db, sb);
     }
 }
