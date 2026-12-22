@@ -761,7 +761,7 @@ fn a_standby_that_forgets_sync_during_the_lease_write_takes_with_an_unproven_lis
 
     let saw = opened + Duration::from_secs(1);
     let first = b
-        .tick_with_readiness(saw, false, |term, synced| taken(&store, term, synced))
+        .tick_with_readiness(saw, false, |term, _, synced| taken(&store, term, synced))
         .expect("first look");
     assert!(!matches!(first, TickOutcome::Acquired { .. }));
     assert!(lag.synced(saw));
@@ -848,7 +848,7 @@ fn a_standby_that_forgets_sync_after_an_uncertain_lease_write_takes_with_an_unpr
 
     let saw = opened + Duration::from_secs(1);
     let first = b
-        .tick_with_readiness(saw, false, |term, synced| taken(&store, term, synced))
+        .tick_with_readiness(saw, false, |term, _, synced| taken(&store, term, synced))
         .expect("first look");
     assert!(!matches!(first, TickOutcome::Acquired { .. }));
     assert!(lag.synced(saw));
@@ -915,6 +915,7 @@ fn a_batch_of_copies_keeps_the_frame_and_a_batch_of_another_take_ends_it() {
                 dialed: (ours.clone(), 1),
                 since: writer.withdrawals(),
                 started,
+                stated: None,
             };
             let mut batch = proto::ReplicationBatch {
                 first_seq: 10,

@@ -742,14 +742,14 @@ impl Elector {
         now: Instant,
         taken: impl FnOnce(u64, bool) -> bool,
     ) -> Result<TickOutcome, ElectError> {
-        self.tick_with_readiness(now, true, taken)
+        self.tick_with_readiness(now, true, |term, _, synced| taken(term, synced))
     }
 
     pub(crate) fn tick_with_readiness(
         &mut self,
         now: Instant,
         ready: bool,
-        taken: impl FnOnce(u64, bool) -> bool,
+        taken: impl FnOnce(u64, &Take, bool) -> bool,
     ) -> Result<TickOutcome, ElectError> {
         self.clock_wait = None;
         self.step_at(now);
@@ -1227,7 +1227,7 @@ impl Elector {
         now: Instant,
         seen: Instant,
         ready: bool,
-        taken: impl FnOnce(u64, bool) -> bool,
+        taken: impl FnOnce(u64, &Take, bool) -> bool,
     ) -> Result<TickOutcome, ElectError> {
         self.waits_out_of_sync = false;
         let landed = self.observed.as_ref().is_some_and(|seen| seen.pending);
@@ -1412,7 +1412,7 @@ impl Elector {
                 let take = record.take();
                 self.held = Some(record);
                 let synced = self.took_over != Some(false) && !self.carried_unsynced;
-                self.started = taken(term, synced);
+                self.started = taken(term, &take, synced);
                 if self.started {
                     self.carried_unsynced = false;
                     self.stamp(term, take, now);

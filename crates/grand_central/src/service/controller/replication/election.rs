@@ -478,9 +478,19 @@ pub(crate) enum FloorDelivery {
     Stopped,
 }
 
+#[cfg(test)]
 pub(crate) fn start(
+    elector: Elector,
+    store: Arc<MemoryStore>,
+    standing: watch::Sender<ElectionObservation>,
+) -> io::Result<Running> {
+    start_logged(elector, store, None, standing)
+}
+
+pub(crate) fn start_logged(
     mut elector: Elector,
     store: Arc<MemoryStore>,
+    log: Option<Arc<Log>>,
     standing: watch::Sender<ElectionObservation>,
 ) -> io::Result<Running> {
     let (words, heard) = mpsc::channel();
@@ -492,7 +502,14 @@ pub(crate) fn start(
         .name("election".to_owned())
         .spawn(move || {
             let result = catch_unwind(AssertUnwindSafe(|| {
-                run_loop(&mut elector, &store, &standing, &heard, &counted)
+                run_loop(
+                    &mut elector,
+                    &store,
+                    log.as_deref(),
+                    &standing,
+                    &heard,
+                    &counted,
+                )
             }));
             // Cleanup after unwind is safe. Release closes the fence before I/O, a stale
             // held record only fails the compare-and-swap, and the elector's locks do not poison.
@@ -571,6 +588,7 @@ impl LeaseCleanup {
 fn run_loop(
     elector: &mut Elector,
     store: &Arc<MemoryStore>,
+    log: Option<&Log>,
     standing: &watch::Sender<ElectionObservation>,
     words: &mpsc::Receiver<Word>,
     failures: &StepFailures,
@@ -591,8 +609,15 @@ fn run_loop(
         // Schedule renewals from the step's start to preserve the fence margin.
         let began = Instant::now();
         let held = elector.is_holder();
-        let ticked =
-            elector.tick_with_readiness(began, ready, |term, synced| taken(store, term, synced));
+        let ticked = elector.tick_with_readiness(began, ready, |term, take, synced| {
+            let started = taken(store, term, synced);
+            if started {
+                if let Some(log) = log {
+                    log.note_take(term, None, take.clone());
+                }
+            }
+            started
+        });
         // Before naming a holder, count our own term and every record read, even
         // if the step later failed. A restored file or replaced Lease can lose history.
         seen.term = seen.term.max(elector.highest_term());

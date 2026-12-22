@@ -355,7 +355,12 @@ impl Shared {
         self.feed.start(self.role.clone(), Arc::clone(&self.store));
         let documents = Arc::clone(&self.generations);
         elector.at_take(move || documents.at_take());
-        let election = election::start(elector, Arc::clone(&self.store), standing)?;
+        let election = election::start_logged(
+            elector,
+            Arc::clone(&self.store),
+            Some(Arc::clone(&self.log)),
+            standing,
+        )?;
         let door = election.door();
         self.floors.open(door.clone());
         // Set once, when the election runs: a second start changes nothing.

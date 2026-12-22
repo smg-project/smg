@@ -71,7 +71,10 @@ async fn a_standby_is_sent_the_log_from_its_place_and_restored_from_any_other() 
         assert_eq!((registered.seq, registered.term), (nth(2), term));
         assert!(matches!(&registered.event, Some(Event::Registered(row)) if row.id == id.0));
 
-        let mut joined = replicate(leader.replication, place(nth(5), term))
+        let mut matching = place(nth(5), term);
+        matching.last_applied_acquired_at_micros = first.acquired_at_micros;
+        matching.last_applied_acquired_by = first.acquired_by.clone();
+        let mut joined = replicate(leader.replication, matching.clone())
             .await
             .expect("a stream");
         turn(&leader, id, 3);
@@ -82,11 +85,21 @@ async fn a_standby_is_sent_the_log_from_its_place_and_restored_from_any_other() 
         let beat = joined.beat().await;
         assert_eq!((beat.first_seq, beat.term), (nth(7), term));
 
-        for lost in [place(nth(70), term), {
-            let mut replica_hello = place(nth(5), term);
-            replica_hello.last_applied_term = 0;
-            replica_hello
-        }] {
+        let mut other_stamp = matching.clone();
+        other_stamp.last_applied_acquired_at_micros = first.acquired_at_micros + 1;
+        let mut other_holder = matching;
+        other_holder.last_applied_acquired_by = "other@127.0.0.1:9".to_owned();
+        for lost in [
+            place(nth(70), term),
+            place(nth(5), term),
+            other_stamp,
+            other_holder,
+            {
+                let mut replica_hello = place(nth(5), term);
+                replica_hello.last_applied_term = 0;
+                replica_hello
+            },
+        ] {
             let mut stream = replicate(leader.replication, lost.clone())
                 .await
                 .expect("a stream");

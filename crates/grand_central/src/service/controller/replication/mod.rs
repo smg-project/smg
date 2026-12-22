@@ -48,7 +48,7 @@ use crate::{
     service::{
         elector::{Fence, Take},
         proto::{self, replica_frame::Frame, replication_event::Event as Sent},
-        replication::{Entry, Event as Written, Log, NotLeading},
+        replication::{Entry, Event as Written, JoinPlace, Log, NotLeading},
     },
     store::{Journal, MemoryStore, Position, StoreCheckpoint},
     worker_host::{Members, Objects},
@@ -769,6 +769,7 @@ const POLICY_READS: usize = 4;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Why {
     Place(Position),
+    Take(Position),
     Backlog(u64),
     NoTerm,
     Sample,
@@ -783,6 +784,11 @@ impl fmt::Display for Why {
             Self::Place(place) => write!(
                 f,
                 "position {} is not held under term {}",
+                place.seq, place.term
+            ),
+            Self::Take(place) => write!(
+                f,
+                "position {} under term {} was written by another take",
                 place.seq, place.term
             ),
             Self::Backlog(events) => write!(
@@ -859,16 +865,18 @@ impl Feed {
             0 => ring,
             most => u64::from(most).min(ring),
         };
-        let log = &source.log;
-        let (place, held) = match log.first() {
-            Some(first) if place == Position::default() => (first, true),
-            _ => (place, log.holds(place)),
+        let stated = (!hello.last_applied_acquired_by.is_empty()
+            && hello.last_applied_acquired_at_micros != 0)
+            .then(|| Take {
+                holder: hello.last_applied_acquired_by.clone(),
+                stamp: hello.last_applied_acquired_at_micros,
+            });
+        let (place, restore) = match source.log.join_at(place, term, &take, stated.as_ref()) {
+            JoinPlace::Held(place) => (place, Restore::No),
+            JoinPlace::Missing => (place, Restore::Word(Why::Place(place))),
+            JoinPlace::OtherTake => (place, Restore::Word(Why::Take(place))),
         };
-        let restore = if held {
-            Restore::No
-        } else {
-            Restore::Word(Why::Place(place))
-        };
+        let held = matches!(restore, Restore::No);
         Self {
             term,
             take,

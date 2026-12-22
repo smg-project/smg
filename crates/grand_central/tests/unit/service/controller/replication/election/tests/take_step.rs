@@ -117,7 +117,7 @@ fn one_step(store: &Arc<MemoryStore>, elector: &mut Elector) -> ElectionObservat
     let (stop, words) = mpsc::channel();
     stop.send(Word::Stop).expect("stop after one step");
     let failed = StepFailures::default();
-    let seen = run_loop(elector, store, &standing, &words, &failed);
+    let seen = run_loop(elector, store, None, &standing, &words, &failed);
     assert_eq!(*standing.borrow(), seen, "each step publishes its read");
     seen
 }

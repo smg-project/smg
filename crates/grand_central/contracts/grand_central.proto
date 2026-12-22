@@ -2288,6 +2288,12 @@ message ReplicaHello {
   bytes settings_digest = 6;
   // Only true permits rate_limits in events or snapshot parts.
   bool rate_limit_copies = 7;
+  // Acquire stamp and holder of the take that wrote `last_applied_seq` under
+  // `last_applied_term` (matching ReplicationBatch.acquired_at_micros and
+  // acquired_by). Zero/empty when nothing was applied or from an older standby;
+  // a non-zero position resumes only when both match the leader's take for it.
+  uint64 last_applied_acquired_at_micros = 8;
+  string last_applied_acquired_by = 9;
 }
 
 message ReplicationAck {

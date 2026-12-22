@@ -118,7 +118,7 @@ fn run(
     words: &mpsc::Receiver<Word>,
 ) {
     let failed = StepFailures::default();
-    let seen = run_loop(&mut elector, store, standing, words, &failed);
+    let seen = run_loop(&mut elector, store, None, standing, words, &failed);
     give_up(&mut elector, &failed);
     publish_end(&elector, standing, seen);
 }

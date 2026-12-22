@@ -160,6 +160,10 @@ impl Follower {
         }
     }
 
+    pub(crate) fn place_with_take(&self) -> (Position, Option<Take>) {
+        self.log.place_with_take()
+    }
+
     /// Under term 0 no log holds the position, so the leader answers the snapshot. The number is
     /// past zero because zero under no term means a standby that applied nothing.
     pub(crate) fn asking(&self) -> Position {
@@ -344,6 +348,15 @@ impl Follower {
             }
         }
         drop(spending);
+        if !batch.events.is_empty() && batch.acquired_term == batch.term {
+            if let Some((take, _)) = Take::stated(
+                batch.acquired_by.clone(),
+                batch.acquired_at_micros,
+                batch.acquired_term,
+            ) {
+                self.log.note_take(batch.term, None, take);
+            }
+        }
         let place = self.place();
         if batch.head_seq == place.seq && self.awaiting_spending(batch.term) {
             return Err(Halt::Lost(place));
@@ -646,6 +659,7 @@ struct StreamSync<'a> {
     dialed: (Take, u64),
     since: u64,
     started: bool,
+    stated: Option<(Take, u64)>,
 }
 
 impl StreamSync<'_> {
@@ -659,7 +673,7 @@ impl StreamSync<'_> {
         let stated = if batch.acquired_by.is_empty() && at == 0 && term == 0 {
             None
         } else {
-            let take = Take::stated(std::mem::take(&mut batch.acquired_by), at, term);
+            let take = Take::stated(batch.acquired_by.clone(), at, term);
             match take {
                 Some(take) => Some(take),
                 None => return Err(self.unread(A_PART_OF_A_TAKE, landed)),
@@ -669,8 +683,9 @@ impl StreamSync<'_> {
             self.started = true;
             let (since, term) = self
                 .writer
-                .start(stated, self.dialed.clone(), self.since)
+                .start(stated.clone(), self.dialed.clone(), self.since)
                 .ok_or(withdrawn)?;
+            self.stated = stated;
             self.since = since;
             return Ok(term);
         }
@@ -679,6 +694,21 @@ impl StreamSync<'_> {
             Err(StreamRead::Withdrawn) => Err(withdrawn),
             Err(StreamRead::Changed) => Err(self.unread(CHANGED_TAKE, landed)),
         }
+    }
+
+    fn writer_for(&self, batch_term: u64) -> Option<&Take> {
+        self.stated
+            .as_ref()
+            .filter(|(_, acquired_term)| *acquired_term == batch_term)
+            .map(|(take, _)| take)
+    }
+
+    fn matches_position(&self, place: Position, writer: Option<&Take>) -> bool {
+        let Some(writer) = writer else {
+            return true;
+        };
+        let (stream_take, stream_term) = self.stated.as_ref().unwrap_or(&self.dialed);
+        *stream_term != place.term || stream_take.counts_for(writer)
     }
 
     fn unread(&self, refused: Refused, landed: bool) -> Ended {
@@ -1138,6 +1168,7 @@ impl Standby {
             dialed: as_dialed(leader),
             since: self.lag.withdrawals(),
             started: false,
+            stated: None,
         };
         let mut asks = self.asks.load(Ordering::Relaxed);
         if asks {
@@ -1153,11 +1184,14 @@ impl Standby {
                 return Ended::waits(false, format!("the dial failed: {why}"));
             }
         };
-        let place = if asks {
-            self.follower.asking()
+        let (place, hello_take) = if asks {
+            (self.follower.asking(), None)
         } else {
-            self.follower.place()
+            self.follower.place_with_take()
         };
+        let (last_applied_acquired_at_micros, last_applied_acquired_by) = hello_take
+            .as_ref()
+            .map_or((0, String::new()), |take| (take.stamp, take.holder.clone()));
         let hello = proto::ReplicaHello {
             replica_id: self.shared.controller_id.clone(),
             last_applied_seq: place.seq,
@@ -1168,6 +1202,8 @@ impl Standby {
             last_applied_term: place.term,
             settings_digest: self.shared.replica_digest(place.seq),
             rate_limit_copies: true,
+            last_applied_acquired_at_micros,
+            last_applied_acquired_by,
         };
         let (acknowledge, frames) = replica_frames(hello);
         let mut request = self.request(frames);
@@ -1231,7 +1267,11 @@ impl Standby {
                 staged = None;
                 let (at, rows) = (cut.at, cut.rows.len());
                 match self.follower.restore(cut, generation.as_ref(), spending) {
-                    Ok(true) => {}
+                    Ok(true) => {
+                        if let Some(take) = sync.writer_for(at.term) {
+                            self.follower.log.note_take(at.term, Some(at), take.clone());
+                        }
+                    }
                     // The rows landed alone. A redial must not vouch for the cut's spending.
                     Ok(false) if self.follower.place() == at => {
                         return self.lost(leader, at, landed);
@@ -1253,6 +1293,12 @@ impl Standby {
             } else {
                 if asks {
                     return sync.unread(MISSING_SNAPSHOT, landed);
+                }
+                if first
+                    && batch.snapshot.is_none()
+                    && !sync.matches_position(place, hello_take.as_ref())
+                {
+                    return self.other_take(leader, place, landed);
                 }
                 match self.follower.apply(&batch, now) {
                     Ok(()) => {}
@@ -1294,6 +1340,24 @@ impl Standby {
                 self.follower.short_of_head(&self.lag, term, first);
             }
             first = false;
+        }
+    }
+
+    fn other_take(&self, leader: &Leader, at: Position, landed: bool) -> Ended {
+        self.asks.store(true, Ordering::Relaxed);
+        self.lag.asked();
+        self.lag.forget();
+        warn!(
+            controller_id = %self.shared.controller_id,
+            leader = %leader.controller_id,
+            seq = at.seq,
+            term = at.term,
+            "the leader serves another take under this standby's term; asking for a snapshot"
+        );
+        Ended {
+            next: Next::Join,
+            applied: landed,
+            why: None,
         }
     }
 

@@ -16,6 +16,8 @@ use parking_lot::Mutex;
 #[cfg(feature = "controller")]
 use parking_lot::RwLock;
 
+#[cfg(feature = "controller")]
+use crate::service::elector::Take;
 use crate::{
     engine::view::WorkerId,
     store::{Journal, MembershipChange, Position, WorkerRow, WorkerStatus},
@@ -78,9 +80,19 @@ pub enum NotLeading {
 #[derive(Debug, Default)]
 pub struct ReadStamp(Option<u64>);
 
+#[cfg(feature = "controller")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JoinPlace {
+    Held(Position),
+    Missing,
+    OtherTake,
+}
+
 struct Kept {
     events: VecDeque<Entry>,
     floor: Position,
+    #[cfg(feature = "controller")]
+    takes: Vec<(u64, Take)>,
     #[cfg(feature = "controller")]
     since: u64,
     /// Last copy or policy since limits first applied or a snapshot's cut, even if removed before
@@ -96,6 +108,8 @@ impl Kept {
         Self {
             events: VecDeque::with_capacity(capacity),
             floor: Position::default(),
+            #[cfg(feature = "controller")]
+            takes: Vec::new(),
             #[cfg(feature = "controller")]
             since: 0,
             #[cfg(feature = "controller")]
@@ -140,10 +154,30 @@ impl Kept {
         }
     }
 
+    #[cfg(feature = "controller")]
+    fn take_for(&self, term: u64) -> Option<&Take> {
+        self.takes
+            .iter()
+            .rev()
+            .find(|(t, _)| *t == term)
+            .map(|(_, take)| take)
+    }
+
+    #[cfg(feature = "controller")]
+    fn note_take(&mut self, term: u64, take: Take) {
+        let valid =
+            term != 0 && term >= self.floor.term && !take.holder.is_empty() && take.stamp != 0;
+        if valid && self.take_for(term).is_none() {
+            self.takes.push((term, take));
+        }
+    }
+
     fn push(&mut self, capacity: usize, entry: Entry) {
         if self.events.len() >= capacity {
             if let Some(gone) = self.events.pop_front() {
                 self.floor = gone.at;
+                #[cfg(feature = "controller")]
+                self.takes.retain(|(term, _)| *term >= self.floor.term);
             }
         }
         self.events.push_back(entry);
@@ -154,6 +188,7 @@ impl Kept {
         self.floor = at;
         #[cfg(feature = "controller")]
         {
+            self.takes.clear();
             self.since = at.seq;
             self.spending = None;
             self.limited = None;
@@ -419,6 +454,53 @@ impl Log {
     /// that position under that term and retains every event after it.
     pub fn holds(&self, at: Position) -> bool {
         (at.term != 0 || at.seq == 0) && self.ring.lock().continues(at)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn note_take(&self, term: u64, floor: Option<Position>, take: Take) {
+        let mut ring = self.ring.lock();
+        if floor.is_none_or(|at| ring.watched.floor == at) {
+            ring.watched.note_take(term, take);
+        }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn place_with_take(&self) -> (Position, Option<Take>) {
+        let ring = self.ring.lock();
+        if ring.watched.floor == ring.first && ring.head == ring.first {
+            return (Position::default(), None);
+        }
+        let take = (ring.head.term != 0).then(|| ring.watched.take_for(ring.head.term).cloned());
+        (ring.head, take.flatten())
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn join_at(
+        &self,
+        at: Position,
+        term: u64,
+        led_take: &Take,
+        stated: Option<&Take>,
+    ) -> JoinPlace {
+        let ring = self.ring.lock();
+        if at == Position::default() {
+            return if ring.watched.floor == ring.first {
+                JoinPlace::Held(ring.first)
+            } else {
+                JoinPlace::Missing
+            };
+        }
+        if at.term == 0 || !ring.continues(at) {
+            return JoinPlace::Missing;
+        }
+        let written = ring.watched.take_for(at.term).or_else(|| {
+            (at.term == term && self.leads_in(&ring, term).is_ok()).then_some(led_take)
+        });
+        if written.is_some() && written == stated {
+            JoinPlace::Held(at)
+        } else {
+            JoinPlace::OtherTake
+        }
     }
 
     #[cfg(feature = "controller")]

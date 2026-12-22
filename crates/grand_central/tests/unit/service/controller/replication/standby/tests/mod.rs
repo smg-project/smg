@@ -34,6 +34,7 @@ use crate::{
 mod apply;
 mod ends;
 mod lag;
+mod rejoin;
 mod stream;
 mod sync_ends;
 mod takes;
@@ -50,6 +51,24 @@ impl Lag {
 
     pub(in crate::service::controller) fn within(&self) -> Duration {
         self.within
+    }
+}
+
+impl Follower {
+    pub(in crate::service::controller::replication) fn note_restored(
+        &self,
+        at: Position,
+        batch: &proto::ReplicationBatch,
+    ) {
+        if batch.acquired_term == at.term {
+            if let Some((take, _)) = Take::stated(
+                batch.acquired_by.clone(),
+                batch.acquired_at_micros,
+                batch.acquired_term,
+            ) {
+                self.log.note_take(at.term, Some(at), take);
+            }
+        }
     }
 }
 

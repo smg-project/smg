@@ -423,6 +423,7 @@ async fn the_hello_names_the_standbys_place_and_each_batch_of_events_is_acknowle
             last_applied_term: 1,
             settings_digest: standby.shared.replica_digest(place.seq),
             rate_limit_copies: true,
+            ..proto::ReplicaHello::default()
         };
         assert_eq!(opened.frame().await, Some(Frame::Hello(hello)));
         opened.says(proto::ReplicationBatch::default()).await;
@@ -603,6 +604,7 @@ async fn a_standby_that_applied_nothing_says_so_and_joins_at_its_leaders_first_w
             last_applied_term: 0,
             settings_digest: standby.shared.replica_digest(0),
             rate_limit_copies: true,
+            ..proto::ReplicaHello::default()
         };
         assert_eq!(hello.settings_digest.len(), 32);
         assert_eq!(opened.frame().await, Some(Frame::Hello(hello)));
@@ -942,6 +944,7 @@ async fn an_event_that_does_not_land_asks_a_restore_and_two_in_a_row_wait_a_stre
             last_applied_term: term,
             settings_digest: standby.shared.replica_digest(seq),
             rate_limit_copies: true,
+            ..proto::ReplicaHello::default()
         }))
     };
 
@@ -1093,6 +1096,7 @@ async fn an_ask_states_the_floor_its_place_no_longer_names() {
             last_applied_term: 0,
             settings_digest: standby.shared.replica_digest(place.seq),
             rate_limit_copies: true,
+            ..proto::ReplicaHello::default()
         };
         assert_eq!(opened.frame().await, Some(Frame::Hello(hello)));
         opened.refuses(Status::failed_precondition("deposed")).await;
@@ -1120,6 +1124,7 @@ async fn a_stream_that_ends_after_a_restore_resumes_from_the_restored_place() {
             last_applied_term: place.term,
             settings_digest: standby.shared.replica_digest(place.seq),
             rate_limit_copies: true,
+            ..proto::ReplicaHello::default()
         }))
     };
     standby.asks.store(true, Relaxed);
@@ -1363,7 +1368,13 @@ async fn a_standby_redialed_across_its_leaders_retake_is_synced_with_the_new_tak
         Elector::new(Box::new(lease.clone()), &holds.holder, settings).expect("valid settings");
     let leader = replica();
     let (mut b, t0) = standby_reading_stream(&lease, &lag);
-    let took = a.tick_taking(t0 - 2 * p, |term, synced| taken(&leader.0, term, synced));
+    let took = a.tick_with_readiness(t0 - 2 * p, true, |term, take, synced| {
+        let ok = taken(&leader.0, term, synced);
+        if ok {
+            leader.1.note_take(term, None, take.clone());
+        }
+        ok
+    });
     assert_eq!(took.expect("the take"), TickOutcome::Acquired { term: 1 });
     for at in [t0 - p, t0] {
         assert_eq!(
@@ -1382,6 +1393,8 @@ async fn a_standby_redialed_across_its_leaders_retake_is_synced_with_the_new_tak
         Wakes::none(),
     );
     follow(&standby.follower, &leader.1, lag.origin);
+    let first_take = a.observed().expect("term 1 take").take();
+    standby.follower.log.note_take(1, None, first_take);
     let floors = Floors::default();
     let peer = ReplicaIdentity::Stated("standby-0".to_owned());
     let admit = |term, at, hello: proto::ReplicaHello| -> Feed {
@@ -1413,7 +1426,13 @@ async fn a_standby_redialed_across_its_leaders_retake_is_synced_with_the_new_tak
     assert!(lag.synced(lag.origin));
     let retake = t0 + BEAT + BEAT / 2;
     assert!(a.release().expect("the release"));
-    let took = a.tick_taking(retake, |term, synced| taken(&leader.0, term, synced));
+    let took = a.tick_with_readiness(retake, true, |term, take, synced| {
+        let ok = taken(&leader.0, term, synced);
+        if ok {
+            leader.1.note_take(term, None, take.clone());
+        }
+        ok
+    });
     assert_eq!(took.expect("the take"), TickOutcome::Acquired { term: 2 });
     assert!(
         !matches!(feed.look(retake), Step::Batch(_)),

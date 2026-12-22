@@ -30,6 +30,7 @@ use crate::{
 mod rate_limits;
 mod restores;
 mod synced_waits;
+mod takes;
 mod wakes;
 
 impl Feed {
@@ -314,6 +315,9 @@ fn a_redial_needs_a_new_baseline_after_a_term_or_policy_change() {
             };
             leader.term = term;
             leader.store.set_term(term);
+            if let Some(record) = leader.elector.observed() {
+                leader.log.note_take(term, None, record.take());
+            }
         } else {
             let changed = POLICY.replace("tokens_per_minute: 10", "tokens_per_minute: 9");
             let documents = source.documents.as_ref().expect("the policy");
@@ -389,11 +393,39 @@ fn feed_from(
     copies: bool,
     reported: Option<&BinaryMetadataValue>,
 ) -> Feed {
+    let take = (place != START)
+        .then(|| {
+            if place.term == leader.term {
+                leader.elector.observed().map(|record| record.take())
+            } else {
+                leader
+                    .first_take
+                    .as_ref()
+                    .filter(|(t, _)| *t == place.term)
+                    .map(|(_, take)| take.clone())
+            }
+        })
+        .flatten();
+    feed_from_take(source, leader, place, take.as_ref(), copies, reported)
+}
+
+fn feed_from_take(
+    source: &Replication,
+    leader: &Leader,
+    place: Position,
+    take: Option<&Take>,
+    copies: bool,
+    reported: Option<&BinaryMetadataValue>,
+) -> Feed {
+    let (last_applied_acquired_at_micros, last_applied_acquired_by) =
+        take.map_or((0, String::new()), |t| (t.stamp, t.holder.clone()));
     let hello = proto::ReplicaHello {
         replica_id: STANDBY.to_owned(),
         last_applied_seq: place.seq,
         last_applied_term: place.term,
         rate_limit_copies: copies,
+        last_applied_acquired_at_micros,
+        last_applied_acquired_by,
         ..proto::ReplicaHello::default()
     };
     source
@@ -417,6 +449,7 @@ struct Leader {
     role: watch::Sender<Option<u64>>,
     term: u64,
     at: Instant,
+    first_take: Option<(u64, Take)>,
 }
 
 impl Leader {
@@ -431,6 +464,7 @@ impl Leader {
         let Ok(TickOutcome::Acquired { term }) = elector.tick(at) else {
             panic!("a free lease is taken at the first tick");
         };
+        let first_take = elector.observed().map(|record| (term, record.take()));
         Self {
             elector,
             objects: holder(&store),
@@ -440,12 +474,16 @@ impl Leader {
             role: watch::channel(Some(term)).0,
             term,
             at,
+            first_take,
         }
     }
 
     fn leading() -> Self {
         let leader = Self::elected();
         leader.store.set_term(leader.term);
+        if let Some(record) = leader.elector.observed() {
+            leader.log.note_take(leader.term, None, record.take());
+        }
         leader
     }
 
@@ -543,10 +581,28 @@ fn joined(
     now: Instant,
 ) -> Feed {
     let take = leads(&source.fence, term, now).expect("the replica leads the term");
+    let stated = (place != START).then_some(&take);
+    joined_with(source, standby, term, place, stated, max_backlog, now)
+}
+
+fn joined_with(
+    source: &Replication,
+    standby: &str,
+    term: u64,
+    place: Position,
+    stated: Option<&Take>,
+    max_backlog: u32,
+    now: Instant,
+) -> Feed {
+    let take = leads(&source.fence, term, now).expect("the replica leads the term");
+    let (last_applied_acquired_at_micros, last_applied_acquired_by) =
+        stated.map_or((0, String::new()), |t| (t.stamp, t.holder.clone()));
     let hello = proto::ReplicaHello {
         last_applied_seq: place.seq,
         last_applied_term: place.term,
         max_backlog,
+        last_applied_acquired_at_micros,
+        last_applied_acquired_by,
         ..proto::ReplicaHello::default()
     };
     Feed::join(source, standby, term, take, &hello, now)
@@ -702,11 +758,14 @@ fn a_replica_deposed_while_it_awaited_the_hello_joins_no_feed() {
         seq: held.seq + 1,
         ..held
     };
+    let take = leader.elector.observed().expect("the take").take();
     let says = |replica: &str, place: Position, seen: u64| proto::ReplicaHello {
         replica_id: replica.to_owned(),
         last_applied_seq: place.seq,
         term_seen: seen,
         last_applied_term: place.term,
+        last_applied_acquired_at_micros: take.stamp,
+        last_applied_acquired_by: take.holder.clone(),
         ..Default::default()
     };
     let floors = Floors::default();
