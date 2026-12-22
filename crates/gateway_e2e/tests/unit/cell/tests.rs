@@ -3626,6 +3626,88 @@ expect:
 }
 
 #[test]
+fn epd_refuses_ends_on_non_held_media_sends() {
+    let delayed_encoder = "
+shows: Delayed EPD encoder timeout with ends on a non-held image send.
+gateway:
+  args: [--grpc-request-timeout-secs, \"1\"]
+workers:
+  - { name: e1, wire: grpc, role: encode, args: [--encode-ms-per-item, \"15000\"] }
+  - { name: p1, wire: grpc, role: prefill }
+  - { name: d1, wire: grpc, role: decode }
+script:
+  - send:
+      as: slow
+      open: true
+      body:
+        model: mock-model
+        messages:
+          - role: user
+            content:
+              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }
+      ends: [{ status: 504 }]
+expect:
+  - metric: { name: smg_http_responses_total, min: 1 }
+";
+    let with_chat_query = delayed_encoder.replace(
+        "      open: true\n",
+        "      open: true\n      path: /v1/chat/completions?debug=1\n",
+    );
+    let with_audio = delayed_encoder.replace(
+        "{ type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }",
+        "{ type: audio_url, audio_url: { url: \"data:audio/wav;base64,AA==\" } }",
+    );
+    let want =
+        "step 1 of the script: `send.ends` on a non-held EPD media send is not supported yet";
+    for text in [delayed_encoder.to_string(), with_chat_query, with_audio] {
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+
+    let null_ends = delayed_encoder.replace("ends: [{ status: 504 }]", "ends: ~");
+    let got_null = refusal(&null_ends);
+    assert!(
+        got_null.contains("step 1 of the script: `send.ends` is null"),
+        "expected null `send.ends` refusal, got `{got_null}`"
+    );
+
+    let held_image = delayed_encoder
+        .replace("      open: true\n", "      open: true\n      held: true\n")
+        .replace(
+            "expect:\n  - metric: { name: smg_http_responses_total, min: 1 }",
+            "  - until: { metric: { name: smg_policy_admission_held, is: 1 } }\n\
+             expect:\n  - metric: { name: smg_policy_admission_requests_total, labels: { result: held }, is: 1 }",
+        );
+    let text_with_refusal = delayed_encoder.replace(
+        "          - role: user\n            content:\n              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }",
+        "          - role: assistant\n            content:\n              - { type: refusal, refusal: no }\n          - role: user\n            content: hi",
+    );
+    let default_text = delayed_encoder.replace(
+        "      body:\n        model: mock-model\n        messages:\n          - role: user\n            content:\n              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }\n",
+        "",
+    );
+    let without_ends = delayed_encoder.replace("      ends: [{ status: 504 }]\n", "");
+    let pd_only = delayed_encoder.replace(
+        "  - { name: e1, wire: grpc, role: encode, args: [--encode-ms-per-item, \"15000\"] }\n",
+        "",
+    );
+    let completions = delayed_encoder.replace(
+        "      body:\n        model: mock-model\n        messages:\n          - role: user\n            content:\n              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }\n",
+        "      path: /v1/completions\n      body: { model: mock-model, prompt: hi }\n",
+    );
+    for (label, text) in [
+        ("held image", held_image),
+        ("text with assistant refusal", text_with_refusal),
+        ("default text", default_text),
+        ("non-held image without ends", without_ends),
+        ("PD-only image with ends", pd_only),
+        ("completions with ends", completions),
+    ] {
+        parse(&text).unwrap_or_else(|err| panic!("should accept {label}: {err:#}"));
+    }
+}
+
+#[test]
 fn send_cancel_parses_and_refuses_where_it_does_not_apply() {
     let cell = |send: &str| {
         format!(

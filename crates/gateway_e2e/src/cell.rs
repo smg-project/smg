@@ -747,10 +747,23 @@ impl Cell {
             membership.check_step(step).with_context(at)?;
         }
         membership.finish()?;
+        let has_encode = self.workers.iter().any(|w| w.role() == Role::Encode);
         for (index, step) in self.script.iter().enumerate() {
             if let Step::Send(send) = step {
                 if send.open && !send.held && send.to.is_none() && send.ends.is_some() {
                     let at = || format!("step {} of the script", index + 1);
+                    if has_encode
+                        && send
+                            .path
+                            .as_deref()
+                            .is_none_or(|p| p.split(['?', '#']).next() == Some(crate::script::CHAT))
+                        && media_item_count(send.body.as_ref()) > 0
+                    {
+                        return Err(not_supported_yet(
+                            "`send.ends` on a non-held EPD media send",
+                        ))
+                        .with_context(at);
+                    }
                     self.check_receipt_ids(&send.name, "send.ends", &at)?;
                 }
             }
@@ -820,7 +833,6 @@ impl Cell {
                             at()
                         );
                     }
-                    let has_encode = self.workers.iter().any(|w| w.role() == Role::Encode);
                     let mut names_encode = false;
                     for (worker, count) in &answers.worker {
                         known(worker).with_context(at)?;
