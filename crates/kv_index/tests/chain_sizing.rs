@@ -678,6 +678,7 @@ fn partial_entries_tracks_strict_prefix_holders_across_extension_and_removal() {
     index
         .apply_stored(w2, &run_a[..2], None, &mut m2)
         .expect("partial on first run");
+    assert_eq!(index.stats().max_partials, 1);
     index
         .apply_stored(w2, &run_b[..2], None, &mut m2)
         .expect("partial on second run");
