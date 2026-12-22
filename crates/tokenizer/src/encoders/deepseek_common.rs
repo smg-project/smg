@@ -182,12 +182,7 @@ thread_local! {
 /// objects messages are, so objects up to [`SMALL_OBJECT_MAX`] keys are scanned.
 #[inline]
 pub(super) fn field<'m>(msg: &'m Value, key: &str) -> Option<&'m Value> {
-    let obj = msg.as_object()?;
-    #[cfg(test)]
-    if obj.len() <= SMALL_OBJECT_MAX {
-        SMALL_SCAN_HITS.with(|c| c.set(c.get() + 1));
-    }
-    crate::small_map::get(obj, key, SMALL_OBJECT_MAX)
+    crate::small_map::get(msg.as_object()?, key, SMALL_OBJECT_MAX)
 }
 
 /// Mirrors V4's `find_last_user_index`: returns `None` if no user/developer
@@ -1304,16 +1299,9 @@ mod tests {
                 probes.push(format!("k{}", len - 1));
             }
             for key in &probes {
-                SMALL_SCAN_HITS.with(|c| c.set(0));
                 crate::small_map::LINEAR_LOOKUPS.with(|c| c.set(0));
                 crate::small_map::HASHED_LOOKUPS.with(|c| c.set(0));
                 assert_eq!(field(&val, key), val.get(key), "len={len} key={key}");
-                let hits = SMALL_SCAN_HITS.with(|c| c.get());
-                assert_eq!(
-                    hits,
-                    usize::from(len <= 6),
-                    "len={len} key={key} fast-path gate"
-                );
                 assert_eq!(
                     (
                         crate::small_map::LINEAR_LOOKUPS.with(|c| c.get()),
