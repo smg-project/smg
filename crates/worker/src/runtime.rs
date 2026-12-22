@@ -151,6 +151,7 @@ use crate::{
         port::ResyncReason,
         stats::{KvBatchDisposition, KvEventStats, KvEventTotals, KvGapOutcome},
     },
+    load::state::decode_member_tag,
     worker::{WorkerStatus, WorkerType},
 };
 
@@ -338,6 +339,52 @@ const IN_FLIGHT_BITS: u32 = 20;
 const IN_FLIGHT_MASK: u64 = (1u64 << IN_FLIGHT_BITS) - 1;
 const EPOCH_STEP: u64 = 1u64 << IN_FLIGHT_BITS;
 
+/// Order-independent membership signature over a published pool's worker handle incarnations,
+/// passed to [`crate::load::state::LoadSnapshot::decode_active_kv_mean_for_pool`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecodeMembers {
+    count: u32,
+    xor: u64,
+    sum: u64,
+}
+
+impl DecodeMembers {
+    /// Add one worker handle's incarnation tag without reading worker fields or taking any lock.
+    #[inline]
+    pub fn add_worker(&mut self, worker: &dyn Worker) {
+        let tag = decode_member_tag(worker);
+        self.count = self.count.saturating_add(1);
+        self.xor ^= tag;
+        self.sum = self.sum.wrapping_add(tag);
+    }
+
+    /// Compute the membership signature from worker handle addresses without reading worker fields
+    /// or taking any lock.
+    #[must_use]
+    pub fn from_workers(workers: &[Arc<dyn Worker>]) -> Self {
+        let mut members = Self::default();
+        for worker in workers {
+            members.add_worker(worker.as_ref());
+        }
+        if usize::try_from(members.count).ok() != Some(workers.len()) {
+            members.count = 0;
+        }
+        members
+    }
+
+    /// Member count, XOR, and wrapping sum of handle incarnation tags.
+    #[inline]
+    pub const fn parts(self) -> (u32, u64, u64) {
+        (self.count, self.xor, self.sum)
+    }
+
+    /// Number of pool members captured in this signature.
+    #[inline]
+    pub const fn count(self) -> u32 {
+        self.count
+    }
+}
+
 /// Writers run three passes, each over every live summary attached to the runtime: add
 /// `EPOCH_STEP + 1` to `seq` (then one fence(Release) and the store of `published_state`);
 /// decrement `counts[before]` before incrementing `counts[after]`; decrement `seq`.
@@ -347,16 +394,25 @@ pub struct PoolRoutingSummary {
     counts: [AtomicUsize; 4],
     seq: AtomicU64,
     pending_init: AtomicUsize,
+    decode_members: DecodeMembers,
 }
 
 impl PoolRoutingSummary {
-    fn new_empty(len: usize) -> Arc<Self> {
+    fn new_empty(len: usize, decode_members: DecodeMembers) -> Arc<Self> {
         Arc::new(Self {
             len,
             counts: std::array::from_fn(|_| AtomicUsize::new(0)),
             seq: AtomicU64::new(if len == 0 { 0 } else { EPOCH_STEP + 1 }),
             pending_init: AtomicUsize::new(usize::from(len != 0)),
+            decode_members,
         })
+    }
+
+    /// Precomputed membership signature over the worker handle incarnations in this published pool,
+    /// passed to [`crate::load::state::LoadSnapshot::decode_active_kv_mean_for_pool`].
+    #[inline]
+    pub const fn decode_members(&self) -> DecodeMembers {
+        self.decode_members
     }
 
     fn complete_init_step(&self) {
@@ -378,7 +434,7 @@ impl PoolRoutingSummary {
     /// A runtime whose summaries lock is held attaches when the holder unlocks; until then
     /// [`Self::try_snapshot`] returns `None`.
     pub fn from_runtimes(runtimes: &[Arc<WorkerRuntime>]) -> Arc<Self> {
-        let summary = Self::new_empty(runtimes.len());
+        let summary = Self::new_empty(runtimes.len(), DecodeMembers::default());
         let mut initial = [0usize; 4];
         for rt in runtimes {
             if let Some(state) = rt.attach_routing_summary(&summary) {
@@ -399,7 +455,7 @@ impl PoolRoutingSummary {
         if workers.is_empty() || !workers.iter().all(|w| basic_of(w).is_some()) {
             return None;
         }
-        let summary = Self::new_empty(workers.len());
+        let summary = Self::new_empty(workers.len(), DecodeMembers::from_workers(workers));
         let mut initial = [0usize; 4];
         for worker in workers {
             let runtime = basic_of(worker)?.runtime.load();
@@ -438,11 +494,31 @@ impl PoolRoutingSummary {
         self.len == 0
     }
 
+    /// True when every member of each pool is [`PublishedRouting::Available`] at one quiescent instant.
+    #[inline]
+    pub fn all_available_in<const N: usize>(pools: [&Self; N]) -> bool {
+        let mut seqs = [0u64; N];
+        for i in 0..N {
+            let seq = pools[i].seq.load(Ordering::Acquire);
+            if seq & IN_FLIGHT_MASK != 0 {
+                return false;
+            }
+            let avail =
+                pools[i].counts[PublishedRouting::Available as usize].load(Ordering::Relaxed);
+            summary_hook(i as u8);
+            if avail != pools[i].len {
+                return false;
+            }
+            seqs[i] = seq;
+        }
+        fence(Ordering::Acquire);
+        (0..N).all(|i| pools[i].seq.load(Ordering::Relaxed) == seqs[i])
+    }
+
     /// Returns `false` if initialization or a writer is in flight or raced.
     #[inline]
     pub fn all_available(&self) -> bool {
-        self.try_snapshot()
-            .is_some_and(PoolRoutingSnapshot::all_available)
+        Self::all_available_in([self])
     }
 
     /// Loads each `seq` (Acquire, rejecting in-flight) and the counts before `fence(Acquire)`, then
@@ -686,8 +762,9 @@ struct PublishedWord(AtomicU64);
 
 static PUBLISHED_WORD: PublishedWord = PublishedWord(AtomicU64::new(1));
 
-/// A caller that reads it, checks workers' published availability, and reads the same value again
-/// knows no published state changed in between.
+/// A caller that reads it before a check and reads the same value again knows no worker's
+/// published routing state changed in between. For pool-level availability without a
+/// process-wide word load, use [`PoolRoutingSummary`].
 #[inline]
 pub fn published_word() -> u64 {
     PUBLISHED_WORD.0.load(Ordering::Acquire)

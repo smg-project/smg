@@ -182,7 +182,9 @@ impl PoolMembers {
         let records = self.records(spec, &own.clock);
         let cut = records.carrying(labels);
         let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
-        let woke = admitted.staffed_into(&load_limits, pool, list, loads, (&own.clock, now), drops);
+        let (woke, faults) =
+            admitted.staffed_into(&load_limits, pool, list, loads, (&own.clock, now), drops);
+        own.note_upkeep(faults);
         (Some((load_limits, every && catches)), woke)
     }
 
@@ -323,7 +325,9 @@ impl<'d> Loaded<'_, 'd> {
             let at = engine.binding_position_of(facts, facts.phase)?;
             admitted.of_binding(at)?;
         }
-        if admitted.refresh(&self.clock, now) {
+        let (reopened, faults) = admitted.refresh(&self.clock, now);
+        self.note_upkeep(faults);
+        if reopened {
             self.object.tickets.reported(self.document, now);
         }
         if limits.needs_unobservable_recheck()
@@ -940,7 +944,7 @@ impl InProcess {
     pub(crate) fn admitted_loads(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
         let document = self.in_force();
         if let Some(admitted) = document.spec.engine().admitted() {
-            admitted.reported(loads, &self.clock, now);
+            self.note_upkeep(admitted.reported(loads, &self.clock, now));
             self.tickets.reported(&*document, now);
         }
     }
@@ -948,8 +952,10 @@ impl InProcess {
     pub(super) fn admitted_status_changed(&self, url: Option<&str>, now: Instant) {
         let document = self.in_force();
         if let Some(admitted) = document.spec.engine().admitted() {
-            let refreshed = admitted.refresh(&self.clock, now);
-            if admitted.restated_status(url, self.clock.micros(now)) || refreshed {
+            let (refreshed, rfaults) = admitted.refresh(&self.clock, now);
+            let (restated, sfaults) = admitted.restated_status(url, self.clock.micros(now));
+            self.note_upkeep(rfaults + sfaults);
+            if restated || refreshed {
                 self.tickets.reported(&*document, now);
             }
         }
@@ -958,8 +964,9 @@ impl InProcess {
     pub(super) fn admitted_readiness_wake(&self, now: Instant) {
         let document = self.in_force();
         if let Some(admitted) = document.spec.engine().admitted() {
-            let refreshed = admitted.refresh(&self.clock, now);
-            let reconciled = admitted.restated_readiness(self.clock.micros(now));
+            let (refreshed, rfaults) = admitted.refresh(&self.clock, now);
+            let (reconciled, sfaults) = admitted.restated_readiness(self.clock.micros(now));
+            self.note_upkeep(rfaults + sfaults);
             if refreshed || reconciled || admitted.takes_owed() {
                 self.tickets.reported(&*document, now);
             }
@@ -970,7 +977,9 @@ impl InProcess {
         let document = self.in_force();
         self.follow_hosts(&document, now);
         if let Some(admitted) = document.spec.engine().admitted() {
-            return admitted.swept(&self.clock, now);
+            let (deferred, faults) = admitted.swept(&self.clock, now);
+            self.note_upkeep(faults);
+            return deferred;
         }
         admission::DeferredDrops::default()
     }

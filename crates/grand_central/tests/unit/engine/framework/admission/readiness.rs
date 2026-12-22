@@ -680,8 +680,9 @@ fn request_path_refresh_does_not_scan_unrelated_workers_after_aged_signal_recove
         "NOT_READY stays set until upkeep reconciles aged signal"
     );
 
-    assert!(
-        !admitted.refresh(&clock, fresh_at),
+    assert_eq!(
+        admitted.refresh(&clock, fresh_at),
+        (false, 0),
         "request-path Admitted::refresh must remain strictly due-only after aged-signal recovery"
     );
     assert!(
@@ -695,8 +696,9 @@ fn request_path_refresh_does_not_scan_unrelated_workers_after_aged_signal_recove
     );
 
     aged_limits.waits(true);
-    assert!(
+    assert_eq!(
         admitted.restated_readiness(clock.micros(fresh_at)),
+        (true, 0),
         "upkeep readiness wake must reconcile recovered aged-signal worker and reopen waiters"
     );
     aged_limits.waits(false);
@@ -711,8 +713,9 @@ fn request_path_refresh_does_not_scan_unrelated_workers_after_aged_signal_recove
     assert!(!aged_limits.open());
     let expired_at = start + Duration::from_millis(600);
     assert!(w1.set_stall(None));
-    assert!(
-        !admitted.refresh(&clock, expired_at),
+    assert_eq!(
+        admitted.refresh(&clock, expired_at),
+        (false, 0),
         "due refresh after expiry must keep expired w1 closed"
     );
     assert!(
@@ -725,7 +728,10 @@ fn request_path_refresh_does_not_scan_unrelated_workers_after_aged_signal_recove
         "due Admitted::refresh must still perform zero routing_state scans on unrelated workers"
     );
     aged_limits.waits(true);
-    assert!(!admitted.restated_readiness(clock.micros(expired_at)));
+    assert_eq!(
+        admitted.restated_readiness(clock.micros(expired_at)),
+        (false, 0)
+    );
     aged_limits.waits(false);
     assert!(!aged_limits.open());
     assert_eq!(unrelated_reads.load(SeqCst), 0);

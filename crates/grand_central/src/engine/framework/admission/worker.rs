@@ -18,14 +18,13 @@ use smg_worker::identity::basic::Worker;
 use tracing::warn;
 
 use super::{
-    fits, has_room, member_among, over_bit, reaches, uncounted_bit, under, Admitted, BandEntries,
-    Held, Key, LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, Update,
-    NOT_READY, OVER_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED,
-    USAGE_WARNED,
+    defer_contained, defer_or_release, fits, has_room, member_among, over_bit, reaches,
+    uncounted_bit, under, Admitted, BandEntries, DeferredPayloads, Held, Key, LoadDefer,
+    LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, Update, NOT_READY,
+    OVER_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED, USAGE_WARNED,
 };
 use crate::{
     engine::{
-        framework::{contained, release},
         records::{DecisionClock, WorkerVerdict},
         view::{Role, WorkerId},
     },
@@ -68,20 +67,33 @@ impl Admitted {
         }
     }
 
-    pub(crate) fn refresh(&self, clock: &DecisionClock, now: Instant) -> bool {
+    #[inline]
+    pub(crate) fn refresh(&self, clock: &DecisionClock, now: Instant) -> (bool, u64) {
         let through = self.valid_through.load(Acquire);
         if through == u64::MAX {
-            return false;
+            return (false, 0);
         }
         let at = clock.micros(now);
         let due = |through| through == 0 || at > through;
         if due(through) {
-            let mut kept = self.kept.lock();
-            if due(self.valid_through.load(Relaxed)) {
-                return self.restated(&mut kept, Update::Refresh, None, clock, now);
-            }
+            return self.refresh_due(clock, now, at);
         }
-        false
+        (false, 0)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refresh_due(&self, clock: &DecisionClock, now: Instant, at: u64) -> (bool, u64) {
+        let mut payloads = DeferredPayloads::default();
+        let mut defer = LoadDefer::enter(&mut payloads);
+        let mut kept = self.kept.lock();
+        let through = self.valid_through.load(Relaxed);
+        let reopened = (through == 0 || at > through)
+            && self.restated(&mut kept, Update::Refresh, None, defer.sink(), clock, now);
+        let faults = defer.sink().faults;
+        drop(kept);
+        drop(defer);
+        (reopened, faults)
     }
 }
 
@@ -91,12 +103,13 @@ impl Held {
         key: Key,
         now: u64,
         columns: &[SignalColumn],
-        changed: bool,
-    ) -> (u64, bool) {
+        (changed, url_faulted): (bool, bool),
+        payloads: &mut DeferredPayloads,
+    ) -> Option<(u64, bool)> {
         if !changed && self.valid_through != 0 && now <= self.valid_through {
-            return (self.valid_through, false);
+            return Some((self.valid_through, false));
         }
-        let reopened = self.restate(key, now, true);
+        let reopened = self.restate(key, now, (true, url_faulted), payloads)?;
         let signals = ReportSignals::new(self.cells.row(0).unwrap_or_default());
         let ends = columns.iter().filter_map(|column| {
             let cell = column.told(signals)?;
@@ -106,7 +119,7 @@ impl Held {
             )
         });
         self.valid_through = ends.filter(|&end| end >= now).min().unwrap_or(u64::MAX);
-        (self.valid_through, reopened)
+        Some((self.valid_through, reopened))
     }
 }
 
@@ -536,6 +549,7 @@ impl Since {
             self.moved_by(booked, sent);
         } else {
             self.load.sent.add(sent.0, sent.1);
+            self.mark_sizing_dirty();
         }
     }
 
@@ -574,6 +588,16 @@ impl Since {
             self.load.add_unsent(-1);
         }
         self.load_limits.mark_unobservable_stale();
+        self.mark_sizing_dirty();
+    }
+
+    #[inline(always)]
+    pub(super) fn mark_sizing_dirty(&self) {
+        if self.sizing_slot != super::sizing::NO_SLOT {
+            if let Some(sizing) = self.load_limits.sizing(self.pool) {
+                sizing.mark_dirty(self.sizing_slot);
+            }
+        }
     }
 
     /// A pick adds before reading the thresholds. A restate publishes the complete
@@ -595,6 +619,7 @@ impl Since {
                 return self.stabilize(false);
             }
         }
+        self.mark_sizing_dirty();
         false
     }
 
@@ -641,6 +666,7 @@ impl Since {
             return 0;
         }
         load_limits.moved_over(was, was | marks);
+        self.mark_sizing_dirty();
         let should_close = match pending {
             Some(pending) => pending.apply_closing(was, was | marks),
             None => {
@@ -700,7 +726,10 @@ impl Since {
             return false;
         }
         let ready = read_worker_routable_contained(worker);
-        if ready && self.load_limits.reads_aged_signals && !self.load_limits.hears_no_report() {
+        if ready
+            && (self.restate_failed.load(SeqCst)
+                || (self.load_limits.reads_aged_signals && !self.load_limits.hears_no_report()))
+        {
             let pending = self.load.over.load(SeqCst) & (RETIRED | NOT_READY) == NOT_READY;
             drop(ready_lock);
             if pending {
@@ -729,6 +758,7 @@ impl Since {
             {
                 Ok(_) => {
                     self.load_limits.moved(self.pool, was, next);
+                    self.mark_sizing_dirty();
                     if !ready {
                         self.load_limits.close(self.pool);
                         return false;
@@ -801,6 +831,7 @@ impl Since {
             // A restate under way holds its sends in neither the tally nor what it states.
             if turn & 1 != 0 {
                 if self.load.leave_to_restate(turn) {
+                    self.mark_sizing_dirty();
                     return RecheckStep {
                         cleared: 0,
                         added: 0,
@@ -849,6 +880,7 @@ impl Since {
                     }
                 }
                 // A smaller part can let a ticket fit without clearing a mark.
+                self.mark_sizing_dirty();
                 if notify_resized && was & (NOT_READY | RETIRED) == 0 {
                     let _ = load_limits.resized(self.pool);
                 }
@@ -864,6 +896,7 @@ impl Since {
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
                     load_limits.moved_over(was, next);
+                    self.mark_sizing_dirty();
                     let added = next & !was;
                     let cleared = was & !next;
                     let mid = was | next;
@@ -894,6 +927,7 @@ impl Since {
     /// overload mark on a ready worker.
     pub(super) fn restated(&self, read: u64, is: u64, ready_gen: u64) -> bool {
         let ready_lock = self.readiness_lock.lock();
+        self.restate_failed.store(false, SeqCst);
         let stale_ready = self.readiness_gen.load(SeqCst) != ready_gen;
         let mut was = self.load.over.load(SeqCst);
         loop {
@@ -936,8 +970,9 @@ impl Since {
     /// A booking can outlive the worker. A retired member never counts again.
     pub(super) fn gone(&self) {
         self.memberships.store(0, SeqCst);
-        let (id, first, _) = self.worker;
-        self.load_limits.size_on(self.pool, (id, first), None);
+        if let Some(sizing) = self.load_limits.sizing(self.pool) {
+            sizing.unregister(self.sizing_slot, &self.load);
+        }
         let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
         self.load_limits.moved_over(was, was | RETIRED);
         self.load_limits.moved(self.pool, was, was | UNCOUNTED);
@@ -951,8 +986,8 @@ fn read_worker_routable_contained(worker: &dyn Worker) -> bool {
         worker.routing_state().eligible_ignoring_overload()
     }))
     .unwrap_or_else(|panic| {
-        release(panic);
-        contained(|| {
+        defer_or_release(panic);
+        defer_contained(|| {
             warn!(
                 worker = %worker.redacted_url(),
                 "a worker's readiness read panicked: treating as not ready"
@@ -990,9 +1025,9 @@ impl Drop for Turn<'_> {
 #[inline(never)]
 pub(super) fn unread(worker: &dyn Worker, panicked: &AtomicBool, panic: Box<dyn Any + Send>) {
     let first = !panicked.swap(true, SeqCst);
-    release(panic);
+    defer_or_release(panic);
     if first {
-        contained(|| {
+        defer_contained(|| {
             warn!(
                 worker = %worker.redacted_url(),
                 "a worker's load read panicked: it reads as full"
@@ -1007,9 +1042,9 @@ pub(super) fn unread(worker: &dyn Worker, panicked: &AtomicBool, panic: Box<dyn 
 #[inline(never)]
 pub(super) fn usage_unread(worker: &dyn Worker, state: &AtomicU8, panic: Box<dyn Any + Send>) {
     let prev = state.fetch_or(USAGE_WARNED | USAGE_FAILED, Relaxed);
-    release(panic);
+    defer_or_release(panic);
     if prev & USAGE_WARNED == 0 {
-        contained(|| {
+        defer_contained(|| {
             warn!(
                 worker = %worker.redacted_url(),
                 "a worker's load read panicked during a usage scrape: it reports ceiling"
