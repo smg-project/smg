@@ -8,9 +8,13 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+#[cfg(feature = "in-process")]
+use arc_swap::ArcSwapOption;
 use arc_swap::Guard;
 #[cfg(feature = "in-process")]
 use parking_lot::Mutex;
+#[cfg(feature = "in-process")]
+use rustc_hash::FxHashMap;
 
 #[cfg(feature = "in-process")]
 use crate::engine::view::WorkerId;
@@ -69,10 +73,22 @@ pub struct DispatchCredit {
     ends_since: AtomicU64,
     #[cfg(feature = "in-process")]
     heirs: OnceLock<Arc<Heirs>>,
+    #[cfg(feature = "in-process")]
+    provenance: ArcSwapOption<Provenance>,
 }
 
 #[cfg(feature = "in-process")]
 type Heirs = Mutex<Vec<(Weak<DispatchCredit>, u64, Weak<DispatchCredit>)>>;
+
+#[cfg(feature = "in-process")]
+type CopiedAncestors = FxHashMap<(u64, (WorkerId, u16)), (u64, Weak<DispatchCredit>)>;
+
+#[cfg(feature = "in-process")]
+#[derive(Debug, Default)]
+struct Provenance {
+    shared: Vec<(u64, Option<Weak<DispatchCredit>>)>,
+    copied: CopiedAncestors,
+}
 
 impl DispatchCredit {
     pub(crate) fn new(settings: SentSettings) -> Self {
@@ -91,6 +107,8 @@ impl DispatchCredit {
             ends_since: AtomicU64::new(0),
             #[cfg(feature = "in-process")]
             heirs: OnceLock::new(),
+            #[cfg(feature = "in-process")]
+            provenance: ArcSwapOption::const_empty(),
         }
     }
 
@@ -114,8 +132,56 @@ impl DispatchCredit {
 
     #[cfg(feature = "in-process")]
     #[inline(always)]
-    pub(crate) fn credits_id(&self) -> usize {
-        std::ptr::from_ref(self.credits()) as usize
+    pub(crate) fn credits_id(&self) -> u64 {
+        self.credits().id()
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn leader_ref(&self) -> &Self {
+        self.follows.get().map_or(self, Arc::as_ref)
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn shared_seq(&self, seq_of: impl Fn(u64) -> Option<u64>) -> Option<u64> {
+        if let Some(seq) = seq_of(self.credits_id()) {
+            return Some(seq);
+        }
+        let prov = self.leader_ref().provenance.load();
+        let prov = prov.as_deref()?;
+        for (id, weak) in &prov.shared {
+            if weak.as_ref().is_none_or(|w| w.strong_count() > 0) {
+                if let Some(seq) = seq_of(*id) {
+                    return Some(seq);
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn copied_covers(
+        &self,
+        rank: (WorkerId, u16),
+        inline: &[(u64, u64)],
+        overflow: &[(u64, u64)],
+    ) -> bool {
+        let prov = self.leader_ref().provenance.load();
+        let Some(prov) = prov.as_deref() else {
+            return false;
+        };
+        if prov.copied.is_empty() {
+            return false;
+        }
+        for &(id, seq) in inline.iter().chain(overflow) {
+            if let Some((copied_seq, weak)) = prov.copied.get(&(id, rank)) {
+                if *copied_seq >= seq && weak.strong_count() > 0 {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     #[cfg(feature = "in-process")]
@@ -186,12 +252,90 @@ impl DispatchCredit {
 
     /// A count an engine kept is the standing one itself and takes nothing over: stored over
     /// itself, its map would lose a rank another thread entered meanwhile.
+    #[cfg(any(test, not(feature = "in-process")))]
     pub(crate) fn succeed(&self, standing: &Self) {
+        self.succeed_from(
+            standing,
+            #[cfg(feature = "in-process")]
+            None,
+        );
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn succeed_arc(&self, standing: &Arc<Self>) {
+        self.succeed_from(standing, Some(Arc::downgrade(standing.leader())));
+    }
+
+    fn succeed_from(
+        &self,
+        standing: &Self,
+        #[cfg(feature = "in-process")] keep: Option<Weak<Self>>,
+    ) {
         debug_assert!(!std::ptr::eq(self, standing), "a count kept takes none");
         debug_assert_eq!(self.settings, standing.settings, "one pair of settings");
         debug_assert!(self.follows.get().is_none(), "an engine's own count");
         debug_assert!(standing.follows.get().is_none(), "an engine's own count");
+        #[cfg(feature = "in-process")]
+        {
+            let mut shared = vec![(standing.credits_id(), keep)];
+            let mut copied = FxHashMap::default();
+            if let Some(prev) = standing.leader_ref().provenance.load().as_deref() {
+                for (id, weak) in &prev.shared {
+                    if weak.as_ref().is_none_or(|w| w.strong_count() > 0)
+                        && !shared.iter().any(|(cur, _)| cur == id)
+                    {
+                        shared.push((*id, weak.clone()));
+                    }
+                }
+                for (key, (seq, weak)) in &prev.copied {
+                    if weak.strong_count() > 0 {
+                        copied.insert(*key, (*seq, Weak::clone(weak)));
+                    }
+                }
+            }
+            self.provenance
+                .store(Some(Arc::new(Provenance { shared, copied })));
+        }
         self.credits.succeed(&standing.credits);
+    }
+
+    #[cfg(feature = "in-process")]
+    fn record_copied_provenance<'a>(
+        &self,
+        sources: impl IntoIterator<Item = ((WorkerId, u16), &'a Arc<Self>, u64)>,
+    ) {
+        let mut copied = CopiedAncestors::default();
+        let mut insert = |key, seq: u64, weak: &Weak<Self>| {
+            if seq == 0 || weak.strong_count() == 0 {
+                return;
+            }
+            copied
+                .entry(key)
+                .and_modify(|(cur, _)| *cur = (*cur).max(seq))
+                .or_insert_with(|| (seq, Weak::clone(weak)));
+        };
+        for (rank, source, seq) in sources {
+            let src = source.leader();
+            let src_weak = Arc::downgrade(src);
+            insert((src.credits_id(), rank), seq, &src_weak);
+            if let Some(src_prov) = src.provenance.load().as_deref() {
+                for (sid, sw) in &src_prov.shared {
+                    let w = sw.as_ref().unwrap_or(&src_weak);
+                    insert((*sid, rank), seq, w);
+                }
+                for (&(aid, r), (cseq, aw)) in &src_prov.copied {
+                    if r == rank {
+                        insert((aid, rank), *cseq, aw);
+                    }
+                }
+            }
+        }
+        self.provenance.store((!copied.is_empty()).then(|| {
+            Arc::new(Provenance {
+                shared: Vec::new(),
+                copied,
+            })
+        }));
     }
 
     pub(crate) fn copy_fullest(&self, standing: &[Arc<Self>]) {
@@ -200,6 +344,16 @@ impl DispatchCredit {
             debug_assert!(count.follows.get().is_none(), "an engine's own count");
             &count.credits
         });
+        #[cfg(feature = "in-process")]
+        {
+            let winners = self.credits.copy_fullest_tracked(rows);
+            self.record_copied_provenance(
+                winners
+                    .into_iter()
+                    .map(|(rank, idx, seq)| (rank, &standing[idx], seq)),
+            );
+        }
+        #[cfg(not(feature = "in-process"))]
         self.credits.copy_fullest(rows);
     }
 
@@ -388,7 +542,7 @@ impl DispatchCredit {
         side: Side,
         since_decision_micros: u32,
         present: &impl Fn() -> bool,
-        on_write: &mut dyn FnMut(usize, u64),
+        on_write: &mut dyn FnMut(u64, u64),
     ) {
         let (teller, held) = told;
         let credits = self.credits();
@@ -405,13 +559,13 @@ impl DispatchCredit {
         let since = since_decision_micros;
         let rank = credits.dispatched(lease, target, side, since, present, credit);
         if let Some((copied, seq, at_micros, size)) = laid {
-            on_write(std::ptr::from_ref(credits) as usize, seq);
+            on_write(credits.id(), seq);
             if copied > teller {
                 let mut word = |heir: &Self, row: &RankCredit| {
                     let (copied, seq) = heir
                         .credits
                         .record_told(row, at_micros, size, || heir.ahead(lease));
-                    on_write(std::ptr::from_ref(&heir.credits) as usize, seq);
+                    on_write(heir.credits.id(), seq);
                     copied
                 };
                 self.forward((teller, copied), rank, present(), &mut word);
@@ -437,7 +591,7 @@ impl DispatchCredit {
         sent: RankSend,
         present: &impl Fn() -> bool,
         holding: bool,
-        on_write: &mut dyn FnMut(usize, u64),
+        on_write: &mut dyn FnMut(u64, u64),
     ) {
         let held = if holding { sent.held() } else { 0 };
         let size = self.remainder(Side::Single, sent.size, held);
@@ -446,11 +600,11 @@ impl DispatchCredit {
             laid = Some(self.credits().record_marked(row, sent.at_micros, size));
         });
         if let Some((copied, seq)) = laid {
-            on_write(std::ptr::from_ref(self.credits()) as usize, seq);
+            on_write(self.credits().id(), seq);
             if copied > teller {
                 let mut word = |heir: &Self, row: &RankCredit| {
                     let (copied, seq) = heir.credits.record_marked(row, sent.at_micros, size);
-                    on_write(std::ptr::from_ref(&heir.credits) as usize, seq);
+                    on_write(heir.credits.id(), seq);
                     copied
                 };
                 self.forward((teller, copied), sent.rank, present(), &mut word);
@@ -477,7 +631,12 @@ impl DispatchCredit {
         heirs.extend(above);
         heirs.push((Arc::downgrade(self), generation, heir));
         copy.ends_carried(self.ends_since());
-        self.credits.copy_told(&copy.credits, generation);
+        let copied_ranks = self.credits.copy_told(&copy.credits, generation);
+        copy.record_copied_provenance(
+            copied_ranks
+                .into_iter()
+                .map(|(rank, seq)| (rank, self, seq)),
+        );
     }
 
     /// `listed` is asked before the heirs' lock, which is held throughout.
@@ -666,21 +825,19 @@ impl DispatchCreditPass<'_> {
 
     #[cfg(feature = "in-process")]
     #[inline(always)]
-    pub(crate) fn write_seq(&self, row: &Candidate) -> u64 {
-        self.tally
-            .get(&(row.id, row.dp_rank))
-            .map_or(0, |row| row.write_seq())
+    pub(crate) fn counts_with_seq(&self, row: &Candidate) -> (DispatchCounts, u64) {
+        self.tally.get(&(row.id, row.dp_rank)).map_or_else(
+            || (DispatchCounts::default(), 0),
+            |since| {
+                let sample = row.load.map_or(0, |_| row.load_sampled_at_micros);
+                since.counts_through_with_seq(self.through(sample))
+            },
+        )
     }
 
-    /// Past the row's far bound the ended sends may stand under zero: the row then holds fewer
-    /// sends than are in flight.
     #[cfg(feature = "in-process")]
-    pub(crate) fn flying(&self, row: &Candidate) -> DispatchCounts {
-        let Some(since) = self.tally.get(&(row.id, row.dp_rank)) else {
-            return DispatchCounts::default();
-        };
-        let sample = row.load.map_or(0, |_| row.load_sampled_at_micros);
-        let (counts, ended) = since.flying_through(self.through(sample));
+    #[inline(always)]
+    fn flying_counts(counts: DispatchCounts, ended: (i64, i64)) -> DispatchCounts {
         let less = |held: u64, ended: i64| {
             let flying = i128::from(held) - i128::from(ended);
             u64::try_from(flying.max(0)).unwrap_or(u64::MAX)
@@ -690,6 +847,28 @@ impl DispatchCreditPass<'_> {
             requests: u32::try_from(requests).unwrap_or(u32::MAX),
             tokens: less(counts.tokens, ended.1),
         }
+    }
+
+    /// Past the row's far bound the ended sends may stand under zero: the row then holds fewer
+    /// sends than are in flight.
+    #[cfg(all(test, feature = "in-process"))]
+    pub(crate) fn flying(&self, row: &Candidate) -> DispatchCounts {
+        let Some(since) = self.tally.get(&(row.id, row.dp_rank)) else {
+            return DispatchCounts::default();
+        };
+        let sample = row.load.map_or(0, |_| row.load_sampled_at_micros);
+        let (counts, ended) = since.flying_through(self.through(sample));
+        Self::flying_counts(counts, ended)
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn flying_with_seq(&self, row: &Candidate) -> (DispatchCounts, u64) {
+        let Some(since) = self.tally.get(&(row.id, row.dp_rank)) else {
+            return (DispatchCounts::default(), 0);
+        };
+        let sample = row.load.map_or(0, |_| row.load_sampled_at_micros);
+        let (counts, ended, seq) = since.flying_through_with_seq(self.through(sample));
+        (Self::flying_counts(counts, ended), seq)
     }
 
     /// Calls `each` with the instant and the stated prompt tokens of every send that has an entry

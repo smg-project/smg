@@ -1160,6 +1160,7 @@ pub(crate) fn clear_set_step() {
 thread_local! {
     static AT_THE_REJUDGE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static AT_THE_CREDIT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AT_THE_AFTER_CREDIT_WRITE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static AT_THE_BEFORE_CREDIT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static AT_THE_SENT_ADD: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
@@ -1178,6 +1179,16 @@ pub(crate) fn run_the_credit_step() {
 
 pub(crate) fn at_the_credit(step: impl FnOnce() + 'static) {
     AT_THE_CREDIT.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(crate) fn run_the_after_credit_write_step() {
+    if let Some(step) = AT_THE_AFTER_CREDIT_WRITE.with(RefCell::take) {
+        step();
+    }
+}
+
+pub(crate) fn at_the_after_credit_write(step: impl FnOnce() + 'static) {
+    AT_THE_AFTER_CREDIT_WRITE.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
 }
 
 pub(crate) fn run_the_before_credit_step() {

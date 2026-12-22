@@ -21,14 +21,17 @@ use crate::{
     engine::{
         decision::Target,
         framework::admission::{
-            at_the_before_credit, at_the_credit, at_the_in_flight_read, at_the_put_out_look,
-            at_the_sent_add,
+            at_the_after_credit_write, at_the_before_credit, at_the_credit, at_the_in_flight_read,
+            at_the_put_out_look, at_the_sent_add,
             booked::{self, tests::records, Key, FIRST},
             clear_set_step, on_set_step, on_worker_load, Part,
         },
         records::{worker_id, DecisionClock},
     },
-    tracking::{PlacedPair, Placement, Stated},
+    tracking::{
+        rank_credit::tests::{at_the_after_counts_read, at_the_before_held_add},
+        PlacedPair, Placement, Stated,
+    },
 };
 
 fn single_requests(limit: u32) -> Value {
@@ -2789,6 +2792,415 @@ fn a_covered_credit_sibling_fast_path_closes_finite_in_flight_band_after_load_pa
         .place(&other_req())
         .expect("sibling B reopens after load panic heals on sweep");
     drop((a, reopened));
+    assert_eq!(list[0].load(), 0);
+    assert_eq!(record_count(engine), 0);
+}
+
+#[test]
+fn a_sweep_reads_finite_ttl_credit_count_and_seq_as_coherent_snapshot() {
+    let three_ttl_spec = || {
+        let mut doc = holding(
+            stock("round_robin"),
+            1,
+            json!({
+                "single": [{
+                    "limit": 3,
+                    "reopen_at_percent": 50,
+                    "metrics": [{ "name": "sent.requests" }],
+                }]
+            }),
+            8,
+        );
+        for profile in doc.profiles.values_mut() {
+            profile.sent_ttl_ms = Some(60_000);
+        }
+        let other = doc.admissions["batch"].clone();
+        doc.admissions.insert("other".to_owned(), other);
+        let mut binding = doc.bindings[0].clone();
+        binding.matcher.model = "other-model".to_owned();
+        binding.admission = Some("other".to_owned());
+        doc.bindings.insert(0, binding);
+        doc
+    };
+
+    for pause_in_record in [false, true] {
+        let engine = hosted(&three_ttl_spec());
+        let list = pool(1);
+        let members = PublishedList::new(Arc::clone(&list));
+        let other_members = PublishedList::new(list);
+        let other_req = || PlaceRequest {
+            model: "other-model",
+            ..request(-100, 0, None, WorkerLists::Single(other_members.lent()))
+        };
+
+        let mut b_prior = engine.place(&other_req()).expect("B prior placement");
+        b_prior.sent(Side::Single);
+        engine.sweep(Instant::now());
+
+        let b_unsent = engine.place(&other_req()).expect("B unsent booking at 2/3");
+
+        let mut asks = Asks::of(stated(), Some(&members));
+        asks.request.facts.priority = -100;
+        let outcome = decided(engine, &asks);
+        let lease = outcome.lease.expect("a lease").lease;
+        let target = *outcome
+            .decision
+            .pick()
+            .and_then(|pick| pick.targets.first())
+            .expect("a target");
+        let key = (
+            lease.generation,
+            booked::booked(&outcome.decision, &lease).expect("A booking key"),
+        );
+        let current = engine.in_force();
+
+        if pause_in_record {
+            let join_slot: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> =
+                Arc::new(Mutex::new(None));
+            let join_in = Arc::clone(&join_slot);
+            at_the_before_held_add(move || {
+                let (started_tx, started_rx) = mpsc::channel();
+                let (done_tx, done_rx) = mpsc::channel();
+                let handle = std::thread::spawn(move || {
+                    let _ = started_tx.send(());
+                    engine.sweep(Instant::now());
+                    let _ = done_tx.send(());
+                });
+                started_rx.recv().expect("sweep thread started");
+                let _ = done_rx.recv_timeout(Duration::from_millis(50));
+                *join_in.lock().expect("join slot") = Some(handle);
+            });
+            current
+                .spec
+                .engine()
+                .dispatched_held(&lease, &target, Side::Single, 0, || true, key);
+            let handle = join_slot.lock().expect("join slot").take();
+            if let Some(handle) = handle {
+                handle.join().expect("sweep thread finished");
+            }
+        } else {
+            let (proceed_tx, proceed_rx) = mpsc::channel();
+            let join_slot: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> =
+                Arc::new(Mutex::new(None));
+            let join_in = Arc::clone(&join_slot);
+            at_the_after_counts_read(move || {
+                let (started_tx, started_rx) = mpsc::channel();
+                let (credit_tx, credit_rx) = mpsc::channel();
+                let handle = std::thread::spawn(move || {
+                    at_the_credit(move || {
+                        let _ = credit_tx.send(());
+                        let _ = proceed_rx.recv();
+                    });
+                    let _ = started_tx.send(());
+                    engine.in_force().spec.engine().dispatched_held(
+                        &lease,
+                        &target,
+                        Side::Single,
+                        0,
+                        || true,
+                        key,
+                    );
+                });
+                started_rx.recv().expect("dispatch thread started");
+                let _ = credit_rx.recv_timeout(Duration::from_millis(50));
+                *join_in.lock().expect("join slot") = Some(handle);
+            });
+            engine.sweep(Instant::now());
+            let _ = proceed_tx.send(());
+            let handle = join_slot.lock().expect("join slot").take();
+            if let Some(handle) = handle {
+                handle.join().expect("dispatch thread finished");
+            }
+        }
+
+        drop(b_unsent);
+        let Err(Unplaced::Held(stayed_closed)) = engine.place(&other_req()).map(|_| ()) else {
+            panic!(
+                "genuine 3/3 sibling overload must stay latched at 2/3 (pause_in_record={pause_in_record})"
+            );
+        };
+        engine.give_up(stayed_closed, ReleaseReason::Abandoned);
+
+        engine.sweep(Instant::now());
+        let Err(Unplaced::Held(still_closed)) = engine.place(&other_req()).map(|_| ()) else {
+            panic!(
+                "2/3 must remain closed after sweep above 50% reopen (pause_in_record={pause_in_record})"
+            );
+        };
+        engine.give_up(still_closed, ReleaseReason::Abandoned);
+        drop(b_prior);
+        assert_eq!(record_count(engine), 0);
+    }
+}
+
+#[test]
+fn a_dispatch_at_look_hook_keeps_genuine_sibling_overload_latched() {
+    let three_ttl_spec = |generation: u64| {
+        let mut doc = holding(
+            stock("round_robin"),
+            generation,
+            json!({
+                "single": [{
+                    "limit": 3,
+                    "reopen_at_percent": 50,
+                    "metrics": [{ "name": "sent.requests" }],
+                }]
+            }),
+            8,
+        );
+        for profile in doc.profiles.values_mut() {
+            profile.sent_ttl_ms = Some(60_000);
+        }
+        let other = doc.admissions["batch"].clone();
+        doc.admissions.insert("other".to_owned(), other);
+        let mut binding = doc.bindings[0].clone();
+        binding.matcher.model = "other-model".to_owned();
+        binding.admission = Some("other".to_owned());
+        doc.bindings.insert(0, binding);
+        doc
+    };
+
+    let engine = hosted(&three_ttl_spec(1));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let other_members = PublishedList::new(list);
+    let other_req = || PlaceRequest {
+        model: "other-model",
+        ..request(-100, 0, None, WorkerLists::Single(other_members.lent()))
+    };
+
+    // Staff only A in generation 1 and capture its dispatch.
+    let mut asks = Asks::of(stated(), Some(&members));
+    asks.request.facts.priority = -100;
+    let outcome = decided(engine, &asks);
+    let lease = outcome.lease.expect("a lease").lease;
+    let target = *outcome
+        .decision
+        .pick()
+        .and_then(|pick| pick.targets.first())
+        .expect("a target");
+    let key = (
+        lease.generation,
+        booked::booked(&outcome.decision, &lease).expect("gen 1 booking key"),
+    );
+    let replaced = engine.in_force();
+
+    // Staff only B in generation 2 with one prior swept send and one unsent booking at limit 3.
+    engine
+        .apply(validated(&three_ttl_spec(2)))
+        .expect("applies gen 2");
+    let mut b_prior = engine.place(&other_req()).expect("B prior placement");
+    b_prior.sent(Side::Single);
+    engine.sweep(Instant::now());
+    let b_unsent = engine.place(&other_req()).expect("B unsent booking at 2/3");
+
+    at_the_put_out_look(move || {
+        replaced
+            .spec
+            .engine()
+            .dispatched_held(&lease, &target, Side::Single, 0, || true, key);
+    });
+    engine.sweep(Instant::now());
+
+    // Cancelling B's unsent booking and sweeping leaves 2/3 > 50% (1.5): genuine overload stays latched.
+    drop(b_unsent);
+    let Err(Unplaced::Held(closed_before)) = engine.place(&other_req()).map(|_| ()) else {
+        panic!("genuine 3/3 sibling overload after look-hook dispatch must stay latched at 2/3");
+    };
+    engine.give_up(closed_before, ReleaseReason::Abandoned);
+
+    engine.sweep(Instant::now());
+    let Err(Unplaced::Held(closed_after)) = engine.place(&other_req()).map(|_| ()) else {
+        panic!("genuine 3/3 sibling overload after look-hook dispatch must stay closed at 2/3 after sweep");
+    };
+    engine.give_up(closed_after, ReleaseReason::Abandoned);
+    drop(b_prior);
+    assert_eq!(record_count(engine), 0);
+}
+
+#[test]
+fn a_finite_ttl_reload_during_dispatch_does_not_latch_false_sibling_overload() {
+    let ttl_spec = |generation: u64, ttl_ms: u32| {
+        let mut doc = holding(
+            stock("round_robin"),
+            generation,
+            json!({
+                "single": [{
+                    "limit": 3,
+                    "reopen_at_percent": 50,
+                    "metrics": [{ "name": "sent.requests" }],
+                }]
+            }),
+            8,
+        );
+        for profile in doc.profiles.values_mut() {
+            profile.sent_ttl_ms = Some(ttl_ms);
+        }
+        let other = doc.admissions["batch"].clone();
+        doc.admissions.insert("other".to_owned(), other);
+        let mut binding = doc.bindings[0].clone();
+        binding.matcher.model = "other-model".to_owned();
+        binding.admission = Some("other".to_owned());
+        doc.bindings.insert(0, binding);
+        doc
+    };
+
+    // Part 1: reload with a different finite TTL after A writes its credit, before sampling window.after.
+    let engine = hosted(&ttl_spec(1, 60_000));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let other_members: &'static PublishedList = Box::leak(Box::new(PublishedList::new(list)));
+    let other_req = || PlaceRequest {
+        model: "other-model",
+        ..request(-100, 0, None, WorkerLists::Single(other_members.lent()))
+    };
+
+    let mut a = place_now(engine, &members).expect("A books in gen 1");
+    let b_slot: std::rc::Rc<std::cell::RefCell<Option<Placement<'static>>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
+    let b_in = std::rc::Rc::clone(&b_slot);
+    at_the_after_credit_write(move || {
+        engine
+            .apply(validated(&ttl_spec(2, 30_000)))
+            .expect("applies gen 2 with different finite TTL");
+        let req = PlaceRequest {
+            model: "other-model",
+            ..request(-100, 0, None, WorkerLists::Single(other_members.lent()))
+        };
+        let b_unsent = engine.place(&req).expect("B books once in gen 2");
+        *b_in.borrow_mut() = Some(b_unsent);
+        engine.sweep(Instant::now());
+    });
+    a.sent(Side::Single);
+
+    engine.sweep(Instant::now());
+    let b2 = engine.place(&other_req()).expect(
+        "sibling B must not stay falsely closed at 2/3 after a finite-TTL reload during dispatch",
+    );
+    drop(b2);
+    let Err(Unplaced::Held(hysteresis)) = engine.place(&other_req()).map(|_| ()) else {
+        panic!("genuine 3/3 -> 2/3 on B must preserve 50% reopen hysteresis");
+    };
+    engine.give_up(hysteresis, ReleaseReason::Abandoned);
+    drop((a, b_slot.borrow_mut().take()));
+    assert_eq!(record_count(engine), 0);
+
+    // Part 2 (converse): reload with a different finite TTL before A writes credit must still latch 3/3.
+    let engine = hosted(&ttl_spec(1, 60_000));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let other_members = PublishedList::new(list);
+    let other_req = || PlaceRequest {
+        model: "other-model",
+        ..request(-100, 0, None, WorkerLists::Single(other_members.lent()))
+    };
+    let mut b_prior = engine
+        .place(&other_req())
+        .expect("B prior placement in gen 1");
+    b_prior.sent(Side::Single);
+    engine.sweep(Instant::now());
+    let mut a = place_now(engine, &members).expect("A books in gen 1");
+    engine
+        .apply(validated(&ttl_spec(2, 30_000)))
+        .expect("applies gen 2 before A writes credit");
+    let b_unsent = engine.place(&other_req()).expect("B books once in gen 2");
+    engine.sweep(Instant::now());
+    a.sent(Side::Single);
+
+    drop(b_unsent);
+    let Err(Unplaced::Held(closed)) = engine.place(&other_req()).map(|_| ()) else {
+        panic!(
+            "genuine 3/3 sibling overload when A writes after TTL reload must stay closed at 2/3"
+        );
+    };
+    engine.give_up(closed, ReleaseReason::Abandoned);
+    drop((a, b_prior));
+    assert_eq!(record_count(engine), 0);
+}
+
+#[test]
+fn a_non_overlapping_sibling_send_closes_finite_in_flight_band_after_load_panic() {
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let mut doc = holding(
+        stock("round_robin"),
+        1,
+        json!({
+            "single": [{
+                "limit": 4,
+                "metrics": [{ "name": "sent.requests" }],
+            }]
+        }),
+        8,
+    );
+    let mut other = doc.admissions["batch"].clone();
+    other.load_limits = serde_json::from_value(json!({
+        "single": [
+            {
+                "limit": 4,
+                "metrics": [
+                    { "name": "sent.requests" },
+                    { "name": "candidate.in_flight" },
+                ],
+            },
+            {
+                "limit": "load.max_running",
+                "metrics": [{ "name": "candidate.in_flight" }],
+            }
+        ]
+    }))
+    .expect("sibling B limits");
+    doc.admissions.insert("other".to_owned(), other);
+    let mut binding = doc.bindings[0].clone();
+    binding.matcher.model = "other-model".to_owned();
+    binding.admission = Some("other".to_owned());
+    doc.bindings.insert(0, binding);
+
+    let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("validates spec");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let other_members = PublishedList::new(Arc::clone(&list));
+    let other_req = || PlaceRequest {
+        model: "other-model",
+        ..request(-100, 0, None, WorkerLists::Single(other_members.lent()))
+    };
+
+    // Staff B and retain one unsent B booking; book A on the same worker.
+    let b_unsent = engine
+        .place(&other_req())
+        .expect("B retains one unsent booking");
+    let mut a = place_now(engine, &members).expect("A books on shared worker");
+
+    let armed = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let armed_in = Arc::clone(&armed);
+    let reads_in = Arc::clone(&reads);
+    let _hook = on_worker_load(move |_| {
+        if armed_in.load(SeqCst) && reads_in.fetch_add(1, SeqCst) == 1 {
+            panic_any("worker load panic on unbounded load.max_running rule");
+        }
+    });
+
+    let armed_hook = Arc::clone(&armed);
+    at_the_before_credit(move || {
+        engine.sweep(Instant::now());
+        armed_hook.store(true, SeqCst);
+    });
+    a.sent(Side::Single);
+    armed.store(false, SeqCst);
+
+    let Err(Unplaced::Held(closed)) = engine.place(&other_req()).map(|_| ()) else {
+        panic!("non-overlapping sibling send must close finite candidate.in_flight band after load panic");
+    };
+    engine.give_up(closed, ReleaseReason::Abandoned);
+
+    engine.sweep(Instant::now());
+    let reopened = engine
+        .place(&other_req())
+        .expect("sibling B reopens after load panic heals on sweep");
+    drop((a, b_unsent, reopened));
     assert_eq!(list[0].load(), 0);
     assert_eq!(record_count(engine), 0);
 }

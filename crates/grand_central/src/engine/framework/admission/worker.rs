@@ -29,6 +29,7 @@ use crate::{
         view::{Role, WorkerId},
     },
     load::{ReportSignals, SignalColumn},
+    tracking::DispatchCredit,
 };
 
 #[derive(Debug)]
@@ -636,27 +637,28 @@ impl Since {
     #[inline(always)]
     fn sent_as_owner(&self, rank: u16, part: Part, held: Option<u32>, window: CreditWindow<'_>) {
         let left = self.left_of(part, held);
-        let (covered, may_overlap) = {
+        let covered = {
             let _owner = self.load.owner.lock();
             if self.load.generation.load(SeqCst) != self.load_limits.generation {
                 drop(_owner);
                 return self.sent_slow(rank, part, held, window);
             }
-            if window.after != 0
-                && self.load.restate_published.load(SeqCst) > window.after
-                && self.all_dispatch_credits_covered(window)
-            {
-                (true, false)
+            if self.all_dispatch_credits_covered(rank, window) {
+                true
             } else {
                 let overlap = self.send_may_overlap(rank, window);
                 if overlap {
-                    self.load.converting.add(part, left);
+                    self.load.dup_epoch.fetch_add(1, SeqCst);
+                    self.load.overlapped.add(part, left);
+                    self.load.on.add(part, left);
+                    self.load.dup_epoch.fetch_add(1, SeqCst);
+                } else {
+                    self.load.on.add(part, left);
                 }
-                self.load.on.add(part, left);
                 #[cfg(test)]
                 super::tests::run_the_sent_add_step();
                 self.load.sent.add(part, left);
-                (false, overlap)
+                false
             }
         };
         if covered {
@@ -664,11 +666,7 @@ impl Since {
             return;
         }
         self.judged();
-        if may_overlap {
-            self.finish_overlapped_send(part, left);
-        } else {
-            self.recheck_owner();
-        }
+        self.recheck_owner();
     }
 
     #[cold]
@@ -691,15 +689,6 @@ impl Since {
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    fn finish_overlapped_send(&self, part: Part, left: i64) {
-        self.load.convert_epoch.fetch_add(1, SeqCst);
-        self.load.converting.less(one(part, left));
-        self.recheck_marks();
-        self.recheck_owner_marks();
-    }
-
     #[inline(always)]
     fn send_may_overlap(&self, rank: u16, window: CreditWindow<'_>) -> bool {
         if !window.wrote_any() {
@@ -709,17 +698,19 @@ impl Since {
         let read = self.load.restate_read.load(SeqCst);
         let reading_credits = self.load.restating.load(SeqCst) & 1 != 0 && drained > read;
         let after_writes = window.after != 0 && drained > window.after;
-        if self.any_dispatch_credit_written(window) {
+        let key = (self.worker.0, rank);
+        let direct = self.any_dispatch_credit_written(window);
+        let copied = !direct && self.any_dispatch_credit_copied(key, window);
+        if direct || copied {
             reading_credits || after_writes || self.stated_may_include(rank, window)
         } else {
-            self.load_limits.generation > window.generation
-                && (reading_credits || after_writes)
-                && self.reads_dispatch_credits()
+            false
         }
     }
 
     fn stated_may_include(&self, rank: u16, window: CreditWindow<'_>) -> bool {
         let offset = usize::from(rank.saturating_sub(self.worker.1));
+        let key = (self.worker.0, rank);
         for (rule, stated) in self.load_limits.readings(&self.load) {
             if rule.pool != self.pool || !rule.reads_dispatch_credits() {
                 continue;
@@ -729,10 +720,15 @@ impl Since {
             }
             let credits = [&rule.sent, &rule.left, &rule.untold];
             for (slot, credit) in credits.into_iter().enumerate() {
-                if let Some(seq) = credit.as_ref().and_then(|c| window.seq_of(c)) {
+                let Some(credit) = credit.as_ref() else {
+                    continue;
+                };
+                if let Some(seq) = window.seq_of(credit) {
                     if stated.credit_seq.load(offset, slot) >= seq {
                         return true;
                     }
+                } else if window.copied_covers(credit, key) {
+                    return true;
                 }
             }
         }
@@ -755,13 +751,35 @@ impl Since {
         false
     }
 
-    fn reads_dispatch_credits(&self) -> bool {
-        self.load_limits
-            .limits()
-            .any(|(rule, _)| rule.pool == self.pool && rule.reads_dispatch_credits())
+    fn any_dispatch_credit_copied(&self, rank: (WorkerId, u16), window: CreditWindow<'_>) -> bool {
+        for (rule, _) in self.load_limits.limits() {
+            if rule.pool != self.pool || !rule.reads_dispatch_credits() {
+                continue;
+            }
+            let credits = [&rule.sent, &rule.left, &rule.untold];
+            if credits.into_iter().any(|credit| {
+                credit
+                    .as_ref()
+                    .is_some_and(|c| window.copied_covers(c, rank))
+            }) {
+                return true;
+            }
+        }
+        false
     }
 
-    fn all_dispatch_credits_covered(&self, window: CreditWindow<'_>) -> bool {
+    fn all_dispatch_credits_covered(&self, rank: u16, window: CreditWindow<'_>) -> bool {
+        let published = self.load.restate_published.load(SeqCst);
+        if published == 0 || !window.wrote_any() {
+            return false;
+        }
+        let after_published = window.after != 0 && published > window.after;
+        let key = (self.worker.0, rank);
+        let covers = |credit: &Option<Arc<DispatchCredit>>| {
+            credit.as_ref().is_some_and(|c| {
+                (after_published && window.seq_of(c).is_some()) || window.copied_covers(c, key)
+            })
+        };
         let mut any = false;
         for (rule, _) in self.load_limits.limits() {
             if rule.pool != self.pool || !rule.reads_dispatch_credits() {
@@ -769,19 +787,9 @@ impl Since {
             }
             any = true;
             let whole = rule.terms.sent_requests == 0.0 && rule.terms.sent_tokens == 0.0
-                || rule
-                    .sent
-                    .as_ref()
-                    .is_some_and(|c| window.seq_of(c).is_some());
-            let left = rule.uncached == 0.0
-                || rule
-                    .left
-                    .as_ref()
-                    .is_some_and(|c| window.seq_of(c).is_some());
-            let untold = rule
-                .untold
-                .as_ref()
-                .is_some_and(|c| window.seq_of(c).is_some());
+                || covers(&rule.sent);
+            let left = rule.uncached == 0.0 || covers(&rule.left);
+            let untold = covers(&rule.untold);
             if !((whole && left) || untold) {
                 return false;
             }
@@ -790,25 +798,101 @@ impl Since {
     }
 
     #[inline(always)]
-    pub(super) fn went(&self, booked: (Part, i64), sent: (Part, i64), done: impl FnOnce()) {
-        if booked.0.tokens != sent.0.tokens || booked.1 != sent.1 {
-            self.moved_by(booked, sent, done);
+    pub(super) fn went(
+        &self,
+        rank: u16,
+        booked: (Part, i64),
+        sent: (Part, i64),
+        (turn_before, window): (Option<u32>, CreditWindow<'_>),
+        done: impl FnOnce(),
+    ) {
+        let restate_moved =
+            turn_before.is_some_and(|t| t & 1 != 0 || self.load.restating.load(SeqCst) != t);
+        if restate_moved || booked.0.tokens != sent.0.tokens || booked.1 != sent.1 {
+            self.went_slow(rank, booked, sent, (restate_moved, window), done);
         } else {
             self.load.sent.add(sent.0, sent.1);
-            self.mark_sizing_dirty();
-            done();
+            if turn_before.is_some_and(|t| self.load.restating.load(SeqCst) != t) {
+                self.record_overlap_after_sent(rank, sent, window, done);
+            } else {
+                self.mark_sizing_dirty();
+                done();
+            }
         }
     }
 
     #[cold]
     #[inline(never)]
-    pub(super) fn moved_by(&self, booked: (Part, i64), sent: (Part, i64), done: impl FnOnce()) {
-        let tokens = i64::from(sent.0.tokens) - i64::from(booked.0.tokens);
-        self.load.on.shift(tokens, sent.1 - booked.1);
-        self.load.sent.add(sent.0, sent.1);
-        done();
-        self.rejudged();
-        self.recheck_owner();
+    fn went_slow(
+        &self,
+        rank: u16,
+        booked: (Part, i64),
+        sent: (Part, i64),
+        (restate_moved, window): (bool, CreditWindow<'_>),
+        done: impl FnOnce(),
+    ) {
+        let shifted = booked.0.tokens != sent.0.tokens || booked.1 != sent.1;
+        if restate_moved && window.wrote_any() {
+            let _owner = self.load.owner.lock();
+            let overlap = self.load.generation.load(SeqCst) == self.load_limits.generation
+                && self.send_may_overlap(rank, window);
+            if overlap {
+                self.load.dup_epoch.fetch_add(1, SeqCst);
+            }
+            if shifted {
+                let tokens = i64::from(sent.0.tokens) - i64::from(booked.0.tokens);
+                self.load.on.shift(tokens, sent.1 - booked.1);
+            }
+            self.load.sent.add(sent.0, sent.1);
+            if overlap {
+                self.load.overlapped.add(sent.0, sent.1);
+            }
+            done();
+            if overlap {
+                self.load.dup_epoch.fetch_add(1, SeqCst);
+            }
+        } else {
+            if shifted {
+                let tokens = i64::from(sent.0.tokens) - i64::from(booked.0.tokens);
+                self.load.on.shift(tokens, sent.1 - booked.1);
+            }
+            self.load.sent.add(sent.0, sent.1);
+            done();
+        }
+        if shifted {
+            self.rejudged();
+            self.recheck_owner();
+        } else {
+            self.mark_sizing_dirty();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_overlap_after_sent(
+        &self,
+        rank: u16,
+        sent: (Part, i64),
+        window: CreditWindow<'_>,
+        done: impl FnOnce(),
+    ) {
+        if window.wrote_any() {
+            let _owner = self.load.owner.lock();
+            let overlap = self.load.generation.load(SeqCst) == self.load_limits.generation
+                && self.send_may_overlap(rank, window)
+                && self.load.sent.requests.load(SeqCst) > 0;
+            if overlap {
+                self.load.dup_epoch.fetch_add(1, SeqCst);
+                self.load.overlapped.add(sent.0, sent.1);
+                done();
+                self.load.dup_epoch.fetch_add(1, SeqCst);
+            } else {
+                done();
+            }
+        } else {
+            done();
+        }
+        self.mark_sizing_dirty();
     }
 
     #[inline(always)]
@@ -890,33 +974,40 @@ impl Since {
     fn crossed_with_pending(&self, pending: Option<&mut PendingFree<'_>>, mask: u64) -> u64 {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
-        let convert_epoch = self.load.convert_epoch.load(SeqCst);
-        let mut marks = 0;
-        let mut prov_marks = 0_u64;
-        let rules = load_limits.readings(&self.load);
-        for (at, (rule, stated)) in rules.enumerate() {
-            if rule.pool != self.pool || !rule.reads_sends() {
-                continue;
-            }
-            // Read the stated part first. A restate drains the tally before publishing it.
-            let turn = self.load.restating.load(SeqCst);
-            let (held, cap) = stated.read();
-            #[cfg(test)]
-            super::tests::run_the_crossing_step();
-            let reading = rule.live_reading(&self.load, turn, held, stated, convert_epoch);
-            for level in 0..entries.levels() {
-                let bit = over_bit(at, level);
-                let over = rule.marks(entries, level, cap).0;
-                if (mask & bit != 0 || reading.added.is_infinite())
-                    && load_limits.reaches(over, reading.held, reading.added)
-                {
-                    marks |= bit;
-                    if !reading.added.is_infinite()
-                        && !load_limits.reaches(over, reading.held, reading.certain)
+        let mut marks;
+        let mut prov_marks;
+        loop {
+            let was_panicked = self.load.load_panicked.load(SeqCst);
+            marks = 0;
+            prov_marks = 0_u64;
+            let rules = load_limits.readings(&self.load);
+            for (at, (rule, stated)) in rules.enumerate() {
+                if rule.pool != self.pool || !rule.reads_sends() {
+                    continue;
+                }
+                // Read the stated part first. A restate drains the tally before publishing it.
+                let turn = self.load.restating.load(SeqCst);
+                let (held, cap) = stated.read();
+                #[cfg(test)]
+                super::tests::run_the_crossing_step();
+                let reading = rule.live_reading(&self.load, turn, held, stated);
+                for level in 0..entries.levels() {
+                    let bit = over_bit(at, level);
+                    let over = rule.marks(entries, level, cap).0;
+                    if (mask & bit != 0 || reading.added.is_infinite())
+                        && load_limits.reaches(over, reading.held, reading.added)
                     {
-                        prov_marks |= bit;
+                        marks |= bit;
+                        if !reading.added.is_infinite()
+                            && !load_limits.reaches(over, reading.held, reading.certain)
+                        {
+                            prov_marks |= bit;
+                        }
                     }
                 }
+            }
+            if was_panicked || !self.load.load_panicked.load(SeqCst) {
+                break;
             }
         }
         if self.load.over.load(SeqCst) & marks == marks {
@@ -1060,7 +1151,6 @@ impl Since {
             }
             let was_panicked = self.load.load_panicked.load(SeqCst);
             let prov = self.load.provisional.load(SeqCst);
-            let convert_epoch = self.load.convert_epoch.load(SeqCst);
             let mut next = was;
             let mut add_prov = 0_u64;
             let mut confirm_prov = 0_u64;
@@ -1076,7 +1166,7 @@ impl Since {
                     continue;
                 }
                 let (held, cap) = stated.read();
-                let reading = rule.live_reading(&self.load, turn, held, stated, convert_epoch);
+                let reading = rule.live_reading(&self.load, turn, held, stated);
                 let mark_new = allow_new_marks || reading.added.is_infinite();
                 for level in 0..entries.levels() {
                     let (over, back) = rule.marks(entries, level, cap);
@@ -1097,9 +1187,7 @@ impl Since {
                             if !definite {
                                 add_prov |= bit;
                             }
-                        } else if prov & bit != 0
-                            && (reading.added.is_infinite() || (reading.exact && definite))
-                        {
+                        } else if prov & bit != 0 && definite {
                             confirm_prov |= bit;
                         }
                     } else {

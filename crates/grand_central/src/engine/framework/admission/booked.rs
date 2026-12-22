@@ -654,10 +654,10 @@ impl Booking {
     #[inline(always)]
     fn sent(
         &mut self,
-        (generation, superseded): (u64, bool),
-        pool: u8,
+        (generation, superseded, pool): (u64, bool, u8),
         went: (WorkerId, u16),
         (part, held): (Part, Option<u32>),
+        (turn_before, window): (Option<u32>, CreditWindow<'_>),
         beside: impl FnOnce(&Since),
         end_converting: impl FnOnce(),
     ) -> bool {
@@ -687,6 +687,7 @@ impl Booking {
                 (left, release_in_flight),
                 (generation, superseded, went),
                 (part, held),
+                window,
                 beside,
                 end_converting,
             );
@@ -702,8 +703,10 @@ impl Booking {
             return false;
         }
         member.went(
+            went.1,
             (self.part, left),
             (part, member.left_of(part, held)),
+            (turn_before, window),
             || {
                 if release_in_flight && member.pool == 0 {
                     member.load.add_unsent(-1);
@@ -725,12 +728,17 @@ impl Booking {
 
     #[cold]
     #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "cold takeover path forwards booking state and credit window"
+    )]
     fn sent_taken_over(
         &self,
         member: &Since,
         (left, release_in_flight): (i64, bool),
         (generation, superseded, went): (u64, bool, (WorkerId, u16)),
         (part, held): (Part, Option<u32>),
+        window: CreditWindow<'_>,
         beside: impl FnOnce(&Since),
         end_converting: impl FnOnce(),
     ) -> bool {
@@ -748,12 +756,18 @@ impl Booking {
             member.rejudge_slot();
             return false;
         };
-        owner.went((self.part, left), (part, owner.left_of(part, held)), || {
-            if drop_unsent {
-                member.load.add_unsent(-1);
-            }
-            end_converting();
-        });
+        owner.went(
+            went.1,
+            (self.part, left),
+            (part, owner.left_of(part, held)),
+            (Some(1), window),
+            || {
+                if drop_unsent {
+                    member.load.add_unsent(-1);
+                }
+                end_converting();
+            },
+        );
         owner.recheck_slot();
         if memberships > 1 || superseded || owner.load_limits.generation != generation {
             beside(&owner);
@@ -764,25 +778,24 @@ impl Booking {
 
 pub(crate) struct PendingBooking {
     booking: Booking,
-    converting: Option<(Arc<BookedSlot>, Part, i64)>,
+    converting: Option<(Arc<BookedSlot>, Part, i64, u32)>,
 }
 
 impl PendingBooking {
     fn end_converting(&mut self) {
-        if let Some((slot, part, left)) = self.converting.take() {
-            slot.convert_epoch.fetch_add(1, SeqCst);
-            slot.converting.less(one(part, left));
+        if let Some((slot, part, left, _)) = self.converting.take() {
+            slot.convert_exited.add(part, left);
         }
     }
 }
 
 impl Drop for PendingBooking {
     fn drop(&mut self) {
-        self.end_converting();
         if self.booking.pools != 0 {
             let pools = self.booking.pools;
             self.booking.ends_without_rejudge(pools);
         }
+        self.end_converting();
     }
 }
 
@@ -954,8 +967,10 @@ impl Slots {
         let slot = Arc::new(BookedSlot {
             on: super::Tally::default(),
             sent: super::Tally::default(),
-            converting: super::Tally::default(),
-            convert_epoch: AtomicU64::new(0),
+            overlapped: super::Tally::default(),
+            dup_epoch: AtomicU64::new(0),
+            convert_entered: super::Tally::default(),
+            convert_exited: super::Tally::default(),
             unsent_in_flight: AtomicI64::new(0),
             tx_active: AtomicU32::new(0),
             tx_epoch: AtomicU64::new(0),
@@ -1306,8 +1321,9 @@ impl Admitted {
         let at = usize::from(pool == DECODES);
         let converting = booking.on.get(at).and_then(Option::as_ref).map(|member| {
             let left = booking.left_in(at);
-            member.load.converting.add(booking.part, left);
-            (Arc::clone(&member.load.slot), booking.part, left)
+            let turn = member.load.restating.load(SeqCst);
+            member.load.convert_entered.add(booking.part, left);
+            (Arc::clone(&member.load.slot), booking.part, left, turn)
         });
         Some(PendingBooking {
             booking,
@@ -1326,18 +1342,18 @@ impl Admitted {
         window: CreditWindow<'_>,
     ) -> bool {
         let beside = |member: &Since| self.sent_beside(went, sent.0, sent.1, member, window);
+        let turn_before = pending.converting.as_ref().map(|&(_, _, _, turn)| turn);
         let converting = &mut pending.converting;
         let end_converting = || {
-            if let Some((slot, part, left)) = converting.take() {
-                slot.convert_epoch.fetch_add(1, SeqCst);
-                slot.converting.less(one(part, left));
+            if let Some((slot, part, left, _)) = converting.take() {
+                slot.convert_exited.add(part, left);
             }
         };
         pending.booking.sent(
-            (self.generation, self.is_superseded()),
-            pool,
+            (self.generation, self.is_superseded(), pool),
             went,
             sent,
+            (turn_before, window),
             beside,
             end_converting,
         )

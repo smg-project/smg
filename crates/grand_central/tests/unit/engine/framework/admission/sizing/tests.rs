@@ -17,8 +17,10 @@ fn stub_load(id: u64) -> Arc<WorkerLoad> {
     let slot = Arc::new(BookedSlot {
         on: Tally::default(),
         sent: Tally::default(),
-        converting: Tally::default(),
-        convert_epoch: AtomicU64::new(0),
+        overlapped: Tally::default(),
+        dup_epoch: AtomicU64::new(0),
+        convert_entered: Tally::default(),
+        convert_exited: Tally::default(),
         unsent_in_flight: AtomicI64::new(0),
         tx_active: AtomicU32::new(0),
         tx_epoch: AtomicU64::new(0),

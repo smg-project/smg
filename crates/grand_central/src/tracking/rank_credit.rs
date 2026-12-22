@@ -404,11 +404,9 @@ impl RankCredit {
     fn record_with(&self, at_micros: u64, size: SendSize, held_too: impl FnOnce(&Self)) -> u64 {
         let at = lane_of_this_thread();
         let mut dispatches = self.lanes[at].dispatches.lock();
-        #[cfg(feature = "in-process")]
-        let seq = self.writes().fetch_add(1, Ordering::SeqCst) + 1;
-        #[cfg(not(feature = "in-process"))]
-        let seq = 0;
         dispatches.hold(at_micros, size);
+        #[cfg(all(test, feature = "in-process"))]
+        tests::pause_before_held_add();
         // `SeqCst`: a load limit reads this word behind its store of its table of senders, and a
         // send reads that table behind this add, so one side finds the other's write.
         let held = self
@@ -426,6 +424,10 @@ impl RankCredit {
             self.lower_oldest(at_micros);
         }
         held_too(self);
+        #[cfg(feature = "in-process")]
+        let seq = self.writes().fetch_add(1, Ordering::SeqCst) + 1;
+        #[cfg(not(feature = "in-process"))]
+        let seq = 0;
         if held & REQUEST_MASK >= RANK_CREDIT_KEPT {
             self.past_bound(held, dispatches);
         } else {
@@ -615,6 +617,21 @@ impl RankCredit {
         self.counts_behind(&held)
     }
 
+    #[cfg(feature = "in-process")]
+    pub(crate) fn counts_through_with_seq(&self, through_micros: u64) -> (DispatchCounts, u64) {
+        let mut held_lanes = self.lock_lanes();
+        if self.release_from.load(Ordering::Acquire) <= through_micros {
+            self.released_through()
+                .fetch_max(through_micros, Ordering::SeqCst);
+            self.release_held(&mut held_lanes, through_micros);
+        }
+        let counts = self.counts_behind(&self.held_word());
+        #[cfg(test)]
+        tests::pause_after_counts_read();
+        let seq = self.writes().load(Ordering::SeqCst);
+        (counts, seq)
+    }
+
     #[inline(always)]
     pub(crate) fn sent_through(&self, through_micros: u64) -> SentCredit {
         if self.reaches(through_micros) {
@@ -678,8 +695,14 @@ impl RankCredit {
 
     /// The settle runs whatever the held word counts: that word's [`REQUEST_BITS`]-wide count can
     /// wrap and read as a row with no work for its folds.
+    #[cfg(any(test, not(feature = "in-process")))]
     fn held_sends(&self) -> HeldSends {
         self.read_held(|held| held)
+    }
+
+    #[cfg(feature = "in-process")]
+    fn held_sends_with_seq(&self) -> (HeldSends, u64) {
+        self.read_held(|held| (held, self.writes().load(Ordering::SeqCst)))
     }
 
     fn read_held<R>(&self, then: impl FnOnce(HeldSends) -> R) -> R {
@@ -715,17 +738,13 @@ impl RankCredit {
     }
 
     #[cfg(feature = "in-process")]
-    #[inline(always)]
-    pub(crate) fn write_seq(&self) -> u64 {
-        self.writes().load(Ordering::SeqCst)
-    }
-
-    #[cfg(feature = "in-process")]
-    fn copy_marked(&self, generation: u64, copy: &Self) {
+    fn copy_marked(&self, generation: u64, copy: &Self) -> u64 {
         self.read_held(|held| {
+            let seq = self.writes().load(Ordering::SeqCst);
             copy.hold(&held);
             self.copied().store(generation, Ordering::Relaxed);
-        });
+            seq
+        })
     }
 
     fn hold(&self, (folds, lanes, ended): &HeldSends) {
@@ -968,7 +987,7 @@ impl RankCredit {
 
     /// The ended sends are read ahead of the sends and behind them and the lower is handed back,
     /// since a send born ended lands under its own lane's lock and may cross the read.
-    #[cfg(feature = "in-process")]
+    #[cfg(all(test, feature = "in-process"))]
     pub(crate) fn flying_through(&self, through_micros: u64) -> (DispatchCounts, (i64, i64)) {
         if self.reaches(through_micros) {
             self.release_through(through_micros);
@@ -978,6 +997,23 @@ impl RankCredit {
         let counts = self.counts_behind(&self.held_word());
         let behind = self.ended_so_far();
         (counts, (ahead.0.min(behind.0), ahead.1.min(behind.1)))
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn flying_through_with_seq(
+        &self,
+        through_micros: u64,
+    ) -> (DispatchCounts, (i64, i64), u64) {
+        let mut held_lanes = self.lock_lanes();
+        if self.release_from.load(Ordering::Acquire) <= through_micros {
+            self.released_through()
+                .fetch_max(through_micros, Ordering::SeqCst);
+            self.release_held(&mut held_lanes, through_micros);
+        }
+        let counts = self.counts_behind(&self.held_word());
+        let ended = self.ended_so_far();
+        let seq = self.writes().load(Ordering::SeqCst);
+        (counts, ended, seq)
     }
 
     /// Lock-free live sends: `min(ahead, behind)` absorbs concurrent ends and born-ended sends.

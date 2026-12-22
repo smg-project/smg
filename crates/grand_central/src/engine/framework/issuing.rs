@@ -279,11 +279,13 @@ impl Engine {
                 );
             }
         }
+        #[cfg(test)]
+        super::admission::run_the_after_credit_write_step();
         let after = admitted.map_or(0, super::admission::Admitted::restate_epoch);
         #[cfg(test)]
         super::admission::run_the_credit_step();
         if let Some(admitted) = admitted {
-            let window = writes.window(self.generation, after);
+            let window = writes.window(after);
             Self::load_limits_take(admitted, lease, target, side, (pending, held), window);
         }
     }
@@ -368,7 +370,7 @@ impl Engine {
         let after = admitted.restate_epoch();
         #[cfg(test)]
         super::admission::run_the_credit_step();
-        let window = writes.window(admitted.generation(), after);
+        let window = writes.window(after);
         Self::load_limits_take(admitted, lease, target, side, (pending, Some(0)), window);
     }
 
@@ -523,7 +525,7 @@ impl Engine {
         }
         let after = admitted.map_or(0, super::admission::Admitted::restate_epoch);
         if let Some(admitted) = admitted {
-            let window = writes.window(self.generation, after);
+            let window = writes.window(after);
             let held = holding.then(|| sent.held());
             Self::lines_sent(admitted, sent, held, window);
         }

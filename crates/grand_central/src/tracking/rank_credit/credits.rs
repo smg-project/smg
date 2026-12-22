@@ -50,6 +50,9 @@ impl RankSend {
     }
 }
 
+#[cfg(feature = "in-process")]
+static NEXT_CREDITS_ID: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Debug)]
 pub(crate) struct Credits {
     pub(crate) tally: ArcSwap<RankTable>,
@@ -57,6 +60,8 @@ pub(crate) struct Credits {
     /// Zero where no engine's copy gets this tally's later words.
     #[cfg(feature = "in-process")]
     pub(super) copied: AtomicU64,
+    #[cfg(feature = "in-process")]
+    id: u64,
 }
 
 impl Default for Credits {
@@ -66,11 +71,18 @@ impl Default for Credits {
             dropped: Mutex::default(),
             #[cfg(feature = "in-process")]
             copied: AtomicU64::new(0),
+            #[cfg(feature = "in-process")]
+            id: NEXT_CREDITS_ID.fetch_add(1, Ordering::Relaxed),
         }
     }
 }
 
 impl Credits {
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
     pub(crate) fn held(&self, worker: WorkerId) -> usize {
         self.tally
             .load()
@@ -186,6 +198,7 @@ impl Credits {
         }
     }
 
+    #[cfg(not(feature = "in-process"))]
     pub(crate) fn copy_fullest<'a>(&self, standing: impl Iterator<Item = &'a Self>) {
         let standing: Vec<&Self> = standing.collect();
         self.take_notes(standing.iter().copied());
@@ -209,8 +222,52 @@ impl Credits {
         self.tally.store(Arc::new(next));
     }
 
+    #[cfg(all(test, feature = "in-process"))]
+    pub(crate) fn copy_fullest<'a>(&self, standing: impl Iterator<Item = &'a Self>) {
+        let _ = self.copy_fullest_tracked(standing);
+    }
+
     #[cfg(feature = "in-process")]
-    pub(crate) fn copy_told(&self, copy: &Self, generation: u64) {
+    pub(crate) fn copy_fullest_tracked<'a>(
+        &self,
+        standing: impl Iterator<Item = &'a Self>,
+    ) -> Vec<(RankKey, usize, u64)> {
+        let standing: Vec<&Self> = standing.collect();
+        self.take_notes(standing.iter().copied());
+        let tallies: Vec<_> = standing
+            .iter()
+            .map(|credits| credits.tally.load_full())
+            .collect();
+        let mut next = RankTable::default();
+        let mut winners = Vec::new();
+        for (at, tally) in tallies.iter().enumerate() {
+            for (rank, since) in tally.iter() {
+                if tallies[..at].iter().any(|read| read.contains_key(rank)) {
+                    continue;
+                }
+                let later = tallies[at + 1..]
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(offset, tally)| Some((at + 1 + offset, tally.get(rank)?)));
+                let mut best = (at, since.held_sends_with_seq());
+                for (idx, row) in later {
+                    let read = row.held_sends_with_seq();
+                    if Self::is_longer(&read.0, &best.1 .0) {
+                        best = (idx, read);
+                    }
+                }
+                let copy = RankCredit::default();
+                copy.hold(&best.1 .0);
+                next.insert(*rank, Arc::new(copy));
+                winners.push((*rank, best.0, best.1 .1));
+            }
+        }
+        self.tally.store(Arc::new(next));
+        winners
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn copy_told(&self, copy: &Self, generation: u64) -> Vec<(RankKey, u64)> {
         copy.take_notes(std::iter::once(self));
         let _notes = self.dropped.lock();
         let held = self.tally.load_full();
@@ -223,11 +280,13 @@ impl Credits {
         // Set the tally's mark under the notes' lock before the copy reads its first row: a send or
         // end that sees zero under a lane lock skips the row's mark.
         self.copied.store(generation, Ordering::Relaxed);
+        let mut copied = Vec::new();
         for (rank, row) in held.iter() {
             if let Some(copy) = laid.get(rank) {
-                row.copy_marked(generation, copy);
+                copied.push((*rank, row.copy_marked(generation, copy)));
             }
         }
+        copied
     }
 
     #[cfg(feature = "in-process")]
@@ -277,22 +336,27 @@ impl Credits {
         self.copied.load(Ordering::Relaxed) == 0
     }
 
-    pub(super) fn longest_read(reads: impl Iterator<Item = HeldSends>) -> HeldSends {
+    fn is_longer(read: &HeldSends, longest: &HeldSends) -> bool {
         let counted = |(folds, lanes, _): &HeldSends| {
             let singles: usize = lanes.iter().map(Vec::len).sum();
             folds.sends() as usize + singles
         };
         let since = |(_, _, [(_, since), _]): &HeldSends| *since;
-        let longest = reads.reduce(|longest, read| {
-            let (most, more) = (counted(&longest), counted(&read));
-            let later = more == 0 && most == 0 && since(&read) > since(&longest);
-            if more > most || later {
-                read
-            } else {
-                longest
-            }
-        });
-        longest.unwrap_or_default()
+        let (most, more) = (counted(longest), counted(read));
+        more > most || (more == 0 && most == 0 && since(read) > since(longest))
+    }
+
+    #[cfg(any(test, not(feature = "in-process")))]
+    pub(super) fn longest_read(reads: impl Iterator<Item = HeldSends>) -> HeldSends {
+        reads
+            .reduce(|longest, read| {
+                if Self::is_longer(&read, &longest) {
+                    read
+                } else {
+                    longest
+                }
+            })
+            .unwrap_or_default()
     }
 
     #[inline(always)]

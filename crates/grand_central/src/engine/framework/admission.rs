@@ -286,14 +286,12 @@ impl LoadLimitRule {
             };
             for (offset, rank) in (ranks.0..ranks.0.saturating_add(ranks.1)).enumerate() {
                 row.dp_rank = rank;
-                let counted = if ends {
-                    pass.flying(&row)
+                let (counted, seq) = if ends {
+                    pass.flying_with_seq(&row)
                 } else {
-                    pass.counts(&row)
+                    pass.counts_with_seq(&row)
                 };
-                stated_out
-                    .credit_seq
-                    .store(offset, slot, pass.write_seq(&row));
+                stated_out.credit_seq.store(offset, slot, seq);
                 if whole {
                     self.terms.add_sent(&mut used, counted);
                     self.terms.add_sent(&mut sends, counted);
@@ -436,38 +434,24 @@ impl LoadLimitRule {
         ])
     }
 
-    fn certain_on(
-        &self,
-        load: &WorkerLoad,
-        on: (i64, i64, i64),
-        in_f: f64,
-        sends: f64,
-        convert_epoch: u64,
-    ) -> f64 {
+    fn certain_on(&self, on: (i64, i64, i64), dup: (i64, i64, i64), in_f: f64, sends: f64) -> f64 {
         let added = self.weighed_units([on.0 as f64, on.1 as f64, on.2 as f64, in_f]);
-        if added.is_infinite() || !self.reads_dispatch_credits() || sends <= 0.0 {
-            return added;
-        }
-        let conv = (load.converting.requests.load(SeqCst) != 0).then(|| load.converting.read());
-        let epoch_moved = load.convert_epoch.load(SeqCst) != convert_epoch;
-        if conv.is_none() && !epoch_moved {
+        if added.is_infinite() || !self.reads_dispatch_credits() || sends <= 0.0 || dup == (0, 0, 0)
+        {
             return added;
         }
         let on_dc = self.weighed_units([on.0 as f64, on.1 as f64, on.2 as f64, 0.0]);
         if on_dc <= 0.0 {
             return added;
         }
-        let dup = match conv.filter(|_| !epoch_moved) {
-            Some(c) => self
-                .weighed_units([
-                    c.0.clamp(0, on.0.max(0)) as f64,
-                    c.1.clamp(0, on.1.max(0)) as f64,
-                    c.2.clamp(0, on.2.max(0)) as f64,
-                    0.0,
-                ])
-                .min(sends),
-            None => on_dc.min(sends),
-        };
+        let dup = self
+            .weighed_units([
+                dup.0.clamp(0, on.0.max(0)) as f64,
+                dup.1.clamp(0, on.1.max(0)) as f64,
+                dup.2.clamp(0, on.2.max(0)) as f64,
+                0.0,
+            ])
+            .min(sends);
         (on_dc - dup).max(0.0) + self.weighed_units([0.0, 0.0, 0.0, in_f])
     }
 
@@ -477,24 +461,25 @@ impl LoadLimitRule {
         turn: u32,
         held: (f64, f64),
         stated: &Stated,
-        convert_epoch: u64,
     ) -> LiveReading {
+        let cx0 = if self.reads_dispatch_credits() {
+            load.convert_exited.read()
+        } else {
+            (0, 0, 0)
+        };
         let Some((cred, unsent)) = self.live_units_split(load, turn, held.1) else {
-            let on = load.on.read();
+            let (on, dup) = load.read_on_and_dup();
             let in_f = if self.terms.in_flight == 0.0 {
                 0.0
             } else {
                 live_count(load.read_in_flight(ReadMode::Admit))
             };
             let added = self.weighed_units([on.0 as f64, on.1 as f64, on.2 as f64, in_f]);
-            let exact =
-                !self.reads_dispatch_credits() || held.1 == 0.0 || load.sent.read() == (0, 0, 0);
-            let certain = self.certain_on(load, on, in_f, held.1, convert_epoch);
+            let certain = self.certain_on(on, dup, in_f, held.1);
             return LiveReading {
                 held,
                 added,
                 certain,
-                exact,
             };
         };
         let in_f = if self.terms.in_flight == 0.0 {
@@ -511,20 +496,20 @@ impl LoadLimitRule {
         let certain = if added.is_infinite() {
             f64::INFINITY
         } else {
-            let conv = (load.converting.requests.load(SeqCst) != 0).then(|| load.converting.read());
-            let epoch_moved = load.convert_epoch.load(SeqCst) != convert_epoch;
-            if conv.is_none() && !epoch_moved {
+            let ce1 = load.convert_entered.read();
+            let conv = (
+                (ce1.0 - cx0.0).max(0),
+                (ce1.1 - cx0.1).max(0),
+                (ce1.2 - cx0.2).max(0),
+            );
+            if conv == (0, 0, 0) {
                 added
             } else {
-                let c = conv.filter(|_| !epoch_moved);
-                let dup = |i: usize, cap: Option<i64>| {
-                    let base = cred[i].min(unsent[i]);
-                    cap.map_or(base, |v| base.min(v.max(0) as f64))
-                };
+                let dup = |i: usize, cap: i64| cred[i].min(unsent[i]).min(cap as f64);
                 self.weighed_units([
-                    cred[0] + unsent[0] - dup(0, c.map(|v| v.0)),
-                    cred[1] + unsent[1] - dup(1, c.map(|v| v.1)),
-                    cred[2] + unsent[2] - dup(2, c.map(|v| v.2)),
+                    cred[0] + unsent[0] - dup(0, conv.0),
+                    cred[1] + unsent[1] - dup(1, conv.1),
+                    cred[2] + unsent[2] - dup(2, conv.2),
                     in_f,
                 ])
             }
@@ -533,7 +518,6 @@ impl LoadLimitRule {
             held: (stated.reported(), 0.0),
             added,
             certain,
-            exact: true,
         }
     }
 
@@ -591,20 +575,19 @@ struct LiveReading {
     held: (f64, f64),
     added: f64,
     certain: f64,
-    exact: bool,
 }
 
 /// Per-dispatch record of `(credits_id, write_seq)` pairs written to shared `DispatchCredit`
 /// tables, inline for up to 8 distinct tables.
 #[derive(Default)]
 pub(crate) struct CreditWrites {
-    inline: [(usize, u64); 8],
+    inline: [(u64, u64); 8],
     len: usize,
-    overflow: Vec<(usize, u64)>,
+    overflow: Vec<(u64, u64)>,
 }
 
 impl CreditWrites {
-    pub(crate) fn record(&mut self, id: usize, seq: u64) {
+    pub(crate) fn record(&mut self, id: u64, seq: u64) {
         for (cur, cur_seq) in &mut self.inline[..self.len] {
             if *cur == id {
                 *cur_seq = (*cur_seq).min(seq);
@@ -625,8 +608,7 @@ impl CreditWrites {
         self.overflow.push((id, seq));
     }
 
-    fn seq_of(&self, credit: &DispatchCredit) -> Option<u64> {
-        let id = credit.credits_id();
+    fn seq_of_id(&self, id: u64) -> Option<u64> {
         for &(cur, seq) in &self.inline[..self.len] {
             if cur == id {
                 return Some(seq);
@@ -637,9 +619,16 @@ impl CreditWrites {
             .find_map(|&(cur, seq)| (cur == id).then_some(seq))
     }
 
-    pub(crate) fn window(&self, generation: u64, after: u64) -> CreditWindow<'_> {
+    fn seq_of(&self, credit: &DispatchCredit) -> Option<u64> {
+        credit.shared_seq(|id| self.seq_of_id(id))
+    }
+
+    fn copied_covers(&self, credit: &DispatchCredit, rank: (WorkerId, u16)) -> bool {
+        credit.copied_covers(rank, &self.inline[..self.len], &self.overflow)
+    }
+
+    pub(crate) fn window(&self, after: u64) -> CreditWindow<'_> {
         CreditWindow {
-            generation,
             after,
             writes: Some(self),
         }
@@ -648,10 +637,9 @@ impl CreditWrites {
 
 /// Credit-write bracket for one dispatch: `after` is read from `Slots::restate_epoch` immediately
 /// after all credit writes finish, and `writes` maps each written `DispatchCredit` table to the
-/// monotonic per-rank write sequence reserved ahead of its credit update.
+/// monotonic per-rank write sequence committed with its credit update.
 #[derive(Clone, Copy)]
 pub(crate) struct CreditWindow<'a> {
-    pub(crate) generation: u64,
     pub(crate) after: u64,
     writes: Option<&'a CreditWrites>,
 }
@@ -666,12 +654,17 @@ impl CreditWindow<'_> {
     pub(super) fn seq_of(&self, credit: &DispatchCredit) -> Option<u64> {
         self.writes?.seq_of(credit)
     }
+
+    #[inline(always)]
+    pub(super) fn copied_covers(&self, credit: &DispatchCredit, rank: (WorkerId, u16)) -> bool {
+        self.writes
+            .is_some_and(|writes| writes.copied_covers(credit, rank))
+    }
 }
 
 #[cfg(test)]
 impl CreditWindow<'static> {
     pub(crate) const NONE: Self = Self {
-        generation: 0,
         after: 0,
         writes: None,
     };
@@ -735,7 +728,7 @@ struct Stated {
     reported: AtomicU64,
     /// Highest mark. Infinity prevents sends crossing a mark while the worker is uncounted.
     cap: AtomicU64,
-    /// Per-rank `RankCredit::write_seq` sampled immediately after reading `[sent, left, untold]`.
+    /// Per-rank `RankCredit` write sequence sampled atomically with `[sent, left, untold]`.
     credit_seq: ReadSeq,
     before_end: Option<Box<put_out::Restated>>,
 }
@@ -1297,9 +1290,13 @@ struct BookedSlot {
     on: Tally,
     /// Only the owning `generation` drains `sent` at restate; unsent picks stay in `on`.
     sent: Tally,
-    /// Booked parts currently between credit publication and conversion.
-    converting: Tally,
-    convert_epoch: AtomicU64,
+    /// Subset of `sent` whose credit may already appear in `stated.sends`; drained with `sent`.
+    overlapped: Tally,
+    /// Odd while updating `on`, `overlapped`, or `convert_exited` together under `owner`.
+    dup_epoch: AtomicU64,
+    /// Monotonic own-booking conversions entered (`take_booked`) and exited (`went`/drop).
+    convert_entered: Tally,
+    convert_exited: Tally,
     /// Picks add one until the primary guard takes over, the request sends or it ends.
     unsent_in_flight: AtomicI64,
     tx_active: AtomicU32,
@@ -1337,9 +1334,11 @@ struct WorkerLoad {
     /// Set when an admission or restate read of `worker.load()` panics; a usage scrape's panic
     /// leaves it unset. Only `Held::restate` retries and clears it.
     load_panicked: AtomicBool,
-    /// Start epoch (`Slots::next_restate`) stored under `slot.owner` once this member's latest
-    /// restate drained `sent`, and once it published `stated` credit reads.
+    /// Start epoch (`Slots::next_restate`) of this member's latest restate, stored under
+    /// `slot.owner` once that restate drained `sent`.
     restate_drained: AtomicU64,
+    /// The same epoch, stored outside `slot.owner` once that restate published its `stated`
+    /// credit reads: odd `restating` with `restate_drained > restate_read` lies between the two.
     restate_read: AtomicU64,
     /// Start epoch of the latest finished restate that stated every dispatch-credit rule of this
     /// pool: its stated sends hold any send whose credits were written before that start.
@@ -1350,9 +1349,50 @@ impl WorkerLoad {
     fn drain_sent(&self, generation: u64, restate_epoch: u64) {
         let _owner = self.slot.owner.lock();
         if self.slot.generation.load(SeqCst) == generation {
-            self.slot.on.less(self.slot.sent.take());
+            let drained = self.slot.sent.take();
+            if self.slot.overlapped.requests.load(SeqCst) != 0 {
+                self.slot.dup_epoch.fetch_add(1, SeqCst);
+                self.slot.on.less(drained);
+                let _ = self.slot.overlapped.take();
+                self.slot.dup_epoch.fetch_add(1, SeqCst);
+            } else {
+                self.slot.on.less(drained);
+            }
         }
         self.restate_drained.store(restate_epoch, SeqCst);
+    }
+
+    #[inline(always)]
+    fn read_on_and_dup(&self) -> ((i64, i64, i64), (i64, i64, i64)) {
+        loop {
+            let ep = self.slot.dup_epoch.load(SeqCst);
+            if ep & 1 != 0 {
+                hint::spin_loop();
+                continue;
+            }
+            let on = self.slot.on.read();
+            let ov = if self.slot.overlapped.requests.load(SeqCst) == 0 {
+                (0, 0, 0)
+            } else {
+                self.slot.overlapped.read()
+            };
+            let cv = if self.slot.convert_entered.requests.load(SeqCst)
+                == self.slot.convert_exited.requests.load(SeqCst)
+            {
+                (0, 0, 0)
+            } else {
+                let ce = self.slot.convert_entered.read();
+                let cx = self.slot.convert_exited.read();
+                (
+                    (ce.0 - cx.0).max(0),
+                    (ce.1 - cx.1).max(0),
+                    (ce.2 - cx.2).max(0),
+                )
+            };
+            if self.slot.dup_epoch.load(SeqCst) == ep {
+                return (on, (ov.0 + cv.0, ov.1 + cv.1, ov.2 + cv.2));
+            }
+        }
     }
 }
 
@@ -2113,7 +2153,6 @@ impl Held {
             let sized_pool = load_limits.sized_pool(pool);
             let was = load.over.load(SeqCst);
             let prov = load.provisional.load(SeqCst);
-            let convert_epoch = load.convert_epoch.load(SeqCst);
             let restate_epoch = load_limits.slots.next_restate();
             let turn = worker::Turn::begin(&load.restating);
             let at = report
@@ -2201,7 +2240,7 @@ impl Held {
                 #[cfg(test)]
                 tests::run_the_set_step();
                 // Read after publication to catch picks and sends that saw the old values.
-                let on = load.on.read();
+                let (on, dup) = load.read_on_and_dup();
                 let in_flight = if rule.terms.in_flight == 0.0 {
                     0
                 } else {
@@ -2226,7 +2265,7 @@ impl Held {
                     live_count(in_flight)
                 };
                 let added = rule.weighed_units([on.0 as f64, on.1 as f64, on.2 as f64, in_f]);
-                let certain = rule.certain_on(load, on, in_f, sends, convert_epoch);
+                let certain = rule.certain_on(on, dup, in_f, sends);
                 if ready && sized_pool && rule.reads_sends() && at < prev_parts.len() {
                     let new_total = used + added;
                     let more_room = match prev_parts[at] {
@@ -3832,11 +3871,6 @@ impl Admitted {
     }
 
     #[inline(always)]
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    #[inline(always)]
     pub(super) fn is_superseded(&self) -> bool {
         self.active.get().is_some_and(|active| {
             let current = active.current_generation();
@@ -3993,7 +4027,7 @@ impl Admitted {
         side: crate::tracking::Side,
         since_decision_micros: u32,
         present: &impl Fn() -> bool,
-        on_write: &mut dyn FnMut(usize, u64),
+        on_write: &mut dyn FnMut(u64, u64),
     ) {
         let pool = usize::from(side == crate::tracking::Side::Decode);
         let since = since_decision_micros;
@@ -4584,8 +4618,9 @@ pub struct AdmissionLoadLimitUse<'a> {
 
 #[cfg(test)]
 pub(crate) use tests::{
-    at_the_before_credit, at_the_credit, at_the_sent_add, clear_set_step,
-    load_panics::on_worker_load, on_set_step, run_the_before_credit_step, run_the_credit_step,
+    at_the_after_credit_write, at_the_before_credit, at_the_credit, at_the_sent_add,
+    clear_set_step, load_panics::on_worker_load, on_set_step, run_the_after_credit_write_step,
+    run_the_before_credit_step, run_the_credit_step,
 };
 
 #[cfg(test)]
