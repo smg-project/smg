@@ -632,7 +632,9 @@ async fn a_gateway_under_a_controller_asks_it_for_a_named_encode_request() {
     assert_eq!((prefills.len(), decodes.len()), (2, 2));
 
     let (app, stage) = encode_gateway(Some(served.address)).await;
-    following(&app, 6).await;
+    hold_here(&app, fit(8996, WorkerType::Prefill));
+    hold_here(&app, fit(8997, WorkerType::Decode));
+    following(&app, 8).await;
     let asked = the_controller_places(&stage).await;
     assert!(asked.polls > 1, "an ask waits for its answer");
 
@@ -663,17 +665,21 @@ async fn a_gateway_under_a_controller_asks_it_for_a_named_encode_request() {
         assert!(selected.polls > 1, "number {number}: waited for controller");
     }
 
+    let expected = StatusCode::SERVICE_UNAVAILABLE;
     for number in ["2", "one"] {
         let mut naming = HeaderMap::new();
         naming.insert("x-smg-target-worker", HeaderValue::from_static(number));
-        let refused = select_one(&stage, one_image(None), Some(&naming))
-            .await
-            .err();
-        assert_eq!(
-            refused,
-            Some(StatusCode::SERVICE_UNAVAILABLE),
-            "number {number}: out-of-range target sheds"
-        );
+        let ask = || async {
+            let answer = select_one(&stage, one_image(None), Some(&naming)).await;
+            if let Err(status) = answer {
+                assert_eq!(
+                    status, expected,
+                    "number {number}: a target that reaches no worker sheds"
+                );
+            }
+            answer
+        };
+        route_rules::refused_once(&served, &app, "target-worker", &expected, ask).await;
     }
 
     let first_prefill = served

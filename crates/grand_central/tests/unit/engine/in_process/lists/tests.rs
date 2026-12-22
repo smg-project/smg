@@ -21,7 +21,7 @@ use smg_worker::{
 };
 
 use super::*;
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, not(feature = "follower")))]
 use crate::engine::view::WorkerId;
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
@@ -618,6 +618,38 @@ fn places_made_of_another_list_answer_no_wrong_place() {
     assert!(fallen.upgrade().is_some(), "the cell's places hold it");
     drop(cell);
     assert!(fallen.upgrade().is_none(), "and fall with the cell");
+}
+
+#[cfg(feature = "follower")]
+#[test]
+fn a_cell_resolves_workers_by_id_without_matching_another_list() {
+    let list: Arc<[Arc<dyn Worker>]> = (0..4).map(regular).collect();
+    let other: Arc<[Arc<dyn Worker>]> = list[1..].iter().chain(&list[..1]).cloned().collect();
+    let outsider = worker_id(regular(99).as_ref());
+    let stated = PublishedList::with_facts(Arc::clone(&list), |_| FixedFacts::default());
+    assert!(
+        stated.lent().cell.2.get().is_some(),
+        "stating list pre-seeds its follower index"
+    );
+    for worker in list.iter() {
+        let found = stated
+            .lent()
+            .cell
+            .worker_by_id(&list, worker_id(worker.as_ref()))
+            .expect("listed worker resolved by id");
+        assert!(Arc::ptr_eq(found, worker));
+    }
+    assert!(stated.lent().cell.worker_by_id(&list, outsider).is_none());
+
+    let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
+    let empty_cell = ListCell::default();
+    assert!(empty_cell.worker_by_id(&empty, outsider).is_none());
+    assert!(empty_cell.2.get().is_none());
+
+    let places = Places::of(&list);
+    assert!(places
+        .worker_by_id(&other, worker_id(list[0].as_ref()))
+        .is_none());
 }
 
 #[test]

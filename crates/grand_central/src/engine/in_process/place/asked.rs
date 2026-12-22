@@ -36,7 +36,6 @@ use crate::{
             tickets::{self, Again},
             InProcess, WorkerLists,
         },
-        records::worker_id,
         view::{fingerprint, WorkerId},
         Role,
     },
@@ -599,14 +598,20 @@ fn tried_rows<'l, G: Generation>(
     }
     let registry = objects.registry();
     let row_of = |worker: &Arc<dyn Worker>| {
-        let object = registry.get_id_by_url(worker.url())?;
-        Some(objects.standing(&object)?.row)
+        objects.row_standing(worker).or_else(|| {
+            let object = registry.get_id_by_url(worker.url())?;
+            Some(objects.standing(&object)?.row)
+        })
     };
-    let was_tried = |worker: &&Arc<dyn Worker>| tried.contains(&worker_id(worker.as_ref()));
     for list in lists {
-        for row in list.workers.iter().filter(was_tried).filter_map(row_of) {
-            if !rows.contains(&row) {
-                rows.push(row);
+        for &id in tried {
+            let Some(worker) = list.cell.worker_by_id(list.workers, id) else {
+                continue;
+            };
+            if let Some(row) = row_of(worker) {
+                if !rows.contains(&row) {
+                    rows.push(row);
+                }
             }
         }
     }

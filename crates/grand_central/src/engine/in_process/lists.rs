@@ -13,6 +13,8 @@ use tracing::warn;
 
 use super::{InProcess, PoolMembers};
 use crate::engine::view::FixedFacts;
+#[cfg(feature = "follower")]
+use crate::engine::{records::worker_id, view::WorkerId};
 
 enum ListMeta {
     Summary(Arc<PoolRoutingSummary>),
@@ -20,14 +22,14 @@ enum ListMeta {
 }
 
 /// After [`InProcess::apply`], republish each list with a fresh cell carrying its summary
-/// ([`Self::with_summary`]); field 1 holds it, and with `follower` field 2 maps worker addresses.
+/// ([`Self::with_summary`]); field 1 holds it, and with `follower` field 2 indexes its workers.
 #[derive(Default)]
 pub struct ListCell(
     /// Boxed: a value is aligned to cache lines of its own for the word a
     /// pick writes, which would otherwise pad every list's cell.
     OnceLock<Box<Made>>,
     Option<ListMeta>,
-    #[cfg(feature = "follower")] OnceLock<Box<Places>>,
+    #[cfg(feature = "follower")] OnceLock<Arc<Places>>,
 );
 
 impl fmt::Debug for ListCell {
@@ -172,6 +174,10 @@ fn warn_chain_growth(older: usize) {
 
 #[cfg(feature = "follower")]
 impl ListCell {
+    pub(crate) fn seed_places(&self, places: Arc<Places>) {
+        let _ = self.2.set(places);
+    }
+
     #[inline]
     pub(super) fn place_of(
         &self,
@@ -190,12 +196,28 @@ impl ListCell {
         workers: &Arc<[Arc<dyn Worker>]>,
         worker: &Arc<dyn Worker>,
     ) -> Option<usize> {
-        let places = self.2.get_or_init(|| Box::new(Places::of(workers)));
+        self.places(workers).place_of(workers, worker)
+    }
+
+    #[inline]
+    pub(super) fn worker_by_id<'a>(
+        &self,
+        workers: &'a Arc<[Arc<dyn Worker>]>,
+        id: WorkerId,
+    ) -> Option<&'a Arc<dyn Worker>> {
+        if workers.is_empty() {
+            return None;
+        }
+        self.places(workers).worker_by_id(workers, id)
+    }
+
+    fn places(&self, workers: &Arc<[Arc<dyn Worker>]>) -> &Places {
+        let places = self.2.get_or_init(|| Arc::new(Places::of(workers)));
         debug_assert!(
             places.are_of(workers),
             "a cell is lent with the list it stands beside"
         );
-        places.place_of(workers, worker)
+        places
     }
 }
 
@@ -210,21 +232,26 @@ struct Made {
 pub(super) const WALKED: usize = 21;
 
 #[cfg(feature = "follower")]
-struct Places {
+#[derive(Debug)]
+pub(crate) struct Places {
     list: Arc<[Arc<dyn Worker>]>,
     by_address: FxHashMap<usize, usize>,
+    by_id: FxHashMap<WorkerId, usize>,
 }
 
 #[cfg(feature = "follower")]
 impl Places {
-    fn of(workers: &Arc<[Arc<dyn Worker>]>) -> Self {
+    pub(crate) fn of(workers: &Arc<[Arc<dyn Worker>]>) -> Self {
         let mut by_address = FxHashMap::with_capacity_and_hasher(workers.len(), FxBuildHasher);
+        let mut by_id = FxHashMap::with_capacity_and_hasher(workers.len(), FxBuildHasher);
         for (place, worker) in workers.iter().enumerate() {
             by_address.entry(address(worker)).or_insert(place);
+            by_id.entry(worker_id(worker.as_ref())).or_insert(place);
         }
         Self {
             list: Arc::clone(workers),
             by_address,
+            by_id,
         }
     }
 
@@ -235,6 +262,18 @@ impl Places {
     fn place_of(&self, workers: &[Arc<dyn Worker>], worker: &Arc<dyn Worker>) -> Option<usize> {
         let &place = self.by_address.get(&address(worker))?;
         Arc::ptr_eq(workers.get(place)?, worker).then_some(place)
+    }
+
+    fn worker_by_id<'a>(
+        &self,
+        workers: &'a Arc<[Arc<dyn Worker>]>,
+        id: WorkerId,
+    ) -> Option<&'a Arc<dyn Worker>> {
+        if !self.are_of(workers) {
+            return None;
+        }
+        let &place = self.by_id.get(&id)?;
+        workers.get(place)
     }
 }
 
@@ -375,6 +414,10 @@ impl PublishedList {
             "a list's summary must match its worker count"
         );
         let cell = ListCell::for_published(&workers, summary);
+        #[cfg(feature = "follower")]
+        if !workers.is_empty() {
+            cell.seed_places(Arc::new(Places::of(&workers)));
+        }
         Self {
             workers,
             facts: Some(facts),
