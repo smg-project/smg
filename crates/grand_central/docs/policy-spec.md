@@ -651,7 +651,7 @@ A scheduler holds requests for the limits that count sends.
 | `queues` | From 1 to 8 queues in any list order. The queue with the higher priority goes first. | Required |
 | `refusal` | The answer to a request that a full queue refuses or whose wait ran out: a `status`, and `headers` added as written. | Status 429, no header |
 
-A `refusal` block states how its place's refusal is answered, in a rate limit and in a scheduler alike:
+A `refusal` block states how its place's refusal is answered, in a rate limit, a scheduler, and the `has-capacity` filter alike:
 
 ```text
 refusal:
@@ -664,15 +664,16 @@ For a rate limit, the SMG gateway uses the block for the first amount that could
 A full queue uses the scheduler's block.
 The gateway keeps that block with the ticket in case the wait times out.
 A request put back after preemption has no block for its second wait.
+An overload refusal under `has-capacity` uses the refusing profile's block.
 
-The status defaults to 429 even when the block adds headers.
+The status defaults to 429 in a rate limit or scheduler and to 503 in `has-capacity`, even when the block adds headers.
 The status sets the JSON error type and leaves the code, message and retry hint unchanged.
-On bound admissions the gateway rejects blocks that set any `x-smg-*` header, `x-request-id`, `request-id`, `traceparent`, `tracestate` or `access-control-*`.
-A controller rejects a spec that sets a block on a bound admission.
+On bound admissions and reached profiles the gateway rejects blocks that set any `x-smg-*` header, `x-request-id`, `request-id`, `traceparent`, `tracestate` or `access-control-*`.
+A controller rejects a spec that sets a block on a bound admission or reached profile.
 
 The gateway declares support with [`StageRegistry::answering_refusal_blocks`](extending.md#what-a-host-says-on-its-catalog).
 It lends each placement an empty cell in `PlaceRequest::refusal_block_kept` and reads the block with `PlaceRequest::refusal_block`.
-For hosts without this support, the validator rejects the spec at the first block in a bound admission.
+For hosts without this support, the validator rejects the spec at the first block in a bound admission or reached profile.
 [The field reference](spec-field-reference.md#refusal) lists the block's bounds.
 
 A queue states what the scheduler keeps for the priorities it holds:
@@ -694,9 +695,9 @@ A queue states what the scheduler keeps for the priorities it holds:
 - A load limit of the `single` role takes one name more, `sent.uncached_tokens`.
   A send counts there at the tokens its worker still has to compute, and a held request at its estimate of that.
 
-- A load limit of the `prefill` or `decode` role takes the name in a host's own process, where `pd-pair` and `epd` bindings alone name its admission.
-  In the `decode` role it reads whole tokens: a decode worker prefills nothing.
-  Any other refuses the name: [A request's size](admission.md#a-requests-size) has the rule.
+- A `prefill` or `decode` load limit also takes it when `pd-pair` and `epd` bindings alone name the admission, locally or at a controller.
+  In `decode` it reads whole tokens.
+  Any other role refuses it: [A request's size](admission.md#a-requests-size).
 
 - A spec whose load limit reads that name at a depth of 256 blocks or fewer gets one warning at its start, as a match by the estimate does.
 
@@ -1292,7 +1293,7 @@ Every other `chat-` request uses `warm`: a short prompt, and a long one that a w
 Only a host whose engine takes the estimate takes the field.
 The engine's placing calls take it, and their sum says so: `StageRegistry::asking_by_placing_calls`.
 An SMG gateway says that sum.
-The standalone controller takes the estimate too, of a `single` request alone.
+The standalone controller takes the estimate too, on a binding of any plan.
 Every other host refuses the field as not in this build.
 
 In a host's own process the field stands on a binding of any plan: `single`, `pd-pair` or `epd`.
@@ -1300,12 +1301,11 @@ In a host's own process the field stands on a binding of any plan: `single`, `pd
 There the field stands beside `override: allowed`.
 A request that names its profile is estimated once, where the binding that takes it is looked up, and its decision goes by that number.
 
-Under the standalone controller the field stands on a `single` binding alone.
+Under the standalone controller the field stands on `single`, `pd-pair` and `epd` bindings.
 No frame carries an estimate, so the controller takes one where it decides the frame.
-It reads the frame's block hashes in its own index of cache events, over its own list of the model's workers.
+It reads the frame's block hashes in its cache-event index over the model's workers (for pairs and `epd`, the prefill list).
 
-- The controller refuses the field on a `pd-pair` and on an `epd` binding, by the field's path.
-  No frame of a pair or of an encode request is estimated.
+- A pair's decode that is decided after its prefill takes no new estimate: it reuses the estimate stored from the pair's first call.
 
 - A frame is made where no estimate is taken.
   Its key, its places on a hash ring and the profile it names are read off the binding that its whole prompt finds.
@@ -1584,7 +1584,7 @@ A `pd-pair` or an `epd` binding of such a spec can name a `shadow` for each side
 A binding under `pd-pair` or under `epd` can state any request field.
 A host takes it where the engine runs in its own process, and the standalone service takes it too.
 As under `single`, a tenant match needs a host that states tenants, and a priority match works under every catalog.
-`match.uncached_tokens` on such a binding needs a host whose engine takes a pair's estimate, and no standalone service does: [its rules](#the-estimated-uncached-tokens).
+`match.uncached_tokens` on such a binding needs a host whose engine takes an estimate, including the standalone service: [its rules](#the-estimated-uncached-tokens).
 
 ```yaml
 apiVersion: smg.policy/v1
@@ -1791,7 +1791,7 @@ The block also says what a decision does when the overload veto refuses every us
 
 | Field | Default | Meaning |
 |---|---|---|
-| `enabled` | `true` | Controls a standalone controller's default thresholds. The gateway ignores it for load decisions and names every supplied switch in one startup warning. |
+| `enabled` | `true` | Controls a standalone controller's default thresholds and gates followed default-judged vetoes under a controller. A standalone gateway ignores it with one startup warning. |
 | `shed_when_all_vetoed` | `false` | `true` sheds a request where the overload veto refuses every usable worker. `has-capacity` with `refuse_when_all_overloaded` says the same on the profile. |
 
 A binding with no block takes the defaults; a block reads as in `overload: { shed_when_all_vetoed: true }`.
@@ -1844,7 +1844,7 @@ A standalone controller builds its workers with one default set of thresholds, s
 | Host | What it reads | What it refuses |
 |---|---|---|
 | A gateway that runs the spec in its own process | The shed word, from the spec it starts with. The switch has no reader there. | At its start, a spec whose bindings differ on the shed word. |
-| A gateway under a controller | The shed word, from each spec its controller pushes. The switch has no reader there. | No pushed spec. Where the bindings differ on the shed word, its routes steer. |
+| A gateway under a controller | The shed word and the switch, from its start spec and each spec its controller pushes; the switch gates followed default-judged vetoes. | No pushed spec. Where the bindings differ on the shed word, its routes steer; where they differ on the switch, default-judged vetoes stay on. |
 | A standalone controller | The switch, on its worker objects, at each spec that takes force. | A spec whose bindings differ on the switch, by the path of the first binding that differs from the first. |
 
 - A gateway refuses either threshold flag beside a supplied spec.
@@ -3178,7 +3178,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | Field | What is refused | Its shape |
 |---|---|---|
 | `match.tenant` | Any value, under a host that states no tenant. | An id listed in `tenants`. |
-| `match.uncached_tokens` | Any bounds, under a host whose engine takes no estimate, and on a `pd-pair` or an `epd` binding under the standalone controller. | `min` and `max`. |
+| `match.uncached_tokens` | Any bounds, under a host whose engine takes no estimate. | `min` and `max`. |
 | `labels` | A list that is not empty, under a host that does not hold labels. | Labels of `view.labels`, each once. |
 | `canary.tenants` | Any value, under a host that states no tenant. | Ids listed in `tenants`, each once. |
 | `override` | `allowed` in a host that hands the engine no name. | See [A request that names its profile](#a-request-that-names-its-profile). |
@@ -3187,7 +3187,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | `admissions.NAME.rate_limits[N].shared` | A per-tenant limit in an active admission on a host that cannot state tenants. | `true` for one budget across the admission. |
 | `admissions.NAME.scheduler.queues[N].order` | `tenant-fair` in an admission that is on, under a host that states no tenant. | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`. |
 | `admissions.NAME.rate_limits[N].mode` | `enforce`, in an admission that is on, where an amount of the limit or of an entry, times a `share` written as a number, is under 1. | A larger amount, or `count-only`. |
-| `admissions.NAME.rate_limits[N].refusal` and `admissions.NAME.scheduler.refusal` | A block in an admission that is on, under a host that does not answer by it. | A `status`, `headers`, or both. |
+| `admissions.NAME.rate_limits[N].refusal`, `admissions.NAME.scheduler.refusal`, and `profiles.NAME.filter[N].has-capacity.refusal` | A block in an admission or profile that is on, under a host that does not answer by it. | A `status`, `headers`, or both. |
 | `tenants` | A `priority` or a `max_priority`: under a named id where the host states no tenant, and under any id in a build without the `in-process` feature. | See [Tenants](#tenants). |
 | `sessions.<name>.issue_session_id` | `true` on a rule a binding names, in a host that issues no id. | See [A session id the engine issues](#a-session-id-the-engine-issues). |
 

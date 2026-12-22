@@ -974,16 +974,58 @@ pub(crate) fn contained(f: impl FnOnce()) {
 const RELEASE_DEPTH: usize = 4;
 
 /// A payload's own destructor can panic, so the drop runs under a catch; only a payload past
-/// [`RELEASE_DEPTH`] is forgotten.
+/// [`RELEASE_DEPTH`] is forgotten. Nested releases inside a payload's destructor share this
+/// thread's depth and aggregate budget (`RELEASE_DEPTH - 1` nested drops per outermost release or
+/// drain), so re-entrant destructors across many workers cannot fan out exponentially.
 #[cold]
 #[inline(never)]
 pub(crate) fn release(payload: Box<dyn Any + Send>) {
-    let mut next = Some(payload);
-    for _ in 0..RELEASE_DEPTH {
-        let Some(payload) = next.take() else { return };
-        next = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))).err();
+    release_all(std::iter::once(payload));
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn release_all(payloads: impl IntoIterator<Item = Box<dyn Any + Send>>) {
+    thread_local! {
+        static ACTIVE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     }
-    std::mem::forget(next);
+    struct Restore(usize, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = ACTIVE.try_with(|s| {
+                s.set(if self.1 { (0, 0) } else { (self.0, s.get().1) });
+            });
+        }
+    }
+    let Ok(entry) = ACTIVE.try_with(|s| s.get().0) else {
+        payloads.into_iter().for_each(std::mem::forget);
+        return;
+    };
+    let outer = entry == 0;
+    let _outer = Restore(entry, outer);
+    for payload in payloads {
+        let mut next = Some(payload);
+        let mut nested = !outer;
+        while let Some(payload) = next.take() {
+            let Ok((depth, used)) = ACTIVE.try_with(std::cell::Cell::get) else {
+                std::mem::forget(payload);
+                break;
+            };
+            let next_used = if nested {
+                if used >= RELEASE_DEPTH - 1 {
+                    std::mem::forget(payload);
+                    break;
+                }
+                used + 1
+            } else {
+                used
+            };
+            let _step = Restore(depth, false);
+            let _ = ACTIVE.try_with(|s| s.set((depth + 1, next_used)));
+            next = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))).err();
+            nested = true;
+        }
+    }
 }
 
 /// Per-decision scratch the framework owns; kept by the host per thread so a decision allocates
@@ -1006,8 +1048,8 @@ pub struct Scratch {
     /// this scratch shed its request over, where it says one
     /// ([`Self::shed_over`]).
     shed_over: Option<ShedOver>,
-    /// The last pair's prefill set key; `0` derives it from `classes` when read, so `classes`
-    /// stands as that decision left it until [`Self::prefill_turn`] reads it.
+    /// The last pair's prefill set key, `0` when none. [`Self::prefill_turn`] reads no other
+    /// source, so a decision that sets `single.turned` sets this key too.
     #[cfg(feature = "in-process")]
     prefill_key: u32,
 }
@@ -1946,14 +1988,8 @@ impl Scratch {
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn prefill_turn(&self) -> Option<PrefillOrigin> {
-        self.single.turned.and_then(|profile| {
-            let set_key = if self.prefill_key != 0 {
-                self.prefill_key
-            } else {
-                pair::prefill_classes_key(&self.classes)
-            };
-            (set_key != 0).then_some(PrefillOrigin { profile, set_key })
-        })
+        let (profile, set_key) = (self.single.turned?, self.prefill_key);
+        (set_key != 0).then_some(PrefillOrigin { profile, set_key })
     }
 
     #[cfg(feature = "in-process")]

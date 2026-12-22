@@ -169,7 +169,7 @@ impl PoolMembers {
         let Some(admitted) = engine.admitted() else {
             return (None, false);
         };
-        let Some((admission, every, labels)) = engine.admission_for(model, phase) else {
+        let Some((admission, every, catches, labels)) = engine.admission_for(model, phase) else {
             return (None, false);
         };
         // An empty pool has no verdicts. Only a scheduler needs its membership.
@@ -182,8 +182,10 @@ impl PoolMembers {
         let records = self.records(spec, &own.clock);
         let cut = records.carrying(labels);
         let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
-        let woke = admitted.staffed_into(&load_limits, pool, list, loads, (&own.clock, now), drops);
-        (Some((load_limits, every)), woke)
+        let (woke, faults) =
+            admitted.staffed_into(&load_limits, pool, list, loads, (&own.clock, now), drops);
+        own.note_upkeep(faults);
+        (Some((load_limits, every && catches)), woke)
     }
 
     /// The byte is of the list's first model: a gateway's list is one model's.
@@ -323,7 +325,9 @@ impl<'d> Loaded<'_, 'd> {
             let at = engine.binding_position_of(facts, facts.phase)?;
             admitted.of_binding(at)?;
         }
-        if admitted.refresh(&self.clock, now) {
+        let (reopened, faults) = admitted.refresh(&self.clock, now);
+        self.note_upkeep(faults);
+        if reopened {
             self.object.tickets.reported(self.document, now);
         }
         if limits.needs_unobservable_recheck()
@@ -783,7 +787,7 @@ pub(super) fn pair_unleased_keeping(
 }
 
 #[inline(always)]
-fn pair_sides<'m>(
+pub(super) fn pair_sides<'m>(
     own: Loaded<'_, '_>,
     lists: &PairLists<'m>,
     wires: WireModes,
@@ -940,7 +944,7 @@ impl InProcess {
     pub(crate) fn admitted_loads(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
         let document = self.in_force();
         if let Some(admitted) = document.spec.engine().admitted() {
-            admitted.reported(loads, &self.clock, now);
+            self.note_upkeep(admitted.reported(loads, &self.clock, now));
             self.tickets.reported(&*document, now);
         }
     }
@@ -949,7 +953,9 @@ impl InProcess {
         let document = self.in_force();
         self.follow_hosts(&document, now);
         if let Some(admitted) = document.spec.engine().admitted() {
-            return admitted.swept(&self.clock, now);
+            let (deferred, faults) = admitted.swept(&self.clock, now);
+            self.note_upkeep(faults);
+            return deferred;
         }
         admission::DeferredDrops::default()
     }
