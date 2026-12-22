@@ -354,6 +354,23 @@ class ShardTableTests(unittest.TestCase):
             for need in target.get("required-features", []):
                 self.assertIn(need, on, f"the kv shard would skip tests/{target['name']}.rs")
 
+    def test_the_engine_shard_turns_on_every_feature_a_grpc_client_test_target_requires(self):
+        manifest = tomllib.loads((REPO / "crates/grpc_client/Cargo.toml").read_text())
+        package = manifest["package"]["name"]
+        commands = script("commands", "engine").splitlines()
+        line = next(text for text in commands if f"-p {package} " in text and "--features" in text)
+        match = re.search(r"--features (\S+)", line)
+        self.assertIsNotNone(match, f"the engine shard command for {package} lacks --features")
+        todo = ["default"] + [
+            feature.split("/", 1)[1]
+            for feature in match.group(1).split(",")
+            if feature.startswith(f"{package}/")
+        ]
+        on = feature_closure(manifest, todo)
+        for target in manifest.get("test", []):
+            for need in target.get("required-features", []):
+                self.assertIn(need, on, f"the engine shard would skip tests/{target['name']}.rs")
+
     def test_the_kv_shard_builds_the_example_controller_outside_the_workspace(self):
         # The example controller is also built where a user stands: its own
         # script writes it outside the workspace with the crate named by
