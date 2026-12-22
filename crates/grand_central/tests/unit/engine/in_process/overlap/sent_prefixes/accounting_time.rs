@@ -2562,3 +2562,172 @@ fn under_an_accounting_time_capped_sweep_keeps_repopulated_chain_live() {
             .expect("the writer");
     });
 }
+
+#[test]
+fn under_an_accounting_time_capped_sweep_subtracts_swept_holders_from_seg_protection() {
+    for d1_first in [false, true] {
+        thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let bed = accounting_bed(Some(200));
+                    let a1 = prompt(1_000, 1);
+                    let a2 = prompt(1_000, 2);
+                    let d33 = prompt(2_000, 33);
+                    let d1 = prompt(3_000, 1);
+                    let u40 = prompt(2_000, 40);
+                    let u35 = prompt(10_000, 35);
+                    if d1_first {
+                        bed.decide(&request(&d1, 7, NOW), Some(3));
+                    }
+                    bed.decide(&request(&a2, 7, NOW), Some(0));
+                    bed.decide(&request(&d33, 7, NOW), Some(3));
+                    if !d1_first {
+                        bed.decide(&request(&d1, 7, NOW), Some(3));
+                    }
+                    let record = {
+                        let records = bed.affinity.records.lock();
+                        Arc::clone(records.get(MODEL).expect("the model's record"))
+                    };
+                    record.bound_to(76);
+                    bed.affinity.forget_prefixes(&[bed.ids[3]]);
+                    bed.affinity.while_held(|| {
+                        bed.decide(&request(&u40, 7, NOW + 10 * MS), Some(1));
+                        bed.decide(&request(&u35, 7, NOW + 20 * MS), Some(2));
+                        bed.decide(&request(&a2, 7, NOW + 150 * MS), Some(0));
+                        assert_eq!(
+                            bed.holders(&a1, NOW + 250 * MS),
+                            [(0, 0, 1)],
+                            "sweeping d33 leaves only A committed so u35 evicts a2 and +150ms refreshes a1 (d1_first={d1_first})"
+                        );
+                        assert_eq!(bed.holders(&a1, NOW + 350 * MS), [(0, 0, 1)]);
+                        assert!(bed.holders(&a1, NOW + 351 * MS).is_empty());
+                    });
+                    with_buffers(|buffers| buffers.waiting.write_on(tick_of(NOW + 160 * MS)));
+                    assert_eq!(bed.holders(&a1, NOW + 250 * MS), [(0, 0, 1)]);
+                    assert_eq!(bed.holders(&a1, NOW + 350 * MS), [(0, 0, 1)]);
+                    assert!(bed.holders(&a1, NOW + 351 * MS).is_empty());
+                    assert_eq!(bed.affinity.left_out(), 0);
+                })
+                .join()
+                .expect("the writer");
+        });
+    }
+}
+
+#[test]
+fn under_an_accounting_time_fallback_preserves_evicted_queued_only_ranges() {
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let bed = accounting_bed(Some(200));
+                let p1 = prompt(1_000, 1);
+                let p2 = prompt(1_000, 2);
+                let p3 = prompt(1_000, 3);
+                let q256 = prompt(5_000, 256);
+                let q258 = prompt(5_000, 258);
+                bed.decide(&request(&q256, 7, NOW), Some(1));
+                let record = {
+                    let records = bed.affinity.records.lock();
+                    Arc::clone(records.get(MODEL).expect("the model's record"))
+                };
+                record.bound_to(259);
+                bed.affinity.while_held(|| {
+                    bed.decide(&request(&p3, 7, NOW + 10 * MS), Some(0));
+                    bed.decide(&request(&q258, 7, NOW + 20 * MS), Some(1));
+                    bed.decide(&request(&p2, 7, NOW + 150 * MS), Some(0));
+                    assert_eq!(
+                        bed.holders(&p1, NOW + 250 * MS),
+                        [(0, 0, 1)],
+                        "fallback must remember Q258 evicted queued-only P3..P2 so +150ms P2 refreshes P1"
+                    );
+                    assert_eq!(bed.holders(&p1, NOW + 350 * MS), [(0, 0, 1)]);
+                    assert!(bed.holders(&p1, NOW + 351 * MS).is_empty());
+                });
+                with_buffers(|buffers| buffers.waiting.write_on(tick_of(NOW + 160 * MS)));
+                assert_eq!(bed.holders(&p1, NOW + 250 * MS), [(0, 0, 1)]);
+                assert_eq!(bed.holders(&p1, NOW + 350 * MS), [(0, 0, 1)]);
+                assert!(bed.holders(&p1, NOW + 351 * MS).is_empty());
+                assert_eq!(bed.affinity.left_out(), 0);
+            })
+            .join()
+            .expect("the writer");
+    });
+}
+
+#[test]
+fn under_an_accounting_time_capped_replay_computes_actual_placements_after_step_capped_eviction() {
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let bed = accounting_bed(Some(200));
+                let p1 = prompt(1_000, 1);
+                let p2 = prompt(1_000, 2);
+                let p52 = prompt(1_000, 52);
+                let r1 = prompt(3_000, 1);
+                let q40 = prompt(5_000, 40);
+                bed.decide(&request(&p52, 7, NOW), Some(0));
+                let record = {
+                    let records = bed.affinity.records.lock();
+                    Arc::clone(records.get(MODEL).expect("the model's record"))
+                };
+                record.bound_to(41);
+                bed.affinity.while_held(|| {
+                    bed.decide(&request(&r1, 7, NOW + 10 * MS), Some(1));
+                    bed.decide(&request(&q40, 7, NOW + 20 * MS), Some(2));
+                    bed.decide(&request(&p2, 7, NOW + 150 * MS), Some(0));
+                    assert_eq!(
+                        bed.holders(&p1, NOW + 250 * MS),
+                        [(0, 0, 1)],
+                        "step-capped R1 leaves occupancy above bound so sweep drops P42, Q40 drops P2, and +150ms refreshes P1"
+                    );
+                    assert_eq!(bed.holders(&p1, NOW + 350 * MS), [(0, 0, 1)]);
+                    assert!(bed.holders(&p1, NOW + 351 * MS).is_empty());
+                });
+                with_buffers(|buffers| buffers.waiting.write_on(tick_of(NOW + 160 * MS)));
+                assert_eq!(bed.holders(&p1, NOW + 250 * MS), [(0, 0, 1)]);
+                assert_eq!(bed.holders(&p1, NOW + 350 * MS), [(0, 0, 1)]);
+                assert!(bed.holders(&p1, NOW + 351 * MS).is_empty());
+                assert_eq!(bed.affinity.left_out(), 0);
+            })
+            .join()
+            .expect("the writer");
+    });
+}
+
+#[test]
+fn under_an_accounting_time_fallback_preserves_same_write_restored_slice_placements() {
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let bed = accounting_bed(Some(200));
+                let p16 = prompt(1_000, 16);
+                let p17 = prompt(1_000, 17);
+                let p256 = prompt(1_000, 256);
+                let q256 = prompt(5_000, 256);
+                bed.decide(&request(&p17, 7, NOW), Some(0));
+                bed.decide(&request(&q256, 7, NOW), Some(2));
+                let record = {
+                    let records = bed.affinity.records.lock();
+                    Arc::clone(records.get(MODEL).expect("the model's record"))
+                };
+                record.bound_to(273);
+                bed.affinity.while_held(|| {
+                    bed.decide(&request(&p256, 7, NOW + 10 * MS), Some(1));
+                    bed.decide(&request(&p17, 7, NOW + 150 * MS), Some(1));
+                    assert!(
+                        bed.holders(&p16, NOW + 250 * MS).is_empty(),
+                        "B's second slice restores P17 after its first slice evicted it so +150ms B:P17 must not refresh P16"
+                    );
+                    assert_eq!(bed.holders(&p17, NOW + 350 * MS), [(0, 0, 17), (1, 0, 17)]);
+                    assert!(bed.holders(&p17, NOW + 351 * MS).is_empty());
+                });
+                with_buffers(|buffers| buffers.waiting.write_on(tick_of(NOW + 160 * MS)));
+                assert!(bed.holders(&p16, NOW + 250 * MS).is_empty());
+                assert_eq!(bed.holders(&p17, NOW + 350 * MS), [(1, 0, 17)]);
+                assert!(bed.holders(&p17, NOW + 351 * MS).is_empty());
+                assert_eq!(bed.affinity.left_out(), 0);
+            })
+            .join()
+            .expect("the writer");
+    });
+}

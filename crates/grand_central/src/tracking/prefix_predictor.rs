@@ -144,6 +144,7 @@ pub(crate) struct SweepSim {
     cleared: FxHashSet<u32>,
     partially_cleared: FxHashMap<u32, usize>,
     dropped: FxHashMap<u32, usize>,
+    swept_dropped: FxHashSet<u32>,
     unlinked: FxHashSet<u32>,
     dec_after: FxHashMap<u32, u32>,
     queued_holders: FxHashMap<u32, u8>,
@@ -183,6 +184,11 @@ impl SweepSim {
     #[cfg(feature = "in-process")]
     pub(crate) fn has_dropped(&self) -> bool {
         !self.dropped.is_empty()
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn dropped_len(&self) -> usize {
+        self.dropped.len()
     }
 
     #[cfg(feature = "in-process")]
@@ -541,7 +547,7 @@ impl PrefixPredictor {
         self.find(key)
     }
 
-    #[cfg(any(test, feature = "in-process"))]
+    #[cfg(test)]
     pub(crate) fn protected_on(
         &self,
         keep: u32,
@@ -549,7 +555,19 @@ impl PrefixPredictor {
         base: usize,
         budget: &mut usize,
     ) -> Option<usize> {
-        self.protected_on_blocks(keep, stop, base, budget, None)
+        self.protected_on_blocks(keep, stop, base, None, budget, None)
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn protected_on_sim(
+        &self,
+        keep: u32,
+        stop: Option<u32>,
+        base: usize,
+        sim: &SweepSim,
+        budget: &mut usize,
+    ) -> Option<usize> {
+        self.protected_on_blocks(keep, stop, base, Some(sim), budget, None)
     }
 
     #[cfg(feature = "in-process")]
@@ -558,10 +576,11 @@ impl PrefixPredictor {
         keep: u32,
         stop: Option<u32>,
         base: usize,
+        sim: &SweepSim,
         budget: &mut usize,
         out: Option<&mut Vec<u32>>,
     ) -> Option<usize> {
-        self.protected_on_blocks(keep, stop, base, budget, out)
+        self.protected_on_blocks(keep, stop, base, Some(sim), budget, out)
     }
 
     #[cfg(any(test, feature = "in-process"))]
@@ -570,6 +589,7 @@ impl PrefixPredictor {
         keep: u32,
         stop: Option<u32>,
         base: usize,
+        sim: Option<&SweepSim>,
         budget: &mut usize,
         mut out: Option<&mut Vec<u32>>,
     ) -> Option<usize> {
@@ -588,7 +608,7 @@ impl PrefixPredictor {
                 v.push(cur);
             }
             let block = self.block(cur);
-            added += usize::from(!block.unheld()) * self.holders(block).len();
+            added += self.block_holders(cur, sim);
             cur = block.before;
         }
         if let Some(v) = out {
@@ -619,6 +639,7 @@ impl PrefixPredictor {
             cleared: FxHashSet::default(),
             partially_cleared: FxHashMap::default(),
             dropped: FxHashMap::default(),
+            swept_dropped: FxHashSet::default(),
             unlinked: FxHashSet::default(),
             dec_after: FxHashMap::default(),
             queued_holders: FxHashMap::default(),
@@ -626,13 +647,18 @@ impl PrefixPredictor {
         }
     }
 
-    #[cfg(feature = "in-process")]
-    pub(crate) fn committed_holders(&self, at: u32) -> usize {
-        let b = self.block(at);
-        usize::from(!b.unheld()) * self.holders(b).len()
+    #[cfg(any(test, feature = "in-process"))]
+    fn block_holders(&self, at: u32, sim: Option<&SweepSim>) -> usize {
+        match sim {
+            Some(sim) => self.remaining_holders(at, sim),
+            None => {
+                let b = self.block(at);
+                usize::from(!b.unheld()) * self.holders(b).len()
+            }
+        }
     }
 
-    #[cfg(feature = "in-process")]
+    #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn remaining_holders(&self, at: u32, sim: &SweepSim) -> usize {
         let b = self.block(at);
         if b.unheld() || sim.cleared.contains(&at) {
@@ -819,7 +845,7 @@ impl PrefixPredictor {
             }
             sim.dropped.entry(at).or_insert(write_idx);
             if !b.unheld() && !sim.cleared.contains(&at) {
-                let credited = sim.partially_cleared.remove(&at).unwrap_or(0);
+                let credited = sim.partially_cleared.get(&at).copied().unwrap_or(0);
                 let pred_freed = self.holders(b).len().saturating_sub(credited);
                 committed_freed += pred_freed;
                 total_freed += pred_freed;
@@ -859,6 +885,7 @@ impl PrefixPredictor {
                 tests::note_walk_steps(1);
                 steps += 1;
                 sim.dropped.entry(at).or_insert(write_idx);
+                sim.swept_dropped.insert(at);
                 self.sim_drop_parent(sim, at, NONE, &[]);
                 continue;
             }
@@ -929,6 +956,7 @@ impl PrefixPredictor {
                     .saturating_sub(sim.dec_after.get(&at).copied().unwrap_or(0));
                 if eff_after == 0 {
                     sim.dropped.entry(at).or_insert(write_idx);
+                    sim.swept_dropped.insert(at);
                     self.sim_drop_parent(sim, at, NONE, &[]);
                 }
             } else if dead > 0 {
@@ -958,7 +986,7 @@ impl PrefixPredictor {
         (keep, own): (u32, u32),
         touched: &[u32],
         (excess, max_steps): (usize, usize),
-        budget: &mut usize,
+        (sim, budget): (Option<&SweepSim>, &mut usize),
     ) -> Option<usize> {
         if target == NONE || excess == 0 || max_steps == 0 || target == keep || target == own {
             return None;
@@ -1020,23 +1048,27 @@ impl PrefixPredictor {
             *budget -= 1;
             #[cfg(test)]
             tests::note_walk_steps(1);
-            steps += 1;
             let b = self.block(at);
             let eff_after = b
                 .after
                 .saturating_sub(dec_after.get(&at).copied().unwrap_or(0));
             if !from_waiting && eff_after != 0 {
+                steps += 1;
                 removed.insert(at);
                 continue;
             }
-            if !from_waiting && at == own {
-                return None;
-            }
-            if at == target {
-                return Some(excess - freed);
+            let already_swept = sim.is_some_and(|s| s.swept_dropped.contains(&at));
+            if !already_swept {
+                steps += 1;
+                if !from_waiting && at == own {
+                    return None;
+                }
+                if at == target {
+                    return Some(excess - freed);
+                }
             }
             removed.insert(at);
-            freed += usize::from(!b.unheld()) * self.holders(b).len();
+            freed += self.block_holders(at, sim);
             let parent = b.before;
             if parent == NONE {
                 continue;
@@ -1047,7 +1079,7 @@ impl PrefixPredictor {
             if pb.after != *dec || parent == keep {
                 continue;
             }
-            if pb.unheld() {
+            if pb.unheld() || sim.is_some_and(|s| s.cleared.contains(&parent)) {
                 removed.insert(parent);
                 push_waiting.push(parent);
             } else {
@@ -1061,7 +1093,7 @@ impl PrefixPredictor {
         None
     }
 
-    #[cfg(any(test, feature = "in-process"))]
+    #[cfg(test)]
     pub(crate) fn evicts_key(
         &self,
         key: u64,
@@ -1076,13 +1108,34 @@ impl PrefixPredictor {
                 (keep.unwrap_or(NONE), own.unwrap_or(NONE)),
                 touched,
                 (excess, max_steps),
-                budget,
+                (None, budget),
             )
             .is_some()
         })
     }
 
-    #[cfg(any(test, feature = "in-process"))]
+    #[cfg(feature = "in-process")]
+    pub(crate) fn evicts_key_sim(
+        &self,
+        key: u64,
+        (keep, own): (Option<u32>, Option<u32>),
+        touched: &[u32],
+        (excess, max_steps): (usize, usize),
+        (sim, budget): (&SweepSim, &mut usize),
+    ) -> bool {
+        self.find(key).is_some_and(|target| {
+            self.evict_margin(
+                target,
+                (keep.unwrap_or(NONE), own.unwrap_or(NONE)),
+                touched,
+                (excess, max_steps),
+                (Some(sim), budget),
+            )
+            .is_some()
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn room_after_evict(
         &self,
         keep: u32,
@@ -1091,8 +1144,43 @@ impl PrefixPredictor {
         (excess, max_steps): (usize, usize),
         budget: &mut usize,
     ) -> Option<usize> {
-        let mut rem =
-            self.evict_margin(keep, (NONE, NONE), touched, (excess, max_steps), budget)?;
+        self.room_after_evict_with(keep, worker, touched, (excess, max_steps), (None, budget))
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn room_after_evict_sim(
+        &self,
+        keep: u32,
+        worker: WorkerId,
+        touched: &[u32],
+        (excess, max_steps): (usize, usize),
+        (sim, budget): (&SweepSim, &mut usize),
+    ) -> Option<usize> {
+        self.room_after_evict_with(
+            keep,
+            worker,
+            touched,
+            (excess, max_steps),
+            (Some(sim), budget),
+        )
+    }
+
+    #[cfg(any(test, feature = "in-process"))]
+    fn room_after_evict_with(
+        &self,
+        keep: u32,
+        worker: WorkerId,
+        touched: &[u32],
+        (excess, max_steps): (usize, usize),
+        (sim, budget): (Option<&SweepSim>, &mut usize),
+    ) -> Option<usize> {
+        let mut rem = self.evict_margin(
+            keep,
+            (NONE, NONE),
+            touched,
+            (excess, max_steps),
+            (sim, budget),
+        )?;
         let (mut cur, mut steps) = (keep, 0usize);
         while cur != NONE && rem > 0 && steps < Self::REPLAY_WINDOW_CAP {
             if *budget == 0 {
@@ -1102,7 +1190,7 @@ impl PrefixPredictor {
             #[cfg(test)]
             tests::note_walk_steps(1);
             let b = self.block(cur);
-            rem = rem.saturating_sub(usize::from(!b.unheld()) * self.holders(b).len());
+            rem = rem.saturating_sub(self.block_holders(cur, sim));
             steps += 1;
             let parent = b.before;
             if parent == NONE || self.block(parent).after != 1 {
@@ -1121,7 +1209,7 @@ impl PrefixPredictor {
             #[cfg(test)]
             tests::note_walk_steps(1);
             let b = self.block(cur);
-            let holders = usize::from(!b.unheld()) * self.holders(b).len();
+            let holders = self.block_holders(cur, sim);
             let mine = usize::from(place.is_some_and(|p| self.passes(b, Ask::Holds(p))));
             other += holders.saturating_sub(mine);
             cur = b.before;
