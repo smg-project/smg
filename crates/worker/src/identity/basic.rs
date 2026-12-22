@@ -1217,6 +1217,10 @@ impl BasicWorker {
         rt: &WorkerRuntime,
         breaker: Guard<Arc<CircuitBreaker>>,
     ) -> CircuitState {
+        let _g = breaker
+            .open_window_left()
+            .is_none()
+            .then(|| self.begin_routing_mutation());
         let (state, transitioned) = breaker.state_with_transition();
         drop(breaker);
         if transitioned
@@ -1275,6 +1279,8 @@ impl BasicWorker {
         let other_cb = other.circuit_breaker.load_full();
         if other_cb.config() == existing_cb.config() {
             self.circuit_breaker.store(other_cb);
+        } else {
+            self.runtime.load().invalidate_routing_summaries();
         }
         self.publish_state();
 
@@ -1354,6 +1360,10 @@ impl BasicWorker {
         read(self.metadata.spec.models.all())
     }
 
+    fn begin_routing_mutation(&self) -> crate::runtime::RoutingMutationGuard {
+        self.runtime.load().begin_routing_mutation()
+    }
+
     fn publish_state(&self) {
         self.publish_state_under(&self.runtime.load(), false);
     }
@@ -1361,6 +1371,7 @@ impl BasicWorker {
     /// Record an outcome on `breaker` only while its circuit is closed, and return whether it was
     /// recorded.
     pub fn record_outcome_while_closed(&self, breaker: &CircuitBreaker, success: bool) -> bool {
+        let _in_flight = (!success).then(|| self.begin_routing_mutation());
         let recorded = breaker.record_outcome_while_closed(success);
         if recorded && breaker.peek_state() == CircuitState::Open {
             self.publish_state();
@@ -1581,6 +1592,7 @@ impl Worker for BasicWorker {
     }
 
     fn set_status(&self, status: WorkerStatus) {
+        let _in_flight = self.begin_routing_mutation();
         self.runtime.load().set_status(status);
         Metrics::set_worker_health(self.url(), status == WorkerStatus::Ready);
         self.publish_state();
@@ -1759,6 +1771,7 @@ impl Worker for BasicWorker {
     }
 
     fn set_overloaded(&self, overloaded: bool) -> bool {
+        let _in_flight = self.begin_routing_mutation();
         let changed = self.runtime.load().set_overloaded(overloaded);
         if changed {
             self.publish_state();
@@ -1771,6 +1784,7 @@ impl Worker for BasicWorker {
     }
 
     fn set_stall(&self, reason: Option<StallReason>) -> bool {
+        let _in_flight = self.begin_routing_mutation();
         let changed = self.runtime.load().set_stall(reason);
         if changed {
             self.publish_state();
@@ -1793,13 +1807,16 @@ impl Worker for BasicWorker {
     }
 
     fn reset_circuit_breaker(&self) {
+        let _in_flight = self.begin_routing_mutation();
         self.circuit_breaker.load().reset();
         self.publish_state();
     }
 
     fn readmit_circuit_breaker(&self) -> bool {
         let breaker = self.circuit_breaker.load();
-        if breaker.try_half_open() {
+        let _g =
+            (breaker.peek_state() == CircuitState::Open).then(|| self.begin_routing_mutation());
+        if _g.is_some() && breaker.try_half_open() {
             self.publish_state();
             return true;
         }
@@ -1910,6 +1927,7 @@ impl Worker for BasicWorker {
     }
 
     fn record_circuit_breaker_outcome(&self, success: bool) {
+        let _in_flight = (!success).then(|| self.begin_routing_mutation());
         let breaker = self.circuit_breaker.load();
         // The timeout's move from open to half-open belongs to the routing decision's read, not to
         // this record.

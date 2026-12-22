@@ -1,6 +1,6 @@
 use std::sync::{Arc, OnceLock};
 
-use smg_grand_central::engine::{LentList, PartnerClasses, PublishedList};
+use smg_grand_central::engine::{LentList, PairSide, PartnerClasses, PublishedList};
 use smg_worker::{
     identity::basic::Worker,
     pd::pairing::{PairingMismatch, PdPairing, PdPairingMode},
@@ -150,16 +150,15 @@ impl PdPairIndex {
                 decode: pairing_keys(&decode_pool),
                 mismatches: pairing_mismatches(&prefill_pool, &decode_pool, wire, mode),
             });
-        let prefill: Workers = if prefill.len() == prefill_pool.len() {
-            Arc::clone(&prefill_pool)
-        } else {
-            prefill.into()
-        };
         Self {
             wire,
-            prefill_pool,
+            prefill_pool: Arc::clone(&prefill_pool),
             decode_pool,
-            prefill,
+            prefill: if prefill.len() == prefill_pool.len() {
+                prefill_pool
+            } else {
+                prefill.into()
+            },
             partners,
             refusal,
             generation,
@@ -171,11 +170,11 @@ impl PdPairIndex {
         &self.generation
     }
 
-    pub(crate) fn side_summary(&self, decode: bool) -> Option<&PoolRoutingSummary> {
-        let (kind, pool) = if decode {
-            (self.wire.pools().1, &self.decode_pool)
-        } else {
-            (self.wire.pools().0, &self.prefill)
+    pub(crate) fn side_summary(&self, side: PairSide) -> Option<&PoolRoutingSummary> {
+        let (kind, pool) = match side {
+            PairSide::Prefill => (self.wire.pools().0, &self.prefill),
+            PairSide::Decode => (self.wire.pools().1, &self.decode_pool),
+            _ => return None,
         };
         Arc::ptr_eq(self.generation.pool(kind), pool)
             .then(|| self.generation.pool_summary(kind).map(Arc::as_ref))

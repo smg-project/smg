@@ -2355,17 +2355,9 @@ impl WorkerSelectionStage {
             let snapshot = self.canonical_snapshot(model_id);
             let pool = RoutingPool::GrpcPipelineRegular;
             let drawn = placement::Candidates::of(&snapshot, pool, wire);
-            if !drawn.as_slice().is_empty()
-                && context.left_by(&snapshot, &[pool], model_id).binds_nobody()
-            {
-                let verdict = placement::miss_failure(
-                    miss,
-                    drawn.as_slice(),
-                    drawn.summary(),
-                    model_id,
-                    self.worker_registry.overload_shed_enabled(),
-                );
-                return Self::regular_miss_response(verdict, model_id);
+            if !drawn.as_slice().is_empty() && context.held_by_floor(&snapshot, pool, model_id) {
+                let shed = self.worker_registry.overload_shed_enabled();
+                return Self::regular_miss_response(drawn.failure(miss, model_id, shed), model_id);
             }
         }
         // Membership, not health: a large worker that is down must not turn a 503 into a 400.
@@ -2466,13 +2458,8 @@ impl WorkerSelectionStage {
                             self.worker_registry.overload_shed_enabled(),
                         )
                     } else {
-                        placement::miss_failure(
-                            placement::SingleMiss::UNSAID,
-                            drawn.as_slice(),
-                            drawn.summary(),
-                            model_id,
-                            self.worker_registry.overload_shed_enabled(),
-                        )
+                        let shed = self.worker_registry.overload_shed_enabled();
+                        drawn.failure(placement::SingleMiss::UNSAID, model_id, shed)
                     }
                 }
                 WorkerType::Prefill | WorkerType::Decode | WorkerType::Encode => {
@@ -2813,13 +2800,12 @@ impl WorkerSelectionStage {
         wire: Option<WireConstraint>,
     ) -> PlacementFailure {
         if wire.is_none() {
-            let snapshot = self.canonical_snapshot(model_id);
-            return placement::miss_failure(
+            let snap = self.canonical_snapshot(model_id);
+            let shed = self.worker_registry.overload_shed_enabled();
+            return placement::Candidates::of(&snap, pool, None).failure(
                 placement::SingleMiss::UNSAID,
-                snapshot.pool(pool),
-                snapshot.routing().pool_summary(pool).map(Arc::as_ref),
                 model_id,
-                self.worker_registry.overload_shed_enabled(),
+                shed,
             );
         }
         let candidates: Vec<Arc<dyn Worker>> = self
@@ -19612,6 +19598,181 @@ mod tests {
             assert_eq!(prefill_sel.url(), "grpc://127.0.0.1:8972");
             assert_eq!(decode_sel.url(), "grpc://127.0.0.1:8973");
         }
+    }
+
+    #[test]
+    fn cold_context_selection_failure_does_not_scan_outside_pinned_wire() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use openai_protocol::worker::WorkerStatus;
+
+        use crate::routers::{
+            common::{
+                overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE,
+                snapshot::test_support::counted,
+            },
+            error::extract_error_code_from_response,
+        };
+
+        const MODEL: &str = "cold-wire-model";
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.set_overload_shed(true);
+
+        let sgl: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://127.0.0.1:19901")
+                .model(ModelCard::new(MODEL).with_context_length(4096))
+                .worker_type(WorkerType::Regular)
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .build(),
+        );
+        sgl.set_status(WorkerStatus::Ready);
+        assert!(sgl.set_overloaded(true));
+        registry.register(Arc::clone(&sgl)).expect("register sgl");
+
+        let vllm_reads = Arc::new(AtomicUsize::new(0));
+        let vllm_inner = BasicWorkerBuilder::new("grpc://127.0.0.1:19902")
+            .model(ModelCard::new(MODEL).with_context_length(4096))
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .build();
+        vllm_inner.set_status(WorkerStatus::Ready);
+        let vllm = counted(vllm_inner, Arc::clone(&vllm_reads));
+        registry.register(vllm).expect("register vllm");
+
+        // Fresh generation: no prior selection has initialized `window_floors`.
+        vllm_reads.store(0, Ordering::Relaxed);
+        let stage = regular_stage(Arc::clone(&registry));
+        let sgl_wire = Some(WireConstraint {
+            runtime: RuntimeType::Sglang,
+            connection: ConnectionMode::Grpc,
+            requires_media_refs: false,
+            pipeline: PipelinePin::Any,
+            hints: false,
+            detail: false,
+        });
+        let resp = stage.context_selection_failure(
+            MODEL,
+            sgl_wire,
+            MediaDemands::NONE,
+            CachePartitionDemand::default(),
+            ContextRequirements::of_counts(100, 10),
+            placement::SingleMiss::UNSAID,
+            None,
+        );
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            extract_error_code_from_response(&resp),
+            WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE
+        );
+        assert_eq!(
+            vllm_reads.load(Ordering::Relaxed),
+            0,
+            "cold refusal must not scan workers outside the pinned wire"
+        );
+        assert!(
+            stage
+                .canonical_snapshot(MODEL)
+                .cached_floor(RoutingPool::GrpcPipelineRegular, MODEL)
+                .is_none(),
+            "cold refusal must not lazily populate window_floors"
+        );
+    }
+
+    #[test]
+    fn grpc_context_selection_failure_and_disaggregated_role_verdict_avoid_scans() {
+        use openai_protocol::worker::WorkerStatus;
+
+        use crate::routers::{
+            common::overload::{
+                take_selection_overloaded_scan_steps, WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE,
+            },
+            error::extract_error_code_from_response,
+        };
+
+        const MODEL: &str = "grpc-zero-scan-model";
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.set_overload_shed(true);
+        let make = |url: &str, runtime: RuntimeType, wtype: WorkerType| -> Arc<dyn Worker> {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .model(ModelCard::new(MODEL).with_context_length(4096))
+                    .worker_type(wtype)
+                    .runtime_type(runtime)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            w
+        };
+        for i in 0..8 {
+            let r = make(
+                &format!("grpc://127.0.0.1:{}", 19910 + i),
+                RuntimeType::Sglang,
+                WorkerType::Regular,
+            );
+            assert!(r.set_overloaded(true));
+            registry.register(r).expect("register regular");
+
+            let p = make(
+                &format!("grpc://127.0.0.1:{}", 19930 + i),
+                RuntimeType::Sglang,
+                WorkerType::Prefill,
+            );
+            assert!(p.set_overloaded(true));
+            registry.register(p).expect("register prefill");
+        }
+
+        let stage = regular_stage(Arc::clone(&registry));
+        let sgl_wire = Some(WireConstraint {
+            runtime: RuntimeType::Sglang,
+            connection: ConnectionMode::Grpc,
+            requires_media_refs: false,
+            pipeline: PipelinePin::Any,
+            hints: false,
+            detail: false,
+        });
+        let demand = ContextRequirements::of_counts(100, 10);
+        // Warm window_floor once (as normal selection does on this generation).
+        let snap = stage.canonical_snapshot(MODEL);
+        assert!(demand
+            .left_by(&snap, &[RoutingPool::GrpcPipelineRegular], MODEL)
+            .binds_nobody());
+
+        let _ = take_selection_overloaded_scan_steps();
+        let resp = stage.context_selection_failure(
+            MODEL,
+            sgl_wire,
+            MediaDemands::NONE,
+            CachePartitionDemand::default(),
+            demand,
+            placement::SingleMiss::UNSAID,
+            None,
+        );
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            extract_error_code_from_response(&resp),
+            WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE
+        );
+        assert_eq!(
+            take_selection_overloaded_scan_steps(),
+            0,
+            "warm context_selection_failure must answer without scanning"
+        );
+
+        assert!(matches!(
+            stage.disaggregated_role_verdict(MODEL, RoutingPool::GrpcPrefill, None),
+            PlacementFailure::AllOverloaded(_)
+        ));
+        assert_eq!(
+            take_selection_overloaded_scan_steps(),
+            0,
+            "unpinned disaggregated_role_verdict must answer without scanning"
+        );
     }
 }
 

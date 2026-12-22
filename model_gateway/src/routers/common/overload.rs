@@ -56,6 +56,12 @@ pub fn all_overloaded(candidates: &[Arc<dyn Worker>]) -> bool {
     selection_overloaded(candidates, None, false)
 }
 
+#[inline(always)]
+pub(crate) fn scan_step() {
+    #[cfg(test)]
+    tests::note_selection_scan_step();
+}
+
 pub(crate) fn selection_overloaded(
     candidates: &[Arc<dyn Worker>],
     summary: Option<&PoolRoutingSummary>,
@@ -70,24 +76,17 @@ pub(crate) fn selection_overloaded(
     }
     let mut ready = candidates
         .iter()
-        .inspect(|_| {
-            #[cfg(test)]
-            tests::note_selection_scan_step();
-        })
+        .inspect(|_| scan_step())
         .filter(|w| routable_but_for_veto(w.as_ref()))
         .peekable();
     ready.peek().is_some() && (saturated_by_policy || ready.all(|w| w.is_overloaded()))
 }
 
-pub(crate) fn any_available_with(
-    candidates: &[Arc<dyn Worker>],
-    summary: Option<&PoolRoutingSummary>,
-) -> bool {
-    debug_assert!(summary.is_none_or(|s| s.len() == candidates.len()));
-    summary
-        .and_then(PoolRoutingSummary::try_snapshot)
+pub(crate) fn any_available_with(w: &[Arc<dyn Worker>], s: Option<&PoolRoutingSummary>) -> bool {
+    debug_assert!(s.is_none_or(|s| s.len() == w.len()));
+    s.and_then(PoolRoutingSummary::try_snapshot)
         .and_then(PoolRoutingSnapshot::has_available)
-        .unwrap_or_else(|| candidates.iter().any(|w| w.is_available()))
+        .unwrap_or_else(|| w.iter().inspect(|_| scan_step()).any(|w| w.is_available()))
 }
 
 /// `None` when not all-overloaded or shedding is off; the caller then steers through
@@ -376,3 +375,6 @@ pub(crate) fn least_loaded_uniform<'a, R: RngExt>(
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/common/overload/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::take_selection_overloaded_scan_steps;

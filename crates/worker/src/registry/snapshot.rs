@@ -12,7 +12,6 @@ use crate::{
 type Workers = Arc<[Arc<dyn Worker>]>;
 
 type Wire = (RuntimeType, ConnectionMode);
-
 type WirePool = (Workers, Option<Arc<PoolRoutingSummary>>);
 
 type RanksByUrl = FxHashMap<Box<str>, Box<[Arc<dyn Worker>]>>;
@@ -235,12 +234,10 @@ impl Generation for RoutingSnapshot {
                 let list = part_of(part, &pools[pool.index()]);
                 let summary = (0..RoutingPool::COUNT)
                     .find(|&j| {
-                        Arc::ptr_eq(&pools[j], &list)
-                            || (pools[j].len() == list.len()
-                                && pools[j]
-                                    .iter()
-                                    .zip(list.iter())
-                                    .all(|(a, b)| Arc::ptr_eq(a, b)))
+                        let p = &pools[j];
+                        Arc::ptr_eq(p, &list)
+                            || (p.len() == list.len()
+                                && p.iter().zip(&*list).all(|(a, b)| Arc::ptr_eq(a, b)))
                     })
                     .map_or_else(
                         || PoolRoutingSummary::from_workers(&list),
@@ -303,16 +300,16 @@ impl RoutingSnapshot {
             .map_or(&self.empty, |(workers, _)| workers)
     }
 
-    /// O(1) routing-state summary for `pool` on `(runtime, connection)`, built once for this generation.
+    /// O(1) routing-state summary for `pool` on `(rt, conn)`, built once for this generation.
     pub fn pool_on_summary(
         &self,
         pool: RoutingPool,
-        runtime: RuntimeType,
-        connection: ConnectionMode,
+        rt: RuntimeType,
+        conn: ConnectionMode,
     ) -> Option<&Arc<PoolRoutingSummary>> {
         self.on_wire
-            .get(&(pool, (runtime, connection)))
-            .and_then(|(_, summary)| summary.as_ref())
+            .get(&(pool, (rt, conn)))
+            .and_then(|(_, s)| s.as_ref())
     }
 
     /// The wire [`Self::pool_on`] files `worker` under: its runtime and its transport.

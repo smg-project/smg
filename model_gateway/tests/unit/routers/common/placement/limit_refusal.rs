@@ -1107,3 +1107,40 @@ async fn pd_token_count_applies_has_capacity_refusal_status_and_headers() {
     let count = page.lines().find_map(|line| line.strip_prefix(series));
     assert_eq!(count.unwrap_or("0"), "0");
 }
+
+#[test]
+fn pair_unplaced_all_overloaded_prefill_uses_summaries_without_scanning() {
+    let registry = pd_registry(&[
+        ("grpc://p:1", WorkerType::Prefill, Some("NixlConnector")),
+        ("grpc://p:2", WorkerType::Prefill, Some("NixlConnector")),
+        ("grpc://p:3", WorkerType::Prefill, Some("NixlConnector")),
+        ("grpc://d:1", WorkerType::Decode, Some("NixlConnector")),
+        ("grpc://d:2", WorkerType::Decode, Some("NixlConnector")),
+    ]);
+    for url in ["grpc://p:1", "grpc://p:2", "grpc://p:3"] {
+        let w = registry.get_by_url(url).expect("registered prefill");
+        assert!(w.set_overloaded(true));
+    }
+    registry.set_overload_shed(true);
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let pairs = pairs_of(&registry, &policies);
+    let inputs = PlacementInputs::default();
+    let unplaced = Unplaced::Shed {
+        reason: ShedReason::NoEndpoints,
+        emptied_by: "not-overloaded",
+        retry_after_secs: 0,
+        side: None,
+    };
+
+    let _ = overload::take_selection_overloaded_scan_steps();
+    let PairFailure { role, verdict } = *pair_unplaced(
+        &registry, &policies, MODEL, &pairs, None, &inputs, &unplaced, None, None, None,
+    );
+    assert_eq!(role, WorkerRole::Prefill);
+    assert!(matches!(verdict, PlacementFailure::AllOverloaded(_)));
+    assert_eq!(
+        overload::take_selection_overloaded_scan_steps(),
+        0,
+        "pair_unplaced must short-circuit availability, partner scan, and overload verdict via summaries"
+    );
+}

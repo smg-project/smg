@@ -504,17 +504,26 @@ fn refusal_verdict_tracks_membership_swaps_wire_pins_and_pair_summaries_without_
     use std::time::Duration;
 
     use openai_protocol::worker::WorkerStatus;
+    use smg_grand_central::{
+        document::{AppliedSpec, OverloadSpec, PolicySpec},
+        engine::{InProcess, PairSide},
+    };
     use smg_worker::{
         health::circuit_breaker::CircuitBreakerConfig, identity::basic::RuntimeType,
         pd::pairing::PdPairingMode, registry::RoutingPool,
     };
 
-    use crate::routers::common::{
-        pair_index::PdWire,
-        placement::{
-            miss_failure, single_failure, PipelinePin, PlacementFailure, SingleMiss, WireConstraint,
+    use crate::{
+        config::PolicyConfig,
+        policies::{PolicyRegistry, WorkerRole},
+        routers::common::{
+            pair_index::PdWire,
+            placement::{
+                miss_failure, select_pair, single_failure, PipelinePin, PlacementFailure,
+                PlacementInputs, SingleMiss, Stated, WireConstraint,
+            },
+            snapshot::{WorkerRegistry, WorkerRegistryExt},
         },
-        snapshot::{WorkerRegistry, WorkerRegistryExt},
     };
 
     // Membership updates and generation swaps preserve O(1) parity without locking summaries.
@@ -665,9 +674,10 @@ fn refusal_verdict_tracks_membership_swaps_wire_pins_and_pair_summaries_without_
     ));
     assert_eq!(take_selection_overloaded_scan_steps(), 0);
 
-    // PD pair summaries answer prefill/decode refusals and availability in O(1).
+    // PD pair summaries answer prefill/decode refusals and availability in O(1) via pair_unplaced.
     let pd_reg = WorkerRegistry::new();
     pd_reg.set_overload_shed(true);
+    let mut pd_prefills = Vec::new();
     for i in 0..4 {
         let p = grpc(
             &format!("grpc://127.0.0.1:{}", 19500 + i),
@@ -675,7 +685,8 @@ fn refusal_verdict_tracks_membership_swaps_wire_pins_and_pair_summaries_without_
             WorkerType::Prefill,
         );
         p.set_overloaded(true);
-        pd_reg.register(p).expect("register prefill");
+        pd_reg.register(Arc::clone(&p)).expect("register prefill");
+        pd_prefills.push(p);
         let d = grpc(
             &format!("grpc://127.0.0.1:{}", 19600 + i),
             RuntimeType::Sglang,
@@ -683,32 +694,137 @@ fn refusal_verdict_tracks_membership_swaps_wire_pins_and_pair_summaries_without_
         );
         pd_reg.register(d).expect("register decode");
     }
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let mut sheds = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let mut overload = OverloadSpec::default();
+    overload.shed_when_all_vetoed = true;
+    sheds.bindings[0].overload = Some(overload);
+    policies.set_engine(Box::leak(Box::new(InProcess::new(
+        AppliedSpec::validate(&sheds).expect("valid pair spec"),
+    ))));
     let snap = pd_reg.get_routing_snapshot("g");
     let pairs = snap.pd_pairs(PdWire::Grpc, PdPairingMode::Off);
     let _ = take_selection_overloaded_scan_steps();
     assert!(!any_available_with(
         &pairs.prefill,
-        pairs.side_summary(false)
+        pairs.side_summary(PairSide::Prefill)
     ));
     assert!(any_available_with(
         &pairs.decode_pool,
-        pairs.side_summary(true)
+        pairs.side_summary(PairSide::Decode)
     ));
+    assert_eq!(take_selection_overloaded_scan_steps(), 0);
+
+    // Production PD refusal (`select_pair` -> `pair_unplaced`) avoids availability, partner, and overload scans.
+    let failure = select_pair(
+        &pd_reg,
+        &policies,
+        "g",
+        &pairs,
+        None,
+        None,
+        PlacementInputs::default(),
+        Stated::nothing,
+        None,
+    )
+    .err()
+    .expect("all-overloaded prefills must refuse pair");
+    assert_eq!(failure.role, WorkerRole::Prefill);
     assert!(matches!(
-        miss_failure(
-            SingleMiss::UNSAID,
-            &pairs.prefill,
-            pairs.side_summary(false),
-            "g",
-            true,
-        ),
+        failure.verdict,
         PlacementFailure::AllOverloaded(_)
+    ));
+    assert_eq!(
+        take_selection_overloaded_scan_steps(),
+        0,
+        "production PD refusal must not scan availability, partners, or overload"
+    );
+
+    // Availability fallback and partner fallback walks are counted by the scan counter.
+    assert!(!any_available_with(&pairs.prefill, None));
+    assert!(take_selection_overloaded_scan_steps() > 0);
+    // Turning shedding off with all prefills overloaded forces `pairs_over_vetoes` partner scan on fallback.
+    let no_shed_reg = WorkerRegistry::new();
+    let p_open: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:19650")
+            .model(ModelCard::new("g"))
+            .worker_type(WorkerType::Prefill)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                timeout_duration: Duration::from_secs(3600),
+                ..Default::default()
+            })
+            .build(),
+    );
+    p_open.set_status(WorkerStatus::Ready);
+    p_open.record_circuit_breaker_outcome(false);
+    no_shed_reg.register(p_open).expect("register open prefill");
+    let d_ok = grpc(
+        "grpc://127.0.0.1:19651",
+        RuntimeType::Sglang,
+        WorkerType::Decode,
+    );
+    no_shed_reg.register(d_ok).expect("register decode");
+    let open_snap = no_shed_reg.get_routing_snapshot("g");
+    let open_pairs = open_snap.pd_pairs(PdWire::Grpc, PdPairingMode::Off);
+    let _ = take_selection_overloaded_scan_steps();
+    let open_fail = select_pair(
+        &no_shed_reg,
+        &policies,
+        "g",
+        &open_pairs,
+        None,
+        None,
+        PlacementInputs::default(),
+        Stated::nothing,
+        None,
+    )
+    .err()
+    .expect("open prefill refuses pair");
+    assert_eq!(open_fail.role, WorkerRole::Prefill);
+    assert!(matches!(
+        open_fail.verdict,
+        PlacementFailure::Unavailable | PlacementFailure::ShedUnder(_)
+    ));
+    assert!(
+        take_selection_overloaded_scan_steps() > 0,
+        "open-breaker fallback must count availability/partner scan steps"
+    );
+
+    // Direct helper checks also stay zero-scan.
+    for p in &pd_prefills {
+        p.set_status(WorkerStatus::NotReady);
+    }
+    let _ = take_selection_overloaded_scan_steps();
+    let unready_fail = select_pair(
+        &pd_reg,
+        &policies,
+        "g",
+        &pairs,
+        None,
+        None,
+        PlacementInputs::default(),
+        Stated::nothing,
+        None,
+    )
+    .err()
+    .expect("all-unready prefills must refuse pair");
+    assert_eq!(unready_fail.role, WorkerRole::Prefill);
+    assert!(matches!(
+        unready_fail.verdict,
+        PlacementFailure::Unavailable | PlacementFailure::ShedUnder(_)
     ));
     assert!(matches!(
         miss_failure(
             SingleMiss::UNSAID,
             &pairs.decode_pool,
-            pairs.side_summary(true),
+            pairs.side_summary(PairSide::Decode),
             "g",
             true,
         ),
@@ -760,6 +876,168 @@ fn refusal_verdict_tracks_membership_swaps_wire_pins_and_pair_summaries_without_
             SingleMiss::UNSAID,
         ),
         PlacementFailure::AllOverloaded(_)
+    ));
+    assert_eq!(take_selection_overloaded_scan_steps(), 0);
+}
+
+#[test]
+fn paused_not_ready_transition_does_not_report_stale_overload() {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use openai_protocol::worker::WorkerStatus;
+    use smg_worker::{registry::RoutingPool, runtime::PoolRoutingSummary};
+
+    use crate::routers::common::{
+        placement::{single_failure, PlacementFailure, SingleMiss},
+        snapshot::WorkerRegistry,
+    };
+
+    let registry = WorkerRegistry::new();
+    registry.set_overload_shed(true);
+    let w = worker("http://127.0.0.1:19801", "m");
+    w.set_overloaded(true);
+    registry.register(Arc::clone(&w)).expect("register");
+    assert!(matches!(
+        single_failure(
+            &registry,
+            "m",
+            RoutingPool::HttpRegular,
+            None,
+            SingleMiss::UNSAID,
+        ),
+        PlacementFailure::AllOverloaded(_)
+    ));
+
+    let rt = w.runtime_state().expect("basic worker runtime");
+    let publish_guard = rt.publish_lock();
+    let w_bg = Arc::clone(&w);
+    let handle = thread::spawn(move || {
+        w_bg.set_status(WorkerStatus::NotReady);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while w.status() != WorkerStatus::NotReady {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for status store before publish_lock"
+        );
+        thread::yield_now();
+    }
+    assert!(!w.routing_state().healthy);
+
+    let fresh_during_pause = PoolRoutingSummary::from_workers(&[Arc::clone(&w)]).expect("summary");
+    let verdict = single_failure(
+        &registry,
+        "m",
+        RoutingPool::HttpRegular,
+        None,
+        SingleMiss::UNSAID,
+    );
+    let fresh_snap = fresh_during_pause.try_snapshot();
+    drop(publish_guard);
+    handle.join().expect("status transition finished");
+
+    assert!(
+        matches!(verdict, PlacementFailure::Unavailable),
+        "unnamed miss after NotReady store must not report stale overload"
+    );
+    assert!(
+        fresh_snap.is_none(),
+        "summary attached mid-transition must stay invalid until publication completes"
+    );
+
+    let _ = take_selection_overloaded_scan_steps();
+    assert!(matches!(
+        single_failure(
+            &registry,
+            "m",
+            RoutingPool::HttpRegular,
+            None,
+            SingleMiss::UNSAID,
+        ),
+        PlacementFailure::Unavailable
+    ));
+    assert_eq!(take_selection_overloaded_scan_steps(), 0);
+}
+
+#[test]
+fn retained_candidates_do_not_use_replacement_workers_circuit_breaker() {
+    use std::time::Duration;
+
+    use openai_protocol::worker::WorkerStatus;
+    use smg_worker::{health::circuit_breaker::CircuitBreakerConfig, registry::RoutingPool};
+
+    use crate::routers::common::{
+        placement::{miss_failure, Candidates, PlacementFailure, SingleMiss},
+        snapshot::{WorkerRegistry, WorkerRegistryExt},
+    };
+
+    let make = |url: &str, failure_threshold: u32| -> Arc<dyn Worker> {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("m"))
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold,
+                    timeout_duration: Duration::from_secs(3600),
+                    ..Default::default()
+                })
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+
+    let registry = WorkerRegistry::new();
+    registry.set_overload_shed(true);
+    let overloaded = make("http://127.0.0.1:19810", 1);
+    assert!(overloaded.set_overloaded(true));
+    let peer = make("http://127.0.0.1:19811", 1);
+    peer.record_circuit_breaker_outcome(false);
+    registry.register(Arc::clone(&overloaded)).expect("reg 1");
+    registry.register(Arc::clone(&peer)).expect("reg 2");
+
+    let retained_snap = registry.get_routing_snapshot("m");
+    let retained = Candidates::of(&retained_snap, RoutingPool::HttpRegular, None);
+
+    // Replace peer with a differently configured closed circuit breaker.
+    let replacement = make("http://127.0.0.1:19811", 2);
+    registry.register_or_replace(Arc::clone(&replacement));
+
+    assert!(
+        matches!(
+            miss_failure(
+                SingleMiss::UNSAID,
+                retained.as_slice(),
+                retained.summary(),
+                "m",
+                true,
+            ),
+            PlacementFailure::AllOverloaded(_)
+        ),
+        "retained candidates must still exclude the old peer's open circuit breaker"
+    );
+
+    let current_snap = registry.get_routing_snapshot("m");
+    let current = Candidates::of(&current_snap, RoutingPool::HttpRegular, None);
+    let _ = take_selection_overloaded_scan_steps();
+    assert!(matches!(
+        miss_failure(
+            SingleMiss::UNSAID,
+            current.as_slice(),
+            current.summary(),
+            "m",
+            true,
+        ),
+        PlacementFailure::Unavailable
     ));
     assert_eq!(take_selection_overloaded_scan_steps(), 0);
 }

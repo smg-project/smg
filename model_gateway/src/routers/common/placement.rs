@@ -190,16 +190,12 @@ impl Candidates {
         pool: RoutingPool,
         wire: Option<WireConstraint>,
     ) -> Self {
-        let summary = match wire {
-            None => snapshot.routing().pool_summary(pool),
-            Some(w) => snapshot
-                .routing()
-                .pool_on_summary(pool, w.runtime, w.connection),
+        let rt = snapshot.routing();
+        let sum = match wire {
+            None => rt.pool_summary(pool),
+            Some(w) => rt.pool_on_summary(pool, w.runtime, w.connection),
         };
-        Self::Shared(
-            Arc::clone(drawn_list(snapshot, pool, wire)),
-            summary.cloned(),
-        )
+        Self::Shared(Arc::clone(drawn_list(snapshot, pool, wire)), sum.cloned())
     }
 
     pub(crate) fn as_slice(&self) -> &[Arc<dyn Worker>] {
@@ -214,6 +210,10 @@ impl Candidates {
             Self::Shared(_, summary) => summary.as_deref(),
             Self::Pinned(_) => None,
         }
+    }
+
+    pub(crate) fn failure(&self, miss: SingleMiss, model: &str, shed: bool) -> PlacementFailure {
+        miss_failure(miss, self.as_slice(), self.summary(), model, shed)
     }
 
     #[cfg(test)]
@@ -2620,6 +2620,7 @@ fn pairs_over_vetoes(
 ) -> bool {
     let shedding = registry.overload_shed_enabled();
     let stands = |w: &Arc<dyn Worker>| {
+        overload::scan_step();
         overload::routable_but_for_veto(w.as_ref())
             && !(shedding && w.is_overloaded())
             && admitted(w)
@@ -3470,8 +3471,6 @@ fn pair_unplaced(
                 .candidate_filter
                 .is_none_or(|accepts| accepts(worker.as_ref()))
     };
-    let any_admitted =
-        |pool: &[Arc<dyn Worker>]| (!pool.is_empty() && unfiltered) || pool.iter().any(admitted);
     match unplaced.declined() {
         Some(Declined::Unbound) => {
             let refusal = no_plan_bound(model_id, "pair");
@@ -3488,8 +3487,8 @@ fn pair_unplaced(
         }
         // A side with no worker the request may use is a lasting gap, answered ahead of overload.
         _ if refuses_overloaded(unplaced)
-            && any_admitted(&pairs.prefill)
-            && any_admitted(&pairs.decode_pool) =>
+            && pairs.prefill.iter().any(admitted)
+            && pairs.decode_pool.iter().any(admitted) =>
         {
             let role = named.unwrap_or(WorkerRole::Decode);
             row(role);
@@ -3500,11 +3499,8 @@ fn pair_unplaced(
         _ => {}
     }
     let shedding = registry.overload_shed_enabled();
-    let (prefill_summary, decode_summary) = if unfiltered {
-        (pairs.side_summary(false), pairs.side_summary(true))
-    } else {
-        (None, None)
-    };
+    let side_sum = |s| unfiltered.then(|| pairs.side_summary(s)).flatten();
+    let (p_sum, d_sum) = (side_sum(PairSide::Prefill), side_sum(PairSide::Decode));
     let available = |pool: &[Arc<dyn Worker>], s| {
         if unfiltered {
             overload::any_available_with(pool, s)
@@ -3512,7 +3508,7 @@ fn pair_unplaced(
             pool.iter().any(|w| admitted(w) && w.is_available())
         }
     };
-    let prefill_available = available(&pairs.prefill, prefill_summary);
+    let prefill_available = available(&pairs.prefill, p_sum);
     let none_stands = |s: Option<&PoolRoutingSummary>| {
         s.and_then(PoolRoutingSummary::try_snapshot)
             .is_some_and(|n| {
@@ -3520,9 +3516,9 @@ fn pair_unplaced(
                     || (shedding && n.selection_overloaded(false) == Some(true))
             })
     };
-    let both_open = (prefill_available && available(&pairs.decode_pool, decode_summary))
-        || (!none_stands(decode_summary)
-            && !none_stands(prefill_summary)
+    let both_open = (prefill_available && available(&pairs.decode_pool, d_sum))
+        || (!none_stands(d_sum)
+            && !none_stands(p_sum)
             && pairs_over_vetoes(registry, pairs, admitted));
     let role = if !both_open && !prefill_available {
         WorkerRole::Prefill
@@ -3538,10 +3534,15 @@ fn pair_unplaced(
         let verdict = PlacementFailure::DecisionFailed(decision_failed(model_id));
         return fail(WorkerRole::Single, verdict);
     }
-    let (pool, summary) = if role == WorkerRole::Decode {
-        (&pairs.decode_pool, decode_summary)
+    let pool = if role == WorkerRole::Decode {
+        &pairs.decode_pool
     } else {
-        (&pairs.prefill, prefill_summary)
+        &pairs.prefill
+    };
+    let summary = if role == WorkerRole::Decode {
+        d_sum
+    } else {
+        p_sum
     };
     let failure = if unfiltered {
         miss_failure(SingleMiss::UNSAID, pool, summary, model_id, shedding)

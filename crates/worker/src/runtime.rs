@@ -284,6 +284,7 @@ impl PoolRoutingSnapshot {
 
 /// Low 20 bits of `seq` count in-flight writers; high 44 bits hold the epoch.
 const IN_FLIGHT_BITS: u32 = 20;
+const INVALIDATED_BIT: u64 = 1u64 << (IN_FLIGHT_BITS - 1);
 const IN_FLIGHT_MASK: u64 = (1u64 << IN_FLIGHT_BITS) - 1;
 const EPOCH_STEP: u64 = 1u64 << IN_FLIGHT_BITS;
 
@@ -343,7 +344,9 @@ impl PoolRoutingSummary {
     pub fn from_workers(workers: &[Arc<dyn Worker>]) -> Option<Arc<Self>> {
         fn basic_of(worker: &Arc<dyn Worker>) -> Option<&BasicWorker> {
             let object: &dyn Any = &**worker;
-            object.downcast_ref::<BasicWorker>()
+            object
+                .downcast_ref::<BasicWorker>()
+                .filter(|b| !b.superseded.load(Ordering::Acquire))
         }
         if workers.is_empty() || !workers.iter().all(|w| basic_of(w).is_some()) {
             return None;
@@ -456,11 +459,19 @@ impl PoolRoutingSummary {
 
 #[derive(Debug, Default)]
 struct RoutingSummaries {
+    pending_mutations: u64,
     inline: [Option<(Weak<PoolRoutingSummary>, usize)>; 4],
     overflow: Vec<(Weak<PoolRoutingSummary>, usize)>,
 }
 
 impl RoutingSummaries {
+    fn mark_pending(&self, s: &PoolRoutingSummary) {
+        if self.pending_mutations != 0 {
+            s.seq
+                .fetch_add(EPOCH_STEP + self.pending_mutations, Ordering::Relaxed);
+        }
+    }
+
     fn push(&mut self, summary: &Arc<PoolRoutingSummary>) -> Option<Weak<PoolRoutingSummary>> {
         let ptr = Arc::as_ptr(summary);
         let mut free = None;
@@ -478,6 +489,7 @@ impl RoutingSummaries {
         if !self.overflow.is_empty() {
             return self.push_with_overflow(summary, free);
         }
+        self.mark_pending(summary);
         let entry = (Arc::downgrade(summary), 1);
         if let Some(i) = free {
             return self.inline[i].replace(entry).map(|(old, _)| old);
@@ -502,10 +514,12 @@ impl RoutingSummaries {
             *wt += 1;
             None
         } else if let Some(i) = free {
+            self.mark_pending(summary);
             self.inline[i]
                 .replace((Arc::downgrade(summary), 1))
                 .map(|(old, _)| old)
         } else {
+            self.mark_pending(summary);
             self.overflow.retain(|(w, _)| w.strong_count() > 0);
             self.overflow.push((Arc::downgrade(summary), 1));
             return None;
@@ -1971,12 +1985,55 @@ impl WorkerRuntime {
     }
 
     pub fn is_overloaded(&self) -> bool {
-        self.overloaded.load(Ordering::Relaxed)
+        self.overloaded.load(Ordering::Acquire)
     }
 
     /// Returns `true` when the flag transitioned.
     pub fn set_overloaded(&self, overloaded: bool) -> bool {
-        self.overloaded.swap(overloaded, Ordering::Relaxed) != overloaded
+        self.overloaded.swap(overloaded, Ordering::AcqRel) != overloaded
+    }
+
+    fn touch_summaries(&self, delta: i8, detach: bool) {
+        let mut s = self.routing_summaries.lock();
+        self.drain_pending(&mut s);
+        s.pending_mutations = s.pending_mutations.wrapping_add_signed(i64::from(delta));
+        let step = |p: &PoolRoutingSummary| match (delta, detach) {
+            (_, true) => _ = p.seq.fetch_or(INVALIDATED_BIT, Ordering::Release),
+            (1, _) => _ = p.seq.fetch_add(EPOCH_STEP + 1, Ordering::Relaxed),
+            _ => _ = p.seq.fetch_sub(1, Ordering::Release),
+        };
+        let hit = |w: &Weak<PoolRoutingSummary>| w.upgrade().inspect(|p| step(p)).is_some();
+        for slot in &mut s.inline {
+            if slot.as_ref().is_some_and(|(w, _)| !hit(w)) {
+                *slot = None;
+            }
+        }
+        s.overflow.retain(|(w, _)| hit(w));
+        if detach {
+            s.inline = [const { None }; 4];
+            s.overflow.clear();
+        }
+        if delta > 0 {
+            fence(Ordering::Release);
+        }
+        self.unlock_and_drain(s);
+    }
+
+    pub(crate) fn begin_routing_mutation(self: &Arc<Self>) -> RoutingMutationGuard {
+        self.touch_summaries(1, false);
+        RoutingMutationGuard(Arc::clone(self))
+    }
+
+    pub(crate) fn invalidate_routing_summaries(&self) {
+        self.touch_summaries(0, true);
+    }
+}
+
+pub(crate) struct RoutingMutationGuard(Arc<WorkerRuntime>);
+
+impl Drop for RoutingMutationGuard {
+    fn drop(&mut self) {
+        self.0.touch_summaries(-1, false);
     }
 }
 

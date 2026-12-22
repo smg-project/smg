@@ -1698,7 +1698,7 @@ fn selection_overloaded_and_has_available_match_live_scan_across_states() {
                 .health_config(no_health_check())
                 .circuit_breaker_config(CircuitBreakerConfig {
                     failure_threshold: 1,
-                    timeout_duration: std::time::Duration::from_secs(timeout_secs),
+                    timeout_duration: Duration::from_secs(timeout_secs),
                     ..Default::default()
                 })
                 .build(),
@@ -1795,4 +1795,123 @@ fn selection_overloaded_and_has_available_match_live_scan_across_states() {
     let after = exp_sum.try_snapshot().expect("quiescent after half-open");
     assert_eq!(after.selection_overloaded(false), Some(true));
     assert_eq!(after.selection_overloaded(true), Some(true));
+}
+
+#[test]
+fn summary_invalidates_before_routing_state_change_is_exposed() {
+    use std::time::Instant;
+
+    let worker = test_worker("http://paused-not-ready:8000");
+    worker.set_status(WorkerStatus::Ready);
+    assert!(worker.set_overloaded(true));
+    let summary = summary_of(&[Arc::clone(&worker)]);
+    assert_eq!(
+        summary
+            .try_snapshot()
+            .expect("quiescent")
+            .selection_overloaded(false),
+        Some(true)
+    );
+
+    let rt = worker.runtime_state().expect("basic worker runtime");
+    let publish_guard = rt.publish_lock();
+    let w_bg = Arc::clone(&worker);
+    let handle = thread::spawn(move || {
+        w_bg.set_status(WorkerStatus::NotReady);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while worker.status() != WorkerStatus::NotReady {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for status store before publish_lock"
+        );
+        thread::yield_now();
+    }
+    assert!(!worker.routing_state().healthy);
+
+    let during_existing = summary.try_snapshot();
+    let fresh = PoolRoutingSummary::from_runtimes(&[Arc::clone(&rt)]);
+    let during_fresh = fresh.try_snapshot();
+    drop(publish_guard);
+    handle.join().expect("status transition finished");
+
+    assert!(
+        during_existing.is_none(),
+        "existing summary must stay invalid while NotReady transition is unpublished"
+    );
+    assert!(
+        during_fresh.is_none(),
+        "summary attached mid-transition must stay invalid until publication completes"
+    );
+    assert_eq!(
+        summary
+            .try_snapshot()
+            .expect("settled existing")
+            .selection_overloaded(false),
+        Some(false)
+    );
+    assert_eq!(
+        fresh
+            .try_snapshot()
+            .expect("settled fresh")
+            .selection_overloaded(false),
+        Some(false)
+    );
+}
+
+#[test]
+fn breaker_ownership_change_invalidates_retained_summaries() {
+    let make = |url: &str, failure_threshold: u32| {
+        let w = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold,
+                    timeout_duration: Duration::from_secs(3600),
+                    ..Default::default()
+                })
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+
+    let overloaded = make("http://brk-a:8000", 1);
+    assert!(overloaded.set_overloaded(true));
+    let old_peer = make("http://brk-b:8000", 1);
+    old_peer.record_circuit_breaker_outcome(false);
+    assert!(!old_peer.circuit_breaker_can_execute());
+
+    let retained = PoolRoutingSummary::from_workers(&[
+        Arc::clone(&overloaded) as Arc<dyn Worker>,
+        Arc::clone(&old_peer) as Arc<dyn Worker>,
+    ])
+    .expect("retained summary");
+
+    // Replacement with matching config keeps breaker shared and summary valid.
+    let same_cfg = make("http://brk-b:8000", 1);
+    assert!(same_cfg.inherit_shared_state_from(old_peer.as_ref()));
+    assert!(
+        retained.try_snapshot().is_some(),
+        "matching breaker config keeps retained summary valid"
+    );
+
+    // Replacement with different config takes a fresh closed breaker and must invalidate retained summaries.
+    let diff_cfg = make("http://brk-b:8000", 2);
+    assert!(diff_cfg.inherit_shared_state_from(same_cfg.as_ref()));
+    assert!(
+        retained.try_snapshot().is_none(),
+        "breaker ownership change must invalidate retained summaries"
+    );
+
+    // Fresh summary over the replacement pair stays valid and O(1).
+    let fresh = PoolRoutingSummary::from_workers(&[
+        Arc::clone(&overloaded) as Arc<dyn Worker>,
+        Arc::clone(&diff_cfg) as Arc<dyn Worker>,
+    ])
+    .expect("fresh summary");
+    let snap = fresh.try_snapshot().expect("quiescent fresh summary");
+    assert_eq!(snap.selection_overloaded(false), Some(false));
+    assert_eq!(snap.has_available(), Some(true));
 }
