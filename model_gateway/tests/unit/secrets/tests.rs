@@ -62,12 +62,8 @@ fn a_reload_puts_the_files_keys_in_force_and_keeps_the_flags_key() {
     assert!(!again.serving_changed, "the same file changes nothing");
 }
 
-/// A caller that leaves while the keys are reloaded: the future is
-/// dropped at its await of the blocking task, the task puts the files'
-/// keys in force all the same, and the reload's log line is written under
-/// the caller's span. The runtime's one blocking thread is held until the
-/// drop, so the first poll is pending by construction, and the line is
-/// awaited before the keys are read.
+/// A caller that leaves while the keys are reloaded: the blocking task still puts the files' keys
+/// in force, and the reload's log line is written under the caller's span.
 #[traced_test]
 #[test]
 fn a_reload_whose_caller_leaves_still_logs_its_outcome() {
@@ -158,8 +154,6 @@ fn a_key_moved_to_another_tenant_changes_the_serving_set() {
         "the file as the start read it changes nothing"
     );
 
-    // The same two keys, each under the other tenant: the hashes are
-    // the start's, the identities behind them are not.
     write(dir.path(), "tenants", "beta:t-one\nacme:t-two\n");
     let report = reloader.reload().expect("reloaded");
     assert!(
@@ -339,9 +333,6 @@ fn a_refused_reload_leaves_the_record() {
     )
     .expect("a file source");
 
-    // The line parses and breaks a start rule: the refusal is the last
-    // gate before the swap, so the pin covers every earlier place the
-    // record's write could move to.
     write(dir.path(), "tenants", "acme:flag-key\n");
     reloader
         .reload()
@@ -389,9 +380,6 @@ fn the_control_plane_keys_follow_their_file() {
     );
 }
 
-/// A tenant file the start would refuse is refused by the reload too,
-/// by the file's field, and every key stands: a key repeated across two
-/// tenants, the flag's shared key repeated by a tenant, an empty key.
 #[test]
 fn a_tenant_file_breaking_the_starts_rules_leaves_every_key_standing() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -439,8 +427,6 @@ fn a_tenant_file_breaking_the_starts_rules_leaves_every_key_standing() {
     }
 }
 
-/// The watch: a rotation as a secret manager does it, a staged file
-/// renamed over the key file, is in force without a call.
 #[tokio::test]
 async fn the_watch_puts_a_rotated_file_in_force_without_a_call() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -477,9 +463,6 @@ async fn the_watch_puts_a_rotated_file_in_force_without_a_call() {
     handle.abort();
 }
 
-/// A key rotated between the start's read of its file and the watch's
-/// start raises no event: the watch reads the files once as it starts,
-/// and the rotated key is in force without a further change.
 #[tokio::test]
 async fn a_rotation_before_the_watch_starts_is_in_force_once_it_starts() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -517,11 +500,8 @@ async fn a_rotation_before_the_watch_starts_is_in_force_once_it_starts() {
     handle.abort();
 }
 
-/// The key files' directory removed and recreated with a rotated key:
-/// every key stands while it is gone, and the rotated key is in force
-/// within the re-watch's second without a call. The key is written in
-/// the same instant as the directory, before the re-watch's next tick,
-/// so the re-watch's own wake is what reads it.
+/// The key is written in the same instant as the directory, before the re-watch's next tick, so the
+/// re-watch's own wake is what reads it.
 #[tokio::test]
 async fn a_lost_directory_is_watched_again_and_its_rotated_key_put_in_force() {
     let root = tempfile::tempdir().expect("a directory");
@@ -567,10 +547,8 @@ async fn a_lost_directory_is_watched_again_and_its_rotated_key_put_in_force() {
     handle.abort();
 }
 
-/// A mounted secret in the kubelet's shape: the files in a timestamped
-/// directory, `..data` pointing at it, each file a symlink through
-/// `..data`. The kubelet rotates it by swapping the `..data` symlink,
-/// which the watch sees through the file it reads.
+/// The kubelet rotates a mounted secret by swapping the `..data` symlink, which the watch sees
+/// through the file it reads.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_mounted_secret_swap_is_seen_through_the_data_symlink() {
@@ -616,12 +594,9 @@ async fn a_mounted_secret_swap_is_seen_through_the_data_symlink() {
     handle.abort();
 }
 
-/// A key directory that cannot be watched refuses the start by the
-/// flag and the directory, named once, never by a bare OS error.
 #[tokio::test]
 async fn a_directory_that_cannot_be_watched_is_refused_by_flag_and_directory() {
     let dir = tempfile::tempdir().expect("a directory");
-    // A regular file where the key's directory should be.
     let blocker = write(dir.path(), "a-file", "");
     let reloader = Arc::new(
         SecretReloader::new(
@@ -653,11 +628,8 @@ async fn a_directory_that_cannot_be_watched_is_refused_by_flag_and_directory() {
     assert!(text.ends_with("not a directory"), "{text}");
 }
 
-/// The refusal names the directory as an absolute path and, for the two
-/// kinds the inotify limits surface as, the limit to raise: `EMFILE` names
-/// the instance limit and the open-file limit, the crate's watch-limit
-/// kind the watch limit. Any other cause, `ENOSPC` as an io error among
-/// them (the crate never passes it through), carries no hint.
+/// `EMFILE` names the instance limit and the open-file limit, the crate's watch-limit kind the
+/// watch limit; any other cause, `ENOSPC` as an io error included, carries no hint.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_watch_refusal_names_the_absolute_directory_and_the_inotify_limit() {
@@ -687,9 +659,6 @@ fn a_watch_refusal_names_the_absolute_directory_and_the_inotify_limit() {
     }
 }
 
-/// The admin routes' fallback, in force when no control-plane keys are
-/// configured, follows the shared key through a reload of its file: the
-/// retired key is out there too.
 #[test]
 fn a_shared_key_reload_moves_the_admin_fallback_with_the_serving_set() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -719,9 +688,6 @@ fn a_shared_key_reload_moves_the_admin_fallback_with_the_serving_set() {
     );
 }
 
-/// A tenant key never reaches the fallback, and a shared key the flag
-/// gave leaves the fallback as the start built it through a tenant-file
-/// reload.
 #[test]
 fn the_admin_fallback_takes_the_shared_key_alone() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -756,7 +722,6 @@ fn the_admin_fallback_takes_the_shared_key_alone() {
         "no tenant key reaches the fallback"
     );
 
-    // The shared key from the flag: the fallback is not a reload's target.
     let flagged = AuthConfig::new(Some("flag-key".into()));
     let reloader = SecretReloader::new(
         SecretFiles {
@@ -783,8 +748,6 @@ fn the_admin_fallback_takes_the_shared_key_alone() {
     );
 }
 
-/// The record of `--secrets-auto-reload` names the settings whose files
-/// are watched, in the order the reload reads them; no file, no name.
 #[test]
 fn the_watched_files_are_named_by_their_settings() {
     let files = SecretFiles {
@@ -801,9 +764,6 @@ fn the_watched_files_are_named_by_their_settings() {
     assert!(SecretFiles::default().names().next().is_none());
 }
 
-/// Every key's file has its own name in the record, the tenant file's
-/// between the shared key's and the control plane's: one name per
-/// setting, in the order the reload reads the files.
 #[test]
 fn every_watched_file_is_named_once_in_the_reload_order() {
     let files = SecretFiles {
@@ -832,8 +792,6 @@ fn every_watched_file_is_named_once_in_the_reload_order() {
     );
 }
 
-/// The record's order is the reload's: a reloader over all three files
-/// reports them in the order the record names them.
 #[test]
 fn a_reload_of_every_file_reports_them_in_the_reload_order() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -880,8 +838,6 @@ fn no_key_from_a_file_means_no_reloader() {
         control_plane_api_keys: Some(PathBuf::from("/nowhere-either")),
         ..SecretFiles::default()
     };
-    // A path with a value from the flag beside it is not a source; a
-    // control-plane file without control-plane authentication is not one.
     assert!(SecretReloader::new(
         files,
         &sources(SecretSource::Flag, None),
@@ -899,8 +855,7 @@ fn relative_paths_deduplicate_to_a_single_normalized_watch_directory() {
     let _ = write(dir.path(), "server.pem", "cert");
     let _ = write(dir.path(), "server.key", "key");
 
-    // Build a relative path from the current working directory to `canon_dir`
-    // without mutating process-global cwd (safe under parallel cargo test).
+    // Built from the cwd, not by changing it: the cwd is process-wide and tests run in parallel.
     let cwd = std::env::current_dir().expect("cwd");
     let canon_dir = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
     let cert_file = canon_dir.join("server.pem");
@@ -970,8 +925,6 @@ fn startup_watch_survives_kubernetes_secret_revision_vanishing_mid_attach() {
         &wake,
         &mut last_resolved,
         |dir, names, wake| {
-            // Simulate kubelet rotating `..data -> ..2026_v2` and removing
-            // `..2026_v1` right before the watcher attaches to `..2026_v1`.
             if !simulated_rotation && dir == canon_v1 {
                 simulated_rotation = true;
                 let tmp = mount.path().join("..data_tmp");
@@ -1016,8 +969,7 @@ fn parent_dir_traversal_across_symlink_resolves_target_not_lexical_parent() {
     std::fs::create_dir_all(&dir_b_sub).expect("dir b/sub");
     std::fs::create_dir_all(&dir_b_certs).expect("dir b/certs");
 
-    // `/a/link -> /b/sub`, so `/a/link/../certs/ca.pem` lives in `/b/certs`,
-    // NOT `/a/certs` (which does not exist).
+    // `/a/link -> /b/sub`, so `/a/link/../certs/ca.pem` lives in `/b/certs`, NOT `/a/certs`.
     let link = dir_a.join("link");
     symlink(&dir_b_sub, &link).expect("link -> b/sub");
     let missing_cert = link.join("..").join("certs").join("ca.pem");
@@ -1051,10 +1003,6 @@ fn startup_watch_survives_ancestor_symlink_rotation_above_parent_dir() {
     std::fs::write(rev1_tls.join("ca.pem"), "rev1-ca").expect("rev1 ca");
     std::fs::write(rev2_tls.join("ca.pem"), "rev2-ca").expect("rev2 ca");
 
-    // Symlink sits ABOVE the certificate's immediate parent:
-    //   mount/current -> rev1
-    //   configured path: mount/current/tls/ca.pem
-    // Immediate parent `tls` is a regular directory inside `rev1`.
     let current = mount.path().join("current");
     symlink(mount.path().join("rev1"), &current).expect("current -> rev1");
     let cert_path = current.join("tls").join("ca.pem");
@@ -1072,8 +1020,6 @@ fn startup_watch_survives_ancestor_symlink_rotation_above_parent_dir() {
         &wake,
         &mut last_resolved,
         |dir, names, wake| {
-            // Rotate `mount/current -> rev2` and remove `rev1` right before
-            // the watcher attaches to `rev1/tls`.
             if !simulated_rotation && dir == canon_rev1_tls {
                 simulated_rotation = true;
                 let tmp = mount.path().join("current.tmp");

@@ -24,9 +24,7 @@ use std::{
 };
 
 thread_local! {
-    /// The decider the thread acts as: the name of its newest live guard.
     static ACTING: Cell<Option<DecisionSlot>> = const { Cell::new(None) };
-    /// The thread's live guards, oldest first, each by its number and name.
     static LIVE: RefCell<Vec<(u64, DecisionSlot)>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -48,12 +46,8 @@ impl DecisionSlot {
         self.0
     }
 
-    /// Enter before deciding or applying a lease event. Keep the guard for exactly the turn.
-    /// Guards may drop in any order. The newest live guard names the thread, even when renewed
-    /// by assignment. Dropping the only remaining guard clears the name.
-    ///
-    /// Once the thread's guard list is destroyed, a thread-local destructor can still enter a
-    /// slot. Dropping any guard then clears the name because older guards are no longer known.
+    /// Guards may drop in any order; the newest live guard names the thread. Once the thread's
+    /// guard list is destroyed, dropping any guard clears the name.
     #[must_use = "the thread acts as the decider only while the guard lives"]
     pub fn enter(self) -> DecisionSlotGuard {
         let number = LIVE
@@ -87,8 +81,6 @@ impl DecisionSlot {
 /// ```
 #[derive(Debug)]
 pub struct DecisionSlotGuard {
-    /// Numbers must be unique within the thread's list, assuming no `u64` wrap on renewal.
-    /// After the list is destroyed, the fallback zero is never read.
     number: u64,
     /// A raw pointer is not `Send`, so the guard is not.
     thread: PhantomData<*const ()>,

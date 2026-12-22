@@ -3,7 +3,6 @@ use std::{cell::Cell as Counter, fs, path::Path};
 use super::*;
 use crate::programs::Side;
 
-/// A small table's text: its head, then `cells`.
 fn table(cells: &str) -> String {
     format!(
         "sizes = [8, 64]\ncounts = [100, 300]\n\n\
@@ -12,7 +11,6 @@ fn table(cells: &str) -> String {
     )
 }
 
-/// One cell's text: its name, its line, and more lines of its own.
 fn cell(name: &str, args: &str, more: &str) -> String {
     format!(
         "[[cell]]\nname = \"{name}\"\npart = \"A part.\"\nprogram = \"engine\"\nargs = \"{args}\"\n{more}\n"
@@ -105,6 +103,10 @@ fn the_harness_own_table_names_its_cells_and_what_each_is_read_beside() {
             ("score-least-requests", Some("pick-best")),
             ("score-fewest-sessions", Some("pick-best")),
             ("score-session-affinity", Some("pick-best")),
+            (
+                "score-session-affinity-pinned",
+                Some("score-session-affinity"),
+            ),
             ("score-prefix-affinity", Some("pick-best")),
             ("score-kv-pressure", Some("pick-best")),
             ("score-warmup-slice", Some("pick-best")),
@@ -126,6 +128,8 @@ fn the_harness_own_table_names_its_cells_and_what_each_is_read_beside() {
             ("tenants-1", Some("plain")),
             ("tenants-1000", Some("plain")),
             ("tenants-50000", Some("plain")),
+            ("listed-tenants-1024", Some("plain")),
+            ("named-tenants-1024", Some("listed-tenants-1024")),
             ("tenants-new", Some("tenants-1")),
             ("canary-half", Some("decide-at")),
             ("shadow-twin", Some("plain")),
@@ -139,12 +143,10 @@ fn the_harness_own_table_names_its_cells_and_what_each_is_read_beside() {
             ("served", None),
         ]
     );
-    // Even the shorter run must outlast the list's warm-up and the caller's.
     let untimed = 4_096.max(8 * u64::from(*table.sizes.iter().max().unwrap())) + 256;
     for cell in &table.cells {
         assert!(table.counts_of(cell, None)[0] > untimed, "{}", cell.name);
     }
-    // For new keys even an override must leave the difference past the warm-up.
     let fresh = |cell: &&Cell| cell.args.contains("--new-keys");
     let short = Some([100, 200]);
     assert!(table.cells.iter().any(|cell| fresh(&cell)));
@@ -246,6 +248,34 @@ fn sessions_ruled_cell_covers_ruled_sticky_pin_hits() {
 }
 
 #[test]
+fn score_session_affinity_pinned_cell_covers_keyed_armed_scoring() {
+    let table = Table::current().expect("the current table");
+    let cell = table
+        .cell("score-session-affinity-pinned")
+        .expect("the score-session-affinity-pinned cell");
+    assert_eq!(cell.set, CellSet::PullRequest);
+    assert_eq!(cell.control.as_deref(), Some("score-session-affinity"));
+    assert_eq!(cell.program, "in_process");
+    assert_eq!(
+        cell.line(64, 20_000),
+        [
+            "--cell",
+            "session_affinity_pinned",
+            "--workers",
+            "64",
+            "--callers",
+            "1",
+            "--decisions",
+            "20000",
+            "--entry",
+            "place_keyed",
+            "--upkeep-thread",
+            "0",
+        ]
+    );
+}
+
+#[test]
 fn consistent_hashing_cells_cover_keyed_and_unkeyed_ring_decisions() {
     let table = Table::current().expect("the current table");
     assert_eq!(table.sizes, [8, 64, 512]);
@@ -301,7 +331,6 @@ fn consistent_hashing_cells_cover_keyed_and_unkeyed_ring_decisions() {
     }
 }
 
-/// The word behind `switch` in a cell's line.
 fn word_behind<'a>(cell: &'a Cell, switch: &str) -> Option<&'a str> {
     let mut words = cell.args.split_whitespace();
     words.find(|word| *word == switch)?;
@@ -310,7 +339,6 @@ fn word_behind<'a>(cell: &'a Cell, switch: &str) -> Option<&'a str> {
 
 const BENCH: &str = include_str!("../../../../grand_central/benches/in_process.rs");
 
-/// What the bench states of the cell a line names: its fields, up to `..Cell::PLAIN`.
 fn bench_fields(cell: &Cell) -> Option<&'static str> {
     let named = format!("name: \"{}\",", word_behind(cell, "--cell")?);
     let (_, rest) = BENCH.split_once(&named)?;
@@ -329,8 +357,6 @@ const AS_STATED: [&str; 7] = [
     "--prepared",
 ];
 
-/// The presets of `shipped` that no pull-request cell of `table` runs as the preset's own
-/// document by a placing call.
 fn presets_with_no_cell<'p>(table: &Table, shipped: &[&'p str]) -> Vec<&'p str> {
     let runs = |cell: &Cell, preset: &str| {
         let mut switches = cell.args.split_whitespace().filter(|w| w.starts_with("--"));
@@ -346,10 +372,9 @@ fn presets_with_no_cell<'p>(table: &Table, shipped: &[&'p str]) -> Vec<&'p str> 
     shipped.iter().copied().filter(has_none).collect()
 }
 
-/// A gate holds the cells that exist: a preset with no cell gets slower unseen.
 #[test]
 fn every_shipped_preset_runs_as_its_own_document_by_a_placing_call() {
-    let presets = include_str!("../../../../grand_central/src/document/spec/presets.rs");
+    let presets = include_str!("../../../../grand_central/src/names.rs");
     let (_, list) = presets
         .split_once("pub const PRESETS")
         .expect("the presets' list");
@@ -378,8 +403,6 @@ fn a_cell_that_changes_its_presets_run_or_takes_the_engines_own_entry_is_no_cell
             ..current.clone()
         }
     };
-    // Each names the bench cell of `power_of_two`: under a shadow, a limit, other models'
-    // bindings, or by the engine's own entry.
     let changed = only(&["shadow-twin", "rate-limit", "bindings-16", "decide-at"]);
     assert_eq!(
         presets_with_no_cell(&changed, &["power_of_two"]),
@@ -399,7 +422,6 @@ fn a_cell_whose_callers_prepare_their_prompts_prepares_the_longer_runs_in_both_r
             assert_eq!(word_behind(cell, "--prepared"), None, "{}", cell.name);
             continue;
         }
-        // Its own lengths: a run's lengths would take the table's place, and not the line's.
         let long = cell.counts.map(|[_, long]| long.to_string());
         assert!(long.is_some(), "{}: its own lengths", cell.name);
         assert_eq!(
@@ -413,8 +435,6 @@ fn a_cell_whose_callers_prepare_their_prompts_prepares_the_longer_runs_in_both_r
     assert_eq!(prepared, ["cache-aware", "cache-aware-held"]);
 }
 
-/// A run asked a pool that a cell's bench refuses would stop mid-way, so the cell states
-/// the pools it runs at. A bench refuses by one of three rules.
 #[test]
 fn a_cell_states_the_sizes_outside_which_its_bench_refuses_a_pool() {
     let table = Table::current().expect("the current table");
@@ -438,6 +458,27 @@ fn a_cell_states_the_sizes_outside_which_its_bench_refuses_a_pool() {
             numbered.then_some(1_024)
         };
         assert_eq!(cell.largest_size.map(u64::from), largest, "{}", cell.name);
+    }
+}
+
+/// A count follows no layout only while the bench compares short strings by its own routine.
+/// `tests/test_layout.py` reads a built bench, and this the source every build takes.
+#[test]
+fn the_in_process_bench_defines_its_own_compare_of_short_strings() {
+    let loaded = concat!(
+        "#[cfg(all(\n",
+        "    target_os = \"linux\",\n",
+        "    target_env = \"gnu\",\n",
+        "    not(target_feature = \"crt-static\")\n",
+        "))]\n",
+        "#[path = \"common/short_compare.rs\"]\n",
+        "mod short_compare;",
+    );
+    assert!(BENCH.contains(loaded));
+    let routine = include_str!("../../../../grand_central/benches/common/short_compare.rs");
+    for name in ["memcmp", "bcmp"] {
+        let defined = format!("#[no_mangle]\nunsafe extern \"C\" fn {name}(");
+        assert!(routine.contains(&defined), "{name}");
     }
 }
 
@@ -507,8 +548,6 @@ fn a_run_that_names_no_cell_is_the_whole_run_of_the_pull_request_set() {
     ];
     let parsed = Table::parse(&table(&cells.concat())).unwrap();
     let long = || vec!["long".to_string()];
-    // What a run names, what it asks for, and the cells it reads. A run that asks for
-    // no name also reads every cell the head's table dropped.
     let cases = [
         (None, vec![], vec![], ["plain", "turn"]),
         (
@@ -558,8 +597,6 @@ fn the_base_alone_reads_only_the_cells_the_head_leaves_out() {
             nightly("y", ""),
         ]
     };
-    // What the head changed, the base's cells, the head's, the cells a run names, the
-    // cells both sides read, and the cells the base alone reads.
     let cases = [
         (
             "moved a gated cell to the nightly set",
@@ -896,7 +933,6 @@ fn the_search_propagates_common_controls_and_never_branches_on_leaves() {
     let chain: Vec<_> = (0..=30).map(|i| format!("z{i}")).collect();
     let leaves: Vec<_> = (0..30).map(|i| format!("a{i}")).collect();
     let moved: CellNames<'_> = chain.iter().chain(&leaves).map(String::as_str).collect();
-    // Each base path reaches a leaf through a nightly control, except the last which reaches z0.
     for (back_to, walks_per_cell) in [(0, 4), (1, 6)] {
         let limit = walks_per_cell * moved.len();
         let calls = Counter::new(0);
@@ -930,7 +966,6 @@ fn the_search_propagates_common_controls_and_never_branches_on_leaves() {
 
 #[test]
 fn excluding_a_control_rules_out_comparisons_on_either_side_before_branching() {
-    // Rows give each cell's shared and base-only paths to moved controls. Prefixes vary search order.
     let shared_needs_b = [
         ("b", None, "a"),
         ("p", Some("b"), "q"),
@@ -991,7 +1026,6 @@ fn excluding_a_control_rules_out_comparisons_on_either_side_before_branching() {
 
 #[test]
 fn a_search_past_its_bound_stops_and_names_its_group() {
-    // Rows give each cell's shared and base-only paths to moved controls.
     let chain = |pairs: usize| {
         let named = |name: &str| Some(name.to_string());
         let mut rows = vec![
@@ -1158,7 +1192,6 @@ fn a_table_is_refused_by_what_is_wrong_in_it() {
         ),
         (table(&plain).replace("[8, 64]", "[]"), "sizes"),
         (table(&plain).replace("[8, 64]", "[8, 8]"), "none twice"),
-        // A cell runs at every size of its table.
         (
             table(&cell("plain", LINE, "smallest_size = 9")),
             "cell plain runs at 9 workers at the least, not at 8",
@@ -1198,13 +1231,10 @@ fn a_named_cell_brings_the_cell_it_is_read_beside() {
         cells.into_iter().map(|cell| cell.name.clone()).collect()
     };
     assert_eq!(names(&[]), ["plain", "turn", "eviction", "sessions"]);
-    // A control's control comes too, and the table's order stays.
     assert_eq!(names(&["eviction"]), ["plain", "turn", "eviction"]);
     assert_eq!(names(&["sessions", "turn"]), ["plain", "turn", "sessions"]);
     let error = table.plan(&table, &["absent".to_string()]).unwrap_err();
     assert!(format!("{error:#}").contains("plain, turn, eviction, sessions"));
-    // A cell runs by its own two lengths where it has them. The lengths a run is asked
-    // take the table's place, and no cell's own.
     let (plain, sessions) = (
         table.cell("plain").unwrap(),
         table.cell("sessions").unwrap(),
@@ -1215,8 +1245,6 @@ fn a_named_cell_brings_the_cell_it_is_read_beside() {
     assert_eq!(table.counts_of(sessions, Some([10, 20])), [1000, 3000]);
 }
 
-/// The text of a bench target's sources under `dir`: the file of the target's name,
-/// and every file of a folder of that name.
 fn sources(dir: &Path, bench: &str, inside: bool, text: &mut String) {
     for entry in fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -1231,7 +1259,6 @@ fn sources(dir: &Path, bench: &str, inside: bool, text: &mut String) {
     }
 }
 
-/// This checks names. Only a run can check values and combinations.
 #[test]
 fn every_switch_of_a_line_is_one_its_bench_program_reads() {
     let table = Table::current().expect("the current table");
@@ -1276,7 +1303,6 @@ fn every_switch_of_a_line_is_one_its_bench_program_reads() {
     }
 }
 
-/// The files under `dir`, at any depth, whose text holds `text`, in order.
 fn files_saying(dir: &Path, text: &str) -> Vec<String> {
     let mut files = Vec::new();
     for entry in fs::read_dir(dir).unwrap() {
@@ -1291,7 +1317,6 @@ fn files_saying(dir: &Path, text: &str) -> Vec<String> {
     files
 }
 
-/// Counted and clock runs share the same output for limits and tenants.
 #[test]
 fn the_tenants_word_is_said_by_the_file_of_the_limits_words() {
     let benches = Path::new(env!("CARGO_MANIFEST_DIR")).join("../grand_central/benches");
@@ -1430,20 +1455,16 @@ fn has_capacity_shares_and_all_full_extend_their_control_lines() {
     assert_eq!(all_full.line(64, 100), expected);
 }
 
-/// The bench's mix of a turn's number into its seed, letter for letter.
 fn mix(mut value: u64) -> u64 {
     value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     value ^ (value >> 31)
 }
 
-/// Both lengths must reach every key even on a base that warmed only a sample.
 #[test]
 fn the_sessions_cell_runs_past_the_last_first_request_of_an_older_bench() {
     const SESSIONS: usize = 4_096;
     const CALLER_WARM: u64 = 256;
-    // This replay is of the bench as its source stands: its mix, its sessions, the
-    // seed of a caller's turn, and the untimed turns of the list and of a caller.
     let benches = Path::new(env!("CARGO_MANIFEST_DIR")).join("../grand_central/benches");
     let mut source = String::new();
     sources(&benches, "in_process", false, &mut source);
@@ -1462,8 +1483,6 @@ fn the_sessions_cell_runs_past_the_last_first_request_of_an_older_bench() {
     for letters in letters {
         assert!(source.contains(letters), "the bench has no `{letters}`");
     }
-    // The first caller's turn `at` takes the seed `mix(at)`, and so did the list's
-    // untimed request `at`: the keys are met in the order of the turns.
     let mut met = vec![false; SESSIONS];
     let (mut left, mut turns, mut ahead) = (SESSIONS, 0_u64, 0);
     while left > 0 {
@@ -1480,8 +1499,7 @@ fn the_sessions_cell_runs_past_the_last_first_request_of_an_older_bench() {
     let table = Table::current().expect("the current table");
     let sessions = table.cell("sessions").unwrap();
     assert!(sessions.args.contains("--callers 1 ") && !sessions.args.contains("--new-keys"));
-    // At the table's sizes the list's untimed requests are those 4,096: eight a worker
-    // is no more.
+    // At the table's sizes the list's untimed requests are those 4,096: eight a worker is no more.
     assert!(table.sizes.iter().all(|&workers| workers * 8 <= 4_096));
     for asked in [None, Some([100, 200])] {
         let shorter = table.counts_of(sessions, asked)[0];

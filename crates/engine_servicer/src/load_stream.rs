@@ -1,31 +1,11 @@
-//! The records-only stream of `SubscribeKvEvents` with `loads_only`: the servicer's load record
-//! for every data-parallel rank, sent when it moves, and nothing else.
-//!
-//! Served from the servicer's own `GetLoads` bookkeeping ([`RankLoads`] through
-//! [`LoadFromState`]), with no KV-event relay: an engine with events off still streams its load.
-//!
-//! - Every batch is `load_only`, numbered 0 (no sequence to repeat; the subscriber admits
-//!   nothing), stamped with its rank, and carries the record with its telemetry.
-//! - Each rank has its own clock: its record goes out when it changed ([`RankClock::due`]) or
-//!   when its heartbeat is due (`heartbeat_interval`; `heartbeat_backoff` after two unchanged
-//!   heartbeats), so a quiet rank keeps reporting while another is busy.
-//!
-//! Records are read when a write bumps the servicer's [`LoadSignal`], not on a timer: every write
-//! that may move a record does (the engine client's dispatches, routed batches and releases; the
-//! load tracker's writes; the connect). Two reads are at least `min_gap` apart, so the writes of a
-//! gap are one read and a change waits at most that long.
-//!
-//! Figures that move with time alone are also read when they would move:
-//! - engine silence, at each whole second it crosses (the unit
-//!   [`load_changed`](crate::kv_events::load_changed) compares it in);
-//! - generation throughput, every `load_tick` while tokens are in its window;
-//! - a heartbeat, when due.
-//!
-//! The prefill capacity, which forgets a sample a minute after it, goes out with the next write or
-//! heartbeat. A rank with nothing in motion is read on a write or at its heartbeat only. A source
-//! whose writes bump no signal (the SGLang encoder's admission ledger) is read every `load_tick`.
+//! The records-only `SubscribeKvEvents` stream with `loads_only`: each rank's load record, read
+//! when a write bumps the servicer's [`LoadSignal`] or a heartbeat or time-moved figure is due.
 
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+    time::Duration,
+};
 
 use engine_zmq_client::LoadSignal;
 use futures::stream;
@@ -35,22 +15,17 @@ use tonic::Status;
 
 use crate::{
     kv_events::{
-        unix_seconds, LoadFromState, LoadSource, RankClock, RankLoads, DEFAULT_HEARTBEAT_BACKOFF,
-        DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_LOAD_TICK,
+        add_queue_age, unix_seconds, LoadFromState, LoadSample, LoadSource, RankClock, RankLoads,
+        DEFAULT_HEARTBEAT_BACKOFF, DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_LOAD_TICK,
     },
     BoxStream,
 };
 
-/// About one scheduler step: a busy rank sends at most fifty records a second.
 pub(crate) const DEFAULT_MIN_GAP: Duration = Duration::from_millis(20);
 
-/// When a rank's record is read: at most once per `min_gap`, after a write or when a figure
-/// that moves with time would have moved, and at least at its heartbeat.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cadence {
     pub(crate) min_gap: Duration,
-    /// How often a record whose generation throughput holds tokens, and a source with no
-    /// signal, is read again with no write.
     pub(crate) load_tick: Duration,
     pub(crate) heartbeat_interval: Duration,
     pub(crate) heartbeat_backoff: Duration,
@@ -67,26 +42,34 @@ impl Default for Cadence {
     }
 }
 
-/// Where the stream reads: the record of each rank and how many ranks the servicer serves now
-/// (0 once the servicer is gone, which ends the stream).
+/// Leaving `ranks` empty means the servicer is gone, which ends the stream.
 pub(crate) trait RankedLoads: Send + Sync {
-    fn rank_count(&self) -> usize;
+    fn rank_ids(&self, ranks: &mut Vec<i32>);
     fn rank_record(&self, rank: i32) -> Option<common::EngineLoad>;
+    /// `sampled_at` and `measured_at` are `None` for unreported placeholders.
+    fn rank_sample(&self, rank: i32) -> Option<LoadSample> {
+        self.rank_record(rank).map(LoadSample::measured_now)
+    }
 }
 
 impl<S: RankLoads> RankedLoads for LoadFromState<S> {
-    fn rank_count(&self) -> usize {
-        self.0.upgrade().map_or(0, |state| state.rank_count())
+    fn rank_ids(&self, ranks: &mut Vec<i32>) {
+        if let Some(state) = self.0.upgrade() {
+            ranks.extend_from_slice(&state.managed_ranks());
+        }
     }
 
     fn rank_record(&self, rank: i32) -> Option<common::EngineLoad> {
         LoadSource::load(self, Some(rank))
     }
+
+    fn rank_sample(&self, rank: i32) -> Option<LoadSample> {
+        LoadSource::load_sample(self, Some(rank))
+    }
 }
 
-/// When `record` moves with time alone: its engine silence at the next whole second, its
-/// generation throughput `load_tick` from `now` while tokens are in the window; `None` if at rest.
 fn moves_by(record: &common::EngineLoad, now: Instant, load_tick: Duration) -> Option<Instant> {
+    // Whole seconds: the unit `load_changed` compares engine silence in.
     let silence = record
         .engine_silence_ms
         .map(|ms| now + Duration::from_millis(u64::from(1_000 - ms % 1_000)));
@@ -99,16 +82,11 @@ struct LoadRecordStream {
     /// Bumped at every write that may move a record; `None`: read every `load_tick`.
     signal: Option<LoadSignal>,
     cadence: Cadence,
-    ranks: Vec<RankClock>,
-    /// The batches a read found due, sent one per poll.
-    pending: VecDeque<common::KvEventBatch>,
-    /// When the records were last read and the signal's count before that read; `None` before
-    /// the first read.
+    rank_ids: Vec<i32>,
+    ranks: BTreeMap<i32, RankClock>,
+    pending: VecDeque<(common::KvEventBatch, Option<Instant>)>,
     last_read: Option<(Instant, u64)>,
-    /// The latest the next read waits with no write: the earliest of the ranks' heartbeats and
-    /// the instants their figures move with time.
     read_by: Instant,
-    /// Records sent on this stream (`EngineLoad.sample`).
     sample: u64,
 }
 
@@ -118,7 +96,8 @@ impl LoadRecordStream {
             source,
             signal,
             cadence,
-            ranks: Vec::new(),
+            rank_ids: Vec::new(),
+            ranks: BTreeMap::new(),
             pending: VecDeque::new(),
             last_read: None,
             read_by: Instant::now(),
@@ -126,15 +105,15 @@ impl LoadRecordStream {
         }
     }
 
-    /// Queue the record of every rank that moved or whose heartbeat is due at `now`, and set
-    /// `read_by`; `false` once the servicer is gone.
+    /// Returns `false` once the servicer is gone.
     fn collect_due(&mut self, now: Instant) -> bool {
-        let count = self.source.rank_count();
-        if count == 0 {
+        self.rank_ids.clear();
+        self.source.rank_ids(&mut self.rank_ids);
+        if self.rank_ids.is_empty() {
             return false;
         }
-        self.ranks.truncate(count);
-        self.ranks.resize_with(count, RankClock::new);
+        let rank_ids = &self.rank_ids;
+        self.ranks.retain(|rank, _| rank_ids.contains(rank));
         let Cadence {
             load_tick,
             heartbeat_interval,
@@ -149,27 +128,30 @@ impl LoadRecordStream {
             } else {
                 load_tick
             };
-        for (index, clock) in self.ranks.iter_mut().enumerate() {
-            let rank = i32::try_from(index).unwrap_or(i32::MAX);
-            let Some(mut record) = self.source.rank_record(rank) else {
+        for &rank in rank_ids {
+            let clock = self.ranks.entry(rank).or_insert_with(RankClock::new);
+            let Some(sample) = self.source.rank_sample(rank) else {
                 continue;
             };
+            let (mut record, sampled_at) = (sample.record, sample.sampled_at);
             if let Some(at) = moves_by(&record, now, load_tick) {
                 read_by = read_by.min(at);
             }
-            if clock.due(&record, now, heartbeat_interval, heartbeat_backoff) {
+            let (interval, backoff) = (heartbeat_interval, heartbeat_backoff);
+            if clock.due(&record, sampled_at, now, interval, backoff) {
                 self.sample += 1;
                 record.sample = self.sample;
                 record.load_only = true;
-                clock.sent(&record, now);
-                self.pending.push_back(common::KvEventBatch {
+                clock.sent(&record, sampled_at, now);
+                let batch = common::KvEventBatch {
                     sequence_number: 0,
                     timestamp: unix_seconds(),
                     events: Vec::new(),
                     dp_rank: Some(rank),
                     snapshot: None,
                     load: Some(record),
-                });
+                };
+                self.pending.push_back((batch, sample.measured_at));
             }
             if let Some(at) = clock.heartbeat_at(heartbeat_interval, heartbeat_backoff) {
                 read_by = read_by.min(at);
@@ -181,7 +163,8 @@ impl LoadRecordStream {
 
     async fn next(&mut self) -> Option<common::KvEventBatch> {
         loop {
-            if let Some(batch) = self.pending.pop_front() {
+            if let Some((mut batch, measured_at)) = self.pending.pop_front() {
+                add_queue_age(&mut batch, measured_at);
                 return Some(batch);
             }
             if let Some((read_at, seen)) = self.last_read {
@@ -209,8 +192,6 @@ impl LoadRecordStream {
     }
 }
 
-/// The records-only stream over `source`, read when `signal` says a record may have moved
-/// (every `load_tick` without one), at `cadence`.
 pub(crate) fn load_records(
     source: Arc<dyn RankedLoads>,
     signal: Option<LoadSignal>,
@@ -225,7 +206,6 @@ pub(crate) fn load_records(
     }))
 }
 
-/// [`load_records`] of a servicer state, read when the engine link's load signal moves.
 pub(crate) fn load_records_of<S: RankLoads + 'static>(
     state: &Arc<S>,
 ) -> BoxStream<common::KvEventBatch> {

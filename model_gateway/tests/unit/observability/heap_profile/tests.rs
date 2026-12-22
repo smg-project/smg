@@ -1,7 +1,6 @@
 use super::*;
 use crate::middleware::test_support::text_of;
 
-/// Each refusal names its remedy: the feature, the flag, the conf.
 #[tokio::test]
 async fn every_refusal_names_its_remedy() {
     for (outcome, status, remedy) in [

@@ -71,7 +71,7 @@ class Workloads(unittest.TestCase):
             setup = rebuild.split("let decide", 1)[0]
             self.assertIn("set_registry(", setup)
         with self.subTest(step="list"):
-            self.assertIn("published(workers)", rebuild)
+            self.assertIn("published_with(workers, host.list.summary().cloned())", rebuild)
             self.assertNotIn("host.place(", rebuild)
             self.assertEqual(rebuild.count(".place("), 1)
         with self.subTest(step="catalog"):
@@ -132,6 +132,29 @@ class Workloads(unittest.TestCase):
                 keys = [mix(turn) % tenants for turn in range(long + CALLER_WARM)]
                 added = len(set(keys)) - len(set(keys[: short + CALLER_WARM]))
                 self.assertEqual(added, long - short)
+
+    def test_planted_strings_are_allocated_after_validation_and_not_while_parsing(self):
+        source = BENCH.with_suffix(".rs").read_text()
+        parse = source.split("fn run() -> Run {", 1)[1].split("\n}\n", 1)[0]
+        main = source.split("fn main() {", 1)[1]
+        first_dispatch = min(main.index(f"{kind}::runs(&run)") for kind in ("pair", "encode"))
+        self.assertNotIn("plant()", parse)
+        self.assertIn("plant();", main[main.index("threads::fits(&run)") : first_dispatch])
+
+    def test_session_affinity_pinned_republishes_after_apply_and_pins_forever(self):
+        source = BENCH.with_suffix(".rs").read_text()
+        main = source.split("fn main() {", 1)[1]
+        self.assertNotIn('"session_affinity_pinned"', main)
+        self.assertIn("run.cell.seeds", main)
+        seed_fn = source.split("fn seed_pinned_sessions(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("mut host: Host", seed_fn)
+        after_apply = seed_fn.split(".apply(", 1)[1]
+        republish = "published_with(workers, host.list.summary().cloned())"
+        self.assertIn(republish, after_apply)
+        self.assertIn("SessionExpiry::Never", after_apply)
+        self.assertLess(after_apply.index(republish), after_apply.index(".place("))
+        seed_spec = source.split("fn session_affinity_seed(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("ttl_s = u32::MAX", seed_spec)
 
 
 @unittest.skipUnless("IN_PROCESS" in os.environ, "requires the in_process benchmark")
@@ -394,6 +417,21 @@ class InProcess(unittest.TestCase):
                     "--tenants", "1", "--entry", "place", "--limit", "tenant", "--cell", name
                 )
 
+    def test_planted_strings_leave_a_counted_run_as_it_is_and_a_clock_run_refuses_them(self):
+        for name in ("power_of_two", *CUSTOM_LOOPS):
+            with self.subTest(cell=name):
+                run = self.bench("--planted", "13", "--cell", name)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIn("planted=13", run.stdout.split())
+                self.assertIn("decisions=2", run.stdout.split())
+        self.refuses("--planted", "13", "--cell", "power_of_two", "--seconds", "1")
+        cleared = self.bench(
+            "--planted", "13", "--planted", "0", "--cell", "power_of_two", "--seconds", "1"
+        )
+        self.assertEqual(cleared.returncode, 0, cleared.stderr)
+        self.assertIn("seconds=1", cleared.stdout.split())
+        self.assertFalse(any(word.startswith("planted=") for word in cleared.stdout.split()))
+
     def test_pair_decode_later_rejects_unexercised_switches(self):
         for switch, value, extra in [
             ("--admission", "held", ""),
@@ -538,6 +576,15 @@ class InProcess(unittest.TestCase):
                     else:
                         self.assertNotEqual(run.returncode, 0, run.stdout)
                         self.assertNotIn("decisions=", run.stdout)
+
+    def test_session_affinity_pinned_scores_seeded_pins_and_refuses_new_keys(self):
+        run = self.bench("--cell", "session_affinity_pinned", "--entry", "place_keyed")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("decisions=2", run.stdout.split())
+        self.assertIn("entry=place_keyed", run.stdout.split())
+        self.refuses(
+            "--new-keys", "1", "--cell", "session_affinity_pinned", "--entry", "place_keyed"
+        )
 
 
 if __name__ == "__main__":

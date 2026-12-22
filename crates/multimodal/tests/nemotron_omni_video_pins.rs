@@ -1,12 +1,10 @@
-//! Per-thread allocation pins for Nemotron-H Omni video validation and scratch reuse.
-//! Runs in its own test binary so process-wide pools never race with other crate tests.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
 
 use std::mem::size_of;
 
-use common::counting_alloc::{Counting, OWN};
+use common::counting_alloc::{counted, Counting};
 use llm_multimodal::{
     configure_parallelism,
     encoder_inputs::ModelSpecificValue,
@@ -21,13 +19,6 @@ use llm_multimodal::{
 
 #[global_allocator]
 static GLOBAL: Counting = Counting;
-
-fn counted<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
-    let [calls, bytes, _] = OWN.get();
-    let out = f();
-    let [calls_after, bytes_after, _] = OWN.get();
-    (out, bytes_after - bytes, calls_after - calls)
-}
 
 fn pattern_rgb(width: usize, height: usize, seed: u8) -> Vec<u8> {
     let mut out = Vec::with_capacity(width * height * 3);
@@ -64,8 +55,6 @@ fn assert_shape_refusal<T: std::fmt::Debug>(
     );
 }
 
-/// Hostile unbacked sizes, mismatched frame sizes, and short frames are refused
-/// before reserving clip storage or building resize weights.
 #[test]
 fn hostile_and_mismatched_video_clips_refuse_without_buffer_or_weight_allocations() {
     assert_eq!(
@@ -79,11 +68,12 @@ fn hostile_and_mismatched_video_clips_refuse_without_buffer_or_weight_allocation
     let good = pattern_rgb(64, 48, 1);
     let other = pattern_rgb(48, 32, 2);
 
-    // `EmptyBatch` is a unit error variant with no message String, so 0 B is exact
-    // once a first call has warmed the clip byte limit's `OnceLock` (reading a set
-    // `SMG_VIDEO_MAX_DECODED_BYTES` allocates its value String on first use).
+    // `EmptyBatch` is a unit error variant with no message String, so 0 B is exact once a first
+    // call has warmed the clip byte limit's `OnceLock` (reading a set `SMG_VIDEO_MAX_DECODED_BYTES`
+    // allocates its value String on first use).
     drop(proc.preprocess_video_rgb(&[], &clip));
-    let (empty_res, empty_bytes, _) = counted(|| proc.preprocess_video_rgb(&[], &clip));
+    let (empty_res, empty_count) = counted(|| proc.preprocess_video_rgb(&[], &clip));
+    let empty_bytes = empty_count.bytes;
     assert!(
         matches!(empty_res, Err(TransformError::EmptyBatch)),
         "empty: expected EmptyBatch, got {empty_res:?}"
@@ -166,12 +156,10 @@ fn hostile_and_mismatched_video_clips_refuse_without_buffer_or_weight_allocation
     ];
 
     for (name, frames) in cases {
-        let (res, bytes, _) = counted(|| proc.preprocess_video_rgb(&frames, &clip));
-        assert_shape_refusal(name, res, bytes);
+        let (res, count) = counted(|| proc.preprocess_video_rgb(&frames, &clip));
+        assert_shape_refusal(name, res, count.bytes);
     }
 
-    // Wrapping declared sizes (`usize` wrap and `u32` wrap) across packed and
-    // reference layouts (Square, Patches keep_aspect=false/true), RGB & sampled.
     let b509 = vec![0u8; 509];
     let b175k = vec![0u8; 175_436];
     let wrap_cases: [(&str, u32, u32, &[u8]); 3] = [
@@ -209,13 +197,11 @@ fn hostile_and_mismatched_video_clips_refuse_without_buffer_or_weight_allocation
         }),
     ];
 
-    // Malformed later frames (frame 0 valid) must also refuse before allocating
-    // clip storage or weights in every reference-layout configuration.
     for (name, frames) in &second_frame_cases {
         for (i, rp) in ref_procs.iter().enumerate() {
-            let (res, bytes, _) =
+            let (res, count) =
                 counted(|| rp.preprocess_video_rgb_sampled(frames, &clip, Some(&sampling_2)));
-            assert_shape_refusal(&format!("{name} ref[{i}]"), res, bytes);
+            assert_shape_refusal(&format!("{name} ref[{i}]"), res, count.bytes);
         }
     }
 
@@ -234,28 +220,26 @@ fn hostile_and_mismatched_video_clips_refuse_without_buffer_or_weight_allocation
         ];
         for (entry, res, bytes) in [
             {
-                let (r, b, _) = counted(|| proc.preprocess_video_rgb(&frames, &clip));
-                ("packed/rgb", r, b)
+                let (r, c) = counted(|| proc.preprocess_video_rgb(&frames, &clip));
+                ("packed/rgb", r, c.bytes)
             },
             {
-                let (r, b, _) = counted(|| {
+                let (r, c) = counted(|| {
                     proc.preprocess_video_rgb_sampled(&frames, &clip, Some(&sampling_2))
                 });
-                ("packed/sampled", r, b)
+                ("packed/sampled", r, c.bytes)
             },
         ] {
             assert_shape_refusal(&format!("{name} {entry}"), res, bytes);
         }
         for (i, rp) in ref_procs.iter().enumerate() {
-            let (res, bytes, _) =
+            let (res, count) =
                 counted(|| rp.preprocess_video_rgb_sampled(&frames, &clip, Some(&sampling_2)));
-            assert_shape_refusal(&format!("{name} ref[{i}]"), res, bytes);
+            assert_shape_refusal(&format!("{name} ref[{i}]"), res, count.bytes);
         }
     }
 }
 
-/// Multi-frame packed video clips reuse `TorchAaScratch` across frames instead of
-/// allocating fresh window, band, and strip buffers per frame.
 #[test]
 fn multi_frame_packed_video_reuses_resize_scratch_buffers() {
     assert_eq!(
@@ -275,7 +259,6 @@ fn multi_frame_packed_video_reuses_resize_scratch_buffers() {
         })
         .collect();
 
-    // Warm once on this thread and derive the planned output grid from the clip.
     let warm = proc.preprocess_video_rgb(&refs[..1], &clip).unwrap();
     let grid_val = warm.model_specific.get("video_grid_thw");
     assert!(
@@ -289,8 +272,6 @@ fn multi_frame_packed_video_reuses_resize_scratch_buffers() {
     let expected_shape = warm.encoder_input.shape().to_vec();
     drop(warm);
 
-    // Build a kept-grid frame of the same output dimensions (no resize, same metadata
-    // and output tensor) to separate resize allocations from unrelated post-resize work.
     let kept_raw = pattern_rgb(out_w, out_h, 9);
     let kept_ref = [RgbFrameRef {
         width: out_w as u32,
@@ -298,19 +279,19 @@ fn multi_frame_packed_video_reuses_resize_scratch_buffers() {
         data: &kept_raw,
     }];
     drop(proc.preprocess_video_rgb(&kept_ref, &clip).unwrap());
-    let (r_kept, bytes_kept, calls_kept) =
-        counted(|| proc.preprocess_video_rgb(&kept_ref, &clip).unwrap());
+    let (r_kept, kept_count) = counted(|| proc.preprocess_video_rgb(&kept_ref, &clip).unwrap());
+    let (bytes_kept, calls_kept) = (kept_count.bytes, kept_count.calls);
     assert_eq!(r_kept.encoder_input.shape(), expected_shape.as_slice());
     drop(r_kept);
 
-    let (r1, bytes_1, calls_1) = counted(|| proc.preprocess_video_rgb(&refs[..1], &clip).unwrap());
+    let (r1, c1) = counted(|| proc.preprocess_video_rgb(&refs[..1], &clip).unwrap());
+    let (bytes_1, calls_1) = (c1.bytes, c1.calls);
     assert_eq!(r1.encoder_input.shape(), expected_shape.as_slice());
     drop(r1);
-    let (r4, _, calls_4) = counted(|| proc.preprocess_video_rgb(&refs[..4], &clip).unwrap());
+    let (r4, c4) = counted(|| proc.preprocess_video_rgb(&refs[..4], &clip).unwrap());
+    let calls_4 = c4.calls;
     drop(r4);
 
-    // A resized frame must allocate at least one 16-row f32 strip buffer (plus weights
-    // and workspace) beyond a same-output kept-grid frame on this thread.
     let strip_bytes = 16 * out_w * 3 * size_of::<f32>();
     assert!(
         bytes_1 >= bytes_kept + strip_bytes,

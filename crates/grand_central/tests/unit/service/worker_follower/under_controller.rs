@@ -1,7 +1,3 @@
-//! The cell a keeper hands its host ([`LinkKeeper::under_controller`]):
-//! what the host's requests ask the controller through, emptied where the
-//! keeper stops and where it is dropped.
-
 use std::{
     net::{Ipv4Addr, SocketAddr},
     pin::pin,
@@ -25,8 +21,6 @@ use crate::{
     worker_host::{Members, Objects},
 };
 
-/// A keeper under `settings` over a store and a holder of its own, the cell
-/// it hands for that holder, and the holder.
 fn asked_through(
     settings: WorkerFollowerSettings,
 ) -> (
@@ -41,8 +35,6 @@ fn asked_through(
     (keeper, cell, objects)
 }
 
-/// The seconds `engine`'s page tells that its host has had no session with a
-/// controller.
 fn without_controller(engine: &InProcess) -> Option<f64> {
     let mut page = String::new();
     engine.render_series(&mut page);
@@ -52,7 +44,6 @@ fn without_controller(engine: &InProcess) -> Option<f64> {
     row.map(|seconds| seconds.parse().expect("a gauge's seconds"))
 }
 
-/// An address nobody listens at, and the socket that keeps it.
 fn nobody() -> (SocketAddr, TcpSocket) {
     let socket = TcpSocket::new_v4().unwrap();
     socket
@@ -61,15 +52,6 @@ fn nobody() -> (SocketAddr, TcpSocket) {
     (socket.local_addr().unwrap(), socket)
 }
 
-/// A keeper's stop empties its cell ahead of the reader and the task:
-/// while the stop still waits for a push in the reader's hand, an ask
-/// finds no cell. A request that took its own ahead of the stop keeps the
-/// keeper's link. So the session stands behind the stop and carries the
-/// answer to that push, and it ends where that request lets go.
-///
-/// The engine's page follows that session, not the keeper's task: behind
-/// the stop it still reads 0 seconds with no controller, and it counts
-/// from where the request lets go.
 #[tokio::test]
 async fn a_stop_empties_the_cell_first_and_a_request_that_took_its_own_keeps_the_session() {
     let file = spec_file(RANDOM);
@@ -84,7 +66,6 @@ async fn a_stop_empties_the_cell_first_and_a_request_that_took_its_own_keeps_the
         StageRegistry::builtin(),
         Vec::new(),
         move |_, spec| {
-            // The function says that it runs, and waits for the case's word.
             let _ = entered.send(());
             let _ = released.recv();
             engine.apply(spec)
@@ -95,7 +76,6 @@ async fn a_stop_empties_the_cell_first_and_a_request_that_took_its_own_keeps_the
         .expect("the push reaches the host's function")
         .expect("the reader holds the function");
 
-    // A request takes what it asks through ahead of the stop.
     let own = cell.get().expect("the cell holds what a request asks");
     assert!(Arc::ptr_eq(&own.objects, &objects), "the host's holder");
     assert!(own.link.stands(), "the keeper's link, on its session");
@@ -113,8 +93,6 @@ async fn a_stop_empties_the_cell_first_and_a_request_that_took_its_own_keeps_the
         .await
         .expect("the stop returns behind the push");
 
-    // The request's own clone of the link holds the session: the answer
-    // to the push rides it, and the controller lists the gateway.
     answers(&mut controller, "the answer to the push in hand", |acks| {
         acks == [taken()]
     })
@@ -129,8 +107,6 @@ async fn a_stop_empties_the_cell_first_and_a_request_that_took_its_own_keeps_the
     controller.stop().await;
 }
 
-/// A stopped keeper's session, held by a request, ends behind the welcome
-/// of a second keeper on the same engine: the page still reads 0 seconds.
 #[tokio::test]
 async fn a_stopped_keepers_late_session_end_does_not_mark_its_replacement_away() {
     let engine = engine_under(LEAST_LOAD);
@@ -159,8 +135,6 @@ async fn a_stopped_keepers_late_session_end_does_not_mark_its_replacement_away()
     until("the seconds from the newer session's end", counts).await;
 }
 
-/// A cell does not outlive its keeper: a keeper dropped unstopped empties
-/// its cell with no wait, and a clone of the cell reads the same.
 #[tokio::test]
 async fn a_keeper_dropped_unstopped_empties_its_cell() {
     let (address, _kept) = nobody();
@@ -172,8 +146,6 @@ async fn a_keeper_dropped_unstopped_empties_its_cell() {
     assert!(cell.get().is_none() && clone.get().is_none());
 }
 
-/// Each call hands a cell of its own, with the holder it was called with,
-/// and the keeper's stop empties both.
 #[tokio::test]
 async fn a_second_call_hands_a_cell_of_its_own_and_the_stop_empties_both() {
     let (address, _kept) = nobody();
@@ -191,8 +163,6 @@ async fn a_second_call_hands_a_cell_of_its_own_and_the_stop_empties_both() {
     assert!(first.get().is_none() && second.get().is_none());
 }
 
-/// The keeper and its cell stay values a host shares across its threads:
-/// what empties a cell is held as a function that crosses them.
 #[test]
 fn a_keeper_and_its_cell_are_shared_across_threads() {
     fn shared<T: Send + Sync>() {}

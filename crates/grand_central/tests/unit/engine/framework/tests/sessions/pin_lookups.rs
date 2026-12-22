@@ -1,6 +1,3 @@
-//! A session pin is found through the pool's index of places in O(1), at any pool size and across
-//! list generations, narrowed pools and a pair's sides.
-
 use super::*;
 
 fn places_of(pool: &[Candidate]) -> FxHashMap<WorkerId, u32> {
@@ -70,7 +67,6 @@ fn place_keyed_indexed(
     target
 }
 
-/// Indexed pin lookup resolves without scanning `kept_where` at 8 and 512 workers, including partial kept sets and places.
 #[test]
 fn a_pin_lookup_with_a_pool_index_does_not_scan_at_8_or_512_workers() {
     for size in [8u32, 512u32] {
@@ -84,7 +80,6 @@ fn a_pin_lookup_with_a_pool_index_does_not_scan_at_8_or_512_workers() {
         assert_eq!(pinned.position, size - 1);
         pool[last].in_flight = 9;
 
-        // All rows kept (O(1) whole-pool membership path).
         let _ = take_kept_where_tested();
         let hit = decide_keyed_indexed(&engine, &pool, &places, 1, 77, 20, &Constraints::default());
         let pick = hit.pick().expect("pinned pick");
@@ -92,7 +87,6 @@ fn a_pin_lookup_with_a_pool_index_does_not_scan_at_8_or_512_workers() {
         assert_eq!(pick.targets.first().map(|t| t.position), Some(size - 1));
         assert_eq!(take_kept_where_tested(), 0, "all kept at {size} workers");
 
-        // Subset kept (one unhealthy row exercises binary search over ascending kept).
         pool[0].health.healthy = false;
         let _ = take_kept_where_tested();
         let hit = decide_keyed_indexed(&engine, &pool, &places, 1, 77, 30, &Constraints::default());
@@ -107,7 +101,6 @@ fn a_pin_lookup_with_a_pool_index_does_not_scan_at_8_or_512_workers() {
         assert_eq!(take_kept_where_tested(), 0, "subset kept at {size} workers");
         pool[0].health.healthy = true;
 
-        // Places-restricted subset (odd rows include last).
         let allowed: Vec<u32> = (0..size).filter(|i| i % 2 == 1).collect();
         let held = Constraints {
             places: Some(&allowed),
@@ -127,7 +120,6 @@ fn a_pin_lookup_with_a_pool_index_does_not_scan_at_8_or_512_workers() {
     }
 }
 
-/// Leaving workers miss the list's index in O(1) and fall back to failover or fresh placement.
 #[test]
 fn a_pinned_worker_that_left_the_pool_falls_back_in_o1() {
     let engine = session_engine(SessionRule {
@@ -141,7 +133,6 @@ fn a_pinned_worker_that_left_the_pool_falls_back_in_o1() {
     let primary = place_keyed_indexed(&engine, &pool, &places, 1, 91, 10);
     assert_eq!(primary.id, WorkerId(600));
 
-    // Create a failover pin on worker 400 while 500 is briefly down, then restore 500.
     pool[500].health.healthy = false;
     let failover = place_keyed_indexed(&engine, &pool, &places, 1, 91, 20);
     assert_eq!(failover.id, WorkerId(500));
@@ -151,7 +142,6 @@ fn a_pinned_worker_that_left_the_pool_falls_back_in_o1() {
         Some([primary.id, failover.id])
     );
 
-    // Primary leaves the pool: O(1) lookup falls back to failover without scanning.
     let mut without_primary: Vec<Candidate> = pool
         .iter()
         .copied()
@@ -178,7 +168,6 @@ fn a_pinned_worker_that_left_the_pool_falls_back_in_o1() {
     assert_eq!(pick.targets.first().map(|t| t.id), Some(failover.id));
     assert_eq!(take_kept_where_tested(), 0);
 
-    // Failover leaves too: O(1) misses for both pins, fresh placement claims a standing worker.
     without_primary.retain(|c| c.id != failover.id);
     for (i, c) in without_primary.iter_mut().enumerate() {
         c.position = i as u32;
@@ -202,7 +191,6 @@ fn a_pinned_worker_that_left_the_pool_falls_back_in_o1() {
     assert_eq!(take_kept_where_tested(), 0);
 }
 
-/// Unhealthy pinned workers fail the binary-search membership check and fall back cleanly.
 #[test]
 fn an_unhealthy_pinned_worker_falls_back_in_o1() {
     let engine = session_engine(SessionRule {
@@ -222,7 +210,6 @@ fn an_unhealthy_pinned_worker_falls_back_in_o1() {
     assert_eq!(failover.position, 400);
     assert_eq!(take_kept_where_tested(), 0);
 
-    // Primary recovers, then goes unhealthy again: failover is followed in O(1).
     pool[500].health.healthy = true;
     assert_eq!(
         place_keyed_indexed(&engine, &pool, &places, 1, 92, 30).position,
@@ -237,7 +224,6 @@ fn an_unhealthy_pinned_worker_falls_back_in_o1() {
     assert_eq!(pick.targets.first().map(|t| t.position), Some(400));
     assert_eq!(take_kept_where_tested(), 0);
 
-    // Both pins unhealthy: neither is chosen, fresh healthy worker is claimed in O(1).
     pool[400].health.healthy = false;
     pool[12].in_flight = 0;
     let _ = take_kept_where_tested();
@@ -249,7 +235,6 @@ fn an_unhealthy_pinned_worker_falls_back_in_o1() {
     assert_eq!(take_kept_where_tested(), 0);
 }
 
-/// A pin made in one list generation resolves to its worker's new position in the next generation.
 #[test]
 fn a_pinned_worker_in_a_new_list_generation_is_followed_at_its_new_position() {
     let engine = session_engine(SESSIONS);
@@ -260,7 +245,6 @@ fn a_pinned_worker_in_a_new_list_generation_is_followed_at_its_new_position() {
     assert_eq!(pinned.position, 500);
     let pinned_id = pinned.id;
 
-    // Generation 2: shift and replace workers so `pinned_id` sits at 17 and a new worker sits at 500.
     let mut gen2: Vec<Candidate> = (0..512)
         .map(|i| Candidate {
             position: i,
@@ -278,7 +262,6 @@ fn a_pinned_worker_in_a_new_list_generation_is_followed_at_its_new_position() {
     gen2[17].in_flight = 9;
     let places2 = places_of(&gen2);
 
-    // All healthy in generation 2: resolves to new position 17, not 500.
     let _ = take_kept_where_tested();
     let hit = decide_keyed_indexed(&engine, &gen2, &places2, 2, 93, 20, &Constraints::default());
     let pick = hit.pick().expect("pinned in gen2");
@@ -288,7 +271,6 @@ fn a_pinned_worker_in_a_new_list_generation_is_followed_at_its_new_position() {
     assert_eq!(pick.targets.first().map(|t| t.position), Some(17));
     assert_eq!(take_kept_where_tested(), 0);
 
-    // Partial kept set in generation 2 (row 0 unhealthy): binary search still finds row 17 without scanning.
     gen2[0].health.healthy = false;
     let _ = take_kept_where_tested();
     let hit = decide_keyed_indexed(&engine, &gen2, &places2, 2, 93, 30, &Constraints::default());
@@ -297,17 +279,14 @@ fn a_pinned_worker_in_a_new_list_generation_is_followed_at_its_new_position() {
     assert_eq!(pick.targets.first().map(|t| t.position), Some(17));
     assert_eq!(take_kept_where_tested(), 0);
 
-    // A stale map from gen1 cannot misroute to the wrong worker at index 500.
     let hit = decide_keyed_indexed(&engine, &gen2, &places1, 2, 93, 40, &Constraints::default());
     let pick = hit.pick().expect("pinned under stale map");
     assert_eq!(pick.targets.first().map(|t| t.id), Some(pinned_id));
     assert_eq!(pick.targets.first().map(|t| t.position), Some(17));
 }
 
-/// Both the lifted kept-key cap check, Claim::Standing, and indexed respill with a capped alternate resolve without scanning.
 #[test]
 fn claim_standing_and_kept_cap_check_resolve_in_o1() {
-    // 1) Claim::Standing via renamed pin.
     let engine = session_engine(SESSIONS);
     let mut pool: Vec<Candidate> = (0..64).map(|i| candidate(i, 5)).collect();
     pool[60].in_flight = 0;
@@ -321,9 +300,6 @@ fn claim_standing_and_kept_cap_check_resolve_in_o1() {
         new: stands,
     });
     engine.pins_follow(home.id, stands);
-    // `home.id` is still in `pool` while the pin holds `stands`, so lookup misses and
-    // `place` picks `home.id` again; `claim` answers `Claim::Standing(home.id, ..)` and
-    // `at_cap` runs `hand_on`/`respill` (which keeps the single target when the pin wins again).
     pool[60].session_in_flight = SESSIONS.inflight_cap;
     let _ = take_kept_where_tested();
     let handed = decide_keyed_indexed(&engine, &pool, &places, 1, 94, 100, &Constraints::default());
@@ -333,7 +309,6 @@ fn claim_standing_and_kept_cap_check_resolve_in_o1() {
     assert_eq!(pick.targets.first().map(|t| t.position), Some(60));
     assert_eq!(take_kept_where_tested(), 0);
 
-    // 2) KEPT && pins.contains(&first) with inflight_cap != 0.
     let mut kept_engine = session_engine_of(
         Profile {
             name: "kept".into(),
@@ -352,8 +327,6 @@ fn claim_standing_and_kept_cap_check_resolve_in_o1() {
     let places = places_of(&pool);
     let owner = place_keyed_indexed(&kept_engine, &pool, &places, 1, 95, 10);
     assert_eq!(owner.position, 60);
-    // Owner is overloaded and at cap: unlifted pass filters it out, lifted pass picks it again,
-    // cap check triggers hand_on/respill onto an un-overloaded worker under cap.
     pool[60].health.overloaded = true;
     pool[60].session_in_flight = SESSIONS.inflight_cap;
     pool[10].in_flight = 1;
@@ -372,7 +345,6 @@ fn claim_standing_and_kept_cap_check_resolve_in_o1() {
     assert_eq!(pick.targets.first().map(|t| t.position), Some(10));
     assert_eq!(take_kept_where_tested(), 0);
 
-    // 3) Indexed respill drops a capped alternate directly from `candidates[row]`.
     let respill_engine = session_engine(SESSIONS);
     let mut pool: Vec<Candidate> = (0..64).map(|i| candidate(i, 5)).collect();
     pool[60].in_flight = 0;
@@ -404,7 +376,6 @@ fn claim_standing_and_kept_cap_check_resolve_in_o1() {
     assert_eq!(take_kept_where_tested(), 0);
 }
 
-/// Duplicate worker ids leave the map empty and fall back to exact scan behavior.
 #[test]
 fn a_pool_with_duplicate_worker_ids_keeps_exact_pin_behavior() {
     let engine = session_engine(SESSIONS);
@@ -421,7 +392,6 @@ fn a_pool_with_duplicate_worker_ids_keeps_exact_pin_behavior() {
     assert_eq!(pick.targets.first().map(|t| t.position), Some(1));
 }
 
-/// Pin lookup on a full-path InProcess binding stays O(1) at 8 and 512 workers and across list generations.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_full_path_session_pin_lookup_does_not_grow_with_pool_size() {
@@ -498,7 +468,6 @@ fn a_full_path_session_pin_lookup_does_not_grow_with_pool_size() {
         assert_eq!(placement.id(), last_id);
         let tested = take_kept_where_tested();
 
-        // New list generation: remove worker 0 so the pinned worker moves to index `workers_count - 2`.
         let shifted: Vec<Arc<dyn Worker>> = workers[1..].to_vec();
         let list2 = PublishedList::new(shifted.into());
         let _ = take_kept_where_tested();
@@ -518,14 +487,12 @@ fn a_full_path_session_pin_lookup_does_not_grow_with_pool_size() {
     assert_eq!(at_512, 0, "expected no kept_where scan at 512 workers");
 }
 
-/// Narrowed pools resolve pinned rows via binary search over ascending `buf.kept` without scanning.
 #[test]
 fn a_narrowed_pool_resolves_pinned_rows_by_binary_search_without_scanning() {
     let engine = session_engine(SESSIONS);
     let mut pool: Vec<Candidate> = (0..512).map(|i| candidate(i, 5)).collect();
     let places = places_of(&pool);
 
-    // Pin workers at the front (0), middle (252), back (511), and an excluded slot (13).
     for &(key, pos) in &[(101u64, 0usize), (102, 252), (103, 511), (104, 13)] {
         pool[pos].in_flight = 0;
         let placed = place_keyed_indexed(&engine, &pool, &places, 1, key, 10);
@@ -533,7 +500,6 @@ fn a_narrowed_pool_resolves_pinned_rows_by_binary_search_without_scanning() {
         pool[pos].in_flight = 5;
     }
 
-    // Narrow via health filter to multiples of 7 plus 511 (75 kept rows of 512).
     for (i, c) in pool.iter_mut().enumerate() {
         c.health.healthy = i.is_multiple_of(7) || i == 511;
     }
@@ -547,7 +513,6 @@ fn a_narrowed_pool_resolves_pinned_rows_by_binary_search_without_scanning() {
         assert_eq!(take_kept_where_tested(), 0);
     }
 
-    // Filtered-out pin (13) misses binary search and claims a healthy row without scanning.
     pool[7].in_flight = 0;
     let _ = take_kept_where_tested();
     let miss = decide_keyed_indexed(&engine, &pool, &places, 1, 104, 20, &Constraints::default());
@@ -556,7 +521,6 @@ fn a_narrowed_pool_resolves_pinned_rows_by_binary_search_without_scanning() {
     assert_eq!(pick.session_verdict, SessionVerdict::Claimed(pool[7].id));
     assert_eq!(take_kept_where_tested(), 0);
 
-    // Narrow further via `Constraints::places` (`open_held` / `keep_held` path).
     let subset = [0u32, 252, 511];
     let held = Constraints {
         places: Some(&subset),
@@ -572,7 +536,6 @@ fn a_narrowed_pool_resolves_pinned_rows_by_binary_search_without_scanning() {
     }
 }
 
-/// A narrowing picker that permutes `buf.kept` must not break the `Claim::Standing` lookup.
 #[test]
 fn a_narrowing_picker_reordering_kept_preserves_claim_standing() {
     let engine = session_engine_of(
@@ -593,8 +556,6 @@ fn a_narrowing_picker_reordering_kept_preserves_claim_standing() {
     let home = place_keyed_indexed(&engine, &pool, &places, 1, 105, 10);
     assert_eq!(home.position, 60);
 
-    // Rename `home.id` -> `stands` so initial lookup misses, `place` picks `home.id` again, and
-    // `claim` answers `Claim::Standing(home.id, ..)`.
     let stands = WorkerId(91_000);
     engine.on_membership(&Membership::Replaced {
         old: home.id,
@@ -602,9 +563,6 @@ fn a_narrowing_picker_reordering_kept_preserves_claim_standing() {
     });
     engine.pins_follow(home.id, stands);
 
-    // Partial kept set (row 0 unhealthy -> 63 < 64) forces the non-full path; `CountFirst::narrow`
-    // swaps row 60 (`in_flight = 0`) to `kept[0]`, leaving `buf.kept` unsorted before `Claim::Standing`.
-    // `home` at cap triggers `hand_on`/`respill` (which collapses targets to 1) only if `Claim::Standing` finds it.
     pool[0].health.healthy = false;
     pool[60].session_in_flight = SESSIONS.inflight_cap;
     let _ = take_kept_where_tested();
@@ -617,7 +575,6 @@ fn a_narrowing_picker_reordering_kept_preserves_claim_standing() {
     assert_eq!(take_kept_where_tested(), 0);
 }
 
-/// Staged (non-folded) filter passes keep `buf.kept` ascending and resolve pins via the pool index.
 #[test]
 fn a_staged_filter_pass_resolves_session_pins_via_pool_index() {
     #[derive(Debug)]
@@ -651,7 +608,6 @@ fn a_staged_filter_pass_resolves_session_pins_via_pool_index() {
     assert_eq!(pinned.position, 62);
     pool[62].in_flight = 9;
 
-    // 32 of 64 kept through the staged filter pass: resolves via index + binary search.
     let _ = take_kept_where_tested();
     let hit = decide_keyed_indexed(&engine, &pool, &places, 1, 106, 20, &Constraints::default());
     let pick = hit.pick().expect("staged pinned pick");
@@ -659,7 +615,6 @@ fn a_staged_filter_pass_resolves_session_pins_via_pool_index() {
     assert_eq!(pick.targets.first().map(|t| t.position), Some(62));
     assert_eq!(take_kept_where_tested(), 0);
 
-    // Unhealthy pinned row misses via binary search and claims another even row without scanning.
     pool[62].health.healthy = false;
     pool[4].in_flight = 0;
     let _ = take_kept_where_tested();
@@ -670,7 +625,6 @@ fn a_staged_filter_pass_resolves_session_pins_via_pool_index() {
     assert_eq!(take_kept_where_tested(), 0);
 }
 
-/// Paired session passes (both folded and staged) resolve pins through `PairPools::{prefill,decode}_places`.
 #[test]
 fn a_paired_session_pass_resolves_pins_through_side_places_maps() {
     #[derive(Debug)]
@@ -795,7 +749,6 @@ fn a_paired_session_pass_resolves_pins_through_side_places_maps() {
         prefills[60].in_flight = 9;
         decodes[58].in_flight = 9;
 
-        // 1) Full sides: O(1) whole-pool membership.
         let _ = take_kept_where_tested();
         let pools = PairPools {
             prefills: &prefills,
@@ -819,7 +772,6 @@ fn a_paired_session_pass_resolves_pins_through_side_places_maps() {
         assert_eq!(pick.session_verdict, SessionVerdict::Pinned);
         assert_eq!(take_kept_where_tested(), 0, "staged={staged} full sides");
 
-        // 2) Narrowed sides (row 0 unhealthy -> 63 of 64 kept): index + binary search.
         prefills[0].health.healthy = false;
         decodes[0].health.healthy = false;
         let _ = take_kept_where_tested();

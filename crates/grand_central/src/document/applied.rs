@@ -1,5 +1,3 @@
-//! [`AppliedSpec`] pairs one generation's engine with the settings its host needs.
-
 #[cfg(feature = "in-process")]
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -29,7 +27,6 @@ use crate::{
     stages::registry::StageRegistry,
 };
 
-/// Inputs to [`AppliedSpec::keep_from`]'s check for reusable stages.
 #[cfg(feature = "in-process")]
 #[derive(Debug, Default)]
 struct BuiltFrom {
@@ -39,11 +36,9 @@ struct BuiltFrom {
     plugins: BTreeMap<String, NamedPlugin>,
 }
 
-/// A profile a request may name under `override: allowed` (see [`AppliedSpec::take_named`]).
 #[cfg(feature = "in-process")]
 #[derive(Debug)]
 pub(crate) struct NamedProfile {
-    /// The binding's place in the document.
     pub(crate) binding: u32,
     pub(crate) name: Box<str>,
     /// The validated override, or `None` to use the original spec for the binding's own
@@ -51,13 +46,8 @@ pub(crate) struct NamedProfile {
     pub(crate) spec: Option<AppliedSpec>,
 }
 
-/// One policy generation. A decision must load the gateway's vetoes, engine and generation
-/// number together from one [snapshot](crate::store::StoreSnapshot::spec) so the engine
-/// and rows agree. The engine alone holds the spec's generation number. The same load
-/// gives the digest, identifying which spec a replica runs at that generation.
-///
-/// Only validation turns a spec into a generation. The store starts [unbound](Self::unbound),
-/// without a spec to validate.
+/// A decision must load the gateway's vetoes, engine and generation number together from one
+/// [snapshot](crate::store::StoreSnapshot::spec) so the engine and rows agree.
 #[derive(Debug)]
 pub struct AppliedSpec {
     engine: Engine,
@@ -89,6 +79,7 @@ pub struct AppliedSpec {
     held_base: u64,
     names_target: bool,
     limits_tokens: bool,
+    reads_output_limit: bool,
     #[cfg(feature = "in-process")]
     named: Box<[NamedProfile]>,
     keys_whole: bool,
@@ -112,10 +103,8 @@ impl AppliedSpec {
         Self::validate_in(document, &STOCK, denied_headers)
     }
 
-    /// [`Self::validate_with`] using `catalog`, including stages registered by the host.
-    /// The caller assigns the generation. Omitting it validates as zero, but
-    /// [`MemoryStore::apply`](crate::store::MemoryStore::apply) requires a strictly higher
-    /// number than the current one.
+    /// The caller assigns the generation; [`MemoryStore::apply`](crate::store::MemoryStore::apply)
+    /// requires a strictly higher number than the current one.
     pub fn validate_in(
         document: &PolicySpec,
         catalog: &StageRegistry,
@@ -124,8 +113,6 @@ impl AppliedSpec {
         Self::build(document, catalog, denied_headers, || document.digest())
     }
 
-    /// [`Self::validate_in`] with the digest the caller already computed for `document`,
-    /// so comparing and applying the spec need only one digest computation.
     #[cfg(any(test, feature = "operator"))]
     pub(crate) fn validate_digested(
         document: &PolicySpec,
@@ -199,6 +186,7 @@ impl AppliedSpec {
                 .collect(),
             names_target: key_sources.iter().flatten().any(KeySources::names_target),
             limits_tokens: limits_tokens(document),
+            reads_output_limit: reads_output_limit(document),
             #[cfg(feature = "in-process")]
             named: Box::default(),
             keys_whole: key_sources
@@ -222,11 +210,6 @@ impl AppliedSpec {
         }
     }
 
-    /// For each binding allowing overrides, check each other profile once with the same
-    /// registry and denied headers ([`PolicySpec::named_build`]). An override bypasses the
-    /// canary and replaces both prefill and decode for a pair, leaving `epd` encode intact.
-    /// Omit invalid choices such as shadows, which cannot serve live traffic. Requests naming
-    /// them are declined. Unchanged admission rules and assignments allow one refusal table.
     #[cfg(feature = "in-process")]
     fn naming(
         mut self,
@@ -269,9 +252,8 @@ impl AppliedSpec {
         self
     }
 
-    /// The store's only generation zero, before any spec is applied. With no profiles or
-    /// bindings, it declines each decision as it would for an unmatched model.
-    /// The default pair rules apply.
+    /// Generation zero, which a store holds before any spec is applied and which declines every
+    /// decision.
     #[must_use]
     pub fn unbound() -> Self {
         Self {
@@ -305,6 +287,7 @@ impl AppliedSpec {
             held_base: 0,
             names_target: false,
             limits_tokens: false,
+            reads_output_limit: false,
             #[cfg(feature = "in-process")]
             named: Box::default(),
             keys_whole: true,
@@ -314,21 +297,17 @@ impl AppliedSpec {
         }
     }
 
-    /// Admission refusal responses prepared at validation, by binding position.
-    /// The unbound generation responds as if no `refusal` block were specified.
     #[cfg(feature = "in-process")]
     pub(crate) fn refusals(&self) -> &Refusals {
         &self.refusals
     }
 
-    /// Use these resolved signals to build cells in the order expected by
+    /// The resolved signals, for building cells in the order expected by
     /// [`StageBuild::signal_column`](crate::stages::StageBuild::signal_column).
-    /// Each index is the signal's column number. Empty if unbound or no signals were declared.
     pub fn signal_columns(&self) -> &[SignalColumn] {
         &self.signal_columns
     }
 
-    /// Shared [`Self::signal_columns`] for converting reports in worker lists.
     #[cfg(feature = "in-process")]
     pub(crate) fn shared_signal_columns(&self) -> Arc<[SignalColumn]> {
         Arc::clone(&self.signal_columns)
@@ -350,8 +329,8 @@ impl AppliedSpec {
         &self.engine
     }
 
-    /// Binding or profile paths and roles that ask for overload handling
-    /// without a load limit in the document this generation was built from.
+    /// Binding or profile paths and roles that ask for overload handling without a load limit in
+    /// the document this generation was built from.
     #[cfg(feature = "in-process")]
     #[must_use]
     pub fn overload_without_load_limits(
@@ -370,8 +349,6 @@ impl AppliedSpec {
         })
     }
 
-    /// Use the host engine's longer-lived session table for reads and pins.
-    /// Named profiles must share it because they use the same keys.
     #[cfg(feature = "in-process")]
     pub(crate) fn share_sessions(&mut self, table: Arc<SessionTable>) {
         let named = self.named.iter_mut();
@@ -381,17 +358,8 @@ impl AppliedSpec {
         self.engine.share_sessions(table);
     }
 
-    /// Take the allowed profiles in binding position then name order for two successive searches.
-    /// Call once when installing the generation, after its own [`Self::keep_from`].
-    ///
-    /// Each variant must reuse this generation's stage objects and state for every profile.
-    /// Discard variants that fail this check, as can happen with a host factory that builds
-    /// a different stage on each call. Requests naming a discarded variant are declined.
-    /// Only this generation's stages receive lease updates, so separate stages could see a
-    /// lease issued without hearing its end.
-    ///
-    /// Variants share admissions. The binding's load limits still apply and can hold a
-    /// request regardless of the profile it names.
+    /// Call once when installing the generation, after its own [`Self::keep_from`]; variants not
+    /// reusing this generation's stages are discarded, as only these receive lease updates.
     #[cfg(feature = "in-process")]
     pub(crate) fn take_named(&mut self) -> Vec<NamedProfile> {
         let mut named = std::mem::take(&mut self.named).into_vec();
@@ -399,29 +367,26 @@ impl AppliedSpec {
             let Some(spec) = named.spec.as_mut() else {
                 return true;
             };
-            spec.keep_from(self);
+            // Before the keep, else the count its own admission reads takes over the one a kept
+            // profile reads, and the check below drops the variant.
             spec.engine.share_admitted(&self.engine);
+            spec.keep_from(self);
             let (kept, own) = (spec.engine.profiles(), self.engine.profiles());
-            kept.len() == own.len()
+            let same = kept.len() == own.len()
                 && kept
                     .iter()
                     .zip(own)
-                    .all(|(kept, own)| Arc::ptr_eq(kept, own))
+                    .all(|(kept, own)| Arc::ptr_eq(kept, own));
+            if same {
+                spec.engine.share_sent_credits(&self.engine);
+            }
+            same
         });
         named
     }
 
-    /// A profile can reuse `standing`'s stages and state only if its name and definition
-    /// match. A changed plugin entry rules out reuse only for profiles naming that plugin.
-    /// Signal changes prevent all reuse of profiles. So do view changes outside the fields
-    /// ignored by [`ViewSpec::same_for_stages`]. Factories receive no header list, priority
-    /// table or routing key settings. Built-in stages also ignore them at build time. Stages
-    /// use header positions, priority numbers and keys derived under the deciding spec.
-    ///
-    /// Call [`Engine::keep_from`] even when no profile qualifies. If a plugin outlives its
-    /// stage, a rebuilt stage of the same name can take over notifications through the end
-    /// of in-flight leases. Registries that may build different stages under one name prevent
-    /// stage reuse across them. Send counts carry over under matching settings.
+    /// Call [`Engine::keep_from`] even when no profile qualifies, so a rebuilt stage of the same
+    /// name can take over notifications through the end of in-flight leases.
     #[cfg(feature = "in-process")]
     pub(crate) fn keep_from(&mut self, standing: &Self) {
         let (new, old) = (&self.built_from, &standing.built_from);
@@ -445,6 +410,12 @@ impl AppliedSpec {
         self.block_size
     }
 
+    #[cfg(any(feature = "follower", feature = "controller"))]
+    #[inline]
+    pub(crate) const fn view_block_size(&self) -> Option<u32> {
+        self.built_from.view.block_size
+    }
+
     /// The most specific matching index settings, or the default.
     #[cfg(feature = "in-process")]
     pub(crate) fn index_for(&self, model: &str) -> IndexSpec {
@@ -453,7 +424,6 @@ impl AppliedSpec {
             .unwrap_or_default()
     }
 
-    /// Ascending token boundaries where a hash index keys a request's head.
     #[cfg(feature = "in-process")]
     pub(crate) fn boundaries(&self) -> &[u32] {
         &self.built_from.view.boundaries
@@ -465,9 +435,7 @@ impl AppliedSpec {
         usize::try_from(self.max_block_hashes).unwrap_or(usize::MAX)
     }
 
-    /// Ascending token boundaries whose whole block count at the spec's block size exceeds
-    /// [`Self::max_block_hashes`]. A zero block size counts as one. The caller checks
-    /// whether a hash index entry exists. This method reads no index entries.
+    /// A zero block size counts as one; the caller checks whether a hash index entry exists.
     #[cfg(feature = "in-process")]
     #[must_use]
     pub fn boundaries_past_hashes(&self) -> Vec<u32> {
@@ -480,15 +448,8 @@ impl AppliedSpec {
             .collect()
     }
 
-    /// The host hashes this many prefix blocks if available and passes only that prefix
-    /// of a longer list. Pass the request's block size in tokens for token hashes or bytes
-    /// for text hashes. Zero selects the view's block size.
-    ///
-    /// An undeclared kind reads zero regardless of the other kind's depth
-    /// ([`Needs::token_hashes`], [`Needs::text_hashes`]). A stage declaring hashes without
-    /// a depth raises the generation's read to [`Self::max_block_hashes`]. Otherwise use
-    /// the deepest ring prefix (`prefix_tokens` or view boundary, in tokens), counting
-    /// whole blocks as the key does and respecting the same cap.
+    /// Pass the request's block size in tokens for token hashes or bytes for text hashes; zero
+    /// selects the view's block size.
     #[must_use]
     pub fn block_hashes_read(&self, kind: HashKind, block_size: u32) -> usize {
         let needs = self.needs();
@@ -514,13 +475,6 @@ impl AppliedSpec {
         usize::try_from(blocks).unwrap_or(usize::MAX)
     }
 
-    /// True if no stage reads hashes directly. The holders lookup reads them for
-    /// prefix affinity, and nothing reads them if no stage declares them.
-    /// When `leaves_hashes` allows it, placement defers hashing until the lookup needs
-    /// the list. Token IDs or text that fit the request size give the same size with or
-    /// without the list (`HashDepths`). A lent tree match or placement map needs no list,
-    /// but without `Prompt::entry` a lent map still incurs hashing at request creation
-    /// when the holders lookup would read hashes.
     #[cfg_attr(
         not(feature = "in-process"),
         expect(dead_code, reason = "the engine's own placing call reads it")
@@ -529,15 +483,6 @@ impl AppliedSpec {
         self.named_alone
     }
 
-    /// True for a prefix depth if no stage needs affinity, no binding names a shadow and
-    /// no canary uses separate ring positions.
-    /// Only prefix rings read to a depth. Other hash readers need the whole list.
-    /// Affinity lookups can read hashes regardless of stage declarations. With any shadow
-    /// or a canary that uses its own positions, the lender may place the live heads while
-    /// another profile still needs blocks for its own ring.
-    ///
-    /// A prefix ring needs no hashes for heads the caller already placed
-    /// ([`RequestFacts::ring_positions`](crate::engine::RequestFacts::ring_positions)).
     /// For a pair, both sides must be placed to skip hashing.
     #[cfg_attr(
         not(feature = "in-process"),
@@ -547,12 +492,6 @@ impl AppliedSpec {
         self.rings_alone
     }
 
-    /// True when [`Self::block_hashes_read`] is zero for all kinds and sizes because no
-    /// stage declares hashes, and no stage needs affinity. Even without declared hashes,
-    /// the holders lookup needs the block size to count blocks. Depth and needs cover all
-    /// profiles, including shadows and plugin stages, so no separate shadow check is needed.
-    /// Placement records prompt sizes without hashing, looking up the model's block size
-    /// or writing a block size into the request facts.
     #[cfg_attr(
         not(feature = "in-process"),
         expect(dead_code, reason = "the engine's own placing call reads it")
@@ -567,18 +506,8 @@ impl AppliedSpec {
         self.engine.needs()
     }
 
-    /// Routing key sources for the first binding matching `model` and `phase`. Use prefill
-    /// for a pair. If the first match needs request facts, consider all matching bindings
-    /// through the first unconditional match, inclusive. Return sources only if identical
-    /// across those bindings. No match or no source also yields `None`.
-    ///
-    /// Without [`StageRegistry::keying_by_binding`], validation requires one key across
-    /// possible bindings of a request. The host can then use [`KeySources::derive`] to set
-    /// [`RequestFacts::session_key`](crate::engine::RequestFacts::session_key).
-    /// For the individual request, see [`Self::key_sources_of`].
-    ///
-    /// For [`KeySources::target`], find the binding by model, then by request facts if needed.
-    /// An unbound request reads no source. The bound profile decides whether to honor the number.
+    /// Returns sources only if identical across matching bindings through the first unconditional
+    /// match; no match or no source yields `None`.
     #[must_use]
     pub fn key_sources_for(&self, model: &str, phase: Phase) -> Option<&KeySources> {
         match self.engine.binding_position(model, phase) {
@@ -587,7 +516,6 @@ impl AppliedSpec {
         }
     }
 
-    /// On a model lookup miss, skip the binding scan if the spec matches no request fields.
     #[cold]
     #[inline(never)]
     fn key_sources_alike(&self, model: &str, phase: Phase) -> Option<&KeySources> {
@@ -600,70 +528,48 @@ impl AppliedSpec {
         places.all(|at| named(at) == Some(first)).then_some(first)
     }
 
-    /// Only the model and phase lookup of [`Self::key_sources_for`]. Return `None` if it
-    /// finds no binding or the binding reads no source. Placement needs the actual binding
-    /// for a target, so checking for shared sources on a miss would not suffice.
     #[cfg(feature = "in-process")]
     pub(crate) fn key_sources_by_lookup(&self, model: &str, phase: Phase) -> Option<&KeySources> {
         let at = self.engine.binding_position(model, phase)?;
         self.key_sources_at(at)
     }
 
-    /// Sources of the first binding matching the request's model, phase and all required
-    /// fields. With no request match fields this agrees with [`Self::key_sources_for`].
-    /// Return `None` if no binding matches or the selected binding reads no source. The
-    /// request then carries no key, even if another binding for the model reads one.
-    ///
-    /// Hosts deriving keys this way must set [`StageRegistry::keying_by_binding`]. Only then
-    /// may sessions rules give different keys to possible bindings of one request.
-    /// Set model, phase, prompt sizes, tenant, priority and visible headers first, plus
-    /// inputs for the uncached token estimate if a binding matches on it. This lookup
-    /// reads no key. Derive the key from the returned sources and set `session_key` in
-    /// the same facts.
+    /// Hosts deriving keys this way must set [`StageRegistry::keying_by_binding`] and set model,
+    /// phase, prompt sizes, tenant, priority, visible headers and any uncached token estimate
+    /// inputs a binding matches on first.
     #[must_use]
     pub fn key_sources_of(&self, facts: &RequestFacts<'_>) -> Option<&KeySources> {
         let at = self.engine.binding_position_of(facts, facts.phase)?;
         self.key_sources_at(at)
     }
 
-    /// Sources by binding position in the spec, or `None` for a binding with no source.
     pub(crate) fn key_sources_at(&self, at: u32) -> Option<&KeySources> {
         self.key_sources.get(usize::try_from(at).ok()?)?.as_ref()
     }
 
-    /// If false, no request carries a key and placement can skip the binding lookup for sources.
     #[cfg(feature = "in-process")]
     pub(crate) const fn names_key_source(&self) -> bool {
         self.names_key_source
     }
 
-    /// Binding positions with no routing key source and a profile scoring by
-    /// `consistent-hash` without `prefix_tokens`. Without a key that ring scores every
-    /// worker zero and places nothing for the binding. The engine warns on installation,
-    /// including in a store.
+    /// Without a key, a `consistent-hash` ring with no `prefix_tokens` scores every worker zero
+    /// and places nothing for the binding.
     #[cfg(feature = "in-process")]
     pub(crate) fn keyless_rings(&self) -> &[u32] {
         &self.keyless_rings
     }
 
-    /// Queue paths in bound admissions where `preemptible` permits eviction but no higher
-    /// queue sets `can_preempt: true`. The spec loads as if the setting were absent.
-    /// The engine warns on installation, including in a store.
     #[cfg(feature = "in-process")]
     pub(crate) fn unreached_preemptible(&self) -> &[Box<str>] {
         &self.unreached_preemptible
     }
 
-    /// Process-unique number for the spec held by the in-process engine, or zero when
-    /// unheld. Build and read each list's value under this number so a request can find
-    /// the right value for its uncached token estimate from the deciding spec alone.
+    /// Zero when unheld; build and read each list's value under this number.
     #[cfg(feature = "in-process")]
     pub(crate) const fn held_under(&self) -> u64 {
         self.held_under
     }
 
-    /// Base document number this spec belongs to (its own `held_under`, or its parent's for a
-    /// named profile override).
     #[cfg(feature = "in-process")]
     pub(crate) const fn held_base(&self) -> u64 {
         self.held_base
@@ -676,42 +582,40 @@ impl AppliedSpec {
         self.held_base = base;
     }
 
-    /// True if any binding's sessions rule sets `issue_session_id` and a source accepts
-    /// the ID back ([`KeySources::issues`]).
     #[cfg(feature = "in-process")]
     pub(crate) fn issues_session_ids(&self) -> bool {
         let mut sources = self.key_sources.iter().flatten();
         sources.any(|sources| sources.issues().is_some())
     }
 
-    /// True if any binding can use the request ID as a key ([`KeySources::reads_rid`]),
-    /// even if unreachable. A host that needs the body to identify the binding by model
-    /// must then keep every request body readable while this generation is in force.
+    /// Where true, a host that needs the body to identify the binding by model must keep every
+    /// request body readable while this generation is in force.
     #[must_use]
     pub fn reads_request_id(&self) -> bool {
         let mut sources = self.key_sources.iter().flatten();
         sources.any(KeySources::reads_rid)
     }
 
-    /// If no source sets [`KeySourceSpec::target`], skip reading headers for a target.
+    /// Whether any key source sets [`KeySourceSpec::target`]; when false, a host need not read
+    /// headers for a target.
     #[must_use]
     pub fn names_target(&self) -> bool {
         self.names_target
     }
 
-    /// True if an admission named by a binding limits all tokens together
-    /// (`tokens_per_minute`) or any one kind. Unbound admissions are inactive.
-    /// Charges use the request body size and final counts. A host passing less than the
-    /// body as the prompt must read even bodies it would otherwise forward unread and
-    /// supply the size separately (`Stated::sized`) for every request in that generation.
-    ///
-    /// A host that counts no limits rejects active admissions with limits at validation.
+    /// Where true, a host passing less than the body as the prompt must supply the size
+    /// separately (`Stated::sized`) for every request in this generation.
     #[must_use]
     pub const fn limits_tokens(&self) -> bool {
         self.limits_tokens
     }
 
-    /// Use the bindings' combined [`OverloadSwitch`] when building default worker thresholds.
+    /// Where true, a host must read each request body for its output token limit.
+    #[must_use]
+    pub const fn reads_output_limit(&self) -> bool {
+        self.reads_output_limit
+    }
+
     /// The unbound generation and a spec with no bindings both default to on.
     #[must_use]
     pub fn overload_switch(&self) -> OverloadSwitch {
@@ -724,28 +628,25 @@ impl AppliedSpec {
         self.pairing
     }
 
-    /// Under `plans.pd-pair.decode` = [`DecodePick::AfterPrefill`], a host that sends
-    /// decode after prefill sets
-    /// [`Constraints::decode_later`](crate::engine::view::Constraints::decode_later)
-    /// and asks for decode again once prefill answers.
+    /// Under [`DecodePick::AfterPrefill`], a host that sends decode after prefill sets
+    /// [`Constraints::decode_later`](crate::engine::view::Constraints::decode_later) and asks for
+    /// decode again once prefill answers.
     #[must_use]
     pub fn decode_pick(&self) -> DecodePick {
         self.decode_pick
     }
 
-    /// Lists used to build worker candidate rows. The store counts members outside them.
+    /// Lists used to build worker candidate rows.
     #[must_use]
     pub fn lists(&self) -> &ViewLists {
         &self.lists
     }
 
-    /// Headers stages may read, in `view.headers` order. For each one present, the host
-    /// supplies a [`Header`](crate::engine::view::Header) identified by its position here.
+    /// Headers stages may read, in `view.headers` order.
     pub fn view_headers(&self) -> impl Iterator<Item = &str> {
         self.view_headers.iter().map(|(name, _)| &**name)
     }
 
-    /// [`Self::view_headers`] paired with their header map lookup names ([`KeptName`]).
     #[cfg_attr(
         not(feature = "in-process"),
         expect(dead_code, reason = "the engine's own placing call reads it")
@@ -754,9 +655,6 @@ impl AppliedSpec {
         self.view_headers.iter().map(|(name, kept)| (&**name, kept))
     }
 
-    /// True if no binding's sources strip a lineage suffix ([`KeySources::derive`]).
-    /// A plain header key then gives the full header text, so placement can reuse it
-    /// for a stage without reading the header twice.
     #[cfg_attr(
         not(feature = "in-process"),
         expect(dead_code, reason = "the engine's own placing call reads it")
@@ -772,6 +670,15 @@ fn limits_tokens(document: &PolicySpec) -> bool {
     admissions.any(|(name, admission)| {
         document.names_admission(name) && admission.rate_limits.iter().any(of_tokens)
     })
+}
+
+fn reads_output_limit(doc: &PolicySpec) -> bool {
+    use super::spec::AdmissionLoadLimit as Lim;
+    let out = Lim::REQUEST_MAX_OUTPUT_TOKENS;
+    let has = |l: &Lim| l.metrics.iter().any(|m| m.name == out);
+    doc.admissions
+        .iter()
+        .any(|(n, a)| doc.names_admission(n) && a.load_limits.values().flatten().any(has))
 }
 
 /// Exclude the `epd` encode side even for shadows and canaries. Its ring places
@@ -804,9 +711,6 @@ fn keyed_profiles(binding: &BindingSpec) -> Vec<&str> {
     names
 }
 
-/// For [`AppliedSpec::keyless_rings`], `key_sources` must follow binding order.
-/// A bare `consistent-hash` stage defaults to no prefix depth. A single-profile
-/// binding counts even at encode, where its standalone request uses the binding's key.
 #[cfg(feature = "in-process")]
 fn keyless_rings(document: &PolicySpec, key_sources: &[Option<KeySources>]) -> Box<[u32]> {
     let by_key_alone = |name: &str| {

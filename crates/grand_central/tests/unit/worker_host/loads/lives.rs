@@ -1,7 +1,3 @@
-//! A host's load monitor across a worker's lives and the monitor's own
-//! stop: one life's report is never read for another, and a stop leaves
-//! no report and no verdict behind.
-
 use smg_worker::load::state::LoadSnapshot;
 use tokio::time::timeout;
 
@@ -10,7 +6,6 @@ use super::*;
 /// Long enough that no poll after a group's first falls inside a case.
 /// The first finds no engine, so every report is a pushed one.
 const QUIET: Duration = Duration::from_secs(3_600);
-/// Far past the eviction's debounce: a passing case never waits this long.
 const BOUND: Duration = Duration::from_secs(10);
 
 fn restarted(url: &str) -> WorkerFacts {
@@ -27,11 +22,6 @@ fn waiting(waiting_requests: u32) -> EngineLoad {
     }
 }
 
-/// A worker's next life at its URL reads no report of the life before
-/// it. The replacement takes the earlier
-/// life's report out of the snapshot, and a record its stream pushes
-/// later writes nothing: only the life the registry holds writes the
-/// URL's report. A snapshot handed out ahead of it is not changed.
 #[tokio::test]
 async fn a_workers_next_life_reads_no_report_of_the_life_before_it() {
     let replica = Replica::new();
@@ -60,7 +50,6 @@ async fn a_workers_next_life_reads_no_report_of_the_life_before_it() {
     assert!(gone, "the earlier life's report stands for the next");
     assert_eq!(waits(&before), Some(9), "a published snapshot changed");
 
-    // The earlier life's stream outlives it.
     monitor.apply_pushed_load(&first, 0, &waiting(7), Instant::now());
     monitor.flush_pushed_for_test();
     assert_eq!(waits(&monitor.load_snapshot()), None);
@@ -70,9 +59,6 @@ async fn a_workers_next_life_reads_no_report_of_the_life_before_it() {
     assert_eq!(waits(&monitor.load_snapshot()), Some(2));
 }
 
-/// A host's load monitor that stops publishes its snapshot empty and
-/// takes every overload verdict off the objects. Its channel stands: a
-/// reader handed it ahead of the stop reads the next start's reports.
 #[tokio::test]
 async fn a_hosts_stopped_monitor_leaves_no_report_and_no_verdict() {
     let mut replica = Replica::new();
@@ -113,8 +99,6 @@ async fn a_hosts_stopped_monitor_leaves_no_report_and_no_verdict() {
     assert!(!worker.is_overloaded());
 }
 
-/// The engine's read of a worker's report, which a host without the
-/// in-process engine does not build.
 #[cfg(feature = "in-process")]
 mod scored {
     use super::*;
@@ -123,9 +107,6 @@ mod scored {
         engine::records::{DecisionClock, Live, PoolRecords},
     };
 
-    /// A decision taken as a worker restarts at its URL scores the next life
-    /// by no report of the life before it. Until the monitor's eviction
-    /// runs, its snapshot still holds that report under the URL.
     #[tokio::test]
     async fn a_decision_scores_a_restarted_worker_by_no_report_of_its_last_life() {
         let replica = Replica::new();
@@ -168,8 +149,6 @@ mod scored {
         );
     }
 
-    /// A decision's signal cells read no named value of a restarted worker's
-    /// last life before the monitor evicts the old URL entry.
     #[tokio::test]
     async fn a_decisions_signal_cells_read_no_report_of_a_restarted_workers_last_life() {
         let replica = Replica::new();

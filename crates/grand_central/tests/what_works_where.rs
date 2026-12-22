@@ -1,15 +1,3 @@
-//! The table of `docs/what-works-where.md` under `## Spec features`, counted:
-//! how many of its features every program runs. Two counts over its rows:
-//!
-//! - every program: the cells of the gateway alone, the gateway under a
-//!   controller and the controller each begin with "Yes", and the library's
-//!   cell begins with "Yes" or names in backticks a call that the catalog's
-//!   table in `docs/extending.md` lists;
-//! - without a condition: of those, the rows where no program's cell holds
-//!   "not yet proved" or "No" after its first word.
-//!
-//! The test holds the table's shape and prints both counts. It holds neither
-//! to a number, so a row added to the page moves a count and breaks nothing.
 #![expect(
     clippy::panic,
     reason = "a page of another shape stops the count, naming its line"
@@ -27,29 +15,23 @@ const COLUMNS: [&str; 5] = [
     "Library",
 ];
 
-/// A line of a table: its line number on the page and its cells.
 struct Row {
     line: usize,
     cells: Vec<String>,
 }
 
-/// A table: its header and the rows under the delimiter row.
 struct Table {
     header: Row,
     rows: Vec<Row>,
 }
 
-/// A row of the spec features' table.
 struct Feature {
     line: usize,
     name: String,
-    /// The cells of the three programs, in the order of `COLUMNS`.
     programs: [String; 3],
     library: String,
 }
 
-/// What a row says of the programs: the column that keeps it out of the
-/// count, or the first that holds a condition, with its cell.
 enum Verdict<'row> {
     KeptOut(&'static str, &'row str),
     WithACondition(&'static str, &'row str),
@@ -90,8 +72,6 @@ impl Feature {
     }
 }
 
-/// The first table in the section that `heading` opens on the page at
-/// `path`, under the crate. Its delimiter row must have the header's cells.
 fn table(path: &str, heading: &str) -> Table {
     let page = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(path))
         .unwrap_or_else(|error| panic!("{path}: {error}"));
@@ -185,8 +165,6 @@ fn spec_features() -> Vec<Feature> {
         .collect()
 }
 
-/// The calls a host says on its catalog, from the first column of the
-/// catalog's table.
 fn catalog_calls() -> Vec<String> {
     let table = table(CATALOG_PAGE, "### What a host says on its catalog");
     assert_eq!(
@@ -215,7 +193,6 @@ fn first_word(cell: &str) -> &str {
         .unwrap_or_default()
 }
 
-/// Whether a cell says, after its first word, "not yet proved" or the word "No".
 fn holds_a_condition(cell: &str) -> bool {
     let rest = cell.strip_prefix(first_word(cell)).unwrap_or(cell);
     rest.to_lowercase().contains("not yet proved")

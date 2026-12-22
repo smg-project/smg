@@ -1,13 +1,8 @@
-//! An audit leaves the watched file alone. Restart reads the base if the file is unchanged.
-//! A follower that validates the audit's base treats it as already applied on takeover
-//! if the file claims no generation or one below the audit's.
-
 use super::{
     shared_lease::{shown, standby},
     *,
 };
 
-/// Join the stream after the audit, so the follower receives only the composed generation.
 fn follow_audit(bed: &Bed, file: &[u8], audited: &str) {
     let leader = super::bed(b"");
     let applied = leader.generations.apply(file.to_vec(), Format::Yaml);
@@ -75,7 +70,6 @@ fn a_replica_that_started_under_an_audit_keeps_it_at_its_take() {
     }
 }
 
-/// Only a leader can end the audit by accepting a rewrite of the same unnumbered base.
 #[test]
 fn the_same_bytes_written_again_end_an_audit_at_its_leaders_look_alone() {
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
@@ -108,7 +102,6 @@ fn a_changed_file_and_a_number_above_the_audits_end_it_through_a_take_over() {
     }
 }
 
-/// The audit takes the next number. Omit `generation` or use a higher number in the file.
 #[test]
 fn a_file_that_claims_the_audits_number_is_refused_as_changed_under_its_line() {
     let claims = with_line(LEAST_LOAD, 2);
@@ -154,7 +147,6 @@ fn a_start_reads_its_file_and_knows_of_no_audit() {
     assert_eq!(again.answered().2, LEAST_LOAD.as_bytes());
 }
 
-/// After a failed read at a different settled identity, a link back to the original is an edit.
 #[test]
 fn a_file_turned_back_behind_a_read_that_failed_ends_an_audit() {
     let (bed, mut file, _elector) = leader_under_an_audit(LEAST_LOAD.as_bytes());

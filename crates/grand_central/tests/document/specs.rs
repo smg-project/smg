@@ -1,14 +1,10 @@
-//! The folder `tests/specs`: whole specs, one a file, through the parser
-//! and the validator. A spec the validator takes stands in [`DIGESTS`]
-//! beside its digest, and one that is refused stands in [`REFUSALS`] beside
-//! the refusal's words. Each digest pins the canonical JSON of its spec.
-//! A file with no row and a row with no file both fail the case.
+//! Each spec file in `tests/specs` must have a row in [`DIGESTS`] or [`REFUSALS`], and each row a
+//! file.
 
 use std::{collections::BTreeMap, fs, path::Path};
 
 use smg_grand_central::document::PolicySpec;
 
-/// The specs the validator takes, each beside its digest.
 const DIGESTS: &[(&str, &str)] = &[
     (
         "admission-bare-key.yaml",
@@ -26,22 +22,17 @@ const DIGESTS: &[(&str, &str)] = &[
         "single-and-overload.yaml",
         "sha256:291d767c2abcb2cb50902cae18c511ddfc0d5014b1d4b758dcf96f6065023d04",
     ),
-    // One model's pair binding and its single binding, beside two
-    // admissions that no binding names: both are off.
     (
         "pair-and-single-admissions.yaml",
-        "sha256:e1299cf57afbf403f372654cd0a3b52480982754ccbaf59792ac85a7b62b8d10",
+        "sha256:a6b99a3f7a4f5ef61bc0a60b6d35495f021c9b7ed11ac4428da4913754ffa623",
     ),
 ];
 
-/// The specs that are refused, each beside the refusal's words: the
-/// parser's, or the validator's.
 const REFUSALS: &[(&str, &str)] = &[(
     "no-api-version.yaml",
     "missing field `apiVersion` at line 2 column 1",
 )];
 
-/// A spec's digest, or the words it is refused in.
 fn verdict(text: &str) -> Result<String, String> {
     let spec: PolicySpec = serde_yaml::from_str(text).map_err(|err| err.to_string())?;
     spec.validate().map_err(|err| err.to_string())?;

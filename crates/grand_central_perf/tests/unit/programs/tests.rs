@@ -98,7 +98,6 @@ fn repository(dir: &Path) {
 /// still hold the copy open for writing, so it is started as a run starts one.
 fn printed(program: &Path) -> String {
     let mut command = Command::new(program);
-    // The streams as `Command::output` sets them: no input, both outputs read.
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -182,13 +181,11 @@ fn a_side_names_a_build_once_it_is_whole_and_an_open_side_keeps_its_own() {
         fs::create_dir_all(other).unwrap();
         fs::write(other.join("a file"), "kept\n").unwrap();
     }
-    // Simulate interruption between creating the lock file and writing the commit.
     let left = out.join(BUILDS).join("left");
     fs::create_dir(&left).unwrap();
     fs::write(left.join(HELD), "").unwrap();
     let error = Side::open("pr", &left).unwrap_err();
     assert!(format!("{error:#}").contains("is not whole"), "{error:#}");
-    // The harness must leave `held` and `current` available as program names.
     let table_file = repo.join(table::IN_TREE);
     let alike = ["held", "current"].map(|name| {
         format!(
@@ -240,7 +237,6 @@ fn a_side_names_a_build_once_it_is_whole_and_an_open_side_keeps_its_own() {
     assert_eq!(says(&first, "engine"), "cell=small decisions=7\n");
     assert_eq!(builds(), 2);
 
-    // Only the direct path still pins the first build after these drops.
     drop((first, still, third));
     build("fourth").unwrap();
     assert_eq!((open().commit.as_str(), builds()), ("fourth", 2));
@@ -279,7 +275,6 @@ fn a_lock_on_a_file_that_left_its_folder_keeps_no_build() {
     assert!(locked(opened(), &path, false).unwrap().is_some());
 }
 
-/// After interruption, a commit file permits a direct open once a shared lock is available.
 #[test]
 fn a_builds_folder_is_no_side_while_its_builder_holds_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -395,7 +390,6 @@ fn a_build_that_cannot_be_named_leaves_no_folder() {
     let repo = dir.path().join("repo");
     repository(&repo);
     let out = dir.path().join("head");
-    // A folder stands where the side's name goes: no file is renamed onto it.
     fs::create_dir_all(out.join(CURRENT).join("kept")).unwrap();
     let target = dir.path().join("target");
     let error = build_side(&repo, Some(&target), &out, "first").unwrap_err();

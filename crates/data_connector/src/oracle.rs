@@ -40,20 +40,18 @@ use crate::{
 
 pub(crate) type SchemaInitFn = fn(&Connection, &SchemaConfig) -> Result<(), String>;
 
-/// All three Oracle storage handles share this pool.
 pub(crate) struct OracleStore {
     pool: Pool<OracleConnectionManager>,
     pub(crate) schema: Arc<SchemaConfig>,
 }
 
 impl OracleStore {
-    /// Build without connecting. Call [`Self::contact`] before [`Self::bootstrap`]
-    /// and reuse the startup connection.
+    /// Call [`Self::contact`] before [`Self::bootstrap`] and reuse the startup connection.
     pub fn new(config: &OracleConfig) -> Result<Self, String> {
-        // Match quoted names to existing unquoted identifiers, which Oracle folds to uppercase.
         let mut schema = config.schema.clone().unwrap_or_default();
-        schema.uppercase_for_oracle();
         schema.validate()?;
+        // Match quoted names to existing unquoted identifiers, which Oracle folds to uppercase.
+        schema.uppercase_for_oracle();
         let schema = Arc::new(schema);
 
         configure_oracle_env(config)?;
@@ -85,7 +83,6 @@ impl OracleStore {
         Ok(Self { pool, schema })
     }
 
-    /// Use the pool wait for synchronous login. See [`contact_blocking`] for timeout behavior.
     pub(crate) async fn contact(
         &self,
         bound: Option<Duration>,
@@ -103,9 +100,6 @@ impl OracleStore {
         .await
     }
 
-    /// [`bootstrap_oracle_schema`] checks the version before touching history tables. A newer
-    /// schema requires an explicit version override. After applying migrations, rerun table
-    /// initializers for indexes on newly added columns.
     pub(crate) fn bootstrap(
         &self,
         conn: &Connection,
@@ -208,10 +202,8 @@ pub(crate) fn map_oracle_error(err: oracle::Error) -> Failure {
     }
 }
 
-/// With a wallet path, set `TNS_ADMIN` once during [`OracleStore::new`], before pool
-/// creation and worker threads. `set_var` is unsafe with concurrent environment access.
-/// Rust 2024 requires an unsafe block and a lint exception, or the launcher must set
-/// the variable.
+/// Call once during [`OracleStore::new`], before pool creation and worker threads: setting
+/// `TNS_ADMIN` is unsafe with concurrent environment access.
 pub(crate) fn configure_oracle_env(config: &OracleConfig) -> Result<(), String> {
     if let Some(wallet_path) = &config.wallet_path {
         let path = Path::new(wallet_path);
@@ -266,7 +258,6 @@ impl std::fmt::Debug for OracleConnectParams {
 struct OracleConnectionManager {
     params: Arc<OracleConnectParams>,
     call_timeout: Duration,
-    /// Warn only once if an older client refuses the round-trip timeout.
     call_timeout_refused: Arc<AtomicBool>,
     /// A timed-out checkout releases its pool slot while the driver can still be connecting.
     /// Keep the permit on that thread to limit even stalled connects to `pool_max`.
@@ -282,9 +273,8 @@ impl std::fmt::Debug for OracleConnectionManager {
     }
 }
 
-/// As in [`contact_blocking`], a dedicated thread lets checkout time out and the runtime
-/// exit even if a socket stalls without a connect timeout. Release the permit when the
-/// driver returns, before sending the answer. A panic leaves the receiver without an answer.
+/// A dedicated thread lets checkout time out even if a socket stalls without a connect timeout.
+/// Release the permit when the driver returns, before sending the answer.
 async fn connect_on_own_thread<T: Send + 'static>(
     permit: OwnedSemaphorePermit,
     connect: impl FnOnce() -> T + Send + 'static,
@@ -295,7 +285,6 @@ async fn connect_on_own_thread<T: Send + 'static>(
         .spawn(move || {
             let answer = connect();
             drop(permit);
-            // The receiver is gone when a bound ended the wait: nothing to do.
             let _ = tx.send(answer);
         })
         .map_err(|e| format!("the connect thread could not start: {e}"))?;
@@ -557,7 +546,6 @@ impl ConversationStorage for OracleConversationStorage {
         id: &ConversationId,
         metadata: Option<ConversationMetadata>,
     ) -> Result<Option<Conversation>, ConversationStorageError> {
-        // Preserve creation time and tenant even if the table skips metadata.
         let Some(current) = self.get_conversation(id).await? else {
             return Ok(None);
         };
@@ -899,7 +887,6 @@ impl ConversationItemStorage for OracleConversationItemStorage {
 
                 let mut params_vec: Vec<(&str, &dyn ToSql)> = vec![("cid", &cid)];
 
-                // We need stable references, so collect param names
                 let iid_names: Vec<String> =
                     (0..owned_items.len()).map(|i| format!("iid{i}")).collect();
                 let ts_names: Vec<String> =
@@ -1185,11 +1172,9 @@ fn build_item_from_oracle_row(row: &Row, si: &TableConfig) -> Result<Conversatio
 pub(super) struct OracleResponseStorage {
     store: OracleStore,
     select_base: String,
-    /// Build once in `new` and share across clones.
     store_statement: Arc<BuiltStatement>,
 }
 
-/// Bind names follow column order.
 struct BuiltStatement {
     sql: String,
     binds: Vec<String>,
@@ -1209,7 +1194,6 @@ fn response_store_statement(schema: &SchemaConfig) -> BuiltStatement {
 }
 
 /// Pass `:1` as `$iid` to `JSON_EXISTS` without interpolating the ID into the path.
-/// Skipping `raw_response` leaves no output array to search.
 fn find_by_output_item_sql(schema: &SchemaConfig, select_base: &str) -> Option<String> {
     let s = &schema.responses;
     if s.is_skipped("raw_response") {
@@ -1281,9 +1265,8 @@ impl OracleResponseStorage {
             )
             .map_err(oracle_error_text)?;
 
-            // Build the unstored index on a new, empty table. Operators can add it to existing
-            // tables. If creation fails (e.g. busy object, long name or insufficient temporary
-            // space), startup can continue with a table scan for the sweep.
+            // Operators add the unstored index to existing tables; if creation fails, startup
+            // continues with a table scan for the sweep.
             if !s.is_skipped("raw_response") {
                 let col_raw = s.col("raw_response");
                 let unstored_idx = format!("{}_UNSTORED_IDX", s.table);
@@ -1414,8 +1397,7 @@ impl OracleResponseStorage {
     }
 }
 
-/// Bind the caller at `:bind` to match [`crate::tenant_scope_allows`]. Skipping
-/// the tenant column removes the scope filter entirely.
+/// Bind the caller at `:bind` to match [`crate::tenant_scope_allows`].
 fn tenant_scope_sql(s: &TableConfig, bind: usize) -> Option<String> {
     if s.is_skipped("tenant") {
         return None;
@@ -1424,7 +1406,6 @@ fn tenant_scope_sql(s: &TableConfig, bind: usize) -> Option<String> {
     Some(format!(" AND ({col} IS NULL OR {col} = :{bind})"))
 }
 
-/// Named fields guard against swapping the identifier and tenant binds.
 struct IdentifierScope<'a> {
     identifier: &'a String,
     tenant: &'a Option<String>,
@@ -1445,7 +1426,6 @@ fn identifier_filter<'a>(
     (filter, binds)
 }
 
-/// Both full-row writers serialize JSON once per row.
 #[derive(Default)]
 struct ResponseRow {
     id: String,
@@ -1485,8 +1465,6 @@ impl ResponseRow {
         })
     }
 
-    /// Keep columns and binds aligned. ID always comes first, then unskipped fields
-    /// and all configured extras in order.
     fn columns_and_binds<'a>(
         &'a self,
         s: &'a TableConfig,
@@ -1520,7 +1498,6 @@ impl ResponseRow {
     }
 }
 
-/// Match statement bind names to values in column order.
 fn named_binds<'a>(binds: &'a [String], params: &[&'a dyn ToSql]) -> Vec<(&'a str, &'a dyn ToSql)> {
     binds
         .iter()
@@ -1539,8 +1516,7 @@ fn store_response_sql(
     merge_on_id_sql(table, columns, true, tenant)
 }
 
-/// Use the table alias with a trailing dot or an empty prefix. An absent tenant
-/// matches only another absent tenant. Omit the guard without a tenant column.
+/// An absent tenant matches only another absent tenant.
 fn same_tenant_sql(prefix: &str, columns: &[&str], tenant: Option<&str>) -> Option<String> {
     let tenant = tenant?;
     let bind = columns.iter().position(|col| *col == tenant)? + 1;
@@ -1549,7 +1525,6 @@ fn same_tenant_sql(prefix: &str, columns: &[&str], tenant: Option<&str>) -> Opti
     ))
 }
 
-/// Use [`merge_on_id_sql`] without an update clause to keep existing items intact.
 /// A zero row count tells the caller to read the stored item.
 fn create_item_sql(table: &str, columns: &[&str]) -> (String, Vec<String>) {
     merge_on_id_sql(table, columns, false, None)
@@ -1571,11 +1546,8 @@ fn merge_texts_built() -> u64 {
     MERGE_TEXTS_BUILT.with(std::cell::Cell::get)
 }
 
-/// Put ID first. Its single-row source matches even without a unique index. Insert on
-/// a miss. With `update_matched`, update all other columns on each match allowed by
-/// [`same_tenant_sql`]. Bind `v1..vn` once in column order even for repeated names.
-/// Only ID belongs in the source SELECT. CLOB strings over 4,000 bytes there fail with
-/// ORA-01461, so bind values such as JSON in UPDATE SET and INSERT VALUES.
+/// Only ID belongs in the source SELECT: CLOB strings over 4,000 bytes there fail with ORA-01461.
+/// Bind `v1..vn` once in column order even for repeated names.
 fn merge_on_id_sql(
     table: &str,
     columns: &[&str],
@@ -1619,8 +1591,7 @@ fn merge_on_id_sql(
     (sql, binds)
 }
 
-/// Use one named bind per column in [`merge_links_sql`], even when the update and
-/// insert both reference an extra column.
+/// Use one named bind per column, even when the update and insert both reference an extra column.
 fn link_sql(table: &str, columns: &[&str]) -> (String, Vec<String>) {
     let binds: Vec<String> = (1..=columns.len()).map(|i| format!("v{i}")).collect();
     let placeholders: Vec<String> = binds.iter().map(|bind| format!(":{bind}")).collect();
@@ -1632,9 +1603,8 @@ fn link_sql(table: &str, columns: &[&str]) -> (String, Vec<String>) {
     )
 }
 
-/// Supply distinct IDs via [`last_stamp_per_item`]. Duplicate MERGE keys risk ORA-30926,
-/// or ORA-00001 when both rows insert. Bind `:cid` once, `:iid<n>` and `:ts<n>` per row,
-/// and each `:ex<n>` once per batch. Only IDs and stamps enter the size-limited source.
+/// Supply distinct IDs via [`last_stamp_per_item`]; duplicate MERGE keys risk ORA-30926, or
+/// ORA-00001 when both rows insert.
 fn link_items_sql(table: &str, columns: &[&str], rows: usize) -> String {
     let extra = columns.len().saturating_sub(LINK_KEY_COLUMNS);
     let key_rows: Vec<Vec<String>> = (0..rows)
@@ -1650,13 +1620,10 @@ fn link_items_sql(table: &str, columns: &[&str], rows: usize) -> String {
     merge_links_sql(table, columns, &key_rows, &extra_binds)
 }
 
-/// Source columns are conversation ID, item ID and stamp. Extras follow.
 const LINK_KEY_COLUMNS: usize = 3;
 
-/// Each source row binds the first three columns in order. Match on conversation and
-/// item IDs, updating the stamp and extras on relink and inserting missing links.
-/// Bind each extra outside the source because it may be a CLOB. The same 4,000-byte
-/// limit as in [`merge_on_id_sql`] applies.
+/// Bind each extra outside the source because it may be a CLOB; the same 4,000-byte limit as in
+/// [`merge_on_id_sql`] applies.
 fn merge_links_sql(
     table: &str,
     columns: &[&str],
@@ -1728,8 +1695,6 @@ fn last_stamp_per_item(items: Vec<(String, DateTime<Utc>)>) -> Vec<(String, Date
     rows
 }
 
-/// Bind by name in column order, ID first. Update the remaining columns only where
-/// the supplied status and tenant conditions hold.
 fn update_if_open_sql(table: &str, columns: &[&str], open: Option<&str>) -> (String, Vec<String>) {
     let binds: Vec<String> = (1..=columns.len()).map(|i| format!("v{i}")).collect();
     let id_col = columns.first().copied().unwrap_or("id");
@@ -1756,7 +1721,6 @@ fn oracle_open_predicate(col_raw: &str) -> String {
     )
 }
 
-/// Skipping `raw_response` removes the status check but leaves any tenant guard intact.
 fn oracle_open_predicate_for(s: &TableConfig) -> Option<String> {
     (!s.is_skipped("raw_response")).then(|| oracle_open_predicate(s.col("raw_response")))
 }
@@ -2014,7 +1978,6 @@ impl ResponseStorage for OracleResponseStorage {
         cutoff: DateTime<Utc>,
     ) -> Result<usize, ResponseStorageError> {
         let schema = self.store.schema.clone();
-        // The sweep reads `store`, `status` and any `completed_at` from the response object.
         if schema.responses.is_skipped("raw_response") {
             return Ok(0);
         }
@@ -2117,9 +2080,8 @@ fn create_index_if_missing(
     if count == 0 {
         if let Err(err) = conn.execute(ddl, &[]) {
             if let Some(db_err) = err.db_error() {
-                // ORA-00955: name is already used by an existing object
-                // ORA-01408: such column list already indexed
-                // ORA-00904: invalid identifier (column not yet added by migration)
+                // Ignore ORA-00955 (name in use), ORA-01408 (column list already indexed) and
+                // ORA-00904 (column not yet added by migration).
                 if db_err.code() != 955 && db_err.code() != 1408 && db_err.code() != 904 {
                     return Err(oracle_error_text(err));
                 }

@@ -1,12 +1,5 @@
 //! Dynamic SNI TLS certificate resolution and multi-port listener management for native Kubernetes
 //! Gateway API support.
-//!
-//! - [`DynamicSniResolver`] swaps compiled certificate tables atomically through [`ArcSwap`] with
-//!   zero downtime on active connections. It validates every PEM certificate chain, private key,
-//!   RFC 1123 hostname pattern and X.509 SAN coverage fail-closed before publishing.
-//! - [`ListenerManager`] reconciles desired HTTP/HTTPS listener bindings: it updates SNI
-//!   certificates in place without rebinding sockets, binds new ports resiliently, and drains
-//!   removed or protocol-changed ports concurrently.
 
 use std::{
     borrow::Cow,
@@ -108,8 +101,7 @@ fn format_listener_errors(errors: &[ListenerError]) -> String {
         .join("; ")
 }
 
-/// PEM-encoded TLS certificate chain and private key pair. [`fmt::Debug`] redacts private key
-/// material so it cannot leak into logs.
+/// PEM-encoded TLS certificate chain and private key pair.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PemKeyPair {
     pub cert_pem: Vec<u8>,
@@ -125,29 +117,22 @@ impl fmt::Debug for PemKeyPair {
     }
 }
 
-/// Desired SNI certificate table (and optional frontend client-certificate
-/// validation) for an HTTPS listener.
+/// Desired SNI certificate table (and optional frontend client-certificate validation) for an HTTPS
+/// listener.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SniTableConfig {
-    /// Hostname (`api.example.com`) or wildcard (`*.example.com`) entries.
     pub certificates: BTreeMap<String, PemKeyPair>,
-    /// Optional fallback certificate used when SNI matches no entry.
     pub default: Option<PemKeyPair>,
-    /// Optional frontend client-certificate validation CA bundle (GEP-91).
     pub client_validation: Option<CompiledClientValidation>,
 }
 
-/// Verified peer client-certificate identity extracted once per mTLS
-/// connection and injected into request extensions.
+/// Verified peer client-certificate identity extracted once per mTLS connection and injected into
+/// request extensions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientCertIdentity {
-    /// RFC 4514 string representation of the leaf certificate Subject DN.
     pub subject: String,
-    /// URI Subject Alternative Names (including any SPIFFE ID).
     pub uri_sans: Vec<String>,
-    /// Lowercased DNS Subject Alternative Names.
     pub dns_sans: Vec<String>,
-    /// SHA-256 fingerprint of the leaf certificate DER bytes.
     pub sha256: [u8; 32],
 }
 
@@ -209,8 +194,6 @@ impl ClientCertIdentity {
     }
 }
 
-/// Active frontend client-certificate validation policy shared between
-/// [`ActiveHttpsState`] and every [`ClientCertService`] on that listener.
 #[derive(Clone, Debug)]
 struct ActiveClientValidation {
     /// Monotonic per-manager generation (starting at `1`, never reused): a connection accepted
@@ -224,25 +207,14 @@ struct ActiveClientValidation {
 /// withholds DATA flow-control credit so the `421` body never completes.
 const STALE_H2_FORCE_CLOSE_DEADLINE: Duration = Duration::from_secs(1);
 
-/// Per-connection handle that lets [`ArmCloseOnDropBody`] force an HTTP/2 connection closed after
-/// its `421 Misdirected Request` body has finished queuing and a post-arm transport flush
-/// completes, or after [`STALE_H2_FORCE_CLOSE_DEADLINE`] if the peer withholds HTTP/2 DATA
-/// flow-control credit, so pooled HTTP/2 clients do not remain stuck receiving `421`.
-///
-/// hyper/axum-server does not expose per-connection HTTP/2 `GOAWAY` control to Tower services, so
-/// signaling read-EOF closes the connection as a whole, including any other in-flight streams.
+/// hyper/axum-server exposes no per-connection HTTP/2 `GOAWAY` to Tower services, so signaling
+/// read-EOF closes the whole connection, including other in-flight streams.
 #[derive(Debug)]
 struct StaleCloseHandle {
-    /// Incremented on every non-empty transport write.
     write_seq: AtomicU64,
-    /// Target `write_seq` at or above which a post-arm `poll_flush` closes the
-    /// stream (`u64::MAX` while unarmed).
+    /// `u64::MAX` while unarmed.
     close_after_seq: AtomicU64,
-    /// Set once a post-arm flush has satisfied `close_after_seq`, or once the
-    /// bounded fallback deadline expires.
     closed: AtomicBool,
-    /// Set when an HTTP/2 `421` response is created so [`CloseOnStaleStream`]
-    /// starts its bounded fallback deadline independently of DATA credit.
     deadline_armed: AtomicBool,
     read_waker: AtomicWaker,
 }
@@ -273,9 +245,8 @@ impl StaleCloseHandle {
     fn arm_close_after(&self, seq_before_send: u64) {
         let target = seq_before_send.saturating_add(1);
         self.close_after_seq.fetch_min(target, Ordering::SeqCst);
-        // Always wake the connection task so h2 runs a post-arm poll_complete -> poll_flush cycle;
-        // only that post-arm flush sets `closed`, so an unrelated pre-arm flush on another worker
-        // thread cannot cut off the queued 421 DATA/END_STREAM frame.
+        // Always wake so h2 runs a post-arm flush; only that flush sets `closed`, so a pre-arm
+        // flush on another thread cannot cut off the queued 421 DATA/END_STREAM frame.
         self.read_waker.wake();
     }
 
@@ -315,10 +286,8 @@ impl StaleCloseHandle {
     }
 }
 
-/// Response body wrapper for stale HTTP/2 `421` rejections: arms [`StaleCloseHandle`] only on drop,
-/// after hyper has polled and queued the final `END_STREAM` frame, and waits for a post-arm
-/// transport flush so unrelated concurrent writes/flushes cannot cut off the `421` before it is
-/// flushed.
+/// Arms [`StaleCloseHandle`] only on drop, after hyper has queued the final `END_STREAM` frame; the
+/// close then waits for a post-arm transport flush or [`STALE_H2_FORCE_CLOSE_DEADLINE`].
 struct ArmCloseOnDropBody {
     inner: Body,
     close: Arc<StaleCloseHandle>,
@@ -367,9 +336,6 @@ impl Drop for ArmCloseOnDropBody {
     }
 }
 
-/// Stream wrapper that reports EOF once a stale `421` HTTP/2 response has finished queuing and been
-/// flushed (or once the bounded fallback deadline expires if the peer withholds DATA flow-control
-/// credit).
 #[derive(Debug)]
 struct CloseOnStaleStream<S> {
     inner: S,
@@ -468,10 +434,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CloseOnStaleStream<S> {
     }
 }
 
-/// Acceptor wrapper placed beneath `RustlsAcceptor`: each accepted TLS connection lazily extracts
-/// [`ClientCertIdentity`] once from [`axum_server::tls::TlsInfo::peer_certificates`] and injects it
-/// into every request, re-verifies peer certificates once per CA digest change, and closes stale
-/// keep-alive/HTTP2 connections if validation fails.
 #[derive(Clone, Debug)]
 struct ClientCertAcceptor<A> {
     inner: A,
@@ -499,9 +461,9 @@ where
     type Future = Pin<Box<dyn Future<Output = io::Result<(Self::Stream, Self::Service)>> + Send>>;
 
     fn accept(&self, stream: I, service: S) -> Self::Future {
-        // Capture the active policy generation BEFORE the handshake begins so a concurrent CA
-        // rotation can never cause a pre-rotation handshake to skip re-verification on its first
-        // request (`update_in_place` reloads `RustlsConfig` before publishing the new generation).
+        // Capture the policy generation BEFORE the handshake so a concurrent CA rotation never lets
+        // a pre-rotation handshake skip re-verification (`update_in_place` reloads `RustlsConfig`
+        // before publishing).
         let accept_gen = (**self.active_validation.load())
             .as_ref()
             .map_or(0, |v| v.generation);
@@ -518,8 +480,6 @@ where
     }
 }
 
-/// Cached result of verifying a connection's peer certificate chain against a client-CA trust-store
-/// digest.
 #[derive(Clone, Copy, Debug)]
 struct VerificationCacheEntry {
     digest: [u8; 32],
@@ -528,12 +488,6 @@ struct VerificationCacheEntry {
 
 type VerificationCache = Arc<ArcSwap<Option<VerificationCacheEntry>>>;
 
-/// Per-connection Tower service that parses [`ClientCertIdentity`] at most once from the
-/// connection's `Arc<TlsInfo>` extension, attaches it to every request on that connection, and
-/// re-verifies the peer certificate chain once whenever the active client-CA digest changes.
-/// Connections whose peer certificate is missing or no longer trusted are rejected with `421
-/// Misdirected Request` and closed cleanly (HTTP/1.x `Connection: close`, HTTP/2 stream close after
-/// the `421` body finishes queuing and flushing).
 #[derive(Clone, Debug)]
 struct ClientCertService<S> {
     inner: S,
@@ -662,18 +616,15 @@ where
 
 #[derive(Debug)]
 struct WildcardEntry {
-    /// Wildcard suffix including the leading dot (e.g. `".example.com"`).
     suffix: String,
     cert: Arc<CertifiedKey>,
-    /// Pre-lowercased ASCII DNS SANs extracted from the leaf certificate.
     dns_sans: Vec<String>,
 }
 
 #[derive(Debug, Default)]
 struct SniTable {
     exact: HashMap<String, Arc<CertifiedKey>>,
-    /// Wildcard entries ordered longest-suffix-first so the most specific
-    /// wildcard covering the requested hostname wins.
+    /// Ordered longest-suffix-first so the most specific wildcard covering the hostname wins.
     wildcards: Vec<WildcardEntry>,
     default: Option<Arc<CertifiedKey>>,
 }
@@ -779,8 +730,7 @@ impl DynamicSniResolver {
         }
     }
 
-    /// Validates and atomically swaps in `config`. On any validation error,
-    /// the previously active certificates remain intact.
+    /// On any validation error, the previously active certificates remain intact.
     pub fn update(&self, config: &SniTableConfig) -> Result<(), ListenerError> {
         let compiled = SniTable::compile(config)?;
         self.swap_compiled(compiled);
@@ -795,8 +745,8 @@ impl DynamicSniResolver {
         self.table.load().resolve(sni)
     }
 
-    /// Builds a rustls [`ServerConfig`] backed by this dynamic SNI resolver and
-    /// optional frontend client-certificate validation (`AllowValidOnly`).
+    /// Builds a rustls [`ServerConfig`] backed by this dynamic SNI resolver and optional frontend
+    /// client-certificate validation (`AllowValidOnly`).
     pub fn build_server_config(
         self: &Arc<Self>,
         alpn_protocols: Vec<Vec<u8>>,
@@ -824,9 +774,8 @@ impl DynamicSniResolver {
                 .with_cert_resolver(Arc::clone(self) as Arc<dyn ResolvesServerCert>),
         };
         config.alpn_protocols = alpn_protocols;
-        // Disable TLS 1.2 session-ID and TLS 1.3 ticket resumption so live certificate and
-        // client-CA rotations take effect on every new connection rather than reusing cached
-        // sessions issued under a revoked or replaced certificate or CA.
+        // Disable session resumption so live certificate and client-CA rotations apply to every new
+        // connection instead of reusing sessions issued under a replaced certificate or CA.
         config.session_storage = Arc::new(NoServerSessionStorage {});
         config.send_tls13_tickets = 0;
         Ok(Arc::new(config))
@@ -866,15 +815,11 @@ pub struct ListenerBinding {
 /// Shared runtime configuration applied to every managed listener.
 #[derive(Clone, Debug)]
 pub struct ListenerSetConfig {
-    /// Local IP address on which dynamic listeners bind.
     pub bind_ip: IpAddr,
-    /// Graceful drain deadline for removed listeners and shutdown.
     pub graceful_shutdown_timeout: Duration,
-    /// Connection-level header-read and idle keep-alive bounds.
     pub connection_timeouts: ConnectionTimeouts,
     /// Per-listener concurrent connection bound (`0` = unbounded).
     pub max_connections: usize,
-    /// ALPN protocols advertised on HTTPS listeners.
     pub alpn_protocols: Vec<Vec<u8>>,
 }
 
@@ -931,10 +876,6 @@ enum PreparedProtocol {
 struct ActiveHttpsState {
     resolver: Arc<DynamicSniResolver>,
     rustls_cfg: RustlsConfig,
-    /// Shared active client-CA verifier and BLAKE3 digest, or `None` when client-certificate
-    /// validation is disabled.
-    /// [`ClientCertService`] revalidates existing keep-alive/HTTP2 connections against it once per
-    /// digest change and rejects/closes those whose peer certs are no longer trusted.
     active_client_validation: Arc<ArcSwap<Option<ActiveClientValidation>>>,
 }
 
@@ -976,8 +917,6 @@ struct ActiveListener {
     join_handle: Option<JoinHandle<()>>,
     done_rx: watch::Receiver<bool>,
     https: Option<ActiveHttpsState>,
-    /// Monotonic generation incremented only when a new TCP socket is bound in
-    /// [`ListenerManager::spawn_listener`].
     #[cfg_attr(
         not(test),
         expect(
@@ -986,8 +925,7 @@ struct ActiveListener {
         )
     )]
     bind_generation: u64,
-    /// Once `graceful_shutdown` has been signaled, dropping the handle wrapper (for example
-    /// because a caller cancelled `reconcile` or `shutdown_all`) must NOT call immediate
+    /// Once graceful shutdown has been signaled, dropping the listener must NOT call immediate
     /// `Handle::shutdown()` and abort in-flight work.
     draining: bool,
 }
@@ -1062,14 +1000,11 @@ pub struct ListenerManager {
     router: Router,
     config: ListenerSetConfig,
     /// Serializes whole `reconcile` and `shutdown_all` calls so a listener rebound after a
-    /// protocol-change drain cannot outlive a newer reconcile or shutdown that ran during the
-    /// drain.
+    /// protocol-change drain cannot outlive a newer reconcile or shutdown.
     lifecycle: Mutex<()>,
     active: Mutex<HashMap<u16, ActiveListener>>,
-    /// Completion channels (with bound addresses) for listeners currently draining, so cancelled or
-    /// concurrent `shutdown_all` calls never return while a drain is pending and a retry of the
-    /// same port waits for its own pending drain instead of failing with `EADDRINUSE`. Always
-    /// acquired after `active` (never before).
+    /// Always acquired after `active` (never before); a retry of the same port waits for its
+    /// pending drain instead of failing with `EADDRINUSE`.
     draining: Mutex<Vec<PendingDrain>>,
     next_bind_generation: AtomicU64,
     next_validation_generation: AtomicU64,
@@ -1089,18 +1024,8 @@ impl ListenerManager {
         }
     }
 
-    /// Reconciles running listeners to match `desired`:
-    /// - Validates every binding and compiles all TLS certificates (including X.509 SAN hostname
-    ///   coverage) fail-closed before mutating any listener.
-    /// - Applies all infallible in-place HTTPS SNI certificate swaps first so an unbindable port
-    ///   never blocks certificate rotation on healthy ports.
-    /// - Signals graceful shutdown upfront on all removed and protocol-changed ports, releases the
-    ///   internal map lock, and drains them concurrently.
-    /// - Binds brand-new and protocol-changed ports independently, collecting any bind errors into
-    ///   [`ListenerError::BindErrors`] while keeping all valid updates active.
-    ///
-    /// Concurrent `reconcile` and [`ListenerManager::shutdown_all`] calls run one at a time, in
-    /// lock order; [`ListenerManager::active_addr`] stays available while a call drains.
+    /// Binds, rebinds and drains listeners until the running set matches `desired`; an error when a
+    /// binding is invalid or its port cannot be bound.
     pub async fn reconcile(&self, desired: Vec<ListenerBinding>) -> Result<(), ListenerError> {
         let ReconcilePlan {
             prepared,
@@ -1120,9 +1045,8 @@ impl ListenerManager {
             let mut active = self.active.lock().await;
             let mut draining = self.draining.lock().await;
             draining.retain(|p| !*p.done_rx.borrow());
-            // Pre-build every reloaded rustls `ServerConfig` BEFORE mutating
-            // `active`, `removed`, or `protocol_changed`, so a `TlsConfig`
-            // error never drops an active listener without graceful drain.
+            // Pre-build every reloaded rustls `ServerConfig` BEFORE mutating `active`, so a
+            // `TlsConfig` error never drops an active listener without graceful drain.
             let mut reloaded_configs: HashMap<u16, Arc<ServerConfig>> = HashMap::new();
             for (port, proto) in &prepared {
                 let PreparedProtocol::Https {
@@ -1209,9 +1133,8 @@ impl ListenerManager {
                     brand_new_ephemeral.push(new_proto);
                     continue;
                 }
-                // If an explicit port matches the actual OS-assigned port of a retiring ephemeral
-                // (`port == 0`) listener, reuse it in place when the protocol matches (avoiding a
-                // drain outage) or route it through drain-then-bind on a protocol change.
+                // An explicit port matching a retiring ephemeral listener's OS-assigned port reuses
+                // it in place on the same protocol, or drains then binds on a protocol change.
                 if let Some(pos) = removed
                     .iter()
                     .position(|(old_port, old)| *old_port == 0 && old.local_addr.port() == port)
@@ -1243,9 +1166,6 @@ impl ListenerManager {
                     }
                     continue;
                 }
-                // If a previous cancelled reconcile or shutdown is still draining a listener bound
-                // to this port, wait for those pending drains before binding instead of hitting
-                // EADDRINUSE.
                 let matching_drains: Vec<watch::Receiver<bool>> = draining
                     .iter()
                     .filter(|p| p.local_addr.port() == port && !*p.done_rx.borrow())
@@ -1288,8 +1208,6 @@ impl ListenerManager {
         }
 
         let drain_removed = Self::await_drained(removed);
-        // Publish each successful rebind into `active` as soon as its port finishes draining and
-        // rebinding, rather than waiting for unrelated removed ports to finish draining.
         let rebind_changed = join_all(protocol_changed.into_iter().map(
             |(port, old, new_proto)| async move {
                 Self::await_single_drain(port, old).await;
@@ -1365,8 +1283,6 @@ impl ListenerManager {
         self.active.lock().await.get(&port).map(|l| l.local_addr)
     }
 
-    /// Returns the monotonic socket bind generation for `port`; incremented only when a new TCP
-    /// socket is bound.
     #[cfg(test)]
     pub(crate) async fn bind_generation(&self, port: u16) -> Option<u64> {
         self.active
@@ -1379,9 +1295,8 @@ impl ListenerManager {
     /// Gracefully drains and stops all managed listeners concurrently.
     pub async fn shutdown_all(&self) {
         let timeout = Some(self.config.graceful_shutdown_timeout);
-        // Signal already-active listeners before awaiting `lifecycle` so untouched ports stop
-        // accepting immediately, while retaining their drain completion handles in manager-owned
-        // state if this call is cancelled before draining finishes.
+        // Signal active listeners before awaiting `lifecycle` so untouched ports stop accepting
+        // immediately, keeping drain handles in manager state if this call is cancelled.
         self.drain_active_into_pending(timeout).await;
 
         let _lifecycle = self.lifecycle.lock().await;

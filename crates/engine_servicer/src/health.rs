@@ -1,6 +1,3 @@
-//! `grpc.health.v1` for a servicer: SERVING is a single predicate over the
-//! servicer's state, reported for the service names it hosts.
-
 use std::{pin::Pin, sync::Arc, time::Duration};
 
 use futures::Stream;
@@ -10,12 +7,10 @@ use tonic_health::pb::{
     HealthCheckResponse,
 };
 
-/// `Health.Watch` poll interval.
 const HEALTH_WATCH_INTERVAL: Duration = Duration::from_millis(250);
 
 type HealthWatchStream = Pin<Box<dyn Stream<Item = Result<HealthCheckResponse, Status>> + Send>>;
 
-/// Serving status for a fixed set of service names, read from one predicate.
 #[derive(Clone)]
 pub(crate) struct HealthReporter {
     services: Vec<String>,

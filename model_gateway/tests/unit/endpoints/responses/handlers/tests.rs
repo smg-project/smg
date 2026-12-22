@@ -7,7 +7,6 @@ use smg_data_connector::{
 use super::*;
 use crate::{middleware::test_support::json_of, routers::error::HEADER_X_SMG_ERROR_CODE};
 
-/// A store that fails every read with the given error.
 struct FailingReads(fn() -> ResponseStorageError);
 
 #[async_trait]
@@ -48,10 +47,6 @@ impl ResponseStorage for FailingReads {
     }
 }
 
-/// A store that did not answer within its bound, or is not available at
-/// all, makes the GET, the DELETE and the input-items listing a 503
-/// `storage_unavailable`; a failure the store answered stays the 500
-/// `storage_error` it was.
 #[tokio::test]
 async fn a_store_that_timed_out_is_answered_as_unavailable() {
     fn timed_out() -> ResponseStorageError {
@@ -107,9 +102,6 @@ async fn storage_with(id: &str, tenant: Option<&str>) -> Arc<dyn ResponseStorage
     storage
 }
 
-/// A response stored under a tenant is read, listed and deleted by that
-/// tenant only; another tenant, and a caller without one, get the answer
-/// of an unknown id and change nothing.
 #[tokio::test]
 async fn another_tenants_response_answers_not_found_on_every_by_id_route() {
     let storage = storage_with("resp_a", A).await;
@@ -162,8 +154,6 @@ async fn another_tenants_response_answers_not_found_on_every_by_id_route() {
     );
 }
 
-/// A response stored under no tenant (no tenant identity configured, or
-/// stored before records carried one) is served as before.
 #[tokio::test]
 async fn a_response_without_a_tenant_is_served_to_every_caller() {
     let storage = storage_with("resp_shared", None).await;
@@ -189,7 +179,6 @@ async fn a_response_without_a_tenant_is_served_to_every_caller() {
     );
 }
 
-/// The answer for another tenant's id is the answer for an unknown id.
 #[tokio::test]
 async fn the_refusal_is_the_unknown_id_answer() {
     let storage = storage_with("resp_a", A).await;
@@ -206,8 +195,6 @@ async fn the_refusal_is_the_unknown_id_answer() {
     assert_eq!(body(other).await, body(missing).await);
 }
 
-/// `resp_paged`: three stored input messages in the order the request gave
-/// them, each with the id the store minted.
 async fn paged_storage() -> Arc<dyn ResponseStorage> {
     let storage: Arc<dyn ResponseStorage> = Arc::new(MemoryResponseStorage::new());
     let mut stored = StoredResponse::new(None);
@@ -239,10 +226,6 @@ fn texts(list: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The input items list pages in the order asked for from the cursor
-/// given: the newest first by default, `has_more` only while items follow,
-/// a cursor the list does not hold starting the page at its first item, and
-/// twenty items to a page when the query names no limit.
 #[tokio::test]
 async fn the_input_items_list_pages_in_the_order_asked_from_the_cursor_given() {
     let storage = paged_storage().await;
@@ -304,7 +287,6 @@ async fn the_input_items_list_pages_in_the_order_asked_from_the_cursor_given() {
         assert_eq!(list["first_id"], first_id, "{query}: {list}");
         assert_eq!(list["last_id"], last_id, "{query}: {list}");
     }
-    // A cursor past the last item is an empty page that nothing follows.
     let response =
         list_response_input_items(&storage, None, "resp_paged", Some("after=msg_0")).await;
     let list = json_of(response).await;
@@ -336,10 +318,6 @@ async fn the_input_items_list_pages_in_the_order_asked_from_the_cursor_given() {
     assert_eq!(list["has_more"], false, "{list}");
 }
 
-/// A record whose items were stored without ids (from before ids were
-/// minted at store time) pages like any other: the ids it lists are the
-/// same on every read, so a walk by `after=<last_id>` reaches `has_more:
-/// false` with every item seen once, and a second walk reads the same ids.
 #[tokio::test]
 async fn a_record_of_id_less_items_pages_to_its_end_under_the_same_ids() {
     let storage: Arc<dyn ResponseStorage> = Arc::new(MemoryResponseStorage::new());
@@ -361,8 +339,6 @@ async fn a_record_of_id_less_items_pages_to_its_end_under_the_same_ids() {
     legacy.raw_response = json!({"id": "resp_legacy", "status": "completed", "output": []});
     storage.store_response(legacy).await.unwrap();
 
-    /// One walk of the record, ten items to a page: the ids and the texts
-    /// in the order read, and the number of pages.
     async fn walk(storage: &Arc<dyn ResponseStorage>) -> (Vec<String>, Vec<String>, usize) {
         let (mut ids, mut seen, mut pages): (Vec<String>, Vec<String>, usize) =
             (Vec::new(), Vec::new(), 0);
@@ -408,10 +384,6 @@ async fn a_record_of_id_less_items_pages_to_its_end_under_the_same_ids() {
     );
 }
 
-/// A query value the contract does not take is refused with the parameter
-/// named, before the store is read (an unknown id with such a query is the
-/// 400, not the 404); an unknown `include` value answers the refusal the
-/// conversation item routes give it, on both read routes.
 #[tokio::test]
 async fn a_query_value_outside_the_contract_is_refused_with_the_parameter_named() {
     let storage = paged_storage().await;
@@ -469,11 +441,6 @@ async fn a_query_value_outside_the_contract_is_refused_with_the_parameter_named(
     }
 }
 
-/// A stored response is read as one JSON object: `stream=true` is refused
-/// by name (the gateway has no event stream of it to join) instead of
-/// answered as JSON to a client that asked for events; `stream=false`, a
-/// valid `include` and a parameter the contract does not name read the
-/// object unchanged.
 #[tokio::test]
 async fn a_stream_read_of_a_stored_response_is_refused_not_answered_as_json() {
     let storage = storage_with("resp_a", A).await;
@@ -519,7 +486,6 @@ async fn a_stream_read_of_a_stored_response_is_refused_not_answered_as_json() {
     }
 }
 
-/// A response the bounded memory store evicted answers as an unknown id.
 #[tokio::test]
 async fn an_evicted_response_answers_not_found() {
     let config = MemoryConfig {

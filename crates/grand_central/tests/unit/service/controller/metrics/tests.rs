@@ -25,8 +25,6 @@ use crate::{
     store::EngineFaults,
 };
 
-/// The store's counts alone, for a case that reads no member outside a
-/// list. No scrape is built so: the gauge is never rendered unread.
 impl From<StoreStats> for Scraped<'_> {
     fn from(store: StoreStats) -> Self {
         Self {
@@ -37,13 +35,10 @@ impl From<StoreStats> for Scraped<'_> {
 }
 
 impl Metrics {
-    /// Whether the spec series are bound, as a case reads it.
     pub(in crate::service::controller) fn spec_bound(&self) -> bool {
         self.spec.get().is_some()
     }
 
-    /// The rendered line of [`REPLICATION_OFF`], from one scrape of a
-    /// starting replica, as a case reads it.
     pub(in crate::service::controller) fn replication_off_line(&self) -> Option<String> {
         let rendered = self.render(
             || State::Starting,
@@ -129,9 +124,6 @@ fn two_scrapes_across_a_change_of_role_each_render_one_state() {
     let stats = LoadTotals::default();
     let inside = Arc::new(AtomicBool::new(false));
     let (sampling, sampled) = mpsc::channel();
-    // The first scrape stays inside its sample while the second begins,
-    // and the role changes between the two. It runs on a thread the
-    // case does not wait for without a bound.
     let first = thread::spawn({
         let (metrics, inside) = (Arc::clone(&metrics), Arc::clone(&inside));
         move || {
@@ -149,7 +141,6 @@ fn two_scrapes_across_a_change_of_role_each_render_one_state() {
             )
         }
     });
-    // A scrape that blocks before its sample fails the case by name.
     sampled
         .recv_timeout(Duration::from_secs(20))
         .expect("the first scrape samples within 20 s");
@@ -269,11 +260,6 @@ async fn a_scrape_leaves_health_free_and_keeps_its_turn_after_disconnect() {
     assert_eq!(next.await.expect("next scrape").status(), StatusCode::OK);
 }
 
-/// Every load series renders the number the load monitor's one read
-/// states for it, each mode and each reason under its own label, and
-/// the overload flips render the registry's count of its edges. Every
-/// number of the read is another, so a series that took a neighbour's
-/// would read wrong.
 #[test]
 fn the_load_counters_render_the_monitors_counts() {
     let metrics = Metrics::new();
@@ -338,9 +324,6 @@ fn the_load_counters_render_the_monitors_counts() {
     }
 }
 
-/// A worker type and result join the render at their first probe, and
-/// their number only grows. The load counters beside them stand at 0 from
-/// the start.
 #[test]
 fn a_probes_series_joins_the_render_at_its_first_count_and_only_grows() {
     let metrics = Metrics::new();
@@ -390,10 +373,6 @@ fn a_probes_series_joins_the_render_at_its_first_count_and_only_grows() {
     );
 }
 
-/// The series is the worker crate's own to the letter: its name, its
-/// description, its type and its labels in their order. The case holds
-/// the render against that crate's own write of each worker type and
-/// result, on a recorder of the case's.
 #[test]
 fn the_probes_series_reads_as_the_worker_crates_own_write() {
     let recorder = PrometheusBuilder::new().build_recorder();
@@ -445,7 +424,6 @@ fn the_decide_counters_render_the_deciders_and_the_streams_counts() {
         &counts,
         StoreStats::default,
     );
-    // Every series stands at zero from the first scrape, by its labels.
     for (series, labels) in [
         (
             "decide_busy_total",
@@ -477,14 +455,12 @@ fn the_decide_counters_render_the_deciders_and_the_streams_counts() {
         ("decide_budget_outlasted_total", &[String::new()][..]),
     ] {
         for labels in labels {
-            // A whole line of the scrape, as each count's below.
             let line = format!("smg_grand_central_{series}{labels} 0");
             let whole = rendered.lines().any(|found| found == line);
             assert!(whole, "{line}\n{rendered}");
         }
     }
 
-    // Each count under its own series and label, none under another's.
     counts.set_distinct_counts();
     let rendered = metrics.render(
         || State::Starting,
@@ -565,7 +541,6 @@ fn the_stores_counts_render_by_list_from_each_scrapes_own_read() {
     );
     assert!(rendered.contains("smg_grand_central_lifecycle_faults_total 4"));
 
-    // The count outside a list falls once a generation names the member.
     let rendered = metrics.render(
         || State::Leader,
         &LoadTotals::default(),
@@ -578,11 +553,6 @@ fn the_stores_counts_render_by_list_from_each_scrapes_own_read() {
     );
 }
 
-/// The panics the store's engine held render as the engine's
-/// family, a series a kind, each at zero from the first scrape. Each is
-/// set to its count as its scrape's read answers it, under its own kind.
-/// The store's counts never fall. Were a read to answer less, the series
-/// would stay where it stood: a scraper reads a fall as a restart.
 #[test]
 fn the_panics_the_stores_engine_held_render_by_kind_and_never_fall() {
     let metrics = Metrics::new();
@@ -623,7 +593,6 @@ fn the_panics_the_stores_engine_held_render_by_kind_and_never_fall() {
     );
     assert_eq!(scraped([4, 2, 5]), [4, 2, 5]);
     assert_eq!(scraped([0, 0, 0]), [4, 2, 5]);
-    // The older series are not this family's: neither moved.
     let rendered = metrics.render(
         || State::Leader,
         &LoadTotals::default(),
@@ -653,9 +622,6 @@ fn the_start_time_is_set_once_at_construction() {
     assert!(start > 1.7e9, "seconds since the epoch, read {start}");
 }
 
-/// A controller with no spec source renders no spec series. Once one is
-/// bound, every render reads the generation and the apply counter by
-/// result as they stand at that render.
 #[test]
 fn the_spec_series_render_once_a_source_is_bound() {
     use crate::{
@@ -715,7 +681,6 @@ fn the_spec_series_render_once_a_source_is_bound() {
     series(2, 2, 1);
 }
 
-/// A scrape renders the files a start refused, and 0 once an apply runs above them.
 #[test]
 fn a_scrape_renders_the_files_a_start_refused_until_an_apply_runs_above_them() {
     use crate::{
@@ -757,7 +722,6 @@ fn a_scrape_renders_the_files_a_start_refused_until_an_apply_runs_above_them() {
     assert_eq!(refused(), Some(format!("{SPEC_STORE_REFUSED} 0")));
 }
 
-/// 1 where a synced standby's leader runs another document than its file, 0 in a leader's sample.
 #[test]
 fn a_scrape_tells_whether_this_replicas_spec_file_differs_from_its_leaders() {
     use crate::{
@@ -814,7 +778,6 @@ fn a_scrape_tells_whether_this_replicas_spec_file_differs_from_its_leaders() {
     );
 }
 
-/// A standby that runs the last number tells a file that differs: its file's pass takes no number.
 #[test]
 fn a_standby_at_the_last_number_tells_a_file_that_differs() {
     use crate::{
@@ -890,17 +853,14 @@ fn a_scrape_tells_the_standbys_sync_and_its_lag_from_one_sample() {
             Some(format!("smg_grand_central_replication_lag_seconds {lag}")),
         )
     };
-    // A follower a second and a half behind its leader, and synced.
     assert_eq!(
         scrape(State::Follower, Some(Duration::from_millis(1500)), true),
         read("1", "1.5")
     );
-    // Its stream fell silent: the lag grows and the sync is gone.
     assert_eq!(
         scrape(State::Syncing, Some(Duration::from_secs(40)), false),
         read("0", "40")
     );
-    // A leader follows nobody: both read zero, as before any frame.
     let rendered = metrics.render(
         || State::Leader,
         &LoadTotals::default(),
@@ -924,7 +884,6 @@ fn a_scrape_tells_whether_this_replica_copies_nothing_from_a_leader() {
     let read = |off: &str| Some(format!("smg_grand_central_replication_off {off}"));
     metrics.replication_off(true);
     assert_eq!(metrics.replication_off_line(), read("1"));
-    // The sample of a scrape does not move it.
     let rendered = metrics.render(
         || State::Leader,
         &LoadTotals::default(),
@@ -957,10 +916,9 @@ fn a_scrape_tells_the_restores_this_replica_asked_of_its_leader() {
             "smg_grand_central_replication_restores_asked_total {asked}"
         ))
     };
-    // The series is there before any ask.
     assert_eq!(scrape(0), read(0));
-    // A scrape tells the standby's own count: it is set, never added.
     assert_eq!(scrape(2), read(2));
+    // A scrape sets the count, never adds to it: a second reads the same.
     assert_eq!(scrape(2), read(2));
     assert_eq!(scrape(3), read(3));
     let rendered = metrics.render(
@@ -998,15 +956,12 @@ fn a_scrape_tells_the_lease_takeovers_by_whether_the_standby_was_synced() {
             "smg_grand_central_lease_takeovers_total{{synced=\"{synced}\"}} {count}"
         ))
     };
-    // Both series are there before any takeover.
     assert_eq!(scrape([0, 0]), [read("false", 0), read("true", 0)]);
     assert_eq!(scrape([2, 1]), [read("false", 2), read("true", 1)]);
-    // A scrape tells the loop's own count: it is set, never added.
+    // A scrape sets the count, never adds to it: a second reads the same.
     assert_eq!(scrape([2, 1]), [read("false", 2), read("true", 1)]);
 }
 
-/// The `random` preset as generation `generation`, with a twin of its
-/// profile named as its binding's shadow.
 pub(in crate::service::controller) fn shadowed(generation: u64) -> AppliedSpec {
     let mut document = PolicySpec::preset("random").expect("a preset of this build");
     let twin = document.profiles.values().next().cloned();
@@ -1017,9 +972,6 @@ pub(in crate::service::controller) fn shadowed(generation: u64) -> AppliedSpec {
     AppliedSpec::validate(&document).expect("the document validates")
 }
 
-/// Counts `times` shadow decisions of `kind` beside single requests of
-/// the first binding, under the document `store` holds: what a deciding
-/// thread counts behind a decision whose lease it filed.
 pub(in crate::service::controller) fn count_shadows(
     store: &MemoryStore,
     kind: ShadowKind,
@@ -1037,10 +989,6 @@ pub(in crate::service::controller) fn count_shadows(
     });
 }
 
-/// One scrape of `metrics` over `store`'s engine: its text, and the shadow
-/// series of the first binding's single requests in the order of the
-/// kinds, `None` for a kind that has no series. The series are read by the
-/// text a gateway's endpoint shows them under.
 fn shadow_series(metrics: &Metrics, store: &MemoryStore) -> (String, [Option<u64>; 4]) {
     let rendered = metrics.render(
         || State::Leader,
@@ -1061,14 +1009,6 @@ fn shadow_series(metrics: &Metrics, store: &MemoryStore) -> (String, [Option<u64
     (rendered, kinds)
 }
 
-/// A served controller's shadow decisions render as the family a gateway
-/// that embeds the engine publishes: its name, its labels and their
-/// texts, and the engine's description. A document that names no shadow
-/// has no series. Each kind of a binding that names one has its series
-/// from the first scrape under its document, at zero. A scrape adds what
-/// each count grew by since the scrape before, and one with nothing
-/// counted between adds nothing. A scrape that reads no store's engine
-/// leaves the series where they stood.
 #[test]
 fn a_served_controllers_shadow_decisions_render_as_the_engines_family() {
     let (metrics, store) = (Metrics::new(), MemoryStore::new());
@@ -1120,13 +1060,6 @@ fn a_served_controllers_shadow_decisions_render_as_the_engines_family() {
     assert!(rendered.contains(skipped), "{rendered}");
 }
 
-/// A policy document put in force later starts its shadow counts at zero.
-/// The series never fall: at the first scrape under the new document they
-/// stand where they stood. A count of the new document is added whole,
-/// though it reads under the one the scrape before read of the old
-/// document. What the old document counted behind its last scrape is in
-/// no series. Two controllers' recorders in one process keep their own
-/// series.
 #[test]
 fn a_shadow_count_under_a_later_document_is_added_whole_and_no_series_falls() {
     let (metrics, store) = (Metrics::new(), MemoryStore::new());
@@ -1155,9 +1088,6 @@ fn a_shadow_count_under_a_later_document_is_added_whole_and_no_series_falls() {
     );
 }
 
-/// The engine in a host's own process writes the controller's two names
-/// of the spec it runs, each family once: the names are held one here,
-/// where the controller declares its own.
 #[test]
 fn an_engine_in_its_hosts_own_process_writes_the_controllers_two_names() {
     use crate::{engine::InProcess, stages::registry::StageRegistry};
@@ -1189,6 +1119,7 @@ mod worker_loads {
         metrics::writers::{describe_series, registered_engine_role, Metrics as WorkerSeries},
         model_card::ModelCard,
         registry::WorkerRegistry,
+        runtime::StallReason,
         test_support::BasicWorkerBuilder,
         worker::{
             ConnectionMode, SchedulerLoadSnapshot, WorkerGroupKey, WorkerLoadResponse,
@@ -1601,7 +1532,7 @@ mod worker_loads {
                 loads: watch::channel(loads).1,
             };
             let mut keys = BTreeSet::new();
-            held.for_each_sample(|key, _| {
+            held.for_each_sample(true, |key, _| {
                 assert!(
                     keys.insert(key),
                     "a gauge was written twice for {rows} rows and {ranks} ranks"
@@ -1925,7 +1856,6 @@ mod worker_loads {
         }
     }
 
-    /// Match the gateway's names, descriptions, types and label order.
     #[test]
     fn the_load_series_read_as_the_worker_crates_own_writes() {
         let busy = worker("http://w:2", WorkerType::Prefill, &["m"]);
@@ -1963,7 +1893,6 @@ mod worker_loads {
         assert_eq!(of(&rendered), own);
     }
 
-    /// An annotated rollup renders identically across gateway and controller for shared families.
     #[test]
     fn annotated_rollup_matches_worker_crate_writes() {
         let row = |name: &str,
@@ -2027,8 +1956,6 @@ mod worker_loads {
         }
     }
 
-    /// The gauge counts the workers whose breaker is open inside its timeout. One past its
-    /// timeout is not counted, and a scrape leaves it open for a decision's read to try.
     #[test]
     fn the_page_counts_the_workers_whose_circuit_breaker_is_open_inside_its_timeout() {
         use smg_worker::{
@@ -2074,6 +2001,196 @@ mod worker_loads {
             matches!(state, Some(CircuitState::Open)),
             "a scrape puts no breaker on trial"
         );
+    }
+
+    fn stalled_lines(page: &str) -> Vec<&str> {
+        let mut lines: Vec<&str> = page
+            .lines()
+            .filter(|line| line.starts_with("smg_worker_stalled{"))
+            .collect();
+        lines.sort_unstable();
+        lines
+    }
+
+    #[test]
+    fn a_stalled_worker_exports_worker_stalled_without_a_load_report_and_clears_on_recovery_and_removal(
+    ) {
+        let registry = Arc::new(WorkerRegistry::<Members>::new());
+        let dead = worker("grpc://w:1", WorkerType::Regular, &["m"]);
+        let stuck = worker("grpc://w:2", WorkerType::Decode, &["m"]);
+        let calm = worker("grpc://w:3", WorkerType::Regular, &["m"]);
+        registry
+            .register(Arc::clone(&dead))
+            .expect("dead worker registration");
+        let stuck_id = registry
+            .register(Arc::clone(&stuck))
+            .expect("stuck worker registration");
+        registry.register(calm).expect("calm worker registration");
+        let metrics = metrics_for(&registry, Arc::new(LoadSnapshot::default()));
+
+        let before = scrape(&metrics);
+        assert!(
+            !before.contains("smg_worker_stalled"),
+            "healthy workers export no stall series:\n{before}"
+        );
+
+        assert!(dead.set_stall(Some(StallReason::Unreachable)));
+        assert!(stuck.set_stall(Some(StallReason::Wedged)));
+        let stalled = scrape(&metrics);
+        assert_eq!(
+            stalled_lines(&stalled),
+            [
+                r#"smg_worker_stalled{worker="grpc://w:1",reason="unreachable"} 1"#,
+                r#"smg_worker_stalled{worker="grpc://w:2",reason="wedged"} 1"#,
+            ]
+        );
+
+        assert!(stuck.set_stall(Some(StallReason::Unreachable)));
+        let switched = scrape(&metrics);
+        assert_eq!(
+            stalled_lines(&switched),
+            [
+                r#"smg_worker_stalled{worker="grpc://w:1",reason="unreachable"} 1"#,
+                r#"smg_worker_stalled{worker="grpc://w:2",reason="unreachable"} 1"#,
+            ]
+        );
+
+        assert!(dead.set_stall(None));
+        let recovered = scrape(&metrics);
+        assert_eq!(
+            stalled_lines(&recovered),
+            [r#"smg_worker_stalled{worker="grpc://w:2",reason="unreachable"} 1"#]
+        );
+
+        registry.remove(&stuck_id).expect("stuck worker");
+        let removed = scrape(&metrics);
+        assert!(
+            !removed.contains("smg_worker_stalled"),
+            "removed worker leaves no stall series:\n{removed}"
+        );
+    }
+
+    #[test]
+    fn the_worker_stalled_series_reads_as_the_worker_crates_own_writes() {
+        let stalled = worker("grpc://w:2", WorkerType::Regular, &["m"]);
+        assert!(stalled.set_stall(Some(StallReason::Unreachable)));
+        let recorder = PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            describe_series();
+            WorkerSeries::set_worker_stalled(
+                stalled.url(),
+                StallReason::Unreachable.as_str(),
+                true,
+            );
+        });
+        let rendered = page(vec![stalled], Vec::new());
+        let of = |text: &str| {
+            let mut lines: Vec<String> = text
+                .lines()
+                .filter(|line| {
+                    line.contains("smg_worker_stalled ") || line.contains("smg_worker_stalled{")
+                })
+                .map(str::to_owned)
+                .collect();
+            lines.sort();
+            lines
+        };
+        let own = of(&recorder.handle().render());
+        assert_eq!(own.len(), 3, "help, type and sample: {own:?}");
+        assert_eq!(of(&rendered), own);
+    }
+
+    #[test]
+    fn stalled_workers_redact_credentials_disambiguate_collisions_and_escape_backslashes() {
+        let registry = Arc::new(WorkerRegistry::<Members>::new());
+        let one = worker(
+            "http://private-user:private-pass@w:1/v1",
+            WorkerType::Regular,
+            &["m"],
+        );
+        let two = worker("http://private-token@w:1/v1", WorkerType::Regular, &["m"]);
+        let three = worker(r"http://w:1/a\b", WorkerType::Regular, &["m"]);
+        assert!(one.set_stall(Some(StallReason::Unreachable)));
+        assert!(two.set_stall(Some(StallReason::Wedged)));
+        assert!(three.set_stall(Some(StallReason::Unreachable)));
+        let first = registry.register(one).expect("first registration");
+        let second = registry.register(two).expect("second registration");
+        registry.register(three).expect("third registration");
+
+        let rendered = scrape(&metrics_for(&registry, Arc::new(LoadSnapshot::default())));
+        assert!(
+            !rendered.contains("private"),
+            "credentials leaked:\n{rendered}"
+        );
+        let mut expected = vec![
+            format!(
+                r#"smg_worker_stalled{{worker="http://***@w:1/v1 [{}]",reason="unreachable"}} 1"#,
+                first.as_str()
+            ),
+            format!(
+                r#"smg_worker_stalled{{worker="http://***@w:1/v1 [{}]",reason="wedged"}} 1"#,
+                second.as_str()
+            ),
+            r#"smg_worker_stalled{worker="http://w:1/a\\b",reason="unreachable"} 1"#.to_owned(),
+        ];
+        expected.sort_unstable();
+        assert_eq!(stalled_lines(&rendered), expected);
+    }
+
+    #[test]
+    fn a_wedged_worker_with_a_load_report_exports_both_load_and_stalled_gauges() {
+        let stuck = worker("grpc://w:1", WorkerType::Regular, &["m"]);
+        assert!(stuck.set_stall(Some(StallReason::Wedged)));
+        let rendered = page(vec![stuck], vec![("grpc://w:1".to_owned(), report(3, 5))]);
+        assert_eq!(
+            stalled_lines(&rendered),
+            [r#"smg_worker_stalled{worker="grpc://w:1",reason="wedged"} 1"#]
+        );
+        let mut expected = Vec::from(requests("grpc://w:1", "m", 0, 3, 5));
+        expected.push(r#"smg_workers_overloaded{model="m"} 0"#.to_owned());
+        expected.sort_unstable();
+        assert_eq!(samples(&rendered), expected);
+    }
+
+    fn scrape_as(metrics: &Metrics, state: State) -> String {
+        metrics.render(
+            || state,
+            &LoadTotals::default(),
+            &DecideStats::default(),
+            StoreStats::default,
+        )
+    }
+
+    #[test]
+    fn a_stalled_worker_exports_worker_stalled_only_while_leading() {
+        let registry = Arc::new(WorkerRegistry::<Members>::new());
+        let dead = worker("grpc://w:1", WorkerType::Regular, &["m"]);
+        let stuck = worker("grpc://w:2", WorkerType::Decode, &["m"]);
+        assert!(dead.set_stall(Some(StallReason::Unreachable)));
+        assert!(stuck.set_stall(Some(StallReason::Wedged)));
+        registry.register(dead).expect("dead worker registration");
+        registry.register(stuck).expect("stuck worker registration");
+        let loads = snapshot(&registry, vec![("grpc://w:2".to_owned(), report(3, 5))]);
+        let metrics = metrics_for(&registry, loads);
+
+        let expected = [
+            r#"smg_worker_stalled{worker="grpc://w:1",reason="unreachable"} 1"#,
+            r#"smg_worker_stalled{worker="grpc://w:2",reason="wedged"} 1"#,
+        ];
+        assert_eq!(stalled_lines(&scrape_as(&metrics, State::Leader)), expected);
+        for state in [
+            State::Follower,
+            State::Draining,
+            State::Syncing,
+            State::Starting,
+        ] {
+            let page = scrape_as(&metrics, state);
+            assert!(
+                !page.contains("smg_worker_stalled"),
+                "{state:?} replica exported smg_worker_stalled:\n{page}"
+            );
+        }
+        assert_eq!(stalled_lines(&scrape_as(&metrics, State::Leader)), expected);
     }
 }
 

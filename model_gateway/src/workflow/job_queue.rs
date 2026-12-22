@@ -1,6 +1,3 @@
-//! Jobs the gateway runs through its control plane. The application context
-//! runs the workflows and handles their reservations and cancel marks.
-
 use std::{
     collections::HashMap,
     pin::pin,
@@ -37,26 +34,23 @@ use crate::{
         create_wasm_module_registration_workflow, create_wasm_registration_workflow_data,
         create_wasm_removal_workflow_data, create_worker_removal_workflow,
         create_worker_removal_workflow_data, create_worker_update_workflow,
-        create_worker_update_workflow_data, create_worker_workflow_data,
-        note_tokenizer_load_outcome, note_tokenizer_removed, registered_entries, registered_in,
+        create_worker_update_workflow_data, create_worker_workflow_data, note_tokenizer_removed,
+        registered_entries, registered_in, worker_events::finish_tokenizer_load,
         McpServerConfigRequest, TokenizerConfigRequest, TokenizerRemovalRequest,
         WasmModuleConfigRequest, WasmModuleRemovalRequest, WorkerRegistrationMode, WorkflowEngines,
     },
 };
 
-/// The control plane's queue, with the application context as its host.
+/// The worker crate's job queue, with the gateway's application context as its host.
 pub type JobQueue = queue::JobQueue<AppContext>;
 
-/// A job the gateway runs through the control plane.
+/// A job the gateway's queue runs: a change to workers, MCP servers, WASM modules or tokenizers.
 #[derive(Debug, Clone)]
 pub enum Job {
     AddWorker {
         config: Box<WorkerSpec>,
         registration_mode: WorkerRegistrationMode,
         asker: WorkerJobAsker,
-        /// Expected `InferencePool` `BackendTlsPolicyConfig` BLAKE3 digest for
-        /// discovery-queued `https://` pool registrations (kept outside
-        /// [`WorkerSpec`]).
         expected_pool_tls_digest: Option<[u8; 32]>,
     },
     UpdateWorker {
@@ -64,22 +58,14 @@ pub enum Job {
         update: Box<WorkerUpdateRequest>,
         asker: WorkerJobAsker,
     },
-    /// Re-read a registered worker's labels from its engine and rebuild the
-    /// worker if they changed: the worker came into service, as a restarted
-    /// engine on the same address or one that finished loading after it was
-    /// registered on provisional information. Runs through the update
-    /// workflow.
     RefreshWorkerLabels {
         url: String,
         asker: WorkerJobAsker,
     },
     RemoveWorker {
         url: String,
-        /// Per-worker revision guards keyed by registry worker id. A DP group
-        /// shares one canonical URL but each rank holds its own revision, so
-        /// one scalar cannot guard the group. An id mapped to `None` is
-        /// removed at any revision (a `DELETE`'s pin: the id it names, not
-        /// the build under it). `None` removes every match unguarded.
+        /// Keyed by registry worker id; an id mapped to `None` is removed at any revision, and
+        /// `None` removes every match unguarded.
         expected_revisions: Option<HashMap<String, Option<u64>>>,
         asker: WorkerJobAsker,
     },
@@ -107,11 +93,10 @@ pub enum Job {
 }
 
 impl Job {
-    /// The type names of the tokenizer jobs: their status route reads them.
     pub(crate) const ADD_TOKENIZER_TYPE: &str = "AddTokenizer";
     pub(crate) const REMOVE_TOKENIZER_TYPE: &str = "RemoveTokenizer";
 
-    /// Get job type as string for logging
+    /// Returns the name of the job's kind, which the queue records in job status and logs.
     pub fn job_type(&self) -> &'static str {
         match self {
             Job::AddWorker { .. } => Self::REGISTRATION_TYPE,
@@ -128,11 +113,8 @@ impl Job {
         }
     }
 
-    /// `worker_url` as a log line writes it: the names that are not addresses
-    /// (the start-up marker, an MCP server, a WASM module, a tokenizer id) as
-    /// they are, since the address parser would respell or refuse them;
-    /// anything else is a worker's address, written with a userinfo in it
-    /// masked, so a worker job added later cannot write its address raw.
+    /// Returns `worker_url` as a log line writes it: a worker address with any userinfo masked, and
+    /// the names that are not addresses (MCP server, WASM module, tokenizer, `startup`) unchanged.
     pub fn shown_worker(job_type: &str, worker_url: &str) -> String {
         match job_type {
             "InitializeWorkersFromConfig"
@@ -146,18 +128,12 @@ impl Job {
         }
     }
 
-    /// The name a worker job's workflow goes by: the worker's address with a
-    /// userinfo in it masked, as the job's own lines write it. The engine
-    /// writes the name into the text a wait ends with (completed, cancelled,
-    /// timed out), and that text is the job's result: its log line and its
-    /// status. Nothing finds a workflow by its name, so two workers whose
-    /// addresses differ in the userinfo alone go by one, each tracked under
-    /// its own address.
     fn workflow_label(worker_url: &str) -> String {
         Endpoint::redacted_str(worker_url)
     }
 
-    /// Get worker URL, MCP server name, WASM module, or tokenizer identifier for logging and status tracking
+    /// Returns the key the queue tracks and logs the job under: the worker URL, MCP server name,
+    /// WASM module id, tokenizer id, or `startup`.
     pub fn worker_url(&self) -> &str {
         match self {
             Job::AddWorker { config, .. } => &config.url,
@@ -274,26 +250,14 @@ impl From<WorkerJob> for Job {
     }
 }
 
-/// How a failed registration's cleanup removal went in: queued as the URL's
-/// own job, or behind a removal in flight at the URL (kept to run on its
-/// heels, merged with a removal kept there by the same asker).
 #[derive(Debug, PartialEq, Eq)]
 enum CleanupRemoval {
     Queued,
     Behind,
 }
 
-/// Cancels the `POST /workers` registration in flight for `worker_url`,
-/// the one `worker_id` was reserved for, and says how many a `DELETE`
-/// ends. A workflow the store holds is cancelled (one an earlier `DELETE`
-/// cancelled, its job not ended yet, counts without a second cancel, so a
-/// repeated `DELETE` queues no removal); a job that has not saved its
-/// state yet is marked under `worker_id` and ends when it reads the mark.
-/// The cancelled job's end releases the URL's reservation and records its
-/// status as for any failed registration. A startup or discovery
-/// registration of the same URL (`Upsert`) is not the API's
-/// to end and runs on: none is cancelled, and no mark is set while one
-/// runs (a `DELETE` then goes to the removal job as before).
+/// Returns how many registrations the `DELETE` ended; a mark left for a job that has not saved its
+/// state yet counts as one.
 pub(crate) async fn cancel_registration(
     queue: &JobQueue,
     worker_url: &str,
@@ -309,11 +273,8 @@ pub(crate) async fn cancel_registration(
     if cancelled > 0 || upsert_running || !add_worker_in_flight(queue, worker_url) {
         return Ok(cancelled);
     }
-    // The job is queued, or started and has not saved its state yet. It
-    // may have saved it since the listing above: a second listing catches
-    // that, and the job's own read after its save catches the rest. A job
-    // that ended meanwhile, or an id that no longer names the URL (its
-    // registration over, a new one admitted), takes the mark back.
+    // The job may have saved its state since the listing above: a second listing catches that, and
+    // the job's own read after its save catches the rest.
     queue.set_cancel_mark(worker_id);
     let (cancelled, upsert_running) = match cancel_registration_states(&context, worker_url).await {
         Ok(found) => found,
@@ -333,8 +294,6 @@ pub(crate) async fn cancel_registration(
     Ok(1)
 }
 
-/// Whether the status entry under `url` is a registration job that has
-/// not ended: queued, or running (the type name of [`Job::job_type`]).
 pub(crate) fn add_worker_in_flight(queue: &JobQueue, url: &str) -> bool {
     queue.get_status(url).is_some_and(|status| {
         status.job_type == Job::REGISTRATION_TYPE
@@ -342,8 +301,6 @@ pub(crate) fn add_worker_in_flight(queue: &JobQueue, url: &str) -> bool {
     })
 }
 
-/// The workflow engines, or the refusal a job answers while they are not
-/// built yet.
 fn workflow_engines(context: &AppContext) -> Result<&WorkflowEngines, String> {
     context
         .workflow_engines
@@ -351,11 +308,6 @@ fn workflow_engines(context: &AppContext) -> Result<&WorkflowEngines, String> {
         .ok_or_else(|| "Workflow engines not initialized".to_string())
 }
 
-/// Cancels the `POST /workers` registration workflows the store holds for
-/// `worker_url`: the active ones are cancelled, a cancelled one counts, one
-/// that ended between the listing and the cancel is skipped. Says how many
-/// it ended and whether a startup or discovery registration (`Upsert`) of
-/// the URL is running, which is not the API's to end.
 async fn cancel_registration_states(
     context: &AppContext,
     worker_url: &str,
@@ -391,8 +343,6 @@ async fn cancel_registration_states(
             WorkflowStatus::Pending | WorkflowStatus::Running => {
                 match engine.cancel_workflow(state.instance_id).await {
                     Ok(()) => cancelled += 1,
-                    // Ended between the listing and the cancel: its job's
-                    // end path runs as for any registration that ended.
                     Err(WorkflowError::NotFound(_)) => {}
                     Err(e) => {
                         return Err(format!(
@@ -410,13 +360,9 @@ async fn cancel_registration_states(
     Ok((cancelled, upsert_running))
 }
 
-/// The id whose cancel mark a registration job owns: a `POST`'s job
-/// (`CreateOnly`) owns the id its `POST` reserved, read from the URL's
-/// mapping itself since the reservation has no worker behind it yet. A
-/// `PUT`'s job and a startup or discovery registration own none: the mark
-/// is a `DELETE` of a `POST`'s registration, and a job of another kind
-/// started under that reservation (a `PUT` queued before the `POST`, a
-/// discovery pass over the same URL) leaves it for the `POST`'s job.
+/// A `POST`'s job reads the id from the URL's mapping itself, since the reservation has no worker
+/// behind it yet; other kinds own none, so a job of another kind at the URL cannot take the mark
+/// a `DELETE` left for the `POST`'s job.
 fn own_mark_id(job: &Job, registry: &WorkerRegistry) -> Option<WorkerId> {
     match job {
         Job::AddWorker {
@@ -428,16 +374,6 @@ fn own_mark_id(job: &Job, registry: &WorkerRegistry) -> Option<WorkerId> {
     }
 }
 
-/// Queues the removal of a registration's workers under `url`, pinned to
-/// `entries` (their ids and revisions as the registry holds them now, so
-/// a worker registered or replaced since is left alone): the job a
-/// `DELETE` of a live worker queues, drain and bookkeeping included.
-/// Behind a removal in flight at the URL (a `DELETE`'s, an earlier end's)
-/// it runs on that one's heels, as a `DELETE`'s does: that one takes the
-/// workers it was queued for and leaves these standing when they are
-/// not among its pins, so a second is needed, and finds nothing left
-/// when they were. A kept removal merges only with one from the same
-/// asker.
 async fn queue_removal(
     context: &Arc<AppContext>,
     url: &str,
@@ -472,45 +408,36 @@ async fn queue_removal(
     })
 }
 
-/// Takes the mark under `own_id`, if there is one: true when a `DELETE`
-/// ended this registration before its job had saved a workflow state.
+/// Returns true when a `DELETE` ended this registration before its job had saved a workflow state.
 fn take_mark(marks: &DashSet<WorkerId>, own_id: Option<&WorkerId>) -> bool {
     own_id.is_some_and(|id| marks.remove(id).is_some())
 }
 
-/// How long a removal job waits for its run. A job that gave up earlier
-/// would report a failure and free the URL while its run went on to remove
-/// the worker.
+/// A job that gave up earlier would report a failure and free the URL while its run went on to
+/// remove the worker.
 fn removal_wait() -> Duration {
     run_bound(&create_worker_removal_workflow())
 }
 
-/// How long a worker update or label refresh job waits for its run. A job
-/// that gave up earlier would report a failure while its run went on to
-/// update the worker.
+/// A job that gave up earlier would report a failure while its run went on to update the worker.
 fn update_wait() -> Duration {
     run_bound(&create_worker_update_workflow())
 }
 
-/// How often a WASM module registration job logs a run still going.
 fn wasm_registration_wait() -> Duration {
     run_bound(&create_wasm_module_registration_workflow())
 }
 
-/// How often an MCP server registration job logs a run still going.
 fn mcp_registration_wait() -> Duration {
     run_bound(&create_mcp_registration_workflow())
 }
 
-/// How often a tokenizer registration job logs a run still going.
 fn tokenizer_registration_wait() -> Duration {
     run_bound(&create_tokenizer_registration_workflow())
 }
 
-/// The longest a run of `workflow` spends in its steps: each step's bound
-/// times its attempts, added up. A step counts at least once: the engine
-/// runs it once even under a policy of no attempts. The backoff between
-/// attempts is not counted.
+/// A step counts at least once: the engine runs it once even under a policy of no attempts; backoff
+/// between attempts is not counted.
 fn run_bound<D: WorkflowData>(workflow: &WorkflowDefinition<D>) -> Duration {
     workflow
         .steps
@@ -522,8 +449,6 @@ fn run_bound<D: WorkflowData>(workflow: &WorkflowDefinition<D>) -> Duration {
         .sum()
 }
 
-/// Start the `workflow` definition on `engine` with `data` and log the instance
-/// under `label`; `what` names the workflow in the start failure and the log line.
 async fn start_run<D: WorkflowData, S: StateStore<D> + 'static>(
     engine: &WorkflowEngine<D, S>,
     workflow: &'static str,
@@ -539,7 +464,6 @@ async fn start_run<D: WorkflowData, S: StateStore<D> + 'static>(
     Ok(instance_id)
 }
 
-/// Start a run (`start_run`) and wait for it to end within `timeout`.
 async fn run_workflow<D: WorkflowData, S: StateStore<D> + 'static>(
     engine: &WorkflowEngine<D, S>,
     workflow: &'static str,
@@ -554,9 +478,7 @@ async fn run_workflow<D: WorkflowData, S: StateStore<D> + 'static>(
         .await
 }
 
-/// Start a run (`start_run`) and wait for its end however long it takes,
-/// logging a run still going after each `slice`. A step's timeout cannot cut
-/// short a call that never yields, such as the WASM component compile.
+/// A step's timeout cannot cut short a call that never yields, such as the WASM component compile.
 async fn run_workflow_to_its_end<D: WorkflowData, S: StateStore<D> + 'static>(
     engine: &WorkflowEngine<D, S>,
     workflow: &'static str,
@@ -594,11 +516,15 @@ impl JobHost for AppContext {
 
     fn accepted(&self, job: &Job) {
         if let Job::AddTokenizer { config } = job {
-            self.tokenizer_load_failures.load_started(&config.name);
+            self.tokenizer_load_failures.load_started_job(
+                &config.name,
+                &config.id,
+                (config.source.clone(), config.chat_template_path.clone()),
+            );
         }
     }
 
-    fn failed(&self, job: &Job) {
+    fn failed_with_id(&self, job: &Job, own_id: Option<&WorkerId>) {
         if let Job::AddWorker {
             config,
             registration_mode: WorkerRegistrationMode::CreateOnly,
@@ -606,7 +532,10 @@ impl JobHost for AppContext {
         } = job
         {
             // Release before the failed status lets a retry reserve the address.
-            self.worker_registry.release_reservation(&config.url);
+            if let Some(id) = own_id {
+                self.worker_registry
+                    .release_reservation_if_id(&config.url, id);
+            }
         }
     }
 
@@ -619,12 +548,6 @@ impl JobHost for AppContext {
                 asker,
                 expected_pool_tls_digest,
             } => {
-                // A DELETE that came before this job started ended the
-                // registration (`cancel_registration`): the job ends as a
-                // failed one, and its end path releases the URL. Only a POST's
-                // job owns a mark (`own_mark_id`): a PUT's job and a startup
-                // or discovery registration of the same URL read none, so no
-                // other kind can consume a mark meant for the POST's job.
                 if take_mark(run.cancelled_before_start, run.own_id) {
                     run.ended_by_delete.store(true, Ordering::Relaxed);
                     return Err("Registration cancelled before it started".to_string());
@@ -651,9 +574,8 @@ impl JobHost for AppContext {
                     .start_workflow(WorkflowId::new("worker_registration"), workflow_data)
                     .await
                     .map_err(|e| format!("Failed to start worker registration workflow: {e:?}"))?;
-                // A DELETE between the read above and the state's save found
-                // no state to cancel and left its mark: the workflow just
-                // started is cancelled here, and the wait below ends with it.
+                // A DELETE between the read above and the state's save found no state to cancel and
+                // left its mark: the workflow just started is cancelled here.
                 if take_mark(run.cancelled_before_start, run.own_id) {
                     // The `DELETE` is answered already: whatever the cancel
                     // and the wait below return, a `DELETE` ended this job.
@@ -676,9 +598,8 @@ impl JobHost for AppContext {
                 let label = Job::workflow_label(&config.url);
                 let engine = &engines.worker_registration;
                 let create_only = matches!(registration_mode, WorkerRegistrationMode::CreateOnly);
-                // A POST's wait ends at the job's own deadline: the engine's
-                // timeout reclaims a state that has just ended, and the cancel
-                // below needs it. The outer `Err` is that deadline alone.
+                // A POST's wait ends at the job's own deadline: the engine's timeout reclaims a
+                // state that has just ended, and the cancel below needs it.
                 let waited = if create_only {
                     tokio::time::timeout(
                         timeout_duration,
@@ -695,20 +616,14 @@ impl JobHost for AppContext {
                         let outcome = wfaas::completion_outcome(&state, &label);
                         (state, outcome)
                     }
-                    // The wait's own failure. No job cleans up after a cancel
-                    // of a registration that is not a POST's, so its run is
-                    // left to finish.
+                    // No job cleans up after a cancelled registration that is not a POST's, so
+                    // its run is left to finish.
                     Ok(Err(failure)) => return Err(failure),
-                    // A POST's wait that ends first cancels its run: left
-                    // going, the run would register the worker under a job
-                    // that already failed. A cancelled run ends with the
-                    // attempt it is in, whose bound is within the wait, and
-                    // its end is read as any other. The job writes the
-                    // engine's words for the wait that ended.
+                    // Left going, the run would register the worker under a job that already
+                    // failed.
                     Err(_) => {
-                        // The wait reads its run up to two seconds apart, and
-                        // a cancel writes over any status: a run that
-                        // completed after the last read keeps its end.
+                        // The wait reads its run up to two seconds apart, and a cancel writes over
+                        // any status: a run that completed after the last read keeps its end.
                         let completed = engine
                             .get_status(instance_id)
                             .await
@@ -748,11 +663,8 @@ impl JobHost for AppContext {
                         if state.status == WorkflowStatus::Cancelled {
                             run.ended_by_delete.store(true, Ordering::Relaxed);
                         }
-                        // The registry says what this registration left in it
-                        // (its workers still the entries under their URLs, by
-                        // id and revision): a worker registered or replaced
-                        // since is not this job's to remove, and the step
-                        // record alone can be read before the step's end.
+                        // A worker registered or replaced since is not this job's to remove, and
+                        // the step record alone can be read before the step's end.
                         let entries = registered_entries(&context.worker_registry, &state);
                         Err(if entries.is_empty() {
                             if registered_in(&state) {
@@ -764,11 +676,6 @@ impl JobHost for AppContext {
                                 failure
                             }
                         } else {
-                            // A registration is cancelled by a DELETE, or by
-                            // its own job at its wait's end, and a POST's job
-                            // is the API's too. If a step failed, the cleanup
-                            // is part of the job that asked for the
-                            // registration.
                             let asker = if state.status == WorkflowStatus::Cancelled {
                                 WorkerJobAsker::Api
                             } else {
@@ -866,8 +773,6 @@ impl JobHost for AppContext {
                     instance_id
                 );
 
-                // Completion releases the claim after the worker leaves.
-                // Another kept job can take the URL as soon as it is released.
                 engines
                     .worker_removal
                     .wait_for_completion(instance_id, &Job::workflow_label(url), removal_wait())
@@ -908,7 +813,6 @@ impl JobHost for AppContext {
             Job::InitializeWorkersFromConfig { router_config } => {
                 let mut worker_count = 0;
 
-                // Create iterator of (url, worker_type, bootstrap_port) tuples based on mode
                 let workers: Vec<(String, &str, Option<u16>)> = match &router_config.mode {
                     RoutingMode::Regular { worker_urls } => worker_urls
                         .iter()
@@ -967,7 +871,6 @@ impl JobHost for AppContext {
                     workers.len()
                 );
 
-                // Process all workers with unified loop
                 for (url, worker_type, bootstrap_port) in workers {
                     let url = if router_config.is_sglang_epd() {
                         grpc_registration_url(&url)
@@ -1018,7 +921,6 @@ impl JobHost for AppContext {
                     mcp_config.servers.len()
                 );
 
-                // Submit RegisterMcpServer jobs for each server in the config
                 for server_config in &mcp_config.servers {
                     let mcp_server_request = McpServerConfigRequest {
                         name: server_config.name.clone(),
@@ -1061,9 +963,6 @@ impl JobHost for AppContext {
                 .await
             }
             Job::AddTokenizer { config } => {
-                // The load was counted in flight at submission; its end is
-                // noted for the model (a failure of the model's last load
-                // answers its requests 503 tokenizer_load_failed).
                 let result = async {
                     let engines = workflow_engines(context)?;
 
@@ -1081,17 +980,10 @@ impl JobHost for AppContext {
                     .await
                 }
                 .await;
-                note_tokenizer_load_outcome(
-                    &context.tokenizer_load_failures,
-                    &context.tokenizer_registry,
-                    &context.worker_registry,
-                    &config.name,
-                    &result,
-                );
+                finish_tokenizer_load(context, &config.name, &config.id, &result).await;
                 result
             }
             Job::RemoveTokenizer { request } => {
-                // Tokenizer removal is synchronous and fast
                 if let Some(entry) = context.tokenizer_registry.remove_by_id(&request.id) {
                     context.multimodal_config_registry.remove(&entry.id);
                     context.worker_loaded_tokenizers.remove(&entry.id);
@@ -1113,24 +1005,14 @@ impl JobHost for AppContext {
     }
 }
 
-/// Apply the pinned runtime and connection budget to a startup worker.
-/// Identity fields (url, worker type, api key, bootstrap port) are the
-/// caller's.
 fn apply_startup_worker_config(spec: &mut WorkerSpec, router_config: &RouterConfig) {
-    // ZMQ startup workers carry the runtime pinned by `--backend` (the shared
-    // handshake cannot be probed for a wire protocol); `None` — HTTP/gRPC or no
-    // `--backend` — keeps auto-detection in detect_backend.
     if let Some(runtime) = router_config.startup_worker_runtime_type {
         spec.runtime_type = runtime;
     }
-    // Health config is resolved at worker build time from router defaults +
-    // per-worker overrides (spec.health). No need to set spec.health here since
-    // these workers have no overrides.
     spec.max_connection_attempts = router_config
         .connection_attempt_budget(RouterConfig::CONFIGURED_WORKER_ATTEMPTS_PER_SUCCESS);
 }
 
-/// Submit AddWorker jobs for external provider endpoints (OpenAI/Anthropic/Gemini).
 async fn submit_external_worker_jobs(
     worker_urls: &[String],
     provider_name: &str,
@@ -1176,7 +1058,6 @@ async fn submit_external_worker_jobs(
     ))
 }
 
-/// Build a `WorkerSpec` for an external API endpoint (OpenAI/Anthropic mode).
 fn build_external_worker_config(
     url: &str,
     api_key: Option<String>,

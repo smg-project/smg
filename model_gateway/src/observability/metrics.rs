@@ -31,7 +31,7 @@ use smg_worker::metrics::{
     series::{WorkerSeries, WorkerSeriesRecorder},
     writers::{
         describe_series as describe_worker_series, intern_string, KV_EVENT_APPLY_SECONDS,
-        KV_EVENT_LAG_SECONDS,
+        KV_EVENT_LAG_SECONDS, PD_ADMISSION_WINDOW,
     },
 };
 
@@ -41,9 +41,6 @@ use crate::{
     routers::grpc::regular::symphony::telemetry as symphony_telemetry,
 };
 
-/// Per-thread handles for the gateway's per-request metrics. The worker
-/// keeps its own caches in `smg_worker::metrics::writers`. Both use the
-/// worker crate's helpers and installed flag.
 mod handles {
     use std::{
         cell::{OnceCell, RefCell},
@@ -67,29 +64,48 @@ mod handles {
 
     use super::{intern_model_label, intern_string, PickClass};
 
-    /// Only the matched path is computed per request here. The gateway owns it, so we use FxHash.
     pub(super) type ByPath<H> = FxHashMap<String, H>;
     pub(super) type ByMethodAndPath<H> = FxHashMap<&'static str, ByPath<H>>;
-    /// Key by matched path, status, then error code. Keep the standard hasher for error codes
-    /// because response middleware can pass through a worker's code.
-    pub(super) type ByPathStatusAndError =
-        FxHashMap<String, FxHashMap<u16, HashMap<String, Counter>>>;
+    /// Key by matched path, status, then error code.
+    pub(super) type ByPathStatusAndError = FxHashMap<String, FxHashMap<u16, ByErrorCode>>;
+
+    /// The empty code skips hashing. Named codes keep the standard hasher because the recorder
+    /// accepts arbitrary strings from callers.
+    #[derive(Default)]
+    pub(super) struct ByErrorCode {
+        empty: Option<Counter>,
+        named: HashMap<String, Counter>,
+    }
+
+    impl ByErrorCode {
+        pub(super) fn with_counter(
+            &mut self,
+            error_code: &str,
+            build: impl FnOnce() -> Counter,
+            use_counter: impl FnOnce(&Counter),
+        ) {
+            if error_code.is_empty() {
+                use_counter(self.empty.get_or_insert_with(build));
+            } else {
+                with_handle(&mut self.named, error_code, build, use_counter);
+            }
+        }
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     pub(super) struct StreamLabels {
-        pub(super) router_type: &'static str,
-        pub(super) backend_type: &'static str,
-        pub(super) endpoint: &'static str,
+        pub(super) router_type: *const str,
+        pub(super) backend_type: *const str,
+        pub(super) endpoint: *const str,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     pub(super) struct SelectionLabels {
-        pub(super) worker_type: &'static str,
-        pub(super) connection_mode: &'static str,
-        pub(super) policy: &'static str,
+        pub(super) worker_type: *const str,
+        pub(super) connection_mode: *const str,
+        pub(super) policy: *const str,
     }
 
-    /// Create each series on its first observation so unused series stay absent.
     #[derive(Default)]
     pub(super) struct StreamHandles {
         pub(super) ttft: OnceCell<Histogram>,
@@ -104,7 +120,6 @@ mod handles {
         pub(super) cached_tokens: OnceCell<Counter>,
     }
 
-    /// Like [`StreamHandles`], leave unused HTTP tenant series absent.
     #[derive(Default)]
     pub(super) struct TenantTokenHandles {
         pub(super) input_tokens: OnceCell<Counter>,
@@ -130,7 +145,6 @@ mod handles {
     type TenantModelHandles = HashMap<Arc<str>, TenantTokenHandles>;
     type EndpointTenantHandles = HashMap<Arc<str>, TenantModelHandles>;
 
-    /// Bound the per-thread cache by the number of `(endpoint, tenant, model)` tuples.
     #[derive(Default)]
     pub(super) struct TenantTokenCache {
         by_endpoint: FxHashMap<&'static str, EndpointTenantHandles>,
@@ -189,14 +203,10 @@ mod handles {
         }
     }
 
-    /// Policy specs put in force in this process ([`super::Metrics::policy_spec_applied`]).
     pub(super) static SPECS_APPLIED: AtomicU64 = AtomicU64::new(0);
 
-    /// `smg_worker_selection_total` handles by static labels, then model. Profile names come
-    /// from the spec: a thread keeps at most [`MAX_KEPT_PER_MAP`] label sets, and drops them
-    /// all where it meets a new one behind a later spec. A thread whose first count under a new
-    /// name lands between the apply and the bump of [`SPECS_APPLIED`] drops the retired names one
-    /// spec late.
+    /// A thread keeps at most [`MAX_KEPT_PER_MAP`] label sets, and drops them all when it meets a
+    /// new one after a later spec.
     #[derive(Default)]
     pub(super) struct SelectionCache {
         by_labels: ByLabels<SelectionLabels, Counter>,
@@ -224,7 +234,6 @@ mod handles {
             with_model_handle(by_model, model_id, build, |count| count.increment(1));
         }
 
-        /// The one read of the spec count: counts under held labels skip it; growth follows it.
         #[cold]
         #[inline(never)]
         fn under_new_labels(
@@ -248,8 +257,6 @@ mod handles {
         }
     }
 
-    /// For a series without dynamic labels, reuse the thread's first handle while caching is
-    /// on. Otherwise build one per call.
     pub(super) fn with_single<H>(
         kept: &'static LocalKey<RefCell<Option<H>>>,
         build: impl FnOnce() -> H,
@@ -262,8 +269,8 @@ mod handles {
         kept.with_borrow_mut(|slot| use_handle(slot.get_or_insert_with(build)));
     }
 
-    /// Use gateway constants or tuples of them. They are trusted keys for FxHash and form a
-    /// finite set, so the map needs no cap. Reuse handles per key as in [`with_single`].
+    /// Use gateway constants, their addresses or tuples of them: a finite set of trusted keys for
+    /// FxHash, so the map needs no cap. Reuse handles per key as in [`with_single`].
     pub(super) fn with_static<K: Copy + Eq + Hash, H>(
         kept: &'static LocalKey<RefCell<FxHashMap<K, H>>>,
         label: K,
@@ -278,51 +285,28 @@ mod handles {
     }
 
     thread_local! {
-        /// `smg_http_requests_total`.
         pub(super) static HTTP_REQUESTS: RefCell<ByMethodAndPath<Counter>> = RefCell::new(FxHashMap::default());
-        /// `smg_http_request_duration_seconds`.
         pub(super) static HTTP_DURATIONS: RefCell<ByMethodAndPath<Histogram>> = RefCell::new(FxHashMap::default());
-        /// `smg_http_responses_total`.
         pub(super) static HTTP_RESPONSES: RefCell<ByPathStatusAndError> = RefCell::new(FxHashMap::default());
-        /// `smg_http_rate_limit_total` by result.
-        pub(super) static HTTP_RATE_LIMITS: RefCell<FxHashMap<&'static str, Counter>> = RefCell::new(FxHashMap::default());
-        /// `smg_http_connections_active`: one series, a handle to it per worker.
+        pub(super) static HTTP_RATE_LIMITS: RefCell<FxHashMap<*const str, Counter>> = RefCell::new(FxHashMap::default());
         pub(super) static HTTP_CONNECTIONS_ACTIVE: RefCell<Option<Gauge>> = const { RefCell::new(None) };
-        /// The stream-timing set by its static labels, then the model.
         pub(super) static STREAMS: RefCell<ByLabels<StreamLabels, StreamHandles>> = RefCell::new(FxHashMap::default());
-        /// `smg_worker_selection_total` by its static labels, then the model.
         pub(super) static WORKER_SELECTIONS: RefCell<SelectionCache> = RefCell::new(SelectionCache::default());
-        /// `smg_mm_request_images` by source class, then the model.
         pub(super) static MM_REQUEST_IMAGES: RefCell<ByLabels<&'static str, Histogram>> = RefCell::new(FxHashMap::default());
-        /// `smg_cache_aware_policy_branch_total` by selection policy and branch.
-        pub(super) static CACHE_AWARE_BRANCHES: RefCell<FxHashMap<(&'static str, &'static str), Counter>> = RefCell::new(FxHashMap::default());
-        /// `smg_selection_decisions_total` by selection policy and outcome.
-        pub(super) static SELECTION_DECISIONS: RefCell<FxHashMap<PickClass, Counter>> = RefCell::new(FxHashMap::default());
-        /// `smg_selection_time_to_first_token_seconds` by selection policy and outcome, then the model.
+        pub(super) static CACHE_AWARE_BRANCHES: RefCell<FxHashMap<(*const str, *const str), Counter>> = RefCell::new(FxHashMap::default());
+        pub(super) static SELECTION_DECISIONS: RefCell<FxHashMap<(*const str, *const str), Counter>> = RefCell::new(FxHashMap::default());
         pub(super) static SELECTION_TTFTS: RefCell<ByLabels<PickClass, Histogram>> = RefCell::new(FxHashMap::default());
-        /// `smg_manual_policy_branch_total` by branch.
         pub(super) static MANUAL_BRANCHES: RefCell<FxHashMap<&'static str, Counter>> = RefCell::new(FxHashMap::default());
-        /// `smg_consistent_hashing_policy_branch_total` by branch.
         pub(super) static CONSISTENT_HASHING_BRANCHES: RefCell<FxHashMap<&'static str, Counter>> = RefCell::new(FxHashMap::default());
-        /// `smg_prefix_hash_policy_branch_total` by branch.
         pub(super) static PREFIX_HASH_BRANCHES: RefCell<FxHashMap<&'static str, Counter>> = RefCell::new(FxHashMap::default());
-        /// `smg_cache_aware_match_ratio` by selection policy.
-        pub(super) static CACHE_AWARE_MATCH_RATIO: RefCell<FxHashMap<&'static str, Histogram>> = RefCell::new(FxHashMap::default());
-        /// `smg_kv_index_lookup_seconds` by index.
+        pub(super) static CACHE_AWARE_MATCH_RATIO: RefCell<FxHashMap<*const str, Histogram>> = RefCell::new(FxHashMap::default());
         pub(super) static KV_INDEX_LOOKUPS: RefCell<FxHashMap<&'static str, Histogram>> = RefCell::new(FxHashMap::default());
-        /// `smg_routing_key_source_total` by source.
         pub(super) static ROUTING_KEY_SOURCES: RefCell<FxHashMap<&'static str, Counter>> = RefCell::new(FxHashMap::default());
-        /// `smg_admission_queue_depth`: one series.
         pub(super) static ADMISSION_QUEUE_DEPTH: RefCell<Option<Gauge>> = const { RefCell::new(None) };
-        /// `smg_admission_inflight`: one series.
         pub(super) static ADMISSION_INFLIGHT: RefCell<Option<Gauge>> = const { RefCell::new(None) };
-        /// `smg_router_request_body_path_total` by path, then reason.
-        pub(super) static REQUEST_BODY_PATHS: RefCell<FxHashMap<(&'static str, &'static str), Counter>> = RefCell::new(FxHashMap::default());
-        /// `smg_router_controller_ask_duration_seconds` by kind, then outcome.
+        pub(super) static REQUEST_BODY_PATHS: RefCell<FxHashMap<(*const str, *const str), Counter>> = RefCell::new(FxHashMap::default());
         pub(super) static CONTROLLER_ASKS: RefCell<FxHashMap<(&'static str, &'static str), Histogram>> = RefCell::new(FxHashMap::default());
-        /// `smg_router_request_buffers_released_early_bytes_total`: one series.
         pub(super) static REQUEST_BUFFERS_RELEASED_EARLY: RefCell<Option<Counter>> = const { RefCell::new(None) };
-        /// `smg_tenant_tokens_total` and `smg_tenant_token_usage_outcomes_total`.
         pub(super) static TENANT_TOKENS: RefCell<TenantTokenCache> = RefCell::new(TenantTokenCache::default());
     }
 
@@ -356,10 +340,9 @@ mod handles {
     }
 }
 
-/// Common status codes avoid allocation. Other codes return `None`.
+/// A common status code as a static string, or `None` for any other code.
 #[inline]
 pub fn status_code_to_static_str(code: u16) -> Option<&'static str> {
-    // Using a match with explicit arms is faster than a lookup table for this size
     match code {
         200 => Some("200"),
         201 => Some("201"),
@@ -389,7 +372,7 @@ pub(crate) mod http_methods {
     pub const OPTIONS: &str = "OPTIONS";
 }
 
-/// Unrecognized methods map to `OTHER`.
+/// An HTTP method's name as a static string, or `OTHER` for an unrecognized method.
 #[inline]
 pub fn method_to_static_str(method: &str) -> &'static str {
     match method {
@@ -432,7 +415,6 @@ impl Default for PrometheusConfig {
 
 impl PrometheusConfig {
     /// Use this check on every construction path so the CLI and Python report the same errors.
-    /// Require finite, positive bounds in strictly increasing order to preserve `le` ordering.
     pub fn validate_duration_buckets(buckets: &[f64]) -> ConfigResult<()> {
         if let Some(bad) = buckets.iter().find(|b| !b.is_finite() || **b <= 0.0) {
             return Err(ConfigError::invalid_value(
@@ -452,55 +434,39 @@ impl PrometheusConfig {
     }
 }
 
-/// Upkeep interval for histogram maintenance. Must match the value passed to
-/// `PrometheusBuilder::upkeep_timeout()` in `start_prometheus`.
+/// Must match the value passed to `PrometheusBuilder::upkeep_timeout()` in `start_prometheus`.
 pub(crate) const UPKEEP_INTERVAL_SECS: u64 = 5 * 60;
 
 /// Deciles of matched/input (0..1). The zero bucket isolates requests with no cached prefix.
 pub(crate) const CACHE_AWARE_MATCH_RATIO_BUCKETS: &[f64] =
     &[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
 
-/// Same observations as `smg_router_ttft_seconds` on buckets tuned for first-token latency.
 pub(crate) const TIME_TO_FIRST_TOKEN_SECONDS: &str = "smg_router_time_to_first_token_seconds";
-/// The same first token, by the class of the cache-aware pick the answer came from, on the
-/// same edges. Named so that the `ttft_seconds` suffix matcher does not also claim it.
+/// Named so that the `ttft_seconds` suffix matcher does not also claim it.
 pub(crate) const SELECTION_TIME_TO_FIRST_TOKEN_SECONDS: &str =
     "smg_selection_time_to_first_token_seconds";
-/// Same per-request mean as `smg_router_tpot_seconds`. The name follows the servicer's
-/// `request_time_per_output_token` to distinguish it from the gap between individual tokens.
 pub(crate) const REQUEST_TIME_PER_OUTPUT_TOKEN_SECONDS: &str =
     "smg_router_request_time_per_output_token_seconds";
 
-/// See [`StreamingMetricsParams::dispatch_wait`] for the clock and
-/// [`Metrics::record_streaming_metrics`] for which answers count.
 pub(crate) const DISPATCH_WAIT_SECONDS: &str = "smg_router_dispatch_wait_seconds";
 
-/// Exclude the interval from the first pending body read until the reader releases the body.
-/// Multipart uploads use the same measure in the body timeout layer's stall-only mode.
 pub(crate) const DISPATCH_WAIT_AFTER_BODY_SECONDS: &str =
     "smg_router_dispatch_wait_after_body_seconds";
 
-/// Time spent waiting for a decode admission slot in PD mode.
 pub(crate) const PD_ADMISSION_WAIT_SECONDS: &str = "smg_pd_admission_wait_seconds";
 
 const CONTROLLER_ASK_DURATION_SECONDS: &str = "smg_router_controller_ask_duration_seconds";
 
-/// Six buckets per decade cover first-token objectives from 10 ms to 10 s. Coarser buckets
-/// extend to two minutes, beyond which first tokens fall in the `+Inf` timeout bucket.
 pub(crate) const TIME_TO_FIRST_TOKEN_BUCKETS: &[f64] = &[
     0.01, 0.015, 0.02, 0.03, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 5.0,
     7.5, 10.0, 20.0, 30.0, 60.0, 120.0,
 ];
 
-/// Six buckets per decade cover per-token objectives from 1 ms to 1 s. The last two bounds
-/// cover stalled decodes.
 pub(crate) const REQUEST_TIME_PER_OUTPUT_TOKEN_BUCKETS: &[f64] = &[
     0.001, 0.0015, 0.002, 0.003, 0.005, 0.0075, 0.01, 0.015, 0.02, 0.03, 0.05, 0.075, 0.1, 0.15,
     0.2, 0.3, 0.5, 0.75, 1.0, 2.5, 10.0,
 ];
 
-/// KV lookups take microseconds and batch applies tens of microseconds, below the first
-/// default request bucket. Bounds span about 0.5 µs to 0.25 s.
 pub(crate) const KV_INDEX_MICRO_BUCKETS: &[f64] = &[
     0.000_000_5,
     0.000_001,
@@ -522,30 +488,22 @@ pub(crate) const KV_INDEX_MICRO_BUCKETS: &[f64] = &[
     0.262_144,
 ];
 
-/// Batch age at apply spans publisher to router clocks. Publication and transport usually take
-/// a few milliseconds, but relay replay or router backlog can push lag to seconds or more.
 pub(crate) const KV_EVENT_LAG_BUCKETS: &[f64] = &[
     0.000_1, 0.000_25, 0.000_5, 0.001, 0.002_5, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5,
     5.0, 10.0, 30.0, 60.0,
 ];
 
-/// Sleep before an upstream retry follows exponential backoff with jitter. The initial delay
-/// and maximum are configurable and default to 50 ms and 30 s.
 pub(crate) const WORKER_RETRY_BACKOFF_BUCKETS: &[f64] = &[
     0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
 ];
 
-/// Stages and fetches range from sub-millisecond token expansion or inline data to seconds
-/// for video decoding or slow hosts.
 pub(crate) const MM_SECONDS_BUCKETS: &[f64] = &[
     0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
 ];
 
-/// Buckets of the media items a request carries, per modality.
 pub(crate) const MM_MEDIA_PER_REQUEST_BUCKETS: &[f64] =
     &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 16.0, 32.0, 64.0];
 
-/// Dense around common image counts. See [`Metrics::record_mm_request_images`] for zero.
 pub(crate) const MM_REQUEST_IMAGES_BUCKETS: &[f64] = &[
     0.0, 1.0, 2.0, 3.0, 5.0, 8.0, 12.0, 20.0, 30.0, 50.0, 100.0, 200.0,
 ];
@@ -559,26 +517,7 @@ fn mm_modality_label(modality: llm_multimodal::Modality) -> &'static str {
     }
 }
 
-/// [`crate::stock_allocator!`] and the Python bindings export `_rjem_malloc_conf` beside
-/// the global allocator. Keep the copy in `crates/multimodal/examples/mm_baseline.rs` identical.
-///
-/// Where supported, background purging reclaims dirty pages after 10 s and muzzy pages at once.
-/// By default idle threads can retain pages until they allocate again. Each arena keeps at least
-/// one partly used slab per active size class (64 KiB on the aarch64 build). Sixteen arenas
-/// limit slab costs on many-core hosts without the extra contention seen at four. Below four CPUs
-/// this exceeds the default of four arenas per CPU in the affinity mask (one on a single CPU).
-///
-/// At or above `oversize_threshold`, a dedicated arena returns pages to the OS on free. Raising
-/// the 8 MiB default to 32 MiB lets gRPC image buffers reuse dirty pages (9 and 24 MiB for
-/// 1024×768 and 1920×1080 bfloat16 images). Zero-filled frame and wire buffers still fault
-/// because jemalloc purges pages before zeroed reuse. Pooling them reduces repeated faults.
-///
-/// Reusing dirty pages from tokenizer loading can keep unused vocabulary table tails resident
-/// for the process lifetime (about 5 MB per tokenizer). Jemalloc counts the whole size class
-/// either way. Shorter decay can purge image buffers between requests but cannot purge live tables.
-/// Both can use the 10 MiB class. A lower threshold costs reuse at and above it, and exact fits
-/// lose reuse when jemalloc merges extents. `_RJEM_MALLOC_CONF` overrides individual entries.
-/// For text alone, restore the default with `_RJEM_MALLOC_CONF=oversize_threshold:8388608`.
+/// Keep the copy in `crates/multimodal/examples/mm_baseline.rs` identical.
 pub const SERVER_MALLOC_CONF: &[u8; 100] =
     b"background_thread:true,dirty_decay_ms:10000,muzzy_decay_ms:0,narenas:16,oversize_threshold:33554432\0";
 
@@ -589,8 +528,6 @@ pub const SERVER_MALLOC_CONF: &[u8; 100] =
 ))]
 const ALLOCATOR_PROBE_BYTES: usize = 4096;
 
-/// Probe once. If a Rust allocation leaves this thread's jemalloc byte count unchanged,
-/// another allocator serves the process and we skip publishing the linked jemalloc's stats.
 #[cfg(all(
     feature = "jemalloc-stats",
     not(target_env = "msvc"),
@@ -848,7 +785,7 @@ pub(crate) fn init_metrics() {
         "PD dispatches shed because no decode admission slot freed in time"
     );
     describe_gauge!(
-        "smg_pd_admission_window",
+        PD_ADMISSION_WINDOW,
         "Running window the PD admission gate bounds a decode worker by; 0 when admission is off for that worker"
     );
 
@@ -1031,8 +968,6 @@ pub(crate) fn init_metrics() {
         "smg_mm_webp_available",
         "1 when WebP files decode through libwebp, 0 through the pure-Rust fallback"
     );
-    // The router-side pixel cache (--mm-pixel-cache-mb): one per process,
-    // shared by every model, keyed by image and model configuration.
     describe_counter!(
         "smg_mm_pixel_cache_hits_total",
         "Pixel cache lookups that found the image's preprocessed encoder input, by model"
@@ -1100,35 +1035,27 @@ pub(crate) fn init_metrics() {
 
     smg_mesh::init_mesh_metrics();
 
-    // RL control plane metrics (emit only when the plane is enabled).
     smg_rl::init_rl_metrics();
 
-    // Priority scheduler metrics (no-op at scrape time unless the scheduler
-    // is enabled and recording).
     use crate::middleware::scheduler::metrics as scheduler_metrics;
     scheduler_metrics::describe();
 }
 
-/// Call after recorder installation (see [`start_prometheus`]). Publish protection and retry
-/// counters at zero for every label the recording paths can emit. Without a baseline, dashboards
-/// cannot distinguish zero from missing data, `absent()` can fire on healthy gateways and
-/// `increase()` can miss the first event after restart. Repeating `absolute(0)` is harmless
-/// because it never lowers a counter.
+/// Call after recorder installation (see [`start_prometheus`]).
 pub fn init_startup_series() {
     use metrics_labels::{
-        ENDPOINT_AUDIO_TRANSCRIPTIONS, ENDPOINT_CHAT, ENDPOINT_COMPLETIONS, ENDPOINT_DECISIONS,
-        ENDPOINT_GENERATE, ENDPOINT_MESSAGES, ENDPOINT_RERANK, ENDPOINT_RESPONSES,
-        ENDPOINT_SYSTEMONE, WORKER_DECODE, WORKER_PREFILL, WORKER_REGULAR,
+        ENDPOINT_AUDIO_TRANSCRIPTIONS, ENDPOINT_CHAT, ENDPOINT_CLASSIFY, ENDPOINT_COMPLETIONS,
+        ENDPOINT_DECISIONS, ENDPOINT_EMBEDDINGS, ENDPOINT_GENERATE, ENDPOINT_MESSAGES,
+        ENDPOINT_RERANK, ENDPOINT_RESPONSES, ENDPOINT_SYSTEMONE, WORKER_DECODE, WORKER_PREFILL,
+        WORKER_REGULAR,
     };
     use smg_worker::health::overload::{STAGE_DISPATCH, STAGE_PD_ADMISSION, STAGE_SELECTION};
 
-    // All stages can shed. Both fallbacks apply only while assembling the candidate pool.
     for stage in [STAGE_SELECTION, STAGE_DISPATCH, STAGE_PD_ADMISSION] {
         counter!("smg_worker_overload_shed_total", "stage" => stage).absolute(0);
     }
     counter!("smg_worker_overload_fallback_total", "stage" => STAGE_SELECTION).absolute(0);
     counter!("smg_worker_liveness_fallback_total", "stage" => STAGE_SELECTION).absolute(0);
-    // Expose zero refusals from the first scrape even without a connection limit.
     counter!("smg_http_connections_rejected_total").absolute(0);
 
     // Keep retry endpoints in sync with `route_to_endpoint` for regular and PD workers.
@@ -1138,6 +1065,8 @@ pub fn init_startup_series() {
             ENDPOINT_GENERATE,
             ENDPOINT_COMPLETIONS,
             ENDPOINT_RERANK,
+            ENDPOINT_EMBEDDINGS,
+            ENDPOINT_CLASSIFY,
             ENDPOINT_RESPONSES,
             ENDPOINT_DECISIONS,
             ENDPOINT_SYSTEMONE,
@@ -1159,12 +1088,10 @@ pub fn init_startup_series() {
             .absolute(0);
         }
     }
-    // Register the first attempt without a sample so the histogram starts empty.
     let _ = histogram!("smg_worker_retry_backoff_seconds", "attempt" => "1");
     super::heap_profile::init_series();
 }
 
-/// Publish process-lifetime totals without scanning or retaining tokenizer instances.
 pub(super) fn record_tokenizer_cache_activity() {
     for stats in cache_activity_stats() {
         record_tokenizer_cache_activity_snapshot(stats);
@@ -1178,7 +1105,6 @@ pub(super) fn record_detokenize_activity() {
     }
 }
 
-/// Process-lifetime totals for encode paths chosen at load and inputs the direct encoder declined.
 pub(super) fn record_tokenizer_encode_activity() {
     for stats in encode_path_loads() {
         counter!("smg_tokenizer_encode_path_loads_total", "path" => stats.path.as_str())
@@ -1199,12 +1125,7 @@ struct LastRead {
     counts: HashMap<(u32, ShadowSide, ShadowKind), u64>,
 }
 
-/// At scrape time only, publish shadow counts by binding position, side and kind, including
-/// zeros on the first scrape. The last binding row combines all positions from that row on.
 /// Hold the lock across the read and increments so concurrent scrapes add each delta once.
-/// A new policy document starts at zero. Add its counts in full or absolute counters would
-/// stall until they passed the previous values. The previous document's increments after its
-/// last scrape go unpublished.
 pub(super) fn record_policy_shadow_activity(engine: &InProcess, published: &ShadowsPublished) {
     let mut published = published.0.lock();
     let mut counts = Vec::new();
@@ -1228,10 +1149,6 @@ pub(super) fn record_policy_shadow_activity(engine: &InProcess, published: &Shad
     }
 }
 
-/// Scrape only. Publish caught panics in decisions, stage callbacks for lease or membership
-/// events, and upkeep steps, including zero counts on the first scrape. Counts never reset
-/// across policy documents during the engine's lifetime, so concurrent scrapes keep the higher
-/// value without tracking earlier reads.
 pub(super) fn record_policy_fault_activity(engine: &InProcess) {
     let held = [engine.faults(), engine.unheard(), engine.upkeep_faults()];
     for (kind, held) in POLICY_FAULT_KINDS.into_iter().zip(held) {
@@ -1239,11 +1156,8 @@ pub(super) fn record_policy_fault_activity(engine: &InProcess) {
     }
 }
 
-/// Scrape only. `PolicyRegistry::for_engine` creates no classic manual policy, so this is the
-/// sole writer of its cache gauge on gateways running the engine. A sessions rule records a key
-/// when it reads it for a decision if space permits, even without placement. Keys survive policy
-/// changes until their lifetime ends. An empty table reports zero. The last concurrent write
-/// wins, so a scrape may show another scrape's count.
+/// Sets the gauge the classic manual policy moves by increments: sound only because
+/// `PolicyRegistry::for_engine` builds no classic manual policy.
 pub(super) fn record_policy_session_keys(engine: &InProcess) {
     let keys = engine.spec().engine().sessions().len();
     gauge!("smg_manual_policy_cache_entries").set(keys as f64);
@@ -1276,9 +1190,6 @@ pub fn start_prometheus(config: PrometheusConfig) -> PrometheusHandle {
     let recorder = builder.build_recorder();
     let handle = recorder.handle();
 
-    // Keep worker series removable with their worker and match the exporter's buckets and
-    // quantiles. If `keep_histograms` succeeds, bucketed histograms without a `worker` label
-    // also use the store's fixed cells and render after the exporter's text.
     let workers = Arc::new(WorkerSeries::new(DistributionBuilder::new(
         parse_quantiles(DEFAULT_SUMMARY_QUANTILES),
         None,
@@ -1305,15 +1216,11 @@ pub fn start_prometheus(config: PrometheusConfig) -> PrometheusHandle {
     handle
 }
 
-/// The exporter's default summary quantiles, for the summaries of the
-/// per-worker store (`PrometheusBuilder` keeps its own copy private).
+/// The exporter's default summary quantiles; `PrometheusBuilder` keeps its own copy private.
 const DEFAULT_SUMMARY_QUANTILES: &[f64] = &[0.0, 0.5, 0.9, 0.95, 0.99, 0.999, 1.0];
 
-/// Matched names render as histograms. Others yield summary quantiles, unsuitable for heatmaps
-/// or aggregation across workers, gateways or time windows. TTFT and TPOT keep request-duration
-/// buckets for recording rules that depend on `le`. Both dispatch waits and decode admission wait
-/// share those buckets. `--prometheus-duration-buckets` overrides them but leaves the dedicated
-/// first-token and per-output-token buckets alone.
+/// A histogram whose name no matcher covers renders as a summary. TTFT and TPOT keep
+/// request-duration buckets for recording rules that depend on `le`.
 fn histogram_bucket_overrides(duration_buckets: Option<Vec<f64>>) -> HashMap<Matcher, Vec<f64>> {
     let duration_matcher = Matcher::Suffix(String::from("duration_seconds"));
     let duration_bucket: Vec<f64> = duration_buckets.unwrap_or_else(|| {
@@ -1324,7 +1231,6 @@ fn histogram_bucket_overrides(duration_buckets: Option<Vec<f64>>) -> HashMap<Mat
         ]
     });
 
-    // Default request buckets are too coarse for 0–1 s of event-loop wake drift.
     let canary_matcher = Matcher::Full(super::runtime_metrics::EVENT_LOOP_DELAY_SECONDS.into());
 
     let ttft_matcher = Matcher::Suffix(String::from("ttft_seconds"));
@@ -1350,7 +1256,6 @@ fn histogram_bucket_overrides(duration_buckets: Option<Vec<f64>>) -> HashMap<Mat
 
     let retry_backoff_matcher = Matcher::Full(String::from("smg_worker_retry_backoff_seconds"));
 
-    // Malformed runs can span a single marker or a whole answer.
     let malformed_bytes_matcher = Matcher::Full(String::from(symphony_telemetry::MALFORMED_BYTES));
     let mm_processing_matcher = Matcher::Full(String::from("smg_mm_processing_seconds"));
     let mm_fetch_matcher = Matcher::Full(String::from("smg_mm_media_fetch_seconds"));
@@ -1409,43 +1314,33 @@ fn histogram_bucket_overrides(duration_buckets: Option<Vec<f64>>) -> HashMap<Mat
 ))]
 pub(crate) mod allocator_stats;
 
-/// Intern dynamic labels to share allocations. Static labels use the metrics crate's cache.
+/// The gateway's metric recording functions.
 pub struct Metrics;
 
-/// A gRPC stream aborted at the engine after the gateway's own stop ended every choice for
-/// the client while the engine was still generating.
+/// A gRPC stream aborted at the engine after the gateway's own stop ended every choice for the
+/// client while the engine was still generating.
 pub struct LocalStopAbort<'a> {
     pub router_type: &'static str,
     pub backend_type: &'static str,
     pub model_id: &'a str,
     pub endpoint: &'static str,
-    /// Output tokens read before abort that the engine streamed past each choice's own stop.
     pub tail_tokens: u64,
 }
 
-/// See [`Metrics::record_streaming_metrics`] for when to report each gRPC answer.
+/// What [`Metrics::record_streaming_metrics`] records for one gRPC answer.
 pub struct StreamingMetricsParams<'a> {
     pub router_type: &'static str,
     pub backend_type: &'static str,
     pub model_id: &'a str,
     pub endpoint: &'static str,
-    /// Time to first token. `None` for collected answers or streams without a first-token timestamp.
     pub ttft: Option<Duration>,
-    /// Edge entry to the answering attempt's RPC dispatch, or `None` without an entry stamp.
-    /// For later Responses tool turns, measure from the start of the turn.
     pub dispatch_wait: Option<Duration>,
     /// Supply with `dispatch_wait`, subtracting only time spent waiting for the client upload.
-    /// The waits are equal if the body arrived whole or the generation read no body.
     pub dispatch_wait_after_body: Option<Duration>,
     pub generation_duration: Duration,
-    /// Input token count (None for endpoints that don't track this)
     pub input_tokens: Option<u64>,
-    /// Prompt tokens the engine reported it served from its cache (None for
-    /// endpoints that don't track this)
     pub cached_tokens: Option<u64>,
     pub output_tokens: u64,
-    /// The class of the cache-aware pick the answer came from, when one
-    /// chose its worker: its first token is filed under it too.
     pub selection: Option<PickClass>,
 }
 
@@ -1521,7 +1416,7 @@ impl Metrics {
     pub fn record_mcp_tool_iteration(model_id: &str) {
         RouterMetrics::record_mcp_tool_iteration(model_id);
     }
-    /// Count arrivals immediately so the metric reflects when clients send requests.
+    /// Count an HTTP request by method and path; call it on arrival.
     pub fn record_http_request(method: &'static str, path: &str) {
         let build = || {
             let path_interned = intern_string(path);
@@ -1599,14 +1494,10 @@ impl Metrics {
             return;
         }
         handles::HTTP_RESPONSES.with_borrow_mut(|by_path| {
-            handles::with_handle(
-                handles::nested(by_path, path)
-                    .entry(status_code)
-                    .or_default(),
-                error_code,
-                build,
-                |counter| counter.increment(1),
-            );
+            handles::nested(by_path, path)
+                .entry(status_code)
+                .or_default()
+                .with_counter(error_code, build, |counter| counter.increment(1));
         });
     }
 
@@ -1627,7 +1518,7 @@ impl Metrics {
     pub fn record_http_rate_limit(result: &'static str) {
         handles::with_static(
             &handles::HTTP_RATE_LIMITS,
-            result,
+            result as *const str,
             || counter!("smg_http_rate_limit_total", "result" => result),
             |count| count.increment(1),
         );
@@ -1707,10 +1598,8 @@ impl Metrics {
         gauge!("smg_mm_inflight_bytes").set(0.0);
     }
 
-    /// Count preprocessed media bytes from reservation to release, even without a budget.
-    /// With a budget, count the bytes it charges. The gauge sums requests across all routers in
-    /// the process. In IGW mode three gRPC routers each have the configured budget, so the gauge
-    /// may reach three budgets without refusals.
+    /// In IGW mode three gRPC routers each have the configured budget, so the gauge may reach three
+    /// budgets without refusals.
     pub fn record_mm_inflight_reserved(bytes: usize) {
         gauge!("smg_mm_inflight_bytes").increment(bytes as f64);
     }
@@ -1719,8 +1608,7 @@ impl Metrics {
         gauge!("smg_mm_inflight_bytes").decrement(bytes as f64);
     }
 
-    /// Hits reuse preprocessed encoder input. Misses preprocess the image. Publish both counters
-    /// from the model's first lookup so the hit rate is available immediately.
+    /// Count a model's pixel cache lookup as a hit (preprocessed encoder input reused) or a miss.
     pub fn record_mm_pixel_cache_lookup(model_id: &str, hit: bool) {
         let model = intern_model_label(model_id);
         counter!("smg_mm_pixel_cache_hits_total", "model" => model.clone())
@@ -1744,8 +1632,7 @@ impl Metrics {
         gauge!("smg_mm_pixel_cache_entries").set(entries as f64);
     }
 
-    /// For streams ending in `response.failed`, limit `reason` to `stream_error`, `server_error`
-    /// or `other`.
+    /// Limit `reason` to `stream_error`, `server_error` or `other`.
     pub fn record_responses_stream_failure(model_id: &str, reason: &'static str) {
         let model = intern_model_label(model_id);
         counter!(
@@ -1756,8 +1643,8 @@ impl Metrics {
         .increment(1);
     }
 
-    /// For `store: true` in `foreground` or `background` mode, use `record` if the response
-    /// write failed. Use `linking` if the record was stored but its items were left unlinked.
+    /// Count a `store: true` response (`mode` `foreground` or `background`) not stored at `step`:
+    /// `record` when the response write failed, `linking` when its items were left unlinked.
     pub fn record_response_not_stored(mode: &'static str, step: &'static str) {
         counter!(
             "smg_responses_not_stored_total",
@@ -1768,10 +1655,6 @@ impl Metrics {
     }
 
     /// For `create` or `continue`, report the turn's outcome.
-    /// - `stored` keeps the answer's ID. On collision with a stored turn, `reissued` uses a
-    ///   fresh ID in both the store and the answer.
-    /// - `unstored` includes cut streams, errors, unreadable replies and refused writes.
-    /// - `not_found` and `mismatch` reject a continuation before the model runs.
     pub fn record_message_thread_turn(op: &'static str, outcome: &'static str) {
         counter!(
             "smg_messages_thread_turns_total",
@@ -1797,16 +1680,14 @@ impl Metrics {
         intern_model_label(model_id)
     }
 
-    /// Use the timing log's clock readings for `config_lookup`, `media_fetch_decode`,
-    /// `preprocess`, `token_expand` and `total`. For `pool_queue`, record the wait before
-    /// execution once per blocking task.
+    /// Record the seconds a multimodal `stage` took: `config_lookup`, `media_fetch_decode`,
+    /// `preprocess`, `token_expand` or `total`, read from the timing log's clock.
     pub fn record_mm_processing_stage(model_id: &str, stage: &'static str, seconds: f64) {
         let model = intern_model_label(model_id);
         histogram!("smg_mm_processing_seconds", "model" => model, "stage" => stage).record(seconds);
     }
 
-    /// Count each modality present once per generation request before checking limits. Split
-    /// `count` by `url`, `data_url` and `inline` in `by_source`. Zero source counts are skipped.
+    /// Count each modality present once per generation request before checking limits.
     pub fn record_mm_request_media(
         model_id: &str,
         modality: llm_multimodal::Modality,
@@ -1834,9 +1715,8 @@ impl Metrics {
         }
     }
 
-    /// Record once per generation request reaching media resolution. Classify sources across all
-    /// modalities (`none`, `inline`, `remote`, `hybrid`). No media means zero under `none`.
-    /// The zero bucket also includes requests carrying only other modalities.
+    /// Record a generation request's image count by source class; call once per request reaching
+    /// media resolution.
     pub fn record_mm_request_images(model_id: &str, source_class: &'static str, images: usize) {
         let build = |model: Arc<str>| {
             histogram!(
@@ -1903,7 +1783,7 @@ impl Metrics {
     pub fn record_request_body_path(path: &'static str, reason: &'static str) {
         handles::with_static(
             &handles::REQUEST_BODY_PATHS,
-            (path, reason),
+            (path as *const str, reason as *const str),
             || {
                 counter!(
                     "smg_router_request_body_path_total",
@@ -1940,7 +1820,7 @@ impl Metrics {
         .increment(1);
     }
 
-    /// Record [`LocalStopAbort`] at most once per stream, so handles need no caching.
+    /// Record a [`LocalStopAbort`]; call it at most once per stream.
     pub fn record_local_stop_abort(abort: LocalStopAbort<'_>) {
         let LocalStopAbort {
             router_type,
@@ -1968,12 +1848,8 @@ impl Metrics {
         .increment(tail_tokens);
     }
 
-    /// Record once per gRPC answer (once per Responses tool turn), at stream end or when building
-    /// a collected response. Collection exposes no first token, so it records no TTFT or TPOT.
-    /// Record supplied dispatch waits even for collected answers and streams without a first token.
-    /// Both waits end at dispatch and share TTFT's labels. They retain authentication, admission
-    /// wait and WASM execution in that interval. When a stream has both TTFT and `dispatch_wait`,
-    /// their sum gives time to first token from edge entry or the later tool turn's start.
+    /// Record once per gRPC answer (once per Responses tool turn), at stream end or when building a
+    /// collected response.
     pub fn record_streaming_metrics(params: StreamingMetricsParams<'_>) {
         let StreamingMetricsParams {
             router_type,
@@ -1993,7 +1869,6 @@ impl Metrics {
             Self::record_selection_first_token(model_id, class, ttft);
         }
 
-        // TPOT is only meaningful past the first token.
         let tpot = ttft.and_then(|ttft| {
             (output_tokens > 1)
                 .then(|| generation_duration.saturating_sub(ttft) / (output_tokens as u32 - 1))
@@ -2116,7 +1991,7 @@ impl Metrics {
         });
     }
 
-    /// From prefill dispatch through draining its response. See [`Self::record_pd_ttft`].
+    /// Record the time from prefill dispatch through draining its response.
     pub fn record_pd_prefill_duration(
         backend_type: &'static str,
         model_id: &str,
@@ -2133,9 +2008,8 @@ impl Metrics {
         .record(duration.as_secs_f64());
     }
 
-    /// Sequential dispatch only. The name stays for compatibility. Measure just the gateway relay
-    /// from drained prefill response to decode dispatch. The engines' KV transfer falls within
-    /// [`Self::record_pd_decode_ttft`].
+    /// The name stays for compatibility; it measures only the gateway relay from drained prefill
+    /// response to decode dispatch.
     pub fn record_pd_kv_transfer_duration(
         backend_type: &'static str,
         model_id: &str,
@@ -2152,8 +2026,8 @@ impl Metrics {
         .record(duration.as_secs_f64());
     }
 
-    /// From decode dispatch to the first decode token, including engine KV transfer and decode
-    /// scheduling under sequential dispatch. See [`Self::record_pd_ttft`] for parallel dispatch.
+    /// Record the time from decode dispatch to the first decode token, including engine KV
+    /// transfer and decode scheduling under sequential dispatch.
     pub fn record_pd_decode_ttft(
         backend_type: &'static str,
         model_id: &str,
@@ -2170,12 +2044,7 @@ impl Metrics {
         .record(duration.as_secs_f64());
     }
 
-    /// Measure PD durations on a monotonic clock once per request, never per retry. Only the
-    /// gateway sees both sides. TTFT runs from prefill dispatch to the first decode token (the
-    /// decode response head on HTTP). On gRPC streams `smg_router_ttft_seconds{backend_type="pd"}`
-    /// shares that start. This family adds the runtime label.
-    /// Under sequential gRPC dispatch, prefill, relay and decode add up exactly to TTFT.
-    /// Parallel dispatch sends both sides together, so decode covers all of TTFT without a relay.
+    /// Measure PD durations on a monotonic clock once per request, never per retry.
     pub fn record_pd_ttft(
         backend_type: &'static str,
         model_id: &str,
@@ -2201,7 +2070,6 @@ impl Metrics {
         .increment(1);
     }
 
-    /// Record a PD bootstrap injection failure.
     pub fn record_pd_bootstrap_failure() {
         counter!("smg_pd_bootstrap_failures_total").increment(1);
     }
@@ -2238,9 +2106,14 @@ impl Metrics {
 
     /// The PD gate claims slots against the decode worker's running window. When the engine
     /// reports none, the gate abstains for that worker and the gauge reads zero.
+    #[deprecated(
+        since = "1.18.0",
+        note = "use `smg_worker::metrics::writers::Metrics::set_pd_admission_window`, which tracks \
+                plain-recorder cleanup on the worker's metric handles"
+    )]
     pub fn set_pd_admission_window(worker_url: &str, window: Option<u16>) {
         let worker = intern_string(worker_url);
-        gauge!("smg_pd_admission_window", "worker" => worker).set(window.map_or(0.0, f64::from));
+        gauge!(PD_ADMISSION_WINDOW, "worker" => worker).set(window.map_or(0.0, f64::from));
     }
 
     /// Set the number of requests SMG has admitted to a prefill worker.
@@ -2299,7 +2172,6 @@ impl Metrics {
             .with_borrow_mut(|selections| selections.count(labels, model_id, build));
     }
 
-    /// A policy spec was put in force: a thread's next new selection labels drop its handles.
     pub(crate) fn policy_spec_applied() {
         // Relaxed: the count orders no other memory, and a late reader only drops later.
         handles::SPECS_APPLIED.fetch_add(1, Ordering::Relaxed);
@@ -2338,8 +2210,8 @@ impl Metrics {
         .increment(1);
     }
 
-    /// When all otherwise routable candidates are vetoed, count least-load fallbacks that cross
-    /// a liveness veto. A prefill/decode pair counts once.
+    /// When all otherwise routable candidates are vetoed, count least-load fallbacks that cross a
+    /// liveness veto.
     pub fn record_worker_liveness_fallback(stage: &'static str) {
         counter!(
             "smg_worker_liveness_fallback_total",
@@ -2367,7 +2239,7 @@ impl Metrics {
         gauge!("smg_manual_policy_cache_entries").decrement(count as f64);
     }
 
-    /// Record which source supplied the sticky routing key for a keyed request
+    /// Record which source supplied the sticky routing key for a keyed request.
     pub fn record_routing_key_source(source: &'static str) {
         handles::with_static(
             &handles::ROUTING_KEY_SOURCES,
@@ -2377,13 +2249,13 @@ impl Metrics {
         );
     }
 
-    /// Set the cache-aware string-tree size for a model
+    /// Set the characters a model's cache-aware string tree holds.
     pub fn set_cache_tree_chars(model_id: &str, chars: usize) {
         let model = intern_model_label(model_id);
         gauge!("smg_cache_tree_chars", "model" => model).set(chars as f64);
     }
 
-    /// Set cache-aware token-tree cached tokens for a model
+    /// Set cache-aware token-tree cached tokens for a model.
     pub fn set_cache_tree_tokens(model_id: &str, tokens: usize) {
         let model = intern_model_label(model_id);
         gauge!("smg_cache_tree_tokens", "model" => model).set(tokens as f64);
@@ -2395,18 +2267,18 @@ impl Metrics {
         gauge!("smg_cache_tree_tenants", "model" => model, "tree" => tree).set(count as f64);
     }
 
-    /// Set cache-aware hash-index placement entry count for a model
+    /// Set cache-aware hash-index placement entry count for a model.
     pub fn set_cache_placement_entries(model_id: &str, count: usize) {
         let model = intern_model_label(model_id);
         gauge!("smg_cache_placement_entries", "model" => model).set(count as f64);
     }
 
-    /// Record cache-aware policy execution branch for tree-mode routing
-    /// decisions, under the selection policy that decided
+    /// Record cache-aware policy execution branch for tree-mode routing decisions, under the
+    /// selection policy that decided.
     pub fn record_worker_cache_aware_policy_branch(selection: &'static str, branch: &'static str) {
         handles::with_static(
             &handles::CACHE_AWARE_BRANCHES,
-            (selection, branch),
+            (selection as *const str, branch as *const str),
             || {
                 counter!(
                     "smg_cache_aware_policy_branch_total",
@@ -2422,7 +2294,7 @@ impl Metrics {
     pub fn record_selection_decision(class: PickClass) {
         handles::with_static(
             &handles::SELECTION_DECISIONS,
-            class,
+            (class.selection as *const str, class.outcome as *const str),
             || {
                 counter!(
                     "smg_selection_decisions_total",
@@ -2434,7 +2306,7 @@ impl Metrics {
         );
     }
 
-    /// A streamed answer's time to first token, under the class of the pick it answered from
+    /// Record a streamed answer's time to first token, under the class of the pick it answered from
     /// and the model `smg_router_ttft_seconds` files it under.
     pub fn record_selection_first_token(model_id: &str, class: PickClass, ttft: Duration) {
         let build = |model: Arc<str>| {
@@ -2460,7 +2332,7 @@ impl Metrics {
         });
     }
 
-    /// The held prefix's price kept an affinity pick on its holder when the spill gate's
+    /// Count an affinity pick the held prefix's price kept on its holder when the spill gate's
     /// swing-sized margin alone would have spilled it.
     pub fn record_cache_aware_prefix_margin_held() {
         counter!("smg_cache_aware_prefix_margin_held_total").increment(1);
@@ -2475,13 +2347,12 @@ impl Metrics {
         .increment(released as u64);
     }
 
-    /// Predicted overlap (0..1) is the best prefix match in tree mode or the chosen worker's
-    /// share of request blocks in event mode. For Grand Central, use the share its placement
-    /// states the chosen worker holds. `selection` names the selection policy that decided.
+    /// Record a pick's predicted overlap (0..1): the best prefix match in tree mode or the chosen
+    /// worker's share of request blocks in event mode.
     pub fn record_cache_aware_match_ratio(selection: &'static str, ratio: f64) {
         handles::with_static(
             &handles::CACHE_AWARE_MATCH_RATIO,
-            selection,
+            selection as *const str,
             || histogram!("smg_cache_aware_match_ratio", "selection" => selection),
             |ratios| ratios.record(ratio),
         );
@@ -2524,8 +2395,8 @@ impl Metrics {
         gauge!("smg_mcp_servers_active").set(count as f64);
     }
 
-    /// Include unreported and interrupted outcomes for selected HTTP responses to configured
-    /// `tenant_api_keys` tenants, even without counts for [`Self::record_tenant_tokens`].
+    /// Count the usage outcome of a selected HTTP response to a configured `tenant_api_keys`
+    /// tenant, unreported and interrupted outcomes included.
     pub fn record_tenant_usage_outcome(
         tenant_id: &str,
         model_id: &str,
@@ -2575,8 +2446,7 @@ impl Metrics {
         });
     }
 
-    /// Use worker counts for selected HTTP responses to configured `tenant_api_keys` tenants.
-    /// `cached_tokens` and `cache_write_tokens` are subsets of `input_tokens`. Pass `None` for
+    /// `cached_tokens` and `cache_write_tokens` are subsets of `input_tokens`; pass `None` for
     /// unreported counts to keep them distinct from reported zeros.
     pub fn record_tenant_tokens(
         tenant_id: &str,

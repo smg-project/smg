@@ -1,6 +1,3 @@
-//! One thread per runtime advances the engine's epoch while guest calls are in flight
-//! and parks when idle. Dropping the runtime wakes a parked ticker so it can exit.
-
 use std::{
     fmt,
     sync::{
@@ -23,7 +20,6 @@ use super::{
 };
 use crate::plugins::shared::OpenDecisions;
 
-/// Per-thread counts keep guest calls from contending on a single counter.
 #[derive(Default)]
 struct Ticking {
     stop: AtomicBool,
@@ -58,8 +54,7 @@ impl Drop for Running<'_> {
     }
 }
 
-/// Plugins in a process can share a runtime's compiler, linker with four host imports and clock.
-/// Runtimes sharing [`OpenDecisions`] share one open decision and remaining budget per thread.
+/// The compiler, the linker of host imports and the clock that the plugins of a process can share.
 pub struct Runtime {
     pub(super) engine: Engine,
     pub(super) linker: Linker<HostState>,
@@ -84,9 +79,8 @@ impl fmt::Debug for Runtime {
 }
 
 impl Runtime {
-    /// The live clock counts microseconds from runtime creation. If the view uses another
-    /// origin, use [`Runtime::with_clock`] so `now-micros` in `observe` and the remaining
-    /// veto time use the decision clock.
+    /// The live clock counts microseconds from runtime creation; use [`Runtime::with_clock`] if the
+    /// view uses another origin.
     pub fn new(decisions: &Arc<OpenDecisions>) -> Result<Self, LoadError> {
         let origin = Instant::now();
         Self::with_clock(decisions, move || {
@@ -94,8 +88,7 @@ impl Runtime {
         })
     }
 
-    /// Use the clock behind [`RequestFacts::now_micros`](crate::engine::RequestFacts::now_micros).
-    /// It must return microseconds since the host's origin.
+    /// The clock must return microseconds since the host's origin.
     pub fn with_clock(
         decisions: &Arc<OpenDecisions>,
         clock: impl Fn() -> u64 + Send + Sync + 'static,
@@ -144,10 +137,8 @@ impl Runtime {
     }
 }
 
-/// The host calls each instance serially and supplies no async imports. Any crate can
-/// enable Wasmtime's async component support. In those builds Wasmtime enables concurrency
-/// by default and checks it on each call. Disabling it keeps allocator calls consistent
-/// across builds and rejects components that require concurrency.
+/// Disabling concurrency, which Wasmtime enables when any crate turns on async component support,
+/// keeps allocator calls consistent across builds.
 pub(super) fn configure(config: &mut Config) {
     config.wasm_component_model(true);
     config.concurrency_support(false);

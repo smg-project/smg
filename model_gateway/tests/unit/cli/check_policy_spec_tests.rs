@@ -1,5 +1,3 @@
-//! The policy check shared by the gateway and hosts that build their own configuration.
-
 use std::io::{BufWriter, ErrorKind};
 
 use smg_grand_central::document::PolicySpec;
@@ -40,7 +38,6 @@ Grand Central: stages named by each profile
     );
 }
 
-/// A `kv-pressure` spread below 1 keeps `prefix-affinity` off a sampled pool.
 #[test]
 fn a_row_shows_the_kv_pressure_spread_that_decides_whether_best_can_sample() {
     let row_for = |spread: &str| {
@@ -120,8 +117,6 @@ fn a_host_can_check_a_document_without_a_path() {
     assert!(refusal.contains("unwritten"), "{refusal}");
 }
 
-/// A path whose document was never loaded is refused, as a start refuses
-/// it, and not passed under that path's name.
 #[test]
 fn a_path_whose_document_was_never_loaded_is_refused() {
     let config = ServerConfig::minimal(RouterConfig {

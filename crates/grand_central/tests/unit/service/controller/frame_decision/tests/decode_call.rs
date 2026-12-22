@@ -1,15 +1,5 @@
-//! Decode calls on held pairs without a sessions rule. See `sessions` for session rules and
-//! `encode::sessions` for calls after encode.
-//!
-//! `decide_decode` applies the gateway's reach and vetoes only to decodes. When deciding over
-//! both lists, the engine looks for the dispatched prefill even under a gateway hold.
-//! Stages hear no end for a chosen decode whose issue they never heard.
-//!
-//! Where these tests install `lifecycle::tells`, the hand applies frames directly because no
-//! decider is at work. The engine receives the resulting notifications.
-
 use super::*;
-use crate::document::spec::Bounds;
+use crate::{document::spec::Bounds, service::controller::frame_loads::tests::silent};
 
 /// `index` selects the prefill dispatch target. The lease is the prefill's, with decode deferred.
 fn held_pair_at(
@@ -75,7 +65,6 @@ fn a_decode_call_takes_the_decode_side_alone_and_finds_its_prefill_under_a_hold(
     assert_eq!(named(OTHER), every);
 }
 
-/// With no decode or none the gateway dials, the engine gets no list regardless of wires or hint.
 #[test]
 fn a_decode_call_answers_no_decode_then_the_decodes_emptied_then_none_dialed() {
     let now = Instant::now();
@@ -117,7 +106,6 @@ fn a_decode_call_answers_no_decode_then_the_decodes_emptied_then_none_dialed() {
         assert_eq!(traced.0, 1, "the frame's own seed");
         let (asked, given) = ((GATEWAY, now), (&unread, None));
         let answer = served_call(&store, &objects, frame, asked, (p, None), given);
-        // A controller shed must match the engine's seed and generation for this frame.
         if shed_of(&answer).is_some() {
             let trace = answer.trace();
             assert_eq!((trace.seed, trace.generation), traced);
@@ -130,7 +118,6 @@ fn a_decode_call_answers_no_decode_then_the_decodes_emptied_then_none_dialed() {
         let (answer, over_none) = answered((None, &[]), wires, hint);
         assert_eq!(shed_of(&answer), over_none, "{wires:?}, a hint of {hint:?}");
     }
-    // As for pairs, the stage that removes the last dialable decode sheds (wires or a zero hint).
     let wires = Some((ShedReason::NoEndpoints, WIRES));
     let hinted = Some((ShedReason::NoEndpoints, SUBSET_HINT));
     for prefill in [None, Some(OTHER)] {
@@ -158,7 +145,6 @@ fn a_decode_call_answers_no_decode_then_the_decodes_emptied_then_none_dialed() {
     assert!(shed_of(&answer).is_some(), "{answer:?}");
 }
 
-/// Issue counts the send before dispatch. With one send each, d0 wins by one queued token.
 #[test]
 fn a_decode_call_ahead_of_the_last_calls_dispatch_frame_takes_another_decode() {
     let store = Arc::new(MemoryStore::new());
@@ -176,7 +162,7 @@ fn a_decode_call_ahead_of_the_last_calls_dispatch_frame_takes_another_decode() {
         )
     });
     let loads = LoadSnapshot::from_loads_for_test(reports.into_iter().collect());
-    lifecycle::tells(&store, &objects);
+    lifecycle::tells(&store, &objects, silent());
     let hand = Hand::new(GATEWAY);
     // This single sample predates all calls, so it retires none of their sends.
     let now = Instant::now() + Duration::from_millis(10);
@@ -195,7 +181,6 @@ fn a_decode_call_ahead_of_the_last_calls_dispatch_frame_takes_another_decode() {
     assert_eq!(called(3).1, decodes[0], "the dispatch frame adds nothing");
 }
 
-/// As for the initial pair, the call uses the load monitor's snapshot under least load.
 #[test]
 fn a_decode_calls_request_reads_the_reports_of_the_snapshot_it_is_given() {
     let store = Arc::new(MemoryStore::new());
@@ -251,8 +236,6 @@ fn a_decode_call_whose_decode_side_may_refuse_by_reports_applies_what_waits_at_t
         side_member(&store, &objects, "d0", Role::Decode, None);
         MemoryStore::set_term(&store, 1);
         let mut watch = a_frame_under_the_second_files_watch(&store, p);
-        // With a place lent, apply other files' waiting frames before a decode stage that may
-        // refuse by lease reports. No prefill stage runs, so its checks cannot trigger that work.
         let _acting = DecisionSlot::new(0).enter();
         let place = store.at_work();
         let frame = at_call(1, LeaseId(1), WireModes::NONE, None);
@@ -264,7 +247,6 @@ fn a_decode_call_whose_decode_side_may_refuse_by_reports_applies_what_waits_at_t
     }
 }
 
-/// Round-robin keeps the dispatched target's decode here. Taking another turn would change it.
 #[test]
 fn a_decode_call_starts_from_the_decode_of_the_target_its_prefills_dispatch_took() {
     let store = Arc::new(MemoryStore::new());
@@ -296,7 +278,6 @@ fn a_decode_call_starts_from_the_decode_of_the_target_its_prefills_dispatch_took
         let (side, _) = issued.expect("a pick's issue");
         let lease = (side.id, side.side, side.booked);
         assert_eq!(lease, (prefill.id, Side::Decode, took));
-        // The side keeps the call's own pick, for a dispatch by its index.
         let on_file = MemoryStore::sides(&store, GATEWAY, prefill.id).expect("on file");
         let targets = &again.pick().expect("a pick").targets;
         assert!(targets.len() > 1, "a target behind the first: {again:?}");
@@ -309,7 +290,6 @@ fn a_decode_call_starts_from_the_decode_of_the_target_its_prefills_dispatch_took
     }
 }
 
-/// When all decodes are in doubt, the engine may lift doubts as a last resort. Holds still apply.
 #[test]
 fn a_hold_on_the_only_decode_sheds_a_decode_call_under_the_health_filter() {
     let store = Arc::new(MemoryStore::new());
@@ -333,7 +313,6 @@ fn a_hold_on_the_only_decode_sheds_a_decode_call_under_the_health_filter() {
     assert_eq!(pairs_of(&answered(OTHER)), [(p, d)]);
 }
 
-/// The returned lease keeps the pair's issue time. Stages hear the decode issue at call time.
 #[test]
 fn a_decode_calls_pick_is_issued_under_its_pairs_lease_and_told_dated_at_the_call() {
     let store = Arc::new(MemoryStore::new());
@@ -371,7 +350,6 @@ fn a_decode_calls_pick_is_issued_under_its_pairs_lease_and_told_dated_at_the_cal
         sides.record.dispatch_deadline
     };
     let pairs = deadline();
-    // Use a plain key so the reader derives the session from the effective phase.
     let framed = |phase: proto::Phase| {
         let mut frame = at_call(2, prefill.id, WireModes::NONE, None);
         let facts = frame.facts.as_mut().expect("the case's frame has facts");
@@ -381,7 +359,6 @@ fn a_decode_calls_pick_is_issued_under_its_pairs_lease_and_told_dated_at_the_cal
         });
         frame
     };
-    // A standalone decode frame gives the expected session for the call.
     let session = {
         let mut stated = framed(proto::Phase::Decode);
         stated.decode_of = None;
@@ -419,7 +396,6 @@ fn a_decode_calls_pick_is_issued_under_its_pairs_lease_and_told_dated_at_the_cal
     assert_eq!(*told.lock(), [prefill, dated], "dated at the call");
     let issued = Some((LeaseState::ISSUED, d));
     assert_eq!((side_on_file(), booked()), (issued, [1, 1]));
-    // The decode's five-second dispatch window starts at the call.
     assert_eq!(deadline(), call + DISPATCH_TTL);
     assert_ne!(deadline(), pairs);
 
@@ -428,7 +404,6 @@ fn a_decode_calls_pick_is_issued_under_its_pairs_lease_and_told_dated_at_the_cal
     assert_eq!(deadline(), pairs, "the deadline the call found");
 }
 
-/// If the decision's world lists the decode, `issue_decode` skips the `filed_decode` fallback.
 #[test]
 fn a_decode_calls_pick_under_a_world_that_lists_its_decode_is_issued_behind_the_rows_leave() {
     let store = Arc::new(MemoryStore::new());
@@ -476,7 +451,6 @@ fn a_decode_calls_pick_under_a_world_that_lists_its_decode_is_issued_behind_the_
     assert_eq!(load_of(&objects, d), 1);
 }
 
-/// Catch the payload's own panic on drop too. A normal issue notification ends the fault streak.
 #[test]
 fn a_stage_that_panics_at_a_decode_calls_issue_is_held_and_the_side_stands_issued() {
     let store = Arc::new(MemoryStore::new());
@@ -513,7 +487,6 @@ fn a_stage_that_panics_at_a_decode_calls_issue_is_held_and_the_side_stands_issue
     assert!(store.call_faulted(), "the first fault of a new streak");
 }
 
-/// After a bad index, a valid dispatch of the chosen decode reports issue then dispatch once each.
 #[test]
 fn a_dispatched_frame_at_an_index_its_pick_does_not_hold_leaves_a_chosen_side_as_it_stood() {
     let store = Arc::new(MemoryStore::new());
@@ -533,7 +506,7 @@ fn a_dispatched_frame_at_an_index_its_pick_does_not_hold_leaves_a_chosen_side_as
     let p = side_member(&store, &objects, "p0", Role::Prefill, None);
     let d = side_member(&store, &objects, "d0", Role::Decode, None);
     MemoryStore::set_term(&store, 1);
-    lifecycle::tells(&store, &objects);
+    lifecycle::tells(&store, &objects, silent());
     let hand = Hand::new(GATEWAY);
     let now = Instant::now();
     let sent = |lease: LeaseId, index: u32| {
@@ -560,7 +533,6 @@ fn a_dispatched_frame_at_an_index_its_pick_does_not_hold_leaves_a_chosen_side_as
     };
     let chosen = Some((LeaseState::Chosen, d));
 
-    // Try the first index past the sole target and the largest byte index.
     let (_, first) = held_pair_at(&store, &objects, (1, 0), now);
     assert_eq!(heard(), [("issued", Side::Prefill, p)]);
     for index in [1, 255] {
@@ -624,7 +596,6 @@ fn a_dispatched_frame_at_an_index_its_pick_does_not_hold_leaves_a_chosen_side_as
     assert_eq!((side_on_file(third.id), booked()), (sent_to, [2, 2]));
 }
 
-/// With prefill in flight, stages must hear a new issue before the expired decode's late dispatch.
 #[test]
 fn a_calls_decode_taken_up_again_is_told_to_its_end_in_balance() {
     for by_release in [false, true] {
@@ -645,7 +616,7 @@ fn a_calls_decode_taken_up_again_is_told_to_its_end_in_balance() {
         let p = side_member(&store, &objects, "p0", Role::Prefill, None);
         let d = side_member(&store, &objects, "d0", Role::Decode, None);
         MemoryStore::set_term(&store, 1);
-        lifecycle::tells(&store, &objects);
+        lifecycle::tells(&store, &objects, silent());
         let hand = Hand::new(GATEWAY);
         let now = Instant::now();
         let mut words = Vec::new();
@@ -698,7 +669,6 @@ fn a_calls_decode_taken_up_again_is_told_to_its_end_in_balance() {
         let taken_up = [("issued", Side::Decode, d), ("dispatched", Side::Decode, d)];
         assert_eq!((heard(), booked()), (taken_up.to_vec(), [1, 1]));
 
-        // Releasing this revived decode also ends the unissued choice the call replaced.
         let end = if by_release {
             let gone = proto::Released {
                 what: Some(proto::released::What::LeaseId(pair.id.0)),
@@ -733,7 +703,6 @@ fn a_calls_decode_taken_up_again_is_told_to_its_end_in_balance() {
     }
 }
 
-/// Count a shadowed pick separately from the pair's sides, only after the store accepts the issue.
 #[test]
 fn a_served_decode_calls_shadow_is_counted_behind_its_issue_and_a_shed() {
     let store = Arc::new(MemoryStore::new());
@@ -777,8 +746,6 @@ fn a_served_decode_calls_shadow_is_counted_behind_its_issue_and_a_shed() {
     let (decision, booked) = decided.expect("the engine decides");
     assert_eq!(pairs_of(&decision), [(p, d)]);
     assert_eq!(again(), [0; 4]);
-    // With one decode, the shadow agrees with the live pick it follows.
-    // Issuing another call first makes the pending issue stale.
     let frame = at_call(4, first.id, WireModes::NONE, None);
     let (_, issued) = leased_call(&store, &objects, frame, now);
     assert!(issued.is_some(), "a pick's issue");
@@ -789,13 +756,11 @@ fn a_served_decode_calls_shadow_is_counted_behind_its_issue_and_a_shed() {
     assert!(refused.is_err(), "{refused:?}");
     assert_eq!(again(), [1, 0, 0, 0]);
 
-    // A zero hint here bypasses the engine, so the shadow gets no buffer and no count.
     let hinted = at_call(5, second.id, WireModes::HTTP, Some(0));
     let (shed, issued) = leased_call(&store, &objects, hinted, now);
     let at_hint = Some((ShedReason::NoEndpoints, SUBSET_HINT));
     assert_eq!((shed_of(&shed), issued.is_none()), (at_hint, true));
     assert_eq!(again(), [1, 0, 0, 0]);
-    // A shed by this profile counts as a skip without running the shadow.
     store.gateway_veto(GATEWAY, d, Some(now + Duration::from_secs(60)));
     let frame = at_call(6, second.id, WireModes::NONE, None);
     let (shed, issued) = leased_call(&store, &objects, frame, now);
@@ -823,11 +788,9 @@ fn a_served_decode_call_under_a_document_that_names_no_shadow_counts_none() {
     assert_eq!(pair::shadow_kinds(&store), [[0; 4]; 3]);
 }
 
-/// As in the host process, each frame selects its own binding, which counts the shadows it names.
 #[test]
 fn a_served_pair_beside_a_match_asks_the_shadows_of_its_frames_binding() {
     const LONG: u32 = 2_048;
-    // With one worker per side the shadows agree here. The gap leaves some calls unmatched.
     let short = Bounds {
         min: None,
         max: Some(99),
@@ -878,7 +841,6 @@ fn a_served_pair_beside_a_match_asks_the_shadows_of_its_frames_binding() {
         assert_eq!(kinds()[2], agreed(1), "{named:?}");
         call(4, shadowed, other);
         assert_eq!(kinds()[2], agreed(1), "{named:?}: the other binding's");
-        // A call matching neither pair binding runs under the first.
         let third = pair(5, own);
         call(6, third, 1_000);
         let first = u64::from(named[0]);
@@ -887,7 +849,6 @@ fn a_served_pair_beside_a_match_asks_the_shadows_of_its_frames_binding() {
     }
 }
 
-/// A decode asked after a departed prefill reaches the engine's `prefill-gone` without walking prefills.
 #[test]
 fn a_decode_call_after_a_departed_prefill_reaches_prefill_gone_without_walking_prefills() {
     use crate::{
@@ -939,7 +900,6 @@ fn a_decode_call_after_a_departed_prefill_reaches_prefill_gone_without_walking_p
             "{remaining} prefills: answer must come from the engine with a resolved profile"
         );
 
-        // A still-present prefill and a patched prefill each check only their one row.
         let (kept_first, kept) = held_pair_at(&store, &objects, (3, 0), now);
         let kept_p = pairs_of(&kept_first)[0].0;
         let _ = take_row_lent_reads();

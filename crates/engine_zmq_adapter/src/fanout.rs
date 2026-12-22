@@ -1,12 +1,8 @@
 //! `n > 1` fan-out shared by the dialects: the wire has no per-sample
 //! demux, so each sample is its own engine request.
 
-/// Shared n>1 fan-out scaffolding: the `n` subs of a request, each cloned
-/// from it as it is taken and handed to `per_sub` for the engine-specific
-/// rid suffix and sampling tweaks. An `n <= 1` request passes through
-/// untouched. The last sub reuses `req` itself, so a multimodal payload is
-/// copied `n - 1` times, not `n`, and a dispatch that sends each sub before
-/// it takes the next holds the request and one sub, not `n` copies at once.
+/// The last sub reuses `req` itself, so a request is copied `n - 1` times; an `n <= 1` request
+/// passes through untouched.
 pub(crate) fn fan_out_n<R: Clone>(
     req: R,
     n: u32,
@@ -20,11 +16,8 @@ pub(crate) fn fan_out_n<R: Clone>(
     }
 }
 
-/// The subs [`fan_out_n`] hands out, each built as it is taken.
 struct FanOut<R, F> {
-    /// What each sub is cloned from, until the last sub takes it.
     req: Option<R>,
-    /// The index of the next sub.
     next: u32,
     n: u32,
     per_sub: F,
@@ -65,7 +58,6 @@ mod tests {
 
     use super::fan_out_n;
 
-    /// A request that counts its copies alive and the clones made of it.
     struct Probe {
         live: Rc<Cell<usize>>,
         clones: Rc<Cell<usize>>,
@@ -98,10 +90,6 @@ mod tests {
         }
     }
 
-    /// A dispatch that sends each sub before it takes the next holds the
-    /// request and the sub in hand, not one copy a sample: each sub is built
-    /// as it is taken, in order, through `per_sub` once, with one clone
-    /// fewer than the samples; `n <= 1` passes the request through untouched.
     #[test]
     fn a_fan_out_builds_each_sub_as_the_dispatch_takes_it() {
         let live = Rc::new(Cell::new(0));

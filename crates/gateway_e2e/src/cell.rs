@@ -1,25 +1,3 @@
-//! A cell as data: the words of `cell.yaml`.
-//!
-//! A cell's folder holds two files. `spec.yaml` is the policy spec the gateway
-//! runs. `cell.yaml` names the mock workers, the traffic script and the
-//! expected answers. This module reads `cell.yaml` and checks it against
-//! itself, so that a misspelt word or a name that nothing defines is refused
-//! before any program starts.
-//!
-//! A step of the script and an entry of the expected answers are each a map
-//! of one key, the kind, to that kind's own words:
-//!
-//! ```yaml
-//! script:
-//!   - send: { as: backlog, to: busy, count: 4, open: true }
-//!   - send: { as: burst, count: 20 }
-//! expect:
-//!   - answers: { of: burst, status: 200 }
-//! ```
-//!
-//! Some words of the format are read and refused by the check, by name: the
-//! harness does not run them.
-
 mod axes;
 mod bound;
 mod expectations;
@@ -68,28 +46,16 @@ use crate::{
     written::{key_written, Written},
 };
 
-/// The file of a cell's workers, script and expected answers.
 pub const CELL_FILE: &str = "cell.yaml";
-/// The file of a cell's policy spec.
 pub const SPEC_FILE: &str = "spec.yaml";
-/// The placeholder that stands for a request's number in its send, from 0.
 pub const REQUEST_NUMBER: &str = "n";
-/// A gateway flag the harness sets itself for a cell. What it sets is the
-/// harness's alone: the cell's own words, to the gateway or to a worker,
-/// name nothing that sets it too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HarnessFlag {
-    /// One attempt a request, for a cell that leaves requests to the
-    /// gateway open: each then reaches one worker, once.
     OneAttempt,
-    /// The harness's tokenizer, for a cell with a gRPC worker: the bed hands
-    /// it to every worker and to the gateway, which loads it for a worker
-    /// whose model info names no tokenizer.
     Tokenizer,
 }
 
 impl HarnessFlag {
-    /// The flag's word on the gateway's command line.
     pub fn word(self) -> &'static str {
         match self {
             Self::OneAttempt => "--retry-max-retries",
@@ -97,7 +63,6 @@ impl HarnessFlag {
         }
     }
 
-    /// What the flag sets, and for which cells.
     fn sets(self) -> &'static str {
         match self {
             Self::OneAttempt => {
@@ -107,8 +72,7 @@ impl HarnessFlag {
         }
     }
 
-    /// The gateway's other words that set what the flag sets: the gateway
-    /// reads its model path as a tokenizer where no tokenizer path is named.
+    /// The gateway reads its model path as a tokenizer where no tokenizer path is named.
     fn gateway_aliases(self) -> &'static [&'static str] {
         match self {
             Self::OneAttempt => &[],
@@ -116,7 +80,6 @@ impl HarnessFlag {
         }
     }
 
-    /// A worker's words that set what the flag sets.
     fn worker_words(self) -> &'static [&'static str] {
         match self {
             Self::OneAttempt => &[],
@@ -125,7 +88,6 @@ impl HarnessFlag {
     }
 }
 
-/// The first of `words` that `args` names, alone or as `word=value`.
 fn first_named<'a>(args: &[String], words: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
     words.into_iter().find(|word| {
         args.iter().any(|own| {
@@ -135,45 +97,31 @@ fn first_named<'a>(args: &[String], words: impl IntoIterator<Item = &'a str>) ->
     })
 }
 
-/// One cell, as its file states it.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Cell {
-    /// What the cell shows, in one sentence.
     pub shows: String,
-    /// The gateway's own settings.
     #[serde(default)]
     pub gateway: Gateway,
-    /// The controller the gateways ask for each decision.
     #[serde(default, deserialize_with = "key_written")]
     pub controller: Written<Controller>,
-    /// The gateways' names.
     #[serde(default, deserialize_with = "key_written")]
     pub gateways: Written<Vec<String>>,
-    /// Neighbouring specs the cell must fail under (or axis cases, not supported yet).
     #[serde(default, deserialize_with = "key_written")]
     pub not_under: Written<Vec<NotUnder>>,
-    /// The mock workers the gateway is started with, in order.
     pub workers: Vec<Worker>,
-    /// The traffic, step by step.
     pub script: Vec<Step>,
-    /// The expected answers.
     pub expect: Vec<Entry>,
-    /// Deliberate breaks under which the cell must fail.
     #[serde(default, deserialize_with = "key_written")]
     pub mutants: Written<Vec<Mutant>>,
 }
 
-/// The gateway of a cell that names none.
 const DEFAULT_GATEWAY: &str = "gateway";
 
-/// The program of the worker named `name`, its log's name in the run folder.
 pub(crate) fn worker_program(name: &str) -> String {
     format!("worker-{name}")
 }
 
-/// The first step a gateway under a controller cannot run, with its word: the
-/// controller, not the gateway, reads the workers' load and holds requests.
 fn unsupported_under_controller(script: &[Step]) -> Option<(usize, &'static str)> {
     script.iter().enumerate().find_map(|(index, step)| {
         let word = match step {
@@ -181,6 +129,7 @@ fn unsupported_under_controller(script: &[Step]) -> Option<(usize, &'static str)
             Step::Until(until) if matches!(until.condition, Condition::ReportRead(_)) => {
                 "`until.report_read`"
             }
+            Step::Health(_) => "`health`",
             Step::Spec(_) => "`spec`",
             _ => return None,
         };
@@ -188,12 +137,10 @@ fn unsupported_under_controller(script: &[Step]) -> Option<(usize, &'static str)
     })
 }
 
-/// The refusal of a word of the format that the harness does not run.
 fn not_supported_yet(word: &str) -> anyhow::Error {
     anyhow!("{word} is not supported yet")
 }
 
-/// The first word of `words` that is written.
 fn first_written<const N: usize>(words: [(bool, &'static str); N]) -> Option<&'static str> {
     words
         .into_iter()
@@ -204,7 +151,6 @@ fn kind<T, K>(written: Written<T>, wrap: fn(T) -> K) -> Written<K> {
     written.map(|value| value.map(wrap))
 }
 
-/// A null kind still counts. Name an unsupported one only when it is the sole choice.
 fn only_one<T, const N: usize, const M: usize>(
     supported: [Written<T>; N],
     unsupported: [(&str, Written<T>); M],
@@ -224,32 +170,22 @@ fn only_one<T, const N: usize, const M: usize>(
     }
 }
 
-/// A cell read from its folder. Every file of a cell is read whole at
-/// load, and a run takes loaded cells alone, so no run folder is touched
-/// before every cell's files are in memory: whatever path leads from a
-/// cell's file into a run folder, a run removes nothing the cell still reads.
+/// A run takes loaded cells alone, so no run folder is touched before every cell's files are in
+/// memory.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Loaded {
-    /// The cell's name: its folder's path under the cells folder.
     pub name: String,
-    /// The folder.
     pub dir: PathBuf,
-    /// The cell file's words.
     pub cell: Cell,
-    /// The policy spec's text, which the gateway runs.
     pub spec_text: Vec<u8>,
-    /// Policy specs named by `spec` steps or `not_under` entries, by file name.
     pub specs: BTreeMap<String, Vec<u8>>,
 }
 
 impl Loaded {
-    /// The cell's policy spec.
     pub fn spec(&self) -> PathBuf {
         self.dir.join(SPEC_FILE)
     }
 
-    /// Every file read from the cell's folder: `cell.yaml`, `spec.yaml`, and
-    /// each other file named by a `spec` step or `not_under` entry.
     pub fn files(&self) -> Vec<PathBuf> {
         let mut paths = vec![self.dir.join(CELL_FILE), self.spec()];
         for name in self.specs.keys() {
@@ -260,9 +196,6 @@ impl Loaded {
         paths
     }
 
-    /// The policy spec in force after the script ends: the last accepted `spec`
-    /// step's bytes, or `spec.yaml` when none ran. `None` when that step's file
-    /// is missing from [`Self::specs`].
     pub fn final_spec(&self) -> Option<&[u8]> {
         let last = self.cell.script.iter().rev().find_map(|step| match step {
             Step::Spec(change) if !change.refused => Some(change.file.as_str()),
@@ -274,16 +207,12 @@ impl Loaded {
         }
     }
 
-    /// Checks the cell and that every `spec` step or `not_under` entry names a
-    /// loaded file that differs from the spec in force.
     pub fn check(&self) -> Result<()> {
         self.cell.check()?;
         spec_change::check_loaded(&self.cell, &self.spec_text, &self.specs)
     }
 }
 
-/// Reads the cell of `dir`, a folder under `root` or `root` itself, and
-/// checks it.
 pub fn load(root: &Path, dir: &Path) -> Result<Loaded> {
     let name = name_of(root, dir)?;
     let file = dir.join(CELL_FILE);
@@ -302,10 +231,6 @@ pub fn load(root: &Path, dir: &Path) -> Result<Loaded> {
     })
 }
 
-/// A cell's name: its folder's path under the cells folder, or the folder's
-/// own name where the cells folder is itself the cell. The name is a path
-/// of plain names, never empty: a run folder joined with it is a folder
-/// under that run folder.
 fn name_of(root: &Path, dir: &Path) -> Result<String> {
     let under = dir
         .strip_prefix(root)
@@ -328,32 +253,19 @@ fn name_of(root: &Path, dir: &Path) -> Result<String> {
     text.with_context(|| format!("the cell's name `{}` is not UTF-8", name.display()))
 }
 
-/// Whether `name` is a path of plain names, and not empty: joined to a
-/// folder, it names a folder under that folder.
 pub(crate) fn plain(name: &Path) -> bool {
     let mut parts = name.components().peekable();
     parts.peek().is_some() && parts.all(|part| matches!(part, Component::Normal(_)))
 }
 
-/// Reads a cell file's text and checks it.
 pub fn parse(text: &str) -> Result<Cell> {
     let cell: Cell = serde_yaml::from_str(text)?;
     cell.check()?;
     Ok(cell)
 }
 
-/// Every cell folder under `root`, in name order: a folder that holds a cell
-/// file, at any depth. A cell folder holds no cell folder. A cell file that
-/// stands but cannot be read as a file, as a link that leads to nothing,
-/// fails the search with its path: a run would leave its cell out. So does
-/// a link that leads to nothing, whatever it was meant to lead to: it may
-/// stand for a cell folder. So does a folder that is one of the folders
-/// above it, which a link can make: the search would find the same cells
-/// again and again.
 pub fn find(root: &Path) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
-    // Each folder to read, with the folders on its path from `root`, by what
-    // each is on the file system.
     let mut open = vec![(root.to_path_buf(), Vec::new())];
     while let Some((dir, mut above)) = open.pop() {
         let own = suite::identity(&dir)?;
@@ -380,8 +292,6 @@ pub fn find(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-/// Whether an entry of a folder is a folder, or a link that leads to one.
-/// A link whose end cannot be read is an error that names the link.
 fn is_folder(entry: &fs::DirEntry) -> Result<bool> {
     let path = entry.path();
     let reading = || format!("reading {}", path.display());
@@ -392,9 +302,6 @@ fn is_folder(entry: &fs::DirEntry) -> Result<bool> {
     Ok(fs::metadata(&path).with_context(reading)?.is_dir())
 }
 
-/// Whether `dir` holds a cell file. Nothing at its path is no cell file. A
-/// file is one, and anything else that stands there is an error that names
-/// the path.
 fn is_cell(dir: &Path) -> Result<bool> {
     let file = dir.join(CELL_FILE);
     match fs::symlink_metadata(&file) {
@@ -407,7 +314,6 @@ fn is_cell(dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// The names a text's placeholders hold: each `${name}` of it, in order.
 pub fn placeholders(text: &str) -> Vec<&str> {
     let mut names = Vec::new();
     let mut rest = text;
@@ -422,18 +328,14 @@ pub fn placeholders(text: &str) -> Vec<&str> {
 }
 
 impl Cell {
-    /// Whether the cell leaves requests to the gateway open. The wait for
-    /// such requests adds up the workers' counts, and a request that the
-    /// gateway tried again at a second worker would be counted twice: so
-    /// the harness holds the gateway of such a cell to one attempt.
+    /// A request the gateway retried at a second worker would be counted twice in the wait, so the
+    /// harness holds such a cell's gateway to one attempt.
     pub fn opens_to_gateway(&self) -> bool {
         self.script
             .iter()
             .any(|step| matches!(step, Step::Send(send) if send.open && send.to.is_none()))
     }
 
-    /// The gateway flags the harness sets for this cell, in the order it
-    /// sets them.
     pub fn harness_flags(&self) -> impl Iterator<Item = HarnessFlag> {
         let tokenizes = self.workers.iter().any(Worker::speaks_grpc);
         [
@@ -444,12 +346,10 @@ impl Cell {
         .filter_map(|(sets, flag)| sets.then_some(flag))
     }
 
-    /// Whether the cell writes `controller`.
     pub fn states_controller(&self) -> bool {
         self.controller.is_some()
     }
 
-    /// The deliberate breaks the cell names.
     pub fn mutants(&self) -> &[Mutant] {
         self.mutants
             .as_ref()
@@ -457,20 +357,16 @@ impl Cell {
             .unwrap_or(&[])
     }
 
-    /// The replica that leads at the start: the first the cell names.
     pub(crate) fn leader(&self) -> Option<&str> {
         let controller = self.controller.as_ref()?.as_ref()?;
         controller.replicas.first().map(String::as_str)
     }
 
-    /// The gateways' names, the default one first.
     pub(crate) fn gateway_names(&self) -> Vec<String> {
         let stated = self.gateways.clone().flatten();
         stated.unwrap_or_else(|| vec![DEFAULT_GATEWAY.to_string()])
     }
 
-    /// The name of each program of the cell, its log's in the run folder:
-    /// plain, and no other program's.
     pub(crate) fn programs(&self) -> Result<Vec<String>> {
         let gateways = self.gateway_names();
         ensure!(!gateways.is_empty(), "`gateways` names no gateway");
@@ -498,7 +394,6 @@ impl Cell {
         Ok(programs)
     }
 
-    /// The neighbouring spec files named in `not_under`, in written order.
     pub fn not_under_files(&self) -> impl Iterator<Item = &str> {
         self.not_under
             .as_ref()
@@ -508,7 +403,6 @@ impl Cell {
             .filter_map(|entry| entry.file.as_ref().and_then(Option::as_deref))
     }
 
-    /// The cell held against itself: every name it uses is one it defines.
     pub fn check(&self) -> Result<()> {
         ensure!(!self.shows.trim().is_empty(), "`shows` says nothing");
         let controller = self.controller.clone().flatten();
@@ -613,7 +507,6 @@ impl Cell {
                 );
             }
         }
-        // The gateway's own words of an encode worker, a role no cell runs yet.
         if let Some(word) = first_named(&self.gateway.args, ["--epd-disaggregation", "--encode"]) {
             return Err(not_supported_yet(&format!("`gateway.args` `{word}`")));
         }
@@ -643,8 +536,6 @@ impl Cell {
             ensure!(workers.contains(worker), "no worker is named `{worker}`");
             Ok(())
         };
-        // A placeholder names a worker, or a request's number where the text
-        // is a request's own.
         let filled = |text: &str, of_a_request: bool| -> Result<()> {
             for name in placeholders(text) {
                 if !(of_a_request && name == REQUEST_NUMBER) {
@@ -653,14 +544,12 @@ impl Cell {
             }
             Ok(())
         };
-        // The sends whose answers are read, the ones that stay open, and the
-        // step indices of sends and marks.
         let mut read: BTreeMap<&str, &SendStep> = BTreeMap::new();
         let mut open = BTreeSet::new();
         let mut send_at: BTreeMap<&str, usize> = BTreeMap::new();
-        let mut marks: BTreeMap<&str, usize> = BTreeMap::new();
-        // The first held send: its requests may reach a worker at any step
-        // after it.
+        type MarkState<'m> = (usize, Option<u32>, BTreeMap<&'m str, Option<u32>>);
+        let mut marks: BTreeMap<&str, MarkState<'_>> = BTreeMap::new();
+        // The first held send: its requests may reach a worker at any step after it.
         let mut held_at = None;
         for (index, step) in self.script.iter().enumerate() {
             let at = || format!("step {} of the script", index + 1);
@@ -746,8 +635,9 @@ impl Cell {
                         return Err(not_supported_yet("`report_read: every`")).with_context(at);
                     }
                     Condition::Metric(metric) => {
-                        if let Some(word) = metric.unsupported() {
-                            return Err(not_supported_yet(word)).with_context(at);
+                        if let Some(word) = metric.unsupported_in_until() {
+                            return Err(not_supported_yet(&format!("{word} in `until`")))
+                                .with_context(at);
                         }
                         metric.check(&filled, &known_page).with_context(at)?;
                     }
@@ -762,6 +652,7 @@ impl Cell {
                     }
                 },
                 Step::StateLoad(state) => state.check(&known).with_context(at)?,
+                Step::Health(health) => known(&health.worker).with_context(at)?,
                 Step::Spec(spec) => {
                     if gateways.len() > 1 {
                         return Err(not_supported_yet("`spec` with more than one gateway"))
@@ -781,7 +672,16 @@ impl Cell {
                         at()
                     );
                     ensure!(
-                        marks.insert(name.as_str(), index).is_none(),
+                        marks
+                            .insert(
+                                name.as_str(),
+                                (
+                                    index,
+                                    membership.controller_generation(),
+                                    membership.gateway_generations(),
+                                ),
+                            )
+                            .is_none(),
                         "{}: two marks are named `{name}`",
                         at()
                     );
@@ -829,9 +729,17 @@ impl Cell {
             membership.check_step(step).with_context(at)?;
         }
         membership.finish()?;
+        for (index, step) in self.script.iter().enumerate() {
+            if let Step::Send(send) = step {
+                if send.open && !send.held && send.to.is_none() && send.ends.is_some() {
+                    let at = || format!("step {} of the script", index + 1);
+                    self.check_receipt_ids(&send.name, "send.ends", &at)?;
+                }
+            }
+        }
+        let end_gen = membership.controller_generation();
+        let end_gw_gen = membership.gateway_generations();
         ensure!(!self.expect.is_empty(), "`expect` expects nothing");
-        // The read sends that no entry reads. An open request is read by
-        // the script itself: it stands open, or the cell fails.
         let mut unread: BTreeSet<&str> = read.keys().copied().collect();
         for (index, entry) in self.expect.iter().enumerate() {
             let at = || format!("entry {} of the expected answers", index + 1);
@@ -967,14 +875,12 @@ impl Cell {
                         let HeaderRule::Loose(loose) = rule else {
                             continue;
                         };
-                        // An absent header has no number to bound.
                         ensure!(
                             loose.present != Some(false)
                                 || (loose.min.is_none() && loose.max.is_none()),
                             "{}: the header `{name}` is to be absent and bound by a number",
                             at()
                         );
-                        // A rule of no word would hold of every answer.
                         ensure!(
                             loose.present.is_some() || loose.min.is_some() || loose.max.is_some(),
                             "{}: the rule of the header `{name}` has none of `present`, `min` and `max`",
@@ -1001,7 +907,7 @@ impl Cell {
                                 "{}: the header `{name}` names `less_seconds_since` without `min`",
                                 at()
                             );
-                            let Some(&mark_at) = marks.get(mark.as_str()) else {
+                            let Some(&(mark_at, _, _)) = marks.get(mark.as_str()) else {
                                 bail!("{}: no mark is named `{mark}`", at());
                             };
                             ensure!(
@@ -1033,11 +939,76 @@ impl Cell {
                 }
                 Expectation::Metric(metric) => {
                     metric.check(&filled, &known_page).with_context(at)?;
+                    let of = metric.of.as_ref().and_then(Option::as_deref);
+                    let ctl = leader.is_some() && of == leader;
+                    let gw_targets: Vec<&str> = if ctl {
+                        Vec::new()
+                    } else if of == Some(EACH_GATEWAY) {
+                        gateways.iter().map(String::as_str).collect()
+                    } else {
+                        of.or_else(|| gateways.first().map(String::as_str))
+                            .into_iter()
+                            .collect()
+                    };
+                    let u_at = (|| -> Result<Option<(usize, &str)>> {
+                        let mut pos = [None, None];
+                        for (i, m) in metric.marks().into_iter().enumerate() {
+                            let Some(m) = m else { continue };
+                            let (p, g, gw_g) = marks
+                                .get(m)
+                                .with_context(|| format!("no mark is named `{m}`"))?;
+                            ensure!(
+                                g.is_some() || !ctl,
+                                "the controller replica is not running at mark `{m}`"
+                            );
+                            for &gw in &gw_targets {
+                                ensure!(
+                                    gw_g.get(gw).copied().flatten().is_some(),
+                                    "the gateway `{gw}` is not running at mark `{m}`"
+                                );
+                            }
+                            pos[i] = Some((*p, m, *g, gw_g));
+                        }
+                        if let [Some((sa, s, _, _)), Some((ua, u, _, _))] = pos {
+                            ensure!(ua != sa, "`since` and `until` both name the mark `{s}`");
+                            ensure!(ua > sa, "the mark `{u}` stands before `{s}`");
+                        }
+                        if let Some((_, s, sg, s_gw)) = pos[0] {
+                            if ctl {
+                                let ug = pos[1].map_or(end_gen, |(_, _, g, _)| g);
+                                ensure!(
+                                    sg == ug,
+                                    "the controller replica restarted after mark `{s}`: `rose` cannot \
+                                     span a restart"
+                                );
+                            }
+                            let u_gw = pos[1].map_or(&end_gw_gen, |(_, _, _, g)| g);
+                            for &gw in &gw_targets {
+                                ensure!(
+                                    s_gw.get(gw) == u_gw.get(gw),
+                                    "the gateway `{gw}` restarted or was replaced after mark `{s}`: \
+                                     `rose` cannot span a restart"
+                                );
+                            }
+                        }
+                        Ok(pos[1].map(|(p, u, _, _)| (p, u)))
+                    })()
+                    .with_context(at)?;
                     let name = metric.name.as_str();
-                    if let Some(held) = held_at.filter(|_| !COUNTED_AT_DECISION.contains(&name)) {
+                    let after = u_at.is_none_or(|(p, _)| held_at.is_some_and(|h| p + 1 >= h));
+                    if let Some(held) =
+                        held_at.filter(|_| after && !COUNTED_AT_DECISION.contains(&name))
+                    {
+                        let why = match u_at {
+                            Some((_, u)) => format!(
+                                "and the entry reads it at the mark `{u}`, after step {held}: \
+                                 name an earlier mark in `until`, or read it in an `until` step"
+                            ),
+                            None => "after the script's end: read it in an `until`".to_string(),
+                        };
                         bail!(
                             "{}: `{name}` can move when a held request of step {held} is placed, \
-                             after the script's end: read it in an `until`",
+                             {why}",
                             at()
                         );
                     }
@@ -1045,15 +1016,12 @@ impl Cell {
                 Expectation::Peak(_) => return Err(not_supported_yet("`peak`")).with_context(at),
             }
         }
-        // A send that no entry reads would pass whatever its answers are.
         if let Some(name) = unread.first() {
             bail!("no entry of the expected answers reads the send `{name}`");
         }
         Ok(())
     }
 
-    /// The HTTP headers the gateway checks for a request ID, in order, matching
-    /// `model_gateway`'s `--request-id-headers` flag and default list.
     pub(crate) fn request_id_headers(&self) -> Vec<String> {
         request_id_headers(&self.gateway.args)
     }
@@ -1190,6 +1158,7 @@ impl Cell {
     }
 }
 
+/// Mirrors the default list of `--request-id-headers` in `model_gateway/src/server.rs`.
 const DEFAULT_REQUEST_ID_HEADERS: [&str; 4] = [
     crate::receipts::REQUEST_ID_HEADER,
     "x-correlation-id",
@@ -1197,8 +1166,6 @@ const DEFAULT_REQUEST_ID_HEADERS: [&str; 4] = [
     "request-id",
 ];
 
-/// The HTTP headers the gateway checks for a request ID, in order, matching
-/// `model_gateway`'s `--request-id-headers` flag and default list.
 pub(crate) fn request_id_headers(args: &[String]) -> Vec<String> {
     let mut headers = Vec::new();
     let mut i = 0;
@@ -1228,20 +1195,11 @@ pub(crate) fn request_id_headers(args: &[String]) -> Vec<String> {
     }
 }
 
-/// Header selected by the gateway's `--request-id-headers` precedence for a send.
 pub(crate) enum SelectedRequestId<'a> {
-    /// A header with a known template/value (explicit in `send.headers` or
-    /// injected by the harness such as `content-type: application/json`).
     Known { name: &'a str, value: &'a str },
-    /// An HTTP transport header injected by the client (`host`, `content-length`)
-    /// whose value is chosen at send time, overriding any later configured header.
     Transport(&'a str),
 }
 
-/// The first header in `id_headers` that the request will carry on the wire
-/// (including harness-injected `x-request-id`, `content-type`, `accept`, and
-/// client transport headers), returning `None` when the harness's generated
-/// `x-request-id` wins or no configured header is present.
 pub(crate) fn selected_request_id_header<'a>(
     send: &'a SendStep,
     id_headers: &'a [String],
@@ -1279,6 +1237,18 @@ pub(crate) fn selected_request_id_header<'a>(
         }
     }
     None
+}
+
+pub(crate) fn selects_request_id_header(send: &SendStep, id_headers: &[String]) -> bool {
+    match selected_request_id_header(send, id_headers) {
+        Some(SelectedRequestId::Known { name, .. }) => {
+            name.eq_ignore_ascii_case(crate::receipts::REQUEST_ID_HEADER)
+        }
+        Some(SelectedRequestId::Transport(_)) => false,
+        None => id_headers
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(crate::receipts::REQUEST_ID_HEADER)),
+    }
 }
 
 struct IdTemplate<'a> {
@@ -1476,7 +1446,6 @@ fn cross_index_collision(
     Ok(None)
 }
 
-/// Calls `read` with every text of a JSON value, at any depth.
 pub fn each_text(value: &Value, read: &mut impl FnMut(&str) -> Result<()>) -> Result<()> {
     match value {
         Value::String(text) => read(text),

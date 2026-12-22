@@ -1,6 +1,3 @@
-//! Deliberate breaks of a cell: the `mutants` key of `cell.yaml` and its
-//! patch to `spec.yaml`.
-
 use std::collections::BTreeSet;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -13,13 +10,10 @@ use serde_json::{Map, Value};
 use super::{is_plain_name, spec_yaml, SPEC_FILE};
 use crate::files::DOCUMENT_BYTES;
 
-/// One deliberate break of a cell, under which the cell must fail.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Mutant {
-    /// The mutant's own name: small letters, digits and dashes.
     pub name: String,
-    /// A merge patch applied to the cell's `spec.yaml`.
     #[serde(deserialize_with = "patch_map")]
     pub spec: Map<String, Value>,
 }
@@ -52,8 +46,6 @@ pub(super) fn check(mutants: Option<Option<&[Mutant]>>) -> Result<()> {
 }
 
 impl Mutant {
-    /// Applies this mutant's merge patch to `spec_text` and returns the
-    /// patched YAML bytes.
     pub fn patch_spec(&self, spec_text: &[u8]) -> Result<Vec<u8>> {
         let mut root = parse_spec(spec_text)?;
         let original = root.clone();

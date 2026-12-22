@@ -21,18 +21,13 @@ pub(crate) const ISSUER: &str = "https://issuer.example.com";
 const AUDIENCE: &str = "smg";
 const KID: &str = "test-key-1";
 
-/// An RSA key pair: the private half signs, the public components are the
-/// JWK of `kid`.
 struct TestKeyPair {
     private_key_pem: String,
     jwk: Value,
 }
 
-/// The module's key pair: the private half signs the test tokens, the public
-/// components are what the JWKS endpoint serves.
 static TEST_KEYS: LazyLock<TestKeyPair> = LazyLock::new(|| key_pair(KID));
 
-/// A key pair no key set of the module serves.
 static OTHER_KEYS: LazyLock<TestKeyPair> = LazyLock::new(|| key_pair("other-key"));
 
 fn key_pair(kid: &str) -> TestKeyPair {
@@ -55,26 +50,20 @@ fn key_pair(kid: &str) -> TestKeyPair {
     }
 }
 
-/// The module's RSA public components (`n`, `e`, base64url), for a key set
-/// a test serves under its own `kid`s: a key the provider can parse.
 pub(crate) fn rsa_components() -> (String, String) {
     let jwk = &TEST_KEYS.jwk;
     let field = |name: &str| jwk[name].as_str().unwrap_or_default().to_string();
     (field("n"), field("e"))
 }
 
-/// The module's test RSA JWK value, for composing multi-key JWKS responses.
 pub(crate) fn test_jwk() -> Value {
     TEST_KEYS.jwk.clone()
 }
 
-/// A validator with the default leeway, reading the test key set over loopback.
 pub(crate) async fn validator() -> JwtValidator {
     validator_over(vec![test_jwk()]).await
 }
 
-/// A validator with the default leeway, reading `keys` as its key set over
-/// loopback.
 #[expect(
     clippy::disallowed_methods,
     reason = "the JWKS server lives exactly as long as the test"
@@ -108,12 +97,10 @@ pub(crate) fn now() -> u64 {
         .as_secs()
 }
 
-/// An admin token for `alice`, good for an hour, with the given `nbf`.
 pub(crate) fn token(nbf: Option<u64>) -> String {
     token_for_kid(KID, nbf)
 }
 
-/// An admin token for `alice`, good for an hour, signed with the test key under `kid`.
 pub(crate) fn token_for_kid(kid: &str, nbf: Option<u64>) -> String {
     let now = now();
     let mut claims = json!({
@@ -133,7 +120,6 @@ pub(crate) fn token_for_kid(kid: &str, nbf: Option<u64>) -> String {
     encode(&header, &claims, &key).unwrap()
 }
 
-/// The admin token of [`token`], with no `nbf`, without the claim `name`.
 pub(crate) fn token_without(name: &str) -> String {
     let now = now();
     let mut claims = json!({
@@ -153,15 +139,10 @@ pub(crate) fn token_without(name: &str) -> String {
     encode(&header, &claims, &key).unwrap()
 }
 
-/// The admin token of [`token`], with no `nbf`, its header carrying `members`
-/// (a JSON object) beside `alg` and `kid`. The header goes out as that JSON,
-/// exactly as given.
 pub(crate) fn token_with_header_members(members: Value) -> String {
     admin_token_under_header(members, &TEST_KEYS)
 }
 
-/// The admin token of [`token_with_header_members`], signed by a key no key
-/// set serves, its header embedding that key as `jwk`.
 pub(crate) fn token_signed_by_its_embedded_key() -> String {
     admin_token_under_header(json!({ "jwk": OTHER_KEYS.jwk }), &OTHER_KEYS)
 }

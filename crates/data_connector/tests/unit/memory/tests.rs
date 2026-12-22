@@ -3,10 +3,6 @@ use serde_json::json;
 
 use super::*;
 
-// ========================================================================
-// ConversationItem Tests
-// ========================================================================
-
 fn make_item(
     item_type: &str,
     role: Option<&str>,
@@ -84,7 +80,6 @@ async fn test_list_ordering_and_cursors() {
     let store = MemoryConversationItemStorage::new();
     let conv: ConversationId = "conv_test".into();
 
-    // Create 3 items and link them at controlled timestamps
     let i1 = store
         .create_item(make_item("message", Some("user"), json!([])))
         .await
@@ -106,7 +101,6 @@ async fn test_list_ordering_and_cursors() {
     store.link_item(&conv, &i2.id, t2).await.unwrap();
     store.link_item(&conv, &i3.id, t3).await.unwrap();
 
-    // Desc order, no cursor
     let desc = store
         .list_items(
             &conv,
@@ -122,7 +116,6 @@ async fn test_list_ordering_and_cursors() {
     assert_eq!(desc[0].id, i3.id);
     assert_eq!(desc[1].id, i2.id);
 
-    // Desc with cursor = i2 -> expect i1 next
     let desc_after = store
         .list_items(
             &conv,
@@ -137,7 +130,6 @@ async fn test_list_ordering_and_cursors() {
     assert!(!desc_after.is_empty());
     assert_eq!(desc_after[0].id, i1.id);
 
-    // Asc order, no cursor
     let asc = store
         .list_items(
             &conv,
@@ -153,7 +145,6 @@ async fn test_list_ordering_and_cursors() {
     assert_eq!(asc[0].id, i1.id);
     assert_eq!(asc[1].id, i2.id);
 
-    // Asc with cursor = i2 -> expect i3 next
     let asc_after = store
         .list_items(
             &conv,
@@ -169,11 +160,6 @@ async fn test_list_ordering_and_cursors() {
     assert_eq!(asc_after[0].id, i3.id);
 }
 
-/// A conversation longer than a listing's limit: under `Desc` the listing
-/// is the newest items, newest first (the window a request replays, put
-/// back in stored order by its loader); under `Asc` the oldest, oldest
-/// first (the public listing's default page). The same limit, the two
-/// ends of the conversation.
 #[tokio::test]
 async fn a_conversation_longer_than_the_listing_lists_its_newest_items_under_desc_and_its_oldest_under_asc(
 ) {
@@ -218,9 +204,6 @@ async fn a_conversation_longer_than_the_listing_lists_its_newest_items_under_des
     assert_eq!(list(SortOrder::Asc).await, ids[..101].to_vec());
 }
 
-/// A listing asked for no item lists none: in either order, from the head, behind
-/// a cursor the conversation holds and behind one it does not. Asked for one item
-/// over the same conversation it lists one.
 #[tokio::test]
 async fn a_listing_asked_for_no_item_lists_none() {
     let store = MemoryConversationItemStorage::new();
@@ -266,10 +249,6 @@ async fn a_listing_asked_for_no_item_lists_none() {
         }
     }
 }
-
-// ========================================================================
-// Response Tests
-// ========================================================================
 
 #[tokio::test]
 async fn unstored_terminal_records_past_the_cutoff_are_deleted_and_the_rest_kept() {
@@ -323,13 +302,11 @@ async fn unstored_terminal_records_past_the_cutoff_are_deleted_and_the_rest_kept
             "{kept}"
         );
     }
-    // The identifier index lost the one entry with the record.
     let listed = store
         .list_identifier_responses("user-1", None, None)
         .await
         .unwrap();
     assert_eq!(listed.len(), 3);
-    // A second pass finds nothing left to do.
     assert_eq!(store.delete_unstored_older_than(cutoff).await.unwrap(), 0);
 }
 
@@ -349,9 +326,6 @@ async fn test_store_with_custom_id() {
     assert_eq!(retrieved.unwrap().raw_response["output"], json!("Output"));
 }
 
-/// A record the count bound dropped, whose id another record took
-/// since, is not written over and not removed by the writer that held
-/// it: the held writes answer false and the newer record stays.
 #[tokio::test]
 async fn a_held_write_leaves_a_place_taken_again() {
     let store = MemoryResponseStorage::with_config(&MemoryConfig {
@@ -398,8 +372,6 @@ async fn a_held_write_leaves_a_place_taken_again() {
     );
 }
 
-/// A write under a taken id is refused, the record handed back, and the
-/// first record stays.
 #[tokio::test]
 async fn a_write_under_a_taken_id_leaves_the_first_record() {
     let store = MemoryResponseStorage::new();
@@ -423,8 +395,6 @@ async fn a_write_under_a_taken_id_leaves_the_first_record() {
     assert_eq!(store.stats().response_count, 1);
 }
 
-/// A write through the conditional store drops what is over the count
-/// bound, like any write.
 #[tokio::test]
 async fn a_store_if_absent_write_keeps_the_count_bound() {
     let store = MemoryResponseStorage::with_config(&MemoryConfig {
@@ -447,8 +417,6 @@ async fn a_store_if_absent_write_keeps_the_count_bound() {
     );
 }
 
-/// A record past the retention does not block a write under its id:
-/// the eviction runs before the presence check.
 #[tokio::test]
 async fn an_expired_record_does_not_block_a_write_under_its_id() {
     let store = MemoryResponseStorage::with_config(&MemoryConfig {
@@ -548,7 +516,6 @@ async fn a_conditional_store_replaces_an_open_record_and_refuses_a_closed_or_mis
         ConditionalStore::Stored
     ));
 
-    // Closed: the write is refused and the record handed back as it is.
     let ConditionalStore::Closed(current) = store
         .store_response_if_open(record("completed"))
         .await
@@ -656,18 +623,15 @@ async fn find_response_by_output_item_matches_an_output_item_id() {
 async fn test_memory_store_basic() {
     let store = MemoryResponseStorage::new();
 
-    // Store a response
     let mut response = StoredResponse::new(None);
     response.input = json!("Hello");
     response.raw_response = json!({"output": "Hi there!"});
     let response_id = store.store_response(response).await.unwrap();
 
-    // Retrieve it
     let retrieved = store.get_response(&response_id).await.unwrap();
     assert!(retrieved.is_some());
     assert_eq!(retrieved.unwrap().input, json!("Hello"));
 
-    // Delete it
     store.delete_response(&response_id).await.unwrap();
     let deleted = store.get_response(&response_id).await.unwrap();
     assert!(deleted.is_none());
@@ -677,7 +641,6 @@ async fn test_memory_store_basic() {
 async fn test_response_chain() {
     let store = MemoryResponseStorage::new();
 
-    // Create a chain of responses
     let mut response1 = StoredResponse::new(None);
     response1.input = json!("First");
     response1.raw_response = json!({"output": "First response"});
@@ -693,7 +656,6 @@ async fn test_response_chain() {
     response3.raw_response = json!({"output": "Third response"});
     let id3 = store.store_response(response3).await.unwrap();
 
-    // Get the chain
     let chain = store.get_response_chain(&id3, None).await.unwrap();
     assert_eq!(chain.responses.len(), 3);
     assert_eq!(chain.responses[0].input, json!("First"));
@@ -719,12 +681,10 @@ async fn a_chain_walk_shares_the_stored_records_and_a_status_write_leaves_them_a
 
     let chain = store.get_response_chain(&id2, None).await.unwrap();
     assert_eq!(chain.responses.len(), 2);
-    // The chain holds the store's own records: a second reference each, no copy.
     assert_eq!(Arc::strong_count(&chain.responses[0]), 2);
     assert_eq!(Arc::strong_count(&chain.responses[1]), 2);
 
-    // A status write on a record the chain is reading: the store moves on, the chain keeps
-    // the object it was given, as it did when it held a copy.
+    // The store moves on after a status write, but the chain keeps the object it was given.
     let written = store
         .update_response_object_if_open(
             &id2,
@@ -746,7 +706,6 @@ async fn a_chain_walk_shares_the_stored_records_and_a_status_write_leaves_them_a
 async fn test_user_responses() {
     let store = MemoryResponseStorage::new();
 
-    // Store responses for different users
     let mut response1 = StoredResponse::new(None);
     response1.input = json!("User1 message");
     response1.safety_identifier = Some("user1".to_string());
@@ -762,21 +721,18 @@ async fn test_user_responses() {
     response3.safety_identifier = Some("user2".to_string());
     store.store_response(response3).await.unwrap();
 
-    // List user1's responses
     let user1_responses = store
         .list_identifier_responses("user1", None, None)
         .await
         .unwrap();
     assert_eq!(user1_responses.len(), 2);
 
-    // List user2's responses
     let user2_responses = store
         .list_identifier_responses("user2", None, None)
         .await
         .unwrap();
     assert_eq!(user2_responses.len(), 1);
 
-    // Delete user1's responses
     let deleted_count = store
         .delete_identifier_responses("user1", None)
         .await
@@ -789,7 +745,6 @@ async fn test_user_responses() {
         .unwrap();
     assert_eq!(user1_responses_after.len(), 0);
 
-    // User2's responses should still be there
     let user2_responses_after = store
         .list_identifier_responses("user2", None, None)
         .await
@@ -797,9 +752,6 @@ async fn test_user_responses() {
     assert_eq!(user2_responses_after.len(), 1);
 }
 
-/// A record keeps the tenant it was stored under, and the listing and the
-/// deletion by safety identifier see only the records of the caller's
-/// tenant (plus those stored under none, as before).
 #[tokio::test]
 async fn the_identifier_listing_and_deletion_are_scoped_to_the_callers_tenant() {
     let store = MemoryResponseStorage::new();
@@ -836,7 +788,6 @@ async fn the_identifier_listing_and_deletion_are_scoped_to_the_callers_tenant() 
         "no tenant: the untenanted record only"
     );
 
-    // a's deletion takes a's record and the untenanted one; b's stays listed for b.
     let deleted = store
         .delete_identifier_responses("user-1", Some("header:a"))
         .await
@@ -875,7 +826,6 @@ async fn test_memory_store_stats() {
     assert_eq!(stats.identifier_count, 2);
 }
 
-/// The default store keeps at most 10,000 responses: the oldest go.
 #[tokio::test]
 async fn the_default_store_keeps_at_most_ten_thousand_responses() {
     let store = MemoryResponseStorage::new();
@@ -893,7 +843,6 @@ async fn the_default_store_keeps_at_most_ten_thousand_responses() {
     );
 }
 
-/// The default store keeps at most 100,000 conversation items.
 #[tokio::test]
 async fn the_default_store_keeps_at_most_one_hundred_thousand_items() {
     let store = MemoryConversationItemStorage::new();
@@ -930,8 +879,6 @@ async fn the_default_store_keeps_at_most_one_hundred_thousand_items() {
     assert_eq!(listed.len(), 100_000);
 }
 
-/// A configured count bound evicts the oldest records on every write; a
-/// record deleted by a client is no longer counted.
 #[tokio::test]
 async fn the_response_bound_evicts_the_oldest_records_on_write() {
     let config = MemoryConfig {
@@ -951,7 +898,6 @@ async fn the_response_bound_evicts_the_oldest_records_on_write() {
     assert!(store.get_response(&ids[1]).await.unwrap().is_some());
     assert!(store.get_response(&ids[2]).await.unwrap().is_some());
     assert_eq!(store.stored_record_count(), Some(2));
-    // The index follows: the evicted record is not listed.
     let listed = store
         .list_identifier_responses("user-1", None, None)
         .await
@@ -981,8 +927,6 @@ async fn the_response_bound_evicts_the_oldest_records_on_write() {
     assert_eq!(store.stored_record_count(), Some(2));
 }
 
-/// The retention drops the records older than it, at the time it is
-/// checked against; the newer ones stay.
 #[tokio::test]
 async fn the_retention_evicts_the_records_older_than_it() {
     let config = MemoryConfig {
@@ -1011,7 +955,6 @@ async fn the_retention_evicts_the_records_older_than_it() {
         .await
         .unwrap();
 
-    // Fifty-nine seconds later nothing goes; sixty-one seconds later everything does.
     let later = Utc::now() + TimeDelta::seconds(59);
     assert_eq!(responses.evict_at(later), 0);
     assert_eq!(items.evict_at(later), 0);
@@ -1033,8 +976,6 @@ async fn the_retention_evicts_the_records_older_than_it() {
     assert_eq!(conversations.stored_record_count(), Some(0));
 }
 
-/// An evicted item leaves every conversation that listed it; the counts
-/// the gauges read follow the stores.
 #[tokio::test]
 async fn an_evicted_item_leaves_every_conversation_and_the_counts_follow() {
     let config = MemoryConfig {
@@ -1083,9 +1024,6 @@ async fn an_evicted_item_leaves_every_conversation_and_the_counts_follow() {
         .is_empty());
 }
 
-/// A link is written only for an item the store holds: the bound may have
-/// dropped the item since its create, and a link without its item would
-/// never be removed.
 #[tokio::test]
 async fn a_link_is_written_only_for_an_item_the_store_holds() {
     let config = MemoryConfig {
@@ -1099,7 +1037,6 @@ async fn a_link_is_written_only_for_an_item_the_store_holds() {
         .create_item(make_item("message", Some("user"), json!([])))
         .await
         .unwrap();
-    // The second create drops the first: the bound is one item.
     let second = store
         .create_item(make_item("message", Some("user"), json!([])))
         .await
@@ -1130,21 +1067,15 @@ async fn test_conversation_item_storage_clone_shares_state() {
     let store = MemoryConversationItemStorage::new();
     let clone = store.clone();
 
-    // Write through original
     let item = store
         .create_item(make_item("message", Some("user"), json!([])))
         .await
         .unwrap();
 
-    // Read through clone — should see the same item
     let found = clone.get_item(&item.id).await.unwrap();
     assert!(found.is_some());
     assert_eq!(found.unwrap().id, item.id);
 }
-
-// ========================================================================
-// MemoryConversationStorage Tests
-// ========================================================================
 
 #[tokio::test]
 async fn test_conversation_create_generates_id() {
@@ -1238,7 +1169,6 @@ async fn test_conversation_update_metadata() {
         .await
         .expect("create_conversation should succeed");
 
-    // Update with new metadata
     let mut new_metadata = serde_json::Map::new();
     new_metadata.insert("updated".to_string(), json!(true));
 
@@ -1252,7 +1182,6 @@ async fn test_conversation_update_metadata() {
         .expect("metadata should be present after update");
     assert_eq!(meta["updated"], json!(true));
 
-    // Verify the update persists on subsequent get
     let fetched = store
         .get_conversation(&conv.id)
         .await
@@ -1335,7 +1264,6 @@ async fn test_multiple_conversations_coexist() {
         .await
         .expect("create conv2 should succeed");
 
-    // Both should be retrievable
     let got1 = store
         .get_conversation(&conv1.id)
         .await
@@ -1350,7 +1278,6 @@ async fn test_multiple_conversations_coexist() {
     assert_eq!(got1.id.0, "conv_alpha");
     assert_eq!(got2.id.0, "conv_beta");
 
-    // Deleting one doesn't affect the other
     store
         .delete_conversation(&conv1.id)
         .await
@@ -1380,16 +1307,12 @@ async fn test_delete_item_unlinks_but_preserves_item() {
     let t = Utc::now();
     store.link_item(&conv, &item.id, t).await.unwrap();
 
-    // Item is linked
     assert!(store.is_item_linked(&conv, &item.id).await.unwrap());
 
-    // Delete (unlink)
     store.delete_item(&conv, &item.id).await.unwrap();
 
-    // No longer linked
     assert!(!store.is_item_linked(&conv, &item.id).await.unwrap());
 
-    // But item data itself is still retrievable
     assert!(store.get_item(&item.id).await.unwrap().is_some());
 }
 
@@ -1408,8 +1331,6 @@ async fn relinking_an_item_keeps_one_link_so_it_lists_once_and_delete_removes_it
     store.link_item(&conv, &ids[0], at(0)).await.unwrap();
     store.link_item(&conv, &ids[1], at(1)).await.unwrap();
 
-    // The first item linked again, later, through both link paths: it moves to the new
-    // stamp instead of being listed under the old one as well.
     store.link_item(&conv, &ids[0], at(2)).await.unwrap();
     store
         .link_items(&conv, &[(ids[0].clone(), at(3))])
@@ -1437,14 +1358,11 @@ async fn relinking_an_item_keeps_one_link_so_it_lists_once_and_delete_removes_it
     assert_eq!(list(SortOrder::Asc).await, ["msg_b", "msg_a"]);
     assert_eq!(list(SortOrder::Desc).await, ["msg_a", "msg_b"]);
 
-    // One link per item: the delete takes the item out of the conversation entirely.
     store.delete_item(&conv, &ids[0]).await.unwrap();
     assert!(!store.is_item_linked(&conv, &ids[0]).await.unwrap());
     assert_eq!(list(SortOrder::Asc).await, ["msg_b"]);
 }
 
-/// An id stored again after a delete is a new record: the entry its
-/// predecessor left in the order stands for nothing, so it drops no one.
 #[tokio::test]
 async fn a_reused_id_is_not_evicted_by_the_entry_its_predecessor_left() {
     let config = MemoryConfig {
@@ -1466,8 +1384,6 @@ async fn a_reused_id_is_not_evicted_by_the_entry_its_predecessor_left() {
     again.id = a.clone();
     again.input = json!("again");
     store.store_response(again).await.unwrap();
-    // Over the bound: the oldest live record (b) goes, not the re-stored a
-    // behind the stale entry of its predecessor.
     let third = store
         .store_response(StoredResponse::new(None))
         .await
@@ -1484,8 +1400,6 @@ async fn a_reused_id_is_not_evicted_by_the_entry_its_predecessor_left() {
     assert_eq!(store.stored_record_count(), Some(2));
 }
 
-/// A background response still running is passed over by the count bound
-/// (its client is still to read it); once terminal it goes like any other.
 #[tokio::test]
 async fn a_running_background_response_is_not_dropped_by_the_count_bound() {
     let config = MemoryConfig {
@@ -1513,7 +1427,6 @@ async fn a_running_background_response_is_not_dropped_by_the_count_bound() {
     assert!(store.get_response(&done[1]).await.unwrap().is_none());
     assert!(store.get_response(&done[2]).await.unwrap().is_some());
     assert_eq!(store.stored_record_count(), Some(2));
-    // Terminal now: the next write past the bound drops it (it is the oldest).
     let mut completed = StoredResponse::new(None);
     completed.id = running.clone();
     completed.raw_response = json!({"id": "resp_bg", "status": "completed"});
@@ -1534,8 +1447,6 @@ async fn a_running_background_response_is_not_dropped_by_the_count_bound() {
     assert_eq!(store.stored_record_count(), Some(4));
 }
 
-/// Deletes leave entries behind in the order; they are compacted away, so
-/// a store-then-delete workload under no retention does not grow it.
 #[tokio::test]
 async fn the_order_is_compacted_when_deletes_leave_entries_behind() {
     let config = MemoryConfig {
@@ -1572,8 +1483,6 @@ async fn the_order_is_compacted_when_deletes_leave_entries_behind() {
     assert!(conversations.inner.read().order.queue.len() <= 128);
 }
 
-/// A conversation's retention counts from its last use: a read or an
-/// update moves its stamp, so one in use outlives one created with it.
 #[tokio::test]
 async fn a_conversation_in_use_outlives_the_retention_counted_from_its_creation() {
     let config = MemoryConfig {
@@ -1606,8 +1515,6 @@ async fn a_conversation_in_use_outlives_the_retention_counted_from_its_creation(
         .unwrap();
     let updated = conversations.stamp_of(&used.id).unwrap();
     assert!(updated > read, "the update moved the stamp");
-    // An hour after the used one's creation the idle one (created before
-    // it) goes; the used one stays until an hour after its last use.
     assert_eq!(
         conversations.evict_at(created + TimeDelta::seconds(3_600)),
         1
@@ -1627,9 +1534,6 @@ async fn a_conversation_in_use_outlives_the_retention_counted_from_its_creation(
     assert_eq!(conversations.stored_record_count(), Some(0));
 }
 
-/// A read or an update of a conversation moves its entry and leaves one
-/// behind; those are compacted away too, so a read-heavy workload under
-/// no retention does not grow the order.
 #[tokio::test]
 async fn the_order_is_compacted_when_touches_leave_entries_behind() {
     let config = MemoryConfig {
@@ -1657,9 +1561,6 @@ async fn the_order_is_compacted_when_touches_leave_entries_behind() {
     );
 }
 
-/// A running background response the count bound passes over keeps the
-/// stamp it was stored with, so the retention drops it when that passes,
-/// not a retention after the last pass that kept it.
 #[tokio::test]
 async fn a_running_response_passed_over_keeps_its_stamp_for_the_retention() {
     let config = MemoryConfig {
@@ -1675,18 +1576,12 @@ async fn a_running_response_passed_over_keeps_its_stamp_for_the_retention() {
         queued.raw_response = json!({"id": id, "status": "queued"});
         store.store_response(queued).await.unwrap();
     }
-    // Over the bound and both running: a pass half-way through the
-    // retention keeps both.
     assert_eq!(store.evict_at(stored_at + TimeDelta::seconds(1_800)), 0);
     assert_eq!(store.stored_record_count(), Some(2));
-    // The retention counted from the store drops them, running or not.
     assert_eq!(store.evict_at(stored_at + TimeDelta::seconds(3_601)), 2);
     assert_eq!(store.stored_record_count(), Some(0));
 }
 
-/// The unstored-response sweep removes through the one remover: the order
-/// holds no live entry for a swept record, the entries left behind are
-/// compacted away, and an emptied identifier index entry goes with it.
 #[tokio::test]
 async fn the_unstored_sweep_leaves_no_order_entry_behind() {
     let config = MemoryConfig {
@@ -1718,9 +1613,6 @@ async fn the_unstored_sweep_leaves_no_order_entry_behind() {
     );
 }
 
-/// A store whose retention passed for many responses of one safety identifier
-/// drops them in a pass that reads the list of that identifier a fixed number
-/// of times over, whatever the count of the responses.
 #[tokio::test]
 async fn an_eviction_reads_the_list_of_an_identifier_a_fixed_number_of_times_over() {
     for count in [256usize, 1_024, 4_096] {
@@ -1746,9 +1638,6 @@ async fn an_eviction_reads_the_list_of_an_identifier_a_fixed_number_of_times_ove
     }
 }
 
-/// A store of a response under a new id reads no listed id, whatever the
-/// count of the responses its safety identifier lists, and each is listed
-/// once.
 #[tokio::test]
 async fn a_store_under_a_new_id_reads_no_listed_id() {
     let store = MemoryResponseStorage::new();
@@ -1770,10 +1659,6 @@ async fn a_store_under_a_new_id_reads_no_listed_id() {
     assert_eq!(listed.len(), 200);
 }
 
-/// A record stored again under its id with another safety identifier leaves
-/// the list of the first: the list by the first identifier answers nothing
-/// and its delete removes nothing, the record stays listed once under the
-/// identifier it carries, and the stores behind it read no listed id.
 #[tokio::test]
 async fn a_record_stored_again_with_another_identifier_leaves_the_list_of_the_first() {
     let store = MemoryResponseStorage::new();
@@ -1827,10 +1712,6 @@ async fn a_record_stored_again_with_another_identifier_leaves_the_list_of_the_fi
     );
 }
 
-/// A record stored again under its id with another safety identifier and then
-/// deleted leaves no id behind: a new record under that id with the first
-/// identifier is listed once, and a record stored again with its own
-/// identifier stays listed once.
 #[tokio::test]
 async fn an_id_that_returns_under_its_first_identifier_is_listed_once() {
     let store = MemoryResponseStorage::new();
@@ -1860,9 +1741,6 @@ async fn an_id_that_returns_under_its_first_identifier_is_listed_once() {
     );
 }
 
-/// A record stored first with no safety identifier and again under its id
-/// with one leaves no id in another list: the stores behind it read no listed
-/// id, and the record is listed once.
 #[tokio::test]
 async fn a_first_identifier_of_a_record_leaves_the_later_stores_without_a_walk() {
     let store = MemoryResponseStorage::new();
@@ -1896,9 +1774,6 @@ async fn a_first_identifier_of_a_record_leaves_the_later_stores_without_a_walk()
     );
 }
 
-/// A record stored again under its id with no safety identifier leaves the
-/// list of the one it had, which answers nothing then: stored once more with
-/// that identifier, the record is listed once.
 #[tokio::test]
 async fn a_record_stored_again_with_no_identifier_leaves_the_list_of_the_one_it_had() {
     let store = MemoryResponseStorage::new();
@@ -1929,9 +1804,6 @@ async fn a_record_stored_again_with_no_identifier_leaves_the_list_of_the_one_it_
     );
 }
 
-/// A clear takes every list with it, so the stores behind it read no listed
-/// id, also where a record was stored again with another safety identifier
-/// before the clear.
 #[tokio::test]
 async fn a_clear_behind_a_moved_record_leaves_the_later_stores_without_a_walk() {
     let store = MemoryResponseStorage::new();
@@ -1962,8 +1834,6 @@ async fn a_clear_behind_a_moved_record_leaves_the_later_stores_without_a_walk() 
     assert_eq!(listed.len(), 50);
 }
 
-/// The sweep of unstored responses drops many of one safety identifier in a
-/// pass that reads the list of that identifier once.
 #[tokio::test]
 async fn the_sweep_of_unstored_responses_reads_the_list_of_an_identifier_once() {
     for count in [256usize, 1_024, 4_096] {
@@ -1992,9 +1862,6 @@ async fn the_sweep_of_unstored_responses_reads_the_list_of_an_identifier_once() 
     }
 }
 
-/// A pass that drops several responses leaves each safety identifier the ids
-/// of its responses that stay, in the order they were stored, and no list for
-/// an identifier whose responses all went; so does a pass that drops one.
 #[tokio::test]
 async fn an_eviction_leaves_each_identifier_the_ids_of_its_responses_that_stay() {
     let store = MemoryResponseStorage::with_config(&MemoryConfig {
@@ -2024,7 +1891,6 @@ async fn an_eviction_leaves_each_identifier_the_ids_of_its_responses_that_stay()
     ] {
         stored(id, identifier, 0);
     }
-    // A list above the short bound: its dropped records leave behind the pass.
     for index in 0..SHORT_LIST + 4 {
         stored(&format!("d-old-{index}"), Some("d"), 0);
     }
@@ -2034,7 +1900,6 @@ async fn an_eviction_leaves_each_identifier_the_ids_of_its_responses_that_stay()
     stored("d-new-1", Some("d"), 40);
     stored("d-new-2", Some("d"), 40);
 
-    // Several go: all stored first, of four identifiers and of none.
     assert_eq!(
         store.evict_at(start + TimeDelta::seconds(61)),
         5 + SHORT_LIST + 4
@@ -2048,19 +1913,15 @@ async fn an_eviction_leaves_each_identifier_the_ids_of_its_responses_that_stay()
     );
     assert_eq!(store.stats().identifier_count, 3);
 
-    // One goes.
     assert_eq!(store.evict_at(start + TimeDelta::seconds(81)), 1);
     assert_eq!(listed("a"), Some(vec!["a4".to_string()]));
     assert_eq!(listed("b"), Some(vec!["b2".to_string()]));
 
-    // The last four go, and their lists with them.
     assert_eq!(store.evict_at(start + TimeDelta::seconds(101)), 4);
     assert_eq!(store.stats().identifier_count, 0);
     assert_eq!(store.stats().response_count, 0);
 }
 
-/// Behind the first record a pass drops, a list of at most `SHORT_LIST` ids is
-/// walked for each of its dropped records and a longer one once.
 #[tokio::test]
 async fn a_short_list_is_walked_a_record_and_a_longer_one_once() {
     for (ids, expected) in [
@@ -2079,8 +1940,6 @@ async fn a_short_list_is_walked_a_record_and_a_longer_one_once() {
             let at = start + TimeDelta::seconds(seconds);
             assert!(store.store_response_if_absent_at(response, at).is_ok());
         };
-        // The first record of the pass is of another identifier; two of the
-        // list go with it and the rest of the list stays.
         stored("other", 0);
         stored("listed", 0);
         stored("listed", 0);
@@ -2097,8 +1956,6 @@ async fn a_short_list_is_walked_a_record_and_a_longer_one_once() {
     }
 }
 
-/// A lookup copies its record behind the lock: the lock covers the lookup and
-/// one reference count, so a store does not wait for the copy of a record.
 #[tokio::test]
 async fn a_lookup_copies_its_record_behind_the_lock() {
     let store = MemoryResponseStorage::new();
@@ -2116,8 +1973,6 @@ async fn a_lookup_copies_its_record_behind_the_lock() {
     );
 }
 
-/// An item read copies its items behind the lock: the lock covers the walk and
-/// one reference count an item, so a write does not wait for the copies.
 #[tokio::test]
 async fn an_item_read_copies_its_items_behind_the_lock() {
     let store = MemoryConversationItemStorage::new();
@@ -2171,8 +2026,6 @@ async fn an_item_read_copies_its_items_behind_the_lock() {
     );
 }
 
-/// A create copies the item it answers and drops the item it built behind the
-/// lock, for a new id and for an id the store already holds.
 #[tokio::test]
 async fn a_create_copies_and_drops_its_items_behind_the_lock() {
     let store = MemoryConversationItemStorage::new();
@@ -2214,8 +2067,6 @@ async fn a_create_copies_and_drops_its_items_behind_the_lock() {
     );
 }
 
-/// A record under `id` of `tenant`, open (`in_progress`), with `marker` as
-/// its object's text.
 fn tenant_record(id: &str, tenant: Option<&str>, marker: &str) -> StoredResponse {
     let mut record = StoredResponse::new(None);
     record.id = ResponseId::from(id);
@@ -2233,9 +2084,6 @@ async fn a_write_does_not_replace_a_record_of_another_tenant_under_its_id() {
         .await
         .expect("the first record");
 
-    // Another tenant, and a write with no tenant, are refused by both writes
-    // with the storage error; the record of the tenant that holds the id
-    // stays as it was.
     for writer in [Some("b"), None] {
         let refused = store
             .store_response(tenant_record("resp_shared", writer, "second"))
@@ -2256,7 +2104,6 @@ async fn a_write_does_not_replace_a_record_of_another_tenant_under_its_id() {
     assert_eq!(kept.tenant.as_deref(), Some("a"));
     assert_eq!(kept.raw_response["text"], "first");
 
-    // The tenant that holds the id replaces it, as before.
     store
         .store_response(tenant_record("resp_shared", Some("a"), "again"))
         .await
@@ -2270,7 +2117,6 @@ async fn a_write_does_not_replace_a_record_of_another_tenant_under_its_id() {
     let kept = store.get_response(&id).await.unwrap().expect("kept");
     assert_eq!(kept.raw_response["text"], "open");
 
-    // An untenanted deployment replaces its records as before.
     let untenanted = ResponseId::from("resp_plain");
     for marker in ["first", "second"] {
         store
@@ -2286,8 +2132,6 @@ async fn a_write_does_not_replace_a_record_of_another_tenant_under_its_id() {
     assert_eq!(plain.raw_response["text"], "second");
 }
 
-/// A record of another tenant past the retention does not refuse a write
-/// under its id: the bounds drop it before the check looks again.
 #[tokio::test]
 async fn an_expired_record_of_another_tenant_does_not_refuse_a_write() {
     let store = MemoryResponseStorage::with_config(&MemoryConfig {
@@ -2312,9 +2156,6 @@ async fn an_expired_record_of_another_tenant_does_not_refuse_a_write() {
     assert_eq!(store.stats().response_count, 1);
 }
 
-/// A write of the same tenant over its record past the retention replaces
-/// it in its place in the order, as any replaced record, so the pass of that
-/// write drops it.
 #[tokio::test]
 async fn a_write_over_an_expired_record_of_its_tenant_keeps_its_place() {
     let store = MemoryResponseStorage::with_config(&MemoryConfig {
@@ -2340,9 +2181,6 @@ async fn a_write_over_an_expired_record_of_its_tenant_keeps_its_place() {
     assert_eq!(store.stats().response_count, 0);
 }
 
-/// A running record the count bound passed over is queued again behind a
-/// newer entry, where the pass of a write ends before it: its own stamp
-/// decides whether it refuses a write of another tenant under its id.
 #[tokio::test]
 async fn a_record_queued_again_is_judged_by_its_own_stamp() {
     for (age, stored) in [(61, true), (40, false)] {
@@ -2355,8 +2193,6 @@ async fn a_record_queued_again_is_judged_by_its_own_stamp() {
         let at = |seconds: i64| base - TimeDelta::seconds(age - seconds);
         let held = tenant_record("resp_held", Some("a"), "old");
         assert!(store.store_response_if_absent_at(held, at(0)).is_ok());
-        // Two finished records over the bound: the running one is queued
-        // again behind them and the older finished one goes.
         for (seconds, id) in [(30, "resp_done_1"), (31, "resp_done_2")] {
             let mut done = tenant_record(id, Some("a"), "done");
             done.raw_response["status"] = json!("completed");
@@ -2388,9 +2224,6 @@ async fn a_record_queued_again_is_judged_by_its_own_stamp() {
     }
 }
 
-/// A conditional write that meets a closed record copies it behind the lock,
-/// as a lookup does: the lock covers the check and one reference count, so a
-/// store or a lookup does not wait for the copy of a large record.
 #[tokio::test]
 async fn a_conditional_write_copies_a_closed_record_behind_the_lock() {
     let store = MemoryResponseStorage::new();

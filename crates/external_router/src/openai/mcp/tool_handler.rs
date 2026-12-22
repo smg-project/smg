@@ -1,5 +1,3 @@
-//! Streaming tool call handling for MCP interception.
-
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -17,9 +15,8 @@ use crate::{
     openai_bridge,
 };
 
-/// True for item types whose upstream `output_item.done` must be suppressed: the loop emits
-/// its own after `<type>.completed`, so that `output_item.done` is the item's last event.
-/// `mcp_call` is excluded: the loop synthesizes that one.
+/// Item types whose upstream `output_item.done` is suppressed: the loop emits its own after
+/// `<type>.completed`; `mcp_call` is excluded, the loop synthesizes that one.
 fn is_tool_call_item_type(item_type: &str) -> bool {
     is_function_call_type(item_type) || openai_bridge::is_hosted_tool_call_item_type(item_type)
 }
@@ -38,16 +35,13 @@ pub(crate) enum StreamAction {
     Forward,
     /// Accumulate the event for tool execution, do not send downstream.
     Buffer,
-    /// Drop the event, no tool run: a hosted call's early `output_item.done`, the upstream's
-    /// `output_item.done` of a call the loop took, or a `function_call_arguments.done` that leaves
-    /// a pending call with no arguments (the call then waits for its closing item).
+    /// Drop the event; no tool runs.
     Drop,
     /// Run the MCP tool. A triggering `function_call_arguments.done` is forwarded (as
     /// `mcp_call_arguments.done`) if the flag is set; a triggering `output_item.done` is not.
     ExecuteTools { forward_triggering_event: bool },
 }
 
-/// Maps upstream output indices to sequential downstream indices
 #[derive(Debug, Default)]
 pub(crate) struct OutputIndexMapper {
     next_index: usize,
@@ -94,8 +88,6 @@ pub(crate) struct FunctionCallInProgress {
     pub output_index: usize,
     pub last_obfuscation: Option<String>,
     pub assigned_output_index: Option<usize>,
-    /// Arguments may still stream until `function_call_arguments.done` or `output_item.done`.
-    /// See `end_waiting_calls` for empty arguments and `end_arguments` for unknown indices.
     pub arguments_ended: bool,
 }
 
@@ -117,7 +109,7 @@ impl FunctionCallInProgress {
         !self.name.is_empty()
     }
 
-    /// Dispatch requires both a name and closed arguments.
+    /// Whether the call has its name and its arguments have ended, so it can be dispatched.
     pub fn is_closed(&self) -> bool {
         self.is_complete() && self.arguments_ended
     }
@@ -140,24 +132,15 @@ pub(crate) struct StreamingToolHandler {
     accumulator: StreamingResponseAccumulator,
     pending_calls: Vec<FunctionCallInProgress>,
     output_index_mapper: OutputIndexMapper,
-    /// The id of the first `response.created` event; the accessor falls back to the accumulator's.
     original_response_id: Option<String>,
-    /// Upstream indices of native hosted calls announced outside `pending_calls`.
     native_passthrough_tool_call_indices: HashSet<usize>,
     /// Upstream indices taken by `take_pending_calls` or `take_half_open_calls`. The loop writes
     /// their `output_item.done` (also for calls closed unexecuted), so the upstream's is dropped.
     dispatched_tool_call_indices: HashSet<usize>,
-    /// Items not yet closed to the client, by upstream index: client calls from the whole turn and
-    /// non-function items opened after a handoff. A cut turn closes them (see
-    /// [`Self::take_open_items`]).
     open_items: OpenItems,
-    /// Upstream indices of non-function items, and of client calls, closed this turn (see
-    /// [`Self::take_closed_items`]).
     closed_items: Vec<usize>,
     client_functions: Option<Arc<HashSet<String>>>,
-    /// Upstream indices announced this turn for client functions.
     client_call_indices: FxHashSet<usize>,
-    /// Pending indices awaiting a closing item. See [`Self::end_waiting_calls`].
     waiting_call_indices: Vec<usize>,
 }
 
@@ -193,15 +176,11 @@ const OPEN_ITEM_TEXT_DELTAS: [(&str, &str, &str, &str, &str); 4] = [
     ),
 ];
 
-/// Preserve opening order and find an item by upstream output index in one hash lookup.
 #[derive(Debug, Default)]
 struct OpenItems {
-    /// Closed slots stay empty until compaction or until all items close.
     slots: Vec<Option<(usize, Value)>>,
-    /// For a repeated index, read the first open slot and close all its slots together.
     slots_of: FxHashMap<usize, Vec<usize>>,
     live: usize,
-    /// Count slot reads, removals and moves plus the capacity of maps dropped on compaction.
     #[cfg(test)]
     steps: usize,
 }
@@ -305,7 +284,7 @@ impl StreamingToolHandler {
         !self.client_call_indices.is_empty()
     }
 
-    /// A closed client call awaits the client's answer even if the turn is cut later.
+    /// Whether one of the turn's closed items is a call the client must answer.
     pub fn holds_closed_client_call(&self) -> bool {
         self.closed_items
             .iter()
@@ -358,8 +337,8 @@ impl StreamingToolHandler {
         accumulator.into_final_response()
     }
 
-    /// Parse the payload once for [`Self::process_parsed`]. An unparsable payload reaches the
-    /// accumulator (which logs it) and is forwarded.
+    /// Parse the event's data and decide its action as [`Self::process_parsed`] does; data that is
+    /// not JSON is forwarded.
     pub fn process_event(&mut self, event_name: Option<&str>, data: &str) -> StreamAction {
         match serde_json::from_str::<Value>(data) {
             Ok(parsed) => self.process_parsed(event_name, &parsed),
@@ -370,8 +349,7 @@ impl StreamingToolHandler {
         }
     }
 
-    /// Decide the action for an event the reader parsed already. The accumulator records the
-    /// same value, so storage and dispatch see the same payload, multiline SSE data included.
+    /// Ingest an event whose data is already parsed and decide what to do with it.
     pub fn process_parsed(&mut self, event_name: Option<&str>, parsed: &Value) -> StreamAction {
         self.accumulator.ingest_parsed(event_name, parsed);
 
@@ -426,9 +404,8 @@ impl StreamingToolHandler {
                     && done_output_index
                         .is_some_and(|idx| self.native_passthrough_tool_call_indices.remove(&idx))
                 {
-                    // OpenAI may send `output_item.done` before `<type>.completed`, then repeat
-                    // it after. Remove the index so only the first is dropped; the completion and
-                    // the repeat are forwarded as they arrive.
+                    // OpenAI may send `output_item.done` before `<type>.completed`, then repeat it
+                    // after; remove the index so only the first is dropped.
                     StreamAction::Drop
                 } else {
                     // Dropping the first native closing event leaves a tracked item open.
@@ -463,7 +440,6 @@ impl StreamingToolHandler {
         }
     }
 
-    /// Open parts in order on their first delta so a cut turn retains streamed text.
     fn record_open_item_text(&mut self, event_type: &str, parsed: &Value) {
         let Some(&(_, list, index_key, part_type, text_key)) =
             OPEN_ITEM_TEXT_DELTAS.iter().find(|row| row.0 == event_type)
@@ -513,10 +489,8 @@ impl StreamingToolHandler {
         }
     }
 
-    /// Take closed non-function items and client calls from anywhere in the turn, including
-    /// before the first handoff. Keep their upstream values at the client's output indices.
-    /// Moving them out of the accumulator avoids duplicates when the loop runs or stops
-    /// a call and assembles the final response, including at the tool-call limit.
+    /// Moving the items out of the accumulator avoids duplicates when the loop runs or stops a call
+    /// and assembles the final response.
     pub fn take_closed_items(&mut self) -> Vec<(usize, Value)> {
         let closed_items = std::mem::take(&mut self.closed_items);
         closed_items
@@ -531,10 +505,8 @@ impl StreamingToolHandler {
             .collect()
     }
 
-    /// On a cut or stop, close open client calls from the whole turn and non-function items
-    /// opened after a handoff, at their client indices. If the client missed a closing event,
-    /// take the closed item from the accumulator. Otherwise keep the announcement and streamed
-    /// text or arguments, marking hosted calls `failed` and other open items `incomplete`.
+    /// Take the items still open, each closed (the upstream's final copy, else marked `incomplete`
+    /// or `failed`), with its client output index.
     pub fn take_open_items(&mut self) -> Vec<(usize, Value)> {
         let open_items = std::mem::take(&mut self.open_items);
         open_items
@@ -605,7 +577,6 @@ impl StreamingToolHandler {
             .as_ref()
             .is_some_and(|names| names.contains(name))
         {
-            // Track client calls even before a handoff in case the turn is cut.
             self.client_call_indices.insert(output_index);
             self.open_items.open(output_index, item.clone());
             return StreamAction::Forward;
@@ -648,7 +619,6 @@ impl StreamingToolHandler {
         StreamAction::Forward
     }
 
-    /// Keep streamed arguments on the open client call in case the turn is cut.
     fn client_call_arguments_mut(&mut self, output_index: usize) -> Option<&mut String> {
         let item = self
             .open_items
@@ -680,7 +650,6 @@ impl StreamingToolHandler {
                     return StreamAction::Drop;
                 }
             } else if self.client_call_indices.contains(&output_index) {
-                // As in `lay_closing_arguments`, streamed arguments take precedence.
                 if let (Some(arguments), Some(written)) =
                     (arguments, self.client_call_arguments_mut(output_index))
                 {
@@ -794,9 +763,8 @@ impl StreamingToolHandler {
             .expect("Just pushed to pending_calls, must have at least one element")
     }
 
-    /// End the matching pending call's arguments. With no match, a dispatched or client
-    /// index closes nothing. A missing or unknown index cannot identify one call, so
-    /// it ends the arguments of every pending call.
+    /// A missing or unknown index cannot identify one call, so it ends the arguments of every
+    /// pending call; a dispatched or client index closes nothing.
     fn end_arguments(&mut self, output_index: Option<usize>) {
         let named = output_index.and_then(|index| {
             self.pending_calls
@@ -822,10 +790,8 @@ impl StreamingToolHandler {
         !self.waiting_call_indices.is_empty()
     }
 
-    /// Call where a turn ends (end of stream, an upstream terminal other than
-    /// `response.completed`, a stream error): ends the arguments of every call left waiting by
-    /// an empty `function_call_arguments.done`, so a named one runs with no arguments. Returns
-    /// whether there were waiting calls and a pending call can now go to the tool loop.
+    /// Call where a turn ends (end of stream, a terminal other than `response.completed`, a stream
+    /// error); returns whether there were waiting calls and a pending call can now be dispatched.
     pub fn end_waiting_calls(&mut self) -> bool {
         if self.waiting_call_indices.is_empty() {
             return false;
@@ -845,9 +811,7 @@ impl StreamingToolHandler {
     }
 
     /// Take calls ready for dispatch (see [`FunctionCallInProgress::is_closed`]).
-    /// Leave calls with arguments still streaming in `pending_calls`.
     pub fn take_pending_calls(&mut self) -> Vec<FunctionCallInProgress> {
-        // Usually each call closes before the next opens, so the whole list can move.
         let closed: Vec<_> = if self
             .pending_calls
             .iter()
@@ -868,8 +832,7 @@ impl StreamingToolHandler {
         closed
     }
 
-    /// Take all pending calls, even those still streaming arguments. On a cut or stop after
-    /// a handoff, the loop closes them as unexecuted.
+    /// Take all pending calls, even those still streaming arguments.
     pub fn take_half_open_calls(&mut self) -> Vec<FunctionCallInProgress> {
         self.dispatched_tool_call_indices
             .extend(self.pending_calls.iter().map(|call| call.output_index));
@@ -877,7 +840,6 @@ impl StreamingToolHandler {
     }
 }
 
-/// Reuse the last obfuscation buffer across deltas.
 fn keep_obfuscation(kept: &mut Option<String>, text: &str) {
     match kept.as_mut() {
         Some(buffer) => text.clone_into(buffer),

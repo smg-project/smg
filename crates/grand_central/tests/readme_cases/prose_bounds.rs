@@ -1,29 +1,15 @@
-//! Cases of the bounds of a short page's prose: the pages held to them,
-//! the walk that holds them held to texts of its own, and the one sentence
-//! a source row of a page holds.
-
 use super::*;
 
-/// The most words a sentence of a short page holds: the README, the ten
-/// pages cut out of the reference, the try-it page, the page of how a
-/// decision works, the page of running in the gateway and each page the
-/// folder gained are the short pages. Nothing but a sentence's end splits
-/// one, so a chain joined by semicolons is one sentence.
 const SENTENCE_WORDS: usize = 30;
 
-/// The most sentences a paragraph of a short page holds.
 const PARAGRAPH_SENTENCES: usize = 5;
 
-/// The most words a paragraph of a short page holds.
 const PARAGRAPH_WORDS: usize = 100;
 
-/// The most words a list item of a short page holds.
 const ITEM_WORDS: usize = 50;
 
-/// The most words a table cell of a short page holds.
 const CELL_WORDS: usize = 30;
 
-/// Words that fill a sentence and say nothing: a short page holds none.
 const FILLER: [&str; 13] = [
     "robust",
     "seamless",
@@ -40,8 +26,6 @@ const FILLER: [&str; 13] = [
     "simply",
 ];
 
-/// A text as its reader counts it: a code span is one word, a link reads
-/// as its text alone, and the marks of emphasis are dropped.
 fn plain(text: &str) -> String {
     let mut plain = String::with_capacity(text.len());
     let mut rest = text.chars().peekable();
@@ -61,10 +45,6 @@ fn plain(text: &str) -> String {
     plain
 }
 
-/// The words of each sentence of a plain text. A sentence ends at a full
-/// stop, a question mark or an exclamation mark, where a capital or a digit
-/// starts the next word. Nothing else ends one. A lone word is a label and
-/// no sentence: the bold word that opens a list item is one.
 fn sentences(plain: &str) -> Vec<usize> {
     let mut sentences = Vec::new();
     let (mut tokens, mut words) = (0, 0);
@@ -89,8 +69,6 @@ fn sentences(plain: &str) -> Vec<usize> {
     sentences
 }
 
-/// The rows of a page's prose that hold more than one sentence, each with
-/// its line. A row is one source line of a paragraph or of a list item.
 fn crowded_rows(page: &str) -> Vec<String> {
     let mut crowded = Vec::new();
     let mut fenced = false;
@@ -111,7 +89,6 @@ fn crowded_rows(page: &str) -> Vec<String> {
     crowded
 }
 
-/// The filler words a plain text holds, each as a whole word.
 fn fillers(plain: &str) -> Vec<&'static str> {
     let lowered = plain.to_ascii_lowercase();
     let held: Vec<&str> = lowered
@@ -123,16 +100,10 @@ fn fillers(plain: &str) -> Vec<&'static str> {
         .collect()
 }
 
-/// Whether `row` is the row of dashes under a table's heading row.
 fn rule_row(row: &str) -> bool {
     row.chars().all(|c| matches!(c, '|' | ':' | '-' | ' '))
 }
 
-/// The faults of a page's fences, each with its line. The fence that opens a
-/// block names its language and the one that closes it is bare. So a lost
-/// fence shows where a count of the fence lines would not: two lost fences
-/// leave an even count. Behind a block left open the walks of the prose and
-/// of the tables read nothing, to the page's end.
 fn fence_faults(page: &str) -> Vec<String> {
     let mut faults = Vec::new();
     let mut fenced = false;
@@ -142,8 +113,6 @@ fn fence_faults(page: &str) -> Vec<String> {
         };
         let line = at + 1;
         match (fenced, language.is_empty()) {
-            // The fence that closed the block above is lost, and this line
-            // opens the next block.
             (true, false) => faults.push(format!(
                 "line {line}: a fenced block opens inside another: the fence that closes the one above is lost"
             )),
@@ -161,10 +130,6 @@ fn fence_faults(page: &str) -> Vec<String> {
     faults
 }
 
-/// What a page holds over the bounds of a short page, each with its line:
-/// its sentences, its paragraphs and its list items, the cells of its
-/// tables, the filler words of each and of its headings, and the faults of
-/// its fences.
 fn over_bounds(page: &str) -> Vec<String> {
     let mut over = fence_faults(page);
     for Prose { line, item, text } in prose(page) {
@@ -391,9 +356,6 @@ fn the_in_gateway_pages_prose_stays_inside_the_same_bounds() {
     );
 }
 
-/// Each page the folder gained stays inside the README's bounds. The walk
-/// finds one such page at the least: a walk that finds none has lost the
-/// folder.
 #[test]
 fn each_gained_pages_prose_stays_inside_the_same_bounds() {
     let gained = gained();
@@ -412,15 +374,10 @@ fn each_gained_pages_prose_stays_inside_the_same_bounds() {
     }
 }
 
-/// `count` sentences of `words` words each, a space between two.
 fn sentences_of(count: usize, words: usize) -> String {
     vec![sentence(words); count].join(" ")
 }
 
-/// The walk has inputs of its own that must fail: a text over each bound is
-/// refused in one line, and a text that stands at a bound is passed. A bound
-/// that moved, or a walk that reads past a kind of text, turns this red
-/// whatever the pages hold.
 #[test]
 fn the_bounds_refuse_a_text_over_each_of_them() {
     let chain = format!(
@@ -508,9 +465,6 @@ fn the_bounds_refuse_a_text_over_each_of_them() {
             ),
         }
     }
-    // Two lost fences leave an even count of fence lines. The second block's
-    // fence still shows the loss of the first one's, and the page's end the
-    // loss of its own.
     let two_lost = over_bounds("```sh\ncargo build\n\n```sh\ncargo test\n");
     assert!(
         two_lost.len() == 2
@@ -525,9 +479,6 @@ fn the_bounds_refuse_a_text_over_each_of_them() {
     );
 }
 
-/// Each page of the crate holds one sentence a source row, so two changes
-/// to a paragraph meet only in a sentence both turn. The walk is held to
-/// short texts of its own first.
 #[test]
 fn each_row_of_a_pages_prose_holds_one_sentence() {
     assert_eq!(

@@ -1,6 +1,3 @@
-//! Tensor serialization helpers: the encoder input and model-specific values
-//! to raw little-endian bytes in the requested wire dtype.
-
 use std::{collections::HashMap, time::Instant};
 
 use llm_multimodal::{
@@ -13,10 +10,8 @@ use crate::routers::grpc::proto_wrapper::{
     write_tokenspeed_shm_with, TensorBytes, TokenSpeedTensor,
 };
 
-/// Serialize the primary encoder input to raw little-endian bytes in `dtype`,
-/// returning the shape and the dtype the bytes were actually written in,
-/// which is what the receiver must be told to read them at. Bytes the
-/// preprocessor already laid out in `dtype` move into the result.
+/// Returns the dtype the bytes were actually written in, which is what the receiver must be told to
+/// read them at.
 pub(super) fn serialize_encoder_input_owned(
     encoder_input: EncoderInput,
     dtype: &str,
@@ -29,11 +24,8 @@ pub(super) fn serialize_encoder_input_owned(
     Ok((bytes, shape, dtype.to_string()))
 }
 
-/// An encoder input laid out for one wire dtype and asked for in another at
-/// assembly: the dtype was resolved over the pool the selection draws from, so
-/// only a change of that pool between the two steps produces it. It is the
-/// gateway's own transient error, not the worker's and not the client's: the
-/// request builders answer it with a retryable status.
+/// Only a change of the worker pool between dtype resolution and assembly produces this; it is the
+/// gateway's transient error, and request builders answer it with a retryable status.
 #[derive(Debug)]
 pub(crate) struct WireMismatch(pub(super) String);
 
@@ -50,14 +42,11 @@ impl std::fmt::Display for WireMismatch {
 impl std::error::Error for WireMismatch {}
 
 impl WireMismatch {
-    /// Whether an assembly error is a wire mismatch (anywhere in its chain).
     pub(crate) fn is(error: &anyhow::Error) -> bool {
         error.chain().any(|cause| cause.is::<WireMismatch>())
     }
 }
 
-/// One item's encoder input for TokenSpeed: written straight into shared
-/// memory when enabled and large enough, inline otherwise.
 pub(super) fn serialize_tokenspeed_encoder_input(
     input: &EncoderInputView<'_>,
     dtype: &str,
@@ -74,9 +63,6 @@ pub(super) fn serialize_tokenspeed_encoder_input(
     Ok(TokenSpeedTensor::inline(bytes, shape, dtype.to_string()))
 }
 
-/// [`serialize_tokenspeed_encoder_input`] for an input the caller hands over
-/// whole: bytes already in the wire dtype move into the payload instead of
-/// being written again.
 pub(super) fn serialize_tokenspeed_encoder_input_owned(
     input: EncoderInput,
     dtype: &str,
@@ -101,9 +87,7 @@ pub(super) fn serialize_tokenspeed_encoder_input_owned(
     Ok(TokenSpeedTensor::inline(bytes, shape, dtype.to_string()))
 }
 
-/// An encoder input whose bytes went elsewhere (written from a view, or into
-/// shared memory) or are left out of the request: its wire bytes or patches
-/// go back to the buffer pool, where a drop would free them.
+/// Returns the wire bytes or patches to the buffer pool, where a drop would free them.
 pub(super) fn recycle_encoder_input(input: EncoderInput) {
     match input {
         EncoderInput::Wire { bytes, .. } => llm_multimodal::buffer_pool::recycle(bytes),
@@ -114,8 +98,6 @@ pub(super) fn recycle_encoder_input(input: EncoderInput) {
     }
 }
 
-/// The dtype TokenSpeed reads for `dtype` and the input's shape in it,
-/// checked before any segment is created for it.
 fn tokenspeed_wire_shape(
     input: &EncoderInputView<'_>,
     dtype: &str,
@@ -128,8 +110,6 @@ fn tokenspeed_wire_shape(
     Ok((dtype, shape_u32(input)))
 }
 
-/// The input written straight into a shared-memory segment when the transport
-/// takes one of its size; `None` leaves it to the bytes path.
 fn tokenspeed_shm_tensor(
     input: &EncoderInputView<'_>,
     dtype: EncoderDtype,
@@ -175,8 +155,6 @@ fn tokenspeed_shm_tensor(
     }
 }
 
-/// The dtype `asked` names, or `float32` for one the receiver may not share:
-/// a name it does not know, and `uint8` where only float widths are read.
 pub(super) fn wire_dtype(asked: &str, uint8_allowed: bool) -> EncoderDtype {
     match asked.parse::<EncoderDtype>() {
         Ok(EncoderDtype::Uint8) if !uint8_allowed => {
@@ -201,7 +179,6 @@ fn shape_u32(input: &EncoderInputView<'_>) -> Vec<u32> {
     input.shape().iter().map(|&d| d as u32).collect()
 }
 
-/// Serialize model-specific values to TensorBytes, consuming the map to avoid key clones.
 pub(super) fn serialize_model_specific(
     model_specific: HashMap<String, ModelSpecificValue>,
 ) -> HashMap<String, TensorBytes> {
@@ -217,13 +194,11 @@ pub(super) fn serialize_model_specific(
         .collect()
 }
 
-/// Convert a model-specific value to backend-agnostic TensorBytes.
 pub(super) fn model_specific_to_tensor_bytes(value: &ModelSpecificValue) -> Option<TensorBytes> {
     model_specific_rows_to_tensor_bytes(value, None)
 }
 
-/// Convert the rows `span` of a model-specific value to backend-agnostic
-/// TensorBytes, read in place: the whole value where `span` is `None`.
+/// `span` of `None` converts the whole value.
 pub(super) fn model_specific_rows_to_tensor_bytes(
     value: &ModelSpecificValue,
     span: Option<&FirstDimSpan>,

@@ -1,7 +1,3 @@
-//! Workers join, leave and restart under more load than the fleet can serve.
-//! Receipts must show each change, and the remote controller must keep each
-//! worker within its limit. Retries are off so a request cut by the change fails.
-
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     future::Future,
@@ -42,37 +38,24 @@ use crate::{
     replicas::ROOM,
 };
 
-/// What happens to one worker of the fleet while the load runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Churn {
-    /// A worker registers.
     Joins,
-    /// A worker is deregistered at once and its process keeps serving.
     Removed,
-    /// A worker is drained until it runs nothing, removed, its process
-    /// ended and started again on its address, and it registers again.
     Restarted,
 }
 
-/// The controller's limit per worker in both the filter and the admission
-/// that queues the remaining requests.
 const LIMIT: usize = 4;
-/// The fleet at its largest; it starts one short where a worker joins.
 const WORKERS: usize = 4;
 const GATEWAYS: usize = 2;
-/// The fleet answers `LIMIT * WORKERS / HOLD`, 40 a second: the load sends
-/// half that, then one and a quarter times it around the change.
 const HOLD: Duration = Duration::from_millis(400);
 const STEADY_RATE: u32 = 20;
 const OVER_RATE: u32 = 50;
 
 const STEADY: usize = 2 * STEADY_RATE as usize;
-/// Answers above the fleet's room: two seconds' worth before the change,
-/// three after it.
 const OVER_BEFORE: usize = 100;
 const OVER_AFTER: usize = 150;
 
-/// A queue that holds every request of the backlog.
 const HELD: usize = 2000;
 const HELD_WAIT_MS: u64 = 60_000;
 /// A loopback poll can beat a dispatched request to its worker.
@@ -84,8 +67,6 @@ fn spec_text() -> String {
     format!(
         r#"apiVersion: smg.policy/v1
 explain: {{ sample: 1 }}
-view:
-  max_report_age_ms: 5000
 profiles:
   default:
     filter:
@@ -118,21 +99,18 @@ bindings:
     )
 }
 
-/// The join loses no request and the controller respects the joiner's limit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs the smg and mock-worker programs: cargo build -p smg -p mock-worker"]
 async fn a_worker_that_joins_under_load_holds_its_limit_from_its_first_request() {
     churned_under_load(Churn::Joins).await;
 }
 
-/// The removal cuts none of the worker's requests, and none comes after them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs the smg and mock-worker programs: cargo build -p smg -p mock-worker"]
 async fn a_worker_removed_under_load_finishes_its_requests_and_takes_no_more() {
     churned_under_load(Churn::Removed).await;
 }
 
-/// The drain loses no request and the new process serves under the same controller limit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs the smg and mock-worker programs: cargo build -p smg -p mock-worker"]
 async fn a_worker_drained_and_restarted_under_load_loses_no_request() {
@@ -602,7 +580,6 @@ struct Placement {
 }
 
 impl Placement {
-    // Registration audits can lag. A receipt bounds every target of the pick used for dispatch.
     fn by_controller(
         &self,
         id: usize,

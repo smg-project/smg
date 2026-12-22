@@ -1,6 +1,3 @@
-//! The `prefix-affinity` stage: which rows it ranks first for a request's
-//! prefix, what it counts as a match, and the word it leaves of a pass.
-
 use super::*;
 
 #[test]
@@ -34,7 +31,6 @@ fn a_standalone_stage_does_not_read_the_loads_it_does_not_declare() {
     assert_eq!(out, [1.0, 0.5]);
 }
 
-/// The pass reads a kept row's entry once: the row's match rides its score slot to the scoring.
 #[test]
 fn the_affinity_pass_reads_a_kept_rows_entry_once() {
     let pool = [candidate(0, 1, 2), candidate(1, 1, 8)];
@@ -66,8 +62,6 @@ fn the_affinity_pass_reads_a_kept_rows_entry_once() {
 
 #[test]
 fn a_holder_over_the_spill_gate_yields_to_the_rows_under_it() {
-    // Mean 10 in flight; the holder at 40 is over 1.5 times the mean and over the mean by the
-    // margin (min(64, max(ceil(2 * sqrt(10)), 4)) = 7), so it spills; the other rows are under.
     let pool = [candidate(0, 40, 8), candidate(1, 0, 0), candidate(2, 0, 2)];
     let gated = affinity(Some(SpillParams {
         abs: Some(64),
@@ -77,7 +71,6 @@ fn a_holder_over_the_spill_gate_yields_to_the_rows_under_it() {
     let mean = mean_in_flight(&RequestFacts::default(), &rows(&pool), &kept(3));
     assert!((mean - 40.0 / 3.0).abs() < 1e-6);
     assert_eq!(scores(&gated, &facts(16), &pool), vec![0.0, 0.5, 0.5]);
-    // Under a lifted relative part the holder keeps the request.
     let lifted = affinity(Some(SpillParams {
         rel: Some(4.0),
         ..SpillParams::default()
@@ -88,7 +81,6 @@ fn a_holder_over_the_spill_gate_yields_to_the_rows_under_it() {
 #[test]
 fn a_local_spill_does_not_mask_a_holders_backend_queue() {
     let stage = affinity(None).with_backend_queue(true);
-    // The third row exceeds the local limit, so the scoring pass runs in both cases.
     let mut pool = [candidate(0, 0, 8), candidate(1, 0, 0), candidate(2, 40, 0)];
     pool[0].0.load = Some(LoadRow {
         queue_complete: true,
@@ -107,8 +99,6 @@ fn a_local_spill_does_not_mask_a_holders_backend_queue() {
 
 #[test]
 fn a_priced_prefix_keeps_its_holder_through_a_skew_the_swing_would_spill() {
-    // Mean 10: the swing margin is 7 and the holder at 20 is over it. A prefix of 8 blocks of 16
-    // tokens priced at 8 tokens a request is worth 16 requests, so the margin is 16: it stays.
     let pool = [candidate(0, 20, 8), candidate(1, 0, 0)];
     let unpriced = affinity(Some(SpillParams {
         rel: Some(1.1),
@@ -121,9 +111,6 @@ fn a_priced_prefix_keeps_its_holder_through_a_skew_the_swing_would_spill() {
         ..SpillParams::default()
     }));
     assert_eq!(scores(&priced, &facts(16), &pool), vec![1.0, 0.5]);
-    // The price reads the block size the request was counted with: at one token a block the
-    // eight blocks are one request, the margin falls back to the swing and the holder spills; at
-    // 128 a block they are 128 requests, capped at the absolute 64, and it stays.
     let narrow = RequestFacts {
         block_size: 1,
         ..facts(16)
@@ -134,7 +121,6 @@ fn a_priced_prefix_keeps_its_holder_through_a_skew_the_swing_would_spill() {
         ..facts(16)
     };
     assert_eq!(scores(&priced, &wide, &pool), vec![1.0, 0.5]);
-    // A decode decision prices nothing.
     let decode = RequestFacts {
         phase: Phase::Decode,
         ..facts(16)
@@ -162,8 +148,6 @@ fn a_predicted_placement_counts_only_above_the_threshold_and_the_index_at_any_de
     let shallow = predicted(candidate(0, 0, 0), 4);
     let deep = predicted(candidate(1, 0, 0), 9);
     let indexed = candidate(2, 0, 1);
-    // 4 of 16 is under the threshold, 9 of 16 over it; the index's one block matches whatever the
-    // threshold, and the deepest wins.
     assert_eq!(
         scores(&merged, &facts(16), &[shallow, deep, indexed]),
         vec![0.5, 1.0, 0.5]
@@ -172,7 +156,6 @@ fn a_predicted_placement_counts_only_above_the_threshold_and_the_index_at_any_de
         scores(&merged, &facts(16), &[shallow, indexed]),
         vec![0.5, 1.0]
     );
-    // Without hashes the request is sized by its tokens.
     let by_tokens = RequestFacts {
         block_hashes: &[],
         prompt_tokens: 256,
@@ -184,16 +167,11 @@ fn a_predicted_placement_counts_only_above_the_threshold_and_the_index_at_any_de
     );
 }
 
-/// A sent prefix's share is its matched tokens over the whole prompt's tokens, above the
-/// threshold, as in `select_worker_with_tokens` (`model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn a_sent_prefix_counts_by_its_share_of_the_whole_prompt() {
     static HASHES: [u64; 64] = [0; 64];
-    // A prompt that ends inside a block is larger than its whole blocks, so a share of those
-    // would let a prefix under the threshold count. The share is one division of the two counts:
-    // at the threshold itself it does not clear it.
-    // Whether `held` blocks of `block` tokens sent to a worker count for a prompt of `tokens`
-    // tokens, hashed by its whole blocks.
+    // A share of the whole is taken of tokens, not whole blocks: a prompt ending inside a block is
+    // larger than its blocks, and at the threshold itself a prefix does not clear it.
     let counts = |threshold: Option<f32>, block: u32, held: u32, tokens: u32| {
         let params = PrefixAffinityParams {
             threshold,
@@ -216,21 +194,14 @@ fn a_sent_prefix_counts_by_its_share_of_the_whole_prompt() {
         assert!(scored == [1.0, 0.5] || scored == [0.5, 0.5], "{scored:?}");
         scored[0] == 1.0
     };
-    // One 16-token block at the default share of 0.3: 0.302 of 53 tokens, 0.296 of 54, and a
-    // third of either prompt's three whole blocks.
     let counted = [48, 53, 54, 63, 64].map(|tokens| counts(None, 16, 1, tokens));
     assert_eq!(counted, [true, true, false, false, false]);
-    // Four blocks: 0.3005 of 213 tokens, 0.2991 of 214.
     assert!(counts(None, 16, 4, 213));
     assert!(!counts(None, 16, 4, 214));
     // 72 tokens of 160 are 0.45 to the bit, and do not clear 0.45. Three blocks over 160 / 24
     // blocks would read one bit above it.
     assert!(!counts(Some(0.45), 24, 3, 160));
     assert!(counts(Some(0.45), 24, 3, 159));
-    // The whole keeps what the request's block count guards: a size stated under the hashes the
-    // host sent reads as the hashes, a prompt of no size as one block, and the text kind's as its
-    // bytes beside a window of bytes. A text request states its length and no token count: 100
-    // two-byte characters are 200 bytes, and the share is taken of the bytes.
     let whole = |facts: RequestFacts<'_>| {
         let whole = Gates::of(None, None, Some(16)).whole(&facts);
         (whole.block, whole.size)
@@ -256,7 +227,6 @@ fn a_sent_prefix_counts_by_its_share_of_the_whole_prompt() {
     assert_eq!(whole(text), (64, 200));
 }
 
-/// The engine of the built-in `cache_aware` spec.
 fn built_in() -> Engine {
     PolicySpec::preset("cache_aware")
         .expect("a preset")
@@ -264,9 +234,6 @@ fn built_in() -> Engine {
         .expect("the preset validates")
 }
 
-/// The row the built-in spec picks over `pool` (more than twice its sample of sixteen rows) for a
-/// prompt of `tokens` tokens in three whole blocks, the first sent to row 7. The host names row 7,
-/// and the decision runs behind a draw.
 fn decided_past_the_sample(engine: &Engine, pool: &[Candidate], tokens: u32, seed: u64) -> u32 {
     static HASHES: [u64; 3] = [0; 3];
     let sent = [AffinityHolder {
@@ -294,22 +261,13 @@ fn decided_past_the_sample(engine: &Engine, pool: &[Candidate], tokens: u32, see
     pick.targets.first().expect("a target").position
 }
 
-/// Behind a draw the share is the same one: 16 tokens sent of a prompt of 54 hold nothing, as in
-/// `select_worker_with_tokens` (`model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn behind_a_draw_a_sent_prefix_counts_by_its_share_of_the_whole_prompt() {
     let engine = built_in();
-    // A pool of more than twice the built-in spec's sample is decided over the rows drawn and the
-    // rows its host named. 16 of 54 tokens are under 0.3 of the prompt, though a third of its
-    // three whole blocks. The classic policy divides the same two counts, and under its
-    // threshold it selects with no holder named.
-    // Sixty-four rows. Row 7 was sent the prefix and is the one busy row: it takes a request it
-    // holds, and an idle row takes any other.
     let pool: Vec<Candidate> = (0..64)
         .map(|row| candidate(row, if row == 7 { 2 } else { 0 }, 0).0)
         .collect();
     for seed in 0..32 {
-        // 0.302 of 53 tokens, 0.296 of 54.
         let held = decided_past_the_sample(&engine, &pool, 53, seed);
         assert_eq!(held, 7, "53 tokens, seed {seed}");
         let missed = decided_past_the_sample(&engine, &pool, 54, seed);
@@ -317,8 +275,6 @@ fn behind_a_draw_a_sent_prefix_counts_by_its_share_of_the_whole_prompt() {
     }
 }
 
-/// The stage's word of a row: its match by the stage's source, of the
-/// request's blocks, and where the match was read.
 #[test]
 fn the_stage_says_what_a_row_holds_by_its_source() {
     use AffinitySource::{Index, Merged, Predictor};
@@ -341,20 +297,15 @@ fn the_stage_says_what_a_row_holds_by_its_source() {
         assert!(!said.margin_held);
         (said.blocks, said.of, said.source)
     };
-    // The index's blocks, at any depth.
     assert_eq!(said(Index, 3, 12), (3, 16, OverlapSource::Index));
-    // The predictor's, past the stage's threshold alone.
     assert_eq!(said(Predictor, 9, 12), (12, 16, OverlapSource::Predictor));
     assert_eq!(said(Predictor, 9, 4), (0, 16, OverlapSource::None));
-    // Merged: the larger of the two, the index on a tie.
     assert_eq!(said(Merged, 3, 12), (12, 16, OverlapSource::Predictor));
     assert_eq!(said(Merged, 13, 12), (13, 16, OverlapSource::Index));
     assert_eq!(said(Merged, 12, 12), (12, 16, OverlapSource::Index));
     assert_eq!(said(Merged, 0, 0), (0, 16, OverlapSource::None));
 }
 
-/// A row no host named, or past a column, holds nothing. A request past sixteen bits of blocks
-/// halves both counts until its own fits, and their share stands.
 #[test]
 fn a_row_nobody_named_holds_nothing_and_a_long_request_keeps_its_share() {
     let stage = affinity(None);
@@ -391,7 +342,6 @@ fn a_row_nobody_named_holds_nothing_and_a_long_request_keeps_its_share() {
     assert_eq!((said.blocks, said.of), (8_750, 37_500));
 }
 
-/// `holders` as the rows a borrowed tree's match named, with the match's two numbers.
 fn in_tree(holders: &[AffinityHolder], matched: u32, of: u32) -> AffinityRows<'_> {
     AffinityRows {
         tree: Some(TreeMatch::new(matched, of)),
@@ -399,20 +349,10 @@ fn in_tree(holders: &[AffinityHolder], matched: u32, of: u32) -> AffinityRows<'_
     }
 }
 
-/// Rows a borrowed tree's match named score by the match's own share (its size over the
-/// request's, nothing rounded to a block), as in the classic policy's `select_worker_with_tokens`.
 #[test]
 fn rows_a_trees_match_named_are_scored_by_the_matchs_share() {
-    // Where the share is over the threshold every row named is a holder, though its whole blocks
-    // would not clear, or are none. At the threshold, or with nobody named, nobody is. The same
-    // rows with no tree's match are read by their whole blocks. Behind a draw the scores are the
-    // same, and a source that reads the index alone follows no tree. The classic policy follows
-    // a tree's match where its share is over `cache_threshold` and makes every tenant of it a
-    // candidate (`select_worker_with_tokens` and `select_matched_candidate` in
-    // `model_gateway/src/policies/cache_aware.rs`).
     let stage = affinity(None);
     let pool = rows(&[candidate(0, 0, 0), candidate(1, 0, 0), candidate(2, 0, 0)]);
-    // One whole block of the request's sixteen, and no whole block.
     let sent = |row, predicted_blocks| AffinityHolder {
         row,
         overlap_blocks: 0,
@@ -423,12 +363,10 @@ fn rows_a_trees_match_named_are_scored_by_the_matchs_share() {
     let alike = [0.5, 0.5, 0.5];
     let over = scores_named(&stage, &facts, &pool, in_tree(&holders, 31, 100));
     assert_eq!(over, [1.0, 0.5, 1.0]);
-    // Three of ten is the default threshold, and not over it.
     let at = scores_named(&stage, &facts, &pool, in_tree(&holders, 3, 10));
     assert_eq!(at, alike);
     let nobody = scores_named(&stage, &facts, &pool, in_tree(&[], 31, 100));
     assert_eq!(nobody, alike);
-    // No tree's match: one block of sixteen is under the threshold.
     let blocks = scores_named(&stage, &facts, &pool, named(&holders, &[], false));
     assert_eq!(blocks, alike);
     let drawn = AffinityRows {
@@ -445,14 +383,8 @@ fn rows_a_trees_match_named_are_scored_by_the_matchs_share() {
     assert_eq!(unread, alike);
 }
 
-/// A tree's match is priced at its whole blocks, the one rounded count, as in `tree_request` and
-/// `select_matched_candidate` (`model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn a_trees_match_is_priced_in_whole_blocks_and_said_in_its_own_unit() {
-    // The unit is the tree's: a text's UTF-8 bytes at four a token. A loaded holder of eight
-    // blocks is kept by its price; one of a match under one block is not. The stage says the
-    // match's two numbers of a row the match named, where it follows the match, and a miss of the
-    // request's blocks of any other row.
     let gates = Gates::of(None, None, Some(16));
     assert_eq!(gates.tokens_in_tree(40, HashKind::Token), 32.0);
     assert_eq!(gates.tokens_in_tree(40, HashKind::Text), 8.0);
@@ -489,18 +421,12 @@ fn a_trees_match_is_priced_in_whole_blocks_and_said_in_its_own_unit() {
         source: OverlapSource::Tree,
         margin_held,
     };
-    // Eight whole blocks are sixteen requests' worth: over the swing's margin of four, and under
-    // the priced one.
     let (scores, word) = said(128, 256, 0);
     assert_eq!(scores, [1.0, 0.5, 0.5, 0.5]);
     assert_eq!(word, tree(128, 256, true));
-    // Fifteen tokens of forty clear the threshold and are no whole block: nothing is priced, and
-    // the loaded holder spills.
     let (scores, word) = said(15, 40, 0);
     assert_eq!(scores, [0.0, 0.5, 0.5, 0.5]);
     assert_eq!(word, tree(15, 40, false));
-    // A row the match did not name, and a match the stage does not follow: a miss of the
-    // request's sixteen blocks.
     let miss = Overlap {
         of: 16,
         ..Overlap::default()
@@ -509,18 +435,8 @@ fn a_trees_match_is_priced_in_whole_blocks_and_said_in_its_own_unit() {
     assert_eq!(said(30, 100, 0).1, miss);
 }
 
-/// A head a placement map holds is priced by its whole count; a tree's match of as many tokens by
-/// its whole blocks ([`TreeMatch::counted`]).
 #[test]
 fn a_counted_head_is_priced_by_its_tokens() {
-    // The classic policy prices a hash index's holder by its boundary's tokens:
-    // `select_worker_hash` hands `select_final_from_affinity` the boundary, and
-    // `held_prefix_margin` divides it (`model_gateway/src/policies/cache_aware.rs`).
-    // Forty-seven tokens at eight a request are six requests' worth; their two whole blocks are
-    // four. A holder seven requests over three idle workers stands under the first margin and over
-    // the second: it keeps the request as a map's holder, and spills it as a tree's. A head is in
-    // tokens whatever the request's hash kind: under the text kind nothing divides it by four, so
-    // the holder keeps the request there too.
     let stage = affinity(Some(SpillParams {
         rel: Some(1.1),
         prefix_margin_tokens: Some(8),
@@ -555,8 +471,6 @@ fn a_counted_head_is_priced_by_its_tokens() {
     assert_eq!(scored(TreeMatch::new(47, 96), HashKind::Token), spilt);
 }
 
-/// One holder over the swing's margin and under the priced one: the stage says the margin held,
-/// once, of its own pass, of a deepest holder, and not behind [`forget_prefix_pass`].
 #[test]
 fn the_word_of_a_pass_is_one_decisions_and_one_stages() {
     let gate = || {
@@ -591,27 +505,19 @@ fn the_word_of_a_pass_is_one_decisions_and_one_stages() {
         margin_held: true,
     };
     assert_eq!(stage.said(&facts, &rows, 0), held);
-    // Asked again, the word is spent.
     assert!(!stage.said(&facts, &rows, 0).margin_held);
-    // A row that is no deepest holder was kept by no price.
     pass(&stage);
     assert!(!stage.said(&facts, &rows, 1).margin_held);
-    // The first stage of a decision to judge keeps the slot: a later stage's pass does not take
-    // its word.
     pass(&stage);
     pass(&other);
     assert!(stage.said(&facts, &rows, 0).margin_held);
-    // One stage's pass is no word of another's.
     pass(&other);
     assert!(!stage.said(&facts, &rows, 0).margin_held);
-    // A decision whose overlap the engine states begins with no word.
     pass(&stage);
     forget_prefix_pass();
     assert!(!stage.said(&facts, &rows, 0).margin_held);
 }
 
-/// A later pass of a stage writes over its own word, so the word left is of its last pass. Over
-/// level loads the swing's margin spills nobody: no price kept the holder.
 #[test]
 fn a_later_pass_of_a_stage_writes_over_its_own_word() {
     let stage = affinity(Some(SpillParams {
@@ -645,13 +551,8 @@ fn a_later_pass_of_a_stage_writes_over_its_own_word() {
     assert!(!held(&level));
 }
 
-/// The margin's bit is the difference of two scores: the stage that prices the held prefix puts
-/// the row in front, the same gate with no price behind.
 #[test]
 fn the_margin_held_is_the_price_alone_keeping_a_row_in_front() {
-    // The word is one decision's: asked a second time it says no margin.
-    // Random pools, holders, loads and orders, on a column, on named rows and behind a draw with
-    // the engine's mean, a decode phase among them.
     let gate = |prefix_margin_tokens| {
         affinity(Some(SpillParams {
             rel: Some(1.1),
@@ -673,7 +574,6 @@ fn the_margin_held_is_the_price_alone_keeping_a_row_in_front() {
         let pool: Vec<Candidate> = (0..n)
             .map(|row| candidate(row, next(40) as u32, 0).0)
             .collect();
-        // Every fourth round names nobody.
         let mut holders = Vec::new();
         let mut column = vec![AffinityFacts::default(); n as usize];
         for row in 0..n {
@@ -683,7 +583,6 @@ fn the_margin_held_is_the_price_alone_keeping_a_row_in_front() {
                 column[row as usize].overlap_blocks = blocks;
             }
         }
-        // A draw's order: some of the rows, each once.
         let mut order: Vec<u32> = (0..n).filter(|&row| row == 0 || next(4) != 0).collect();
         for i in (1..order.len()).rev() {
             order.swap(i, next(i as u64 + 1) as usize);
@@ -693,7 +592,6 @@ fn the_margin_held_is_the_price_alone_keeping_a_row_in_front() {
             mean_in_flight: Some(mean_in_flight(&RequestFacts::default(), &pool, &order)),
             ..whole
         };
-        // Named rows, named rows behind a draw, a column.
         let feed = round as usize % 3;
         let facts = RequestFacts {
             affinity: if feed == 2 { &column } else { &[] },
@@ -712,7 +610,6 @@ fn the_margin_held_is_the_price_alone_keeping_a_row_in_front() {
         };
         let unpriced = scored(&plain);
         for (at, &row) in order.iter().enumerate() {
-            // The pass that decided is the last that ran.
             let by_price = scored(&priced);
             let kept = by_price[at] >= 1.0 && unpriced[at] <= 0.0;
             assert_eq!(
@@ -733,12 +630,8 @@ fn the_margin_held_is_the_price_alone_keeping_a_row_in_front() {
     );
 }
 
-/// The prefix stage's body behind a draw scores as the whole pass's does; both reads judge by
-/// one mean.
 #[test]
 fn behind_a_draw_the_prefix_stage_scores_as_the_whole_pass_does() {
-    // Random pools, holders, loads and orders, under a plain gate, a relative one and one that
-    // prices the held prefix, a decode phase among them.
     let gate = |prefix_margin_tokens| {
         affinity(Some(SpillParams {
             rel: Some(1.1),
@@ -760,14 +653,12 @@ fn behind_a_draw_the_prefix_stage_scores_as_the_whole_pass_does() {
         let pool: Vec<Candidate> = (0..n)
             .map(|row| candidate(row, next(40) as u32, 0).0)
             .collect();
-        // Every fourth round names nobody.
         let mut holders = Vec::new();
         for row in 0..n {
             if round % 4 != 0 && next(3) == 0 {
                 holders.push(holder(row, 1 + next(16) as u32));
             }
         }
-        // A draw's order: some of the rows, each once.
         let mut order: Vec<u32> = (0..n).filter(|&row| row == 0 || next(4) != 0).collect();
         for i in (1..order.len()).rev() {
             order.swap(i, next(i as u64 + 1) as usize);
@@ -800,7 +691,6 @@ fn behind_a_draw_the_prefix_stage_scores_as_the_whole_pass_does() {
             *count += u32::from(by_pass.contains(&score));
         }
     }
-    // The rounds reach every score.
     assert!(reached.iter().all(|&rounds| rounds > 300), "{reached:?}");
 }
 
@@ -816,7 +706,6 @@ fn proportional_scores_runner_up_holders_between_cold_and_deepest() {
     assert_eq!(stage.spread(), ScoreSpread::Any);
     assert!(stage.weighs_every_holder());
 
-    // Under the spill gate: deepest 10 -> 1.0, runner-up 8 -> 0.9, 5 -> 0.75, cold -> 0.5.
     let pool = [
         candidate(0, 0, 10),
         candidate(1, 0, 8),
@@ -826,12 +715,10 @@ fn proportional_scores_runner_up_holders_between_cold_and_deepest() {
     let scored = scores(&stage, &facts(16), &pool);
     assert_eq!(scored, vec![1.0, 0.9, 0.75, 0.5]);
 
-    // When the deepest holder spills over the gate, the runner-up beats the cold worker.
     let spill_pool = [candidate(0, 20, 10), candidate(1, 2, 8), candidate(2, 2, 0)];
     let spill_scored = scores(&stage, &facts(16), &spill_pool);
     assert_eq!(spill_scored, vec![0.0, 0.9, 0.5]);
 
-    // `rank_drawn` behind a draw matches the full-pool pass identically.
     let spill_candidates: Vec<Candidate> = spill_pool.iter().map(|(c, _)| *c).collect();
     let holders = [
         AffinityHolder {
@@ -870,10 +757,6 @@ fn proportional_scores_runner_up_holders_between_cold_and_deepest() {
     assert_eq!(front, ScoreFront::Unsaid);
     assert_eq!(drawn_out, spill_scored);
 
-    // A runner-up respects its own prefix-priced spill margin when priced. Loads [32, 18, 0, 0, 0]
-    // have mean 10, rel 15, abs 17 (unpriced). At in_flight 18 the runner-up exceeds both
-    // unpriced bounds (scores 0.0); with 8 blocks * 16 tokens / 8 = 16 margin (capped at abs 17)
-    // the bound rises to 10 + 16 = 26 (scores 0.9).
     let unpriced_pool = [
         candidate(0, 32, 10),
         candidate(1, 18, 8),
@@ -956,8 +839,6 @@ bindings:
 
     let decay_yaml = "
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 5000
 profiles:
   p:
     score:
@@ -973,9 +854,8 @@ bindings:
         .validate()
         .expect("proportional: true with decay > 0 and no temperature should validate");
 
-    // Defensive check, built directly past spec validation: at block depths [256, 128, 64, 0],
-    // if a tempered draw selects 128, the unselected deeper 256-block holder drops to 0.5 (a full
-    // 0.5 step below 1.0), and the shallower 64-block holder scores 0.5 + 0.5 * 64/128 = 0.75.
+    // Defensive check built directly past spec validation: a tempered draw that selects 128 drops
+    // the unselected deeper 256 holder to 0.5.
     let tempered = PrefixAffinity::<true>::tempered(
         &PrefixAffinityParams {
             proportional: Some(true),

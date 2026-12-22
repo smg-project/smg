@@ -1,9 +1,3 @@
-//! Compare decisions with and without a spec's `has-room` filter. With the rule,
-//! filters run individually. `scored` tests the whole pool before ranking by least load.
-//! `drawn` uses `power-of-two` with fresh seeds. At 64 and 512 rows it can draw before
-//! filtering, while at eight it reads the whole pool. A separate target keeps these
-//! rows out of the `decision` gate.
-
 #![expect(
     clippy::expect_used,
     reason = "a bench's setup has no caller to answer; a document that fails to validate is a bug the unit tests catch"
@@ -57,7 +51,6 @@ fn policy_of(signals: &str, rule: &str, drawn: bool) -> Engine {
 }
 
 /// Scale resident tokens so the 190,000-token bound falls near 75% cache use.
-/// Roughly one row in six exceeds it with the request included.
 fn rows(n: usize) -> Vec<Candidate> {
     let mut view = Vec::with_capacity(n);
     build_view(&fleet(n), &mut view);
@@ -70,8 +63,6 @@ fn rows(n: usize) -> Vec<Candidate> {
     view
 }
 
-/// Match [`RULE`] in both usage and capacity so [`SIGNAL_RULE`] keeps the same rows,
-/// including when both count sends since the report.
 fn signal_cells(rows: &[Candidate]) -> SignalCells {
     let mut cells = Vec::with_capacity(rows.len() * 2);
     for row in rows {
@@ -112,7 +103,6 @@ fn paths(c: &mut Criterion) {
         let mut pool = PoolFacts::default();
         pool.pool_size = n as u32;
         pool.generation = 1;
-        // Every row of the bench's fleet reports a rate.
         pool.reported = true;
         let cx = Constraints::default();
         for (path, with_rule, drawn, sends) in cells {

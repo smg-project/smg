@@ -19,7 +19,6 @@
 //! in flight on a reused connection, which would show as one stream's worth
 //! of TTFT on an otherwise idle gateway.
 
-// A command-line tool: the summary goes to stdout, progress to stderr.
 #![expect(
     clippy::print_stdout,
     clippy::print_stderr,
@@ -206,6 +205,7 @@ struct TraceRow {
 #[derive(Serialize, Debug, Clone, Default)]
 struct ReqResult {
     row: usize,
+    trace_row: usize,
     trace_ts_ms: u64,
     trace_input_length: u32,
     sent_at_ms: f64,
@@ -577,6 +577,7 @@ struct Job {
     url: String,
     model: String,
     row_index: usize,
+    trace_row: usize,
     row: TraceRow,
     body_prompt: String,
     max_output: u32,
@@ -590,6 +591,7 @@ async fn run_one(job: Job) -> ReqResult {
         url,
         model,
         row_index,
+        trace_row,
         row,
         body_prompt,
         max_output,
@@ -605,6 +607,7 @@ async fn run_one(job: Job) -> ReqResult {
     );
     let mut result = ReqResult {
         row: row_index,
+        trace_row,
         trace_ts_ms: row.timestamp,
         trace_input_length: row.input_length,
         sent_at_ms,
@@ -643,7 +646,6 @@ async fn run_one(job: Job) -> ReqResult {
             }
         };
         buf.extend_from_slice(&chunk);
-        // SSE events end with a blank line.
         while let Some(pos) = find_double_newline(&buf) {
             let event: Vec<u8> = buf.drain(..pos + 2).collect();
             let text = String::from_utf8_lossy(&event);
@@ -772,7 +774,6 @@ impl StreamObserver {
             result.itl_p99_ms = Some(percentile(&sorted, 0.99));
         }
         if result.completion_tokens < shown {
-            // No usage arrived: count what was seen.
             result.completion_tokens = shown;
         }
         if shown == 0 && self.completion_tokens > 0 && result.ttft_ms.is_some() {
@@ -1097,6 +1098,40 @@ async fn sample_fleet(
     Ok(rows)
 }
 
+fn requests_csv(results: &[ReqResult]) -> String {
+    let mut csv = String::from("row,trace_ts_ms,trace_input_length,sent_at_ms,status,request_id,worker,prompt_tokens,completion_tokens,cached_tokens,oracle_tokens,queued_ms,ttft_ms,latency_ms,itl_mean_ms,itl_p99_ms,tokens_seen,reasoning_tokens,invisible_tokens,gateway_request_id,branch,credit_tokens,agree,trace_row\n");
+    for r in results {
+        csv.push_str(&format!(
+            "{},{},{},{:.1},{},{},{},{},{},{},{},{},{},{:.1},{},{},{},{},{},{},{},{},{},{}\n",
+            r.row,
+            r.trace_ts_ms,
+            r.trace_input_length,
+            r.sent_at_ms,
+            r.status.replace(',', ";"),
+            r.request_id,
+            r.worker,
+            r.prompt_tokens,
+            r.completion_tokens,
+            r.cached_tokens,
+            r.oracle_tokens.map(|v| v.to_string()).unwrap_or_default(),
+            r.queued_ms.map(|v| format!("{v:.1}")).unwrap_or_default(),
+            r.ttft_ms.map(|v| format!("{v:.1}")).unwrap_or_default(),
+            r.latency_ms,
+            r.itl_mean_ms.map(|v| format!("{v:.2}")).unwrap_or_default(),
+            r.itl_p99_ms.map(|v| format!("{v:.2}")).unwrap_or_default(),
+            r.tokens_seen,
+            r.reasoning_tokens,
+            r.invisible_tokens,
+            r.gateway_request_id,
+            r.branch,
+            r.credit_tokens.map(|v| v.to_string()).unwrap_or_default(),
+            r.agree.map(|v| v.to_string()).unwrap_or_default(),
+            r.trace_row,
+        ));
+    }
+    csv
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     mock_worker::tls::install_crypto_provider();
@@ -1129,8 +1164,6 @@ async fn main() -> Result<()> {
     let inflight = Arc::new(Semaphore::new(args.max_inflight));
     let mut set: JoinSet<ReqResult> = JoinSet::new();
     let start = Instant::now();
-    // Per-second fleet series (admin snapshots) for the whole run, when the
-    // admin API is given; stopped once every request has finished.
     let (stop_fleet, fleet_stop_rx) = watch::channel(false);
     let mut fleet_set: JoinSet<Result<usize>> = JoinSet::new();
     if let Some(admin) = &args.admin {
@@ -1163,6 +1196,7 @@ async fn main() -> Result<()> {
             url: url.clone(),
             model: args.model.clone(),
             row_index: i,
+            trace_row: args.skip + i,
             row: row.clone(),
             body_prompt: prompt,
             max_output: args.max_output,
@@ -1201,7 +1235,6 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Oracle join (optional).
     let mut admin_rows: HashMap<String, AdminRecord> = HashMap::new();
     if let Some(admin) = &args.admin {
         match fetch_admin_records(&client, admin.trim_end_matches('/')).await {
@@ -1226,7 +1259,6 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Gateway routing decisions: join by request id.
     let mut decisions: HashMap<String, Decision> = HashMap::new();
     if let Some(log) = &args.gateway_log {
         match fs::read_to_string(log) {
@@ -1242,9 +1274,8 @@ async fn main() -> Result<()> {
             if let Some(d) = decisions.get(&key) {
                 r.branch.clone_from(&d.branch);
                 r.credit_tokens = d.credit_tokens(r.prompt_tokens, args.block_size);
-                // The gateway's index holds the workers' own caches: what an
-                // engine restored from the shared tier is no credit it could
-                // have given.
+                // The gateway's index holds the workers' own caches: what an engine restored from
+                // the shared tier is no credit it could have given.
                 let restored = admin_rows
                     .get(&r.request_id)
                     .map_or(0, |a| a.restored_tokens);
@@ -1268,7 +1299,6 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Statistics over the non-warm-up rows.
     let scored: Vec<&ReqResult> = results.iter().filter(|r| r.row >= args.warmup).collect();
     let ok: Vec<&ReqResult> = scored
         .iter()
@@ -1350,36 +1380,7 @@ async fn main() -> Result<()> {
         args.out.join("summary.json"),
         serde_json::to_string_pretty(&summary)?,
     )?;
-    let mut csv = String::from("row,trace_ts_ms,trace_input_length,sent_at_ms,status,request_id,worker,prompt_tokens,completion_tokens,cached_tokens,oracle_tokens,queued_ms,ttft_ms,latency_ms,itl_mean_ms,itl_p99_ms,tokens_seen,reasoning_tokens,invisible_tokens,gateway_request_id,branch,credit_tokens,agree\n");
-    for r in &results {
-        csv.push_str(&format!(
-            "{},{},{},{:.1},{},{},{},{},{},{},{},{},{},{:.1},{},{},{},{},{},{},{},{},{}\n",
-            r.row,
-            r.trace_ts_ms,
-            r.trace_input_length,
-            r.sent_at_ms,
-            r.status.replace(',', ";"),
-            r.request_id,
-            r.worker,
-            r.prompt_tokens,
-            r.completion_tokens,
-            r.cached_tokens,
-            r.oracle_tokens.map(|v| v.to_string()).unwrap_or_default(),
-            r.queued_ms.map(|v| format!("{v:.1}")).unwrap_or_default(),
-            r.ttft_ms.map(|v| format!("{v:.1}")).unwrap_or_default(),
-            r.latency_ms,
-            r.itl_mean_ms.map(|v| format!("{v:.2}")).unwrap_or_default(),
-            r.itl_p99_ms.map(|v| format!("{v:.2}")).unwrap_or_default(),
-            r.tokens_seen,
-            r.reasoning_tokens,
-            r.invisible_tokens,
-            r.gateway_request_id,
-            r.branch,
-            r.credit_tokens.map(|v| v.to_string()).unwrap_or_default(),
-            r.agree.map(|v| v.to_string()).unwrap_or_default()
-        ));
-    }
-    fs::write(args.out.join("requests.csv"), csv)?;
+    fs::write(args.out.join("requests.csv"), requests_csv(&results))?;
     fs::write(
         args.out.join("t4.md"),
         decision_table(&results, args.t4_rows),
@@ -1444,7 +1445,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("replay-fleet-{}", std::process::id()));
         let path = dir.join("fleet.csv");
         let (stop, rx) = watch::channel(false);
-        // The test server is local: no proxy from the environment.
         let client = http_client_builder().no_proxy().build().expect("client");
         let mut sampler: JoinSet<Result<usize>> = JoinSet::new();
         sampler.spawn(sample_fleet(
@@ -1467,7 +1467,6 @@ mod tests {
         assert_eq!(lines.next(), Some(FLEET_CSV_HEADER));
         let data: Vec<Vec<&str>> = lines.map(|l| l.split(',').collect()).collect();
         assert_eq!(data.len(), rows);
-        // ticks at 0, 1 and 2 s inside 2.6 s, two workers each
         assert!((4..=8).contains(&rows) && rows % 2 == 0, "rows {rows}");
         assert_eq!(data[0][1], "grpc:1");
         assert_eq!(data[1][1], "grpc:2");
@@ -1528,9 +1527,6 @@ mod tests {
 
     #[test]
     fn a_finish_only_stream_counts_as_served() {
-        // Captured from the gateway: a one-token answer whose token is an
-        // incomplete UTF-8 piece, so no chunk carries text; the finish chunk
-        // and the usage still arrive.
         let finish: Value = serde_json::from_str(
             r#"{"id":"chatcmpl-x","object":"chat.completion.chunk","created":1,"model":"m","system_fingerprint":"grpc:19600","choices":[{"index":0,"delta":{"reasoning_content":null},"logprobs":null,"finish_reason":"length"}]}"#,
         )
@@ -1598,7 +1594,6 @@ mod tests {
         assert!((result.ttft_ms.unwrap() - 100.0).abs() < 1.0);
         assert!((result.itl_mean_ms.unwrap() - 25.0).abs() < 1.0);
         assert_eq!(result.invisible_tokens, 0);
-        // No usage arrived: the stream is still a served one, counted as seen.
         assert_eq!(result.status, "ok");
         assert_eq!(result.completion_tokens, 3);
     }
@@ -1613,8 +1608,6 @@ mod tests {
 
     #[test]
     fn reasoning_deltas_count_for_ttft_and_itl() {
-        // A thinking model: two reasoning deltas, then one of text, then the
-        // finish and the usage, as the gateway streams them.
         let finish: Value = serde_json::from_str(
             r#"{"id":"chatcmpl-r","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
         )
@@ -1655,7 +1648,6 @@ mod tests {
 
     #[test]
     fn a_reasoning_only_stream_is_served_not_invisible() {
-        // The output budget ran out inside the reasoning: no text at all.
         let finish: Value = serde_json::from_str(
             r#"{"id":"chatcmpl-r","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}"#,
         )
@@ -1682,7 +1674,6 @@ mod tests {
         };
         observer.finish(started, &mut result);
         assert_eq!(result.status, "ok");
-        // The first reasoning delta is the first token, not the finish.
         assert!((result.ttft_ms.unwrap() - 30.0).abs() < 1.0);
         assert!((result.itl_mean_ms.unwrap() - 20.0).abs() < 1.0);
         assert_eq!(result.reasoning_tokens, 2);
@@ -1728,7 +1719,6 @@ mod tests {
                     let mut buf = Vec::new();
                     let mut byte = [0u8; 1];
                     loop {
-                        // One request head at a time (the bodies are empty).
                         buf.clear();
                         while !buf.ends_with(b"\r\n\r\n") {
                             match socket.read(&mut byte).await {
@@ -1807,7 +1797,6 @@ mod tests {
             "2026-10-05 10:23:48 DEBUG http_request{request_id=\"chatcmpl-fut\"}: smg::policies::cache_aware: Event-driven routing: overlap match worker=\"grpc://127.0.0.1:19610\" branch=\"event_hit\" overlap_blocks=12 model_id=\"mock-model\"\n",
             "2026-10-05 10:23:49 DEBUG http_request{request_id=\"chatcmpl-none\"}: smg::policies::cache_aware: Event-driven routing: no overlap, expected-wait fallback worker=\"grpc://127.0.0.1:19610\" model_id=\"mock-model\"\n",
             "2026-10-05 10:23:50 DEBUG some other line request_id=\"x\" branch=\"nope\"\n",
-            // As the gateway really writes it: ANSI colour sequences around every field.
             "\u{1b}[2m2026-10-05 10:59:48\u{1b}[0m \u{1b}[34mDEBUG\u{1b}[0m \u{1b}[1mhttp_request\u{1b}[0m\u{1b}[1m{\u{1b}[0m\u{1b}[3mrequest_id\u{1b}[0m\u{1b}[2m=\u{1b}[0m\"chatcmpl-7lE1\"\u{1b}[1m}\u{1b}[0m\u{1b}[2m:\u{1b}[0m Event-driven routing: overlap match \u{1b}[3mworker\u{1b}[0m\u{1b}[2m=\u{1b}[0m\"grpc://127.0.0.1:19702\" \u{1b}[3mbranch\u{1b}[0m\u{1b}[2m=\u{1b}[0m\"event_spill\"\n",
         );
         let d = parse_decisions(log);
@@ -1854,14 +1843,10 @@ mod tests {
 
     #[test]
     fn a_row_stamped_before_the_first_is_due_at_once() {
-        // 3 s of trace at 2x is 1.5 s of wall time.
         assert_eq!(due_after(3_010, 10, 2.0), Duration::from_millis(1_500));
         assert_eq!(due_after(10, 10, 2.0), Duration::ZERO);
-        // An earlier stamp (unsorted trace, or a window starting on a
-        // reordered row) saturates to "now" instead of wrapping around.
         assert_eq!(due_after(5, 10, 2.0), Duration::ZERO);
         assert_eq!(due_after(0, u64::MAX, 0.5), Duration::ZERO);
-        // A due time beyond what a Duration holds is clamped, not a panic.
         assert_eq!(due_after(u64::MAX, 0, 1e-300), Duration::MAX);
     }
 
@@ -1872,7 +1857,6 @@ mod tests {
         for bad in ["0", "-1", "inf", "-inf", "NaN", "fast", ""] {
             assert!(parse_speedup(bad).is_err(), "{bad:?} must be rejected");
         }
-        // The flag rejects them at parsing, before any request is sent.
         for bad in ["0", "-2", "inf", "nan"] {
             assert!(
                 Args::try_parse_from(["replay", "--trace", "t.jsonl", "--speedup", bad]).is_err(),
@@ -1888,5 +1872,115 @@ mod tests {
     fn sse_event_boundary() {
         assert_eq!(find_double_newline(b"data: x\n\ndata: y"), Some(7));
         assert_eq!(find_double_newline(b"data: x\n"), None);
+    }
+
+    #[test]
+    fn requests_csv_appends_trace_row_as_last_column() {
+        let row = ReqResult {
+            row: 0,
+            trace_row: 1724,
+            trace_ts_ms: 61_285,
+            trace_input_length: 3_584,
+            status: "ok".to_string(),
+            prompt_tokens: 3_584,
+            completion_tokens: 32,
+            ..Default::default()
+        };
+        let csv = requests_csv(&[row]);
+        let mut lines = csv.lines();
+        let header = lines.next().expect("header");
+        let data = lines.next().expect("data");
+        assert!(header.ends_with(",agree,trace_row"), "{header}");
+        assert!(data.starts_with("0,61285,3584,"), "{data}");
+        assert!(data.ends_with(",,1724"), "{data}");
+        assert_eq!(header.split(',').count(), data.split(',').count());
+    }
+
+    #[tokio::test]
+    async fn replaying_against_a_realistic_http_mock_reads_usage_and_joins_admin_records() {
+        let cfg = Arc::new(mock_worker::config::Config {
+            realistic: true,
+            output_tokens: 2,
+            engine: mock_worker::engine::EngineParams {
+                timing: mock_worker::engine::TimingModel::Linear {
+                    prefill_tps: 1e9,
+                    decode_base_ms: 0.0,
+                    decode_per_req_ms: 0.0,
+                },
+                ..mock_worker::engine::EngineParams::default()
+            },
+            ..mock_worker::config::Config::default()
+        });
+        let worker = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let admin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (worker_addr, admin_addr) = (worker.local_addr().unwrap(), admin.local_addr().unwrap());
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let mut servers: JoinSet<()> = JoinSet::new();
+        let (mut w_stop, mut a_stop) = (stop_rx.clone(), stop_rx);
+        servers.spawn(mock_worker::http::serve_with_listener_until(
+            Arc::clone(&cfg),
+            worker,
+            async move {
+                let _ = w_stop.wait_for(|&done| done).await;
+            },
+        ));
+        servers.spawn(mock_worker::admin::serve_with_listener_until(
+            cfg,
+            admin,
+            async move {
+                let _ = a_stop.wait_for(|&done| done).await;
+            },
+        ));
+
+        let client = http_client_builder().no_proxy().build().expect("client");
+        let url = format!("http://{worker_addr}/v1/chat/completions");
+        let row = TraceRow {
+            timestamp: 0,
+            input_length: 32,
+            output_length: 2,
+            hash_ids: vec![1, 2],
+        };
+        let prompt = prompt_for(&row, 7, 16);
+        let mut results = Vec::new();
+        for row_index in 0..2 {
+            results.push(
+                run_one(Job {
+                    client: client.clone(),
+                    url: url.clone(),
+                    model: "mock-model".to_string(),
+                    row_index,
+                    trace_row: row_index,
+                    row: row.clone(),
+                    body_prompt: prompt.clone(),
+                    max_output: 2,
+                    sent_at_ms: 0.0,
+                    chat_template_kwargs: None,
+                })
+                .await,
+            );
+        }
+        let by_id: HashMap<String, AdminRecord> =
+            fetch_admin_records(&client, &format!("http://{admin_addr}"))
+                .await
+                .expect("admin records")
+                .into_iter()
+                .map(|r| (r.request_id.clone(), r))
+                .collect();
+        let _ = stop_tx.send(true);
+        while let Some(joined) = servers.join_next().await {
+            joined.expect("server stopped");
+        }
+
+        for (res, cached) in [(&results[0], 0u32), (&results[1], 16)] {
+            assert_eq!(res.status, "ok");
+            assert_eq!(
+                (res.prompt_tokens, res.completion_tokens, res.cached_tokens),
+                (32, 2, cached)
+            );
+            assert_eq!(by_id[&res.request_id].cached_tokens, cached);
+        }
+        assert_ne!(results[0].request_id, results[1].request_id);
+        assert_ne!(results[0].request_id, "chatcmpl-mock");
     }
 }

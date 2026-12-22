@@ -1,7 +1,3 @@
-//! For these presets no stage reads counts. While every worker on all three lists publishes
-//! available, resting rows can be written without reading worker objects. Picks must agree
-//! with decisions that read the workers.
-
 use std::cell::RefCell;
 
 use super::*;
@@ -9,11 +5,9 @@ use super::*;
 const PRESETS: [&str; 3] = ["round_robin", "random", "passthrough"];
 
 thread_local! {
-    /// The workers a case's admission turns not ready while it answers.
     static TURNED: RefCell<Vec<Arc<dyn Worker>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// All workers start ready and all gates open.
 fn rested(preset: &str, [prefills, decodes, encoders]: [usize; 3]) -> Host {
     let spec = PolicySpec::epd_presets(preset, preset, preset).expect("the presets");
     let spec = AppliedSpec::validate(&spec).expect("a valid document");
@@ -28,8 +22,6 @@ fn rests(spec: &AppliedSpec) -> bool {
     spec.engine().rows_stand_under(&request, || true)
 }
 
-/// Admission runs after the availability check, with pair rows ready, but before encoder rows.
-/// As in the gateway and off the resting path, an encoder that loses readiness here is excluded.
 #[test]
 fn an_encoder_that_turns_not_ready_inside_the_admission_takes_no_item() {
     let placed_on = PRESETS.map(|preset| {
@@ -61,8 +53,87 @@ fn an_encoder_that_turns_not_ready_inside_the_admission_takes_no_item() {
     assert_eq!(placed_on, [[2], [2], [2]]);
 }
 
-/// Exclude a worker from the first decision after it loses readiness until it is ready again.
-/// A host mask can still exclude a ready worker.
+#[test]
+fn a_prefill_or_decode_that_turns_not_ready_inside_the_admission_takes_no_encode_pair() {
+    let said = (&[of(1), of(1)][..], &[1, 1, 1][..]);
+    let keys = [Identity::plain("item-a")];
+    for preset in ["round_robin", "random", "passthrough", "power_of_two"] {
+        for pre_unready in [false, true] {
+            let mut host = rested(preset, [3, 3, 2]);
+            let mut placed = EncodePlaced::new();
+            if pre_unready {
+                host.worker(1, 0).set_status(WorkerStatus::NotReady);
+            } else {
+                let (_, prefill, _) = host.decide(said, &keys, None, &mut placed);
+                assert!(prefill.is_some(), "{preset}");
+            }
+            let turned = [
+                Arc::clone(host.worker(0, 0)),
+                Arc::clone(host.worker(0, 1)),
+                Arc::clone(host.worker(1, 0)),
+                Arc::clone(host.worker(1, 1)),
+            ];
+            TURNED.set(turned.to_vec());
+            let turns = |_| {
+                TURNED.with_borrow(|turned| {
+                    for worker in turned {
+                        worker.set_status(WorkerStatus::NotReady);
+                    }
+                });
+                true
+            };
+            host.gates = Gates(turns, |_| true);
+            for seed in 0..8 {
+                host.seed = seed;
+                for worker in &turned {
+                    worker.set_status(WorkerStatus::Ready);
+                }
+                if pre_unready {
+                    host.worker(1, 0).set_status(WorkerStatus::NotReady);
+                }
+                let (decision, prefill, encoders) = host.decide(said, &keys, None, &mut placed);
+                assert_eq!(
+                    (prefill, decode_of(&decision), encoders.len()),
+                    (Some(2), Some(2), 1),
+                    "{preset}, pre_unready={pre_unready}, seed={seed}"
+                );
+            }
+            TURNED.take();
+        }
+    }
+}
+
+#[test]
+fn an_overloaded_decode_that_stalls_during_encode_admission_is_excluded() {
+    use smg_worker::runtime::StallReason;
+
+    let mut host = rested("least_load", [2, 2, 2]);
+    host.worker(1, 0).set_overloaded(true);
+    host.worker(1, 1).set_overloaded(true);
+    host.worker(1, 1).increment_load();
+    host.worker(1, 1).increment_load();
+    TURNED.set(vec![Arc::clone(host.worker(1, 0))]);
+    let stall_decode = |_| {
+        TURNED.with_borrow(|turned| {
+            for worker in turned {
+                worker.set_stall(Some(StallReason::Unreachable));
+            }
+        });
+        true
+    };
+    host.gates = Gates(|_| true, stall_decode);
+    let said = (&[of(1), of(1)][..], &[1, 1][..]);
+    let keys = [Identity::plain("item-a")];
+    let mut placed = EncodePlaced::new();
+    let (decision, _, encoders) = host.decide(said, &keys, None, &mut placed);
+    TURNED.take();
+    assert_eq!(
+        (decode_of(&decision), encoders.len()),
+        (Some(1), 1),
+        "overloaded decode that stalled during has_room must be excluded when overload lifts"
+    );
+}
+
 #[test]
 fn an_encode_request_at_rest_leaves_a_worker_that_is_not_ready_on_each_list() {
     for preset in PRESETS {
@@ -102,7 +173,6 @@ fn an_encode_request_at_rest_leaves_a_worker_that_is_not_ready_on_each_list() {
     }
 }
 
-/// Reusing pair rows on one thread must give the same picks as a fresh thread.
 #[test]
 fn an_encode_request_and_a_pair_at_rest_keep_one_copy_of_the_pairs_rows() {
     use std::{cell::Cell, thread};
@@ -138,7 +208,6 @@ fn an_encode_request_and_a_pair_at_rest_keep_one_copy_of_the_pairs_rows() {
     }
 }
 
-/// A multi-item decision at rest reads `prepared_input` rather than scanning `facts`.
 #[test]
 fn a_multi_item_encode_decision_at_rest_reads_the_prepared_bit_not_facts() {
     use std::cell::Cell;

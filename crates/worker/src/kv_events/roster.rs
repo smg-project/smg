@@ -1,30 +1,33 @@
-//! Lock-free engine member roster for O(1) per-rank dispatch from one shared
-//! engine subscription stream.
-
 use std::sync::Arc;
 
+#[cfg(test)]
 use arc_swap::ArcSwap;
 use rustc_hash::FxHashMap;
 
 use crate::identity::basic::Worker;
 
-/// Dense array bound for O(1) rank indexing before overflowing to `overflow`.
 const DENSE_RANK_CAP: usize = 256;
 
-/// Immutable snapshot of an engine's currently subscribed workers.
 #[derive(Default)]
 pub(super) struct EngineRoster {
     by_rank: Vec<Option<Arc<dyn Worker>>>,
     overflow: FxHashMap<usize, Vec<Arc<dyn Worker>>>,
     unpinned: Vec<Arc<dyn Worker>>,
     all: Vec<Arc<dyn Worker>>,
+    /// Paired 1:1 with `all`: `gauges[i]` is `all[i]`'s enrollment availability gauge.
+    gauges: Vec<Option<metrics::Gauge>>,
+    /// Filed `Events` members no longer held by the registry, retained until purged.
+    retained: Vec<Arc<dyn Worker>>,
 }
 
 impl EngineRoster {
-    pub(super) fn from_workers<'a>(workers: impl IntoIterator<Item = &'a Arc<dyn Worker>>) -> Self {
+    pub(super) fn from_entries<'a>(
+        entries: impl IntoIterator<Item = (&'a Arc<dyn Worker>, Option<metrics::Gauge>)>,
+    ) -> Self {
         let mut roster = Self::default();
-        for worker in workers {
+        for (worker, gauge) in entries {
             roster.all.push(Arc::clone(worker));
+            roster.gauges.push(gauge);
             match worker.dp_rank() {
                 Some(rank) if rank < DENSE_RANK_CAP => {
                     if roster.by_rank.len() <= rank {
@@ -53,6 +56,12 @@ impl EngineRoster {
         roster
     }
 
+    pub(super) fn with_retained(mut self, retained: Vec<Arc<dyn Worker>>) -> Self {
+        self.retained = retained;
+        self
+    }
+
+    #[cfg(test)]
     pub(super) fn single_cell(worker: &Arc<dyn Worker>) -> Arc<ArcSwap<Self>> {
         Arc::new(ArcSwap::from_pointee(Self::from_workers(std::iter::once(
             worker,
@@ -63,12 +72,10 @@ impl EngineRoster {
         &self.all
     }
 
-    /// Pins `subscribe_load_records_for` only for a single rank-pinned worker.
-    pub(super) fn single_dp_rank(&self) -> Option<usize> {
-        match self.all.as_slice() {
-            [only] => only.dp_rank(),
-            _ => None,
-        }
+    pub(super) fn members(
+        &self,
+    ) -> impl Iterator<Item = (&Arc<dyn Worker>, Option<&metrics::Gauge>)> {
+        self.all.iter().zip(self.gauges.iter().map(Option::as_ref))
     }
 
     /// Visit every worker subscribed to `dp_rank` in O(1) lookup time.
@@ -105,8 +112,21 @@ mod tests {
     use super::EngineRoster;
     use crate::{
         identity::basic::{ConnectionMode, Worker},
+        metrics::writers::Metrics,
         test_support::{no_health_check, BasicWorkerBuilder},
     };
+
+    impl EngineRoster {
+        pub(in crate::kv_events) fn from_workers<'a>(
+            workers: impl IntoIterator<Item = &'a Arc<dyn Worker>>,
+        ) -> Self {
+            Self::from_entries(
+                workers
+                    .into_iter()
+                    .map(|w| (w, Some(Metrics::kv_events_unavailable_gauge(w.url())))),
+            )
+        }
+    }
 
     fn rank_worker(base: &str, rank: usize, size: usize) -> Arc<dyn Worker> {
         Arc::new(
@@ -119,15 +139,12 @@ mod tests {
     }
 
     #[test]
-    fn roster_routes_dense_sparse_negative_and_single_dp_rank() {
+    fn roster_routes_dense_sparse_and_negative_ranks() {
         let dense: Vec<Arc<dyn Worker>> =
             (0..4).map(|r| rank_worker("grpc://e:9000", r, 4)).collect();
-        let single = EngineRoster::from_workers(std::iter::once(&dense[2]));
-        assert_eq!(single.single_dp_rank(), Some(2));
 
         let unpinned: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://u:9000").build());
         let unpinned_roster = EngineRoster::from_workers(std::iter::once(&unpinned));
-        assert_eq!(unpinned_roster.single_dp_rank(), None);
         let mut hits = Vec::new();
         assert!(unpinned_roster.for_rank(3, |w| hits.push(w.url().to_owned())));
         assert_eq!(hits, ["grpc://u:9000"]);
@@ -136,7 +153,6 @@ mod tests {
         let mut mixed = dense.clone();
         mixed.push(Arc::clone(&sparse_worker));
         let roster = EngineRoster::from_workers(&mixed);
-        assert_eq!(roster.single_dp_rank(), None);
 
         for (rank, expected) in dense.iter().enumerate() {
             let mut seen = Vec::new();

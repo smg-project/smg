@@ -1,11 +1,7 @@
-//! A log collector can store escape bytes that a pipe leaves unrendered.
-
 use std::process::{Command, Output, Stdio};
 
 const BIN: &str = env!("CARGO_BIN_EXE_smg-grand-central");
 
-/// A settle window over half the grace period triggers a single log line and exit 1
-/// before the controller binds listeners or opens the required spec source.
 const REFUSED_START: [&str; 10] = [
     "--controller-id",
     "controller-0",
@@ -39,7 +35,6 @@ fn log_of(output: Output) -> Vec<u8> {
     log
 }
 
-/// Setting either force variable to `0` does not force color.
 #[test]
 fn the_text_log_is_plain_off_a_terminal() {
     for set in [&[][..], &[("FORCE_COLOR", "0")], &[("CLICOLOR_FORCE", "0")]] {
@@ -52,7 +47,6 @@ fn the_text_log_is_plain_off_a_terminal() {
     }
 }
 
-/// An explicit ask wins over the pipe, as it does in the gateway.
 #[test]
 fn a_forced_color_reaches_a_pipe() {
     for variable in ["FORCE_COLOR", "CLICOLOR_FORCE"] {
@@ -65,7 +59,6 @@ fn a_forced_color_reaches_a_pipe() {
     }
 }
 
-/// The system allocator ignores this request for exit statistics. Jemalloc lists its settings.
 #[cfg(all(not(target_env = "msvc"), not(target_env = "musl")))]
 #[test]
 fn the_binary_runs_on_the_gateways_allocator() {
@@ -95,7 +88,6 @@ fn the_binary_runs_on_the_gateways_allocator() {
     }
 }
 
-/// This crate cannot import the gateway constant, so compare the copies in source.
 #[test]
 fn the_binarys_settings_are_the_gateways_constant() {
     let gateway = include_str!(concat!(
@@ -112,7 +104,6 @@ fn the_binarys_settings_are_the_gateways_constant() {
     assert_eq!(ours, theirs, "the binary's settings are not the gateway's");
 }
 
-/// The example must also work when copied out of the tree.
 #[test]
 fn the_examples_settings_are_the_binarys() {
     let binary = include_str!(concat!(
@@ -128,7 +119,6 @@ fn the_examples_settings_are_the_binarys() {
     assert_eq!(theirs, ours, "the example's settings are not the binary's");
 }
 
-/// Both benchmarks need matching allocator settings for their numbers to represent the binary.
 #[test]
 fn the_served_benchs_settings_are_the_binarys() {
     let binary = include_str!(concat!(
@@ -150,7 +140,6 @@ fn the_served_benchs_settings_are_the_binarys() {
     assert_eq!(theirs, ours, "the in-process bench's settings differ");
 }
 
-/// Without `recorder_installed`, leases rebuild keys instead of reusing workers' gauge handles.
 #[test]
 fn the_served_bench_says_the_starts_word_on_the_recorder() {
     const WORD: &str = "handles::recorder_installed();";

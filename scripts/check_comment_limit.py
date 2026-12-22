@@ -52,9 +52,9 @@ from pathlib import Path
 
 from ci_comments_only import Unlexed, blobs, decoded, git, pieces
 
-COMMENT_ALLOWANCE = 20
-COMMENTS_PER_100_CODE = 10
-BLOCK_CAPS = {"//!": 25, "///": 12, "//": 5}
+COMMENT_ALLOWANCE = 5
+COMMENTS_PER_100_CODE = 5
+BLOCK_CAPS = {"//!": 8, "///": 5, "//": 3}
 EXEMPT_DOC_SECTIONS = ("# Safety", "# Errors", "# Panics")
 SAFETY = "SAFETY:"
 GENERATED_MARK = b"@generated"

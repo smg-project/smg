@@ -1,6 +1,3 @@
-//! A request held to places, which is asked no draw: its decision is the
-//! whole write's over the rows at its places.
-
 use smg_worker::runtime::StallReason;
 
 use super::{
@@ -9,15 +6,8 @@ use super::{
 };
 use crate::document::spec::{OverloadSpec, ProfileNames};
 
-/// The presets whose profile draws first.
 const DRAWING: [&str; 4] = ["round_robin", "passthrough", "random", "power_of_two"];
 
-/// Asserts that requests held to the places of `cx` are decided over
-/// `workers` as the whole write decides them, target for target: the
-/// decision of the host that asks a draw first ([`decide`]) beside the
-/// decision over every record written first, under two engines of
-/// `document` asked the same requests in the same order. `shaped` makes
-/// each request of its seed. No decision of the host is a draw's.
 fn assert_held_as_written<'a>(
     document: &PolicySpec,
     workers: &[Arc<dyn Worker>],
@@ -69,16 +59,8 @@ fn assert_held_as_written<'a>(
     }
 }
 
-/// A request held to places is decided as the whole write decides it, at
-/// every size of its list, under each preset that draws: a first attempt,
-/// and a retry that names the first worker tried. Under 16 workers such a
-/// request is written whole, as every request that refuses a row is. From
-/// 16 its host asks no draw of it either, and writes the list whole. The
-/// fleets: every worker ready, and one whose states differ, with a report
-/// of every worker, of the first half and of none.
 #[test]
 fn a_request_held_to_places_is_the_whole_writes_at_every_size() {
-    /// A fleet of the case: its name, its workers and their reports.
     type Fleet<'a> = (
         &'a str,
         &'a [Arc<dyn Worker>],
@@ -129,10 +111,6 @@ fn a_request_held_to_places_is_the_whole_writes_at_every_size() {
     }
 }
 
-/// From the draw's floor up a request held to places is asked no draw. A
-/// thread that has decided such requests alone never made the rows a draw
-/// asks about, and its targets stand among the places. The same thread's
-/// next request, held to nothing, is its draw's and makes them.
 #[test]
 fn a_request_held_to_places_is_asked_no_draw() {
     const PLACES: [u32; 3] = [1, 2, 5];
@@ -172,20 +150,11 @@ fn a_request_held_to_places_is_asked_no_draw() {
     }
 }
 
-/// From the draw's floor up, a request held to places under a preset that
-/// draws has the records at its places written and no other, behind its
-/// thread's first whole write of the list. Its pass opens with the places
-/// and its stages read no row outside them: every other row of the
-/// thread's buffer is overwritten here ahead of each decision, with a
-/// record every filter of a row's health refuses, and each decision names
-/// the targets of the decision over every record written first.
 #[test]
 fn a_request_held_to_places_reads_the_rows_at_its_places_alone() {
     const PLACES: [u32; 4] = [1, 2, 5, 9];
     for name in DRAWING {
         for size in [DRAW_FROM, 4 * DRAW_FROM] {
-            // The rows are the calling thread's own: each list is decided
-            // by a thread that has decided nothing.
             let decided = std::thread::spawn(move || {
                 let document = PolicySpec::preset(name).expect("a built-in preset");
                 let (holding, writing) = (applied_of(document.clone()), applied_of(document));
@@ -232,7 +201,6 @@ fn a_request_held_to_places_reads_the_rows_at_its_places_alone() {
                         &cx,
                     );
                     let read = RECORDS_WRITTEN.with(Cell::get) as usize;
-                    // The thread's first decision finds no rows standing.
                     let places = if seed == 0 { size } else { PLACES.len() };
                     assert_eq!(read, places, "seed {seed}: the records written");
 
@@ -259,11 +227,6 @@ fn a_request_held_to_places_reads_the_rows_at_its_places_alone() {
     }
 }
 
-/// A request held to places is written whole on every other road: under
-/// the draw's floor, under a preset whose profile does not draw, a stage
-/// of which may read another row, held to more than a third of its list,
-/// where the whole write is the cheaper one, and under a profile that
-/// holds a filter the engine does not fold into its one test of a row.
 #[test]
 fn a_request_held_to_places_is_written_whole_on_every_other_road() {
     const FEW: [u32; 3] = [1, 2, 5];
@@ -300,11 +263,6 @@ fn a_request_held_to_places_is_written_whole_on_every_other_road() {
         assert!(decided.join().is_ok(), "{name}, {size} workers");
     }
 
-    // A profile that holds a filter the engine does not fold into its one
-    // test of a row, here the room rule, draws from the floor on: the
-    // request below is its draw's but for the places. Such a filter may be
-    // a host's own, which is handed the whole list and may read any row of
-    // it, so every record is written.
     let decided = std::thread::spawn(|| {
         let rule = FilterSpec::Params(FilterStage::HasRoom(HasRoomParams {
             used: [("load.waiting_uncached_tokens".to_owned(), 1.0)].into(),
@@ -341,8 +299,6 @@ fn a_request_held_to_places_is_written_whole_on_every_other_road() {
     assert!(decided.join().is_ok(), "the room rule");
 }
 
-/// How the workers at a request's places are refused
-/// ([`decide_over_older_rows`]).
 #[derive(Clone, Copy, Debug)]
 enum Refused {
     NotReady,
@@ -350,14 +306,6 @@ enum Refused {
     Doubted,
 }
 
-/// Eight requests held to three places of sixteen workers under the preset
-/// `name`, each place refused as `refused` says, under a binding that sheds
-/// (`shed`) or steers. Two rows at no place are older than their workers:
-/// with `older`, the rows say one is over its thresholds and one doubted
-/// where the workers say neither; without it the workers say so, behind
-/// the thread's whole write, and the rows do not. Asserts that each
-/// decision is the one over every record written first ([`answer`]), and
-/// that the records at the places alone were written for it.
 fn decide_over_older_rows(name: &str, shed: bool, refused: Refused, older: bool) {
     const PLACES: [u32; 3] = [1, 2, 5];
     const OVER: usize = 8;
@@ -422,7 +370,6 @@ fn decide_over_older_rows(name: &str, shed: bool, refused: Refused, older: bool)
             &cx,
         );
         let read = RECORDS_WRITTEN.with(Cell::get) as usize;
-        // The thread's first decision finds no rows standing.
         let places = if seed == 0 { DRAW_FROM } else { PLACES.len() };
         assert_eq!(read, places, "seed {seed}: the records written");
 
@@ -437,24 +384,12 @@ fn decide_over_older_rows(name: &str, shed: bool, refused: Refused, older: bool)
     }
 }
 
-/// Where a hard filter refuses every place, the engine's rule for such a
-/// list reads the rows at its places: whether one is over its thresholds,
-/// and whether one is doubted. On this road a row at no place holds what the
-/// thread's last whole write left on it. Here one such row reads over its
-/// thresholds and one doubted where their workers say neither now, and
-/// then the other way about. Under a binding that steers and one that
-/// sheds, over places that are not ready, over their thresholds and
-/// doubted, each decision is the one over every record written first: its
-/// kind, the stage that emptied the list, its targets and the veto lifted
-/// for them.
 #[test]
 fn a_request_whose_every_place_is_refused_is_the_whole_writes_over_older_rows() {
     for name in ["round_robin", "power_of_two"] {
         for shed in [false, true] {
             for refused in [Refused::NotReady, Refused::Over, Refused::Doubted] {
                 for older in [true, false] {
-                    // The rows are the calling thread's own: each list is
-                    // decided by a thread that has decided nothing.
                     let decided = std::thread::spawn(move || {
                         decide_over_older_rows(name, shed, refused, older);
                     });
@@ -469,21 +404,10 @@ fn a_request_whose_every_place_is_refused_is_the_whole_writes_over_older_rows() 
     }
 }
 
-/// The cache-aware preset draws for a request that names rows, so such a
-/// request held to places has the records at its places written and no
-/// other, as under a preset that draws for every request. A holder and a
-/// warming row named at no place have no record written for them: every
-/// row outside the places is overwritten here ahead of each decision, its
-/// report with it, and each decision names the targets of the decision
-/// over every record written first. So no stage of the preset reads a row
-/// its pass did not keep, a row the request names either.
 #[test]
 fn a_request_that_names_rows_held_to_places_reads_the_rows_at_its_places_alone() {
     const PLACES: [u32; 4] = [1, 2, 5, 9];
-    // A holder and a warming row at no place, by the list's size.
     for (size, away, warm) in [(DRAW_FROM, 12, 14), (4 * DRAW_FROM, 40, 17)] {
-        // The rows are the calling thread's own: each list is decided by a
-        // thread that has decided nothing.
         let decided = std::thread::spawn(move || {
             let holders = [
                 AffinityHolder {
@@ -553,7 +477,6 @@ fn a_request_that_names_rows_held_to_places_reads_the_rows_at_its_places_alone()
                     &cx,
                 );
                 let read = RECORDS_WRITTEN.with(Cell::get) as usize;
-                // The thread's first decision finds no rows standing.
                 let places = if seed == 0 { size } else { PLACES.len() };
                 assert_eq!(read, places, "seed {seed}: the records written");
 
@@ -579,23 +502,13 @@ fn a_request_that_names_rows_held_to_places_reads_the_rows_at_its_places_alone()
     }
 }
 
-/// A request its binding's canary leaves is its binding's own profile's
-/// draw, by the form that asks the canary where the decision finds the
-/// binding ([`decide_by_request`]). Held to places, such a request has the
-/// records at its places written and no other, and names the targets of
-/// the engine's decision by that form over every record written first. A
-/// request the canary takes is written whole, and so is the thread's first.
 #[test]
 fn a_request_a_canary_leaves_held_to_places_reads_the_rows_at_its_places_alone() {
     use crate::document::spec::CanarySpec;
 
     const PLACES: [u32; 4] = [1, 2, 5, 9];
     for size in [DRAW_FROM, 4 * DRAW_FROM] {
-        // The rows are the calling thread's own: each list is decided by a
-        // thread that has decided nothing.
         let decided = std::thread::spawn(move || {
-            // The canary's profile is a copy of the binding's own: half
-            // the requests that carry no key are the canary's.
             let mut document = PolicySpec::preset("power_of_two").expect("a built-in preset");
             let own = document.bindings[0]
                 .profile
@@ -643,7 +556,6 @@ fn a_request_a_canary_leaves_held_to_places_reads_the_rows_at_its_places_alone()
                     &cx,
                 );
                 let read = RECORDS_WRITTEN.with(Cell::get) as usize;
-                // The thread's first decision finds no rows standing.
                 let places = if leaves && seed > 0 {
                     PLACES.len()
                 } else {

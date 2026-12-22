@@ -1,14 +1,5 @@
-//! Background mode of `POST /v1/responses` (`background: true`).
-//!
-//! The gateway stores a `queued` response before generation. Non-streaming clients get it
-//! immediately and can poll `GET /v1/responses/{id}` through `in_progress` to a terminal status.
-//! With `stream: true`, `response.queued` follows `response.created`. Disconnecting leaves the
-//! work running (see [`BackgroundStream::detach`]).
-//!
-//! Gateways share one record per response id in the same store, even with `store: false`.
-//! `ResponseStorage::update_response_object_if_open` changes the object alone.
-//! `ResponseStorage::store_response_if_open` persists a retained result as a whole row.
-//! The store refuses both conditional writes once any gateway closes the record.
+//! Gateways share one record per response id in the same store, even with `store: false`; the store
+//! refuses conditional writes once any gateway closes the record.
 
 use std::{
     collections::HashMap, future::Future, panic::AssertUnwindSafe, sync::Arc, time::Duration,
@@ -43,7 +34,6 @@ use crate::routers::{
     grpc::utils::isolation::panic_message,
 };
 
-/// Pass the request context, when present, so storage can identify the tenant and request.
 async fn under_context<F: Future>(
     request_context: Option<StorageRequestContext>,
     fut: F,
@@ -54,10 +44,8 @@ async fn under_context<F: Future>(
     }
 }
 
-/// Maximum wait for a local task's terminal write before cancel answers from the store.
 const CANCEL_SETTLE: Duration = Duration::from_secs(5);
 
-/// Poll interval for detecting a cancellation on another gateway sharing the store.
 pub(crate) const STATUS_WATCH: Duration = Duration::from_secs(2);
 
 /// On storage errors, retry for this many watch intervals (60 s by default) so a brief outage
@@ -76,8 +64,6 @@ pub(crate) fn is_terminal(status: &str) -> bool {
     TERMINAL_RESPONSE_STATUSES.contains(&status)
 }
 
-/// Only the work itself writes `completed` or `incomplete`. Persistence uses the same test
-/// to recognize its own earlier result.
 fn is_result(status: &str) -> bool {
     persistence_utils::is_result_status(status)
 }
@@ -101,7 +87,6 @@ fn is_own_commit(stored: &Value, raw: &Value) -> bool {
         && (is_own_terminal(raw) || (raw["error"].is_object() && stored["error"] == raw["error"]))
 }
 
-/// The in-flight background responses of this gateway.
 pub(crate) struct BackgroundResponses {
     running: Mutex<HashMap<String, Entry>>,
     max_in_flight: usize,
@@ -168,7 +153,6 @@ impl BackgroundResponses {
     }
 }
 
-/// A registered background response; dropping it frees its place.
 pub(crate) struct BackgroundSlot {
     registry: Arc<BackgroundResponses>,
     id: String,
@@ -202,9 +186,6 @@ pub(crate) fn limit_reached(max_in_flight: usize) -> Response {
     )
 }
 
-// Records
-
-/// The queued response echoes request parameters but has no output or usage.
 pub(crate) fn queued_response(id: &str, request: &ResponsesRequest) -> ResponsesResponse {
     ResponsesResponse::builder(id, &request.model)
         .copy_from_request(request)
@@ -214,8 +195,6 @@ pub(crate) fn queued_response(id: &str, request: &ResponsesRequest) -> Responses
         .build()
 }
 
-/// Include the same input items as the terminal record so the caller can fetch both the
-/// tenant-scoped response and its `input_items` from the first poll.
 pub(crate) async fn store_record(
     storage: &Arc<dyn ResponseStorage>,
     response: &ResponsesResponse,
@@ -250,9 +229,7 @@ pub(crate) fn with_status(mut raw: Value, status: &str, error: Option<Value>) ->
 
 #[derive(Debug)]
 pub(crate) enum Transition {
-    /// The object this write stored.
     Moved(Value),
-    /// The existing terminal object, whether found on read or during the write.
     Terminal(Value),
     Missing,
 }
@@ -270,8 +247,6 @@ async fn set_stored_status(
     .await
 }
 
-/// For `store: false`, write the terminal object only if the record is open. Keep its input
-/// items for polling through [`UNSTORED_RETENTION`]. Nothing goes into conversations or history.
 pub(crate) async fn finish_unstored(
     storage: &Arc<dyn ResponseStorage>,
     id: &str,
@@ -315,9 +290,8 @@ pub(crate) async fn finish_unstored(
     }
 }
 
-/// A single conditional write prevents a late update if any gateway closed the record
-/// after the read. The gateway that closes a `store: false` record schedules deletion
-/// after [`UNSTORED_RETENTION`].
+/// A single conditional write prevents a late update if any gateway closed the record after the
+/// read.
 async fn transition(
     storage: &Arc<dyn ResponseStorage>,
     id: &str,
@@ -430,8 +404,6 @@ async fn sweep_unstored(storage: &Arc<dyn ResponseStorage>) -> usize {
     }
 }
 
-/// Sweep at startup even with background mode off to catch records left by a previous process.
-/// Enable `repeat` in background mode to sweep once per polling window for new records.
 #[expect(
     clippy::disallowed_methods,
     reason = "a periodic sweep over the store for the gateway's lifetime; nothing waits on it at shutdown"
@@ -451,8 +423,6 @@ pub(crate) fn spawn_unstored_sweeper(
     })
 }
 
-/// Retry the storage errors `retry` accepts within [`terminal_write_window`], waiting `every`
-/// between attempts. Warn on the first retry. The caller logs the outcome.
 async fn transition_retrying(
     storage: &Arc<dyn ResponseStorage>,
     id: &str,
@@ -486,7 +456,6 @@ async fn transition_retrying(
     }
 }
 
-/// Try a terminal status once and return the outcome so the caller can retry.
 async fn close(
     storage: &Arc<dyn ResponseStorage>,
     id: &str,
@@ -545,20 +514,25 @@ async fn close_retrying(
     }
 }
 
+fn non_empty_error_code(response: &Response) -> Option<String> {
+    let code = error::extract_error_code_from_response(response);
+    (!code.is_empty()).then(|| code.to_string())
+}
+
 pub(crate) async fn error_object(response: Response) -> Value {
     let status = response.status();
+    let ext_code = non_empty_error_code(&response);
     let body = to_bytes(response.into_body(), 1 << 20)
         .await
         .unwrap_or_default();
-    error_object_from(status, &body)
+    error_object_from(status, ext_code.as_deref(), &body)
 }
 
-/// Fall back to HTTP status for each missing code or message in the gateway's error envelope.
-fn error_object_from(status: StatusCode, body: &[u8]) -> Value {
+fn error_object_from(status: StatusCode, ext_code: Option<&str>, body: &[u8]) -> Value {
     let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let error = &parsed["error"];
-    let code = error["code"]
-        .as_str()
+    let code = ext_code
+        .or_else(|| error["code"].as_str().filter(|s| !s.is_empty()))
         .map(str::to_string)
         .unwrap_or_else(|| {
             if status.is_client_error() {
@@ -574,8 +548,14 @@ fn error_object_from(status: StatusCode, body: &[u8]) -> Value {
     json!({ "code": code, "message": message })
 }
 
-/// If a plain error precedes the stream, try to mark the open record `failed` and return
-/// the error to the client. Read the body once for both uses. Success passes through unchanged.
+pub(crate) async fn split_error(response: Response) -> (Value, Response) {
+    let ext_code = non_empty_error_code(&response);
+    let (parts, body) = response.into_parts();
+    let bytes = to_bytes(body, 1 << 20).await.unwrap_or_default();
+    let error = error_object_from(parts.status, ext_code.as_deref(), &bytes);
+    (error, Response::from_parts(parts, Body::from(bytes)))
+}
+
 pub(crate) async fn close_before_stream(
     storage: &Arc<dyn ResponseStorage>,
     request_context: Option<StorageRequestContext>,
@@ -585,10 +565,8 @@ pub(crate) async fn close_before_stream(
     if response.status().is_success() {
         return response;
     }
-    let (parts, body) = response.into_parts();
-    let bytes = to_bytes(body, 1 << 20).await.unwrap_or_default();
-    let error = error_object_from(parts.status, &bytes);
-    info!(response_id = %id, status = %parts.status, "Background stream failed before it opened");
+    let (error, response) = split_error(response).await;
+    info!(response_id = %id, status = %response.status(), "Background stream failed before it opened");
     if close(
         storage,
         id,
@@ -618,10 +596,8 @@ pub(crate) async fn close_before_stream(
             .await;
         });
     }
-    Response::from_parts(parts, Body::from(bytes))
+    response
 }
-
-// Running the work
 
 pub(crate) type BackgroundWork = Box<
     dyn for<'a> FnOnce(
@@ -631,7 +607,6 @@ pub(crate) type BackgroundWork = Box<
         + Send,
 >;
 
-/// The task owns the context. See [`drive`] for the work's persistence duties.
 #[expect(
     clippy::disallowed_methods,
     reason = "a background response outlives its request by design; the registry bounds how many run and the slot is released when the task ends"
@@ -655,15 +630,7 @@ pub(crate) fn spawn(
     });
 }
 
-/// Try to mark the record `in_progress` before polling `work`. Skip work on a known closed record.
 /// The work handles its own persistence and returns `Err(error)` on failure before storage.
-/// Try to close an open record as `failed` with that error, or with a server error on panic
-/// or success without a stored result. Local cancellation drops the work and its engine stream
-/// and attempts to record `cancelled`.
-///
-/// Poll every [`STATUS_WATCH`] while work runs. A remote close or an observed deletion stops
-/// the work without writing the record back. See `watch_stored_status` for the exception
-/// that lets work finish linking conversation items after storing its own result.
 pub(crate) async fn drive<F>(
     storage: Arc<dyn ResponseStorage>,
     request_context: Option<StorageRequestContext>,
@@ -775,15 +742,10 @@ async fn drive_watching<F>(
     drop(slot);
 }
 
-/// Watch result for a previously seen record removed by `DELETE /v1/responses/{id}` on any
-/// gateway sharing the store.
 pub(crate) const DELETED: &str = "deleted";
 
-/// Return [`DELETED`] only if a record seen at the start of the run or on a watch tick disappears.
-/// Retry read errors on the next tick. Return terminal statuses immediately unless [`is_own_terminal`]
-/// identifies the work's own result. Linking conversation items takes at least two more store
-/// round trips. Keep watching for deletion and return a result status only after
-/// [`terminal_write_window`] has elapsed since the first read of a result.
+/// Linking conversation items takes at least two more store round trips, so return a result status
+/// only after [`terminal_write_window`] has elapsed since the first read of a result.
 async fn watch_stored_status(
     storage: &Arc<dyn ResponseStorage>,
     id: &str,
@@ -823,7 +785,6 @@ async fn watch_stored_status(
     }
 }
 
-/// The stream task holds the slot for its pre-stored id until it ends.
 pub(crate) struct BackgroundStream {
     slot: BackgroundSlot,
 }
@@ -837,7 +798,8 @@ impl BackgroundStream {
         self.slot.id()
     }
 
-    /// Keep draining events after the client disconnects so work can finish and store its result.
+    /// A sender that relays events to `client` and keeps draining them after the client leaves, so
+    /// the work can finish and store its result.
     #[expect(
         clippy::disallowed_methods,
         reason = "the relay lives exactly as long as the stream's task holds its sender"
@@ -857,9 +819,8 @@ impl BackgroundStream {
         tx
     }
 
-    /// Run the stream under [`drive`]. On cancellation the stream ends without a terminal
-    /// event, as the public API's streams do. Box `work` once before creating the task so each
-    /// stage of the future doesn't reserve space for the entire work value.
+    /// Box `work` once before creating the task so each stage of the future doesn't reserve space
+    /// for the entire work value.
     pub fn run<F>(
         self,
         storage: Arc<dyn ResponseStorage>,
@@ -873,11 +834,6 @@ impl BackgroundStream {
     }
 }
 
-/// Handle `POST /v1/responses/{id}/cancel`. Another tenant's id looks missing and its task
-/// is untouched. Signal a local task and wait up to `CANCEL_SETTLE` before rereading.
-/// If a background record is still `queued` or `in_progress`, try to mark it `cancelled`
-/// even if its task runs on another gateway or was lost on restart. Return an existing
-/// `cancelled` object. Otherwise refuse closed records and foreground requests.
 pub(crate) async fn cancel(
     ctx: &ResponsesContext,
     tenant: Option<&str>,

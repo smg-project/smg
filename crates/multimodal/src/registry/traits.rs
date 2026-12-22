@@ -13,11 +13,10 @@ use crate::{
     vision::{PreProcessorConfig, VisionPreProcessor},
 };
 
-/// The format of the encoder inputs a spec's processors emit, which decides
-/// the engines whose models can read them.
+/// The format of the encoder inputs a spec's processors emit, which decides the engines whose
+/// models can read them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncoderInputFormat {
-    /// The family's reference processor outputs, which every engine serving it reads.
     Reference,
     /// Packed, not the reference tensors: patch rows with per-item grids (images, video frames)
     /// and mel frames with per-clip lengths (audio).
@@ -64,7 +63,6 @@ pub enum ModelRegistryError {
 }
 
 impl ModelRegistryError {
-    /// The error for a modality that the spec named `spec` does not serve.
     pub(crate) fn unsupported(spec: &'static str, modality: Modality) -> Self {
         Self::UnsupportedModality { spec, modality }
     }
@@ -85,12 +83,8 @@ fn env_count_override(cache: &'static OnceLock<Option<usize>>, env_var: &str) ->
     })
 }
 
-/// Deployment-wide override of a spec's per-request media-count limit
-/// (`SMG_IMAGE_MAX_COUNT`, `SMG_VIDEO_MAX_COUNT`, `SMG_AUDIO_MAX_COUNT`).
-///
-/// The override replaces the spec's declared limit (it can raise or lower
-/// it) but never enables a modality the spec does not declare. Unset,
-/// non-numeric, or zero values are ignored.
+/// Replaces the spec's declared limit (raise or lower) but never enables an undeclared modality;
+/// unset, non-numeric, or zero values are ignored.
 pub fn modality_limit_override(modality: Modality) -> Option<usize> {
     match modality {
         Modality::Image => env_count_override(&IMAGE_MAX_COUNT_OVERRIDE, "SMG_IMAGE_MAX_COUNT"),
@@ -134,35 +128,26 @@ fn check_media_counts(
     Ok(())
 }
 
-/// Where a message's media parts go relative to its text when the chat template takes one string
-/// per message and so cannot place them itself. A template that takes content parts always gets
-/// them in the request's order, as the serving engine's own server hands them over; this order
-/// does not apply to it.
+/// Media placement for a template that takes one string per message; a template that takes content
+/// parts always gets them in request order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaPartOrder {
-    /// Media parts before text (the serving engine's placement for a string-content template).
     MediaFirst,
-    /// Keep parts in request order; part order is protocol-visible.
     Authored,
 }
 
-/// The tokenizer surface the registry needs: resolving placeholder and
-/// structural token ids, and encoding the short text fragments some families
-/// splice into their media wrappers (e.g. an `image {W}x{H}` header).
-///
-/// Deliberately local: callers adapt whatever tokenizer they hold to this
-/// trait, and this crate stays free of any tokenizer crate's dependency tree.
+/// The tokenizer calls the registry needs: token ids by name and back, and the encoding of short
+/// text fragments some families splice around their media.
 pub trait Tokenizer: Send + Sync {
     fn token_to_id(&self, token: &str) -> Option<u32>;
 
     fn id_to_token(&self, id: u32) -> Option<String>;
 
-    /// Encode plain text (no special tokens) into token ids; `None` when the
-    /// text cannot be encoded.
+    /// Adds no special tokens (no BOS); `None` when the text cannot be encoded.
     fn encode_text(&self, text: &str) -> Option<Vec<u32>>;
 }
 
-/// Metadata about the current model used to derive tokenizer/config dependent fields.
+/// The model a request is for, as the registry reads it: its id, tokenizer and config.
 pub struct ModelMetadata<'a> {
     pub model_id: &'a str,
     pub tokenizer: &'a dyn Tokenizer,
@@ -179,10 +164,9 @@ impl<'a> ModelMetadata<'a> {
             })
     }
 
-    /// `text` encoded on its own by the model tokenizer, for a frame stamp or a dimension line
-    /// spliced into a replacement. A tokenizer that cannot encode it is the request's error, never
-    /// an empty splice: a replacement missing a stamp would reach the engine with a layout its
-    /// reference processor does not write.
+    /// A tokenizer that cannot encode `text` is the request's error, never an empty splice: a
+    /// replacement missing a stamp would reach the engine with a layout its reference processor
+    /// does not write.
     pub(crate) fn encode_plain(
         &self,
         spec: &'static str,
@@ -201,10 +185,8 @@ impl<'a> ModelMetadata<'a> {
         Self::find_value(self.config, path).and_then(|value| value.as_u64().map(|v| v as u32))
     }
 
-    /// The token id a config field names (the placeholder and delimiter ids of a registry entry).
-    /// Absent, or `null` (how a hub config writes an attribute the checkpoint never set), is
-    /// `MissingConfigField`; a present value that is not a token id (negative, fractional, quoted,
-    /// or above the id range) is `InvalidConfigField` naming what was found.
+    /// Absent or `null` (a hub config's unset attribute) is `MissingConfigField`; a present value
+    /// that is not a token id is `InvalidConfigField`.
     pub(crate) fn config_token_id(&self, field: &str) -> RegistryResult<TokenId> {
         let value = Self::find_value(self.config, &[field])
             .filter(|value| !value.is_null())
@@ -244,14 +226,11 @@ impl<'a> ModelMetadata<'a> {
 /// Decoder-side facts about one media item that prompt replacements may need.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MediaItemInfo {
-    /// Sampling behind a decoded clip; `None` for images/audio or when the decoder could not
-    /// report it.
     pub video_sampling: Option<VideoSamplingInfo>,
 }
 
-/// The replacements for a preprocessed batch of one modality, given the
-/// decoder-side facts of its media items and the config the modality was
-/// preprocessed with (empty and default when the caller has none).
+/// Builds the prompt replacements of a preprocessed batch of one modality from its items' facts
+/// and the config the batch was preprocessed with.
 pub type ReplacementsHook = fn(
     &ModelMetadata,
     &PreprocessedEncoderInputs,
@@ -259,25 +238,16 @@ pub type ReplacementsHook = fn(
     &PreProcessorConfig,
 ) -> RegistryResult<Vec<PromptReplacement>>;
 
-/// What one spec knows about one modality: the anchor its template writes and the id behind it,
-/// how its replacements are built, and how its tensors are laid out. A spec's table of these,
-/// through [`ModelProcessorSpec::hooks`], drives the trait's per-modality methods, so the
-/// Image / Video / Audio dispatch is written once per spec.
+/// What one spec knows about one modality: the anchor its template writes and the id behind it, how
+/// its replacements are built, and how its tensors are laid out.
 pub struct ModalityHooks {
-    /// The placeholder the rendered prompt carries for one item.
     pub placeholder: fn(&ModelMetadata) -> RegistryResult<String>,
-    /// The token id the placeholder expands around.
     pub placeholder_id: fn(&ModelMetadata) -> RegistryResult<TokenId>,
-    /// The replacements for a preprocessed batch of the modality.
     pub replacements: ReplacementsHook,
-    /// The primary and side-tensor layouts of the modality's batch.
     pub layouts: fn() -> EncoderFieldLayouts,
-    /// Tensor keys that stay on the CPU.
     pub keep_on_cpu: &'static [&'static str],
-    /// The engine-side name of the primary encoder input, when it is not the
-    /// conventional one.
     pub encoder_input_key: Option<&'static str>,
-    /// Whether the serving engine expands the placeholder itself.
+    /// True only when the rendered anchor is the single token the engine's prompt update targets.
     pub worker_expandable: bool,
 }
 
@@ -285,61 +255,45 @@ pub trait ModelProcessorSpec: Send + Sync {
     fn name(&self) -> &'static str;
     fn matches(&self, metadata: &ModelMetadata) -> bool;
 
-    /// The spec's hooks for one modality: `None` for a modality it does not
-    /// serve, and for a spec that keeps the per-method defaults (an image-only
-    /// spec needs no table). The `*_for` methods below read the table first
-    /// and fall back to those defaults.
+    /// `None` for a modality the spec does not serve, and for a spec that keeps the per-method
+    /// defaults; the `*_for` methods fall back to those defaults.
     fn hooks(&self, _modality: Modality) -> Option<ModalityHooks> {
         None
     }
 
     /// Where this model's media parts go relative to its text when its template takes one string
-    /// per message (see [`MediaPartOrder`]): the serving engine's media-first order by default; a
-    /// family whose string renderer is positional overrides to `Authored`.
+    /// per message: media first unless the spec overrides it.
     fn media_part_order(&self) -> MediaPartOrder {
         MediaPartOrder::MediaFirst
     }
 
-    /// Whether the anchor rendered for `modality` is exactly the single token
-    /// the serving engine's prompt updates target, so a worker can expand it itself.
+    /// Whether the anchor rendered for `modality` is exactly the single token the serving engine's
+    /// prompt updates target, so a worker can expand it itself.
     fn worker_expandable(&self, modality: Modality) -> bool {
         self.hooks(modality)
             .is_some_and(|hooks| hooks.worker_expandable)
     }
 
-    /// The format of the encoder inputs this spec's processors emit. The
-    /// gateway applies the spec only while every engine serving the model
-    /// reads that format; otherwise the model is handled as having no spec,
-    /// and its workers process media themselves.
+    /// The gateway applies the spec only while every engine serving the model reads this format;
+    /// otherwise the model is handled as having no spec and workers process media themselves.
     fn encoder_input_format(&self) -> EncoderInputFormat {
         EncoderInputFormat::Reference
     }
 
-    /// Whether the family sizes its source images itself before the processor runs. `true` opts
-    /// into the MiniMax rule of [`crate::minimax_resize`]: the gateway plans the geometry when it
-    /// fetches and marks the frame as sized for the processor; on an SGLang worker it also opts
-    /// into that rule's day-0 image and video preprocessor overrides, applied when the worker
-    /// loads the model's configs. A family with a different source rule needs its own answer.
-    /// `false` for a family whose processor takes the source as decoded.
+    /// `true` opts into the MiniMax rule of `crate::minimax_resize`: the gateway plans geometry at
+    /// fetch and marks the frame as sized for the processor.
     fn resizes_source_images(&self) -> bool {
         false
     }
 
-    /// Whether the image processor of the model whose config is `model_config` reads the
-    /// inclusive-crop-window selector
-    /// ([`crate::vision::processors::step3_vl::INCLUSIVE_WINDOW_KEY`]) from its preprocessor
-    /// config. `true` lets the gateway lay that selector for a worker whose engine keeps the rule
-    /// of the smaller images through the boundary for that model. `false` for a model whose
-    /// processor reads no such selector, or whose engine's rule at the boundary is not known: the
-    /// gateway then builds no configs of its own for any engine.
+    /// `false` when the processor reads no such selector or the engine's boundary rule is unknown:
+    /// the gateway then builds no configs of its own for any engine.
     fn reads_inclusive_window_selector(&self, _model_config: &Value) -> bool {
         false
     }
 
-    /// Whether the language model computes its rotary token positions from the grid tensors the
-    /// processor emits (`image_grid_thw` and friends), as an M-RoPE model (Qwen-VL) does. `false`
-    /// for plain RoPE over token positions, where the grids feed the vision tower alone. Default
-    /// `true`: grids are taken to set the positions unless the family says otherwise.
+    /// Default `true`: grids are taken to set the rotary positions (M-RoPE) unless the family says
+    /// otherwise; `false` for plain RoPE over token positions.
     fn language_model_reads_grids(&self) -> bool {
         true
     }
@@ -368,10 +322,8 @@ pub trait ModelProcessorSpec: Send + Sync {
             (None, _) => Err(ModelRegistryError::unsupported(self.name(), modality)),
         }
     }
-    /// The text the chat template writes for one item of `modality` when that is several tokens
-    /// (a literal such as `<video>`) and not the anchor token itself. The gateway rewrites each
-    /// occurrence in the rendered prompt to the anchor before tokenizing; `None` when the template
-    /// writes the anchor.
+    /// `None` when the template writes the anchor; otherwise the gateway rewrites each occurrence
+    /// in the rendered prompt to the anchor before tokenizing.
     fn rendered_marker_for(&self, _modality: Modality) -> Option<&'static str> {
         None
     }
@@ -379,10 +331,8 @@ pub trait ModelProcessorSpec: Send + Sync {
     fn modality_limits(&self, metadata: &ModelMetadata)
         -> RegistryResult<HashMap<Modality, usize>>;
 
-    /// Validate the active modalities and item counts in one media request. Any subset of the
-    /// modalities declared by [`Self::modality_limits`] is accepted. Each may appear once in
-    /// `requested`; zero-count entries are ignored. The limits may be overridden deployment-wide
-    /// (see [`modality_limit_override`]).
+    /// Checks each requested modality and its item count against what the spec serves; an error
+    /// when one is refused.
     fn validate_media_request(
         &self,
         metadata: &ModelMetadata,
@@ -391,8 +341,7 @@ pub trait ModelProcessorSpec: Send + Sync {
         self.validate_media_request_with_limits(metadata, requested, &HashMap::new())
     }
 
-    /// [`Self::validate_media_request`] with caller-supplied per-modality limit
-    /// overrides; each replaces the spec limit and beats the env override.
+    /// Each caller-supplied override replaces the spec limit and beats the env override.
     fn validate_media_request_with_limits(
         &self,
         metadata: &ModelMetadata,
@@ -408,12 +357,8 @@ pub trait ModelProcessorSpec: Send + Sync {
         })
     }
 
-    /// Build the vision preprocessor of `modality` (image or video) from that modality's
-    /// preprocessor config. The spec that owns a model's prompt and placeholder logic also selects
-    /// its vision processors, so the two cannot disagree. A caller builds each processor once per
-    /// loaded model and reuses it across requests; a config the processor cannot serve is an
-    /// error here rather than on a request. A modality the spec does not preprocess is
-    /// [`ModelRegistryError::UnsupportedModality`].
+    /// A caller builds each processor once per loaded model and reuses it across requests; a config
+    /// the processor cannot serve is an error here rather than on a request.
     fn vision_processor(
         &self,
         _model_config: &Value,
@@ -423,12 +368,8 @@ pub trait ModelProcessorSpec: Send + Sync {
         Err(ModelRegistryError::unsupported(self.name(), modality))
     }
 
-    /// Build the audio preprocessor for this model, if it supports audio. The spec that owns the
-    /// model's prompt and placeholder logic also owns its audio processor factory, so there is no
-    /// separate registry to keep in sync. Audio-less specs use the default (`Ok(None)`); an audio
-    /// config the spec cannot serve is an error naming the field, never `None`. The processor is
-    /// built from the current model config because its feature shapes and quantization parameters
-    /// can be checkpoint-specific.
+    /// Audio-less specs return `Ok(None)`; an audio config the spec cannot serve is an error naming
+    /// the field, never `None`.
     fn audio_processor(
         &self,
         _model_config: &Value,
@@ -437,17 +378,14 @@ pub trait ModelProcessorSpec: Send + Sync {
         Ok(None)
     }
 
-    /// Compute per-media prompt replacement token sequences from the full preprocessed output, so
-    /// a model can extract what it needs (e.g. aspect_ratios for tile-based models), as the
-    /// reference's `_get_prompt_updates(out_mm_kwargs)` does.
+    /// The prompt replacement tokens of each image, computed from the whole preprocessed output.
     fn prompt_replacements(
         &self,
         metadata: &ModelMetadata,
         preprocessed: &PreprocessedEncoderInputs,
     ) -> RegistryResult<Vec<PromptReplacement>>;
-    /// The replacements for one modality without the media items' facts: a
-    /// hooked modality is built with no items and the default config, which
-    /// is how the stamped families fall back to their assumed timing.
+    /// The replacements for one modality without the items' facts: a hooked modality gets no items
+    /// and the default config; without hooks only images are served.
     fn prompt_replacements_for(
         &self,
         metadata: &ModelMetadata,
@@ -463,9 +401,8 @@ pub trait ModelProcessorSpec: Send + Sync {
         }
     }
 
-    /// Prompt replacements given one [`MediaItemInfo`] per media item in batch
-    /// order and the config the modality was preprocessed with; a hooked
-    /// modality receives both, the default ignores them.
+    /// The replacements for one modality given one [`MediaItemInfo`] per item in batch order and
+    /// the preprocessing config; only a hooked modality reads them.
     fn prompt_replacements_with_media(
         &self,
         metadata: &ModelMetadata,
@@ -480,21 +417,14 @@ pub trait ModelProcessorSpec: Send + Sync {
         }
     }
 
-    /// Declare how each tensor's first dimension maps to media items; keys not listed are shared
-    /// (replicated across all media items). `"pixel_values"` mirrors the reference processors'
-    /// vision kwargs and should be included when the primary encoder input differs from batched.
-    ///
-    /// This is the legacy map, read only by the default of [`Self::encoder_field_layouts_for`]:
-    /// an entry that overrides that method, or declares hooks for every modality, need not
-    /// declare it and keeps the default here, so a caller asks that method.
+    /// Legacy map read only by the default of [`Self::encoder_field_layouts_for`]; a caller asks
+    /// that method, not this one.
     fn field_layouts(&self) -> HashMap<String, FieldLayout> {
         HashMap::from([("pixel_values".to_string(), FieldLayout::Batched)])
     }
 
-    /// Declare the neutral primary/side-tensor layout contract for one modality. A hooked
-    /// modality reads its layouts from [`ModelProcessorSpec::hooks`]; otherwise the default
-    /// converts the legacy field map, so existing vision specs remain source-compatible. New
-    /// specs declare layouts in `hooks()`, not here, and keep backend-specific names at adapters.
+    /// How the encoder tensors of one modality are laid out: from its hooks, else from
+    /// [`Self::field_layouts`].
     fn encoder_field_layouts_for(&self, modality: Modality) -> EncoderFieldLayouts {
         match self.hooks(modality) {
             Some(hooks) => (hooks.layouts)(),
@@ -502,15 +432,13 @@ pub trait ModelProcessorSpec: Send + Sync {
         }
     }
 
-    /// Tensor keys that stay on the CPU (not transferred to GPU). Mirrors the serving engine's
-    /// per-model `keep_on_cpu=True` marks in `MultiModalFieldConfig`, so the router can send the
-    /// hint via gRPC and the backend need not instantiate a Python processor to ask.
+    /// Mirrors the serving engine's per-model `keep_on_cpu=True` marks in `MultiModalFieldConfig`.
     fn keep_on_cpu_keys(&self) -> Vec<String> {
         vec![]
     }
 
     /// Tensor keys that stay on the CPU for one modality: from [`ModelProcessorSpec::hooks`] for a
-    /// hooked modality, else the legacy model-wide declaration.
+    /// hooked modality, else [`Self::keep_on_cpu_keys`].
     fn keep_on_cpu_keys_for(&self, modality: Modality) -> Vec<String> {
         match self.hooks(modality) {
             Some(hooks) => hooks
@@ -522,9 +450,8 @@ pub trait ModelProcessorSpec: Send + Sync {
         }
     }
 
-    /// The engine-side name of the primary encoder input for one modality, when it is not the
-    /// HF-conventional `pixel_values` / `audio_features` (DeepSeek-V4.1's forward pops `patches`).
-    /// `None` keeps the default name; adapters consult this before naming the tensor.
+    /// The engine's name for the primary encoder input of one modality; `None` for the usual
+    /// `pixel_values` / `audio_features`.
     fn encoder_input_key_for(&self, modality: Modality) -> Option<String> {
         self.hooks(modality)
             .and_then(|hooks| hooks.encoder_input_key.map(str::to_string))
@@ -536,24 +463,20 @@ pub trait ModelProcessorSpec: Send + Sync {
         None
     }
 
-    /// [`Self::default_video_sample_fps`] given the config the video processor is built from (the
-    /// checkpoint's video processor config, else its shared one), for a family whose reference
-    /// reads the rate from it; the default ignores the config.
+    /// [`Self::default_video_sample_fps`] for a family that reads the rate from the video
+    /// processor's config; the default ignores the config.
     fn default_video_sample_fps_with(&self, _config: &PreProcessorConfig) -> Option<f64> {
         self.default_video_sample_fps()
     }
 
-    /// Where a video's sampled frames sit: evenly spread, or one per interval
-    /// from the start with the last frame kept, as the model's reference does.
+    /// Where a video's sampled frames sit: evenly spread, or one per interval from the start with
+    /// the last frame kept, as the model's reference does.
     fn video_frame_sampling(&self) -> FrameSampling {
         FrameSampling::Even
     }
 
-    /// [`Self::video_frame_sampling`] given the config the video processor is built from, for a
-    /// family whose reference reads its frame budget or grouping from it; the default ignores the
-    /// config. A family sampled by its engine's own video loader keeps that loader's constants
-    /// here: the loader reads no processor config, so a group or budget the config states reaches
-    /// the processor alone.
+    /// A family sampled by its engine's own video loader keeps that loader's constants here: the
+    /// loader reads no processor config.
     fn video_frame_sampling_with(&self, _config: &PreProcessorConfig) -> FrameSampling {
         self.video_frame_sampling()
     }
@@ -813,7 +736,6 @@ mod tests {
                 requested: 6,
             })
         );
-        // Unoverridden modalities keep the spec limit.
         assert_eq!(
             TestSpec.validate_media_request_with_limits(
                 &metadata,
@@ -949,8 +871,6 @@ mod tests {
         }
     }
 
-    /// A hooked modality is served from the table; the modalities without
-    /// hooks keep the image-only defaults the specs without a table rely on.
     #[test]
     fn hooks_drive_the_per_modality_methods_and_the_defaults_stand_without_them() {
         let tokenizer = TestTokenizer::new(&[]);
@@ -984,7 +904,6 @@ mod tests {
             spec.encoder_input_key_for(Modality::Video).as_deref(),
             Some("pixel_values_videos")
         );
-        // Without media the hook sees no items and the default config.
         let plain = spec
             .prompt_replacements_for(&metadata, &preprocessed, Modality::Video)
             .unwrap();
@@ -1003,8 +922,6 @@ mod tests {
             .unwrap();
         assert_eq!(with_media[0].tokens, [2, 2, 4]);
 
-        // The image path has no hooks: the required methods answer, as for
-        // every spec without a table.
         assert_eq!(
             spec.placeholder_token_for(&metadata, Modality::Image)
                 .unwrap(),
@@ -1064,7 +981,6 @@ mod tests {
         );
     }
 
-    /// `image_token_id` read from `config` through the registry helper.
     fn image_token_id_of(config: &Value) -> RegistryResult<TokenId> {
         let encoding = TestTokenizer::new(&[]);
         ModelMetadata {
@@ -1075,8 +991,6 @@ mod tests {
         .config_token_id("image_token_id")
     }
 
-    /// The error a present but unusable `image_token_id` produces, its reason
-    /// returned for the caller's assertion on the value it names.
     fn invalid_image_token_id_reason(config: &Value) -> String {
         match image_token_id_of(config).unwrap_err() {
             ModelRegistryError::InvalidConfigField { field, reason } => {
@@ -1087,8 +1001,6 @@ mod tests {
         }
     }
 
-    /// A null id is an attribute the checkpoint never set, as a hub config
-    /// writes it: the error an absent field gives, naming the field to add.
     #[test]
     fn a_null_token_id_is_missing_not_invalid() {
         assert_eq!(

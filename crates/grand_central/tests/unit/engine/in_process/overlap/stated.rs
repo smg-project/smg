@@ -1,12 +1,5 @@
-//! What a pick states of its first target: its worker's entry of a column its
-//! host filled or of the rows its host named, a tree's match in tokens or in
-//! chars and a miss of it, a count by the document's block, and a profile that
-//! reads no affinity, whose pick states nothing.
-
 use super::*;
 
-/// A pick states its worker's entry of a host-filled column: the larger of its two readings
-/// (the index's on a tie), a miss where the entry is empty or the column ends before the row.
 #[test]
 fn a_pick_states_its_workers_entry_of_a_column_its_host_filled() {
     let (affinity, host, _) = hosted(true);
@@ -26,7 +19,6 @@ fn a_pick_states_its_workers_entry_of_a_column_its_host_filled() {
     assert_eq!(bed.states(&facts, 2), holds(4, 4, OverlapSource::Predictor));
     assert_eq!(bed.states(&facts, 3), holds(2, 4, OverlapSource::Index));
     assert_eq!(bed.states(&facts, 0), holds(0, 4, OverlapSource::None));
-    // A row past a shorter column holds nothing, as a row no host named.
     let short = RequestFacts {
         affinity: &column[..3],
         ..facts
@@ -36,8 +28,6 @@ fn a_pick_states_its_workers_entry_of_a_column_its_host_filled() {
     assert!(bed.pool.table.load().is_none(), "no table is read");
 }
 
-/// A pick states its worker's entry of the rows its host named, by what the row holds; a row
-/// not named is a miss of the request's blocks.
 #[test]
 fn a_pick_states_its_workers_entry_of_the_rows_its_host_named() {
     let (affinity, host, _) = hosted(true);
@@ -73,8 +63,6 @@ fn a_pick_states_its_workers_entry_of_the_rows_its_host_named() {
     assert_eq!(host.asked.load(Ordering::Relaxed), 0, "no index is asked");
 }
 
-/// A pick that is no holder of the match states a miss, whatever the match holds for another
-/// worker; the classic policy observes the match's share whoever was chosen (`log_tree_decision`).
 #[test]
 fn a_pick_that_is_no_holder_of_a_trees_match_states_a_miss() {
     let (affinity, _tree) = lending(false);
@@ -83,17 +71,13 @@ fn a_pick_that_is_no_holder_of_a_trees_match_states_a_miss() {
     let miss = holds(0, 4, OverlapSource::None);
     assert_eq!(stated_in_tree(&bed, &asked, 1), miss);
     assert_eq!(bed.keyed(&asked, 0, None), [(1, 0, 4)]);
-    // The match names the first worker alone, and the pick is the second.
     assert_eq!(stated_in_tree(&bed, &asked, 2), miss);
-    // The descent wrote the prompt for the second too: both hold it now.
     assert_eq!(bed.keyed(&asked, 0, None), [(1, 0, 4), (2, 0, 4)]);
     let sent = holds(64, 64, OverlapSource::Tree);
     assert_eq!(stated_in_tree(&bed, &asked, 2), sent);
     assert_eq!(stated_in_tree(&bed, &asked, 1), sent);
 }
 
-/// A match under one block names its workers and states its tokens unrounded to a block, as the
-/// classic policy does (`select_worker_with_tokens`, `select_matched_candidate`).
 #[test]
 fn a_trees_match_under_one_block_names_its_workers_and_states_the_match() {
     const PAGE: usize = 4;
@@ -104,7 +88,6 @@ fn a_trees_match_under_one_block_names_its_workers_and_states_the_match() {
         stated_in_tree(&bed, &asked, 1),
         holds(0, 4, OverlapSource::None)
     );
-    // Eight tokens of the prompt held, and then another prompt's.
     let mut branch = asked[..2 * PAGE].to_vec();
     branch.extend(tokens(5_000, 4).into_iter().skip(2 * PAGE));
     let named = bed.keyed_whole(&branch, 0, None);
@@ -114,8 +97,6 @@ fn a_trees_match_under_one_block_names_its_workers_and_states_the_match() {
         stated_in_tree(&bed, &branch, 1),
         holds(8, 64, OverlapSource::Tree)
     );
-    // Three whole pages, and under one block. The tree holds them for the
-    // first worker, and the pick is another.
     let short = &asked[..3 * PAGE];
     let none = holds(0, 1, OverlapSource::None);
     assert_eq!(stated_in_tree(&bed, short, 3), none);
@@ -125,14 +106,11 @@ fn a_trees_match_under_one_block_names_its_workers_and_states_the_match() {
         .is_some_and(|&held| held >= short.len()));
     let whole = holds(12, 12, OverlapSource::Tree);
     assert_eq!(stated_in_tree(&bed, short, 3), whole);
-    // A prompt the tree holds nothing of carries a match of nothing and names nobody.
     let named = bed.keyed_whole(&tokens(9_000, 4), 0, None);
     assert!(named.holders.is_empty());
     assert_eq!(named.tree, Some(TreeMatch::new(0, 64)));
 }
 
-/// A string tree's match is carried in UTF-8 bytes, the marker in neither count, no count
-/// rounded to a window; agrees with `TEXT_BYTES_PER_TOKEN` and `select_worker_with_text`.
 #[test]
 fn a_string_trees_match_is_carried_in_bytes_behind_the_marker() {
     let (affinity, _tree) = lending_text(false);
@@ -186,8 +164,6 @@ fn a_string_trees_match_is_carried_in_bytes_behind_the_marker() {
     assert_eq!(named.tree, Some(TreeMatch::new(90, 120)));
 }
 
-/// A holder the sample's draw leaves out states a miss though the tree holds the prompt for it;
-/// the classic policy counts every tenant of the match (`log_tree_decision`).
 #[test]
 fn a_holder_the_samples_draw_leaves_out_states_a_miss() {
     let (affinity, _tree) = lending(false);
@@ -235,8 +211,6 @@ fn a_holder_the_samples_draw_leaves_out_states_a_miss() {
     assert!(named_picks > 0 && left_out > 0, "both kinds were picked");
 }
 
-/// A miss inside a tree is counted by the document's block size where the request states tokens
-/// and no hashes; once the tree holds the prompt, a pick states the match's tokens instead.
 #[test]
 fn a_tree_pick_of_a_request_with_no_hashes_is_counted_by_the_documents_block() {
     let (affinity, _tree) = lending(false);
@@ -257,8 +231,6 @@ fn a_tree_pick_of_a_request_with_no_hashes_is_counted_by_the_documents_block() {
     assert_eq!(bed.stated(&facts, Some(key()), answer), sent);
 }
 
-/// A decision whose profile reads no affinity states nothing, whatever its host fed and even if it
-/// lends a token tree; where another model's profile reads it, only that model's pick states.
 #[test]
 fn a_profile_that_reads_no_affinity_states_nothing() {
     let asked = prompt(1_000, 4);
@@ -283,7 +255,6 @@ fn a_profile_that_reads_no_affinity_states_nothing() {
         tree.get_tenant_token_counts().is_empty(),
         "nothing is written"
     );
-    // Only one model's profile reads affinity.
     let mut document = PolicySpec::preset("least_load").expect("the preset");
     let reader = PolicySpec::preset("cache_aware").expect("the preset");
     let mut binding = reader.bindings[0].clone();

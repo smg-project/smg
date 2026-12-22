@@ -91,7 +91,6 @@ fn dropping_any_one_cost_term_or_using_active_kv_changes_the_winner() -> Result<
             [net + kv, net + active, net, kv + local, queue + kv],
         );
     }
-    // Full price, active KV instead, then dropping KV, queue depth or credit.
     assert_eq!(
         costs,
         HashMap::from([
@@ -103,14 +102,12 @@ fn dropping_any_one_cost_term_or_using_active_kv_changes_the_winner() -> Result<
     Ok(())
 }
 
-/// The runner's tolerance on a metric's value (`SAME` in `src/metrics.rs`).
+/// Equals `SAME` in `src/metrics.rs`.
 const RUNNER_TOLERANCE: f64 = 1e-9;
 
-/// No report the engine may still hold in a newly stated one's place meets a load-limit wait.
 #[test]
 fn each_load_limit_wait_holds_only_on_every_newly_stated_report() -> Result<()> {
-    // The load field each metric sums, and what a worker reports of it before
-    // its first statement: idle, or with its one setup request running.
+    // What a worker reports before its first statement: idle, or its one setup request running.
     let summed: &[(&str, &str, &[u64])] = &[
         ("load.running", "num_running_reqs", &[0, 1]),
         ("load.queued", "num_waiting_reqs", &[0]),
@@ -158,7 +155,6 @@ fn each_load_limit_wait_holds_only_on_every_newly_stated_report() -> Result<()> 
                     if (reads - is).abs() > RUNNER_TOLERANCE {
                         faults.push(format!("{name}: {is} is no sum of {sum}"));
                     }
-                    // Each sum the engine may read, and whether it holds an earlier report.
                     let mut readable = vec![(sum, false)];
                     for (worker, values) in &earlier {
                         let now = stated[worker];

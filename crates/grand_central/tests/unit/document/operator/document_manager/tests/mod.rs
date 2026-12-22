@@ -25,7 +25,6 @@ impl DocumentManager {
     }
 }
 
-/// The door's two locks, for a case in another module.
 #[cfg(feature = "controller")]
 impl DocumentManager {
     pub(crate) fn applying_lock(&self) -> &Mutex<Option<SpecStore>> {
@@ -45,7 +44,6 @@ fn applied(applied: u64, rejected: u64) -> ApplyCounts {
     ApplyCounts { applied, rejected }
 }
 
-/// What an enforce of `document` with no guard, as YAML, ran.
 fn enforce(
     generations: &DocumentManager,
     document: impl Into<Vec<u8>>,
@@ -56,7 +54,6 @@ fn enforce(
         .ran
 }
 
-/// A door with a spec store bound over a new, empty directory.
 fn stored() -> (tempfile::TempDir, Arc<MemoryStore>, Arc<DocumentManager>) {
     let dir = tempfile::tempdir().expect("a temp dir");
     let (store, generations) = generations();
@@ -64,7 +61,6 @@ fn stored() -> (tempfile::TempDir, Arc<MemoryStore>, Arc<DocumentManager>) {
     (dir, store, Arc::new(generations))
 }
 
-/// Binds the directory at `dir` as the door's source, as a start does.
 fn bind(generations: &DocumentManager, dir: &Path) {
     let opened = SpecStore::open(dir.to_owned()).expect("the directory opens");
     generations
@@ -72,7 +68,6 @@ fn bind(generations: &DocumentManager, dir: &Path) {
         .expect("the store binds");
 }
 
-/// `document` applied as YAML.
 fn yaml(
     generations: &DocumentManager,
     document: impl Into<Vec<u8>>,
@@ -88,8 +83,6 @@ fn generations() -> (Arc<MemoryStore>, DocumentManager) {
     )
 }
 
-/// A document of engine families alone, applied through the door, builds lists that hold the family
-/// named and leave another outside; they name no zone, so no zone is outside them.
 #[test]
 fn a_document_applied_through_the_door_stands_with_its_lists() {
     let (store, generations) = generations();
@@ -101,8 +94,6 @@ fn a_document_applied_through_the_door_stands_with_its_lists() {
     assert_eq!(outside("beta"), (true, false));
 }
 
-/// The writer that applies mints the number: a document with no line
-/// starts as generation 1, and a changed one is the next.
 #[test]
 fn a_document_with_no_line_starts_as_generation_one_and_a_changed_one_is_the_next() {
     let (store, generations) = generations();
@@ -117,8 +108,6 @@ fn a_document_with_no_line_starts_as_generation_one_and_a_changed_one_is_the_nex
     assert_eq!((standing(&store).0, generations.generation()), (2, 2));
 }
 
-/// A written line above the standing one is admitted as written (the standing document included);
-/// a lower one is refused by naming the standing one, and the running generation stays.
 #[test]
 fn a_written_line_is_a_claim_the_entry_checks() {
     let (store, generations) = generations();
@@ -149,8 +138,6 @@ fn a_written_line_is_a_claim_the_entry_checks() {
     );
 }
 
-/// One number never names two documents: a changed document under the standing line is refused
-/// by name, and the running generation with its document stays.
 #[test]
 fn a_changed_document_under_the_standing_line_is_refused_by_name_and_the_running_one_stays() {
     let (store, generations) = generations();
@@ -187,8 +174,6 @@ fn a_changed_document_under_the_standing_line_is_refused_by_name_and_the_running
     assert_eq!((answer.generation, answer.document), (3, first));
 }
 
-/// A file that changed its form alone (JSON for YAML, key order, a comment, the standing line
-/// written out) is no change: nothing is applied, and the bytes held stay the applied ones.
 #[test]
 fn a_document_that_only_changed_its_form_is_no_change() {
     let (store, generations) = generations();
@@ -213,8 +198,6 @@ fn a_document_that_only_changed_its_form_is_no_change() {
     assert_eq!(answer.document, LEAST_LOAD.as_bytes());
 }
 
-/// The apply counter by result: a new generation counts as applied, a refusal as rejected (once),
-/// and the standing document again as neither.
 #[test]
 fn the_counts_follow_the_outcomes() {
     let (_store, generations) = generations();
@@ -240,8 +223,6 @@ fn the_counts_follow_the_outcomes() {
     assert_eq!(generations.apply_counts(), counts(2, 1));
 }
 
-/// A source that finds its document running already (a controller built in code handed it to the
-/// store) applies nothing and holds its bytes, so the read call answers the standing generation.
 #[test]
 fn a_source_that_finds_its_document_running_holds_its_bytes() {
     let (store, generations) = generations();
@@ -260,8 +241,6 @@ fn a_source_that_finds_its_document_running_holds_its_bytes() {
     let answer = generations.document(0).expect("the standing document");
     assert_eq!((answer.generation, answer.document), (5, LEAST_LOAD.into()));
 
-    // The same over older held bytes: a second writer of the store runs another document, and the
-    // source that then hands that document over holds its bytes in place of the older one's.
     let mut next: PolicySpec = serde_yaml::from_str(RANDOM).expect("a document");
     next.generation = 6;
     store
@@ -272,8 +251,6 @@ fn a_source_that_finds_its_document_running_holds_its_bytes() {
     assert_eq!((answer.generation, answer.document), (6, RANDOM.into()));
 }
 
-/// At the last number there is no next one: a document that writes no line is refused by that, and
-/// the entry refuses a line below the standing one by name. A refusal leaves the held bytes.
 #[test]
 fn a_mint_at_the_last_number_is_refused_by_name_and_the_held_bytes_stay() {
     let (store, generations) = generations();
@@ -297,8 +274,6 @@ fn a_mint_at_the_last_number_is_refused_by_name_and_the_held_bytes_stay() {
     assert_eq!(answer.document, last);
 }
 
-/// Where no number is left, a pass is refused for want of one only where its document runs under a
-/// new number: the standing document again and a document that runs nowhere take none.
 #[test]
 fn at_the_last_number_only_a_document_that_runs_under_a_new_one_is_refused() {
     let catalog = stock();
@@ -312,8 +287,6 @@ fn at_the_last_number_only_a_document_that_runs_under_a_new_one_is_refused() {
     let (stands, other) = (digest_of(RANDOM), digest_of(LEAST_LOAD));
     let none_left = || Err(SpecRejected::NoNumberLeft { taken: u64::MAX });
     let (run, read) = (Purpose::Run, Purpose::Read);
-    // The standing number, the document, how its line is read, the purpose, and whether the pass
-    // answers the standing document again, a document under its digest, or a refusal.
     let cases = [
         (u64::MAX, RANDOM, Line::Next, run, Ok(None)),
         (u64::MAX, LEAST_LOAD, Line::Next, run, none_left()),
@@ -341,8 +314,6 @@ fn at_the_last_number_only_a_document_that_runs_under_a_new_one_is_refused() {
     }
 }
 
-/// The held document is answered only while its generation stands: once another writer's generation
-/// runs it is not answered under its own number either, and the refusal names the three numbers.
 #[test]
 fn a_held_document_is_answered_only_while_its_generation_stands() {
     let (store, generations) = generations();
@@ -367,8 +338,6 @@ fn a_held_document_is_answered_only_while_its_generation_stands() {
     }
 }
 
-/// A document that faults its own pass does not run: the door holds the panic, refuses the document
-/// by the panic's message, keeps the running generation and its bytes, and stays open.
 #[test]
 fn a_document_that_faults_its_pass_is_refused_by_name() {
     let store = Arc::new(MemoryStore::new());
@@ -393,11 +362,8 @@ fn a_document_that_faults_its_pass_is_refused_by_name() {
     );
 }
 
-/// A panic's payload is the document's too: one whose own drop panics is freed under a catch of its
-/// own, once its text is read, and the door refuses the document as it does any fault.
 #[test]
 fn a_fault_whose_payload_faults_at_its_drop_is_held() {
-    /// A payload that panics when it is dropped.
     struct Bomb;
     impl Drop for Bomb {
         fn drop(&mut self) {
@@ -438,8 +404,6 @@ fn a_fault_whose_payload_faults_at_its_drop_is_held() {
     );
 }
 
-/// A fault is told by its panic's message, a literal or a formatted
-/// one; a panic that carries no text is told as one.
 #[test]
 fn a_fault_is_told_by_its_message() {
     let told = |fault: Box<dyn Any + Send>| fault_text(fault.as_ref());
@@ -451,13 +415,10 @@ fn a_fault_is_told_by_its_message() {
     assert_eq!(told(Box::new(7_u8)), "a panic with no message");
 }
 
-/// A reader waits on no pass: while a document is validated the read
-/// call answers the standing document.
 #[test]
 fn a_read_during_an_apply_waits_on_no_validation() {
     static ENTERED: AtomicBool = AtomicBool::new(false);
     static RELEASED: AtomicBool = AtomicBool::new(false);
-    /// Until `flag` turns, ten seconds at the most.
     fn until(flag: &AtomicBool, never: &str) {
         for _ in 0..10_000 {
             if flag.load(Ordering::SeqCst) {
@@ -507,11 +468,9 @@ fn a_read_during_an_apply_waits_on_no_validation() {
 }
 
 /// An apply calls the store's entry with the document's lock held, so no reader finds the new
-/// number beside the old document. A filter in the generation the entry lets go notes, at its
-/// end, whether the lock was held.
+/// number beside the old document.
 #[test]
 fn the_stores_entry_is_called_under_the_documents_lock() {
-    /// Keeps every worker, and tells at its end how it found the lock.
     #[derive(Debug)]
     struct LetGo {
         door: Arc<OnceLock<Weak<DocumentManager>>>,
@@ -553,8 +512,6 @@ fn the_stores_entry_is_called_under_the_documents_lock() {
     let generations = Arc::new(DocumentManager::new(store, Arc::new(stages), Vec::new()));
     door.set(Arc::downgrade(&generations)).expect("set once");
 
-    // The store keeps the generation before the standing one: the third
-    // apply lets the first go.
     for (number, pick) in (1..).zip(["random", "round-robin", "best"]) {
         let document = format!(
             "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [let-go]\n    pick: {pick}\n"
@@ -567,9 +524,6 @@ fn the_stores_entry_is_called_under_the_documents_lock() {
     assert_eq!(*found.lock(), [true], "the first generation's end");
 }
 
-/// The validator's word comes before the digest's: the standing document with `kind: PolicySpec`
-/// added is refused by name, under no line and under the standing one; where no bytes are held
-/// yet, the refused ones are not kept.
 #[test]
 fn a_document_the_validator_refuses_is_refused_though_its_digest_stands() {
     let kind = || SpecRejected::Invalid(SpecError::Kind("PolicySpec".to_owned()));
@@ -589,8 +543,6 @@ fn a_document_the_validator_refuses_is_refused_though_its_digest_stands() {
         assert_eq!(answer.document, LEAST_LOAD.as_bytes());
     }
 
-    // A store that runs the document already, no bytes of it held: the
-    // refused ones are not the read call's.
     let (store, generations) = generations();
     let mut running: PolicySpec = serde_yaml::from_str(LEAST_LOAD).expect("a document");
     running.generation = 5;
@@ -601,8 +553,6 @@ fn a_document_the_validator_refuses_is_refused_though_its_digest_stands() {
     assert!(!generations.bound());
 }
 
-/// A later document the validator or the parser refuses is rejected
-/// whole, and the running generation stays.
 #[test]
 fn an_invalid_document_is_rejected_whole_and_the_running_generation_stays() {
     let (store, generations) = generations();
@@ -635,8 +585,6 @@ fn an_invalid_document_is_rejected_whole_and_the_running_generation_stays() {
     assert_eq!(standing(&store), running);
 }
 
-/// The bytes do not bound what a YAML document reads as: an alias reads as its anchor's value at
-/// each use. Each case is refused unbuilt, by what a size-bound document may build or read as.
 #[test]
 fn a_yaml_document_builds_no_more_than_the_size_bound_may() {
     let refused = |document: String, bound: &str| {
@@ -652,16 +600,13 @@ fn a_yaml_document_builds_no_more_than_the_size_bound_may() {
         }
         assert_eq!(standing(&store).0, 0);
     };
-    // 390 aliases of a 390-number list: 153 thousand values in some 5,000 bytes.
     let numbers = vec!["1"; 390].join(", ");
     let aliases = vec!["*numbers"; 390].join(", ");
     refused(
         format!("{LEAST_LOAD}x: &numbers [{numbers}]\ny: [{aliases}]\n"),
         PAST_BUILT,
     );
-    // 2,048 aliases of an 8,192-byte text: sixteen mebibytes of text in 16,515 bytes.
     refused(long_text_under_aliases(8_192, 2_048), PAST_TEXT);
-    // 20,967 aliases of a nest of 100 one-item lists: two million lists in a bound-size file.
     let nest = format!("{}x{}", "[".repeat(100), "]".repeat(100));
     let aliases = vec!["*nest"; 20_967].join(",");
     let nested = format!("{LEAST_LOAD}zz:\n  a: &nest {nest}\n  b: [{aliases}]\n");
@@ -669,8 +614,6 @@ fn a_yaml_document_builds_no_more_than_the_size_bound_may() {
     let at_the_bound = String::from_utf8(padded(&nested, bound)).expect("text");
     refused(at_the_bound, PAST_BUILT);
 
-    // Under the bound an alias reads as its anchor's value: the three profiles reach the validator,
-    // which refuses them for its own reason.
     let shared = "apiVersion: smg.policy/v1\nprofiles:\n  default: {filter: &names [healthy, not-tried], pick: random}\n  p1: {filter: *names, pick: random}\n  p2: {filter: *names, pick: random}\n";
     let (_store, generations) = generations();
     assert_eq!(
@@ -679,8 +622,6 @@ fn a_yaml_document_builds_no_more_than_the_size_bound_may() {
     );
 }
 
-/// The bounds are the size bound's, whatever a file's own size, so a small file that shares one
-/// profile among its names by alias runs as it does written out.
 #[test]
 fn a_small_file_that_shares_a_profile_by_alias_runs_as_written_out() {
     const FILTERS: [&str; 5] = [
@@ -732,8 +673,6 @@ fn a_small_file_that_shares_a_profile_by_alias_runs_as_written_out() {
     }
 }
 
-/// A field the reader refuses is named by its path, and text that looks
-/// like a number is no text until it is quoted, as in JSON.
 #[test]
 fn a_field_the_reader_refuses_is_named_by_its_path() {
     let (_store, generations) = generations();
@@ -759,8 +698,6 @@ fn a_field_the_reader_refuses_is_named_by_its_path() {
     );
 }
 
-/// A reader's refusal names the field the typed read refused, in a YAML document as in a JSON one,
-/// and no field where the refusal is about the document as a whole.
 #[test]
 fn a_readers_refusal_names_the_field_it_refused() {
     let (_store, generations) = generations();
@@ -778,13 +715,9 @@ fn a_readers_refusal_names_the_field_it_refused() {
     assert_eq!(path(json, Format::Json), "profiles.default.pick");
     assert_eq!(path("profiles: [", Format::Yaml), "");
     assert_eq!(path("7", Format::Json), "");
-    // No values, and a key written twice: the refusal is the read of
-    // the values' own, about the document.
     assert_eq!(path("{", Format::Json), "");
     let twice = r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"random"},"p":{"pick":"random"}}}"#;
     assert_eq!(path(twice, Format::Json), "");
-    // A key the root does not know, and one it wants, by their own
-    // names: the document that wants a key has no name of its own.
     let unknown = format!("{LEAST_LOAD}colour: blue\n");
     assert_eq!(path(&unknown, Format::Yaml), "colour");
     assert_eq!(path("profiles: {}\n", Format::Yaml), "apiVersion");
@@ -792,12 +725,10 @@ fn a_readers_refusal_names_the_field_it_refused() {
     assert_eq!(path(unknown, Format::Json), "colour");
     let missing = r#"{"apiVersion":"smg.policy/v1"}"#;
     assert_eq!(path(missing, Format::Json), "profiles");
-    // A key a nested map wants is joined to the map's own path.
     let nested = r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{}}}"#;
     assert_eq!(path(nested, Format::Json), "profiles.p.pick");
 }
 
-/// Scores every worker alike, by state the lifecycle's calls keep.
 #[derive(Debug)]
 struct Kept;
 
@@ -824,8 +755,6 @@ impl crate::engine::Scorer for Kept {
     }
 }
 
-/// A dry run answers by the host's own catalog, as an apply does: in a build of a host that
-/// states no request's tenant, both refuse a canary by tenants, by its path.
 #[test]
 fn a_dry_run_answers_by_the_hosts_catalog_as_an_apply_does() {
     let mut stages = StageRegistry::builtin();
@@ -849,7 +778,6 @@ fn a_dry_run_answers_by_the_hosts_catalog_as_an_apply_does() {
         "{refused}"
     );
     assert_eq!(yaml(&generations, canary), Err(refused));
-    // Both take a stage in need of the lifecycle's calls, under one number.
     let kept: &[u8] =
         b"apiVersion: smg.policy/v1\nprofiles:\n  default:\n    score: [kept]\n    pick: best\n";
     let would = generations
@@ -865,8 +793,6 @@ fn a_dry_run_answers_by_the_hosts_catalog_as_an_apply_does() {
     );
 }
 
-/// A host's judge ([`StageRegistry::judged_by`]) is asked ahead of the validator by an apply and
-/// a dry run: each refuses what the judge refuses, in its words; only the apply counts its refusal.
 #[test]
 fn a_hosts_judge_refuses_at_an_apply_and_at_a_dry_run_in_its_words() {
     fn refusal() -> SpecError {
@@ -876,7 +802,6 @@ fn a_hosts_judge_refuses_at_an_apply_and_at_a_dry_run_in_its_words() {
             reason: "a picker this host runs",
         }
     }
-    // A host that runs no picker at random.
     let judge = |document: &PolicySpec| {
         let mut profiles = document.profiles.values();
         if profiles.any(|profile| profile.pick == "random".into()) {
@@ -903,8 +828,6 @@ fn a_hosts_judge_refuses_at_an_apply_and_at_a_dry_run_in_its_words() {
     assert_eq!(standing(&store), running);
 }
 
-/// A dry run refuses what an apply would, by the same name, and names each refusal's field but
-/// the last two (a non-document, one over the bound): they are about the document as a whole.
 #[test]
 fn a_dry_run_refuses_what_an_apply_would_by_the_same_name() {
     let (_store, generations) = generations();
@@ -956,8 +879,6 @@ fn a_dry_run_refuses_what_an_apply_would_by_the_same_name() {
     );
 }
 
-/// A document one byte over the bound is refused by its size, before any of it is parsed; one of
-/// exactly that size runs.
 #[test]
 fn a_document_over_the_bound_is_refused_by_its_size() {
     let (store, generations) = generations();
@@ -979,8 +900,6 @@ fn a_document_over_the_bound_is_refused_by_its_size() {
     );
 }
 
-/// The mint and the entry are one critical section: documents applied from several threads at once
-/// each take a number of their own, in a row, and none is refused for a number another took.
 #[test]
 fn applies_from_several_threads_each_mint_a_number_of_their_own() {
     const WRITERS: u64 = 8;
@@ -1008,8 +927,6 @@ fn applies_from_several_threads_each_mint_a_number_of_their_own() {
     assert_eq!(standing(&store).0, WRITERS);
 }
 
-/// An enforce on a door no store was bound to persists nowhere: it is
-/// refused by name, counted, and nothing is applied.
 #[test]
 fn an_enforce_with_no_store_bound_is_refused_and_nothing_applied() {
     let (store, generations) = generations();
@@ -1070,8 +987,6 @@ fn a_publication_that_waits_keeps_the_document_counts_and_log_as_they_were() {
     assert_eq!(logs.text(), "");
 }
 
-/// The pass is told between the two admission checks, before publication, under the apply lock
-/// alone; the standing number after the second check and publication, under both locks.
 #[test]
 fn an_applys_two_notices_run_under_the_doors_locks_in_their_order() {
     use std::cell::{Cell, RefCell};
@@ -1080,9 +995,8 @@ fn an_applys_two_notices_run_under_the_doors_locks_in_their_order() {
     let admissions = Cell::new(0);
     let lands = Cell::new(true);
     let told = RefCell::new(Vec::new());
-    // What a notice finds where it runs: whether the apply lock and the document lock are held, the
-    // admission checks asked so far, and the store's number. A standing notice adds the number it
-    // was handed (the published one), and whether the digest it was handed is the store's.
+    // A standing notice also records the number it was handed (the published one), and whether
+    // the digest it was handed is the store's.
     let found = |notice, handed: Option<(u64, Digest)>| {
         let locks = (
             door.applying.try_lock().is_none(),
@@ -1093,8 +1007,6 @@ fn an_applys_two_notices_run_under_the_doors_locks_in_their_order() {
         told.borrow_mut()
             .push((notice, locks, admissions.get(), number, handed));
     };
-    // An apply whose admission check answers at its `waits`-th asking, and admits at every asking
-    // where that is 0. Its publication lands where `lands` says so.
     let apply = |document: &str, waits: u32| {
         admissions.set(0);
         door.apply_notifying(
@@ -1116,11 +1028,6 @@ fn an_applys_two_notices_run_under_the_doors_locks_in_their_order() {
         )
     };
 
-    // The standing document again publishes nothing and is told the same way, with the number
-    // the apply read at its start. A document that does not pass is told as no pass and has no
-    // standing number; nor has a publication that does not land. An admission check that answers
-    // ends the apply where it stands: the first ahead of both notices, the second behind the
-    // pass's alone.
     assert_eq!(apply(LEAST_LOAD, 0), Ok(ApplyOutcome::Generation(1)));
     let first = [
         ("pass", (true, false), 1, 0, None),
@@ -1154,9 +1061,6 @@ fn an_applys_two_notices_run_under_the_doors_locks_in_their_order() {
     );
 }
 
-/// A followed generation enters through the turn that holds the apply lock from ahead of its pass:
-/// its entry publishes, then tells its number once under both locks; the turn's end lets the apply
-/// lock go.
 #[cfg(feature = "controller")]
 #[test]
 fn a_followed_generations_entry_tells_its_number_under_both_locks() {
@@ -1211,8 +1115,6 @@ fn the_same_document_is_refused_only_by_a_host_that_denies_its_header() {
     );
 }
 
-/// A dry run against a handed-in standing generation answers as the door's own does where no spec
-/// store is bound, for each document below, with no guard, the standing digest and another.
 #[test]
 fn a_dry_run_against_a_handed_generation_answers_as_a_door_with_no_spec_store() {
     let store = Arc::new(MemoryStore::new());
@@ -1258,7 +1160,6 @@ fn a_dry_run_against_a_handed_generation_answers_as_a_door_with_no_spec_store() 
         }
     }
 
-    // The answers are a dry run's own, not one refusal told ten times.
     let again = handed(&digest, LEAST_LOAD.as_bytes()).expect("the standing digest");
     assert_eq!(again.would_run.map(|(number, _)| number), Ok(5));
     let next = handed("", RANDOM.as_bytes()).expect("no guard");
@@ -1278,8 +1179,6 @@ fn a_dry_run_against_a_handed_generation_answers_as_a_door_with_no_spec_store() 
     );
 }
 
-/// A JSON document of `bytes` at the most whose last binding writes its
-/// profile as a list: the typed read refuses it there, at its end.
 fn refused_json_of(bytes: usize) -> Vec<u8> {
     let mut text = String::from(
         r#"{"apiVersion":"smg.policy/v1","profiles":{"default":{"pick":"random"}},"bindings":["#,
@@ -1297,8 +1196,6 @@ fn refused_json_of(bytes: usize) -> Vec<u8> {
     text.into_bytes()
 }
 
-/// The Numbers table's apply rows: one apply (parse, digest, validate,
-/// the store's entry) by the document's size, up to the bound.
 #[test]
 #[ignore = "a measurement for the Numbers table, run by name"]
 fn an_applys_time_by_the_documents_size() {
@@ -1326,8 +1223,6 @@ fn an_applys_time_by_the_documents_size() {
         )
         .expect("stdout");
     }
-    // A file its aliases multiply past the bound: the time to the
-    // refusal, by the file's size.
     for (text, aliases) in [(2_048, 512), (8_192, 2_048), (65_536, 16_000)] {
         let document = long_text_under_aliases(text, aliases);
         let mut micros = Vec::with_capacity(ROUNDS);
@@ -1352,8 +1247,6 @@ fn an_applys_time_by_the_documents_size() {
         )
         .expect("stdout");
     }
-    // A JSON document the typed read refuses at its last binding is read as one that runs is: into
-    // values, then by the typed read of those. The time to that refusal, by its size.
     for size in [2 << 10, 64 << 10, bound - 128] {
         let document = refused_json_of(size);
         let mut micros = Vec::with_capacity(ROUNDS);
@@ -1378,8 +1271,6 @@ fn an_applys_time_by_the_documents_size() {
         )
         .expect("stdout");
     }
-    // The heaviest file the search finds: the time of its pass, which
-    // ends at the validator's refusal with the document built.
     #[cfg(target_os = "linux")]
     {
         let (document, names) = search::heaviest_file();
@@ -1407,9 +1298,6 @@ fn an_applys_time_by_the_documents_size() {
     }
 }
 
-/// The Numbers table's enforce rows: one enforce under a spec store (parse, digest, validate, file
-/// written and synced, entry) by size, up to the bound. The directory is the process's temporary
-/// one: point it at a disk for a row that syncs.
 #[test]
 #[ignore = "a measurement for the Numbers table, run by name"]
 fn an_enforces_time_by_the_documents_size() {
@@ -1420,6 +1308,7 @@ fn an_enforces_time_by_the_documents_size() {
         let (document, bindings) = document_of(size);
         let mut micros = Vec::with_capacity(ROUNDS);
         for _ in 0..ROUNDS {
+            // The store sits in the temp directory: point TMPDIR at a disk for a row that syncs.
             let (_dir, _store, generations) = stored();
             let document = document.clone();
             let began = Instant::now();

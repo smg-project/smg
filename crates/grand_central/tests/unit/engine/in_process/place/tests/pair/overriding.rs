@@ -1,12 +1,6 @@
-//! With `override: allowed`, a nonempty name must be valid for both sides, even if one side
-//! already uses that profile. The engine declines under `PROFILE_OVERRIDE` if the binding
-//! rejects the name or a separate spec is needed and the name has no number for `decode_again`.
-//! An empty name or a locked binding (the default) gives the same choice as `place` and
-//! keeps no name. A locked binding also ignores a name kept under an earlier spec.
-//!
-//! Both `place_overriding` and `decode_again` must read each list under the active spec
-//! before a separate override spec. That leaves the active entry first in a fresh cell
-//! so `place` finds it in one comparison.
+//! With `override: allowed`, a nonempty name must be valid for both sides; the engine declines
+//! under `PROFILE_OVERRIDE` if the binding rejects it or a separate spec needs a number the name
+//! lacks.
 
 use super::*;
 use crate::engine::decision::PROFILE_OVERRIDE;
@@ -18,7 +12,6 @@ const DECLINED: Unplaced = Unplaced::Shed {
     side: None,
 };
 
-/// `shade` duplicates `first` for the shadow case. `sticky` delegates to the sessions rule.
 fn spec(binding: &str) -> PolicySpec {
     let text = format!(
         r#"{{
@@ -54,7 +47,6 @@ fn labels(placement: &Placement<'_>) -> (&'static str, Option<&'static str>) {
 const FIRST_ALLOWED: &str =
     r#""profile": { "prefill": "first", "decode": "first" }, "override": "allowed""#;
 
-/// Picks must match a binding with `turns` on both sides. Plain calls take no turn here.
 #[test]
 fn a_pair_that_names_a_profile_is_decided_by_it_on_both_sides() {
     let allowed = engine(FIRST_ALLOWED);
@@ -115,7 +107,6 @@ fn a_pair_that_names_one_sides_profile_is_decided_by_it_on_both_sides() {
     assert!(moved(&turned_prefills), "{turned_prefills:?}: by the name");
 }
 
-/// A match on both sides uses the active spec and keeps the name if allowed and numbered.
 #[test]
 fn a_name_both_sides_already_hold_names_nothing() {
     let sides = r#""profile": { "prefill": "turns", "decode": "turns" }"#;
@@ -162,15 +153,17 @@ fn a_name_both_sides_already_hold_names_nothing() {
     }
 }
 
-/// The validator rejects the shadow as a live override. `sticky` needs sessions on both sides.
 #[test]
 fn a_name_the_pairs_binding_cannot_take_declines_the_request() {
     let ruled = |sides: &str| {
         let mut document = spec(&format!(
             r#"{FIRST_ALLOWED}, "shadow": {{ "prefill": "shade" }}, "sessions": "sticky""#
         ));
-        let rule =
-            format!(r#"{{ "sticky_header": "x-session-id", "inflight_cap": 65535{sides} }}"#);
+        document.view.routing_key = Some(
+            serde_json::from_str(r#"{"sources":[{"header":"x-session-id"}]}"#)
+                .expect("a routing key"),
+        );
+        let rule = format!(r#"{{ "inflight_cap": 65535{sides} }}"#);
         document.set_rule(
             0,
             Some(serde_json::from_str(&rule).expect("a sessions rule")),
@@ -200,7 +193,6 @@ fn a_name_the_pairs_binding_cannot_take_declines_the_request() {
     assert_eq!(labels(&sticky), ("sticky", Some("sticky")));
 }
 
-/// An unnumbered match on both sides keeps no name. A later decode uses the spec in force then.
 #[test]
 fn a_pair_whose_name_has_no_number_is_declined() {
     let engine = InProcess::new(validated(&spec(FIRST_ALLOWED)));
@@ -250,7 +242,6 @@ fn spec_later(binding: &str, generation: u64) -> PolicySpec {
     document
 }
 
-/// `decode_again` checks the kept name against the current binding. The host need not repeat it.
 #[test]
 fn a_decode_decided_again_for_a_named_pair_is_decided_by_the_name() {
     let allowed = hosted(InProcess::new(validated(&spec_later(FIRST_ALLOWED, 1))));
@@ -289,7 +280,6 @@ fn a_decode_decided_again_for_a_named_pair_is_decided_by_the_name() {
     );
 }
 
-/// Fresh cells expose the read order even when the first placement used the same workers.
 #[test]
 fn a_named_pairs_decode_decided_again_reads_each_list_under_the_spec_in_force_first() {
     let engine = hosted(InProcess::new(validated(&spec_later(FIRST_ALLOWED, 1))));
@@ -319,7 +309,6 @@ fn a_named_pairs_decode_decided_again_reads_each_list_under_the_spec_in_force_fi
     }
 }
 
-/// Rejecting the name leaves prefill sent and the original decode chosen for a possible retry.
 #[test]
 fn a_decode_decided_again_behind_a_newer_spec_goes_by_the_name_it_kept() {
     let engine = hosted(InProcess::new(validated(&spec_later(FIRST_ALLOWED, 1))));
@@ -356,7 +345,6 @@ fn a_decode_decided_again_behind_a_newer_spec_goes_by_the_name_it_kept() {
     assert_eq!(lists.places(&ignored).1, 0, "the binding's own decode side");
 }
 
-/// Keeping the name must match a controller call that repeats it after the binding changes.
 #[test]
 fn a_pair_that_names_its_bindings_own_profile_goes_by_the_name_behind_a_newer_spec() {
     let turns = r#""profile": { "prefill": "turns", "decode": "turns" }, "override": "allowed""#;
@@ -379,7 +367,6 @@ fn a_pair_that_names_its_bindings_own_profile_goes_by_the_name_behind_a_newer_sp
     let mut named: Vec<_> = (0..6).map(|_| placed(b"turns")).collect();
     let mut plain: Vec<_> = (0..6).map(|_| placed(b"")).collect();
     let (mut declined, mut ignored) = (placed(b"turns"), placed(b"turns"));
-    // Here round robin keeps the original decode. Nonzero picks distinguish it from `first`.
     let decode_of = |pair: &Placement<'_>| lists.places(pair).1;
     let turned: Vec<_> = named.iter().map(decode_of).collect();
     let plainly: Vec<_> = plain.iter().map(decode_of).collect();
@@ -408,7 +395,6 @@ fn a_pair_that_names_its_bindings_own_profile_goes_by_the_name_behind_a_newer_sp
     assert_eq!(decode_of(&ignored), 0, "the binding's own decode side");
 }
 
-/// Here each side needs all profiles' inputs if overrides are allowed and only its own if locked.
 #[test]
 fn the_spec_in_force_says_what_a_named_pair_reads() {
     let said = |word: &str| {
@@ -436,7 +422,6 @@ fn the_spec_in_force_says_what_a_named_pair_reads() {
     assert!(sides.iter().all(|needs| !needs.affinity), "{sides:?}");
 }
 
-/// The sides differ, so every override needs a separate spec that shares the active stages.
 #[test]
 fn a_pair_whose_binding_holds_no_name_declines_every_name() {
     use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
@@ -463,7 +448,6 @@ fn a_pair_whose_binding_holds_no_name_declines_every_name() {
         }
     }
 
-    // After registration and the active build, `refuses_by_reports` changes, ruling out sharing.
     let builds = AtomicU8::new(0);
     let mut catalog = StageRegistry::builtin().naming_profiles();
     let added = catalog.filter("guest", move || {
@@ -495,4 +479,245 @@ fn a_pair_whose_binding_holds_no_name_declines_every_name() {
     }
     let plain = engine.place(&request).expect("a placement");
     assert_eq!(labels(&plain), ("p", Some("q")));
+}
+
+#[test]
+fn a_named_pair_profile_is_kept_when_prefill_sets_sent_report_delay_ms_under_a_load_limit() {
+    let text = r#"{
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "pre": {
+                "filter": ["healthy"],
+                "score": ["least-load"],
+                "pick": "best",
+                "sent_report_delay_ms": 100
+            },
+            "dec": { "filter": ["healthy"], "pick": "random" },
+            "alt": { "filter": ["healthy"], "pick": "random" }
+        },
+        "admissions": {
+            "adm": {
+                "share": 1.0,
+                "load_limits": {
+                    "prefill": [{
+                        "metrics": [{ "name": "sent.requests", "multiplier": 1.0 }],
+                        "limit": 2.0
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 5 },
+                    "queues": [{ "size": 4, "timeout_ms": 100 }]
+                }
+            }
+        },
+        "bindings": [{
+            "match": { "model": "*" },
+            "plan": "pd-pair",
+            "profile": { "prefill": "pre", "decode": "dec" },
+            "admission": "adm",
+            "override": "allowed"
+        }]
+    }"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("the spec parses");
+    let catalog = StageRegistry::builtin()
+        .naming_profiles()
+        .holding_requests()
+        .counting_worker_load()
+        .stating_hosts();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("the spec validates");
+    let engine = hosted(InProcess::new(applied));
+    let lists = Lists::of(2, 2);
+    let classes = lists.every();
+    let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)));
+
+    let placed = engine
+        .place_overriding(&request, b"alt")
+        .expect("pair override alt places");
+    assert_eq!(labels(&placed), ("alt", Some("alt")));
+    assert_eq!(
+        engine.place_overriding(&request, b"nobody").err(),
+        Some(DECLINED)
+    );
+}
+
+#[test]
+fn a_named_pair_profile_keeps_decode_load_limit_held_across_a_sweep_before_decode_ends() {
+    use crate::tracking::{lease::TransportClass, ReleaseReason};
+
+    let text = r#"{
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "pre": {
+                "filter": ["healthy"],
+                "pick": "random",
+                "sent_report_delay_ms": 100
+            },
+            "dec": { "filter": ["healthy"], "pick": "random" }
+        },
+        "admissions": {
+            "adm": {
+                "share": 1.0,
+                "load_limits": {
+                    "prefill": [{
+                        "metrics": [{ "name": "sent.uncached_tokens", "multiplier": 1.0 }],
+                        "limit": 1000.0
+                    }],
+                    "decode": [{
+                        "metrics": [{ "name": "sent.requests", "multiplier": 1.0 }],
+                        "limit": 1.0
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 5 },
+                    "queues": [{ "size": 4, "timeout_ms": 100 }]
+                }
+            }
+        },
+        "bindings": [{
+            "match": { "model": "*" },
+            "plan": "pd-pair",
+            "profile": { "prefill": "pre", "decode": "dec" },
+            "admission": "adm",
+            "override": "allowed"
+        }]
+    }"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("the spec parses");
+    let catalog = StageRegistry::builtin()
+        .naming_profiles()
+        .holding_requests()
+        .counting_worker_load()
+        .stating_hosts();
+
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("the spec validates");
+    let engine = hosted(InProcess::new(applied));
+    let lists = Lists::of(1, 1);
+    let classes = lists.every();
+    let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)));
+
+    let decode_used = || {
+        let mut used = Vec::new();
+        engine.admission_load_limits(|row| {
+            if row.role == "decode" {
+                used.push(row.used);
+            }
+        });
+        used
+    };
+
+    let mut first = engine
+        .place_overriding(&request, b"pre")
+        .expect("pair override pre places");
+    assert_eq!(labels(&first), ("pre", Some("pre")));
+    assert_eq!(decode_used(), [1.0]);
+
+    engine.admitted_swept(Instant::now());
+    assert_eq!(
+        decode_used(),
+        [1.0],
+        "sweep before decode ends must keep the decode load limit full"
+    );
+    let second = engine.place_overriding(&request, b"pre");
+    let Err(Unplaced::Held(ticket)) = second else {
+        panic!("decode load limit must stay closed across a sweep: {second:?}");
+    };
+    engine.give_up(ticket, ReleaseReason::ClientGone);
+
+    first.sent(Side::Prefill);
+    first.ended(Side::Prefill, Outcome::reported(200, TransportClass::Ok));
+    first.ended(Side::Decode, Outcome::reported(200, TransportClass::Ok));
+    drop(first);
+    engine.admitted_swept(Instant::now());
+    assert_eq!(decode_used(), [0.0]);
+
+    let reopened = engine
+        .place_overriding(&request, b"pre")
+        .expect("decode load limit reopens after first decode ends");
+    assert_eq!(labels(&reopened), ("pre", Some("pre")));
+
+    let mut inspected =
+        AppliedSpec::validate_in(&document, &catalog, &[]).expect("the spec validates");
+    let named = inspected.take_named();
+    let pre_spec = named
+        .iter()
+        .find(|entry| entry.name.as_ref() == "pre")
+        .and_then(|entry| entry.spec.as_ref())
+        .expect("override pre has its own variant spec");
+    let base_credits = &inspected.engine().sent_credits;
+    let variant_credits = &pre_spec.engine().sent_credits;
+    assert_eq!(variant_credits.len(), base_credits.len());
+    assert!(
+        variant_credits
+            .iter()
+            .zip(base_credits)
+            .all(|(variant, base)| Arc::ptr_eq(variant, base)),
+        "retained override shares the base generation's dispatch counters"
+    );
+}
+
+#[test]
+fn a_named_pair_profile_is_kept_when_only_a_load_limit_justifies_prefill_sent_timing() {
+    let text = r#"{
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "pre": {
+                "filter": ["healthy"],
+                "pick": "random",
+                "sent_report_delay_ms": 100
+            },
+            "dec": { "filter": ["healthy"], "pick": "random" },
+            "alt": { "filter": ["healthy"], "pick": "random" }
+        },
+        "admissions": {
+            "adm": {
+                "share": 1.0,
+                "load_limits": {
+                    "prefill": [{
+                        "metrics": [{ "name": "sent.requests", "multiplier": 1.0 }],
+                        "limit": 2.0
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 5 },
+                    "queues": [{ "size": 4, "timeout_ms": 100 }]
+                }
+            }
+        },
+        "bindings": [{
+            "match": { "model": "*" },
+            "plan": "pd-pair",
+            "profile": { "prefill": "pre", "decode": "dec" },
+            "admission": "adm",
+            "override": "allowed"
+        }]
+    }"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("the spec parses");
+    let catalog = StageRegistry::builtin()
+        .naming_profiles()
+        .holding_requests()
+        .counting_worker_load()
+        .stating_hosts();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("the spec validates");
+    let engine = hosted(InProcess::new(applied));
+    let lists = Lists::of(2, 2);
+    let classes = lists.every();
+    let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)));
+
+    let alt = engine
+        .place_overriding(&request, b"alt")
+        .expect("pair override alt places");
+    assert_eq!(labels(&alt), ("alt", Some("alt")));
+    let dec = engine
+        .place_overriding(&request, b"dec")
+        .expect("pair override dec places");
+    assert_eq!(labels(&dec), ("dec", Some("dec")));
+    assert_eq!(
+        engine.place_overriding(&request, b"nobody").err(),
+        Some(DECLINED)
+    );
 }

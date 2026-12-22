@@ -37,7 +37,6 @@ fn less_seconds_since_lowers_min_by_whole_seconds_rounded_up() {
     let rule: HeaderRule =
         serde_yaml::from_str("{ min: 30, max: 30, less_seconds_since: start }").unwrap();
     let mark = Duration::from_millis(1000);
-    // 0 ms elapsed -> min stays 30.
     assert!(header_holds(
         &rule,
         Some(&"30".to_string()),
@@ -50,7 +49,6 @@ fn less_seconds_since_lowers_min_by_whole_seconds_rounded_up() {
         Duration::from_millis(1000),
         Some(mark)
     ));
-    // 1 ms elapsed -> 1 whole second -> min becomes 29.
     assert!(header_holds(
         &rule,
         Some(&"29".to_string()),
@@ -63,7 +61,6 @@ fn less_seconds_since_lowers_min_by_whole_seconds_rounded_up() {
         Duration::from_millis(1001),
         Some(mark)
     ));
-    // 6200 ms elapsed -> 7 whole seconds -> min becomes 23, max stays 30.
     assert!(header_holds(
         &rule,
         Some(&"23".to_string()),
@@ -82,7 +79,6 @@ fn less_seconds_since_lowers_min_by_whole_seconds_rounded_up() {
         Duration::from_millis(7200),
         Some(mark)
     ));
-    // 4100 ms elapsed -> 5 whole seconds -> min 5 lowers to 0.
     let short: HeaderRule =
         serde_yaml::from_str("{ min: 5, max: 5, less_seconds_since: start }").unwrap();
     assert!(header_holds(
@@ -99,10 +95,6 @@ fn less_seconds_since_lowers_min_by_whole_seconds_rounded_up() {
     ));
 }
 
-/// The definition of `in_turn`, written out plainly: n is the number of
-/// distinct workers named; the first n answers name different workers;
-/// each later answer names the worker of the answer n before it; an answer
-/// that names no worker breaks the turns where it stands.
 fn first_out_of_turn(workers: &[Option<&str>]) -> Option<usize> {
     let mut named: Vec<&str> = workers.iter().flatten().copied().collect();
     named.sort_unstable();
@@ -124,8 +116,6 @@ fn first_out_of_turn(workers: &[Option<&str>]) -> Option<usize> {
     None
 }
 
-/// Every sequence over {a, b, none} up to six answers, and over {a, b, c}
-/// up to five, against the definition.
 #[test]
 fn out_of_turn_follows_its_definition_for_every_short_sequence() {
     let alphabets: [(&[Option<&str>], u32); 2] = [

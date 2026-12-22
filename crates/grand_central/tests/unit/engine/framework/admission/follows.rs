@@ -1,6 +1,3 @@
-//! Under `share: auto` the gateway has one pass until the first host count.
-//! Later counts change its share of each worker without undoing any pick.
-
 use std::{
     sync::{atomic::Ordering::Relaxed, Arc},
     time::{Duration, Instant},
@@ -15,18 +12,12 @@ use crate::{
     tracking::dispatch_credit::{DispatchCredit, SentSettings},
 };
 
-/// The words of a hold under `enforce` whose part follows the count of
-/// hosts.
 const FOLLOWING: Hold = Hold {
     enforce: true,
     share: Hold::FOLLOWS,
     ..COUNT_ONLY
 };
 
-/// A room of two workers, twelve each, under a hold that follows the
-/// count of hosts, beside the count of sends that its load limit reads.
-/// The load limit reads the workers' queues and this host's sends. Its
-/// list was asked at `start`, under reports that state nothing.
 fn following(start: Instant) -> (Room, Arc<DispatchCredit>) {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)];
@@ -36,10 +27,6 @@ fn following(start: Instant) -> (Room, Arc<DispatchCredit>) {
     (room, tally)
 }
 
-/// A room of one worker whose load limit holds 1,000 and reopens at 900,
-/// under a hold that follows the count of hosts, beside the count of
-/// sends that the load limit reads. The load limit reads the worker's
-/// queue and the tokens of this host's sends.
 fn of_a_thousand(start: Instant) -> (Room, Arc<DispatchCredit>) {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let terms = [(QUEUED, 1.0), (CostTerm::SentTokens, 1.0)];
@@ -52,21 +39,15 @@ fn of_a_thousand(start: Instant) -> (Room, Arc<DispatchCredit>) {
     (room, tally)
 }
 
-/// The word in force of `load_limits`: a part of one at the most, or
-/// above one the count of hosts that a following hold divides by.
 fn part_of(load_limits: &LoadLimits) -> f64 {
     f64::from_bits(load_limits.share.load(Relaxed))
 }
 
-/// States `hosts` as the count of hosts at `now` and restates every
-/// worker behind it, as the engine's upkeep does.
 fn turned(room: &Room, hosts: u32, now: Instant) {
     room.admitted.turn(|| hosts, &room.clock, now);
     room.admitted.swept(&room.clock, now);
 }
 
-/// Whether `worker` has room under the room's one load limit: its word
-/// bears no mark, and the load limit counts it.
 fn has_room(room: &Room, worker: usize) -> bool {
     let picked = (room.ids[worker], 0);
     let member = room.admitted.member_of(&room.load_limits, 0, picked);
@@ -74,9 +55,6 @@ fn has_room(room: &Room, worker: usize) -> bool {
     member.load.over.load(Relaxed) == 0
 }
 
-/// Places requests of no tokens at `at`, one behind the other, each on
-/// the first worker that has room, until no turn stands: how many went on
-/// each worker. No room of these cases takes a hundred.
 fn filling(room: &Room, tally: &DispatchCredit, at: Instant) -> Vec<usize> {
     let mut went = vec![0; room.ids.len()];
     for _ in 0..100 {
@@ -93,17 +71,14 @@ fn filling(room: &Room, tally: &DispatchCredit, at: Instant) -> Vec<usize> {
     went
 }
 
-/// A part of `tokens` tokens.
 const fn sized(tokens: u32) -> Part {
     Part {
         tokens,
         uncached: 0,
+        output: 0,
     }
 }
 
-/// A hold that follows the count of hosts keeps a booking, under
-/// `count-only` too, and says that it follows. A hold under a number says
-/// neither more than it did.
 #[test]
 fn a_hold_that_follows_the_count_keeps_a_booking_from_its_start() {
     let counting = Hold {
@@ -149,7 +124,6 @@ fn until_a_count_is_stated_the_gateway_passes_one_request() {
     assert_eq!(room.admitted.hosts(), 0, "no count is stated");
     assert!(room.admitted.awaits_hosts());
     assert_eq!(part_of(&room.load_limits), 0.0);
-    // Behind the reports' sample: a restate keeps the sends.
     let first = start + Duration::from_millis(500);
     assert_eq!(filling(&room, &tally, first), [1, 0], "one for the gateway");
     assert!(
@@ -189,7 +163,6 @@ fn a_turn_moves_the_part_and_takes_nothing_back() {
     }
     room.admitted.swept(&room.clock, sent);
     assert_eq!(filling(&room, &tally, sent), [2, 0], "one and a half");
-    // The load limits of a model asked later start at the part in force.
     let later = room.admitted.load_limits(0, "model-b");
     let later = later.expect("the admission is on");
     assert_eq!(part_of(&later), 8.0);

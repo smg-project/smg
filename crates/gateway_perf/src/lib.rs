@@ -1,28 +1,4 @@
 //! The gateway's cost per request, base against head, on the CPU mock bed.
-//!
-//! One release gateway in front of mock gRPC engines that answer from a script (the wire serves
-//! the answer, so no engine time enters the numbers), an open-loop client at a fixed rate for a
-//! fixed number of requests, and the gateway's own counters over the window, read from outside:
-//!
-//! - `cpu`: instructions per request (user, and user+kernel) and cycles from `perf stat` on
-//!   the gateway pid when `perf` can count them; CPU time per request (/proc utime+stime) always.
-//! - `alloc`: allocation calls and KiB requested per request, exact, from jemalloc's exit
-//!   statistics (`_RJEM_MALLOC_CONF=stats_print:true`, printed at a clean shutdown; no special
-//!   build).
-//! - `mem`: RSS after each of several windows on one gateway, the growth per 10,000
-//!   requests, the peak (VmHWM) over a burst window, the allocator's live bytes.
-//! - `live`: an open-loop ramp, a fresh gateway per step; capacity: the highest offered step
-//!   where the SLO holds (strict reading: the last holding step before the first failing).
-//!
-//! Every cell runs on a FRESH gateway. An idle cell per binary (no requests) gives the idle
-//! rates per second, which per-request numbers subtract. Base and head cells are interleaved
-//! (base, head, head, base, ...) so host drift lands on both sides; each (path, metric) is
-//! the median over the repeats, the spread (max - min) / median beside it. `results.json`
-//! has the shape `scripts/bench_gate.py compare` reads, and [`gate`] applies the same
-//! noise-aware rule: a gated id regresses only when its change is worse than the threshold
-//! AND every head repeat is worse than every base repeat. Exit codes: 0; 1 when a gated id
-//! regressed; 2 when the run failed or a cell carries a warning (failed requests, script
-//! misses, missing allocator statistics): a job reads 2 as "no measurement".
 
 #![expect(
     clippy::print_stdout,
@@ -39,12 +15,12 @@ pub mod http;
 pub mod live;
 pub mod paths;
 pub mod report;
+pub mod results;
 pub mod tokenizer;
 
 /// The two sides of an A/B, in the order the results file and the gate name them.
 pub const SIDES: [&str; 2] = ["base", "pr"];
 
-/// The median of a sample (the mean of the two middle values for an even count).
 pub fn median(values: &[f64]) -> Option<f64> {
     if values.is_empty() {
         return None;
@@ -59,24 +35,20 @@ pub fn median(values: &[f64]) -> Option<f64> {
     })
 }
 
-/// `HH:MM:SS` (UTC) for the progress lines.
 pub fn hms() -> String {
     chrono::Utc::now().format("%H:%M:%S").to_string()
 }
 
-/// `YYYYMMDDTHHMMSSZ`: the stamp of a run directory.
 pub fn stamp() -> String {
     chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string()
 }
 
-/// Seconds since the epoch, as a float (the cell's clock).
 pub fn now_seconds() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64())
 }
 
-/// The machine's 1-minute load average (0 when /proc/loadavg cannot be read).
 pub fn loadavg() -> f64 {
     std::fs::read_to_string("/proc/loadavg")
         .ok()
@@ -84,8 +56,6 @@ pub fn loadavg() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// A float the way Python's `repr` prints it: integral values keep a `.0`, the rest is
-/// the shortest round-trip text. The reports print raw values with it.
 pub fn py_float(value: f64) -> String {
     if value.is_finite() && value.fract() == 0.0 && value.abs() < 1e16 {
         format!("{value:.1}")
@@ -94,7 +64,6 @@ pub fn py_float(value: f64) -> String {
     }
 }
 
-/// Python's `round(value, 3)`.
 pub fn round3(value: f64) -> f64 {
     (value * 1000.0).round() / 1000.0
 }
@@ -103,9 +72,6 @@ pub fn round3(value: f64) -> f64 {
 #[path = "../tests/unit/tests.rs"]
 mod tests;
 
-/// A float the way Python's `format(value, f"{precision}g")` prints it: `precision`
-/// significant digits, trailing zeros dropped, scientific notation below 1e-4 or at
-/// 10^precision and above (`1.5e+04`).
 pub fn py_g(value: f64, precision: usize) -> String {
     if value == 0.0 {
         return if value.is_sign_negative() { "-0" } else { "0" }.to_string();

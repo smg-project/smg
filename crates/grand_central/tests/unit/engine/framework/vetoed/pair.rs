@@ -1,16 +1,9 @@
-//! The rule for a pair's two lists: the pair's default, each side's own
-//! facts, first partners, and a decode asked again behind its prefill.
-
 use super::*;
 use crate::{
     engine::sticky_sessions::{DecodeVerdict, SessionSides},
     policies::round_robin::RoundRobin,
 };
 
-/// Under a binding that steers, a prefill pool nobody is usable in is put to no rule; its shed is
-/// not saturated but names the stage that refuses the first prefill with the veto set aside
-/// ([`Half::refused_room`]). The filter behind the veto refuses both prefills in each of its two
-/// passes and is asked of that first row once more: five asks.
 #[test]
 fn a_pairs_prefill_pool_with_no_usable_worker_sheds_at_the_stage_behind_the_veto() {
     let none: (&[u32], &[u32]) = (&[], &[]);
@@ -18,9 +11,6 @@ fn a_pairs_prefill_pool_with_no_usable_worker_sheds_at_the_stage_behind_the_veto
     assert_eq!(side, ((ShedReason::NoEndpoints, "refuses"), 5));
 }
 
-/// Under a binding that steers, a decode side over its thresholds on every worker goes to the
-/// decode with the fewest requests among the chosen prefill's partners; a doubted decode is not
-/// kept, however few requests it holds, as in the gateway's own selection.
 #[test]
 fn a_pairs_decode_side_over_on_every_worker_goes_to_the_fewest_in_flight() {
     let engine = pair_engine(false);
@@ -35,8 +25,6 @@ fn a_pairs_decode_side_over_on_every_worker_goes_to_the_fewest_in_flight() {
     assert_eq!(decision.trace().lifted, LiftedVeto::Overload);
 }
 
-/// Under a binding that sheds, a pair's decode side over its thresholds on every worker is shed as
-/// saturated, as the gateway's own selection lifts nothing where it sheds.
 #[test]
 fn a_binding_that_sheds_sheds_a_pairs_decode_side_over_on_every_worker() {
     let (prefills, decodes) = ([classed(free(0, 1), 1)], [classed(over(0, 1), 1)]);
@@ -47,10 +35,6 @@ fn a_binding_that_sheds_sheds_a_pairs_decode_side_over_on_every_worker() {
     );
 }
 
-/// Under a binding that sheds, a doubted decode under its thresholds beside a busy one takes the
-/// pair: the rule keeps it past its doubt, so it opens no prefill, the prefill side sheds and the
-/// pair's default pairs the free prefill with it (liveness veto lifted, no worker over its
-/// thresholds taken), as the gateway's fallback does.
 #[test]
 fn a_binding_that_sheds_pairs_past_a_decodes_doubt() {
     let prefills = [classed(free(0, 0), 1)];
@@ -60,10 +44,6 @@ fn a_binding_that_sheds_pairs_past_a_decodes_doubt() {
     assert_eq!(decision.trace().lifted, LiftedVeto::Liveness);
 }
 
-/// What a pair's first decision asks of its rule: the overload veto of a decode pool, and no more.
-/// Decodes of one class all over stay unasked while another class is open. A decode pool doubted on
-/// every worker opens no prefill, and a prefill pool over on every worker is put to no rule: each
-/// goes to the pair's default, which says the veto it lifted.
 #[test]
 fn a_pairs_first_decision_answers_for_a_decode_pool_over_alone() {
     let engine = pair_engine(false);
@@ -85,10 +65,6 @@ fn a_pairs_first_decision_answers_for_a_decode_pool_over_alone() {
     }
 }
 
-/// A prefill pool refused on every worker goes to the pair its two profiles pick by requests in
-/// flight, fewest first. Pairs the overload veto alone refuses come first: a doubted prefill
-/// holding fewer is passed by. A binding that sheds takes no worker over its thresholds: the
-/// doubted prefill takes the request, and a pool over on every worker is shed as saturated.
 #[test]
 fn a_refused_prefill_pool_goes_to_the_pair_its_profiles_pick() {
     let prefills = [
@@ -101,8 +77,6 @@ fn a_refused_prefill_pool_goes_to_the_pair_its_profiles_pick() {
     let decodes = [0, 1, 2].map(|at| classed(decodes[at], at as u32 + 1));
     let steered = decide_pair(&pair_engine(false), &prefills, &decodes);
     assert_eq!(pair_of(&steered), (2, 2));
-    // The pair's trace is the prefill side's: its profile, the veto
-    // lifted, and the three prefills the lifted pass kept.
     let trace = steered.trace();
     assert_eq!((trace.profile, trace.lifted), (0, LiftedVeto::Overload));
     assert_eq!(trace.survivors, Survivors::counted(3));
@@ -114,7 +88,6 @@ fn a_refused_prefill_pool_goes_to_the_pair_its_profiles_pick() {
     assert_eq!(shed_of(&refused), (ShedReason::Saturated, "not-overloaded"));
 }
 
-/// A partner outside the request's places still counts in the gateway's index.
 #[test]
 fn a_free_prefill_no_decode_pairs_with_is_not_of_the_refused_pool() {
     let prefills = [classed(over(0, 1), 1), classed(free(1, 0), 2)];
@@ -156,10 +129,6 @@ fn a_free_prefill_no_decode_pairs_with_is_not_of_the_refused_pool() {
     }
 }
 
-/// The pair's default keeps each side to the places its host states: a worker outside them is no
-/// worker of the pool it judges, however free. It judges the prefills with a decode anywhere in the
-/// pool: a free prefill whose one partner is outside the decodes' places stands among them, so
-/// beside a free decode at the places the request is refused, as the gateway refuses it.
 #[test]
 fn a_pairs_default_keeps_to_each_sides_places() {
     let engine = pair_engine(false);
@@ -192,9 +161,6 @@ fn a_pairs_default_keeps_to_each_sides_places() {
     assert_eq!(refused, Err((ShedReason::NoEndpoints, "partnered")));
 }
 
-/// A pool the liveness veto refuses on every worker pairs by load under either word of the binding:
-/// the prefill pool, and the decode pool beside a standing prefill. A worker a hold stands on is
-/// never taken, however few requests it holds. The gateway's default lifts the liveness veto so.
 #[test]
 fn a_pool_doubted_on_every_worker_pairs_by_load() {
     let mut suspect = [doubted(0, 2), doubted(1, 1), doubted(2, 0)];
@@ -247,27 +213,18 @@ fn the_admission_limit_has_the_last_word_on_a_pairs_default() {
         let prefills = [classed(free(0, 4), 1), room(vetoed)];
         assert_eq!(sided(&decide_pair(&engine, &prefills, &decodes)), full);
     }
-    // So it does where every decode is over its thresholds and the rule opened their class: the
-    // free prefill stands at its limit with an open partner, and the busy prefill with a slot is
-    // not taken. The gateway judges the limit over the prefills with an open partner.
     let busy = [classed(over(0, 0), 1)];
     let prefills = [classed(free(0, 4), 1), room(over(1, 0))];
     assert_eq!(sided(&decide_pair(&engine, &prefills, &busy)), full);
-    // Two prefills over their thresholds: one at its limit is passed by
-    // for one with a slot, and with both at it the limit refuses.
     let busier = room(over(1, 5));
     let limited = decide_pair(&engine, &[classed(over(0, 4), 1), busier], &decodes);
     assert_eq!(pair_of(&limited), (1, 0));
     let both_full = [classed(over(0, 4), 1), classed(over(1, 5), 1)];
     let refused = decide_pair(&engine, &both_full, &decodes);
     assert_eq!(sided(&refused), full);
-    // That refusal names no lifted veto: no request was steered.
     assert_eq!(refused.trace().lifted, LiftedVeto::None);
     let paired = decide_pair(&engine, &[room(over(0, 4)), busier], &decodes);
     assert_eq!(pair_of(&paired), (0, 0));
-    // The limit is set aside on the prefill side alone. A decode whose own profile lists the limit,
-    // and that is at it, pairs with nobody: the prefill over its thresholds has no decode to be
-    // steered to, and the shed says so.
     let mut both = [vetoes(), vetoes()];
     for side in &mut both {
         side.push(Box::new(HasCapacity));
@@ -276,19 +233,11 @@ fn the_admission_limit_has_the_last_word_on_a_pairs_default() {
     let alone = [room(over(0, 4))];
     let refused = decide_pair(&both_limited, &alone, &decodes);
     assert_eq!(shed_of(&refused), (ShedReason::NoEndpoints, PARTNERED));
-    // At its own limit too that prefill names no shed under the limit: no decode stands behind it,
-    // and a host that waits on the limit would wait for nothing.
     let at_limit = [classed(over(0, 4), 1)];
     let refused = decide_pair(&both_limited, &at_limit, &decodes);
     assert_eq!(shed_of(&refused), (ShedReason::NoEndpoints, PARTNERED));
 }
 
-/// One rule names a pair's shed with no endpoint where the overload veto ended the pass
-/// ([`Half::refused_room`]): the stage that refused the worker with room the count ends at. Of two
-/// such decodes it is the first in the list's order; of two stages that refuse one worker, the
-/// first in the profile's order. The admission limit names no such shed, on the decode side either.
-/// Where no worker of the list has room and each ready one is over its thresholds, a list no
-/// request is shed over under a binding that steers, the first ready one is asked the same way.
 #[test]
 fn a_pairs_shed_with_no_endpoint_is_named_by_the_first_worker_with_room() {
     let shedding = pair_engine_of(true, [vetoes(), vetoes()]);
@@ -305,20 +254,13 @@ fn a_pairs_shed_with_no_endpoint_is_named_by_the_first_worker_with_room() {
     assert_eq!(said(&shedding, &prefills, &decodes), doubt);
     let decodes = [partner, classed(free(1, 0), 2), classed(doubted(2, 0), 2)];
     assert_eq!(said(&shedding, &prefills, &decodes), apart);
-    // The decode side lists its admission limit behind its two vetoes,
-    // and the doubted decode is at it.
     let mut filters = vetoes();
     filters.push(Box::new(HasCapacity));
     let limited = pair_engine_of(true, [vetoes(), filters]);
     let decodes = [partner, classed(doubted(1, 0), 2)];
     assert_eq!(said(&limited, &prefills, &decodes), doubt);
-    // A decode with room that its own limit alone refuses: the limit is set aside for the name,
-    // since a host waits on that name for a prefill's room, and no prefill waits here.
     let decodes = [partner, classed(free(1, 0), 2)];
     assert_eq!(said(&limited, &prefills, &decodes), apart);
-    // So it is where the decode side lists its limit ahead of its two vetoes or between them, and
-    // the partner over its thresholds has a slot: the rule sets the limit aside wherever the
-    // profile lists it.
     let mut slotted = partner;
     slotted.has_capacity = true;
     for at in [0, 1] {
@@ -328,20 +270,13 @@ fn a_pairs_shed_with_no_endpoint_is_named_by_the_first_worker_with_room() {
         let decodes = [slotted, classed(free(1, 0), 2)];
         assert_eq!(said(&limit_at, &prefills, &decodes), apart, "{at}");
     }
-    // The rule is asked behind a pass that the overload veto ended, and behind no other. A sole
-    // partner under its thresholds that its own limit alone refuses ends the partners' pass at the
-    // limit: that shed keeps the limit's name, for the decode side.
     let full = (ShedReason::NoEndpoints, "has-capacity");
     let decodes = [classed(free(0, 0), 1)];
     let at_limit = decide_pair(&limited, &prefills, &decodes);
     assert_eq!(sided(&at_limit), (full, Some(PairSide::Decode)));
-    // The overload filter already removed the partner with a slot.
     let decodes = [slotted, classed(free(1, 0), 1)];
     let at_limit = decide_pair(&limited, &prefills, &decodes);
     assert_eq!(sided(&at_limit), (full, Some(PairSide::Decode)));
-    // A decode with room that two stages refuse: the health stage, and a filter that refuses every
-    // worker. The first of the two in the profile's order names the shed: the health stage where
-    // the filter is listed behind the two vetoes, and the filter where it is listed ahead of it.
     let mut twice = vetoes();
     twice.push(Box::new(Refuses(Arc::default())));
     let refused_twice = pair_engine_of(true, [vetoes(), twice]);
@@ -353,13 +288,9 @@ fn a_pairs_shed_with_no_endpoint_is_named_by_the_first_worker_with_room() {
         Box::new(Healthy),
     ];
     let refuses_first = pair_engine_of(true, [vetoes(), turned]);
-    // The shed the rule names is the decode side's: a prefill that
-    // pairs stands.
     let refused = (ShedReason::NoEndpoints, "refuses");
     let named = decide_pair(&refuses_first, &prefills, &decodes);
     assert_eq!(sided(&named), (refused, Some(PairSide::Decode)));
-    // Two prefills over their thresholds, one of them under a doubt,
-    // beside a decode that is down: no pair to be steered to.
     let steering = pair_engine_of(false, [vetoes(), vetoes()]);
     let mut down = classed(free(0, 0), 1);
     down.health.healthy = false;
@@ -369,18 +300,12 @@ fn a_pairs_shed_with_no_endpoint_is_named_by_the_first_worker_with_room() {
     assert_eq!(said(&steering, &prefills, &[down]), apart);
 }
 
-/// The pair `engine` decides over [`first_pools`].
 fn decide_first(engine: &Engine, prefills: &[Candidate], decodes: &[Candidate]) -> Decision {
     let (pool, cx) = (PoolFacts::default(), Constraints::default());
     let pools = first_pools(prefills, decodes);
     engine.decide_pair(&facts(1), &pool, pools, &cx, &cx, &mut Scratch::new())
 }
 
-/// While a prefill has a first partner open, the pair is made among such prefills and their first
-/// partners, whatever stands beside them, and a request waits where the admission limit alone holds
-/// such a prefill back. A prefill another stage refuses keeps no request: the pair is made among
-/// every prefill with an open partner, as where no first partner is open. The gateway's own
-/// selection orders its candidates so and asks the limit of them.
 #[test]
 fn a_pair_is_made_among_first_partners_while_one_is_open() {
     let mut filters = vetoes();
@@ -390,13 +315,9 @@ fn a_pair_is_made_among_first_partners_while_one_is_open() {
         worker.has_capacity = true;
         classed(worker, class)
     };
-    // Place 0 of each side holds a worker with no first partner, and
-    // place 1 the two workers that pair first.
     let decodes = [classed(free(0, 0), 2), classed(free(1, 0), 1)];
     let prefills = [room(free(0, 0), 2), room(free(1, 0), 1)];
     assert_eq!(pair_of(&decide_first(&engine, &prefills, &decodes)), (1, 1));
-    // With no first partner stated the same lists pair by the picker
-    // alone, which takes the other prefill.
     let (req, pool, cx) = (facts(1), PoolFacts::default(), Constraints::default());
     let (pools, scratch) = (first_pools(&prefills, &decodes), &mut Scratch::new());
     let plain = PairPools {
@@ -405,9 +326,6 @@ fn a_pair_is_made_among_first_partners_while_one_is_open() {
     };
     let unordered = engine.decide_pair(&req, &pool, plain, &cx, &cx, scratch);
     assert_eq!(pair_of(&unordered), (0, 1));
-    // Each side's shadow is shown what its live side was shown: the prefills with a first partner
-    // open, and that pair's first partners. The decodes stand the other way round here, so the
-    // picker alone takes neither worker of the pair.
     let turned = [classed(free(0, 0), 1), classed(free(1, 0), 2)];
     let pools = first_pools(&prefills, &turned);
     let live = engine.decide_pair(&req, &pool, pools, &cx, &cx, scratch);
@@ -432,25 +350,18 @@ fn a_pair_is_made_among_first_partners_while_one_is_open() {
             "{side:?}"
         );
     }
-    // Under no table a class pairs with its own number, and no first partner is read, whatever an
-    // earlier decision marked in the buffer.
     let bare = PairPools {
         table: PairTable::default(),
         ..first_pools(&prefills, &decodes)
     };
     let numbered = engine.decide_pair(&req, &pool, bare, &cx, &cx, scratch);
     assert_eq!(pair_of(&numbered), (0, 0));
-    // At its admission limit the prefill with a first partner open
-    // keeps the request: it waits, beside a prefill with a slot and an
-    // open partner.
     let full = [room(free(0, 0), 2), classed(free(1, 0), 1)];
     let limit = (ShedReason::NoEndpoints, "has-capacity");
     assert_eq!(
         sided(&decide_first(&engine, &full, &decodes)),
         (limit, Some(PairSide::Prefill))
     );
-    // Refused by another stage it keeps none, with a slot or at its
-    // limit: the pair is made among every prefill with an open partner.
     let mut down = free(1, 0);
     down.health.healthy = false;
     for refused in [over(1, 0), down] {
@@ -459,18 +370,11 @@ fn a_pair_is_made_among_first_partners_while_one_is_open() {
             assert_eq!(pair_of(&next).0, 0);
         }
     }
-    // No first partner is open: a prefill pairs with any open partner
-    // of its, the one with first partners too.
     let closed = [classed(free(0, 0), 2), classed(over(1, 0), 1)];
     let alone = [classed(free(0, 0), 2), room(free(1, 0), 1)];
     assert_eq!(pair_of(&decide_first(&engine, &alone, &closed)), (1, 0));
 }
 
-/// The decode of a pair made among first partners is one of them under the binding's all-vetoed
-/// rule too: with every decode over its thresholds the rule opens both classes, and the first
-/// partner is taken though the other decode holds fewer requests. The pair's default reads no first
-/// partner: over a prefill pool refused whole it takes the least-load pair among every partner, as
-/// the gateway's default does.
 #[test]
 fn a_first_pairs_decode_is_a_first_partner_under_the_rule() {
     let engine = pair_engine(false);
@@ -479,8 +383,6 @@ fn a_first_pairs_decode_is_a_first_partner_under_the_rule() {
     let steered = decide_first(&engine, &prefills, &busy);
     assert_eq!(pair_of(&steered), (1, 1));
     assert_eq!(steered.trace().lifted, LiftedVeto::Overload);
-    // The default: the prefill of the least load with the partner of
-    // the fewest requests, which is no first partner of it.
     let refused = [classed(over(0, 5), 2), classed(over(1, 0), 1)];
     let decodes = [classed(free(0, 0), 2), classed(free(1, 3), 1)];
     let paired = decide_first(&engine, &refused, &decodes);
@@ -488,10 +390,6 @@ fn a_first_pairs_decode_is_a_first_partner_under_the_rule() {
     assert_eq!(paired.trace().lifted, LiftedVeto::Overload);
 }
 
-/// A decode asked again behind its prefill is put to the test a pair's first decision makes, at its
-/// own instant: one of the held prefill's first partners while one is open, or opens where the rule
-/// lifts the overload veto for partners all over their thresholds, else any partner. The gateway
-/// asks no decode again, so these answers are the engine's own.
 #[test]
 fn a_decode_asked_again_is_a_first_partner_while_one_is_open() {
     let engine = pair_engine(false);
@@ -506,32 +404,21 @@ fn a_decode_asked_again_is_a_first_partner_while_one_is_open() {
     };
     let open = [classed(free(0, 0), 2), classed(free(1, 0), 1)];
     assert_eq!(pair_of(&asked(1, &open)), (1, 1));
-    // The first partner over its thresholds beside an open partner:
-    // the open one, with no veto lifted.
     let busy = [classed(free(0, 0), 2), classed(over(1, 0), 1)];
     let other = asked(1, &busy);
     assert_eq!(pair_of(&other), (1, 0));
     assert_eq!(other.trace().lifted, LiftedVeto::None);
-    // Every partner over its thresholds: the rule's lift opens the
-    // first partner, which holds more requests than the other.
     let over_all = [classed(over(0, 0), 2), classed(over(1, 5), 1)];
     let steered = asked(1, &over_all);
     assert_eq!(pair_of(&steered), (1, 1));
     assert_eq!(steered.trace().lifted, LiftedVeto::Overload);
-    // A first partner the lifted veto does not open leaves the rule
-    // every partner.
     let mut down = over(1, 5);
     down.health.healthy = false;
     let steered = asked(1, &[classed(over(0, 0), 2), classed(down, 1)]);
     assert_eq!(pair_of(&steered), (1, 0));
-    // The prefill with no first partner is asked among all its
-    // partners: the fewest requests under the rule.
     let steered = asked(0, &over_all);
     assert_eq!(pair_of(&steered), (0, 0));
     assert_eq!(steered.trace().lifted, LiftedVeto::Overload);
-    // The shadow of a decode asked again reads the partners that call read, the held prefill's
-    // first partners. It is asked with the decodes both ways round: the picker alone takes one
-    // place of the two, whichever class stands there.
     let turned = [classed(free(0, 0), 1), classed(free(1, 0), 2)];
     let (req, pool, cx) = (facts(1), PoolFacts::default(), Constraints::default());
     for (decodes, first) in [(&open, 1), (&turned, 0)] {
@@ -548,8 +435,6 @@ fn a_decode_asked_again_is_a_first_partner_while_one_is_open() {
     }
 }
 
-/// The pools of a first list that is no partner list of the table: the table pairs class 1 with
-/// class 1 alone, and the first list names class 2.
 #[cfg(debug_assertions)]
 fn stray_pools<'a>(prefills: &'a [Candidate], decodes: &'a [Candidate]) -> PairPools<'a> {
     PairPools {
@@ -561,8 +446,6 @@ fn stray_pools<'a>(prefills: &'a [Candidate], decodes: &'a [Candidate]) -> PairP
     }
 }
 
-/// First partners that do not stand within the pair table stop a debug
-/// build where a decision takes them: at a pair's first decision.
 #[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "the first partners do not stand within the pair table: Err(NoPartner)")]
@@ -575,8 +458,6 @@ fn first_partners_outside_the_table_stop_a_debug_build_at_a_pairs_decision() {
     panic!("first partners outside the table answered {pair:?}");
 }
 
-/// And at a decode asked again behind its prefill, which reads the held
-/// prefill's first list as it is handed.
 #[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "the first partners do not stand within the pair table: Err(NoPartner)")]
@@ -593,9 +474,6 @@ fn first_partners_outside_the_table_stop_a_debug_build_at_a_decode_asked_again()
     panic!("first partners outside the table answered {again:?}");
 }
 
-/// The pair's default asks each side's hard filters alone ([`Half::stands`]): a soft filter of the
-/// one decode's profile refuses it for lack of room, and the default still takes it, as no soft
-/// filter steers a default.
 #[test]
 fn a_pairs_default_asks_no_soft_filter() {
     let mut roomed = vetoes();
@@ -610,9 +488,6 @@ fn a_pairs_default_asks_no_soft_filter() {
     assert_eq!(paired.trace().lifted, LiftedVeto::Overload);
 }
 
-/// Each side of the pair's default is steered by its own facts: equal pairs are drawn by the
-/// prefill side's seed (the request's), equal partners by the decode side's own draw sequence, seed
-/// by seed, each over that side's rows alone. The pair's trace is the prefill's.
 #[test]
 fn a_pairs_default_steers_each_side_by_its_own_facts() {
     let (engine, alone) = (pair_engine(false), by_load(false));
@@ -636,14 +511,9 @@ fn a_pairs_default_steers_each_side_by_its_own_facts() {
         assert_eq!(paired.trace().made_under(), Some(0));
         parted += u32::from(first(seed, &decodes) != drawn.1);
     }
-    // The decode side's sequence is no copy of the request's.
     assert!(parted > 0, "the two sides drew alike under every seed");
 }
 
-/// A free decode keeps its pool from the rule, whoever it pairs with: a decode outside any pairing,
-/// or one whose own prefill is not ready. The gateway lifts the veto for the decode side only where
-/// no decode of the whole pool is available, and its default answers for no such pool either: the
-/// decision sheds with no endpoint.
 #[test]
 fn a_free_decode_keeps_its_pool_from_the_rule() {
     let engine = pair_engine(false);
@@ -659,18 +529,12 @@ fn a_free_decode_keeps_its_pool_from_the_rule() {
     assert_eq!(refused(&prefills, &decodes), apart);
 }
 
-/// A room narrows a prefill's partners and hides no prefill. Both decodes are over their thresholds
-/// alone: one is full and its prefill free, the other has room and its prefill is at its limit. The
-/// pair is the free prefill with its full decode, whichever class stands first; between two
-/// partners of one prefill the one with a room takes the pair, as in the gateway.
 #[test]
 fn a_room_narrows_a_prefills_partners_and_hides_no_prefill() {
     let (mut limit, mut room) = (vetoes(), vetoes());
     limit.push(Box::new(HasCapacity));
     room.push(Box::new(HasRoom));
     let engine = pair_engine_of(false, [limit, room]);
-    // The pair where the prefill at `under` is under its limit and the
-    // other prefill's decode has the room.
     let placed = |under: usize| {
         let mut prefills = [classed(free(0, 0), 1), classed(free(1, 0), 2)];
         prefills[under].has_capacity = true;
@@ -681,7 +545,6 @@ fn a_room_narrows_a_prefills_partners_and_hides_no_prefill() {
     };
     assert_eq!(placed(0), ((0, 0), LiftedVeto::Overload));
     assert_eq!(placed(1), ((1, 1), LiftedVeto::Overload));
-    // The partner with a room, though the full one holds fewer requests.
     let mut prefill = classed(free(0, 0), 1);
     prefill.has_capacity = true;
     let mut partners = [classed(over(0, 0), 1), classed(over(1, 3), 1)];
@@ -690,8 +553,6 @@ fn a_room_narrows_a_prefills_partners_and_hides_no_prefill() {
     assert_eq!(pair_of(&decision), (0, 1));
 }
 
-/// Three partners of class 1 over their thresholds, holding `in_flight` requests in their order,
-/// and their ids. The ids are their own: a tried list names a decode and no prefill.
 fn partners(in_flight: [u32; 3]) -> ([Candidate; 3], [WorkerId; 3]) {
     let mut decodes = [0, 1, 2].map(|at| classed(over(at, in_flight[at as usize]), 1));
     for decode in &mut decodes {
@@ -700,10 +561,6 @@ fn partners(in_flight: [u32; 3]) -> ([Candidate; 3], [WorkerId; 3]) {
     (decodes, decodes.map(|decode| decode.id))
 }
 
-/// The decodes a request is given among `decodes`, one prefill's partners, best first, after it
-/// tried `tried` and its host just failed to reach `gone`. A first decision names them; a decode
-/// asked again behind the prefill names the same over a scratch of its own, and both say the lifted
-/// overload veto.
 fn given(
     engine: &Engine,
     decodes: &[Candidate],
@@ -716,7 +573,6 @@ fn given(
         decodes,
         ..PairPools::default()
     };
-    // A request that names a tried worker says its retry number.
     let req = RequestFacts {
         tried,
         attempt: u8::from(!tried.is_empty()),
@@ -740,17 +596,8 @@ fn given(
     named(&first)
 }
 
-/// The pass that opens the prefills sets the retry's tried list aside, and the partners' pass does
-/// where reading the list leaves nobody: a hard filter that reads it hides no prefill and refuses
-/// no lone partner, as in the gateway. The partners' pass sets the list aside too where the
-/// profile's `not-tried` stood aside in it: behind the hard filter that filter keeps a partner the
-/// host just failed to reach alone, and the request goes to the tried partners the host can reach.
-/// Under a profile that lists no `not-tried` no filter stood aside in it and none reads the host's
-/// list: the hard filter's pass stands as it keeps, and no tried partner comes back beside an
-/// unreachable one. The gateway keeps one list for a tried worker and one it failed to reach.
 #[test]
 fn a_tried_decode_still_opens_its_prefill() {
-    /// Refuses a worker an earlier attempt tried: a hard filter.
     #[derive(Debug)]
     struct Untried;
     impl Filter for Untried {
@@ -765,7 +612,6 @@ fn a_tried_decode_still_opens_its_prefill() {
     reads_tried.push(Box::new(Untried));
     let engine = pair_engine_of(false, [vetoes(), reads_tried]);
     let (prefills, mut decodes) = ([classed(free(0, 0), 1)], [classed(over(0, 1), 1)]);
-    // An id of its own: the tried list names the decode and no prefill.
     decodes[0].id = WorkerId(200);
     let pools = PairPools {
         prefills: &prefills,
@@ -781,8 +627,6 @@ fn a_tried_decode_still_opens_its_prefill() {
     let decision = engine.decide_pair(&req, &pool, pools, &cx, &cx, &mut Scratch::new());
     assert_eq!(pair_of(&decision), (0, 0));
     assert_eq!(decision.trace().lifted, LiftedVeto::Overload);
-    // The pair's default reads the request's own facts. The same partner, free and tried, stays
-    // refused by the hard filter: no veto refuses it, so none is lifted for it.
     let mut idle = decodes;
     idle[0].health.overloaded = false;
     let pools = PairPools {
@@ -791,58 +635,32 @@ fn a_tried_decode_still_opens_its_prefill() {
     };
     let decision = engine.decide_pair(&req, &pool, pools, &cx, &cx, &mut Scratch::new());
     assert_eq!(shed_of(&decision), (ShedReason::NoEndpoints, "untried"));
-    // Two tried partners beside one the host just failed to reach,
-    // under `not-tried` behind the hard filter: the tried ones.
     let (decodes, ids) = partners([0, 1, 2]);
     let mut listed = vetoes();
     listed.push(Box::new(Untried));
     listed.push(Box::new(NotTried));
     let listed = pair_engine_of(false, [vetoes(), listed]);
     assert_eq!(given(&listed, &decodes, &ids[..2], &ids[2..]), [0, 1]);
-    // Under the hard filter alone its pass stands on the two partners it keeps. The host just
-    // failed to reach the first, which is the tried one, and the third: the second takes the
-    // request, as in the gateway, and the first does not come back.
     let gone = [ids[0], ids[2]];
     assert_eq!(given(&engine, &decodes, &ids[..1], &gone), [1, 2]);
-    // That profile reads no host list: an unreachable second partner
-    // stays ahead of the third by its load, where the gateway's one
-    // list leaves the third alone.
     assert_eq!(given(&engine, &decodes, &ids[..1], &ids[1..2]), [1, 2]);
 }
 
-/// A retry over partners all over their thresholds keeps to the ones the request has not tried
-/// while one is left: the fewest in flight takes it, the next fewest stand behind. With every
-/// partner tried the list narrows nobody, and a tried partner with a room stays ahead of untried
-/// ones with none, as in the gateway's pair selection. These answers are the engine's own: the
-/// alternates (the gateway names one pair), the partner the host just failed to reach that stays
-/// the last resort where the list names every other (the gateway's retry keeps one list), a decode
-/// asked again behind its prefill, and a document that lists `not-tried` ahead of the room filter,
-/// where such a partner takes no retry from tried ones the host can reach.
 #[test]
 fn a_retry_keeps_to_the_untried_partners_while_one_is_left() {
-    // The decode side's filters in the pair presets' order.
     let mut reads_tried = vetoes();
     reads_tried.push(Box::new(HasRoom));
     reads_tried.push(Box::new(NotTried));
     let engine = pair_engine_of(false, [vetoes(), reads_tried]);
-    // The lightest untried partner stands last among them.
     let (decodes, ids) = partners([0, 2, 1]);
     let mut roomy = decodes;
     roomy[0].has_room = true;
-    // Where the list moves no answer: none, every partner tried, every
-    // partner but one the host failed to reach, a tried one with a room.
     assert_eq!(given(&engine, &decodes, &[], &[]), [0, 2, 1]);
     assert_eq!(given(&engine, &decodes, &ids, &[]), [0, 2, 1]);
     assert_eq!(given(&engine, &decodes, &ids[1..], &ids[..1]), [2, 1]);
     assert_eq!(given(&engine, &roomy, &ids[..1], &[]), [0]);
-    // Where it does: the untried partners while one is left, the
-    // fewest in flight first, and no tried one behind them.
     assert_eq!(given(&engine, &decodes, &ids[..1], &[]), [2, 1]);
     assert_eq!(given(&engine, &decodes, &ids[..2], &[]), [2]);
-    // A document may list `not-tried` ahead of the room filter. The one partner with a room is one
-    // the host just failed to reach, and the others are tried: the pass that reads the list keeps
-    // that one alone, and the tried ones take the retry. In the presets' order the room goes first,
-    // as in the gateway.
     let mut reversed = vetoes();
     reversed.push(Box::new(NotTried));
     reversed.push(Box::new(HasRoom));
@@ -851,14 +669,8 @@ fn a_retry_keeps_to_the_untried_partners_while_one_is_left() {
     assert_eq!(given(&engine, &roomy, &ids[1..], &ids[..1]), [0]);
 }
 
-/// Under a profile that lists no `not-tried`, a filter of the host's that reads the tried list
-/// answers on the request's own facts in the partners' pass: one that keeps the tried partner alone
-/// leaves the retry on it, however busy, and the pass with the list set aside is not run. The
-/// gateway asks no filter of a host's: this answer is the engine's own.
 #[test]
 fn a_hosts_filter_that_keeps_a_tried_partner_stands_on_a_retry() {
-    /// Keeps the workers an earlier attempt tried, and every worker of
-    /// a request that tried none: a hard filter.
     #[derive(Debug)]
     struct Again;
     impl Filter for Again {
@@ -877,13 +689,6 @@ fn a_hosts_filter_that_keeps_a_tried_partner_stands_on_a_retry() {
     assert_eq!(given(&engine, &decodes, &ids[2..], &[]), [2]);
 }
 
-/// A decode asked for a held prefill is put to the rule, both its tiers. Partners over their
-/// thresholds on every worker go to the one holding the fewest requests (shed as saturated under a
-/// binding that sheds); partners doubted on every worker go to the fewest requests under either
-/// word, never to one a hold stands on. A request that names no tried worker takes one pass under
-/// the lifted overload veto: with no doubt among its partners, a filter behind the veto is asked
-/// about each once, and its refusal stands. The gateway asks no decode again: these answers are the
-/// engine's own.
 #[test]
 fn a_decode_asked_for_a_held_prefill_is_put_to_the_rule() {
     let prefills = [classed(free(0, 0), 1)];
@@ -911,7 +716,6 @@ fn a_decode_asked_for_a_held_prefill_is_put_to_the_rule() {
         shed_of(&asked(&pair_engine(true), &busy)),
         (ShedReason::Saturated, "not-overloaded")
     );
-    // The request names no tried worker: one pass under the lifted veto.
     let count = Arc::new(AtomicUsize::new(0));
     let mut refused = vetoes();
     refused.push(Box::new(Refuses(Arc::clone(&count))));
@@ -974,8 +778,6 @@ fn a_held_prefills_partners_over_their_limits_are_saturated() {
     }
 }
 
-/// Past the overload veto the prefill profile's own scores choose the prefill: its scorer favours
-/// prefill 1, which holds the most requests, where the fewest in flight would take prefill 0.
 #[test]
 fn an_overloaded_pair_uses_both_profiles() {
     let holds = Holds {
@@ -1045,7 +847,6 @@ fn a_vetoed_side_needs_only_the_decodes_kept_for_pairing() {
     }
 }
 
-/// A pair whose two pickers see no scores.
 fn pair_engine_picking(
     filters: Vec<Box<dyn Filter>>,
     prefill: Box<dyn Picker>,
@@ -1145,8 +946,6 @@ fn full_overloaded_prefills_wait_before_a_picker_can_decline_or_turn() {
     }
 }
 
-/// A prefill profile placed by assignment picks nobody past the overload
-/// veto, so the pair's default takes the prefill of fewest requests.
 #[test]
 fn an_overloaded_pair_under_an_assigned_prefill_profile_is_placed() {
     let engine = pair_engine_picking(vetoes(), Box::new(Manual), Box::new(Best), None);
@@ -1161,8 +960,6 @@ fn an_overloaded_pair_under_an_assigned_prefill_profile_is_placed() {
     assert_eq!(decision.trace().lifted, LiftedVeto::Overload);
 }
 
-/// A rotating decode asked again past the overload veto keeps the decode
-/// the pair's first decision named, so the rotation turns once a request.
 #[test]
 fn an_overloaded_decode_asked_again_keeps_its_first_decode() {
     let engine = pair_engine_picking(vetoes(), Box::new(Best), Box::<RoundRobin>::default(), None);

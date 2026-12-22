@@ -34,28 +34,20 @@ pub struct MeshServerConfig {
     pub self_name: String,
     pub bind_addr: SocketAddr,
     pub advertise_addr: SocketAddr,
-    /// With no live peer, try the join peers (`--mesh-peer-urls`) in turn,
-    /// each under its own backoff, alternating with probes of possible restarts.
+    /// Join peers (`--mesh-peer-urls`) dialed under independent backoff until each answers live
+    /// or a live member is held at its address; with no live peer, all entries rotate in turn.
     pub init_peers: Vec<SocketAddr>,
     pub mtls_config: Option<MTLSConfig>,
 }
 
-/// MeshServerHandler
-/// It is the handler for the mesh server, which is responsible for the node management.
-/// Includes some basic node management logic, like shutdown,
-/// node discovery(TODO), node status update(TODO), etc.
+/// A handle to a running mesh node: its membership table and watches, its key-value store, its
+/// quorum check and its shutdown.
 pub struct MeshServerHandler {
     pub state: ClusterState,
     pub self_name: String,
     signal_tx: watch::Sender<bool>,
     partition_detector: Option<Arc<PartitionDetector>>,
-    /// Shared with the MeshServer so adapters can subscribe to stream
-    /// namespaces (broadcast/targeted) and publish values that reach
-    /// peers via the gossip loop.
     mesh_kv: Arc<MeshKV>,
-    /// The node's dials, shared with the gossip loop: the `Leaving` broadcast
-    /// goes through the channels the probes keep, with the node's TLS
-    /// identity when the mesh has one.
     dialer: Arc<Dialer>,
     peers_sought: Arc<AtomicBool>,
     membership_tx: Arc<watch::Sender<u64>>,
@@ -63,16 +55,14 @@ pub struct MeshServerHandler {
 
 impl MeshServerHandler {
     /// Whether the gossip loop has sought its peers: the first dial of every
-    /// join peer has ended, answered or failed, or the table holds another
+    /// join peer's socket has ended, answered or failed, or the table holds another
     /// live member. True from the start with no join peer.
     pub fn peers_sought(&self) -> bool {
         self.peers_sought.load(Ordering::Acquire)
     }
 
-    /// Watches the membership revision, advancing when a membership-table write
-    /// changes an entry or initial peer discovery finishes. Internal probe
-    /// bookkeeping (own probe metadata and aliases on `Down` discovery entries)
-    /// does not advance the revision.
+    /// Advances when a membership-table write changes an entry or initial peer discovery finishes;
+    /// probe bookkeeping does not advance it.
     pub fn watch_membership(&self) -> watch::Receiver<u64> {
         self.membership_tx.subscribe()
     }
@@ -83,12 +73,11 @@ impl MeshServerHandler {
             .with_membership_watch(Arc::clone(&self.membership_tx))
     }
 
-    /// Get partition detector
     pub fn partition_detector(&self) -> Option<&Arc<PartitionDetector>> {
         self.partition_detector.as_ref()
     }
 
-    /// Check if we should serve (have quorum)
+    /// Whether this node should serve: it has a quorum, or no partition detector is configured.
     pub fn should_serve(&self) -> bool {
         self.partition_detector
             .as_ref()
@@ -96,19 +85,18 @@ impl MeshServerHandler {
             .unwrap_or(true) // If no partition detector, consider should serve
     }
 
-    /// Shutdown immediately without graceful shutdown
+    /// Signal the mesh server to stop now, without telling peers that this node is leaving.
     pub fn shutdown(&self) {
         self.signal_tx.send(true).ok();
     }
 
-    /// Graceful shutdown: broadcast LEAVING status to all alive nodes,
-    /// wait for propagation, then shutdown
+    /// Mark this node Leaving, send that to every alive node, wait briefly for it to spread, then
+    /// signal the mesh server to stop.
     pub async fn graceful_shutdown(&self) -> Result<()> {
         log::info!("Graceful shutdown for node {}", self.self_name);
 
         let maybe_leaving = {
             let mut state = self.state.write();
-            // Broadcast targets: the live members other than this node.
             let alive_nodes = state
                 .values()
                 .filter(|node| {
@@ -116,9 +104,8 @@ impl MeshServerHandler {
                 })
                 .cloned()
                 .collect::<Vec<NodeState>>();
-            // Written into this node's own table first: a probe it still
-            // answers before its loop stops says Leaving too, instead of
-            // turning a member's view of it back to Alive.
+            // Written into this node's own table first, so a probe it still answers before its loop
+            // stops says Leaving instead of turning a member's view of it back to Alive.
             write_member(&mut state, &self.self_name, Write::Leave)
                 .map(|(_, leaving)| (leaving, alive_nodes))
         };
@@ -138,7 +125,6 @@ impl MeshServerHandler {
             alive_nodes.len()
         );
 
-        // Broadcast LEAVING status to all alive nodes
         let (success_count, total_count) = broadcast_node_states(
             vec![leaving_node],
             alive_nodes,
@@ -153,7 +139,6 @@ impl MeshServerHandler {
             total_count
         );
 
-        // Wait a bit more for state propagation
         let propagation_delay = Duration::from_secs(1);
         log::info!(
             "Waiting {} seconds for LEAVING status propagation",
@@ -166,9 +151,7 @@ impl MeshServerHandler {
         Ok(())
     }
 
-    /// Shared MeshKV handle — adapters subscribe to stream namespaces
-    /// and publish values through this. The handle is Arc-cloned, so
-    /// subscribers created here see the same events as the gossip loop.
+    /// The shared `MeshKV` handle; subscribers created from it see the gossip loop's events.
     pub fn mesh_kv(&self) -> &Arc<MeshKV> {
         &self.mesh_kv
     }
@@ -219,8 +202,6 @@ impl MeshServerBuilder {
         let (signal_tx, signal_rx) = watch::channel(false);
         let partition_detector = Arc::new(PartitionDetector::default());
         let mesh_kv = Arc::new(MeshKV::new(self.self_name.clone()));
-        // One dialer for the server, its gossip loop and the handler: every
-        // dial to a peer, from any of them, goes through the same channel.
         let dialer = Dialer::new(self.mtls_manager.clone());
         let peers_sought = Arc::new(AtomicBool::new(self.init_peers.is_empty()));
         let (membership_tx, _) = watch::channel(0u64);
@@ -276,10 +257,7 @@ pub struct MeshServer {
     init_peers: Vec<SocketAddr>,
     signal_rx: watch::Receiver<bool>,
     partition_detector: Option<Arc<PartitionDetector>>,
-    /// The node's dials, shared by the gossip controller, the service and
-    /// the handler.
     dialer: Arc<Dialer>,
-    /// Node-wide MeshKV handle shared by the gossip controller and service.
     mesh_kv: Arc<MeshKV>,
     peers_sought: Arc<AtomicBool>,
     membership_tx: Arc<watch::Sender<u64>>,
@@ -318,14 +296,8 @@ impl MeshServer {
         self.prepare_with_listener(listener).await?.serve().await
     }
 
-    /// Everything this server does before it serves from `listener`, which
-    /// the caller bound on the configured bind address: the listener against
-    /// that address, the gossip service and its controller, the tonic server
-    /// with the TLS configuration from the node's material. Every failure the
-    /// mesh server can raise before it serves surfaces here, so a caller can
-    /// refuse its own start on it instead of learning of it from the task
-    /// the server runs in, after it serves. [`PreparedMeshServer::serve`]
-    /// runs the result.
+    /// Every failure the mesh server can raise before it serves surfaces here; the listener must be
+    /// bound on the configured bind address.
     pub async fn prepare_with_listener(
         self,
         listener: tokio::net::TcpListener,
@@ -356,20 +328,16 @@ impl MeshServer {
             .clone()
             .expect("partition detector missing");
 
-        // Build controller first so we can share its current_stream_batch
-        // with server-side sync_stream handlers.
+        // Build the controller first: the server-side sync_stream handlers share its
+        // current_stream_batch.
         let controller = self.build_controller();
 
         let mut service = self.build_gossip_service();
 
         service = service.with_partition_detector(partition_detector);
 
-        // Share the controller's current_stream_batch so server-side
-        // sync_stream handlers see the same drained stream entries as
-        // client-side.
         service = service.with_current_stream_batch(controller.current_stream_batch());
 
-        // The node's dials, and with them its TLS identity for the listener.
         service = service.with_dialer(Arc::clone(&self.dialer));
 
         let server = service.prepare(listener).await?;
@@ -384,9 +352,8 @@ impl MeshServer {
     }
 }
 
-/// A mesh server with everything that can fail before it serves already
-/// done ([`MeshServer::prepare_with_listener`]); [`serve`](Self::serve) runs
-/// it for the life of the process.
+/// A mesh server with everything that can fail before it serves already done
+/// ([`MeshServer::prepare_with_listener`]); [`serve`](Self::serve) runs it until shutdown.
 pub struct PreparedMeshServer {
     self_name: String,
     bind_addr: SocketAddr,
@@ -397,8 +364,8 @@ pub struct PreparedMeshServer {
 }
 
 impl PreparedMeshServer {
-    /// Serves the gossip service and runs the gossip loop until the handler
-    /// signals shutdown or either of them fails.
+    /// Serves the gossip service and runs the gossip loop until the handler signals shutdown or
+    /// either of them fails.
     pub async fn serve(self) -> Result<()> {
         log::info!(
             "Mesh server listening on {} and advertising {}",

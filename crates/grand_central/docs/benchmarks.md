@@ -64,7 +64,6 @@ Many rows come at three sizes: 8, 64 and 512 candidates, or members of a pool.
 | `dispatch_credit` | Scoring with a profile's tally of sends over a whole pool, and what dispatch reports cost a `least-load` profile. |
 | `signals` | One decision under a registered scorer that reads two signals of every row. |
 | `has_room` | One decision under a `has-room` rule the spec writes, beside the same profile without the rule. |
-| `load_report_reader` | A registered scorer's read of each row's load report: off the row, and through the view's reader. |
 
 ### In `benches/placement/`
 
@@ -90,9 +89,9 @@ Many rows come at three sizes: 8, 64 and 512 candidates, or members of a pool.
 |---|---|
 | `elector` | The election's costs: the fence read before every decision, a holder's renewal, a follower's look, and a decision beside a renewing thread. |
 | `decide_stream` (feature `controller`) | A served controller's decision over loopback. The wire rows (round-trip percentiles, latency at an offered rate, decisions a second) do not run yet. Count cells read allocator calls a decision. |
-| `asked_placing` (feature `client`) | A request its host's own engine decides under a controller, over a session the bench serves: the placing, the kept side and the end told. Read by instructions. |
-| `asked_answered` (feature `client`) | A request the bench's controller answers: the call's two halves with the wait between them, the kept side, its dispatch and its end under the lease. Read by instructions. |
-| `asked_decode` (feature `client`) | A pair's decode asked again of the bench's controller behind its prefill: the call's second half on the kept decode side. Read by instructions. |
+| `asked_placing` (features `follower`, `controller`) | A request its host's own engine decides under a controller, over a session the bench serves: the placing, the kept side and the end told. Read by instructions. |
+| `asked_answered` (features `follower`, `controller`) | A request the bench's controller answers: the call's two halves with the wait between them, the kept side, its dispatch and its end under the lease. Read by instructions. |
+| `asked_decode` (features `follower`, `controller`) | A pair's decode asked again of the bench's controller behind its prefill: the call's second half on the kept decode side. Read by instructions. |
 | `kv_adapter` (feature `worker-host`) | A turn's two batches of cache events (its blocks stored, then evicted) through the worker host's adapter, beside the same writes on a bare index. |
 | `store_journal_parked` | A status write of the store's journal that wakes the replication feed's parked thread. Linux only, and it needs two CPUs. |
 
@@ -190,7 +189,7 @@ Where the base has no such bench file, the two store gates judge nothing either:
 Beside the gate files, the main cost gate is [`crates/grand_central_perf`](../../grand_central_perf/README.md).
 It runs Grand Central's bench programs base against head at 8, 64 and 512 workers.
 [Its workflow](../../../.github/workflows/benchmark-grand-central-perf.yml) runs for a pull request to `main` that changes a path it lists.
-That run fails on allocation calls, on valgrind instruction counts of the steady cells, on a gated cell gone from the head, and on scaling (`growth.toml`).
+That run fails on the 12-cell layout check (`test_layout.py`), allocation calls, steady valgrind instruction counts, a gated cell gone from the head, and scaling (`growth.toml`).
 Resident memory and time are reported only, and the speed bars are not read there.
 
 ## How a gate judges

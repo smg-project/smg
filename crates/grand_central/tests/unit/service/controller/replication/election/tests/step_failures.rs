@@ -1,6 +1,3 @@
-//! The failed steps the election's thread counts: each step, release or write of a told term
-//! that returned an error, by whether this replica held the lease, and each late renewal.
-
 use super::*;
 use crate::{
     service::controller::{
@@ -11,7 +8,6 @@ use crate::{
     store::StoreStats,
 };
 
-/// How a scripted lease answers one write.
 #[derive(Clone, Copy)]
 enum Answer {
     Lands,
@@ -20,7 +16,6 @@ enum Answer {
     LandsLate,
 }
 
-/// A lease that answers its writes by `script`, one a step, and stops the loop behind the last.
 struct Scripted {
     lease: MemoryLease,
     script: VecDeque<Answer>,
@@ -66,13 +61,10 @@ impl LeaseBackend for Scripted {
     }
 }
 
-/// What one run of the loop counts over a lease that follows `script`.
 fn counted(script: &[Answer]) -> Arc<StepFailures> {
     counted_behind(MemoryLease::new(), script, Vec::new()).0
 }
 
-/// [`counted`] over a `lease` that holds a record, with `ahead` queued before the first step.
-/// The second value is what the [`Scripted`] lease kept of each write that failed.
 fn counted_behind(
     lease: MemoryLease,
     script: &[Answer],
@@ -116,7 +108,6 @@ fn each_failed_step_of_a_streak_counts_by_whether_this_replica_held_the_lease() 
     assert_eq!(counted(&[Lands, LandsLate, LandsLate]).read(), [0, 2, 0]);
 }
 
-/// The release fails at the word and lands at the next step, in a renewal's place.
 #[test]
 fn a_release_that_fails_on_a_word_counts_as_the_holders() {
     use Answer::{Fails, Lands};
@@ -127,9 +118,6 @@ fn a_release_that_fails_on_a_word_counts_as_the_holders() {
     assert_eq!(failed.read(), [1, 0, 0]);
 }
 
-/// The lease stands released for a minute under a term below the one said, so this replica
-/// takes nothing: its one write raises the release's term. A stop waits behind the word, so a
-/// run that writes no term ends there too.
 #[test]
 fn a_term_a_word_says_that_fails_to_be_written_counts_as_a_take() {
     let mut lease = MemoryLease::new();
@@ -148,8 +136,6 @@ fn a_term_a_word_says_that_fails_to_be_written_counts_as_a_take() {
     assert_eq!(failed.read(), [0, 0, 1]);
 }
 
-/// The stop's first two releases fail and its third lands. No renewal fails here, so the
-/// count is the releases' alone.
 #[test]
 fn each_release_that_fails_at_the_stop_counts_as_the_holders() {
     let identity = "a@127.0.0.1:1";

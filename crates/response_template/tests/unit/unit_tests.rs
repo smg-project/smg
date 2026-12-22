@@ -1,7 +1,3 @@
-//! Rows recorded from Python in `tests/fixtures/hf/`: the regex reader and
-//! matcher against the `regex` module (`regex*.jsonl`), and the Python
-//! built-ins and character tables (`units.jsonl`).
-
 use serde_json::{json, Map, Value};
 
 use crate::{
@@ -35,7 +31,6 @@ fn groups(pattern: &Pattern, hay: &str, m: &Match) -> Value {
     Value::Object(map)
 }
 
-/// The recorded results of one regex row, computed with the port.
 fn port_results(pattern: &Pattern, row: &Value) -> Value {
     let mut results = Vec::new();
     for result in row["results"].as_array().unwrap() {
@@ -72,10 +67,6 @@ fn port_results(pattern: &Pattern, row: &Value) -> Value {
     Value::Array(results)
 }
 
-/// The reader reads every pattern the `regex` module compiles, except a
-/// construct it does not read (`NotRead`, listed in the README), and rejects
-/// every one the module rejects. The matcher returns what the module returns
-/// for every pattern it runs, and refuses the others.
 #[test]
 fn regex_rows_match_the_regex_module() {
     let rows = read_jsonl(&fixtures_dir(), "regex");
@@ -135,10 +126,8 @@ fn regex_rows_match_the_regex_module() {
     );
 }
 
-/// The `regex` module drops an empty group, also with `?`, before it merges
-/// alternatives of one character, so each of these matches as `[^ab]`: it
-/// finds nothing in "a" or "b", where Python's `re` finds both (`regex`
-/// 2026.9.29, transformers 5.18.0). The port refuses them or matches alike.
+/// The `regex` module drops an empty group, also with `?`, before it merges one-character
+/// alternatives, so `[^a](?:)|[^b]` finds nothing in "a" or "b", where Python's `re` finds both.
 #[test]
 fn empty_groups_do_not_hide_merged_negated_classes() {
     for source in [
@@ -161,7 +150,6 @@ fn empty_groups_do_not_hide_merged_negated_classes() {
             }
         }
     }
-    // transformers does not close the region, since "a>" does not match.
     let spec = json!({"start_anchor": "<s>", "fields": {
         "thinking": {"open": "<t>", "close_pattern": "(?:[^a](?:)|[^b])>"},
         "content": {},
@@ -172,13 +160,8 @@ fn empty_groups_do_not_hide_merged_negated_classes() {
     }
 }
 
-/// `\w` and `\s` in a class, with what the `regex` module returns (`regex`
-/// 2026.9.29, `regex.compile(pattern, regex.DOTALL)`; spans in characters).
-/// Its `\s` is Unicode White_Space: U+001C, which Python's `re` counts as
-/// whitespace, is not one. Alternatives with such a negated class are not
-/// merged the way `[^a]|[^b]` is. A class with a class escape and its
-/// complement matches every character, also when it is negated: the module
-/// makes it any character and drops the negation.
+/// The `regex` module's `\s` is Unicode White_Space, so U+001C, which Python's `re` counts as
+/// whitespace, is not one.
 #[test]
 fn class_escapes_match_the_regex_module() {
     let hay = "a\u{1c}b\u{a0}c\u{2028}d\u{3000}e\u{85}f\tg>h é_1-";
@@ -219,9 +202,6 @@ fn class_escapes_match_the_regex_module() {
         }
     }
 
-    // An opener that names a call: `search` (span and name) and
-    // `search(..., partial=True)` from 0; a partial match ending in "+" can
-    // still grow.
     let opener = Pattern::new(r"<call:(?P<name>[^\s>]+)>", Role::Delimiter).unwrap();
     for (hay, full, partial) in [
         (
@@ -256,11 +236,6 @@ fn class_escapes_match_the_regex_module() {
     }
 }
 
-/// Lookahead in a pattern used only with `finditer`, such as a tag pattern
-/// whose closing tag may be left out, with what the `regex`
-/// module returns (`regex` 2026.9.29, spans in characters). Lookahead in an
-/// open or close pattern, and a group, backreference or repeat in or of one,
-/// stay refused.
 #[test]
 fn lookahead_in_finditer_patterns() {
     type Spans<'a> = (String, Vec<(&'a str, Option<&'a str>)>);
@@ -336,12 +311,8 @@ fn lookahead_in_finditer_patterns() {
     }
 }
 
-/// Class escapes in classes, with what the `regex` module returns (`regex`
-/// 2026.9.29, `regex.compile(pattern, regex.DOTALL)`; spans in characters).
-/// The module reads a `-` next to a class escape as a member (`[\s-a]` is
-/// `\s`, `-` and `a`), where Python's `re` rejects the range, and `\b` in a
-/// class as a backspace. Two negated classes of one character stay refused
-/// next to one with `\s`.
+/// The `regex` module reads a `-` next to a class escape as a member (`[\s-a]` is `\s`, `-` and
+/// `a`), where Python's `re` rejects the range, and `\b` in a class as a backspace.
 #[test]
 fn class_escapes_in_classes() {
     let hay = "a b-\u{8}c1\u{661}\u{e9}_>\t\u{3000}x";
@@ -383,9 +354,8 @@ fn class_escapes_in_classes() {
     }
 }
 
-/// Groups nest at most 100 deep; deeper patterns are refused before parsing
-/// recurses further (the `regex` module takes up to 198 levels). A template
-/// is read on a request's tokio worker, whose stack is 2 MiB.
+/// Groups nest at most 100 deep; a template is read on a request's tokio worker, whose stack is 2
+/// MiB.
 #[test]
 fn deeply_nested_groups_are_refused() {
     let nested = |depth: usize, closed: bool| {
@@ -419,13 +389,6 @@ fn deeply_nested_groups_are_refused() {
     worker.spawn(run).unwrap().join().unwrap();
 }
 
-/// A group name is found by a walk of the first `WALKED_NAMES` names and,
-/// behind them, by one search of a map: a lookup takes no more steps than
-/// that, however many names the pattern holds. Each name here is looked up
-/// three times (where its group opens, where its reference is read, and
-/// where the reference is resolved at the end); the last name opens a
-/// second time and stays one group. No lookup goes uncounted, and each
-/// reference reads the group of its name.
 #[test]
 fn a_group_name_is_found_in_a_bounded_number_of_steps() {
     for names in [16, 128, 1_024] {
@@ -453,12 +416,6 @@ fn a_group_name_is_found_in_a_bounded_number_of_steps() {
     }
 }
 
-/// A new group name takes the first group number above the count that
-/// holds no name. A branch-reset group sets the count back for every
-/// branch, so a new name finds the numbers named before it in its way: the
-/// reader moves past them by their run, in one search a name, however many
-/// branches the group holds. The numbers stay those of a walk: the first
-/// pattern fills the gap between two runs and then passes all three.
 #[test]
 fn a_new_group_name_is_numbered_in_one_search() {
     let numbers = |source: &str| -> Vec<usize> {
@@ -479,12 +436,6 @@ fn a_new_group_name_is_numbered_in_one_search() {
     }
 }
 
-/// The checks of a transform at the load take a bounded number of steps: the
-/// search for a placeholder reads each byte of a string once, and the paths
-/// of the placeholders are compared with their neighbours in sorted order. A
-/// string that mixes a placeholder with other text is refused, also where the
-/// placeholder stands behind a brace pair that is no path, and two
-/// placeholders that share a value are found, also where they are equal.
 #[test]
 fn a_transform_is_checked_in_a_bounded_number_of_steps() {
     for bits in [4_usize, 7, 10] {
@@ -512,25 +463,16 @@ fn a_transform_is_checked_in_a_bounded_number_of_steps() {
         }
     }
 
-    // A placeholder behind a brace pair that is no path is found all the same, and such a pair
-    // alone is no placeholder.
     let behind = validate_transform_strings("fields.content", &json!("{two words} {content.a}"));
     assert!(behind.is_err());
     let alone = validate_transform_strings("fields.content", &json!("{two words}"));
     assert!(alone.is_ok());
 }
 
-/// The first sets of a pattern are gathered in a bounded number of steps: a
-/// new set is compared with the first sets of the list alone, and the sets
-/// behind those are found by one search. The sizes stand on both sides of
-/// that switch: the last list that is walked whole, the first with one set
-/// behind it, and a large one. The pattern still finds a character of a set
-/// among the first, in the middle and at the end of the list.
 #[test]
 fn the_first_sets_of_a_pattern_are_gathered_in_a_bounded_number_of_steps() {
     let member = |i: usize| char::from_u32(0x4e00 + u32::try_from(i).unwrap()).unwrap();
     for classes in [pyre::WALKED_SETS, pyre::WALKED_SETS + 1, 1_024] {
-        // Every alternative starts with a class of its own, and each class comes twice.
         let source: Vec<String> = (0..classes)
             .chain(0..classes)
             .map(|i| format!("[a{}]", member(i)))
@@ -553,8 +495,6 @@ fn the_first_sets_of_a_pattern_are_gathered_in_a_bounded_number_of_steps() {
     }
 }
 
-/// Parse errors name the field and what failed, never the model output:
-/// callers log them.
 #[test]
 fn parse_errors_do_not_quote_the_output() {
     let spec = json!({"start_anchor": "<s>", "fields": {
@@ -571,17 +511,6 @@ fn parse_errors_do_not_quote_the_output() {
     assert_eq!(error.to_string(), expected);
 }
 
-/// A reference the reader refuses is the letter `g`, and what stands behind
-/// it is read again as pattern. A name is read no further than the first
-/// character no name holds; the first refused name of a pattern is read on to
-/// its closing mark and a table made once says which refusal each later one
-/// gets: the names of a pattern cost a number of characters bound by its
-/// length, in a plain pattern and in a verbose one, however many refused
-/// references it holds, and a later name is refused as the read to its mark
-/// would refuse it. Each kind, plain and verbose, has its own first read and
-/// its own table, so a pattern that holds both reads each later name by its
-/// own kind: a comment hides a character in a verbose group and not in the
-/// plain text beside it.
 #[test]
 fn a_refused_group_name_is_read_no_further_than_its_first_other_character() {
     for (flag, reference) in [("", "\\g<-"), ("(?x)", "\\g<- ")] {
@@ -611,8 +540,6 @@ fn a_refused_group_name_is_read_no_further_than_its_first_other_character() {
     }
 }
 
-/// A group name holds letters, digits and the underscore: a name with an
-/// underscore is read whole, at its start and inside it.
 #[test]
 fn a_group_name_reads_its_underscores() {
     for source in ["(?P<first_name>a)", "(?P<_a>a)"] {
@@ -620,9 +547,6 @@ fn a_group_name_reads_its_underscores() {
     }
 }
 
-/// The first refused name of a pattern is read on to its closing mark and no
-/// further: a character outside ASCII behind the mark does not make it a name
-/// outside ASCII, in a plain pattern and in a verbose one.
 #[test]
 fn a_refused_name_is_read_no_further_than_its_closing_mark() {
     for source in ["\\g<->\u{e9}", "(?x)\\g<- >\u{e9}", "(?P<a-b>\u{e9})"] {
@@ -631,11 +555,6 @@ fn a_refused_name_is_read_no_further_than_its_closing_mark() {
     }
 }
 
-/// Characters the `regex` module reads as literals where they start nothing
-/// else (`{`, `}`, `]`, and `|` or `^` inside a class), counted repeats, and
-/// escapes of control characters and code points, with what it returns
-/// (`regex` 2026.9.29, spans in characters). A quantifier with nothing to
-/// repeat is rejected as the module rejects it.
 #[test]
 fn braces_brackets_and_escapes() {
     let hay = "aa{2}a}a]x|^y\tz a{x} {} a\tq";
@@ -694,7 +613,6 @@ fn the_last_start_anchor_ends_where_the_tail_begins() {
     assert_eq!(template.last_anchor_end("x<a>y<a>z"), Some(8));
     assert_eq!(template.truncate_past_last_anchor("x<a>y<a>z"), "z");
     assert_eq!(template.last_anchor_end("x<a>"), Some(4));
-    // Without an anchor transformers keeps the whole text.
     assert_eq!(template.last_anchor_end("xyz"), None);
     assert_eq!(template.truncate_past_last_anchor("xyz"), "xyz");
 }
@@ -703,7 +621,6 @@ fn class(kind: PyErrorKind) -> Value {
     Value::from(kind.to_string())
 }
 
-/// `{"output": tagged}` or `{"error": class}`, as the generator records it.
 fn outcome(result: Result<Value, Value>, taint: Taint) -> Value {
     match (result, taint) {
         (Err(class), _) => json!({"error": class}),
@@ -737,8 +654,7 @@ fn recorded(row: &Value) -> Value {
     Value::Object(out)
 }
 
-/// Python's result for a unit row, computed with the port; `None` for rows
-/// the port does not reproduce (refused content_args, a Python `None` text).
+/// `None` for rows the port does not reproduce (refused content_args, a Python `None` text).
 fn port_unit(row: &Value) -> Option<Value> {
     let args = row.get("args").map(untag);
     Some(match row["kind"].as_str().unwrap() {

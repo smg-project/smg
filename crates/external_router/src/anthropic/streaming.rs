@@ -1,8 +1,3 @@
-//! Streaming processor for Anthropic Messages API
-//!
-//! Handles both passthrough (no MCP) and MCP tool loop streaming paths,
-//! composing worker, sse, and mcp primitives.
-
 use std::{io, time::Instant};
 
 use axum::{
@@ -28,11 +23,8 @@ use crate::{
     sse::SseEncoder,
 };
 
-/// Channel buffer size for SSE events sent to the client.
 const SSE_CHANNEL_SIZE: usize = 128;
 
-/// Execute a streaming Messages API request, handling both
-/// passthrough (no MCP) and MCP tool loop paths.
 pub(crate) async fn execute(router: &RouterContext, req_ctx: RequestContext) -> Response {
     if req_ctx.mcp_servers.is_some() {
         return execute_mcp_streaming(router, req_ctx);
@@ -40,7 +32,6 @@ pub(crate) async fn execute(router: &RouterContext, req_ctx: RequestContext) -> 
     execute_passthrough(router, &req_ctx).await
 }
 
-/// Direct streaming: send request and wrap in SSE response.
 async fn execute_passthrough(router: &RouterContext, req_ctx: &RequestContext) -> Response {
     let model_id = &req_ctx.model_id;
     let start_time = Instant::now();
@@ -66,7 +57,6 @@ async fn execute_passthrough(router: &RouterContext, req_ctx: &RequestContext) -
     build_streaming_response(response, model_id, start_time).await
 }
 
-/// Build a streaming SSE response.
 async fn build_streaming_response(
     response: reqwest::Response,
     model_id: &str,
@@ -95,7 +85,6 @@ async fn build_streaming_response(
     sse::build_sse_response(status, headers, body)
 }
 
-/// Handle a non-success streaming response.
 async fn build_streaming_error_response(
     response: reqwest::Response,
     model_id: &str,
@@ -108,7 +97,6 @@ async fn build_streaming_error_response(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
 
-    // If it's an SSE error stream, pass it through
     if content_type
         .to_ascii_lowercase()
         .contains("text/event-stream")
@@ -128,11 +116,9 @@ async fn build_streaming_error_response(
         return sse::build_sse_response(status, headers, body);
     }
 
-    // Non-SSE error: read the body and return a proper error response
     worker::handle_error_response(response, model_id, start_time).await
 }
 
-/// Spawn the MCP tool loop in a background task and return an SSE response.
 fn execute_mcp_streaming(router: &RouterContext, req_ctx: RequestContext) -> Response {
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(SSE_CHANNEL_SIZE);
 
@@ -169,7 +155,6 @@ fn execute_mcp_streaming(router: &RouterContext, req_ctx: RequestContext) -> Res
         })
 }
 
-/// Run the MCP tool loop, sending SSE events to the client via `tx`.
 async fn run_tool_loop(
     tx: mpsc::Sender<Result<Bytes, io::Error>>,
     router: RouterContext,
@@ -186,7 +171,6 @@ async fn run_tool_loop(
     let mut total_output_tokens: u32 = 0;
     let mut is_first_iteration = true;
     let mut calls_run = 0;
-    // One encoder shared by every event of this stream.
     let mut encoder = SseEncoder::new();
 
     for _iteration in 0..DEFAULT_MAX_ITERATIONS {
@@ -267,8 +251,7 @@ async fn run_tool_loop(
     Ok(())
 }
 
-/// Send a streaming request to the already-selected worker; `start_time` is the
-/// iteration's start, the duration a failed send is counted with.
+/// `start_time` is the iteration's start, the duration a failed send is counted with.
 async fn send_streaming_request(
     router: &RouterContext,
     req_ctx: &RequestContext,
@@ -298,10 +281,6 @@ async fn send_streaming_request(
     Ok(response)
 }
 
-/// The upstream's answer for one iteration of the tool loop: a success passes;
-/// an error status is counted against the model under `backend_error` and the
-/// status's reason, as the passthrough stream counts it, and ends the loop
-/// with the error the client is told.
 fn upstream_answer(
     response: reqwest::Response,
     model_id: &str,
@@ -320,11 +299,7 @@ fn upstream_answer(
     Err(format!("Worker returned error status: {status}"))
 }
 
-/// Count a stream that broke under the loop against the model, by what broke: a read past
-/// the time bound is a deadline, an unreadable upstream frame a bad response (as a body that
-/// does not parse is), a dropped connection a transport disconnect. A client that went away
-/// is not counted, since that is no failure of the upstream. The error's text passes through
-/// either way.
+/// A client that went away is not counted, since that is no failure of the upstream.
 fn stream_failure(error: sse::StreamFailure, model_id: &str, start_time: Instant) -> String {
     let labels = match &error {
         sse::StreamFailure::ClientGone => None,

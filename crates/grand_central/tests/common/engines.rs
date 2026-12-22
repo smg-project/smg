@@ -1,7 +1,4 @@
-//! What the test binaries that start mock engines share, included by path
-//! beside `common/net.rs` (the including binary names that module `net`): a
-//! mock gRPC engine on an ephemeral port, a bounded wait and the process's
-//! CPU time.
+//! Included by path beside `common/net.rs`; the including binary must name that module `net`.
 
 use std::{
     net::SocketAddr,
@@ -14,8 +11,6 @@ use tokio::{net::TcpListener, sync::oneshot, task::JoinSet};
 
 use crate::net::loopback;
 
-/// The configuration of the mock gRPC engine at `port` with `ranks`
-/// data-parallel ranks.
 pub fn engine_config(port: u16, ranks: u16) -> Config {
     Config {
         grpc_base_port: port,
@@ -28,13 +23,10 @@ pub fn engine_config(port: u16, ranks: u16) -> Config {
     }
 }
 
-/// A mock gRPC engine of the vLLM wire with `ranks` data-parallel ranks,
-/// served until the returned sender drops. Returns its address.
 pub async fn mock_engine(ranks: u16) -> Result<(SocketAddr, oneshot::Sender<()>), std::io::Error> {
     serve(ranks, true).await
 }
 
-/// A worker that refuses subscriptions so the host must poll it.
 pub async fn polled_engine(
     ranks: u16,
 ) -> Result<(SocketAddr, oneshot::Sender<()>), std::io::Error> {
@@ -65,7 +57,6 @@ async fn serve(
     Ok((addr, stop))
 }
 
-/// Waits until `check` passes or `within` runs out.
 pub async fn eventually(within: Duration, mut check: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + within;
     while Instant::now() < deadline {
@@ -77,7 +68,6 @@ pub async fn eventually(within: Duration, mut check: impl FnMut() -> bool) -> bo
     check()
 }
 
-/// CPU seconds of this process (user + system), from `/proc/self/stat`.
 pub fn cpu_seconds() -> f64 {
     let ticks = std::fs::read_to_string("/proc/self/stat")
         .ok()

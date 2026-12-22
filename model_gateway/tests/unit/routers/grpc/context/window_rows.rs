@@ -33,10 +33,6 @@ fn worker(kind: WorkerType, mode: ConnectionMode, window: Option<u32>) -> Arc<dy
     )
 }
 
-/// The controller holds a request to a found worker's window as the gateway
-/// does, for a worker carded for the one model it serves: its row states the
-/// card's window on the gRPC wire alone, a prefill is held to the input alone,
-/// and a row with no window takes any request.
 #[test]
 fn a_controller_holds_a_request_to_a_rows_window_as_the_gateway_does() {
     for kind in [WorkerType::Regular, WorkerType::Prefill, WorkerType::Decode] {

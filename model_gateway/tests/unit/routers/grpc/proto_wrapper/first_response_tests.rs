@@ -5,12 +5,6 @@ use smg_worker::identity::basic::Worker;
 use super::{vllm, FanoutStream, PrefillTicket, ProtoGenerateResponse, ProtoStream};
 use crate::routers::grpc::backend_client::BasicWorkerBuilder;
 
-/// A timed stream's first response ends its prompt's prefill with the
-/// cache hit the response reports, so the worker's rate learns the
-/// tokens the engine computed and not the prompt's length. A prompt of
-/// 100,000 tokens answered after a second with 90,000 of them cached
-/// teaches 10,000 tokens a second at most; read at full length it would
-/// teach some 95,000.
 #[tokio::test]
 async fn a_streams_first_response_teaches_the_rate_its_prompt_less_the_cache_hit() {
     const PROMPT: u64 = 100_000;
@@ -25,8 +19,6 @@ async fn a_streams_first_response_teaches_the_rate_its_prompt_less_the_cache_hit
             },
         )),
     }));
-    // The chunk reaches the stream's tracked layer as a response and not
-    // as a replay: a child stream hands it over through a fan-out.
     let engine: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://e:30000").build());
     let mut child = ProtoStream::Fanout(FanoutStream::new(Vec::new())).tracked(engine, 0, false);
     if let ProtoStream::Tracked(tracked) = &mut child {
@@ -51,10 +43,6 @@ async fn a_streams_first_response_teaches_the_rate_its_prompt_less_the_cache_hit
     );
 }
 
-/// A prompt is ended once: answered at its first response, a ticket
-/// notes nothing more at its drop. Two prompts are booked on one
-/// worker; with the first answered and dropped, the second is still
-/// pending at its whole length.
 #[test]
 fn a_prefill_ticket_answered_and_dropped_ends_its_prompt_once() {
     let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://p1:8000").build());

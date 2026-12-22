@@ -1,11 +1,5 @@
-//! The `prefix-affinity` stage under a decay: what a holder's backlog takes
-//! from its match, which holders lead then, and what the decay leaves as
-//! it was.
-
 use super::*;
 
-/// The stage under `decay`, with a case's temperature and spill gate: the stage's second type,
-/// which a decay or a temperature above zero builds.
 fn decayed(
     decay: f32,
     temperature: Option<f32>,
@@ -20,7 +14,6 @@ fn decayed(
     PrefixAffinity::tempered(&params, Gates::of(Some(&params), None, Some(16)))
 }
 
-/// The stage that draws under `temperature` and decays nothing.
 fn tempered(temperature: f32, spill: Option<SpillParams>) -> PrefixAffinity<true> {
     let params = PrefixAffinityParams {
         temperature: Some(temperature),
@@ -30,7 +23,6 @@ fn tempered(temperature: f32, spill: Option<SpillParams>) -> PrefixAffinity<true
     PrefixAffinity::tempered(&params, Gates::of(Some(&params), None, Some(16)))
 }
 
-/// A row that holds `blocks` and reports `waiting` uncached tokens in its queue.
 fn waiting(position: u32, in_flight: u32, blocks: u32, waiting: u32) -> Held {
     let (row, held) = candidate(position, in_flight, blocks);
     let load = LoadRow {
@@ -47,16 +39,9 @@ fn waiting(position: u32, in_flight: u32, blocks: u32, waiting: u32) -> Held {
     )
 }
 
-/// Divides a holder's match by `1 + decay * x`, and the highest decayed match leads, as the
-/// classic policy's `apply_overlap_decay` (`model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn a_backlog_divides_a_holders_match_and_the_highest_decayed_match_leads() {
     let request = facts(16);
-    // `x` is the holder's waiting uncached tokens above the least among reporting holders, in
-    // blocks, over the request's blocks. The request is sixteen blocks of sixteen tokens, so 256
-    // tokens of backlog are one request's size.
-    // Two requests over the floor: at decay 0.5 the eight blocks drop to four, under the six
-    // blocks of the holder at the floor. With no decay the eight lead.
     let pool = [
         waiting(0, 0, 8, 512),
         waiting(1, 0, 6, 0),
@@ -65,25 +50,19 @@ fn a_backlog_divides_a_holders_match_and_the_highest_decayed_match_leads() {
     let half = decayed(0.5, None, None);
     assert_eq!(scores(&half, &request, &pool), [0.5, 1.0, 0.5]);
     assert_eq!(scores(&affinity(None), &request, &pool), [1.0, 0.5, 0.5]);
-    // At decay 0.1 the eight become 8 / 1.2, over the six.
     let tenth = decayed(0.1, None, None);
     assert_eq!(scores(&tenth, &request, &pool), [1.0, 0.5, 0.5]);
-    // The floor is the least backlog among holders: one backlog on every holder decays none,
-    // whatever a row that holds nothing waits on.
     let level = [
         waiting(0, 0, 8, 4_096),
         waiting(1, 0, 6, 4_096),
         waiting(2, 0, 0, 0),
     ];
     assert_eq!(scores(&half, &request, &level), [1.0, 0.5, 0.5]);
-    // A lone holder is its own floor.
     let lone = [waiting(0, 0, 8, u32::MAX), waiting(1, 0, 0, 0)];
     assert_eq!(
         scores(&decayed(8.0, None, None), &request, &lone),
         [1.0, 0.5]
     );
-    // Equal decayed matches lead together: at decay 1, eight blocks one request over the floor
-    // become four.
     let tied = [
         waiting(0, 0, 8, 256),
         waiting(1, 0, 4, 0),
@@ -93,31 +72,22 @@ fn a_backlog_divides_a_holders_match_and_the_highest_decayed_match_leads() {
     assert_eq!(scores(&whole, &request, &tied), [1.0, 1.0, 0.5]);
 }
 
-/// A holder with no report is not decayed and sets no floor, as the
-/// classic policy leaves a candidate with no load entry.
 #[test]
 fn a_holder_with_no_report_is_not_decayed() {
     let request = facts(16);
     let half = decayed(0.5, None, None);
-    // The eight decay to four; the floor's four and the unreported holder's six stay whole, so
-    // the six lead.
     let pool = [
         waiting(0, 0, 8, 512),
         candidate(1, 0, 6),
         waiting(2, 0, 4, 0),
     ];
     assert_eq!(scores(&half, &request, &pool), [0.5, 1.0, 0.5]);
-    // The one holder that reports is its own floor.
     let one = [waiting(0, 0, 8, 512), candidate(1, 0, 6)];
     assert_eq!(scores(&half, &request, &one), [1.0, 0.5]);
 }
 
-/// Where no holder reports, or every holder reports one backlog, nothing is decayed: the stage
-/// scores as the one with no decay, and under a temperature as the one that draws, seed for seed.
 #[test]
 fn with_no_backlog_to_tell_holders_apart_the_stage_scores_as_it_did() {
-    // Random pools, holders, loads and seeds; a plain gate and one that prices the held prefix;
-    // scored by a column, over the rows a host named, and behind a draw.
     let spill = |prefix_margin_tokens| {
         Some(SpillParams {
             rel: Some(1.1),
@@ -130,7 +100,6 @@ fn with_no_backlog_to_tell_holders_apart_the_stage_scores_as_it_did() {
     let mut drew_another = 0u32;
     for round in 0..3_000u64 {
         let n = 1 + draw.below(24) as u32;
-        // Every third round each row reports one backlog.
         let common = (round % 3 == 0).then(|| draw.below(100_000) as u32);
         let held: Vec<u32> = (0..n)
             .map(|_| [0, 0, 1 + draw.below(16) as u32][draw.below(3)])
@@ -181,19 +150,11 @@ fn with_no_backlog_to_tell_holders_apart_the_stage_scores_as_it_did() {
             drew_another += u32::from(drew != plain);
         }
     }
-    // Some draws left the deepest match: the stage under both follows the one that draws, not
-    // the plain one alone.
     assert!(drew_another > 200, "{drew_another}");
 }
 
-/// Each holder that leads is held to the spill gate at the price of its own match, as the
-/// classic policy gates each holder of the group it took.
 #[test]
 fn each_holder_that_leads_is_gated_at_the_price_of_its_own_match() {
-    // Eight blocks one request over the floor become four, beside four at the floor: both lead,
-    // each at seven in flight over a mean of 1.75. The eight blocks' price widens the margin to
-    // eight requests, so their holder keeps the request; the four blocks' price leaves it at four
-    // and their holder is over it.
     let gate = Some(SpillParams {
         rel: Some(1.1),
         prefix_margin_tokens: Some(16),
@@ -206,8 +167,6 @@ fn each_holder_that_leads_is_gated_at_the_price_of_its_own_match() {
     assert!(scored[2..].iter().all(|&score| score == 0.5), "{scored:?}");
 }
 
-/// Under a temperature a holder weighs by its decayed match: the eight blocks decayed to four
-/// weigh `exp(-1)` against the six at the floor, which they would outweigh with no decay.
 #[test]
 fn under_a_temperature_a_holder_weighs_by_its_decayed_match() {
     const SEEDS: u64 = 40_000;
@@ -232,11 +191,8 @@ fn under_a_temperature_a_holder_weighs_by_its_decayed_match() {
     assert!((share - 0.269).abs() < 0.01, "{share}");
 }
 
-/// Rows a borrowed tree's match named start at one each before the decay, as the classic policy
-/// treats a tree match's tenants. The holder at the floor leads, with any that reports nothing.
 #[test]
 fn the_rows_a_trees_match_named_decay_from_one_standing() {
-    // The request is eight blocks: 512 tokens of backlog are four of its sizes.
     let pool = rows(&[
         waiting(0, 0, 0, 512),
         waiting(1, 0, 0, 0),
@@ -255,8 +211,6 @@ fn the_rows_a_trees_match_named_decay_from_one_standing() {
     assert_eq!(plain, [1.0, 1.0, 0.5, 1.0]);
 }
 
-/// The stage under a decay reads each holder's report, and says so; with no decay it reads none
-/// where no KV gate is configured.
 #[test]
 fn a_stage_under_a_decay_declares_the_loads_it_reads() {
     assert!(decayed(0.5, None, None).needs().loads);
@@ -265,21 +219,14 @@ fn a_stage_under_a_decay_declares_the_loads_it_reads() {
     assert!(!tempered(1.0, None).needs().loads);
 }
 
-/// A stage that decays says it weighs every holder, as the classic policy decays each holder
-/// where a decay and a snapshot stand (`Gather::All`, `model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn a_stage_that_decays_says_that_it_weighs_every_holder() {
-    // A sample's cap names only the deepest holders; under the word the stage's profile is named
-    // each one. With no decay, or a decay of zero, the stage says no such word.
     assert!(decayed(0.5, None, None).weighs_every_holder());
     assert!(decayed(f32::from_bits(1), None, None).weighs_every_holder());
     assert!(!decayed(0.0, None, None).weighs_every_holder());
     assert!(!affinity(None).weighs_every_holder());
-    // Still row by row, so its profile keeps its sample.
     assert!(decayed(0.5, None, None).row_wise());
     assert!(decayed(0.0, None, None).row_wise());
-    // Sixteen holders of eight blocks, two requests over the floor, and sixteen of six at the
-    // floor: more holders than the preset's sample. The eight decay to four; every six leads.
     let pool: Vec<Held> = (0..32)
         .map(|row| {
             if row < 16 {
@@ -294,13 +241,8 @@ fn a_stage_that_decays_says_that_it_weighs_every_holder() {
     assert!(scored[16..].iter().all(|&score| score == 1.0), "{scored:?}");
 }
 
-/// Behind a draw the stage is handed the rows drawn and every holder, so the decay's floor is
-/// the least backlog among all of them, as over a pool read whole.
 #[test]
 fn behind_a_draw_the_floor_is_the_least_backlog_of_every_holder() {
-    // The eight blocks decay to four (two requests over the floor); the six at the floor lead.
-    // Handed the holder of eight alone, as a cap of one holder names it, that holder would be
-    // its own floor and lead: so the stage is named every holder.
     let pool = [
         waiting(0, 0, 8, 512),
         waiting(1, 0, 6, 0),
@@ -326,14 +268,10 @@ fn behind_a_draw_the_floor_is_the_least_backlog_of_every_holder() {
         stage.score(&facts, &rows, asked, &mut out);
         out
     };
-    // The draw landed on rows 4 and 2, and both holders joined it.
     assert_eq!(behind(&holders, &[4, 2, 0, 1]), [0.5, 0.5, 0.5, 1.0]);
-    // The deepest holder alone, as a cap of one names it.
     assert_eq!(behind(&holders[..1], &[4, 2, 0]), [0.5, 0.5, 1.0]);
 }
 
-/// A decay past every number stands at the largest one, so the division stays a number: the
-/// holder at the floor leads, and a holder over the floor stands at nothing.
 #[test]
 fn a_decay_past_every_number_leaves_the_floors_holder_in_front() {
     let pool = [waiting(0, 0, 8, 512), waiting(1, 0, 6, 0)];
@@ -344,8 +282,6 @@ fn a_decay_past_every_number_leaves_the_floors_holder_in_front() {
     }
 }
 
-/// Under `proportional: true`, backlog decay scores non-leading holders by their decayed
-/// standing (`0.5 + 0.5 * stands / lead`), clamped strictly inside `(0.5, 1.0)`.
 #[test]
 fn proportional_decayed_runner_ups_stay_strictly_inside_open_unit_half_interval() {
     let stage = |decay: f32, spill: Option<SpillParams>| {
@@ -358,10 +294,6 @@ fn proportional_decayed_runner_ups_stay_strictly_inside_open_unit_half_interval(
         PrefixAffinity::<true>::tempered(&params, Gates::of(Some(&params), None, Some(16)))
     };
 
-    // 1. Unequal backlogs: 16-block (256-token) prompt, decay 0.5.
-    //    Worker 0: 8 blocks, 0 waiting (standing 8.0, leads).
-    //    Worker 1: 8 blocks, 512 waiting (2 requests -> standing 8 / 2 = 4.0 -> 0.75).
-    //    Worker 2 is cold (0.5).
     let unequal = [
         waiting(0, 0, 8, 0),
         waiting(1, 0, 8, 512),
@@ -372,9 +304,8 @@ fn proportional_decayed_runner_ups_stay_strictly_inside_open_unit_half_interval(
     assert!((scored[1] - 0.75).abs() < 1e-6, "got {scored:?}");
     assert_eq!(scored[2], 0.5);
 
-    // 2. Rounding near 1.0: two 8-block holders, backlogs [0, 1], decay 1e-6. The raw f64 score
-    //    1 - 1.95e-9 rounds to 1.0 in f32 without clamping; the runner-up must stay below 1.0 so
-    //    it never ties the leader.
+    // Rounding near 1.0: the raw f64 score 1 - 1.95e-9 rounds to 1.0 in f32 without clamping; the
+    // runner-up must stay below 1.0 so it never ties the leader.
     let near_one = [
         waiting(0, 0, 8, 0),
         waiting(1, 0, 8, 1),
@@ -388,7 +319,7 @@ fn proportional_decayed_runner_ups_stay_strictly_inside_open_unit_half_interval(
     );
     assert_eq!(scored_near_one[2], 0.5);
 
-    // 3. Rounding near 0.5: an extreme decay with positive standing must stay above 0.5.
+    // Rounding near 0.5: an extreme decay with positive standing must stay above 0.5.
     let near_half = [
         waiting(0, 0, 10, 0),
         waiting(1, 0, 10, 65_536),
@@ -402,9 +333,6 @@ fn proportional_decayed_runner_ups_stay_strictly_inside_open_unit_half_interval(
     );
     assert_eq!(scored_near_half[2], 0.5);
 
-    // 4. The leader spills over the gate; the decayed runner-up stays eligible.
-    //    Worker 0: 10 blocks, in_flight 20, waiting 0 (standing 10.0, spills -> 0.0).
-    //    Worker 1: 8 blocks, in_flight 2, waiting 256 (standing 8 / (1 + 1*1) = 4.0 -> 0.70).
     let spill = Some(SpillParams {
         rel: Some(1.5),
         abs: Some(8),
@@ -426,10 +354,6 @@ fn proportional_decayed_runner_ups_stay_strictly_inside_open_unit_half_interval(
     );
     assert_eq!(scored_spill[2], 0.5);
 
-    // 5. Tree-backed standings capped at 1.0: 8-block (128-token) prompt, decay 0.5.
-    //    Worker 0 waits 512 tokens (4 requests -> standing 1 / 3 -> 0.5 + 0.5/3 = 2/3).
-    //    Worker 1 waits 0 (standing 1.0 -> 1.0); worker 2 is cold (0.5); worker 3 has no report
-    //    (1.0).
     let tree_pool = rows(&[
         waiting(0, 0, 0, 512),
         waiting(1, 0, 0, 0),

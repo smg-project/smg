@@ -1,28 +1,6 @@
 //! A program that decides in its own process: the engine chooses the worker each request goes to,
-//! inside the program that serves the request. This one is as small as one can be. It:
-//!
-//! - keeps its workers in the worker crate's registry;
-//! - starts the engine once from routing settings, over that registry;
-//! - serves each request by the engine's one call for a request ([`InProcess::place`]);
-//! - keeps the placement to the request's end, and says when the request went out and how it ended.
-//!
-//! `program.rs` is the program. This file runs it eight times over workers that serve nothing (a
-//! send is a line on the output), and `engine_load.rs`, a scorer of the program's own, once over
-//! records made by hand:
-//!
-//! 1. Three single workers, one failing: a request that meets it is asked again past it.
-//! 2. Prefill and decode pairs: the one call names both workers.
-//! 3. A pair behind two encoders: the call names the item's encoder too.
-//! 4. A pair whose decode goes out behind its prefill's answer.
-//! 5. A routing key placed by a ring the program lends (`ring.rs`).
-//! 6. Workers on two wires: a retry stays on the wire of the worker its request went to first.
-//! 7. A worker that answers each request itself, and by the program's own rule takes no more of it.
-//! 8. A prompt sent to the worker that holds its beginning, by a token tree the program keeps.
-//!
-//! ```text
-//! cargo run -p smg-grand-central --features in-process --example in_process
-//! ```
-//! [`InProcess::place`]: smg_grand_central::engine::InProcess::place
+//! inside the program that serves the request. Run: `cargo run -p smg-grand-central --features
+//! in-process --example in_process`.
 
 #![expect(
     clippy::print_stdout,
@@ -52,14 +30,10 @@ mod ring;
 
 const MODEL: &str = "model-a";
 
-/// The worker that answers every send with a server error.
 const FAILING: &str = "http://worker-1:8000";
 
-/// The worker that takes every request, runs it and fails on it; its answer is [`OWN_ANSWER`].
 const ANSWERING: &str = "http://worker-6:8000";
 
-/// A ready worker of `kind` at `address` that serves [`MODEL`], dialed over `transport`, with no
-/// health checker behind it.
 fn dialed(address: &str, kind: WorkerType, transport: ConnectionMode) -> Arc<dyn Worker> {
     let health = HealthCheckConfig {
         disable_health_check: true,
@@ -75,12 +49,10 @@ fn dialed(address: &str, kind: WorkerType, transport: ConnectionMode) -> Arc<dyn
     Arc::new(worker)
 }
 
-/// [`dialed`] over HTTP.
 fn worker(address: &str, kind: WorkerType) -> Arc<dyn Worker> {
     dialed(address, kind, ConnectionMode::Http)
 }
 
-/// The example's network: a send is a line on the output.
 fn send(worker: &dyn Worker) -> u16 {
     let status = match worker.url() {
         FAILING => 502,
@@ -91,15 +63,10 @@ fn send(worker: &dyn Worker) -> u16 {
     status
 }
 
-/// The program's own scorer, asked once over records made by hand: an engine of two ranks holds
-/// three requests on one of them, a worker alone holds two. The request goes to the worker alone,
-/// past the idle rank of the busier engine.
 fn own_stage() -> Result<(), Box<dyn Error>> {
     let mut document = PolicySpec::preset("round_robin")?;
     decided_by_engine_load(&mut document);
     let engine = document.validate_in(&stages()?, &[])?;
-    // A record made ready is an engine of its own: the two ranks state the engine they share, and
-    // the worker behind them the next engine of the list.
     let rank = |position: u32, dp_rank: u16, in_flight: u32| {
         let mut row = Candidate::ready(position, WorkerId(u64::from(position)), Role::Single);
         row.engine = 0;
@@ -129,12 +96,9 @@ fn own_stage() -> Result<(), Box<dyn Error>> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
-    // The document a configuration's `policy: round_robin` means, and the kinds of worker its mode
-    // routes to: single workers.
     let settings = settings(PolicySettings::RoundRobin);
     let plan = Plan::of(&settings).ok_or("a mode the program serves")?;
     let spec = AppliedSpec::validate(&settings.policy_document()?)?;
-    // This program has no load monitor, so it hands the engine no channel.
     let (program, task) = Program::start(plan, spec, None, send);
     #[expect(
         clippy::disallowed_methods,
@@ -185,9 +149,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
     own_stage()
 }
 
-/// The program over pairs, under the mode of a gateway that routes to prefill and decode workers,
-/// two of each. A request lends the two lists, and its one call names a prefill and a decode: both
-/// are sent, the prefill first.
 async fn pairs(asked: &Asked<'_>) -> Result<(), Box<dyn Error>> {
     let settings = pair_settings(PolicySettings::RoundRobin);
     let plan = Plan::of(&settings).ok_or("a mode the program serves")?;
@@ -217,10 +178,6 @@ async fn pairs(asked: &Asked<'_>) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// The program over a pair behind encoders, under the mode of a gateway that sends a request's
-/// items to encode workers. A request lends the three lists. One that carries an item states it,
-/// and its one call names the item's encoder beside the pair: this program sends the item first.
-/// The same request with no item is placed as its pair.
 async fn encodes(asked: &Asked<'_>) -> Result<(), Box<dyn Error>> {
     let settings = encode_settings(PolicySettings::RoundRobin);
     let plan = Plan::of(&settings).ok_or("a mode the program serves")?;
@@ -241,7 +198,6 @@ async fn encodes(asked: &Asked<'_>) -> Result<(), Box<dyn Error>> {
         assert!(program.join(worker(address, kind)), "a free address joins");
     }
     tokio::task::yield_now().await;
-    // An item's key is its caller's hash of the item's content.
     let items = [Identity::plain("the hash of an item's content")];
     let carrying = Asked {
         items: &items,
@@ -256,11 +212,6 @@ async fn encodes(asked: &Asked<'_>) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// The program over a pair with two decodes, with a route that sends the decode behind its
-/// prefill's answer. The document picks that (`DecodePick::AfterPrefill`), and no setting does. A
-/// request's one call books its prefill alone; behind the prefill's answer the program states the
-/// request again and asks the placement for its decode: the one sent is the one the engine names
-/// then.
 async fn in_turn(asked: &Asked<'_>) -> Result<(), Box<dyn Error>> {
     let settings = pair_settings(PolicySettings::RoundRobin);
     let plan = Plan::of(&settings).ok_or("a mode the program serves")?;
@@ -291,10 +242,6 @@ async fn in_turn(asked: &Asked<'_>) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// The program under `consistent_hashing` over three single workers, none of them [`FAILING`], each
-/// request under a routing key its header names. The program lends its own ring with the request,
-/// so a key's requests go to the worker that ring puts the key on: the first of the ring's walk
-/// from where the key stands. No send fails here, so no request walks on.
 async fn by_ring() -> Result<(), Box<dyn Error>> {
     let settings = settings(PolicySettings::ConsistentHashing);
     let plan = Plan::of(&settings).ok_or("a mode the program serves")?;
@@ -335,10 +282,6 @@ async fn by_ring() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// The program over single workers on two wires: two dialed over gRPC, one of them [`FAILING`], and
-/// one over HTTP. A retry stays on the wire of the worker its request went to first, since the
-/// request a route keeps for a retry was built for that wire: a request that meets the failing
-/// worker is asked again at the other gRPC worker, and not at the HTTP one whose turn it is.
 async fn on_one_wire(asked: &Asked<'_>) -> Result<(), Box<dyn Error>> {
     let settings = settings(PolicySettings::RoundRobin);
     let plan = Plan::of(&settings).ok_or("a mode the program serves")?;
@@ -367,11 +310,6 @@ async fn on_one_wire(asked: &Asked<'_>) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// The program over a worker that answers each request itself, first beside a worker that is not
-/// serving and then alone. The program states a rule of its own with each later attempt: a worker
-/// that answered a request itself takes no further attempt of it. Beside the other worker, the
-/// request's other attempts go there; the client reads that worker's status. Alone, its answer is
-/// the client's after one send: the rule leaves the next attempt no worker, and the engine says so.
 async fn by_rule(asked: &Asked<'_>) -> Result<(), Box<dyn Error>> {
     let fleets = [
         (&[ANSWERING, FAILING][..], "beside one that is not serving"),
@@ -402,11 +340,6 @@ async fn by_rule(asked: &Asked<'_>) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// The program under `cache_aware` over three single workers, none of them [`FAILING`]. Each
-/// request states its prompt's token ids, and the program lends the engine its own token tree of
-/// the prompts it sent, so a conversation's turns go back to the worker of its first. The tree
-/// stays the program's to keep: its own pass holds it to a size, in the tree's own order (the
-/// conversation matched longest ago goes first), and a worker that leaves is taken out of it.
 async fn by_tree(asked: &Asked<'_>) -> Result<(), Box<dyn Error>> {
     let policy = PolicySettings::of_label("cache_aware").ok_or("a policy of that name")?;
     let settings = settings(policy);
@@ -428,8 +361,6 @@ async fn by_tree(asked: &Asked<'_>) -> Result<(), Box<dyn Error>> {
         assert!(program.join(single), "a free address joins");
     }
     tokio::task::yield_now().await;
-    // A turn's prompt is the conversation so far: the turns before it, and one page of the tree
-    // more.
     let mut said: Vec<u32> = (0..1024).collect();
     for turn in 1..=3 {
         println!("turn {turn} of a conversation, {} tokens:", said.len());
@@ -440,7 +371,6 @@ async fn by_tree(asked: &Asked<'_>) -> Result<(), Box<dyn Error>> {
         println!("  the client reads {}", answer.status);
         said.extend(turn * 100_000..turn * 100_000 + 16);
     }
-    // Another conversation shares no page with the first.
     let other: Vec<u32> = (500_000..501_024).collect();
     println!(
         "the first turn of another conversation, {} tokens:",
@@ -456,7 +386,6 @@ async fn by_tree(asked: &Asked<'_>) -> Result<(), Box<dyn Error>> {
         "the program's tree holds {} tokens",
         tree.total_token_size()
     );
-    // The pass a program's own timer would run, at its settings' number.
     program.trim(1_100);
     let left = tree.total_token_size();
     println!("  behind the program's pass at 1100 tokens, {left}");

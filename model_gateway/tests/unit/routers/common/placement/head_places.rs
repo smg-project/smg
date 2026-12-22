@@ -1,9 +1,3 @@
-//! A prompt under `prefix_hash` keeps its worker under a controller. The
-//! gateway's ask states where the prompt's heads stand on its own ring, and
-//! the controller walks its lay of that ring from them. So the controller
-//! names the worker this gateway's own engine names over the same workers.
-//!
-//! The case stands on the two targets that build a controller.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::collections::BTreeSet;
@@ -24,7 +18,6 @@ use crate::{
     config::RouterConfig,
 };
 
-/// The workers the controller is told. Nobody dials one.
 const URLS: [&str; 5] = [
     "http://127.0.0.1:8411",
     "http://127.0.0.1:8412",
@@ -33,14 +26,8 @@ const URLS: [&str; 5] = [
     "http://127.0.0.1:8415",
 ];
 
-/// How long the controller's answer may take to place a prompt: far more
-/// than a busy machine needs.
 const WITHIN: Duration = Duration::from_secs(20);
 
-/// Places one request of `inputs` as the regular HTTP route does: by the
-/// controller's `answer`, or with none by the gateway's own engine. Answers
-/// the worker's address, and whether the selection series counts the
-/// placement under the policy value `controller`.
 fn placed(
     app: &AppContext,
     asking: &Asking,
@@ -72,22 +59,12 @@ fn placed(
     (placed.worker().url().to_owned(), by_controller)
 }
 
-/// A gateway under a controller, both on the preset `prefix_hash`, over
-/// five workers. Each prompt is placed twice: by the gateway's own engine,
-/// on the model's own ring, and by the controller's answer. The two name
-/// one worker, and the prompts spread over the workers. A prompt is of
-/// text, of token ids, or led by a routing key of the preset's header.
-///
-/// An answer that comes behind the wait leaves its request to the gateway's
-/// own engine, which is no fault: the case asks again until the
-/// controller's answer places the prompt. Such an answer's lease stands at
-/// the controller for a time. So the document is the preset's with no load
-/// bound on its ring: no lease then moves a pick, on a busy machine too.
 #[tokio::test]
 async fn a_prompt_under_prefix_hash_keeps_its_gateways_worker_under_a_controller() {
     let mut document = PolicySpec::preset("prefix_hash").expect("a stock preset");
     let profile = document.profiles.get_mut("prefix_hash");
     let ring = &mut profile.expect("the preset's profile").score[0];
+    // No load bound on the ring, so a lease left by a late controller answer moves no pick.
     let unbounded = r#"{"consistent-hash":{"weight":8,"prefix_tokens":256}}"#;
     *ring = serde_json::from_str(unbounded).expect("a scorer");
     // The file's reader takes JSON as it takes YAML.
@@ -136,8 +113,6 @@ async fn a_prompt_under_prefix_hash_keeps_its_gateways_worker_under_a_controller
         };
         until("the workers the controller told", followed).await;
         until("the session with the controller", || link(&app).stands()).await;
-        // The pushed spec stands in the gateway's own engine, and the
-        // model's ring is laid over the workers it follows.
         let engine = policies.engine().expect("the gateway's own engine");
         let pushed = || engine.needs_ring(&[Phase::Single]);
         until("the controller's spec in force", pushed).await;
@@ -163,7 +138,6 @@ async fn a_prompt_under_prefix_hash_keeps_its_gateways_worker_under_a_controller
                 tokens: Some(&tokens),
                 ..Default::default()
             };
-            // A routing key leads its prompt: the key alone places it.
             let of_key = PlacementInputs {
                 tokens: Some(&shared),
                 headers: Some(&keyed),

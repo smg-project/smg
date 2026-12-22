@@ -1,14 +1,8 @@
-//! The gateway's own prefill admission beside a supplied policy spec
-//! (`--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` and
-//! `--prefill-queue-timeout-secs` with `--policy-spec`): refused by the validator and by a start
-//! that was handed an unvalidated configuration, and taken everywhere else.
-
 use smg_grand_central::document::PolicySpec;
 
 use super::*;
 use crate::app_context::{AppContext, AppContextBuilder};
 
-/// A pair gateway under Grand Central that runs the pair presets as its supplied spec.
 fn beside_a_spec() -> RouterConfig {
     let presets = PolicySpec::pair_presets("round_robin", "round_robin");
     RouterConfig {
@@ -24,7 +18,6 @@ fn beside_a_spec() -> RouterConfig {
     }
 }
 
-/// The three settings, each stated alone, with the field and the flag its refusal names.
 fn each_setting_alone() -> [(RouterConfig, &'static str, &'static str, &'static str); 3] {
     let cap = RouterConfig {
         prefill_max_inflight_requests_per_worker: 2,
@@ -55,8 +48,6 @@ fn each_setting_alone() -> [(RouterConfig, &'static str, &'static str, &'static 
     ]
 }
 
-/// The whole validator's refusal of `config`, held to the setting's own field and value. Every
-/// refusal names the flag, says where a request waits, and says what the spec writes.
 fn refusal(config: &RouterConfig, field: &str, value: &str, flag: &str) -> String {
     let refused = config.validate().expect_err("the validator refuses it");
     let ConfigError::InvalidValue {
@@ -73,9 +64,10 @@ fn refusal(config: &RouterConfig, field: &str, value: &str, flag: &str) -> Strin
     for words in [
         "A request waits in one place only, the queue of an admission's scheduler",
         "Remove --prefill-max-inflight-requests-per-worker, --prefill-queue-size and --prefill-queue-timeout-secs;",
-        "write the cap as a load limit of the `prefill` role on `sent.requests`",
+        "write the cap as a load limit of the `prefill` role on `candidate.in_flight`",
         "and the wait as a queue of that admission's `scheduler`",
-        "That load limit is not a strict cap on requests in flight",
+        "That load limit counts a request from its pick until its prefill ends",
+        "A gateway under --grand-central-address refuses it: there write `sent.requests`",
         "keep the three flags and state no --policy-spec",
     ] {
         assert!(reason.contains(words), "{words}: {reason}");
@@ -90,7 +82,6 @@ fn each_prefill_admission_setting_beside_a_spec_is_refused_by_its_flag() {
     }
 }
 
-/// The cap builds the gateway's queue, so it is named ahead of the queue's two settings.
 #[test]
 fn the_cap_is_named_ahead_of_its_queue_settings() {
     let all_three = RouterConfig {
@@ -107,7 +98,6 @@ fn the_cap_is_named_ahead_of_its_queue_settings() {
     );
 }
 
-/// A start that was handed the configuration unvalidated ends on the validator's words.
 #[tokio::test]
 async fn a_start_refuses_each_setting_in_the_validators_words() {
     for (config, field, value, flag) in each_setting_alone() {
@@ -123,8 +113,6 @@ async fn a_start_refuses_each_setting_in_the_validators_words() {
     }
 }
 
-/// A spec with none of the three settings is taken, by the validator and by a start's first
-/// step. A cap that is off builds no queue, so it stands beside a spec.
 #[test]
 fn a_spec_with_no_prefill_admission_setting_is_taken() {
     for cap in [-1, 0] {
@@ -139,8 +127,6 @@ fn a_spec_with_no_prefill_admission_setting_is_taken() {
     }
 }
 
-/// The three settings, all stated, with no supplied spec: the spec that the flags mean holds no
-/// request, so the gateway's prefill admission is a pair's one wait there.
 fn stated_with_no_spec() -> RouterConfig {
     RouterConfig {
         prefill_max_inflight_requests_per_worker: 2,
@@ -162,7 +148,6 @@ fn without_a_supplied_spec_the_three_settings_stand() {
     }
 }
 
-/// Under a controller's address with no supplied spec, the rule reads nothing.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn under_a_controllers_address_the_three_settings_stand() {
@@ -175,7 +160,6 @@ fn under_a_controllers_address_the_three_settings_stand() {
         .expect("the validator takes it");
 }
 
-/// The address exempts nothing beside a supplied spec, unlike in the priority scheduler's rule.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn under_a_controllers_address_a_supplied_spec_still_refuses_them() {
@@ -192,7 +176,6 @@ fn under_a_controllers_address_a_supplied_spec_still_refuses_them() {
     );
 }
 
-/// A path with no loaded document leaves the flags' spec in force, and keeps its own refusal.
 #[test]
 fn a_path_whose_document_was_never_loaded_keeps_its_own_refusal() {
     let path_alone = RouterConfig {
@@ -208,8 +191,6 @@ fn a_path_whose_document_was_never_loaded_keeps_its_own_refusal() {
     );
 }
 
-/// The decode admission is on by default and bounds a decode worker by its running window. No
-/// spec states that bound for the `decode` role yet, so its two settings stand beside a spec.
 #[test]
 fn the_decode_admissions_settings_stand_beside_a_spec() {
     let waits_less = RouterConfig {
@@ -225,13 +206,11 @@ fn the_decode_admissions_settings_stand_beside_a_spec() {
     }
 }
 
-/// What the refusal tells an operator to write is a spec that this gateway takes: a cap as a
-/// load limit of the `prefill` role, and the wait as a queue of that admission's scheduler.
 #[test]
 fn the_spec_that_the_refusal_names_passes_this_gateways_check() {
     let mut config = beside_a_spec();
     let admission = serde_json::json!({
-        "load_limits": { "prefill": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] },
+        "load_limits": { "prefill": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] },
         "scheduler": {
             "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 5 },

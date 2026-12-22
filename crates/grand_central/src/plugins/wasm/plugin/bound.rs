@@ -1,9 +1,5 @@
-//! A plugin bound to a profile: [`PluginBinding`], the decision it keeps open on a thread for each
-//! phase, and the stage calls a profile's filter, scorer and picker make through it. [`Binder`] is
-//! one engine build's hold on the plugin and hands out its bindings.
-//!
-//! This file is a child of the plugin's module on purpose: it reads the plugin's private items,
-//! which a sibling could read only if each were made visible. Do not widen them to move it out.
+//! This file is a child of the plugin's module on purpose: it reads the plugin's private items. Do
+//! not widen them to move it out.
 
 use std::{
     cell::{RefCell, RefMut},
@@ -41,29 +37,17 @@ use crate::{
     Draw,
 };
 
-/// The decision a bound plugin has open on this thread for one phase: the resource, the budget of
-/// its calls, and the answers already taken (a filter and a scorer answer once per decision; the
-/// pair plan repeats the pick per prefill target). Buffers keep their capacity across decisions.
 struct Open {
     resource: Option<ResourceAny>,
-    /// The generation of the instance that made `resource`.
     generation: u64,
     is_open: bool,
-    /// The decision's number, as this open of it returned it.
     decision: u64,
-    /// Every stage of this decision takes its fallback: the breaker is open,
-    /// the budget is gone, the instance failed, or the request does not pack.
     bypass: bool,
     count: u32,
-    /// The fuel cap of one call: the plugin's frame, clamped to the request's
-    /// budget (the decision's remainder is the thread's, shared).
     frame_fuel: u64,
     frame_micros: u32,
-    /// The decision's clock and draw sequence: what `now-micros` and
-    /// `random-u64` read inside this decision's calls, and no other's.
     now: u64,
     draw: Draw,
-    /// A declined filter or scorer declines the whole decision: the guest is not asked again.
     filter_declined: bool,
     score_declined: bool,
     mask: Vec<u64>,
@@ -119,7 +103,6 @@ impl Open {
         self.scores_set = false;
     }
 
-    /// What this decision's next call runs under, drawing on the thread's budget.
     fn frame<'a>(&'a mut self, budget: &'a mut Budget, fuel_per_micro: u64) -> Frame<'a> {
         Frame {
             cap: self.frame_fuel,
@@ -133,8 +116,7 @@ impl Open {
         }
     }
 
-    /// The decision's resource while live on the kept instance: none once bypassed, or once the
-    /// store that made it is gone (a rebuilt instance would refuse the handle).
+    /// A store that made the resource may be gone; a rebuilt instance would refuse the handle.
     fn live(&self, slot: Option<&Instance>) -> Result<ResourceAny, Fallback> {
         if self.bypass || slot.is_none_or(|i| i.generation != self.generation) {
             return Err(Fallback);
@@ -142,7 +124,6 @@ impl Open {
         self.resource.ok_or(Fallback)
     }
 
-    /// An answer outside the contract is a plugin fault: the instance goes, the rest falls back.
     fn invalid(&mut self, plugin: &Plugin, instance: &mut Option<Instance>) -> Fallback {
         plugin.fault(instance, Fault::Invalid);
         self.bypass = true;
@@ -150,7 +131,6 @@ impl Open {
         Fallback
     }
 
-    /// A failure bypasses the rest of the decision (the resource went with the instance).
     fn answered<T>(&mut self, call: Call<T>) -> Result<T, Fallback> {
         match call {
             Call::Answered(value) => Ok(value),
@@ -173,12 +153,7 @@ impl Open {
 #[derive(Default)]
 struct Opens([Open; 4]);
 
-/// One engine build's hold on a plugin. A lifecycle event may reach several stages of a build, in
-/// more than one profile, and a plugin bound to several hears it once at most: the bound sets a
-/// build takes from its one binder share the build's observer, the first scorer or picker adapter
-/// made from any of them. A later build over the same loaded plugin (a spec applied again) takes a
-/// binder of its own, so its adapters forward for it while the earlier build stands and once it
-/// is gone.
+/// One engine build's hold on a plugin.
 #[derive(Debug)]
 pub struct Binder {
     pub(super) plugin: Arc<Plugin>,
@@ -214,12 +189,6 @@ impl Loaded for Plugin {
 
 #[cfg(feature = "controller")]
 impl Plugin {
-    /// What the plugin shows an operator ([`Shown`]), by atomic reads alone. Its digest is of the
-    /// component's bytes as the host handed them. Its instances are the ones that stand now: the
-    /// apply's own until a decider takes it, and each one a decider keeps. Its budget hits are the
-    /// two its breaker counts: a decision whose frame budget was gone on arrival, and a call that
-    /// ran past the plugin's own frame. A budget the decision's other stages spent is no hit
-    /// ([`Stats::budget_spent`](super::Stats::budget_spent)).
     pub(crate) fn shown(&self) -> Shown {
         let stats = self.stats();
         Shown {
@@ -260,9 +229,6 @@ impl PluginBinding {
         })
     }
 
-    /// Opens the decision of the request's phase: the resource over the view, once per decision
-    /// (the profile's later stages find it open). A gone budget or an open breaker opens nothing:
-    /// the stages fall back.
     pub(crate) fn open(
         &self,
         facts: &RequestFacts<'_>,
@@ -299,7 +265,6 @@ impl PluginBinding {
             return;
         }
         if open.frame_fuel == 0 {
-            // Gone on arrival: no instance is made or fed, the breaker counts a budget hit.
             bump(&plugin.tally.budget_gone);
             plugin.fail(now);
             open.bypass = true;
@@ -311,7 +276,6 @@ impl PluginBinding {
             open.bypass = true;
             return;
         }
-        // A named decider's kept state comes to this thread; the plugin's last close gives it back.
         let working = plugin.working();
         plugin.lend(working, decision);
         let mut guard = working.slot.borrow_mut();
@@ -322,15 +286,13 @@ impl PluginBinding {
                 open.bypass = true;
                 return;
             }
-            // The apply's own instance, if it still waits for this decider: no `init`, no charge.
             if let Some(instance) = plugin.adopt() {
                 plugin.seat(&mut guard, instance);
             }
         }
         if guard.is_none() {
-            // A cold slot: `init` runs under what the decision has left, charged the larger of its
-            // fuel at the calibration and its elapsed time, however it ends. No tick watches it, so
-            // an armed thread reads its CPU clock around it: a held `init` is no slow sample.
+            // `init` is charged the larger of its fuel at the calibration and its elapsed time; no
+            // tick watches it, so an armed thread reads its CPU clock around it.
             let fuel_per_micro = frame.fuel_per_micro.max(1);
             let init_fuel = plugin.init_fuel();
             let (granted, _) = budget.grant_call(init_fuel, INIT_FRAME_MICROS, fuel_per_micro);
@@ -359,9 +321,8 @@ impl PluginBinding {
                     plugin.seat(&mut guard, instance);
                 }
                 Err(LoadError::Trap { .. }) if granted < init_fuel && budget.is_spent() => {
-                    // The clamp to the remainder ended `init` (out of fuel or time, the charge
-                    // drew it all): a spent budget, not a breaker failure (the breaker judges
-                    // `init` under its own frame). The slot stays cold for the close.
+                    // The clamp to the remainder ended `init`: a spent budget, not a breaker
+                    // failure (the breaker judges `init` under its own frame).
                     plugin.note_init(decision, own);
                     bump(&plugin.tally.budget_spent);
                     plugin.emptied.get_or_default().set(true);
@@ -369,8 +330,6 @@ impl PluginBinding {
                     return;
                 }
                 Err(_) => {
-                    // `init` failed by itself (under its own frame, or with a charge below the
-                    // remainder, so the full frame would have ended it the same): counted.
                     plugin.note_init(decision, own);
                     plugin.fail(now);
                     open.bypass = true;
@@ -378,9 +337,6 @@ impl PluginBinding {
                 }
             }
         }
-        // Feed changes reach the instance before the decision reads it (`Plugin::catch_up`), once
-        // a decision; a later change waits for the next decision or told event. A fault ends the
-        // plugin's part in the decision.
         if plugin.feed.is_some() && plugin.heard_in.get_or_default().replace(decision) != decision {
             plugin.catch_up(&mut guard);
             if guard.is_none() {
@@ -440,16 +396,11 @@ impl PluginBinding {
         }
     }
 
-    /// Closes every open phase of this thread: the resources are dropped under their frame's fuel
-    /// (a destructor is the guest's code too), the answers forgotten. The scope is closed first:
-    /// every phase stops reading as open, and its place in the thread's decision is given back,
-    /// before the first destructor runs. A destructor is called under the host's own code (a
-    /// build's clock, an import's body): whatever such a call does, the thread's next decision
-    /// opens as its own.
+    /// The scope is closed before the first destructor runs, so the thread's next decision opens as
+    /// its own whatever a destructor does under the host's code.
     pub(crate) fn close(&self) {
-        /// The destructors' walk. If it does not return, the slot it marked for the close's
-        /// rebuild is forgotten: the thread's next decision finds a cold slot, not one its own
-        /// calls emptied.
+        /// If the walk does not return, the slot marked for rebuild is forgotten: the next decision
+        /// finds a cold slot, not one its own calls emptied.
         struct Walk<'a> {
             plugin: &'a Plugin,
             returned: bool,
@@ -483,16 +434,10 @@ impl PluginBinding {
             closing &= closing - 1;
             if let Some(resource) = open.resource.take() {
                 let mut guard = plugin.slot().borrow_mut();
-                // A resource whose store went with a fault (another binding's close of this
-                // decision may have rebuilt the slot) has nothing to drop: a rebuilt instance
-                // would refuse the handle.
                 let same_store = guard
                     .as_ref()
                     .is_some_and(|i| i.generation == open.generation);
                 if same_store {
-                    // The destructor runs under its own fuel frame and clock bound, outside the
-                    // remainder (`DESTRUCTOR_FRAME_MICROS`, `DESTRUCTOR_BOUND_MILLIS`), and is no
-                    // latency sample. Running out of either drops the instance as a call fault.
                     let mut alone = Budget::alone(DESTRUCTOR_BOUND_MICROS);
                     let frame = Frame {
                         cap: plugin.frame.fuel_of(DESTRUCTOR_FRAME_MICROS),
@@ -516,14 +461,10 @@ impl PluginBinding {
         walk.returned = true;
         let emptied = plugin.emptied.get_or_default().replace(false);
         // A shadow run's request waits behind this close, so there the rebuild runs only where
-        // the decision still holds `init`'s whole frame, drawn here for later closes to see. A
-        // slot left cold is instantiated by the next decision that asks, under its remainder.
+        // the decision still holds `init`'s whole frame.
         let rebuilds = emptied
             && (!framework::ShadowRun::on_this_thread() || on_thread.take_whole(INIT_FRAME_MICROS));
         drop(on_thread);
-        // A slot this decision emptied (a call interrupted or trapped, an invalid answer, a
-        // destructor that ran out) gets one rebuild attempt here under the full init frame: never a
-        // slot the decision did not touch, never while the breaker is open.
         if rebuilds {
             let now = plugin.runtime.now_micros();
             if !plugin.breaker.is_open(now) {
@@ -546,16 +487,11 @@ impl PluginBinding {
                 }
             }
         }
-        // The decision is over for the plugin: a named decider's kept state goes back to its rest.
         if last {
             plugin.rest_here();
         }
     }
 
-    /// One guest call of the open decision on this thread's instance, under its fuel frame: `call`
-    /// gets the instance and the live resource. The slot's guard comes back with the answer, for
-    /// the caller's reading of an invalid one; a decision whose resource is not live falls back
-    /// with no call made.
     fn ask<T>(
         &self,
         open: &mut Open,
@@ -590,7 +526,6 @@ impl PluginBinding {
         })?;
         open.filter_declined = matches!(answer, Call::Declined);
         let positions = open.answered(answer)?;
-        // Unique and in range, else the answer is invalid.
         open.mask.clear();
         open.mask.resize((count as usize).div_ceil(64), 0);
         for &p in &positions {
@@ -627,7 +562,6 @@ impl BoundPlugin for PluginBinding {
         !self.observer_taken.swap(true, Ordering::Relaxed)
     }
 
-    /// Computed once per decision: `kept` keeps the positions the guest named.
     fn retain(&self, facts: &RequestFacts<'_>, kept: &mut Vec<u32>) -> Result<(), Fallback> {
         let mut open = self.state(facts.phase);
         self.ensure_mask(&mut open)?;
@@ -641,8 +575,6 @@ impl BoundPlugin for PluginBinding {
         Ok(bit(&open.mask, position))
     }
 
-    /// Computed once per decision: `out[i]` is the score of `kept[i]`, and the band is the one
-    /// the guest answered beside its scores, the default one where it answered none.
     fn score(
         &self,
         facts: &RequestFacts<'_>,
@@ -671,11 +603,9 @@ impl BoundPlugin for PluginBinding {
                 mut scores,
                 tie_band,
             } = open.answered(answer)?;
-            // One finite value per candidate, clamped by the host.
             if scores.len() != count as usize || scores.iter().any(|s| !s.is_finite()) {
                 return Err(open.invalid(&self.plugin, &mut guard));
             }
-            // A band the guest sends is a finite value from 0 to 1.
             if let Some(band) = tie_band {
                 if !(0.0..=1.0).contains(&band) {
                     return Err(open.invalid(&self.plugin, &mut guard));
@@ -685,7 +615,6 @@ impl BoundPlugin for PluginBinding {
             for s in &mut scores {
                 *s = s.clamp(0.0, 1.0);
             }
-            // The guest's list is the buffer: no second allocation.
             open.scores = scores;
             open.scores_set = true;
         }
@@ -695,9 +624,8 @@ impl BoundPlugin for PluginBinding {
         Ok(open.band.map_or(TieBand::NORMALIZED, TieBand))
     }
 
-    /// The pick over the survivors: `scores[i]` belongs to `kept[i]`; the guest sees one score per
-    /// candidate, `-1.0` on a row the filters dropped and at least zero on a kept one, and names a
-    /// surviving position or declines (a `none` is the pick's decline).
+    /// The guest sees one score per candidate, `-1.0` on a row the filters dropped; a `none` is the
+    /// pick's decline.
     fn pick(
         &self,
         facts: &RequestFacts<'_>,
@@ -739,12 +667,10 @@ impl BoundPlugin for PluginBinding {
         let (answer, mut guard) = match asked {
             Ok(asked) => asked,
             Err(fallback) => {
-                // The buffer stays with the decision when no call is made.
                 open.scores_in = scores_in;
                 return Err(fallback);
             }
         };
-        // Within the surviving set, else the answer is invalid.
         let within = match &answer {
             Call::Answered(p) => scores_in.get(*p as usize).is_some_and(|s| *s >= 0.0),
             _ => true,
@@ -826,7 +752,6 @@ impl DecisionScope for PluginBinding {
         PluginBinding::close(self);
     }
 
-    /// The plugin's own frame, or the default where its row states none: the longest one call runs.
     fn frame_micros(&self) -> u32 {
         self.plugin.frame.frame_micros(u32::MAX)
     }

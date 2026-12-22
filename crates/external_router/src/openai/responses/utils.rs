@@ -23,12 +23,9 @@ where
     }
 }
 
-/// Upstreams may omit request fields. Fill missing, null or empty-string values for
-/// `previous_response_id`, `instructions`, `metadata` and `model` when available.
-/// Use the request's `store` (default `true`) even if the upstream disagrees.
-/// Copy `user` to `safety_identifier` only if that key exists and is null.
-/// Use a flat `{"id": ...}` for both string and object conversation references.
-/// [`rewrite_streaming_block`] shares the `store`, `previous_response_id` and conversation rules.
+/// The request's `store` (default `true`) and its `conversation`, if any, override the upstream's.
+/// [`rewrite_streaming_block`] and `apply_event_transformations_inplace` repeat the `store` and
+/// `previous_response_id` rules.
 pub(super) fn patch_response_with_request_metadata(
     response_json: &mut Value,
     original_body: &ResponsesRequest,
@@ -187,7 +184,6 @@ pub(super) fn insert_optional_value<T: Serialize>(
     }
 }
 
-/// Try to restore the request's tool format. Top-level functions are handled separately.
 pub(super) fn response_tool_to_value(tool: &ResponseTool) -> Option<Value> {
     match tool {
         ResponseTool::Mcp(mcp) => {
@@ -201,9 +197,7 @@ pub(super) fn response_tool_to_value(tool: &ResponseTool) -> Option<Value> {
                 mcp.server_description.as_ref(),
             );
             insert_optional_value(&mut m, "require_approval", mcp.require_approval.as_ref());
-            // Preserve both list and filter forms of `allowed_tools` on the wire.
             insert_optional_value(&mut m, "allowed_tools", mcp.allowed_tools.as_ref());
-            // Clients may use `connector_id` instead of `server_url` or rely on deferred loading.
             insert_optional_value(&mut m, "connector_id", mcp.connector_id.as_ref());
             insert_optional_value(&mut m, "defer_loading", mcp.defer_loading.as_ref());
             insert_optional_value(&mut m, "allowed_callers", mcp.allowed_callers.as_ref());
@@ -219,7 +213,6 @@ pub(super) fn response_tool_to_value(tool: &ResponseTool) -> Option<Value> {
             serde_json::to_value(tool).ok()
         }
         ResponseTool::Custom(_) => serde_json::to_value(tool).ok(),
-        // Echo the whole namespace, including its description and nested tools.
         ResponseTool::Namespace(_) => serde_json::to_value(tool).ok(),
         ResponseTool::Shell(_) => serde_json::to_value(tool).ok(),
         ResponseTool::ApplyPatch(_) => serde_json::to_value(tool).ok(),
@@ -231,9 +224,6 @@ pub(super) fn response_tool_to_value(tool: &ResponseTool) -> Option<Value> {
     }
 }
 
-/// The model sees function tools. Restore the client's tool formats after filtering
-/// internal MCP tools and output items. For function-only requests, skip rebuilding
-/// `tools` and `tool_choice`.
 pub(super) fn restore_original_tools(
     resp: &mut Value,
     original_body: &ResponsesRequest,

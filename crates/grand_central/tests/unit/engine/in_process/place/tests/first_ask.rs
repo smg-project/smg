@@ -1,8 +1,3 @@
-//! The cases of a prompt's holder under the engine's own call, where the
-//! request's profile decides by rank and every worker reports: the call's
-//! first ask is named the holder alone, every other caller is named four,
-//! and a holder the call cannot send to costs one decision more.
-
 use kv_index::TokenTree;
 
 use super::{
@@ -17,12 +12,8 @@ use crate::{
     tracking::lease::EventKind,
 };
 
-/// What a stage heard of each release: the lease's id, its reason by name
-/// and the worker the lease booked.
 type Releases = Arc<Mutex<Vec<(u64, String, WorkerId)>>>;
 
-/// A stage that orders nothing and notes each release it hears. `issue` has
-/// it take the word of an issue too, of which it notes nothing.
 #[derive(Debug)]
 struct Notes {
     heard: Releases,
@@ -60,10 +51,6 @@ impl Scorer for Notes {
     }
 }
 
-/// The `cache_aware` preset with [`Notes`] behind its stages, under a host
-/// that lends its token tree, and what the stage heard. `issue` is the
-/// stage's own word. Without `healthy` the profile keeps no health filter:
-/// a worker that is not ready stays a row of its decisions.
 fn noting(issue: bool, healthy: bool) -> ((InProcess, Arc<TokenTree>), Releases) {
     let heard = Releases::default();
     let kept = Arc::clone(&heard);
@@ -89,16 +76,11 @@ fn noting(issue: bool, healthy: bool) -> ((InProcess, Arc<TokenTree>), Releases)
     (lending(spec.expect("the stages hold the scorer")), heard)
 }
 
-/// An engine under a host that lends its token tree, over workers that each
-/// report, and the engine's task: its decisions are said that every row
-/// holds a report, as a gateway's are. The worker at place `at` reports a
-/// wait of `at` seconds, so the load orders every two of them.
 struct Reporting {
     engine: &'static InProcess,
     list: Arc<[Arc<dyn Worker>]>,
     members: PublishedList,
     task: tokio::task::JoinHandle<()>,
-    /// The feed's sender, held while the engine reads its channel.
     _feed: TestFeed,
 }
 
@@ -121,7 +103,6 @@ impl Reporting {
             reason = "the case holds the task's handle and ends the task"
         )]
         let task = tokio::spawn(engine.run());
-        // The task's first step takes the channel and keeps its snapshot.
         sleep(Duration::from_millis(1)).await;
         Self {
             engine,
@@ -132,15 +113,11 @@ impl Reporting {
         }
     }
 
-    /// The place of `worker` in the list.
     fn place_of(&self, worker: &Arc<dyn Worker>) -> u32 {
         let at = self.list.iter().position(|held| Arc::ptr_eq(held, worker));
         at.expect("a worker of the list") as u32
     }
 
-    /// Places `tokens` once: nobody holds them, the least loaded worker
-    /// takes them, and the host's tree then holds them for that worker,
-    /// the list's first.
     fn hold(&self, tokens: &[u32]) {
         let entry = Entry::of(tokens);
         let request = stating(&self.members, &entry, None);
@@ -155,17 +132,12 @@ impl Drop for Reporting {
     }
 }
 
-/// The places a pick names, best first.
 fn places(decision: &Decision) -> Vec<u32> {
     let pick = decision.pick().expect("a pick");
     let targets = pick.targets.iter();
     targets.map(|target| target.position).collect()
 }
 
-/// The places the decision of one ask of `request` names under `engine`,
-/// best first: the ask of a call that spent `spent` asks ahead of it and
-/// missed no worker. The decision is given up behind the read, as a call
-/// gives up one none of whose targets it can send to.
 fn named(engine: &'static InProcess, request: &PlaceRequest<'_>, spent: usize) -> Vec<u32> {
     let call = Call {
         spent: Cell::new(spent),
@@ -181,14 +153,12 @@ fn named(engine: &'static InProcess, request: &PlaceRequest<'_>, spent: usize) -
     named
 }
 
-/// The prompt of the cases: sixteen pages of a lent tree.
 fn prompt() -> Vec<u32> {
     (0..256).collect()
 }
 
-/// A prompt one worker holds is named that worker alone on the first ask of the engine's own
-/// call, which sends to it or decides again, reading no target behind it; every other caller is
-/// named four.
+/// A held prompt's unruled first ask of the engine's own call names its holder alone; every other
+/// ask names four.
 #[tokio::test(start_paused = true)]
 async fn a_held_prompts_first_ask_is_named_its_holder_alone() {
     let host = Reporting::over(lent("cache_aware", Also::Nothing), 8).await;
@@ -230,8 +200,6 @@ async fn a_held_prompts_first_ask_is_named_its_holder_alone() {
     assert_eq!(host.place_of(&placed.worker), 0, "placed on the holder");
 }
 
-/// A document whose decisions somebody reads (a shadow, a kept sample, or a stage that takes the
-/// word of an issue) keeps the first ask's four, the holder first.
 #[tokio::test(start_paused = true)]
 async fn a_document_that_reads_its_decisions_keeps_the_first_asks_four() {
     let mut sampled = PolicySpec::preset("cache_aware").expect("a built-in preset");
@@ -253,13 +221,10 @@ async fn a_document_that_reads_its_decisions_keeps_the_first_asks_four() {
     }
 }
 
-/// A request its binding's canary decides keeps the first ask's four: the canary's whole decision
-/// serves it, and the word of a caller that reads the first target alone is not carried to it.
 #[tokio::test(start_paused = true)]
 async fn a_request_a_canary_decides_keeps_the_first_asks_four() {
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
     document.generation = 1;
-    // The canary's profile is the preset's own under another name and takes every request.
     let twin = document.profiles["cache_aware"].clone();
     document.profiles.insert("next".into(), twin);
     let canary = r#"{"profile":"next","percent":100}"#;
@@ -275,10 +240,6 @@ async fn a_request_a_canary_decides_keeps_the_first_asks_four() {
     assert_eq!(host.place_of(&placed.worker), 0, "the holder");
 }
 
-/// The `cache_aware` preset whose binding asks the prompt's size, under a host that lends its
-/// token tree, and the tree. A binding of every other request stands behind it, under `plain`, a
-/// random pick. The preset's binding names `canary` where one is given: that profile decides every
-/// request the binding takes. `next` is the `least_load` preset's profile and reads the load alone.
 fn by_size(canary: Option<&str>) -> (InProcess, Arc<TokenTree>) {
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
     document.generation = 1;
@@ -298,14 +259,10 @@ fn by_size(canary: Option<&str>) -> (InProcess, Arc<TokenTree>) {
     lending(AppliedSpec::validate(&document).expect("the document validates"))
 }
 
-/// Beside a binding that asks a fact of the request, a canary is asked behind the word of a caller
-/// that reads the first target alone; the decision takes the word back: the first ask keeps four.
 #[tokio::test(start_paused = true)]
 async fn a_request_a_canary_decides_beside_a_request_match_keeps_the_first_asks_four() {
     let tokens = prompt();
     let four = [0_u32, 1, 2, 3];
-    // The canary is asked where the decision finds the request's binding. The only profile that
-    // reads who holds a prompt is the binding's own, so the canary names it.
     for (canary, first) in [(None, &four[..1]), (Some("cache_aware"), &four[..])] {
         let host = Reporting::over(by_size(canary), 8).await;
         host.hold(&tokens);
@@ -315,15 +272,11 @@ async fn a_request_a_canary_decides_beside_a_request_match_keeps_the_first_asks_
     }
 }
 
-/// A request the canary decides, beside a request-matching binding, is held by the host's tree for
-/// the worker it went to; a request of the binding behind it leaves nothing of where it went.
 #[tokio::test(start_paused = true)]
 async fn a_held_prompt_a_canary_decides_beside_a_request_match_is_kept_for_its_worker() {
     let (engine, tree) = by_size(Some("next"));
     let host = Reporting::over((engine, Arc::clone(&tree)), 8).await;
     let tokens = prompt();
-    // The binding's own profile reads who holds a prompt and the canary's reads the load alone: the
-    // canary's places it on the least loaded worker, and the tree holds it for that worker.
     host.hold(&tokens);
     let held = tree.get_tenant_token_counts();
     assert!(held.contains_key("http://worker-0:8000"), "{held:?}");
@@ -350,28 +303,18 @@ async fn a_held_prompt_a_canary_decides_beside_a_request_match_is_kept_for_its_w
     assert_eq!(kept, held, "worker {}", host.place_of(&placed.worker));
 }
 
-/// What one call of a held prompt took: its decisions, the worker each
-/// lease it gave up as a failed commit had booked, by its place, how many
-/// leases it was issued, and where it ended.
 type Took = (u32, Vec<u32>, usize, Result<u32, Unplaced>);
 
-/// One call of a prompt the list's first worker holds, behind `down`
-/// workers from the list's first that are not ready ([`called_of`]).
 async fn called_behind(down: usize, ruled: bool) -> Took {
     called_of(1, down, ruled).await
 }
 
-/// One call of a prompt the list's first `holders` workers hold, behind `down` workers from the
-/// list's first that are not ready, under a document with no health filter: such a worker stays a
-/// row of each decision, and the call cannot send to it. `ruled` states a rule of the route that
-/// admits every worker. The document's last stage notes each release and takes no word of an issue.
 async fn called_of(holders: usize, down: usize, ruled: bool) -> Took {
     let (engine, heard) = noting(false, false);
     let tree = Arc::clone(&engine.1);
     let host = Reporting::over(engine, 16).await;
     let tokens = prompt();
     host.hold(&tokens);
-    // The host's tree names a holder by its worker's address.
     for at in 1..holders {
         tree.insert_tokens(&tokens, &format!("http://worker-{at}:8000"));
     }
@@ -400,25 +343,17 @@ async fn called_of(holders: usize, down: usize, ruled: bool) -> Took {
         .filter(|(_, reason, _)| reason == "CommitFailed")
         .map(|&(_, _, booked)| place_of(booked))
         .collect();
-    // The ids of a call's leases rise by one from its first.
     let ids: Vec<u64> = heard.iter().map(|&(id, ..)| id).collect();
     assert!(ids.windows(2).all(|pair| pair[1] == pair[0] + 1), "{ids:?}");
     (entry.asked.get(), failed, ids.len(), ended)
 }
 
-/// A holder the call cannot send to costs one decision and one lease more than a request that
-/// states a rule of its route: the first ask names it alone and is given up as a failed commit.
 #[tokio::test(start_paused = true)]
 async fn a_holder_the_call_cannot_send_to_costs_one_decision_more() {
-    // Under a document that keeps its health filter a decision names no worker that is not
-    // ready: the second decision is paid where a worker's state turns between the decision's
-    // read and the call's own.
     assert_eq!(called_behind(1, false).await, (2, vec![0], 2, Ok(1)));
     assert_eq!(called_behind(1, true).await, (1, vec![], 1, Ok(1)));
 }
 
-/// A first ask named one worker alone is none of the call's three: three asks of four follow it,
-/// so the call reaches thirteen workers; a request that states a rule of its route reaches twelve.
 #[tokio::test(start_paused = true)]
 async fn a_call_reaches_thirteen_workers_where_its_first_ask_is_named_one() {
     assert_eq!(called_behind(8, false).await, (3, vec![0, 1], 3, Ok(8)));
@@ -433,8 +368,6 @@ async fn a_call_reaches_thirteen_workers_where_its_first_ask_is_named_one() {
     assert_eq!(called_behind(13, false).await, unplaced);
 }
 
-/// A first ask named two or three holders and no worker behind them, fewer than four, is none of
-/// the call's three: three asks of four follow it, fourteen and fifteen workers.
 #[tokio::test(start_paused = true)]
 async fn a_call_reaches_no_fewer_workers_behind_two_or_three_holders() {
     let none = || Err(Unplaced::NoWorkers);
@@ -448,14 +381,10 @@ async fn a_call_reaches_no_fewer_workers_behind_two_or_three_holders() {
     assert_eq!(called_of(3, 14, false).await, (4, vec![0, 3, 7], 4, Ok(14)));
     let unplaced = (4, vec![0, 3, 7, 11], 4, none());
     assert_eq!(called_of(3, 15, false).await, unplaced);
-    // Four holders are four targets: that ask is one of the call's three, and the call reaches
-    // twelve workers as the request with a rule does.
     assert_eq!(called_of(4, 11, false).await, (3, vec![0, 4], 3, Ok(11)));
     assert_eq!(called_of(4, 12, false).await, (3, vec![0, 4, 8], 3, none()));
 }
 
-/// A call none of whose decisions takes a target, whose first ask stood under the word and missed
-/// fewer than four workers, takes four asks; with four missed, or under no word, it takes three.
 #[test]
 fn a_first_ask_that_named_fewer_than_four_is_none_of_the_calls_three() {
     fn miss<'a>(call: &mut Call, asks: &Cell<usize>) -> Result<Placement<'a>, Unplaced> {

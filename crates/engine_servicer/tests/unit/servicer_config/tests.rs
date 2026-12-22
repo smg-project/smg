@@ -10,9 +10,6 @@ fn valid() -> ServicerConfig {
     ServicerConfig::new("127.0.0.1:0", "ipc:///tmp/engine", "tcp://127.0.0.1:1")
 }
 
-/// What a lifecycle owner gets when it says nothing beyond the endpoints:
-/// one engine, no tokenizer directory, the crate's start-up bounds and
-/// its engine-silence bound.
 #[test]
 fn a_new_config_keeps_the_endpoints_and_carries_the_crate_defaults() {
     let config = valid();
@@ -48,8 +45,6 @@ fn a_new_config_keeps_the_endpoints_and_carries_the_crate_defaults() {
     config.validate().expect("the defaults are valid");
 }
 
-/// No prefill allowance (`0` tokens per second) is a valid choice: the
-/// bound is then the silence window alone.
 #[test]
 fn no_prefill_allowance_is_valid() {
     let mut config = valid();
@@ -57,8 +52,6 @@ fn no_prefill_allowance_is_valid() {
     config.validate().expect("valid");
 }
 
-/// A metrics listener is opt-in: a `host:port` of its own, on a port
-/// other than the gRPC one (two ephemeral ports are two ports).
 #[test]
 fn a_metrics_bind_address_is_optional_and_its_own() {
     let mut config = valid();
@@ -68,8 +61,6 @@ fn a_metrics_bind_address_is_optional_and_its_own() {
     config.validate().expect("valid");
 }
 
-/// An IPC handshake endpoint (the tests' choice) and no ceiling are valid
-/// too.
 #[test]
 fn an_ipc_handshake_and_no_ceiling_are_valid() {
     let mut config = valid();
@@ -78,8 +69,6 @@ fn an_ipc_handshake_and_no_ceiling_are_valid() {
     config.validate().expect("valid");
 }
 
-/// Each check refuses with the message that names its field, the texts
-/// the lifecycle owner shows as they were.
 #[test]
 fn validate_names_the_field_at_fault() {
     let refusal = |config: ServicerConfig| match config.validate() {
@@ -148,10 +137,6 @@ fn validate_names_the_field_at_fault() {
     );
 }
 
-/// A `tcp://<host>:<port>` base serves engines on other hosts: the handshake
-/// binds at that same address and the data plane binds ephemeral ports on
-/// `<host>`. Wildcards, port 0, userinfo, and a mismatched `handshake_address`
-/// are refused before anything binds.
 #[test]
 fn tcp_ipc_base_url_validates_host_port_and_matches_handshake() {
     for address in [

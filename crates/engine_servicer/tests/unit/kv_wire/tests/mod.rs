@@ -1,12 +1,10 @@
+mod bounds;
 mod shapes;
 
 use serde_json::{json, Value};
 
 use super::*;
 
-/// A publisher batch from JSON: objects become msgpack maps (the engines'
-/// tagged-map events), arrays become arrays (the batch envelope and the
-/// legacy event layout).
 fn batch_from(value: Value) -> WireBatch {
     let bytes = rmp_serde::to_vec_named(&value).expect("encodes");
     rmp_serde::from_slice(&bytes).expect("decodes")
@@ -211,10 +209,6 @@ fn media_map_to_tiers_and_cache_levels() {
     assert_eq!(normalizer.counts().dropped(DropReason::UnknownMedium), 1);
 }
 
-/// On a rank with a main-attention group, every other group's event is
-/// forwarded on its own lane: a store with its hashes, parent and group
-/// fields and no tokens, a removal as it came; the groups are remembered
-/// for the events that omit the kind.
 #[test]
 fn non_main_groups_are_forwarded_on_their_own_lane_and_remembered() {
     let sliding = |hash: i64| {
@@ -255,12 +249,9 @@ fn non_main_groups_are_forwarded_on_their_own_lane_and_remembered() {
             ),
         ]),
         one(vec![
-            // Removals carry no kind: the learned groups decide.
             with(remove(&[1]), "group_idx", json!(1)),
             with(remove(&[2]), "group_idx", json!(0)),
-            // An unlearned group without a kind counts as main.
             with(remove(&[7]), "group_idx", json!(9)),
-            // A kind-less store on a learned non-main group follows the group.
             with(
                 with(store(&[8], None, &[1, 2, 3, 4]), "group_idx", json!(4)),
                 "kv_cache_spec_kind",
@@ -305,16 +296,9 @@ fn non_main_groups_are_forwarded_on_their_own_lane_and_remembered() {
     let counts = normalizer.counts();
     assert_eq!((counts.group_stores, counts.group_removals), (3, 1));
     assert_eq!((counts.forwarded_stored, counts.forwarded_removed), (6, 3));
-    assert!(counts.dropped.is_empty(), "{:?}", counts.dropped);
+    assert_eq!(counts.dropped, [0; 8], "{:?}", counts.dropped);
 }
 
-/// An engine that resets its prefix cache and stores the next prompt in
-/// one step publishes the clear and the stores in one batch, the window
-/// groups' stores ahead of the main group's. The clear empties the block
-/// records but not the groups, so the window stores go on their group lane
-/// as on every other step (not as a window-only rank's main signal) and
-/// the main group's store is forwarded whole; the records cleared, the
-/// prompt's blocks are new, not duplicates.
 #[test]
 fn a_clear_in_the_batch_keeps_the_learned_groups() {
     let window = |hashes: &[i64], tokens: &[u32]| {
@@ -324,19 +308,15 @@ fn a_clear_in_the_batch_keeps_the_learned_groups() {
     };
     let prompt: Vec<u32> = (1..=12).collect();
     let (batches, normalizer) = normalize_all(vec![
-        // The groups are learned on the first step.
         one(vec![
             window(&[1], &[1, 2, 3, 4]),
             store(&[1], None, &[1, 2, 3, 4]),
         ]),
-        // The reset and the next prompt in one step: the window group
-        // names the prompt's last two blocks, the main group all three.
         one(vec![
             json!({"type": "AllBlocksCleared"}),
             window(&[2, 3], &prompt),
             store(&[1, 2, 3], None, &prompt),
         ]),
-        // The step after is judged the same way.
         one(vec![
             window(&[4], &[13, 14, 15, 16]),
             store(&[4], Some(3), &[13, 14, 15, 16]),
@@ -380,13 +360,6 @@ fn a_clear_in_the_batch_keeps_the_learned_groups() {
     );
 }
 
-/// The relay's record of the reset step, as a snapshot hands it to a
-/// subscriber that joins afterwards: one of the window group's blocks as a
-/// store of its own lane first, the whole prompt as one run under the main
-/// group, then the window group's other block. (Recorded as copies of the
-/// main lane, the blocks the window named would be left out of the main
-/// group's run: a fresh subscriber would score the prompt's first blocks
-/// only.)
 #[test]
 fn a_snapshot_after_a_reset_step_holds_the_prompt_under_the_main_group() {
     use crate::kv_state::{LiveState, SnapshotChunks};
@@ -519,13 +492,11 @@ fn stores_and_removals_are_forwarded_one_for_one() {
         counts.duplicate_stores, 1,
         "only the exact resend; a re-store after removal is new"
     );
-    assert!(counts.dropped.is_empty());
+    assert_eq!(counts.dropped, [0; 8]);
 }
 
 #[test]
 fn namespaces_come_from_the_event_its_extra_keys_or_its_parent() {
-    // (A prompt-embeddings digest is msgpack bin, which JSON cannot
-    // express; the generated fixtures cover it.)
     let lora = |value: Value| with(value, "lora_name", json!("adapter"));
     let (batches, _) = normalize_all(vec![
         one(vec![
@@ -554,7 +525,6 @@ fn namespaces_come_from_the_event_its_extra_keys_or_its_parent() {
                 json!(""),
             ),
         ]),
-        // Another rank does not inherit from this one.
         json!([1700000001.0, [store(&[6], Some(3), &[13, 14, 15, 16])], 1]),
     ]);
     let events = &batches[0].events;
@@ -677,11 +647,8 @@ fn array_and_map_layouts_decode_alike() {
 
 #[test]
 fn a_group_mask_after_the_layouts_last_slot_is_forwarded() {
-    // A publisher that reports a boundary once for every group appends the
-    // mask after the reference layout's last slot: the sixteenth of a store,
-    // the seventh of a removal. It rides through to the gateway beside
-    // group_idx, which names the lowest group the event is about; a map
-    // layout carries it under its name.
+    // A publisher that reports a boundary once for every group appends the mask after the reference
+    // layout's last slot: the sixteenth of a store, the seventh of a removal.
     let array = json!([
         1700000000.5,
         [
@@ -731,7 +698,6 @@ fn a_group_mask_after_the_layouts_last_slot_is_forwarded() {
     assert_eq!(first.group_mask, Some(3));
     assert_eq!(removed(&from_array[0].events[1]).group_mask, Some(2));
 
-    // A publisher that reports each group on its own carries no mask.
     let (plain, _) = normalize_all(vec![one(vec![store(&[1], None, &[1, 2, 3, 4])])]);
     assert_eq!(stored(&plain[0].events[0]).group_mask, None);
 }
@@ -774,9 +740,7 @@ fn hash_check_verifies_sglang_chains_and_counts_mismatches() {
         one(vec![
             store(&[first], None, &[1, 2, 3, 4]),
             store(&[second], Some(first), &[5, 6, 7, 8]),
-            // Tampered: still forwarded, counted.
             store(&[second + 1], Some(first), &[5, 6, 7, 8]),
-            // A parent this stream never saw: nothing to chain on.
             store(&[99], Some(12345), &[9, 10, 11, 12]),
         ]),
         1,
@@ -793,8 +757,6 @@ fn hash_check_verifies_sglang_chains_and_counts_mismatches() {
         (3, 1, 1)
     );
 
-    // A salted request seeds its chain; a coalesced two-page store
-    // chains page to page.
     let seed = sglang_salt_seed("tenant-a");
     let salted = sglang_chain(&[1, 2, 3, 4, 5, 6, 7, 8], 4, Some(&seed));
     let mut normalizer = Normalizer::with_hash_check(EngineHash::Sglang);
@@ -811,7 +773,6 @@ fn hash_check_verifies_sglang_chains_and_counts_mismatches() {
     let counts = normalizer.counts();
     assert_eq!((counts.hash_checked, counts.hash_mismatch), (2, 0));
 
-    // An Eagle bigram page hashes both words of every pair.
     let mut normalizer = Normalizer::with_hash_check(EngineHash::Sglang);
     normalize(
         &mut normalizer,
@@ -831,7 +792,6 @@ fn hash_check_verifies_sglang_chains_and_counts_mismatches() {
 fn hash_check_verifies_vllm_sha256_cbor_chains() {
     use crate::engine_hash::{vllm_block, vllm_event_int};
 
-    // Vectors A and B from the reference run.
     let (a, b) = (-8885242862429187823i64, -3153830497298837583i64);
     let mut normalizer = Normalizer::with_hash_check(EngineHash::VllmSha256Cbor);
     let batch = normalize(
@@ -844,7 +804,6 @@ fn hash_check_verifies_vllm_sha256_cbor_chains() {
                 "lora_name",
                 json!("adapter"),
             ),
-            // Unaligned: dropped before the check runs.
             store(&[8], Some(b), &[9, 10, 11, 12, 13]),
         ]),
         1,
@@ -861,8 +820,6 @@ fn hash_check_verifies_vllm_sha256_cbor_chains() {
         (2, 0, 1)
     );
 
-    // Multimodal, salt and prompt-embeddings keys rebuild the tagged hash
-    // input (vectors E, F, G); the events carry the bytes JSON cannot.
     let embeds: Vec<u8> = (0..32).collect();
     let e = vllm_block(
         None,
@@ -933,7 +890,6 @@ fn hash_check_verifies_vllm_sha256_cbor_chains() {
             vec![9, 10, 11, 12],
             None,
         ),
-        // A key shape the hash input cannot be rebuilt from.
         stored(
             vec![5],
             Some(vllm_event_int(&g)),
@@ -977,13 +933,10 @@ fn hash_check_is_off_unless_asked() {
         Normalizer::with_hash_check(EngineHash::Sglang).hash_check(),
         Some(EngineHash::Sglang)
     );
-    // Without the check, a wrong hash is nobody's business here.
     let (_, normalizer) = normalize_all(vec![one(vec![store(&[1], None, &[1, 2, 3, 4])])]);
     assert_eq!(normalizer.counts().hash_checked, 0);
 }
 
-/// A sliding-window group's store: the window's blocks against the whole
-/// span the step computed.
 fn window(hashes: &[i64], parent: Option<i64>, tokens: &[u32]) -> Value {
     let event = with(store(hashes, parent, tokens), "group_idx", json!(1));
     let event = with(event, "kv_cache_spec_kind", json!("sliding_window"));
@@ -994,9 +947,6 @@ fn remove_in(hashes: &[i64], group: u32) -> Value {
     with(remove(hashes), "group_idx", json!(group))
 }
 
-/// A publisher that reports a boundary once for every group puts the group
-/// mask on a window group's store too. The group lane forwards it as the
-/// main lane does.
 #[test]
 fn a_group_lanes_store_carries_its_group_mask() {
     let (batches, _) = normalize_all(vec![one(vec![
@@ -1016,13 +966,6 @@ fn a_group_lanes_store_carries_its_group_mask() {
 
 #[test]
 fn two_groups_with_identical_hashes_keep_their_lanes_apart() {
-    // vLLM's hybrid manager publishes every block in both groups under
-    // the same hash, the window group's store first in the step and its
-    // removals as the window moves on. The main group's events go through
-    // whole; the window group's go through on their own lane, hashes only,
-    // and never touch the relay's record of the main lane: the main group's
-    // second store is still the one duplicate, and the window group's
-    // removal takes no copy off the record.
     let (batches, normalizer) = normalize_all(vec![
         one(vec![
             window(&[2], None, &[1, 2, 3, 4, 5, 6, 7, 8]),
@@ -1067,21 +1010,16 @@ fn two_groups_with_identical_hashes_keep_their_lanes_apart() {
         ),
         (1, 0, 0)
     );
-    assert!(counts.dropped.is_empty(), "{:?}", counts.dropped);
+    assert_eq!(counts.dropped, [0; 8], "{:?}", counts.dropped);
 }
 
 #[test]
 fn a_window_groups_hashes_take_the_tail_of_its_tokens() {
-    // A rank with only a sliding-window group: a store spans the whole
-    // range the step computed and names the window's last blocks, so the
-    // hashes get the tail of the tokens, and the group rides along.
     let span: Vec<u32> = (1..=12).collect();
     let (batches, normalizer) = normalize_all(vec![one(vec![
         window(&[5], None, &span),
         window(&[6, 7], Some(5), &span),
-        // A span that is not whole blocks is unreadable.
         window(&[8], Some(7), &(1..=13).collect::<Vec<u32>>()),
-        // The window moved on without caching anything new.
         window(&[], Some(7), &(1..=16).collect::<Vec<u32>>()),
     ])]);
     assert_eq!(batches[0].events.len(), 2);
@@ -1149,14 +1087,13 @@ fn a_window_only_rank_is_forwarded_until_a_main_group_appears() {
         (2, 1)
     );
     assert_eq!((counts.group_stores, counts.group_removals), (1, 3));
-    assert!(counts.dropped.is_empty(), "{:?}", counts.dropped);
+    assert_eq!(counts.dropped, [0; 8], "{:?}", counts.dropped);
 }
 
 #[test]
 fn one_copy_removals_pass_through_uncollapsed() {
-    // vLLM keeps up to two physical blocks per hash and publishes a
-    // removal when one copy goes; the gateway counts copies, so both
-    // stores and both removals must reach it as they are.
+    // vLLM keeps up to two physical blocks per hash and publishes a removal when one copy goes; the
+    // gateway counts copies, so both stores and both removals must reach it as they are.
     let (batches, normalizer) = normalize_all(vec![one(vec![
         store(&[1], None, &[1, 2, 3, 4]),
         store(&[1], None, &[1, 2, 3, 4]),
@@ -1175,12 +1112,6 @@ fn one_copy_removals_pass_through_uncollapsed() {
     );
 }
 
-/// The engine keeps up to two physical copies of a block and removes
-/// them one at a time; the check's parent memory counts the copies the
-/// way the gateway does, so a child stored after the first copy went
-/// still chains on its parent's digest, and only after the last copy is
-/// the parent gone and the child unverifiable. Both removals are
-/// forwarded either way.
 #[test]
 fn the_hash_checks_parent_memory_counts_physical_copies() {
     let root = engine_hash::sglang_chain(&[1, 2, 3, 4], 4, None)[0].1;
@@ -1223,8 +1154,6 @@ fn the_hash_checks_parent_memory_counts_physical_copies() {
     assert_eq!((counts.forwarded_stored, counts.forwarded_removed), (4, 2));
 }
 
-/// A batch whose one event is a map of one pair, the key as the caller
-/// encodes it.
 fn batch_keyed(key: rmpv::Value) -> Vec<u8> {
     let event = rmpv::Value::Map(vec![(key, rmpv::Value::from("AllBlocksCleared"))]);
     let batch = rmpv::Value::Array(vec![
@@ -1237,8 +1166,6 @@ fn batch_keyed(key: rmpv::Value) -> Vec<u8> {
     bytes
 }
 
-/// A key sent as msgpack bytes reads as the same key sent as text: the
-/// keys of a tagged map are told in place from either.
 #[test]
 fn a_map_key_sent_as_bytes_reads_as_the_key_sent_as_text() {
     let text: WireBatch =
@@ -1253,8 +1180,6 @@ fn a_map_key_sent_as_bytes_reads_as_the_key_sent_as_text() {
     assert_eq!(bytes.events, text.events);
 }
 
-/// A key that is no text is refused in the words an owned `String` key is
-/// refused in: an integer, and bytes that are no UTF-8.
 #[test]
 fn a_map_key_that_is_no_text_is_refused_as_a_string_is() {
     let refusal = |key: rmpv::Value| {
@@ -1322,4 +1247,425 @@ fn residency_agent_events_match_kvcr_ownership_only() {
     assert!(!engine.events.iter().any(is_residency_agent_event));
     assert!(!is_residency_agent_event(&WireEvent::Unknown));
     assert!(!is_residency_agent_event(&WireEvent::Malformed("type")));
+}
+
+fn mp_batch(events: Vec<rmpv::Value>) -> WireBatch {
+    let batch = rmpv::Value::Array(vec![
+        rmpv::Value::from(1_700_000_000.5_f64),
+        rmpv::Value::Array(events),
+        rmpv::Value::from(0),
+    ]);
+    let mut bytes = Vec::new();
+    rmpv::encode::write_value(&mut bytes, &batch).expect("msgpack encodes");
+    rmp_serde::from_slice(&bytes).expect("decodes")
+}
+
+#[test]
+fn malformed_and_mixed_field_types_preserve_sibling_events() {
+    let (batches, normalizer) = normalize_all(vec![one(vec![
+        json!({"type": 42, "block_hashes": [1]}),
+        json!({"type": null}),
+        json!({"type": ["BlockStored"]}),
+        json!({"type": {"k": 1}}),
+        json!({"type": "BlockStored", "block_hashes": [1, "bad", 3], "token_ids": [1, 2, 3, 4], "block_size": 4}),
+        json!({"type": "BlockStored", "block_hashes": [1, {"nested": [2, 3]}, 4], "token_ids": [1, 2, 3, 4], "block_size": 4}),
+        json!({"type": "BlockStored", "block_hashes": 1.5, "token_ids": [1, 2, 3, 4], "block_size": 4}),
+        json!({"type": "BlockStored", "block_hashes": [1], "token_ids": [1, -1, 3, 4], "block_size": 4}),
+        json!({"type": "BlockStored", "block_hashes": [1], "token_ids": [1, 4_294_967_296_u64, 3, 4], "block_size": 4}),
+        json!({"type": "BlockStored", "block_hashes": [1], "token_ids": [1, [2, 3], 4], "block_size": 4}),
+        json!({"type": "BlockStored", "block_hashes": [1], "token_ids": [[1, 2], 3, [4, 5]], "block_size": 4}),
+        json!({"type": "BlockStored", "block_hashes": [1], "token_ids": [[1], [2, 3]], "block_size": 4}),
+        json!({"type": "BlockStored", "block_hashes": [1], "token_ids": [[1, 2, 3], [4, 5]], "block_size": 4}),
+        json!({"type": "BlockStored", "block_hashes": [1], "token_ids": [[1, -2]], "block_size": 4}),
+        json!({"type": "BlockStored", "block_hashes": [1], "token_ids": 1.5, "block_size": 4}),
+        json!({"type": "BlockStored", "block_hashes": [1], "token_ids": "bad", "block_size": 4}),
+        json!({"type": "BlockStored", "block_hashes": [1], "token_ids": {"k": 1}, "block_size": 4}),
+        json!({"type": "BlockStored", "block_hashes": [1], "token_ids": [1, 2, 3, 4], "block_size": "four"}),
+        json!({"type": "BlockStored", "block_hashes": [1], "token_ids": [1, 2, 3, 4], "block_size": 1.5}),
+        json!({"type": "BlockStored", "block_hashes": [1], "token_ids": [1, 2, 3, 4], "block_size": u64::MAX}),
+        json!({"type": "BlockStored", "block_hashes": [10], "token_ids": [true, false, 7, 8], "block_size": 4}),
+        json!({"block_hashes": [11], "token_ids": [5, 6, 7, 8], "block_size": 4, "medium": "gpu", "locality": "Local", "type": "BlockStored"}),
+        json!([
+            "BlockRemoved",
+            [1, "bad", 2],
+            "GPU",
+            0,
+            "LOCAL",
+            null,
+            7,
+            "trailing"
+        ]),
+        json!(["AllBlocksCleared", "engine", "extra"]),
+        json!(["UnknownFutureEvent", [1, 2], {"a": 3}]),
+        remove(&[12]),
+    ])]);
+    assert_eq!(batches[0].events.len(), 4);
+    assert_eq!(
+        stored(&batches[0].events[0]).blocks[0].token_ids,
+        vec![1, 0, 7, 8]
+    );
+    assert_eq!(stored(&batches[0].events[1]).blocks[0].block_hash, 11);
+    assert!(matches!(
+        batches[0].events[2].data,
+        Some(kv_cache_event::Data::Cleared(ref c)) if c.ownership.as_deref() == Some("engine")
+    ));
+    assert_eq!(removed(&batches[0].events[3]).block_hashes, vec![12]);
+    let counts = normalizer.counts();
+    assert_eq!(counts.dropped(DropReason::Malformed), 21);
+    assert_eq!(counts.dropped(DropReason::UnknownType), 1);
+
+    for bad_seq in [json!([]), json!([5, [1]])] {
+        let bytes = rmp_serde::to_vec_named(&one(vec![bad_seq])).expect("encodes");
+        assert!(rmp_serde::from_slice::<WireBatch>(&bytes).is_err());
+    }
+}
+
+#[test]
+fn extra_keys_preserve_opaque_multimodal_blob_and_non_seq_slots() {
+    use rmpv::Value as V;
+
+    let keys = V::Array(vec![
+        V::Nil,
+        V::from(42),
+        V::Array(vec![
+            V::from("salt-1"),
+            V::from(-7_i64),
+            V::from(true),
+            V::from(u64::MAX),
+            V::Binary(vec![1, 2, 3]),
+            V::from(1.5_f64),
+            V::Nil,
+            V::Map(vec![(V::from("k"), V::from(1))]),
+            V::Array(vec![V::from("mm-a"), V::from(u64::MAX)]),
+            V::Array(vec![V::from("mm-b"), V::from(-4_i64)]),
+            V::Array(vec![V::from("mm-over"), V::from(0), V::from(99)]),
+            V::Array(vec![V::from("mm-short")]),
+            V::Array(vec![V::from(123), V::from(0)]),
+            V::Array(vec![V::from("mm-bad"), V::from("off")]),
+        ]),
+    ]);
+    let map_event = V::Map(vec![
+        (V::from("type"), V::from("BlockStored")),
+        (V::from("block_hashes"), V::Array(vec![V::from(1)])),
+        (
+            V::from("parent_block_hash"),
+            V::Binary(vec![0, 0, 0, 0, 0, 0, 0, 9]),
+        ),
+        (
+            V::from("token_ids"),
+            V::Array(vec![V::from(1), V::from(2), V::from(3), V::from(4)]),
+        ),
+        (V::from("block_size"), V::from(4)),
+        (V::from("extra_keys"), keys.clone()),
+    ]);
+    let pos_event = V::Array(vec![
+        V::from("BlockStored"),
+        V::Array(vec![V::from(1)]),
+        V::Binary(vec![0, 0, 0, 0, 0, 0, 0, 9]),
+        V::Array(vec![V::from(1), V::from(2), V::from(3), V::from(4)]),
+        V::from(4),
+        V::Nil,
+        V::Nil,
+        V::Nil,
+        keys,
+    ]);
+    let batch = mp_batch(vec![map_event, pos_event]);
+    assert_eq!(batch.events[0], batch.events[1]);
+    let WireEvent::BlockStored(ref s) = batch.events[0] else {
+        panic!("expected BlockStored");
+    };
+    assert_eq!(s.parent_block_hash, Some(BlockHash(9)));
+    assert_eq!(
+        s.extra_keys,
+        Some(vec![
+            None,
+            None,
+            Some(vec![
+                ExtraKey::Text("salt-1".into()),
+                ExtraKey::Number(-7),
+                ExtraKey::Number(1),
+                ExtraKey::Opaque,
+                ExtraKey::Blob(vec![1, 2, 3]),
+                ExtraKey::Opaque,
+                ExtraKey::Opaque,
+                ExtraKey::Opaque,
+                ExtraKey::Opaque,
+                ExtraKey::Multimodal {
+                    identifier: "mm-b".into(),
+                    offset: -4,
+                },
+                ExtraKey::Opaque,
+                ExtraKey::Opaque,
+                ExtraKey::Opaque,
+                ExtraKey::Opaque,
+            ]),
+        ])
+    );
+}
+
+#[test]
+fn counts_dropped_fixed_array_and_self_ref_scratch_reuse() {
+    let mut a = Counts {
+        forwarded_stored: 20,
+        forwarded_removed: 21,
+        forwarded_cleared: 22,
+        duplicate_stores: 23,
+        bigram_stores: 24,
+        hash_checked: 25,
+        hash_mismatch: 26,
+        hash_unverifiable: 27,
+        window_only_stores: 28,
+        tail_aligned_stores: 29,
+        group_stores: 30,
+        group_removals: 31,
+        dropped: [0; 8],
+    };
+    let mut b = Counts {
+        forwarded_stored: 3,
+        forwarded_removed: 4,
+        forwarded_cleared: 5,
+        duplicate_stores: 6,
+        bigram_stores: 7,
+        hash_checked: 8,
+        hash_mismatch: 9,
+        hash_unverifiable: 10,
+        window_only_stores: 11,
+        tail_aligned_stores: 12,
+        group_stores: 13,
+        group_removals: 14,
+        dropped: [0; 8],
+    };
+    let all = [
+        DropReason::UnknownType,
+        DropReason::UnsupportedOwnership,
+        DropReason::NonLocalLocality,
+        DropReason::UnknownMedium,
+        DropReason::UnalignedBlocks,
+        DropReason::SelfReferencingHashes,
+        DropReason::Placeholder,
+        DropReason::Malformed,
+    ];
+    for (idx, reason) in all.into_iter().enumerate() {
+        a.dropped[reason as usize] = idx as u64 + 1;
+        b.dropped[reason as usize] = 10;
+    }
+    a.add(&b);
+    assert_eq!(
+        a,
+        Counts {
+            forwarded_stored: 23,
+            forwarded_removed: 25,
+            forwarded_cleared: 27,
+            duplicate_stores: 29,
+            bigram_stores: 31,
+            hash_checked: 33,
+            hash_mismatch: 35,
+            hash_unverifiable: 37,
+            window_only_stores: 39,
+            tail_aligned_stores: 41,
+            group_stores: 43,
+            group_removals: 45,
+            dropped: a.dropped,
+        }
+    );
+    for (idx, reason) in all.into_iter().enumerate() {
+        assert_eq!(a.dropped(reason), idx as u64 + 11);
+    }
+
+    let (batches, normalizer) = normalize_all(vec![one(vec![
+        store(&[1, 1], None, &[1, 2, 3, 4, 5, 6, 7, 8]),
+        store(&[1, 2], None, &[1, 2, 3, 4, 5, 6, 7, 8]),
+        window(&[3, 3], None, &[1, 2, 3, 4, 5, 6, 7, 8]),
+        window(&[3, 4], None, &[1, 2, 3, 4, 5, 6, 7, 8]),
+    ])]);
+    assert_eq!(batches[0].events.len(), 2);
+    assert_eq!(
+        normalizer
+            .counts()
+            .dropped(DropReason::SelfReferencingHashes),
+        2
+    );
+    assert_eq!(normalizer.counts().forwarded_stored, 2);
+}
+
+#[test]
+fn positional_events_decode_via_deserialize_owned_and_binary_tags() {
+    use rmpv::Value as V;
+
+    let value = one(vec![
+        json!([
+            "BlockStored",
+            [10, 20],
+            5,
+            [1, 2, 3, 4, 5, 6, 7, 8],
+            4,
+            null,
+            "GPU",
+            "adapter-a",
+            null,
+            0,
+            "full_attention",
+            null,
+            "LOCAL"
+        ]),
+        json!(["BlockRemoved", [10, 20], "GPU", 0, "LOCAL"]),
+        json!(["AllBlocksCleared", "engine"]),
+        json!(["UnknownFutureEvent", 123]),
+    ]);
+    let bytes = rmp_serde::to_vec_named(&value).expect("encodes");
+    let from_slice: WireBatch = rmp_serde::from_slice(&bytes).expect("from_slice");
+    let from_read: WireBatch = rmp_serde::from_read(bytes.as_slice()).expect("from_read");
+    let from_value: WireBatch = serde_json::from_value(value).expect("from_value");
+    let escaped = r#"[1700000000.5,[["Block\u0053tored",[10,20],5,[1,2,3,4,5,6,7,8],4,null,"GPU","adapter-a",null,0,"full_attention",null,"LOCAL"],["Block\u0052emoved",[10,20],"GPU",0,"LOCAL"],["AllBlocks\u0043leared","engine"],["UnknownFutureEvent",123]],0]"#;
+    let from_escaped: WireBatch = serde_json::from_str(escaped).expect("from_str escaped");
+
+    assert_eq!(from_read.events, from_slice.events);
+    assert_eq!(from_value.events, from_slice.events);
+    assert_eq!(from_escaped.events, from_slice.events);
+    assert_eq!(from_slice.events.len(), 4);
+    assert!(matches!(from_slice.events[0], WireEvent::BlockStored(_)));
+    assert!(matches!(from_slice.events[1], WireEvent::BlockRemoved(_)));
+    assert!(matches!(
+        from_slice.events[2],
+        WireEvent::AllBlocksCleared {
+            ownership: Some(ref owner)
+        } if owner == "engine"
+    ));
+    assert_eq!(from_slice.events[3], WireEvent::Unknown);
+
+    let bin_ok = mp_batch(vec![V::Array(vec![
+        V::Binary(b"BlockRemoved".to_vec()),
+        V::Array(vec![V::from(7)]),
+    ])]);
+    assert!(matches!(
+        bin_ok.events.as_slice(),
+        [WireEvent::BlockRemoved(r)] if r.block_hashes == [BlockHash(7)]
+    ));
+
+    let bad_utf8 = V::Array(vec![
+        V::from(1_700_000_000.5_f64),
+        V::Array(vec![V::Array(vec![V::Binary(vec![0xff])])]),
+        V::from(0),
+    ]);
+    let mut bad_bytes = Vec::new();
+    rmpv::encode::write_value(&mut bad_bytes, &bad_utf8).expect("encodes");
+    let slice_err = rmp_serde::from_slice::<WireBatch>(&bad_bytes)
+        .err()
+        .expect("invalid UTF-8 tag fails from_slice");
+    assert!(
+        slice_err.to_string().contains("an event tag"),
+        "{slice_err}"
+    );
+    let read_err = rmp_serde::from_read::<_, WireBatch>(bad_bytes.as_slice())
+        .err()
+        .expect("invalid UTF-8 tag fails from_read");
+    assert!(read_err.to_string().contains("an event tag"), "{read_err}");
+}
+
+#[test]
+fn any_handles_option_visitors_and_read_pair_stops_at_none() {
+    use serde::de::{
+        value::{Error as ValError, SeqDeserializer},
+        DeserializeSeed, IntoDeserializer,
+    };
+
+    struct StrictSeq {
+        items: std::vec::IntoIter<u64>,
+        done: bool,
+    }
+    impl<'de> SeqAccess<'de> for StrictSeq {
+        type Error = ValError;
+        fn next_element_seed<T: DeserializeSeed<'de>>(
+            &mut self,
+            seed: T,
+        ) -> Result<Option<T::Value>, Self::Error> {
+            assert!(!self.done, "SeqAccess polled after Ok(None)");
+            match self.items.next() {
+                Some(v) => seed.deserialize(v.into_deserializer()).map(Some),
+                None => {
+                    self.done = true;
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    for (input, expected) in [
+        (vec![], None),
+        (vec![1], None),
+        (vec![1, 2], Some((Loose::Unsigned(1), Loose::Unsigned(2)))),
+        (vec![1, 2, 3], None),
+        (vec![1, 2, 3, 4], None),
+    ] {
+        let mut seq = StrictSeq {
+            items: input.into_iter(),
+            done: false,
+        };
+        assert_eq!(read_pair(&mut seq).expect("read_pair"), expected);
+    }
+
+    struct OptionDe(Option<Vec<i64>>);
+    impl<'de> Deserializer<'de> for OptionDe {
+        type Error = ValError;
+        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            match self.0 {
+                None => visitor.visit_none(),
+                Some(items) => visitor.visit_some(SeqDeserializer::new(items.into_iter())),
+            }
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map struct enum identifier ignored_any
+        }
+    }
+
+    let none: Any<Hashes> = Deserialize::deserialize(OptionDe(None)).expect("visit_none");
+    assert_eq!(none.0, None);
+    let some: Any<Hashes> =
+        Deserialize::deserialize(OptionDe(Some(vec![7, 8]))).expect("visit_some");
+    assert_eq!(some.0, Some(vec![BlockHash(7), BlockHash(8)]));
+
+    let any_res: Result<Any<Hashes>, ValError> =
+        Deserialize::deserialize(1u128.into_deserializer());
+    let any_err = any_res.err().expect("128-bit integer is rejected by Any");
+    assert!(
+        any_err.to_string().contains("a KV event field"),
+        "{any_err}"
+    );
+
+    let tag_err = serde_json::from_str::<EventTag>("5")
+        .err()
+        .expect("numeric event tag is rejected");
+    assert!(tag_err.to_string().contains("an event tag"), "{tag_err}");
+
+    struct DefaultField;
+    impl DecodeField for DefaultField {
+        type Out = Option<u64>;
+    }
+    assert_eq!(DefaultField::atom(Raw::U(7)), None);
+    let mut drain = StrictSeq {
+        items: vec![1, 2, 3].into_iter(),
+        done: false,
+    };
+    assert_eq!(DefaultField::seq(&mut drain).expect("default seq"), None);
+    assert!(drain.done, "default DecodeField::seq drains its SeqAccess");
+
+    assert_eq!(tier_of(Some("gpu")), Some(KvCacheTier::Device));
+    assert_eq!(tier_of(Some("cpu_pinned")), Some(KvCacheTier::Host));
+    assert_eq!(tier_of(Some("disk")), Some(KvCacheTier::Disk));
+    assert_eq!(tier_of(Some("external")), Some(KvCacheTier::External));
+    assert_eq!(tier_of(Some("VERY_LONG_UNKNOWN_MEDIUM")), None);
+    assert_eq!(tier_of(Some("g\u{00e9}u")), None);
+    assert_eq!(tier_of(Some("")), None);
+}
+
+#[test]
+fn prealloc_caps_hints_by_one_mib_budget() {
+    assert_eq!(prealloc::<u32>(None), 0);
+    assert_eq!(prealloc::<u32>(Some(0)), 0);
+    assert_eq!(prealloc::<u32>(Some(8)), 8);
+    assert_eq!(prealloc::<u64>(Some(usize::MAX)), (1 << 20) / 8);
+    assert_eq!(prealloc::<[u8; 3]>(Some(usize::MAX)), (1 << 20) / 3);
+    assert_eq!(prealloc::<()>(Some(usize::MAX)), 1 << 20);
 }

@@ -25,11 +25,9 @@ use crate::{
 
 const MODEL: &str = "model-a";
 
-/// A heard word, its lease side, and its end span in microseconds.
 type Word = (&'static str, Side, u32);
 
 thread_local! {
-    /// Defaults to all lease events. `without_an_end` overrides this for the next hosts.
     static TAKES: Cell<EventSet> = const { Cell::new(EventSet::LEASE) };
 }
 
@@ -38,8 +36,6 @@ const NO_END: EventSet = EventSet::NONE
     .with(EventKind::Dispatched)
     .with(EventKind::Released);
 
-/// Runs `case` with the stage of each host it makes taking no end: a side then keeps its placement
-/// by itself.
 fn without_an_end(case: impl FnOnce()) {
     TAKES.set(NO_END);
     case();
@@ -50,8 +46,6 @@ fn takes_ends() -> bool {
     TAKES.get().contains(EventKind::Completed)
 }
 
-/// What a stage hears of the words `said`: each of them where it takes every word, each but the
-/// ends where it takes no end. The engine tells a stage no word it does not name.
 fn heard_of<'a, W: Copy + 'a>(
     said: impl IntoIterator<Item = &'a W>,
     word: impl Fn(&W) -> &'static str,
@@ -60,7 +54,6 @@ fn heard_of<'a, W: Copy + 'a>(
     said.into_iter().filter(hears).copied().collect()
 }
 
-/// Filters the expected words through [`heard_of`] so the cases can run with either subscription.
 #[derive(Debug)]
 struct Heard(Vec<(&'static str, Side)>);
 
@@ -92,7 +85,6 @@ impl PartialEq<Vec<(&'static str, Side)>> for Heard {
     }
 }
 
-/// Picks in filter order and records lease words and outcomes. Releases must be `Abandoned`.
 #[derive(Debug)]
 struct Hears {
     takes: EventSet,
@@ -232,7 +224,6 @@ fn worker(name: &str, worker_type: WorkerType) -> Arc<dyn Worker> {
     Arc::new(worker)
 }
 
-/// Fixture with a lifetime engine, a [`Hears`] picker, and a published list for each side.
 struct Host {
     engine: &'static InProcess,
     heard: Arc<Mutex<Vec<Word>>>,
@@ -290,7 +281,6 @@ impl Host {
         Self::under(document, "decode")
     }
 
-    /// The picker takes lease events to ensure each single request is leased.
     fn of_singles() -> Self {
         let document = PolicySpec::preset("round_robin");
         Self::under(document.expect("a built-in preset"), "round_robin")
@@ -330,8 +320,6 @@ impl Host {
         side
     }
 
-    /// The outcomes of the ends the stage heard since the last read, in order: a case that reports
-    /// one reads them ahead of `words`.
     fn ends(&self) -> Vec<Outcome> {
         std::mem::take(&mut *self.ends.lock())
     }
@@ -343,8 +331,6 @@ impl Host {
         }
     }
 
-    /// What the stage heard since the last call, each word with its side. Fails if a word went
-    /// unheard, a decision faulted, or an end said an outcome its case did not read (`ends`).
     fn words(&self) -> Heard {
         assert_eq!((self.engine.faults(), self.engine.unheard()), (0, 0));
         self.no_outcome();
@@ -353,8 +339,6 @@ impl Host {
         Heard(words.collect())
     }
 
-    /// The prefill's end is the last word heard since the last call, behind `ahead`, within
-    /// `longest` microseconds. A stage that takes no end hears none: `ahead` is all it heard.
     fn prefills_end(&self, ahead: &[(&'static str, Side)], longest: u128) {
         if !takes_ends() {
             assert_eq!(self.words(), *ahead);
@@ -447,9 +431,6 @@ fn a_side_dropped_unsent_is_released_by_name() {
     assert_eq!(host.words(), [("released", P), ("released", D)]);
 }
 
-/// A prefill side dropped behind its send, while the decode stands chosen, holds its end for the
-/// decode side's word and names the span to its own drop. A host that sends the decode first is
-/// heard in order: decode issue and dispatch, prefill end, decode end.
 #[test]
 fn a_prefill_side_dropped_first_holds_its_end_for_the_decodes_word() {
     let host = Host::of_pairs();
@@ -479,9 +460,6 @@ fn a_prefill_side_dropped_first_holds_its_end_for_the_decodes_word() {
     assert_eq!(host.words(), [("ended", D)]);
 }
 
-/// A decode dropped never sent says nothing (a chosen decode was booked nowhere) and ends the pair
-/// behind a prefill's held end, with the span to the prefill's drop; let go first, it leaves that
-/// end to the prefill's drop. A prefill never sent holds its release the same way.
 #[test]
 fn a_decode_side_dropped_unsent_ends_the_pair_behind_a_held_prefill() {
     let host = Host::of_pairs();
@@ -511,7 +489,6 @@ fn a_decode_side_dropped_unsent_ends_the_pair_behind_a_held_prefill() {
     assert_eq!(host.words(), [("released", P)]);
 }
 
-/// Releasing an unsent prefill early would give up the still-chosen decode.
 #[test]
 fn a_prefill_side_dropped_unsent_holds_its_release_for_the_decodes_word() {
     let host = Host::of_pairs();
@@ -538,9 +515,6 @@ fn sides_of(host: &Host, request: &PlaceRequest<'_>) -> (PlacementSide, Placemen
     (prefill, decode.expect("a pair's decode side"))
 }
 
-/// A decode side asks its decode again once the prefill went out: the stage hears the decode's
-/// issue at the call, its dispatch at its send. A prefill let go ahead of the call holds its end
-/// for it, said behind the decode's issue with the span to its drop; one kept ends at its drop.
 #[test]
 fn a_decode_side_asks_its_decode_again_behind_its_prefills_send() {
     let host = Host::of_later_pairs();
@@ -573,7 +547,6 @@ fn a_decode_side_asks_its_decode_again_behind_its_prefills_send() {
     assert_eq!(host.words(), [("sent", D), ("ended", D)]);
 }
 
-/// A shed leaves the original placement intact, so its decode dispatch still flushes the held end.
 #[test]
 fn a_second_ask_that_takes_no_decode_leaves_a_held_end_waiting() {
     let host = Host::of_later_pairs();
@@ -584,7 +557,6 @@ fn a_second_ask_that_takes_no_decode_leaves_a_held_end_waiting() {
     drop(prefill);
     assert_eq!(host.words(), [("issued", P), ("sent", P)]);
 
-    // Exclude every decode in the partner classes to force the second decision to shed.
     let alone = PartnerClasses::number(1, [&[0_u32; 0][..]]);
     let answer = decode.decode_again(&later(host.lists(&alone))).err();
     assert!(matches!(answer, Some(Unplaced::Shed { .. })), "{answer:?}");
@@ -595,9 +567,6 @@ fn a_second_ask_that_takes_no_decode_leaves_a_held_end_waiting() {
     assert_eq!(host.words(), [("ended", D)]);
 }
 
-/// A decode asked again behind a prefill that never went out is refused by name, with nothing said:
-/// the ask comes once the prefill's send was said. The prefill's held release still waits, and is
-/// said behind the first decision's decode dispatch.
 #[test]
 fn a_refused_second_ask_leaves_an_unsent_prefills_release_waiting() {
     let host = Host::of_later_pairs();
@@ -618,8 +587,6 @@ fn a_refused_second_ask_leaves_an_unsent_prefills_release_waiting() {
     assert_eq!(host.words(), [("ended", D)]);
 }
 
-/// The side answers the decode its second decision took, not the one that stood chosen: by that
-/// call the host's decode list holds another worker alone. The placement holds that decode too.
 #[test]
 fn a_decode_side_answers_the_decode_its_second_decision_took() {
     let host = Host::of_later_pairs();
@@ -666,9 +633,6 @@ fn a_side_that_is_no_pairs_decode_side_is_refused_a_second_ask_by_name() {
     assert!(singles.words().is_empty());
 }
 
-/// A side says whether its pair's decode stands chosen, the same on either side: true from the
-/// first decision across the prefill's send, false from the call that took a decode or the decode's
-/// send, and false for a pair booked whole or a single. The read says nothing to a stage.
 #[test]
 fn a_side_says_whether_its_pairs_decode_stands_chosen() {
     let host = Host::of_later_pairs();
@@ -731,9 +695,6 @@ fn a_single_requests_one_side_says_its_placements_words() {
     assert!(host.words().is_empty());
 }
 
-/// A side answers the label of the profile that picked it, as the call that placed the request
-/// wrote it: the first profile for the prefill, the binding's decode profile for the decode, or the
-/// first for both where no call wrote one. A single's side answers its placement's label.
 #[test]
 fn a_side_answers_the_label_of_the_profile_that_picked_it() {
     let host = Host::of_pairs();
@@ -784,9 +745,6 @@ fn a_single_requests_placement_with_a_decode_written_in_stops_a_debug_build() {
     drop(placement.sides());
 }
 
-/// A pair of which nothing is owed holds no lease (its document takes no lease events, its request
-/// states no later decode), yet its placement answers two sides: a placement is a pair's where it
-/// names a decode worker. Each side keeps its own worker's placement and tells nothing.
 #[test]
 fn a_pair_that_holds_no_lease_answers_two_sides_that_tell_nothing() {
     TAKES.set(EventSet::NONE);
@@ -843,7 +801,6 @@ fn a_pairs_two_sides_speak_from_two_threads() {
     }
 }
 
-/// Run the same event-order checks with each side owning its placement and no listeners for ends.
 #[test]
 fn a_pairs_words_stand_where_no_stage_takes_an_end() {
     let cases: [fn(); 10] = [
@@ -871,8 +828,7 @@ fn a_pairs_words_stand_where_no_stage_takes_an_end() {
     assert!(told(&prefill) && told(&decode), "the cases above share it");
 }
 
-/// An outcome as an answer's reader states it, naming a side, a served worker and a span that are
-/// not the side's: the side writes all three over.
+/// Its side, worker and span are not the side's own: the side writes all three over.
 fn read(status: u16, class: TransportClass) -> Outcome {
     Outcome {
         side: Side::Encode,
@@ -893,9 +849,6 @@ fn one_end(host: &Host) -> Outcome {
     end
 }
 
-/// A side ends with the outcome a handle on its end reported, said once when the side and handle
-/// are both gone, under the side's own name and worker, spanning its dispatch to the report. A
-/// streamed answer's reader reports while the side is kept, a whole answer's behind its drop.
 #[test]
 fn a_side_ends_with_the_outcome_its_handle_reported() {
     let host = Host::of_singles();
@@ -954,7 +907,6 @@ fn a_side_ends_with_the_outcome_its_handle_reported() {
     assert_eq!(host.words(), [("ended", single)]);
 }
 
-/// A clone keeps the end alive, and dropping a silent handle preserves the reported outcome.
 #[test]
 fn the_last_report_of_a_sides_handles_stands() {
     let host = Host::of_singles();
@@ -1001,7 +953,6 @@ fn a_reported_failure_stands_against_a_later_good_report() {
     }
 }
 
-/// Like a placement's own end, an implicit dispatch gives the reported outcome a zero span.
 #[test]
 fn an_outcome_reported_of_an_unsent_side_says_its_send_first() {
     let host = Host::of_singles();
@@ -1017,8 +968,6 @@ fn an_outcome_reported_of_an_unsent_side_says_its_send_first() {
     assert_eq!(host.words(), told);
 }
 
-/// A handle dropped with no report leaves a side's words as with no handle, said where the last
-/// handle goes: a cancelled end spanning to the side's drop, or a release if it never went out.
 #[test]
 fn a_handle_dropped_with_no_report_leaves_a_dropped_sides_words() {
     let host = Host::of_singles();
@@ -1056,9 +1005,6 @@ fn a_handle_dropped_with_no_report_leaves_a_dropped_sides_words() {
     assert_eq!(host.words(), [("released", single)]);
 }
 
-/// A prefill's end with a handle left keeps the pair's order: where the handle goes while the
-/// decode stands chosen, the end is held for the decode's word with the span to the prefill's drop;
-/// where the decode's word comes first, it is said where the handle goes.
 #[test]
 fn a_prefills_end_with_a_handle_left_keeps_the_pairs_order() {
     let host = Host::of_pairs();
@@ -1140,8 +1086,6 @@ fn each_side_of_a_pair_ends_with_its_own_handles_report() {
     assert_eq!(host.words(), [("ended", D), ("ended", P)]);
 }
 
-/// A prefill's end a handle reported is held for the decode's word and said with its outcome and
-/// report-time span: at the decode's dispatch, or at the drop of a decode never sent.
 #[test]
 fn a_reported_prefills_end_is_held_for_the_decodes_word() {
     let host = Host::of_pairs();
@@ -1180,9 +1124,6 @@ fn a_reported_prefills_end_is_held_for_the_decodes_word() {
     assert_eq!(host.words(), [("ended", P)]);
 }
 
-/// A prefill reported with no send, while its decode stands chosen, keeps the pair whole: its send
-/// is said first and its end held for the decode side's word, as a sent prefill's is. The decode
-/// still goes out under its lease.
 #[test]
 fn a_prefill_reported_with_no_send_leaves_its_chosen_decode() {
     let host = Host::of_pairs();
@@ -1219,9 +1160,6 @@ fn a_prefill_reported_with_no_send_leaves_its_chosen_decode() {
     assert_eq!(host.words(), [("sent", D), ("ended", D)]);
 }
 
-/// Where no stage takes an end a side keeps its placement by itself: its handle is empty and a
-/// report through it says nothing. A side of a placement that holds no lease hands out an empty
-/// handle under any document, and the default handle is empty.
 #[test]
 fn a_handle_is_empty_where_no_stage_takes_an_end() {
     assert!(SideEnd::default().is_empty());
@@ -1251,7 +1189,6 @@ fn a_handle_is_empty_where_no_stage_takes_an_end() {
     assert!(none.is_none() && side.side_end().is_empty());
 }
 
-/// The placement's deciding document governs sharing across a change of end listeners.
 #[test]
 fn a_split_asks_the_document_its_placement_was_decided_under() {
     // Use separate stage registries so the new document cannot reuse the old picker.
@@ -1323,9 +1260,6 @@ fn a_sides_handles_report_from_two_threads() {
     }
 }
 
-/// A placement that tells its controller each side's end shares itself with the handles, even under
-/// no lease and a document that takes no end. The controller is told the reported outcome once;
-/// each end is owed until its side ends, and a side dropped with nothing reported tells nothing.
 #[cfg(feature = "follower")]
 #[tokio::test(start_paused = true)]
 async fn the_sides_of_a_placement_that_tells_report_and_owe_until_their_ends() {
@@ -1398,9 +1332,6 @@ async fn the_sides_of_a_placement_that_tells_report_and_owe_until_their_ends() {
     }
 }
 
-/// The tokens a side's readers state through its handles ride the outcome the side ends with: each
-/// call adds, so two readers' parts sum, a part stated behind the report rides too, and the
-/// reporter's own tokens are added to. Each sum saturates.
 #[test]
 fn the_tokens_a_sides_readers_state_ride_its_outcome() {
     let host = Host::of_singles();
@@ -1440,8 +1371,6 @@ fn the_tokens_a_sides_readers_state_ride_its_outcome() {
     assert_eq!((heard.tokens_in, heard.tokens_out), (u32::MAX, u32::MAX));
 }
 
-/// A side that ends with no outcome states no tokens, whatever its readers stated: a cancelled end
-/// has no measure.
 #[test]
 fn a_side_that_ends_with_no_outcome_states_no_tokens() {
     let host = Host::of_singles();
@@ -1455,8 +1384,6 @@ fn a_side_that_ends_with_no_outcome_states_no_tokens() {
     assert_eq!((heard.tokens_in, heard.tokens_out), (0, 0));
 }
 
-/// The time to a first token a side's reader states rides the outcome it ends with, saturating. A
-/// side dropped unreported behind one ends cancelled with it alone.
 #[test]
 fn the_time_to_a_first_token_a_sides_reader_states_rides_its_outcome() {
     let host = Host::of_singles();
@@ -1494,8 +1421,6 @@ fn the_time_to_a_first_token_a_sides_reader_states_rides_its_outcome() {
     );
 }
 
-/// Of the times to a first token a side's readers state, the least stands in any order, and one
-/// under a microsecond is not the zero that states none.
 #[test]
 fn the_least_time_to_a_first_token_stated_stands_and_no_positive_one_reads_as_none() {
     let host = Host::of_singles();
@@ -1517,14 +1442,11 @@ fn the_least_time_to_a_first_token_stated_stands_and_no_positive_one_reads_as_no
     assert_eq!(ended_stating(&[Duration::from_nanos(500), us(300)]), 1);
 }
 
-/// An end carrying a stated time to a first token is said no earlier than that token's read, so
-/// its span covers the time, while a later completion keeps its own longer duration.
 #[test]
 fn an_end_carrying_a_stated_first_token_spans_that_tokens_read() {
     let host = Host::of_singles();
     let good = Outcome::reported(200, TransportClass::Ok);
     let a_minute = 60_000_000;
-    // (row, the outcome reported ahead of the read, the time the end carries)
     let rows = [
         (
             "failure",
@@ -1575,7 +1497,6 @@ fn an_end_carrying_a_stated_first_token_spans_that_tokens_read() {
     );
 }
 
-/// Cached tokens follow the same saturating addition rule and are not clamped to input.
 #[test]
 fn the_cached_tokens_a_sides_readers_state_ride_its_outcome() {
     let host = Host::of_singles();
@@ -1602,6 +1523,7 @@ fn the_cached_tokens_a_sides_readers_state_ride_its_outcome() {
     end.reported(wrote);
     drop((side, end));
     let heard = one_end(&host);
+    // Cached tokens add with saturation and are not clamped to the input tokens.
     assert_eq!((heard.tokens_in, heard.tokens_cached), (0, 13));
 
     let mut side = host.single();
@@ -1614,8 +1536,6 @@ fn the_cached_tokens_a_sides_readers_state_ride_its_outcome() {
     assert_eq!(one_end(&host).tokens_cached, u32::MAX);
 }
 
-/// A side whose readers state no cached part ends with none: its input counts as uncached, whole.
-/// So does a side that ends with no outcome.
 #[test]
 fn a_side_with_no_cached_part_stated_or_no_outcome_states_none() {
     let host = Host::of_singles();
@@ -1638,7 +1558,6 @@ fn a_side_with_no_cached_part_stated_or_no_outcome_states_none() {
     assert_eq!(stated, (TransportClass::Cancelled, 0));
 }
 
-/// The side and its three sums must fit in two words beside its first token.
 #[test]
 fn a_sides_shared_state_holds_its_side_and_sums_in_two_words() {
     let rest = size_of::<Of>()
@@ -1648,7 +1567,6 @@ fn a_sides_shared_state_holds_its_side_and_sums_in_two_words() {
     assert_eq!(size_of::<Told>(), rest + 16);
 }
 
-/// The host states pair totals on the decode, leaving the prefill's counts empty.
 #[test]
 fn each_side_of_a_pair_carries_the_tokens_its_own_handle_stated() {
     let host = Host::of_pairs();
@@ -1690,8 +1608,6 @@ fn a_pairs_cached_part_rides_its_decodes_end() {
     assert_eq!(stated.collect::<Vec<_>>(), [(D, 4), (P, 0)]);
 }
 
-/// The readers of a shared end each add their cached part: the parts sum in the outcome the last
-/// reader's report ends the request with, and one stated behind the handle's taking is dropped.
 #[test]
 fn the_readers_of_a_shared_end_each_add_their_cached_part() {
     use smg_worker::identity::basic::WorkerLoadGuard;
@@ -1716,8 +1632,6 @@ fn the_readers_of_a_shared_end_each_add_their_cached_part() {
     assert_eq!((heard.tokens_cached, heard.status), (5, 200));
 }
 
-/// The readers of a shared end each add their part: the parts sum in the outcome the last reader's
-/// report ends the request with, and one stated behind the handle's taking is dropped.
 #[test]
 fn the_readers_of_a_shared_end_each_add_their_part() {
     use smg_worker::identity::basic::WorkerLoadGuard;
@@ -1747,7 +1661,6 @@ fn the_readers_of_a_shared_end_each_add_their_part() {
     assert_eq!((heard.status, heard.class), (200, TransportClass::Ok));
 }
 
-/// A sibling still open behind another reader's failure can still state its first-token time.
 #[test]
 fn a_shared_ends_time_to_a_first_token_stands_behind_a_siblings_failure() {
     use smg_worker::identity::basic::WorkerLoadGuard;
@@ -1810,7 +1723,6 @@ fn the_readers_of_an_empty_end_take_an_empty_one() {
     assert!(shared.take(false).is_empty());
 }
 
-/// On an empty `RequestEnd`, `add_tokens` costs only the check for emptiness.
 #[test]
 fn an_empty_handle_adds_no_tokens() {
     let end = RequestEnd::default();

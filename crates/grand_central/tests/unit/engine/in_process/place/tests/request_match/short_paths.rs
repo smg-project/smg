@@ -1,14 +1,8 @@
-//! A request that a header binding matches stays on the short paths. It takes one snapshot of its
-//! headers, which key search and a fallback to the whole decision reuse. A short path probes at
-//! most `DRAW_BOUND` workers, and defers a custom picker before it can scan the pool.
-
 use super::*;
 use crate::engine::{
     framework::DRAW_BOUND, in_process::request::shown, records::RECORDS_WRITTEN, LiftedVeto,
 };
 
-/// Header-matched pick and draw specs keep `SingleFirst::Place` and `SingleFirst::Drawn`,
-/// matching headers accurately on both fast draws and overloaded fallbacks.
 #[test]
 fn header_matched_pick_and_draw_specs_stay_on_short_paths() {
     let pick_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -51,7 +45,6 @@ fn header_matched_pick_and_draw_specs_stay_on_short_paths() {
     }
     assert_eq!(seen.len(), 4);
 
-    // A model not matched by a model-scoped header binding stays on Place and reads no headers.
     let scoped_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"headers":["x-tier"]},
         "profiles":{
@@ -82,7 +75,6 @@ fn header_matched_pick_and_draw_specs_stay_on_short_paths() {
     assert_eq!(p.profile, "base");
     assert_eq!(header_reads.get(), 0);
 
-    // Draw spec with a header match, including all-overloaded fallback to `first_decided`.
     let draw_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"headers":["x-tier"]},
         "profiles":{
@@ -167,7 +159,6 @@ fn header_matched_pick_and_draw_specs_stay_on_short_paths() {
     assert_eq!(lifted.profile, "base");
     assert_eq!(draw_base_req.lifted_veto(), LiftedVeto::Overload);
 
-    // Draw fallback keeps the single header snapshot read for profile lookup.
     let gold_then_none = FlipHeader {
         first: Some(b"gold"),
         second: None,
@@ -210,8 +201,6 @@ fn header_matched_pick_and_draw_specs_stay_on_short_paths() {
     assert_eq!(flip_base_req.lifted_veto(), LiftedVeto::Overload);
     assert_eq!(none_then_gold.reads.get(), 1);
 
-    // `every_single_target` is set on consistent_hashing and unset when a single binding's profile
-    // ignores the target (`turns` reads no ring, so `NumberHolds::No`).
     let mut ring_doc = PolicySpec::preset("consistent_hashing").expect("preset");
     ring_doc.generation = 1;
     let ring_engine = hosted(engine_of(&ring_doc));
@@ -262,7 +251,6 @@ fn count_records<T>(ask: impl FnOnce() -> T) -> (T, u32) {
     (out, RECORDS_WRITTEN.with(Cell::get))
 }
 
-/// Request-matched passthrough probes up to `DRAW_BOUND` workers before falling back to a decision.
 #[test]
 fn request_matched_passthrough_probes_up_to_draw_bound_before_fallback() {
     let pick_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -321,7 +309,6 @@ fn request_matched_passthrough_probes_up_to_draw_bound_before_fallback() {
     assert_eq!(reads.get(), 1);
     assert_eq!(written, 0);
 
-    // Headerless size-matched passthrough also picks worker 1 via `pick_ahead_bounded`.
     let size_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "profiles":{
           "long":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"},
@@ -407,7 +394,6 @@ fn request_matched_passthrough_probes_up_to_draw_bound_before_fallback() {
         "past-bound placement must fall back to a decision"
     );
 
-    // Direct probe-count check on `pick_ahead_bounded`: O(1) bounded by `DRAW_BOUND`.
     let loaded = pick_engine.loaded();
     let gold_headers = shown(&loaded.document.spec, &[("x-tier", "gold")], |_| None);
     let gold_facts = RequestFacts {
@@ -448,7 +434,6 @@ fn request_matched_passthrough_probes_up_to_draw_bound_before_fallback() {
     assert_eq!(probe_count(&all_ready), (None, bound));
 }
 
-/// Header-matched pick fallback reuses its initial header snapshot so `Made` reads headers once.
 #[test]
 fn header_matched_pick_fallback_keeps_single_header_snapshot() {
     let pick_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -552,7 +537,6 @@ fn header_matched_pick_fallback_keeps_single_header_snapshot() {
     assert_eq!(empty_flip.reads.get(), 1);
 }
 
-/// Unkeyed ring requests behind a header-match binding stay on the short path (`AlonePick`).
 #[test]
 fn an_unkeyed_ring_request_behind_a_header_match_takes_the_short_path() {
     use crate::document::MANUAL_SESSION_HEADER;
@@ -710,8 +694,6 @@ fn an_unkeyed_ring_request_behind_a_header_match_takes_the_short_path() {
     }
 }
 
-/// Even when the header-matched binding omits `not-overloaded` (no short path), unkeyed
-/// requests falling through to the second binding still take its short path.
 #[test]
 fn an_unkeyed_request_takes_the_short_path_behind_an_unfiltered_header_binding() {
     use crate::document::MANUAL_SESSION_HEADER;
@@ -753,8 +735,6 @@ fn an_unkeyed_request_takes_the_short_path_behind_an_unfiltered_header_binding()
     assert_eq!(decide_headers(&empty), (None, true));
 }
 
-/// Sampled short-path picks record the matched binding index, header-matched sessions
-/// keep `SingleFirst::Key`, and mixed target bindings only read target headers when needed.
 #[test]
 fn header_matched_sampled_sessions_and_mixed_target_specs_use_direct_takers() {
     let list = pool(4);
@@ -799,11 +779,11 @@ fn header_matched_sampled_sessions_and_mixed_target_specs_use_direct_takers() {
     );
 
     let sessions_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{"headers":["x-tier","x-talk"]},
+        "view":{"headers":["x-tier","x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},
         "profiles":{
           "gold":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"},
           "base":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
-        "sessions":{"sticky":{"sticky_header":"x-talk"}},
+        "sessions":{"sticky":{}},
         "bindings":[
           {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},"profile":"gold","sessions":"sticky"},
           {"match":{"model":"*"},"profile":"base","sessions":"sticky"}]}"#;
@@ -905,7 +885,6 @@ fn header_matched_sampled_sessions_and_mixed_target_specs_use_direct_takers() {
     assert!(Arc::ptr_eq(&p.worker, &list[3]));
     assert_eq!(target_reads.get(), 1);
 
-    // `alone_by_request` bounds `InOrder` probes to `DRAW_BOUND`, falling back cleanly past it.
     let bound = DRAW_BOUND as usize;
     let wide = pool(16);
     for w in &wide[..bound - 1] {
@@ -935,8 +914,6 @@ fn header_matched_sampled_sessions_and_mixed_target_specs_use_direct_takers() {
     assert!(written > 0);
 }
 
-/// Sampled and unfiltered header-matched fallbacks preserve the initial header snapshot across
-/// matching, key derivation, and whole-decision binding lending.
 #[test]
 fn sampled_header_matched_fallback_keeps_single_header_snapshot() {
     let sampled_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -1005,7 +982,6 @@ fn sampled_header_matched_fallback_keeps_single_header_snapshot() {
         Some(1)
     );
 
-    // An unfiltered header-matched ring binding (`word == None`) also reuses the snapshot for keys.
     let mut ring_doc = PolicySpec::preset("consistent_hashing").expect("preset");
     ring_doc.generation = 1;
     ring_doc.view.headers.push(MANUAL_SESSION_HEADER.to_owned());
@@ -1062,8 +1038,6 @@ fn sampled_header_matched_fallback_keeps_single_header_snapshot() {
     assert_eq!(flip_key.reads.get(), 1);
 }
 
-/// Under `SingleFirst::Key`, an unmatched header-matched model gets the full first-decision budget
-/// while retries retain `key_ahead`'s start time, and a `Nothing`-word miss does not repick.
 #[test]
 fn header_matched_session_first_decision_keeps_full_budget() {
     use crate::engine::in_process::lists::ListCell;
@@ -1134,11 +1108,11 @@ fn header_matched_session_first_decision_keeps_full_budget() {
             })
             .expect("free picker name");
         let spec_json = r#"{"apiVersion":"smg.policy/v1","generation":1,
-            "view":{"headers":["x-tier","x-talk"]},
+            "view":{"headers":["x-tier","x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},
             "profiles":{
               "gold":{"filter":["healthy","not-overloaded","not-tried"],"pick":"counting"},
               "base":{"filter":["healthy","not-overloaded","not-tried"],"pick":"counting"}},
-            "sessions":{"sticky":{"sticky_header":"x-talk"}},
+            "sessions":{"sticky":{}},
             "bindings":[
               {"match":{"model":"plain-model"},"profile":"base"},
               {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},"profile":"gold","sessions":"sticky"},
@@ -1148,8 +1122,6 @@ fn header_matched_session_first_decision_keeps_full_budget() {
         (hosted(InProcess::new(applied)), alone_calls, decisions)
     };
 
-    // Fresh 256-worker list fill exceeds a 1 us budget; first decision must still run with full
-    // budget instead of shedding Deadline before the decision.
     let big = pool(256);
     let (engine, _, _) = make_engine(None);
     assert_eq!(engine.in_force().single_first, SingleFirst::Key);
@@ -1171,7 +1143,6 @@ fn header_matched_session_first_decision_keeps_full_budget() {
         ("gold", Some("sess-budget"))
     );
 
-    // Retry after an unsendable first decision still deducts elapsed time from `key_ahead`'s start.
     let retry_list = pool(256);
     let (retry_engine, _, retry_decisions) = make_engine(Some(Arc::clone(&retry_list)));
     let retry_cell = ListCell::default();
@@ -1198,8 +1169,6 @@ fn header_matched_session_first_decision_keeps_full_budget() {
         }
     );
 
-    // A model whose own binding is `Nothing` (no match) in a `matches_requests` spec does not
-    // run `pick_alone` a second time after a miss in `key_ahead`.
     let empty_list = pool(4);
     for w in empty_list.iter() {
         w.set_overloaded(true);
@@ -1215,8 +1184,6 @@ fn header_matched_session_first_decision_keeps_full_budget() {
     assert_eq!(miss_alone.load(atomic::Ordering::Relaxed), 1);
 }
 
-/// A view-listed client header carrying non-UTF-8 bytes must still end the client key search
-/// on both `states_key_at` (`RingKey` short path) and `Made::keys` (whole decision).
 #[test]
 fn view_listed_invalid_utf8_client_header_stops_client_key_search() {
     let spec_json = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -1258,7 +1225,6 @@ fn view_listed_invalid_utf8_client_header_stops_client_key_search() {
         "invalid UTF-8 first client source must yield no client key and stay on short path"
     );
 
-    // Whole-decision path with `made.headers` already snapshotted (`Made::keys`).
     let made_whole = Made::asked(engine.loaded(), &req, &call);
     let _ = made_whole.shown_unkeyed(engine.standing_spec());
     assert_eq!(
@@ -1267,7 +1233,6 @@ fn view_listed_invalid_utf8_client_header_stops_client_key_search() {
         "Made::keys must stop at invalid UTF-8 first client source"
     );
 
-    // Control: when `x-client` is absent, `x-proxy` supplies the client key.
     let mut absent_first = HeaderMap::new();
     absent_first.insert(
         HeaderName::from_static("x-proxy"),
@@ -1286,8 +1251,6 @@ fn view_listed_invalid_utf8_client_header_stops_client_key_search() {
     );
 }
 
-/// `pick_direct` keeps `Turns` and `Draws` O(1) without scanning the pool or decrementing the
-/// rotation counter, and defers custom pickers without invoking them.
 #[test]
 fn pick_direct_bounds_turns_draws_and_defers_custom_pickers_without_scanning_pool() {
     #[derive(Debug)]
@@ -1374,7 +1337,6 @@ fn pick_direct_bounds_turns_draws_and_defers_custom_pickers_without_scanning_poo
         "published list has records so an unbounded pass_listed would scan all 64 workers"
     );
 
-    // 1. Round-robin (`OwnPicker::Turns`): refused turn probes 1 worker, leaves word unchanged.
     workers[0].set_overloaded(true);
     pool_members.rotation.0.store(0, atomic::Ordering::Relaxed);
     let probes = Cell::new(0_usize);
@@ -1393,7 +1355,6 @@ fn pick_direct_bounds_turns_draws_and_defers_custom_pickers_without_scanning_poo
         "refused round-robin turn must not modify rotation word"
     );
 
-    // Direct-to-whole handoff places on a ready worker and advances the rotation word once.
     let turns_hdr = [("x-tier", "turns")];
     let turns_req = PlaceRequest {
         headers: &turns_hdr,
@@ -1422,7 +1383,6 @@ fn pick_direct_bounds_turns_draws_and_defers_custom_pickers_without_scanning_poo
         "fallback decision advances rotation word once"
     );
 
-    // 2. Custom picker (`own_picker == None`): deferred before probing any worker.
     probes.set(0);
     let picked = loaded.pick_direct(custom_profile, pool_members, |state| {
         probes.set(probes.get() + 1);
@@ -1434,7 +1394,6 @@ fn pick_direct_bounds_turns_draws_and_defers_custom_pickers_without_scanning_poo
         "custom picker under pick_direct must defer before probing workers"
     );
 
-    // 3. Random (`OwnPicker::Draws`) and all-overloaded `Turns`: bounded to DRAW_BOUND / 1 probes.
     for w in workers.iter() {
         w.set_overloaded(true);
     }
@@ -1458,9 +1417,6 @@ fn pick_direct_bounds_turns_draws_and_defers_custom_pickers_without_scanning_poo
     assert_eq!(pool_members.rotation.0.load(atomic::Ordering::Relaxed), 0);
 }
 
-/// View-listed client headers must reuse the initial `ShownHeaders` snapshot on both
-/// `states_key_at` (`RingKey` short path) and `Made::keys` (whole decision), distinguishing
-/// valid UTF-8, invalid UTF-8, and absent headers without rereading the raw request.
 #[test]
 fn view_listed_client_header_reuses_snapshot_for_ring_and_whole_decision() {
     struct ClientFlip {
@@ -1505,8 +1461,6 @@ fn view_listed_client_header_reuses_snapshot_for_ring_and_whole_decision() {
     let members = PublishedList::new(pool(4));
     let call = Call::default();
 
-    // 1. Valid `x-client` captured in snapshot then flipping to absent: `RingKey` short path
-    // must keep the captured client key and defer to the ring decision (not random assignment).
     let flip_ring = ClientFlip {
         first: Some(b"10.0.0.1"),
         second: None,
@@ -1526,7 +1480,6 @@ fn view_listed_client_header_reuses_snapshot_for_ring_and_whole_decision() {
     );
     assert_eq!(flip_ring.reads.get(), 1, "x-client must be read once");
 
-    // 2. Whole-decision path with `made.headers` snapshotted: `Made::keys` keeps `client_key`.
     let flip_whole = ClientFlip {
         first: Some(b"10.0.0.1"),
         second: None,
@@ -1546,8 +1499,6 @@ fn view_listed_client_header_reuses_snapshot_for_ring_and_whole_decision() {
     );
     assert_eq!(flip_whole.reads.get(), 1, "x-client must be read once");
 
-    // 3. Invalid UTF-8 `x-client` captured in snapshot then flipping to absent: must still stop
-    // client-key search before `x-proxy` without rereading `x-client`.
     let flip_invalid = ClientFlip {
         first: Some(&[0xFF, 0xFE]),
         second: None,
@@ -1567,8 +1518,6 @@ fn view_listed_client_header_reuses_snapshot_for_ring_and_whole_decision() {
     );
     assert_eq!(flip_invalid.reads.get(), 1, "x-client must be read once");
 
-    // 4. Absent `x-client` captured in snapshot then flipping to valid: falls through to `x-proxy`
-    // without rereading `x-client`.
     let flip_absent = ClientFlip {
         first: None,
         second: Some(b"10.0.0.1"),
@@ -1589,8 +1538,6 @@ fn view_listed_client_header_reuses_snapshot_for_ring_and_whole_decision() {
     assert_eq!(flip_absent.reads.get(), 1, "x-client must be read once");
 }
 
-/// A scanning custom picker on the request-matched short path must be deferred before `pick_alone`
-/// is invoked so it cannot scan the whole pool on an overloaded fleet.
 #[test]
 fn direct_short_path_defers_scanning_custom_picker_before_invoking_it() {
     #[derive(Debug)]
@@ -1655,11 +1602,11 @@ fn direct_short_path_defers_scanning_custom_picker_before_invoking_it() {
         .expect("free picker name");
 
     let spec_json = r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{"headers":["x-tier","x-talk"]},
+        "view":{"headers":["x-tier","x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},
         "profiles":{
           "gold":{"filter":["healthy","not-overloaded","not-tried"],"pick":"scanning"},
           "base":{"filter":["healthy","not-overloaded","not-tried"],"pick":"scanning"}},
-        "sessions":{"sticky":{"sticky_header":"x-talk"}},
+        "sessions":{"sticky":{}},
         "bindings":[
           {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},"profile":"gold","sessions":"sticky"},
           {"match":{"model":"*"},"profile":"base","sessions":"sticky"}]}"#;
@@ -1690,8 +1637,6 @@ fn direct_short_path_defers_scanning_custom_picker_before_invoking_it() {
     );
 }
 
-/// A bounded round-robin miss interleaved with another request claiming the next turn must not
-/// rewind the rotation counter and replay that request's turn on fallback.
 #[test]
 fn bounded_round_robin_miss_does_not_replay_concurrent_turn() {
     let spec_json = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -1745,7 +1690,6 @@ fn bounded_round_robin_miss_does_not_replay_concurrent_turn() {
         "refused bounded round-robin turn must not rewind B's committed turn"
     );
 
-    // Forced whole-decision fallback takes turn 2 (worker 2), never replaying B's turn 1.
     let turns_hdr = [("x-tier", "turns")];
     let turns_req = PlaceRequest {
         headers: &turns_hdr,
@@ -1765,7 +1709,6 @@ fn bounded_round_robin_miss_does_not_replay_concurrent_turn() {
     );
     assert_eq!(pool_members.rotation.0.load(atomic::Ordering::Relaxed), 3);
 
-    // Contended eligible turn: CAS failure defers without decrementing the counter.
     workers[0].set_overloaded(false);
     pool_members.rotation.0.store(0, atomic::Ordering::Relaxed);
     let contended = Cell::new(false);
@@ -1784,10 +1727,6 @@ fn bounded_round_robin_miss_does_not_replay_concurrent_turn() {
     );
 }
 
-/// A header-matched round-robin profile whose whole decision does not draw the list turn
-/// (`!engine.draws_turn(profile)`, such as `round-robin` with the prefill-only `bucket` scorer)
-/// must advance `rotation.0` directly in `pick_direct` so a refused turn does not pin later
-/// requests to the unavailable worker and concurrent callers receive distinct turns.
 #[test]
 fn pick_direct_round_robin_without_draws_turn_advances_on_refusal_and_contention() {
     let spec_json = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -1837,7 +1776,6 @@ fn pick_direct_round_robin_without_draws_turn_advances_on_refusal_and_contention
     };
     let call = Call::default();
 
-    // First request probes overloaded worker 0, falls back to whole decision, and advances rotation.
     let made1 = Made::asked(loaded, &req, &call);
     let mut whole1 = None;
     let (pick1, _) = decide(loaded, &made1, made1.plain(), &mut whole1).expect("decided");
@@ -1857,7 +1795,6 @@ fn pick_direct_round_robin_without_draws_turn_advances_on_refusal_and_contention
         "refused !draws_turn pick must advance rotation.0"
     );
 
-    // Next request probes worker 1 and stays on the noted direct short path (no pool scan).
     let made2 = Made::asked(loaded, &req, &call);
     let mut whole2 = None;
     let (pick2, _) = decide(loaded, &made2, made2.plain(), &mut whole2).expect("decided");
@@ -1875,7 +1812,6 @@ fn pick_direct_round_robin_without_draws_turn_advances_on_refusal_and_contention
     );
     assert_eq!(pool_members.rotation.0.load(atomic::Ordering::Relaxed), 2);
 
-    // Contended eligible turns claim distinct slots without deferring or repeating the winner.
     workers[0].set_overloaded(false);
     pool_members.rotation.0.store(0, atomic::Ordering::Relaxed);
     let interleaved = Cell::new(false);

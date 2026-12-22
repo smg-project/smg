@@ -1,11 +1,8 @@
-//! GLM-5.3 checkpoint rendering through the normal gRPC pipelines.
-
 use smg_worker::test_support::no_health_check;
 
 use super::*;
 use crate::routers::grpc::common::stages::selection_context_length;
 
-/// Build a checkpoint-backed tokenizer without any multimodal components.
 async fn glm53_components(worker_registry: Arc<WorkerRegistry>) -> Arc<SharedComponents> {
     let components = glm53_checkpoint_components(
         worker_registry,
@@ -28,7 +25,6 @@ async fn glm53_components(worker_registry: Arc<WorkerRegistry>) -> Arc<SharedCom
     components
 }
 
-/// Load a minimal tokenizer with the selected GLM checkpoint's config and template.
 async fn glm53_checkpoint_components(
     worker_registry: Arc<WorkerRegistry>,
     config: serde_json::Value,
@@ -70,8 +66,7 @@ async fn glm53_checkpoint_components(
     components
 }
 
-/// Deliberately unusable URLs/data prove that the router does not fetch,
-/// decode, or preprocess media. The serving alias intentionally is not GLM.
+/// Deliberately unusable URLs and data prove the router does not fetch, decode or preprocess media.
 fn glm53_media_request(stream: bool) -> Arc<ChatCompletionRequest> {
     Arc::new(
         serde_json::from_value(serde_json::json!({
@@ -89,7 +84,6 @@ fn glm53_media_request(stream: bool) -> Arc<ChatCompletionRequest> {
     )
 }
 
-/// Media reminders reach both streaming and non-streaming text-only workers.
 #[tokio::test]
 async fn glm53_media_returns_normal_completion_and_stream_without_media_processing() {
     for stream in [false, true] {
@@ -115,9 +109,9 @@ async fn glm53_media_returns_normal_completion_and_stream_without_media_processi
             .execute_chat(
                 glm53_media_request(stream),
                 None,
+                None,
                 MODEL.into(),
                 components,
-                None,
                 None,
                 None,
                 None,
@@ -140,16 +134,13 @@ async fn glm53_media_returns_normal_completion_and_stream_without_media_processi
     }
 }
 
-/// Chat, Messages, and token counting agree on text-only PD inputs.
 #[tokio::test]
 async fn glm53_sglang_pd_builds_text_only_for_chat_and_messages() {
     use crate::routers::grpc::{
         backend_client::BackendClient, client::GrpcClient, proto_wrapper::ProtoGenerateRequest,
         spec::ResponseSpec,
     };
-    // A transport listener is enough: construction never calls an engine RPC.
     let port = spawn_stub(GatedScheduler::default()).await;
-    // The window the fixture's prefill and decode workers advertise.
     const WINDOW: u32 = 8_192;
     for endpoint in [Endpoint::Chat, Endpoint::Messages] {
         let registry = Arc::new(WorkerRegistry::new());
@@ -187,7 +178,6 @@ async fn glm53_sglang_pd_builds_text_only_for_chat_and_messages() {
                     {"type": "text", "text": "after"}
                 ]}]
             })).unwrap();
-            // count_tokens shares this media resolution; no MM bundle is required.
             let tokenizer = components
                 .tokenizer_registry
                 .get_by_name(MODEL)
@@ -318,9 +308,6 @@ async fn glm53_sglang_pd_builds_text_only_for_chat_and_messages() {
     }
 }
 
-/// A renderer that writes media as template text has no plan to build, and
-/// the request's media is recorded all the same: the per-request series
-/// count what a request carries.
 #[test]
 fn glm53_media_is_recorded_before_the_template_renders_it_as_text() {
     fn sample(body: &str, name: &str, labels: &[&str]) -> Option<f64> {
@@ -384,7 +371,6 @@ fn glm53_media_is_recorded_before_the_template_renders_it_as_text() {
         Some(1.0),
         "{body}"
     );
-    // The request's one image, under the class of a `data:` URL.
     assert_eq!(
         sample(
             &body,
@@ -405,8 +391,7 @@ fn glm53_media_is_recorded_before_the_template_renders_it_as_text() {
     );
 }
 
-/// Chat preparation renders a `medium` effort on a GLM-5.3 model as
-/// `High`, the level z.ai maps it to (issue #5181).
+/// z.ai maps a `medium` effort on GLM-5.3 to `High`.
 #[tokio::test]
 async fn glm53_medium_effort_is_rendered_as_high() {
     use openai_protocol::validated::Normalizable;
@@ -444,7 +429,6 @@ async fn glm53_medium_effort_is_rendered_as_high() {
     assert!(prompt.contains("Reasoning Effort: High"), "{prompt}");
 }
 
-/// Chat preparation expands a Flash tool reference to its declared function schema.
 #[tokio::test]
 async fn glm53_flash_tool_reference_reaches_the_prompt() {
     use axum::{body::Body, extract::FromRequest, http::Request};

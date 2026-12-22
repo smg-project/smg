@@ -1,15 +1,5 @@
-//! Radix tree implementations for prefix matching and cache-aware routing.
-//!
-//! The trees mirror SGLang's scheduler memory management patterns:
-//!
-//! - [`StringTree`]: character-based, for the HTTP router (text input)
-//! - [`TokenTree`]: token-based, for the gRPC router (pre-tokenized input)
-//!
-//! Both support multi-tenant prefix tracking with LRU eviction, concurrent access via DashMap and
-//! RwLock, and prefix matching with match counts.
-//!
-//! [`ModelTrees`] keeps one tree of each kind per model.
-//! [`ModelPlacements`] keeps one placement map per model.
+//! Radix tree implementations for prefix matching and cache-aware routing, mirroring SGLang's
+//! scheduler memory management.
 
 mod block;
 pub mod chain_index;
@@ -66,29 +56,17 @@ pub trait RadixTree: Send + Sync {
     type MatchResult: MatchResult;
 
     /// Insert a key with associated tenant.
-    ///
-    /// If the key already exists or shares a prefix with existing keys,
-    /// the tree structure is updated to track the tenant association.
     fn insert(&self, key: &Self::Key, tenant: &str);
 
     /// Find the longest matching prefix and return the associated tenant.
-    ///
-    /// Returns `None` if no prefix matches.
     fn prefix_match(&self, key: &Self::Key) -> Option<TenantId>;
 
     /// Find the longest matching prefix with detailed match counts.
-    ///
-    /// Returns match result with:
-    /// - `tenant`: The tenant that owns the matched prefix
-    /// - `matched_count`: Number of units (chars/tokens) matched
-    /// - `input_count`: Total units in the input key
     fn prefix_match_with_counts(&self, key: &Self::Key) -> Self::MatchResult;
 
     /// Evict cached entries for `tenant` to reduce memory usage, retaining at most `max_units`
     /// (chars/tokens) for it.
     fn evict(&self, tenant: &TenantId, max_units: usize);
-
-    // Tenant purge lives on the concrete trees (`remove_tenant_all`), not the trait.
 
     /// Get the current size (in units) for a tenant.
     fn tenant_size(&self, tenant: &TenantId) -> usize;

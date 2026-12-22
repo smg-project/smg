@@ -1,28 +1,5 @@
-//! Per-backend TLS and mTLS policy for worker-directed connections.
-//!
-//! Gateway API `BackendTLSPolicy` (GEP-1897) attaches CA roots and SNI / Subject
-//! Alternative Name rules to one backend; Gateway-level backend mTLS (GEP-3155
-//! `tls.backend.clientCertificateRef`) defines the client identity. Both ride on
-//! [`BackendTlsPolicyConfig`], which [`BackendTlsPolicyConfig::digest`] hashes with BLAKE3
-//! so a client cache keys on the exact active material: rotating any of it yields a new
-//! digest and a fresh client without dropping in-flight traffic.
-//!
-//! [`build_client_config`] turns the policy into a `rustls::ClientConfig` enforcing
-//! TLS 1.2/1.3 and Gateway API authentication semantics:
-//!
-//! - every configured CA PEM bundle must parse and yield at least one valid
-//!   X.509 certificate; an empty effective root store is rejected fail-closed;
-//! - when `subject_alt_names` is non-empty, the verified peer certificate must match at
-//!   least one `Hostname` (`rustls-webpki` DNS/wildcard matching) or `Uri` (exact match
-//!   against its RFC 5280 `uniformResourceIdentifier` SANs); issuing CA chains carrying
-//!   RFC 5280 URI name constraints are rejected by `rustls-webpki` during chain
-//!   verification, before exact URI matching runs (fail-closed, no bypass);
-//! - when `subject_alt_names` is empty and `sni_hostname` is set, the verified peer
-//!   certificate must match `sni_hostname`, so direct Pod-IP / IPv6 connections can
-//!   authenticate a shared server hostname;
-//! - when neither is set, standard WebPKI verification against the dialed name applies;
-//! - when `client_identity` is set, it must contain a certificate chain and exactly one
-//!   private key, installed for mTLS.
+//! Per-backend TLS and mTLS policy (Gateway API `BackendTLSPolicy`, GEP-1897; backend mTLS,
+//! GEP-3155) for worker-directed connections.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -48,19 +25,16 @@ use crate::{
     connection::client_factory::install_crypto_provider, inference_pool::InferencePoolKey,
 };
 
-/// RFC 5280 `id-ce-subjectAltName` (`2.5.29.17`) DER OID value bytes.
 const SAN_OID_BYTES: &[u8] = &[0x55, 0x1D, 0x11];
+const CN_OID_BYTES: &[u8] = &[0x55, 0x04, 0x03];
 const DNS_NAME: u8 = 0x82;
 const URI: u8 = 0x86;
 
 /// One Gateway API `BackendTLSPolicy` `SubjectAltName` requirement.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum BackendSan {
-    /// A DNS hostname that must match a DNS SAN on the peer certificate
-    /// (including wildcard DNS SANs on the certificate per RFC 6125).
     Hostname(String),
-    /// A URI (for example `spiffe://cluster.local/ns/ml/sa/vllm`) that must
-    /// match a `uniformResourceIdentifier` SAN on the peer certificate
+    /// A URI that must match a `uniformResourceIdentifier` SAN on the peer certificate
     /// byte-for-byte.
     Uri(String),
 }
@@ -68,28 +42,12 @@ pub enum BackendSan {
 /// Per-backend TLS and mTLS policy.
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct BackendTlsPolicyConfig {
-    /// PEM-encoded CA certificate bundles trusted for verifying the backend.
     pub ca_certificates: Vec<Vec<u8>>,
-    /// Also trust Mozilla/WebPKI well-known root certificates (`webpki-roots`).
-    ///
-    /// Note that this uses the compiled-in `webpki-roots` bundle rather than
-    /// the host OS trust store (`/etc/ssl/certs`, `SSL_CERT_FILE`); supply
-    /// private or corporate CAs through [`Self::ca_certificates`].
+    /// Uses the compiled-in `webpki-roots` bundle, not the host OS trust store.
     pub use_well_known_roots: bool,
-    /// Expected backend DNS hostname (`BackendTLSPolicy.spec.validation.hostname`):
-    /// used as the certificate authentication identity when `subject_alt_names`
-    /// is empty, and as the wire TLS SNI hostname when dialing by hostname.
-    ///
-    /// Because `reqwest` derives wire SNI from the request URL host
-    /// (`rustls::ClientConfig` cannot override it), IP-addressed backends must
-    /// pair [`crate::connection::http_client::WorkerHttpClientCache::get_or_build_with_tls_for_addrs`]
-    /// with [`Self::sni_origin`] so TCP dials the pinned Pod IP(s) while TLS
-    /// presents `sni_hostname` on the wire. DNS URLs whose host already equals
-    /// `sni_hostname` may use `get_or_build_with_tls` directly.
+    /// `reqwest` derives wire SNI from the URL host, so IP-addressed backends must use
+    /// `get_or_build_with_tls_for_addrs` with [`Self::sni_origin`] to send `sni_hostname`.
     pub sni_hostname: Option<String>,
-    /// Optional explicit SAN allowlist
-    /// (`BackendTLSPolicy.spec.validation.subjectAltNames`). When non-empty,
-    /// the backend certificate must match at least one entry.
     pub subject_alt_names: Vec<BackendSan>,
     /// Optional PEM-encoded client certificate chain and private key for mTLS
     /// (GEP-3155 `tls.backend.clientCertificateRef`).
@@ -115,10 +73,8 @@ impl fmt::Debug for BackendTlsPolicyConfig {
 }
 
 impl BackendTlsPolicyConfig {
-    /// Build the `https://<sni_hostname>:<port>` origin to use with
-    /// [`crate::connection::http_client::WorkerHttpClientCache::get_or_build_with_tls_for_addrs`]
-    /// so IP-addressed endpoints receive `sni_hostname` as wire TLS SNI.
-    /// Returns `None` when [`Self::sni_hostname`] is not set.
+    /// The `https://<sni_hostname>:<port>` origin, or `None` without an SNI name; it lets
+    /// `get_or_build_with_tls_for_addrs` send that name as SNI to an IP-addressed endpoint.
     pub fn sni_origin(&self, port: u16) -> Option<String> {
         self.sni_hostname
             .as_deref()
@@ -126,9 +82,6 @@ impl BackendTlsPolicyConfig {
     }
 
     /// A deterministic, collision-resistant BLAKE3 digest of the full policy.
-    ///
-    /// Every field is written with an explicit presence/tag marker and length
-    /// prefix so no two distinct policies can forge the same byte stream.
     pub fn digest(&self) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"smg-backend-tls-policy/v1");
@@ -196,16 +149,8 @@ enum PoolTlsEntry {
     },
 }
 
-/// Process-local registry mapping [`InferencePoolKey`]s to their active transport state:
-/// explicitly plaintext, or a [`BackendTlsPolicyConfig`] with its cached BLAKE3 digest.
-///
-/// Policies stay out of [`crate::worker::WorkerSpec`] (which travels over mesh sync and
-/// the admin API) so TLS key material never leaves the process. Readers take lock-free
-/// snapshots via [`ArcSwap`]; reconcilers publish complete snapshots atomically via
-/// [`Self::replace_snapshot`] (or [`Self::replace`]), computing each digest once, so
-/// [`PoolTlsPolicyGuard::is_current`] is an O(1) lookup and 32-byte compare. A pool absent
-/// from the snapshot (invalid, unsupported, or past its last route) fails closed for both
-/// TLS and plaintext guards.
+/// Policies stay out of [`crate::worker::WorkerSpec`] (sent over mesh sync and the admin API) so
+/// TLS key material never leaves the process.
 #[derive(Default)]
 pub struct PoolBackendTlsRegistry {
     entries: ArcSwap<HashMap<InferencePoolKey, PoolTlsEntry>>,
@@ -259,28 +204,19 @@ impl PoolBackendTlsRegistry {
         }
     }
 
-    /// Whether the latest snapshot explicitly permits plaintext for `key` (fail-closed for
-    /// missing, blocked, invalid, or TLS-configured pools).
+    /// Whether the latest snapshot explicitly permits plaintext for `key` (fail-closed for missing,
+    /// blocked, invalid, or TLS-configured pools).
     pub fn is_plaintext(&self, key: &InferencePoolKey) -> bool {
         matches!(self.entries.load().get(key), Some(PoolTlsEntry::Plaintext))
     }
 
-    /// Atomically replace the entire policy map with `policies` (no explicitly plaintext
-    /// pools).
-    ///
-    /// Registered `InferencePool` workers with a [`PoolTlsPolicyGuard`] see transitions and
-    /// removals on their next probe, load-read, metrics, RL, and outbound client lookup, so
-    /// superseded credentials or disallowed plaintext paths are never reused if replacement
-    /// fails.
+    /// Atomically replace the entire policy map with `policies` (no explicitly plaintext pools).
     pub fn replace(&self, policies: HashMap<InferencePoolKey, Arc<BackendTlsPolicyConfig>>) {
         self.replace_snapshot(policies, HashSet::new());
     }
 
-    /// Atomically replace the snapshot with active TLS `policies` and explicitly allowed
-    /// `plaintext_pools`.
-    ///
-    /// A pool in neither set (invalid/unsupported `BackendTLSPolicy`, gRPC+TLS, or past its
-    /// last route) fails closed for both TLS and plaintext guards.
+    /// A pool in neither set (invalid/unsupported `BackendTLSPolicy`, gRPC+TLS, or past its last
+    /// route) fails closed for both TLS and plaintext guards.
     pub fn replace_snapshot(
         &self,
         policies: HashMap<InferencePoolKey, Arc<BackendTlsPolicyConfig>>,
@@ -300,12 +236,6 @@ impl PoolBackendTlsRegistry {
 
 /// Live policy-freshness guard on a discovery-owned `InferencePool` worker (HTTP or gRPC)
 /// registered against [`PoolBackendTlsRegistry`].
-///
-/// - `https://` TLS workers (`expected_digest = Some(d)`): [`Self::is_current`] is `true`
-///   only while the pool resolves to the cached digest `d`.
-/// - plaintext `http://` / `grpc://` workers (`expected_digest = None`): `true` only
-///   while the latest snapshot explicitly records the pool as plaintext (never when
-///   requiring TLS, invalid/blocked, or omitted after losing its last route).
 #[derive(Clone, Debug)]
 pub struct PoolTlsPolicyGuard {
     registry: Arc<PoolBackendTlsRegistry>,
@@ -336,8 +266,8 @@ impl PoolTlsPolicyGuard {
         }
     }
 
-    /// Whether `registry` still matches the transport/policy state this
-    /// worker's client was built against (O(1) snapshot lookup).
+    /// Whether `registry` still matches the transport/policy state this worker's client was built
+    /// against (O(1) snapshot lookup).
     pub fn is_current(&self) -> bool {
         let snapshot = self.registry.entries.load();
         match (self.expected_digest, snapshot.get(&self.pool_key)) {
@@ -358,22 +288,14 @@ impl PoolTlsPolicyGuard {
     }
 }
 
-/// Why a [`BackendTlsPolicyConfig`] failed validation or could not build a
-/// `rustls::ClientConfig`.
+/// Why a [`BackendTlsPolicyConfig`] failed validation or could not build a `rustls::ClientConfig`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendTlsError {
-    /// Neither custom CA certificates nor well-known roots were configured.
     EmptyRootStore,
-    /// A CA PEM bundle was empty, malformed, or contained an invalid X.509 cert.
     InvalidCaPem(String),
-    /// The mTLS client identity PEM was missing a cert chain, missing a key,
-    /// contained multiple keys, or failed to parse.
     InvalidClientIdentity(String),
-    /// `sni_hostname` was empty, an IP address, or not a valid DNS name.
     InvalidSniHostname(String),
-    /// A `subject_alt_names` entry was malformed.
     InvalidSan(String),
-    /// `rustls` rejected the assembled TLS configuration.
     RustlsConfig(String),
 }
 
@@ -404,11 +326,7 @@ enum CompiledSan {
     Uri(String),
 }
 
-/// Build a `rustls::ClientConfig` enforcing `policy` over TLS 1.2 and TLS 1.3.
-///
-/// Sets ALPN to `["h2"]` when `http2` is `true` (prior-knowledge / h2-pinned)
-/// and `["h2", "http/1.1"]` otherwise so preconfigured `reqwest` clients keep
-/// HTTP/2 negotiation intact.
+/// ALPN is `["h2"]` when `http2` is `true`, else `["h2", "http/1.1"]`.
 pub fn build_client_config(
     policy: &BackendTlsPolicyConfig,
     http2: bool,
@@ -501,9 +419,8 @@ fn build_root_store(policy: &BackendTlsPolicyConfig) -> Result<RootCertStore, Ba
 pub(crate) fn validate_pem_framing(pem: &[u8]) -> Result<(), &'static str> {
     let text = std::str::from_utf8(pem).map_err(|_| "PEM bundle is not valid UTF-8")?;
     let mut open_label: Option<&str> = None;
-    // Split on both CR and LF to match RFC 7468 and `rustls-pki-types` PEM
-    // line endings (including bare CR). Reject leading whitespace before PEM
-    // boundaries so framing checks never accept blocks the decoder skips.
+    // Split on both CR and LF to match `rustls-pki-types` (including bare CR); reject indented
+    // boundaries, which the decoder skips.
     for raw_line in text.split(['\r', '\n']) {
         let line = raw_line.trim_end();
         let trimmed = line.trim_start();
@@ -537,18 +454,11 @@ pub(crate) fn validate_pem_framing(pem: &[u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Walk the top-level DER Certificate and TBSCertificate shape, returning the raw DER
-/// contents of the `[3] EXPLICIT` extensions SEQUENCE when present.
-///
-/// Shared by intermediate client-chain validation (TBSCertificate shape, without webpki's
-/// end-entity extension restrictions) and SAN extraction, so both enforce the same rules:
-/// - outer Certificate SEQUENCE containing TBS SEQUENCE, signatureAlgorithm
-///   SEQUENCE, and non-empty signatureValue BIT STRING with no trailing bytes;
-/// - optional `[0] EXPLICIT` INTEGER version (v1 = 0, v2 = 1, v3 = 2);
-/// - required serialNumber, signature, issuer, validity, subject, SPKI tags;
-/// - strictly ordered, non-duplicate optional `[1]`/`[2]` (v2/v3 only) and
-///   `[3]` extensions SEQUENCE (v3 only).
 pub(crate) fn tbs_extensions(cert_der: &[u8]) -> Result<Option<&[u8]>, ()> {
+    tbs_subject_and_extensions(cert_der).map(|(_, exts)| exts)
+}
+
+fn tbs_subject_and_extensions(cert_der: &[u8]) -> Result<(&[u8], Option<&[u8]>), ()> {
     let (cert_body, trailing) = expect_der_tag(cert_der, 0x30)?;
     if !trailing.is_empty() {
         return Err(());
@@ -560,7 +470,6 @@ pub(crate) fn tbs_extensions(cert_der: &[u8]) -> Result<Option<&[u8]>, ()> {
         return Err(());
     }
 
-    // Optional `[0] EXPLICIT Version` (INTEGER: 0 = v1, 1 = v2, 2 = v3).
     let (first_tag, first_body, after_first) = parse_der_tlv(tbs)?;
     let (version, mut cursor) = if first_tag == 0xA0 {
         let (ver_bytes, ver_tail) = expect_der_tag(first_body, 0x02)?;
@@ -572,15 +481,13 @@ pub(crate) fn tbs_extensions(cert_der: &[u8]) -> Result<Option<&[u8]>, ()> {
         (0u8, tbs)
     };
 
-    // serialNumber (INTEGER), signature (SEQUENCE), issuer (SEQUENCE),
-    // validity (SEQUENCE), subject (SEQUENCE), subjectPublicKeyInfo (SEQUENCE).
-    for expected_tag in [0x02u8, 0x30, 0x30, 0x30, 0x30, 0x30] {
+    for expected_tag in [0x02u8, 0x30, 0x30, 0x30] {
         let (_, rest) = expect_der_tag(cursor, expected_tag)?;
         cursor = rest;
     }
+    let (subject_der, rest) = expect_der_tag(cursor, 0x30)?;
+    let (_, mut cursor) = expect_der_tag(rest, 0x30)?;
 
-    // Optional issuerUniqueID [1] (v2+), subjectUniqueID [2] (v2+), extensions [3] (v3).
-    // Tags must appear in strictly increasing order without duplicates.
     let mut last_opt_rank = 0u8;
     let mut extensions_der = None;
     while !cursor.is_empty() {
@@ -604,15 +511,14 @@ pub(crate) fn tbs_extensions(cert_der: &[u8]) -> Result<Option<&[u8]>, ()> {
             extensions_der = Some(exts);
         }
     }
-    Ok(extensions_der)
+    Ok((subject_der, extensions_der))
 }
 
 pub(crate) fn parse_client_identity(
     pem: &[u8],
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), BackendTlsError> {
-    // Never include raw PEM parser error text in returned diagnostics because
-    // `rustls_pki_types::pem::Error::IllegalSectionStart` embeds the offending
-    // line bytes, which could expose private-key material.
+    // Never include raw PEM parser error text: `IllegalSectionStart` embeds the offending line
+    // bytes, which could expose private-key material.
     validate_pem_framing(pem).map_err(|_| {
         BackendTlsError::InvalidClientIdentity(
             "malformed PEM in client identity bundle".to_string(),
@@ -630,10 +536,8 @@ pub(crate) fn parse_client_identity(
             "no CERTIFICATE PEM block found".to_string(),
         ));
     }
-    // Validate the leaf strictly with webpki, and perform a TBSCertificate DER
-    // shape check on any intermediate certificates without webpki's end-entity
-    // extension restrictions (intermediates may carry critical CA-only
-    // extensions such as policyConstraints or inhibitAnyPolicy).
+    // Only the leaf goes through webpki; intermediates get a DER shape check because webpki rejects
+    // CA-only critical extensions such as policyConstraints.
     ParsedCertificate::try_from(&certs[0]).map_err(|err| {
         BackendTlsError::InvalidClientIdentity(format!(
             "leaf certificate is not valid X.509 DER: {err}"
@@ -674,11 +578,8 @@ fn parse_dns_name(host: &str) -> Result<DnsName<'static>, &str> {
     DnsName::try_from(host.to_owned()).map_err(|_| host)
 }
 
-/// Validate `sni_hostname` as both a valid rustls DNS name and a valid URL
-/// domain host (rejecting invalid punycode labels such as `xn--a.internal` and
-/// numeric/hex IPv4 forms such as `0x7f000001` or `127.0.0.0x1` that WHATWG
-/// URL parsing converts into an IP literal, which would bypass
-/// `resolve_to_addrs` pinning and omit wire SNI).
+/// Also rejects invalid punycode and numeric/hex IPv4 forms that WHATWG URL parsing turns into an
+/// IP literal, which would bypass `resolve_to_addrs` pinning and omit wire SNI.
 fn parse_sni_hostname(host: &str) -> Result<DnsName<'static>, &str> {
     let dns = parse_dns_name(host)?;
     let url = reqwest::Url::parse(&format!("https://{host}:443")).map_err(|_| host)?;
@@ -711,12 +612,8 @@ fn compile_sans(sans: &[BackendSan]) -> Result<Vec<CompiledSan>, BackendTlsError
     Ok(compiled)
 }
 
-/// Validate RFC 3986 URI syntax for a `BackendSan::Uri` entry while keeping
-/// the caller's exact byte sequence for verbatim matching.
-///
-/// Unlike WHATWG `url::Url::parse`, RFC 3986 allows any number of digits in an
-/// authority port (e.g. `backend-id://backend.example:65536/worker`), so we
-/// check RFC 3986 grammar directly.
+/// RFC 3986 allows any number of digits in an authority port, unlike WHATWG `url::Url::parse`, so
+/// the grammar is checked directly.
 fn is_valid_uri_san(uri: &str) -> bool {
     if uri.is_empty() || uri.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
         return false;
@@ -737,7 +634,6 @@ fn is_valid_uri_san(uri: &str) -> bool {
         return false;
     }
 
-    // Validate all characters and percent-encoding in the scheme-specific part.
     let bytes = rest.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -848,9 +744,8 @@ impl ServerCertVerifier for BackendServerCertVerifier {
         )?;
 
         if !self.subject_alt_names.is_empty() {
-            // Pre-extract URI SANs whenever any URI entry is configured so a
-            // malformed SAN extension always fails closed identically,
-            // regardless of the order of entries in `subject_alt_names`.
+            // Extract URI SANs whenever any URI entry is configured so a malformed SAN extension
+            // fails closed regardless of entry order.
             let uris = if self
                 .subject_alt_names
                 .iter()
@@ -916,9 +811,54 @@ impl ServerCertVerifier for BackendServerCertVerifier {
     }
 }
 
-/// Checks a verified certificate for a byte-for-byte `dNSName` subject alternative name.
+/// Whether `cert` carries `name` byte-for-byte as a `dNSName` subject alternative name; a
+/// certificate that does not parse gives `false`.
 pub fn has_exact_dns_name(cert: &CertificateDer<'_>, name: &str) -> bool {
     text_sans(cert, DNS_NAME).is_ok_and(|names| names.contains(&name))
+}
+
+/// Extracts one subject from `cert`: a sole URI SAN, else a sole non-wildcard DNS SAN, else a
+/// sole Subject Common Name; returns `None` when absent, ambiguous, or malformed.
+pub fn certificate_subject<'a>(cert: &'a CertificateDer<'a>) -> Option<&'a str> {
+    let (subject, _) = tbs_subject_and_extensions(cert.as_ref()).ok()?;
+    let (uris, dns) = (text_sans(cert, URI).ok()?, text_sans(cert, DNS_NAME).ok()?);
+    if !uris.is_empty() {
+        return (uris.len() == 1).then(|| uris[0]);
+    }
+    if !dns.is_empty() {
+        return (dns.len() == 1 && !dns[0].contains('*')).then(|| dns[0]);
+    }
+    let cns = common_names(subject).ok()?;
+    (cns.len() == 1).then(|| cns[0])
+}
+
+/// Returns whether `cert` has valid DER-encoded X.509 certificate structure.
+pub fn is_valid_x509_der(cert: &CertificateDer<'_>) -> bool {
+    tbs_extensions(cert.as_ref()).is_ok()
+}
+
+fn common_names(mut seq: &[u8]) -> Result<Vec<&str>, ()> {
+    let mut names = Vec::new();
+    while !seq.is_empty() {
+        let (mut rdn, rest) = expect_der_tag(seq, 0x31)?;
+        seq = rest;
+        while !rdn.is_empty() {
+            let (atv, rest) = expect_der_tag(rdn, 0x30)?;
+            rdn = rest;
+            let (oid, val) = expect_der_tag(atv, 0x06)?;
+            let (vt, vb, tail) = parse_der_tlv(val)?;
+            if !tail.is_empty() {
+                return Err(());
+            }
+            if oid == CN_OID_BYTES {
+                if !matches!(vt, 0x0C | 0x13 | 0x16) || vb.contains(&0) {
+                    return Err(());
+                }
+                names.push(std::str::from_utf8(vb).map_err(|_| ())?);
+            }
+        }
+    }
+    Ok(names)
 }
 
 fn text_sans(cert_der: &[u8], kind: u8) -> Result<Vec<&str>, ()> {
@@ -976,7 +916,6 @@ fn expect_der_tag(input: &[u8], expected: u8) -> Result<(&[u8], &[u8]), ()> {
     Ok((body, rest))
 }
 
-/// Parse one strict DER Tag-Length-Value tuple, returning `(tag, value, rest)`.
 fn parse_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), ()> {
     let (&tag, rest) = input.split_first().ok_or(())?;
     let (&len_byte, rest) = rest.split_first().ok_or(())?;
@@ -1424,7 +1363,6 @@ mod tests {
             .unwrap();
         assert!(!Arc::ptr_eq(&c1, &c3));
 
-        // Unscoped `get` stays in its own `tls_digest: None` bucket.
         let unscoped = cache.get(&pool, false).unwrap();
         assert!(!Arc::ptr_eq(&c1, &unscoped));
     }
@@ -1488,8 +1426,6 @@ mod tests {
             );
         }
 
-        // Valid SPIFFE, URN, HTTPS, and RFC 3986 >65535-port URI SANs are
-        // accepted with original bytes intact.
         let valid_uris = BackendTlsPolicyConfig {
             use_well_known_roots: true,
             subject_alt_names: vec![
@@ -1502,9 +1438,6 @@ mod tests {
         };
         assert!(build_client_config(&valid_uris, false).is_ok());
 
-        // Invalid punycode and hex/numeric IPv4 notations that rustls accepts
-        // as DNS names but WHATWG URL parsing rejects or turns into IP literals
-        // must fail at policy construction so `sni_origin` stays a pinned DNS host.
         for bad_sni_host in ["xn--a.internal", "0x7f000001", "127.0.0.0x1"] {
             let bad_sni_policy = BackendTlsPolicyConfig {
                 use_well_known_roots: true,
@@ -1532,8 +1465,6 @@ mod tests {
         };
         assert!(build_client_config(&cr_ca_policy, false).is_ok());
 
-        // An unclosed BEGIN CERTIFICATE block preceding a valid block (even
-        // with bare CR line ending) must be rejected.
         let mut unclosed_ca = b"-----BEGIN CERTIFICATE-----\r".to_vec();
         unclosed_ca.extend_from_slice(&pki.ca_pem);
         let unclosed_ca_policy = BackendTlsPolicyConfig {
@@ -1545,8 +1476,6 @@ mod tests {
             Err(BackendTlsError::InvalidCaPem(_))
         ));
 
-        // Indented PEM boundaries that `rustls-pki-types` would silently skip
-        // must be rejected so malformed blocks beside a valid CA never slip by.
         let mut indented_ca = pki.ca_pem.clone();
         indented_ca.extend_from_slice(
             b"\n  -----BEGIN CERTIFICATE-----\n!!!not-base64!!!\n  -----END CERTIFICATE-----\n",
@@ -1560,8 +1489,6 @@ mod tests {
             Err(BackendTlsError::InvalidCaPem(_))
         ));
 
-        // Malformed PEM missing the newline after the BEGIN boundary must return
-        // the fixed sanitized diagnostic (never forwarding PEM parser bytes).
         let secret_key_line = "SUPER_SECRET_INLINE_KEY_BYTES";
         let begin_key = concat!("-----BEGIN ", "PRIVATE KEY-----");
         let end_key = concat!("-----END ", "PRIVATE KEY-----");
@@ -1582,8 +1509,6 @@ mod tests {
             "client identity error must carry fixed sanitized text, got: {err}"
         );
 
-        // Matching PEM boundaries with invalid Base64 exercise the PEM decoder
-        // path itself and must also return the fixed sanitized diagnostic.
         let bad_b64_identity = BackendTlsPolicyConfig {
             ca_certificates: vec![pki.ca_pem.clone()],
             client_identity: Some(
@@ -1599,7 +1524,6 @@ mod tests {
             )
         );
 
-        // Unclosed BEGIN CERTIFICATE preceding a valid client identity is rejected.
         let mut unclosed_id = b"-----BEGIN CERTIFICATE-----\n".to_vec();
         unclosed_id.extend_from_slice(&pki.issue_client_identity_pem("c-unclosed"));
         let unclosed_id_policy = BackendTlsPolicyConfig {
@@ -1624,10 +1548,6 @@ mod tests {
             Err(BackendTlsError::InvalidClientIdentity(_))
         ));
 
-        // A valid leaf + valid intermediate carrying an unknown critical
-        // extension (e.g. CA-only policyConstraints) is accepted because only
-        // the leaf uses webpki's end-entity parser while intermediates are
-        // validated for X.509 DER framing.
         let inter_key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
         let mut inter_name = X509NameBuilder::new().unwrap();
         inter_name.append_entry_by_text("CN", "inter-ca").unwrap();
@@ -1673,9 +1593,6 @@ mod tests {
         };
         assert!(build_client_config(&valid_chain_identity, false).is_ok());
 
-        // A valid leaf followed by a corrupted CERTIFICATE PEM block (including
-        // minimal nested-sequence DER `30 02 30 00`) is rejected eagerly at
-        // policy construction instead of failing later at handshake.
         for bad_b64 in ["AQIDBA==", "MAIwAA=="] {
             let mut bad_chain = pki.issue_client_identity_pem("c-bad-chain");
             bad_chain.extend_from_slice(
@@ -1775,7 +1692,6 @@ mod tests {
         assert_eq!(resp.status(), 200);
         assert_eq!(resp.text().await.unwrap(), "ok");
 
-        // Mismatched sni_hostname is rejected fail-closed with NotValidForName.
         let mismatched = BackendTlsPolicyConfig {
             ca_certificates: vec![pki.ca_pem.clone()],
             sni_hostname: Some("wrong.internal".to_string()),
@@ -1801,7 +1717,6 @@ mod tests {
             "expected NotValidForName, got {rustls_err:?} (full err: {err:?})"
         );
 
-        // IPv6 loopback (`[::1]`) works identically when IPv6 loopback is available.
         if let Ok(listener) = TcpListener::bind("[::1]:0").await {
             drop(listener);
             let server_v6 = spawn_tls_http_server("[::1]:0", chain, key, None).await;
@@ -1854,8 +1769,6 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), 200);
 
-        // Mismatched URI + mismatched Hostname SAN fails closed with NotValidForName
-        // even if sni_hostname matched.
         let bad_san_policy = BackendTlsPolicyConfig {
             ca_certificates: vec![pki.ca_pem.clone()],
             sni_hostname: Some("llama3.inference.internal".to_string()),
@@ -1884,7 +1797,6 @@ mod tests {
             "expected NotValidForName, got {rustls_err:?} (full err: {err:?})"
         );
 
-        // A certificate carrying ONLY a URI SAN (no DNS/IP SAN) authenticates via URI SAN.
         let (uri_only_chain, uri_only_key) = pki.issue_server_cert("uri-only", &[], &[spiffe], &[]);
         let uri_only_server =
             spawn_tls_http_server("127.0.0.1:0", uri_only_chain, uri_only_key, None).await;
@@ -1935,7 +1847,6 @@ mod tests {
             ServerHandshakeEvent::Accepted { .. }
         ));
 
-        // Missing client identity is rejected by the mTLS server.
         let no_client_cert = BackendTlsPolicyConfig {
             ca_certificates: vec![server_pki.ca_pem.clone()],
             sni_hostname: Some("llm.internal".to_string()),
@@ -1960,7 +1871,6 @@ mod tests {
             other => panic!("expected HandshakeFailed for missing client cert, got {other:?}"),
         }
 
-        // Client identity signed by an untrusted CA is also rejected.
         let untrusted_client = BackendTlsPolicyConfig {
             ca_certificates: vec![server_pki.ca_pem],
             sni_hostname: Some("llm.internal".to_string()),
@@ -2019,13 +1929,10 @@ mod tests {
         );
         assert_eq!(BackendTlsPolicyConfig::default().sni_origin(8443), None);
 
-        // Empty pinned address list is rejected fail-closed.
         assert!(cache
             .get_or_build_with_tls_for_addrs(&pool, false, &policy, &[])
             .is_err());
 
-        // Pinning without an SNI hostname is rejected fail-closed: there is
-        // no name for the addresses to resolve.
         let no_sni = BackendTlsPolicyConfig {
             sni_hostname: None,
             ..policy.clone()
@@ -2035,8 +1942,6 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("requires sni_hostname"), "{err}");
 
-        // Port 0 and mixed-port address slices are rejected fail-closed so the
-        // request URL port always matches the single pinned port.
         let zero_port: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let err = cache
             .get_or_build_with_tls_for_addrs(&pool, false, &policy, &[zero_port])
@@ -2050,7 +1955,6 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("share one port"), "{err}");
 
-        // Pinned address entries are cached per address slice.
         let pinned = cache
             .get_or_build_with_tls_for_addrs(&pool, false, &policy, &[server.addr])
             .unwrap();
@@ -2065,8 +1969,6 @@ mod tests {
             .unwrap();
         assert!(!Arc::ptr_eq(&pinned, &pinned_other));
 
-        // Requesting the SNI origin dials 127.0.0.1:<port> directly and sends
-        // `llm.internal` as the wire TLS SNI.
         let origin = policy.sni_origin(server.addr.port()).unwrap();
         let resp = pinned.get(format!("{origin}/")).send().await.unwrap();
         assert_eq!(resp.status(), 200);
@@ -2078,8 +1980,6 @@ mod tests {
             other => panic!("expected server to accept SNI llm.internal, got {other:?}"),
         }
 
-        // Control: dialing the bare IP via unpinned get_or_build_with_tls sends
-        // no wire SNI, so the SNI-enforcing server rejects the connection.
         let unpinned = cache.get_or_build_with_tls(&pool, false, &policy).unwrap();
         assert!(unpinned
             .get(format!("https://{}/", server.addr))
@@ -2096,7 +1996,6 @@ mod tests {
 
     #[tokio::test]
     async fn policy_client_rejects_direct_http_and_does_not_follow_downgrade_redirects() {
-        // Plaintext HTTP listener counting any request that reaches it.
         let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http_addr = http_listener.local_addr().unwrap();
         let http_hits = Arc::new(AtomicUsize::new(0));
@@ -2144,8 +2043,6 @@ mod tests {
         let cache = cache();
         let pool = HttpPoolConfig::default();
 
-        // (a) Direct http:// requests through both policy client variants fail
-        // without touching the plaintext listener.
         let unpinned = cache.get_or_build_with_tls(&pool, false, &policy).unwrap();
         let pinned = cache
             .get_or_build_with_tls_for_addrs(&pool, false, &policy, &[https_server.addr])
@@ -2163,7 +2060,6 @@ mod tests {
         }
         assert_eq!(http_hits.load(Ordering::SeqCst), 0);
 
-        // (b) HTTPS -> HTTP 307 redirect is returned verbatim and never followed.
         let resp = unpinned
             .get(format!("https://{}/", https_server.addr))
             .send()
@@ -2180,8 +2076,6 @@ mod tests {
     #[test]
     fn san_allowlist_order_does_not_change_malformed_uri_san_outcome() {
         let pki = TestPki::new("order-ca");
-        // Issue a chain-valid leaf with a matching DNS SAN and a non-ASCII URI
-        // SAN (which violates IA5String and makes `text_sans` fail).
         let (chain, _key) = pki.issue_server_cert(
             "llm.internal",
             &["llm.internal"],
@@ -2332,7 +2226,6 @@ mod tests {
         assert!(dbg.contains("pool_count: 2"), "{dbg}");
         assert!(!dbg.contains("SECRET-KEY-MATERIAL"), "{dbg}");
 
-        // Atomic replace rotates pool_a and drops pool_b.
         let policy_a_v2 = Arc::new(BackendTlsPolicyConfig {
             ca_certificates: vec![b"ca-a-v2".to_vec()],
             sni_hostname: Some("pool-a.internal".to_string()),
@@ -2375,20 +2268,15 @@ mod tests {
         assert!(lazy.is_policy_current());
         assert!(lazy.try_client().is_ok());
 
-        // Rotation immediately invalidates the guard and client handle.
         registry.replace(HashMap::from([(pool_a.clone(), Arc::clone(&policy_v2))]));
         assert!(!guard.is_current());
         assert!(!lazy.is_policy_current());
         assert_eq!(lazy.try_client().unwrap_err(), STALE_POOL_TLS_POLICY);
 
-        // Policy removal keeps it invalidated.
         registry.replace(HashMap::new());
         assert!(!guard.is_current());
         assert_eq!(lazy.try_client().unwrap_err(), STALE_POOL_TLS_POLICY);
 
-        // Plaintext guard is current only when the pool is explicitly recorded
-        // as plaintext, and fails closed on TLS transition OR missing entry
-        // (blocked/invalid/last-route-removed).
         let plain_guard = PoolTlsPolicyGuard::plaintext(Arc::clone(&registry), pool_a.clone());
         let plain_lazy = LazyHttpClient::ready_with_policy_guard(
             Arc::new(worker_client_builder().build().unwrap()),
@@ -2410,8 +2298,6 @@ mod tests {
         assert_eq!(plain_lazy.try_client().unwrap_err(), STALE_POOL_TLS_POLICY);
         assert_eq!(registry.get_digest(&pool_a), Some(policy_v1.digest()));
 
-        // Omitting the pool (invalid policy or last HTTPRoute removed) keeps
-        // plaintext blocked fail-closed.
         registry.replace_snapshot(HashMap::new(), HashSet::new());
         assert!(registry.get(&pool_a).is_none());
         assert!(registry.get_digest(&pool_a).is_none());

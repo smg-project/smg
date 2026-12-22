@@ -1,8 +1,3 @@
-//! The cases of a request held to places of its pool, for the passes that
-//! hold it: the staged pass and each pass that opens a set of its own hand
-//! no row outside the places, under profiles that list no filter and under
-//! the crate's presets as they ship.
-
 use std::cell::Cell;
 
 use super::super::{
@@ -28,7 +23,6 @@ mod held_side;
 mod looks;
 mod named_decode;
 
-/// A ready row at `position`, under an id and a stable key of its own.
 fn ready(position: u32) -> Candidate {
     Candidate {
         position,
@@ -48,8 +42,6 @@ fn pool(rows: u32) -> Vec<Candidate> {
     (0..rows).map(ready).collect()
 }
 
-/// The preset `name` as it ships, or with no filter in any of its profiles
-/// where `bare`: a valid document that weighs no worker's health.
 fn stock(name: &str, bare: bool) -> Engine {
     let mut spec = PolicySpec::preset(name).expect("a preset");
     if bare {
@@ -69,7 +61,6 @@ fn facts(seed: u64) -> RequestFacts<'static> {
     }
 }
 
-/// The facts of a pool that lists no engine.
 fn of(rows: &[Candidate]) -> PoolFacts<'static> {
     PoolFacts {
         pool_size: rows.len() as u32,
@@ -78,7 +69,6 @@ fn of(rows: &[Candidate]) -> PoolFacts<'static> {
     }
 }
 
-/// A request held to `places`.
 fn stating(places: &[u32]) -> Constraints<'_> {
     Constraints {
         places: Some(places),
@@ -86,7 +76,6 @@ fn stating(places: &[u32]) -> Constraints<'_> {
     }
 }
 
-/// The places a decision's targets name, best first; none for a shed.
 fn named(decision: &Decision) -> Vec<u32> {
     let targets = decision.pick().map(|pick| pick.targets.iter());
     targets
@@ -96,7 +85,6 @@ fn named(decision: &Decision) -> Vec<u32> {
         .collect()
 }
 
-/// A profile of no filter: `scorers` under `picker`.
 fn bare(name: &str, scorers: Vec<Box<dyn Scorer>>, picker: Box<dyn Picker>) -> Profile {
     let scorers = scorers
         .into_iter()
@@ -113,7 +101,6 @@ fn bare(name: &str, scorers: Vec<Box<dyn Scorer>>, picker: Box<dyn Picker>) -> P
     }
 }
 
-/// The single plan over the first profile, for every model.
 fn single(shadow: Option<u16>) -> Binding {
     Binding {
         model: "*".into(),
@@ -126,14 +113,10 @@ fn single(shadow: Option<u16>) -> Binding {
     }
 }
 
-/// Whether the whole pass decided: its trace counts the survivors of its
-/// filters, where a draw's and a walk's count none.
 fn by_the_pass(decision: &Decision) -> Option<u32> {
     decision.pick()?.trace.survivors.get()
 }
 
-/// Every preset, with its filters and with none, over `rows` rows and a keyless request: no
-/// target stands outside the places, and a preset that places by its pool alone places every one.
 fn no_preset_hands_a_target_outside_the_places(rows: u32) {
     let places = [2, 5];
     let by_pool = [
@@ -170,15 +153,11 @@ fn no_preset_hands_a_target_outside_the_places_under_the_draws_floor() {
     no_preset_hands_a_target_outside_the_places(8);
 }
 
-/// Over the draw's floor each pass that draws steps aside for it.
 #[test]
 fn no_preset_hands_a_target_outside_the_places_over_the_draws_floor() {
     no_preset_hands_a_target_outside_the_places(4 * DRAW_FROM as u32);
 }
 
-/// The filter half: a profile of no filter over a pool under the draw's floor is the whole pass's,
-/// its set opens with the places, each taking requests, and a place past the pool's end names no
-/// row.
 #[test]
 fn the_filter_half_opens_with_the_places_under_a_profile_of_no_filter() {
     let profile = Profile {
@@ -202,8 +181,6 @@ fn the_filter_half_opens_with_the_places_under_a_profile_of_no_filter() {
     for seed in 0..64 {
         let (cx, mut scratch) = (stating(&[1, 6, 99]), Scratch::new());
         let decision = engine.decide(&facts(seed), &of(&rows), &rows, &cx, &mut scratch);
-        // The whole pass counts the survivors of its filters: the two
-        // places of the pool, and not the one past its end.
         let survivors = decision.pick().and_then(|pick| pick.trace.survivors.get());
         assert_eq!(survivors, Some(2), "seed {seed}");
         let named = named(&decision);
@@ -214,14 +191,11 @@ fn the_filter_half_opens_with_the_places_under_a_profile_of_no_filter() {
         first[named[0] as usize] += 1;
     }
     assert!(first[1] > 0 && first[6] > 0, "{first:?}");
-    // Held to no place of the pool, the request has no candidate.
     let (cx, mut scratch) = (stating(&[]), Scratch::new());
     let none = engine.decide(&facts(1), &of(&rows), &rows, &cx, &mut scratch);
     assert!(none.pick().is_none());
 }
 
-/// A host states each place once, ascending: a debug build stops at a
-/// place stated twice, which the whole pass would name twice.
 #[test]
 #[cfg(debug_assertions)]
 #[should_panic(expected = "the places are ascending, each once")]
@@ -231,8 +205,6 @@ fn a_place_stated_twice_stops_a_debug_build() {
     let _ = engine.decide(&facts(1), &of(&rows), &rows, &cx, &mut scratch);
 }
 
-/// A pool whose every worker is over its thresholds is steered among the
-/// places: the profile picks among the workers kept alone.
 #[test]
 fn a_pool_over_its_thresholds_is_steered_among_the_places() {
     let engine = stock("round_robin", false);
@@ -254,9 +226,6 @@ fn a_pool_over_its_thresholds_is_steered_among_the_places() {
     }
 }
 
-/// The draw steps aside: a draw-first profile with no filter over a pool above the draw's floor.
-/// Held to nothing the draw decides, no survivor counted; held to places the whole pass does,
-/// handing none outside.
 #[test]
 fn the_draw_steps_aside_for_a_request_held_to_places() {
     let places = [3, 40];
@@ -291,8 +260,6 @@ fn the_draw_steps_aside_for_a_request_held_to_places() {
     }
 }
 
-/// The draw over rows written when asked is handed no request held to places: its host asks the
-/// whole decision instead, whose draw steps aside. A host that hands it one stops a debug build.
 #[cfg(feature = "in-process")]
 #[cfg(debug_assertions)]
 #[test]
@@ -350,8 +317,6 @@ fn a_written_four_alike_draw_handed_a_request_held_to_places_stops_a_debug_build
     );
 }
 
-/// A pool of `engines` engines of `ranks` rows each, listed engine after
-/// engine: the rows, the list and each engine's end.
 fn ranked(engines: u32, ranks: u32) -> (Vec<Candidate>, Vec<u32>, Vec<u32>) {
     let mut rows = pool(engines * ranks);
     for row in &mut rows {
@@ -363,9 +328,6 @@ fn ranked(engines: u32, ranks: u32) -> (Vec<Candidate>, Vec<u32>, Vec<u32>) {
     (rows, listed, ends)
 }
 
-/// The draw over a pool's engines steps aside: `power_of_two` (engine-unit picker, row-wise
-/// scorer), no filter, a pool that lists its engines. Held to nothing the draw decides; held to
-/// places the staged pass does, handing none outside.
 #[test]
 fn the_draw_over_engines_steps_aside_for_a_request_held_to_places() {
     let engine = stock("power_of_two", true);
@@ -392,9 +354,6 @@ fn the_draw_over_engines_steps_aside_for_a_request_held_to_places() {
     }
 }
 
-/// A scorer's own walk steps aside: the ring alone under `best`, no filter, a pool listing engines,
-/// a keyed request. Held to every place but its key's owner, it gets the walk's members behind the
-/// owner.
 #[test]
 fn a_scorers_own_walk_steps_aside_for_a_request_held_to_places() {
     let profile = bare(
@@ -436,8 +395,6 @@ fn a_scorers_own_walk_steps_aside_for_a_request_held_to_places() {
     }
 }
 
-/// A shadow is held to the places of its live decision: neither lists a filter, the shadow draws
-/// first. Held to nothing its decision is the draw's; held to places neither gets an outside row.
 #[test]
 fn a_shadow_is_held_to_the_places_of_its_live_decision() {
     let profiles = vec![
@@ -470,7 +427,6 @@ fn a_shadow_is_held_to_the_places_of_its_live_decision() {
     }
 }
 
-/// A pool read one row at a time: its rows, and how many were read.
 struct Listed<'a> {
     rows: &'a [Candidate],
     read: Cell<u32>,
@@ -496,9 +452,6 @@ impl PoolRows for Listed<'_> {
     }
 }
 
-/// Under the stock ring, with its filters and with none, a keyed request held to every place but
-/// its key's owner is handed the ring's members behind the owner, in ring order: as many targets as
-/// one held to nothing, never the owner.
 #[test]
 fn a_keyed_request_held_to_places_is_handed_the_rings_next_members() {
     for bare in [false, true] {
@@ -526,9 +479,6 @@ fn a_keyed_request_held_to_places_is_handed_the_rings_next_members() {
     }
 }
 
-/// A profile that reads who holds the prompt, over a pool above the draw's floor, for a record
-/// naming a holder outside the places: held to nothing the holder leads; held to places the draw
-/// steps aside and no holder is handed.
 #[test]
 fn a_holder_named_outside_the_places_is_not_handed() {
     let engine = stock("cache_aware", false);
@@ -574,10 +524,6 @@ fn a_holder_named_outside_the_places_is_not_handed() {
     }
 }
 
-/// A pin outside the places stands and the worker picked is claimed beside it; the keyed decision
-/// answers nothing for a request held to places, to one or to none, and reads no row. The rule's
-/// recovery places the request among the places and orders the claimed worker behind the standing
-/// pin under `original`, ahead of it under `latest`.
 #[test]
 fn a_pin_outside_the_places_stands_and_the_worker_picked_is_claimed_beside_it() {
     for recovery in [Recovery::Original, Recovery::Latest] {
@@ -610,8 +556,6 @@ fn a_pin_outside_the_places_stands_and_the_worker_picked_is_claimed_beside_it() 
         };
         let key = request.session();
         let free = Constraints::default();
-        // The key's first request is placed and claimed, and its dispatch
-        // makes the pin.
         let dispatch = |decision: &Decision| {
             let pick = decision.pick().expect("a pick");
             let lease = Lease {
@@ -628,22 +572,16 @@ fn a_pin_outside_the_places_stands_and_the_worker_picked_is_claimed_beside_it() 
         let placed = engine.decide(&request, &of(&rows), &rows, &free, &mut scratch);
         let pinned = dispatch(&placed);
         assert_eq!(engine.sessions.pins_at(key, 1_000)[0], pinned.id);
-        // Held to every place but the pin's: the pin is not followed, and
-        // its row is not read.
         let others: Vec<u32> = (0..8).filter(|&place| place != pinned.position).collect();
         let cx = stating(&others);
         assert!(engine.decide_keyed(&request, &listed, &cx).is_none());
         assert_eq!(listed.read.get(), 0, "{recovery:?}");
-        // Held to one place that is not the pin's, and to no place: the
-        // keyed decision answers neither, and reads no row.
         let one = [others[0]];
         for places in [&one[..], &[]] {
             let cx = stating(places);
             assert!(engine.decide_keyed(&request, &listed, &cx).is_none());
             assert_eq!(listed.read.get(), 0, "{recovery:?}: {places:?}");
         }
-        // The recovery places the request among the places and claims the
-        // worker picked beside the standing pin.
         let moved = engine.decide(&request, &of(&rows), &rows, &cx, &mut scratch);
         let pick = moved.pick().expect("a pick");
         let taken = pick.targets.as_slice()[0];
@@ -657,10 +595,8 @@ fn a_pin_outside_the_places_stands_and_the_worker_picked_is_claimed_beside_it() 
         assert_eq!(pins, stand, "{recovery:?}");
         dispatch(&moved);
         assert_eq!(engine.sessions.pins_at(key, 1_000), stand, "{recovery:?}");
-        // Held to places that keep the pin that leads, half the key's idle
-        // time later: the whole decision's too, which follows the pin and
-        // renews it. Unrenewed, the key is forgotten at 70 s: it stands
-        // at 80 s.
+        // The whole decision at 30 s renews the pin: unrenewed, the key would be forgotten at 70 s,
+        // so it still stands at 80 s.
         let later = RequestFacts {
             now_micros: 30_000_000,
             ..request
@@ -676,22 +612,17 @@ fn a_pin_outside_the_places_stands_and_the_worker_picked_is_claimed_beside_it() 
         let verdict = held.pick().expect("a pick").session_verdict;
         assert_eq!(verdict, SessionVerdict::Pinned, "{recovery:?}");
         assert_eq!(engine.sessions.pins_at(key, 80_000_000), stand);
-        // Held to nothing, the key follows the pin that leads, by one row's
-        // read.
         let followed = engine.decide_keyed(&later, &listed, &free);
         assert_eq!(named(&followed.expect("the pin is followed")), [lead]);
         assert_eq!(listed.read.get(), 1, "{recovery:?}");
     }
 }
 
-/// The place of the row whose id is `id`.
 fn stand_place(rows: &[Candidate], id: WorkerId) -> u32 {
     let row = rows.iter().find(|row| row.id == id);
     row.expect("a row of the pool").position
 }
 
-/// A request held to the one place it already tried is handed that place again, not refused: the
-/// filter of tried workers is soft and steps aside where it would leave nobody.
 #[test]
 fn a_request_held_to_the_one_place_it_tried_is_handed_it_again() {
     let rows = pool(8);

@@ -1,8 +1,5 @@
 use super::*;
 
-/// A pair's trace is its prefill's: the prefill profile's index and the rows its filters left of
-/// the prefill pool. Each target names the prefill with a decode, and no session verdict stands on
-/// a pair.
 #[test]
 fn a_pairs_trace_is_its_prefills() {
     let engine = Engine::new(
@@ -23,8 +20,6 @@ fn a_pairs_trace_is_its_prefills() {
     assert_eq!(pick.session_verdict, SessionVerdict::None);
 }
 
-/// A pair's decision with `scratch`, which keeps the decision's word of
-/// the list it shed over.
 fn decide_pair_with(
     engine: &Engine,
     prefills: &[Candidate],
@@ -34,8 +29,6 @@ fn decide_pair_with(
     decide_pair_at(engine, prefills, decodes, [None; 2], scratch)
 }
 
-/// [`decide_pair_with`] for a request held to places of each list: the
-/// prefills', then the decodes', and `None` for every place.
 fn decide_pair_at(
     engine: &Engine,
     prefills: &[Candidate],
@@ -60,8 +53,6 @@ fn decide_pair_at(
     engine.decide_pair(&facts, &pool, pools, &prefill_cx, &decode_cx, scratch)
 }
 
-/// A row of a pair's pool: of pair class `class`, over its thresholds
-/// where `over`, and not healthy where `down`.
 fn pair_row(position: u32, class: u32, over: bool, down: bool) -> Candidate {
     let mut row = candidate(position, 0);
     row.pair_class = class;
@@ -70,9 +61,6 @@ fn pair_row(position: u32, class: u32, over: bool, down: bool) -> Candidate {
     row
 }
 
-/// A pair's decision names the list it sheds over as saturated where a binding that sheds finds it
-/// wholly over its thresholds (the prefills, where no prefill that pairs stands); a steering
-/// binding names none.
 #[test]
 fn a_pairs_decision_says_the_list_it_sheds_over() {
     let steering = || {
@@ -90,8 +78,6 @@ fn a_pairs_decision_says_the_list_it_sheds_over() {
     };
     let saturated = Some((ShedReason::Saturated, "not-overloaded"));
     let partnered = Some((ShedReason::NoEndpoints, PARTNERED));
-    // The prefill is over its thresholds beside a decode that is down: no pair is left to steer to,
-    // and the list judged is the prefills.
     let prefills = [pair_row(0, 7, true, false)];
     let decodes = [pair_row(0, 7, false, true)];
     for (engine, shed, over) in [
@@ -110,8 +96,7 @@ fn a_pairs_decision_says_the_list_it_sheds_over() {
     assert_eq!(shed_of(&decision), saturated);
     assert_eq!(scratch.shed_over(), Some(ShedOver::Decodes), "the decodes");
     // The prefill's partner is over its thresholds beside an idle decode of a class no prefill
-    // pairs with: the decode list is not wholly over them, under either binding; the request has no
-    // endpoint, and the shed names `partnered`.
+    // pairs with: the decode list is not wholly over them, so the shed names `partnered`.
     let decodes = [pair_row(0, 7, true, false), pair_row(1, 9, false, false)];
     for engine in [shedding(), steering()] {
         let mut scratch = Scratch::new();
@@ -121,13 +106,6 @@ fn a_pairs_decision_says_the_list_it_sheds_over() {
     }
 }
 
-/// A pair's decision sheds as saturated, and names the list, exactly where the gateway's own
-/// selection reads that list as wholly over its thresholds (`vetoed::Half::count`). That selection
-/// counts a worker healthy with a closed breaker, whatever doubt stands on it, and holds only the
-/// prefills that pair with a decode (`model_gateway/src/routers/common/{overload,pair_index}.rs`).
-/// A worker under its thresholds and under a liveness doubt keeps its list from being wholly over
-/// them: the shed then names the health stage. A prefill that pairs with no decode is no part of
-/// the prefills' count.
 #[test]
 fn a_pairs_decision_sheds_as_saturated_by_the_gateways_own_count() {
     let mut engine = Engine::new(
@@ -167,7 +145,6 @@ fn a_pairs_decision_sheds_as_saturated_by_the_gateways_own_count() {
     );
     let busy = doubted(pair_row(1, 7, true, false));
     assert_eq!(said(&[over, busy], &[down]), saturated(ShedOver::Prefills));
-    // A prefill of a class no decode is of pairs with nobody.
     let alone = pair_row(1, 9, true, false);
     assert_eq!(
         said(&[down, alone], &[open]),
@@ -177,9 +154,6 @@ fn a_pairs_decision_sheds_as_saturated_by_the_gateways_own_count() {
     assert_eq!(said(&[over, alone], &[open]), saturated(ShedOver::Prefills));
 }
 
-/// A pair's decision counts a list at the request's places alone: with the one placeable prefill
-/// (or decode) over its thresholds the shed names that list, though another is under them; held to
-/// no place, the same lists hold a pair.
 #[test]
 fn a_pairs_decision_counts_a_list_at_the_requests_places() {
     let mut engine = Engine::new(
@@ -210,18 +184,6 @@ fn a_pairs_decision_counts_a_list_at_the_requests_places() {
     assert_eq!(said(&[open], &[over, second], [None; 2]), (None, None));
 }
 
-/// Behind a part a pair's decision asks no question of its shed (`PairPools::part`): the gateway's
-/// own selection judges another list there (`admitted_pool` in
-/// `model_gateway/src/routers/common/placement.rs`). The count makes no shed saturated: the
-/// prefill's one partner is down beside a decode over its thresholds that pairs with no prefill;
-/// whole lists say saturated, behind a part the health stage names it. A pass the overload veto
-/// ended keeps its word: the partner is over its thresholds beside a decode with room under a
-/// liveness doubt that pairs with no prefill; whole lists say no endpoint under the health stage,
-/// behind a part the shed stays saturated. Where the overload veto ended the pass, behind a part
-/// the decision says the decode list whole beside a prefill that stands, and the prefills that pair
-/// where none stands, each where wholly over its thresholds; a prefill that pairs with no decode is
-/// no prefill of that list. A steering binding has no endpoint when the overloaded prefill's
-/// partner is down, even if a demand narrowed the lists.
 #[test]
 fn a_pairs_decision_behind_a_part_asks_no_question_of_its_shed() {
     let engine = |sheds: bool| {
@@ -301,9 +263,6 @@ fn a_pairs_decision_behind_a_part_asks_no_question_of_its_shed() {
     }
 }
 
-/// The word of the list a shed was made over is its decision's alone: the next pair's decision with
-/// the same scratch resets it, whether it picks, sheds for another reason or is declined ahead of
-/// every profile.
 #[test]
 fn a_pairs_decision_takes_back_the_word_of_the_one_before() {
     let mut engine = Engine::new(
@@ -346,7 +305,6 @@ fn a_pairs_decision_takes_back_the_word_of_the_one_before() {
     assert_eq!(scratch.shed_over(), None, "behind a decline");
 }
 
-/// The side of a pair a shed names ([`Shed::side`]).
 fn side_of(decision: &Decision) -> Option<PairSide> {
     match decision {
         Decision::Shed(shed) => shed.side,
@@ -354,15 +312,6 @@ fn side_of(decision: &Decision) -> Option<PairSide> {
     }
 }
 
-/// A pair's refusal names the side the gateway's own pair selection refuses for. The prefill side
-/// where no prefill of the request's stands: none is listed, each is down, or each is over its
-/// thresholds with nowhere to be steered. The decode side where a prefill stands and its partners
-/// are missing or refused (no decode is of its class, none is listed, each is down, or each is over
-/// its thresholds under a binding that sheds), or where the prefill was picked and the decode's
-/// picker declined. A pair declined ahead of every profile names no side. A decode decided again
-/// names the decode side for the partners it lacks, and the prefill side for a held prefill that
-/// left its list. The selection reads the prefills first and decides no decode again
-/// (`model_gateway/src/routers/common/placement.rs`).
 #[test]
 fn a_pairs_refusal_names_the_side_it_is_for() {
     let steering = strict_pair_engine();
@@ -385,8 +334,6 @@ fn a_pairs_refusal_names_the_side_it_is_for() {
         said(&steering, &[down], &[open]),
         (Some("healthy"), prefill)
     );
-    // Over its thresholds with nowhere to be steered: no endpoint under a binding that steers,
-    // saturation under one that sheds.
     let unpartnered = Some("partnered");
     assert_eq!(said(&steering, &[over], &[down]), (unpartnered, prefill));
     let vetoed = Some("not-overloaded");
@@ -395,8 +342,6 @@ fn a_pairs_refusal_names_the_side_it_is_for() {
         said(&steering, &[down], &[down]),
         (Some("healthy"), prefill)
     );
-    // A prefill stands, and its partners are missing or refused. The
-    // last of these prefills is of no pair class: it pairs with nobody.
     assert_eq!(said(&steering, &[open], &[apart]), (unpartnered, decode));
     assert_eq!(said(&steering, &[open], &[]), (unpartnered, decode));
     let classless = pair_row(0, 0, false, false);
@@ -424,8 +369,6 @@ fn a_pairs_refusal_names_the_side_it_is_for() {
     );
     let unbound = Engine::new(vec![strict_profile()], vec![], 1, Needs::default());
     assert_eq!(said(&unbound, &[open], &[open]), (Some("binding"), None));
-    // So it is over a prefill list alone: the list that holds a row is not
-    // the side a pair declined ahead of both lists names.
     let (pool, free) = (PoolFacts::default(), Constraints::default());
     let alone =
         unbound.decide_over_an_empty_list(&request(7), &pool, true, &free, &mut Scratch::new());
@@ -452,9 +395,6 @@ fn a_pairs_refusal_names_the_side_it_is_for() {
     );
 }
 
-/// Where a pair's decision says the list it shed over, its refusal names that list's side; the
-/// refusal names a side where the decision says no list too, so the side is not read from that
-/// word.
 #[test]
 fn a_pairs_refusal_names_the_side_of_the_list_its_decision_says() {
     let steering = strict_pair_engine();
@@ -474,22 +414,12 @@ fn a_pairs_refusal_names_the_side_of_the_list_its_decision_says() {
     let decodes = Some(ShedOver::Decodes);
     assert_eq!(said(&shedding, &[open], &[over]), (decode, decodes));
     assert_eq!(said(&steering, &[over], &[down]), (prefill, None));
-    // The decode list is not wholly over its thresholds (an idle decode pairs with no prefill): the
-    // request has no endpoint, and no list is said.
     let idle = pair_row(1, 9, false, false);
     assert_eq!(said(&shedding, &[open], &[over, idle]), (decode, None));
     assert_eq!(said(&shedding, &[down], &[open]), (prefill, None));
     assert_eq!(said(&shedding, &[open], &[down]), (decode, None));
 }
 
-/// Where a pair's prefill side places nobody, its refusal names the role the gateway's own
-/// selection refuses for (`pair_pass` in `model_gateway/src/routers/common/placement.rs`). That
-/// selection tests its lists whole first, in order: a prefill pool with no worker (prefill role), a
-/// decode pool with none (decode role), and a pool no prefill of which pairs with any decode
-/// (decode role; `PairingRefusal` in `model_gateway/src/routers/common/pair_index.rs`). So where
-/// nothing pairs the side is the decode's, whatever the one prefill is. Else it is the list the one
-/// question judges: the prefills where no prefill that pairs with a decode stands as it is; a
-/// prefill that stands and pairs with nobody changes nothing there.
 #[test]
 fn a_pairs_refusal_where_nothing_pairs_is_made_for_the_decode_side() {
     let steering = strict_pair_engine();
@@ -499,8 +429,6 @@ fn a_pairs_refusal_where_nothing_pairs_is_made_for_the_decode_side() {
     let over = pair_row(0, 7, true, false);
     let down = pair_row(0, 7, false, true);
     let apart = pair_row(0, 9, false, false);
-    // A second prefill, of no pair class: it stands, and pairs with
-    // nobody.
     let classless = pair_row(1, 0, false, false);
     let said = |engine: &Engine, prefills: &[Candidate], decodes: &[Candidate]| {
         let decision = decide_pair(engine, prefills, decodes);
@@ -516,12 +444,9 @@ fn a_pairs_refusal_where_nothing_pairs_is_made_for_the_decode_side() {
         assert_eq!(said(engine, &[open], &[apart]), (unpartnered, decode));
         assert_eq!(said(engine, &[down], &[apart]), (unhealthy, decode));
         assert_eq!(said(engine, &[over], &[apart]), (unpartnered, decode));
-        // The one prefill that pairs is down beside one that stands and pairs with nobody: the
-        // prefills are judged.
         let beside = [down, classless];
         assert_eq!(said(engine, &beside, &[open]), (unpartnered, prefill));
     }
-    // The one prefill that pairs is over its thresholds, under a binding that sheds.
     let vetoed = Some("not-overloaded");
     let beside = [over, classless];
     assert_eq!(said(&shedding, &beside, &[open]), (vetoed, prefill));
@@ -529,9 +454,8 @@ fn a_pairs_refusal_where_nothing_pairs_is_made_for_the_decode_side() {
 
 #[test]
 fn a_prefill_whose_partners_fail_the_decode_filters_is_dropped_as_unpartnered() {
-    // The decode side never runs for a prefill without a kept partner:
-    // the shed names the decode stage that dropped the partners, or
-    // "partnered" when decodes survive and none has a prefill's class.
+    // The decode side never runs for a prefill without a kept partner: the shed names the decode
+    // stage that dropped the partners, or `partnered` when no decode has the prefill's class.
     let engine = Engine::new(
         vec![strict_profile()],
         vec![pair_binding()],
@@ -565,9 +489,8 @@ fn a_prefill_whose_partners_fail_the_decode_filters_is_dropped_as_unpartnered() 
 
 #[test]
 fn a_pair_with_no_decode_at_all_is_dropped_as_unpartnered() {
-    // An empty decode pool is a class with no decode for every prefill:
-    // the prefill's own "partnered" shed stands, where the decode side's
-    // filter alone would name "none".
+    // An empty decode pool is a class with no decode for every prefill: the prefill's own
+    // "partnered" shed stands, where the decode side's filter alone would name "none".
     let engine = Engine::new(
         vec![strict_profile()],
         vec![pair_binding()],
@@ -654,20 +577,13 @@ fn a_single_binding_declines_a_pair_decision() {
     }
 }
 
-/// A row whose position is not its index is a host's mistake. A debug build stops at the assertion
-/// where a decision takes its inputs (it reads every row; the misplaced one here is the second). A
-/// release build keeps the pair plan's guard: the chosen prefill's lookup finds no row at that
-/// position and the target loses its turn, never the process and never to another row's class. In
-/// the first pool an alternate then leads, where a lookup that fell back to any row would pair the
-/// misplaced one; the second has none and the decision is shed. No hosted job builds these cases
-/// for release: that side runs by hand with every change of the pair entry, until the last reader
-/// of a row's position goes and the assertion with it.
 #[test]
 #[cfg_attr(
     debug_assertions,
     should_panic(expected = "a row's position is its index")
 )]
 fn a_misplaced_prefill_stops_a_debug_build_and_costs_a_release_build_its_target() {
+    // No hosted job builds with debug assertions off: run this by hand when the pair entry changes.
     let engine = Engine::new(
         vec![least_requests_profile()],
         vec![pair_binding()],
@@ -676,8 +592,6 @@ fn a_misplaced_prefill_stops_a_debug_build_and_costs_a_release_build_its_target(
     );
     let mut decodes = [candidate(0, 0)];
     decodes[0].pair_class = 7;
-    // Both prefills pair with the decode and the first is busier: the plan chooses the misplaced
-    // second, then the first.
     let mut prefills = [candidate(0, 9), candidate(1, 0)];
     prefills[0].pair_class = 7;
     prefills[1].position = 5;
@@ -688,8 +602,6 @@ fn a_misplaced_prefill_stops_a_debug_build_and_costs_a_release_build_its_target(
         Some(0),
         "the alternate leads where the misplaced prefill lost its turn: {decision:?}"
     );
-    // The first prefill is outside any pairing: the misplaced one is the only target, and its lost
-    // turn sheds the decision.
     prefills[0].pair_class = 0;
     match decide_pair(&engine, &prefills, &decodes) {
         Decision::Shed(shed) => assert_eq!(shed.emptied_by, "partners"),
@@ -699,8 +611,6 @@ fn a_misplaced_prefill_stops_a_debug_build_and_costs_a_release_build_its_target(
 
 #[test]
 fn class_zero_is_outside_any_pairing_on_either_side() {
-    // Classes unset: a class-0 prefill over a healthy class-0 decode sheds at the partnered stage,
-    // not pairing all with all.
     let engine = Engine::new(
         vec![strict_profile()],
         vec![pair_binding()],
@@ -716,7 +626,6 @@ fn class_zero_is_outside_any_pairing_on_either_side() {
         }
         other => panic!("two class-0 rows answered {other:?}"),
     }
-    // A prefill of a class over decodes of class 0 alone: no partner.
     let mut classed = [candidate(0, 0)];
     classed[0].pair_class = 7;
     match decide_pair(&engine, &classed, &decodes) {
@@ -727,8 +636,6 @@ fn class_zero_is_outside_any_pairing_on_either_side() {
 
 #[test]
 fn a_class_zero_prefill_is_passed_over_for_a_classed_one() {
-    // A prefill with no class yet loses to a classed one whose decode is up, for every seed; the
-    // class-0 decode is no alternate.
     let engine = Engine::new(
         vec![strict_profile()],
         vec![pair_binding()],
@@ -770,7 +677,6 @@ fn a_class_zero_prefill_is_passed_over_for_a_classed_one() {
     }
 }
 
-/// A pair's decode profile is a decode row of the binding's glob.
 #[test]
 fn a_pairs_decode_profile_is_a_needs_row_of_the_pairs_glob() {
     #[derive(Debug)]
@@ -817,8 +723,6 @@ fn a_pairs_decode_profile_is_a_needs_row_of_the_pairs_glob() {
     );
     assert_eq!(engine.needs_for("pd/x", Phase::Decode), decode);
     assert_eq!(engine.needs_rows(), [("pd/*", Phase::Decode, decode)]);
-    // An `epd` pair's encode profile is an encode row of the glob the same way: an encode decision
-    // of the model and the encode phase's own answer both carry it.
     let fed = Profile {
         filters: vec![Box::new(Fed)],
         ..least_requests_profile()
@@ -913,8 +817,6 @@ fn the_pair_plan_pairs_the_prefill_with_a_decode_of_its_class() {
 
 #[test]
 fn the_decode_picker_does_not_replay_the_prefill_pickers_draws() {
-    // Random on both sides, four prefills of four decodes each; one seed on both sides would tie
-    // the decode index inside the class to the prefill index.
     let engine = PolicySpec::pair_presets("random", "random")
         .expect("the pair spec")
         .validate()
@@ -1016,9 +918,6 @@ fn a_prefill_without_partners_is_passed_over_for_the_next() {
     assert_eq!(pick.targets.first().map(|t| t.position), Some(1));
 }
 
-/// Under the pair plan the prefill side's targets are walked until one pairs. A narrowing picker
-/// keeps the survivors it passed over as alternates, so a passed-over prefill still pairs when the
-/// one compared cannot.
 #[test]
 fn a_prefill_the_picker_passed_over_still_pairs_when_the_one_compared_cannot() {
     let mut prefills = [candidate(0, 0), candidate(1, 5)];
@@ -1099,10 +998,6 @@ fn a_prefill_the_picker_passed_over_still_pairs_when_the_one_compared_cannot() {
     }
 }
 
-/// Under the pair plan the decode side opens a stream of its own from the request's seed. The order
-/// count-first gives equal counts among passed-over prefills shares no value with it: when the lead
-/// prefill's decode run sheds, each of two tied alternates pairs with each of its two decodes about
-/// as often.
 #[test]
 fn a_passed_over_prefill_pairs_with_every_decode_of_its_class() {
     #[derive(Debug)]
@@ -1127,8 +1022,6 @@ fn a_passed_over_prefill_pairs_with_every_decode_of_its_class() {
             }
         }
     }
-    // The idle prefill leads and its decode side declines; the two busy
-    // prefills tie and hold a class of two decodes each.
     let mut prefills = [candidate(0, 0), candidate(1, 5), candidate(2, 5)];
     for (prefill, class) in prefills.iter_mut().zip([7, 8, 9]) {
         prefill.pair_class = class;
@@ -1209,9 +1102,6 @@ fn a_passed_over_prefill_pairs_with_every_decode_of_its_class() {
     );
 }
 
-/// A pair's draws write the room their caller lends whole, whatever it held: each pair the draws
-/// decide stands as in a room made for it, and is the pair the whole pass decides over the same
-/// rows.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_pairs_draws_write_their_callers_room_whole_whatever_it_held() {
@@ -1223,7 +1113,6 @@ fn a_pairs_draws_write_their_callers_room_whole_whatever_it_held() {
     for (at, (prefill, decode)) in prefills.iter_mut().zip(&mut decodes).enumerate() {
         prefill.id = WorkerId(100 + at as u64);
         prefill.has_capacity = true;
-        // The decodes' counts differ, so a pick of two's order reads them.
         decode.id = WorkerId(200 + at as u64);
         decode.in_flight = at as u32 % 3;
         decode.has_room = true;
@@ -1233,7 +1122,6 @@ fn a_pairs_draws_write_their_callers_room_whole_whatever_it_held() {
         let drawn = engine.pair_drawn_for::<false>(facts, &pool, [8, 8], &cx);
         let drawn = drawn.expect("a pair asked by its draws");
         let (mut left, mut right) = ([Candidate::default(); 8], [Candidate::default(); 8]);
-        // Each row states its own bits, which the profiles' filters read.
         let mut write_left = |fixed: &Candidate, row: &mut Candidate| *row = *fixed;
         let mut write_right = |fixed: &Candidate, row: &mut Candidate| *row = *fixed;
         let mut fallback = Default::default();

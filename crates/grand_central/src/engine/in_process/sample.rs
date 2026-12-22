@@ -1,10 +1,4 @@
-//! Sample after the decision without changing the answer or taking a second turn
-//! of the pool. See [`InProcess::explained`] for what counts and how to find a record.
-//!
-//! Each thread counts independently, like each controller decider. A change of spec
-//! number or generation resets the count, including when alternating between engines.
-//! A named profile shares the active spec's number. Specs without sampling skip the
-//! counter entirely.
+//! Each thread counts independently; a change of spec number or generation resets the count.
 
 use std::{cell::Cell, time::Instant};
 
@@ -22,8 +16,7 @@ thread_local! {
     static COUNT: Cell<SampleCount> = const { Cell::new(SampleCount::NEW) };
 }
 
-/// A place passes `None` because it already represents a pick. Check the lookup id
-/// before advancing the count, even when the request itself was never built.
+/// Check the lookup id before advancing the count.
 fn nth(own: Loaded<'_, '_>, id: &[u8], decision: Option<&Decision>) -> bool {
     if id.is_empty() {
         return false;
@@ -49,8 +42,19 @@ fn found_by<'m>(maker: &'m impl RequestMaker, own_id: &'m [u8]) -> &'m [u8] {
     }
 }
 
-/// Defer extracting the shadow from [`Beside`] so calls with sampling disabled
-/// skip that work.
+/// Sampling runs behind an already-committed decision: isolate host callback panics and count
+/// them as held decision faults.
+#[cold]
+#[inline(never)]
+fn sampled(own: Loaded<'_, '_>, record: impl FnOnce()) {
+    super::pair::keeping_turns(own.document.spec.engine(), || {
+        let _ = own.caught(|| {
+            record();
+            Ok(())
+        });
+    });
+}
+
 #[inline(always)]
 pub(super) fn whole(
     own: Loaded<'_, '_>,
@@ -61,7 +65,9 @@ pub(super) fn whole(
     beside: Option<Beside>,
 ) {
     if own.document.samples {
-        made_and_counted(own, maker, request, at, written, beside);
+        sampled(own, || {
+            made_and_counted(own, maker, request, at, written, beside);
+        });
     }
 }
 
@@ -82,8 +88,6 @@ fn made_and_counted(
     counted(own, id, binding, at, written, shadow);
 }
 
-/// Ask the maker for the id only when sampling is enabled. It may have to build
-/// the request to supply it.
 #[inline(always)]
 pub(super) fn noted(
     own: Loaded<'_, '_>,
@@ -93,7 +97,9 @@ pub(super) fn noted(
     binding_at: Option<usize>,
 ) {
     if own.document.samples {
-        asked_and_counted(own, maker, at, written, binding_at);
+        sampled(own, || {
+            asked_and_counted(own, maker, at, written, binding_at);
+        });
     }
 }
 
@@ -115,7 +121,6 @@ fn asked_and_counted(
     counted(own, id, binding, at, written, None);
 }
 
-/// Resolve the decision's binding only for a record we keep.
 #[cold]
 #[inline(never)]
 fn counted(
@@ -134,12 +139,23 @@ fn counted(
     }
 }
 
-/// Call only when sampling is enabled and neither stages nor send counts need
-/// a lease notification. Use the same worker id and rank as a noted pick.
-/// Read the clock only if the worker and its id can be recorded.
+/// Call only when sampling is enabled and neither stages nor send counts need a lease notification.
 #[cold]
 #[inline(never)]
 pub(super) fn place(
+    own: Loaded<'_, '_>,
+    maker: &impl RequestMaker,
+    pick: AlonePick,
+    members: &PoolMembers,
+    clock: impl FnOnce() -> Instant,
+    binding_at: Option<usize>,
+) {
+    sampled(own, || {
+        place_inner(own, maker, pick, members, clock, binding_at);
+    });
+}
+
+fn place_inner(
     own: Loaded<'_, '_>,
     maker: &impl RequestMaker,
     pick: AlonePick,
@@ -166,18 +182,8 @@ pub(super) fn place(
 }
 
 impl InProcess {
-    /// The newest record for `request_id` in the current spec's 1,024-entry ring.
-    /// Applying a new spec starts an empty ring. Resolve [`DecisionRecord::names`]
-    /// with the recording spec's engine.
-    ///
-    /// With `explain.sample`, each thread keeps every Nth identifiable pick or shed.
-    /// For an empty request id, use `explain_id` or, if unset, the header named by
-    /// `explain_id_header`. An empty result neither advances the count nor gets saved.
-    /// Each eligible decision after an unsendable target counts separately.
-    ///
-    /// Samples include single decisions with their binding's shadow and a pair's first
-    /// decision. They omit pair shadows, later decodes and encodes decided with items.
-    /// A lone pick keeps its drawn trace with one target and no survivors counted.
+    /// The newest record for `request_id` in the current spec's 1,024-entry ring. Applying a new
+    /// spec starts an empty ring.
     #[must_use]
     pub fn explained(&self, request_id: &[u8]) -> Option<DecisionRecord> {
         self.in_force().kept_sample(request_id)

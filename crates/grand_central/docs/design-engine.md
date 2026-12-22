@@ -34,9 +34,8 @@ Where an apply builds that stage anew, the new stage of the plugin's name takes 
 A kept profile that names the plugin elsewhere forwards none.
 
 Stages read the headers and key the host supplies for each request.
-A validation's own stages read four values of the view: the block size, the boundaries, the bound of block hashes and the age limit of load reports (`check_profile`, `document/spec/validate/profile.rs`).
-A host's stage factory receives neither the header list nor the routing key.
-Of the view it is handed the age limit of load reports alone (`StageBuild::load_report_reader`, `stages/registry.rs`).
+A validation's own stages read three values of the view: the block size, the boundaries and the bound of block hashes (`check_profile`, `document/spec/validate/profile.rs`).
+A host's stage factory receives neither the header list nor the routing key, and no other value of the view (`StageBuild`, `stages/registry.rs`).
 The keep's own premise holds here too: a factory builds from what it is handed.
 
 A stage that reads a request's header reads it by its place in the list of the document its decision runs under.
@@ -68,6 +67,7 @@ Profiles whose stages read a count under the same `sent_ttl_ms` and `sent_report
 A document that states neither, as the one built from the routing settings does, puts them all under one.
 
 A word of a lease issued under an earlier document is told by one rule, in a gateway's own process and on a controller: the stages kept since the lease's document hear it where they name it (`Lifecycle::hears`), every count of sends in force takes a dispatch, the session table hears it, and a stage built since hears nothing.
+A part its request booked on an admission's load limits ends in the lease's own document, which the engine reaches by the lease's generation while that document lives or still holds a booking: a dispatch ends it there with no send, and the document in force counts no booking of an earlier one.
 A pair's decode was counted where its side was issued, by the counts then in force, and its dispatch enters none (section 6).
 Either host keeps one session table for its engine's life, so a lease's word reaches the table its claim was made in.
 On a controller the document in force at a word is the one its store's standing world holds, and a lease of a generation above it tells no stage (section 10.2).
@@ -185,6 +185,8 @@ A host builds one with the list at hand.
 One built with facts reads its workers there.
 So a host whose registry makes a generation's value under its own guard builds it behind the guard, at the list's first lending, in a once-cell of that value, and a lending reads that one cell.
 The controller's holder keeps each role's list so.
+To let a nonempty list stand (rest, drawn picks, and counted states), the host passes a `PoolRoutingSummary` over exactly its workers to `PublishedList::with_summary` or `PublishedList::stating_with_summary`; a list published with no summary is read object by object.
+The host builds those summaries with the generation, under its guard, by `PoolRoutingSummary::by_worker_type`, which blocks on nothing, so no request builds one.
 
 The fill makes the list's records.
 
@@ -272,9 +274,8 @@ So does a ring's profile on an encode side: the encode pass holds a key to the e
 A `bucket` profile on an encode side is held to a read with it.
 A scorer on a side the decision does not run, or under another binding, costs it no read.
 A stage that reads a count of a session's requests holds every binding of its document.
-The first decision behind a change of any published state asks each worker of its lists once, and a host's admission reads its workers as it did.
-A list its host published with its routing summary (`PublishedList::with_summary` or `PublishedList::stating_with_summary`) asks no worker: that decision reads the summary once.
-The summary must be the one built over that list's workers: a build with debug assertions checks its length, and no build checks more.
+Availability is read in constant time from `smg-worker`'s per-pool routing summary (`PoolRoutingSummary`), with no per-worker scan after unrelated publications, and a host's admission reads its workers as it did.
+A host must attach the summary built over that list's workers (`PublishedList::with_summary` or `PublishedList::stating_with_summary`): a build with debug assertions checks its length, and a nonempty list with no summary never stands.
 
 An encode request that states several items is read from the worker objects all the same where an encoder of its list hands a prepared input on.
 The spread takes the encoders by their count of requests under every profile, and a record written ready states no count.
@@ -283,8 +284,8 @@ A decision whose records do not rest reads no worker object's routing state eith
 The list keeps the handle of each worker's own state from its making (`Worker::runtime_state`).
 The record is written ready, and its count of requests in flight is one load of that state (`PoolRecords::counted`).
 Where no stage of the document reads a count of sessions, a write from those states over rows that stand names no worker object for its records.
-A list that holds a worker of a host's own type, or a worker under a published veto, is read object by object.
-The decision reads the process's word of published states once, ahead of its records: a state published behind that read is read by the next decision.
+A list published with no summary, holding a worker of a host's own type, or holding a worker under a published veto is read object by object.
+The decision reads the pool's routing summary once, ahead of its records: a state published behind that read is read by the next decision.
 A read of one record reads its own worker's object, as before, and asks no worker of the list.
 
 The field `engine` numbers the list's data-parallel engines: records that state one number are ranks of one engine.
@@ -652,15 +653,11 @@ Only a session key can use `session_key_keeps_overloaded_owner`.
    The request takes no turn of the whole list, as under classic.
    The rule is asked of the pick all the same, and where it refuses the pick the call decides again among the workers it took.
 
-   Over a list every worker of which publishes its state available, none of them is read for the pick of a rule that takes a third of the list's workers or more.
+   Over a list published with its routing summary every worker of which publishes its state available, none of them is read for the pick of a rule regardless of how many workers the rule takes.
    The set of the workers the rule takes is named by the list's own records, and the pick is that set's turn: the same rotation, stepped once.
-   A list with a worker that publishes a veto or no state keeps the read of each.
+   A list with no summary, or with a worker that publishes a veto or no state, keeps the read of each.
 
-   A rule of that share asks the list whether it rests: one load where no published state moved, and one question of every worker behind a state that did.
-   Behind a state that moved, a list published with its routing summary reads the summary once and asks no worker.
-   From that share on the question costs a request less than the reads it saves.
-   A rule that takes fewer asks the list nothing and reads its own workers, as before.
-   It takes no answer another decision left either: the look costs every such request, and it pays only where an answer stands.
+   Every such rule asks the list whether it rests via its O(1) routing summary, so even a narrow rule skips the pass at rest and falls back to scanning only its own workers when a veto holds.
 
    It is still one pick, and step 2 holds for it.
    Where none of the workers it takes is eligible, the request takes the full path among them.
@@ -687,7 +684,7 @@ Only a session key can use `session_key_keeps_overloaded_owner`.
    So the figure counts no worker the request cannot be sent to, as under classic, which narrows its candidates by the rule ahead of its policy.
    Such a request takes the full path.
 
-   The built-in `prefix-affinity`, `warmup-slice`, `least-load` and `resident-work` say so.
+   The built-in `prefix-affinity`, `warmup-slice`, `least-load`, `resident-work` and `session-affinity` say so.
    So does `least-cost` where it prices a worker with no report over the least cost, or ties the workers within a margin of it.
    So does `consistent-hash` under a bounded-load rule, which holds a key's owner against the mean of the requests in flight.
    So the `cache_aware`, `least_load`, `power_of_two` and `prefix_hash` presets hold such a request.
@@ -896,10 +893,9 @@ Only a session key can use `session_key_keeps_overloaded_owner`.
    For a request held to places no worker is drawn first.
    Where its profile is one that draws and its filters are one test of a worker's record, over a list of 16 workers or more, and its places are a third of the list or fewer, the records of the workers at its places are written and no other worker is read: every stage of such a profile reads one record at a time, and the pass opens with the places.
    They are written over the records the thread wrote for its last decision that read the whole list, so the first such decision of a thread, and the first behind a new snapshot of load reports, writes every worker's record.
-   The decision's two looks at the list read the records at the places alone.
+   The decision's look at the list reads the records at the places alone.
    Where a hard filter refuses every place, its rule asks whether a worker at a place is over its thresholds or doubted.
-   Under a report age limit, a decision by rank asks whether every report at a place is current.
-   A worker at no place opens no pass of that rule and sends no request to the whole pass.
+   A worker at no place opens no pass of that rule.
    A host's own filter is handed the whole list, so a profile that holds one has every record written.
    A record written on its own costs about twice a record of the whole write, so a request held to more of its list is written whole.
    For every other request held to places every worker's record is written.

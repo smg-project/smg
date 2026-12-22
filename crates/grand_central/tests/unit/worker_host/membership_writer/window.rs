@@ -1,5 +1,3 @@
-//! A model refresh keeps the row's context window. Demand facts count toward the row size limit.
-
 use std::slice;
 
 use smg_worker::worker::ConnectionMode;
@@ -36,7 +34,6 @@ pub(super) fn weight(built: &Arc<dyn Worker>) -> usize {
     found::facts(built.as_ref(), None).weight(&Registrant::Control)
 }
 
-/// Bytes of label padding needed to reach the row limit without a window.
 fn to_the_bound() -> usize {
     let last = WorkerFacts::ROW_BYTES - weight(&filled(None, 0));
     assert_eq!(weight(&filled(None, last)), WorkerFacts::ROW_BYTES);
@@ -61,14 +58,12 @@ fn a_registration_that_moves_the_window_keeps_the_workers_id() {
     check_moved_window_keeps_the_id(local_door).expect("the row and its registrations");
 }
 
-/// If the card omits the window, upsert keeps it and replacement by id clears it.
 fn check_moved_window_keeps_the_id(open: Open) -> Result<(), &'static str> {
     use MembershipWriteOutcome::{InPlace, Registered, Unmoved};
     let (_, door) = open();
     let maker = Registrant::Control;
     let row = || door.read_under(URL).ok_or("the row under the URL");
     let window = |row: &WorkerRow| row.facts.demand_facts.window;
-    // The door reads the replacement verb without comparing `first` with the current object.
     let first = carded("gold", None);
     let upsert = |tier: &str, window| {
         door.found_built(&maker, Precondition::Any, &carded(tier, window), None)
@@ -123,8 +118,6 @@ fn an_add_tried_again_over_a_row_of_another_window_is_refused() {
     check_add_again_over_another_window(local_door).expect("the ranks and their writes");
 }
 
-/// After leadership loss between ranks, a stated window conflicts with a missing or different
-/// window on rank 0. An upsert can repair either mismatch.
 fn check_add_again_over_another_window(open: Open) -> Result<(), &'static str> {
     use MembershipWriteOutcome::{InPlace, Registered, Unmoved};
     let maker = Registrant::Control;
@@ -185,7 +178,6 @@ fn a_context_window_weighs_in_a_row_at_its_bound() {
     check_demand_facts_weigh_at_the_bound(local_door);
 }
 
-/// A nondefault demand block adds 22 bytes to the row weight. The limit is inclusive.
 fn check_demand_facts_weigh_at_the_bound(open: Open) {
     use MembershipWriteOutcome::Registered;
     let last = to_the_bound();

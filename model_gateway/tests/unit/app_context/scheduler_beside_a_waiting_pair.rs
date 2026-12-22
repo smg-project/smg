@@ -1,15 +1,9 @@
-//! Even without prior validation, startup must match the refusal from
-//! `ConfigValidator::validate_scheduler_beside_a_waiting_pair` when Grand Central is on and the
-//! gateway's own flags (decode admission or a prefill cap) make a pair wait beside the priority
-//! scheduler. A loaded spec or controller address exempts the gateway from this rule.
-
 use smg_grand_central::document::PolicySpec;
 use smg_worker::identity::basic::ConnectionMode;
 
 use super::*;
 use crate::config::RoutingMode;
 
-/// Decode admission can make this gRPC pair wait by default.
 fn a_pair_that_waits_beside_both_switches() -> RouterConfig {
     RouterConfig {
         mode: RoutingMode::PrefillDecode {
@@ -64,7 +58,6 @@ fn the_starts_step_takes_a_pair_that_the_rule_passes() {
     }
 }
 
-/// Without the builder, a path may have no loaded spec. The flags still determine the policy.
 #[test]
 fn the_starts_step_refuses_the_switch_beside_a_path_that_was_never_loaded() {
     let path_alone = RouterConfig {
@@ -111,8 +104,6 @@ fn the_starts_step_refuses_a_cap_of_many_routers_in_the_regular_mode() {
     }
 }
 
-/// `--check-policy-spec` requires `--policy-spec`. `with_spec_watch` watches only a supplied
-/// spec file and checks each edit with the edited spec in place of the original.
 #[test]
 fn the_check_of_a_spec_and_of_an_edit_read_nothing_of_the_rule() {
     let presets = PolicySpec::pair_presets("round_robin", "round_robin");

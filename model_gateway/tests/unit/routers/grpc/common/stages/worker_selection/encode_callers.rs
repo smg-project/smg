@@ -1,21 +1,3 @@
-//! The cases of an encode request's caller stated to Grand Central by the
-//! encode mode's selection: a first selection off the request's input, with
-//! an item and with none, and a retry off the meta its context kept. The
-//! spec in force is checked by the gateway's own check over its own table.
-//! Under one spec, `epd` bindings give one tenant a prefill profile of its
-//! own, and the bands over `default` another. Under the other, the one
-//! reader of a tenant is the canary of the spec's one `epd` binding.
-//!
-//! One case more reads the profile an encode request names by its header,
-//! under a pair's binding that encoders register beside.
-//!
-//! The last cases hold the shapes an `epd` binding takes beside a match: a
-//! decode profile for each binding with a profile a request names, an
-//! encode profile for each binding, a shadow for each side of a binding's
-//! pair, a binding's labels, a sessions rule keyed by its own header, and
-//! a match on the estimate of a prompt's uncached tokens. Each spec is
-//! checked as the first two are, and requests are placed under it.
-
 use std::cell::Cell;
 
 use axum::http::StatusCode;
@@ -56,16 +38,6 @@ thread_local! {
     pub(super) static PAIR_CHECKS: Cell<usize> = const { Cell::new(0) };
 }
 
-/// An encode stage over one encoder, one prefill and one decode of
-/// [`MODEL`], under a spec of the `bindings` given. Each profile of `says`
-/// holds a scorer that says the profile's name, and each profile of
-/// `turns` takes turns. The bindings name a profile of `says` for one side,
-/// so a selection says which profile picked there.
-///
-/// The spec is checked as a gateway checks the one it hosts
-/// (`RouterConfig::hosted_policy`), over the table of a gateway in the
-/// encode mode whose scheduler is on (`RouterConfig::stage_table`). The
-/// spec caps every tenant at 200.
 fn stage_under(
     says: &[&'static str],
     turns: &[&str],
@@ -82,9 +54,6 @@ fn stage_under(
     stage_over(registry, "", says, turns, bindings)
 }
 
-/// [`stage_under`] over the workers of `registry`, under a spec that states
-/// `fields` ahead of its profiles: whole fields, each with the comma behind
-/// it, or nothing.
 fn stage_over(
     registry: Arc<WorkerRegistry>,
     fields: &str,
@@ -152,12 +121,6 @@ fn stage_over(
     (stage, registry, said)
 }
 
-/// [`stage_under`] a spec whose engine finds an encode request's binding by
-/// the request's caller. Its three `epd` bindings differ in their prefill
-/// profile: the requests of [`OWN_TENANT`] go to `own`, every other request
-/// in the band of `interactive` or over it to `high`, and the rest to
-/// `rest`. The check takes a tenant and a band in the `match` of an `epd`
-/// binding.
 fn encode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     let sides = |prefill: &str| {
         let profiles = format!(r#"{{"encode":"items","prefill":"{prefill}","decode":"later"}}"#);
@@ -174,12 +137,6 @@ fn encode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     stage_under(&["own", "high", "rest"], &["items", "later"], &bindings)
 }
 
-/// [`stage_under`] a spec whose one reader of a tenant is a canary. Its one
-/// `epd` binding matches by no fact of the request, and its canary takes
-/// the requests of [`OWN_TENANT`]: the binding's own prefill profile is
-/// `live`, and the canary's is `next`. The check takes a canary by
-/// `tenants` on an `epd` binding, and holds its list to the gateway's
-/// tenant keys.
 fn canary_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     let binding = format!(
         r#"{{"match":{{"model":"*"}},"plan":"epd",
@@ -190,10 +147,6 @@ fn canary_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     stage_under(&["live", "next"], &["items", "later", "after"], &binding)
 }
 
-/// A generate request's context for [`MODEL`], of the caller `tenant` in
-/// the class `class`. Where `pictured`, it carries an image: the engine's
-/// encode pass places an encoder for it. With none the request is its pair
-/// alone.
 fn encode_ctx(
     registry: &Arc<WorkerRegistry>,
     tenant: Option<&str>,
@@ -209,7 +162,6 @@ fn encode_ctx(
     ctx
 }
 
-/// How many encoders the selection of `ctx` names.
 fn encoders_of(ctx: &RequestContext) -> usize {
     match ctx.state.workers.as_ref().expect("a selection") {
         WorkerSelection::Disaggregated {
@@ -406,12 +358,6 @@ async fn an_encode_overload_refusal_reaches_the_client_and_counts_once() {
     }
 }
 
-/// An encode request's first selection states the request's caller off its
-/// input, with an image and with none: the tenant's own profile takes the
-/// requests of its tenant and no other's, and the bands' profile another
-/// tenant's request in a band over `default`. A request whose input holds
-/// no tenant meta still matches by its priority header. A request that
-/// carries an image gets an encoder.
 #[tokio::test]
 async fn an_encode_requests_first_selection_is_decided_by_the_binding_its_caller_names() {
     let (stage, registry, said) = encode_stage();
@@ -433,12 +379,6 @@ async fn an_encode_requests_first_selection_is_decided_by_the_binding_its_caller
     }
 }
 
-/// An encode request's retry selects its pair alone, and holds the request
-/// no more. Its retained meta and headers reach the engine, so the
-/// binding its caller names decides each retry as it decided the first
-/// attempt. The caller is read where the retry is made, as a pair's retry
-/// reads it: a retry whose meta names another tenant goes by that tenant's
-/// binding.
 #[tokio::test]
 async fn an_encode_requests_retry_is_decided_by_the_binding_its_caller_names() {
     let (stage, registry, said) = encode_stage();
@@ -472,15 +412,6 @@ async fn an_encode_requests_retry_is_decided_by_the_binding_its_caller_names() {
     }
 }
 
-/// An encode request is placed under its binding's canary by `tenants`,
-/// under a spec whose one reader of a tenant is that canary: the mode
-/// states the request's tenant there too. The canary's profile picks the
-/// prefill of a request of the listed tenant, and the binding's own picks
-/// every other request's and that of a request that states no caller, with
-/// an image and with none. A retry selects its pair alone and states the
-/// caller again off the meta its context kept: it is the canary's where
-/// that meta names the listed tenant, and the binding's own where it names
-/// another.
 #[tokio::test]
 async fn an_encode_request_is_placed_by_its_bindings_canary_by_tenants() {
     let (stage, registry, said) = canary_stage();
@@ -512,9 +443,6 @@ async fn an_encode_request_is_placed_by_its_bindings_canary_by_tenants() {
     }
 }
 
-/// What `stage` answers a request with an image that names the profile
-/// `name` by its header, and one that names none: the refusal's status and
-/// its code. No such refusal bears a retry hint.
 async fn refused_naming(
     stage: &WorkerSelectionStage,
     registry: &Arc<WorkerRegistry>,
@@ -532,12 +460,6 @@ async fn refused_naming(
     (answer.status(), code.to_owned())
 }
 
-/// An encode request that names a profile its binding cannot take is
-/// answered the 400 of a declined name, with no retry hint. A spec written
-/// by hand may bind a model a pair's plan that says `override: allowed`
-/// while encoders register for it. The engine reads the name ahead of the
-/// plan: a request that names a profile of the binding, or none, is refused
-/// for the plan it lacks.
 #[tokio::test]
 async fn an_encode_request_that_names_no_profile_of_its_binding_is_answered_400() {
     let binding = r#"{"match":{"model":"*"},"plan":"pd-pair",
@@ -553,13 +475,6 @@ async fn an_encode_request_that_names_no_profile_of_its_binding_is_answered_400(
     assert_eq!(declined, (StatusCode::BAD_REQUEST, unknown));
 }
 
-/// [`stage_under`] a spec whose two `epd` bindings name a decode profile
-/// each: the pairs of [`OWN_TENANT`] are decoded by `own`, and every other
-/// request's by `rest`. Both name the prefill profile `first`. The tenant's
-/// binding lets a request name its profile, and `named` is the profile no
-/// binding names. Each of the four says its name. The check takes a decode
-/// profile for each `epd` binding beside a match, and `override: allowed`
-/// on one of them.
 fn decode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     let sides = |decode: &str, named: &str| {
         let profiles = format!(r#"{{"encode":"items","prefill":"first","decode":"{decode}"}}"#);
@@ -574,10 +489,6 @@ fn decode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     stage_under(&["first", "own", "rest", "named"], &["items"], &bindings)
 }
 
-/// [`stage_under`] a spec whose two `epd` bindings name an encode profile
-/// each: the items of [`OWN_TENANT`]'s requests are placed by `own`, and
-/// every other request's by `rest`. Each says its name. The check takes an
-/// encode profile for each `epd` binding beside a match.
 fn items_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     let sides = |encode: &str| {
         let profiles = format!(r#"{{"encode":"{encode}","prefill":"first","decode":"later"}}"#);
@@ -592,14 +503,6 @@ fn items_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     stage_under(&["own", "rest"], &["first", "later"], &bindings)
 }
 
-/// Under `epd` the bindings one model's requests can take name a decode
-/// profile each. An encode request's pair is decoded by the profile of the
-/// binding its caller names, with an image and with none, behind the prefill
-/// profile both bindings name. A request that names a profile on the binding
-/// that allows it is decided by that profile on both sides of its pair:
-/// neither profile of the binding is asked. The other binding allows no
-/// name: a request that names the profile there is placed as its request
-/// that names none is.
 #[tokio::test]
 async fn an_encode_requests_pair_is_decoded_by_the_profile_of_the_binding_its_caller_names() {
     let (stage, registry, said) = decode_stage();
@@ -627,10 +530,6 @@ async fn an_encode_requests_pair_is_decoded_by_the_profile_of_the_binding_its_ca
     }
 }
 
-/// Under `epd` the bindings one model's requests can take name an encode
-/// profile each. An encode request's item is placed by the encode profile of
-/// the binding its caller names. A request that carries no item asks no
-/// encode profile: its pair alone is placed, by profiles that say nothing.
 #[tokio::test]
 async fn an_encode_requests_item_is_placed_by_the_encode_profile_of_the_binding_its_caller_names() {
     let (stage, registry, said) = items_stage();
@@ -651,11 +550,6 @@ async fn an_encode_requests_item_is_placed_by_the_encode_profile_of_the_binding_
     }
 }
 
-/// [`stage_under`] a spec whose two `epd` bindings split a model's requests
-/// by their caller: the requests of [`OWN_TENANT`] take the first, and
-/// every other request the second. `named` says which of the two names a
-/// shadow for each side of its pair, the first then the second. Every
-/// profile takes turns.
 fn shadowed_stage(named: [bool; 2]) -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let sides = |named: bool| {
         let shadow = r#","shadow":{"prefill":"twin","decode":"twin"}"#;
@@ -674,12 +568,6 @@ fn shadowed_stage(named: [bool; 2]) -> (WorkerSelectionStage, Arc<WorkerRegistry
     (stage, registry)
 }
 
-/// Beside a match, the pair of an encode request asks the shadows of the
-/// binding its request takes, through the stage, with an image and with
-/// none. Each word is counted under that binding's place: where both
-/// bindings name a shadow for each side, the two count apart. A request of
-/// a binding that names none asks none, whichever of the two names them.
-/// No side's shadow is counted as skipped.
 #[tokio::test]
 async fn an_encode_requests_shadows_beside_a_match_are_counted_under_its_own_binding() {
     let rows = [
@@ -707,19 +595,12 @@ async fn an_encode_requests_shadows_beside_a_match_are_counted_under_its_own_bin
     }
 }
 
-/// The encoder, the prefill and the decode of [`gold_stage`] that carry
-/// the label `tier=gold`, by their addresses.
 const GOLD: [&str; 3] = [
     "grpc://127.0.0.1:9171",
     "grpc://127.0.0.1:9173",
     "grpc://127.0.0.1:9174",
 ];
 
-/// [`stage_over`] two encoders, two prefills and two decodes of [`MODEL`],
-/// each fit for an EPD set, where the workers of [`GOLD`] carry the label
-/// `tier=gold`. The spec's two `epd` bindings list labels of their own: a
-/// request of [`OWN_TENANT`] is held to the workers that carry the label,
-/// and every other request to none. Every profile takes turns.
 fn gold_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let registry = ec_registry(
         MODEL,
@@ -748,8 +629,6 @@ fn gold_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     (stage, registry)
 }
 
-/// The encoder, the prefill and the decode that the selection of `ctx`
-/// names for a request of one item, by their addresses.
 fn placed_of(ctx: &RequestContext) -> [String; 3] {
     let WorkerSelection::Disaggregated {
         encode_assignments: Some(encoders),
@@ -767,12 +646,6 @@ fn placed_of(ctx: &RequestContext) -> [String; 3] {
     [encoder.worker.url(), prefill, decode].map(str::to_owned)
 }
 
-/// Under `epd` a fact of the request chooses the labels an encode request
-/// is held to: those of the binding its caller names. A request of the
-/// tenant is placed on the encoder, the prefill and the decode that carry
-/// the label at every turn, though the other worker of each role is as
-/// free. Another request's binding lists no label: its items, its prefills
-/// and its decodes take both workers of their role in turn.
 #[tokio::test]
 async fn an_encode_request_is_held_to_the_labels_of_its_own_binding() {
     let (stage, registry) = gold_stage();
@@ -796,10 +669,6 @@ async fn an_encode_request_is_held_to_the_labels_of_its_own_binding() {
     }
 }
 
-/// [`stage_over`] two encoders, two prefills and two decodes of [`MODEL`],
-/// each fit for an EPD set. The sessions rule for requests of
-/// [`OWN_TENANT`] reads `x-talk`. The rule for other requests reads
-/// `x-chat`. Each rule pins its key. Every profile takes turns.
 fn keyed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let registry = ec_registry(
         MODEL,
@@ -820,21 +689,16 @@ fn keyed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     };
     let bindings = format!(
         r#"{{"match":{{"model":"*","tenant":"{OWN_TENANT}"}},{own}}},
-           {{"match":{{"model":"*"}},{rest}}}"#,
+           {{"match":{{"model":"*"}},"plan":"epd","profile":{{"encode":"items","prefill":"first","decode":"later"}}}}"#,
         own = sides("talk"),
-        rest = sides("chat"),
     );
-    let fields = r#""view":{"headers":["x-talk","x-chat"]},
-        "sessions":{"talk":{"sticky_header":"x-talk","inflight_cap":65535},
-                    "chat":{"sticky_header":"x-chat","inflight_cap":65535}},"#;
+    let fields = r#""view":{"headers":["x-talk","x-chat"],"routing_key":{"sources":[{"header":"x-talk"}]}},
+        "sessions":{"talk":{"inflight_cap":65535}},"#;
     let turns = ["items", "first", "later"];
     let (stage, registry, _) = stage_over(registry, fields, &[], &turns, &bindings);
     (stage, registry)
 }
 
-/// The encoder, the prefill and the decode that four requests of `tenant`
-/// take, one after another, each of one item. Every request carries `value`
-/// under the header `kept`, and a value of its own under `varied`.
 async fn placed_four(
     stage: &WorkerSelectionStage,
     registry: &Arc<WorkerRegistry>,
@@ -856,15 +720,6 @@ async fn placed_four(
     placed
 }
 
-/// The stage reads the key from the sessions rule of the binding that
-/// takes the encode request. A tenant's four requests carry one value
-/// under `x-talk` and four under `x-chat`. The key is the first header's,
-/// so the rule's pins hold them to the pair their first one took. Another
-/// caller's four requests are keyed by
-/// `x-chat` so, whatever they carry under `x-talk`. Four requests that
-/// carry four values under their own binding's header are four keys: their
-/// prefills and their decodes come in turn. The key places no item: the
-/// encoders of every four come in turn.
 #[tokio::test]
 async fn an_encode_requests_pair_follows_the_key_of_its_own_binding() {
     let (stage, registry) = keyed_stage();
@@ -874,44 +729,66 @@ async fn an_encode_requests_pair_follows_the_key_of_its_own_binding() {
         took.dedup();
         took.len()
     };
-    let callers = [
-        (OWN_TENANT, "x-talk", "x-chat"),
-        ("auth:other", "x-chat", "x-talk"),
-    ];
-    for (tenant, own, other) in callers {
-        // One key under the binding's own header: one pair, by its pins.
-        let key = if own == "x-talk" { "talk-1" } else { "chat-1" };
-        let pinned = placed_four(&stage, &registry, tenant, (own, key), other).await;
-        assert_eq!(taken(&pinned, 1), 1, "{tenant}, the prefills: {pinned:?}");
-        assert_eq!(taken(&pinned, 2), 1, "{tenant}, the decodes: {pinned:?}");
-        assert_eq!(taken(&pinned, 0), 2, "{tenant}, the encoders: {pinned:?}");
-        // Four keys under it: each is its key's first, placed in turn.
-        let fresh = if own == "x-talk" { "talk-2" } else { "chat-2" };
-        let turned = placed_four(&stage, &registry, tenant, (other, fresh), own).await;
-        assert_eq!(taken(&turned, 1), 2, "{tenant}, four keys: {turned:?}");
-        assert_eq!(taken(&turned, 2), 2, "{tenant}, four keys: {turned:?}");
-    }
+    let pinned = placed_four(
+        &stage,
+        &registry,
+        OWN_TENANT,
+        ("x-talk", "talk-1"),
+        "x-chat",
+    )
+    .await;
+    assert_eq!(
+        taken(&pinned, 1),
+        1,
+        "{OWN_TENANT}, the prefills: {pinned:?}"
+    );
+    assert_eq!(
+        taken(&pinned, 2),
+        1,
+        "{OWN_TENANT}, the decodes: {pinned:?}"
+    );
+    assert_eq!(
+        taken(&pinned, 0),
+        2,
+        "{OWN_TENANT}, the encoders: {pinned:?}"
+    );
+    let turned = placed_four(
+        &stage,
+        &registry,
+        OWN_TENANT,
+        ("x-chat", "talk-2"),
+        "x-talk",
+    )
+    .await;
+    assert_eq!(taken(&turned, 1), 2, "{OWN_TENANT}, four keys: {turned:?}");
+    assert_eq!(taken(&turned, 2), 2, "{OWN_TENANT}, four keys: {turned:?}");
+    let unruled = placed_four(
+        &stage,
+        &registry,
+        "auth:other",
+        ("x-talk", "talk-1"),
+        "x-chat",
+    )
+    .await;
+    assert_eq!(
+        taken(&unruled, 1),
+        2,
+        "auth:other, unruled prefills: {unruled:?}"
+    );
+    assert_eq!(
+        taken(&unruled, 2),
+        2,
+        "auth:other, unruled decodes: {unruled:?}"
+    );
 }
 
-/// The addresses of the encoder, of the second prefill and of the first
-/// decode that [`estimating_stage`] places an encode request over. The
-/// stage checks that each is such a worker of its fleet.
 const ENCODER: &str = "grpc://127.0.0.1:9190";
 const PREFILL: &str = "grpc://127.0.0.1:9192";
 const DECODE: &str = "grpc://127.0.0.1:9193";
 
-/// [`stage_over`] one encoder, two prefills and two decodes of [`MODEL`],
-/// each fit for an EPD set, under a spec whose two `epd` bindings are told
-/// apart by the estimate of a prompt's uncached tokens. A request
-/// estimated at [`BOUND`] tokens or more takes the first binding, whose
-/// prefill profile says `cold`. Every other request takes the second,
-/// whose prefill profile says `warm`. The check takes the estimate in the
-/// `match` of an `epd` binding. [`ENCODER`], [`PREFILL`] and [`DECODE`]
-/// are each a worker of the fleet in that role: a store at another address
-/// reaches no worker, and a step that shows a block is not read would then
-/// pass in silence. The stage's engine is handed the model's index by
-/// [`index_handed_to`], and the index is handed back with what the two
-/// profiles said.
+/// [`ENCODER`], [`PREFILL`] and [`DECODE`] are each a worker of the fleet in that role: a store at
+/// another address reaches no worker, and a step that shows a block is not read would pass in
+/// silence.
 fn estimating_stage() -> (
     WorkerSelectionStage,
     Arc<WorkerRegistry>,
@@ -955,9 +832,6 @@ fn estimating_stage() -> (
     (stage, registry, said, index)
 }
 
-/// The prefill profile that decides one encode request of `tokens` token
-/// ids. Where `pictured` the request carries an image, and one encoder is
-/// placed for it. With none the request is its pair alone.
 async fn decided_by(
     stage: &WorkerSelectionStage,
     registry: &Arc<WorkerRegistry>,
@@ -974,28 +848,11 @@ async fn decided_by(
     said_since(said)
 }
 
-/// The estimate of a prompt's uncached tokens chooses an encode request's
-/// binding, through the stage: for a request that carries an image, and
-/// for one that is its pair alone. The engine reads the estimate off the
-/// workers' cache events, over the request's prefills. While no prefill
-/// holds a block a prompt is estimated whole: a request at the bound takes
-/// the first binding, and a shorter one the second. Then the events of the
-/// encoder and of a decode store the prompt's first two blocks, and a
-/// prefill's events store the first one. The estimate is what lies past
-/// the prefill's block: the request at the bound takes the second binding.
-/// The engine reads a list's holders off a table that stands for a second,
-/// so that request is asked again until the prefill's block is read: the
-/// table then stands behind every store. A request one block longer still
-/// takes the first binding, as two blocks lie past the prefill's one. One
-/// block alone lies past the two that the encoder and the decode hold, so
-/// what they hold is not read. A wait that runs out says the request's
-/// last reading.
 #[tokio::test]
 async fn an_encode_request_takes_the_binding_its_estimated_uncached_tokens_name() {
     let (stage, registry, said, index) = estimating_stage();
     let decided = |tokens, pictured| decided_by(&stage, &registry, &said, (tokens, pictured));
     for pictured in [true, false] {
-        // No prefill holds a block: a prompt is estimated whole.
         let shape = format!("no block is held, an image: {pictured}");
         assert_eq!(decided(BOUND, pictured).await, ["cold"], "{shape}");
         assert_eq!(decided(BOUND - 1, pictured).await, ["warm"], "{shape}");
@@ -1027,4 +884,71 @@ async fn an_encode_request_takes_the_binding_its_estimated_uncached_tokens_name(
         let under = decided(BOUND + BLOCK - 1, pictured).await;
         assert_eq!(under, ["warm"], "under the bound, {shape}");
     }
+}
+
+#[test]
+fn an_encode_overload_refusal_uses_the_encode_profiles_refusal_block() {
+    let registry = ec_registry(
+        MODEL,
+        &[
+            (9170, WorkerType::Encode, "ECCPUConnector"),
+            (9171, WorkerType::Prefill, "ECCPUConnector"),
+            (9172, WorkerType::Decode, "ECCPUConnector"),
+        ],
+    );
+    let spec: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "enc": {
+                "filter": ["healthy", {
+                    "has-capacity": {
+                        "refuse_when_all_overloaded": true,
+                        "refusal": { "status": 521, "headers": { "x-side": "encode" } }
+                    }
+                }],
+                "pick": "round-robin"
+            },
+            "pair": {
+                "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                "pick": "round-robin"
+            }
+        },
+        "bindings": [{ "plan": "epd", "profile": { "encode": "enc", "prefill": "pair", "decode": "pair" } }]
+    }))
+    .expect("an encode policy");
+    let config = RouterConfig::default();
+    let stages = config.stage_table(None);
+    let applied = config
+        .hosted_policy(&spec, &stages)
+        .expect("gateway validates encode refusal block");
+    let policies = PolicyRegistry::for_engine(
+        PolicyConfig::RoundRobin,
+        RoutingKeyOverrideConfig::default(),
+    );
+    engine_on(&policies, applied);
+    let stage = WorkerSelectionStage::new(
+        Arc::clone(&registry),
+        Arc::new(policies),
+        WorkerSelectionMode::EncodePrefillDecode,
+        None,
+    );
+    let encoder = worker_at(&registry, 9170);
+    assert!(registry.set_worker_overloaded(&encoder, true));
+    let Err(EpdSelectionFailure::Placement(failure)) = stage.select_encode_prefill_decode_workers(
+        MODEL,
+        PlacementInputs::default(),
+        &[vec![1]],
+        tests::one_image(false),
+        None,
+    ) else {
+        panic!("expected encode overload failure");
+    };
+    let answer = stage.pair_failure(MODEL, *failure);
+    assert_eq!(answer.status(), StatusCode::from_u16(521).unwrap());
+    assert_eq!(answer.headers()["x-side"], "encode");
+    assert_eq!(
+        error::extract_error_code_from_response(&answer),
+        overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE
+    );
 }

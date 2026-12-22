@@ -1,14 +1,8 @@
-//! What one block costs the KV relay's engine-hash check: the engines' block
-//! hashes reproduced for one full block, chained on a parent and at a chain's
-//! head, so a change to the encoding or the hashing reads in nanoseconds per
-//! block beside its allocation pin.
-
 use std::hint::black_box;
 
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use engine_servicer::engine_hash::{sglang_page, vllm_block};
 
-/// A full block of a common size, token ids in the two-byte range.
 const BLOCK_SIZE: usize = 16;
 
 fn benches(c: &mut Criterion) {

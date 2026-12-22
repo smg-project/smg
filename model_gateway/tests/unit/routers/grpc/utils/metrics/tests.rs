@@ -5,12 +5,10 @@ use crate::routers::error::error_type_for_status;
 fn a_429_counts_as_the_rate_limit_error_the_client_reads() {
     let status = StatusCode::TOO_MANY_REQUESTS;
     assert_eq!(error_type_from_status(status), "rate_limit_error");
-    // The label the counter carries is the type the error body carries.
     assert_eq!(
         error_type_from_status(status),
         error_type_for_status(status)
     );
-    // The rest of the map stands.
     for (status, error_type) in [
         (StatusCode::BAD_REQUEST, "validation_error"),
         (StatusCode::NOT_FOUND, "no_workers"),
@@ -47,9 +45,6 @@ fn a_refusal_block_changes_the_status_but_keeps_the_admission_metrics() {
     }
 }
 
-/// A worker's report that the engine could not continue the request under
-/// its constraint counts as `constraint_error`, under the code the client
-/// reads; a 422 of another making keeps the status's class.
 #[test]
 fn a_constraint_failure_counts_as_a_constraint_error() {
     use smg_grpc_client::constraint_failed_status;
@@ -65,11 +60,7 @@ fn a_constraint_failure_counts_as_a_constraint_error() {
     assert_eq!(error_type_for_response(&other), "internal_error");
 }
 
-/// A failure of the request's media counts as the request's error on both
-/// paths that answer it before any stream exists, the router's media
-/// pipeline and a worker's report, whichever status the client reads: the
-/// host's trouble (a 502) as much as the reference the request got wrong
-/// (a 400); a 502 of another making keeps the status's class.
+/// A 502 of another making keeps the status's class.
 #[test]
 fn a_failure_of_the_requests_media_counts_as_the_requests_error_whatever_its_status() {
     use std::time::Duration;
@@ -81,7 +72,6 @@ fn a_failure_of_the_requests_media_counts_as_the_requests_error_whatever_its_sta
         grpc::{multimodal::processing_failed_response, utils::tonic_ext::TonicStatusExt},
     };
 
-    // The router's own pipeline: the host's trouble and the request's fault.
     for (media, status) in [
         (
             MediaConnectorError::Timeout {
@@ -101,25 +91,16 @@ fn a_failure_of_the_requests_media_counts_as_the_requests_error_whatever_its_sta
         assert_eq!(response.status(), status);
         assert_eq!(error_type_for_response(&response), "validation_error");
     }
-    // A worker's report, in the pre-trailer form: answered a 502, counted
-    // as the request's.
     let report = tonic::Status::unavailable(
         "media fetch of https://media.example/a.png timed out after 10s",
     );
     let response = report.to_http_error(report.media_code().as_str(), report.message().into());
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
     assert_eq!(error_type_for_response(&response), "validation_error");
-    // A 502 of another making keeps the status's class.
     let other = error::bad_gateway("upstream_failed", "the worker's connection reset");
     assert_eq!(error_type_for_response(&other), "backend_error");
 }
 
-/// The reason behind a response's class: the status's own reason when
-/// the response was made of a worker's status; else the gateway's code
-/// (its refusals, the HTTP router's upstream-call codes, an answer it
-/// could not read); else the status, read as a relayed worker's answer
-/// when the response carries no gateway code and as the gateway's own
-/// when it does.
 #[test]
 fn a_response_names_the_reason_behind_its_class() {
     use metrics_labels::*;
@@ -135,7 +116,6 @@ fn a_response_names_the_reason_behind_its_class() {
         },
     };
 
-    // A worker's status, whatever code the answer is minted under.
     let from_status = |status: tonic::Status| {
         status.to_http_error("start_generation_failed", "failed".to_string())
     };
@@ -170,7 +150,6 @@ fn a_response_names_the_reason_behind_its_class() {
             extract_error_code_from_response(&response)
         );
     }
-    // The gateway's own refusals, by their code.
     for (response, reason) in [
         (
             placement::no_available_workers("every worker is down"),
@@ -197,10 +176,7 @@ fn a_response_names_the_reason_behind_its_class() {
             error::service_unavailable(SELECTION_QUEUE_TIMEOUT_ERROR_CODE, "waited too long"),
             REASON_SELECTION_QUEUE_TIMEOUT,
         ),
-        // The prefill admission queue's own bound is a wait of the
-        // gateway's, not a worker's pushback (its 429 alone would say so).
         (prefill_queue_timeout(), REASON_SELECTION_QUEUE_TIMEOUT),
-        // The gateway's other 429s are sheds of its own budgets and caps.
         (
             error::too_many_requests("multimodal_inflight_budget", "busy"),
             REASON_OVERLOAD_SHED,
@@ -216,9 +192,8 @@ fn a_response_names_the_reason_behind_its_class() {
             error::service_unavailable("no_compatible_pd_pair", "no pair"),
             REASON_NO_CAPABLE_WORKER,
         ),
-        // A spec that binds no plan of the request's kind is a
-        // configuration verdict too: its 501 alone would read as the
-        // gateway's own processing.
+        // A spec that binds no plan of the request's kind is a configuration verdict too: its 501
+        // alone would read as the gateway's own processing.
         (
             placement::no_plan_bound("m", "pair"),
             REASON_NO_CAPABLE_WORKER,
@@ -231,9 +206,6 @@ fn a_response_names_the_reason_behind_its_class() {
             error::bad_gateway("call_upstream_connection_failed", "refused"),
             REASON_TRANSPORT_DISCONNECT,
         ),
-        // The client files a reset or a close before the head as a
-        // request fault, and a body cut short as a body fault: both are
-        // the worker's connection failing under the call.
         (
             error::bad_gateway("call_upstream_request_error", "reset"),
             REASON_TRANSPORT_DISCONNECT,
@@ -242,9 +214,6 @@ fn a_response_names_the_reason_behind_its_class() {
             error::internal_error("call_upstream_body_error", "cut"),
             REASON_TRANSPORT_DISCONNECT,
         ),
-        // The capped read of a buffered answer: a body that ended before
-        // it was whole is the connection's fault, one over the limit the
-        // answer's.
         (
             error::bad_gateway("read_response_body_failed", "cut"),
             REASON_TRANSPORT_DISCONNECT,
@@ -261,12 +230,10 @@ fn a_response_names_the_reason_behind_its_class() {
             error::internal_error("call_upstream_decode_error", "garbled"),
             REASON_BAD_RESPONSE,
         ),
-        // The client's own fault building the request stays the gateway's.
         (
             error::internal_error("call_upstream_builder_error", "bad url"),
             REASON_INTERNAL,
         ),
-        // The gateway's other codes: by the status's side of the fault.
         (
             error::bad_request("invalid_request", "bad"),
             REASON_INVALID_REQUEST,
@@ -279,8 +246,6 @@ fn a_response_names_the_reason_behind_its_class() {
             error::internal_error("no_response_produced", "none"),
             REASON_INTERNAL,
         ),
-        // A decision Grand Central itself failed is the gateway's own
-        // processing: its code has no arm, and its 500 says so.
         (placement::decision_failed("m"), REASON_INTERNAL),
         (
             error::service_unavailable("tokenizer_not_ready", "loading"),
@@ -294,8 +259,6 @@ fn a_response_names_the_reason_behind_its_class() {
             extract_error_code_from_response(&response)
         );
     }
-    // A worker's answer relayed as it came carries no gateway code: the
-    // status is the worker's.
     for (status, reason) in [
         (StatusCode::INTERNAL_SERVER_ERROR, REASON_ENGINE_INTERNAL),
         (StatusCode::BAD_GATEWAY, REASON_TRANSPORT_DISCONNECT),
@@ -310,7 +273,6 @@ fn a_response_names_the_reason_behind_its_class() {
     }
 }
 
-/// Capacity refusals count as unavailable without changing the client-visible type.
 #[test]
 fn a_gateway_capacity_refusal_counts_as_unavailable() {
     use crate::routers::{
@@ -333,7 +295,6 @@ fn a_gateway_capacity_refusal_counts_as_unavailable() {
             "the client reads the status's type, as before"
         );
     }
-    // A worker's answers keep their classes, by status.
     for (response, error_type) in [
         (
             error::service_unavailable("engine_unavailable", "the worker is overloaded"),
@@ -360,7 +321,6 @@ fn a_gateway_capacity_refusal_counts_as_unavailable() {
             extract_error_code_from_response(&response)
         );
     }
-    // Waiting cannot fix an unbound plan, a failed decision or an oversized request.
     for (response, error_type) in [
         (
             placement::no_plan_bound("m", "single-request"),
@@ -379,4 +339,188 @@ fn a_gateway_capacity_refusal_counts_as_unavailable() {
             extract_error_code_from_response(&response)
         );
     }
+}
+
+#[test]
+fn route_to_endpoint_maps_embeddings_and_classify_routes() {
+    for (route, expected) in [
+        ("/v1/chat/completions", metrics_labels::ENDPOINT_CHAT),
+        ("/generate", metrics_labels::ENDPOINT_GENERATE),
+        ("/v1/completions", metrics_labels::ENDPOINT_COMPLETIONS),
+        ("/v1/rerank", metrics_labels::ENDPOINT_RERANK),
+        ("/v1/embeddings", metrics_labels::ENDPOINT_EMBEDDINGS),
+        ("/v1/classify", metrics_labels::ENDPOINT_CLASSIFY),
+        ("/v1/responses", metrics_labels::ENDPOINT_RESPONSES),
+        ("/v1/decisions", metrics_labels::ENDPOINT_DECISIONS),
+        ("/v1/systemone", metrics_labels::ENDPOINT_SYSTEMONE),
+        ("/v1/messages", metrics_labels::ENDPOINT_MESSAGES),
+        ("/v1/interactions", metrics_labels::ENDPOINT_INTERACTIONS),
+        (
+            "/v1/audio/transcriptions",
+            metrics_labels::ENDPOINT_AUDIO_TRANSCRIPTIONS,
+        ),
+        ("/v1/unknown", "other"),
+    ] {
+        assert_eq!(route_to_endpoint(route), expected, "{route}");
+    }
+}
+
+#[tokio::test]
+async fn http_router_records_embeddings_and_classify_endpoint_labels() {
+    use std::{future::Future, sync::Arc};
+
+    use openai_protocol::{classify::ClassifyRequest, embedding::EmbeddingRequest};
+    use smg_external_router::metrics::handles::force_on_this_thread;
+    use smg_worker::settings::RetryConfig;
+
+    use crate::{
+        app_context::testing::app_context_for_tests,
+        config::types::{PolicyConfig, RouterConfig},
+        routers::{
+            common::placement::tests::{http_registry, MODEL},
+            router::Router,
+            RouterTrait, TenantRequestMeta,
+        },
+        tenant::TenantKey,
+    };
+
+    struct RestoreHandles;
+    impl Drop for RestoreHandles {
+        fn drop(&mut self) {
+            force_on_this_thread(None);
+        }
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the loopback stub serves for the length of the test"
+    )]
+    async fn stub_worker(status: StatusCode) -> String {
+        let app = axum::Router::new().fallback(move || async move { (status, "{}") });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port");
+        let address = listener.local_addr().expect("the port's address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{address}")
+    }
+
+    async fn record_metrics<T>(work: impl Future<Output = T>) -> (T, String) {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let mut work = std::pin::pin!(work);
+        let polled = std::future::poll_fn(|cx| {
+            let _restore = RestoreHandles;
+            force_on_this_thread(Some(false));
+            ::metrics::with_local_recorder(&recorder, || Future::poll(work.as_mut(), cx))
+        });
+        let output = polled.await;
+        (output, handle.render())
+    }
+
+    fn has_series(rendered: &str, family: &str, labels: &[&str], value: &str) -> bool {
+        let prefix = format!("{family}{{");
+        let suffix = format!(" {value}");
+        rendered.lines().any(|line| {
+            line.starts_with(&prefix)
+                && labels.iter().all(|label| line.contains(label))
+                && line.ends_with(&suffix)
+        })
+    }
+
+    let ok_url = stub_worker(StatusCode::OK).await;
+    let config = RouterConfig {
+        policy: PolicyConfig::RoundRobin,
+        retry: RetryConfig {
+            max_retries: 2,
+            initial_backoff_ms: 1,
+            max_backoff_ms: 1,
+            backoff_multiplier: 1.0,
+            jitter_factor: 0.0,
+        },
+        ..RouterConfig::default()
+    };
+    let ok_app = app_context_for_tests(config.clone(), Arc::new(http_registry(&[ok_url.as_str()])));
+    let ok_router = Router::new(&ok_app).await.expect("the HTTP router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("metrics-test"));
+    let embed_req = || -> EmbeddingRequest {
+        serde_json::from_value(serde_json::json!({"model": MODEL, "input": "hello"}))
+            .expect("an embedding request")
+    };
+    let classify_req = || -> ClassifyRequest {
+        serde_json::from_value(serde_json::json!({"model": MODEL, "input": "hello"}))
+            .expect("a classify request")
+    };
+
+    let ((embed_res, classify_res), ok_rendered) = record_metrics(async {
+        let embed = ok_router
+            .route_embeddings(None, &tenant, embed_req(), MODEL)
+            .await;
+        let classify = ok_router
+            .route_classify(None, &tenant, classify_req(), MODEL)
+            .await;
+        (embed, classify)
+    })
+    .await;
+    assert_eq!(embed_res.status(), StatusCode::OK);
+    assert_eq!(classify_res.status(), StatusCode::OK);
+
+    for endpoint in ["embeddings", "classify"] {
+        let label = format!("endpoint=\"{endpoint}\"");
+        assert!(
+            has_series(&ok_rendered, "smg_router_requests_total", &[&label], "1"),
+            "missing smg_router_requests_total with {label}:\n{ok_rendered}"
+        );
+        assert!(
+            has_series(
+                &ok_rendered,
+                "smg_router_request_duration_seconds_count",
+                &[&label],
+                "1"
+            ),
+            "missing smg_router_request_duration_seconds_count with {label}:\n{ok_rendered}"
+        );
+    }
+    assert!(
+        !ok_rendered.contains("endpoint=\"other\""),
+        "unexpected endpoint=\"other\" on success:\n{ok_rendered}"
+    );
+
+    let fail_url = stub_worker(StatusCode::SERVICE_UNAVAILABLE).await;
+    let fail_app = app_context_for_tests(config, Arc::new(http_registry(&[fail_url.as_str()])));
+    let fail_router = Router::new(&fail_app).await.expect("the HTTP router");
+
+    let ((embed_err, classify_err), fail_rendered) = record_metrics(async {
+        let embed = fail_router
+            .route_embeddings(None, &tenant, embed_req(), MODEL)
+            .await;
+        let classify = fail_router
+            .route_classify(None, &tenant, classify_req(), MODEL)
+            .await;
+        (embed, classify)
+    })
+    .await;
+    assert_eq!(embed_err.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(classify_err.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    for endpoint in ["embeddings", "classify"] {
+        let label = format!("endpoint=\"{endpoint}\"");
+        for family in [
+            "smg_router_requests_total",
+            "smg_router_request_errors_total",
+            "smg_worker_retries_total",
+            "smg_worker_retries_exhausted_total",
+        ] {
+            assert!(
+                has_series(&fail_rendered, family, &[&label], "1"),
+                "missing {family} with {label}:\n{fail_rendered}"
+            );
+        }
+    }
+    assert!(
+        !fail_rendered.contains("endpoint=\"other\""),
+        "unexpected endpoint=\"other\" on retryable failure:\n{fail_rendered}"
+    );
 }

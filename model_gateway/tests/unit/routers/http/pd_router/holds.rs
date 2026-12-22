@@ -1,23 +1,24 @@
-//! Here a token count is a single request to the prefill pool. Pairs also face prefill
-//! admission. Neither request states a band. Engine upkeep grants a turn after the preceding
-//! request ends. Cases that reach servers use real time. Hold timeouts need no listeners.
-
 use std::time::Duration;
 
 use serde_json::json;
 
 use super::{
-    tests::{create_test_pd_router, register_fleet, spawn_recording_stub, Shape, PENDING_ANSWER},
+    tests::{
+        create_test_pd_router, register_fleet, spawn_recording_stub, spawn_stub, Shape,
+        PENDING_ANSWER,
+    },
     *,
 };
 use crate::{
-    routers::common::placement::{hold::holding_engine, HOLD_TIMEOUT_CODE},
+    routers::common::placement::{
+        hold::{engine_under, holding_engine, in_flight_spec, until},
+        HOLD_TIMEOUT_CODE,
+    },
     tenant::TenantKey,
 };
 
 const DECODE: &str = "http://127.0.0.1:9721";
 
-/// `holding_engine` holds a single request behind one send for at most `wait_ms`.
 fn holding_router(prefill: &str, wait_ms: u32) -> PDRouter {
     let router = create_test_pd_router();
     register_fleet(&router, Shape::Parallel, prefill, &[DECODE]);
@@ -26,7 +27,6 @@ fn holding_router(prefill: &str, wait_ms: u32) -> PDRouter {
     router
 }
 
-/// Holds the prefill worker's only send until drop.
 fn ahead_of(router: &PDRouter) -> Placed {
     placement::select_single(
         &router.worker_registry,
@@ -77,9 +77,6 @@ async fn a_held_token_count_whose_wait_runs_out_is_answered_429() {
     assert_eq!(hint.and_then(|sent| sent.to_str().ok()), Some("3"));
 }
 
-/// `holding_engine` holds a pair behind one prefill send for at most `wait_ms`.
-/// Prefill admission has one seat per worker and one queue slot. Its queue timeout
-/// outlasts the test.
 fn holding_pair_router(prefill: &str, decode: &str, wait_ms: u32) -> PDRouter {
     let admission = PrefillAdmission::new(1, 1, PENDING_ANSWER);
     let router = PDRouter {
@@ -92,7 +89,6 @@ fn holding_pair_router(prefill: &str, decode: &str, wait_ms: u32) -> PDRouter {
     router
 }
 
-/// Holds both the prefill send and the admission seat until drop.
 async fn pair_ahead_of(router: &PDRouter) -> (PdPair, PdLoadGuards) {
     let selecting = router.select_pd_pair_with_admission(
         UNKNOWN_MODEL_ID,
@@ -115,7 +111,6 @@ fn seen_by<T>(stub: &std::sync::Mutex<Vec<T>>) -> usize {
     stub.lock().map_or(0, |seen| seen.len())
 }
 
-/// The pair waits outside the prefill queue and takes the seat when it returns with its ticket.
 #[tokio::test]
 async fn a_held_pair_waits_for_its_turn_and_reaches_both_workers() {
     let (prefill, prefill_seen) = spawn_recording_stub("{}").await;
@@ -149,7 +144,6 @@ async fn a_held_pair_whose_wait_runs_out_is_answered_429() {
     assert_eq!(hint.and_then(|sent| sent.to_str().ok()), Some("3"));
 }
 
-/// Sum admission rows in `family` whose labels end in `last`.
 fn counted(router: &PDRouter, family: &str, last: &str) -> u64 {
     let engine = router.policy_registry.engine().expect("the engine runs");
     let mut page = String::new();
@@ -164,8 +158,6 @@ fn counted(router: &PDRouter, family: &str, last: &str) -> u64 {
     counts.sum()
 }
 
-/// Beside a supplied spec the gateway keeps no prefill admission of its own. The spec's load
-/// limit of the `prefill` role then bounds the prefill worker, and its ticket is the one wait.
 #[tokio::test]
 async fn with_no_prefill_admission_a_pair_waits_on_its_ticket_alone() {
     let (prefill, prefill_seen) = spawn_recording_stub("{}").await;
@@ -211,4 +203,88 @@ async fn the_ask_behind_a_held_pairs_turn_states_its_ticket() {
     assert_eq!(ended("turn"), 1, "the ask took the turn up");
     let left = ended("client") + ended("abandoned");
     assert_eq!(left, 0, "no turn was left on file");
+}
+
+fn in_flight_router(prefill: &str, decode: &str, limit: u32) -> PDRouter {
+    let router = create_test_pd_router();
+    register_fleet(&router, Shape::Parallel, prefill, &[decode]);
+    let engine = engine_under(&router.worker_registry, &in_flight_spec(limit, 8));
+    router.policy_registry.set_engine(engine);
+    router
+}
+
+#[tokio::test]
+async fn a_selected_pair_counts_once_on_its_prefill_ahead_of_its_send() {
+    let router = in_flight_router("http://127.0.0.1:9720", DECODE, 2);
+    let first = pair_ahead_of(&router).await;
+    let prefill = Arc::clone(&first.0 .0);
+    let second = tokio::time::timeout(Duration::from_secs(5), pair_ahead_of(&router)).await;
+    let second = second.expect("the first pair counts once: its worker has room for a second");
+    assert_eq!(prefill.load(), 2);
+    let third = pair_ahead_of(&router);
+    tokio::pin!(third);
+    let waits = tokio::time::timeout(Duration::from_millis(300), &mut third).await;
+    assert!(waits.is_err(), "the worker is at its limit");
+    assert_eq!(counted(&router, "held", ""), 1, "it waits on a ticket");
+    assert_eq!(prefill.load(), 2, "a held pair takes no load");
+    drop(first);
+    let third = third.await;
+    assert_eq!(prefill.load(), 2, "the third pair takes the place");
+    assert_eq!(counted(&router, "held", ""), 0);
+    drop((second, third));
+}
+
+struct HeldPrefill {
+    go: tokio::sync::Semaphore,
+    /// `[in_flight, peak, total]`.
+    counts: [AtomicUsize; 3],
+}
+
+impl HeldPrefill {
+    fn count(&self, at: usize) -> usize {
+        self.counts[at].load(Ordering::SeqCst)
+    }
+}
+
+async fn spawn_held_prefill() -> (String, Arc<HeldPrefill>) {
+    let held = Arc::new(HeldPrefill {
+        go: tokio::sync::Semaphore::new(0),
+        counts: Default::default(),
+    });
+    let server = Arc::clone(&held);
+    let app = axum::Router::new().fallback(axum::routing::any(move || {
+        let server = Arc::clone(&server);
+        async move {
+            let now = server.counts[0].fetch_add(1, Ordering::SeqCst) + 1;
+            server.counts[1].fetch_max(now, Ordering::SeqCst);
+            server.counts[2].fetch_add(1, Ordering::SeqCst);
+            server.go.acquire().await.expect("an open gate").forget();
+            server.counts[0].fetch_sub(1, Ordering::SeqCst);
+            ([(CONTENT_TYPE, "application/json")], "{}")
+        }
+    }));
+    (spawn_stub(app).await, held)
+}
+
+#[tokio::test]
+async fn a_burst_of_pairs_keeps_its_prefill_worker_at_the_limit() {
+    let (prefill, server) = spawn_held_prefill().await;
+    let (decode, _) = spawn_recording_stub("{}").await;
+    let router = in_flight_router(&prefill, &decode, 2);
+    let burst = futures::future::join_all((0..5).map(|_| generate(&router)));
+    tokio::pin!(burst);
+    for (took, held) in [(2, 3), (3, 2), (4, 1), (5, 0)] {
+        let reached = || server.count(2) == took && counted(&router, "held", "") == held;
+        tokio::select! {
+            _ = &mut burst => panic!("no pair is answered while a prefill is held"),
+            () = until("the next prefill and the held pairs behind it", reached) => {}
+        }
+        assert_eq!(server.count(0), 2, "two prefills in flight on the worker");
+        server.go.add_permits(1);
+    }
+    server.go.add_permits(1);
+    for answered in burst.await {
+        assert_eq!(answered.status(), StatusCode::OK);
+    }
+    assert_eq!(server.count(1), 2, "never a third prefill at once");
 }

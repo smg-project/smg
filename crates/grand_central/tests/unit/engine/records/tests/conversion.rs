@@ -1,8 +1,5 @@
-//! The conversion of a list's reports under a snapshot: the decision that
-//! converts, what a decision beside it reads, and the look-ups draws pay.
-
 use super::*;
-use crate::{engine::view::LoadReportCutoff, load::load_report::tests::ranked_load};
+use crate::load::load_report::tests::ranked_load;
 
 #[test]
 fn a_lists_reports_are_converted_once_a_snapshot_by_the_decision_that_holds_it() {
@@ -15,13 +12,10 @@ fn a_lists_reports_are_converted_once_a_snapshot_by_the_decision_that_holds_it()
     let at = |millis: u64| begun + Duration::from_millis(millis);
     assert!(held(&pool).is_none() && pool.conversions() == 0);
 
-    // A decision that holds no snapshot converts nothing.
     let live = Live::at(spec.engine(), &clock, at(0), None, None);
     let _ = pool.write(&workers, &live, &mut rows);
     assert!(held(&pool).is_none() && pool.conversions() == 0);
 
-    // The first decision under a snapshot converts the list's reports, and
-    // the list holds them under the snapshot's name.
     let (first, _) = reports(&[100, 200, 300], Duration::from_millis(40));
     let live = Live::at(spec.engine(), &clock, at(1), Some(&first), None);
     let (written, facts) = pool.write(&workers, &live, &mut rows);
@@ -34,8 +28,6 @@ fn a_lists_reports_are_converted_once_a_snapshot_by_the_decision_that_holds_it()
     assert!(converted.is_of(&first));
     assert_eq!(pool.conversions(), 1);
 
-    // The decisions behind it under the same snapshot read those rows: no
-    // report is converted again, and the rows are the same value.
     for millis in 2..6 {
         let live = Live::at(spec.engine(), &clock, at(millis), Some(&first), None);
         let (written, _) = pool.write(&workers, &live, &mut rows);
@@ -50,7 +42,6 @@ fn a_lists_reports_are_converted_once_a_snapshot_by_the_decision_that_holds_it()
         &held(&pool).expect("the same rows")
     ));
 
-    // The next snapshot replaces the rows whole: one conversion more.
     let (second, _) = reports(&[900, 800], Duration::from_millis(10));
     let live = Live::at(spec.engine(), &clock, at(10), Some(&second), None);
     let (written, facts) = pool.write(&workers, &live, &mut rows);
@@ -63,8 +54,6 @@ fn a_lists_reports_are_converted_once_a_snapshot_by_the_decision_that_holds_it()
     assert!(replaced.is_of(&second) && !replaced.is_of(&first));
     assert_eq!(pool.conversions(), 2);
 
-    // The rows name their snapshot and do not hold it: the first snapshot
-    // is gone with its last holder.
     let name = Arc::downgrade(&first);
     drop(first);
     assert!(name.upgrade().is_none());
@@ -72,9 +61,6 @@ fn a_lists_reports_are_converted_once_a_snapshot_by_the_decision_that_holds_it()
     assert_eq!(replaced.snapshot.strong_count(), 0);
 }
 
-/// A document that declares the two token counts a report offers, by name, and reads no load
-/// report. Where `read`, a stage of its one profile reads both counts; where not, none reads
-/// either.
 fn by_signals(read: bool) -> AppliedSpec {
     let room = r#",{"has-room":{"used":{"signal.kv_tokens_used":1},
                     "capacity_per_worker":"signal.kv_tokens_capacity"}}"#;
@@ -88,8 +74,6 @@ fn by_signals(read: bool) -> AppliedSpec {
     applied_of(serde_json::from_str(&document).expect("a well-formed document"))
 }
 
-/// A snapshot in which each worker of `used`, by position, uses that many
-/// of a thousand tokens, sampled now.
 fn counts(used: &[i32]) -> (Arc<LoadSnapshot>, Instant) {
     let sampled_at = Instant::now();
     let loads = used
@@ -108,8 +92,6 @@ fn counts(used: &[i32]) -> (Arc<LoadSnapshot>, Instant) {
     (LoadSnapshot::from_loads_for_test(loads), sampled_at)
 }
 
-/// Each row's capacity and what is used of it, as `cells` hold them for three rows under
-/// [`by_signals`]: the capacity's column stands first.
 fn counted(cells: &SignalCells) -> Vec<Option<(f64, f64)>> {
     (0..3)
         .map(|row| {
@@ -119,11 +101,6 @@ fn counted(cells: &SignalCells) -> Vec<Option<(f64, f64)>> {
         .collect()
 }
 
-/// A conversion makes the list's signal cells (a cell per worker per signal, dated on the
-/// decision's clock) only under a document a stage of which reads a named signal. A decision is
-/// lent them under their snapshot; one holding another snapshot that is not the one to convert is
-/// lent its own snapshot's, from the thread's buffer, which takes them back; one holding none is
-/// lent none.
 #[test]
 fn a_conversion_makes_the_lists_signal_cells_under_a_document_that_reads_one() {
     let spec = by_signals(true);
@@ -133,8 +110,6 @@ fn a_conversion_makes_the_lists_signal_cells_under_a_document_that_reads_one() {
     let begun = Instant::now();
     let at = |millis: u64| begun + Duration::from_millis(millis);
 
-    // A decision that writes every record converts: the third worker has
-    // no report, and its cells hold no value.
     let (first, sampled_at) = counts(&[100, 200]);
     let live = Live::at(spec.engine(), &clock, at(5), Some(&first), None);
     let _ = pool.write(&workers, &live, &mut Vec::new());
@@ -150,9 +125,6 @@ fn a_conversion_makes_the_lists_signal_cells_under_a_document_that_reads_one() {
     let own = ptr::eq(lent.cells().expect("cells"), &converted.cells);
     assert!(own, "the cells the conversion left");
 
-    // A decision that began earlier and holds another snapshot leaves the
-    // list's rows in place, and reads its own snapshot's values. They
-    // stand in the thread's buffer, which has its room back afterwards.
     let (second, _) = counts(&[700, 800, 900]);
     let earlier = Live::at(spec.engine(), &clock, at(1), Some(&second), None);
     let lent = pool.cells(&workers, &earlier).expect("held cells");
@@ -162,18 +134,14 @@ fn a_conversion_makes_the_lists_signal_cells_under_a_document_that_reads_one() {
     assert_eq!(CELLS.with(Cell::take).cells_mut().capacity(), 0);
     drop(lent);
     assert!(CELLS.with(Cell::take).cells_mut().capacity() >= 6);
-    // A later one that holds it converts, and is lent what it converted.
     let later = Live::at(spec.engine(), &clock, at(9), Some(&second), None);
     let lent = pool.cells(&workers, &later).expect("held cells");
     assert_eq!(counted(lent.cells().expect("cells")), all);
     assert!(held(&pool).is_some_and(|rows| rows.is_of(&second)));
     assert_eq!(pool.conversions(), 2);
-    // Under no snapshot a decision is lent no cells.
     let bare = Live::at(spec.engine(), &clock, at(10), None, None);
     assert!(pool.cells(&workers, &bare).is_none());
 
-    // A document that declares the two signals and reads neither: the
-    // conversion makes no cell.
     let unread = by_signals(false);
     let pool = PoolRecords::new(&workers, &unread, &clock);
     let live = Live::at(unread.engine(), &clock, at(5), Some(&first), None);
@@ -194,16 +162,11 @@ fn a_decision_that_holds_another_snapshot_reads_its_own_reports() {
     let (old, _) = reports(&[100, 200], Duration::from_millis(40));
     let (new, _) = reports(&[900], Duration::from_millis(10));
 
-    // The list holds the new snapshot's rows, converted by a decision that
-    // began at the tenth millisecond.
     let live = Live::at(spec.engine(), &clock, at(10), Some(&new), None);
     let _ = pool.write(&workers, &live, &mut rows);
     let converted = held(&pool).expect("the rows of the new snapshot");
     assert!(converted.is_of(&new));
 
-    // A decision that began before it still holds the old snapshot. It
-    // reads the old snapshot's reports, every one, never the list's rows,
-    // and it leaves the rows in place: its snapshot is no newer.
     let live = Live::at(spec.engine(), &clock, at(9), Some(&old), None);
     let (written, facts) = pool.write(&workers, &live, &mut rows);
     assert_eq!(
@@ -220,11 +183,9 @@ fn a_decision_that_holds_another_snapshot_reads_its_own_reports() {
         &held(&pool).expect("the same rows")
     ));
     assert_eq!(pool.conversions(), 1);
-    // One record read alone under the old snapshot is the old report too.
     let alone = pool.read(&workers, &live, 1).expect("a worker");
     assert_eq!(text(&alone), text(&written[1]));
 
-    // The decision under the new snapshot still reads the new rows.
     let live = Live::at(spec.engine(), &clock, at(11), Some(&new), None);
     let (written, facts) = pool.write(&workers, &live, &mut rows);
     assert_eq!(
@@ -248,28 +209,19 @@ fn a_decision_that_waited_ahead_of_the_claim_leaves_the_rows_of_a_later_decision
     let (older, _) = reports(&[300, 400], Duration::from_millis(30));
     let (newer, _) = reports(&[900, 950], Duration::from_millis(10));
 
-    // The list holds the first snapshot's rows.
     let live = Live::at(spec.engine(), &clock, at(1), Some(&first), None);
     let _ = pool.write(&workers, &live, &mut rows);
     assert_eq!(pool.conversions(), 1);
 
-    // A decision under the older of the two snapshots that follow began
-    // after those rows were converted, so it may convert. It has read the
-    // slot and has not taken the list's claim yet.
     let waiting = Live::at(spec.engine(), &clock, at(2), Some(&older), None);
     let read_first = pool.reported.load();
 
-    // Meanwhile a decision that began later converts the newer snapshot.
     let live = Live::at(spec.engine(), &clock, at(3), Some(&newer), None);
     let _ = pool.write(&workers, &live, &mut rows);
     let converted = held(&pool).expect("the rows of the newer snapshot");
     assert!(converted.is_of(&newer));
     assert_eq!(pool.conversions(), 2);
 
-    // The decision that waited goes on with what it read and pays the
-    // list's length, as one that writes every record does. Under the claim it
-    // finds the rows of a decision that began later: it converts nothing and
-    // leaves them in place.
     let again = pool.convert(&workers, &older, &waiting, &read_first, 2);
     assert_eq!(pool.conversions(), 2, "its snapshot is no newer");
     assert!(again.is_none());
@@ -278,7 +230,6 @@ fn a_decision_that_waited_ahead_of_the_claim_leaves_the_rows_of_a_later_decision
         &held(&pool).expect("the same rows")
     ));
 
-    // It writes its records from its own snapshot all the same.
     let (written, _) = pool.write(&workers, &waiting, &mut rows);
     assert_eq!(
         written[0].load.expect("a report").waiting_uncached_tokens,
@@ -290,7 +241,6 @@ fn a_decision_that_waited_ahead_of_the_claim_leaves_the_rows_of_a_later_decision
     );
     assert_eq!(pool.conversions(), 2);
 
-    // So the next decision under the newer snapshot converts nothing.
     let live = Live::at(spec.engine(), &clock, at(4), Some(&newer), None);
     let (written, _) = pool.write(&workers, &live, &mut rows);
     assert_eq!(
@@ -299,9 +249,6 @@ fn a_decision_that_waited_ahead_of_the_claim_leaves_the_rows_of_a_later_decision
     );
     assert_eq!(pool.conversions(), 2);
 
-    // The rule is of the two instants alone. With the same read, a decision
-    // that began at the instant of the rows' conversion converts nothing,
-    // and one that began later converts its own snapshot.
     let equal = Live::at(spec.engine(), &clock, at(3), Some(&older), None);
     assert!(pool
         .convert(&workers, &older, &equal, &read_first, 2)
@@ -329,9 +276,6 @@ fn a_decision_that_waited_ahead_of_the_claim_leaves_the_lists_count_of_look_ups(
     let (newer, _) = reports(&[900, 950], Duration::from_millis(10));
     let (fresh, _) = reports(&[500, 600], Duration::from_millis(5));
 
-    // The list holds the first snapshot's rows. A decision under the older
-    // snapshot has read the slot and waits ahead of the list's claim, and a
-    // decision that began later converts the newer snapshot.
     let live = Live::at(spec.engine(), &clock, at(1), Some(&first), None);
     let _ = pool.write(&workers, &live, &mut rows);
     let waiting = Live::at(spec.engine(), &clock, at(2), Some(&older), None);
@@ -340,22 +284,16 @@ fn a_decision_that_waited_ahead_of_the_claim_leaves_the_lists_count_of_look_ups(
     let _ = pool.write(&workers, &live, &mut rows);
     assert_eq!(pool.conversions(), 2);
 
-    // A draw under a fourth snapshot pays one of the list's two look-ups.
     let drawn = Live::at(spec.engine(), &clock, at(4), Some(&fresh), None);
     assert!(pool
         .convert(&workers, &fresh, &drawn, &pool.reported.load(), 1)
         .is_none());
 
-    // The decision that waited pays one under its older snapshot. Under the
-    // claim it finds the rows of a decision that began later, so the list's
-    // count of look-ups stays that of the fourth snapshot.
     assert!(pool
         .convert(&workers, &older, &waiting, &read_first, 1)
         .is_none());
     assert_eq!(pool.conversions(), 2);
 
-    // So a second draw under the fourth snapshot pays the last of the
-    // list's length and converts.
     let second = Live::at(spec.engine(), &clock, at(5), Some(&fresh), None);
     let converted = pool
         .convert(&workers, &fresh, &second, &pool.reported.load(), 1)
@@ -373,7 +311,6 @@ fn a_decision_that_meets_a_conversion_under_way_converts_nothing_and_waits_for_n
     let mut rows = Vec::new();
     let (loads, _) = reports(&[100, 200], Duration::from_millis(40));
 
-    // Another decision holds the list's claim: it is converting.
     let claim = pool.converting.try_lock().expect("the claim is free");
     assert!(
         pool.converting.try_lock().is_none(),
@@ -381,8 +318,6 @@ fn a_decision_that_meets_a_conversion_under_way_converts_nothing_and_waits_for_n
     );
     let live = Live::at(spec.engine(), &clock, Instant::now(), Some(&loads), None);
     let (written, facts) = pool.write(&workers, &live, &mut rows);
-    // This one wrote its own records from its own snapshot, and left
-    // nothing behind.
     assert_eq!(
         written[1].load.expect("a report").waiting_uncached_tokens,
         200
@@ -390,7 +325,6 @@ fn a_decision_that_meets_a_conversion_under_way_converts_nothing_and_waits_for_n
     assert!(facts.reported);
     assert!(held(&pool).is_none() && pool.conversions() == 0);
 
-    // The claim is given back at its drop, and the next decision converts.
     drop(claim);
     let live = Live::at(spec.engine(), &clock, Instant::now(), Some(&loads), None);
     let _ = pool.write(&workers, &live, &mut rows);
@@ -399,7 +333,6 @@ fn a_decision_that_meets_a_conversion_under_way_converts_nothing_and_waits_for_n
     assert!(pool.converting.try_lock().is_some(), "given back");
 }
 
-/// One draw of `spec`'s engine over `pool` under `loads`, by `seed`.
 fn drawn(
     spec: &AppliedSpec,
     clock: &DecisionClock,
@@ -414,9 +347,7 @@ fn drawn(
     decide(spec.engine(), pool, workers, &live, &mut facts, &cx)
 }
 
-/// Draws convert a list's reports once they looked up as many as it holds: a pick of two looks up
-/// two a decision, so the 32nd pays the last of the 64 and converts. Later draws copy the list's
-/// rows, and a new snapshot counts again.
+/// A pick of two looks up two a decision, so the 32nd draw pays the last of the 64 and converts.
 #[test]
 fn draws_convert_a_lists_reports_once_they_looked_up_a_lists_length() {
     let (spec, clock) = (applied("power_of_two"), DecisionClock::new());
@@ -440,9 +371,8 @@ fn draws_convert_a_lists_reports_once_they_looked_up_a_lists_length() {
     }
 }
 
-/// A snapshot published after one that is gone starts the list's count again wherever it stands in
-/// memory: the list names the snapshot it counted under, so 62 look-ups under one and four each
-/// under 64 more convert nothing.
+/// The list names the snapshot it counted under, so a later snapshot at the same memory place
+/// starts the count again.
 #[test]
 fn a_later_snapshot_does_not_inherit_a_lists_count() {
     let (spec, clock) = (applied("power_of_two"), DecisionClock::new());
@@ -468,8 +398,6 @@ fn a_later_snapshot_does_not_inherit_a_lists_count() {
     }
 }
 
-/// A draw that finds the list's claim taken counts nothing and waits for
-/// nothing: the count starts with the first draw that takes the claim.
 #[test]
 fn a_draw_that_finds_the_claim_taken_counts_nothing() {
     let (spec, clock) = (applied("power_of_two"), DecisionClock::new());
@@ -505,15 +433,53 @@ fn a_report_of_two_ranks_is_as_old_as_its_oldest_rank() {
     let mut rows = Vec::new();
     let (written, _) = pool.write(&workers, &live, &mut rows);
     assert_eq!(written[0].load_sampled_at_micros, clock.micros(silent));
+    assert_eq!(
+        clock.micros(pushed) - written[0].load_sampled_at_micros,
+        20_000_000
+    );
     let load = written[0].load.expect("a report");
     assert_eq!(load.queued, 2);
     assert_eq!(load.report_age_ms, 20_000);
-    for (limit, fresh) in [(15_000, false), (19_999, false), (20_000, true)] {
-        let cutoff = LoadReportCutoff::new(clock.micros(pushed), limit);
-        assert_eq!(
-            cutoff.load(&written[0]).is_some(),
-            fresh,
-            "age limit {limit} ms"
-        );
-    }
+}
+
+#[test]
+fn pool_records_propagates_load_publication_across_direct_and_cached_writes() {
+    let spec = applied("least_load");
+    let clock = DecisionClock::new();
+    let workers = fleet(2);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let (loads, _) = reports(&[100, 200], Duration::from_millis(5));
+    let expected = [0, 1].map(|i| {
+        loads
+            .scored_for(workers[i].as_ref())
+            .expect("scored sample")
+            .0
+            .publication
+    });
+    assert!(expected[0] > 0 && expected[0] == expected[1]);
+
+    let mut rows = Vec::new();
+    let claim = pool.converting.try_lock().expect("free");
+    let live = Live::at(spec.engine(), &clock, Instant::now(), Some(&loads), None);
+    let (direct, _) = pool.write(&workers, &live, &mut rows);
+    assert_eq!(
+        [direct[0].load_publication, direct[1].load_publication],
+        expected
+    );
+    drop(claim);
+
+    let live = Live::at(spec.engine(), &clock, Instant::now(), Some(&loads), None);
+    let (cached, _) = pool.write(&workers, &live, &mut rows);
+    assert_eq!(
+        [cached[0].load_publication, cached[1].load_publication],
+        expected
+    );
+    assert_eq!(pool.conversions(), 1);
+
+    let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+    let (empty, _) = pool.write(&workers, &live, &mut rows);
+    assert_eq!(
+        [empty[0].load_publication, empty[1].load_publication],
+        [0, 0]
+    );
 }

@@ -1,6 +1,3 @@
-//! Reload shared, tenant and control-plane key files with the startup readers and parsers
-//! in `crate::config::secrets`. [`SecretReloader::reload`] validates before swapping any set.
-
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::OsString,
@@ -30,7 +27,6 @@ use crate::{
     server::posture::{SecretSource, SecretSources},
 };
 
-/// Retry interval for lost directory watches.
 const REWATCH: Duration = Duration::from_secs(1);
 
 /// Startup key files. `None` for absent keys or values supplied by CLI or environment.
@@ -77,28 +73,23 @@ impl SecretFiles {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct FileRead {
-    /// The setting the file serves, by the name its refusals use.
     pub setting: &'static str,
     pub path: String,
-    /// The entries the file holds; one for the serving key's.
     pub entries: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 pub struct ReloadReport {
-    /// The files read, in the order of the sets.
     pub files: Vec<FileRead>,
-    /// A key was added, removed or reassigned to another tenant.
     pub serving_changed: bool,
     pub control_plane_changed: bool,
 }
 
-/// Report the field and path without exposing the file contents.
+/// A key file that failed to load, reported by field and path without the file's contents.
 #[derive(Debug)]
 pub struct BadFile(pub ConfigError);
 
-/// File errors and language bindings use the same reason. Parsers name the field and redact
-/// the entry value. Keep only the reason for invalid values and validation failures.
+/// The reason a key entry is refused: an invalid value's bare reason, else the whole error.
 pub fn entry_refusal(error: ConfigError) -> String {
     match error {
         ConfigError::InvalidValue { reason, .. } | ConfigError::ValidationFailed { reason } => {
@@ -108,11 +99,9 @@ pub fn entry_refusal(error: ConfigError) -> String {
     }
 }
 
-/// Live authentication handles. Each swap reaches subsequent requests.
+/// The authentication keys in force: serving keys, control-plane keys and the admin fallback.
 pub struct KeySets {
-    /// The serving set: the shared key and the tenant keys.
     pub serving: AuthConfig,
-    /// Present when control-plane authentication is enabled.
     pub control_plane: Option<ApiKeySet>,
     /// Without control-plane keys, admin and worker-management routes fall back to the shared
     /// key alone, never a tenant key.
@@ -137,15 +126,12 @@ pub struct SecretReloader {
     fixed_tenants: Vec<TenantApiKeyEntry>,
     control_plane: Option<ApiKeySet>,
     in_force: RwLock<KeysInForce>,
-    /// Serialize reads and swaps across reloads.
     turn: Mutex<()>,
 }
 
 impl SecretReloader {
-    /// Pass the serving values and live [`KeySets`] from startup. A path qualifies only if the
-    /// file supplied the value at startup. Control-plane files also require `sets.control_plane`.
-    /// Returns `None` if no files qualify. Non-file serving values stay fixed across reloads.
-    /// Reload [`KeySets::admin_fallback`] only when the shared key came from a file.
+    /// A path qualifies only if the file supplied the value at startup; control-plane files also
+    /// require `sets.control_plane`. Returns `None` if no files qualify.
     pub fn new(
         files: SecretFiles,
         sources: &SecretSources,
@@ -209,18 +195,13 @@ impl SecretReloader {
         &self.files
     }
 
-    /// Configuration view at startup or after the last accepted reload. Rejections leave it intact.
     pub(crate) fn keys_in_force(&self) -> KeysInForce {
         self.in_force.read().clone()
     }
 
-    /// Read and parse all files before swapping any set. Check file and fixed serving keys
-    /// together under startup rules, including duplicates across sources. Any read, parse or
-    /// validation error leaves every set unchanged. Each set swaps separately. Requests in
-    /// flight finish under the set they took.
-    ///
-    /// Reload can change the keys the gateway accepts. Restart the gateway to rotate the shared
-    /// key it sends upstream to workers.
+    /// Read and parse all files before swapping any set; any read, parse or validation error leaves
+    /// every set unchanged. Restart the gateway to rotate the shared key it sends upstream to
+    /// workers.
     pub fn reload(&self) -> Result<ReloadReport, BadFile> {
         let _turn = self.turn.lock();
         let mut report = ReloadReport::default();
@@ -318,10 +299,8 @@ impl SecretReloader {
         Ok(report)
     }
 
-    /// A mount can stall, so reload off the runtime threads. The task logs the result under the
-    /// caller's span and `trigger` (`route` or `watch`) even if the client leaves mid-reload.
-    /// Dropping this future leaves the task running. If the task fails to complete, `reload_logged`
-    /// logs an error and returns `None`.
+    /// A mount can stall, so reload off the runtime threads. Dropping this future leaves the task
+    /// running; returns `None` if the task fails to complete.
     pub async fn reload_logged(
         self: Arc<Self>,
         trigger: &'static str,
@@ -359,10 +338,8 @@ impl SecretReloader {
         }
     }
 
-    /// `--secrets-auto-reload` runs the route's reload after key file changes settle and on watch
-    /// attachment or recovery. Non-transient watch errors on any directory and missing stable
-    /// parents stop startup. Vanished targets may be retried. The task runs until aborted or
-    /// server shutdown.
+    /// Watches the key files and reloads them after changes settle and when the watch attaches or
+    /// recovers.
     pub fn start_watching(self: Arc<Self>) -> notify::Result<task::JoinHandle<()>> {
         let paths: Vec<PathBuf> = self.files.paths().cloned().collect();
         spawn_file_watch_loop(paths, "key files", move || {
@@ -413,10 +390,6 @@ fn push_components_front(queue: &mut VecDeque<PathStep>, path: &Path) {
     }
 }
 
-/// Return `(chain_paths, fully_resolved)` for intermediate and leaf symlinks and the final
-/// target. Include a missing segment if its parent exists. Watching each resolved parent and
-/// entry name catches in-place writes, atomic renames, Kubernetes `..data` swaps and directory
-/// symlink changes without duplicate inode watches.
 fn walk_symlink_chain(path: &Path) -> (Vec<PathBuf>, bool) {
     let start = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let mut remaining = VecDeque::new();
@@ -474,11 +447,9 @@ fn walk_symlink_chain(path: &Path) -> (Vec<PathBuf>, bool) {
     (chain, resolved)
 }
 
-/// Bound startup attempts if a target vanishes while watches attach during rotation.
 const STARTUP_WATCH_ATTEMPTS: usize = 4;
 
-/// Share a watch across relative and absolute paths to the same existing directory. Resolve
-/// symlinks before `..` and preserve `..` when canonicalization fails.
+/// Resolve symlinks before `..` and preserve `..` when canonicalization fails.
 fn normalize_dir_key(dir: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(dir) {
         return canon;
@@ -522,7 +493,6 @@ fn watch_targets_for_paths_with_history(
     for path in paths {
         let (chain, fully_resolved) = walk_symlink_chain(path);
         if !fully_resolved {
-            // Keep watching dangling links and let missing configured directories fail startup.
             add(path);
             if let Some(prev_chain) = last_resolved.get(path) {
                 for prev in prev_chain {
@@ -589,7 +559,6 @@ fn start_initial_watches_with(
                     );
                 }
                 Err(error) => {
-                    // Fail fast on non-transient errors even on symlink targets.
                     let vanished = matches!(
                         &error.kind,
                         notify::ErrorKind::Io(io_err)
@@ -639,11 +608,6 @@ fn start_initial_watches_with(
     Ok(watches)
 }
 
-/// Keys and TLS share this loop. At startup, fail on non-transient errors and missing stable
-/// parents. Retry vanished targets, deferring only non-primary paths to background retries.
-/// Settle bursts and re-resolve targets after reload. Retry lost watches and warn once per
-/// loss only for directories still targeted.
-/// Queue a reload on initial, updated or restored watch attachment to catch missed changes.
 pub(crate) fn spawn_file_watch_loop<F, Fut>(
     paths: Vec<PathBuf>,
     label: &'static str,
@@ -732,7 +696,6 @@ where
     Ok(handle)
 }
 
-/// Add the flag, directory (absolute when possible) and any known inotify limit to the cause.
 pub(crate) fn watch_refused(dir: &Path, error: notify::Error) -> notify::Error {
     let limit = inotify_limit(&error.kind);
     // The kind alone: a path the error carries is the directory itself.
@@ -744,9 +707,8 @@ pub(crate) fn watch_refused(dir: &Path, error: notify::Error) -> notify::Error {
     ))
 }
 
-/// Linux only. `notify` maps `add_watch`'s `ENOSPC` to `MaxFilesWatch` with the directory
-/// attached. `EMFILE` on inotify creation has no path and can mean either the instance limit
-/// or the process's open-file limit, so name both.
+/// `EMFILE` on inotify creation has no path and can mean either the instance limit or the process's
+/// open-file limit, so name both.
 fn inotify_limit(kind: &notify::ErrorKind) -> &'static str {
     #[cfg(target_os = "linux")]
     {

@@ -1,7 +1,3 @@
-//! Cases of a binding's shadow in a spec: left out, named for one profile
-//! or by a pair's side, refused by its field, and a shadow that holds a
-//! stage of a plugin's scope.
-
 use super::*;
 
 #[test]
@@ -37,7 +33,7 @@ fn shadow_absent_keeps_every_preset_digest() {
         ),
         (
             "manual",
-            "sha256:0602513b6c3253715c8861595a4f6105e2f5d13d6c730efe8812c329221a90e9",
+            "sha256:1d40b47e6bf2e9bbdd014022fb45c2983921dfd40a8c92dfd494b1adc0b0c4ed",
         ),
         (
             "cache_aware",
@@ -136,10 +132,6 @@ fn shadow_on_a_pair_refuses_a_single_name_at_the_field() {
     );
 }
 
-/// A pair names its shadows by side: the map's keys are `prefill` and
-/// `decode`, and a side it leaves out is not shadowed. Each value is a
-/// profile no binding decides by live. Any other key, and a map on a
-/// binding of one profile, are refused by path.
 #[test]
 fn a_pairs_shadow_map_names_a_profile_a_side() {
     let pair = |shadow: &str| {
@@ -153,7 +145,6 @@ fn a_pairs_shadow_map_names_a_profile_a_side() {
         let binding = binding.expect("the pair's binding");
         (binding.shadow, binding.decode_shadow)
     };
-    // `q` is the document's second profile.
     assert_eq!(sides(r#"{"decode":"q"}"#), (None, Some(1)));
     assert_eq!(sides(r#"{"prefill":"q"}"#), (Some(1), None));
     assert_eq!(sides(r#"{"prefill":"q","decode":"q"}"#), (Some(1), Some(1)));
@@ -161,8 +152,6 @@ fn a_pairs_shadow_map_names_a_profile_a_side() {
         bad_field(&pair(r#"{"encode":"q"}"#)),
         "bindings[0].shadow.encode"
     );
-    // A binding of one profile takes no map, and no plan an empty
-    // one: either would load as a document that shadows nothing.
     let single = spec_with_binding(r#"{"profile":"p","shadow":{"decode":"q"}}"#);
     assert_eq!(bad_field(&single), "bindings[0].shadow");
     let empty = spec_with_binding(r#"{"profile":"p","shadow":{}}"#);
@@ -185,9 +174,6 @@ fn a_pairs_shadow_map_names_a_profile_a_side() {
     assert!(serde_json::from_str::<BindingSpec>(doubled).is_err());
 }
 
-/// A bad `shadow` value is refused by what is wrong with it: a side
-/// written twice by its key, and a value of neither form by the forms
-/// the field takes.
 #[test]
 fn shadow_refuses_a_bad_value_by_its_key_or_its_form() {
     let doubled = r#"{"profile":"p","shadow":{"single":"q","single":"q"}}"#;
@@ -208,9 +194,6 @@ fn shadow_refuses_a_bad_value_by_its_key_or_its_form() {
     );
 }
 
-/// A shadow profile may hold a stage that opens a plugin's scope, at any
-/// of its three places: under a binding of one profile, and on either
-/// side of a pair.
 #[test]
 fn a_shadow_takes_a_stage_that_opens_a_plugin_scope_under_a_single_and_on_a_pairs_side() {
     #[derive(Debug)]
@@ -290,14 +273,10 @@ fn a_shadow_takes_a_stage_that_opens_a_plugin_scope_under_a_single_and_on_a_pair
             spec.profiles.insert("q".into(), scoped);
             spec.validate_in(&catalog, &[])
         };
-        // Under a binding of one profile the engine opens the scope for
-        // the shadow's run.
         let single = with(r#"{"profile":"p","shadow":"q"}"#);
         let single = single.expect("a single's shadow may hold such a stage");
         let binding = single.binding("m", Phase::Single);
         assert_eq!(binding.expect("the binding").shadow, Some(1));
-        // A side of a pair takes one too: the engine opens the scope for
-        // that side's run.
         for (side, shadows) in [("prefill", [Some(1), None]), ("decode", [None, Some(1)])] {
             let pair = with(&format!(r#"{pair}{{"{side}":"q"}}}}"#));
             let pair = pair.expect("a side's shadow may hold such a stage");

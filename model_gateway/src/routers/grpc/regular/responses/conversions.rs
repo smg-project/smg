@@ -1,9 +1,3 @@
-//! Conversion utilities for translating between /v1/responses and /v1/chat/completions formats
-//!
-//! This module implements the conversion approach where:
-//! 1. ResponsesRequest → ChatCompletionRequest (for backend processing)
-//! 2. ChatCompletionResponse → ResponsesResponse (for client response)
-
 use std::{borrow::Cow, cell::Cell, collections::HashSet, ops::Range, sync::Arc};
 
 use llm_tokenizer::{
@@ -16,7 +10,7 @@ use openai_protocol::{
         MessageContent,
     },
     common::{
-        ChatLogProbs, ChatLogProbsContent, ContentPart, FunctionCallResponse, ImageUrl,
+        ChatLogProbs, ChatLogProbsContent, ContentPart, Detail, FunctionCallResponse, ImageUrl,
         JsonSchemaFormat, ResponseFormat, Tool, ToolCall, ToolChoice, ToolChoiceValue, TopLogProb,
         Usage,
     },
@@ -51,42 +45,25 @@ use crate::routers::{
     },
 };
 
-/// Why a Responses request does not convert to a chat request, and the code
-/// its refusal is answered under: a content part the chat pipeline has no
-/// form for, in a message or in a function output, is the chat route's own
-/// `unsupported_content_part`; every other refusal keeps
-/// `convert_request_failed`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum ConversionError {
-    /// An input item kind this path does not carry.
     #[error("Unsupported input item type")]
     UnsupportedItem,
-    /// A content part of a message item the chat pipeline has no form for
-    /// (see `response_parts_to_message_content`).
     #[error("Unsupported content part type {part:?} for gRPC backends: {why}")]
     UnsupportedContentPart {
         part: &'static str,
         why: &'static str,
     },
-    /// A function output with a part the text-only chat path cannot carry
-    /// (`StringOrContentParts::to_text_only`).
-    #[error("{0}")]
-    UnsupportedToolOutput(String),
     #[error("Request must contain at least one message")]
     NoMessages,
-    /// A tool result no call before it issued, or for a call already answered
-    /// (see `ProviderProfile::unanswerable_tool_result`).
     #[error("No tool call found for function call output with call_id '{0}'")]
     UnansweredToolResult(String),
 }
 
 impl ConversionError {
-    /// The error envelope's code for this refusal.
     pub(crate) fn code(&self) -> &'static str {
         match self {
-            Self::UnsupportedContentPart { .. } | Self::UnsupportedToolOutput(_) => {
-                "unsupported_content_part"
-            }
+            Self::UnsupportedContentPart { .. } => "unsupported_content_part",
             Self::UnsupportedItem | Self::NoMessages | Self::UnansweredToolResult(_) => {
                 "convert_request_failed"
             }
@@ -108,78 +85,79 @@ impl ConversionError {
 ///   `top_k`, `min_p`, `repetition_penalty`) → their chat twins; the three the Responses
 ///   request keeps as plain values cross only when set
 /// - Response-specific fields (previous_response_id, conversation) are handled by router
+pub(crate) fn responses_to_chat_mapped(
+    req: &ResponsesRequest,
+    input_item_indices: &[Option<usize>],
+) -> Result<(ChatCompletionRequest, Vec<Option<usize>>), ConversionError> {
+    responses_to_chat_with_tools_mapped(req, None, input_item_indices)
+}
+
+#[cfg(test)]
 pub(crate) fn responses_to_chat(
     req: &ResponsesRequest,
 ) -> Result<ChatCompletionRequest, ConversionError> {
-    responses_to_chat_with_tools(req, None)
+    responses_to_chat_mapped(req, &[]).map(|(request, _)| request)
 }
 
-/// What a tool loop has folded of its request so far: the chat messages of
-/// the instructions and of the first `items` input items. The loop grows its
-/// request at the end alone (`build_next_request`), so a later turn folds the
-/// items behind those and copies no earlier item again; incremental parity
-/// requires each carry to start at a flush boundary (`!keeps_pending_results`)
-/// and hold no `McpCall` before closing an open assistant turn (upheld by
-/// `record_call`).
+/// Incremental parity requires each carry to start at a flush boundary (`!keeps_pending_results`)
+/// and hold no `McpCall` before closing an open assistant turn. A turn folds only the items past
+/// the last fold, so earlier items must not change between turns (`build_next_request` appends).
 #[derive(Default)]
 pub(super) struct FoldedInput {
     messages: Vec<ChatMessage>,
+    input_indices: Vec<Option<usize>>,
     items: usize,
     started: bool,
-    /// The fold met no image: each turn hands its messages to the request
-    /// and keeps nothing; a turn folds from the start unless the request
-    /// came back (`take_back`).
+    /// The fold met no image: each turn hands its messages to the request and keeps nothing; a turn
+    /// folds from the start unless the request came back (`take_back`).
     lent: bool,
 }
 
 impl FoldedInput {
-    /// Takes back the request the last turn sent where nothing else holds it
-    /// any more: its messages are the fold of the items that turn saw, which
-    /// nothing changes behind the `Arc`, so the next turn folds the items
-    /// behind them alone. A request still held elsewhere is left to its
-    /// holder, and the next turn folds from the start.
-    pub(super) fn take_back(&mut self, request: Arc<ChatCompletionRequest>) {
+    /// A request still held elsewhere is left to its holder, and the next turn folds from the
+    /// start.
+    pub(super) fn take_back(
+        &mut self,
+        request: Arc<ChatCompletionRequest>,
+        input_indices: Arc<Vec<Option<usize>>>,
+    ) {
         if !self.lent {
             return;
         }
-        if let Some(request) = Arc::into_inner(request) {
+        if let (Some(request), Some(input_indices)) =
+            (Arc::into_inner(request), Arc::into_inner(input_indices))
+        {
             self.messages = request.messages;
+            self.input_indices = input_indices;
             self.started = true;
         }
     }
 }
 
-/// [`responses_to_chat`] for a turn of the MCP tool loop. The MCP tools the
-/// loop offers join the request's function tools while that list is being
-/// built, so the request holds one list, wrapped once, and no iteration copies
-/// the schemas again; the list is present even when both are empty, as the
-/// loop has always sent it. The input is folded over what the turns before
-/// this one folded: each carry starts at a flush boundary (`FoldedInput`), so
-/// the messages kept from the last turn are the fold of the items that turn saw,
-/// and this turn folds the items behind them alone. The request holds a
-/// copy of the kept messages; an image's text is shared between the two, so
-/// it is copied once a request, not once a turn. A plain text input converts
-/// as it always did: the loop turns it into items on its first build. A loop
-/// whose first fold holds no image keeps no copy, since a copy shares no
-/// other text: each turn hands the folded messages to its request and takes
-/// them back behind the turn ([`FoldedInput::take_back`]); a turn whose
-/// request did not come back folds from the start, as the whole conversion
-/// does.
-pub(super) fn responses_to_chat_in_tool_loop(
+pub(super) fn responses_to_chat_in_tool_loop_mapped(
     req: &ResponsesRequest,
     mcp_chat_tools: &[Tool],
     folded: &mut FoldedInput,
-) -> Result<ChatCompletionRequest, ConversionError> {
+    input_item_indices: &[Option<usize>],
+) -> Result<(ChatCompletionRequest, Vec<Option<usize>>), ConversionError> {
     let ResponseInput::Items(items) = &req.input else {
-        return responses_to_chat_with_tools(req, Some(mcp_chat_tools));
+        return responses_to_chat_with_tools_mapped(req, Some(mcp_chat_tools), input_item_indices);
     };
     if !folded.started || items.len() < folded.items {
         folded.messages.clear();
+        folded.input_indices.clear();
         folded.items = 0;
         folded.started = true;
         push_instructions(&mut folded.messages, req);
+        folded.input_indices.resize(folded.messages.len(), None);
     }
-    if let Err(err) = fold_items(&mut folded.messages, &items[folded.items..]) {
+    if let Err(err) = fold_items(
+        &mut folded.messages,
+        &mut folded.input_indices,
+        &items[folded.items..],
+        folded.items,
+        input_item_indices,
+    ) {
         folded.started = false;
         return Err(err);
     }
@@ -188,15 +166,16 @@ pub(super) fn responses_to_chat_in_tool_loop(
         folded.lent = true;
         folded.started = false;
         let messages = std::mem::take(&mut folded.messages);
-        return chat_request_over(req, messages, Some(mcp_chat_tools));
+        let input_indices = std::mem::take(&mut folded.input_indices);
+        return chat_request_over(req, messages, Some(mcp_chat_tools))
+            .map(|request| (request, input_indices));
     }
     chat_request_over(req, folded.messages.clone(), Some(mcp_chat_tools))
+        .map(|request| (request, folded.input_indices.clone()))
 }
 
-/// Whether a folded message holds an image, the part whose text a copy of
-/// the message shares. An image part of a user message alone counts: a loop
-/// whose first fold holds another media part, or an image in a message of
-/// another role, lends its messages as a loop with no image does.
+/// Only an image part of a user message counts; other media or roles lend their messages as a loop
+/// with no image does.
 fn holds_image(message: &ChatMessage) -> bool {
     matches!(
         message,
@@ -205,7 +184,6 @@ fn holds_image(message: &ChatMessage) -> bool {
     )
 }
 
-/// The system message of the request's instructions, where it has them.
 fn push_instructions(messages: &mut Vec<ChatMessage>, req: &ResponsesRequest) {
     if let Some(instructions) = &req.instructions {
         messages.push(ChatMessage::System {
@@ -216,38 +194,40 @@ fn push_instructions(messages: &mut Vec<ChatMessage>, req: &ResponsesRequest) {
     }
 }
 
-fn responses_to_chat_with_tools(
+fn responses_to_chat_with_tools_mapped(
     req: &ResponsesRequest,
     mcp_chat_tools: Option<&[Tool]>,
-) -> Result<ChatCompletionRequest, ConversionError> {
+    input_item_indices: &[Option<usize>],
+) -> Result<(ChatCompletionRequest, Vec<Option<usize>>), ConversionError> {
     let mut messages = Vec::new();
+    let mut input_indices = Vec::new();
 
-    // 1. Add system message if instructions provided
     push_instructions(&mut messages, req);
+    input_indices.resize(messages.len(), None);
 
-    // 2. Convert input to chat messages
     match &req.input {
         ResponseInput::Text(text) => {
-            // Simple text input → user message
             messages.push(ChatMessage::User {
                 ext: Default::default(),
                 content: MessageContent::Text(text.clone()),
                 name: None,
             });
+            input_indices.push(None);
         }
         ResponseInput::Items(items) => {
-            // Structured items → convert each to appropriate chat message.
-            // Assistant-side items are merged into one assistant turn by
-            // `push_chat_message`; see its doc comment.
-            fold_items(&mut messages, items)?;
+            fold_items(
+                &mut messages,
+                &mut input_indices,
+                items,
+                0,
+                input_item_indices,
+            )?;
         }
     }
 
-    chat_request_over(req, messages, mcp_chat_tools)
+    chat_request_over(req, messages, mcp_chat_tools).map(|request| (request, input_indices))
 }
 
-/// The chat request over the folded messages of `req`: the tail both roads of
-/// the conversion share.
 fn chat_request_over(
     req: &ResponsesRequest,
     messages: Vec<ChatMessage>,
@@ -258,12 +238,8 @@ fn chat_request_over(
         return Err(ConversionError::NoMessages);
     }
 
-    // 3. Extract function tools from ResponseTools; the tool loop's MCP tools
-    // join them here, while the list is still being built (see
-    // `responses_to_chat_in_tool_loop` and `chat_tools`).
     let (tools, tool_choice) = chat_tools(req, mcp_chat_tools);
 
-    // 4. Build ChatCompletionRequest
     let model = if req.model.is_empty() {
         UNKNOWN_MODEL_ID.to_string()
     } else {
@@ -289,14 +265,39 @@ fn chat_request_over(
 /// current assistant turn; flush them before tool outputs or later turns.
 fn fold_items(
     messages: &mut Vec<ChatMessage>,
+    input_indices: &mut Vec<Option<usize>>,
     items: &[ResponseInputOutputItem],
+    start_index: usize,
+    input_item_indices: &[Option<usize>],
 ) -> Result<(), ConversionError> {
     let mut pending_results = Vec::new();
+    let mut pending_indices = Vec::new();
     let mut client_call_open = false;
-    for item in items {
-        push_item(messages, &mut pending_results, &mut client_call_open, item)?;
+    for (offset, item) in items.iter().enumerate() {
+        let input_index = input_item_indices
+            .get(start_index + offset)
+            .copied()
+            .flatten();
+        if !keeps_pending_results(item) {
+            let flushed = !pending_results.is_empty();
+            messages.append(&mut pending_results);
+            input_indices.append(&mut pending_indices);
+            if flushed || !continues_assistant_turn(item) {
+                client_call_open = false;
+            }
+        }
+        let inserted_front =
+            push_item(messages, &mut pending_results, &mut client_call_open, item)?;
+        if inserted_front {
+            input_indices.insert(0, input_index);
+        } else {
+            input_indices.resize(messages.len(), input_index);
+        }
+        pending_indices.resize(pending_results.len(), input_index);
     }
     messages.append(&mut pending_results);
+    input_indices.append(&mut pending_indices);
+    debug_assert_eq!(messages.len(), input_indices.len());
     Ok(())
 }
 
@@ -324,24 +325,12 @@ fn continues_assistant_turn(item: &ResponseInputOutputItem) -> bool {
     }
 }
 
-/// Fold one Responses input item into the chat messages: a message for its
-/// role, a tool call of the history (and its result, once it ran), a
-/// reasoning item as the assistant's thought, a tool output as a tool
-/// message; the gateway's own records of a hosted tool session add nothing,
-/// and the item kinds this path does not carry are refused.
 fn push_item(
     messages: &mut Vec<ChatMessage>,
     pending_results: &mut Vec<ChatMessage>,
     client_call_open: &mut bool,
     item: &ResponseInputOutputItem,
-) -> Result<(), ConversionError> {
-    if !keeps_pending_results(item) {
-        let flushed = !pending_results.is_empty();
-        messages.append(pending_results);
-        if flushed || !continues_assistant_turn(item) {
-            *client_call_open = false;
-        }
-    }
+) -> Result<bool, ConversionError> {
     match item {
         ResponseInputOutputItem::AdditionalTools { .. }
         | ResponseInputOutputItem::ToolSearchCall { .. }
@@ -359,17 +348,18 @@ fn push_item(
                     why: "only plaintext \"input_text\" parts are carried in an agent_message",
                 }
             })?;
-            push_role_message(messages, "user", MessageContent::Text(text))?;
+            // User role: another agent's message must not gain system or developer authority.
+            return push_role_message(messages, "user", MessageContent::Text(text));
         }
         ResponseInputOutputItem::SimpleInputMessage { content, role, .. } => {
             let content = match content {
                 StringOrContentParts::String(s) => MessageContent::Text(s.clone()),
                 StringOrContentParts::Array(parts) => response_parts_to_message_content(parts)?,
             };
-            push_role_message(messages, role, content)?;
+            return push_role_message(messages, role, content);
         }
         ResponseInputOutputItem::Message { role, content, .. } => {
-            push_role_message(messages, role, response_parts_to_message_content(content)?)?;
+            return push_role_message(messages, role, response_parts_to_message_content(content)?);
         }
         ResponseInputOutputItem::FunctionToolCall {
             call_id,
@@ -379,8 +369,6 @@ fn push_item(
             output,
             ..
         } => {
-            // Tool call from history: the assistant's decision,
-            // then the tool result if the output is present.
             push_chat_message(
                 messages,
                 assistant_tool_call(call_id, name, namespace.as_deref(), arguments.clone()),
@@ -421,14 +409,30 @@ fn push_item(
             ..
         } => {
             if let Some(call_id) = call_id.as_deref().filter(|id| !id.is_empty()) {
-                // Function call output - add as tool message
-                // The Chat path uses the call_id alone
-                messages.push(tool_result(
-                    call_id,
-                    output
-                        .to_text_only()
-                        .map_err(ConversionError::UnsupportedToolOutput)?,
-                ));
+                // Text parts join into one string; a part without text, such as an image,
+                // keeps the parts, which a chat tool message carries.
+                let content = match output {
+                    StringOrContentParts::String(text) => MessageContent::Text(text.clone()),
+                    StringOrContentParts::Array(parts) => {
+                        match parts.iter().map(ResponseContentPart::text).collect() {
+                            Some(text) => MessageContent::Text(text),
+                            None if parts.iter().any(|part| {
+                                matches!(part, ResponseContentPart::Refusal { .. })
+                            }) =>
+                            {
+                                return Err(ConversionError::UnsupportedContentPart {
+                                    part: "refusal",
+                                    why: "a function output carries no refusal",
+                                });
+                            }
+                            None => response_parts_to_message_content(parts)?,
+                        }
+                    }
+                };
+                messages.push(ChatMessage::Tool {
+                    content,
+                    tool_call_id: call_id.to_string(),
+                });
             } else {
                 let parts = lower_call_id_less_tool_output_parts(
                     name.as_deref(),
@@ -438,10 +442,6 @@ fn push_item(
                 push_role_message(messages, "user", response_parts_to_message_content(&parts)?)?;
             }
         }
-        // A hosted tool call of a stored turn replays as the
-        // assistant's call and, once it ran, its result: the
-        // model sees what it asked for and what it got, as it
-        // does for a function call.
         ResponseInputOutputItem::McpCall {
             id,
             name,
@@ -466,9 +466,6 @@ fn push_item(
                 }
             }
         }
-        // The gateway's own record of a hosted tool session (the
-        // tools it listed, the approval it asked for): nothing
-        // the model said or was told.
         ResponseInputOutputItem::McpListTools { .. }
         | ResponseInputOutputItem::McpApprovalRequest { .. } => {}
         ResponseInputOutputItem::McpApprovalResponse { .. }
@@ -485,9 +482,6 @@ fn push_item(
         | ResponseInputOutputItem::ItemReference { .. } => {
             return unsupported(None);
         }
-        // Custom tool history replays as the function tool_call the
-        // request-side downgrade produces ({"input": "..."}) plus a
-        // plain tool message for the client's output.
         ResponseInputOutputItem::CustomToolCall {
             call_id,
             input,
@@ -519,7 +513,6 @@ fn push_item(
         | ResponseInputOutputItem::ApplyPatchCallOutput { .. } => {
             return unsupported(Some("apply_patch item reached chat conversion"));
         }
-        // T5 schema-only: forced-cascade arm, no behavior.
         ResponseInputOutputItem::LocalShellCall { .. }
         | ResponseInputOutputItem::LocalShellCallOutput { .. } => {
             return unsupported(None);
@@ -530,19 +523,16 @@ fn push_item(
             ));
         }
     }
-    Ok(())
+    Ok(false)
 }
 
-/// The refusal of an item kind this path does not carry, warned about where
-/// the kind says why.
-fn unsupported(warning: Option<&'static str>) -> Result<(), ConversionError> {
+fn unsupported<T>(warning: Option<&'static str>) -> Result<T, ConversionError> {
     if let Some(warning) = warning {
         warn!(function = "responses_to_chat", "{warning}");
     }
     Err(ConversionError::UnsupportedItem)
 }
 
-/// A tool's result for the call it answers, as the chat history carries it.
 fn tool_result(call_id: &str, content: String) -> ChatMessage {
     ChatMessage::Tool {
         content: MessageContent::Text(content),
@@ -550,8 +540,6 @@ fn tool_result(call_id: &str, content: String) -> ChatMessage {
     }
 }
 
-/// A reasoning item's text: the plain text, else what a `store=false`
-/// client handed back as the opaque blob this gateway produced.
 fn reasoning_text(
     content: &[openai_protocol::responses::ResponseReasoningContent],
     encrypted_content: Option<&str>,
@@ -571,7 +559,6 @@ fn reasoning_text(
     reasoning_text
 }
 
-/// A custom tool's output as text: its string, or its text parts joined.
 fn custom_tool_output_text(output: &CustomToolCallOutputContent) -> String {
     match output {
         CustomToolCallOutputContent::Text(s) => s.clone(),
@@ -586,27 +573,13 @@ fn custom_tool_output_text(output: &CustomToolCallOutputContent) -> String {
     }
 }
 
-/// The chat tools and tool choice of a Responses request: its function tools,
-/// with the tool loop's MCP tools joined while the list is being built, so the
-/// request holds one list and no iteration copies the schemas again.
-/// `tool_choice: none` forbids calls; offering the schemas anyway makes the
-/// model re-issue calls on replayed histories, and with parsing disabled the
-/// raw call markup leaks into the message text, so the request's own tools are
-/// withheld then while the MCP tools stay offered. The chat and Messages paths
-/// render the tools under `none` as the engine's own server does for every
-/// API (`utils::request_as_rendered`), so the same request renders a different
-/// prompt here: a known divergence, kept until this API's rule is decided on
-/// its own. A DeepSeek prompt lists no tool under `none` on every path, the
-/// MCP tools included (`ProviderProfile::prompt_tools`). Under the loop the
-/// list is present even when both are empty, as the loop has always sent one;
-/// the plain conversion carries none when there are no tools.
+/// Under `tool_choice: none` the request's own tools are withheld, since offered schemas make the
+/// model re-issue calls on replayed histories; the MCP tools stay offered.
 fn chat_tools(
     req: &ResponsesRequest,
     mcp_chat_tools: Option<&[Tool]>,
 ) -> (Option<Arc<[Tool]>>, Option<ToolChoice>) {
     let tool_choice = req.tool_choice.as_ref().map(|tc| tc.to_chat_tool_choice());
-    // Under `none` the request's own tools are withheld, so their schemas are
-    // not copied out of the request at all.
     let function_tools = if matches!(tool_choice, Some(ToolChoice::Value(ToolChoiceValue::None))) {
         Vec::new()
     } else {
@@ -624,8 +597,7 @@ fn chat_tools(
     (tools, tool_choice)
 }
 
-/// Only `include` asks for scores. `top_logprobs` sets the number of alternatives.
-/// This gateway's streamed events do not carry logprobs yet.
+/// Only `include` asks for scores; streamed events do not carry logprobs yet.
 fn wants_output_text_logprobs(req: &ResponsesRequest) -> bool {
     !req.stream.unwrap_or(false)
         && req
@@ -634,8 +606,6 @@ fn wants_output_text_logprobs(req: &ResponsesRequest) -> bool {
             .is_some_and(|fields| fields.contains(&IncludeField::MessageOutputTextLogprobs))
 }
 
-/// The chat request of the converted messages and tools, with the sampling,
-/// streaming and reasoning fields the Responses request sets.
 fn chat_request(
     req: &ResponsesRequest,
     model: String,
@@ -649,10 +619,8 @@ fn chat_request(
         messages,
         model,
         temperature: req.temperature,
-        // The chat twins of these five knobs are `Option`s whose `None` lets
-        // the model's own defaults fill the knob; three of them are plain
-        // values with serde defaults on the Responses request and cross only
-        // when set, or every request would carry the sentinels.
+        // Three of these are plain values with serde defaults on the Responses request and cross
+        // only when set, so `None` lets the model's own defaults apply.
         frequency_penalty: req.frequency_penalty,
         presence_penalty: req.presence_penalty,
         top_k: req.top_k_if_set(),
@@ -660,9 +628,8 @@ fn chat_request(
         repetition_penalty: req.repetition_penalty_if_set(),
         max_completion_tokens: req.max_output_tokens,
         stream: is_streaming,
-        // Preserve caller-provided stream_options (e.g. `include_obfuscation: false`
-        // on the Responses API) and only default `include_usage` when the caller
-        // did not set it. Non-streaming requests intentionally drop stream_options.
+        // Non-streaming requests intentionally drop stream_options; `include_usage` defaults only
+        // when the caller did not set it.
         stream_options: if is_streaming {
             let mut opts = req.stream_options.clone().unwrap_or_default();
             if opts.include_usage.is_none() {
@@ -690,23 +657,16 @@ fn chat_request(
             .as_ref()
             .and_then(|r| r.effort)
             .map(|effort| effort.as_str().to_string()),
-        // `Default` leaves these false while the HTTP layer defaults them to
-        // true; without them a reasoning model's <think> block comes back as
-        // message text with any constrained tool-call JSON embedded in it.
+        // `Default` leaves these false while the HTTP layer defaults them to true; without them a
+        // reasoning model's <think> block comes back as message text.
         separate_reasoning: true,
         stream_reasoning: is_streaming,
         ..Default::default()
     }
 }
 
-/// Convert Responses content parts to chat message content. Text, output
-/// text and refusals become text parts and an `input_image` with a URL
-/// becomes an `image_url` part. The parts the chat pipeline has no form for
-/// are refused, never dropped: an `input_file` (chat messages carry text,
-/// image, audio and video parts and no file part, and the gateway keeps no
-/// file store to resolve one from) and an `input_image` that names only a
-/// `file_id`. A request answered as if such a part had not been sent is a
-/// wrong answer the client cannot detect.
+/// Parts the chat pipeline has no form for (`input_file`, a `file_id`-only `input_image`) are
+/// refused, never dropped.
 fn response_parts_to_message_content(
     content: &[ResponseContentPart],
 ) -> Result<MessageContent, ConversionError> {
@@ -724,12 +684,20 @@ fn response_parts_to_message_content(
             }
             ResponseContentPart::InputImage {
                 image_url: Some(url),
+                detail,
                 ..
             } => {
                 parts.push(ContentPart::ImageUrl {
                     image_url: ImageUrl {
                         url: url.clone().into(),
-                        detail: None,
+                        // `original` has no chat tier and reads as absent.
+                        detail: match detail {
+                            Some(Detail::Low) => Some("low"),
+                            Some(Detail::High) => Some("high"),
+                            Some(Detail::Auto) => Some("auto"),
+                            Some(Detail::Original) | None => None,
+                        }
+                        .map(str::to_owned),
                         max_long_side_pixel: None,
                     },
                 });
@@ -750,8 +718,6 @@ fn response_parts_to_message_content(
             }
         }
     }
-    // Plain text stays a string, as it did before parts were carried at all;
-    // the one text part moves out of the list instead of being copied again.
     Ok(match parts.pop() {
         None => MessageContent::Text(String::new()),
         Some(ContentPart::Text { text }) if parts.is_empty() => MessageContent::Text(text),
@@ -762,20 +728,16 @@ fn response_parts_to_message_content(
     })
 }
 
-/// Append a role-tagged input message. A `developer` turn folds into the
-/// leading system message: OpenAI ranks it with `system`, above `user`, and
-/// appended unlabelled it reads as one more conversational turn that the
-/// latest user message is free to override. The fold carries text only, so a
-/// media part in a developer item is refused here instead of being dropped on
-/// the way: media parts are taken in user messages.
+/// A `developer` turn folds into the leading system message, as OpenAI ranks it with `system`; a
+/// media part in it is refused rather than dropped.
 fn push_role_message(
     messages: &mut Vec<ChatMessage>,
     role: &str,
     content: MessageContent,
-) -> Result<(), ConversionError> {
+) -> Result<bool, ConversionError> {
     if role != "developer" {
         push_chat_message(messages, role_to_chat_message(role, content));
-        return Ok(());
+        return Ok(false);
     }
     if let MessageContent::Parts(parts) = &content {
         if let Some(part) = parts.iter().find_map(unfoldable_part_name) {
@@ -793,6 +755,7 @@ fn push_role_message(
         }) => {
             existing.push_str("\n\nDeveloper instructions:\n");
             existing.push_str(&text);
+            return Ok(false);
         }
         _ => messages.insert(
             0,
@@ -803,13 +766,9 @@ fn push_role_message(
             },
         ),
     }
-    Ok(())
+    Ok(true)
 }
 
-/// The name of a part the developer fold would drop (`ContentPart::text` has
-/// no text for it). The Responses conversion produces `image_url` parts from
-/// `input_image` and no other media part, so that is the name a client sees;
-/// the chat kinds this conversion never produces keep their own tag.
 fn unfoldable_part_name(part: &ContentPart) -> Option<&'static str> {
     match part {
         ContentPart::Text { .. } | ContentPart::Refusal { .. } => None,
@@ -821,7 +780,6 @@ fn unfoldable_part_name(part: &ContentPart) -> Option<&'static str> {
     }
 }
 
-/// Replay one historical tool call as the assistant turn that issued it.
 fn assistant_tool_call(
     call_id: &str,
     name: &str,
@@ -850,11 +808,8 @@ fn assistant_tool_call(
     }
 }
 
-/// Append a chat message, merging consecutive assistant-side items into one
-/// assistant turn. One Responses assistant turn arrives as several items
-/// (reasoning, message, function_call, ...); replayed as separate assistant
-/// messages they render back-to-back assistant blocks the template never
-/// produces, and tool results pair with the wrong (reasoning-only) message.
+/// Merges consecutive assistant-side items into one assistant turn; separate assistant messages
+/// render blocks the template never produces and misplace tool results.
 fn push_chat_message(messages: &mut Vec<ChatMessage>, message: ChatMessage) {
     match (messages.last_mut(), message) {
         (
@@ -901,9 +856,6 @@ fn merge_message_content(a: MessageContent, b: MessageContent) -> MessageContent
             a.push_str(&b);
             MessageContent::Text(a)
         }
-        // Add the parts of `b` to the list `a` already holds instead of
-        // building a new list from both: the parts held move only when the
-        // list grows, not at every merge of a turn of many items.
         (a, b) => {
             let mut parts = match a {
                 MessageContent::Text(text) => vec![ContentPart::Text { text }],
@@ -918,7 +870,6 @@ fn merge_message_content(a: MessageContent, b: MessageContent) -> MessageContent
     }
 }
 
-/// Convert role and text to ChatMessage
 fn role_to_chat_message(role: &str, content: MessageContent) -> ChatMessage {
     match role {
         "user" => ChatMessage::User {
@@ -952,10 +903,6 @@ fn role_to_chat_message(role: &str, content: MessageContent) -> ChatMessage {
     }
 }
 
-/// Map TextConfig from Responses API to ResponseFormat for Chat API
-///
-/// Converts the structured output configuration from the Responses API format
-/// to the Chat API format.
 fn map_text_to_response_format(text: Option<&TextConfig>) -> Option<ResponseFormat> {
     let text_config = text?;
     let format = text_config.format.as_ref()?;
@@ -979,21 +926,12 @@ fn map_text_to_response_format(text: Option<&TextConfig>) -> Option<ResponseForm
     }
 }
 
-/// Convert a ChatCompletionResponse to ResponsesResponse
-///
-/// # Conversion Logic
-/// - `id` → `response_id_override` if provided, otherwise `chat_resp.id`
-/// - `model` → `model` (pass through)
-/// - `choices[0].message` → `output` array (convert to ResponseOutputItem::Message)
-/// - `choices[0].finish_reason` → determines `status` (stop/length → Completed)
-/// - `created` timestamp → `created_at`
 pub(crate) fn chat_to_responses(
     chat_resp: &ChatCompletionResponse,
     original_req: &ResponsesRequest,
     effective_tools: Option<&[ResponseTool]>,
     response_id_override: Option<String>,
 ) -> Result<ResponsesResponse, String> {
-    // Extract the first choice (responses API doesn't support n>1)
     let choice = chat_resp
         .choices
         .first()
@@ -1020,7 +958,6 @@ pub(crate) fn chat_to_responses(
     let (status, incomplete_details) = response_status(choice.finish_reason.as_deref(), cut);
     let usage = chat_resp.usage.as_ref().map(responses_usage);
 
-    // Generate response
     let response_id = response_id_override.unwrap_or_else(|| chat_resp.id.clone());
     let mut builder = ResponsesResponse::builder(&response_id, &chat_resp.model)
         .copy_from_request(original_req)
@@ -1038,10 +975,6 @@ pub(crate) fn chat_to_responses(
     Ok(builder.build())
 }
 
-/// The assistant's reasoning as the turn's first output item, when it
-/// reasoned: with the opaque encrypted copy when the request asked for it.
-/// Text or a call after it closed it; a generation that failed before
-/// either leaves it in progress, as the streamed turn does.
 fn reasoning_output_item(
     choice: &ChatChoice,
     original_req: &ResponsesRequest,
@@ -1076,8 +1009,6 @@ fn reasoning_output_item(
     })
 }
 
-/// The assistant's text as a message item, when it said any; a generation
-/// that failed leaves the message in progress.
 fn message_output_item(
     choice: &ChatChoice,
     request: &ResponsesRequest,
@@ -1144,7 +1075,6 @@ fn scores_cover_text(rows: &[ChatLogProbsContent], text: &str) -> bool {
 
 impl ResponseProcessor {
     /// Each generated ID needs one finite sample in order, even when hidden.
-    /// Whole visible tokens must spell the answer, with alternatives decoded at the same positions.
     pub(in super::super) async fn output_text_logprobs(
         request_id: &str,
         events: &Events<'_>,
@@ -1379,8 +1309,6 @@ struct DecoderWindows {
 }
 
 impl DecoderWindows {
-    /// Windows that share a start cover one stretch of the stream: each
-    /// begins where the chain allows within its stretch.
     fn shorten(&mut self, chain: &DecoderChain<'_>) {
         let mut index = 0;
         while index < self.ranges.len() {
@@ -1407,7 +1335,6 @@ impl DecoderWindows {
     }
 }
 
-/// The bytes of `text[..at]` that begin a character `at` cuts.
 fn pending_at(text: &str, at: usize) -> &[u8] {
     let mut start = at;
     while !text.is_char_boundary(start) {
@@ -1421,7 +1348,6 @@ enum RawSplit {
     CutToken,
 }
 
-/// Samples and alternatives use the same byte boundaries and decoder context.
 struct ScoreDecoder<'a> {
     windows: DecoderWindows,
     tokenizer: &'a dyn TokenizerTrait,
@@ -1468,8 +1394,7 @@ impl ScoreDecoder<'_> {
                     .finish_decode(&mut ids, &mut prefix, &mut prefix_index, skip)?
                     .into_text(),
             };
-        // A later rewrite can leave the first character intact. Only that
-        // complete character proves the pending bytes still belong to earlier IDs.
+        // Only a complete first character proves the pending bytes still belong to earlier IDs.
         let mut bytes = text.into_bytes();
         if let Some(rest) = bytes.strip_prefix(pending).filter(|_| !pending.is_empty()) {
             let continuation = rest.iter().take_while(|&&b| b & 0xc0 == 0x80).count();
@@ -1496,7 +1421,6 @@ impl ScoreDecoder<'_> {
         Some((chain.raw_bytes(id, self.window(index).is_empty())?, false))
     }
 
-    /// A held release can split inside a character only when all the pieces agree.
     fn raw_split(&self, start: usize, ids: &[u32], release: &str) -> Option<RawSplit> {
         let mut raw = Vec::with_capacity(release.len());
         let mut exact = true;
@@ -1550,8 +1474,6 @@ impl ScoreDecoder<'_> {
         Some(raw)
     }
 
-    /// Once a score ends inside a character, the following pieces must
-    /// supply its actual continuation bytes before any later rewrite.
     fn held_bytes(
         &self,
         index: usize,
@@ -1580,8 +1502,6 @@ impl ScoreDecoder<'_> {
             .map_err(|error| format!("Failed to decode scored token {id}: {error}"))
     }
 
-    /// What the alternative `id` writes at `index`, after `text[..at]`: its
-    /// raw bytes where no later stage changes them, else the decoder's text.
     fn alternative_bytes(
         &self,
         index: usize,
@@ -1662,8 +1582,6 @@ fn answer_spans(events: &Events<'_>) -> Vec<Range<usize>> {
     spans
 }
 
-/// The stop decoder can release several tokens at once or just the prefix of one.
-/// Exact ranks can be checked against the parser text without replaying the decoder.
 async fn token_boundaries<'a>(
     ids: &[u32],
     tokenizer: &Arc<dyn TokenizerTrait>,
@@ -1838,8 +1756,6 @@ fn replay_boundaries(
     Ok((text, ends, windows))
 }
 
-/// One emission can finish several tokens, or only a prefix of one at the
-/// end of input. Split it in token-sized steps so even a long hold yields.
 async fn visible_positions(
     ids: &[u32],
     text: &str,
@@ -1917,8 +1833,6 @@ async fn visible_positions(
     Ok((!incomplete).then_some(positions))
 }
 
-/// The assistant's tool calls as output items, in their order; a call to a
-/// downgraded custom tool maps back to a `custom_tool_call` item.
 fn push_tool_call_output_items(
     output: &mut Vec<ResponseOutputItem>,
     choice: &ChatChoice,
@@ -1959,8 +1873,6 @@ fn push_tool_call_output_items(
     }
 }
 
-/// The chat usage as the Responses API reports it, through the protocol's
-/// one conversion: the streamed object reads it here as well.
 pub(super) fn responses_usage(usage: &Usage) -> ResponsesUsage {
     ResponsesUsage::Modern(ResponseUsage::from(usage))
 }

@@ -1,5 +1,3 @@
-//! Dispatch credit through decision handles over worker lists.
-
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -129,8 +127,6 @@ fn sent_once() -> (InProcess, PublishedList, Readers, Candidate) {
     (engine, members, readers, sent_to)
 }
 
-/// The next document's time limit applies to the sends its profile took over: a send ends at that
-/// limit for the new reader and stays for the standing one.
 #[test]
 fn the_new_profiles_limit_applies_to_the_sends_it_took_over() {
     let (engine, members, readers) = bed();
@@ -181,7 +177,6 @@ fn a_send_under_the_next_document_is_read_by_the_standing_profiles_reader() {
     }
 }
 
-/// A document without a reader keeps no count to carry forward.
 #[test]
 fn a_document_with_no_reader_leaves_the_sends_behind() {
     let (engine, _members, readers, sent_to) = sent_once();
@@ -200,9 +195,6 @@ fn a_document_with_no_reader_leaves_the_sends_behind() {
     assert_eq!(readers.lock()[0].read(&clock(0), &sent_to), one(TOKENS));
 }
 
-/// A send is a fact of its worker: one said behind a new document, for a decision the replaced one
-/// made, is counted by the count in force. The new document's own catalog keeps no stage, and its
-/// count follows the standing one.
 #[test]
 fn a_send_said_behind_a_new_document_is_counted_by_the_count_in_force() {
     let (engine, members, _readers) = bed();
@@ -217,8 +209,6 @@ fn a_send_said_behind_a_new_document_is_counted_by_the_count_in_force() {
     assert_eq!(later.lock()[0].read(&clock(0), &sent_to), one(TOKENS));
 }
 
-/// Both documents share a catalog and the profile's text, so apply keeps the profile's count. The
-/// later validation's reader is let go; the count it was handed follows the standing one.
 #[test]
 fn a_send_said_behind_a_document_that_kept_its_count_is_counted() {
     let (catalog, readers) = catalog();
@@ -236,7 +226,6 @@ fn a_send_said_behind_a_document_that_kept_its_count_is_counted() {
     assert_eq!(readers[1].read(&clock(0), &sent_to), one(TOKENS));
 }
 
-/// Only applying a document links its count to the standing one, even when their profiles match.
 #[test]
 fn a_document_validated_and_never_applied_leaves_the_standing_count_as_it_was() {
     let (catalog, readers) = catalog();
@@ -255,8 +244,6 @@ fn a_document_validated_and_never_applied_leaves_the_standing_count_as_it_was() 
     assert_eq!(read(0), one(TOKENS), "as it was");
 }
 
-/// A handle says its dispatch once, so a second word of the same send counts nothing. The engine
-/// files no lease: only the handle tells it a word, and no entry takes a report by a lease's id.
 #[test]
 fn a_second_dispatch_word_of_one_handle_counts_nothing() {
     let (engine, members, readers) = bed();
@@ -268,8 +255,6 @@ fn a_second_dispatch_word_of_one_handle_counts_nothing() {
     assert_eq!(readers.lock()[0].read(&clock(0), &sent_to), one(TOKENS));
 }
 
-/// A report sampled behind a send ends the send's credit. A report sampled ahead of the send, read
-/// later, leaves the credit ended: no older report brings a send back.
 #[test]
 fn a_released_send_stays_retired_when_an_older_report_arrives() {
     let (engine, members, readers) = bed();

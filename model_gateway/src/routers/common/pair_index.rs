@@ -1,6 +1,3 @@
-//! Pairing descriptors are fixed at construction and membership changes rarely.
-//! Compute compatible prefill/decode pairs once per snapshot and share the lists across requests.
-
 use std::sync::{Arc, OnceLock};
 
 use smg_grand_central::engine::{LentList, PartnerClasses, PublishedList};
@@ -47,9 +44,8 @@ impl PdWire {
         }
     }
 
-    /// A known runtime difference on a runtime-specific wire takes precedence in every mode.
-    /// Otherwise, including for unknown runtimes, `PdPairing::mismatch` decides. There
-    /// `Off` skips KV handoff checks but still requires matching prepared-input contracts.
+    /// A known runtime difference on a runtime-specific wire takes precedence in every mode; `Off`
+    /// skips KV handoff checks but still requires matching prepared-input contracts.
     fn mismatch(
         self,
         prefill: &PdPairing,
@@ -63,7 +59,6 @@ impl PdWire {
     }
 }
 
-/// Sorted, distinct pairing keys per pool and mismatch components for a refused snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PairingRefusal {
     pub prefill: Vec<String>,
@@ -78,14 +73,11 @@ pub(crate) struct PdPairIndex {
     pub wire: PdWire,
     pub prefill_pool: Arc<[Arc<dyn Worker>]>,
     pub decode_pool: Arc<[Arc<dyn Worker>]>,
-    /// Prefill workers with at least one compatible decode, in pool order.
     pub prefill: Arc<[Arc<dyn Worker>]>,
     /// Compatible decodes in pool order, parallel to `prefill`. Equal descriptors share a list.
     pub partners: Vec<Arc<[Arc<dyn Worker>]>>,
     /// Set when both pools have workers and no pair is compatible.
     pub refusal: Option<PairingRefusal>,
-    /// The generation the pools are of, in which a retry finds the
-    /// engines it tried.
     generation: Arc<RoutingSnapshot>,
     published: OnceLock<Published>,
 }
@@ -97,7 +89,6 @@ struct Published {
 }
 
 impl PdPairIndex {
-    /// The pairs of `generation`'s pools on `wire` under `mode`.
     pub(crate) fn of(generation: Arc<RoutingSnapshot>, wire: PdWire, mode: PdPairingMode) -> Self {
         let (prefill, decode) = wire.pools();
         let prefill_pool = Arc::clone(generation.pool(prefill));
@@ -105,7 +96,6 @@ impl PdPairIndex {
         Self::paired(generation, prefill_pool, decode_pool, wire, mode)
     }
 
-    /// The pairs of the two lists, in a generation of their workers alone.
     #[cfg(test)]
     pub(crate) fn build(
         prefill_pool: Arc<[Arc<dyn Worker>]>,
@@ -193,10 +183,6 @@ impl PdPairIndex {
         })
     }
 
-    /// Lend prefill then decode, with `stated_facts` and class IDs in each pool's order.
-    /// `pair_classes::of` expresses the partner lists as a table of compatible classes.
-    /// Repeated calls share the facts, classes and each pool's cell. The engine's list value
-    /// lives in that cell from the first pair until the index drops.
     pub(crate) fn lent(&self) -> ([LentList<'_>; 2], &PartnerClasses) {
         let published = self.published();
         let [prefill, decode] = &published.lists;

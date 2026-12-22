@@ -2,10 +2,6 @@ use std::{collections::HashSet, time::Instant};
 
 use super::*;
 
-// ========================================================================
-// ConversationId tests
-// ========================================================================
-
 #[test]
 fn conversation_id_new_has_conv_prefix() {
     let id = ConversationId::new();
@@ -23,7 +19,6 @@ fn conversation_id_new_generates_unique_ids() {
 
 #[test]
 fn conversation_id_new_has_consistent_length() {
-    // "conv_" (5 chars) + 50 hex chars = 55 total
     for _ in 0..10 {
         let id = ConversationId::new();
         assert_eq!(
@@ -63,10 +58,6 @@ fn conversation_id_display() {
     assert_eq!(format!("{id}"), "conv_abc123");
 }
 
-// ========================================================================
-// ConversationItemId tests
-// ========================================================================
-
 #[test]
 fn conversation_item_id_from_string() {
     let id = ConversationItemId::from("item_123".to_string());
@@ -85,14 +76,9 @@ fn conversation_item_id_display() {
     assert_eq!(format!("{id}"), "msg_abc");
 }
 
-// ========================================================================
-// ResponseId tests
-// ========================================================================
-
 #[test]
 fn response_id_new_generates_valid_ulid() {
     let id = ResponseId::new();
-    // ULID strings are 26 characters, uppercase alphanumeric (Crockford Base32)
     assert_eq!(
         id.0.len(),
         26,
@@ -130,10 +116,6 @@ fn response_id_from_str() {
     let id = ResponseId::from("resp_custom");
     assert_eq!(id.0, "resp_custom");
 }
-
-// ========================================================================
-// make_item_id() tests
-// ========================================================================
 
 #[test]
 fn make_item_id_message_prefix() {
@@ -200,7 +182,6 @@ fn make_item_id_empty_type_uses_itm() {
 
 #[test]
 fn make_item_id_correct_length() {
-    // Each known prefix: prefix + "_" + 50 hex chars
     let test_cases = vec![
         ("message", "msg_"),
         ("reasoning", "rs_"),
@@ -220,7 +201,6 @@ fn make_item_id_correct_length() {
         );
     }
 
-    // Unknown type: first 3 chars + "_" + 50 hex = 54 chars
     let id = make_item_id("custom_type");
     assert_eq!(
         id.0.len(),
@@ -229,7 +209,6 @@ fn make_item_id_correct_length() {
         id.0.len()
     );
 
-    // Empty type: "itm_" + 50 hex = 54 chars
     let id = make_item_id("");
     assert_eq!(
         id.0.len(),
@@ -238,10 +217,6 @@ fn make_item_id_correct_length() {
         id.0.len()
     );
 }
-
-// ========================================================================
-// Conversation tests
-// ========================================================================
 
 #[test]
 fn conversation_new_generates_id_if_none_provided() {
@@ -288,8 +263,6 @@ fn conversation_with_parts_preserves_all_fields() {
     assert_eq!(conv.tenant.as_deref(), Some("header:team-red"));
 }
 
-/// A chain is served down to the first record of another tenant; a head
-/// of another tenant hides the whole chain.
 #[test]
 fn a_chain_is_cut_at_the_first_record_of_another_tenant() {
     let stored = |id: &str, tenant: Option<&str>| {
@@ -328,9 +301,6 @@ fn a_chain_is_cut_at_the_first_record_of_another_tenant() {
     assert!(visible_chain(Vec::new(), a).is_empty());
 }
 
-/// The cut is made in the list the caller hands over: a chain with nothing
-/// hidden comes back in its own buffer, and behind a hidden record the
-/// visible ones move to the front of that buffer. No second list is built.
 #[test]
 fn a_chain_is_cut_in_the_list_it_came_in() {
     let stored = |id: &str, tenant: Option<&str>| {
@@ -363,8 +333,6 @@ fn a_chain_is_cut_in_the_list_it_came_in() {
     assert_eq!(seen.as_ptr(), buffer, "a cut chain keeps its list");
 }
 
-/// A record stored under a tenant is served to that tenant only; a record
-/// stored under none is served to every caller, as before.
 #[test]
 fn tenant_scope_serves_a_tenanted_record_to_its_tenant_only() {
     assert!(tenant_scope_allows(None, None));
@@ -390,10 +358,6 @@ fn tenant_scope_serves_a_tenanted_record_to_its_tenant_only() {
     assert!(!conversation.is_visible_to(Some("header:team-blue")));
     assert!(!conversation.is_visible_to(None));
 }
-
-// ========================================================================
-// StoredResponse tests
-// ========================================================================
 
 #[test]
 fn stored_response_new_none_has_no_previous() {
@@ -434,10 +398,6 @@ fn stored_response_default_works() {
     );
 }
 
-// ========================================================================
-// ResponseChain tests
-// ========================================================================
-
 #[test]
 fn response_chain_new_creates_empty_chain() {
     let chain = ResponseChain::new();
@@ -468,18 +428,12 @@ fn response_chain_add_response_appends() {
     assert_eq!(chain.responses[1].id, r2_id, "second response should be r2");
 }
 
-// ========================================================================
-// AddedAtSequence tests
-// ========================================================================
-
 #[test]
 fn added_at_sequence_stamps_strictly_increase_at_microsecond_resolution() {
     let mut stamps = AddedAtSequence::new();
     let started = Utc::now();
     let mut previous = stamps.next_added_at();
     assert!(previous >= started.trunc_subsecs(6));
-    // A tight loop asks faster than the clock moves: every stamp still gets its own
-    // microsecond...
     for _ in 0..1000 {
         let next = stamps.next_added_at();
         assert!(next.timestamp_micros() > previous.timestamp_micros());
@@ -490,7 +444,6 @@ fn added_at_sequence_stamps_strictly_increase_at_microsecond_resolution() {
         );
         previous = next;
     }
-    // ...and the sequence runs at most one microsecond per stamp ahead of the clock.
     assert!(previous <= Utc::now() + chrono::TimeDelta::microseconds(1001));
 }
 
@@ -503,11 +456,6 @@ fn added_at_sequence_follows_the_clock_once_it_has_moved() {
     assert!(second - first >= chrono::TimeDelta::milliseconds(1));
 }
 
-/// A store that overrides neither conditional write runs the trait's
-/// read-then-write defaults: a record that cannot be read is an error to
-/// the caller, never an open record, and nothing is written; a closed
-/// record is handed back and left as it is; a missing one takes nothing;
-/// an open one takes the write.
 #[tokio::test]
 async fn the_default_conditional_writes_write_nothing_over_a_record_they_cannot_read() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -646,9 +594,6 @@ async fn the_default_conditional_writes_write_nothing_over_a_record_they_cannot_
     assert_eq!(stores(), 2, "an open record takes both writes");
 }
 
-/// The default page read asks the list read for one row beyond the page and says the
-/// list ended where none came: a last page that is exactly full ends the list, and a
-/// count of 0 says whether the list holds a row at all.
 #[tokio::test]
 async fn the_default_page_read_says_the_list_ended_where_no_row_came_beyond_the_page() {
     let store = crate::memory::MemoryConversationItemStorage::new();
@@ -681,9 +626,6 @@ async fn the_default_page_read_says_the_list_ended_where_no_row_came_beyond_the_
     }
 }
 
-/// A store of the five required methods takes the trait's scoped walk, as a remote
-/// store does: over a chain longer than the depth limit it keeps what the in-memory
-/// walk keeps, the newest records, and reads no record beyond those it keeps.
 #[tokio::test]
 async fn the_default_scoped_walk_keeps_what_the_in_memory_walk_keeps() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -765,11 +707,6 @@ async fn the_default_scoped_walk_keeps_what_the_in_memory_walk_keeps() {
     );
 }
 
-/// A start-up connect that never returns (a store that accepts and never
-/// answers behind a driver that connects synchronously) is a verdict at
-/// the bound; a connect that fails is a verdict at once; no bound is no
-/// bound. The bound ends the wait, not the connect's thread, which runs
-/// on, outside the runtime.
 #[tokio::test]
 async fn a_blocking_start_up_connect_that_never_returns_is_refused_at_the_bound() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -809,13 +746,6 @@ async fn a_blocking_start_up_connect_that_never_returns_is_refused_at_the_bound(
     assert!(matches!(unbounded, Ok(7)), "{unbounded:?}");
 }
 
-/// The connect the bound gave up on runs on a thread of its own, not in
-/// the runtime's blocking pool: a runtime that shuts down after the
-/// verdict does not wait for it, so the start-up error reaches the
-/// operator and the process exits. A connect in the blocking pool holds
-/// the runtime's drop for as long as the driver blocks, which is what this
-/// test refuses: the runtime of its own, the verdict at the bound, then
-/// the drop, all within a few seconds while the connect sleeps on.
 #[test]
 fn a_start_up_connect_the_bound_gave_up_on_does_not_hold_the_runtime_s_shutdown() {
     use std::sync::mpsc;

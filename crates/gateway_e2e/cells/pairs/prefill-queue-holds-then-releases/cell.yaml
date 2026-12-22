@@ -1,0 +1,55 @@
+shows: When the prefill worker is at its load limit, a pair request is held once in the spec's queue, stays there when the decode worker states room, and is placed once the prefill worker states room.
+
+not_under:
+  - file: not-under-decode-limit.yaml
+    why: Under a decode load limit the pair leaves the queue when the decode worker states room, so `refused` is served.
+
+workers:
+  - name: p1
+    role: prefill
+  - name: d1
+    role: decode
+
+script:
+  # Until the load limit counts its worker: see the README (#11676).
+  - send: { as: prime, headers: { x-smg-priority: bulk } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: gate }, is: 1 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
+  # Each worker states one request waiting: the prefill worker is at its limit.
+  - state_load: { worker: p1, load: { num_waiting_reqs: 1 } }
+  - state_load: { worker: d1, load: { num_waiting_reqs: 1 } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
+  # The limit reads the prefill worker alone. Until the gateway has read the
+  # decode worker as busy too: its room below is then a change it reads.
+  - until:
+      report_read: { worker: d1, waiting: 1 }
+  - send: { as: held, open: true, held: true }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
+  - state_load: { worker: d1, load: { num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: d1, waiting: 0 }
+  # Past the engine's one-second sweep of held requests.
+  - wait: { ms: 1500 }
+  # The pair still takes the queue's one place, so this request finds it full.
+  - send: { as: refused }
+  - state_load: { worker: p1, load: { num_waiting_reqs: 0 } }
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 1
+  # Until the pair, the last of the three requests, is answered.
+  - until:
+      metric: { name: smg_http_responses_total, labels: { path: /v1/chat/completions }, is: 3 }
+
+expect:
+  - answers: { of: prime, status: 200 }
+  - answers: { of: refused, status: 429, code: policy_hold_full }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 1

@@ -13,8 +13,7 @@ use crate::service::gossip::{self, gossip_message, NodeState, NodeStatus, NodeUp
 
 pub type ClusterState = Arc<RwLock<BTreeMap<String, NodeState>>>;
 
-/// The status a table entry carries, for the log lines (an unknown value
-/// reads as `Init`).
+/// The status a table entry carries, for the log lines (an unknown value reads as `Init`).
 pub fn status_of(entry: &NodeState) -> NodeStatus {
     NodeStatus::try_from(entry.status).unwrap_or(NodeStatus::Init)
 }
@@ -23,12 +22,12 @@ pub(crate) fn is_live(entry: &NodeState) -> bool {
     !matches!(status_of(entry), NodeStatus::Down | NodeStatus::Leaving)
 }
 
-/// The metadata key that marks an entry no member's word stands behind: a
-/// watch's entry for a pod, a verdict on one, or, valued with the other name
-/// its member answered under, a retired alias.
+/// The metadata key that marks an entry no member's word stands behind; valued with the other name
+/// its member answered under, it marks a retired alias.
 pub(crate) const DISCOVERED: &str = "discovered";
 
-/// Whether no member's word stands behind `entry`.
+/// Whether `entry` is marked discovered: written from a watch of pods, a probe verdict or a retired
+/// alias rather than by the member itself.
 pub fn is_discovered(entry: &NodeState) -> bool {
     entry.metadata.contains_key(DISCOVERED)
 }
@@ -41,19 +40,14 @@ fn is_ready_pod(entry: &NodeState) -> bool {
     is_discovered(entry) && status_of(entry) == NodeStatus::Alive
 }
 
-// The pod and the member can advertise different sockets. Neither is proof of life.
 const POD_PROBE: &str = "probe-pod:";
 const PEER_PROBE: &str = "probe-peer:";
 const PROBE_SOURCES: [&str; 2] = [POD_PROBE, PEER_PROBE];
-// This node's watch's sight of the pod, from its first event until the watch reports
-// it gone or replaced. A failed probe consumes the pod's report, never this mark, so a
-// later step from Ready to not ready still counts.
+// A failed probe consumes the pod's report, never this mark, so a later step from Ready to not
+// ready still counts.
 const POD_SEEN: &str = "pod-seen:";
-// How many pod ends this node has seen, and the trace of each of the latest. No reply
-// to a probe sent before a pod's end counts if it was sent to one of the pod's sockets
-// or came under one of its names, a join's included. Nor does an `Alive` reply to a
-// probe of one of its names, or the failure of a probe sent to its sockets or names.
-// No gossiped version has to move for it.
+// No reply to a probe sent before a pod's end counts if it was sent to the pod's sockets or came
+// under its names; no gossiped version has to move for it.
 const POD_ENDS: &str = "pod-ends";
 const POD_ENDED: &str = "pod-ended:";
 const NAME_OF: &str = "name-of:";
@@ -67,8 +61,6 @@ fn pod_ends(own: &NodeState) -> u64 {
         .map_or(0, u64::from_le_bytes)
 }
 
-/// Records the pod's end and restarts every probe report at its sockets or under its
-/// names, so the failure of a probe sent before it consumes none.
 fn note_pod_end(own: &mut NodeState, ended: &PodTrace) {
     let ends = pod_ends(own);
     let slot = format!("{POD_ENDED}{}", ends % RECENT_POD_ENDS);
@@ -86,8 +78,6 @@ fn note_pod_end(own: &mut NodeState, ended: &PodTrace) {
     });
 }
 
-/// Whether a pod at `socket` or under one of `names` ended after this node had seen
-/// `ends_at_dial` pod ends.
 fn pod_ended_since(own: &NodeState, ends_at_dial: u64, socket: &str, names: [&str; 2]) -> bool {
     let since = pod_ends(own).wrapping_sub(ends_at_dial);
     since > RECENT_POD_ENDS
@@ -102,9 +92,6 @@ fn pod_ended_since(own: &NodeState, ends_at_dial: u64, socket: &str, names: [&st
         })
 }
 
-/// Where a pod was and whom it answered as: the sockets, the latest first, empty when
-/// unknown, and names. Each list is written as its length, then each text as its
-/// length and bytes, as a name may hold any character.
 struct PodTrace {
     sockets: Vec<String>,
     names: Vec<String>,
@@ -163,7 +150,6 @@ fn take_len(bytes: &mut &[u8]) -> Option<usize> {
     Some(usize::from_le_bytes(*len))
 }
 
-/// What the watch last reported of a pod.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PodPhase {
     NotReady,
@@ -171,9 +157,6 @@ enum PodPhase {
     Terminating,
 }
 
-/// The pod `name` as this node's watch sees it: its phase, a sight generation per
-/// watched UID, and each socket the watch saw it at, the latest first. Only the sockets
-/// claim a discovery.
 struct PodSight {
     phase: PodPhase,
     sight_gen: u64,
@@ -212,8 +195,6 @@ impl PodSight {
         own.metadata.insert(format!("{POD_SEEN}{name}"), seen);
     }
 
-    /// Records the watch's sight of the pod. One seen back at a socket it left takes the
-    /// claims bound for its discovery while this same UID was away.
     fn see(own: &mut NodeState, name: &str, phase: PodPhase, socket: Option<&str>) {
         let before = Self::read(own, name);
         let sight = Self::seen(own, name, phase, socket);
@@ -226,7 +207,6 @@ impl PodSight {
         }
     }
 
-    /// Sees the pod again. A sight with no socket keeps the one seen last.
     fn seen(own: &NodeState, name: &str, phase: PodPhase, socket: Option<&str>) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let mut sight = Self::read(own, name).unwrap_or_else(|| Self {
@@ -250,7 +230,6 @@ impl PodSight {
         self.sockets.iter().any(|at| at == socket)
     }
 
-    /// Each pod the watch saw last at `socket`, in its phase then.
     fn seen_at(own: &NodeState, socket: &str) -> Vec<(String, PodPhase)> {
         own.metadata
             .keys()
@@ -261,9 +240,6 @@ impl PodSight {
             .collect()
     }
 
-    /// The socket a termination reported again ends the pod at, if `write` is one: the one
-    /// it carries alone, discovery or member, and none the sight holds, as the pod ended at
-    /// those already.
     fn terminated_again<'w>(
         own: Option<&NodeState>,
         write: &'w Write<'_>,
@@ -277,10 +253,6 @@ impl PodSight {
         Some(socket.as_deref().filter(|at| !sight.has_socket(at)))
     }
 
-    /// Whether the pod's write reaches a discovery at `address`: a socket of its sight or
-    /// the one the write carries. With neither, a write reaches it, as the watch knows no
-    /// socket of the pod to tell it from, but a termination, which carries the pod's own,
-    /// does not.
     fn reaches(own: Option<&NodeState>, held: &NodeState, write: &Write<'_>) -> bool {
         let (carried, terminating) = match write {
             Write::NamesakeEnded { sockets, .. } => return sockets.contains(&held.address),
@@ -295,8 +267,6 @@ impl PodSight {
         }
     }
 
-    /// The pod `name` at its end: its sight's sockets, else the held entry's address, its
-    /// name and every member it confirmed last at those sockets.
     fn ends_at(own: &NodeState, name: &str, held_address: Option<&String>) -> PodTrace {
         let sockets = match Self::read(own, name) {
             Some(sight) => sight.sockets,
@@ -316,10 +286,6 @@ fn next_claim_mark() -> u64 {
     NEXT_CLAIM_MARK.fetch_add(1, Ordering::Relaxed)
 }
 
-/// The pods that confirmed a member name last, the socket they confirmed it at, and the
-/// discovery names and sight generations for provisional claims. Every reply at a pod's
-/// socket, and every alias a discovery binds, replaces it, so a pod's end takes only the
-/// names no later confirmation gave another pod.
 struct NameClaim {
     socket: String,
     mark: u64,
@@ -382,8 +348,6 @@ impl NameClaim {
         own.metadata.insert(format!("{NAME_OF}{member}"), bytes);
     }
 
-    /// The pods a reply at the dialed socket confirms: those the watch saw there at the
-    /// dial and still sees, a successor before the terminating pod it replaces.
     fn pods_at_dial(own: &NodeState, probe: &Probe<'_>) -> Vec<String> {
         let seen = &probe.pods_at_dial;
         let succeeded = seen
@@ -396,8 +360,6 @@ impl NameClaim {
             .collect()
     }
 
-    /// Records that `pods` at `socket` confirmed `member` last; with none, a pod the watch
-    /// does not follow there did, scoped to `under`.
     fn confirm(
         own: &mut NodeState,
         member: &str,
@@ -414,8 +376,6 @@ impl NameClaim {
         .write(own, member);
     }
 
-    /// Drops provisional associations at `socket` matching `discovery` or `pods`; forgets a
-    /// claim once no association remains.
     fn expire_provisional(own: &mut NodeState, socket: &str, discovery: &str, pods: &[String]) {
         let matched =
             |name: &String| (!discovery.is_empty() && name == discovery) || pods.contains(name);
@@ -437,8 +397,6 @@ impl NameClaim {
         }
     }
 
-    /// Records that `pods` at `socket` answered as `member`, superseding only provisional
-    /// claims of the answering discovery or pods there.
     fn answered(
         own: &mut NodeState,
         member: &str,
@@ -455,8 +413,6 @@ impl NameClaim {
         Self::confirm(own, member, socket, under, pods);
     }
 
-    /// Gives the promoted namesake `name` at `socket` its discovery's provisional claims there
-    /// confirmed at or after `since`, and unties the rest from `name` so no later one ends them.
     fn adopt(own: &mut NodeState, name: &str, socket: &str, since: u64) {
         let adopted: Vec<String> = Self::each(own)
             .filter(|(_, claim)| {
@@ -479,8 +435,6 @@ impl NameClaim {
         Self::expire_provisional(own, socket, name, &[]);
     }
 
-    /// Gives the pod `name` returning to `socket` only the provisional claims bound for
-    /// its discovery while this same UID (`sight_gen`) was away.
     fn adopt_returned(own: &mut NodeState, name: &str, socket: &str, sight_gen: u64) {
         let returned: Vec<String> = Self::each(own)
             .filter(|(_, claim)| {
@@ -504,9 +458,6 @@ impl NameClaim {
         }
     }
 
-    /// Records the member a discovery's alias binds: the pods seen at its socket at the
-    /// dial, else the discovery's own pod unless the watch saw that pod leave the socket,
-    /// else a provisional claim merged onto any existing provisional claim there.
     fn bind(own: &mut NodeState, probe: &Probe<'_>, member: &str) {
         let socket = probe.target.address.as_str();
         let mut pods = Self::pods_at_dial(own, probe);
@@ -531,7 +482,6 @@ impl NameClaim {
         Self::answered(own, member, socket, pod, pods);
     }
 
-    /// The members the pod `name` confirmed last at one of `sockets`.
     fn names_of(own: &NodeState, name: &str, sockets: &[String]) -> Vec<String> {
         Self::each(own)
             .filter(|(_, claim)| claim.holds(name, sockets))
@@ -539,7 +489,6 @@ impl NameClaim {
             .collect()
     }
 
-    /// The members provisionally confirmed for `discovery` at one of `sockets`.
     fn unfollowed_of(own: &NodeState, discovery: &str, sockets: &[String]) -> Vec<String> {
         Self::each(own)
             .filter(|(_, claim)| {
@@ -551,7 +500,6 @@ impl NameClaim {
             .collect()
     }
 
-    /// Drops `discovery`'s provisional association at `sockets`; forgets claims with none left.
     fn drop_unfollowed(own: &mut NodeState, discovery: &str, sockets: &[String]) {
         let matched: Vec<(String, Self)> = Self::each(own)
             .filter(|(_, claim)| {
@@ -571,16 +519,10 @@ impl NameClaim {
         }
     }
 
-    /// Drops the claims of the pod `name` at `sockets` once it is gone, so a pod that
-    /// takes its name starts with none there.
     fn release(own: &mut NodeState, name: &str, sockets: &[String]) {
         Self::drop_pods(own, &[name.to_owned()], sockets);
     }
 
-    /// Leaves the claims the ended pod `name` was only credited with, and provisional ones
-    /// bound while its sight `ended_gen` was away, detached under the mark of their last
-    /// confirmation: a waiting namesake takes those confirmed after it was queued, a
-    /// replacement UID none.
     fn unfollow(own: &mut NodeState, name: &str, ended_gen: Option<u64>) {
         let affected: Vec<(String, Self)> = Self::each(own)
             .filter(|(_, claim)| {
@@ -613,7 +555,6 @@ impl NameClaim {
         }
     }
 
-    /// Drops `pods` from each claim at `sockets`; a claim left with none ends.
     fn drop_pods(own: &mut NodeState, pods: &[String], sockets: &[String]) {
         let held: Vec<(String, Self)> = Self::each(own)
             .filter(|(_, claim)| pods.iter().any(|pod| claim.holds(pod, sockets)))
@@ -731,8 +672,6 @@ impl SocketReports {
         }
     }
 
-    /// Whether a reply to a probe dialed under `dialed` counts: a repeated report since
-    /// keeps the socket valid for it.
     fn stands_for(&self, dialed: &Self) -> bool {
         self.first == dialed.first
     }
@@ -781,7 +720,6 @@ fn note_probe_address(
     let check_while_live = matches!(write, Write::Ready { address, .. }
         if held.is_some_and(|member| is_confirmed(member) && member.address != *address));
     let held_address = held.map(|held| held.address.clone());
-    // A reply as the member a discovery's alias binds at the dialed socket binds it again.
     let rebinds = matches!(write, Write::Answer { probe, answer }
     if table.get(&probe.target.name).is_some_and(|target| {
         (target.address == probe.target.address
@@ -792,8 +730,6 @@ fn note_probe_address(
                     if is_discovered(target) && !is_live(target) && alias == &answer.name
             )
     }));
-    // A reply the probe takes names the pods seen at the dialed socket, though it changes
-    // no entry, as a leave already held.
     let credited = match write {
         Write::Answer { probe, answer } => {
             accepted.is_some() || probe.takes(table, self_name, answer)
@@ -851,14 +787,11 @@ fn note_probe_address(
         } if accepted.and_then(alias_member).as_deref() == Some(*member) => {
             NameClaim::bind(own, probe, member);
         }
-        // A ready pod at this node's own address ends its pod's report, not the sight
-        // its end comes to.
         Write::Ready { .. } => {
             own.metadata.remove(&format!("{POD_PROBE}{name}"));
         }
-        // A peer's report outlives the pod, but no reply sent before the pod went away
-        // may restore the member. Ready to not ready counts once, so a relist that finds
-        // the pod still not ready leaves later probes standing.
+        // Ready to not ready counts once, so a relist that finds the pod still not ready leaves
+        // later probes standing.
         Write::NotReady { socket, .. } => {
             own.metadata.remove(&format!("{POD_PROBE}{name}"));
             let was_ready =
@@ -868,14 +801,8 @@ fn note_probe_address(
                 SocketReports::restart(own, format!("{PEER_PROBE}{name}"));
             }
         }
-        // Every end counts: the watcher reports a pod's end when it starts to terminate
-        // and again when it is gone, and a reply sent in between proves nothing. A new
-        // pod always counts. Each voids the reply to every probe sent before it to the
-        // pod's sockets or answered under its names, and restarts every report there or
-        // under those names, so an earlier probe's failure consumes none. A terminating
-        // pod's sight stands, so its removal ends it at the same sockets and names. A
-        // terminating pod seen at a new socket ends there alone, under the members confirmed
-        // there.
+        // The watcher reports a pod's end when it starts to terminate and again when it is gone,
+        // and a reply sent in between proves nothing, so every end counts.
         Write::Terminating { .. } | Write::Deleted(_) | Write::Replaced(_) => {
             let again = PodSight::terminated_again(Some(&*own), write);
             if let Write::Terminating { socket, .. } = write {
@@ -902,8 +829,6 @@ fn note_probe_address(
             PodSight::see(own, name, PodPhase::Terminating, socket.as_deref());
         }
         Write::TookName { socket, since, .. } => NameClaim::adopt(own, name, socket, *since),
-        // Under the members confirmed at its sockets alone: the name and the members its
-        // holder confirmed are the holder's, whose probes stand.
         Write::NamesakeEnded {
             sockets,
             terminating,
@@ -932,13 +857,11 @@ fn note_probe_address(
     }
 }
 
-/// The member a retired alias names.
 fn alias_member(held: &NodeState) -> Option<String> {
     let name = held.metadata.get(DISCOVERED)?;
     (!name.is_empty()).then(|| String::from_utf8_lossy(name).into_owned())
 }
 
-/// A retired alias names its member. A discovery alone has no member yet.
 fn member_behind<'a>(
     table: &'a BTreeMap<String, NodeState>,
     held: &'a NodeState,
@@ -950,7 +873,6 @@ fn member_behind<'a>(
     }
 }
 
-/// The member `held` speaks for at `address`: an alias only at the socket it was bound at.
 fn member_at<'a>(
     table: &'a BTreeMap<String, NodeState>,
     held: &'a NodeState,
@@ -967,7 +889,6 @@ struct RestartHint<'a> {
     alias: Option<&'a str>,
 }
 
-/// In dial order for each name. A relay can use either socket.
 fn restart_hints<'a>(
     table: &'a BTreeMap<String, NodeState>,
     self_name: &str,
@@ -1048,7 +969,6 @@ struct MemberAtDial {
     pod_ends: u64,
 }
 
-/// The responder's name is unknown until the socket answers.
 pub(crate) struct Probe<'a> {
     target: &'a NodeState,
     source: ProbeSource,
@@ -1123,8 +1043,6 @@ impl<'a> Probe<'a> {
         (matches!(self.source, ProbeSource::Member) && is_live(self.target)).then_some(self.target)
     }
 
-    /// Whether a pod's end since the dial, at the dialed socket or under the probed name,
-    /// voids this probe's failure as it would its reply.
     pub(crate) fn failure_voided(
         &self,
         table: &BTreeMap<String, NodeState>,
@@ -1133,7 +1051,6 @@ impl<'a> Probe<'a> {
         self.outlived(table, self_name, [self.target.name.as_str(); 2])
     }
 
-    /// Whether a pod ended at the dialed socket or under one of `names` since the dial.
     fn outlived(
         &self,
         table: &BTreeMap<String, NodeState>,
@@ -1168,7 +1085,7 @@ impl<'a> Probe<'a> {
                 .is_none_or(|member| self.unchanged(member))
     }
 
-    fn accepts(
+    pub(crate) fn accepts(
         &self,
         table: &BTreeMap<String, NodeState>,
         self_name: &str,
@@ -1176,8 +1093,6 @@ impl<'a> Probe<'a> {
     ) -> bool {
         let target = self.target;
         let answered_as = answer.name.as_str();
-        // Only an `Alive` answer can retire the probed target as an alias, so only it must
-        // postdate the target's end too.
         let retires = answer.status() == NodeStatus::Alive;
         let names = match self.member_target().filter(|_| retires) {
             Some(probed) => [probed.name.as_str(), answered_as],
@@ -1187,7 +1102,6 @@ impl<'a> Probe<'a> {
             return false;
         }
         if let Some(held) = table.get(&answer.name).filter(|held| !self.unchanged(held)) {
-            // A member's own answer can clear a newer suspicion at the same socket.
             return self.live_target().is_some_and(is_confirmed)
                 && self.unchanged(target)
                 && target.name == answer.name
@@ -1210,7 +1124,6 @@ impl<'a> Probe<'a> {
         }
     }
 
-    /// Whether `answer` is a member's word this probe takes.
     fn takes(
         &self,
         table: &BTreeMap<String, NodeState>,
@@ -1245,9 +1158,6 @@ impl<'a> Probe<'a> {
         Some(entry)
     }
 
-    /// A failure or another name consumes only the observation used for this dial, but
-    /// another name at a Down discovery's socket binds its alias while that observation
-    /// stands, as it counts for any answer, and keeps it for when that member is gone.
     fn discard_restart(
         &self,
         table: &mut BTreeMap<String, NodeState>,
@@ -1306,7 +1216,6 @@ impl<'a> Probe<'a> {
         })
     }
 
-    /// The relay needs a live entry or a current restart socket under this name.
     pub(crate) fn can_relay(
         table: &BTreeMap<String, NodeState>,
         self_name: &str,
@@ -1335,12 +1244,8 @@ impl<'a> Probe<'a> {
     }
 }
 
-/// A reply needs both the dialled socket and the answering member to stay
-/// current. Only an `Alive` reply after the latest departure restores a member,
-/// and a failed probe consumes only its own report.
-///
-/// Only this node writes under its name. A Ready pod cannot claim this
-/// node's address.
+/// A reply needs both the dialled socket and the answering member to stay current; only an `Alive`
+/// reply after the latest departure restores a member.
 pub(crate) enum Write<'a> {
     Leave,
     /// At equal versions a member's word beats a discovery and a leave
@@ -1350,50 +1255,33 @@ pub(crate) enum Write<'a> {
         answer: &'a NodeUpdate,
         probe: &'a Probe<'a>,
     },
-    /// A restart socket failed or answered under another name. Only the
-    /// latter retires an unchanged live occupant.
     Retire {
         probe: &'a Probe<'a>,
         answered: Option<&'a str>,
     },
-    /// A watch's pod `name`, ready at `address`.
     Ready {
         name: &'a str,
         address: String,
     },
-    /// A watch's pod `name`, not ready, at `socket` if it has one.
     NotReady {
         name: &'a str,
         socket: Option<String>,
     },
-    /// A watch's pod `name`, terminating, at `socket` if it has one: as deleted, but
-    /// the watch still follows it.
     Terminating {
         name: &'a str,
         socket: Option<String>,
     },
-    /// A watch's pod `name`, terminating at `socket`, that took the name after it ended
-    /// there while it waited for it: it ends the live member under the name alone, and
-    /// its removal ends it there.
     SeenTerminating {
         name: &'a str,
         socket: Option<String>,
     },
-    /// A watch's pod `name` that waited while another pod held the name and takes it at
-    /// `socket`: provisional claims marked at or after `since` end with it.
     TookName {
         name: &'a str,
         socket: String,
         since: u64,
     },
-    /// A watch's pod `name`, gone.
     Deleted(&'a str),
-    /// A watch's pod `name`, replaced by a new pod of that name: as deleted,
-    /// but a confirmed member stands.
     Replaced(&'a str),
-    /// A watch's pod `name` that waited while another pod held the name, terminating,
-    /// gone or replaced: it ends at its `sockets` alone, so the pod holding the name
-    /// stands. A terminating one keeps its discovery's alias until it is gone.
     NamesakeEnded {
         name: &'a str,
         sockets: Vec<String>,
@@ -1431,8 +1319,6 @@ pub(crate) fn membership_changed(written: Option<&Written>) -> bool {
     written.is_some_and(|(held, entry)| held.as_ref() != Some(entry))
 }
 
-/// Writes `write` into `table`, node `self_name`'s, where the rule of
-/// [`Write`] lets it.
 pub(crate) fn write_member(
     table: &mut BTreeMap<String, NodeState>,
     self_name: &str,
@@ -1472,10 +1358,7 @@ fn keep_held_alias(held: Option<&NodeState>, entry: &mut NodeState) {
     }
 }
 
-/// A pod's discovery retires Down, and a deletion ends a live member under its name. A
-/// discovery away from the pod's socket is another pod's and stands, but its alias goes
-/// too: gossip carries no UID to tell whose word an alias was, and the next probe binds
-/// it again. A Down entry keeps its version, which another node may hold for a newer pod.
+/// A Down entry keeps its version, which another node may hold for a newer pod.
 fn pod_ended(own: Option<&NodeState>, held: &NodeState, write: &Write<'_>) -> Option<NodeState> {
     let replaced = matches!(write, Write::Replaced(_));
     let ends = match PodSight::terminated_again(own, write) {
@@ -1488,7 +1371,6 @@ fn pod_ended(own: Option<&NodeState>, held: &NodeState, write: &Write<'_>) -> Op
         entry.status = NodeStatus::Down as i32;
         entry.version = held.version.saturating_add(1);
     }
-    // A waiting pod has no sight to keep the member it answered as through its termination.
     let keeps_alias = matches!(
         write,
         Write::NamesakeEnded {
@@ -1530,8 +1412,6 @@ fn ruled(
             let held = held.filter(|held| is_discovered(held) && sockets.contains(&held.address));
             pod_ended(own, held?, write)?
         }
-        // It ended at its socket while it waited, but the live member under the name it
-        // takes is its own now.
         Write::SeenTerminating { .. } => {
             let held = held.filter(|held| is_confirmed(held))?;
             NodeState {
@@ -1588,8 +1468,6 @@ fn ruled(
             };
             newer(table, own, &entry)?
         }
-        // A discovery away from the write's socket and every socket the watch saw the pod
-        // at is another pod's.
         Write::NotReady { .. } => {
             let held = held.filter(|held| {
                 matches!(status_of(held), NodeStatus::Init | NodeStatus::Alive)
@@ -1618,7 +1496,6 @@ fn member_word(held: Option<&NodeState>, answer: &NodeUpdate) -> NodeState {
     }
 }
 
-/// `entry`, where it replaces the entry held under its name or none is held.
 fn newer(
     table: &BTreeMap<String, NodeState>,
     own: Option<&NodeState>,
@@ -1670,7 +1547,6 @@ fn replaces(
     let same = incoming.version == held.version;
     let leave =
         status_of(incoming) == NodeStatus::Leaving && status_of(held) == NodeStatus::Suspected;
-    // A member's own word, not a verdict on it, outranks a discovery at one version.
     let verdict = matches!(
         status_of(incoming),
         NodeStatus::Suspected | NodeStatus::Down
@@ -1679,8 +1555,8 @@ fn replaces(
     later || (same && (leave || word))
 }
 
-/// A node's membership table, for a writer outside the mesh such as a watch
-/// of pods: its writes keep the membership rule (`write_member`).
+/// A node's membership table, for a writer outside the mesh such as a watch of pods: its writes
+/// happen only where the membership rule (`write_member`) lets them.
 #[derive(Clone)]
 pub struct MemberTable {
     state: ClusterState,
@@ -1689,7 +1565,6 @@ pub struct MemberTable {
 }
 
 impl MemberTable {
-    /// The table `state` of the node `self_name`.
     pub fn new(state: ClusterState, self_name: impl Into<String>) -> Self {
         Self {
             state,
@@ -1703,35 +1578,30 @@ impl MemberTable {
         self
     }
 
-    /// Writes the pod `name` ready at `address`, where the rule lets it.
     pub fn pod_ready(&self, name: &str, address: String) -> Option<Written> {
         self.write(Write::Ready { name, address })
     }
 
-    /// Writes the pod `name` not ready, where the rule lets it.
     pub fn pod_not_ready(&self, name: &str) -> Option<Written> {
         self.pod_not_ready_at(name, None)
     }
 
-    /// Writes the pod `name` not ready, at `socket` if it has one, where the rule lets it.
     pub fn pod_not_ready_at(&self, name: &str, socket: Option<String>) -> Option<Written> {
         self.write(Write::NotReady { name, socket })
     }
 
-    /// Writes the pod `name` terminating, at `socket` if it has one, where the rule lets it.
     pub fn pod_terminating(&self, name: &str, socket: Option<String>) -> Option<Written> {
         self.write(Write::Terminating { name, socket })
     }
 
-    /// Follows the pod `name`, terminating at `socket`, that took the name after it ended
-    /// there while it waited for it: writes the live member under the name Down, where the
-    /// rule lets it, and its removal or replacement ends it there again.
+    /// Records that the pod `name`, which took the name after waiting for it, is terminating at
+    /// `socket`, and writes its confirmed member Down where the membership rule lets it.
     pub fn pod_seen_terminating(&self, name: &str, socket: Option<String>) -> Option<Written> {
         self.write(Write::SeenTerminating { name, socket })
     }
 
-    /// Gives the pod `name`, which waited while another pod held the name and takes it at
-    /// `socket`, the members it answered as there while it waited, so its end ends them.
+    /// Gives the pod `name`, which waited while another pod held the name and takes it at `socket`,
+    /// the members it answered as there while it waited, so its end ends them.
     pub fn pod_took_name(&self, name: &str, socket: String) {
         self.pod_took_name_since(name, socket, 0);
     }
@@ -1751,19 +1621,18 @@ impl MemberTable {
         next_claim_mark()
     }
 
-    /// Writes the pod `name` gone, where the rule lets it.
     pub fn pod_deleted(&self, name: &str) -> Option<Written> {
         self.write(Write::Deleted(name))
     }
 
-    /// Ends the pod `name` that a new pod of that name replaced, so no answer
-    /// to a probe of the old pod counts for the new one.
+    /// Ends the pod `name` that a new pod of that name replaced, so no answer to a probe of the old
+    /// pod counts for the new one.
     pub fn pod_replaced(&self, name: &str) {
         self.write(Write::Replaced(name));
     }
 
-    /// Ends the pod `name` that waited while another pod held the name, at `sockets`
-    /// alone, so no answer to a probe sent there before counts.
+    /// Ends the pod `name` that waited while another pod held the name, at `sockets` alone, so no
+    /// answer to a probe sent there before counts.
     pub fn namesake_ended(&self, name: &str, sockets: Vec<String>) -> Option<Written> {
         self.write(Write::NamesakeEnded {
             name,
@@ -1772,7 +1641,7 @@ impl MemberTable {
         })
     }
 
-    /// Ends, as `namesake_ended` does, the pod `name` that waited and starts to terminate
+    /// Ends, as [`Self::namesake_ended`] does, the pod `name` that waited and starts to terminate
     /// at `sockets`, keeping the member its discovery answered as for its removal to end.
     pub fn namesake_terminating(&self, name: &str, sockets: Vec<String>) -> Option<Written> {
         self.write(Write::NamesakeEnded {
@@ -1782,7 +1651,7 @@ impl MemberTable {
         })
     }
 
-    /// Whether `address` is this node's own. A pod there is this node's, never written.
+    /// Whether `address` is the one this node's own table entry carries (false while it has none).
     pub fn is_own_address(&self, address: &str) -> bool {
         self.state
             .read()
@@ -1801,10 +1670,8 @@ impl MemberTable {
     }
 }
 
-/// The one info line a member's status change writes, whoever changes the
-/// table: `Member <name> is <Status> at version <n> (<how>)`. `how` names
-/// what changed it (the README's table of log lines lists the spellings);
-/// the caller writes the line only when the status held before differs.
+/// `crates/mesh/src/README.md` lists this format and every `how` spelling. The caller writes it
+/// only when the status held before differs.
 pub fn member_transition_line(entry: &NodeState, how: impl std::fmt::Display) -> String {
     format!(
         "Member {} is {:?} at version {} ({how})",

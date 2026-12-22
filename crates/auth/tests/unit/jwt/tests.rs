@@ -22,8 +22,6 @@ fn test_audience_contains() {
     assert!(!none.contains("anything"));
 }
 
-/// A token names the audience and the issuer it is checked against: one that
-/// leaves either claim out is refused, as one naming another is.
 #[tokio::test]
 async fn a_token_without_its_audience_or_issuer_is_rejected() {
     let validator = validator().await;
@@ -49,8 +47,6 @@ async fn a_token_without_its_audience_or_issuer_is_rejected() {
     );
 }
 
-/// A token that carries the configured audience and issuer is taken, its
-/// subject, issuer and role read from its claims.
 #[tokio::test]
 async fn a_token_with_its_audience_and_issuer_is_taken() {
     let validator = validator().await;
@@ -96,8 +92,6 @@ async fn nbf_in_the_past_or_within_the_leeway_is_accepted() {
     }
 }
 
-/// Only the configured role claim names the role: with no role mapping, an
-/// admin value in any other claim leaves the token a user.
 #[tokio::test]
 async fn the_role_is_read_from_the_configured_claim_alone() {
     let config = JwtConfig::new(ISSUER, "smg").with_jwks_uri("http://127.0.0.1:9/jwks.json");
@@ -116,8 +110,6 @@ async fn the_role_is_read_from_the_configured_claim_alone() {
     }
 }
 
-/// Behind a role mapping an alternate claim counts only by the names the
-/// mapping holds: an `admin` it does not hold counts for nothing.
 #[tokio::test]
 async fn behind_a_role_mapping_an_unmapped_alternate_name_counts_for_nothing() {
     let config = JwtConfig::new(ISSUER, "smg")
@@ -134,11 +126,9 @@ async fn behind_a_role_mapping_an_unmapped_alternate_name_counts_for_nothing() {
 
 #[tokio::test]
 async fn a_token_of_another_algorithm_naming_an_unusable_key_reads_the_mismatch() {
-    // An octet key declaring RS256: its algorithm converts, its material
-    // does not, so the cached set keeps it without a parsed form. A token
-    // of another algorithm naming it reads the mismatch (and its warning),
-    // not the conversion's error: the check keeps its place before the
-    // key's conversion.
+    // An octet key declaring RS256 has a convertible algorithm but unconvertible material, so a
+    // token of another algorithm naming it must read the mismatch before the key's conversion is
+    // tried.
     let validator = validator_over(vec![json!({
         "kty": "oct", "alg": "RS256", "kid": "oct-1", "k": "c2VjcmV0",
     })])
@@ -165,8 +155,6 @@ async fn a_token_of_another_algorithm_naming_an_unusable_key_reads_the_mismatch(
 
 #[tokio::test]
 async fn no_validator_is_built_on_a_discovery_document_for_another_issuer() {
-    // The document at the configured issuer's discovery endpoint names another
-    // issuer: the key set provider refuses it, so no validator comes to be.
     let origin = discovery_server(|_| ISSUER.to_string()).await;
 
     let Err(err) = JwtValidator::from_config(JwtConfig::new(&origin, "smg")).await else {
@@ -183,9 +171,6 @@ async fn no_validator_is_built_on_a_discovery_document_for_another_issuer() {
     );
 }
 
-/// A JWKS containing an unknown key type still loads and validates usable
-/// sibling keys, while failing closed with `ValidationFailed` on tokens naming
-/// the unknown key.
 #[tokio::test]
 async fn a_key_set_with_an_unknown_key_type_still_validates_usable_siblings() {
     let validator = validator_over(vec![
@@ -207,8 +192,6 @@ async fn a_key_set_with_an_unknown_key_type_still_validates_usable_siblings() {
     );
 }
 
-/// The validator reads `kid` and `alg` of a header alone: a member outside the
-/// registered set is taken whatever its type.
 #[tokio::test]
 async fn a_header_member_that_is_not_a_string_is_taken() {
     let validator = validator().await;
@@ -221,9 +204,6 @@ async fn a_header_member_that_is_not_a_string_is_taken() {
     assert_eq!(validated.subject, "alice");
 }
 
-/// The key comes from the configured set by the token's `kid`; a key the
-/// header embeds is parsed with the header but never verifies, so one of a
-/// type the library does not know leaves the token verifying.
 #[tokio::test]
 async fn an_embedded_key_of_an_unknown_type_leaves_the_token_verifying() {
     let validator = validator().await;
@@ -236,8 +216,6 @@ async fn an_embedded_key_of_an_unknown_type_leaves_the_token_verifying() {
     assert_eq!(validated.subject, "alice");
 }
 
-/// A key the header embeds never verifies, even one the library can use: a
-/// token signed by it, not by the configured key of its `kid`, is refused.
 #[tokio::test]
 async fn a_token_signed_by_the_key_its_header_embeds_is_refused() {
     let validator = validator().await;
@@ -254,8 +232,6 @@ async fn a_token_signed_by_the_key_its_header_embeds_is_refused() {
     );
 }
 
-/// A header naming a critical member the library does not support is refused
-/// as an invalid token.
 #[tokio::test]
 async fn a_header_naming_an_unsupported_critical_member_is_refused() {
     let validator = validator().await;

@@ -1,6 +1,3 @@
-//! The model label of the pipeline's request and error series: the served model's id, or `other`
-//! for a model no worker serves.
-
 use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
 use smg_worker::identity::basic::{ConnectionMode, RuntimeType, WorkerType};
 
@@ -10,9 +7,6 @@ use crate::{
     routers::grpc::backend_client::BasicWorkerBuilder,
 };
 
-/// smg-lab #288: the pipeline's request and error records carry the
-/// served model's id, or `other` for a model no worker serves, so a
-/// client cannot mint series with unknown names.
 #[test]
 fn the_pipeline_counts_an_unserved_model_under_other() {
     let worker_registry = Arc::new(WorkerRegistry::new());

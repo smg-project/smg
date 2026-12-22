@@ -1,5 +1,3 @@
-//! Request body limits and client stall detection during streaming uploads.
-
 use std::{
     io,
     pin::Pin,
@@ -17,7 +15,6 @@ use tokio::{sync::Notify, time::Instant};
 
 const NOT_WAITING: u64 = u64::MAX;
 
-/// An inbound `Pending` starts a client wait. Consecutive pending polls keep its start time.
 /// Worker backpressure leaves the body unpolled and must not count as a client stall.
 pub(crate) struct StreamProgress {
     started: Instant,
@@ -77,8 +74,6 @@ impl StreamProgress {
         self.inbound_error.load(Ordering::Relaxed)
     }
 
-    /// Resolves after a single client wait lasts `idle`. Stays pending with no active wait,
-    /// after the body is fully forwarded, or when `idle` is `None`.
     pub(crate) async fn stalled(&self, idle: Option<Duration>) {
         let Some(idle) = idle else {
             return std::future::pending().await;
@@ -97,7 +92,6 @@ impl StreamProgress {
                 .checked_add(idle)
                 .and_then(|window| self.started.checked_add(window))
             {
-                // An unrepresentable deadline can never pass.
                 None => std::future::pending::<()>().await,
                 Some(deadline) => tokio::time::sleep_until(deadline).await,
             }
@@ -111,9 +105,7 @@ impl StreamProgress {
     }
 }
 
-/// Exceeding `limit` bytes or finding an ingress `LengthLimitError` in the error chain sets
-/// the limit flag in [`StreamProgress`]. The stream ends with an error to abort the upstream
-/// send. The dispatcher maps a failed send with that flag to 413.
+/// The dispatcher maps a failed send with the limit flag set to 413.
 pub(crate) struct CappedBodyStream<S> {
     inner: S,
     progress: Arc<StreamProgress>,

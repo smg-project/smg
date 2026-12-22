@@ -37,7 +37,6 @@ impl ModelProcessorSpec for Inkling2Spec {
     }
 
     fn matches(&self, metadata: &ModelMetadata) -> bool {
-        // Looped checkpoints (`inkling2_loop`) take the same media.
         metadata
             .config_model_type()
             .is_some_and(|model_type| ["inkling2", "inkling2_loop"].contains(&model_type))
@@ -77,9 +76,6 @@ impl ModelProcessorSpec for Inkling2Spec {
         Ok(HashMap::from([(Modality::Image, 10)]))
     }
 
-    /// Images only, from the checkpoint's fixed policy (its native policy
-    /// file or the released processor_config.json section); any other
-    /// config is refused when the processor is built.
     fn vision_processor(
         &self,
         _model_config: &Value,

@@ -46,18 +46,12 @@ pub(crate) struct MediaContext {
     pub(crate) components: Arc<MultimodalComponents>,
     pub(crate) tokenizer_id: String,
     pub(crate) tokenizer_source: String,
-    /// Resolved config retained across rendering so evicting `tokenizer_id` cannot fail the request.
+    /// Retained across rendering so evicting `tokenizer_id` cannot fail the request.
     pub(crate) model_config: Option<Arc<MultimodalModelConfig>>,
 }
 
-/// Resolve the caller's media plan, placeholders and part order before rendering.
-/// Set `record_media` for chat and Messages (including `max_tokens: 0`). Clear it for
-/// `count_tokens`. When set, media counts once before any refusal or limit here.
-/// `stage` names the caller in logs. Pass the renderer's `has_tools` to check the same template.
-///
-/// `TemplateText` preserves authored order and calls `plan` only for metrics. It returns no plan.
-/// Otherwise an empty plan skips registry lookups. With a usable spec, placeholder preparation
-/// applies the engine's advertised per-request limits before any media fetch.
+/// Set `record_media` for chat and Messages (including `max_tokens: 0`); clear it for
+/// `count_tokens`.
 pub(crate) async fn resolve_media(
     components: &SharedComponents,
     model_id: &str,
@@ -76,7 +70,6 @@ pub(crate) async fn resolve_media(
                 &plan.source_counts(modality),
             );
         }
-        // Classify by all media, including non-images. Record zero under `none` for no media.
         Metrics::record_mm_request_images(
             model_id,
             plan.source_class(),
@@ -103,8 +96,6 @@ pub(crate) async fn resolve_media(
             "The Python chat renderer supports text messages only",
         ));
     }
-    // Check declared parts before fetching, decoding or sending media. See
-    // `ensure_model_accepts_media` for the pixel destination and engine capability rules.
     let router_processes = components
         .multimodal
         .as_ref()
@@ -173,7 +164,6 @@ pub(crate) async fn resolve_media(
         .await
     }
     .map_err(|e| {
-        // Only `RequestRefusal` warrants marking the response as reported, even among 400s.
         if multimodal::RequestRefusal::is(&e) {
             warn!(
                 function = stage,
@@ -183,14 +173,12 @@ pub(crate) async fn resolve_media(
             );
             return reported(invalid_multimodal_request(e));
         }
-        // Log the full chain for the file, token or hub details omitted from generic 5xx responses.
         error!(
             function = stage,
             model = %model_id,
             error = %format!("{e:#}"),
             "Failed to prepare the multimodal prompt plan"
         );
-        // Unclassified failures get 400 even for local setup errors (see `DeploymentFault`).
         multimodal::config_unavailable_response(&e).unwrap_or_else(|| {
             if multimodal::DeploymentFault::is(&e) {
                 multimodal::preparation_fault_response()

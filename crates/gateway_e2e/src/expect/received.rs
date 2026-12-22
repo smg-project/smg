@@ -1,10 +1,7 @@
-//! A `received` entry: each worker's own count of the gateway's requests.
-
 use std::collections::BTreeMap;
 
 use crate::{cell::Bound, script::Seen};
 
-/// Each worker's own count of the gateway's requests against the cell's.
 pub(super) fn received(counts: &BTreeMap<String, Bound>, seen: &Seen, findings: &mut Vec<String>) {
     for (worker, bound) in counts {
         match seen.received.get(worker) {

@@ -1,5 +1,3 @@
-//! Decision origin under a controller: controller vs local gateway engine.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -9,25 +7,23 @@ use serde_json::Value;
 
 use crate::{
     bed::Bed,
-    cell::{Entry, Expectation, Loaded},
+    cell::{Cell, Entry, Expectation, Loaded, Step},
     http,
-    metrics::{Metric, Sample, EACH_GATEWAY},
+    metrics::{Metric, Rise, Sample, EACH_GATEWAY},
     receipts::{Receipts, Sent},
+    script::StoppedGateway,
 };
 
-/// Gateway counter of placements made without its controller, by reason.
 pub const PLACED_WITHOUT_CONTROLLER: &str = "smg_policy_placed_without_controller_total";
 const SELECTION: &str = "smg_worker_selection_total";
 const SHEDS: &str = "smg_policy_sheds_total";
 
-/// Local explain hits split into uniquely owned request IDs and shared lookup keys.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Explained {
     pub locally: BTreeSet<String>,
     pub ambiguous: BTreeSet<String>,
 }
 
-/// Decision origin counts and local gateway explain hits for a cell run.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Trace {
     pub by_controller: u64,
@@ -42,7 +38,6 @@ pub struct Trace {
 }
 
 impl Trace {
-    /// Reads controller and local-fallback counts from a gateway's metrics page.
     pub fn from_metrics<'a>(page: impl IntoIterator<Item = &'a Sample>) -> Self {
         let mut trace = Self::default();
         for sample in page {
@@ -85,12 +80,10 @@ impl Trace {
         trace
     }
 
-    /// Total placements made locally without the controller.
     pub fn placed_locally(&self) -> u64 {
         self.without_controller.values().sum()
     }
 
-    /// Total refusals answered by the gateway's own local engine.
     pub fn shed_locally(&self) -> u64 {
         self.local_sheds.values().sum()
     }
@@ -114,7 +107,6 @@ impl Trace {
     }
 }
 
-/// Returns `explain.sample` from a cell's `spec.yaml` when positive.
 pub fn spec_explain_sample(spec_text: &[u8]) -> Option<u64> {
     let spec: Value = serde_yaml::from_slice(spec_text).ok()?;
     spec["explain"]["sample"]
@@ -122,8 +114,6 @@ pub fn spec_explain_sample(spec_text: &[u8]) -> Option<u64> {
         .filter(|sample| *sample > 0)
 }
 
-/// The `metric` entries of `expected` that read the page of `gateway` (`is_first` marks the
-/// cell's first gateway for entries that omit `of`).
 fn read_on<'a>(
     expected: &'a [Entry],
     gateway: &'a str,
@@ -142,27 +132,149 @@ fn read_on<'a>(
     })
 }
 
-/// Whether `expected` explicitly expects positive local placements without a controller
-/// on `gateway`.
-pub fn expects_local_placement_for(expected: &[Entry], gateway: &str, is_first: bool) -> bool {
-    read_on(expected, gateway, is_first).any(|metric| {
-        metric.name == PLACED_WITHOUT_CONTROLLER
-            && (metric.is.is_some_and(|value| value > 0.0)
-                || metric.min.is_some_and(|value| value > 0.0))
-    })
+fn step_pos(script: &[Step], pred: impl Fn(&Step) -> bool) -> Option<usize> {
+    Some(script.iter().position(pred)? + 1)
 }
 
-/// Whether `expected` states a count of `sample` on `gateway`: an entry reads the sample's
-/// series there under labels the sample carries, so the entry holds its value.
-fn states(expected: &[Entry], gateway: &str, is_first: bool, sample: &Sample) -> bool {
-    read_on(expected, gateway, is_first).any(|metric| {
-        let mut labels = metric.labels.iter();
-        metric.name == sample.name
-            && labels.all(|(name, value)| sample.labels.get(name) == Some(value))
-    })
+fn metric_span(script: &[Step], m: &Metric, positive: bool) -> Option<(usize, usize)> {
+    let [since, until] = m.marks();
+    let mark = |mk| step_pos(script, |st| matches!(st, Step::Mark(n) if n == mk));
+    let abs = if positive {
+        m.is > Some(0.0) || m.min > Some(0.0)
+    } else {
+        m.is.is_some() || m.min.is_some() || m.max.is_some()
+    };
+    let pos_rose = matches!(
+        m.rose,
+        Some(Some(Rise::Exactly(v) | Rise::Between { min: Some(v), .. })) if v > 0.0
+    );
+    let lo = if abs || (!positive && since.is_none()) {
+        0
+    } else if !positive || pos_rose {
+        mark(since?)?
+    } else {
+        return None;
+    };
+    let hi = until.map_or(Some(script.len() + 1), mark)?;
+    (lo < hi).then_some((lo, hi))
 }
 
-/// Checks decision origin for a controller cell, over what its entries state no count of.
+type LifeBound = (usize, usize, bool);
+
+fn unstated_sample_for_life(
+    cell: &Cell,
+    marks: &BTreeMap<String, BTreeMap<String, Vec<Sample>>>,
+    gw: &str,
+    is_first: bool,
+    sample: &Sample,
+    (life_lo, life_hi, is_survivor): LifeBound,
+) -> Option<Sample> {
+    let end = cell.script.len() + 1;
+    let mut spans = Vec::new();
+    for m in read_on(&cell.expect, gw, is_first) {
+        let mut labels = m.labels.iter();
+        if m.name != sample.name || !labels.all(|(k, v)| sample.labels.get(k) == Some(v)) {
+            continue;
+        }
+        let Some((lo, hi)) = metric_span(&cell.script, m, false) else {
+            continue;
+        };
+        let in_life = if hi == end {
+            is_survivor
+        } else {
+            life_lo < hi && hi < life_hi
+        };
+        if !in_life {
+            continue;
+        }
+        let clamped_lo = lo.max(life_lo);
+        if clamped_lo == life_lo && hi == life_hi {
+            return None;
+        }
+        if clamped_lo < hi {
+            spans.push((clamped_lo, hi));
+        }
+    }
+    if spans.is_empty() || !sample.value.is_finite() {
+        return Some(sample.clone());
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (lo, hi) in spans {
+        match merged.last_mut() {
+            Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+            _ => merged.push((lo, hi)),
+        }
+    }
+    let val_at = |p: usize| -> Option<f64> {
+        if p == life_lo {
+            return Some(0.0);
+        }
+        if p == life_hi {
+            return Some(sample.value);
+        }
+        let Step::Mark(mk) = cell.script.get(p - 1)? else {
+            return None;
+        };
+        let page = marks.get(mk)?.get(gw)?;
+        page.iter()
+            .filter(|s| s.name == sample.name && s.labels == sample.labels)
+            .try_fold(0.0, |acc, s| s.value.is_finite().then_some(acc + s.value))
+    };
+    let mut rem = sample.value;
+    for (a, b) in merged {
+        if let (Some(x), Some(y)) = (val_at(a), val_at(b)) {
+            rem -= (y - x).max(0.0);
+        }
+    }
+    let mut out = sample.clone();
+    out.value = rem;
+    (rem > 1e-9).then_some(out)
+}
+
+fn positive_spans_for_life(
+    cell: &Cell,
+    gw: &str,
+    is_first: bool,
+    (life_lo, life_hi, is_survivor): LifeBound,
+) -> Vec<(usize, usize)> {
+    let end = cell.script.len() + 1;
+    read_on(&cell.expect, gw, is_first)
+        .filter(|m| m.name == PLACED_WITHOUT_CONTROLLER)
+        .filter_map(|m| metric_span(&cell.script, m, true))
+        .filter(|&(_, hi)| {
+            if hi == end {
+                is_survivor
+            } else {
+                life_lo < hi && hi < life_hi
+            }
+        })
+        .map(|(lo, hi)| (lo.max(life_lo), hi))
+        .filter(|&(lo, hi)| lo < hi)
+        .collect()
+}
+
+fn gateway_life_bounds(
+    script: &[Step],
+    gw: &str,
+    prior: &[&StoppedGateway],
+) -> (Vec<LifeBound>, LifeBound) {
+    let mut out = Vec::with_capacity(prior.len());
+    let mut life_lo = 0;
+    for sg in prior {
+        out.push((life_lo, sg.step + 1, false));
+        life_lo = script
+            .iter()
+            .enumerate()
+            .skip(sg.step)
+            .find_map(|(i, st)| {
+                matches!(st, Step::Restart(n) | Step::Replace(n) if n == gw).then_some(i + 1)
+            })
+            .unwrap_or(sg.step + 1);
+    }
+    (out, (life_lo, script.len() + 1, true))
+}
+
 pub fn check_controller(trace: &Trace) -> Vec<String> {
     let mut findings = Vec::new();
     let placed = trace.placed_locally();
@@ -198,34 +310,32 @@ pub fn check_controller(trace: &Trace) -> Vec<String> {
     findings
 }
 
-/// Queries `GET /policy/explain/{id}` on one gateway for every gateway-sent request,
-/// recording shared lookup keys as ambiguous instead of attributing one decision
-/// to multiple requests.
 pub async fn explain_requests(
     gateway: &str,
     client: &Client,
     receipts: &Receipts,
 ) -> Result<Explained> {
-    explain_sent(gateway, client, receipts.gateway_sent()).await
+    let sent = receipts.gateway_sent();
+    Ok(explain_sent(gateway, client, sent).await?.0)
 }
 
-/// Queries `GET /policy/explain/{id}` on `gateway` only for requests sent through `via`.
-pub async fn explain_requests_via(
+pub(crate) async fn explain_requests_via(
     gateway: &str,
-    via: &str,
+    name: &str,
     is_first: bool,
     client: &Client,
     receipts: &Receipts,
-) -> Result<Explained> {
-    explain_sent(gateway, client, receipts.gateway_sent_via(via, is_first)).await
+) -> Result<(Explained, Vec<(String, String)>)> {
+    let sent = receipts.gateway_sent_via(name, is_first);
+    explain_sent(gateway, client, sent).await
 }
 
 async fn explain_sent<'a>(
     gateway: &str,
     client: &Client,
     sent: impl Iterator<Item = &'a Sent>,
-) -> Result<Explained> {
-    let mut keys: Vec<(&str, Vec<(usize, &str)>)> = Vec::new();
+) -> Result<(Explained, Vec<(String, String)>)> {
+    let mut keys: Vec<(&str, Vec<(usize, &'a Sent)>)> = Vec::new();
     let mut index_of: HashMap<&str, usize> = HashMap::new();
     for (idx, sent) in sent.enumerate() {
         let effective = sent.effective_id();
@@ -238,14 +348,15 @@ async fn explain_sent<'a>(
             .flatten()
         {
             if let Some(&slot) = index_of.get(key) {
-                keys[slot].1.push((idx, sent.id.as_str()));
+                keys[slot].1.push((idx, sent));
             } else {
                 index_of.insert(key, keys.len());
-                keys.push((key, vec![(idx, sent.id.as_str())]));
+                keys.push((key, vec![(idx, sent)]));
             }
         }
     }
     let mut explained = Explained::default();
+    let mut local_hits = Vec::new();
     let mut explained_indices = BTreeSet::new();
     for (key, owners) in keys {
         if let [(idx, _)] = owners.as_slice() {
@@ -254,15 +365,16 @@ async fn explain_sent<'a>(
             }
         }
         if explain_one(gateway, client, key).await? {
-            if let [(idx, id)] = owners.as_slice() {
+            if let [(idx, sent)] = owners.as_slice() {
                 explained_indices.insert(*idx);
-                explained.locally.insert((*id).to_string());
+                explained.locally.insert(sent.id.clone());
+                local_hits.push((sent.id.clone(), sent.send.clone()));
             } else {
                 explained.ambiguous.insert(key.to_string());
             }
         }
     }
-    Ok(explained)
+    Ok((explained, local_hits))
 }
 
 async fn explain_one(gateway: &str, client: &Client, id: &str) -> Result<bool> {
@@ -294,13 +406,25 @@ async fn explain_one(gateway: &str, client: &Client, id: &str) -> Result<bool> {
     }
 }
 
-/// Collects decision-origin evidence and checks controller origin rules per gateway.
 pub async fn check(
     cell: &Loaded,
     receipts: &Receipts,
     bed: &Bed,
     client: &Client,
     at_rest: &[(&str, &[Sample])],
+    mark_metrics: &BTreeMap<String, BTreeMap<String, Vec<Sample>>>,
+) -> (Option<Trace>, Vec<String>) {
+    check_with_stopped(cell, receipts, &[], bed, client, at_rest, mark_metrics).await
+}
+
+pub(crate) async fn check_with_stopped(
+    cell: &Loaded,
+    receipts: &Receipts,
+    stopped: &[StoppedGateway],
+    bed: &Bed,
+    client: &Client,
+    at_rest: &[(&str, &[Sample])],
+    mark_metrics: &BTreeMap<String, BTreeMap<String, Vec<Sample>>>,
 ) -> (Option<Trace>, Vec<String>) {
     let under_controller = cell.cell.states_controller();
     let sample = cell.final_spec().and_then(spec_explain_sample);
@@ -320,7 +444,18 @@ pub async fn check(
     let bed_names = bed.gateway_names();
     for (index, &(name, page)) in at_rest.iter().enumerate() {
         let is_first = index == 0;
-        let mut gw_trace = Trace::from_metrics(page);
+        let prior: Vec<_> = stopped.iter().filter(|sg| sg.name == name).collect();
+        let all = prior.iter().flat_map(|sg| &sg.page).chain(page);
+        let mut gw_trace = Trace::from_metrics(all);
+        for sg in &prior {
+            gw_trace
+                .explained_locally
+                .extend(sg.explained.locally.iter().cloned());
+            gw_trace
+                .explained_ambiguous
+                .extend(sg.explained.ambiguous.iter().cloned());
+        }
+        let mut local_hits = Vec::new();
         if sample.is_some() {
             let target = if bed_names.is_empty() {
                 bed.gateway(None)
@@ -329,10 +464,12 @@ pub async fn check(
             };
             match target {
                 Ok(url) => {
-                    match explain_requests_via(url, name, is_first, client, receipts).await {
-                        Ok(explained) => {
-                            gw_trace.explained_locally = explained.locally;
-                            gw_trace.explained_ambiguous = explained.ambiguous;
+                    let sent = receipts.gateway_sent_via(name, is_first);
+                    match explain_sent(url, client, sent).await {
+                        Ok((explained, hits)) => {
+                            gw_trace.explained_locally.extend(explained.locally);
+                            gw_trace.explained_ambiguous.extend(explained.ambiguous);
+                            local_hits = hits;
                         }
                         Err(error) => {
                             findings.push(label(
@@ -355,16 +492,48 @@ pub async fn check(
             }
         }
         if under_controller {
-            let expected = &cell.cell.expect;
-            let unstated = (page.iter()).filter(|sample| !states(expected, name, is_first, sample));
-            let mut rest = Trace::from_metrics(unstated);
-            // Local decisions that the cell expects leave their explain records.
-            if !expects_local_placement_for(expected, name, is_first) {
-                rest.explained_locally
-                    .clone_from(&gw_trace.explained_locally);
-                rest.explained_ambiguous
-                    .clone_from(&gw_trace.explained_ambiguous);
+            let script = &cell.cell.script;
+            let (bounds, surv_life) = gateway_life_bounds(script, name, &prior);
+            let mut unstated = Vec::new();
+            for (sg, &life) in prior.iter().zip(&bounds) {
+                for s in &sg.page {
+                    if let Some(u) =
+                        unstated_sample_for_life(&cell.cell, mark_metrics, name, is_first, s, life)
+                    {
+                        unstated.push(u);
+                    }
+                }
             }
+            for s in page {
+                if let Some(u) =
+                    unstated_sample_for_life(&cell.cell, mark_metrics, name, is_first, s, surv_life)
+                {
+                    unstated.push(u);
+                }
+            }
+            let mut rest = Trace::from_metrics(&unstated);
+            rest.explained_ambiguous
+                .clone_from(&gw_trace.explained_ambiguous);
+            let check_hits = |hits: &[(String, String)],
+                              life: (usize, usize, bool),
+                              out: &mut BTreeSet<String>| {
+                let spans = positive_spans_for_life(&cell.cell, name, is_first, life);
+                for (id, send) in hits {
+                    let pos = step_pos(script, |st| matches!(st, Step::Send(x) if x.name == *send));
+                    if !pos.is_some_and(|p| spans.iter().any(|&(lo, hi)| lo < p && p < hi)) {
+                        out.insert(id.clone());
+                    }
+                }
+            };
+            for (sg, &life) in prior.iter().zip(&bounds) {
+                check_hits(&sg.local_hits, life, &mut rest.explained_locally);
+                for id in &sg.explained.locally {
+                    if !sg.local_hits.iter().any(|(hit_id, _)| hit_id == id) {
+                        rest.explained_locally.insert(id.clone());
+                    }
+                }
+            }
+            check_hits(&local_hits, surv_life, &mut rest.explained_locally);
             for finding in check_controller(&rest) {
                 findings.push(label(name, finding));
             }

@@ -1,38 +1,7 @@
-//! What the reader records about an output: counters per table; one sampled line per output
-//! with a malformed run, an undeclared call or nothing shown; and, for every outcome that is not
-//! clean, the `symphony.*` fields of the request's span ([`Mark`]).
-//!
-//! - Lines are written inside the request span once the output ended, so each carries the span's
-//!   request id and fields (the trace exporter's own filter does not take this target). A
-//!   [`Sampler`] bounds them (a burst, then a steady rate): malformed lines per table and reason,
-//!   so a flood of one shape hides no other; empty and undeclared-call lines per table, each in
-//!   a bucket of its own.
-//! - Span fields reach the trace, the sampled line and every line written under the span after
-//!   the mark: a whole response's access-log line, but a streamed one goes out before its
-//!   reading and carries them only where the stream's end line is written (`access_log_fields`
-//!   naming `response_bytes`). One reading per request stands on the span, the first that was
-//!   not clean ([`Tally::mark`]).
-//! - A run's text is model output and is never logged, at any level: `at` and `bytes` locate it
-//!   in the response. The one exception is the first undeclared function's name, cut to
-//!   [`NAME_SHOWN`] bytes with its whole length beside it, so an operator tells a shortened name
-//!   from a misspelt one.
-//!
-//! Outcomes, from the crate's events (`symphony::Event`):
-//! - `failed`: the engine refused the output (`ParseError`) ([`record_failed`]).
-//! - `panicked`: the reading panicked in the gateway ([`record_panicked`]).
-//! - `malformed`: a call region the table read but gave up on, or a marker where no row leads,
-//!   kept as content text (`Event::Malformed`), or dropped behind an event of no bytes
-//!   (`Dropped { MalformedCall }`) and sized here as that event's. Nothing is lost in the events,
-//!   and nothing says so to the client. Where such blocks end an output that made no call,
-//!   `Reader::end` releases their bytes as content, and the line says how many went out.
-//! - `empty`: no text, no reasoning and no call ([`Tally::is_empty`]).
-//! - `unknown_tool`: a call to a function the request did not declare ([`Tally::report`]).
-//! - `dropped` (`Event::Dropped`, the template's wrapping) is expected on every output and is
-//!   not counted here. `forgiven` repairs keep the answer's shape: only the calls after the
-//!   first dropped under `parallel_tool_calls: false` are counted (`suppressed_calls`); the
-//!   refined finish, the empty arguments of a call without an `arguments` member and the
-//!   chunking rule's stated exception are the crate's contract and are not.
-//! - `refused` ([`record_refused`]) is a series of its own, a subset of no outcome.
+//! What the reader records about an output: counters per table, a sampled line per output with a
+//! malformed run, an undeclared call or nothing shown, and the request span's `symphony.*` fields.
+//! A run's text is model output and is never logged, but for the first undeclared function's name,
+//! cut to `NAME_SHOWN` bytes.
 
 use std::{
     cell::RefCell,
@@ -50,21 +19,10 @@ use smg_external_router::metrics::handles::keep_handles;
 use symphony::{formats::Table, DropReason, Event, FinishReason, MalformedReason};
 use tracing::{debug, warn, Span};
 
-/// Outputs read to their end, by `table` and `outcome` (`clean`, `malformed`, `failed`,
-/// `empty`, `unknown_tool`, `panicked`).
 pub(crate) const OUTPUTS: &str = "smg_symphony_outputs_total";
-/// Malformed runs, by `table` and `reason`.
 pub(crate) const MALFORMED: &str = "smg_symphony_malformed_total";
-/// The bytes of the malformed runs of one output, by `table`; observed for an output counted
-/// `malformed`.
 pub(crate) const MALFORMED_BYTES: &str = "smg_symphony_malformed_bytes";
-/// Calls after the first dropped under `parallel_tool_calls: false`, by `table`.
 pub(crate) const CALLS_SUPPRESSED: &str = "smg_symphony_calls_suppressed_total";
-/// Calls the request's `tool_choice` forbade that the model wrote anyway, read whole and dropped,
-/// by `table`: every call under `none`, as the engine's own server reads and withholds such a
-/// call, and a call outside the callable tools under a named function, an allowed list or
-/// `required`. The list may be the gateway's own: a Responses tool loop's final turn allows the
-/// request's own tools alone, so a server tool's call written on it counts here too.
 pub(crate) const CALLS_FORBIDDEN: &str = "smg_symphony_calls_forbidden_total";
 /// Whole Messages responses refused after the output was read (no outcome of its own), by
 /// `table` and `reason` ([`record_refused`]): `tool_use_input`, a `tool_use` block that cannot
@@ -75,11 +33,8 @@ pub(crate) const MALFORMED_BYTES_BUCKETS: [f64; 9] = [
     1.0, 4.0, 16.0, 64.0, 256.0, 1024.0, 4096.0, 16384.0, 65536.0,
 ];
 
-/// The format a response template compiles into carries this name (no registry table).
 pub(crate) const TEMPLATE: &str = "response_template";
-/// The `table` label of a format that is neither a registry table's nor the template's.
 const OTHER_TABLE: &str = "other";
-/// The trace label for a parsing panic that had no assigned table.
 const NO_TABLE: &str = "none";
 
 /// The `reason` labels, in the order of [`Tally::reasons`]: every reason the crate names
@@ -123,7 +78,6 @@ const REASONS: [&str; 33] = [
 ];
 /// The place of `other` in [`REASONS`]: a reason the match below does not know.
 const OTHER_REASON: usize = REASONS.len() - 1;
-/// The `outcome` labels, in the order of [`Series::outputs`].
 const OUTCOMES: [&str; 6] = [
     "clean",
     "malformed",
@@ -132,7 +86,6 @@ const OUTCOMES: [&str; 6] = [
     "unknown_tool",
     "panicked",
 ];
-/// The `reason` label of [`REFUSED`]: the one refusal the Messages fold names.
 const REFUSED_TOOL_USE_INPUT: &str = "tool_use_input";
 const CLEAN: usize = 0;
 const MALFORMED_OUTCOME: usize = 1;
@@ -140,14 +93,10 @@ const FAILED: usize = 2;
 const EMPTY: usize = 3;
 const UNKNOWN_TOOL: usize = 4;
 const PANICKED: usize = 5;
-/// The place of `unknown_tool` in [`REASONS`]: the runs that are calls to functions the request
-/// did not declare, which decide between the `malformed` and the `unknown_tool` outcome.
+/// The place of `unknown_tool` in [`REASONS`]; must match that array.
 const UNKNOWN_TOOL_REASON: usize = 2;
-/// The bytes of an undeclared function's name the `unknown_tool` line shows at most.
 const NAME_SHOWN: usize = 64;
 
-/// The `table` label of the format named `name`: the registry table's own name, the response
-/// template's, or `other`. Static, so a record allocates nothing for it.
 pub(crate) fn table_label(name: &str) -> &'static str {
     Table::ALL
         .iter()
@@ -160,8 +109,7 @@ pub(crate) fn table_label(name: &str) -> &'static str {
         })
 }
 
-/// The `reason` label of a malformed run, and its place in [`REASONS`]. The arms follow the
-/// crate's enum; a variant this build does not know lands on `other`.
+/// The arms follow the crate's enum; a variant this build does not know lands on `other`.
 fn reason_index(why: MalformedReason) -> usize {
     match why {
         MalformedReason::UnterminatedRegion => 0,
@@ -200,8 +148,6 @@ fn reason_index(why: MalformedReason) -> usize {
     }
 }
 
-/// Whether the reader hands a run of `why` over one event a piece of the stream, so that the
-/// next event of that reason goes on with it; every other reason is held whole, an event a run.
 fn streamed_a_piece_at_a_time(why: MalformedReason) -> bool {
     match why {
         MalformedReason::TextBetweenCalls
@@ -214,7 +160,6 @@ fn streamed_a_piece_at_a_time(why: MalformedReason) -> bool {
     }
 }
 
-/// The `reason` label of a malformed run.
 pub(crate) fn reason_label(why: MalformedReason) -> &'static str {
     REASONS[reason_index(why)]
 }
@@ -232,7 +177,6 @@ fn finish_label(reason: &FinishReason) -> &'static str {
     }
 }
 
-/// The bytes an event accounts for in the output.
 pub(super) fn bytes_of(event: &Event) -> usize {
     match event {
         Event::Content(text) | Event::Reasoning(text) => text.text.len(),
@@ -244,8 +188,6 @@ pub(super) fn bytes_of(event: &Event) -> usize {
     }
 }
 
-/// `name` cut to [`NAME_SHOWN`] bytes on a character boundary: what the `unknown_tool` line shows
-/// of an undeclared function's name.
 fn shown_name(name: &str) -> Box<str> {
     let mut end = name.len().min(NAME_SHOWN);
     while !name.is_char_boundary(end) {
@@ -254,7 +196,6 @@ fn shown_name(name: &str) -> Box<str> {
     name[..end].into()
 }
 
-/// Whose output a reader reports on, for the line a non-clean output writes.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Who<'a> {
     pub request_id: &'a str,
@@ -262,95 +203,48 @@ pub(crate) struct Who<'a> {
     pub choice: u32,
 }
 
-/// The first malformed run of an output the table refused or kept as content, as the malformed
-/// line shows it. The event of no bytes before a call to a function the request did not declare
-/// is not one: the `unknown_tool` line locates that call ([`Undeclared`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FirstRun {
-    /// Its `reason` label.
     pub reason: &'static str,
-    /// The crate's sentence for the reason (`MalformedReason::sentence`).
     pub why: &'static str,
-    /// Where it starts in the output, in bytes.
     pub at: usize,
-    /// Its length in bytes: its events' own, and the bytes a syntax refused with them.
     pub bytes: usize,
 }
 
-/// The first call of an output to a function the request did not declare, as the `unknown_tool`
-/// line shows it.
 #[derive(Debug)]
 struct Undeclared {
-    /// The function's name, cut to [`NAME_SHOWN`] bytes.
     name: Box<str>,
-    /// The name's whole length in bytes.
     bytes: usize,
-    /// Where the call starts in the output, in bytes.
     at: usize,
 }
 
-/// What the reader has seen of one output so far, counted as the events are drained.
 #[derive(Debug, Default)]
 pub(crate) struct Tally {
-    /// The bytes of the events seen so far: where the next event's bytes start.
     at: usize,
-    /// Malformed runs by reason, in the order of [`REASONS`]; allocated by the first run, so a
-    /// clean output carries no counters and the tally stays small.
     reasons: Option<Box<[u32; REASONS.len()]>>,
     malformed_bytes: u64,
     first: Option<FirstRun>,
-    /// The reason of the run the last event belongs to: where the reader hands a run over one
-    /// event a piece of the stream ([`streamed_a_piece_at_a_time`]), the next malformed event of
-    /// this reason is the same run.
     run: Option<MalformedReason>,
-    /// That run is the first run: what follows of it is its size.
     announced: bool,
-    /// The next call to start names a function the request did not declare: its `UnknownTool`
-    /// event came right before it, and the first such call is the `unknown_tool` line's.
     naming: bool,
-    /// The first call to a function the request did not declare, as the `unknown_tool` line
-    /// shows it; allocated only for an output with one.
     undeclared: Option<Undeclared>,
     suppressed_calls: u32,
-    /// The calls the request's `tool_choice` forbade that the model wrote anyway, each read
-    /// whole and dropped ([`Self::see_forbidden`]).
     forbidden_calls: u32,
     tool_calls: u32,
-    /// The bytes the client was shown: content, reasoning, malformed text kept as content, and
-    /// the source of the call events.
     shown: u64,
-    /// The calls the output began, suppressed or not.
     calls_begun: u32,
-    /// The bytes dropped as whitespace, and as anything else the table drops.
     dropped_space: u64,
     dropped_wrapping: u64,
-    /// The engine tokens of the dropped bytes, where the events carried their counts.
     dropped_tokens: u32,
-    /// The engine's finish, as the `Finish` event says it.
     finish: &'static str,
-    /// The bytes the reader released as content at the end of the output (`Reader::end`): the
-    /// dropped whitespace of an empty output, whether it reaches the client being the surface's
-    /// rule (the chat stream carries it), or the refused call blocks an output that made no call
-    /// ended in, from the first opener to the last refused byte, which every surface carries.
     released: u64,
-    /// The output carries an unconstrained tail after the model's own end
-    /// (`Assignment::past_the_end`): a marker kept as text is counted below, not as a run.
     past_the_end: bool,
-    /// The markers of the table kept as text in such an output (the `MarkerOutOfPlace` events,
-    /// of no bytes), for the debug line.
     markers_past_the_end: u32,
 }
 
 impl Tally {
-    /// The tally of one output; `past_the_end` says the request ran it past the model's own end
-    /// (`Assignment::past_the_end`): the stop decoder was told not to stop at the end-of-turn
-    /// token, so a marker of the table among the tokens after it is the tail's doing, not a frame
-    /// the table failed to read. The tally does not know where the model's end fell, so every
-    /// marker kept as text in such an output is counted apart (`markers_past_the_end`) and is no
-    /// run, the model's own answer included, as is one in an output `max_tokens` cut before its
-    /// end. The output is `clean` unless the table refused bytes, which count and write their line
-    /// as in any output; one `debug` line (where that level is on) says how many markers it kept,
-    /// so a benchmark that forces every output past its end reads no parse failure from them.
+    /// `past_the_end`: the stop decoder was told not to stop at the end-of-turn token, so every
+    /// marker kept as text in such an output is counted apart and is no run.
     pub(crate) fn new(past_the_end: bool) -> Self {
         Self {
             past_the_end,
@@ -358,8 +252,6 @@ impl Tally {
         }
     }
 
-    /// Accounts for `event`, the next of the output; `first_call_only` says whether the reader
-    /// drops the calls after the first, which are then counted as suppressed.
     pub(crate) fn see(&mut self, event: &Event, first_call_only: bool) {
         let announced = std::mem::take(&mut self.announced);
         let naming = std::mem::take(&mut self.naming);
@@ -371,9 +263,7 @@ impl Tally {
             Event::ToolCallArguments { source, .. } | Event::ToolCallEnd { source, .. } => {
                 self.shown += source.text.len() as u64;
             }
-            // A marker kept as text in an output the request ran past the model's own end is
-            // counted apart, never a run ([`Self::new`]). The guard is per output, not per
-            // position.
+            // The guard is per output, not per position.
             Event::Malformed {
                 text,
                 why: MalformedReason::MarkerOutOfPlace,
@@ -381,8 +271,6 @@ impl Tally {
                 self.shown += text.text.len() as u64;
                 self.markers_past_the_end += 1;
             }
-            // An event that goes on with the run before it (a word of an answer that came whole,
-            // a character of one that came by character) is that run, not a new one.
             Event::Malformed { text, why }
                 if run == Some(*why) && streamed_a_piece_at_a_time(*why) =>
             {
@@ -402,10 +290,6 @@ impl Tally {
                     .get_or_insert_with(|| Box::new([0; REASONS.len()]))[reason_index(*why)] += 1;
                 self.malformed_bytes += text.text.len() as u64;
                 self.run = Some(*why);
-                // The event of no bytes before a call to a function the request did not declare:
-                // the call starts next, and the first such call is the `unknown_tool` line's. The
-                // malformed line's first run is never this event, so its `reason`, `at` and
-                // `bytes` locate debris, not a call read whole.
                 if matches!(why, MalformedReason::UnknownTool) {
                     self.naming = true;
                 } else if self.first.is_none() {
@@ -418,10 +302,7 @@ impl Tally {
                     self.announced = true;
                 }
             }
-            // The bytes of a call block a syntax refused (the keyed one, the attributed one inside
-            // an invoke) are the malformed run's, announced by the event of no bytes right before
-            // them, so the histogram and the line still say how much of the answer was debris. At
-            // a cut call's end the bytes held come before the event (`tagged::end_cut_call`):
+            // At a cut call's end the bytes held come before the event (`tagged::end_cut_call`):
             // they count, and the run keeps the size its event carried.
             Event::Dropped {
                 text,
@@ -480,13 +361,8 @@ impl Tally {
         self.at += bytes_of(event);
     }
 
-    /// Accounts for `event` of a call the request's `tool_choice` forbade, or for the finish of
-    /// an output with no call kept; the reader drops the call after this tally sees it
-    /// (`event::forbidden_calls`). A call's bytes count as dropped, not shown; it begins no call
-    /// the client sees and names no undeclared function to it (the `UnknownTool` event announcing
-    /// its name goes with it); each is counted as forbidden, none as suppressed. The finish of an
-    /// output with no call kept counts no call, and one the engine gave as `tool_calls` is the
-    /// `stop` the client gets.
+    /// The reader drops the call after this tally sees it (`event::forbidden_calls`); a finish
+    /// given as `tool_calls` with no call kept is the `stop` the client gets.
     pub(crate) fn see_forbidden(&mut self, event: &Event) {
         match event {
             Event::ToolCallStart { source, .. } => {
@@ -522,9 +398,8 @@ impl Tally {
         self.at += bytes_of(event);
     }
 
-    /// `bytes` more of the output went out in an event seen already: text pushed right after
-    /// text of its kind joins the last event rather than making one, and the next event starts
-    /// after it.
+    /// Text pushed right after text of its kind joins the last event rather than making one, so the
+    /// next event starts after these bytes.
     pub(crate) fn grew(&mut self, bytes: usize) {
         self.at += bytes;
         self.shown += bytes as u64;
@@ -534,28 +409,19 @@ impl Tally {
         self.at
     }
 
-    /// Whether the output showed nothing: no text, no call begun, and no malformed run (whose
-    /// text is content); only dropped bytes, or none at all. Its line (finish, dropped bytes by
-    /// class, bytes released) shows a model that answers with whitespace under a forced length, or
-    /// a stream that ended with nothing; the dropped whitespace is released as one content event
-    /// before the finish (`Reader::end`).
     pub(super) fn is_empty(&self) -> bool {
         self.shown == 0 && self.calls_begun == 0 && self.malformed() == 0
     }
 
-    /// `bytes` the table dropped were released as content at the end of the output (the
-    /// `released` field).
     pub(super) fn released(&mut self, bytes: usize) {
         self.released += bytes as u64;
     }
 
-    /// The first malformed run, for the reader's tests.
     #[cfg(test)]
     pub(super) fn first_run(&self) -> Option<&FirstRun> {
         self.first.as_ref()
     }
 
-    /// Malformed runs by reason, in the order of [`REASONS`]: none for a clean output.
     fn reasons(&self) -> &[u32] {
         self.reasons.as_deref().map_or(&[], |reasons| &reasons[..])
     }
@@ -564,7 +430,6 @@ impl Tally {
         self.reasons().iter().sum()
     }
 
-    /// The calls to functions the request did not declare among them (`unknown_tool`).
     fn undeclared_calls(&self) -> u32 {
         self.reasons()
             .get(UNKNOWN_TOOL_REASON)
@@ -572,7 +437,6 @@ impl Tally {
             .unwrap_or(0)
     }
 
-    /// The distinct reason labels seen, in the order of [`REASONS`], joined with a comma.
     fn reasons_seen(&self) -> String {
         let mut seen = String::new();
         for (count, label) in self.reasons().iter().zip(REASONS) {
@@ -586,10 +450,6 @@ impl Tally {
         seen
     }
 
-    /// Writes the line of an output counted `unknown_tool`, when the table's bucket for those
-    /// lines allows one: the first undeclared function's name, cut to [`NAME_SHOWN`] bytes with
-    /// its whole length beside it, where its call starts, and how many such calls the output
-    /// made.
     fn write_unknown_tool(
         &self,
         series: &Series,
@@ -623,9 +483,6 @@ impl Tally {
         );
     }
 
-    /// The outcome the output is counted under: `malformed` when a run the table refused or kept
-    /// as content is among its runs, else `unknown_tool` when a call named a function the request
-    /// did not declare, else `empty` when it showed nothing, else `clean`.
     fn outcome(&self) -> usize {
         let malformed = self.malformed();
         let undeclared = self.undeclared_calls();
@@ -640,13 +497,8 @@ impl Tally {
         }
     }
 
-    /// Leaves the output's reading on `span`, the request's, when it was not clean ([`Mark`]); the
-    /// first run's reason is `unknown_tool` for an output counted so. A clean output leaves
-    /// nothing, so the common case records no field; a non-clean one records up to seven, each a
-    /// `record` call the log layers append to the span's stored fields. `marked` is the request's
-    /// ([`super::Assignment::marked`]): the first reading that is not clean sets it and stands on
-    /// the span, its choice beside it; a later choice's reading or a later failure leaves the
-    /// mark, so the span never shows the fields of two readings.
+    /// `marked` is the request's: the first reading that is not clean sets it and stands on the
+    /// span, so the span never shows the fields of two readings.
     pub(crate) fn mark(&self, span: &Span, marked: &AtomicBool, table: &'static str, choice: u32) {
         let outcome = self.outcome();
         if outcome == CLEAN || marked.swap(true, Ordering::AcqRel) {
@@ -668,19 +520,6 @@ impl Tally {
         .on(span);
     }
 
-    /// Records the output under `table`, read to its end: the counters, and the line when the
-    /// output has a malformed run, a call to a function the request did not declare, or showed
-    /// nothing ([`Self::is_empty`]), and the table's bucket for that kind of line allows one (the
-    /// empty and undeclared-call lines have buckets of their own, so a flow of either suppresses
-    /// no malformed line). An output whose malformed runs are all such calls is counted
-    /// `unknown_tool`, not `malformed`: the table read it whole. Suppressed calls are counted and
-    /// not written: the request asked for them to be dropped; so are the calls it forbade
-    /// (`tool_choice: none`), which the reader drops whole.
-    ///
-    /// Cost: a clean output is one counter increment, no allocation. A malformed one adds a
-    /// histogram observation, the per-reason counters and at most one `warn` line, the only
-    /// allocations; an `unknown_tool` one the per-reason counters, the cut name (one small
-    /// allocation) and a line, but no histogram observation.
     pub(crate) fn report(&self, table: &'static str, who: Who<'_>) {
         let series = series(table);
         let malformed = self.malformed();
@@ -781,9 +620,6 @@ impl Tally {
     }
 }
 
-/// Records an output the reader could not read whole, which the request fails with: the table
-/// refused it (`ParseError`), or the decoder refused a token or the text it held (the reader's
-/// `failed`).
 pub(crate) fn record_failed(table: &'static str) {
     increment(&series(table).outputs[FAILED], 1);
 }
@@ -808,11 +644,8 @@ pub(crate) fn mark_failed(span: &Span, marked: &AtomicBool, table: &'static str,
     .on(span);
 }
 
-/// Leaves an output whose reading panicked on `span`, the request's: the table that read it, or
-/// `none` where no table did, and the outcome. The bytes read went with the reader, and so did
-/// the request's mark: the boundary that catches the panic records after any reading's mark,
-/// its table and outcome overwrite, and a reading's choice, reason, bytes and finish stay as the
-/// last state before the panic.
+/// The boundary that catches the panic records after any reading's mark: table and outcome
+/// overwrite, and a reading's other fields stay as before the panic.
 pub(crate) fn mark_panicked(span: &Span, table: Option<&'static str>) {
     Mark {
         table: table.unwrap_or(NO_TABLE),
@@ -826,29 +659,17 @@ pub(crate) fn mark_panicked(span: &Span, table: Option<&'static str>) {
     .on(span);
 }
 
-/// What a reading that was not clean leaves on the request's span, as its `symphony.*` fields,
-/// so a request is found by its outcome, table or reason where the output's own line was bounded
-/// away. The fields are declared on the request span (`middleware::logging::RequestSpan`); a span
-/// without them, or no span, takes nothing.
 pub(crate) struct Mark {
     pub table: &'static str,
     pub outcome: &'static str,
-    /// The choice, where the reading had one; a failure caught at the request's boundary has
-    /// none.
     pub choice: Option<u32>,
-    /// The first run's reason label; empty where the outcome has none (`empty`, `failed`,
-    /// `panicked`).
     pub reason: &'static str,
-    /// The output's bytes read; none where the count went with the reader (`panicked`).
     pub bytes: Option<u64>,
     pub malformed_bytes: u64,
-    /// The engine's finish label; empty where the output had none yet.
     pub finish: &'static str,
 }
 
 impl Mark {
-    /// Records the fields on `span`; an empty reason or finish, an absent choice or byte count
-    /// and no malformed bytes record nothing under their names.
     pub(crate) fn on(&self, span: &Span) {
         span.record("symphony.table", self.table);
         span.record("symphony.outcome", self.outcome);
@@ -870,8 +691,6 @@ impl Mark {
     }
 }
 
-/// The place of the reason labelled `label` in [`REASONS`]: the bucket its lines take from. A
-/// first run no label names takes from the first.
 fn reason_slot(label: &str) -> usize {
     REASONS
         .iter()
@@ -879,28 +698,14 @@ fn reason_slot(label: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// Records a whole Messages response refused after its output was read under `table`: its
-/// `tool_use` block cannot carry the arguments the model wrote. The output's own count stands,
-/// whatever outcome the read gave it; this one is the fold's, by its reason.
 pub(crate) fn record_refused(table: &'static str) {
     increment(&series(table).refused, 1);
 }
 
-/// Records an output whose reading panicked under `table`, caught at the request's boundary
-/// (`routers::grpc::utils::isolation`): the request fails with an error under `reader_panicked`.
-/// The line is the isolation's own, at ERROR, with the panic's message sanitized of the bytes it
-/// quotes. A defect of the reader, never the output's doing, so it is told apart from `failed`.
 pub(crate) fn record_panicked(table: &'static str) {
     increment(&series(table).outputs[PANICKED], 1);
 }
 
-/// Publishes the series of the table labelled `table` at zero, so a dashboard or an alert finds
-/// `failed`, `malformed` and the rest before the first such output instead of no series at all:
-/// the outcomes, the malformed reasons, the suppressed calls, the forbidden calls, the refusal,
-/// and the empty distribution of the malformed bytes. Called where the table that reads a model
-/// becomes known: by the registration step once a worker of the model is in the registry
-/// (`workflow::steps::shared::register`; the create step resolves the table); a table published
-/// again sets nothing.
 pub(crate) fn init_table_series(table: &'static str) {
     let series = series(table);
     for key in series.outputs.iter().chain(series.malformed.iter()).chain([
@@ -922,25 +727,19 @@ fn publish(key: &Key) {
     metrics::with_recorder(|recorder| recorder.register_counter(key, &METADATA)).absolute(0);
 }
 
-/// The metadata of every series here, as the `metrics` macros would set it.
 static METADATA: Metadata<'static> =
     Metadata::new(module_path!(), Level::INFO, Some(module_path!()));
 
 thread_local! {
-    /// This thread's kept counter handles, by the series' key (every key lives in [`SERIES`] for
-    /// the process's life, so its address names it): built on the first record once a recorder
-    /// is installed, as the gateway's other recorders keep theirs. Registering a handle on the
-    /// exporter per record costs it an allocation each time; the kept one costs a map read.
+    /// Keyed by the series key's address: every key lives in [`SERIES`] for the process's life, so
+    /// its address names it.
     static KEPT_COUNTERS: RefCell<FxHashMap<usize, Counter>> = RefCell::new(FxHashMap::default());
 }
 
-/// The counter under `key`, registered on the installed recorder.
 fn register_counter(key: &Key) -> Counter {
     metrics::with_recorder(|recorder| recorder.register_counter(key, &METADATA))
 }
 
-/// One more on the counter under `key`: through this thread's kept handle once a recorder is
-/// installed, else the registry's lookup (a test's recorder is a local one); no key built.
 fn increment(key: &Key, by: u64) {
     if !keep_handles() {
         register_counter(key).increment(by);
@@ -953,13 +752,11 @@ fn increment(key: &Key, by: u64) {
     });
 }
 
-/// For tests: this thread's kept handles dropped, so a later test's recorder gets its own.
 #[cfg(test)]
 fn reset_kept() {
     KEPT_COUNTERS.with_borrow_mut(|kept| kept.clear());
 }
 
-/// One observation on the histogram under `key`.
 fn observe(key: &Key, value: f64) {
     metrics::with_recorder(|recorder| recorder.register_histogram(key, &METADATA)).record(value);
 }
@@ -973,19 +770,9 @@ struct Series {
     malformed_bytes: Key,
     calls_suppressed: Key,
     calls_forbidden: Key,
-    /// [`REFUSED`] under its one reason.
     refused: Key,
-    /// The buckets of the lines on malformed outputs, one per reason of the output's first run,
-    /// in the order of [`REASONS`]: a flow of one shape (a model that leaves every call
-    /// unterminated) suppresses no line of another shape.
     malformed_lines: [Sampler; REASONS.len()],
-    /// The bucket of the lines on empty outputs: their own, so a steady flow of empty outputs (a
-    /// probe with `max_tokens: 1`, a keepalive that finishes with no token) suppresses no
-    /// malformed line and counts on none.
     empty_lines: Sampler,
-    /// The bucket of the lines on outputs with a call to a function the request did not declare:
-    /// their own, so a model that names its functions freely suppresses no malformed line and
-    /// counts on none.
     unknown_tool_lines: Sampler,
 }
 
@@ -1017,10 +804,8 @@ impl Series {
 /// Series for the registry's tables in order, followed by the template and other formats.
 static SERIES: SeriesSlots = SeriesSlots::new();
 
-/// One series per label [`build_series`] names.
 const SERIES_COUNT: usize = Table::ALL.len() + 2;
 
-/// A gateway builds each series when first needed by a format it serves.
 struct SeriesSlots([OnceLock<Box<Series>>; SERIES_COUNT]);
 
 impl SeriesSlots {
@@ -1028,13 +813,11 @@ impl SeriesSlots {
         Self([const { OnceLock::new() }; SERIES_COUNT])
     }
 
-    /// The series at `index`, where [`series_index`] places its label, built on the first read.
     fn get(&self, index: usize) -> &Series {
         self.0[index].get_or_init(|| Box::new(build_series(index)))
     }
 }
 
-/// Build the series for the label at the index assigned by [`series_index`].
 fn build_series(index: usize) -> Series {
     let label = match Table::ALL.get(index) {
         Some(table) => table.name(),
@@ -1046,15 +829,12 @@ fn build_series(index: usize) -> Series {
 
 #[cfg(test)]
 thread_local! {
-    /// The series this thread reads in place of [`SERIES`] while a test holds an
-    /// [`OwnSeries`]: by the index a name resolves to in [`SERIES`], so an unregistered name
-    /// folds onto [`OTHER_TABLE`] here as it does there; built on first use and kept for the
-    /// process's life as the shared ones are (a key's address names its kept counter).
+    /// Built on first use and kept for the process's life as the shared ones are, because a key's
+    /// address names its kept counter.
     static OWN_SERIES: RefCell<Option<FxHashMap<usize, &'static Series>>> =
         const { RefCell::new(None) };
 }
 
-/// Find the slot for a format label. Unregistered formats share [`OTHER_TABLE`].
 fn series_index(table: &'static str) -> usize {
     Table::ALL
         .iter()
@@ -1062,8 +842,6 @@ fn series_index(table: &'static str) -> usize {
         .unwrap_or_else(|| Table::ALL.len() + usize::from(table != TEMPLATE))
 }
 
-/// The series of the table labelled `table`: the thread's own while a test holds them
-/// (`own_series`), else the shared ones; both resolve the name the same way.
 fn series(table: &'static str) -> &'static Series {
     let index = series_index(table);
     #[cfg(test)]
@@ -1078,10 +856,6 @@ fn series(table: &'static str) -> &'static Series {
     SERIES.get(index)
 }
 
-/// For tests: the series this thread reads are its own until the guard drops, so the lines a
-/// scrape writes take from buckets no other test of the binary drains or fills. The counters
-/// were a test's own already, its recorder being a local one; the buckets of the shared series
-/// were not. A guard taken under another sees the same series.
 #[cfg(test)]
 pub(crate) fn own_series() -> OwnSeries {
     let owner = OWN_SERIES.with_borrow_mut(|own| {
@@ -1094,8 +868,6 @@ pub(crate) fn own_series() -> OwnSeries {
     OwnSeries { owner }
 }
 
-/// The guard of [`own_series`]: the shared series are read again once the guard that made
-/// the thread's own drops.
 #[cfg(test)]
 #[must_use = "the series are the thread's own only while the guard lives"]
 pub(crate) struct OwnSeries {
@@ -1111,28 +883,22 @@ impl Drop for OwnSeries {
     }
 }
 
-/// A token bucket for one table's lines: a burst, then a steady rate; the lines it refuses are
-/// counted and reported on the next line it allows, so the count on the wire stays honest.
 #[derive(Debug)]
 pub(crate) struct Sampler {
     burst: f64,
     refill_per_second: f64,
-    /// The tokens left and when they were last refilled.
     state: Mutex<(f64, Option<Instant>)>,
     suppressed: AtomicU32,
 }
 
 impl Sampler {
-    /// Lines a table may write at once before the rate applies.
     const BURST: f64 = 20.0;
-    /// Lines per second a table may write steadily.
     const REFILL_PER_SECOND: f64 = 2.0;
 
     fn new() -> Self {
         Self::with(Self::BURST, Self::REFILL_PER_SECOND)
     }
 
-    /// A bucket of `burst` tokens refilled at `refill_per_second`.
     pub(crate) fn with(burst: f64, refill_per_second: f64) -> Self {
         Self {
             burst,

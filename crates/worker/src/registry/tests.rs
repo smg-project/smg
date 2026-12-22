@@ -3,8 +3,7 @@ use std::collections::HashMap;
 use metrics_exporter_prometheus::PrometheusBuilder;
 
 use super::*;
-// The cases run over the test support's registry: its generations keep their
-// members alone.
+// The cases run over the test support's registry: its generations keep their members alone.
 use crate::test_support::WorkerRegistry;
 use crate::{
     health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
@@ -15,8 +14,6 @@ use crate::{
     test_support::{no_health_check, worker_with_model_aliases, BasicWorkerBuilder},
 };
 
-/// A worker whose breaker opens on one failed request and would stay
-/// open for an hour on its own.
 fn worker_with_a_hair_trigger_breaker() -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new("http://worker:8080")
@@ -32,10 +29,6 @@ fn worker_with_a_hair_trigger_breaker() -> Arc<dyn Worker> {
     )
 }
 
-/// The outage ended before the breaker opened (fewer failures than the
-/// threshold): the promotion forgets that streak, on either path, so the
-/// first failure after the return does not open the breaker on the
-/// outage's account.
 #[test]
 fn a_promotion_to_ready_forgets_the_failure_streak_of_a_closed_breaker() {
     for by_probe in [true, false] {
@@ -76,10 +69,6 @@ fn a_promotion_to_ready_forgets_the_failure_streak_of_a_closed_breaker() {
     }
 }
 
-/// The two promotion paths, `apply_if_revision` (the health probes) and
-/// `transition_status` (connect signals), both put a promoted worker's
-/// open circuit breaker on trial: a worker whose health returned is
-/// routable at once, not at the breaker's timeout.
 #[test]
 fn a_promotion_to_ready_puts_an_open_circuit_breaker_on_trial() {
     for by_probe in [true, false] {
@@ -87,7 +76,6 @@ fn a_promotion_to_ready_puts_an_open_circuit_breaker_on_trial() {
         let worker = worker_with_a_hair_trigger_breaker();
         let worker_id = registry.register(worker.clone()).unwrap();
 
-        // The outage: a request fails, the breaker opens, the probes demote.
         worker.record_outcome(503);
         assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
         assert_eq!(
@@ -96,7 +84,6 @@ fn a_promotion_to_ready_puts_an_open_circuit_breaker_on_trial() {
         );
         assert!(!worker.is_available());
 
-        // The return, by either path.
         let transition = if by_probe {
             registry
                 .apply_if_revision(&worker_id, worker.revision(), |_| {
@@ -128,10 +115,6 @@ fn a_promotion_to_ready_puts_an_open_circuit_breaker_on_trial() {
     }
 }
 
-/// Replacing a demoted worker with health checks disabled (`PATCH` or `PUT`)
-/// promotes it to `Ready` under the mutation lock and must run
-/// `on_status_changed` so an open circuit breaker goes on trial at once;
-/// replacing an already-`Ready` worker does not grant a new trial.
 #[test]
 fn a_replace_promotion_to_ready_puts_an_open_circuit_breaker_on_trial() {
     for (is_put, initial_demoted) in [
@@ -152,9 +135,6 @@ fn a_replace_promotion_to_ready_puts_an_open_circuit_breaker_on_trial() {
 
         let revision = worker.revision();
         let replacement: Arc<dyn Worker> = if is_put {
-            // PUT builds a fresh worker (admitted Ready when health checks are
-            // disabled) with the same breaker config so `replace_as` adopts the
-            // open breaker and promotes `Failed -> Ready`.
             worker_with_a_hair_trigger_breaker()
         } else {
             Arc::new(
@@ -186,8 +166,6 @@ fn a_replace_promotion_to_ready_puts_an_open_circuit_breaker_on_trial() {
         assert!(replacement.is_available(), "is_put={is_put}");
     }
 
-    // Replacing an already-Ready worker whose trial failed is not a transition
-    // into Ready and must not grant another breaker trial.
     let registry = WorkerRegistry::new();
     let worker = worker_with_a_hair_trigger_breaker();
     let worker_id = registry.register(worker.clone()).unwrap();
@@ -205,9 +183,6 @@ fn a_replace_promotion_to_ready_puts_an_open_circuit_breaker_on_trial() {
     assert!(!replacement.is_available());
 }
 
-/// A `PUT` with health checks disabled over a `Failed` worker must not mark the
-/// shared runtime `Ready` before the predecessor is removed from its old model's
-/// routing index and the replacement is added to its new model's index.
 #[test]
 fn a_put_promoting_to_ready_keeps_the_failed_predecessor_unroutable_until_index_swap() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -391,10 +366,6 @@ fn a_put_promoting_to_ready_keeps_the_failed_predecessor_unroutable_until_index_
     assert_eq!(replacement.status(), WorkerStatus::Ready);
 }
 
-/// A flapping engine: its probes pass, so it is promoted and its breaker
-/// goes on trial; the first failed request reopens the breaker, and
-/// nothing short of another demotion and promotion (or the breaker's own
-/// timeout) starts another trial.
 #[test]
 fn a_breaker_reopened_during_the_trial_waits_for_the_next_promotion() {
     let registry = WorkerRegistry::new();
@@ -405,12 +376,10 @@ fn a_breaker_reopened_during_the_trial_waits_for_the_next_promotion() {
     registry.transition_status(&worker_id, WorkerStatus::Ready);
     assert_eq!(worker.circuit_breaker_state(), CircuitState::HalfOpen);
 
-    // The trial fails.
     worker.record_outcome(503);
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
     assert!(!worker.is_available());
 
-    // Passing probes on a Ready worker are no promotion: no new trial.
     assert_eq!(
         registry.apply_if_revision(&worker_id, worker.revision(), |_| {
             ((), Some(WorkerStatus::Ready))
@@ -420,7 +389,6 @@ fn a_breaker_reopened_during_the_trial_waits_for_the_next_promotion() {
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
     assert!(!worker.is_available());
 
-    // The next demotion and promotion earn the next trial.
     registry.transition_status(&worker_id, WorkerStatus::NotReady);
     registry.transition_status(&worker_id, WorkerStatus::Ready);
     assert_eq!(worker.circuit_breaker_state(), CircuitState::HalfOpen);
@@ -477,9 +445,6 @@ fn connect_signal_receiver_is_held_by_one_taker_at_a_time() {
     );
 }
 
-/// The receiver handed back is taken again, with what was sent while
-/// nobody read: a signal waits in the channel for the next loop. The
-/// hand-back wakes a waiter that asks after it too.
 #[tokio::test]
 async fn a_returned_connect_signal_receiver_is_taken_again_with_what_was_sent_meanwhile() {
     let registry = WorkerRegistry::new();
@@ -494,7 +459,6 @@ async fn a_returned_connect_signal_receiver_is_taken_again_with_what_was_sent_me
         }))
         .expect("send on a live channel");
     registry.return_connect_signal_receiver(held);
-    // A lost wake fails here by its message, not by a hang.
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
         registry.connect_signal_receiver_returned(),
@@ -547,7 +511,6 @@ fn has_workers_awaiting_connect_signal_tracks_pending_zmq_workers() {
         "empty registry awaits nothing"
     );
 
-    // An HTTP worker never waits on the connect signal.
     let http: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("http://w:1")
             .connection_mode(ConnectionMode::Http)
@@ -556,7 +519,6 @@ fn has_workers_awaiting_connect_signal_tracks_pending_zmq_workers() {
     registry.register(http).unwrap();
     assert!(!registry.has_workers_awaiting_connect_signal());
 
-    // A Pending ZMQ worker is promoted only by the connect signal.
     let zmq: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("ipc:///tmp/w.ipc")
             .connection_mode(ConnectionMode::Zmq)
@@ -567,7 +529,6 @@ fn has_workers_awaiting_connect_signal_tracks_pending_zmq_workers() {
     registry.register(zmq).unwrap();
     assert!(registry.has_workers_awaiting_connect_signal());
 
-    // Once promoted to Ready it no longer awaits the signal.
     registry
         .get_by_url(&zmq_url)
         .unwrap()
@@ -593,7 +554,6 @@ fn test_worker_registry() {
             .build(),
     );
 
-    // Register worker
     let worker_id = registry.register(Arc::from(worker)).unwrap();
 
     assert!(registry.get(&worker_id).is_some());
@@ -636,8 +596,6 @@ fn test_stats_counts_encode_workers() {
 
 #[test]
 fn test_stats_counts_zmq_workers_separately_from_grpc() {
-    // ZMQ rides the gRPC request pipeline but is its own transport;
-    // folding it into grpc_workers hid it from observability output.
     let registry = WorkerRegistry::new();
 
     for (url, mode) in [
@@ -706,9 +664,6 @@ fn a_model_is_served_locally_only_by_a_worker_this_node_owns() {
 
 #[test]
 fn a_worker_serves_locally_the_models_it_lists_now() {
-    // A refresh of an endpoint's model list rewrites the worker's models and
-    // leaves the model index as the registration wrote it. Its primary model,
-    // the first card, counts no more than the others once left out.
     let registry = WorkerRegistry::new();
     let endpoint: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("http://endpoint:8080")
@@ -726,9 +681,6 @@ fn a_worker_serves_locally_the_models_it_lists_now() {
 
 #[test]
 fn a_worker_registered_without_model_cards_serves_its_primary_model() {
-    // Indexed under its primary model alone, the `model_id` label or the
-    // wildcard id: a model list it discovers later leaves that out, and it
-    // still counts for it.
     let registry = WorkerRegistry::new();
     let labelled: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("http://labelled:8080")
@@ -750,8 +702,6 @@ fn a_worker_registered_without_model_cards_serves_its_primary_model() {
 
 #[test]
 fn an_alias_is_not_a_model_served_locally() {
-    // Policies are keyed by canonical ids, which the routers resolve every
-    // alias to first.
     let registry = WorkerRegistry::new();
     registry
         .register(worker_with_model_aliases(
@@ -776,16 +726,12 @@ fn a_worker_keeps_the_policy_of_every_model_it_serves_and_of_its_primary_model()
         WorkerRegistry::policy_model_ids(&endpoint),
         ["qwen", "llama"]
     );
-    // A refresh of its model list leaves llama in the model index, and its
-    // removal asks after llama all the same.
     endpoint.set_models(vec![ModelCard::new("qwen"), ModelCard::new("mistral")]);
     assert_eq!(
         WorkerRegistry::policy_model_ids(&endpoint),
         ["qwen", "mistral", "llama"]
     );
 
-    // A worker registered before its models were known names its policy by
-    // its primary model, which the models it discovers later leave out.
     let lazy: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://lazy:8080").build());
     let primary = lazy.model_id().to_string();
     lazy.set_models(vec![ModelCard::new("qwen")]);
@@ -795,7 +741,6 @@ fn a_worker_keeps_the_policy_of_every_model_it_serves_and_of_its_primary_model()
     );
 }
 
-/// The record a rebuild from a decoded spec is for.
 fn record(version: u64) -> ImportRecord {
     ImportRecord {
         version,
@@ -814,11 +759,8 @@ fn remote_state(worker_id: &str, url: &str, health: bool, spec: Vec<u8>) -> Remo
     }
 }
 
-/// The address a masked-line case registers: a password in its userinfo.
 const ADDRESS_WITH_A_PASSWORD: &str = "http://user:s3cret@remote:8080";
 
-/// Every captured line that says one of `messages` names the address masked,
-/// each message is said at least once, and the password is in no line.
 fn assert_the_lines_name_the_address_masked(
     lines: &[&str],
     messages: &[&str],
@@ -841,9 +783,6 @@ fn assert_the_lines_name_the_address_masked(
     Ok(())
 }
 
-/// A mesh import's lines name the address masked, at every level: each
-/// branch of the import that names the address is taken once with a state
-/// whose address carries a password.
 #[test]
 #[tracing_test::traced_test]
 fn a_mesh_imports_lines_name_the_address_masked() {
@@ -855,26 +794,20 @@ fn a_mesh_imports_lines_name_the_address_masked() {
         ..remote_state("peer-w1", url, health, spec)
     };
 
-    // A first import from a spec, its health hint, its owner's replacement,
-    // and a replacement whose spec does not decode here.
     let registry = WorkerRegistry::new();
     registry.on_remote_worker_state(&state(1, false, spec("llama-3")));
     registry.on_remote_worker_state(&state(1, true, spec("llama-3")));
     registry.on_remote_worker_state(&state(2, true, spec("llama-4")));
     registry.on_remote_worker_state(&state(3, true, undecodable()));
 
-    // A first import whose spec does not decode, and its owner's
-    // replacement with no spec at all.
     let registry = WorkerRegistry::new();
     registry.on_remote_worker_state(&state(1, true, undecodable()));
     registry.on_remote_worker_state(&state(2, true, Vec::new()));
 
-    // A spec that declares the same-host transport.
     let registry = WorkerRegistry::new();
     let same_host = serde_json::json!({ "url": url, "connection_mode": "zmq" });
     registry.on_remote_worker_state(&state(1, true, serde_json::to_vec(&same_host).unwrap()));
 
-    // An address of the same-host transport itself.
     let registry = WorkerRegistry::new();
     let same_host_address = "tcp://user:s3cret@remote:8080";
     registry.on_remote_worker_state(&remote_state(
@@ -884,7 +817,6 @@ fn a_mesh_imports_lines_name_the_address_masked() {
         Vec::new(),
     ));
 
-    // A peer's echo of a worker this node owns.
     let registry = WorkerRegistry::new();
     let local: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new(url)
@@ -919,8 +851,6 @@ fn a_mesh_imports_lines_name_the_address_masked() {
     });
 }
 
-/// The lines of a refused replacement and of divergent sampling defaults
-/// name the address masked.
 #[test]
 #[tracing_test::traced_test]
 fn a_replacements_lines_name_the_address_masked() {
@@ -944,7 +874,6 @@ fn a_replacements_lines_name_the_address_masked() {
         "a replacement at another address is refused"
     );
 
-    // Two gRPC workers of one routing group whose sampling defaults differ.
     let registry = WorkerRegistry::new();
     for (url, defaults) in [
         (url, r#"{"temperature":0.1}"#),
@@ -1009,7 +938,6 @@ fn mesh_state_for_zmq_worker_is_never_imported() {
         "a host-local ZMQ worker must not be imported from the mesh"
     );
 
-    // Same rejection when the transport is declared only by the spec.
     let spec: crate::worker::WorkerSpec = serde_json::from_value(serde_json::json!({
         "url": "http://remote:8080",
         "connection_mode": "zmq"
@@ -1029,15 +957,11 @@ fn mesh_state_for_zmq_worker_is_never_imported() {
 
 #[test]
 fn rejected_zmq_state_leaves_no_url_to_id_residue() {
-    // Both transport gates run before the id reservation. A leftover
-    // `url_to_id` entry would be invisible to `get_id_by_url` (which
-    // skips ids with no live worker) yet still win the `Entry::Occupied`
-    // arm in `register_inner`, handing the next legitimate worker at
-    // this URL the rejected publisher's id — so a peer tombstone for
-    // that id would delete a worker that never came from the mesh.
+    // A leftover `url_to_id` entry is invisible to `get_id_by_url` but still wins the
+    // `Entry::Occupied` arm in `register_inner`, handing the next worker at this URL the rejected
+    // publisher's id.
     let registry = WorkerRegistry::new();
 
-    // Rejected by the URL scheme.
     registry.on_remote_worker_state(&remote_state(
         "peer-w1",
         "ipc:///tmp/smg-peer.sock",
@@ -1049,7 +973,6 @@ fn rejected_zmq_state_leaves_no_url_to_id_residue() {
         "a URL-scheme rejection must not reserve an id"
     );
 
-    // Rejected by the spec's declared connection mode.
     let spec: crate::worker::WorkerSpec = serde_json::from_value(serde_json::json!({
         "url": "http://remote:8080",
         "connection_mode": "zmq"
@@ -1066,7 +989,6 @@ fn rejected_zmq_state_leaves_no_url_to_id_residue() {
         "a spec rejection must not reserve an id"
     );
 
-    // A legitimate worker later arriving at the same URL gets its own id.
     let local: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("http://remote:8080")
             .model(ModelCard::new("llama-3"))
@@ -1102,8 +1024,6 @@ fn mesh_state_never_mutates_locally_owned_worker() {
 
 #[test]
 fn unhealthy_import_with_disabled_health_check_is_not_ready() {
-    // The builder defaults disable_health_check workers to Ready; an
-    // explicitly-unhealthy import must still land unroutable.
     let spec: crate::worker::WorkerSpec = serde_json::from_value(serde_json::json!({
         "url": "http://remote:8080",
         "health": { "disable_health_check": true }
@@ -1126,9 +1046,8 @@ fn unhealthy_import_with_disabled_health_check_is_not_ready() {
 
 #[test]
 fn stale_healthy_state_never_resurrects_probe_failed_import() {
-    // A dead owner's key keeps health=true forever; the periodic
-    // reconcile replays it. A probe-failed import must stay failed,
-    // not flap back into rotation every pass.
+    // A dead owner's key keeps health=true forever and the periodic reconcile replays it; a
+    // probe-failed import must stay failed.
     let registry = WorkerRegistry::new();
     let state = remote_state("peer-w1", "http://remote:8080", true, vec![]);
     registry.on_remote_worker_state(&state);
@@ -1143,8 +1062,6 @@ fn stale_healthy_state_never_resurrects_probe_failed_import() {
         "mesh hints must not resurrect probe-owned terminal states"
     );
 
-    // NotReady is still promotable: the owner saying healthy again
-    // is the legitimate recovery signal.
     worker.set_status(WorkerStatus::NotReady);
     registry.on_remote_worker_state(&state);
     assert_eq!(
@@ -1153,13 +1070,6 @@ fn stale_healthy_state_never_resurrects_probe_failed_import() {
     );
 }
 
-/// One mesh health hint against one status written in between. The
-/// import is registered healthy or not (`imported_healthy`), the hint
-/// says `hint_health`, and `written_between` lands through the registry
-/// after the hint looked at the import and before it writes. The hint
-/// reads the status and decides under the worker's mutation lock, in
-/// one step with its write, so the status written in between stands
-/// and the only event is its own.
 fn mesh_hint_keeps_the_status_written_in_between(
     hint_health: bool,
     imported_healthy: bool,
@@ -1213,30 +1123,16 @@ fn mesh_hint_keeps_the_status_written_in_between(
     assert!(rx.try_recv().is_err(), "the hint published nothing");
 }
 
-/// A `health=true` hint that found a mesh import NotReady does not write
-/// `Ready` over the `Failed` a probe reached in between, and publishes
-/// nothing. Decided outside the lock, the hint wrote `Failed -> Ready`
-/// here: a probe-failed import came back into rotation on a stale hint.
 #[test]
 fn mesh_hint_keeps_a_probe_failure_written_between_its_read_and_its_write() {
     mesh_hint_keeps_the_status_written_in_between(true, false, WorkerStatus::Failed);
 }
 
-/// A `health=false` hint that found a mesh import Ready does not write
-/// `NotReady` over the `Draining` the drain step wrote in between, and
-/// publishes nothing. Decided outside the lock, the hint wrote
-/// `Draining -> NotReady` here.
 #[test]
 fn mesh_hint_keeps_a_drain_written_between_its_read_and_its_write() {
     mesh_hint_keeps_the_status_written_in_between(false, true, WorkerStatus::Draining);
 }
 
-/// A `health=true` hint that found a mesh import `NotReady` does not
-/// write `Ready` over the local worker a `register_or_replace` installed
-/// at the URL in between: the claim replaces the worker under the same
-/// mutation lock and promotes its origin to `Local`, which the hint reads
-/// again under the lock and stands down. Checked before the lock alone,
-/// the hint promoted a locally-owned worker no local probe had passed.
 #[test]
 fn mesh_hint_stands_down_for_a_local_claim_landed_between_its_read_and_its_write() {
     let url = "http://remote:8080";
@@ -1247,9 +1143,6 @@ fn mesh_hint_stands_down_for_a_local_claim_landed_between_its_read_and_its_write
     let mut rx = registry.subscribe_events();
 
     let hint = remote_state("peer-w1", url, true, vec![]);
-    // The status the claim leaves the local worker with: not `Ready`
-    // (its own prober promotes it), so the hint would promote it if it
-    // still looked.
     let after_claim = std::cell::Cell::new(None);
     registry.with_another_write_before_the_lock(
         |registry| registry.on_remote_worker_state(&hint),
@@ -1309,10 +1202,8 @@ fn remove_remote_only_removes_mesh_origin_workers() {
 
 #[test]
 fn register_or_replace_promotes_mesh_origin_to_local() {
-    // Restart race: a mesh import wins the URL before the local
-    // workflow registers it. The local claim must take ownership back,
-    // else the node never publishes its own worker and a peer tombstone
-    // could delete it.
+    // A mesh import can win the URL before the local workflow registers it; the local claim must
+    // take ownership back or a peer tombstone could delete the worker.
     let registry = WorkerRegistry::new();
     registry.on_remote_worker_state(&remote_state("peer-w1", "http://w:8080", true, vec![]));
     let id = registry.get_id_by_url("http://w:8080").unwrap();
@@ -1336,7 +1227,6 @@ fn register_or_replace_promotes_mesh_origin_to_local() {
     );
 }
 
-/// The spec a publisher's state carries, as the outbound sync encodes it.
 fn spec_bytes(url: &str, model: &str, worker_type: WorkerType) -> Vec<u8> {
     let worker = BasicWorkerBuilder::new(url)
         .model(ModelCard::new(model))
@@ -1347,10 +1237,6 @@ fn spec_bytes(url: &str, model: &str, worker_type: WorkerType) -> Vec<u8> {
 
 #[test]
 fn a_newer_state_on_the_imports_own_key_rebuilds_the_import_from_its_spec() {
-    // The owner replaced the worker in place (a new model and role under the
-    // same address) and published the replacement under the same key with a
-    // higher version. Before, such a state refreshed the import's health
-    // only, and the import kept the specification it was first built from.
     let registry = WorkerRegistry::new();
     let url = "http://remote:8080";
     let mut state = remote_state(
@@ -1400,8 +1286,6 @@ fn a_newer_state_on_the_imports_own_key_rebuilds_the_import_from_its_spec() {
         "under the same id, so the owner's tombstone still resolves"
     );
 
-    // The reconcile pass replays the key's current state every interval:
-    // the same version is a health hint, not another rebuild.
     let rebuilt_at = rebuilt.revision();
     registry.on_remote_worker_state(&replaced);
     assert_eq!(
@@ -1410,7 +1294,6 @@ fn a_newer_state_on_the_imports_own_key_rebuilds_the_import_from_its_spec() {
         "a replay of the version the import has rebuilds nothing"
     );
 
-    // The health hint still reaches the rebuilt import.
     replaced.health = false;
     registry.on_remote_worker_state(&replaced);
     assert_eq!(
@@ -1422,10 +1305,6 @@ fn a_newer_state_on_the_imports_own_key_rebuilds_the_import_from_its_spec() {
 
 #[test]
 fn a_rebuild_aborts_when_the_import_was_claimed_before_the_lock() {
-    // The rebuild decides on the origin before the per-worker lock and can
-    // lose the race to a local claim (`register_or_replace`, a PUT) that
-    // promotes the worker in between; the origin is read again under the
-    // lock and the replacement aborts, as a removal does.
     let registry = WorkerRegistry::new();
     let url = "http://w:8080";
     registry.on_remote_worker_state(&remote_state("peer-w1", url, true, vec![]));
@@ -1437,8 +1316,6 @@ fn a_rebuild_aborts_when_the_import_was_claimed_before_the_lock() {
     );
     assert_eq!(registry.register_or_replace(mine), id);
 
-    // Models the late rebuild, to a publication at version 2: expecting an
-    // import, finding a local worker.
     let late: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new(url)
             .model(ModelCard::new("theirs"))
@@ -1457,12 +1334,6 @@ fn a_rebuild_aborts_when_the_import_was_claimed_before_the_lock() {
 
 #[test]
 fn a_rebuild_to_a_version_the_import_already_passed_aborts_under_the_lock() {
-    // Two publications of one key on two tasks (the subscription with the
-    // newer one, a reconcile pass with a state it read just before): both
-    // pass the check outside the lock with the record as it was. Whichever
-    // takes the lock second finds the record at or past its version and
-    // aborts, so the import never ends on the older specification with the
-    // newer version recorded.
     let registry = WorkerRegistry::new();
     let url = "http://remote:8080";
     let mut state = remote_state(
@@ -1484,7 +1355,6 @@ fn a_rebuild_to_a_version_the_import_already_passed_aborts_under_the_lock() {
     registry.on_remote_worker_state(&newest);
     assert_eq!(registry.get(&id).unwrap().model_id(), "m5");
 
-    // Models the slower task, whose check passed with the record at 3.
     let late: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new(url)
             .model(ModelCard::new("m4"))
@@ -1511,12 +1381,6 @@ fn a_rebuild_to_a_version_the_import_already_passed_aborts_under_the_lock() {
 
 #[test]
 fn a_rebuild_that_finds_no_record_under_the_lock_aborts() {
-    // The import was removed and imported again from the live key between
-    // a task's check outside the lock and its rebuild: the fresh import is
-    // registered first and its record inserted after, so under the lock the
-    // worker is an import with no record. The late rebuild aborts; it must
-    // not write its older state over the fresh import and leave the record
-    // the other task inserts describing a worker that is not there.
     let registry = WorkerRegistry::new();
     let url = "http://remote:8080";
     let mut fresh = remote_state(
@@ -1552,14 +1416,6 @@ fn a_rebuild_that_finds_no_record_under_the_lock_aborts() {
 
 #[test]
 fn a_newer_state_whose_spec_does_not_decode_here_keeps_the_import_as_built() {
-    // A rolling upgrade: the owner's replacement carries a spec this build
-    // cannot decode. The minimal fallback is right for a brand-new import
-    // (there is nothing better) and a downgrade for an existing one: the
-    // import keeps its specification, the health hint still applies, and
-    // the version is recorded (the bytes never decode later on this node,
-    // and the owner's next replacement carries a higher version), so a
-    // replay reads nothing again and a later decodable publication still
-    // rebuilds the import.
     let registry = WorkerRegistry::new();
     let url = "http://remote:8080";
     let mut state = remote_state(
@@ -1673,10 +1529,6 @@ fn a_newer_state_without_a_usable_spec_rebuilds_a_minimal_import() {
 
 #[test]
 fn a_state_from_another_key_for_an_imports_address_stays_a_health_hint() {
-    // Only the import's own key rebuilds it: a state under another id for
-    // the same address (a second publisher of the endpoint, or an orphan
-    // key of the owner's earlier life) carries a version from another
-    // sequence, and is read as it always was, for its health alone.
     let registry = WorkerRegistry::new();
     let url = "http://remote:8080";
     let mut state = remote_state(
@@ -1710,9 +1562,6 @@ fn a_state_from_another_key_for_an_imports_address_stays_a_health_hint() {
 
 #[test]
 fn remove_inner_aborts_when_origin_changed_before_lock() {
-    // The TOCTOU guard: remove_remote's pre-check can observe Mesh,
-    // then lose the lock race to a local claim that promotes the
-    // origin. The under-lock recheck must abort the removal.
     let registry = WorkerRegistry::new();
     let local: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("http://w:8080")
@@ -1721,7 +1570,6 @@ fn remove_inner_aborts_when_origin_changed_before_lock() {
     );
     let id = registry.register(local).unwrap();
 
-    // Models the post-promotion state: expecting Mesh, finding Local.
     assert!(
         registry
             .remove_inner(&id, Some(WorkerOrigin::Mesh), None, false)
@@ -1797,7 +1645,6 @@ fn test_model_index_fast_lookup() {
             .build(),
     );
 
-    // Register workers
     registry.register(Arc::from(worker1)).unwrap();
     registry.register(Arc::from(worker2)).unwrap();
     registry.register(Arc::from(worker3)).unwrap();
@@ -1821,9 +1668,6 @@ fn test_model_index_fast_lookup() {
     assert_eq!(llama_workers_after[0].url(), "http://worker2:8080");
 }
 
-/// The model index is iterated on request paths and the map's iterator pays
-/// for every shard, so its shard count is fixed: not the library's default
-/// of four shards a CPU.
 #[test]
 fn the_model_index_keeps_a_fixed_shard_count() {
     use dashmap::Map as _;
@@ -1836,8 +1680,6 @@ fn the_model_index_keeps_a_fixed_shard_count() {
     );
 }
 
-/// The per-model retry overrides hold one entry a model, as the model index
-/// does, so their map keeps the same fixed shard count.
 #[test]
 fn the_retry_override_map_keeps_a_fixed_shard_count() {
     use dashmap::Map as _;
@@ -1850,8 +1692,6 @@ fn the_retry_override_map_keeps_a_fixed_shard_count() {
     );
 }
 
-/// The library's default takes four shards a CPU, rounded up to a power of
-/// two; the maps no request reads follow it up to 16.
 #[test]
 fn the_capped_shard_amount_follows_the_default_up_to_16() {
     for (cpus, shards) in [(1, 4), (2, 8), (3, 16), (4, 16), (64, 16)] {
@@ -1860,8 +1700,6 @@ fn the_capped_shard_amount_follows_the_default_up_to_16() {
     }
 }
 
-/// The six maps no request reads hold what a default map holds on this host,
-/// up to 16 shards.
 #[test]
 fn the_maps_no_request_reads_cap_the_default_shard_count() {
     use dashmap::Map as _;
@@ -1886,10 +1724,6 @@ fn the_maps_no_request_reads_cap_the_default_shard_count() {
     }
 }
 
-// Health-checker integration tests moved to health/manager.rs along with
-// the loop itself. The registry is now a pure collection — see
-// `health::manager::WorkerManager` tests.
-
 #[test]
 fn test_transition_status_emits_event_and_changes_status() {
     let registry = WorkerRegistry::new();
@@ -1902,10 +1736,8 @@ fn test_transition_status_emits_event_and_changes_status() {
             .build(),
     );
     let worker_id = registry.register(worker.clone()).unwrap();
-    // Drain Registered event
     let _ = rx.try_recv().unwrap();
 
-    // Initial status is Ready (disable_health_check). Transition to NotReady.
     let result = registry.transition_status(&worker_id, WorkerStatus::NotReady);
     assert_eq!(result, Some((WorkerStatus::Ready, WorkerStatus::NotReady)));
     assert_eq!(worker.status(), WorkerStatus::NotReady);
@@ -1938,7 +1770,6 @@ fn test_transition_status_no_op_when_status_unchanged() {
     let worker_id = registry.register(worker).unwrap();
     let _ = rx.try_recv().unwrap();
 
-    // Already Ready — transition to Ready is a no-op
     assert_eq!(
         registry.transition_status(&worker_id, WorkerStatus::Ready),
         None
@@ -2048,14 +1879,8 @@ fn test_url_lookup_returns_none_for_bare_host_port_with_no_match() {
     assert!(registry.remove_by_url("nothing:8080").is_none());
 }
 
-/// Regression for the bare-URL reservation shadowing the canonical
-/// scheme-prefixed entry. `WorkerService::create_worker` reserves an
-/// ID against `config.url` *before* `normalize_url` runs in the
-/// AddWorker workflow, so when service discovery submits bare
-/// `host:port` the registry briefly holds two `url_to_id` entries:
-/// the bare reservation (no live worker) and the canonical
-/// scheme-prefixed entry (live worker). Lookups for the bare URL
-/// must skip the reservation and resolve to the live worker.
+/// `create_worker` reserves an id against the bare URL before `normalize_url` runs, so the registry
+/// briefly holds a reservation with no live worker that lookups must skip.
 #[test]
 fn test_url_lookup_skips_orphan_reservation_for_bare_host_port() {
     let registry = WorkerRegistry::new();
@@ -2087,12 +1912,6 @@ fn test_url_lookup_returns_none_when_only_reservation_exists() {
     assert!(registry.remove_by_url("pending:8080").is_none());
 }
 
-/// `transition_status_inner` (the shared backend used by both
-/// `transition_status` and `transition_status_if_revision`) emits a
-/// single `WorkerEvent::StatusChanged` event for every status mutation,
-/// regardless of which target status is being installed. The mesh
-/// adapter subscribes to that event stream, so this proves Draining
-/// transitions propagate through the same path as Ready/NotReady.
 #[test]
 fn test_transition_to_draining_emits_status_changed_event() {
     let registry = WorkerRegistry::new();
@@ -2124,17 +1943,6 @@ fn test_transition_to_draining_emits_status_changed_event() {
     }
 }
 
-/// The primitives section's transition table, walked through the one
-/// write. Whichever public path carries it (`transition_status`, the
-/// revision-checked `transition_status_if_revision`, a probe's
-/// `apply_if_revision`), an edge between two different statuses lands
-/// as one status write and one `StatusChanged` naming it, for every
-/// pair of statuses: the registry has no opinion on which edges a
-/// writer may take. The same status again is no write and no event. A
-/// stale revision or a worker that is gone is no write and no event,
-/// and a stale probe's closure does not run. The removal's demotion
-/// writes NotReady over Ready, nothing over any other status, and
-/// publishes nothing beside `Removed`.
 #[test]
 fn every_status_edge_lands_as_one_write_and_one_event_through_any_path() {
     use WorkerStatus::{Draining, Failed, NotReady, Pending, Ready};
@@ -2186,7 +1994,6 @@ fn every_status_edge_lands_as_one_write_and_one_event_through_any_path() {
         }
     }
 
-    // Every edge, through every path.
     for path in [Path::Plain, Path::IfRevision, Path::Probe] {
         for from in STATUSES {
             for to in STATUSES {
@@ -2224,8 +2031,6 @@ fn every_status_edge_lands_as_one_write_and_one_event_through_any_path() {
         }
     }
 
-    // A probe that declines to move the status: its result, no write, no
-    // event.
     {
         let (registry, mut rx, worker, worker_id) = fresh();
         let before = worker.status();
@@ -2235,8 +2040,6 @@ fn every_status_edge_lands_as_one_write_and_one_event_through_any_path() {
         assert!(rx.try_recv().is_err());
     }
 
-    // A stale revision: no write, no event, and the probe's closure does
-    // not run.
     {
         let (registry, mut rx, worker, worker_id) = fresh();
         let before = worker.status();
@@ -2256,7 +2059,6 @@ fn every_status_edge_lands_as_one_write_and_one_event_through_any_path() {
         assert!(rx.try_recv().is_err(), "no event");
     }
 
-    // A worker that is gone: no write, no event, through any path.
     {
         let (registry, mut rx, worker, worker_id) = fresh();
         let revision = worker.revision();
@@ -2274,8 +2076,6 @@ fn every_status_edge_lands_as_one_write_and_one_event_through_any_path() {
         assert!(rx.try_recv().is_err(), "a worker that is gone: no event");
     }
 
-    // The removal's demotion: Ready becomes NotReady on the way out, any
-    // other status stays, and the only event is `Removed`.
     for from in STATUSES {
         let (registry, mut rx, worker, worker_id) = fresh();
         worker.set_status(from);
@@ -2455,10 +2255,6 @@ fn test_model_alias_resolves_to_canonical_model() {
     assert_eq!(registry.stats().total_models, 1);
 }
 
-/// The count of served models goes up where a model takes its first worker
-/// and down where it loses its last: behind each of those writes it reads
-/// what a walk of the index reads, and it is read beside a writer of the
-/// index.
 #[test]
 fn the_model_count_is_kept_where_a_model_enters_and_leaves_the_index() {
     use std::sync::mpsc;
@@ -2468,7 +2264,6 @@ fn the_model_count_is_kept_where_a_model_enters_and_leaves_the_index() {
         |url: &str, model: &str| worker_with_model_aliases(url, model, &[], WorkerType::Regular);
     let counts = || (registry.indexed_model_count(), registry.get_models().len());
 
-    // A model enters with its first worker, not with its second.
     let first = registry
         .register(regular("http://llama-1:8080", "llama"))
         .unwrap();
@@ -2481,14 +2276,11 @@ fn the_model_count_is_kept_where_a_model_enters_and_leaves_the_index() {
         .unwrap();
     assert_eq!(counts(), (2, 2));
 
-    // It leaves with its last worker, not with its first.
     registry.remove(&first).unwrap();
     assert_eq!(counts(), (2, 2));
     registry.remove(&second).unwrap();
     assert_eq!(counts(), (1, 1));
 
-    // An entry that a removal emptied and has not evicted yet takes a
-    // worker again.
     registry
         .model_index
         .insert("llama".to_string(), Arc::clone(&registry.empty_generation));
@@ -2499,7 +2291,6 @@ fn the_model_count_is_kept_where_a_model_enters_and_leaves_the_index() {
     assert_eq!(counts(), (2, 2));
     assert_eq!(registry.stats().total_models, 2);
 
-    // A writer holds a shard of the index: the count is read beside it.
     let writing = registry.model_index.get_mut("qwen").unwrap();
     let (said, heard) = mpsc::channel();
     std::thread::scope(|scope| {
@@ -2577,7 +2368,6 @@ fn test_contains_model_accepts_canonical_id_and_alias() {
     assert!(registry.contains_model("GLM-5.2"));
     assert!(registry.contains_model("GLM-5.2-Coding"));
     assert!(!registry.contains_model("GLM-5.2-Unknown"));
-    // The wildcard is a routing sentinel, never a registered name.
     assert!(!registry.contains_model(UNKNOWN_MODEL_ID));
 
     assert!(registry.remove(&worker_id).is_some());
@@ -2585,8 +2375,6 @@ fn test_contains_model_accepts_canonical_id_and_alias() {
     assert!(!registry.contains_model("GLM-5.2-Coding"));
 }
 
-/// smg-lab #288: the request metric families take the served model's id,
-/// or `other` for a name no worker serves, as their `model` label.
 #[test]
 fn metric_model_label_is_the_served_id_or_other() {
     let registry = WorkerRegistry::new();
@@ -2608,7 +2396,6 @@ fn metric_model_label_is_the_served_id_or_other() {
         registry.metric_model_label("ghost-1"),
         metrics_labels::MODEL_OTHER
     );
-    // The gateway's own wildcard is one fixed value, kept as it is.
     assert_eq!(
         registry.metric_model_label(UNKNOWN_MODEL_ID),
         UNKNOWN_MODEL_ID
@@ -2620,9 +2407,8 @@ fn metric_model_label_is_the_served_id_or_other() {
 
 #[test]
 fn test_model_alias_is_handed_over_when_its_owner_leaves() {
-    // Two models declare the same alias. `add_model_alias` keeps the
-    // first, so removing the first must not strand the second, which
-    // still advertises the alias.
+    // `add_model_alias` keeps the first claimant, so removing it must hand the alias to the second
+    // model that still advertises it.
     let registry = WorkerRegistry::new();
     let owner = worker_with_model_aliases(
         "http://owner:8080",
@@ -2658,7 +2444,6 @@ fn test_model_alias_is_handed_over_when_its_owner_leaves() {
 
 #[test]
 fn test_model_alias_never_shadows_a_registered_model_id() {
-    // Registered later than the model it collides with.
     let registry = WorkerRegistry::new();
     let canonical =
         worker_with_model_aliases("http://canonical:8080", "GLM-5.2", &[], WorkerType::Regular);
@@ -2672,8 +2457,6 @@ fn test_model_alias_never_shadows_a_registered_model_id() {
     registry.register(colliding).unwrap();
 
     assert!(registry.resolve_model_alias("GLM-5.2").is_none());
-    // The real model has gone, so the name must resolve to nothing at all
-    // rather than start pointing at Qwen3.
     assert!(registry.remove(&canonical_id).is_some());
     assert!(registry.resolve_model_alias("GLM-5.2").is_none());
     assert!(registry.get_by_model("GLM-5.2").is_empty());
@@ -2681,8 +2464,6 @@ fn test_model_alias_never_shadows_a_registered_model_id() {
 
 #[test]
 fn test_registered_model_id_evicts_a_colliding_alias() {
-    // Registered earlier than the model it collides with: same invariant,
-    // resolved from the other side.
     let registry = WorkerRegistry::new();
     let colliding = worker_with_model_aliases(
         "http://colliding:8080",
@@ -2711,8 +2492,6 @@ fn test_registered_model_id_evicts_a_colliding_alias() {
     assert!(registry.get_by_model("GLM-5.2").is_empty());
 }
 
-/// Two workers at one URL, as a replacement sees them: the first serving one
-/// model, the second two others.
 fn replacement_pair() -> (Arc<dyn Worker>, Arc<dyn Worker>) {
     let first: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("https://api.openai.com")
@@ -2737,13 +2516,10 @@ fn test_replace_same_url_refreshes_all_model_indexes() {
 
     let (first, second) = replacement_pair();
 
-    // First registration creates the worker
     let first_id = registry.register(first).unwrap();
 
-    // Second registration with same URL should be rejected
     assert!(registry.register(second.clone()).is_none());
 
-    // Use replace() to update the worker
     assert!(registry.replace(&first_id, second));
 
     assert_eq!(registry.len(), 1);
@@ -2767,10 +2543,8 @@ fn test_register_or_replace_upsert() {
     let first_id = registry.register_or_replace(first);
     let second_id = registry.register_or_replace(second);
 
-    // Same URL → same ID (upsert)
     assert_eq!(first_id, second_id);
     assert_eq!(registry.len(), 1);
-    // Old model gone, new models present
     assert!(registry.get_by_model("gpt-4o").is_empty());
     assert_eq!(registry.get_by_model("o3").len(), 1);
     assert_eq!(registry.get_by_model("o4-mini").len(), 1);
@@ -2778,14 +2552,8 @@ fn test_register_or_replace_upsert() {
 
 #[test]
 fn test_builder_status_override_on_replace() {
-    // Regression test: metadata-only updates must not kick a healthy
-    // worker back to Pending. The builder exposes a `.status()` setter
-    // so callers (e.g. UpdateWorkerPropertiesStep) can pass the old
-    // worker's status when constructing the replacement.
     let registry = WorkerRegistry::new();
 
-    // First worker starts Pending (health checks enabled by default),
-    // then gets promoted to Ready (simulating what the health checker does).
     let first: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("http://worker:8080")
             .worker_type(WorkerType::Regular)
@@ -2801,9 +2569,6 @@ fn test_builder_status_override_on_replace() {
         WorkerStatus::Ready
     );
 
-    // Caller (e.g. UpdateWorkerPropertiesStep) reads the old status and
-    // passes it to the builder. The builder honors the override instead
-    // of defaulting to Pending.
     let preserved_status = first.status();
     let second: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("http://worker:8080")
@@ -2874,10 +2639,6 @@ fn test_replace_preserves_runtime_state_and_circuit_breaker() {
     assert_eq!(current.routing_key_load(), 0);
 }
 
-/// The three probe counts of `worker`: its failures in a row, its passes in
-/// a row and its pending probes. The running state tells its passes by a
-/// step alone: the case steps them once, and counts them anew where that
-/// step was the first.
 fn probe_counts(worker: &Arc<dyn Worker>) -> (usize, usize, usize) {
     let state = worker.runtime_state().expect("a running state");
     let passes = state.consecutive_successes_increment() - 1;
@@ -2891,8 +2652,6 @@ fn probe_counts(worker: &Arc<dyn Worker>) -> (usize, usize, usize) {
     )
 }
 
-/// A ready worker registered under `registry` with one probe counted of
-/// each kind, and the worker another registration of its URL hands in.
 fn a_ready_worker_and_its_replacement(
     registry: &WorkerRegistry,
 ) -> (WorkerId, Arc<dyn Worker>, Arc<dyn Worker>) {
@@ -2906,10 +2665,6 @@ fn a_ready_worker_and_its_replacement(
     (id, first, second)
 }
 
-/// A registration that starts anew is admitted as a new worker is. Under
-/// the worker's mutation lock the replacement's probe counts are reset and
-/// it reads `Pending`, ahead of its `Replaced` event, and no `StatusChanged`
-/// is published. The request in flight passes on, as at every replacement.
 #[test]
 fn a_registration_starting_anew_reads_pending_with_its_probes_counted_anew() {
     let registry = WorkerRegistry::new();
@@ -2938,9 +2693,6 @@ fn a_registration_starting_anew_reads_pending_with_its_probes_counted_anew() {
     drop(in_flight);
 }
 
-/// A registration that starts anew leaves a removal's `Draining` mark as it
-/// stands, with the probes counted anew all the same, and clears the mark
-/// where its caller asks, as `register_or_replace_clearing_drain` does.
 #[test]
 fn a_registration_starting_anew_keeps_a_drain_unless_it_is_asked_to_clear_it() {
     let asked = [
@@ -2961,10 +2713,6 @@ fn a_registration_starting_anew_keeps_a_drain_unless_it_is_asked_to_clear_it() {
     }
 }
 
-/// The registrations that stood before keep their answers. A create refuses
-/// a URL that is taken, and each upsert hands the replaced worker's status
-/// and probe counts on as they stand: only a registration that starts anew
-/// counts them anew.
 #[test]
 fn the_other_registrations_hand_the_status_and_the_probe_counts_on() {
     for clearing_drain in [false, true] {
@@ -2987,7 +2735,6 @@ fn the_other_registrations_hand_the_status_and_the_probe_counts_on() {
 
 #[test]
 fn test_builder_default_status_is_pending() {
-    // Without an explicit override, health-checked workers start Pending.
     let worker = BasicWorkerBuilder::new("http://worker:8080")
         .worker_type(WorkerType::Regular)
         .build();
@@ -3029,7 +2776,6 @@ fn test_model_retry_config_last_write_wins() {
     let stored = registry.get_retry_config("llama-3").unwrap();
     assert_eq!(stored.max_retries, 3);
 
-    // Last write wins — overwrite with different config
     let config2 = RetryConfig {
         max_retries: 10,
         initial_backoff_ms: 200,
@@ -3041,7 +2787,6 @@ fn test_model_retry_config_last_write_wins() {
     assert_eq!(stored.max_retries, 10);
     assert_eq!(stored.initial_backoff_ms, 200);
 
-    // Disable retries — max_retries should be set to 1
     let config3 = RetryConfig {
         max_retries: 10,
         ..RetryConfig::default()
@@ -3081,11 +2826,9 @@ fn test_model_retry_config_cleanup_on_last_worker_removal() {
     );
     assert!(registry.get_retry_config("llama-3").is_some());
 
-    // Remove first worker — config should still exist
     registry.remove(&id1);
     assert!(registry.get_retry_config("llama-3").is_some());
 
-    // Remove last worker — config should be cleaned up
     registry.remove(&id2);
     assert!(registry.get_retry_config("llama-3").is_none());
 }
@@ -3221,7 +2964,6 @@ fn test_worker_event_broadcast() {
 
     let worker_id = registry.register(Arc::from(worker)).unwrap();
 
-    // Should receive Registered event
     let event = rx.try_recv().unwrap();
     match event {
         WorkerEvent::Registered { worker, .. } => {
@@ -3232,7 +2974,6 @@ fn test_worker_event_broadcast() {
 
     registry.remove(&worker_id);
 
-    // Should receive Removed event
     let event = rx.try_recv().unwrap();
     match event {
         WorkerEvent::Removed { worker, .. } => {
@@ -3253,8 +2994,6 @@ fn overload_worker(url: &str, model_id: &str) -> Arc<dyn Worker> {
     )
 }
 
-/// The counters and the gauge must move on edges only, so a repeated
-/// verdict from the same poll cannot inflate them.
 #[test]
 fn overload_counters_move_only_on_transitions() {
     let registry = WorkerRegistry::new();
@@ -3278,23 +3017,18 @@ fn overload_counters_move_only_on_transitions() {
     registry.set_worker_overloaded(&b, true);
     assert_eq!(registry.overloaded_worker_count("m"), 2);
 
-    // Recovery re-admits.
     assert!(registry.set_worker_overloaded(&a, false));
     assert!(!registry.set_worker_overloaded(&a, false));
     assert_eq!(registry.overloaded_worker_count("m"), 1);
     assert!(a.is_available(), "a recovered worker is routable again");
 }
 
-/// A model with no workers has nothing flagged — the shed helper reads
-/// "empty pool", which its callers answer with a 404, not a shed.
 #[test]
 fn empty_model_has_no_overloaded_workers() {
     let registry = WorkerRegistry::new();
     assert_eq!(registry.overloaded_worker_count("nobody"), 0);
 }
 
-/// Removing a flagged worker must give its count back, or the model would
-/// stay stuck at "all overloaded" with live workers left.
 #[test]
 fn removing_a_flagged_worker_releases_its_count() {
     let registry = WorkerRegistry::new();
@@ -3308,19 +3042,12 @@ fn removing_a_flagged_worker_releases_its_count() {
 
     registry.remove(&a_id);
 
-    // b is still flagged, so the model is still shedding — but on one
-    // worker's count, not two.
     assert_eq!(registry.overloaded_worker_count("m"), 1);
 
     registry.set_worker_overloaded(&b, false);
     assert_eq!(registry.overloaded_worker_count("m"), 0);
 }
 
-/// The monitor snapshots worker `Arc`s at tick start and writes its verdict
-/// after a multi-second fetch await. A worker removed inside that window
-/// must not be able to move the live model's counter through its detached
-/// handle: nothing would ever decrement it again, since every reset path
-/// walks the registry's own worker map.
 #[test]
 fn a_removed_worker_cannot_move_the_counter_through_a_stale_handle() {
     let registry = WorkerRegistry::new();
@@ -3336,16 +3063,11 @@ fn a_removed_worker_cannot_move_the_counter_through_a_stale_handle() {
     );
     assert_eq!(registry.overloaded_worker_count("m"), 0);
 
-    // And the same in the clearing direction, which would otherwise
-    // under-count a live worker's flag.
     registry.set_worker_overloaded(&b, true);
     assert!(!registry.set_worker_overloaded(&a, false));
     assert_eq!(registry.overloaded_worker_count("m"), 1);
 }
 
-/// The counter is written from the monitor's per-report loop, which runs
-/// concurrently across groups. Flipping the same worker from many threads
-/// must leave the count consistent with the flag.
 #[test]
 fn overload_counter_is_consistent_under_concurrent_transitions() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -3373,8 +3095,6 @@ fn overload_counter_is_consistent_under_concurrent_transitions() {
         handle.join().expect("worker flip thread");
     }
 
-    // Whatever the interleaving settled on, the counter must equal the
-    // number of workers actually carrying the flag.
     let flagged = workers.iter().filter(|w| w.is_overloaded()).count();
     assert_eq!(registry.overloaded_worker_count("m"), flagged);
 
@@ -3384,11 +3104,6 @@ fn overload_counter_is_consistent_under_concurrent_transitions() {
     assert_eq!(registry.overloaded_worker_count("m"), 0);
 }
 
-/// A same-URL replacement shares its runtime with the worker it replaces,
-/// so a verdict left set would be carried onto a possibly different model
-/// set — and the monitor's `Replaced` eviction, which clears through the
-/// *old* handle, could not put the counter back. The verdict is therefore
-/// released before the handover and re-derived by the next poll.
 #[test]
 fn replacement_releases_the_verdict_and_leaves_no_counter_behind() {
     let registry = WorkerRegistry::new();
@@ -3407,9 +3122,6 @@ fn replacement_releases_the_verdict_and_leaves_no_counter_behind() {
     assert_eq!(registry.overloaded_worker_count("old"), 0);
     assert_eq!(registry.overloaded_worker_count("new"), 0);
 
-    // The monitor's `Replaced` handler clears through the old handle. That
-    // handle is detached now, so it must be a no-op rather than a second
-    // decrement against a model it no longer belongs to.
     registry.set_worker_overloaded(&replacement, true);
     assert!(!registry.set_worker_overloaded(&original, false));
     assert_eq!(registry.overloaded_worker_count("new"), 1);
@@ -3434,12 +3146,6 @@ fn clear_all_overload_flags_resets_every_model() {
     assert_eq!(registry.overloaded_worker_count("m2"), 0);
 }
 
-/// The registry counts its overload edges for a host's read: one a veto
-/// that changed, either way, a clear of every flag among them. A verdict
-/// said again counts nothing, and a worker the registry does not hold
-/// counts nothing. The replacement and the removal of an overloaded worker
-/// lower its flag, an edge each, and those of a worker with no flag count
-/// nothing.
 #[test]
 fn an_overload_edge_is_counted_once_and_a_verdict_said_again_is_not() {
     let registry = WorkerRegistry::new();
@@ -3478,10 +3184,6 @@ fn an_overload_edge_is_counted_once_and_a_verdict_said_again_is_not() {
     assert_eq!(registry.overload_edges(), 8, "no flag to lower: no edge");
 }
 
-/// A removed worker's address stays retired in the series store while a
-/// handle to the worker lives (a late write of that handle lands nowhere),
-/// and the store's upkeep forgets it once the last handle is gone: the
-/// registry hands the store the removed worker's own witness.
 #[test]
 fn a_removed_workers_address_is_retired_until_its_last_handle_is_gone() {
     let series = worker_series::installed_or_default();
@@ -3513,11 +3215,54 @@ fn a_removed_workers_address_is_retired_until_its_last_handle_is_gone() {
     );
 }
 
-/// A worker replaced at its URL stays alive in the handles taken before the
-/// replacement (a load guard) and writes under the URL when they go: the
-/// registry hands the store its witness at the replacement, so once the URL
-/// is removed the upkeep keeps the address retired until that instance is
-/// gone too, and the guard's release lands nowhere.
+#[test]
+fn replacing_a_decode_worker_with_a_non_decode_clears_pd_admission_window() {
+    use crate::metrics::writers::PD_ADMISSION_WINDOW;
+
+    let series = worker_series::installed_or_default();
+    let recorder = WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(series),
+    );
+    let url = "grpc://role-flip-pd-window:9000";
+    let decode: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .model(ModelCard::new("m"))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .label("max_running_requests", "32")
+            .health_config(no_health_check())
+            .build(),
+    );
+    let prefill: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .model(ModelCard::new("m"))
+            .worker_type(WorkerType::Prefill)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .build(),
+    );
+    metrics::with_local_recorder(&recorder, || {
+        let registry = WorkerRegistry::new();
+        let id = registry.register(decode).unwrap();
+        metrics::gauge!(PD_ADMISSION_WINDOW, "worker" => url).set(32.0);
+        let mut rendered = String::new();
+        series.render_into(&mut rendered);
+        assert!(
+            rendered.contains(&format!("{PD_ADMISSION_WINDOW}{{worker=\"{url}\"}} 32")),
+            "{rendered}"
+        );
+
+        assert!(registry.replace(&id, prefill));
+        rendered.clear();
+        series.render_into(&mut rendered);
+        assert!(
+            !rendered.contains(&format!("{PD_ADMISSION_WINDOW}{{worker=\"{url}\"}}")),
+            "{rendered}"
+        );
+    });
+}
+
 #[test]
 fn a_replaced_workers_guard_keeps_the_removed_address_retired_until_it_drops() {
     let series = worker_series::installed_or_default();
@@ -3574,10 +3319,6 @@ fn a_replaced_workers_guard_keeps_the_removed_address_retired_until_it_drops() {
     });
 }
 
-/// `remove_if` reads its condition of the worker as it stands and removes
-/// the worker in the same step under its lock: a condition that reads false
-/// leaves the worker, one that reads true takes it, and a worker gone reads
-/// `None`.
 #[test]
 fn remove_if_removes_the_worker_only_while_its_condition_holds() {
     let registry = WorkerRegistry::new();
@@ -3613,7 +3354,6 @@ fn remove_if_removes_the_worker_only_while_its_condition_holds() {
     );
 }
 
-/// A worker at `url` with no health check.
 fn worker_at(url: &str) -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new(url)
@@ -3623,12 +3363,8 @@ fn worker_at(url: &str) -> Arc<dyn Worker> {
     )
 }
 
-/// Runs `calls` beside a removal of `id`, in the order they take where they
-/// meet: the removal stands under the lock of the id with its worker in
-/// place (`remove_if` reads its condition there), each call reads the id its
-/// URL is bound to and reaches that lock, and the removal goes on with
-/// `take` as the answer of its condition. Returns what the calls returned,
-/// in their order.
+/// Runs the calls while a removal holds the id's lock with its worker in place, then lets the
+/// removal go on with `take` as its condition's answer.
 fn calls_beside_a_removal<'a, T: Send + 'a>(
     registry: &'a WorkerRegistry,
     id: &WorkerId,
@@ -3684,7 +3420,6 @@ fn calls_beside_a_removal<'a, T: Send + 'a>(
     })
 }
 
-/// [`calls_beside_a_removal`] for one registration of `worker`.
 fn register_beside_a_removal(
     registry: &WorkerRegistry,
     id: &WorkerId,
@@ -3702,10 +3437,6 @@ fn register_beside_a_removal(
     .expect("one call returns one answer")
 }
 
-/// A registration reads the id its URL is bound to before it holds the lock
-/// of that id. Where a removal of the URL ends in between, the registration
-/// binds the URL again, as one that arrives behind the removal does: its
-/// worker stands under a new id and the URL reaches it.
 #[test]
 fn a_registration_that_meets_a_removal_of_its_url_is_reached_by_that_url() {
     let url = "http://w1:8080";
@@ -3740,10 +3471,6 @@ fn a_registration_that_meets_a_removal_of_its_url_is_reached_by_that_url() {
     assert!(registry.get_all().is_empty(), "no worker is left");
 }
 
-/// The other side: the removal the registration waits behind leaves its
-/// worker (its condition reads false), so the URL is still bound to the id
-/// the registration read. It goes on under that id and is refused, as any
-/// registration of a URL that holds a worker.
 #[test]
 fn a_registration_that_meets_a_removal_that_leaves_its_worker_is_refused() {
     let url = "http://w1:8080";
@@ -3773,9 +3500,6 @@ fn a_registration_that_meets_a_removal_that_leaves_its_worker_is_refused() {
     assert_eq!(registry.get_all().len(), 1, "one worker stands");
 }
 
-/// The same meeting through `register_or_replace_clearing_drain`, the upsert
-/// a registration of the URL makes: the worker it hands stands under a new
-/// id and the URL reaches it.
 #[test]
 fn an_upsert_that_meets_a_removal_of_its_url_is_reached_by_that_url() {
     let url = "http://w1:8080";
@@ -3807,12 +3531,6 @@ fn an_upsert_that_meets_a_removal_of_its_url_is_reached_by_that_url() {
     assert_eq!(registry.get_all().len(), 1, "one worker stands");
 }
 
-/// Two registrations wait behind one removal of their URL. The first to go
-/// on binds the URL to a new id; the other then finds the URL bound to an id
-/// it did not read and starts over as well, so one of them is accepted and
-/// its worker is the one the URL reaches. The second reads the new binding
-/// only where it wakes behind the first: the usual order, not a certain
-/// one, so the case runs it 20 times.
 #[test]
 fn of_two_registrations_that_meet_a_removal_of_their_url_one_is_accepted() {
     let url = "http://w1:8080";
@@ -3849,8 +3567,6 @@ fn of_two_registrations_that_meet_a_removal_of_their_url_one_is_accepted() {
     }
 }
 
-/// A call that names a worker already removed keeps no lock for it: only the
-/// removal that found the worker drops its entry, so a later one would stay.
 #[test]
 fn a_call_that_names_a_removed_worker_keeps_no_lock_for_it() {
     let registry = WorkerRegistry::new();
@@ -3882,7 +3598,6 @@ fn a_call_that_names_a_removed_worker_keeps_no_lock_for_it() {
     assert!(registry.worker_mutation_locks.is_empty(), "a removal");
 }
 
-/// The lines a rendered scrape holds for the worker at `url`, sorted.
 fn series_of(rendered: &str, url: &str) -> Vec<String> {
     let label = format!("worker=\"{url}\"");
     let mut lines: Vec<String> = rendered
@@ -3894,8 +3609,6 @@ fn series_of(rendered: &str, url: &str) -> Vec<String> {
     lines
 }
 
-/// The sample of `family` that carries the label of the worker at `url`
-/// alone.
 fn worker_sample(rendered: &str, family: &str, url: &str) -> Option<f64> {
     let prefix = format!("{family}{{worker=\"{url}\"}} ");
     rendered
@@ -3904,7 +3617,6 @@ fn worker_sample(rendered: &str, family: &str, url: &str) -> Option<f64> {
         .map(|value| value.parse().unwrap())
 }
 
-/// A breaker that opens on one failed request and stays open for an hour.
 fn opens_on_one_failure() -> CircuitBreakerConfig {
     CircuitBreakerConfig {
         failure_threshold: 1,
@@ -3914,9 +3626,6 @@ fn opens_on_one_failure() -> CircuitBreakerConfig {
     }
 }
 
-/// Building a worker writes no series. Its registration starts them: its
-/// health, its HTTP/2 flag, its breaker's state and two counts, and at zero
-/// the breaker's five transition counters and its health readmissions.
 #[test]
 fn a_workers_series_start_at_its_registration_and_not_at_its_build() {
     let recorder = PrometheusBuilder::new().build_recorder();
@@ -3948,8 +3657,6 @@ fn a_workers_series_start_at_its_registration_and_not_at_its_build() {
             worker_sample(&rendered, "smg_worker_cb_state", url),
             Some(0.0)
         );
-        // The breaker's two counts are on the scrape from the registration,
-        // ahead of the worker's first outcome.
         for count in [
             "smg_worker_cb_consecutive_failures",
             "smg_worker_cb_consecutive_successes",
@@ -3971,10 +3678,6 @@ fn a_workers_series_start_at_its_registration_and_not_at_its_build() {
     });
 }
 
-/// A replacement is built for an address a live worker serves, and its host
-/// refuses it before it enters the registry. Its build wrote no series, so
-/// every series of the address reads as the live worker left it: healthy,
-/// on HTTP/2, its breaker open.
 #[test]
 fn a_replacement_that_never_enters_leaves_the_live_workers_series_as_they_stood() {
     let recorder = PrometheusBuilder::new().build_recorder();
@@ -4006,8 +3709,6 @@ fn a_replacement_that_never_enters_leaves_the_live_workers_series_as_they_stood(
             Some(1.0)
         );
 
-        // The replacement differs in each of them: its health checks are on,
-        // so it starts pending; it speaks HTTP/1.1; its breaker is closed.
         let refused = BasicWorkerBuilder::new(url)
             .worker_type(WorkerType::Regular)
             .build();
@@ -4018,13 +3719,6 @@ fn a_replacement_that_never_enters_leaves_the_live_workers_series_as_they_stood(
     });
 }
 
-/// A replacement's series are its own from the moment it enters: its HTTP/2
-/// flag, and the breaker it ends with. A replacement with the old worker's
-/// breaker settings adopts the live breaker, whose open state and failure
-/// count stand. One with other settings keeps its own breaker: the state
-/// reads closed and the failure count zero. The status is the address's:
-/// a replacement built pending serves as ready, and reads healthy. The
-/// counter of the trip keeps its count through both.
 #[test]
 fn a_replacement_publishes_its_own_series_where_it_enters() {
     let recorder = PrometheusBuilder::new().build_recorder();
@@ -4084,10 +3778,6 @@ fn a_replacement_publishes_its_own_series_where_it_enters() {
     });
 }
 
-/// A refresh of a worker's model list leaves the model index as the
-/// registration wrote it. So a removal takes the worker out of every entry
-/// that holds it, and not out of the models it lists that minute alone: the
-/// lookup by a model its refresh left out must not hand out a removed worker.
 #[test]
 fn a_removed_worker_leaves_every_model_the_index_holds_it_under() {
     let registry = WorkerRegistry::new();
@@ -4104,15 +3794,10 @@ fn a_removed_worker_leaves_every_model_the_index_holds_it_under() {
     assert!(registry.remove(&id).is_some());
     assert!(registry.get_by_model("llama").is_empty());
     assert!(registry.get_by_model("qwen").is_empty());
-    // The registry holds no worker now, so it lists no model, and the
-    // left-out model's retry settings went with its last worker.
     assert!(registry.get_models().is_empty());
     assert!(registry.get_retry_config("qwen").is_none());
 }
 
-/// The same for a worker registered without model cards: it is indexed
-/// under its primary model alone, and a list it discovers later leaves
-/// that model out.
 #[test]
 fn a_removed_worker_registered_without_cards_leaves_its_primary_model() {
     let registry = WorkerRegistry::new();
@@ -4128,9 +3813,6 @@ fn a_removed_worker_registered_without_cards_leaves_its_primary_model() {
     assert!(registry.get_by_model("llama").is_empty());
 }
 
-/// A replacement takes the old handle out of every entry that holds it
-/// too: the worker that takes its place stands under the models it lists,
-/// and the old handle under none.
 #[test]
 fn a_replaced_worker_leaves_every_model_the_index_holds_it_under() {
     let registry = WorkerRegistry::new();
@@ -4154,8 +3836,6 @@ fn a_replaced_worker_leaves_every_model_the_index_holds_it_under() {
     assert!(Arc::ptr_eq(&llama[0], &next));
 }
 
-/// An alias goes with its model: the alias of a model the refresh left out
-/// resolves to nothing once the worker is removed.
 #[test]
 fn a_removed_workers_alias_goes_with_a_model_its_refresh_left_out() {
     let registry = WorkerRegistry::new();
@@ -4175,8 +3855,6 @@ fn a_removed_workers_alias_goes_with_a_model_its_refresh_left_out() {
     assert!(registry.get_by_model("qwen-latest").is_empty());
 }
 
-/// A replacement reads the aliases from the alias index too: the alias of
-/// a model the old worker's refresh left out goes with the old handle.
 #[test]
 fn a_replaced_workers_alias_goes_with_a_model_its_refresh_left_out() {
     let registry = WorkerRegistry::new();
@@ -4201,10 +3879,6 @@ fn a_replaced_workers_alias_goes_with_a_model_its_refresh_left_out() {
     assert!(registry.get_by_model("qwen-latest").is_empty());
 }
 
-/// An alias stays while a peer still serves its model, though a refresh
-/// wrote the peer's cards with no alias: the cards of the minute cannot
-/// tell an alias the peer registered from a stale one. The alias goes
-/// with the model's last worker.
 #[test]
 fn an_alias_stays_while_a_refreshed_peer_still_serves_its_model() {
     let registry = WorkerRegistry::new();
@@ -4219,8 +3893,6 @@ fn an_alias_stays_while_a_refreshed_peer_still_serves_its_model() {
     assert!(registry.resolve_model_alias("qwen-latest").is_none());
 }
 
-/// The same through a replacement whose cards do not declare the alias:
-/// the refreshed peer registered it, and it stays.
 #[test]
 fn an_alias_stays_through_a_replacement_while_a_refreshed_peer_serves_its_model() {
     let registry = WorkerRegistry::new();
@@ -4238,9 +3910,6 @@ fn an_alias_stays_through_a_replacement_while_a_refreshed_peer_serves_its_model(
     );
 }
 
-/// Two workers registered with one aliased model, each refreshed since:
-/// a refresh writes the cards an endpoint's model list names, with no
-/// alias. Returns their ids.
 fn two_refreshed_workers_of_an_aliased_model(registry: &WorkerRegistry) -> (WorkerId, WorkerId) {
     let registered = |url: &str| {
         let worker: Arc<dyn Worker> = Arc::new(
@@ -4258,7 +3927,6 @@ fn two_refreshed_workers_of_an_aliased_model(registry: &WorkerRegistry) -> (Work
     )
 }
 
-/// Removing a refreshed aliased worker drops the alias when only a plain peer remains.
 #[test]
 fn removing_a_refreshed_aliased_worker_drops_its_alias_when_only_a_plain_peer_remains() {
     let registry = WorkerRegistry::new();
@@ -4283,7 +3951,6 @@ fn removing_a_refreshed_aliased_worker_drops_its_alias_when_only_a_plain_peer_re
     assert_eq!(registry.get_by_model("m").len(), 1);
 }
 
-/// Replacing a refreshed aliased worker releases its claim and hands off to refreshed contenders.
 #[test]
 fn replacing_a_refreshed_aliased_worker_releases_its_claim_and_hands_off() {
     let registry = WorkerRegistry::new();
@@ -4308,7 +3975,6 @@ fn replacing_a_refreshed_aliased_worker_releases_its_claim_and_hands_off() {
     assert!(registry.replace(&aliased_id, replacement));
     assert_eq!(registry.resolve_model_alias("x"), None);
 
-    // Handoff still reaches a contender whose live cards dropped the alias on refresh.
     let owner: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("http://owner:8080")
             .model(ModelCard::new("m1").with_alias("shared"))
@@ -4333,7 +3999,6 @@ fn replacing_a_refreshed_aliased_worker_releases_its_claim_and_hands_off() {
         Some("m2")
     );
 
-    // Replacing an owner with the same alias keeps ownership despite a contender.
     let owner2: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("http://owner2:8080")
             .model(ModelCard::new("k1").with_alias("keep"))
@@ -4354,7 +4019,6 @@ fn replacing_a_refreshed_aliased_worker_releases_its_claim_and_hands_off() {
     assert!(registry.replace(&owner2_id, owner2_next));
     assert_eq!(registry.resolve_model_alias("keep").as_deref(), Some("k1"));
 
-    // Replacing a refreshed worker with a kept canonical ID evicts a colliding alias without resurrection.
     let local: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("http://local-evict:8080")
             .model(ModelCard::new("base").with_alias("evict"))
@@ -4380,7 +4044,6 @@ fn replacing_a_refreshed_aliased_worker_releases_its_claim_and_hands_off() {
     assert_eq!(registry.resolve_model_alias("evict"), None);
 }
 
-/// Aliases installed with `set_models` before `register` are tracked and released at removal.
 #[test]
 fn set_models_before_register_tracks_and_releases_alias_claims() {
     let registry = WorkerRegistry::new();
@@ -4416,8 +4079,6 @@ fn set_models_before_register_tracks_and_releases_alias_claims() {
     assert_eq!(registry.resolve_self_hosted_model_alias("pre-alias"), None);
 }
 
-/// Self-hosted vs external alias claims track ownership across register, replace,
-/// handoff, canonical eviction, refresh, and removal.
 #[test]
 fn external_and_self_hosted_alias_claims_track_ownership_and_handoff() {
     let registry = WorkerRegistry::new();
@@ -4431,8 +4092,6 @@ fn external_and_self_hosted_alias_claims_track_ownership_and_handoff() {
     assert_eq!(registry.resolve_model_alias("x").as_deref(), Some("m"));
     assert_eq!(registry.resolve_self_hosted_model_alias("x"), None);
 
-    // Adding a self-hosted claimant promotes `self_hosted`; replacing its runtime
-    // to external demotes it back without losing routing resolution.
     let local: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("http://local-1:8080")
             .model(ModelCard::new("m").with_alias("x"))
@@ -4444,7 +4103,6 @@ fn external_and_self_hosted_alias_claims_track_ownership_and_handoff() {
         Some("m")
     );
 
-    // Refreshing with a brand-new alias leaves registration-time claims unchanged.
     assert!(registry.refresh_models(&local, vec![ModelCard::new("m").with_alias("refresh-only")],));
     assert_eq!(registry.resolve_model_alias("refresh-only"), None);
     assert_eq!(
@@ -4479,7 +4137,6 @@ fn external_and_self_hosted_alias_claims_track_ownership_and_handoff() {
     assert!(registry.remove(&ext_id).is_some());
     assert_eq!(registry.resolve_model_alias("x"), None);
 
-    // Losing self-hosted claim on another canonical model stays inactive until handoff.
     let ext_owner: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("https://ext-owner.example.com")
             .runtime_type(RuntimeType::External)
@@ -4503,8 +4160,6 @@ fn external_and_self_hosted_alias_claims_track_ownership_and_handoff() {
         Some("m2")
     );
 
-    // Evicting an alias clears old worker claims so their later removal cannot
-    // decrement a newer worker's re-registered claim on the same alias.
     let first: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("http://first-z:8080")
             .model(ModelCard::new("m3").with_alias("z"))
@@ -4538,8 +4193,6 @@ fn external_and_self_hosted_alias_claims_track_ownership_and_handoff() {
     );
 }
 
-/// Registering a canonical model later in a batch logs a collision warning
-/// when it evicts a pending alias claim.
 #[test]
 #[tracing_test::traced_test]
 fn canonical_model_registered_later_in_batch_warns_when_evicting_pending_alias() {
@@ -4564,8 +4217,6 @@ fn canonical_model_registered_later_in_batch_warns_when_evicting_pending_alias()
     ));
 }
 
-/// Conflicting alias declarations in the same batch warn for each distinct
-/// losing target when the batch flushes, while keeping them for handoff.
 #[test]
 #[tracing_test::traced_test]
 fn conflicting_aliases_in_same_batch_warn_for_distinct_losing_targets() {
@@ -4605,15 +4256,10 @@ fn conflicting_aliases_in_same_batch_warn_for_distinct_losing_targets() {
     assert!(logs_contain("ignored_canonical_id=\"B\""));
     assert!(logs_contain("ignored_canonical_id=\"C\""));
 
-    // Losing claimants stay recorded for handoff once A leaves.
     assert!(registry.remove(&a_id).is_some());
     assert_eq!(registry.resolve_model_alias("x").as_deref(), Some("B"));
 }
 
-/// A removal frees its URL ahead of its walk of the index, so a
-/// registration of the same URL can stand in a model's slice already.
-/// The eviction takes the handle it is given, and the newcomer keeps its
-/// place.
 #[test]
 fn an_eviction_from_the_index_takes_the_handle_and_not_its_address() {
     let registry = WorkerRegistry::new();
@@ -4625,8 +4271,6 @@ fn an_eviction_from_the_index_takes_the_handle_and_not_its_address() {
         )
     };
     let (leaving, newcomer) = (built(), built());
-    // What the slice holds once the newcomer registered at the freed URL:
-    // its handle, in the place of the one that leaves.
     registry.add_worker_to_model_index("llama", Arc::clone(&newcomer), WorkerOrigin::Local);
 
     registry.remove_worker_from_model_index("llama", &leaving);
@@ -4638,10 +4282,6 @@ fn an_eviction_from_the_index_takes_the_handle_and_not_its_address() {
     assert!(registry.get_by_model("llama").is_empty());
 }
 
-/// A publish of the lists again hands every model a new value over the list
-/// it held, and the global one with them: what a host keeps beside a list
-/// starts anew. No list changes, no event is sent, and a model no worker
-/// serves stays without a value of its own.
 #[test]
 fn publishing_again_hands_every_model_a_new_value_over_its_list() {
     let registry = WorkerRegistry::new();
@@ -4675,8 +4315,6 @@ fn publishing_again_hands_every_model_a_new_value_over_its_list() {
     assert!(registry.model_generation("phi").is_none());
 }
 
-/// A worker of `model_id` at `url` whose spec carries the retry `overrides`,
-/// resolved against default router settings as a registration resolves it.
 fn worker_overriding(
     url: &str,
     model_id: &str,
@@ -4701,7 +4339,6 @@ fn worker_overriding(
     )
 }
 
-/// A worker of `model_id` at `url` whose spec overrides the retry count.
 fn worker_overriding_retries(url: &str, model_id: &str, max_retries: u32) -> Arc<dyn Worker> {
     worker_overriding(
         url,
@@ -4713,7 +4350,6 @@ fn worker_overriding_retries(url: &str, model_id: &str, max_retries: u32) -> Arc
     )
 }
 
-/// A worker of `model_id` at `url` whose spec carries no retry override.
 fn worker_without_override(url: &str, model_id: &str) -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new(url)
@@ -4722,16 +4358,12 @@ fn worker_without_override(url: &str, model_id: &str) -> Arc<dyn Worker> {
     )
 }
 
-/// The retry count the registry holds for `model_id`.
 fn retries_of(registry: &WorkerRegistry, model_id: &str) -> Option<u32> {
     registry
         .get_retry_config(model_id)
         .map(|retry| retry.max_retries)
 }
 
-/// A model's retry settings follow the overrides its workers carry at every
-/// change of them: the newest worker that carries one gives them, and none
-/// are held once no worker carries one.
 #[test]
 fn a_models_retries_follow_the_overrides_its_workers_carry() {
     let registry = WorkerRegistry::new();
@@ -4775,8 +4407,6 @@ fn a_models_retries_follow_the_overrides_its_workers_carry() {
     );
 }
 
-/// The override of a worker that is removed leaves with it, while other
-/// workers of the model stay.
 #[test]
 fn a_removed_workers_retry_override_leaves_with_it() {
     let registry = WorkerRegistry::new();
@@ -4794,8 +4424,6 @@ fn a_removed_workers_retry_override_leaves_with_it() {
     assert_eq!(registry.get_by_model("model").len(), 1);
 }
 
-/// A replacement that moves a worker to another model takes its override
-/// along: the model it left reads none while other workers stay there.
 #[test]
 fn a_retry_override_follows_its_worker_to_another_model() {
     let registry = WorkerRegistry::new();
@@ -4815,8 +4443,6 @@ fn a_retry_override_follows_its_worker_to_another_model() {
     assert_eq!(retries_of(&registry, "joined"), Some(8));
 }
 
-/// An override that turns retries off holds the model at one attempt, and
-/// stays in force over a later worker without an override.
 #[test]
 fn a_retry_override_that_turns_retries_off_stays_in_force() {
     let registry = WorkerRegistry::new();
@@ -4840,9 +4466,6 @@ fn a_retry_override_that_turns_retries_off_stays_in_force() {
     assert_eq!(retries_of(&registry, "model"), Some(1));
 }
 
-/// A host's own write stands as it did: a worker without an override that
-/// enters or leaves does not touch it, a worker with one writes over it, and
-/// what the registry settled follows the workers again.
 #[test]
 fn a_hosts_own_retry_config_stands_until_an_override_enters() {
     let registry = WorkerRegistry::new();
@@ -4889,14 +4512,6 @@ fn a_hosts_own_retry_config_stands_until_an_override_enters() {
     );
 }
 
-/// The answer whether any retry override still allows a retry is read from a
-/// count the writes of the overrides keep. Behind every kind of write (a
-/// host's own on an empty and on a held entry, the last worker of a model
-/// that leaves, a settled override that enters, is replaced and leaves) the
-/// count is the number of entries a walk of the map finds that allow one,
-/// and the answer follows it on both sides. The count of stored entries
-/// is the length of the map, and the config each model reads is the one
-/// the map holds for it.
 #[test]
 fn the_retry_allowance_count_follows_every_write_of_the_overrides() {
     use std::sync::atomic::Ordering;
@@ -4947,7 +4562,6 @@ fn the_retry_allowance_count_follows_every_write_of_the_overrides() {
     };
     answers("no override stored", false);
 
-    // A host's own write: on an empty entry, then over the entry it holds.
     host_write(3, true);
     answers("a host's write that allows retries", true);
     host_write(3, false);
@@ -4955,7 +4569,6 @@ fn the_retry_allowance_count_follows_every_write_of_the_overrides() {
     host_write(4, true);
     answers("a host's write that allows them again", true);
 
-    // The write goes with the last worker of its model.
     let last = registry
         .register(worker_without_override("http://a:8080", "held"))
         .unwrap();
@@ -4963,8 +4576,6 @@ fn the_retry_allowance_count_follows_every_write_of_the_overrides() {
     assert!(registry.remove(&last).is_some());
     answers("the last worker of the model left", false);
 
-    // A settled override: it enters, a newer one that turns retries off
-    // replaces it, and it stands again when the newer worker leaves.
     let overriding = registry
         .register(worker_overriding_retries("http://b:8080", "settled", 8))
         .unwrap();
@@ -4983,14 +4594,12 @@ fn the_retry_allowance_count_follows_every_write_of_the_overrides() {
     assert!(registry.remove(&newer).is_some());
     answers("the older override stands again", true);
 
-    // It leaves with its worker while the model keeps a worker without one.
     registry
         .register(worker_without_override("http://d:8080", "settled"))
         .unwrap();
     assert!(registry.remove(&overriding).is_some());
     answers("the override left, its model stays", false);
 
-    // Two models allow retries: the answer holds until the second is gone.
     host_write(3, true);
     let second = registry
         .register(worker_overriding_retries("http://e:8080", "settled", 8))
@@ -5002,11 +4611,6 @@ fn the_retry_allowance_count_follows_every_write_of_the_overrides() {
     answers("no model allows retries", false);
 }
 
-/// Registrations, replacements and removals of one model's workers from
-/// several threads, beside a worker that keeps entering and leaving, end on
-/// the override of the newest worker that stands, however they interleave.
-/// The count of overrides that allow a retry ends on that one entry, and at
-/// zero once those workers left.
 #[test]
 fn side_by_side_changes_of_a_models_workers_end_on_the_newest_override() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -5052,8 +4656,6 @@ fn side_by_side_changes_of_a_models_workers_end_on_the_newest_override() {
     done.store(true, Ordering::Relaxed);
     unending.join().unwrap();
 
-    // Each writer left its worker standing with an override; the index
-    // holds them in the order they entered.
     let members = registry.get_by_model("model");
     assert_eq!(members.len(), 3);
     let newest = members
@@ -5063,8 +4665,6 @@ fn side_by_side_changes_of_a_models_workers_end_on_the_newest_override() {
     assert!(newest.is_some());
     assert_eq!(retries_of(&registry, "model"), newest);
 
-    // The count followed every one of those writes: the one model holds the
-    // one override that allows a retry, and none is left behind its workers.
     assert_eq!(registry.retry_overrides_allowing.load(Ordering::Relaxed), 1);
     assert!(registry.any_model_retry_override_enables_retries());
     for (id, _) in registry.get_all_with_ids() {
@@ -5075,8 +4675,6 @@ fn side_by_side_changes_of_a_models_workers_end_on_the_newest_override() {
     assert!(!registry.any_model_retry_override_enables_retries());
 }
 
-/// The state a peer publishes for its worker of `model` at `url` whose spec
-/// overrides the retry count.
 fn published_overriding_retries(url: &str, version: u64, max_retries: u32) -> RemoteWorkerState {
     let owner = worker_overriding_retries(url, "model", max_retries);
     let mut state = remote_state(
@@ -5108,8 +4706,6 @@ fn an_imported_workers_retry_override_gives_its_model_no_settings() {
     );
     assert_eq!(retries_of(&registry, "model"), None);
 
-    // A worker registered here gives its own, and keeps giving it when the
-    // owner publishes the import again, the model's newest member.
     let local_id = registry
         .register(worker_overriding_retries("http://local:8080", "model", 4))
         .unwrap();
@@ -5121,8 +4717,6 @@ fn an_imported_workers_retry_override_gives_its_model_no_settings() {
     assert_eq!(retries_of(&registry, "model"), None);
 }
 
-/// An import whose spec overrides nothing leaves its model without retry
-/// settings, as a local worker without an override does.
 #[test]
 fn an_imported_worker_without_a_retry_override_gives_its_model_no_settings() {
     let registry = WorkerRegistry::new();
@@ -5137,8 +4731,6 @@ fn an_imported_worker_without_a_retry_override_gives_its_model_no_settings() {
     assert_eq!(retries_of(&registry, "model"), None);
 }
 
-/// A local registration that takes an import's address over is no import
-/// any more: its retry override is in force.
 #[test]
 fn a_local_takeover_of_an_import_puts_its_retry_override_in_force() {
     let registry = WorkerRegistry::new();
@@ -5151,10 +4743,6 @@ fn a_local_takeover_of_an_import_puts_its_retry_override_in_force() {
     assert_eq!(retries_of(&registry, "model"), Some(3));
 }
 
-/// A rebuild that carries an import on, as a metadata update of the worker
-/// on the importing node does, claims it local and still gives its model no
-/// retry settings: no registration resolved them. A registration at its
-/// address puts its override in force.
 #[test]
 fn a_carried_rebuild_of_an_import_gives_its_model_no_settings() {
     let registry = WorkerRegistry::new();
@@ -5179,7 +4767,6 @@ fn a_carried_rebuild_of_an_import_gives_its_model_no_settings() {
     assert_eq!(retries_of(&registry, "model"), Some(3));
 }
 
-/// A worker at `url` with no health check.
 fn plain_worker(url: &str) -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new(url)
@@ -5189,10 +4776,6 @@ fn plain_worker(url: &str) -> Arc<dyn Worker> {
     )
 }
 
-/// Upserts `worker` over `first`, the worker of its URL, in the order where
-/// the upsert finds that URL taken and then free: its registration is
-/// refused, a removal of `first` ends, the URL reads free, and `meanwhile`
-/// runs before the upsert goes on. Returns the id the upsert returned.
 fn upsert_over_a_removal(
     registry: &WorkerRegistry,
     first: &WorkerId,
@@ -5207,8 +4790,6 @@ fn upsert_over_a_removal(
     )
 }
 
-/// [`upsert_over_a_removal`] for either form of the upsert: `upsert` is the
-/// call that hands the worker in.
 fn upsert_over_a_removal_by(
     registry: &WorkerRegistry,
     first: &WorkerId,
@@ -5326,10 +4907,6 @@ fn an_upsert_whose_url_was_freed_registers_where_nothing_took_the_url_meanwhile(
     assert_eq!(registry.len(), 1, "one worker stands at the URL");
 }
 
-/// The status of a worker upserted over a removal of its URL where,
-/// meanwhile, another worker registered there and was marked `Draining`.
-/// The upsert that starts over keeps its form, so the replacement it ends
-/// in clears that mark for `register_or_replace_clearing_drain` alone.
 fn status_of_an_upsert_over_a_drain_marked_meanwhile(clearing_drain: bool) -> WorkerStatus {
     let registry = WorkerRegistry::new();
     let url = "http://worker:8080";
@@ -5383,8 +4960,6 @@ fn a_plain_upsert_whose_url_was_freed_keeps_a_drain_marked_meanwhile() {
     );
 }
 
-/// Runs `upsert` with one pause laid for each of `steps`: at the n-th pause
-/// the upsert reaches, the n-th step runs before the upsert goes on.
 fn upsert_through_pauses<'a>(
     registry: &WorkerRegistry,
     upsert: impl FnOnce() -> WorkerId + Send,
@@ -5418,8 +4993,6 @@ fn upsert_through_pauses<'a>(
     })
 }
 
-/// The removal of the worker ends behind the upsert's read of the binding:
-/// the replacement finds no worker under the id it read.
 #[test]
 fn an_upsert_behind_a_failed_replacement_registers_where_its_worker_was_removed() {
     let registry = WorkerRegistry::new();
@@ -5453,8 +5026,6 @@ fn an_upsert_behind_a_failed_replacement_registers_where_its_worker_was_removed(
     assert_eq!(registry.len(), 1, "one worker stands at the URL");
 }
 
-/// Behind the refused registration the worker is removed and its URL is
-/// reserved: the upsert reads the reserved id, under which no worker stands.
 #[test]
 fn an_upsert_behind_a_failed_replacement_takes_a_reservation_made_meanwhile() {
     let registry = WorkerRegistry::new();
@@ -5487,8 +5058,6 @@ fn an_upsert_behind_a_failed_replacement_takes_a_reservation_made_meanwhile() {
     assert_eq!(registry.len(), 1, "one worker stands at the URL");
 }
 
-/// A replacement refused with a worker standing under the id (its URL is
-/// another one) would be refused again: the upsert returns that id and ends.
 #[test]
 fn an_upsert_behind_a_failed_replacement_keeps_the_id_where_a_worker_stands() {
     let registry = WorkerRegistry::new();
@@ -5511,9 +5080,6 @@ fn an_upsert_behind_a_failed_replacement_keeps_the_id_where_a_worker_stands() {
     assert_eq!(registry.len(), 1, "no worker is added");
 }
 
-/// Behind the refused replacement a worker of the same URL enters under the
-/// id the upsert read (the owner of the reservation registers): the upsert
-/// starts over and replaces it, so the worker handed in is not dropped.
 #[test]
 fn an_upsert_behind_a_failed_replacement_replaces_a_worker_that_entered_meanwhile() {
     let registry = WorkerRegistry::new();
@@ -5529,18 +5095,13 @@ fn an_upsert_behind_a_failed_replacement_replaces_a_worker_that_entered_meanwhil
         &registry,
         || registry.register_or_replace(handed),
         vec![
-            // Behind the refused registration: the worker leaves and its URL
-            // is reserved.
             Box::new(|| {
                 registry
                     .remove(&first)
                     .expect("the removal takes the first worker");
                 reserved = Some(registry.reserve_id_for_url(url));
             }) as Box<dyn FnOnce() + '_>,
-            // Before the replacement under the reserved id.
             Box::new(|| {}),
-            // Behind the refused replacement: the owner of the reservation
-            // registers its worker under the reserved id.
             Box::new(|| {
                 registry
                     .register(plain_worker(url))
@@ -5559,9 +5120,6 @@ fn an_upsert_behind_a_failed_replacement_replaces_a_worker_that_entered_meanwhil
     assert_eq!(registry.len(), 1, "one worker stands at the URL");
 }
 
-/// Each start over takes one more removal by another caller: a second worker
-/// that entered at the URL leaves before the second replacement, and the
-/// upsert registers in its third round.
 #[test]
 fn an_upsert_behind_a_failed_replacement_starts_over_once_for_each_removal() {
     let registry = WorkerRegistry::new();
@@ -5577,10 +5135,7 @@ fn an_upsert_behind_a_failed_replacement_starts_over_once_for_each_removal() {
         &registry,
         || registry.register_or_replace(handed),
         vec![
-            // Round one, behind the refused registration.
             Box::new(|| {}) as Box<dyn FnOnce() + '_>,
-            // Round one, before the replacement: the first worker leaves and
-            // a second one enters at the URL.
             Box::new(|| {
                 registry
                     .remove(&first)
@@ -5590,11 +5145,8 @@ fn an_upsert_behind_a_failed_replacement_starts_over_once_for_each_removal() {
                     .expect("the second worker registers");
                 assert!(second.set(entered).is_ok(), "the second worker enters once");
             }),
-            // Round one, behind the refused replacement.
             Box::new(|| {}),
-            // Round two, behind the refused registration.
             Box::new(|| {}),
-            // Round two, before the replacement: the second worker leaves.
             Box::new(|| {
                 let entered = second.get().expect("the second worker entered");
                 registry
@@ -5626,8 +5178,6 @@ fn mesh_import_skips_https_inference_pool_workers_and_keeps_http_or_manual_https
 
     let registry = WorkerRegistry::new();
 
-    // 1. https:// InferencePool worker requires process-local BackendTLSPolicy
-    //    and must be skipped on mesh import so local discovery owns it.
     let mut https_pool = WorkerSpec::new("https://10.0.0.10:8443");
     https_pool.labels.insert(
         DISCOVERY_PROVIDER_LABEL.to_string(),
@@ -5647,8 +5197,6 @@ fn mesh_import_skips_https_inference_pool_workers_and_keeps_http_or_manual_https
         "https InferencePool workers must not be imported via mesh without local policy"
     );
 
-    // 2. Plaintext http:// InferencePool workers also require process-local
-    //    transport guards and are skipped on mesh import.
     let mut http_pool = WorkerSpec::new("http://10.0.0.11:8000");
     http_pool.labels.insert(
         DISCOVERY_PROVIDER_LABEL.to_string(),
@@ -5668,7 +5216,6 @@ fn mesh_import_skips_https_inference_pool_workers_and_keeps_http_or_manual_https
         "plaintext InferencePool workers must stay host-local and be skipped on mesh import"
     );
 
-    // 3. Non-InferencePool https:// workers still import over mesh.
     let manual_https = WorkerSpec::new("https://10.0.0.12:8443");
     registry.on_remote_worker_state(&remote_state(
         "peer-manual-https",
@@ -5679,8 +5226,6 @@ fn mesh_import_skips_https_inference_pool_workers_and_keeps_http_or_manual_https
     assert!(registry.get_by_url("https://10.0.0.12:8443").is_some());
 }
 
-/// Mesh-imported workers take the shared default circuit breaker (10 / 3 / 60 s / 120 s),
-/// matching locally built workers on stock gateway settings for both bare and spec imports.
 #[test]
 fn mesh_imported_worker_uses_shared_default_circuit_breaker() {
     use crate::worker::WorkerSpec;
@@ -5723,6 +5268,49 @@ fn mesh_imported_worker_uses_shared_default_circuit_breaker() {
             "{url}"
         );
         assert_eq!(basic.circuit_breaker_config(), expected, "{url}");
+    }
+}
+
+#[test]
+fn mesh_imported_worker_uses_shared_default_health_config() {
+    use crate::worker::{HealthCheckConfig, WorkerSpec};
+
+    let registry = WorkerRegistry::new();
+    let expected = HealthCheckConfig {
+        timeout_secs: 5,
+        check_interval_secs: 60,
+        success_threshold: 2,
+        failure_threshold: 3,
+        disable_health_check: false,
+        drain_settle_secs: 5,
+    };
+    let spec = WorkerSpec::new("http://remote-spec:8080");
+    let spec_bytes = serde_json::to_vec(&spec).expect("spec encodes");
+
+    registry.on_remote_worker_state(&remote_state(
+        "peer-bare",
+        "http://remote-bare:8080",
+        true,
+        vec![],
+    ));
+    registry.on_remote_worker_state(&remote_state(
+        "peer-spec",
+        "http://remote-spec:8080",
+        true,
+        spec_bytes,
+    ));
+
+    let local = BasicWorkerBuilder::new("http://local:8080").build();
+    assert_eq!(local.metadata().health_config, expected);
+
+    for url in ["http://remote-bare:8080", "http://remote-spec:8080"] {
+        let imported = registry.get_by_url(url).expect("imported worker");
+        assert_eq!(
+            imported.metadata().health_config,
+            local.metadata().health_config,
+            "{url}"
+        );
+        assert_eq!(imported.metadata().health_config, expected, "{url}");
     }
 }
 
@@ -5852,8 +5440,6 @@ fn worker_id_index_swap_remove_updates_moved_entry_and_handles_retype() {
         ids.push(registry.register(worker).expect("worker registers"));
     }
 
-    // Removing slot 0 swap-removes slot 2 into slot 0; removing slot 2 next
-    // must still find it via its updated position.
     assert!(registry.remove(&ids[0]).is_some());
     assert_eq!(registry.get_by_type(WorkerType::Regular).len(), 2);
     assert_eq!(registry.get_by_connection(ConnectionMode::Http).len(), 2);
@@ -5895,7 +5481,6 @@ fn worker_id_index_swap_remove_updates_moved_entry_and_handles_retype() {
     );
     assert_eq!(registry.get_worker_distribution(), (1, 0));
 
-    // Replacing the remaining worker moves it between both type and connection indexes.
     let retyped: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("http://127.0.0.1:11001")
             .worker_type(WorkerType::Prefill)
@@ -6036,7 +5621,6 @@ fn load_group_summary_tracks_membership_overrides_replaces_and_refreshes() {
     );
     assert_eq!(registry.indexed_group_keys(&w1).len(), 2);
 
-    // Duplicate min override survives removing one holder and lifts when both leave.
     registry.remove(&id2).unwrap();
     assert_eq!(
         registry.load_group_summary(&m1_http),
@@ -6054,7 +5638,6 @@ fn load_group_summary_tracks_membership_overrides_replaces_and_refreshes() {
         }
     );
 
-    // Refreshing cards leaves model_index summaries and indexed keys unchanged.
     assert!(registry.refresh_models(&w1, vec![ModelCard::new("m-refreshed")]));
     assert_eq!(registry.load_group_summary(&m1_http).member_count, 1);
     assert_eq!(
@@ -6071,7 +5654,6 @@ fn load_group_summary_tracks_membership_overrides_replaces_and_refreshes() {
     assert!(indexed.contains(&m1_http));
     assert!(indexed.contains(&m2_http));
 
-    // Replacing w1 with a different type, connection mode, model set, and override moves summaries cleanly.
     let w1_next = make(
         "http://g1:8000",
         &["m1"],
@@ -6096,6 +5678,8 @@ fn load_group_summary_tracks_membership_overrides_replaces_and_refreshes() {
         }
     );
     assert!(registry.indexed_group_keys(&w1).is_empty());
+    assert!(registry.registered_models(&w1).is_none());
+    assert!(registry.registered_models(&w1_next).is_some());
     assert_eq!(
         registry.indexed_group_keys(&w1_next),
         vec![m1_prefill_grpc.clone()]
@@ -6106,6 +5690,7 @@ fn load_group_summary_tracks_membership_overrides_replaces_and_refreshes() {
     assert!(registry.load_group_keys().is_empty());
     assert!(registry.model_group_summaries.is_empty());
     assert!(registry.worker_indexed_models.is_empty());
+    assert!(registry.worker_registered_models.is_empty());
 }
 
 #[test]
@@ -6155,7 +5740,6 @@ fn group_summary_stays_aligned_when_generation_build_panics() {
 
     let registry = super::WorkerRegistry::<PanickingGen>::new();
 
-    // Vacant add unwind (1st `G::of`, before `publish_global`) must not record a ghost summary.
     let w_vacant = make("http://panic-vacant:8000", "m-vacant", Some(2));
     PANIC_AFTER.set(Some(0));
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -6174,7 +5758,6 @@ fn group_summary_stays_aligned_when_generation_build_panics() {
         "vacant add unwind must leave reverse index empty"
     );
 
-    // Occupied add unwind must keep the prior summary intact.
     let w_ok = make("http://panic-ok:8000", "m-occ", Some(10));
     let id_ok = registry.register(Arc::clone(&w_ok)).unwrap();
     let w_fail = make("http://panic-fail:8000", "m-occ", Some(2));
@@ -6197,7 +5780,6 @@ fn group_summary_stays_aligned_when_generation_build_panics() {
         "occupied add unwind must not track failed worker"
     );
 
-    // Remove unwind must not decrement summary while model_index still holds the worker.
     PANIC_AFTER.set(Some(0));
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| registry.remove(&id_ok)));
     assert!(res.is_err(), "remove generation build must unwind");
@@ -6211,6 +5793,491 @@ fn group_summary_stays_aligned_when_generation_build_panics() {
         "remove unwind must keep summary aligned with model_index"
     );
     assert_eq!(registry.indexed_group_keys(&w_ok), vec![key("m-occ")]);
+}
+
+#[test]
+fn remove_inner_after_worker_leave_keeps_successor_binding_and_metrics_across_release_reservation()
+{
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    let series = worker_series::installed_or_default();
+    let recorder = WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(series),
+    );
+    let url = "http://remove-inner-successor-race:8080";
+    let make_worker = || -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+    let health_listed = || {
+        let mut rendered = String::new();
+        series.render_into(&mut rendered);
+        rendered.lines().any(|line| {
+            line.starts_with("smg_worker_health{") && line.contains(&format!("worker=\"{url}\""))
+        })
+    };
+
+    let registry = WorkerRegistry::new();
+    let first = make_worker();
+    let old_id = metrics::with_local_recorder(&recorder, || {
+        registry
+            .register(Arc::clone(&first))
+            .expect("first worker registers")
+    });
+    assert!(!series.is_retired(url));
+    assert!(health_listed());
+
+    let successor = make_worker();
+    let old_lock = Arc::clone(
+        registry
+            .worker_mutation_locks
+            .get(&old_id)
+            .expect("old worker holds a mutation lock")
+            .value(),
+    );
+    let (reached_rx, resume_tx) = registry.arm_after_worker_leave_pause();
+    let (step_tx, step_rx) = mpsc::channel();
+    registry.arm_reservation_lock_contended(step_tx.clone());
+
+    let (contended, bound_during_pause, new_id) = std::thread::scope(|scope| {
+        let remove_handle =
+            scope.spawn(|| metrics::with_local_recorder(&recorder, || registry.remove(&old_id)));
+        reached_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("remove_inner pauses right after leave_with_flag_lowered");
+
+        let base_refs = Arc::strong_count(&old_lock);
+        let release_handle = scope.spawn(|| {
+            registry.release_reservation(url);
+            let _ = step_tx.send(false);
+        });
+        let contended = step_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("release_reservation either contended on the lock or finished");
+        let bound_during_pause = registry.get_id_by_url_or_reservation(url);
+
+        let register_handle = scope.spawn(|| {
+            metrics::with_local_recorder(&recorder, || registry.register(Arc::clone(&successor)))
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&old_lock) <= base_refs
+            && registry
+                .get_id_by_url_or_reservation(url)
+                .is_none_or(|id| id == old_id)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "concurrent registration did not reach the lock or claim the URL"
+            );
+            std::thread::yield_now();
+        }
+
+        resume_tx.send(()).expect("resume removal");
+        assert!(remove_handle.join().expect("removal finishes").is_some());
+        release_handle.join().expect("release_reservation finishes");
+        let new_id = register_handle
+            .join()
+            .expect("successor registration finishes")
+            .expect("successor registers");
+        (contended, bound_during_pause, new_id)
+    });
+
+    assert!(
+        contended,
+        "release_reservation must contend on global_routing_update while remove_inner tears down"
+    );
+    assert_eq!(
+        bound_during_pause,
+        Some(old_id.clone()),
+        "url_to_id must remain bound to the departing worker until remove_inner retires metrics"
+    );
+    assert_ne!(new_id, old_id);
+    assert_eq!(registry.get_id_by_url(url), Some(new_id.clone()));
+    assert!(registry
+        .get_by_url(url)
+        .is_some_and(|w| Arc::ptr_eq(&w, &successor)));
+    assert!(registry.is_current_handle(&successor));
+    assert!(
+        !series.is_retired(url),
+        "successor URL metrics must not be retired"
+    );
+    assert!(
+        health_listed(),
+        "successor URL health series must survive teardown"
+    );
+
+    metrics::with_local_recorder(&recorder, || {
+        assert!(registry.remove(&new_id).is_some());
+    });
+}
+
+#[test]
+fn release_reservation_cannot_unbind_url_during_register_inner_before_workers_insert() {
+    use std::{sync::mpsc, time::Duration};
+
+    let series = worker_series::installed_or_default();
+    let recorder = WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(series),
+    );
+    let url = "http://register-inner-release-race:8080";
+    let make_worker = || -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+    let health_listed = || {
+        let mut rendered = String::new();
+        series.render_into(&mut rendered);
+        rendered.lines().any(|line| {
+            line.starts_with("smg_worker_health{") && line.contains(&format!("worker=\"{url}\""))
+        })
+    };
+
+    let registry = WorkerRegistry::new();
+    let first = make_worker();
+    let second = make_worker();
+    let (reached_rx, resume_tx) = registry.arm_before_worker_insert_pause();
+    let (step_tx, step_rx) = mpsc::channel();
+    registry.arm_reservation_lock_contended(step_tx.clone());
+
+    let (contended, first_id) = std::thread::scope(|scope| {
+        let register_handle = scope.spawn(|| {
+            metrics::with_local_recorder(&recorder, || registry.register(Arc::clone(&first)))
+        });
+        reached_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("register_inner pauses right before workers.insert");
+
+        let release_handle = scope.spawn(|| {
+            registry.release_reservation(url);
+            let _ = step_tx.send(false);
+        });
+        let contended = step_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("release_reservation either contended on the lock or finished");
+
+        resume_tx.send(()).expect("resume registration");
+        let first_id = register_handle
+            .join()
+            .expect("registration finishes")
+            .expect("first worker registers");
+        release_handle.join().expect("release_reservation finishes");
+        (contended, first_id)
+    });
+
+    assert_eq!(
+        registry.get_id_by_url(url),
+        Some(first_id.clone()),
+        "release_reservation must not erase the binding of a worker entering workers"
+    );
+    assert!(registry
+        .get_by_url(url)
+        .is_some_and(|w| Arc::ptr_eq(&w, &first)));
+    assert!(registry.is_current_handle(&first));
+    assert!(
+        contended,
+        "release_reservation must contend on global_routing_update during register_inner"
+    );
+    assert!(
+        metrics::with_local_recorder(&recorder, || registry.register(second)).is_none(),
+        "a same-URL registration must not insert a duplicate worker"
+    );
+    assert_eq!(registry.len(), 1);
+    assert!(!series.is_retired(url));
+    assert!(health_listed());
+    metrics::with_local_recorder(&recorder, || {
+        assert!(registry.remove(&first_id).is_some());
+    });
+}
+
+#[test]
+fn reregistered_worker_visible_in_snapshot_already_has_active_metrics() {
+    use std::time::Duration;
+
+    let series = worker_series::installed_or_default();
+    let recorder = WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(series),
+    );
+    let url = "http://reregister-active-metrics-race:8080";
+    let make_worker = || -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+    let unavail_value = || -> Option<f64> {
+        let mut rendered = String::new();
+        series.render_into(&mut rendered);
+        let prefix = format!("smg_kv_events_unavailable{{worker=\"{url}\"}}");
+        rendered
+            .lines()
+            .find(|line| line.starts_with(&prefix))
+            .and_then(|line| line.rsplit(' ').next()?.parse().ok())
+    };
+
+    let registry = WorkerRegistry::new();
+    let first = make_worker();
+    let first_id = metrics::with_local_recorder(&recorder, || {
+        let id = registry.register(Arc::clone(&first)).expect("first");
+        assert!(registry.remove(&id).is_some());
+        id
+    });
+    let _ = first_id;
+    assert!(series.is_retired(url), "removed URL starts retired");
+
+    let second = make_worker();
+    let (reached_rx, resume_tx) = registry.arm_after_worker_insert_pause();
+    let (seen_active, gauge_value, second_id) = std::thread::scope(|scope| {
+        let register_handle = scope.spawn(|| {
+            metrics::with_local_recorder(&recorder, || registry.register(Arc::clone(&second)))
+        });
+        reached_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("register_inner pauses right after workers.insert");
+
+        let visible = registry
+            .get_all_with_ids()
+            .into_iter()
+            .any(|(_, w)| Arc::ptr_eq(&w, &second));
+        assert!(
+            visible,
+            "re-registered worker is already visible in snapshot"
+        );
+        let seen_active = !series.is_retired(url);
+        let gauge =
+            metrics::with_local_recorder(&recorder, || Metrics::kv_events_unavailable_gauge(url));
+        gauge.set(1.0);
+        let gauge_value = unavail_value();
+
+        resume_tx.send(()).expect("resume registration");
+        let second_id = register_handle
+            .join()
+            .expect("registration finishes")
+            .expect("second worker registers");
+        (seen_active, gauge_value, second_id)
+    });
+
+    metrics::with_local_recorder(&recorder, || {
+        assert!(registry.remove(&second_id).is_some());
+    });
+    drop((first, second));
+    series.run_upkeep();
+
+    assert!(
+        seen_active,
+        "URL metrics must be active before worker is published in registry.workers"
+    );
+    assert_eq!(
+        gauge_value,
+        Some(1.0),
+        "gauge captured from snapshot right after workers.insert must not be a no-op"
+    );
+}
+
+#[test]
+fn waiting_release_reservation_preserves_successor_reserved_at_before_model_deindex() {
+    use std::{sync::mpsc, time::Duration};
+
+    let registry = WorkerRegistry::new();
+    let url = "http://before-deindex-reservation-race:8080";
+    let make_worker = || -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+    let old_id = registry
+        .register(make_worker())
+        .expect("first worker registers");
+
+    let (leave_reached_rx, leave_resume_tx) = registry.arm_after_worker_leave_pause();
+    let (deindex_reached_rx, deindex_resume_tx) = registry.arm_before_model_deindex_pause();
+    let (step_tx, step_rx) = mpsc::channel();
+    registry.arm_reservation_lock_contended(step_tx.clone());
+
+    let fresh_id = WorkerId::new();
+    let contended = std::thread::scope(|scope| {
+        let remove_handle = scope.spawn(|| registry.remove(&old_id));
+        leave_reached_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("remove_inner pauses right after leave_with_flag_lowered");
+
+        let release_handle = scope.spawn(|| {
+            registry.release_reservation(url);
+            let _ = step_tx.send(false);
+        });
+        let contended = step_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("release_reservation contends on global_routing_update");
+
+        leave_resume_tx
+            .send(())
+            .expect("resume removal to before_model_deindex");
+        deindex_reached_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("remove_inner pauses at before_model_deindex after unbinding old_id");
+        assert!(registry.get_id_by_url_or_reservation(url).is_none());
+
+        registry.url_to_id.insert(url.to_string(), fresh_id.clone());
+
+        deindex_resume_tx
+            .send(())
+            .expect("resume removal past before_model_deindex");
+        assert!(remove_handle.join().expect("removal finishes").is_some());
+        release_handle.join().expect("release_reservation finishes");
+        contended
+    });
+
+    assert!(contended);
+    assert_eq!(
+        registry.get_id_by_url_or_reservation(url),
+        Some(fresh_id.clone()),
+        "a waiting release_reservation must not erase a successor's fresh reservation"
+    );
+    let successor = make_worker();
+    let registered_id = registry
+        .register(Arc::clone(&successor))
+        .expect("successor registers under its reserved id");
+    assert_eq!(registered_id, fresh_id);
+    assert!(registry.is_current_handle(&successor));
+}
+
+#[test]
+fn reserve_id_for_url_waits_for_remove_inner_and_never_returns_departing_id() {
+    use std::{sync::mpsc, time::Duration};
+
+    let registry = WorkerRegistry::new();
+    let url = "http://reserve-during-removal:8080";
+    let first: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    let old_id = registry.register(first).expect("first worker registers");
+
+    let (reached_rx, resume_tx) = registry.arm_after_worker_leave_pause();
+    let (step_tx, step_rx) = mpsc::channel();
+    registry.arm_reservation_lock_contended(step_tx.clone());
+
+    let (contended, reserved_id) = std::thread::scope(|scope| {
+        let remove_handle = scope.spawn(|| registry.remove(&old_id));
+        reached_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("remove_inner pauses right after leave_with_flag_lowered");
+
+        let reserve_handle = scope.spawn(|| {
+            let id = registry.reserve_id_for_url(url);
+            let _ = step_tx.send(false);
+            id
+        });
+        let contended = step_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reserve_id_for_url either contended on the lock or returned");
+
+        resume_tx.send(()).expect("resume removal");
+        assert!(remove_handle.join().expect("removal finishes").is_some());
+        let reserved_id = reserve_handle.join().expect("reserve_id_for_url finishes");
+        (contended, reserved_id)
+    });
+
+    assert!(
+        contended,
+        "reserve_id_for_url must wait on global_routing_update during remove_inner"
+    );
+    assert_ne!(
+        reserved_id, old_id,
+        "reserve_id_for_url must not return the departing worker's id"
+    );
+    assert_eq!(
+        registry.get_id_by_url_or_reservation(url),
+        Some(reserved_id)
+    );
+}
+
+#[test]
+fn release_reservation_drops_unused_reservation_and_keeps_live_worker() {
+    let registry = WorkerRegistry::new();
+    let url = "http://unused-reservation:8080";
+    let _reserved = registry.reserve_id_for_url(url);
+    assert!(registry.get_id_by_url_or_reservation(url).is_some());
+
+    registry.release_reservation(url);
+    assert!(registry.get_id_by_url_or_reservation(url).is_none());
+
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    let live_id = registry
+        .register(Arc::clone(&worker))
+        .expect("worker registers");
+    registry.release_reservation(url);
+    assert_eq!(registry.get_id_by_url(url), Some(live_id));
+    assert!(registry.is_current_handle(&worker));
+}
+
+#[test]
+fn release_reservation_if_id_drops_only_matching_unused_id() {
+    let registry = WorkerRegistry::new();
+    let url = "http://id-matched-release:8080";
+    let first: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    let old_id = registry.register(first).expect("first worker registers");
+    assert!(registry.remove(&old_id).is_some());
+
+    let retry_id = registry.reserve_id_for_url(url);
+    assert_ne!(retry_id, old_id);
+
+    registry.release_reservation_if_id(url, &old_id);
+    assert_eq!(
+        registry.get_id_by_url_or_reservation(url),
+        Some(retry_id.clone()),
+        "a stale id release after removal must keep the retry's fresh reservation"
+    );
+
+    registry.release_reservation_if_id(url, &retry_id);
+    assert!(
+        registry.get_id_by_url_or_reservation(url).is_none(),
+        "a matching unused reservation is dropped"
+    );
+
+    let live: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    let live_id = registry
+        .register(Arc::clone(&live))
+        .expect("live worker registers");
+    registry.release_reservation_if_id(url, &live_id);
+    assert_eq!(registry.get_id_by_url(url), Some(live_id));
+    assert!(registry.is_current_handle(&live));
 }
 
 impl<G: Generation> super::WorkerRegistry<G> {
@@ -6239,5 +6306,49 @@ impl<G: Generation> super::WorkerRegistry<G> {
         let (resume_tx, resume_rx) = test_mpsc::channel();
         self.transition_test_hooks.lock().after_worker_leave = Some((reached_tx, resume_rx));
         (reached_rx, resume_tx)
+    }
+
+    pub(crate) fn arm_before_worker_insert_pause(
+        &self,
+    ) -> (test_mpsc::Receiver<()>, test_mpsc::Sender<()>) {
+        let (reached_tx, reached_rx) = test_mpsc::channel();
+        let (resume_tx, resume_rx) = test_mpsc::channel();
+        self.transition_test_hooks.lock().before_worker_insert = Some((reached_tx, resume_rx));
+        (reached_rx, resume_tx)
+    }
+
+    pub(crate) fn arm_after_worker_insert_pause(
+        &self,
+    ) -> (test_mpsc::Receiver<()>, test_mpsc::Sender<()>) {
+        let (reached_tx, reached_rx) = test_mpsc::channel();
+        let (resume_tx, resume_rx) = test_mpsc::channel();
+        self.transition_test_hooks.lock().after_worker_insert = Some((reached_tx, resume_rx));
+        (reached_rx, resume_tx)
+    }
+
+    pub(crate) fn arm_reservation_lock_contended(&self, tx: test_mpsc::Sender<bool>) {
+        self.transition_test_hooks
+            .lock()
+            .on_reservation_lock_contended = Some(tx);
+    }
+
+    pub(super) fn lock_global_for_reservation(&self) -> MutexGuard<'_, FleetUpdate> {
+        self.global_routing_update.try_lock().unwrap_or_else(|| {
+            if let Some(tx) = self
+                .transition_test_hooks
+                .lock()
+                .on_reservation_lock_contended
+                .take()
+            {
+                let _ = tx.send(true);
+            }
+            self.global_routing_update.lock()
+        })
+    }
+
+    pub(crate) fn mutation_lock_strong_count(&self, id: &WorkerId) -> usize {
+        self.worker_mutation_locks
+            .get(id)
+            .map_or(0, |lock| Arc::strong_count(lock.value()))
     }
 }

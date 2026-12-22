@@ -18,13 +18,10 @@ fn either_selector_names_a_complete_table_and_the_tool_selector_wins() {
 #[test]
 fn a_table_whose_marker_the_decoder_drops_keeps_the_special_tokens() {
     let tokenizer = marker_tokenizer();
-    // A marker the decoder drops with the special tokens: the table needs them kept.
     assert!(markers_hidden_by_the_decoder(
         &table_with_markers("<bos>", "<eos>"),
         &tokenizer
     ));
-    // Markers the decoder keeps either way, and a marker the tokenizer does not know,
-    // which decodes to nothing with or without them: read as before.
     assert!(!markers_hidden_by_the_decoder(
         &table_with_markers("<think>", "</think>"),
         &tokenizer
@@ -33,7 +30,6 @@ fn a_table_whose_marker_the_decoder_drops_keeps_the_special_tokens() {
         &table_with_markers("<unknown>", "</unknown>"),
         &tokenizer
     ));
-    // Neither Qwen3 nor the plain format needs special tokens in this vocabulary.
     let shared: Arc<dyn Tokenizer> = Arc::new(marker_tokenizer());
     assert_eq!(
         keeps_special_tokens(
@@ -57,15 +53,10 @@ fn a_table_whose_marker_the_decoder_drops_keeps_the_special_tokens() {
 
 #[test]
 fn a_table_whose_markers_the_decoder_hides_keeps_them() {
-    // The Kimi K3 table's markers are special tokens of this vocabulary (`<bos>` stands for
-    // them here), so the decoder needs to retain them.
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(marker_tokenizer());
     let hidden = table_with_markers("<bos>", "<eos>");
     assert!(markers_hidden_by_the_decoder(&hidden, tokenizer.as_ref()));
 
-    // Where the table reads, its replay of the prompt answers: Kimi K3's prompt opens the
-    // thought, a prompt that writes no such opener does not; the request's thinking switch
-    // is heard beside the replay.
     let read = |table: &str, prompt: &str| {
         reasoning_open(&names(Some(table), Some(table)), "m", &templates(), prompt)
             .expect("a table reads")
@@ -79,7 +70,6 @@ fn a_table_whose_markers_the_decoder_hides_keeps_them() {
     assert!(!unopened.open && !unopened.alone);
     assert!(unopened.or_switch(|| true));
     assert!(!unopened.or_switch(|| false));
-    // A prompt that closed the thought itself is past it, whatever the switch says.
     let closed = read("qwen3", "<|im_start|>assistant\n<think>\n\n</think>\n\n");
     assert!(closed.closed && !closed.open && !closed.alone);
     assert!(!closed.or_switch(|| true));
@@ -105,12 +95,10 @@ fn a_decided_true_is_answered_as_true_without_asking_again() {
             markers_hidden_by_the_decoder(format, tokenizer.as_ref())
         })
     };
-    // Markers this vocabulary hides: decided true once, answered true after.
     let hidden = table_with_markers("<bos>", "<eos>");
     assert!(decide(&hidden));
     assert!(decide(&hidden));
     assert_eq!(asked.get(), 1);
-    // Markers it keeps, for the same model: decided again, false, once.
     let kept = table_with_markers("<think>", "</think>");
     assert!(!decide(&kept));
     assert!(!decide(&kept));
@@ -125,16 +113,12 @@ fn the_decoders_answer_is_decided_once_per_model_tokenizer_and_markers() {
     let decide = |names: &ModelNames<'_>, tokenizer: &Arc<dyn Tokenizer>| {
         keeps_special_tokens(names, "Qwen/Qwen3-8B", &templates, tokenizer)
     };
-    // The first request asks the tokenizer about every marker of the table; the next ones
-    // for the same model, tokenizer and markers ask nothing.
     assert_eq!(decide(&qwen3, &tokenizer), Some(false));
     let asked = counting.encodes();
     assert_eq!(asked, Table::Qwen3.format().terminal_texts().count());
     assert_eq!(decide(&qwen3, &tokenizer), Some(false));
     assert_eq!(decide(&qwen3, &tokenizer), Some(false));
     assert_eq!(counting.encodes(), asked);
-    // A table with the same markers is decided: the tagged syntax over the same table, and
-    // GLM's table, whose markers are Qwen3's (its tags are the call syntax's).
     assert_eq!(
         decide(&names(Some("qwen3_tagged"), None), &tokenizer),
         Some(false)
@@ -147,14 +131,12 @@ fn the_decoders_answer_is_decided_once_per_model_tokenizer_and_markers() {
     assert_eq!(decide(&qwen3, &other), Some(false));
     assert_eq!(replaced.encodes(), asked);
     assert_eq!(counting.encodes(), asked);
-    // A table with other markers is asked about again, on the tokenizer in place.
     assert_eq!(
         decide(&names(Some("mistral_v13"), None), &other),
         Some(false)
     );
     let mistral = Table::MistralV13.format().terminal_texts().count();
     assert_eq!(replaced.encodes(), asked + mistral);
-    // Another model asks for itself.
     assert_eq!(
         keeps_special_tokens(&qwen3, "Qwen/Qwen3-4B", &templates, &other,),
         Some(false)
@@ -162,11 +144,6 @@ fn the_decoders_answer_is_decided_once_per_model_tokenizer_and_markers() {
     assert_eq!(replaced.encodes(), 2 * asked + mistral);
 }
 
-/// The precedence among the parser names set for a model, which [`super::reads`] states
-/// once: the labels of the model's workers read over the gateway's flags; the flags read over
-/// the registry's table, for a model it knows as for one it does not, a reasoning name alone
-/// that a table answers to excepted; the registry reads where neither selects anything; and
-/// nothing names a table for the rest. Each rule in turn.
 #[test]
 fn the_labels_read_over_the_flags_which_read_over_the_registry() {
     let flags = pair(Some("mistral_v13"), None);
@@ -194,12 +171,6 @@ fn the_labels_read_over_the_flags_which_read_over_the_registry() {
     assert_eq!(read(&names(Some("plain"), None), known).name(), "plain");
 }
 
-/// A served name the registry does not know is read by the registry's table for a configured
-/// alias it is served under, where no name is set for it at all: the first alias the registry
-/// knows, in their sorted order; a served name without a registered alias stays plain.
-/// A name in either source reads as it does without an alias, and a served name the registry
-/// knows keeps its own table whatever its aliases name. The registration check counts the
-/// model under the same table.
 #[test]
 fn an_alias_the_registry_knows_reads_a_served_name_it_does_not() {
     let served = "house-chat-01";
@@ -266,9 +237,6 @@ fn an_unregistered_served_name_uses_its_registered_alias_even_if_it_contains_a_f
     );
 }
 
-/// The record of the aliases is its context's own: a served name one context reads by an
-/// alias is nothing to a context that configures no alias, and two contexts that name
-/// different tables for one served name read it each by its own, whichever was built last.
 #[test]
 fn a_context_reads_by_its_own_aliases_and_by_no_other_contexts() {
     let served = "house-chat-11";
@@ -303,11 +271,6 @@ fn a_workers_reasoning_selector_precedes_the_fleet_and_checkpoint() {
     }
 }
 
-/// What the gateway's flags select for a model the registry knows, set aside for a worker
-/// that labels no parser, is spelled for the registration warning beside the registry's
-/// table: only a table a reasoning name alone selects is set aside ([`flags_read_first`]);
-/// nothing for flags that read first, flags that select nothing or the registry's own table,
-/// or a model the registry does not know.
 #[test]
 fn a_reasoning_name_alone_the_registry_sets_aside_is_spelled_for_the_warning() {
     let known = "Qwen/Qwen3-8B";
@@ -332,13 +295,6 @@ fn a_reasoning_name_alone_the_registry_sets_aside_is_spelled_for_the_warning() {
     assert_eq!(aside(pair(None, Some("ling")), "unregistered"), None);
 }
 
-/// The flags read a model the registry knows the way the labels do: a table they name that
-/// the registry also gives the model reads with the registry's format of it, the model's own
-/// turn opener (Step 3.5 Flash's newline after it), not the table's own; another table reads
-/// from its own. A reasoning name alone that a table answers to does not come first: the
-/// family's usual engine flag (`--reasoning-parser qwen3`) leaves Step 3.5 Flash to the
-/// registry's tagged-call format, not the JSON-call `qwen3` table, and still reads a model the
-/// registry does not know with its table; a tool-call name beside it puts the flags first.
 #[test]
 fn the_flags_read_a_model_the_registry_knows_with_its_own_turn_opener() {
     let step = "stepfun-ai/Step-3.5-Flash";
@@ -371,7 +327,6 @@ fn the_flags_read_a_model_the_registry_knows_with_its_own_turn_opener() {
         &Table::Qwen3.shared()
     ));
 
-    // A worker's table also overrides the reasoning selector of the fleet's table.
     let steptml = pair(Some("steptml"), Some("steptml"));
     assert!(matches!(
         reading(&ModelNames::flagged(&steptml), step, &templates()),
@@ -391,9 +346,6 @@ fn the_flags_read_a_model_the_registry_knows_with_its_own_turn_opener() {
     ));
 }
 
-/// The label a model's outputs count under is known from its names at registration: the
-/// registry's table for a model it knows, the labels' table over it, the flags' table for a
-/// model the registry does not know, the tokenizer template, or plain text.
 #[test]
 fn the_table_label_a_model_counts_under_is_known_from_its_names() {
     let no_flags = Names::default();
@@ -435,9 +387,6 @@ fn the_table_label_a_model_counts_under_is_known_from_its_names() {
     );
 }
 
-/// A table the cards mark is taken as a name's table is: the registry's own format of it for a
-/// model the registry gives the same table, which keeps the model's turn opener, and the table's
-/// shared format for another model.
 #[test]
 fn the_table_the_cards_mark_is_taken_as_a_names_table_is() {
     let step = "stepfun-ai/Step-3.5-Flash";
@@ -469,10 +418,6 @@ fn the_table_the_cards_mark_is_taken_as_a_names_table_is() {
 
 #[test]
 fn the_table_the_cards_mark_reads_over_the_labels_the_flags_and_the_registry() {
-    // The table the facts of a model's cards mark reads the model whatever names stand: over
-    // the flags another model of the fleet set, over a label of the worker itself that names a
-    // table, and over the registry's table for the served name. With no
-    // mark every tier reads as before.
     let known = "Qwen/Qwen3-8B";
     let unknown = "acme/served-name";
     assert_eq!(table_for(known), Some(Table::Qwen3));
@@ -496,12 +441,10 @@ fn the_table_the_cards_mark_reads_over_the_labels_the_flags_and_the_registry() {
         }
     }
 
-    // Over the flags of another model.
     assert_eq!(
         read(&labeled(marked(None, None), &v13), unknown),
         table("gpt_oss")
     );
-    // Over a single label or a pair of labels.
     assert_eq!(
         read(
             &labeled(marked(Some("mistral_v13"), None), &no_flags),
@@ -513,21 +456,16 @@ fn the_table_the_cards_mark_reads_over_the_labels_the_flags_and_the_registry() {
         read(&labeled(marked(Some("json"), Some("plain")), &v13), unknown),
         table("gpt_oss")
     );
-    // Over the registry's table for the served name.
     assert_eq!(
         read(&labeled(marked(None, None), &no_flags), known),
         table("gpt_oss")
     );
-    // No mark: the labels read as before.
     assert_eq!(
         read(&labeled(v13.clone(), &no_flags), known),
         table("mistral_v13")
     );
 }
 
-/// A model marks its table itself by its cards or by its name in the registry, and by nothing
-/// else: a name of the labels or the flags that decides, the name of the same table too, is no
-/// mark of the model's.
 #[test]
 fn a_model_marks_its_table_by_its_cards_or_by_its_name_and_by_no_parser_name() {
     let known = "Qwen/Qwen3-8B";

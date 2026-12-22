@@ -391,8 +391,7 @@ impl DiscoveryFlags {
             let most = format!("must be at most {MAX_START_PAUSE_SECS} (one year)");
             Err(refuse(flag, most))
         };
-        // Each flag is checked in the flags' own order: the first one a
-        // start states wrongly is the one refused.
+        // Check flags in their own order: the first one stated wrongly is the one refused.
         let timeout_secs = positive(
             "--worker-startup-timeout-secs",
             self.worker_startup_timeout_secs,
@@ -512,8 +511,6 @@ impl DiscoveryFlags {
             ));
         }
         if provider.is_none() {
-            // The key, the client identity and the startup timing are for
-            // discovered workers alone.
             for (flag, given) in [
                 (
                     "--discovery-check-interval-secs",
@@ -687,8 +684,7 @@ fn read_ca(path: &Path) -> Result<Vec<u8>, ConfigError> {
     let bad_file = |reason: &str| refuse(FLAG, format!("{}: {reason}", path.display()));
     let mut roots = RootCertStore::empty();
     for certificate in CertificateDer::pem_slice_iter(&pem) {
-        // The reader's error stays out of the text: it can quote a line of
-        // the file.
+        // The reader's error stays out of the text: it can quote a line of the file.
         certificate
             .ok()
             .and_then(|certificate| roots.add(certificate).ok())
@@ -764,11 +760,6 @@ pub(super) fn refuse_settings(
     const ROLES: &str =
         "the roles follow the prefill, decode and encode selectors and job names given";
     let DiscoveryConfigError::InvalidValue { field, .. } = &error else {
-        // The settings' own check names no field only where it refuses the
-        // roles, in the words of a host that has a routing mode. The
-        // controller has none, so it says where its roles come from. A
-        // refusal from elsewhere, such as a provider that fails to build,
-        // keeps its own words.
         let words = error.to_string();
         let reason = match config.validate(roles) {
             Err(check) if check.to_string() == words => format!("{words}; {ROLES}"),

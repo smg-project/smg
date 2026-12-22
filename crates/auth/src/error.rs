@@ -1,5 +1,3 @@
-//! Errors of JWKS discovery and of JWT validation.
-
 use jsonwebtoken::Algorithm;
 
 #[derive(Debug, Clone, thiserror::Error)]

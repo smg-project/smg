@@ -1,5 +1,3 @@
-//! Consistent hashing over URLs lets policies and tests build rings without `Worker` objects.
-
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -12,12 +10,10 @@ use smg_grand_central::{
 
 use super::prefix_hash::PrefixHashPolicy;
 
-/// 150 virtual nodes per worker balance distribution against memory use.
 const VIRTUAL_NODES_PER_WORKER: usize = 150;
 
 const INLINE_VISITED_WORDS: usize = 8;
 
-/// One bit per URL index skips duplicate virtual nodes without allocating a set.
 enum Visited {
     Inline([u64; INLINE_VISITED_WORDS]),
     Heap(Vec<u64>),
@@ -47,15 +43,11 @@ impl Visited {
     }
 }
 
-/// Virtual nodes spread keys across workers so adding or removing one moves roughly 1/N
-/// of the keys. BLAKE3 keeps positions stable across Rust versions.
+/// BLAKE3 keeps ring positions stable across Rust versions.
 #[derive(Debug, Clone)]
 pub struct HashRing {
-    /// Sorted `(position, url_index)` pairs let reconciliation copy entries without
-    /// touching a reference count per virtual node.
     entries: Arc<[(u64, u32)]>,
     urls: Arc<[Arc<str>]>,
-    /// [`WorkerId::from_address`] in URL order, hashed once on entry for [`LentRing::walk_ids`].
     ids: Arc<[WorkerId]>,
 }
 
@@ -69,7 +61,8 @@ fn vnodes_for(url: &str, url_index: u32) -> impl Iterator<Item = (u64, u32)> + '
 }
 
 impl HashRing {
-    /// Keep the first occurrence of each URL so duplicates never gain extra ring weight.
+    /// Builds a ring over `urls`, keeping only the first occurrence of a repeated URL so it gains
+    /// no extra weight.
     pub fn new<I>(urls: I) -> Self
     where
         I: IntoIterator,
@@ -101,8 +94,7 @@ impl HashRing {
         }
     }
 
-    /// Match the virtual nodes of [`Self::new`] for `urls`. Only new URLs need virtual-node
-    /// hashes and sorting because retained URLs keep their positions.
+    /// Returns a ring over `urls` with the same virtual nodes as [`Self::new`] builds for them.
     pub fn updated<I>(&self, urls: I) -> Self
     where
         I: IntoIterator,
@@ -184,7 +176,6 @@ impl HashRing {
             && own.next().is_none()
     }
 
-    /// Retained URLs keep their relative order and additions follow them.
     pub(crate) fn urls(&self) -> &Arc<[Arc<str>]> {
         &self.urls
     }
@@ -208,9 +199,7 @@ impl HashRing {
         )
     }
 
-    /// Find the first healthy URL clockwise at or after the key, checking each worker at
-    /// most once. An `O(log n)` search locates the start. Visited marks fit on the stack
-    /// through `64 * INLINE_VISITED_WORDS` (512) workers and use one vector beyond that.
+    /// Find the first healthy URL clockwise at or after the key, checking each worker at most once.
     pub fn find_healthy_url<F>(&self, key: &str, is_healthy: F) -> Option<&str>
     where
         F: Fn(&str) -> bool,
@@ -218,8 +207,7 @@ impl HashRing {
         self.walk_from(Self::hash_position(key), |_, url| is_healthy(url))
     }
 
-    /// Share the walk with Grand Central so both visit workers in the same order from
-    /// `position`, wrapping until `take` accepts a URL or the ring is exhausted.
+    /// Share the walk with Grand Central so both visit workers in the same order from `position`.
     #[inline]
     fn walk_from(&self, position: u64, mut take: impl FnMut(usize, &str) -> bool) -> Option<&str> {
         if self.entries.is_empty() {
@@ -249,7 +237,7 @@ impl HashRing {
         self.entries.is_empty()
     }
 
-    /// Get the number of entries in the ring (including virtual nodes).
+    /// Returns the number of virtual nodes on the ring, not the number of workers.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -279,13 +267,10 @@ impl LentRing for HashRing {
     }
 }
 
-/// When no ring is available, provide key and head positions but no workers. Grand Central
-/// then uses the key position modulo the eligible worker count, as in
-/// `ConsistentHashingPolicy::find_by_consistent_hash`.
-///
-/// In the engine's prefix profile a head with a position but no match falls through to
-/// fewest requests in flight, like `prefix_hash` choosing least load without a ring.
-/// Omitting the position would send the head to the engine's own ring.
+/// Grand Central takes the key position modulo the eligible workers, as
+/// `ConsistentHashingPolicy::find_by_consistent_hash` does without a ring.
+/// In the engine's prefix profile a head with a position but no match falls to fewest in flight;
+/// omitting the position would send the head to the engine's own ring.
 #[derive(Debug)]
 pub(crate) struct Unfilled;
 

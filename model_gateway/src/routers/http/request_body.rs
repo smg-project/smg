@@ -1,13 +1,3 @@
-//! Outbound proxy body construction for typed requests.
-//!
-//! Serializes the typed request straight to bytes and edits the top-level
-//! object as borrowed [`RawValue`] slices, so token-heavy payloads
-//! (`input_ids`, messages) are never materialized as a `serde_json::Value`
-//! tree. The DP-aware rank and the PD router's bootstrap, rank and KV-handoff
-//! fields are inserted the same way (see [`RawBody`]). Only a body the raw
-//! editor cannot parse (in practice: a non-object) takes the `Value` path,
-//! whose bytes every raw edit reproduces.
-
 use std::{borrow::Cow, ops::Range};
 
 use serde::{
@@ -32,13 +22,11 @@ pub(crate) enum RequestBodyError {
     Prepare(WorkerError),
 }
 
-/// The field the built-in [`Worker::prepare_request`] adds for a DP-aware
-/// worker.
+/// The field the built-in `Worker::prepare_request` adds for a DP-aware worker.
 const DATA_PARALLEL_RANK: &str = "data_parallel_rank";
 
-/// Serialize a typed request into the exact bytes the `Value`-mediated
-/// pipeline (`to_value` → model rewrite → `prepare_request` → strip →
-/// `to_vec`) produces.
+/// Produces the exact bytes the `Value` pipeline (`to_value` → model rewrite → `prepare_request` →
+/// strip → `to_vec`) produces.
 pub(crate) fn serialize_request_body<T: Serialize>(
     typed_req: &T,
     canonical_model: Option<&str>,
@@ -164,11 +152,8 @@ fn serialize_request_body_impl<T: Serialize>(
     }
 }
 
-/// Lay `"name":value` as the last field of `body`, a compact JSON object:
-/// the bytes [`RawBody`] writes when it appends that field, written in the
-/// buffer's own slack. Answers `false` and leaves `body` as it is where it
-/// holds no field or `name` appears anywhere in it, so the raw editor decides
-/// whether the field already stands. `name` needs no escaping.
+/// Answers `false` and leaves `body` unchanged where it holds no field or `name` appears anywhere
+/// in it; `name` needs no escaping.
 fn append_last_field(
     body: &mut Vec<u8>,
     name: &str,
@@ -189,17 +174,10 @@ fn append_last_field(
     Ok(true)
 }
 
-/// The member a stream's worker is asked for its usage frame by.
 const STREAM_OPTIONS: &str = "stream_options";
 
-/// Asks the worker of `body`, a streamed chat or completions request as
-/// its serialized object, for the stream's usage frame: the member
-/// `stream_options.include_usage` set to `true`. Answers whether the
-/// gateway wrote it: a request that asks for the frame itself is left.
-///
-/// A body that names no `stream_options` takes the member as its last
-/// field, in the buffer's own slack. Any other body is read by the raw
-/// editor, which rewrites that one member ([`RawBody::ask_usage_frame`]).
+/// Answers whether the gateway wrote `stream_options.include_usage`: a request that asks for the
+/// usage frame itself is left.
 pub(crate) fn ask_usage_frame(body: &mut Vec<u8>) -> serde_json::Result<bool> {
     const LAST: &[u8] = br#","stream_options":{"include_usage":true}}"#;
     let named = memchr::memmem::find(body, STREAM_OPTIONS.as_bytes()).is_some();
@@ -219,8 +197,6 @@ pub(crate) fn ask_usage_frame(body: &mut Vec<u8>) -> serde_json::Result<bool> {
     Ok(true)
 }
 
-/// The `Value` pipeline, kept for bodies [`RawBody`] cannot parse and for a
-/// worker whose `prepare_request` is not the built-in DP-rank edit.
 fn value_request_body<T: Serialize>(
     typed_req: &T,
     canonical_model: Option<&str>,
@@ -241,18 +217,8 @@ fn value_request_body<T: Serialize>(
     serialize_json_sized(&json_val, raw_len).map_err(RequestBodyError::Serialize)
 }
 
-/// Top-level fields of a serialized JSON object; values stay borrowed raw
-/// JSON until an edit replaces one.
-///
-/// Every edit does what the same edit does to a `serde_json::Map` under
-/// `preserve_order`: [`Self::insert`] replaces in place or appends,
-/// [`Self::remove`] swap-removes (the last field moves into the freed slot).
-/// A body built here is therefore byte-identical to one built through a
-/// `Value`, which the tests use as the oracle. Cloning copies the pointers
-/// to the borrowed names and slices, not the payload; only an owned entry
-/// (a value an edit already replaced, such as the model rewrite, or a name
-/// the parser had to unescape) is copied, which is what the PD router's two
-/// sides need.
+/// Edits mirror `serde_json::Map` under `preserve_order` (insert replaces in place or appends,
+/// remove swap-removes), so output is byte-identical to a `Value` build.
 #[derive(Clone)]
 pub(crate) struct RawBody<'a> {
     fields: Vec<(Cow<'a, str>, Cow<'a, RawValue>)>,
@@ -260,18 +226,14 @@ pub(crate) struct RawBody<'a> {
 }
 
 impl<'a> RawBody<'a> {
-    /// Parse the top level of a JSON object; anything else is an error.
     pub(crate) fn parse(bytes: &'a [u8]) -> serde_json::Result<Self> {
         serde_json::from_slice(bytes)
     }
 
-    /// Whether an edit changed the body since it was parsed. A body that
-    /// did not change can go out as the bytes it was parsed from.
     pub(crate) fn mutated(&self) -> bool {
         self.mutated
     }
 
-    /// The raw JSON of a top-level field.
     pub(crate) fn get(&self, name: &str) -> Option<&RawValue> {
         self.fields
             .iter()
@@ -283,9 +245,6 @@ impl<'a> RawBody<'a> {
         self.fields.iter().any(|(field, _)| field == name)
     }
 
-    /// Mirrors [`super::set_request_model`]: only replaces an existing
-    /// field. A body that already names the canonical model is left as it
-    /// was parsed.
     pub(crate) fn set_model(&mut self, canonical_model: Box<RawValue>) {
         if let Some((_, value)) = self.fields.iter_mut().find(|(name, _)| name == "model") {
             if value.get() != canonical_model.get() {
@@ -295,10 +254,6 @@ impl<'a> RawBody<'a> {
         }
     }
 
-    /// The bytes [`Self::set_model`] would replace with `canonical_model`,
-    /// as a range of `bytes`, the buffer the body was parsed from: `None`
-    /// where the body names no model, already names that one, or holds a
-    /// model value that is not a slice of `bytes`.
     fn model_range(&self, bytes: &[u8], canonical_model: &RawValue) -> Option<Range<usize>> {
         let (_, value) = self.fields.iter().find(|(name, _)| name == "model")?;
         let old = value.get();
@@ -310,10 +265,7 @@ impl<'a> RawBody<'a> {
         (end <= bytes.len()).then_some(start..end)
     }
 
-    /// `serde_json::Map::insert` under `preserve_order`: an existing field
-    /// keeps its position, a new one goes last. A value equal to the one
-    /// present changes nothing, so the body stays unmutated. `name` outlives
-    /// the body (a constant, as every caller's is) and is kept as it is.
+    /// `name` must outlive the body (a constant) and is kept as it is.
     pub(crate) fn insert(&mut self, name: &'a str, value: Box<RawValue>) {
         match self.fields.iter_mut().find(|(field, _)| field == name) {
             Some((_, slot)) => {
@@ -354,11 +306,8 @@ impl<'a> RawBody<'a> {
         }
     }
 
-    /// Sets `stream_options.include_usage` to `true` where the request does
-    /// not ask for its stream's usage frame itself, and answers whether it
-    /// did so. The client's other stream options stay, but for
-    /// `continuous_usage_stats`: beside the frame the gateway asked for it
-    /// would put usage on every chunk, which that client did not read.
+    /// `continuous_usage_stats` is removed: beside the requested frame it would put usage on every
+    /// chunk, which that client did not ask for.
     pub(crate) fn ask_usage_frame(&mut self) -> serde_json::Result<bool> {
         let stated = self.get(STREAM_OPTIONS).map(RawValue::get);
         let stated = stated.map(serde_json::from_str::<Option<serde_json::Map<String, _>>>);
@@ -373,17 +322,11 @@ impl<'a> RawBody<'a> {
         Ok(true)
     }
 
-    /// The wire bytes, into a buffer pre-sized from the incoming request
-    /// length (see [`serialize_json_sized`]).
     pub(crate) fn to_bytes(&self, raw_len: Option<usize>) -> serde_json::Result<Vec<u8>> {
         serialize_json_sized(self, raw_len)
     }
 }
 
-/// A top-level field's name: borrowed from the body's bytes where the
-/// parser lends them (a name without an escape, as every field a typed
-/// request declares is), owned where it had to unescape one (a client's key
-/// kept in a flattened `other` map can carry an escape).
 struct FieldName<'a>(Cow<'a, str>);
 
 impl<'de> Deserialize<'de> for FieldName<'de> {

@@ -1,6 +1,3 @@
-//! Renewal periods run from step start. A slow write can leave a replica holding the lease
-//! with its fence already closed.
-
 use super::*;
 
 struct Slow {
@@ -8,7 +5,6 @@ struct Slow {
     closed: u32,
     unnamed: u32,
     began: Vec<Instant>,
-    /// The failed steps the loop counted up to the stop.
     failed: [u64; 3],
 }
 
@@ -36,7 +32,6 @@ fn led_over_a_slow_store(period: Duration, takes: Duration, renewals: u32) -> Sl
     until("the take", || {
         fence.leader_term(Instant::now()) == Some(1) && stood.borrow().holder == identity
     });
-    // Readiness and the Leader answer depend on these two observations.
     let through = Instant::now() + period * renewals + takes;
     let (mut samples, mut closed, mut unnamed) = (0_u32, 0_u32, 0_u32);
     while Instant::now() < through {
@@ -78,9 +73,7 @@ fn renewals_under_the_margin() {
     let period = Duration::from_millis(2500);
     let slow = led_over_a_slow_store(period, Duration::from_millis(1500), 3);
     let (samples, closed, unnamed) = (slow.samples, slow.closed, slow.unnamed);
-    // The page's row reads this line.
     println!("SLOW_STORE samples={samples} closed={closed} unnamed={unnamed}");
-    // Check the spacing floor first. Host delays cannot excuse writes too close together.
     for pair in slow.began.windows(2) {
         let apart = pair[1].duration_since(pair[0]);
         assert!(apart >= period * 9 / 10, "two writes {apart:?} apart");
@@ -107,8 +100,6 @@ fn the_loop_holds_the_fence_just_under_the_margin_and_follows_a_slow_step_at_onc
 }
 
 fn just_under_the_margin() {
-    // This leaves 0.5 s of slack. Adding even half the write time to the period would put
-    // the renewal 0.25 s past the deadline.
     let slow = led_over_a_slow_store(Duration::from_millis(2000), Duration::from_millis(1500), 1);
     bound!(
         (slow.closed, slow.unnamed) == (0, 0),
@@ -118,8 +109,6 @@ fn just_under_the_margin() {
         slow.samples
     );
 
-    // A step lasting at least a period leaves no scheduled wait. Use the closest pair to limit
-    // the effect of host delays.
     let period = Duration::from_millis(200);
     let takes = Duration::from_millis(300);
     let began = Arc::new(Mutex::new(Vec::new()));
@@ -168,8 +157,6 @@ fn a_take_whose_write_returned_past_its_renew_deadline_says_so() {
 
 fn a_late_take_says_so() {
     const LATE: &str = "a renewal landed on a fence that had closed";
-    // The simulated delay is 100 ms past the renew deadline and 100 ms short of the lease
-    // duration. The second candidate needs an unchanged record for that full duration.
     let period = Duration::from_millis(200);
     let takes = Duration::from_millis(500);
     let settings = ElectionSettings {
@@ -177,7 +164,6 @@ fn a_late_take_says_so() {
         renew_period: period,
         renew_deadline: period * 2,
     };
-    // Waiting out this holder lets the take's window start at the beginning of the step.
     let mut lease = MemoryLease::new();
     let gone = LeaseRecord {
         holder: "x@127.0.0.1:8".to_owned(),
@@ -204,7 +190,6 @@ fn a_late_take_says_so() {
     let (standing, stood) = watch::channel(ElectionObservation::default());
     let asked = names_of("a", "127.0.0.1:1", &candidate, &stood);
     let taking = looping(candidate, standing);
-    // Read before the first renewal returns so its log cannot mask a silent take.
     until("the take", || stood.borrow().holder == taker);
     let at_take = String::from_utf8_lossy(&taking.lines.0.lock()).into_owned();
     let read = Instant::now();
@@ -243,13 +228,11 @@ fn a_late_take_says_so() {
     }
     let through = renewal_began.elapsed();
     let (late, led) = (taking.count(LATE), taking.count(": leading"));
-    // Compare the addresses the replicas give in refusals while both fences are closed.
     let named = (
         asked.leader_elsewhere().address,
         second_asked.leader_elsewhere().address,
     );
 
-    // The fence can reopen on the first renewal that returns within its window.
     slow.store(false, Ordering::SeqCst);
     until("the lead once the store answers", || {
         moved > 0 || fence.leader_term(Instant::now()) == Some(2)
@@ -261,7 +244,6 @@ fn a_late_take_says_so() {
     let (second_led, heard) = waiting.stopped_with(": leading");
     let (_, said) = taking.stopped_with(": leading");
 
-    // During the slowdown, expect one late renewal warning per streak and no leadership claim.
     bound!(
         (moved, second_open, second_led) == (0, 0, 0),
         "a second candidate took the lease: {moved} samples named another holder and \

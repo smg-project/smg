@@ -1,20 +1,3 @@
-//! The cases of an admission's load limit that reads the tokens left to
-//! prefill (`sent.uncached_tokens`), in a host's own process. A send counts
-//! on its worker under such a load limit at its prompt's tokens less what
-//! the worker holds of them, never under the floor of the count that the
-//! term reads. The pick of a held request puts its estimate of that number
-//! on its worker: its prompt's tokens less what the deepest holder its
-//! decision is named holds. A request of text alone is sized by its text's
-//! bytes, four a token, at both ends. The step is taken inside the
-//! decision's naming, so a request that takes a ticket leaves its ticket
-//! and its count, and nothing else.
-//!
-//! A request passes where a worker has room, whatever its own size, and the
-//! profile of these cases draws among the workers that hold equally little
-//! of a prompt. So a case that takes a worker to its limit knows where each
-//! request goes: it runs over one worker, or over one prefill that is
-//! ready, or its request names its worker.
-
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap},
@@ -56,57 +39,34 @@ use crate::{
 mod encode;
 mod order;
 
-/// A prompt's tokens in these cases: 256 blocks.
 const PROMPT: u32 = 4_096;
 
-/// What a send counts on its worker where that worker holds its prompt
-/// whole: the floor of the count that the term reads, the mean prefill that
-/// the profile's load stage states by default.
+/// The count a send gets on a worker that holds its whole prompt: the mean prefill that the
+/// profile's load stage states by default.
 const FLOOR: f64 = 1_024.0;
 
-/// A worker's limit in most of these cases: two whole prompts and the
-/// floor. A worker that holds a whole send, a request at the floor and one
-/// whole prompt more stands at it, and has no room.
 const THREE_PARTS: u32 = 2 * PROMPT + 1_024;
 
-/// A worker's limit in the traces that tell an estimate from a whole
-/// prompt: two whole prompts and two floors. Behind a miss, a send to its
-/// holder and a second miss a worker stands a floor under it, and has
-/// room. Were the send to the holder counted whole, the worker would stand
-/// over it.
 const TRACED: u32 = THREE_PARTS + 1_024;
 
-/// This host's part of a prefill in the cases of the lists' own decision:
-/// a whole prompt and two floors. Behind a miss and one send to its holder
-/// a prefill stands a floor under it, and has room.
 const HOSTS_PART: u32 = PROMPT + 2 * 1_024;
 
-/// One load limit of the tokens left to prefill, of `tokens` a worker: a
-/// worker that holds as many has no room, and one that holds fewer has room
-/// for a request of any size.
 fn limit_of(tokens: u32) -> Value {
     json!({ "single": [{ "limit": tokens, "metrics": [{ "name": "sent.uncached_tokens" }] }] })
 }
 
-/// The load limit of most of these cases ([`THREE_PARTS`]).
 fn load_limits() -> Value {
     limit_of(THREE_PARTS)
 }
 
-/// What each worker that the first load limit of `engine` counts holds
-/// under it ([`stood`]): a pair's prefills that are ready.
 fn loads(engine: &InProcess) -> Vec<f64> {
     stood(engine).0.remove(0)
 }
 
-/// A prompt of [`PROMPT`] tokens from `first` on: two that start 4,096
-/// apart share no token.
 fn prompt(first: u32) -> Vec<u32> {
     (first..first + PROMPT).collect()
 }
 
-/// A caller's entry for its prompt in a tree or a placement map it lends:
-/// the prompt's token ids under no cache partition.
 struct Entry<'a>(&'a [u32]);
 
 impl PromptEntry for Entry<'_> {
@@ -115,8 +75,6 @@ impl PromptEntry for Entry<'_> {
     }
 }
 
-/// One request of the band `priority` over `members` for the prompt
-/// `entry` names, with the ticket it waited on and its `headers`.
 fn stating<'a>(
     priority: i32,
     ticket: Option<Ticket>,
@@ -135,33 +93,22 @@ fn stating<'a>(
     }
 }
 
-/// `engine` as its host holds it: for the life of the process.
 fn kept(engine: InProcess) -> &'static InProcess {
     Box::leak(Box::new(engine))
 }
 
-/// What a road keeps of where prompts went, over a list and for a prompt:
-/// a number that a write moves.
 type Keeps = Box<dyn Fn(&[Arc<dyn Worker>], &[u32]) -> usize>;
 
-/// The cache events of a worker that was sent a prompt, where a road reads
-/// an index of them.
 type Cached = Box<dyn Fn(&dyn Worker, &[u32])>;
 
-/// One road by which a decision is named who holds its prompt, as the
-/// story of these cases reads it ([`told`]).
 struct Road {
     engine: &'static InProcess,
-    /// What a send counts where it goes to the worker that the road names
-    /// as the holder of its prompt.
     left: f64,
     keeps: Keeps,
     cached: Cached,
 }
 
 impl Road {
-    /// A road whose own decisions store where a prompt went: no worker's
-    /// event is read.
     fn storing(
         engine: &'static InProcess,
         left: f64,
@@ -176,7 +123,6 @@ impl Road {
     }
 }
 
-/// Two whole prompts and a pick's estimate fill the worker. A ticket must leave no cache entry.
 async fn told(road: Road) {
     let Road {
         engine,
@@ -242,16 +188,10 @@ async fn told(road: Road) {
     );
 }
 
-/// The document of a preset whose first binding names the admission of
-/// these cases ([`load_limits`]), as a host that holds requests validates it.
 fn sized(document: PolicySpec) -> AppliedSpec {
     validated(&holding(document, 1, load_limits(), 8))
 }
 
-/// Inside the match of a token tree its host lends, a held request is
-/// sized by the match: the tree holds the whole prompt for its worker, so
-/// the request books the floor. A ticketed request leaves the tree as it
-/// stood but for the mark of use that every match leaves on its path.
 #[tokio::test]
 async fn a_request_decided_inside_a_lent_tree_books_what_its_match_leaves() {
     let (engine, tree) = lending(sized(stock("cache_aware")));
@@ -271,10 +211,6 @@ async fn a_request_decided_inside_a_lent_map_books_what_its_head_leaves() {
     told(Road::storing(kept(engine), left, stored)).await;
 }
 
-/// Under a hash index with a boundary at every block, where no map is
-/// lent, a held request is sized by the engine's record of sent prefixes:
-/// the record holds the whole prompt for its worker, so the request books
-/// the floor. A ticketed request leaves no entry in the record.
 #[tokio::test]
 async fn a_request_named_by_the_record_books_what_its_holder_leaves() {
     let engine = kept(InProcess::new(sized(keyed_by_block(stock("cache_aware")))));
@@ -284,10 +220,6 @@ async fn a_request_named_by_the_record_books_what_its_holder_leaves() {
     told(Road::storing(engine, FLOOR, stored)).await;
 }
 
-/// A profile that is handed its column whole is sized by the column's
-/// deepest entry: the record holds the whole prompt for its worker, so
-/// the request books the floor. A ticketed request leaves no entry in the
-/// record.
 #[tokio::test]
 async fn a_request_handed_its_column_books_what_its_deepest_entry_leaves() {
     let engine = kept(InProcess::new(sized(handed_whole_of(stock("cache_aware")))));
@@ -297,7 +229,6 @@ async fn a_request_handed_its_column_books_what_its_deepest_entry_leaves() {
     told(Road::storing(engine, FLOOR, stored)).await;
 }
 
-/// A host that hands its index of cache events and lends no tree.
 struct Hands(Arc<ChainIndex>);
 
 impl CacheIndexes for Hands {
@@ -310,9 +241,6 @@ impl CacheIndexes for Hands {
     }
 }
 
-/// `engine` under a host that hands its index of cache events and lends no
-/// tree ([`Hands`]): that index, and the events of a worker that was sent a
-/// prompt, which store the prompt whole for it.
 fn handing_events(engine: &'static InProcess) -> (Arc<ChainIndex>, Cached) {
     let index = Arc::new(ChainIndex::new());
     let host = Hands(Arc::clone(&index));
@@ -335,11 +263,6 @@ fn handing_events(engine: &'static InProcess) -> (Arc<ChainIndex>, Cached) {
     (index, Box::new(cached))
 }
 
-/// Under an index of cache events a held request is sized by the index's
-/// rows: once its worker's events store the prompt whole, the request
-/// books the floor. The engine writes no index, so what a ticketed request
-/// could leave is its count alone: the index holds what the workers'
-/// events stored, and the record of sent prefixes holds nothing.
 #[tokio::test]
 async fn a_request_named_by_an_index_of_cache_events_books_what_its_holder_leaves() {
     let engine = kept(InProcess::new(sized(stock("cache_aware"))));
@@ -421,9 +344,6 @@ async fn a_ticketed_request_of_a_pinned_key_renews_no_pin() {
         assert!(Arc::ptr_eq(&turned.worker, pinned), "the pin");
         assert!(idle() < made, "{rule_placed:?}: followed and renewed");
 
-        // Its send counts whole under either word: a pick the rule keeps
-        // from the profile states no holding, and here no road names one.
-        // The upkeep's pass reads each send in its own count, once.
         turned.sent(Side::Single);
         let sends = 2.0 * f64::from(PROMPT);
         assert_eq!(held(engine), (vec![sends], 0), "{rule_placed:?}");
@@ -432,9 +352,6 @@ async fn a_ticketed_request_of_a_pinned_key_renews_no_pin() {
     }
 }
 
-/// One request of the band `priority` under the session key `talk-1`, for
-/// the prompt `tokens`, found again by `id` among the decisions its engine
-/// keeps.
 fn talking<'a>(
     engine: &'static InProcess,
     members: &'a PublishedList,
@@ -451,8 +368,6 @@ fn talking<'a>(
     }
 }
 
-/// The pick `engine` kept of the request `id`: its session verdict, and
-/// whether a pass over its list ran for it.
 fn kept_pick(engine: &InProcess, id: &str) -> (SessionVerdict, bool) {
     let record = engine.explained(id.as_bytes());
     let pick = *record
@@ -476,8 +391,6 @@ fn a_pinned_keys_request_whose_step_passes_follows_its_pin_by_one_record() {
         let place = talking(engine, &members, &tokens);
         let whole = f64::from(PROMPT);
 
-        // The key's first request is its profile's: its dispatch makes the
-        // pin, and the tree holds its prompt for its worker from here on.
         let mut first = place(0, "first");
         first.sent(Side::Single);
         assert_eq!(held(engine), (vec![whole], 0), "a miss counts whole");
@@ -505,9 +418,6 @@ fn a_pinned_keys_request_whose_step_passes_follows_its_pin_by_one_record() {
     }
 }
 
-/// `document` with its first binding's profile turned to one that reads no
-/// holder: the fewest requests in flight among the workers that its filters
-/// keep, by a pass over the list.
 fn reading_no_holder(mut document: PolicySpec) -> PolicySpec {
     let plain = json!({
         "filter": ["healthy", "not-overloaded", "not-tried"],
@@ -521,11 +431,6 @@ fn reading_no_holder(mut document: PolicySpec) -> PolicySpec {
     document
 }
 
-/// Where no profile of the phase reads holders a decision has no naming,
-/// and its step is taken at the whole prompt. A request of a pinned key
-/// whose step passes follows its pin there too, by its one worker's
-/// record: the pin's worker holds a request in flight, and the profile's
-/// own pass would send to the idle one.
 #[test]
 fn a_pinned_keys_request_follows_its_pin_where_no_profile_reads_holders() {
     for rule_placed in [RulePlaced::Told, RulePlaced::Untold] {
@@ -553,12 +458,6 @@ fn a_pinned_keys_request_follows_its_pin_where_no_profile_reads_holders() {
     }
 }
 
-/// `document` with its first binding kept for the prompts of these cases
-/// and turned to a profile that reads no holder ([`reading_no_holder`]),
-/// and every shorter prompt under the binding as it stood, whose profile
-/// reads who holds a prompt. The model's requests are then named their
-/// holders by the request, and a request of the first binding is named
-/// none.
 fn beside_a_reader(document: PolicySpec) -> PolicySpec {
     let (short, profiles) = (document.bindings[0].clone(), document.profiles.clone());
     let mut document = reading_no_holder(document);
@@ -569,14 +468,6 @@ fn beside_a_reader(document: PolicySpec) -> PolicySpec {
     document
 }
 
-/// A request that is named no holder leaves no entry of its prompt, by a
-/// pin followed behind its step as by the whole pass: its profile reads no
-/// holder, beside a profile of its model that reads them. No lookup is
-/// asked for such a request, and the pin is returned as it stands. The
-/// tree that its host lends so holds nothing of the prompt behind either
-/// request, and each send counts whole. The model's other profile then
-/// finds no holder of the prompt, and its own pick is the tree's first
-/// entry.
 #[test]
 fn a_pinned_keys_request_that_is_named_no_holder_leaves_no_entry_of_its_prompt() {
     for rule_placed in [RulePlaced::Told, RulePlaced::Untold] {
@@ -606,8 +497,6 @@ fn a_pinned_keys_request_that_is_named_no_holder_leaves_no_entry_of_its_prompt()
         );
         assert_eq!(stored(&tokens), 0, "{rule_placed:?}: no entry");
 
-        // One token short, the prompt is the other binding's: its profile
-        // reads holders, is named none, and its pick is kept.
         let short = &tokens[..tokens.len() - 1];
         let entry = Entry(short);
         let other = engine.place(&stating(0, None, &members, &entry, &()));
@@ -619,15 +508,6 @@ fn a_pinned_keys_request_that_is_named_no_holder_leaves_no_entry_of_its_prompt()
     }
 }
 
-/// The same request of a band that is not held takes no step, and its
-/// key's rows answer ahead. Nothing is kept of its prompt there either: an
-/// answer made ahead for a request that is named no holder is returned as
-/// it stands, as its whole pass's pick is. That holds on each road that
-/// keeps where a prompt went: a tree or a placement map that its host
-/// lends, and the engine's own record of sent prefixes. Each is read for
-/// all but the prompt's last token, a prompt of the model's other profile.
-/// It holds nothing behind the key's first request or behind the one that
-/// follows its pin, and that profile is named no holder.
 #[test]
 fn a_pin_followed_ahead_for_a_request_named_no_holder_leaves_no_entry_of_its_prompt() {
     for rule_placed in [RulePlaced::Told, RulePlaced::Untold] {
@@ -679,27 +559,17 @@ fn a_pin_followed_ahead_for_a_request_named_no_holder_leaves_no_entry_of_its_pro
             again.sent(Side::Single);
             assert_eq!(keeps(&list[..], short), 0, "{told}: no entry");
 
-            // One token short, the prompt is the other binding's: its
-            // profile reads holders, and is named none.
             let entry = Entry(short);
             let other = engine.place(&stating(0, None, &members, &entry, &()));
             let mut other = other.expect("a placement").kept();
             assert_eq!(other.profile, "cache_aware", "the binding as it stood");
             assert_eq!(other.overlap.blocks, 0, "{told}: no holder");
-            // Each road reads what it keeps: its own pick is kept.
             other.sent(Side::Single);
             assert_ne!(keeps(&list[..], short), 0, "{told}: its own pick is kept");
         }
     }
 }
 
-/// A request that its ring's walk places ahead is such a request too, where
-/// its ring profile reads no holder beside a profile of its model that
-/// reads them. The view names the routing key for both profiles. The
-/// walk's answer is returned as it stands, as the whole pass's pick is
-/// for the same request lent no ring: the tree that its host lends holds
-/// nothing of the prompt behind either send, and the model's other
-/// profile is named no holder of it.
 #[test]
 fn a_ring_walked_request_named_no_holder_leaves_no_entry_of_its_prompt() {
     let reader = stock("cache_aware");
@@ -738,37 +608,27 @@ fn a_ring_walked_request_named_no_holder_leaves_no_entry_of_its_prompt() {
         engine.place(&request).expect("a placement").kept()
     };
 
-    // Lent no ring, the request is the whole pass's.
     let mut passed = place("passed", false);
     assert_eq!(passed.profile, "consistent_hashing", "the first binding");
     assert!(kept_pick(engine, "passed").1, "a pass over the list");
     passed.sent(Side::Single);
     assert_eq!(stored(), 0, "its pass keeps nothing");
 
-    // Lent its ring, the walk answers ahead.
     let mut walked = place("walked", true);
     assert!(!kept_pick(engine, "walked").1, "ahead, the walk answers");
     assert_eq!(walked.overlap.of, 0, "its placement states no share");
     walked.sent(Side::Single);
     assert_eq!(stored(), 0, "no entry");
 
-    // One token short, the prompt is the other binding's: its profile
-    // reads holders, and is named none.
     let entry = Entry(short);
     let other = engine.place(&stating(0, None, &members, &entry, &()));
     let mut other = other.expect("a placement").kept();
     assert_eq!(other.profile, "cache_aware", "the binding as it stood");
     assert_eq!(other.overlap.blocks, 0, "no holder");
-    // The tree reads what it keeps: its own pick is kept.
     other.sent(Side::Single);
     assert_ne!(stored(), 0, "its own pick is kept");
 }
 
-/// A request that states a place on the ring its caller lends is answered
-/// behind its step by its ring's walk, as a pinned key's request is by its
-/// pin: the profile's one scorer places it, and no pass over its list runs.
-/// The walk hands out the worker that it hands out ahead of a decision with
-/// no step: the one that the lent ring reaches first from the key's place.
 #[test]
 fn a_ring_walked_request_whose_step_passes_is_answered_by_its_walk() {
     let mut document = stock("consistent_hashing");
@@ -804,13 +664,6 @@ fn a_ring_walked_request_whose_step_passes_is_answered_by_its_walk() {
     assert!(!kept_pick(engine, "again").1, "no pass over the list ran");
 }
 
-/// A host's own maker reaches the form behind a step too, and may hand its
-/// decision a column of its own. For a request that carries one the key's
-/// rows answer nothing, behind a step as ahead of one: the whole decision
-/// reads the column. So a pinned key's request whose maker hands a column
-/// of another length than its list is refused there, inside the lookup
-/// that names holders, where the same request with no column follows its
-/// pin.
 #[test]
 fn a_pinned_keys_request_whose_maker_hands_a_column_is_the_whole_decisions() {
     let (engine, _tree) = lending(sized(under_sessions(RulePlaced::Told)));
@@ -821,8 +674,6 @@ fn a_pinned_keys_request_whose_maker_hands_a_column_is_the_whole_decisions() {
     let now = Instant::now();
     let mut asks = Asks::of(stated(), Some(&members));
     asks.request.facts.session_key = Identity::hashed(41);
-    // The key's first request is of a band the admission does not hold: its
-    // dispatch makes the pin.
     let first = DecisionGuard::decide_under(&engine, GatewayId::LOCAL, &asks, now);
     let mut first = first.expect("a decision");
     let pinned = first.take(0).expect("the first target");
@@ -847,11 +698,6 @@ fn a_pinned_keys_request_whose_maker_hands_a_column_is_the_whole_decisions() {
     assert_eq!(counted(&engine, AdmissionResult::Passed), 2, "each step");
 }
 
-/// A canary's request of a pinned key is the canary's form's to decide,
-/// behind a step as ahead of one: the rows that a key names would say the
-/// word of the binding's own profile. The canary takes every request of
-/// this binding, so the key's request whose step passes is decided under
-/// the canary's profile, by a pass that follows the pin itself.
 #[test]
 fn a_canarys_request_of_a_pinned_key_is_its_forms_behind_a_step() {
     let mut document = under_sessions(RulePlaced::Told);
@@ -899,7 +745,6 @@ async fn a_ticket_keeps_the_part_it_was_issued_for() {
         placed.map(Placement::kept)
     };
     let whole = f64::from(PROMPT);
-    // Three whole prompts take the one worker over its limit.
     let booked = [1_000_000, 2_000_000, 3_000_000].map(|other| place(-100, None, other));
     assert_eq!(held(engine), (vec![3.0 * whole], 3), "{booked:?}");
     let waits = place(-100, None, 0).map(|_| ());
@@ -907,8 +752,6 @@ async fn a_ticket_keeps_the_part_it_was_issued_for() {
         panic!("the worker has no room: {waits:?}");
     };
 
-    // A send of the same prompt, of a band that is not held: the worker
-    // holds the prompt from here on.
     let mut sent = place(0, None, 0).expect("a placement");
     sent.sent(Side::Single);
     assert_eq!(held(engine), (vec![4.0 * whole], 3), "a miss");
@@ -944,7 +787,6 @@ async fn a_send_that_states_more_than_its_pick_booked_overloads_its_worker_at_it
         let placed = engine.place(&stating(-100, ticket, &members, &entry, &()));
         placed.map(Placement::kept)
     };
-    // Three prompts that share no token: 5,000 tokens, 1,000 and 6,000.
     let first: Vec<u32> = (0..5_000).collect();
     let small: Vec<u32> = (1_000_000..1_001_000).collect();
     let large: Vec<u32> = (2_000_000..2_006_000).collect();
@@ -978,16 +820,17 @@ async fn a_send_that_states_more_than_its_pick_booked_overloads_its_worker_at_it
 
 #[tokio::test]
 async fn a_reserve_holds_a_band_at_its_mark_of_the_tokens_left_to_prefill() {
-    // The one worker is overloaded at four whole prompts. The bands from
-    // -10 to -1 reserve a half of that: for the bands under them the
-    // worker is overloaded at two.
     let queues = json!([
-        { "priority": -11, "size": 8, "timeout_ms": 1000 },
+        {
+            "priority": -11,
+            "size": 8,
+            "timeout_ms": 1000,
+            "limit_percent": 50,
+        },
         {
             "priority": -1,
             "size": 8,
             "timeout_ms": 1000,
-            "reserved_share": 0.5,
         },
     ]);
     let limit = limit_of(4 * PROMPT);
@@ -1011,12 +854,9 @@ async fn a_reserve_holds_a_band_at_its_mark_of_the_tokens_left_to_prefill() {
         panic!("the worker stands at its band's mark: {waits:?}");
     };
     assert_eq!(held(engine), (vec![2.0 * whole], 2), "a half stands free");
-    // The entry's own band reads the worker's whole limit, past the ticket.
     let high = place(-5, None, 3_000_000).expect("the reserve");
     assert_eq!(held(engine), (vec![3.0 * whole], 3));
 
-    // The reserve empties: the worker stands at the lower band's mark
-    // still, and the ticket waits on.
     drop(high);
     engine.sweep(Instant::now());
     assert_eq!(
@@ -1024,8 +864,6 @@ async fn a_reserve_holds_a_band_at_its_mark_of_the_tokens_left_to_prefill() {
         ((vec![2.0 * whole], 2), 0),
         "no turn"
     );
-    // A prompt of its own band ends: the worker has room for the band,
-    // and the ticket takes its turn.
     drop(low.pop());
     engine.sweep(Instant::now());
     assert_eq!(engine.turn(ticket).await, Turn::Now);
@@ -1067,19 +905,11 @@ fn the_end_of_a_send_to_its_holder_gives_back_the_floor() {
     assert_eq!(held(engine), (vec![0.0], 0), "a miss's end, its prompt");
 }
 
-/// A request of text alone is sized by its text's bytes, four a token, at
-/// its booking and at its send. The string tree its host lends holds the
-/// text whole for its worker, so a held request of it books the floor, and
-/// its send counts what it booked. The engine's upkeep reads the count of
-/// sends, and the load limit reads the same number behind it. The
-/// request's end takes the floor out again, and the send that nobody held
-/// stays whole until its own end.
 #[test]
 fn a_send_of_text_alone_counts_what_its_holder_leaves() {
     let (engine, _tree) = lending_text(sized(stock("cache_aware")));
     let engine = kept(engine);
     let members = PublishedList::new(pool(2));
-    // Four bytes a token: a text of [`PROMPT`] tokens.
     let text = "a".repeat(4 * PROMPT as usize);
     let entry = Words(&text);
     let place = |priority: i32| {
@@ -1219,9 +1049,6 @@ fn a_spec_whose_load_limit_reads_the_term_is_warned_of_its_read_depth() {
     let said = logged(|| _ = hosted(&plain));
     assert_eq!(warned(&said), 0, "a load limit of whole tokens: {said}");
 
-    // The engine's door reads a checked spec as a start reads the one it
-    // takes ([`InProcess::warn_of_start`]): whether an admission's load
-    // limit is sized stands in the checked spec.
     let sized = shallow(1);
     let mut counted = logging(stock("round_robin"), 1, load_limits(), 0.5);
     counted.view.max_block_hashes = 256;
@@ -1349,8 +1176,6 @@ fn a_decision_that_unwinds_or_places_nowhere_leaves_no_part_booked() {
     assert_eq!(counted(engine, AdmissionResult::Passed), 6);
     assert_eq!(held(engine), (vec![0.0], 0), "behind six panics");
 
-    // The load limit counts the two workers that are ready, and the three
-    // decisions of a call name the twelve that are not.
     let engine = in_order(held_at_one());
     let list = pool(14);
     for worker in &list[..12] {
@@ -1364,7 +1189,6 @@ fn a_decision_that_unwinds_or_places_nowhere_leaves_no_part_booked() {
     assert_eq!(counted(engine, AdmissionResult::Passed), 6);
     assert_eq!(held(engine), (vec![0.0], 0), "behind six empty calls");
 
-    // A demand no worker meets declines the request ahead of its rows.
     let engine = kept(InProcess::new(validated(&held_at_one())));
     let members = PublishedList::new(pool(2));
     let demands = Demands {
@@ -1385,14 +1209,9 @@ fn a_decision_that_unwinds_or_places_nowhere_leaves_no_part_booked() {
 
 #[test]
 fn count_only_counts_by_the_part_that_enforce_books() {
-    // What an engine answers the trace: its passes, the requests it held
-    // or would hold, and what its worker holds at the end.
     let traced = |engine: &'static InProcess| {
         let list = pool(1);
         let members = PublishedList::new(Arc::clone(&list));
-        // A miss, then its prompt again, a prompt nobody holds, and the
-        // first prompt twice more: the worker stands at its limit behind
-        // the last but one.
         let trace = [0, 0, 1_000_000, 0, 0];
         let mut sent = Vec::new();
         for (at, first) in trace.into_iter().enumerate() {
@@ -1450,7 +1269,6 @@ fn a_share_under_one_books_a_pass_at_its_estimate() {
     let mut first = place(0);
     first.sent(Side::Single);
     let booked = [place(-100), place(-100)];
-    // This host's half of the worker's limit.
     let half = 1.5 * f64::from(PROMPT);
     assert_eq!(held(engine), (vec![half], 2), "each at the floor");
     let over = place(-100);
@@ -1461,9 +1279,6 @@ fn a_share_under_one_books_a_pass_at_its_estimate() {
     assert_eq!(held(engine), (vec![f64::from(PROMPT)], 0), "the send");
 }
 
-/// `document`, whose admissions each state a limit of tokens too, by
-/// admission and of an amount no case reaches: a host keeps the word of
-/// each request's charge until the end of its lease.
 fn charging(mut document: PolicySpec) -> PolicySpec {
     let limits = json!([{ "by": "admission", "tokens_per_minute": 1_000_000 }]);
     for admission in document.admissions.values_mut() {
@@ -1472,15 +1287,12 @@ fn charging(mut document: PolicySpec) -> PolicySpec {
     document
 }
 
-/// How many requests `engine` keeps the word of a charge for.
 fn words(engine: &InProcess) -> usize {
     let document = engine.in_force();
     let admitted = document.spec.engine().admitted();
     kept_words(admitted.expect("an admission is on"))
 }
 
-/// A good end of a request of these cases: its whole prompt and one token
-/// of its answer.
 fn good() -> Outcome {
     Outcome {
         tokens_in: PROMPT,
@@ -1507,8 +1319,6 @@ async fn a_charged_request_books_its_estimate_and_keeps_its_word() {
     };
     let whole = f64::from(PROMPT);
 
-    // A send of a band that is not held: its worker holds the prompt from
-    // here on, and its word stands to its end.
     let mut first = place(0, None, 0).expect("a placement");
     first.sent(Side::Single);
     assert_eq!((held(engine), words(engine)), ((vec![whole], 0), 1));
@@ -1540,8 +1350,6 @@ async fn a_charged_request_books_its_estimate_and_keeps_its_word() {
         "one release ends both"
     );
 
-    // Two more whole prompts take the worker over its limit, and the next
-    // request takes a ticket.
     let booked = [2_000_000, 3_000_000].map(|other| place(-100, None, other));
     assert_eq!(held(engine), (vec![3.0 * whole], 2), "{booked:?}");
     let waits = place(-100, None, 4_000_000).map(|_| ());
@@ -1585,9 +1393,6 @@ fn a_charged_request_under_count_only_counts_at_its_estimate() {
     let whole = f64::from(PROMPT);
     let mut first = place(0);
     first.sent(Side::Single);
-    // Two more sends of the held prompt take the one worker over its limit
-    // only where each counts whole: counted at its estimate, the worker
-    // has room and the third request passes.
     let mut sent: Vec<_> = (0..2).map(|_| place(-100)).collect();
     sent.iter_mut().for_each(|placed| placed.sent(Side::Single));
     let mut third = place(-100);
@@ -1631,8 +1436,6 @@ fn a_pair_under_a_singles_binding_counts_at_its_whole_prompt() {
     }
 }
 
-/// One report a worker of the list, each idle and sampled at its instant
-/// of `sampled`.
 fn idle(sampled: &[Instant]) -> HashMap<String, WorkerLoadResponse> {
     let report = |&at: &Instant| WorkerLoadResponse {
         sampled_at: Some(at),
@@ -1659,7 +1462,6 @@ async fn each_workers_load_stands_at_zero_behind_passes_a_ticket_a_refusal_and_t
         placed.map(Placement::kept)
     };
     let whole = f64::from(PROMPT);
-    // What the sends to each worker of the list count.
     let mut sent = [0.0; 2];
     let mut send = |mut placement: Placement<'static>, counts: f64| {
         placement.sent(Side::Single);
@@ -1675,7 +1477,6 @@ async fn each_workers_load_stands_at_zero_behind_passes_a_ticket_a_refusal_and_t
     assert!(Arc::ptr_eq(&first.worker, &again.worker));
     let bare = request(-100, 0, None, WorkerLists::Single(members.lent()));
     let unsized_one = engine.place(&bare).expect("room");
-    // A whole prompt is booked on the other worker, by name.
     let beside = |worker: &dyn Worker| worker.url() != first.worker.url();
     let tokens: Vec<_> = (1_000_000..1_000_000 + limit).collect();
     let entry = Entry(&tokens);
@@ -1712,7 +1513,6 @@ async fn each_workers_load_stands_at_zero_behind_passes_a_ticket_a_refusal_and_t
     assert_eq!(held(engine), (vec![sent[0] + sent[1]], 0), "the sends");
     assert_eq!(sent[0] + sent[1], 2.0 * whole + FLOOR);
 
-    // The first worker's report, sampled behind the sends, ends its own.
     tokio::time::advance(Duration::from_secs(1)).await;
     let later = tokio::time::Instant::now().into_std();
     publish_reports(engine, &idle(&[later, start]));
@@ -1727,9 +1527,6 @@ async fn each_workers_load_stands_at_zero_behind_passes_a_ticket_a_refusal_and_t
     drop((first, again, turned));
 }
 
-/// A form that asks its step again reads the first answer: the step is
-/// taken once a decision, so nothing is judged or counted a second time.
-/// A step that lets its request go on answers nothing at either ask.
 #[test]
 fn a_form_asked_again_reads_its_first_step() {
     let ticket = Decision::Queue(Queue {
@@ -1757,8 +1554,6 @@ fn a_form_asked_again_reads_its_first_step() {
     );
 }
 
-/// One request of the band `priority` over a pair's two `lists` for the
-/// prompt `entry` names, with the ticket it waited on and its `headers`.
 fn pairing<'a>(
     priority: i32,
     ticket: Option<Ticket>,
@@ -1777,8 +1572,6 @@ fn pairing<'a>(
     }
 }
 
-/// A pair's two load limits of the tokens left to prefill: a prefill that
-/// holds `prefill` tokens has no room, and a decode's limit is out of reach.
 fn pair_limits_of(prefill: u32) -> Value {
     json!({
         "prefill": [{ "limit": prefill, "metrics": [{ "name": "sent.uncached_tokens" }] }],
@@ -1786,25 +1579,18 @@ fn pair_limits_of(prefill: u32) -> Value {
     })
 }
 
-/// The load limits of most of a pair's cases: a prefill is overloaded as a
-/// worker of a single request is ([`THREE_PARTS`]).
 fn pair_load_limits() -> Value {
     pair_limits_of(THREE_PARTS)
 }
 
-/// The pair preset of these cases: `cache_aware` on the prefills, whose
-/// profile reads who holds the prompt, and `round_robin` on the decodes.
 fn pair_presets() -> PolicySpec {
     PolicySpec::pair_presets("cache_aware", "round_robin").expect("the pair presets")
 }
 
-/// `document` with its first binding under the admission of these cases
-/// ([`pair_load_limits`]), as a host that holds requests validates it.
 fn pair_sized(document: PolicySpec) -> AppliedSpec {
     validated(&holding(document, 1, pair_load_limits(), 8))
 }
 
-/// The prefill credits its cached prefix. The decode always counts the whole prompt.
 async fn pair_told(road: Road) {
     let Road {
         engine,
@@ -1903,10 +1689,6 @@ async fn pair_told(road: Road) {
     );
 }
 
-/// Under a hash index with a boundary at every block, a held pair is sized
-/// by its prefills' record of sent prefixes: the record holds the whole
-/// prompt for its prefill, so the pair books the floor there. A ticketed
-/// pair leaves no entry in the record.
 #[tokio::test]
 async fn a_pair_named_by_the_record_books_what_its_prefills_holder_leaves() {
     let engine = kept(InProcess::new(pair_sized(keyed_by_block(pair_presets()))));
@@ -1917,11 +1699,6 @@ async fn a_pair_named_by_the_record_books_what_its_prefills_holder_leaves() {
     pair_told(Road::storing(engine, FLOOR, stored)).await;
 }
 
-/// A pair whose prefill side is decided inside the token tree its host
-/// lends is sized inside that match, by the column the match fills: the
-/// tree holds the whole prompt for its prefill, so the pair books the floor
-/// there. A ticketed pair leaves the tree as it stood but for the mark of
-/// use that every match leaves on its path.
 #[tokio::test]
 async fn a_pair_decided_inside_a_lent_tree_books_what_its_prefills_match_leaves() {
     let (engine, tree) = lending(pair_sized(pair_presets()));
@@ -1931,11 +1708,6 @@ async fn a_pair_decided_inside_a_lent_tree_books_what_its_prefills_match_leaves(
     pair_told(Road::storing(kept(engine), FLOOR, stored)).await;
 }
 
-/// Under an index of cache events a held pair is sized by the index's rows
-/// of its prefills: once its prefill's events store the prompt whole, the
-/// pair books the floor there. The engine writes no index, so what a
-/// ticketed pair could leave there is nothing: the index holds what the
-/// workers' events stored.
 #[tokio::test]
 async fn a_pair_named_by_an_index_of_cache_events_books_what_its_prefills_holder_leaves() {
     let engine = kept(InProcess::new(pair_sized(pair_presets())));
@@ -1953,11 +1725,6 @@ async fn a_pair_named_by_an_index_of_cache_events_books_what_its_prefills_holder
     pair_told(road).await;
 }
 
-/// A pair whose own profile reads no holder at the prefill phase has no
-/// estimate: nothing is named for it, its pick states no holding, and its
-/// send counts whole. Under load limits that read the tokens left to
-/// prefill it is sized at its whole prompt, ahead of its decision, as under
-/// load limits of `sent.tokens`.
 #[test]
 fn a_pair_whose_prefill_profile_reads_no_holder_is_sized_whole() {
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
@@ -2090,10 +1857,6 @@ fn the_lists_own_decision_judges_a_pair_as_the_placing_call_does_under_count_onl
     }
 }
 
-/// Under `enforce` the lists' own decision takes no step for such a pair, as
-/// for a pair of any other load limits: it issues no lease whose word would
-/// end a booking. Nothing is booked and nothing is counted, and the pair is
-/// decided as ever.
 #[test]
 fn the_lists_own_decision_takes_no_step_for_a_sized_pair_under_enforce() {
     let presets = keyed_by_block(pair_presets());
@@ -2113,12 +1876,6 @@ fn the_lists_own_decision_takes_no_step_for_a_sized_pair_under_enforce() {
     assert_eq!(passed, 0, "and nothing is counted");
 }
 
-/// Under a limit of tokens a host keeps the word of a pair's charge to the
-/// end of its decode. A pair that is sized by its prefills' column takes
-/// its step inside its decision there too: it books its estimate on the
-/// prefills, and its word is kept beside that booking, under its lease. Its
-/// prefill's send ends the booking while the word stands, and its decode's
-/// end takes the word.
 #[test]
 fn a_charged_pair_books_its_estimate_and_keeps_its_word() {
     let presets = keyed_by_block(pair_presets());
@@ -2135,8 +1892,6 @@ fn a_charged_pair_books_its_estimate_and_keeps_its_word() {
     };
     let whole = f64::from(PROMPT);
 
-    // A pair of a band that is not held: its prefill holds the prompt from
-    // here on, and its word stands to its decode's end.
     let mut first = place(0);
     first.sent(Side::Prefill);
     first.sent(Side::Decode);
@@ -2162,9 +1917,6 @@ fn a_charged_pair_books_its_estimate_and_keeps_its_word() {
     assert_eq!(words(engine), 1, "the decode's end takes the word");
 }
 
-/// The pair preset under the stock sessions rule with no cap, which leaves
-/// a new key to each side's own profile, and `kept`, the rule's word of a
-/// side it places alone.
 fn pair_under_sessions(kept: RulePlaced) -> PolicySpec {
     let mut document = pair_presets();
     let manual = stock("manual");
@@ -2192,9 +1944,8 @@ async fn a_ticketed_pair_of_a_pinned_key_renews_no_pin() {
                 let placed = engine.place(&pairing(priority, ticket, lists, &entry, headers));
                 placed.map(Placement::kept)
             };
-        // How long ago a decision last read the key on each side, as of
-        // one instant behind every decision of this case: a later read
-        // shortens it.
+        // Measured as of one instant behind every decision of this case, so a later read shortens
+        // the idle time.
         let from = engine
             .clock
             .micros(Instant::now() + Duration::from_secs(60));
@@ -2213,9 +1964,6 @@ async fn a_ticketed_pair_of_a_pinned_key_renews_no_pin() {
             })
         };
 
-        // The key's first pair is its profiles', and its dispatches make
-        // the pins: its prefill stands at its limit. The prefill of a held
-        // pair of no key is then sent to the other prefill, by name.
         let mut first = place(0, &talks, None, 0).expect("a placement");
         first.sent(Side::Prefill);
         first.sent(Side::Decode);
@@ -2270,7 +2018,6 @@ fn a_pair_that_its_step_answers_counts_no_word_of_a_sides_shadow() {
         let placed = engine.place(&pairing(-100, None, sides.lists(), &entry, &()));
         placed.map(Placement::kept)
     };
-    // What the engine counted of the shadows, every kind together.
     let said = || {
         let mut said = 0;
         let _ = engine.shadow_counts(|count| said += count.count);
@@ -2307,7 +2054,6 @@ fn a_pair_that_its_step_answers_counts_no_word_of_a_sides_shadow() {
     );
 }
 
-/// The admission of a pair's caller that admits no prefill.
 #[derive(Debug)]
 struct Shut;
 
@@ -2336,7 +2082,6 @@ fn a_pairs_decision_that_unwinds_or_places_nowhere_leaves_no_part_booked() {
     assert_eq!(counted(engine, AdmissionResult::Passed), 6);
     assert_eq!(held(engine), (vec![0.0, 0.0], 0), "behind six panics");
 
-    // Its caller admits no prefill: the pair's profiles place it nowhere.
     let engine = kept(InProcess::new(validated(&held_at_one())));
     for _ in 0..6 {
         let lists = PairLists {
@@ -2349,4 +2094,338 @@ fn a_pairs_decision_that_unwinds_or_places_nowhere_leaves_no_part_booked() {
     }
     assert_eq!(counted(engine, AdmissionResult::Passed), 6);
     assert_eq!(held(engine), (vec![0.0, 0.0], 0), "behind six empty picks");
+}
+
+#[test]
+fn a_cached_prefill_completed_after_decode_again_releases_only_its_uncached_remainder() {
+    let mut document = keyed_by_block(pair_presets());
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let engine = hosted(&holding(document, 1, pair_limits_of(2 * PROMPT), 8));
+    let sides = Sides::one_prefill();
+    let whole = f64::from(PROMPT);
+    let half_tokens = f64::from(PROMPT / 2);
+    let seen = prompt(0);
+    let mut half = seen[..PROMPT as usize / 2].to_vec();
+    half.extend(500_000..500_000 + PROMPT / 2);
+    let mut half_b = seen[..PROMPT as usize / 2].to_vec();
+    half_b.extend(600_000..600_000 + PROMPT / 2);
+    let unseen = prompt(1_000_000);
+    let extra = prompt(2_000_000);
+    let blocked_prompt = prompt(3_000_000);
+    let place = |priority: i32, tokens: &[u32]| {
+        let entry = Entry(tokens);
+        let mut req = pairing(priority, None, sides.lists(), &entry, &());
+        req.decode_again = true;
+        engine.place(&req).map(Placement::kept)
+    };
+    fn again_req<'a>(sides: &'a Sides, entry: &'a Entry<'a>) -> PlaceRequest<'a> {
+        let mut req = pairing(-100, None, sides.lists(), entry, &());
+        req.decode_again = true;
+        req
+    }
+
+    let mut warm = place(0, &seen).expect("warmup placement");
+    warm.sent(Side::Prefill);
+    warm.ended(Side::Prefill, Outcome::reported(200, TransportClass::Ok));
+    drop(warm);
+    engine.sweep(Instant::now());
+    assert_eq!(loads(engine), [0.0], "warmup drained");
+
+    let mut cached = place(-100, &seen).expect("cached pair fits");
+    assert!(
+        cached.overlap.of != 0 && cached.overlap.blocks == cached.overlap.of,
+        "full prefix hit: {:?}",
+        cached.overlap
+    );
+    cached.sent(Side::Prefill);
+    let mut live = place(-100, &unseen).expect("live request fits");
+    live.sent(Side::Prefill);
+    assert_eq!(loads(engine), [FLOOR + whole]);
+
+    let seen_entry = Entry(&seen);
+    assert_eq!(cached.decode_again(&again_req(&sides, &seen_entry)), Ok(()));
+    cached.ended(Side::Prefill, Outcome::reported(200, TransportClass::Ok));
+    engine.sweep(Instant::now());
+    assert_eq!(
+        loads(engine),
+        [whole],
+        "cached prefill completion after decode_again releases only its uncached remainder"
+    );
+    cached.ended(Side::Decode, Outcome::reported(200, TransportClass::Ok));
+    drop(cached);
+
+    let partial = place(-100, &half).expect("half-cached pair fits");
+    assert!(
+        partial.overlap.of != 0 && partial.overlap.blocks * 2 == partial.overlap.of,
+        "half prefix hit: {:?}",
+        partial.overlap
+    );
+    let (mut prefill_side, decode_side) = partial.sides();
+    let mut decode_side = decode_side.expect("pair has decode side");
+    prefill_side.sent();
+    assert_eq!(loads(engine), [whole + half_tokens]);
+    prefill_side
+        .side_end()
+        .reported(Outcome::reported(200, TransportClass::Ok));
+    drop(prefill_side);
+    let half_entry = Entry(&half);
+    assert!(decode_side
+        .decode_again(&again_req(&sides, &half_entry))
+        .is_ok());
+    engine.sweep(Instant::now());
+    assert_eq!(
+        loads(engine),
+        [whole],
+        "split-side deferred prefill completion after decode_again releases only the 2,048 uncached tokens"
+    );
+    drop(decode_side);
+
+    let half_b_entry = Entry(&half_b);
+    let mut dropped = place(-100, &half_b).expect("dropped pair fits");
+    dropped.sent(Side::Prefill);
+    assert_eq!(loads(engine), [whole + half_tokens]);
+    assert_eq!(
+        dropped.decode_again(&again_req(&sides, &half_b_entry)),
+        Ok(())
+    );
+    drop(dropped);
+    engine.sweep(Instant::now());
+    assert_eq!(
+        loads(engine),
+        [whole],
+        "dropped cached prefill after decode_again releases only its uncached remainder"
+    );
+
+    let mut second_live = place(-100, &extra).expect("second live request fits");
+    second_live.sent(Side::Prefill);
+    assert_eq!(loads(engine), [2.0 * whole]);
+    let waits = place(-100, &blocked_prompt).map(|_| ());
+    let Err(Unplaced::Held(ticket)) = waits else {
+        panic!("load limit must stay closed while live requests hold uncached tokens: {waits:?}");
+    };
+    engine.give_up(ticket, ReleaseReason::ClientGone);
+
+    live.ended(Side::Prefill, Outcome::reported(200, TransportClass::Ok));
+    second_live.ended(Side::Prefill, Outcome::reported(200, TransportClass::Ok));
+    drop((live, second_live));
+    engine.sweep(Instant::now());
+    assert_eq!(loads(engine), [0.0]);
+}
+
+fn alternate_pair(
+    engine: &'static InProcess,
+    sides: &Sides,
+    tokens: &[u32],
+    later: bool,
+) -> Placement<'static> {
+    let now = Instant::now();
+    let hashes = engine.prompt_hashes(MODEL, Some(tokens), None, HashSeeds::PLAIN);
+    let mut asks = Asks::of(stated(), None);
+    asks.members = WorkerLists::Pair(sides.lists());
+    asks.key = Some(tokens);
+    asks.request.facts.phase = Phase::Prefill;
+    asks.request.facts.priority = -100;
+    asks.request.facts.prompt_tokens = PROMPT;
+    hashes.write_to(&mut asks.request.facts);
+    asks.request.constraints.decode_later = later;
+    let (decided, chosen) = engine
+        .decide_at(&asks, || now)
+        .expect("a pair decision")
+        .whole()
+        .expect("a whole pair decision");
+    let pick = decided.decision.pick().expect("a pair pick");
+    assert!(
+        pick.targets.as_slice().len() >= 2,
+        "need at least two pair targets: {}",
+        pick.targets.as_slice().len()
+    );
+    assert!(
+        pick.overlap().of != 0 && pick.overlap().blocks == pick.overlap().of,
+        "full prefix hit expected: {:?}",
+        pick.overlap()
+    );
+    let target = pick.targets.as_slice()[1];
+    let pair = target.pair.expect("a pair target");
+    let prefill = Arc::clone(&sides.published[0].workers()[target.position as usize]);
+    let decode = Arc::clone(&sides.published[1].workers()[pair.decode_position as usize]);
+    Placement::taken(
+        engine.loaded(),
+        &decided,
+        chosen,
+        now,
+        1,
+        prefill,
+        Some(decode),
+        |_| Default::default(),
+        |_| {},
+    )
+    .expect("an alternate-target placement")
+}
+
+fn warmed() -> (&'static InProcess, Sides, Vec<u32>) {
+    let mut document = keyed_by_block(pair_presets());
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let engine = hosted(&holding(document, 1, pair_limits_of(2 * PROMPT), 8));
+    let sides = Sides::one_prefill();
+    let seen = prompt(0);
+    let entry = Entry(&seen);
+    let mut warm = engine
+        .place(&pairing(0, None, sides.lists(), &entry, &()))
+        .map(Placement::kept)
+        .expect("warmup placement");
+    warm.sent(Side::Prefill);
+    warm.ended(Side::Prefill, Outcome::reported(200, TransportClass::Ok));
+    drop(warm);
+    engine.sweep(Instant::now());
+    assert_eq!(loads(engine), [0.0], "warmup drained");
+    (engine, sides, seen)
+}
+
+#[test]
+fn an_alternate_target_cached_prefill_releases_its_full_charge_without_decode_again() {
+    let (engine, sides, seen) = warmed();
+    let whole = f64::from(PROMPT);
+
+    for later in [false, true] {
+        let mut completed = alternate_pair(engine, &sides, &seen, later);
+        assert_eq!(
+            completed
+                .lease_mut()
+                .and_then(|guard| guard.lease())
+                .map(|leased| leased.lease.target_index),
+            Some(0),
+            "later={later}: held lease starts at index 0 before dispatch"
+        );
+        completed.sent(Side::Prefill);
+        assert_eq!(
+            loads(engine),
+            [whole],
+            "later={later}: alternate-target dispatch charges full prompt"
+        );
+        if !later {
+            let moved = completed
+                .lease_mut()
+                .expect("a held guard")
+                .take_decode(0)
+                .is_some();
+            assert!(moved, "decode moves to target 0");
+            completed.sent(Side::Decode);
+        }
+        completed.ended(Side::Prefill, Outcome::reported(200, TransportClass::Ok));
+        engine.sweep(Instant::now());
+        assert_eq!(
+            loads(engine),
+            [0.0],
+            "later={later}: completion releases full charged prompt with zero phantom tokens"
+        );
+        drop(completed);
+
+        let mut cancelled = alternate_pair(engine, &sides, &seen, later);
+        cancelled.sent(Side::Prefill);
+        assert_eq!(loads(engine), [whole]);
+        drop(cancelled);
+        engine.sweep(Instant::now());
+        assert_eq!(
+            loads(engine),
+            [0.0],
+            "later={later}: drop releases full charged prompt with zero phantom tokens"
+        );
+    }
+}
+
+#[test]
+fn an_alternate_target_cached_prefill_releases_its_full_charge_after_failed_decode_again() {
+    let (engine, sides, seen) = warmed();
+    let whole = f64::from(PROMPT);
+    let entry = Entry(&seen);
+
+    let again_req = || {
+        let mut req = pairing(-100, None, sides.lists(), &entry, &());
+        req.decode_again = true;
+        req
+    };
+    let set_decodes = |status: WorkerStatus| {
+        for worker in sides.published[1].workers().iter() {
+            worker.set_status(status);
+        }
+    };
+
+    for complete in [true, false] {
+        let mut shed_case = alternate_pair(engine, &sides, &seen, true);
+        shed_case.sent(Side::Prefill);
+        assert_eq!(loads(engine), [whole]);
+        set_decodes(WorkerStatus::NotReady);
+        let shed = shed_case.decode_again(&again_req());
+        set_decodes(WorkerStatus::Ready);
+        assert!(
+            matches!(shed, Err(Unplaced::Shed { .. })),
+            "complete={complete}: expected shed decode_again, got {shed:?}"
+        );
+        assert!(shed_case.decode_chosen());
+        if complete {
+            shed_case.ended(Side::Prefill, Outcome::reported(200, TransportClass::Ok));
+        }
+        drop(shed_case);
+        engine.sweep(Instant::now());
+        assert_eq!(
+            loads(engine),
+            [0.0],
+            "complete={complete}: shed decode_again leaves zero phantom tokens"
+        );
+
+        let mut rolled_back = alternate_pair(engine, &sides, &seen, true);
+        rolled_back.sent(Side::Prefill);
+        assert_eq!(loads(engine), [whole]);
+        let reject_all = |_: &dyn Worker| false;
+        let rollback_req = PlaceRequest {
+            admits: Some(&reject_all),
+            ..again_req()
+        };
+        let rolled = rolled_back.decode_again(&rollback_req);
+        assert!(
+            matches!(rolled, Err(Unplaced::NoWorkers)),
+            "complete={complete}: expected rolled-back decode_again, got {rolled:?}"
+        );
+        assert!(rolled_back.decode_chosen());
+        if complete {
+            rolled_back.ended(Side::Prefill, Outcome::reported(200, TransportClass::Ok));
+        }
+        drop(rolled_back);
+        engine.sweep(Instant::now());
+        assert_eq!(
+            loads(engine),
+            [0.0],
+            "complete={complete}: rolled-back decode_again leaves zero phantom tokens"
+        );
+    }
+}
+
+#[test]
+fn an_alternate_target_cached_prefill_releases_its_full_charge_after_decode_again_succeeds() {
+    let (engine, sides, seen) = warmed();
+    let whole = f64::from(PROMPT);
+    let entry = Entry(&seen);
+    let mut req = pairing(-100, None, sides.lists(), &entry, &());
+    req.decode_again = true;
+
+    let mut succeeded = alternate_pair(engine, &sides, &seen, true);
+    succeeded.sent(Side::Prefill);
+    assert_eq!(loads(engine), [whole]);
+    assert_eq!(succeeded.decode_again(&req), Ok(()));
+    assert_eq!(
+        succeeded
+            .lease_mut()
+            .and_then(|guard| guard.lease())
+            .map(|leased| leased.lease.target_index),
+        Some(1),
+        "successful decode_again preserves prefill target_index"
+    );
+    succeeded.ended(Side::Prefill, Outcome::reported(200, TransportClass::Ok));
+    drop(succeeded);
+    engine.sweep(Instant::now());
+    assert_eq!(
+        loads(engine),
+        [0.0],
+        "successful decode_again leaves zero phantom tokens"
+    );
 }

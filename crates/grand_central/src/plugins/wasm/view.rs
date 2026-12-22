@@ -1,8 +1,5 @@
-//! The view and the lifecycle as a guest sees them: the record form through
-//! the generated types, the packed form as the little-endian blocks the
-//! WIT's layout table names, and the lifecycle as the versioned variant. The
-//! exposure decides what of the identities and headers crosses, and the
-//! plugin's declared needs whether the request's block hashes do.
+//! The view and the lifecycle as a guest sees them, in the record form and in the packed
+//! little-endian form the WIT's layout table names.
 
 use super::{
     bindings::wit,
@@ -24,17 +21,12 @@ use crate::{
     },
 };
 
-/// One health flag of a candidate: whether it is set, its bit in the packed
-/// row, its `types.health` flag.
 struct HealthFlag {
     on: bool,
     bit: u8,
     flag: wit::Health,
 }
 
-/// The health numbering, one table for the `types.health` flags and the
-/// packed row's byte: each flag beside its bit, read by both forms. Built
-/// from the fields per call, so it folds to bit tests.
 fn health_flags(h: Health) -> [HealthFlag; 5] {
     [
         HealthFlag {
@@ -72,7 +64,6 @@ pub(crate) fn health(h: Health) -> wit::Health {
         .fold(wit::Health::empty(), |acc, f| acc | f.flag)
 }
 
-/// The health bits of the packed row: the same table as the flags.
 fn health_bits(h: Health) -> u8 {
     health_flags(h)
         .into_iter()
@@ -161,10 +152,6 @@ pub(crate) fn load(row: &LoadRow) -> wit::Load {
     }
 }
 
-/// One candidate as the record form carries it: the row, and the affinity
-/// facts the host holds for it beside the row (`held`), which the record
-/// keeps as fields of its own. Its requests in flight are what the
-/// request's facts read for it (`in_flight`).
 pub(crate) fn candidate(c: &Candidate, held: AffinityFacts, in_flight: u32) -> wit::Candidate {
     wit::Candidate {
         id: c.id.0,
@@ -197,14 +184,10 @@ pub(crate) fn candidate(c: &Candidate, held: AffinityFacts, in_flight: u32) -> w
     }
 }
 
-/// An identity under the plugin's exposure: withheld, its fingerprint, or
-/// the plain form when the host holds it (its fingerprint otherwise).
 pub(crate) fn identity<'a>(id: &Identity<'a>, reveal: Reveal) -> wit::Identity<'a> {
     exposed(id, reveal, || id.hash)
 }
 
-/// [`identity`] with the hash form's value made on demand: the exposure is
-/// asked first, and `hash` runs only where that form crosses.
 fn exposed<'a>(id: &Identity<'a>, reveal: Reveal, hash: impl FnOnce() -> u64) -> wit::Identity<'a> {
     if id.is_none() {
         return wit::Identity::None;
@@ -216,16 +199,11 @@ fn exposed<'a>(id: &Identity<'a>, reveal: Reveal, hash: impl FnOnce() -> u64) ->
     }
 }
 
-/// The request's session key as a plugin sees it under its exposure: the
-/// session's value in the hash form, which is what a lease carries, so a
-/// plugin matches the two; the key itself in the plain form. A value the
-/// plugin is not shown is never made.
+/// The hash form is the session's value, which a lease carries, so a plugin matches the two.
 fn session_identity<'a>(facts: &RequestFacts<'a>, reveal: Reveal) -> wit::Identity<'a> {
     exposed(&facts.session_key, reveal, || facts.session().get())
 }
 
-/// The allow-listed headers the exposure lets through, as the record form
-/// lists them. Allocates only when the request carries an exposed header.
 pub(crate) fn headers<'a>(facts: &RequestFacts<'a>, exposure: &Exposure) -> Vec<(u8, &'a str)> {
     facts
         .headers
@@ -235,7 +213,6 @@ pub(crate) fn headers<'a>(facts: &RequestFacts<'a>, exposure: &Exposure) -> Vec<
         .collect()
 }
 
-/// The request under the plugin's exposure and its declared needs.
 pub(crate) fn request<'a>(
     facts: &RequestFacts<'a>,
     exposure: &Exposure,
@@ -289,8 +266,6 @@ pub(crate) fn pool<'a>(pool: &PoolFacts<'_>, zones: &'a [wit::ZoneCapacity]) -> 
     }
 }
 
-/// The record form's reused buffers: the candidate rows, the zones and the
-/// tried ids of one decision, filled in place.
 #[derive(Debug, Default)]
 pub(crate) struct Records {
     pub(crate) candidates: Vec<wit::Candidate>,
@@ -306,11 +281,6 @@ impl Records {
         pool: &PoolFacts<'_>,
     ) {
         self.candidates.clear();
-        // A candidate's affinity facts ride the request's column, or the
-        // rows the host names in the column's place, by its index: the same
-        // index reads the row and what it holds. The packed fill walks
-        // either feed instead; this one keeps the read by index, whose
-        // tests are lost in what a record a candidate costs.
         let records = (0u32..)
             .zip(candidates)
             .map(|(index, c)| candidate(c, facts.affinity_at(index), facts.in_flight(c)));
@@ -326,15 +296,12 @@ impl Records {
 /// change to the table changes these numbers and the test that pins them.
 pub(crate) mod layout {
     /// One candidate row, with the five affinity facts in it. The fields of
-    /// the engine's own row take 111 bytes WITHOUT them: the two numbers
+    /// the engine's own row take 119 bytes WITHOUT them: the two numbers
     /// are near by accident, each pinned in its own file, and nothing ties
     /// one to the other.
     pub(crate) const ROW: usize = 104;
-    /// The request block's fixed header; the variable sections follow.
     pub(crate) const HEADER: usize = 80;
-    /// The pool block before its zone rows.
     pub(crate) const POOL: usize = 40;
-    /// One zone row.
     pub(crate) const ZONE: usize = 12;
 
     pub(crate) const ROW_ID: usize = 0;
@@ -414,18 +381,11 @@ pub(crate) mod layout {
     pub(crate) const ZONE_TOTAL: usize = 8;
 }
 
-/// The packed layout held to the records the bindings generate from the
-/// contract (`contracts/smg-policy.wit`), at compile time. Each record's
-/// fields are named once: a field the contract adds or drops fails its
-/// pattern, and a scalar takes its width from the record's own type, so a
-/// width the contract changes moves its span. The spans of a block, with
-/// the zero bytes the layout table names, must then cover it exactly: every
-/// byte once. A contract change the packed form does not follow fails the
-/// build here, not a guest's first read.
+/// Holds the packed layout to the records generated from `contracts/smg-policy.wit` at compile
+/// time: a contract change the packed form does not follow fails the build.
 mod pinned {
     use super::{layout::*, wit};
 
-    /// The bytes one field occupies in a packed block.
     #[derive(Clone, Copy)]
     struct Span {
         at: usize,
@@ -436,13 +396,10 @@ mod pinned {
         Span { at, width }
     }
 
-    /// The width of a record's field: the size of its type.
     const fn width<R, F>(_: fn(&R) -> &F) -> usize {
         size_of::<F>()
     }
 
-    /// Whether the spans cover a block of `size` bytes exactly: each inside
-    /// the block, no two overlapping, no byte left out.
     const fn tiles(parts: &[&[Span]], size: usize) -> bool {
         let mut covered = 0;
         let mut p = 0;
@@ -454,7 +411,6 @@ mod pinned {
                     return false;
                 }
                 covered += a.width;
-                // Against every span after it.
                 let (mut q, mut j) = (p, i + 1);
                 while q < parts.len() {
                     while j < parts[q].len() {
@@ -474,12 +430,6 @@ mod pinned {
         covered == size
     }
 
-    /// Names every field of a generated record, once: the scalars with
-    /// where the block carries them (their spans, by the record's own
-    /// widths), then the fields the block codes another way (a byte, a bit,
-    /// a count before a section, a record of its own). The pattern is
-    /// exhaustive: a field it does not name fails here, and the record
-    /// form's own literal above names the field.
     macro_rules! record {
         ($spans:ident = $record:path { $($scalar:ident @ $at:expr,)* } coded { $($coded:ident,)* }) => {
             const _: fn(&$record) = |record| {
@@ -508,18 +458,15 @@ mod pinned {
         labels @ ROW_LABELS,
         indexed_blocks @ ROW_INDEXED_BLOCKS,
     } coded {
-        // A byte each.
         health,
         wire_modes,
         role,
-        // A bit each of the bits byte.
         session_hit,
         has_capacity,
         has_room,
         ec_compatible,
         vision,
         host_local,
-        // The next record, in the same row, present by its bit.
         load,
     });
     record!(LOAD = wit::Load {
@@ -535,8 +482,6 @@ mod pinned {
     } coded {
         source,
     });
-    /// The row's one-byte codes: health, wire modes, role, the load's
-    /// source, and the bits.
     const ROW_CODES: &[Span] = &[
         span(ROW_HEALTH, 1),
         span(ROW_WIRE_MODES, 1),
@@ -544,7 +489,6 @@ mod pinned {
         span(ROW_SOURCE, 1),
         span(ROW_BITS, 1),
     ];
-    /// The table's zero bytes: 81, and 100 to 103.
     const ROW_ZERO: &[Span] = &[span(81, 1), span(100, 4)];
     const _: () = assert!(
         tiles(&[CANDIDATE, LOAD, ROW_CODES, ROW_ZERO], ROW),
@@ -561,19 +505,15 @@ mod pinned {
         attempt @ REQ_ATTEMPT,
         block_size @ REQ_BLOCK_SIZE,
     } coded {
-        // A fingerprint in the header, the plain form in its section.
         tenant,
         session_key,
-        // A count or a length in the header, the bytes in a section.
         model,
         block_hashes,
         tried,
         headers,
-        // A byte each, and a bit of the bits byte.
         phase,
         hash_kind,
         streaming,
-        // The next record, in the header.
         media,
     });
     record!(MEDIA = wit::Media {
@@ -582,7 +522,6 @@ mod pinned {
         video @ REQ_MEDIA_VIDEO,
         bytes @ REQ_MEDIA_BYTES,
     } coded {});
-    /// The header's fingerprints, counts and one-byte codes.
     const HEADER_CODES: &[Span] = &[
         span(REQ_TENANT, 8),
         span(REQ_SESSION_KEY, 8),
@@ -594,7 +533,6 @@ mod pinned {
         span(REQ_HASH_KIND, 1),
         span(REQ_BITS, 1),
     ];
-    /// The table's zero bytes: 66 to 67, and 76 to 79.
     const HEADER_ZERO: &[Span] = &[span(66, 2), span(76, 4)];
     const _: () = assert!(
         tiles(&[REQUEST, MEDIA, HEADER_CODES, HEADER_ZERO], HEADER),
@@ -607,12 +545,10 @@ mod pinned {
         ring_epoch @ POOL_RING_EPOCH,
         generation @ POOL_GENERATION,
     } coded {
-        // A byte, and a count before the zone rows.
         regime,
         zones,
     });
     const POOL_CODES: &[Span] = &[span(POOL_REGIME, 1), span(POOL_ZONE_COUNT, 2)];
-    /// The table's zero bytes: 5 to 7, and 34 to 39.
     const POOL_ZERO: &[Span] = &[span(5, 3), span(34, 6)];
     const _: () = assert!(
         tiles(&[POOL_FIELDS, POOL_CODES, POOL_ZERO], POOL),
@@ -624,7 +560,6 @@ mod pinned {
         healthy @ ZONE_HEALTHY,
         total @ ZONE_TOTAL,
     } coded {});
-    /// The table's zero bytes: 2 to 3.
     const ZONE_ZERO: &[Span] = &[span(2, 2)];
     const _: () = assert!(
         tiles(&[ZONE_FIELDS, ZONE_ZERO], ZONE),
@@ -632,13 +567,11 @@ mod pinned {
     );
 }
 
-/// A request the packed form cannot carry: a model name, a header value or a
-/// plain identity past `u16::MAX` bytes. The host skips the packed plugin
-/// for the decision, as for a `not-applicable` decline.
+/// A model name, header value or plain identity past `u16::MAX` bytes; the host skips the packed
+/// plugin for the decision, as for a `not-applicable` decline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TooLong;
 
-/// The packed form's three blocks, reused across decisions.
 #[derive(Debug, Default)]
 pub(crate) struct Packed {
     pub(crate) request: Vec<u8>,
@@ -650,15 +583,11 @@ fn put(buf: &mut [u8], at: usize, bytes: &[u8]) {
     buf[at..at + bytes.len()].copy_from_slice(bytes);
 }
 
-/// Appends a section of u64 values, eight little-endian bytes each: the
-/// block grows once, by the section's length, and one pass extends it from
-/// the values' bytes.
 fn put_u64s(buf: &mut Vec<u8>, values: impl ExactSizeIterator<Item = u64>) {
     buf.reserve(8 * values.len());
     buf.extend(values.flat_map(u64::to_le_bytes));
 }
 
-/// The bits whose flag is set.
 fn bits<const N: usize>(flags: [(bool, u8); N]) -> u8 {
     flags
         .iter()
@@ -670,7 +599,6 @@ fn section_len(s: &str) -> Result<u16, TooLong> {
 }
 
 impl Packed {
-    /// Fills the three blocks for one decision.
     pub(crate) fn fill(
         &mut self,
         facts: &RequestFacts<'_>,
@@ -758,18 +686,8 @@ impl Packed {
         buf.clear();
         buf.resize(candidates.len() * ROW, 0);
         let rows = buf.as_chunks_mut::<ROW>().0;
-        // The candidates' affinity facts ride the request's column; the
-        // table keeps them in the row. The column is walked beside the
-        // candidates and its emptiness decided once: read by index, the
-        // emptiness and the bound are tested for every row, which cost the
-        // fill 2.5 ns a row at 512 candidates. An empty column is nothing
-        // held by any candidate. Any other holds one entry a candidate, and
-        // one that ends before the candidates fails here, as an index past
-        // its end does. Rows the host named in the column's place are
-        // walked beside the candidates: a holder's row carries its two
-        // depths, and every row reads its age, growth and index size as
-        // zero, so a host fills the column for a profile whose guest reads
-        // those.
+        // A non-empty column holds one entry per candidate and one that ends early fails here; rows
+        // named in its place read age, growth and index size as zero.
         match facts.feed() {
             feed if feed.is_empty() => {
                 let nothing = AffinityFacts::default();
@@ -792,8 +710,6 @@ impl Packed {
         }
     }
 
-    /// One candidate's row of the table, its affinity facts and the
-    /// requests in flight the request's facts read for it in the row.
     fn fill_row(row: &mut [u8; layout::ROW], c: &Candidate, held: AffinityFacts, in_flight: u32) {
         use layout::*;
         put(row, ROW_ID, &c.id.0.to_le_bytes());
@@ -860,7 +776,6 @@ impl Packed {
         );
         put(buf, POOL_RING_EPOCH, &pool.ring_epoch.to_le_bytes());
         put(buf, POOL_GENERATION, &pool.generation.to_le_bytes());
-        // The zone count is bounded by the declared zone list, far below u16.
         put(
             buf,
             POOL_ZONE_COUNT,
@@ -874,9 +789,8 @@ impl Packed {
     }
 }
 
-/// The packed block's identity fields: the fingerprint under both the hash
-/// and the plain form (`0` withheld), and the plain string when it crosses;
-/// `hash` makes the fingerprint the plain form carries beside its string.
+/// The fingerprint is `0` when withheld; the plain form carries the fingerprint `hash` makes beside
+/// its string.
 fn packed_identity<'a>(
     id: &wit::Identity<'a>,
     hash: impl FnOnce() -> u64,
@@ -888,8 +802,6 @@ fn packed_identity<'a>(
     }
 }
 
-/// The lease as the plugin may see it: the session key under the plugin's
-/// exposure, as in the request view (withheld reads `0`).
 pub(crate) fn lease(l: &Lease, exposure: &Exposure) -> wit::Lease {
     wit::Lease {
         id: l.id.0,
@@ -919,7 +831,6 @@ pub(crate) fn target(t: &Target) -> wit::Target {
     }
 }
 
-/// The decision's targets into `out`; a shed or a queue has none.
 pub(crate) fn targets(decision: &Decision, out: &mut [wit::Target; MAX_TARGETS]) -> usize {
     match decision {
         Decision::Pick(pick) => {
@@ -959,8 +870,6 @@ pub(crate) fn completed(l: &Lease, o: &Outcome, exposure: &Exposure) -> wit::Com
     }
 }
 
-/// Every release cause maps to exactly one member of the WIT enum: a cause
-/// added to the crate's enum fails to compile here until the WIT names it.
 pub(crate) fn release_reason(r: ReleaseReason) -> wit::ReleaseReason {
     match r {
         ReleaseReason::Abandoned => wit::ReleaseReason::Abandoned,
@@ -973,9 +882,6 @@ pub(crate) fn release_reason(r: ReleaseReason) -> wit::ReleaseReason {
     }
 }
 
-/// A membership word as the guest's world carries it. A snapshot's ids are
-/// written into `snapshot` and a left word's names into `names`: the word
-/// borrows them for the call.
 pub(crate) fn membership<'a>(
     m: &Membership<'a>,
     snapshot: &'a mut Vec<u64>,

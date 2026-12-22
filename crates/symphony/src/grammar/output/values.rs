@@ -1,16 +1,5 @@
 //! What a call's parameter value may be, read from the tool's parameters schema: the JSON types it
 //! takes, each under the part of the schema that types it, or a constant.
-//!
-//! A value takes one option per alternative the schema spells: each `const` and `enum` value, each
-//! branch of an `anyOf` or `oneOf`, each name of a type array. `$ref`s resolve inside the tool's
-//! schema, each target expanded once per value (an alternative repeated adds nothing, and a
-//! definition many branches share would otherwise expand once per path to it); an `allOf` of one
-//! schema is that schema, and of several any value. An object or array schema without `type` is
-//! typed by `properties`, `additionalProperties` or `items`, and `"nullable": true`, OpenAPI's
-//! optional value, adds `null`. Type names take the aliases tool schemas use (`int`, `dict`,
-//! `list`, ...). A schema that constrains nothing, a type name none of those is, or references
-//! that only lead back into the value, take any value; [`Root::options_loosely`] tells which of
-//! those take a value the schema refuses.
 
 use std::{borrow::Cow, collections::HashSet};
 
@@ -19,10 +8,8 @@ use serde_json::{json, Map, Value};
 /// How deep `$ref`s and combinators are followed within one value.
 const MAX_DEPTH: usize = 32;
 
-/// The schema that takes any value.
 pub(super) static ANY: Value = Value::Bool(true);
 
-/// The type of a value option.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Kind {
     String,
@@ -57,7 +44,6 @@ impl Kind {
         }
     }
 
-    /// The schema of every value of this type.
     pub(super) fn any_schema(self) -> Value {
         match self {
             Self::Object => json!({"type": "object", "additionalProperties": true}),
@@ -66,7 +52,6 @@ impl Kind {
         }
     }
 
-    /// A type name as tool schemas write it, aliases included.
     pub(super) fn parse(name: &str) -> Option<Self> {
         let name = name.trim().to_ascii_lowercase();
         let starts = |prefixes: &[&str]| prefixes.iter().any(|prefix| name.starts_with(prefix));
@@ -99,21 +84,16 @@ impl Kind {
     }
 }
 
-/// One option of a value.
 #[derive(Clone, Debug)]
 pub(super) struct ValueOption<'a> {
     pub(super) kind: Kind,
     pub(super) source: Source<'a>,
 }
 
-/// Where a [`ValueOption`] comes from.
 #[derive(Clone, Debug)]
 pub(super) enum Source<'a> {
-    /// The values of the option's type under this schema ([`narrowed`] sets the type on it).
     Schema(&'a Map<String, Value>),
-    /// A `const` or `enum` value.
     Literal(&'a Value),
-    /// Every value of the option's type.
     Any,
 }
 
@@ -143,7 +123,6 @@ impl<'a> ValueOption<'a> {
     }
 }
 
-/// `schema` with its `type` the option's, copied only when that changes it.
 pub(super) fn narrowed(schema: &Map<String, Value>, kind: Kind) -> Cow<'_, Map<String, Value>> {
     if schema.get("type").and_then(Value::as_str) == Some(kind.name()) {
         Cow::Borrowed(schema)
@@ -154,7 +133,6 @@ pub(super) fn narrowed(schema: &Map<String, Value>, kind: Kind) -> Cow<'_, Map<S
     }
 }
 
-/// A tool's parameters schema, which local `$ref`s point into.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Root<'a>(pub(super) &'a Value);
 
@@ -168,14 +146,12 @@ struct Expanded {
 }
 
 impl Expanded {
-    /// Every value, for a part of the schema that constrains it otherwise (`why`).
     fn loosely<'a>(&mut self, why: &'static str) -> Vec<ValueOption<'a>> {
         self.loose.get_or_insert(why);
         ValueOption::any()
     }
 }
 
-/// The keys of a schema that constrain no value.
 const DESCRIBING: [&str; 13] = [
     "title",
     "description",
@@ -193,8 +169,6 @@ const DESCRIBING: [&str; 13] = [
 ];
 
 impl<'a> Root<'a> {
-    /// The parameters schema past its `$ref`s and one-schema `allOf`s; one that does not resolve,
-    /// or resolves too deep, takes any value.
     pub(super) fn resolved(self) -> &'a Value {
         let mut schema = self.0;
         for _ in 0..=MAX_DEPTH {
@@ -221,15 +195,10 @@ impl<'a> Root<'a> {
         self.0.pointer(reference.strip_prefix('#')?)
     }
 
-    /// Every option of a value under `schema`.
     pub(super) fn options(self, schema: &'a Value) -> Vec<ValueOption<'a>> {
         self.options_loosely(schema).0
     }
 
-    /// Every option of a value under `schema`, and the first part of it that the options take as
-    /// any value though it constrains the value, if one does: a `$ref` that does not resolve, an
-    /// `allOf` of several schemas, a type name no JSON type is (`any` names every one), keywords
-    /// without a type, references nested too deep or leading only back into the value.
     pub(super) fn options_loosely(
         self,
         schema: &'a Value,

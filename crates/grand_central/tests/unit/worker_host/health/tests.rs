@@ -70,7 +70,6 @@ impl Replica {
     }
 
     #[track_caller]
-    /// Read the store directly after bypassing the holder, which may have a different row or none.
     fn assert_statuses_around(&self, id: WorkerId, row: Option<RowStatus>, object: ObjectStatus) {
         assert_eq!(self.store.told().status(id), row);
         let stated = self.objects.registry().get(&self.id).map(|w| w.status());
@@ -184,7 +183,6 @@ fn a_probe_short_of_its_threshold_answers_the_status_that_stands() {
     replica.assert_statuses(Some(RowStatus::Ready), ObjectStatus::Ready);
 }
 
-/// The registry moves the object first. The store receives the resulting status.
 #[test]
 fn a_probes_move_is_one_status_event_and_one_told_status() {
     let replica = Replica::new(1, true).expect("a laid worker");
@@ -226,15 +224,12 @@ fn an_object_laid_for_a_rows_next_revision_carries_the_veto() {
         ..WorkerPatch::default()
     };
     assert!(replica.object().set_stall(Some(StallReason::Wedged)));
-    // The veto is part of the running state inherited by the replacement.
     let (store, objects) = (&replica.store, &replica.objects);
     assert!(objects.patch(store, row.id, patch, row.revision).is_some());
     assert_ne!(replica.object().revision(), replica.revision);
     assert_eq!(replica.object().stall_reason(), Some(StallReason::Wedged));
 }
 
-/// On term loss at the store lock, the status write leaves the row and journal unchanged.
-/// The object takes its existing row's status.
 #[test]
 fn a_status_whose_term_ended_at_the_stores_lock_writes_nothing() {
     let replica = Replica::new(2, true).expect("a laid worker");
@@ -271,7 +266,6 @@ fn a_status_whose_term_ended_at_the_stores_lock_writes_nothing() {
         epoch,
         "a refused status moved the store"
     );
-    // The move that was taken back owes its two passes again.
     assert_eq!(pass(&standing), ProbeAnswer::Stood(ObjectStatus::NotReady));
     assert_eq!(
         pass(&standing),
@@ -301,7 +295,6 @@ impl<F: Fn() + Send + Sync + 'static> Lead for LeadUntil<F> {
     }
 }
 
-/// The restored id and revision still match, so only the term check rejects the stale write.
 #[test]
 fn a_status_that_waited_through_a_restore_is_not_written_on_the_restored_table() {
     let replica = Replica::new(1, true).expect("a laid worker");
@@ -329,7 +322,6 @@ fn a_status_that_waited_through_a_restore_is_not_written_on_the_restored_table()
         (restored.id, restored.revision, restored.status),
         (row, 1, RowStatus::NotReady)
     );
-    // The restored status wins even when it differs from the pre-probe status.
     replica.assert_statuses_around(row, Some(RowStatus::NotReady), ObjectStatus::NotReady);
 }
 
@@ -338,7 +330,6 @@ fn an_outcome_at_a_revision_the_object_left_is_stale() {
     let replica = Replica::new(1, true).expect("a laid worker");
     let adapter = replica.adapter();
     let row = replica.objects.read_row_under(URL).expect("a row");
-    // The store must retain rows for a direct patch and the holder's subsequent read.
     keep_rows(&replica.objects, &replica.store);
     let patch = WorkerPatch {
         priority: Some(1),
@@ -348,7 +339,6 @@ fn an_outcome_at_a_revision_the_object_left_is_stale() {
     let later = replica.store.by_key(URL).expect("a row");
     assert_ne!(later.revision, row.revision);
 
-    // The object still names the row's earlier revision.
     assert_eq!(
         adapter.probe_outcome(&replica.id, true, replica.revision, ObjectStatus::Pending),
         ProbeAnswer::Stale
@@ -402,7 +392,6 @@ fn a_row_that_went_answers_stale() {
     replica.assert_statuses(None, ObjectStatus::Pending);
 }
 
-/// As at registration, a distinct incarnation gives the same URL a different row id.
 #[test]
 fn an_outcome_of_a_urls_earlier_life_writes_nothing_on_its_next() {
     let replica = Replica::new(1, true).expect("a laid worker");
@@ -418,7 +407,6 @@ fn an_outcome_of_a_urls_earlier_life_writes_nothing_on_its_next() {
         .id();
     assert_ne!(next, earlier.id, "another life takes another id");
 
-    // The holder read neither write: its object is the earlier life's.
     assert_eq!(
         adapter.probe_outcome(&replica.id, true, replica.revision, ObjectStatus::Pending),
         ProbeAnswer::Stale
@@ -448,7 +436,6 @@ fn a_connect_signal_on_a_ready_object_moves_nothing() {
     assert_eq!(replica.store.epoch(), epoch, "no status is told");
 }
 
-/// A follower skips registry processing so subscribers see no temporary status change.
 #[test]
 fn a_replica_that_follows_writes_nothing() {
     let replica = Replica::new(1, true).expect("a laid worker");
@@ -509,11 +496,9 @@ fn an_adapter_of_an_earlier_term_writes_nothing() {
     replica.assert_statuses(Some(RowStatus::Pending), ObjectStatus::Pending);
 }
 
-/// A leader writes the new engine id before reporting a passing probe's status change.
 #[test]
 fn a_probe_behind_an_engine_id_that_moved_writes_the_row_again() {
     let replica = Replica::new(1, true).expect("a laid worker");
-    // For holder-written members here, the store keeps the revision but no row.
     // Check the id in the build spec because row readback can already show the new live id.
     let stated = replica.objects.read_row_under(URL).expect("a row");
     let id_label = || replica.object().metadata().spec.kv_engine_id.clone();
@@ -539,7 +524,6 @@ fn a_probe_behind_an_engine_id_that_moved_writes_the_row_again() {
     assert!(patched.is_some());
     assert_eq!(replica.object().kv_engine_id().as_deref(), Some("engine-1"));
 
-    // Simulate a health check reading a restarted engine's id into the live object.
     assert!(read("engine-2"));
     assert_eq!(id_label().as_deref(), Some("engine-1"));
     let before = replica.objects.read_row_under(URL).expect("a row").revision;
@@ -589,13 +573,11 @@ fn a_probe_behind_an_engine_id_that_moved_writes_the_row_again() {
     assert_eq!(pass(&adapter, ready), ProbeAnswer::Stood(ready));
     assert!(stands_at(written));
 
-    // The earlier revision cannot publish the ready object's new id.
     assert!(read("engine-3"));
     let stale = adapter.probe_outcome(&replica.id, true, probed, ready);
     assert_eq!(stale, ProbeAnswer::Stale);
     assert!(stands_at(written));
 
-    // At the current revision, a changed id alone needs one write if the object is already ready.
     for _ in 0..2 {
         assert_eq!(pass(&adapter, ready), ProbeAnswer::Stood(ready));
         assert_eq!(id_label().as_deref(), Some("engine-3"));
@@ -604,7 +586,6 @@ fn a_probe_behind_an_engine_id_that_moved_writes_the_row_again() {
     replica.assert_statuses(Some(RowStatus::Ready), ready);
 }
 
-/// The adapter has no row to update for an object registered outside the holder.
 #[test]
 fn a_probe_behind_an_engine_id_on_an_object_the_holder_did_not_lay_writes_nothing() {
     let replica = Replica::new(1, true).expect("a laid worker");
@@ -678,4 +659,43 @@ fn a_probe_writes_the_engine_id_onto_a_row_at_its_bound_of_labels() {
         why: "a row holds at most 128 labels",
     };
     assert_eq!(written.facts.bounded(&Registrant::Control), Err(past));
+}
+
+#[test]
+fn http2_probe_client_returns_none_when_adapter_no_longer_leads() {
+    use smg_worker::connection::http_client::{WorkerHttpClientCache, WorkerHttpClientSettings};
+
+    use crate::{store::HttpVersion, worker_host::DISCOVERY};
+
+    let store = Arc::new(MemoryStore::new());
+    let clients = Arc::new(WorkerHttpClientCache::new(WorkerHttpClientSettings {
+        client_identity: None,
+        ca_certificates: Vec::new(),
+        upstream_http2: false,
+        request_timeout_secs: 30,
+        pool_idle_timeout_secs: 0,
+    }));
+    let objects = Arc::new(
+        Objects::new(Arc::new(WorkerRegistry::<Members>::new()))
+            .with_http_clients(Arc::clone(&clients)),
+    );
+    let facts = WorkerFacts {
+        key: URL.to_string(),
+        models: vec![MODEL.to_string()],
+        http_version: HttpVersion::Http2,
+        ..WorkerFacts::default()
+    };
+    let maker = Registrant::provider(DISCOVERY, URL).expect("discovery maker");
+    let row = objects
+        .upsert(&store, facts, maker)
+        .expect("discovered row written")
+        .id();
+    let id = objects.object(row).expect("object id");
+
+    let lead = Arc::new(TestLead(Mutex::new(Some(1))));
+    let adapter = HealthAdapter::new(Arc::clone(&objects), Arc::clone(&store), lead.clone(), 1);
+    assert!(adapter.http2_probe_client(&id).is_some());
+
+    *lead.0.lock() = Some(2);
+    assert!(adapter.http2_probe_client(&id).is_none());
 }

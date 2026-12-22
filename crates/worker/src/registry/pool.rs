@@ -1,14 +1,3 @@
-//! The pool-size gauge: how many workers the registry holds in each pool group.
-//!
-//! The registry is the gauge's one writer. A worker enters, is replaced or leaves at one of the
-//! registry's three writes, and each moves the count of the groups it touches and writes their
-//! gauge. So the gauge reads the same however the worker arrived (a workflow, a membership
-//! store's row or a mesh peer).
-//!
-//! A worker counts once, in the group of its primary model, so the groups add up to the
-//! registry's workers. The model index lists a worker under every model it serves; this count
-//! does not.
-
 use std::collections::HashMap;
 
 use crate::{
@@ -16,7 +5,6 @@ use crate::{
     metrics::writers::Metrics,
 };
 
-/// The gauge's key: a worker's type, connection mode and primary model id.
 type PoolGroup = (WorkerType, ConnectionMode, String);
 
 /// The gauge's key for one worker. It reads the worker's spec, which stands for the handle's
@@ -30,36 +18,26 @@ fn pool_group(worker: &dyn Worker) -> PoolGroup {
     )
 }
 
-/// The count of workers in each pool group, moved by a delta at each of the registry's writes:
-/// no write walks the registry to count a group.
-///
-/// A count and its gauge move in one hold. Written after the release, the gauge writes of two
-/// workers of one group could land in the reverse order and pin a stale value until the group's
-/// next write.
+/// A count and its gauge move in one hold; written after the release, two workers' gauge writes
+/// could land reversed and pin a stale value.
 #[derive(Debug, Default)]
 pub(super) struct PoolSizes {
     sizes: parking_lot::Mutex<HashMap<PoolGroup, usize>>,
 }
 
 impl PoolSizes {
-    /// `worker` entered the registry.
     pub(super) fn entered(&self, worker: &dyn Worker) {
         self.moved(None, Some(pool_group(worker)));
     }
 
-    /// `new` took the place of `old`. Both groups move in this one step; a worker that stays in
-    /// its group moves nothing.
     pub(super) fn replaced(&self, old: &dyn Worker, new: &dyn Worker) {
         self.moved(Some(pool_group(old)), Some(pool_group(new)));
     }
 
-    /// `worker` left the registry.
     pub(super) fn left(&self, worker: &dyn Worker) {
         self.moved(Some(pool_group(worker)), None);
     }
 
-    /// Take one worker out of the group `left`, put one into `entered`, and write the gauge of
-    /// each group that moved.
     fn moved(&self, left: Option<PoolGroup>, entered: Option<PoolGroup>) {
         if left == entered {
             return;
@@ -89,9 +67,8 @@ impl PoolSizes {
     }
 }
 
-/// A worker left `group` and the group holds no count, so a write of the registry missed its
-/// call. Nothing counts a group again, so its gauge would read wrong until a restart: a release
-/// build logs it and a debug build stops here, where the registry's cases catch it.
+/// Nothing counts a group again, so a missed registry write leaves its gauge wrong until restart:
+/// release builds log it, debug builds panic.
 fn uncounted(group: &PoolGroup) {
     let (worker_type, connection_mode, model_id) = group;
     tracing::warn!(
@@ -103,7 +80,6 @@ fn uncounted(group: &PoolGroup) {
     debug_assert!(false, "pool group {group:?} left with no count");
 }
 
-/// Write `size` to the pool-size gauge of `group`.
 fn write_gauge(group: &PoolGroup, size: usize) {
     let (worker_type, connection_mode, model_id) = group;
     Metrics::set_worker_pool_size(
@@ -137,7 +113,6 @@ mod tests {
         )
     }
 
-    /// The gauge's sample for the group named by `labels`, or none if it never had a worker.
     fn size(handle: &PrometheusHandle, labels: &[&str]) -> Option<String> {
         handle
             .render()
@@ -149,8 +124,6 @@ mod tests {
             .and_then(|line| line.rsplit(' ').next().map(str::to_owned))
     }
 
-    /// Each registry write moves the gauge of the groups it touches: an entry, a second of the
-    /// group, and the last one's leaving, which keeps a zero sample.
     #[test]
     fn the_gauge_counts_a_group_as_its_workers_enter_and_leave() {
         let recorder = PrometheusBuilder::new().build_recorder();
@@ -168,14 +141,11 @@ mod tests {
             assert_eq!(of("m").as_deref(), Some("1"));
             assert!(registry.remove_by_url(B).is_some());
             assert_eq!(of("m").as_deref(), Some("0"));
-            // A removal that finds no worker moves nothing.
             assert!(registry.remove(&second).is_none());
             assert_eq!(of("m").as_deref(), Some("0"));
         });
     }
 
-    /// A replacement by a worker of another group moves both groups; one inside the group
-    /// moves nothing.
     #[test]
     fn a_replacement_moves_the_gauge_of_the_group_it_leaves_and_the_one_it_joins() {
         let recorder = PrometheusBuilder::new().build_recorder();
@@ -186,7 +156,6 @@ mod tests {
             let id = registry.register(worker(A, "m")).expect("a registers");
             registry.register(worker(B, "m")).expect("b registers");
 
-            // By id, and by the URL's next registration.
             assert!(registry.replace(&id, worker(A, "n")));
             assert_eq!(of("m").as_deref(), Some("1"));
             assert_eq!(of("n").as_deref(), Some("1"));
@@ -201,8 +170,6 @@ mod tests {
         });
     }
 
-    /// The group is type, connection mode and primary model: one model on two connection modes
-    /// is two groups.
     #[test]
     fn a_group_is_kept_by_type_mode_and_primary_model() {
         let recorder = PrometheusBuilder::new().build_recorder();
@@ -223,8 +190,6 @@ mod tests {
         });
     }
 
-    /// A worker counts once, under its primary model (its first card), not under its second
-    /// card's. A refresh of its cards moves no group, so it leaves the group it entered.
     #[test]
     fn a_worker_of_two_cards_counts_once_under_its_primary_model() {
         let recorder = PrometheusBuilder::new().build_recorder();
@@ -254,8 +219,6 @@ mod tests {
         });
     }
 
-    /// A leaving that finds no count means a registry write missed its call; a debug build
-    /// stops there, where the registry's cases catch it.
     #[test]
     #[cfg(debug_assertions)]
     #[should_panic(expected = "left with no count")]

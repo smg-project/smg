@@ -1,8 +1,3 @@
-//! A pair gateway refuses the three flags of its own prefill admission beside `--policy-spec`:
-//! the start and `--check-policy-spec` end on one `Error:` line that names the flag, with exit
-//! 1. The same line without them passes, and so does the spec that the refusal names. With no
-//! spec the three flags are taken.
-
 use std::{
     io::{self, Write},
     net::TcpListener,
@@ -11,12 +6,9 @@ use std::{
 
 use smg_grand_central::document::PolicySpec;
 
-/// What every refusal says behind its flag.
 const REFUSED: &str = "is refused beside a policy spec (--policy-spec). A request waits in one \
                        place only, the queue of an admission's scheduler";
 
-/// The spec that the refusal names: the cap as a load limit of the `prefill` role, and the wait
-/// as a queue of that admission's scheduler.
 const NAMED: &str = r#"apiVersion: smg.policy/v1
 profiles:
   prefill:
@@ -31,7 +23,7 @@ admissions:
       prefill:
         - limit: 4
           metrics:
-            - name: sent.requests
+            - name: candidate.in_flight
     scheduler:
       mode: enforce
       retry_after_s: { min: 1, max: 5 }
@@ -61,7 +53,6 @@ fn file_of(words: &str) -> io::Result<tempfile::NamedTempFile> {
     Ok(file)
 }
 
-/// The start's line of a pair gateway under Grand Central on `port`, with `more` behind it.
 fn pair_line<'a>(port: &'a str, more: &[&'a str]) -> Vec<&'a str> {
     let mut line = vec![
         "launch",
@@ -111,7 +102,6 @@ fn each_flag_beside_a_spec_ends_the_start_and_the_check_on_its_refusal() {
         let start = pair_line(&port, &["--policy-spec", path, flag, value]);
         let mut check = start.clone();
         check.push("--check-policy-spec");
-        // The binary prints a configuration error by its field, its value and its reason.
         let named = [
             format!("field: \"{field}\""),
             format!("value: \"{value}\""),
@@ -146,8 +136,6 @@ fn the_same_line_without_the_flags_passes_and_so_does_the_spec_the_refusal_names
     }
 }
 
-/// With no spec the gateway's prefill admission is a pair's one wait: a start takes the three
-/// flags and ends at its bind, on a line that is not the refusal.
 #[test]
 fn with_no_spec_a_start_takes_the_three_flags() {
     let (_held, port) = held_port().expect("a held port");

@@ -1,11 +1,3 @@
-//! One placement uses a generation's three lists to name the pair and each item's encoder.
-//! Only the first attempt can carry items. The example sends them once in item order before
-//! the pair. Without items, placement skips encoder selection and needs no encoder.
-//!
-//! As in the gateway's `assign_encode_workers`, the item key is its content hash alone.
-//! The gateway's sticky map pins a session by model and pair role, subject to its in-flight
-//! cap, whether or not the request carries items. The map never sees an item.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -119,9 +111,6 @@ fn keyed(key: &str) -> HeaderMap {
     headers
 }
 
-/// The manual session rule pins the header key separately for each side of the pair.
-/// At `cap` in-flight requests for that key on a worker, its side can pick again.
-/// With `fewest`, each side picks by lowest in-flight count instead of rotating.
 fn pinned(cap: u16, fewest: bool) -> AppliedSpec {
     let sides = if fewest {
         "power_of_two"
@@ -142,10 +131,10 @@ fn pinned(cap: u16, fewest: bool) -> AppliedSpec {
     document.sessions = stock.sessions;
     document.bindings[0].sessions = stock.bindings[0].sessions.take();
     document.view.headers.push(KEY_HEADER.to_owned());
+    document.view.routing_key = stock.view.routing_key;
     AppliedSpec::validate(&document).expect("the document validates")
 }
 
-/// Without a key the pair still rotates under this spec.
 #[test]
 fn a_key_keeps_its_pair_with_an_item_and_with_none() {
     let fleet = fleet(3, 3, 2);
@@ -172,8 +161,7 @@ fn a_key_keeps_its_pair_with_an_item_and_with_none() {
     assert!(turns.len() > 1, "a request with no key takes its turn");
 }
 
-/// Match the gateway's `STICKY_INFLIGHT_CAP` per key and worker. Picking by fewest requests
-/// keeps the busy prefill from winning the handoff again. The decode stays below its cap.
+/// The cap of two is the gateway's `STICKY_INFLIGHT_CAP`.
 #[test]
 fn the_third_request_of_a_key_leaves_its_pinned_prefill_under_a_cap_of_two() {
     const KEY: &str = "session-7";
@@ -232,8 +220,6 @@ fn manual() -> PolicySettings {
     }
 }
 
-/// The gateway permits manual assignment on both pair roles but excludes it for encoders.
-/// New and absent keys use the configured assignment even when an existing key stays pinned.
 #[test]
 fn the_manual_policy_places_an_encode_requests_pair_by_its_key() {
     let fleet = fleet(3, 3, 3);
@@ -273,8 +259,6 @@ fn the_manual_policy_places_an_encode_requests_pair_by_its_key() {
     }
 }
 
-/// With multiple routers, the gateway mounts the three-sided router in every mode.
-/// Its encode policy defaults to `consistent_hashing` when unspecified.
 #[test]
 fn many_routers_place_an_item_in_every_mode_that_plans_three_sides() {
     let keys = [Identity::plain("item-a")];
@@ -323,7 +307,6 @@ fn many_routers_place_an_item_in_every_mode_that_plans_three_sides() {
         );
     }
 
-    // A view allows one block size, so the conflicting sizes here force a pair-only plan.
     let over = |blocks: usize| {
         let mut policy = PolicySettings::of_label("cache_aware").expect("a label's policy");
         if let PolicySettings::CacheAware { block_size, .. } = &mut policy {
@@ -355,8 +338,6 @@ fn many_routers_place_an_item_in_every_mode_that_plans_three_sides() {
     );
 }
 
-/// For items, the classic router reports unavailable if no encoder exists or a capable one
-/// exists but none is available. Missing vision, producer role or media can give distinct errors.
 #[test]
 fn an_encoder_that_cannot_be_sent_to_takes_no_item() {
     let fleet = fleet(1, 1, 3);
@@ -393,8 +374,6 @@ fn an_encoder_that_cannot_be_sent_to_takes_no_item() {
     assert_eq!(program.serve(&carrying(&keys)), refused(), "no encoder");
 }
 
-/// The gateway marks a failed encode dispatch before the pair as non-retryable. When items
-/// launch alongside the pair, failure is also final, with 502 unless a typed verdict applies.
 #[test]
 fn an_encoder_that_fails_is_the_requests_answer_and_no_side_is_sent() {
     let fleet = fleet(2, 2, 3);
@@ -418,7 +397,6 @@ fn an_encoder_that_fails_is_the_requests_answer_and_no_side_is_sent() {
     );
     assert_eq!(program.serve(&PLAIN).status, 200, "no item, no encoder");
 
-    // All items still go out. The first failure wins regardless of later replies.
     let fleet = self::fleet(1, 1, 3);
     let failing = Arc::new(Mutex::new(String::new()));
     let fails = Arc::clone(&failing);
@@ -454,8 +432,6 @@ fn an_encoder_that_fails_is_the_requests_answer_and_no_side_is_sent() {
     );
 }
 
-/// As in the gateway, a pair retry marks just the prefill and decode tried. The first
-/// dispatch already launched the encode jobs.
 #[test]
 fn a_retry_behind_a_failed_side_states_no_item_and_sends_none() {
     let fleet = fleet(1, 2, 2);
@@ -481,8 +457,6 @@ fn a_retry_behind_a_failed_side_states_no_item_and_sends_none() {
     );
 }
 
-/// Both sides count the request under its key from placement through the last send here.
-/// As in the gateway, the encoder counts it only during the item send, without the key.
 #[test]
 fn an_items_encoder_is_counted_while_its_send_runs_and_under_no_key() {
     const KEY: &str = "session-7";
@@ -554,8 +528,6 @@ fn an_item_stated_to_a_program_that_routes_to_no_encoder_is_read_by_no_one() {
     assert_eq!((answer.status, &answer.sent), (200, &vec![url(0)]));
 }
 
-/// Callers may state items only with all three encode lists. Without a generation, omit
-/// items to get the ordinary no-endpoint refusal instead of a caller error.
 #[test]
 fn an_item_for_a_model_with_no_worker_is_refused_as_a_request_with_none_is() {
     let keys = [Identity::plain("item-a")];
@@ -583,7 +555,6 @@ fn an_item_for_a_model_with_no_worker_is_refused_as_a_request_with_none_is() {
     assert_eq!(program.serve(&carrying(&keys)), no_worker());
 }
 
-/// Encoders have no lease. If an item fails, both issued sides are released without dispatch.
 #[tokio::test(start_paused = true)]
 async fn the_engine_hears_the_pair_of_an_encode_request_and_no_encoder() {
     let heard = Heard::default();
@@ -650,7 +621,6 @@ async fn the_engine_hears_the_pair_of_an_encode_request_and_no_encoder() {
     task.abort();
 }
 
-/// The new generation must supply the encoder list and its matching encode facts.
 #[test]
 fn an_encode_request_is_placed_over_the_generation_that_stands() {
     let fleet = fleet(1, 1, 2);
@@ -688,8 +658,6 @@ fn an_encode_request_is_placed_over_the_generation_that_stands() {
     assert!(both.contains(&joined), "the encoder that joined: {both:?}");
 }
 
-/// On this first attempt, the second ask includes the item and all three lists. The engine
-/// reads only the pair's lists. The classic router keeps the decode picked with the prefill.
 #[test]
 fn an_encode_requests_decode_is_asked_again_behind_its_prefills_answer() {
     let fewest = PolicySettings::PowerOfTwo {

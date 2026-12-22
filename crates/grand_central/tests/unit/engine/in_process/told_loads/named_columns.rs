@@ -1,6 +1,3 @@
-//! Values a stage that keeps a named column hears under it from the engine's task, and the
-//! keeper that resolves the column.
-
 use smg_worker::worker::NamedValue;
 
 use super::*;
@@ -10,9 +7,8 @@ use crate::{
     load::{SignalCell, SignalColumn},
 };
 
-/// Worker ID, whether signals equal `ReportSignals::NONE`, then `held` and `queue` with sample
-/// times in microseconds. Missing names, wrong units and out-of-range values leave cells empty
-/// even if the previous report filled them. Two empty cells alone do not imply `NONE`.
+/// Missing names, wrong units and out-of-range values leave cells empty even if the previous report
+/// filled them; two empty cells alone do not imply `NONE`.
 type Named = Arc<Mutex<Vec<(WorkerId, bool, [Option<(f64, u64)>; 2])>>>;
 
 #[derive(Debug)]
@@ -103,9 +99,6 @@ fn named(name: &str, unit: &str, value: f64, age_ms: Option<u32>) -> NamedValue 
 #[tokio::test(start_paused = true)]
 async fn a_stage_that_keeps_a_column_is_told_what_each_report_states_under_it() {
     let (engine, heard) = keeping_named();
-    // Worker 4 declares width two. Its values sum by default. Both lack ages and use report time.
-    // Worker 5 lists one rank but counts two. Worker 6 lists two without a declared width.
-    // Neither report supplies named values.
     let registry = registry(4);
     for worker in [
         wide(4, 2),
@@ -205,7 +198,6 @@ async fn a_document_whose_stages_keep_no_column_is_told_no_named_value() {
     task.abort();
 }
 
-/// The scorer resolves both columns at build time. Only `keeps` opts it into report delivery.
 #[derive(Debug)]
 struct ReadsNamed {
     keeps: bool,
@@ -244,7 +236,6 @@ fn reading_named(stages: &mut StageRegistry, keeps: bool) {
     added.expect("a free name");
 }
 
-/// Only the scorer resolves columns. The picker always keeps reports.
 fn keeping_beside_a_reader(scorer_keeps: bool) -> (Arc<InProcess>, Heard) {
     let heard = Heard::default();
     let own: Own = Arc::new(OnceLock::new());
@@ -272,7 +263,6 @@ fn keeping_beside_a_reader(scorer_keeps: bool) -> (Arc<InProcess>, Heard) {
     (engine, heard)
 }
 
-/// Delivery converts named values only if a stage that keeps reports also needs signal cells.
 #[tokio::test(start_paused = true)]
 async fn a_column_held_by_a_stage_that_keeps_no_report_states_a_told_report_no_value() {
     let (engine, heard) = keeping_beside_a_reader(false);
@@ -307,7 +297,6 @@ async fn a_column_held_by_a_stage_that_keeps_no_report_states_a_told_report_no_v
 
 type Handed = Arc<Mutex<Vec<Option<f64>>>>;
 
-/// The host supplies `held` after the build, so the picker never requests `signal_cells`.
 #[derive(Debug)]
 struct KeepsHanded {
     column: Arc<OnceLock<SignalColumn>>,
@@ -378,7 +367,6 @@ fn keeping_handed(scorer_keeps: bool) -> (Arc<InProcess>, Handed) {
     (Arc::new(InProcess::new(spec)), heard)
 }
 
-/// A column handed to the picker works here only if the scorer also keeps reports.
 #[tokio::test(start_paused = true)]
 async fn a_stage_handed_a_column_reads_no_told_value_where_no_keeper_resolved_one() {
     for (scorer_keeps, read) in [(false, None), (true, Some(7.0))] {
@@ -396,8 +384,6 @@ async fn a_stage_handed_a_column_reads_no_told_value_where_no_keeper_resolved_on
     }
 }
 
-/// Only `ReadsNamed` both keeps reports and resolves columns. With `second`, it runs in the
-/// shadow profile and the primary has no scorer. `behind` puts `least-load` ahead of it.
 fn a_keeping_reader_states(second: bool, behind: bool) -> bool {
     let mut stages = StageRegistry::builtin();
     reading_named(&mut stages, true);
@@ -432,7 +418,6 @@ fn a_keeper_that_resolved_a_column_is_found_behind_another_scorer() {
     assert!(a_keeping_reader_states(false, true));
 }
 
-/// `Sums` counts waiting tokens without reading either signal, even when it holds both columns.
 #[derive(Debug)]
 struct Sums {
     columns: Option<[SignalColumn; 2]>,
@@ -477,12 +462,10 @@ impl Picker for Sums {
     }
 }
 
-/// Vary `TOLD_ROUNDS` (default 2). Divide extra instructions by extra rounds, then by 64 reports.
 #[test]
 #[ignore = "a measurement for the Numbers table, run by name"]
 fn tellings_for_the_numbers_table() {
     const WORKERS: usize = 64;
-    // `TOLD_NAMED` adds signals. With `beside`, only a scorer that skips reports resolves them.
     let rounds = std::env::var("TOLD_ROUNDS").ok();
     let rounds: usize = rounds.and_then(|rounds| rounds.parse().ok()).unwrap_or(2);
     let named_by = std::env::var("TOLD_NAMED").ok();
@@ -516,7 +499,6 @@ fn tellings_for_the_numbers_table() {
     let spec = AppliedSpec::validate_in(&document, &stages, &[]);
     let engine = InProcess::new(spec.expect("the stages hold the picker"));
     engine.set_registry(registry(WORKERS) as Arc<dyn Members>);
-    // Two snapshots, told in turn: each report's sample instant is new.
     let snapshot = |step: u64| {
         let mut stated = reports(&[step; WORKERS], 4);
         for report in stated.values_mut().filter(|_| declared) {

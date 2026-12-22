@@ -1,5 +1,3 @@
-//! Runs each cell under each of its mutants and fails when a cell still passes.
-
 use std::{
     collections::BTreeMap,
     convert::Infallible,
@@ -20,11 +18,8 @@ use crate::{
     suite::{self, Outcome, RunFolder, Settings},
 };
 
-/// How a cancellable mutant run ended.
 pub type Run<S> = suite::Run<S, Report>;
 
-/// The mutated cells to run and the selected cells that carry neither
-/// `mutants` nor `not_under` specs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plan {
     cases: Vec<MutantCase>,
@@ -42,7 +37,6 @@ impl Plan {
         self.cases.is_empty()
     }
 
-    /// Whether any mutated cell in this plan states `controller`.
     pub fn states_controller(&self) -> bool {
         self.cases.iter().any(|case| case.cell.states_controller())
     }
@@ -54,12 +48,10 @@ struct MutantCase {
     mutant: String,
     run_name: String,
     dir: PathBuf,
-    // Shared across siblings with `mutants` and `not_under` cleared.
     cell: Arc<Cell>,
     spec_text: Vec<u8>,
 }
 
-/// How one mutant of one cell ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MutantOutcome {
     pub cell: String,
@@ -67,7 +59,6 @@ pub struct MutantOutcome {
     /// Passed when an expectation failed while every send got an answer and
     /// all invariants and traces held; failed otherwise.
     pub outcome: Outcome,
-    /// The first expectation finding that killed the mutant, where killed.
     pub killed_by: Option<String>,
 }
 
@@ -77,7 +68,6 @@ impl MutantOutcome {
     }
 }
 
-/// The result of running every mutant of the selected cells.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     pub outcomes: Vec<MutantOutcome>,
@@ -95,15 +85,12 @@ impl Report {
         }
     }
 
-    /// Reports a failed run's path, or removes a passing temporary folder.
     pub fn close_run_folder(&self, out: &Path, made: Option<RunFolder>) -> Result<Option<String>> {
         let outcomes: Vec<Outcome> = self.outcomes.iter().map(|e| e.outcome.clone()).collect();
         suite::close_run_folder(out, made, &outcomes)
     }
 }
 
-/// Validates every selected cell's mutants, applies each spec patch, and lists
-/// the selected cells that carry neither `mutants` nor `not_under` specs.
 pub fn plan(cells: &[Loaded], names: &[String]) -> Result<Plan> {
     suite::known(cells, names)?;
     let (mut cases, mut unmutated) = (Vec::new(), Vec::new());
@@ -143,7 +130,6 @@ pub fn plan(cells: &[Loaded], names: &[String]) -> Result<Plan> {
     })
 }
 
-/// Plans and runs every mutant of the cells `names` select, `settings.jobs` at once.
 pub async fn run(cells: Vec<Loaded>, names: &[String], settings: Settings) -> Result<Report> {
     let planned = plan(&cells, names)?;
     match run_plan_until(cells, planned, settings, pending::<Infallible>()).await? {
@@ -162,9 +148,6 @@ pub async fn run(cells: Vec<Loaded>, names: &[String], settings: Settings) -> Re
     }
 }
 
-/// Runs a planned mutant set, stopping early when `stop` resolves. Every running
-/// mutant task is cancelled and joined so its bed kills and reaps its programs
-/// before this returns [`Run::Stopped`], carrying any teardown errors alongside.
 pub async fn run_plan_until<F, S>(
     cells: Vec<Loaded>,
     plan: Plan,
@@ -306,9 +289,6 @@ async fn run_mutant(
     result
 }
 
-/// Runs the script, expectations, invariants, and decision-origin trace on an
-/// already-started mutant bed. Counts a kill only when every send got an answer,
-/// at least one expectation fails, and all invariants and trace checks hold.
 async fn eval_mutant_on_bed(
     loaded: &Loaded,
     mutant: &str,

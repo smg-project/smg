@@ -1,5 +1,3 @@
-//! Each test records cache events separately using the controller feature's metrics crates.
-
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle, PrometheusRecorder};
 
 use super::*;
@@ -31,7 +29,6 @@ impl Series {
         })
     }
 
-    /// Restrict the search to cache events because the worker object has its own series.
     fn names_the_worker(&self) -> bool {
         let worker = format!("worker=\"{URL}\"");
         let rendered = self.handle.render();
@@ -137,7 +134,6 @@ fn a_snapshot_chunk_publishes_no_event_lag() {
     });
 }
 
-/// A gap counts the collector's replay request. A batch behind the lane cursor counts as stale.
 #[test]
 fn a_stale_batch_and_a_gap_count_under_their_own_words() {
     let series = Series::new();
@@ -251,7 +247,6 @@ impl metrics::Recorder for AsksAtItsCounter<'_> {
     }
 }
 
-/// An early recorder callback could let a feed store blocks that the reset would erase.
 #[test]
 fn a_reset_writes_its_series_last_with_the_records_let_go() {
     let f = Fixture::single(Some(BLOCK_SIZE));
@@ -260,7 +255,6 @@ fn a_reset_writes_its_series_last_with_the_records_let_go() {
         sink.admit(f.row, 0, facts(1), &wide(1, 32)),
         BatchOutcome::Applied
     );
-    // A row without its own feed record emits no reset counter even if another row has a record.
     let other = f.store.upsert(WorkerFacts {
         key: "http://b:8000".into(),
         engine: "http://b:8000".into(),
@@ -287,8 +281,6 @@ fn a_reset_writes_its_series_last_with_the_records_let_go() {
     assert_eq!(read(&recorder.ahead), 0, "the row is reset");
 }
 
-/// The reset counts under the feed's URL even if the last removal takes the record while
-/// the reset waits for the lane.
 #[test]
 fn a_reset_reads_its_record_ahead_of_the_reset() {
     let series = Series::new();
@@ -322,13 +314,11 @@ fn a_reset_reads_its_record_ahead_of_the_reset() {
                 sink.resync(row, None, ResyncReason::DataLoss);
             });
         });
-        // Look for the reset's extra reference, then for removal. Each check gets ten seconds.
         let (mut read, deadline) = (false, bound());
         while !read && std::time::Instant::now() < deadline {
             read = Arc::strong_count(&record) > holders;
             std::thread::yield_now();
         }
-        // Removal takes the record before waiting on the same lane to clear the row.
         let removal = scope.spawn(|| sink.removed(row));
         // Blocking here could hang if the reset held the feeds lock while waiting for the lane.
         let (mut taken, deadline) = (false, bound());
@@ -337,7 +327,6 @@ fn a_reset_reads_its_record_ahead_of_the_reset() {
             taken = feeds.is_some_and(|feeds| feeds.is_empty());
             std::thread::yield_now();
         }
-        // Release the lane before asserting the results so a failure cannot strand a thread.
         release.send(()).expect("the body waits");
         reset.join().expect("the reset ends");
         removal.join().expect("the removal ends");
@@ -349,7 +338,6 @@ fn a_reset_reads_its_record_ahead_of_the_reset() {
     assert_eq!(series.read("smg_kv_event_resyncs_total", lost), Some(1.0));
 }
 
-/// If the row lacks the named parent, the new chain can match from its first block.
 #[test]
 fn a_parentless_store_is_counted_for_the_worker() {
     let series = Series::new();
@@ -373,7 +361,6 @@ fn a_parentless_store_is_counted_for_the_worker() {
     });
 }
 
-/// Each matching row reports its overlap in leading blocks.
 fn first_block_holders(f: &Fixture, hash: i64) -> Vec<(WorkerId, u32)> {
     let request = [kv_index::compute_content_hash(&tokens_of(hash)).0];
     f.tables.overlaps(MODEL, &request)
@@ -409,7 +396,6 @@ fn a_parentless_store_behind_held_blocks_is_counted_and_starts_a_chain() {
     });
 }
 
-/// Both blocks use the fixture's block width.
 fn forked(hash: i64, parent: Option<i64>) -> KvBlocksStored {
     let wide = |hash: i64| KvBlock {
         block_size: 32,
@@ -422,10 +408,8 @@ fn forked(hash: i64, parent: Option<i64>) -> KvBlocksStored {
     }
 }
 
-/// Size refusals count both at the root and on a retry from the root after a missing parent.
 #[test]
 fn blocks_declined_at_a_size_cap_are_counted_for_the_worker() {
-    // The first chain extends the run. Each later chain's second block needs a table entry.
     // The table holds at most 196,608 entries.
     const CHAINS: i64 = 196_609;
     let series = Series::new();
@@ -447,7 +431,6 @@ fn blocks_declined_at_a_size_cap_are_counted_for_the_worker() {
         );
         let held = usize::try_from(CHAINS).expect("a count of chains") + 1;
         assert_eq!(f.tables.indexed_blocks(f.row, 0), held);
-        // The first block is held, and the second is declined.
         let over = batch([Data::Stored(forked(2_000_000, None))]);
         assert_eq!(sink.admit(f.row, 0, facts(2), &over), BatchOutcome::Applied);
         assert_eq!((count(stores), count(blocks)), (Some(1.0), Some(1.0)));
@@ -463,7 +446,6 @@ fn blocks_declined_at_a_size_cap_are_counted_for_the_worker() {
     });
 }
 
-/// Skip a late batch before consulting the cursor if removal released the state it captured.
 #[test]
 fn a_batch_that_holds_a_released_state_names_no_series() {
     let series = Series::new();
@@ -482,7 +464,6 @@ fn a_batch_that_holds_a_released_state_names_no_series() {
     });
 }
 
-/// With no feed record the adapter skips the batch and attributes the reset to no worker.
 #[test]
 fn a_stream_that_left_names_no_series() {
     let series = Series::new();
@@ -499,8 +480,6 @@ fn a_stream_that_left_names_no_series() {
     });
 }
 
-/// Refused replay (`OutOfRange`/`DataLoss`) and publisher restart each count the pending gap
-/// width once in `smg_kv_event_missed_batches_total` without recording an unrecovered gap outcome.
 #[test]
 fn a_refused_replay_and_restart_count_pending_gap_as_missed_once() {
     let series = Series::new();
@@ -515,7 +494,6 @@ fn a_refused_replay_and_restart_count_pending_gap_as_missed_once() {
         let rt = worker.runtime_state().expect("runtime");
         rt.init_kv_event_stats(true);
 
-        // Gap 3..6 dropped by OutOfRange resync.
         assert_eq!(
             sink.admit(f.row, 0, facts(1), &wide(1, 32)),
             BatchOutcome::Applied
@@ -544,11 +522,9 @@ fn a_refused_replay_and_restart_count_pending_gap_as_missed_once() {
         assert_eq!(totals.gaps[KvGapOutcome::UnrecoveredKept as usize], 0);
         assert_eq!(totals.gaps[KvGapOutcome::UnrecoveredCleared as usize], 0);
 
-        // A second resync with no pending gap adds nothing.
         sink.resync(f.row, None, ResyncReason::DataLoss);
         assert_eq!(rt.kv_event_totals().expect("stats").missed_batches, 3);
 
-        // Gap 3..6 dropped by publisher restart.
         assert_eq!(
             sink.admit(f.row, 0, facts(1), &wide(10, 32)),
             BatchOutcome::Applied
@@ -575,7 +551,6 @@ fn a_refused_replay_and_restart_count_pending_gap_as_missed_once() {
         );
         assert_eq!(rt.kv_event_totals().expect("stats").missed_batches, 6);
 
-        // Gap 3..5 dropped by DataLoss resync.
         assert_eq!(
             sink.admit(f.row, 0, facts(2), &wide(14, 32)),
             BatchOutcome::Applied
@@ -594,7 +569,6 @@ fn a_refused_replay_and_restart_count_pending_gap_as_missed_once() {
         );
         assert_eq!(rt.kv_event_totals().expect("stats").missed_batches, 8);
 
-        // A Snapshot resync delivers the state a pending replay would have: missed count stays 8.
         assert_eq!(
             sink.admit(f.row, 0, facts(1), &wide(16, 32)),
             BatchOutcome::Applied
@@ -613,7 +587,6 @@ fn a_refused_replay_and_restart_count_pending_gap_as_missed_once() {
         );
         assert_eq!(rt.kv_event_totals().expect("stats").missed_batches, 8);
 
-        // An abandoned snapshot resets the cursor to start from zero: missed count stays 8.
         assert_eq!(
             sink.admit(f.row, 0, facts(1), &wide(18, 32)),
             BatchOutcome::Applied
@@ -634,8 +607,6 @@ fn a_refused_replay_and_restart_count_pending_gap_as_missed_once() {
     });
 }
 
-/// A delayed stream-wide reset skips any rank row another stream has already claimed, so it
-/// neither clears the new owner's cursor nor charges the new owner's pending gap to the old worker.
 #[test]
 fn a_delayed_resync_skips_a_rank_claimed_by_another_stream() {
     use super::ranks::{rank_facts, Ranked, OTHER, UPPER};
@@ -663,7 +634,6 @@ fn a_delayed_resync_skips_a_rank_claimed_by_another_stream() {
     rt_a.init_kv_event_stats(true);
     rt_b.init_kv_event_stats(true);
 
-    // Engine A claims rank 0 and rank 1, then layout reassigns rank 1 to engine B.
     assert_eq!(
         f.sink.admit(f.lower, 0, facts(1), &wide(1, 32)),
         BatchOutcome::Applied
@@ -698,7 +668,6 @@ fn a_delayed_resync_skips_a_rank_claimed_by_another_stream() {
         });
         at_body.recv().expect("rank-0 lane lock is held");
 
-        // Engine A starts a stream-wide reset; it snapshots its rows and blocks on rank 0's lane.
         let reset = scope.spawn(|| {
             metrics::with_local_recorder(&series.recorder, || {
                 f.sink.resync(f.lower, None, ResyncReason::OutOfRange);
@@ -708,7 +677,6 @@ fn a_delayed_resync_skips_a_rank_claimed_by_another_stream() {
         // `written_by` already snapshotted both rows and `resync` is parked on rank 0's lane lock.
         assert!(within(|| cell_a0.try_lock().is_none()));
 
-        // While A is parked on rank 0, engine B claims rank 1 and opens a pending gap (3..6).
         metrics::with_local_recorder(&series.recorder, || {
             assert_eq!(
                 f.sink.admit(other, 1, facts(2), &wide(3, 32)),
@@ -737,7 +705,6 @@ fn a_delayed_resync_skips_a_rank_claimed_by_another_stream() {
     assert_eq!(cursor_b.applied, 2);
     assert!(cursor_b.replay_pending);
 
-    // Engine B's own reset still counts its 3 missed batches under B, not A.
     metrics::with_local_recorder(&series.recorder, || {
         f.sink.resync(other, None, ResyncReason::OutOfRange);
     });
@@ -749,8 +716,6 @@ fn a_delayed_resync_skips_a_rank_claimed_by_another_stream() {
     assert_eq!(rt_a.kv_event_totals().expect("stats").missed_batches, 0);
 }
 
-/// `KvAdapter::admit_under` records unrecovered kept/cleared gaps, restart and gap-cleared
-/// resyncs, missed batches, and stale batches on both the global recorder and `WorkerRuntime`.
 #[test]
 fn admit_records_unrecovered_gaps_restarts_and_stale_batches_on_runtime() {
     let series = Series::new();
@@ -765,7 +730,6 @@ fn admit_records_unrecovered_gaps_restarts_and_stale_batches_on_runtime() {
         let rt = worker.runtime_state().expect("runtime");
         rt.init_kv_event_stats(true);
 
-        // Unrecovered kept gap: 1 -> 5 (replay), then 5 again -> 3 missed, kept.
         assert_eq!(
             sink.admit(f.row, 0, facts(1), &wide(1, 32)),
             BatchOutcome::Applied
@@ -782,7 +746,6 @@ fn admit_records_unrecovered_gaps_restarts_and_stale_batches_on_runtime() {
             BatchOutcome::Applied
         );
 
-        // Unrecovered cleared gap (> 1,024 missed): 5 -> 2_000 (replay), then 2_000 -> 1_994 missed, cleared.
         assert_eq!(
             sink.admit(f.row, 0, facts(2_000), &wide(3, 32)),
             BatchOutcome::Gap {
@@ -795,7 +758,6 @@ fn admit_records_unrecovered_gaps_restarts_and_stale_batches_on_runtime() {
             BatchOutcome::Applied
         );
 
-        // Restart via clears: true.
         let clear = BatchFacts {
             clears: true,
             ..facts(10)
@@ -805,7 +767,6 @@ fn admit_records_unrecovered_gaps_restarts_and_stale_batches_on_runtime() {
             BatchOutcome::Applied
         );
 
-        // Stale duplicate.
         assert_eq!(
             sink.admit(f.row, 0, facts(10), &wide(5, 32)),
             BatchOutcome::Skipped

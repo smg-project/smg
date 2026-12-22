@@ -1,5 +1,3 @@
-//! `InProcess::place_overriding` ignores profile names on locked bindings, the default.
-
 use super::*;
 use crate::{
     document::spec::{Override, ProfileNames, SpecError},
@@ -20,7 +18,6 @@ pub(super) const DECLINED: Unplaced = Unplaced::Shed {
     side: None,
 };
 
-/// `first` and `shade` pick the first healthy worker. `turns` rotates among healthy workers.
 pub(super) fn spec(binding: &str) -> PolicySpec {
     let text = format!(
         r#"{{
@@ -37,7 +34,6 @@ pub(super) fn spec(binding: &str) -> PolicySpec {
     serde_json::from_str(&text).expect("the spec parses")
 }
 
-/// `override: allowed` requires a host that declares it passes request profile names to placement.
 pub(super) fn naming(document: &PolicySpec) -> InProcess {
     let catalog = StageRegistry::builtin().naming_profiles();
     let spec = AppliedSpec::validate_in(document, &catalog, &[]);
@@ -74,7 +70,6 @@ pub(super) fn rotates(places: &[usize]) -> bool {
     places.windows(2).all(|turn| turn[1] == (turn[0] + 1) % 4)
 }
 
-/// `turns` must rotate as a direct binding would. Plain calls consume no turns here.
 #[test]
 fn a_request_that_names_a_profile_is_decided_by_that_profile() {
     let allowed = engine(r#"{ "profile": "first", "override": "allowed" }"#);
@@ -104,7 +99,6 @@ fn a_request_that_names_a_profile_is_decided_by_that_profile() {
     );
 }
 
-/// Even with overrides allowed, a binding cannot use its shadow profile for live requests.
 #[test]
 fn a_name_the_binding_cannot_take_declines_the_request() {
     let allowed = engine(r#"{ "profile": "first", "shadow": "shade", "override": "allowed" }"#);
@@ -122,7 +116,6 @@ fn a_name_the_binding_cannot_take_declines_the_request() {
     assert_eq!(label, "turns", "a profile the binding could name");
 }
 
-/// The host judges an override against the spec with that profile bound directly.
 #[test]
 fn a_profile_the_hosts_judge_refuses_is_one_no_request_names() {
     fn refusal() -> SpecError {
@@ -156,7 +149,6 @@ fn a_profile_the_hosts_judge_refuses_is_one_no_request_names() {
     assert_eq!(refused.err(), Some(refusal()));
 }
 
-/// An empty name or the binding's own name shares the rotation with plain calls.
 #[test]
 fn a_request_that_names_no_other_profile_is_placed_as_place_places_it() {
     let bindings = [
@@ -191,7 +183,6 @@ fn a_request_that_names_no_other_profile_is_placed_as_place_places_it() {
     }
 }
 
-/// Omitting `not-overloaded` rules out the preset's single-pick path for `whole`.
 #[test]
 fn a_named_request_is_asked_first_what_its_profiles_spec_asks() {
     for own in ["whole", "turns"] {
@@ -231,7 +222,6 @@ fn a_named_request_is_asked_first_what_its_profiles_spec_asks() {
     }
 }
 
-/// Here a valid override still fails at `binding`. An invalid name fails at `PROFILE_OVERRIDE`.
 #[test]
 fn a_pair_under_a_spec_that_binds_no_pair_is_declined_whatever_it_names() {
     let engine = engine(r#"{ "profile": "first", "override": "allowed" }"#);
@@ -249,7 +239,6 @@ fn a_pair_under_a_spec_that_binds_no_pair_is_declined_whatever_it_names() {
     assert_eq!(nobody, Some(DECLINED), "a name no profile bears");
 }
 
-/// No later decision reads a single request's profile name, so it needs no number.
 #[test]
 fn a_single_request_names_a_profile_whose_name_has_no_number() {
     let allowed = spec(r#"{ "profile": "first", "override": "allowed" }"#);
@@ -260,7 +249,6 @@ fn a_single_request_names_a_profile_whose_name_has_no_number() {
     assert_eq!(placed.map(|placed| placed.profile).ok(), Some("turns"));
 }
 
-/// Both profiles use the active spec's stage objects and share pins under the binding's rule.
 #[test]
 fn a_named_profile_keeps_the_specs_stages_and_its_session_pins() {
     let engine = hosted(naming(&manual_allowed()));
@@ -429,7 +417,6 @@ fn a_spec_put_in_force_mid_call_leaves_the_profile_a_request_named() {
     });
 }
 
-/// Sampling is per thread and spec, including both plain and named requests.
 #[test]
 fn one_sample_count_runs_across_the_profiles_a_threads_requests_name() {
     let mut document = spec(r#"{ "profile": "first", "override": "allowed" }"#);
@@ -457,7 +444,6 @@ fn one_sample_count_runs_across_the_profiles_a_threads_requests_name() {
     assert_eq!(kept, every_third);
 }
 
-/// A thread reserves a run for the spec with one write to the shared lease counter.
 #[test]
 fn one_run_of_lease_ids_serves_the_profiles_a_threads_requests_name() {
     let engine = hosted(naming(&manual_allowed()));
@@ -477,7 +463,6 @@ fn one_run_of_lease_ids_serves_the_profiles_a_threads_requests_name() {
     assert_eq!(taken, LeaseId::OWN + ID_RUN, "eight ids of one run");
 }
 
-/// Overrides require inputs for all profiles. The locked binding needs only those of `first`.
 #[test]
 fn the_spec_in_force_says_what_a_named_request_reads() {
     let document = |word: Override| {
@@ -515,7 +500,6 @@ fn the_spec_in_force_says_what_a_named_request_reads() {
     assert_eq!(answers, [own; 3], "the binding's own profile alone");
 }
 
-/// Naming the binding's own profile still permits the canary draw.
 #[test]
 fn a_named_request_is_not_drawn_by_its_bindings_canary() {
     let canary = r#""canary": { "profile": "shade", "percent": 100 }"#;
@@ -538,7 +522,6 @@ fn a_named_request_is_not_drawn_by_its_bindings_canary() {
     assert!(rotates(&named), "{named:?}: the named profile takes turns");
 }
 
-/// Overriding with the canary's own profile still skips the draw and keeps the shadow.
 #[test]
 fn a_shadow_beside_a_canary_counts_every_request_the_canary_left() {
     let canary = r#""canary": { "profile": "turns", "percent": 50 }"#;
@@ -572,4 +555,360 @@ fn a_shadow_beside_a_canary_counts_every_request_the_canary_left() {
         left + 5,
         "and one a request that named its profile"
     );
+}
+
+fn delay_load_limit_spec(generation: u64, delay_ms: Option<u32>) -> PolicySpec {
+    let delay = delay_ms
+        .map(|ms| format!(r#", "sent_report_delay_ms": {ms}"#))
+        .unwrap_or_default();
+    let text = format!(
+        r#"{{
+            "apiVersion": "smg.policy/v1",
+            "generation": {generation},
+            "profiles": {{
+                "p1": {{ "filter": ["healthy"], "score": ["least-load"], "pick": "best"{delay} }},
+                "p2": {{ "filter": ["healthy"], "pick": "random" }}
+            }},
+            "admissions": {{
+                "adm": {{
+                    "share": 1.0,
+                    "load_limits": {{
+                        "single": [{{
+                            "metrics": [{{ "name": "sent.requests", "multiplier": 1.0 }}],
+                            "limit": 2.0
+                        }}]
+                    }},
+                    "scheduler": {{
+                        "mode": "enforce",
+                        "retry_after_s": {{ "min": 1, "max": 5 }},
+                        "queues": [{{ "size": 4, "timeout_ms": 100 }}]
+                    }}
+                }}
+            }},
+            "bindings": [{{
+                "match": {{ "model": "*" }},
+                "plan": "single",
+                "profile": "p1",
+                "admission": "adm",
+                "override": "allowed"
+            }}]
+        }}"#
+    );
+    serde_json::from_str(&text).expect("the spec parses")
+}
+
+fn delay_load_limit_catalog() -> StageRegistry {
+    StageRegistry::builtin()
+        .naming_profiles()
+        .holding_requests()
+        .counting_worker_load()
+        .stating_hosts()
+}
+
+fn admission_used(engine: &InProcess) -> Vec<f64> {
+    let mut used = Vec::new();
+    engine.admission_load_limits(|row| used.push(row.used));
+    used
+}
+
+#[test]
+fn a_named_profile_is_kept_when_the_binding_profile_sets_sent_report_delay_ms_under_a_load_limit() {
+    use crate::tracking::lease::TransportClass;
+
+    let catalog = delay_load_limit_catalog();
+    let document = delay_load_limit_spec(1, Some(100));
+
+    let mut inspected =
+        AppliedSpec::validate_in(&document, &catalog, &[]).expect("the spec validates");
+    let named = inspected.take_named();
+    let names: Vec<&str> = named.iter().map(|entry| entry.name.as_ref()).collect();
+    assert_eq!(names, ["p1", "p2"]);
+    let p2_spec = named
+        .iter()
+        .find(|entry| entry.name.as_ref() == "p2")
+        .and_then(|entry| entry.spec.as_ref())
+        .expect("override p2 has its own variant spec");
+    assert!(
+        Arc::ptr_eq(
+            p2_spec.engine().admitted().expect("variant admission"),
+            inspected.engine().admitted().expect("base admission"),
+        ),
+        "override shares the base generation's admission"
+    );
+    let base_credits = &inspected.engine().sent_credits;
+    let variant_credits = &p2_spec.engine().sent_credits;
+    assert_eq!(variant_credits.len(), base_credits.len());
+    assert!(
+        variant_credits
+            .iter()
+            .zip(base_credits)
+            .all(|(variant, base)| Arc::ptr_eq(variant, base)),
+        "override shares the base generation's dispatch counters"
+    );
+
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("the spec validates");
+    let engine = hosted(InProcess::new(applied));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let req = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+
+    let mut p1 = engine
+        .place_overriding(&req, b"p1")
+        .expect("base profile p1 places");
+    assert_eq!(p1.profile, "p1");
+    p1.sent(Side::Single);
+    assert_eq!(admission_used(engine), [1.0]);
+
+    let mut p2 = engine
+        .place_overriding(&req, b"p2")
+        .expect("valid override p2 places");
+    assert_eq!(p2.profile, "p2");
+    p2.sent(Side::Single);
+    assert_eq!(admission_used(engine), [2.0]);
+
+    assert_eq!(
+        engine.place_overriding(&req, b"nobody").err(),
+        Some(DECLINED)
+    );
+
+    p1.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(p1);
+    p2.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(p2);
+    engine.admitted_swept(Instant::now());
+    assert_eq!(admission_used(engine), [0.0]);
+}
+
+#[test]
+fn a_named_profile_survives_hot_reload_raising_sent_report_delay_ms_under_a_load_limit() {
+    use crate::tracking::lease::TransportClass;
+
+    let catalog = delay_load_limit_catalog();
+    let gen1 = AppliedSpec::validate_in(&delay_load_limit_spec(1, None), &catalog, &[])
+        .expect("gen 1 validates");
+    let engine = hosted(InProcess::new(gen1));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let req = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+
+    let mut first = engine
+        .place_overriding(&req, b"p2")
+        .expect("gen 1 override p2 places");
+    first.sent(Side::Single);
+    assert_eq!(admission_used(engine), [1.0]);
+
+    let gen2 = AppliedSpec::validate_in(&delay_load_limit_spec(2, Some(100)), &catalog, &[])
+        .expect("gen 2 validates");
+    engine.apply(gen2).expect("gen 2 applies");
+
+    let mut second = engine
+        .place_overriding(&req, b"p2")
+        .expect("gen 2 override p2 places after raising sent_report_delay_ms");
+    assert_eq!(second.profile, "p2");
+    second.sent(Side::Single);
+    engine.admitted_swept(Instant::now());
+    assert_eq!(admission_used(engine), [2.0]);
+
+    first.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(first);
+    second.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(second);
+    engine.admitted_swept(Instant::now());
+    assert_eq!(admission_used(engine), [0.0]);
+}
+
+fn load_limit_only_sent_timing_spec(
+    generation: u64,
+    ttl_ms: Option<u32>,
+    delay_ms: Option<u32>,
+    scheduled: bool,
+) -> PolicySpec {
+    use std::fmt::Write as _;
+
+    let mut extra = String::new();
+    if let Some(ms) = ttl_ms {
+        let _ = write!(extra, r#", "sent_ttl_ms": {ms}"#);
+    }
+    if let Some(ms) = delay_ms {
+        let _ = write!(extra, r#", "sent_report_delay_ms": {ms}"#);
+    }
+    let scheduler = if scheduled {
+        r#", "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 5 },
+            "queues": [{ "size": 4, "timeout_ms": 100 }]
+        }"#
+    } else {
+        ""
+    };
+    let text = format!(
+        r#"{{
+            "apiVersion": "smg.policy/v1",
+            "generation": {generation},
+            "profiles": {{
+                "p1": {{ "filter": ["healthy"], "pick": "random"{extra} }},
+                "p2": {{ "filter": ["healthy"], "pick": "random" }}
+            }},
+            "admissions": {{
+                "adm": {{
+                    "share": 1.0,
+                    "load_limits": {{
+                        "single": [{{
+                            "metrics": [{{ "name": "sent.requests", "multiplier": 1.0 }}],
+                            "limit": 2.0
+                        }}]
+                    }}{scheduler}
+                }}
+            }},
+            "bindings": [{{
+                "match": {{ "model": "*" }},
+                "plan": "single",
+                "profile": "p1",
+                "admission": "adm",
+                "override": "allowed"
+            }}]
+        }}"#
+    );
+    serde_json::from_str(&text).expect("the spec parses")
+}
+
+#[test]
+fn a_named_profile_is_kept_when_only_a_load_limit_justifies_sent_timing() {
+    use crate::{
+        document::spec::{ProfileSpec, SpecError},
+        tracking::lease::TransportClass,
+    };
+
+    let catalog = delay_load_limit_catalog();
+    for (ttl_ms, delay_ms, scheduled) in [
+        (None, Some(100), true),
+        (Some(5_000), None, true),
+        (Some(5_000), Some(100), true),
+        (None, Some(100), false),
+        (Some(5_000), None, false),
+    ] {
+        let document = load_limit_only_sent_timing_spec(1, ttl_ms, delay_ms, scheduled);
+
+        let mut inspected =
+            AppliedSpec::validate_in(&document, &catalog, &[]).expect("the spec validates");
+        let named = inspected.take_named();
+        let names: Vec<&str> = named.iter().map(|entry| entry.name.as_ref()).collect();
+        assert_eq!(names, ["p1", "p2"]);
+        let p2_spec = named
+            .iter()
+            .find(|entry| entry.name.as_ref() == "p2")
+            .and_then(|entry| entry.spec.as_ref())
+            .expect("override p2 has its own variant spec");
+        assert!(Arc::ptr_eq(
+            p2_spec.engine().admitted().expect("variant admission"),
+            inspected.engine().admitted().expect("base admission"),
+        ));
+        let base_credits = &inspected.engine().sent_credits;
+        let variant_credits = &p2_spec.engine().sent_credits;
+        assert_eq!(variant_credits.len(), base_credits.len());
+        assert!(variant_credits
+            .iter()
+            .zip(base_credits)
+            .all(|(variant, base)| Arc::ptr_eq(variant, base)));
+
+        let applied =
+            AppliedSpec::validate_in(&document, &catalog, &[]).expect("the spec validates");
+        let engine = hosted(InProcess::new(applied));
+        let list = pool(1);
+        let members = PublishedList::new(Arc::clone(&list));
+        let req = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+
+        let mut p1 = engine
+            .place_overriding(&req, b"p1")
+            .expect("base profile p1 places");
+        assert_eq!(p1.profile, "p1");
+        p1.sent(Side::Single);
+        assert_eq!(admission_used(engine), [1.0]);
+
+        let mut p2 = engine
+            .place_overriding(&req, b"p2")
+            .expect("valid override p2 places");
+        assert_eq!(p2.profile, "p2");
+        p2.sent(Side::Single);
+        assert_eq!(admission_used(engine), [2.0]);
+
+        assert_eq!(
+            engine.place_overriding(&req, b"nobody").err(),
+            Some(DECLINED)
+        );
+
+        p1.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+        drop(p1);
+        p2.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+        drop(p2);
+        engine.admitted_swept(Instant::now());
+        let expected_used = if ttl_ms.is_some() { [2.0] } else { [0.0] };
+        assert_eq!(admission_used(engine), expected_used);
+    }
+
+    for (field, set_timing) in [
+        (
+            "profiles.p2.sent_report_delay_ms",
+            (|p: &mut ProfileSpec| p.sent_report_delay_ms = Some(100)) as fn(&mut ProfileSpec),
+        ),
+        (
+            "profiles.p2.sent_ttl_ms",
+            (|p: &mut ProfileSpec| p.sent_ttl_ms = Some(5_000)) as fn(&mut ProfileSpec),
+        ),
+    ] {
+        let mut invalid = load_limit_only_sent_timing_spec(1, None, Some(100), true);
+        set_timing(invalid.profiles.get_mut("p2").expect("p2 profile"));
+        let err = AppliedSpec::validate_in(&invalid, &catalog, &[])
+            .expect_err("unbound p2 sent timing must still be refused");
+        assert!(
+            matches!(err, SpecError::BadField { ref path, .. } if path == field),
+            "expected BadField on {field}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn a_named_profile_survives_hot_reload_adding_sent_timing_for_a_load_limit_alone() {
+    use crate::tracking::lease::TransportClass;
+
+    let catalog = delay_load_limit_catalog();
+    let gen1 = AppliedSpec::validate_in(
+        &load_limit_only_sent_timing_spec(1, None, None, true),
+        &catalog,
+        &[],
+    )
+    .expect("gen 1 validates");
+    let engine = hosted(InProcess::new(gen1));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let req = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+
+    let mut first = engine
+        .place_overriding(&req, b"p2")
+        .expect("gen 1 override p2 places");
+    first.sent(Side::Single);
+    assert_eq!(admission_used(engine), [1.0]);
+
+    let gen2 = AppliedSpec::validate_in(
+        &load_limit_only_sent_timing_spec(2, None, Some(100), true),
+        &catalog,
+        &[],
+    )
+    .expect("gen 2 validates");
+    engine.apply(gen2).expect("gen 2 applies");
+
+    let mut second = engine
+        .place_overriding(&req, b"p2")
+        .expect("gen 2 override p2 places after adding sent_report_delay_ms");
+    assert_eq!(second.profile, "p2");
+    second.sent(Side::Single);
+    engine.admitted_swept(Instant::now());
+    assert_eq!(admission_used(engine), [2.0]);
+
+    first.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(first);
+    second.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(second);
+    engine.admitted_swept(Instant::now());
+    assert_eq!(admission_used(engine), [0.0]);
 }

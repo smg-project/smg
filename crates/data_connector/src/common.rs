@@ -20,8 +20,6 @@ pub(super) const RESPONSE_COLUMNS: &[&str] = &[
     "tenant",
 ];
 
-/// Build the response SELECT prefix at construction to avoid formatting it per query.
-/// Exclude skipped columns and write-only extras.
 pub(super) fn build_response_select_base(schema: &SchemaConfig) -> String {
     let s = &schema.responses;
     let table = s.qualified_table(schema.owner.as_deref());
@@ -45,14 +43,12 @@ pub(super) fn extra_column_defs(tc: &TableConfig) -> Vec<String> {
         .collect()
 }
 
-/// Get extra column names sorted alphabetically for deterministic SQL generation.
 pub(super) fn sorted_extra_column_names(tc: &TableConfig) -> Vec<&str> {
     let mut names: Vec<&str> = tc.extra_columns.keys().map(String::as_str).collect();
     names.sort_unstable();
     names
 }
 
-/// Bind hook values and defaults as text, leaving strings unquoted.
 pub(super) fn value_to_sql_string(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -60,8 +56,6 @@ pub(super) fn value_to_sql_string(v: &Value) -> String {
     }
 }
 
-/// For each configured extra in name order, take the first non-null value from the hook
-/// or schema default, or `None` if neither supplies one.
 pub(super) fn resolve_extra_column_values<'a>(
     tc: &'a TableConfig,
     hook_extra: &ExtraColumns,
