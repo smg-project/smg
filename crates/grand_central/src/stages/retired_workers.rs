@@ -136,66 +136,49 @@ fn bit_set(words: &[u64], pos: u32) -> bool {
         .is_some_and(|&w| (w >> (pos & 63)) & 1 != 0)
 }
 
-#[derive(Debug)]
-struct EligibleWindow {
-    expired_max: Option<Instant>,
-    live_min: Option<Instant>,
-    rows: Box<[u32]>,
+fn eligible_rows(words: &[u64], len: u32, retired: usize) -> Box<[u32]> {
+    #[cfg(test)]
+    tests::record_window_build();
+    let mut rows = Vec::with_capacity((len as usize).saturating_sub(retired));
+    for (wi, &word) in words.iter().enumerate() {
+        let base = (wi as u32) << 6;
+        let rem = len.saturating_sub(base);
+        if rem == 0 {
+            break;
+        }
+        let valid = if rem >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << rem) - 1
+        };
+        let mut free = (!word) & valid;
+        while free != 0 {
+            rows.push(base + free.trailing_zeros());
+            free &= free - 1;
+        }
+    }
+    rows.into_boxed_slice()
 }
 
-impl EligibleWindow {
-    #[inline(always)]
-    fn valid_at(&self, now: Instant) -> bool {
-        self.expired_max.is_none_or(|at| !is_live(at, now))
-            && self.live_min.is_none_or(|at| is_live(at, now))
-    }
+#[derive(Debug)]
+struct EligibleWindow {
+    words: Box<[u64]>,
+    rows: Box<[u32]>,
 }
 
 #[derive(Debug)]
 struct MixedAge {
-    times: Box<[Instant]>,
-    cached: ArcSwapOption<EligibleWindow>,
-    refresh_lock: Mutex<()>,
+    /// Distinct retirement timestamps strictly between `oldest` and `newest`, sorted ascending.
+    boundaries: Box<[Instant]>,
+    /// Precomputed immutable expiry windows, one per expired prefix `oldest..=at` with `at < newest`.
+    windows: Box<[EligibleWindow]>,
 }
 
 impl MixedAge {
-    #[cold]
-    #[inline(never)]
-    fn refresh(&self, words: &[u64], now: Instant) -> Arc<EligibleWindow> {
-        let _guard = self.refresh_lock.lock();
-        let current = self.cached.load_full();
-        if let Some(win) = current.as_ref().filter(|w| w.valid_at(now)) {
-            return Arc::clone(win);
-        }
-        let mut rows = Vec::with_capacity(self.times.len());
-        let (mut expired_max, mut live_min): (Option<Instant>, Option<Instant>) = (None, None);
-        for (pos, &at) in self.times.iter().enumerate() {
-            let pos = pos as u32;
-            if !bit_set(words, pos) {
-                rows.push(pos);
-                continue;
-            }
-            #[cfg(test)]
-            tests::record_time_read();
-            if is_live(at, now) {
-                live_min = Some(live_min.map_or(at, |m| m.min(at)));
-            } else {
-                expired_max = Some(expired_max.map_or(at, |m| m.max(at)));
-                rows.push(pos);
-            }
-        }
-        let next = Arc::new(EligibleWindow {
-            expired_max,
-            live_min,
-            rows: rows.into_boxed_slice(),
-        });
-        if current
-            .as_deref()
-            .is_none_or(|cur| cur.expired_max <= next.expired_max)
-        {
-            self.cached.store(Some(Arc::clone(&next)));
-        }
-        next
+    #[inline]
+    fn window_at(&self, now: Instant) -> &EligibleWindow {
+        let idx = self.boundaries.partition_point(|&at| !is_live(at, now));
+        &self.windows[idx]
     }
 }
 
@@ -228,38 +211,60 @@ impl PoolMask {
             entries.sort_unstable_by_key(|&(pos, _, _)| pos);
             return Some(Self::Few(entries.into()));
         }
-        let (&_, &(_, first_at)) = hits.iter().next()?;
         let mut words = vec![0u64; (len as usize).div_ceil(64)];
-        let (mut oldest, mut newest) = (first_at, first_at);
+        let mut bounds: Option<(Instant, Instant)> = None;
+        let mut set_count = 0usize;
         for (&pos, &(_, at)) in hits {
-            oldest = oldest.min(at);
-            newest = newest.max(at);
-            if pos < len {
-                words[(pos >> 6) as usize] |= 1u64 << (pos & 63);
+            if pos >= len {
+                continue;
             }
+            words[(pos >> 6) as usize] |= 1u64 << (pos & 63);
+            set_count += 1;
+            bounds = Some(match bounds {
+                Some((lo, hi)) => (lo.min(at), hi.max(at)),
+                None => (at, at),
+            });
         }
-        let mut eligible = Vec::with_capacity((len as usize).saturating_sub(n));
-        for pos in 0..len {
-            if !bit_set(&words, pos) {
-                eligible.push(pos);
-            }
-        }
+        let (oldest, newest) = bounds?;
+        let eligible: Arc<[u32]> = eligible_rows(&words, len, set_count).into();
         let mixed = (oldest < newest).then(|| {
-            let mut times = vec![oldest; len as usize];
-            for (&pos, &(_, at)) in hits {
-                if let Some(slot) = times.get_mut(pos as usize) {
-                    *slot = at;
+            let mut by_time: Vec<(Instant, u32)> = hits
+                .iter()
+                .filter_map(|(&pos, &(_, at))| (pos < len).then_some((at, pos)))
+                .collect();
+            by_time.sort_unstable();
+            let mut cur_words = words.clone();
+            let mut live_count = by_time.len();
+            let mut boundaries = Vec::new();
+            let mut windows = Vec::new();
+            let mut i = 0usize;
+            while i < by_time.len() {
+                let at = by_time[i].0;
+                if at == newest {
+                    break;
                 }
+                if at > oldest {
+                    boundaries.push(at);
+                }
+                while i < by_time.len() && by_time[i].0 == at {
+                    let pos = by_time[i].1;
+                    cur_words[(pos >> 6) as usize] &= !(1u64 << (pos & 63));
+                    live_count -= 1;
+                    i += 1;
+                }
+                windows.push(EligibleWindow {
+                    words: cur_words.clone().into_boxed_slice(),
+                    rows: eligible_rows(&cur_words, len, live_count),
+                });
             }
             Arc::new(MixedAge {
-                times: times.into_boxed_slice(),
-                cached: ArcSwapOption::empty(),
-                refresh_lock: Mutex::new(()),
+                boundaries: boundaries.into_boxed_slice(),
+                windows: windows.into_boxed_slice(),
             })
         });
         Some(Self::Bits {
             words: words.into(),
-            eligible: eligible.into(),
+            eligible,
             mixed,
             oldest,
             newest,
@@ -459,38 +464,21 @@ impl RetiredFence {
 pub(crate) struct BitsMask<'a> {
     words: &'a [u64],
     eligible: &'a [u32],
-    aged: Option<(&'a MixedAge, Instant)>,
 }
 
-impl BitsMask<'_> {
+impl<'a> BitsMask<'a> {
     #[inline(always)]
     pub(crate) fn contains(self, pos: u32) -> bool {
-        if !bit_set(self.words, pos) {
-            return false;
-        }
-        let Some((mixed, now)) = self.aged else {
-            return true;
-        };
         #[cfg(test)]
-        tests::record_time_read();
-        mixed
-            .times
-            .get(pos as usize)
-            .is_some_and(|&at| is_live(at, now))
+        tests::record_bit_check();
+        bit_set(self.words, pos)
     }
 
-    #[inline]
-    pub(crate) fn with_eligible(self, f: impl FnOnce(&[u32])) {
-        let Some((mixed, now)) = self.aged else {
-            return f(self.eligible);
-        };
-        let guard = mixed.cached.load();
-        if let Some(win) = guard.as_deref().filter(|w| w.valid_at(now)) {
-            return f(&win.rows);
-        }
-        drop(guard);
-        let win = mixed.refresh(self.words, now);
-        f(&win.rows);
+    #[inline(always)]
+    pub(crate) fn eligible(self) -> &'a [u32] {
+        #[cfg(test)]
+        tests::record_eligible_read();
+        self.eligible
     }
 }
 
@@ -523,7 +511,7 @@ impl LiveFence {
         count: &mut usize,
     ) -> ResolveOutcome<'a> {
         let cap = hits.len();
-        let live_at = |at: Instant| self.1.saturating_duration_since(at) < RETIRED_WORKER_TTL;
+        let live_at = |at: Instant| is_live(at, self.1);
         let mut push_hit = |pos: u32, id: WorkerId, at: Instant| -> bool {
             if !live_at(at) {
                 return true;
@@ -578,18 +566,17 @@ impl LiveFence {
                 } => {
                     if rows.len() != places.len() {
                         ResolveOutcome::Scan
-                    } else if live_at(*newest) {
-                        let aged = mixed
-                            .as_deref()
-                            .filter(|_| !live_at(*oldest))
-                            .map(|m| (m, self.1));
-                        ResolveOutcome::Bits(BitsMask {
-                            words,
-                            eligible,
-                            aged,
-                        })
-                    } else {
+                    } else if !live_at(*newest) {
                         ResolveOutcome::Hits
+                    } else {
+                        let (words, eligible): (&[u64], &[u32]) = match mixed.as_deref() {
+                            Some(mixed) if !live_at(*oldest) => {
+                                let win = mixed.window_at(self.1);
+                                (&win.words, &win.rows)
+                            }
+                            _ => (words, eligible),
+                        };
+                        ResolveOutcome::Bits(BitsMask { words, eligible })
                     }
                 }
             };

@@ -3024,7 +3024,7 @@ fn mixed_age_bits_mask_resolves_retired_workers_with_zero_probes() {
     use crate::{
         engine::{framework::PairPools, view::Role},
         stages::retired_workers::{
-            tests::{take_probes, take_time_reads},
+            tests::{take_probes, take_window_builds},
             PoolPlaces, ResolveOutcome,
         },
     };
@@ -3173,7 +3173,7 @@ fn mixed_age_bits_mask_resolves_retired_workers_with_zero_probes() {
             ..RequestFacts::default()
         };
         let _ = take_probes();
-        let _ = take_time_reads();
+        let _ = take_window_builds();
         let decision = engine.decide(
             &req,
             &pool12,
@@ -3186,13 +3186,11 @@ fn mixed_age_bits_mask_resolves_retired_workers_with_zero_probes() {
             0,
             "mixed-age Bits seed_plain must make zero fenced.get probes"
         );
-        if seed > 1 {
-            assert_eq!(
-                take_time_reads(),
-                0,
-                "mixed-age Bits seed_plain must reuse cached eligible rows without per-candidate timestamp reads"
-            );
-        }
+        assert_eq!(
+            take_window_builds(),
+            0,
+            "mixed-age Bits seed_plain must reuse precomputed expiry windows with zero rebuilds even on the first decision"
+        );
         let pick = decision
             .pick()
             .expect("expired retired workers must be pickable");

@@ -1071,7 +1071,8 @@ fn mixed_age_bits_seed_plain_caches_eligible_rows_across_expiry_boundaries() {
     use std::time::Instant;
 
     use crate::stages::retired_workers::{
-        tests::take_time_reads, PoolPlaces, RetiredFence, RETIRED_WORKER_TTL,
+        tests::{take_bit_checks, take_eligible_reads, take_window_builds},
+        PoolPlaces, RetiredFence, RETIRED_WORKER_TTL,
     };
 
     let rows: Vec<Candidate> = (0..16).map(|i| candidate(i, i + 1)).collect();
@@ -1086,6 +1087,7 @@ fn mixed_age_bits_seed_plain_caches_eligible_rows_across_expiry_boundaries() {
     let t1 = t0 + Duration::from_secs(3);
     let t2 = t0 + Duration::from_secs(6);
     let t3 = t0 + Duration::from_secs(8);
+    let _ = take_window_builds();
     fence.edit(true, |w| {
         for r in &rows[0..4] {
             w.retire(r.id, t0);
@@ -1098,6 +1100,11 @@ fn mixed_age_bits_seed_plain_caches_eligible_rows_across_expiry_boundaries() {
         }
         w.retire(WorkerId(999_999), t3);
     });
+    assert_eq!(
+        take_window_builds(),
+        6,
+        "membership write precomputes base + 2 expiry windows for each of the two registered pools"
+    );
 
     let active_of = |live| {
         let mut active = ActiveFences::default();
@@ -1109,6 +1116,11 @@ fn mixed_age_bits_seed_plain_caches_eligible_rows_across_expiry_boundaries() {
                    pool_places: &PoolPlaces,
                    pool_rows: &[Candidate]|
      -> (Option<&'static str>, Vec<u32>, usize) {
+        let _ = (
+            take_window_builds(),
+            take_bit_checks(),
+            take_eligible_reads(),
+        );
         let live = fence
             .load_live_with(|| {}, || at)
             .expect("fence remains live");
@@ -1116,34 +1128,39 @@ fn mixed_age_bits_seed_plain_caches_eligible_rows_across_expiry_boundaries() {
         let retired = active.resolve(Some(pool_places), pool_rows);
         assert!(retired.seeds_omitted(), "expected precomputed Bits mask");
         let mut buf = Buffers::default();
-        let _ = take_time_reads();
         let veto = retired.seed_plain(pool_rows.len() as u32, &mut buf);
-        (veto, buf.kept, take_time_reads())
+        assert_eq!(
+            take_bit_checks(),
+            0,
+            "seed_plain must copy eligible rows without bit scans"
+        );
+        assert_eq!(
+            take_eligible_reads(),
+            1,
+            "seed_plain must read precomputed eligible slice"
+        );
+        (veto, buf.kept, take_window_builds())
     };
 
-    // Wave 0 (all 12 pool retirements live): precomputed on membership write, zero time reads.
-    let (veto, kept, reads) = seed_at(t3, &places, &rows);
+    // Wave 0 (all 12 pool retirements live): precomputed on membership write, zero rebuilds.
+    let (veto, kept, builds) = seed_at(t3, &places, &rows);
     assert_eq!(veto, None);
     assert_eq!(kept, vec![12, 13, 14, 15]);
     assert_eq!(
-        reads, 0,
-        "all-live Bits seed_plain must read zero timestamps"
+        builds, 0,
+        "all-live Bits seed_plain must perform zero rebuilds"
     );
 
-    // Wave 0 on 12-row all-retired pool empties cleanly with zero time reads.
-    let (veto, kept, reads) = seed_at(t3, &places12, &rows12);
+    // Wave 0 on 12-row all-retired pool empties cleanly with zero rebuilds.
+    let (veto, kept, builds) = seed_at(t3, &places12, &rows12);
     assert_eq!(veto, Some("consistent_hashing"));
     assert!(kept.is_empty());
-    assert_eq!(reads, 0);
+    assert_eq!(builds, 0);
 
-    // Wave 1 (0..4 expired, 4..12 live): first call refreshes once; repeated calls read 0 timestamps.
+    // Wave 1 (0..4 expired, 4..12 live): zero rebuilds on first and repeated requests.
     let w1_expected = vec![0, 1, 2, 3, 12, 13, 14, 15];
-    let (veto, kept, _) = seed_at(t0 + RETIRED_WORKER_TTL, &places, &rows);
-    assert_eq!(veto, None);
-    assert_eq!(kept, w1_expected);
-
-    for delta_ms in [50, 250, 500] {
-        let (veto, kept, reads) = seed_at(
+    for delta_ms in [0, 50, 250, 500] {
+        let (veto, kept, builds) = seed_at(
             t0 + RETIRED_WORKER_TTL + Duration::from_millis(delta_ms),
             &places,
             &rows,
@@ -1151,93 +1168,104 @@ fn mixed_age_bits_seed_plain_caches_eligible_rows_across_expiry_boundaries() {
         assert_eq!(veto, None);
         assert_eq!(kept, w1_expected);
         assert_eq!(
-            reads, 0,
-            "cached mixed-age seed_plain must read zero timestamps on repeated requests"
+            builds, 0,
+            "mixed-age Wave 1 seed_plain (+{delta_ms}ms) must perform zero rebuilds"
         );
     }
 
-    // Concurrent readers in Wave 1 share the cached slice with zero timestamp reads.
+    // Concurrent readers across Wave 1 and Wave 2 share immutable windows with zero rebuilds.
+    let w2_expected = vec![0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15];
     std::thread::scope(|s| {
-        for i in 0..4u64 {
+        for i in 0..8u64 {
             let fence = Arc::clone(&fence);
             let places = &places;
             let rows = &rows;
-            let expected = &w1_expected;
+            let expected = if i % 2 == 0 {
+                &w1_expected
+            } else {
+                &w2_expected
+            };
+            let base = if i % 2 == 0 { t0 } else { t1 };
             s.spawn(move || {
-                let at = t0 + RETIRED_WORKER_TTL + Duration::from_millis(100 + i * 10);
+                let at = base + RETIRED_WORKER_TTL + Duration::from_millis(100 + i * 10);
+                let _ = take_window_builds();
                 let live = fence.load_live_with(|| {}, || at).expect("live");
                 let active = active_of(live);
                 let retired = active.resolve(Some(places), rows);
                 let mut buf = Buffers::default();
-                let _ = take_time_reads();
                 assert_eq!(retired.seed_plain(rows.len() as u32, &mut buf), None);
                 assert_eq!(&buf.kept, expected);
-                assert_eq!(take_time_reads(), 0);
+                assert_eq!(take_window_builds(), 0);
             });
         }
     });
 
-    // Large prune (> INDEX_CAP) in Wave 1 reuses cached eligible rows with zero timestamp reads,
-    // while bounded contains still validates exact per-row TTL.
+    // Large prune (> INDEX_CAP) in Wave 1 uses the expiry-adjusted bitmap with zero rebuilds.
     {
         let at = t0 + RETIRED_WORKER_TTL + Duration::from_millis(200);
+        let _ = (
+            take_window_builds(),
+            take_bit_checks(),
+            take_eligible_reads(),
+        );
         let live = fence.load_live_with(|| {}, || at).expect("live");
         let active = active_of(live);
         let retired = active.resolve(Some(&places), &rows);
         let mut buf = Buffers::default();
         buf.keep_rows(0..rows.len() as u32);
-        let _ = take_time_reads();
         assert_eq!(retired.prune(&rows, &mut buf), None);
         assert_eq!(buf.kept, w1_expected);
-        assert_eq!(
-            take_time_reads(),
-            0,
-            "large mixed-age prune must reuse cached eligible rows with zero timestamp reads"
-        );
+        assert_eq!(take_window_builds(), 0);
+        assert_eq!(take_eligible_reads(), 0);
+        assert_eq!(take_bit_checks(), rows.len());
         for (i, row) in rows.iter().enumerate() {
             assert_eq!(retired.contains_row(row), (4..12).contains(&i));
         }
     }
 
-    // Wave 1 on 12-row pool: refreshes to 0..4, then repeats with zero timestamp reads.
-    let (veto, kept, _) = seed_at(t0 + RETIRED_WORKER_TTL, &places12, &rows12);
-    assert_eq!(veto, None);
-    assert_eq!(kept, vec![0, 1, 2, 3]);
-    let (veto, kept, reads) = seed_at(
-        t0 + RETIRED_WORKER_TTL + Duration::from_millis(50),
-        &places12,
-        &rows12,
-    );
-    assert_eq!(veto, None);
-    assert_eq!(kept, vec![0, 1, 2, 3]);
-    assert_eq!(reads, 0);
+    // Wave 1 on 12-row pool: zero rebuilds on first and repeated reads.
+    for delta_ms in [0, 50] {
+        let (veto, kept, builds) = seed_at(
+            t0 + RETIRED_WORKER_TTL + Duration::from_millis(delta_ms),
+            &places12,
+            &rows12,
+        );
+        assert_eq!(veto, None);
+        assert_eq!(kept, vec![0, 1, 2, 3]);
+        assert_eq!(builds, 0);
+    }
 
-    // Wave 2 (0..8 expired, 8..12 live): refreshes across expiry boundary, then reads 0 timestamps.
-    let w2_expected = vec![0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15];
-    let (veto, kept, _) = seed_at(t1 + RETIRED_WORKER_TTL, &places, &rows);
-    assert_eq!(veto, None);
-    assert_eq!(kept, w2_expected);
-    let (veto, kept, reads) = seed_at(
-        t1 + RETIRED_WORKER_TTL + Duration::from_millis(100),
-        &places,
-        &rows,
-    );
-    assert_eq!(veto, None);
-    assert_eq!(kept, w2_expected);
-    assert_eq!(
-        reads, 0,
-        "cached Wave 2 seed_plain must read zero timestamps"
-    );
+    // Wave 2 (0..8 expired, 8..12 live): zero rebuilds on first and repeated reads.
+    for delta_ms in [0, 100] {
+        let (veto, kept, builds) = seed_at(
+            t1 + RETIRED_WORKER_TTL + Duration::from_millis(delta_ms),
+            &places,
+            &rows,
+        );
+        assert_eq!(veto, None);
+        assert_eq!(kept, w2_expected);
+        assert_eq!(
+            builds, 0,
+            "Wave 2 seed_plain (+{delta_ms}ms) must perform zero rebuilds"
+        );
+    }
 
-    // Out-of-order earlier timestamp still returns exact Wave 1 rows without clobbering Wave 2 cache.
-    let (veto, kept, _) = seed_at(
-        t0 + RETIRED_WORKER_TTL + Duration::from_millis(300),
-        &places,
-        &rows,
-    );
-    assert_eq!(veto, None);
-    assert_eq!(kept, w1_expected);
-    let (veto, kept, reads) = seed_at(
+    // Repeated out-of-order delayed Wave 1 reads after Wave 2 perform zero rebuilds and never
+    // perturb Wave 2 reads.
+    for delta_ms in [300, 350] {
+        let (veto, kept, builds) = seed_at(
+            t0 + RETIRED_WORKER_TTL + Duration::from_millis(delta_ms),
+            &places,
+            &rows,
+        );
+        assert_eq!(veto, None);
+        assert_eq!(kept, w1_expected);
+        assert_eq!(
+            builds, 0,
+            "delayed Wave 1 read (+{delta_ms}ms) must not rebuild expiry window"
+        );
+    }
+    let (veto, kept, builds) = seed_at(
         t1 + RETIRED_WORKER_TTL + Duration::from_millis(200),
         &places,
         &rows,
@@ -1245,16 +1273,146 @@ fn mixed_age_bits_seed_plain_caches_eligible_rows_across_expiry_boundaries() {
     assert_eq!(veto, None);
     assert_eq!(kept, w2_expected);
     assert_eq!(
-        reads, 0,
-        "earlier out-of-order timestamp must not evict cached newer expiry window"
+        builds, 0,
+        "earlier out-of-order timestamp must not affect newer expiry window"
     );
 
     // Wave 3 (all 12 pool retirements expired while t3 keeps fence live): resolves to None.
+    let _ = take_window_builds();
     let live = fence
         .load_live_with(|| {}, || t2 + RETIRED_WORKER_TTL)
         .expect("unrelated t3 retirement keeps fence live");
     let active = active_of(live);
-    let _ = take_time_reads();
     assert!(active.resolve(Some(&places), &rows).is_empty());
-    assert_eq!(take_time_reads(), 0);
+    assert_eq!(take_window_builds(), 0);
+}
+
+#[test]
+fn bits_prune_with_nine_held_places_examines_only_held_positions() {
+    use std::time::Instant;
+
+    use crate::stages::retired_workers::{
+        tests::{take_bit_checks, take_eligible_reads, take_probes, take_window_builds},
+        PoolPlaces, RetiredFence, RETIRED_WORKER_TTL,
+    };
+
+    let rows: Vec<Candidate> = (0..1024).map(|i| candidate(i, i + 1)).collect();
+    let places = PoolPlaces::of_candidates(&rows);
+    let fence = Arc::new(RetiredFence::default());
+    fence.register_pool(&places);
+
+    let active_of = |live| {
+        let mut active = ActiveFences::default();
+        active.0 = Some(("consistent_hashing", live));
+        active
+    };
+
+    let t0 = Instant::now();
+    // Unaged: 9 simultaneous retirements at positions 0..9, 9 held places at the tail 1015..1024.
+    fence.edit(true, |w| {
+        for r in &rows[0..9] {
+            w.retire(r.id, t0);
+        }
+    });
+    let live = fence.load_live_with(|| {}, || t0).expect("live");
+    let active = active_of(live);
+    let retired = active.resolve(Some(&places), &rows);
+    let mut buf = Buffers::default();
+    buf.keep_rows(1015..1024);
+    let _ = (
+        take_probes(),
+        take_window_builds(),
+        take_bit_checks(),
+        take_eligible_reads(),
+    );
+    assert_eq!(retired.prune(&rows, &mut buf), None);
+    assert_eq!(buf.kept, (1015..1024).collect::<Vec<u32>>());
+    assert_eq!(take_probes(), 0);
+    assert_eq!(take_window_builds(), 0);
+    assert_eq!(
+        take_eligible_reads(),
+        0,
+        "unaged Bits prune must not walk the pool's eligible list"
+    );
+    assert_eq!(
+        take_bit_checks(),
+        9,
+        "unaged Bits prune of 9 held places must check only the 9 held positions"
+    );
+
+    // Unaged: 9 held places mixing retired and unretired, then all 9 retired.
+    buf.keep_none();
+    buf.keep_rows([0, 1, 8, 1018, 1019, 1020, 1021, 1022, 1023]);
+    let _ = (take_bit_checks(), take_eligible_reads());
+    assert_eq!(retired.prune(&rows, &mut buf), None);
+    assert_eq!(buf.kept, vec![1018, 1019, 1020, 1021, 1022, 1023]);
+    assert_eq!(take_eligible_reads(), 0);
+    assert_eq!(take_bit_checks(), 9);
+
+    buf.keep_none();
+    buf.keep_rows(0..9);
+    let _ = (take_bit_checks(), take_eligible_reads());
+    assert_eq!(retired.prune(&rows, &mut buf), Some("consistent_hashing"));
+    assert!(buf.kept.is_empty());
+    assert_eq!(take_eligible_reads(), 0);
+    assert_eq!(take_bit_checks(), 9);
+
+    // Mixed-age: 0..5 retired at t0, 5..9 retired at t1; at t0 + TTL, 0..5 expired and 5..9 live.
+    let t1 = t0 + RETIRED_WORKER_TTL / 2;
+    fence.edit(true, |w| {
+        for r in &rows[5..9] {
+            w.retire(r.id, t1);
+        }
+    });
+    let live = fence
+        .load_live_with(|| {}, || t0 + RETIRED_WORKER_TTL)
+        .expect("live");
+    let active = active_of(live);
+    let retired = active.resolve(Some(&places), &rows);
+
+    buf.keep_none();
+    buf.keep_rows(1015..1024);
+    let _ = (
+        take_probes(),
+        take_window_builds(),
+        take_bit_checks(),
+        take_eligible_reads(),
+    );
+    assert_eq!(retired.prune(&rows, &mut buf), None);
+    assert_eq!(buf.kept, (1015..1024).collect::<Vec<u32>>());
+    assert_eq!(take_probes(), 0);
+    assert_eq!(take_window_builds(), 0);
+    assert_eq!(
+        take_eligible_reads(),
+        0,
+        "mixed-age Bits prune must not walk the pool's eligible list"
+    );
+    assert_eq!(
+        take_bit_checks(),
+        9,
+        "mixed-age Bits prune of 9 held places must check only the 9 held positions"
+    );
+
+    buf.keep_none();
+    buf.keep_rows([0, 1, 5, 6, 1019, 1020, 1021, 1022, 1023]);
+    let _ = (
+        take_probes(),
+        take_window_builds(),
+        take_bit_checks(),
+        take_eligible_reads(),
+    );
+    assert_eq!(retired.prune(&rows, &mut buf), None);
+    assert_eq!(buf.kept, vec![0, 1, 1019, 1020, 1021, 1022, 1023]);
+    assert_eq!(take_probes(), 0);
+    assert_eq!(take_window_builds(), 0);
+    assert_eq!(take_eligible_reads(), 0);
+    assert_eq!(take_bit_checks(), 9);
+
+    buf.keep_none();
+    buf.keep_rows([5, 6, 7, 8]);
+    let _ = (take_bit_checks(), take_eligible_reads());
+    assert_eq!(retired.prune(&rows, &mut buf), Some("consistent_hashing"));
+    assert!(buf.kept.is_empty());
+    assert_eq!(take_eligible_reads(), 0);
+    assert_eq!(take_bit_checks(), 4);
 }
