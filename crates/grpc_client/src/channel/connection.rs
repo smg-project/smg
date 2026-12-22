@@ -34,6 +34,7 @@ use tonic::codegen::{http::Uri, Bytes};
 use tracing::{debug, info, warn};
 
 use super::{keep_alive_timeout_status, BoxError};
+use crate::RequestDeadline;
 
 pub(super) const ALPN_H2: &[u8] = b"h2";
 #[derive(Clone)]
@@ -98,11 +99,8 @@ pub(super) struct End {
 impl End {
     pub(super) fn current_thread_runtime_id() -> Option<tokio::runtime::Id> {
         let handle = tokio::runtime::Handle::current();
-        matches!(
-            handle.runtime_flavor(),
-            tokio::runtime::RuntimeFlavor::CurrentThread
-        )
-        .then(|| handle.id())
+        (handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread)
+            .then(|| handle.id())
     }
 
     pub(super) fn on_current_runtime() -> Self {
@@ -138,7 +136,7 @@ impl End {
         if error.reason().is_some() {
             return Box::new(error);
         }
-        if self.is_keep_alive_timed_out() {
+        if self.keep_alive_timed_out.load(Ordering::Acquire) {
             return Box::new(keep_alive_timeout_status());
         }
         Box::new(TransportError(error))
@@ -208,22 +206,12 @@ impl DialFailure {
         )
     }
 
-    pub(super) fn aborted(peer: &dyn fmt::Display) -> io::Error {
+    pub(super) fn aborted(peer: &dyn fmt::Display, reason: &str) -> io::Error {
         io::Error::new(
             io::ErrorKind::ConnectionAborted,
             Self {
-                with_peer: format!("{peer}: dial ended without an outcome"),
-                without_peer: "dial ended without an outcome".to_owned(),
-            },
-        )
-    }
-
-    pub(super) fn foreign_runtime(peer: &dyn fmt::Display) -> io::Error {
-        io::Error::new(
-            io::ErrorKind::ConnectionAborted,
-            Self {
-                with_peer: format!("{peer}: dial produced a connection on another runtime"),
-                without_peer: "dial produced a connection on another runtime".to_owned(),
+                with_peer: format!("{peer}: {reason}"),
+                without_peer: reason.to_owned(),
             },
         )
     }
@@ -260,11 +248,19 @@ impl fmt::Display for DialFailure {
 
 impl std::error::Error for DialFailure {}
 
+async fn before<T>(d: RequestDeadline, peer: &str, fut: impl Future<Output = T>) -> io::Result<T> {
+    let err = || DialFailure::timed_out(&peer, d.timeout());
+    if Instant::now() >= d.at() {
+        return Err(err());
+    }
+    timeout_at(d.at(), fut).await.map_err(|_| err())
+}
+
 /// A connection to `origin`, dialled under `dial_deadline`: the TCP
 /// connect, the handshake, the connection's task started.
 pub(super) async fn connect(
     origin: &Uri,
-    dial_deadline: crate::RequestDeadline,
+    dial_deadline: RequestDeadline,
     tls: Option<&TlsDial>,
 ) -> Result<Connection, BoxError> {
     // `Uri::host()` keeps an IPv6 literal's brackets ("[::1]"); the resolver
@@ -278,12 +274,7 @@ pub(super) async fn connect(
     let port = super::port_of(origin);
     let peer = super::peer_of(origin);
     let (deadline, connect_timeout) = (dial_deadline.at(), dial_deadline.timeout());
-    if Instant::now() >= deadline {
-        return Err(DialFailure::timed_out(&peer, connect_timeout).into());
-    }
-    let socket = timeout_at(deadline, connect_tcp(host, port, connect_timeout))
-        .await
-        .map_err(|_| DialFailure::timed_out(&peer, connect_timeout))??;
+    let socket = before(dial_deadline, &peer, connect_tcp(host, port, dial_deadline)).await??;
     if let Some(TlsDial(connector, server_name)) = tls {
         return Box::pin(async {
             let stream = timeout_at(deadline, connector.connect(server_name.clone(), socket))
@@ -301,7 +292,7 @@ pub(super) async fn connect(
     connect_io(socket, peer, dial_deadline, false).await
 }
 
-async fn connect_tcp(host: &str, port: u16, within: Duration) -> io::Result<TcpStream> {
+async fn connect_tcp(host: &str, port: u16, deadline: RequestDeadline) -> io::Result<TcpStream> {
     // The keep-alive idle time stays the kernel's: setting it needs socket2, kept out of this
     // crate.
     fn socket_for(address: std::net::SocketAddr) -> io::Result<tokio::net::TcpSocket> {
@@ -318,20 +309,27 @@ async fn connect_tcp(host: &str, port: u16, within: Duration) -> io::Result<TcpS
         .await
         .map_err(|e| DialFailure::at(&format_args!("{host}:{port}"), &e))?
         .collect();
-    let each = within / u32::try_from(addresses.len()).unwrap_or(u32::MAX).max(1);
+    connect_addrs(host, addresses, deadline, |address| async move {
+        socket_for(address)?.connect(address).await
+    })
+    .await
+}
+
+pub(super) async fn connect_addrs<Fut: Future<Output = io::Result<T>>, T>(
+    host: &str,
+    addresses: Vec<std::net::SocketAddr>,
+    dial_deadline: RequestDeadline,
+    mut dial: impl FnMut(std::net::SocketAddr) -> Fut,
+) -> io::Result<T> {
+    let total = addresses.len();
     let mut last = DialFailure::no_address(host);
-    for address in addresses {
-        let socket = match socket_for(address) {
-            Ok(socket) => socket,
-            Err(e) => {
-                last = DialFailure::at(&address, &e);
-                continue;
-            }
-        };
-        match tokio::time::timeout(each, socket.connect(address)).await {
+    for (idx, address) in addresses.into_iter().enumerate() {
+        let remaining = dial_deadline.at().saturating_duration_since(Instant::now());
+        let each = remaining / u32::try_from(total - idx).unwrap_or(u32::MAX).max(1);
+        match tokio::time::timeout(each, dial(address)).await {
             Ok(Ok(socket)) => return Ok(socket),
             Ok(Err(e)) => last = DialFailure::at(&address, &e),
-            Err(_) => last = DialFailure::timed_out(&address, each),
+            Err(_) => last = DialFailure::timed_out(&address, dial_deadline.timeout()),
         }
     }
     Err(last)
@@ -343,19 +341,15 @@ async fn connect_tcp(host: &str, port: u16, within: Duration) -> io::Result<TcpS
 pub(super) async fn connect_io<IO>(
     io: IO,
     peer: String,
-    dial_deadline: crate::RequestDeadline,
+    dial_deadline: RequestDeadline,
     verify_peer: bool,
 ) -> Result<Connection, BoxError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (deadline, connect_timeout) = (dial_deadline.at(), dial_deadline.timeout());
-    if Instant::now() >= deadline {
-        return Err(DialFailure::timed_out(&peer, connect_timeout).into());
-    }
-    let (requests, mut driver) = timeout_at(deadline, open(io, STREAM_WINDOW, CONNECTION_WINDOW))
-        .await
-        .map_err(|_| DialFailure::timed_out(&peer, connect_timeout))??;
+    let deadline = dial_deadline.at();
+    let hand = open(io, STREAM_WINDOW, CONNECTION_WINDOW);
+    let (requests, mut driver) = before(dial_deadline, &peer, hand).await??;
     let mut pings = driver
         .ping_pong()
         .ok_or("the connection handed out no ping handle")?;
@@ -398,20 +392,15 @@ where
 pub(super) async fn connect_with<F, Fut, IO>(
     connector: &F,
     peer: &str,
-    dial_deadline: crate::RequestDeadline,
+    dial_deadline: RequestDeadline,
 ) -> Result<Connection, BoxError>
 where
     F: Fn() -> Fut + Sync,
     Fut: Future<Output = io::Result<IO>> + Send,
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (deadline, connect_timeout) = (dial_deadline.at(), dial_deadline.timeout());
-    if Instant::now() >= deadline {
-        return Err(DialFailure::timed_out(&peer, connect_timeout).into());
-    }
-    let io = timeout_at(deadline, connector())
-        .await
-        .map_err(|_| DialFailure::timed_out(&peer, connect_timeout))?
+    let io = before(dial_deadline, peer, connector())
+        .await?
         .map_err(|e| DialFailure::at(&peer, &e))?;
     connect_io(io, peer.to_owned(), dial_deadline, false).await
 }
