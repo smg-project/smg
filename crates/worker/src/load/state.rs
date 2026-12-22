@@ -4596,6 +4596,7 @@ mod tests {
         let starting = state.snapshot();
         assert!(starting.scored_for(worker.as_ref()).is_none());
         assert!(starting.scored_with_baseline_for(worker.as_ref()).is_none());
+        assert!(starting.scored_and_window(worker.as_ref()).0.is_none());
 
         let t0 = tick();
         let mut load0 = one_rank_load_reqs_only(0, 0.5, 10.0);
@@ -4615,8 +4616,17 @@ mod tests {
         assert_eq!(sb.sample.sampled_at, sf_sample.sampled_at);
         assert_eq!(sb.sample.starting, sf_sample.starting);
         assert_eq!(sb.decode_slot, sf_decode);
+        let decode0 = sb.decode_slot.expect("decode slot");
         let slot0 = sb.baseline_slot.expect("baseline slot");
         assert_eq!(slot0.get(), 1);
+        let (sw, sw_window) = live.scored_and_window(worker.as_ref());
+        let sw = sw.expect("scored_and_window live");
+        assert_eq!(sw.sample.publication, sb.sample.publication);
+        assert_eq!(sw.sample.sampled_at, sb.sample.sampled_at);
+        assert_eq!(sw.sample.starting, sb.sample.starting);
+        assert_eq!(sw.decode_slot, Some(decode0));
+        assert_eq!(sw.baseline_slot, Some(slot0));
+        assert_eq!(sw_window, sb.sample.running_window);
         assert_eq!(
             live.local_baseline(slot0),
             Some(LocalBaseline {
@@ -4632,6 +4642,7 @@ mod tests {
         assert!(live
             .scored_with_baseline_for(replacement.as_ref())
             .is_none());
+        assert!(live.scored_and_window(replacement.as_ref()).0.is_none());
 
         state.publish(vec![(Arc::clone(&worker), Failed)]);
         let kept = state.snapshot();
@@ -4641,7 +4652,16 @@ mod tests {
             .expect("kept baseline");
         assert_eq!(kb.sample.publication, kf_sample.publication);
         assert_eq!(kb.decode_slot, kf_decode);
+        assert_eq!(kb.decode_slot, Some(decode0));
         assert_eq!(kb.baseline_slot, Some(slot0));
+        let (kw, kw_window) = kept.scored_and_window(worker.as_ref());
+        let kw = kw.expect("scored_and_window kept");
+        assert_eq!(kw.sample.publication, kb.sample.publication);
+        assert_eq!(kw.sample.sampled_at, kb.sample.sampled_at);
+        assert_eq!(kw.sample.starting, kb.sample.starting);
+        assert_eq!(kw.decode_slot, Some(decode0));
+        assert_eq!(kw.baseline_slot, Some(slot0));
+        assert_eq!(kw_window, kb.sample.running_window);
         assert_eq!(
             kept.local_baseline(slot0),
             Some(LocalBaseline {
@@ -4655,12 +4675,14 @@ mod tests {
         let aged = state.snapshot();
         assert!(aged.scored_for(worker.as_ref()).is_none());
         assert!(aged.scored_with_baseline_for(worker.as_ref()).is_none());
+        assert!(aged.scored_and_window(worker.as_ref()).0.is_none());
 
         state.publish(vec![(Arc::clone(&worker), Empty)]);
         let withdrawn = state.snapshot();
         assert!(withdrawn
             .scored_with_baseline_for(worker.as_ref())
             .is_none());
+        assert!(withdrawn.scored_and_window(worker.as_ref()).0.is_none());
         assert_eq!(withdrawn.local_baseline(slot0), None);
         assert_eq!(
             withdrawn.local_baseline(NonZeroU32::new(9_999).unwrap()),

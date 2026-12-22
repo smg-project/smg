@@ -481,10 +481,16 @@ fn has_capacity_limits_evaluates_load_in_flight_request_window_and_signals() {
         signal_cells: Some(&cells),
         ..RequestFacts::default()
     };
-    let sig_rows = [0, 1, 2, 3, 4, 5, 6].map(|i| candidate(i, 0));
-    let mut sig_kept = kept(sig_rows.len() as u32);
-    sig_filter.retain(&sig_facts, &sig_rows, &cx, &mut sig_kept);
-    assert_eq!(sig_kept, [0, 4]);
+    for (load, expected) in [(None, &[0, 4][..]), (Some(LoadRow::default()), &[0][..])] {
+        let sig_rows = [0, 1, 2, 3, 4, 5, 6].map(|i| {
+            let mut row = candidate(i, 0);
+            row.load = load;
+            row
+        });
+        let mut sig_kept = kept(sig_rows.len() as u32);
+        sig_filter.retain(&sig_facts, &sig_rows, &cx, &mut sig_kept);
+        assert_eq!(sig_kept, expected);
+    }
 }
 
 #[cfg(feature = "in-process")]
