@@ -536,17 +536,27 @@ fn build_model_card_inner(
     card
 }
 
-/// Re-derives label-backed fields of a model card by value alone: any field
-/// matching `labels_before` follows `labels_now`, even if set by hand. Call
-/// [`card_for_worker_labels`] on a live worker to keep operator-card overrides.
-/// Keeps `card.id` and returns the names of the fields that changed.
+/// Re-derives label-backed fields of a model card by value alone: any field matching
+/// `labels_before` follows `labels_now`, even if set by hand. `id2label` and
+/// `num_labels` follow together when both match `labels_before`, or when `card` and
+/// `labels_before` have no mapping and `labels_now` supplies one. Use
+/// [`card_for_worker_labels`] on a live worker; keeps `card.id`, returns changed names.
 pub fn model_card_for_labels(
     card: &ModelCard,
     labels_before: &HashMap<String, String>,
     labels_now: &HashMap<String, String>,
 ) -> (ModelCard, Vec<&'static str>) {
-    let before = card_from_labels(None, &card.id, labels_before, None);
-    let now = card_from_labels(None, &card.id, labels_now, None);
+    refresh_model_card(card, None, labels_before, labels_now)
+}
+
+fn refresh_model_card(
+    card: &ModelCard,
+    operator_card: Option<&ModelCard>,
+    labels_before: &HashMap<String, String>,
+    labels_now: &HashMap<String, String>,
+) -> (ModelCard, Vec<&'static str>) {
+    let before = non_class_card_from_labels(None, &card.id, labels_before, None);
+    let now = non_class_card_from_labels(None, &card.id, labels_now, None);
     let mut next = card.clone();
     let mut changed = Vec::new();
     macro_rules! follow {
@@ -558,13 +568,17 @@ pub fn model_card_for_labels(
         )+};
     }
     follow!(model_type, hf_model_type, architectures);
-    if next.id2label == before.id2label && next.num_labels == before.num_labels {
-        if next.id2label != now.id2label {
-            next.id2label = now.id2label;
+    let (before_id2label, before_num_labels) = class_labels_for(operator_card, labels_before);
+    let (now_id2label, now_num_labels) = class_labels_for(operator_card, labels_now);
+    let class_follows = (next.id2label == before_id2label && next.num_labels == before_num_labels)
+        || (next.id2label.is_empty() && before_id2label.is_empty() && !now_id2label.is_empty());
+    if class_follows {
+        if next.id2label != now_id2label {
+            next.id2label = now_id2label;
             changed.push("id2label");
         }
-        if next.num_labels != now.num_labels {
-            next.num_labels = now.num_labels;
+        if next.num_labels != now_num_labels {
+            next.num_labels = now_num_labels;
             changed.push("num_labels");
         }
     }
@@ -577,25 +591,22 @@ pub fn model_card_for_labels(
     (next, changed)
 }
 
-/// As [`model_card_for_labels`], keeping fields registration took from the operator's card.
+/// As [`model_card_for_labels`], keeping fields registration took from the
+/// operator's card and re-deriving `id2label`/`num_labels` from it with
+/// registration precedence.
 pub fn card_for_worker_labels(
     worker: &dyn Worker,
     card: &ModelCard,
     before: &HashMap<String, String>,
     now: &HashMap<String, String>,
 ) -> (ModelCard, Vec<&'static str>) {
-    let (mut next, mut changed) = model_card_for_labels(card, before, now);
-    if let Some(own) = worker
+    let own = worker
         .as_any()
         .downcast_ref::<BasicWorker>()
         .and_then(|w| w.operator_card.as_deref())
-        .filter(|own| own.id == card.id)
-    {
-        if !own.id2label.is_empty() && parsed_id2label(now).is_none() {
-            next.id2label.clone_from(&card.id2label);
-            next.num_labels = card.num_labels;
-            changed.retain(|&n| n != "id2label" && n != "num_labels");
-        }
+        .filter(|own| own.id == card.id);
+    let (mut next, mut changed) = refresh_model_card(card, own, before, now);
+    if let Some(own) = own {
         macro_rules! keep {
             ($($f:ident),+) => {$(
                 if own.$f.is_some() {
@@ -617,6 +628,21 @@ fn card_from_labels(
     labels: &HashMap<String, String>,
     worker: Option<&str>,
 ) -> ModelCard {
+    let mut card = non_class_card_from_labels(operator_card, model_id, labels, worker);
+    if let Some(id2label) = class_labels(labels, card.id2label.is_empty(), worker) {
+        card = card.with_id2label(id2label);
+    } else {
+        card.num_labels = resolved_num_labels(&card.id2label, card.num_labels);
+    }
+    card
+}
+
+fn non_class_card_from_labels(
+    operator_card: Option<&ModelCard>,
+    model_id: &str,
+    labels: &HashMap<String, String>,
+    worker: Option<&str>,
+) -> ModelCard {
     let user_provided = operator_card.is_some();
     let mut card = operator_card
         .cloned()
@@ -629,10 +655,6 @@ fn card_from_labels(
         if let Ok(archs) = serde_json::from_str::<Vec<String>>(archs_json) {
             card = card.with_architectures(archs);
         }
-    }
-
-    if let Some(id2label) = class_labels(labels, card.id2label.is_empty(), worker) {
-        card = card.with_id2label(id2label);
     }
 
     if card.context_length.is_none() {
@@ -674,9 +696,30 @@ fn card_from_labels(
     card
 }
 
-fn parsed_id2label(labels: &HashMap<String, String>) -> Option<HashMap<u32, String>> {
-    let json = labels.get("id2label_json").filter(|s| !s.is_empty())?;
-    parse_id2label(json)
+fn resolved_num_labels(id2label: &HashMap<u32, String>, num_labels: u32) -> u32 {
+    if num_labels == 0 && !id2label.is_empty() {
+        u32::try_from(id2label.len()).unwrap_or(u32::MAX)
+    } else {
+        num_labels
+    }
+}
+
+fn class_labels_for(
+    operator_card: Option<&ModelCard>,
+    labels: &HashMap<String, String>,
+) -> (HashMap<u32, String>, u32) {
+    let allow_synthetic = operator_card.is_none_or(|card| card.id2label.is_empty());
+    if let Some(id2label) = class_labels(labels, allow_synthetic, None) {
+        let num_labels = u32::try_from(id2label.len()).unwrap_or(u32::MAX);
+        return (id2label, num_labels);
+    }
+    match operator_card {
+        Some(card) => (
+            card.id2label.clone(),
+            resolved_num_labels(&card.id2label, card.num_labels),
+        ),
+        None => (HashMap::new(), 0),
+    }
 }
 
 fn parse_id2label(json: &str) -> Option<HashMap<u32, String>> {
