@@ -7231,3 +7231,163 @@ fn all_ranks_unknown_before_sums_across_ranks_and_inverted_lose_range_is_noop() 
     }
     assert_eq!(core.lock_all().unknown_before(), 2);
 }
+
+#[tokio::test(start_paused = true)]
+async fn late_load_source_install_rejects_duplicate_and_wakes_open_subscriber() {
+    struct CountingLoad {
+        running: u32,
+        progress: AtomicU64,
+    }
+    impl LoadSource for CountingLoad {
+        fn load(&self, _dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            Some(common::EngineLoad {
+                running_requests: self.running,
+                ..Default::default()
+            })
+        }
+        fn note_engine_progress(&self) {
+            self.progress.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let start = tokio::time::Instant::now();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let unbound = format!("ipc://{}", dir.path().join("late-load.ipc").display());
+    let mut cfg = RelayConfig::for_publisher(&unbound, None, "kv", 1);
+    cfg.load_tick = Duration::from_millis(100);
+    cfg.heartbeat_interval = Duration::from_secs(1);
+    cfg.heartbeat_backoff = Duration::from_secs(5);
+    let relay = KvEventRelay::new(cfg);
+
+    let req = || common::SubscribeKvEventsRequest {
+        start_sequence_number: 0,
+        load_records_before_first_batch: true,
+        loads_only: false,
+        content_hashes_only: false,
+    };
+    let mut polled_before = relay.subscribe(req()).expect("subscribe polled_before");
+    let mut polled_after = relay.subscribe(req()).expect("subscribe polled_after");
+    let mut before_fut = std::pin::pin!(polled_before.next());
+    assert!(futures::poll!(before_fut.as_mut()).is_pending());
+
+    tokio::time::advance(Duration::from_millis(50)).await;
+    assert!(futures::poll!(before_fut.as_mut()).is_pending());
+
+    let first = Arc::new(CountingLoad {
+        running: 11,
+        progress: AtomicU64::new(0),
+    });
+    let second = Arc::new(CountingLoad {
+        running: 22,
+        progress: AtomicU64::new(0),
+    });
+    assert!(relay
+        .load_source
+        .set(Arc::clone(&first) as Arc<dyn LoadSource>));
+    assert!(!relay
+        .load_source
+        .set(Arc::clone(&second) as Arc<dyn LoadSource>));
+    relay
+        .load_source
+        .get()
+        .expect("installed")
+        .note_engine_progress();
+    assert_eq!(first.progress.load(Ordering::Relaxed), 1);
+    assert_eq!(second.progress.load(Ordering::Relaxed), 0);
+
+    let mut after_fut = std::pin::pin!(polled_after.next());
+    assert!(futures::poll!(before_fut.as_mut()).is_pending());
+    assert!(futures::poll!(after_fut.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_millis(50)).await;
+    assert!(futures::poll!(before_fut.as_mut()).is_pending());
+    assert!(futures::poll!(after_fut.as_mut()).is_pending());
+
+    tokio::time::advance(Duration::from_millis(50)).await;
+    for (label, fut) in [("polled_before", before_fut), ("polled_after", after_fut)] {
+        let batch = timeout(Duration::from_secs(5), fut)
+            .await
+            .expect(label)
+            .expect("stream open")
+            .expect("ok batch");
+        assert_eq!(start.elapsed(), Duration::from_millis(150));
+        let load = batch.load.expect("load record");
+        assert!(load.load_only);
+        assert_eq!(load.sample, 1);
+        assert_eq!(load.running_requests, 11);
+    }
+
+    let mut subscribed_after = relay.subscribe(req()).expect("subscribe after install");
+    let mut late_sub_fut = std::pin::pin!(subscribed_after.next());
+    assert!(futures::poll!(late_sub_fut.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_millis(50)).await;
+    assert!(futures::poll!(late_sub_fut.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_millis(50)).await;
+    let late_batch = timeout(Duration::from_secs(5), late_sub_fut)
+        .await
+        .expect("late sub heartbeat")
+        .expect("stream open")
+        .expect("ok batch");
+    assert_eq!(start.elapsed(), Duration::from_millis(250));
+    assert_eq!(late_batch.load.expect("late load").running_requests, 11);
+}
+
+#[tokio::test(start_paused = true)]
+async fn default_load_sample_preserves_unmeasured_placeholder_without_queue_age() {
+    struct MixedPlaceholderLoads;
+    impl LoadSource for MixedPlaceholderLoads {
+        fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            match dp_rank? {
+                0 => Some(common::EngineLoad {
+                    running_requests: 1,
+                    dp_rank_count: Some(3),
+                    ..Default::default()
+                }),
+                1 => Some(common::EngineLoad {
+                    running_requests: 0,
+                    dp_rank_count: Some(0),
+                    ..Default::default()
+                }),
+                2 => Some(common::EngineLoad {
+                    running_requests: 2,
+                    dp_rank_count: Some(3),
+                    ..Default::default()
+                }),
+                _ => None,
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let unbound = format!("ipc://{}", dir.path().join("placeholder.ipc").display());
+    let mut cfg = RelayConfig::for_publisher(&unbound, None, "kv", 3);
+    cfg.load_tick = Duration::from_millis(100);
+    cfg.heartbeat_interval = Duration::from_secs(1);
+    cfg.heartbeat_backoff = Duration::from_secs(5);
+    let relay = KvEventRelay::new(cfg);
+    relay.set_load_source(Arc::new(MixedPlaceholderLoads));
+
+    let mut stream = relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+            content_hashes_only: false,
+        })
+        .expect("subscribe");
+
+    tokio::time::advance(Duration::from_millis(100)).await;
+    let first = read(&mut stream).await;
+    assert_eq!(first.dp_rank, Some(0));
+    assert_eq!(record_of(&first).age_ms, 0);
+
+    tokio::time::advance(Duration::from_millis(50)).await;
+    let placeholder = read(&mut stream).await;
+    assert_eq!(placeholder.dp_rank, Some(1));
+    assert_eq!(record_of(&placeholder).dp_rank_count, Some(0));
+    assert_eq!(record_of(&placeholder).age_ms, 0);
+
+    let measured = read(&mut stream).await;
+    assert_eq!(measured.dp_rank, Some(2));
+    assert_eq!(record_of(&measured).dp_rank_count, Some(3));
+    assert_eq!(record_of(&measured).age_ms, 50);
+}
